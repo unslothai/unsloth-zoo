@@ -34,6 +34,38 @@ import torch
 import functools
 from unsloth_zoo.temporary_patches.common import torch_compile, _torch_compile
 FLEX_ATTENTION_KV_INCREMENT = 512
+_TORCH_VERSION = tuple(int(x) for x in torch.__version__.split(".")[:2])
+_LEGACY_CUDA_FLEX = torch.version.cuda is not None and (2, 6) <= _TORCH_VERSION < (2, 11)
+
+
+def _single_column(mask):
+    count = mask[..., 0].to(dtype = torch.int32, copy = True, memory_format = torch.contiguous_format)
+    return count, torch.zeros_like(mask, dtype = torch.int32, memory_format = torch.contiguous_format)
+
+
+def _patch_block_counts(flex):
+    import inspect
+
+    original = getattr(flex, "_dense_to_ordered", None)
+    if getattr(original, "_unsloth_block_counts", False):
+        return True
+    try:
+        if tuple(inspect.signature(original).parameters) != ("dense_mask",):
+            return False
+    except (TypeError, ValueError):
+        return False
+
+    @functools.wraps(original)
+    def ordered(dense_mask):
+        # Inductor can reduce two entries for a single tile, including the Q transpose.
+        if torch.compiler.is_compiling() and dense_mask.is_cuda and dense_mask.shape[-1] == 1:
+            return _single_column(dense_mask)
+        return original(dense_mask)
+
+    ordered._unsloth_block_counts = True
+    flex._dense_to_ordered = ordered
+    return True
+
 
 try:
     from torch.nn.attention.flex_attention import _DEFAULT_SPARSE_BLOCK_SIZE as FLEX_ATTENTION_BLOCK_SIZE
@@ -105,28 +137,28 @@ try:
     # Max bool elements of a dense mask built eagerly; above it, compile to keep memory O(blocks).
     _EAGER_BLOCK_MASK_MAX_ELEMENTS = 1 << 27
 
-    # Fixed in 2.13 / 2.14; 2.11 / 2.12 untested, so they keep the workaround.
-    _ONE_BLOCK_MISCOMPILE = tuple(int(x) for x in torch.__version__.split("+")[0].split(".")[:2]) < (2, 13)
+    _ONE_BLOCK_MISCOMPILE = _TORCH_VERSION < ((2, 11) if torch.version.cuda is not None else (2, 13))
+    if _LEGACY_CUDA_FLEX:
+        import torch.nn.attention.flex_attention as _flex_module
+        _ONE_BLOCK_MISCOMPILE = not _patch_block_counts(_flex_module)
 
     def _compile_block_mask(bsz, head, M, N):
-        # torch 2.10 dynamic create_block_mask miscompiles 1-block lengths (reads past buffer).
         blk = FLEX_ATTENTION_BLOCK_SIZE
         if not _ONE_BLOCK_MISCOMPILE or (M > blk and N > blk):
             return True
-        # The eager builder pads both lengths to whole blocks.
         padded = -(-M // blk) * blk * (-(-N // blk) * blk)
         return (bsz or 1) * (head or 1) * padded > _EAGER_BLOCK_MASK_MAX_ELEMENTS
 
-    # Keeps the eager build out of an enclosing torch.compile graph, which would miscompile.
     @torch.compiler.disable
     def _eager_create_block_mask(mask_mod, bsz, head, M, N, device):
         return _create_block_mask(mask_mod, bsz, head, M, N, device = device, _compile = False)
 
     def _build_block_mask(mask_mod, bsz, head, M, N, device):
-        if _compile_block_mask(bsz, head, M, N):
-            # _compile MUST stay on to reduce VRAM, else O(N^2) (meta-pytorch/attention-gym issue 15).
-            return _create_block_mask(mask_mod, bsz, head, M, N, device = device, _compile = True)
-        return _eager_create_block_mask(mask_mod, bsz, head, M, N, device)
+        if not _compile_block_mask(bsz, head, M, N):
+            return _eager_create_block_mask(mask_mod, bsz, head, M, N, device)
+        return _create_block_mask(
+            mask_mod, bsz, head, M, N, device = device, _compile = not torch.compiler.is_compiling(),
+        )
 
     def compiled_create_block_mask_cached(mask_mod, M, N, device = "cuda"):
         return _build_block_mask(mask_mod, None, None, M, N, device)

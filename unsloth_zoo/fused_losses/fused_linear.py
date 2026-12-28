@@ -22,6 +22,7 @@ import torch
 from typing import Optional
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_gemm_ktail import spare_rows, token_parts
 
 try:
     import triton
@@ -1286,9 +1287,10 @@ def _dz_w_acc(acc, dz, w):
 
 def _dz_t_h(acc, dz, h, alpha = 1.0):
     V8 = _aligned(dz.shape[1])
-    _addmm_fp32(acc[:V8], dz[:, :V8].t(), h, alpha)
-    if V8 < dz.shape[1]:
-        _addmm_fp32(acc[V8:], dz[:, V8:].t(), h, alpha)
+    for dz_t, h_part in token_parts(dz.t(), h):
+        _addmm_fp32(acc[:V8], dz_t[:V8], h_part, alpha)
+        if V8 < dz.shape[1]:
+            _addmm_fp32(acc[V8:], dz_t[V8:], h_part, alpha)
 
 
 def _exact_target(h, w, bias, tgt):
@@ -1865,10 +1867,10 @@ def _mm_into(out, a, b):
 
 
 def _dz_t_h_into(out, dz, h):
-    V8 = _aligned(dz.shape[1])
-    _mm_into(out[:V8], dz[:, :V8].t(), h)
+    V8, h = _aligned(dz.shape[1]), spare_rows(h)
+    _mm_into(out[:V8], spare_rows(dz[:, :V8]).t(), h)
     if V8 < dz.shape[1]:
-        _mm_into(out[V8:], dz[:, V8:].t(), h)
+        _mm_into(out[V8:], spare_rows(dz[:, V8:]).t(), h)
 
 
 def _bwd_layout(n_keep, V, H, rows, bpl, budget, need_w, single, align):

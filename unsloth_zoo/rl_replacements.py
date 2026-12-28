@@ -499,6 +499,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             @staticmethod
             def backward(ctx, grad_logps, grad_entropies):
                 hidden_states, lm_head, lm_head_bias, index, logsumexps, logps, entropies = ctx.saved_tensors
+                from unsloth_zoo.rocm_gemm_ktail import token_parts
                 need_hidden, need_head, need_bias = ctx.needs_input_grad[:3]
                 device = lm_head.device
                 if grad_logps is None:
@@ -543,11 +544,15 @@ def chunked_hidden_states_selective_log_softmax_recompute(
                                 dtype = grad_logits.dtype if same_dtype else torch.float32,
                             )
                         if grad_head.dtype == grad_logits.dtype:
-                            grad_head.addmm_(grad_logits.t(), x)
+                            for g_t, x_part in token_parts(grad_logits.t(), x):
+                                grad_head.addmm_(g_t, x_part)
+                                del g_t, x_part
                         elif half_to_float32:
                             grad_head.add_(mm_float32(grad_logits.t(), x))
                         else:
-                            grad_head.add_(grad_logits.t() @ x)
+                            for g_t, x_part in token_parts(grad_logits.t(), x):
+                                grad_head.add_(g_t @ x_part)
+                                del g_t, x_part
                     if need_bias:
                         grad_bias.add_(grad_logits.to(torch.float32).sum(0))
                     del grad_logits
@@ -904,6 +909,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
         head = None
         mm_out_dtype = hasattr(torch.ops.aten.mm, "dtype") and device.type == "cuda"
         from unsloth_zoo.rocm_build import is_rocm_torch
+        from unsloth_zoo.rocm_gemm_ktail import token_parts
 
         def mm_float32(a, b):
             nonlocal mm_out_dtype
@@ -1058,18 +1064,24 @@ class _KeptSetLogprobs(torch.autograd.Function):
                                 update.add_(step)
                                 del step
                             else:
-                                update.addmm_(g_t, x_mm)
+                                for g_part, x_part in token_parts(g_t, x_mm):
+                                    update.addmm_(g_part, x_part)
+                                    del g_part, x_part
                             grad_head.index_put_(rows_at, update)
                             del rows_at, g_t, update
                         del x_mm
                     elif grad_scale is not None:
                         grad_head.add_(mm_float32(grad_logits.t(), x) * grad_scale)
                     elif grad_head.dtype == grad_logits.dtype:
-                        grad_head.addmm_(grad_logits.t(), x)
+                        for g_t, x_part in token_parts(grad_logits.t(), x):
+                            grad_head.addmm_(g_t, x_part)
+                            del g_t, x_part
                     elif half_to_float32:
                         grad_head.add_(mm_float32(grad_logits.t(), x))
                     else:
-                        grad_head.add_(grad_logits.t() @ x)
+                        for g_t, x_part in token_parts(grad_logits.t(), x):
+                            grad_head.add_(g_t @ x_part)
+                            del g_t, x_part
                 if need_bias:
                     # A trainable bias forces the packed (dense) route in forward.
                     grad_bias.add_(grad_logits.to(torch.float32).sum(0) * (1.0 if grad_scale is None else grad_scale))
@@ -1736,7 +1748,12 @@ def grpo_compute_loss(
             "and 'sequence'."
         )
 
-    coef_1 =  torch.exp(log_importance_weights)
+    # Last fp32 input with finite exp: past it, a clipped token's backward is 0 * inf = NaN.
+    # Clamp after sequence reduction, not per token; +/-20 would wrongly clip representable terms.
+    if old is not None and log_importance_weights.dtype == torch.float32:
+        limit = 88.72283172607422
+        log_importance_weights = torch.where(log_importance_weights > limit, limit, log_importance_weights)
+    coef_1 = torch.exp(log_importance_weights)
 
     # Reverse KL: low-variance low-bias estimator as used in the GRPO paper.
     if beta != 0.0:
@@ -2299,11 +2316,14 @@ pass
 RL_REPLACEMENTS["grpo_adaptive_entropy_coef"] = grpo_adaptive_entropy_coef
 
 
-def grpo_adaptive_entropy_update(trainer, entropies, mask):
+def grpo_adaptive_entropy_update(trainer, entropies, mask, sample_weight = None):
     """As TRL >= 1.8: entropy_coef moves only at the optimizer-step boundary, from the entropy over all ranks."""
     args = trainer.args
     with torch.no_grad():
         m = mask.to(device = entropies.device, dtype = torch.float32)
+        if sample_weight is not None:
+            # Match the entropy bonus: excluded rows do not set the next coefficient, kept tokens count equally.
+            m = m * (sample_weight.to(m.device) > 0).unsqueeze(-1)
         stats = torch.stack([(entropies.detach().to(torch.float32) * m).sum(), m.sum()])
         window = getattr(trainer, "_entropy_window_stats", None)
         trainer._entropy_window_stats = stats if window is None else window + stats
@@ -4183,6 +4203,47 @@ pass
 RL_REPLACEMENTS["grpo_zero_advantage_expand"] = grpo_zero_advantage_expand
 
 
+def grpo_no_signal(trainer, advantages):
+    """Every answer got the same reward: loss and gradients are 0. Not in a run's first steps, which other code measures."""
+    state = getattr(trainer, "state", None)
+    step = getattr(state, "global_step", 0)
+    return (
+        torch.is_grad_enabled() and torch.is_tensor(advantages)
+        and os.environ.get("UNSLOTH_GRPO_EQUAL_REWARDS_NO_BACKWARD", "1") != "0"
+        and step - getattr(state, "_unsloth_grpo_first_step", step) >= 3
+        and bool((advantages == 0).all())
+    )
+pass
+
+
+def grpo_pictures_reach_every_weight(model, optimizer):
+    """Only LoRA, none on audio. A weight without optimizer state never got a gradient (LLaVA's last vision layer)."""
+    state = getattr(optimizer, "state", None) or {}
+    trained = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+    return bool(trained) and all("lora_" in n and "audio" not in n and state.get(p) for n, p in trained)
+pass
+
+
+def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = False):
+    """0 whose backward gives zeros, not None, to each weight a policy forward trains: AdamW still decays them."""
+    if pictures:
+        return sum((torch.nan_to_num(p) * 0.0).sum().float().to(input_ids.device) for p in model.parameters() if p.requires_grad)
+    ids = input_ids[:1, :3].repeat(2, 1)   # two rows, as in every other policy forward: one row compiles new graphs
+    if getattr(model, "_unsloth_seq_packing_grad_ok", None) is True:
+        out = model(
+            input_ids = ids.reshape(1, -1), position_ids = torch.arange(ids.shape[1], device = ids.device).repeat(2)[None],
+            packed_seq_lengths = torch.tensor([ids.shape[1]] * 2, device = ids.device), use_cache = False,
+        ).logits
+    else:
+        out = model(input_ids = ids, attention_mask = torch.ones_like(ids)).logits
+    zero = (torch.nan_to_num(out.float()) * 0.0).sum()
+    for p in (lm_head, lm_head_bias):
+        if p is not None and p.requires_grad:
+            zero = zero + (p.float() * 0.0).sum().to(zero.device)
+    return zero
+pass
+
+
 def grpo_rollout_as_old_ratio_metrics(coef_1, mask, log_ratio = None):
     """log_ratio is the unclamped new - rollout (verl's KL metrics use it raw); coef_1 is clamped to +-20 in log space."""
     if coef_1 is None or coef_1.shape != mask.shape:
@@ -4610,6 +4671,10 @@ def grpo_accumulated_loss(
     _old_from_new = bool(kwargs.pop("old_logps_from_new", False)) and old_logps is None and not _rollout_logps_as_old
     _store_old = bool(kwargs.pop("store_old_logps", False)) and _old_from_new
     _row_keep = None
+    _no_signal = False
+    if torch.is_grad_enabled() and getattr(trainer, "state", None) is not None:
+        # The state is new in each train(), so a resumed run counts its own steps.
+        vars(trainer.state).setdefault("_unsloth_grpo_first_step", getattr(trainer.state, "global_step", 0))
     # StableReinforce sampler KL: an explicit kwarg wins over the config field; 0 is off.
     _sampler_kl_coef = kwargs.get("sampler_kl_coef", None)
     if _sampler_kl_coef is None:
@@ -5087,11 +5152,8 @@ def grpo_accumulated_loss(
         # cispo / sapo / vespo: per-token loss is A times a finite weight, so loss and grad are 0 at A = 0.
         _row_keep = None
         _full_rows = total_rows
-        if (
-            pixel_values is None
-            and token_type_ids is None
-            and mm_token_type_ids is None
-            and os.environ.get("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "1") != "0"
+        _zero_advantage_ok = (
+            os.environ.get("UNSLOTH_GRPO_SKIP_ZERO_ADVANTAGE", "1") != "0"
             and float(getattr(trainer, "beta", 0.0) or 0.0) == 0.0
             # The sampler KL, like the reference KL, gives zero-advantage rows a gradient.
             and _sampler_kl_coef == 0.0
@@ -5104,6 +5166,14 @@ def grpo_accumulated_loss(
             and not _collective_forwards
             and not getattr(trainer, "is_deepspeed_enabled", False)
             and not getattr(trainer, "is_fsdp_enabled", False)
+        )
+        _row_policy_ok = False
+        from unsloth_zoo.rl_replacements import grpo_no_signal as _grpo_no_signal
+        if _zero_advantage_ok and (
+            (pixel_values is None and token_type_ids is None and mm_token_type_ids is None)
+            # Pictures: without other log-probs to compare with, no metric needs the scores.
+            or (pixel_values is not None and old_logps is None and ref_logps is None and sampling_per_token_logps is None
+                and not _store_old and _sc_ids is None and _grpo_no_signal(trainer, advantages))
         ):
             _row_policy_ok = getattr(trainer, "_unsloth_zero_advantage_policy_ok", None)
             if _row_policy_ok is None:
@@ -5112,7 +5182,9 @@ def grpo_accumulated_loss(
                     grpo_policy_is_stochastic(trainer.model) or grpo_policy_rows_change_experts(trainer.model, trainer)
                 )
                 trainer._unsloth_zero_advantage_policy_ok = _row_policy_ok
-        else:
+        if _row_policy_ok and pixel_values is not None:
+            from unsloth_zoo.rl_replacements import grpo_pictures_reach_every_weight as _reach_every_weight
+            _no_signal = _reach_every_weight(trainer.model, getattr(trainer, "optimizer", None))
             _row_policy_ok = False
         if _row_policy_ok:
             from unsloth_zoo.rl_replacements import grpo_zero_advantage_keep as _grpo_zero_advantage_keep
@@ -5139,6 +5211,10 @@ def grpo_accumulated_loss(
             _row_keep = None if not _row_any_zero else _grpo_zero_advantage_keep(
                 advantages, total_rows, prompt_groups = _row_groups,
             )
+            if (_row_keep is not None or _row_groups is not None or total_rows <= 2) and _grpo_no_signal(trainer, advantages):
+                # The rows are still scored, for the metrics.
+                _no_signal = True
+                torch.set_grad_enabled(False)
             _row_metrics = getattr(trainer, "_metrics", None)
             if isinstance(_row_metrics, dict):
                 if "train" in _row_metrics:
@@ -6205,6 +6281,8 @@ def grpo_accumulated_loss(
                         new_hidden_states_chunk = new_hidden_states_chunk[:, -(logits_to_keep + max_left_pad + 1): , :]
                         new_hidden_states_chunk = new_hidden_states_chunk[:, :-1, :]
                         logprobs_chunk = compute_logprobs_chunk(new_hidden_states_chunk, completion_ids, input_ids_chunk)
+                    elif _no_signal:
+                        logprobs_chunk = torch.zeros(completion_ids.shape, device = completion_ids.device)
                     else:
                         new_hidden_states_chunk = unwrapped_model(
                             input_ids = input_ids_chunk,
@@ -6359,6 +6437,7 @@ def grpo_accumulated_loss(
             from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_update as _grpo_adaptive_entropy_update
             _grpo_adaptive_entropy_update(
                 trainer, new_entropies, completion_mask if entropy_mask is None else completion_mask * entropy_mask,
+                sample_weight = kwargs.get("sample_weight", None),
             )
         # TRL's `entropy` metric, from already-scored entropies; compute_loss pops it.
         trainer._unsloth_grpo_entropy_mean = None
@@ -6492,7 +6571,17 @@ def grpo_accumulated_loss(
                 new_entropies, _entropy_weights.to(new_entropies.device),
                 _scaler.get_scale() if _scaler is not None else 1.0, upstream_scale,
             )
+        if _no_signal:
+            from unsloth_zoo.rl_replacements import grpo_zero_gradient_loss as _grpo_zero_gradient_loss
+            torch.set_grad_enabled(True)
+            _refresh_lm_head()
+            with autocaster:
+                loss = loss + _grpo_zero_gradient_loss(
+                    unwrapped_model, lm_head, lm_head_bias, input_ids, pictures = pixel_values is not None,
+                ).to(loss.device)
     finally:
+        if _no_signal:
+            torch.set_grad_enabled(True)
         if _unsloth_prior_hidden_states is None:
             os.environ.pop("UNSLOTH_RETURN_HIDDEN_STATES", None)
         else:

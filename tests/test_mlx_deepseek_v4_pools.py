@@ -28,7 +28,6 @@ def _model(index_topk):
     return model
 
 
-# 512 keeps every pool in view, 20 lets the indexer choose.
 @pytest.mark.parametrize("index_topk", [512, 20])
 def test_a_training_row_reads_no_later_token(index_topk):
     model = _model(index_topk)

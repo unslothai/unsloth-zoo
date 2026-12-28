@@ -975,7 +975,14 @@ def grpo_terms(
         ratio_mask = mask * rs_keep
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * ratio_mask).sum(-1) / mx.maximum(ratio_mask.sum(-1), mx.array(1.0)))[:, None]
-    coef_1 = mx.exp(log_ratio)
+    if old is None or bypass:
+        coef_1 = mx.exp(log_ratio)
+    else:
+        # MLX CPU exp can overflow at 88.37, before the last finite fp32 ratio.
+        limit = 88.72283172607422
+        bounded = mx.where(log_ratio > limit, limit, log_ratio)
+        large = bounded > 88.0
+        coef_1 = mx.exp(mx.where(large, bounded - 1.0, bounded)) * mx.where(large, math.e, 1.0)
     weights = lambda log_ratio: importance_weights(  # noqa: E731
         log_ratio, mask, objective.vllm_importance_sampling_mode,
         objective.vllm_importance_sampling_clip_min, objective.vllm_importance_sampling_clip_max,

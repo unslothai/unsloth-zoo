@@ -5009,7 +5009,6 @@ def _ensure_mistral5_gradients(model_type) -> None:
 
 
 def _deepseek_v4_tiny_attention(language):
-    """A small pooled layer, to ask the installed mlx-vlm what it already does itself."""
     from mlx_vlm.models.deepseek_v4.config import ModelConfig
 
     return language.SparseCompressedAttention(ModelConfig(
@@ -5019,7 +5018,6 @@ def _deepseek_v4_tiny_attention(language):
 
 
 def _wrap_deepseek_v4_caches(language, wrap):
-    """Hand both pooled attentions ``wrap(attention, cache)`` for their cache."""
     def patch(attention):
         if hasattr(attention, "_attend"):
             stock = attention._attend
@@ -5041,7 +5039,7 @@ def _wrap_deepseek_v4_caches(language, wrap):
 
 
 def _ensure_deepseek_v4_causal_pools(model_type) -> None:
-    """mlx-vlm masks V4's pooled memory only through a cache: in training a token read the pools of the answer it predicts."""
+    """mlx-vlm masks V4's pools only through a cache, so uncached training leaked future tokens into the logits."""
     if model_type != "deepseek_v4":
         return
     try:
@@ -5059,8 +5057,6 @@ def _ensure_deepseek_v4_causal_pools(model_type) -> None:
         return not mx.array_equal(attention(row, mask)[:, :3], attention(other, mask)[:, :3])
 
     class RowPools:
-        """PoolingCache's interface over one whole row."""
-
         def __init__(self, ratio):
             self.ratio = ratio
 

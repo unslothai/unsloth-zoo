@@ -2444,6 +2444,7 @@ def _with_granite_layer_types_patch(install):
     def wrapped(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR, *args, **kwargs):
         result = install(llama_cpp_folder, *args, **kwargs)
         _patch_granite_layer_types(llama_cpp_folder)
+        _patch_old_layer_names(llama_cpp_folder)
         return result
     return wrapped
 pass
@@ -3805,6 +3806,65 @@ def _patch_source_tokenizer(content, layout = "package"):
 pass
 
 
+_LARGE_WRITES_MARKER = b"# UNSLOTH_LARGE_WRITES_APPLIED"
+# One write stopped at 2 GiB for a user on macOS, and numpy hands a whole tensor to one: write large tensors in parts.
+_LARGE_WRITES_BLOCK = b"""\
+# UNSLOTH_LARGE_WRITES_APPLIED
+def _unsloth_large_writes(part = 1 << 30):
+    import gguf.lazy
+    import numpy as np
+
+    class InParts(np.ndarray):
+        def tofile(self, fid, *args, **kwargs):
+            array = self.view(np.ndarray)
+            # A path would start a new file for each part.
+            if args or kwargs or not hasattr(fid, "write") or not array.flags.c_contiguous:
+                return array.tofile(fid, *args, **kwargs)
+            flat = array.reshape(-1)
+            step = max(1, part // array.itemsize)
+            for start in range(0, flat.size, step):
+                flat[start : start + step].tofile(fid)
+
+    def in_parts(tensor):
+        return tensor.view(InParts) if type(tensor) in (np.ndarray, np.memmap) and tensor.nbytes > part else tensor
+
+    lazy = gguf.lazy.LazyNumpyTensor
+    def tofile(self, *args, **kwargs):
+        return in_parts(lazy.to_eager(self)).tofile(*args, **kwargs)
+    lazy.tofile = tofile
+    def takes_parts(write, at):
+        def wrapped(self, *args, **kwargs):
+            if "tensor" in kwargs: kwargs["tensor"] = in_parts(kwargs["tensor"])
+            elif len(args) > at: args = args[:at] + (in_parts(args[at]),) + args[at + 1:]
+            return write(self, *args, **kwargs)
+        return wrapped
+    writer = gguf.GGUFWriter
+    writer.add_tensor = takes_parts(writer.add_tensor, 1)
+    writer.write_tensor_data = takes_parts(writer.write_tensor_data, 0)
+    if hasattr(gguf.lazy, "LazyChunkedTensor"):
+        # It quantizes and writes one shard of the checkpoint at a time, and a shard can be over the limit too.
+        import gguf.quants as quants
+        quantize = quants.quantize
+        quants.quantize = lambda *args, **kwargs: in_parts(quantize(*args, **kwargs))
+
+
+try:
+    _unsloth_large_writes()
+except (ImportError, AttributeError) as _error:
+    print(f"Unsloth: WARNING: this llama.cpp converter writes each tensor at once ({_error}).")
+
+"""
+
+
+def _patch_large_writes(content):
+    if _LARGE_WRITES_MARKER in content: return content, "already-applied"
+    match = _MAIN_GUARD_PATTERN.search(content)
+    if match is None: return content, "pattern-missing"
+    block = _LARGE_WRITES_BLOCK.replace(b"\n", _dominant_newline(content))
+    return content[:match.start()] + block + content[match.start():], "applied"
+pass
+
+
 def _patched_content_parses(content):
     """Parse bytes, not a decoded string, so a BOM or PEP 263 coding cookie is honoured."""
     try:
@@ -4285,6 +4345,7 @@ def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag
     # Outside the cache on purpose: a checkout replaced after the first conversion still needs the Qwen3.5 aliases.
     _llama_cpp_dir = _get_llama_cpp_dir(local_script_info)
     _patch_tensor_mapping_for_qwen35(_llama_cpp_dir)
+    _patch_old_layer_names(_llama_cpp_dir)
     # Purge before building the cache key, so the key describes the tree the converter will run against.
     trusted_local = _converter_is_trusted_local(
         local_script_info[0] if local_script_info is not None else None
@@ -4560,6 +4621,11 @@ def _download_convert_hf_to_gguf_cached(
             logger.warning("Unsloth: source tokenizer patch target `if __name__ == '__main__':` not found.")
         _patch_stages.append(("source tokenizer", patched_content))
 
+        patched_content, _large_writes_status = _patch_large_writes(patched_content)
+        if _large_writes_status == "pattern-missing":
+            logger.warning("Unsloth: large writes patch target `if __name__ == '__main__':` not found.")
+        _patch_stages.append(("large writes", patched_content))
+
 
         # Package and staged scripts must stay beside their own conversion/ and gguf-py/ to import the right revision.
         patched_dir = _llama_cpp_dir if (
@@ -4674,6 +4740,40 @@ def _patch_tensor_mapping_for_qwen35(llama_cpp_dir: str):
         return
     # Atomic: this runs outside the patcher cache, so two exports can reach it at once.
     _atomic_write_bytes(tensor_mapping_path, patched.encode("utf-8"))
+
+
+_OLD_LAYER_NAMES = (
+    # Until 3 December 2026. Without a ratio llama.cpp attends to every token instead of the indexed ones.
+    ("qwen4exp.py", b'== "full_attention"', (
+        (b'ratio if layer_types[i] == "full_attention" else 0', b'0 if layer_types[i] == "linear_attention" else ratio'),
+    )),
+    # Until 26 August 2026. Nemotron-H then has neither Mamba nor attention layers.
+    ("nemotron.py", b'== "mamba"', (
+        (b'if val == "mamba"]', b'if val in ("mamba", "linear_attention")]'),
+        (b'if val == "attention"]', b'if val in ("attention", "full_attention")]'),
+    )),
+)
+
+
+def _patch_old_layer_names(llama_cpp_dir: str):
+    for name, old_name, edits in _OLD_LAYER_NAMES:
+        path = os.path.join(llama_cpp_dir, "conversion", name)
+        try:
+            with open(path, "rb") as f: content = f.read()
+        except OSError:
+            continue
+        patched = content
+        for old, new in edits: patched = patched.replace(old, new)
+        error = "its text is not the one Unsloth knows" if old_name in patched else None
+        try:
+            if patched != content: _atomic_write_bytes(path, patched)
+        except OSError as e:
+            error = e
+        if error is not None:
+            logger.warning(
+                f"Unsloth: {path} only knows the old names of some layers and could not be corrected "
+                f"({error}). GGUF files of this model family can be wrong: please use a newer llama.cpp."
+            )
 
 
 def _split_str_to_n_bytes(split_str: str) -> int:

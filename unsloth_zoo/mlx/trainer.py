@@ -1895,9 +1895,11 @@ class MLXDPOConfig(MLXTrainingConfig):
 
 @dataclass(init=False)
 class MLXKTOConfig(MLXTrainingConfig):
-    """Keep dataset order: KL pairs use neighbors; torch_randperm reorders whole batches."""
+    """Rows are mixed once with seed, as in TRL 1.20; "sequential" keeps dataset order, torch_randperm also reorders batches."""
 
     beta: float = field(default=0.1, kw_only=True)
+    # The base 2e-4 can collapse a small 4-bit model within 60 steps; 5e-5 is the CUDA default.
+    learning_rate: float = 5e-5
     loss_type: str = "kto"
     desirable_weight: float = field(default=1.0, kw_only=True)
     undesirable_weight: float = field(default=1.0, kw_only=True)
@@ -7015,6 +7017,7 @@ class MLXTrainer:
                             grad_accum=1,
                             append_eos=bool(args.append_eos),
                             prompt_sink=prompt_sink,
+                            preserve_dataset_order=True,
                             images_from=(eval_dataset, self.formatting_func),
                             **self._preference_vision_options(),
                         )
