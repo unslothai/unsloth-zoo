@@ -80,6 +80,7 @@ def _sm75_default(index):
 
 
 def nf4_fused_mode(device = None) -> str:
+    """'0' off, 'sm75' implicit Turing, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
         # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).
