@@ -92,6 +92,17 @@ def test_a_blank_picture_or_one_bright_spot_stays_as_pillow_makes_it(value, spot
     assert _convert(blank).tobytes() == _pillow(blank).tobytes()
 
 
+def test_a_png_with_its_own_no_data_value_keeps_its_gray_levels():
+    small = SCAN >> 9
+    small[:, 4:] = 60000
+    file = io.BytesIO()
+    Image.fromarray(small).save(file, "PNG", transparency = 60000)
+    scan = Image.open(io.BytesIO(file.getvalue()))
+    assert scan.info["transparency"] == 60000
+    for mode in ("RGB", "RGBA"):
+        assert _convert(scan, mode).tobytes() == _pillow(scan, mode).tobytes()
+
+
 @pytest.mark.parametrize("key", [0, 7, 65535])
 def test_transparent_pixels_stay_transparent(key):
     pixels = SCAN.copy()

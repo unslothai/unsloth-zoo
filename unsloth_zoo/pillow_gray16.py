@@ -43,7 +43,8 @@ def _scaled(image):
     sample = pixels.ravel()
     if sample.size > 1 << 18:  # random: a regular grid can hit only the bad pixels of a detector
         sample = sample[np.random.default_rng(0).integers(0, sample.size, 1 << 18)]
-    sample = sample[sample != 65535]  # saturated or "no data": white either way
+    # Saturated or "no data" pixels must not set the white level; a PNG can name its own as the transparent value.
+    sample = sample[(sample != 65535) & (sample != image.info.get("transparency", 65535))]
     if not sample.size:
         return image
     clipped, white = np.percentile(sample, (95, 99.65))
