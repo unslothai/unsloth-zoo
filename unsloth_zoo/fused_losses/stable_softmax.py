@@ -49,8 +49,12 @@ def _others_lse(s_others, m):
 
 
 @torch.no_grad()
-def target_logprob_(z, target):
-    """Overwrites z, a local float chunk: take every other statistic of z first."""
+def target_logprob_(z, target, *, return_offset = False):
+    """Overwrite z with exp(z - row_max), with zero in the target column.
+
+    With return_offset, return the centered log normalizer and row maximum
+    separately so a later softmax never subtracts two large absolute values.
+    """
     m = z.amax(-1, keepdim = True)
     m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
     index = target.unsqueeze(-1)
@@ -62,7 +66,10 @@ def target_logprob_(z, target):
     z_t = z_t - m
     lse_others = _others_lse(s_others, torch.zeros_like(m))
     logp = -_softplus(lse_others - z_t)
-    return logp.squeeze(-1), (torch.logaddexp(lse_others, z_t) + m).squeeze(-1)
+    lse = torch.logaddexp(lse_others, z_t)
+    if return_offset:
+        return logp.squeeze(-1), lse.squeeze(-1), m.squeeze(-1)
+    return logp.squeeze(-1), (lse + m).squeeze(-1)
 
 
 def target_grad(logp):
