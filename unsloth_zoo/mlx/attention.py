@@ -3779,7 +3779,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
   using namespace mpp::tensor_ops;
   constexpr int BK = 32, BQ = 16;
   constexpr float NONE = -metal::numeric_limits<float>::max();
-  const int H = q_shape[1], qL = q_shape[2], kL = k_shape[2], gqa = H / k_shape[1];
+  const int H = q_shape[1], qL = FULL_ROWS ? BQ : q_shape[2], kL = k_shape[2], gqa = H / k_shape[1];
   const int n_rows = gqa * qL, row_blocks = (n_rows + BQ - 1) / BQ;
   const int index = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
   const int split = index / row_blocks, row0 = BQ * (index % row_blocks);
@@ -3820,6 +3820,18 @@ _SPLIT_TREE_NAX_SOURCE = r"""
     // The last block starts early and masks the columns the one before it took.
     const int at = min(from, kL - BK);
     auto ks = rows_of(K, k_strides[2], at);
+    auto read_mask = [&](short t, short r) {
+      const int column = at + 16 * t + coord.x;
+      return uchar4(*(const device packed_uchar4*)(tree_mask + (int64_t(batch) * qL + rows[r] % qL) * kL + column));
+    };
+    uchar4 visible[BK / 16][2];
+    if constexpr (FULL_ROWS) {
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < BK / 16; t++) {
+        STEEL_PRAGMA_UNROLL
+        for (short r = 0; r < 2; r++) visible[t][r] = read_mask(t, r);
+      }
+    }
     score_op.run(Q, ks, S);
     NAXTile<float, 1, BK / 16> s;
     STEEL_PRAGMA_UNROLL
@@ -3827,8 +3839,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
       STEEL_PRAGMA_UNROLL
       for (short r = 0; r < 2; r++) {
         const int column = at + 16 * t + coord.x;
-        const bool4 seen = rows[r] < n_rows
-            ? bool4(*(const device packed_uchar4*)(tree_mask + (int64_t(batch) * qL + rows[r] % qL) * kL + column)) : bool4(false);
+        const bool4 seen = FULL_ROWS ? bool4(visible[t][r]) : rows[r] < n_rows ? bool4(read_mask(t, r)) : bool4(false);
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++)
           s.frag_at(0, t)[4 * r + j] = seen[j] && column + j >= from ? S[8 * t + 4 * r + j] * scale2 : NONE;
@@ -3841,7 +3852,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
     const float2 factor = fast::exp2(max_score - new_max);
     sum_score = sum_score * factor + part;
     max_score = new_max;
-    if (simd_any(any(factor != 1.0f))) {
+    if ((!FULL_ROWS || from > split * split_blocks * BK) && simd_any(any(factor != 1.0f))) {
       STEEL_PRAGMA_UNROLL
       for (ushort e = 0; e < O.get_capacity(); e++) O[e] *= factor[int(O.get_multidimensional_index(e)[1]) != coord.y];
     }
@@ -4111,7 +4122,7 @@ def _split_tree_nax(queries, keys, values, scale, mask):
     threads, cells = 32 * _SPLIT_TREE_NAX_SIMDGROUPS, B * H * qL * blocks
     outputs = _split_tree_nax_kernel()(
         inputs = [queries, keys, values, float(scale), split_blocks, blocks, _split_mask(mask, B, qL, kL)],
-        template = [("T", queries.dtype), ("D", D)],
+        template = [("T", queries.dtype), ("D", D), ("FULL_ROWS", qL == 16)],
         grid = (-(-row_blocks * blocks // _SPLIT_TREE_NAX_SIMDGROUPS) * threads, HKV, B), threadgroup = (threads, 1, 1),
         output_shapes = [(cells * D,), (cells,), (cells,)], output_dtypes = [mx.float32] * 3,
     )
