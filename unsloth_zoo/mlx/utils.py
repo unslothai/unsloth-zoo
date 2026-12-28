@@ -13445,6 +13445,7 @@ def _iter_lazy_tokenized_text_rows(
                 ids = list(encode_mlx_text(tokenizer, text, state=state))
                 if eos_id is not None and (not ids or ids[-1] != eos_id):
                     ids.append(int(eos_id))
+                whole = ids
                 if max_seq_length is not None:
                     ids = ids[:max_seq_length]
                 source_usable = len(ids) >= 2
@@ -13453,6 +13454,11 @@ def _iter_lazy_tokenized_text_rows(
                     ids, labels = _apply_mlx_response_mask_to_text_row(
                         ids, None, response_mask_fn, state=state,
                     )
+                    if len(whole) > len(ids) and getattr(response_mask_fn, "finds_lost_reasoning", False):
+                        kept = _apply_mlx_response_mask_to_text_row(
+                            whole, None, response_mask_fn, state=state,
+                        )[1]
+                        labels = [a if b != -100 else -100 for a, b in zip(labels, kept)]
                 usable = len(ids) >= 2 and _labeled_row_has_supervision(
                     labels, len(ids)
                 )

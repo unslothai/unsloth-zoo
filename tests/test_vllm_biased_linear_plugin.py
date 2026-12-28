@@ -165,8 +165,8 @@ def test_torch_compile_does_not_fuse_the_bias_back(monkeypatch, shape):
         return run(self, *args, **kwargs)
 
     monkeypatch.setattr(GraphLowering, "run", spy)
-    # A cache hit builds no graph to look at.
-    with torch.no_grad(), config.patch(fx_graph_cache = False):
+    # A cache hit builds no graph to look at. TORCHINDUCTOR_FX_GRAPH_CACHE, which Unsloth sets, overrides fx_graph_cache.
+    with torch.no_grad(), config.patch(force_disable_caches = True):
         torch.compile(lambda x: module._add_bias(F.linear(x, weight), bias))(torch.randn(shape))
     assert any("aten.mm" in name for name in seen)
     assert not any("addmm" in name for name in seen)

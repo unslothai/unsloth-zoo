@@ -14,6 +14,11 @@ pytest.importorskip("transformers")
 pytest.importorskip("accelerate")
 pytest.importorskip("mlx")
 
+from mlx_simulation import mlx_is_simulated
+
+if mlx_is_simulated():
+    pytest.skip("needs real MLX: the subprocesses here do not get the torch shim", allow_module_level = True)
+
 # The package may be installed where the tests run: Python's own finder does not see it there.
 HIDE = """
 import importlib.machinery as _m

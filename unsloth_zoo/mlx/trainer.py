@@ -9699,21 +9699,31 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             if text:
                 all_texts.append(text)
 
+    from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
+    finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
+
+    def _mask_row(encoded):
+        result = mask_fn({"input_ids": [encoded]}, **({"count": True} if finds_lost_reasoning else {}))
+        labels = result["labels"]
+        if hasattr(labels, "tolist"):
+            labels = labels.tolist()
+        return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
+
     # HF fast tokenizers are thread-safe.
     def _process_text(text):
         encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
         if append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
             encoded.append(eos_id)
-        if len(encoded) > max_seq_length:
-            encoded = encoded[:max_seq_length]
-        if len(encoded) < 2:
+        cut = encoded[:max_seq_length]
+        if len(cut) < 2:
             return None
-        result = mask_fn({"input_ids": [encoded]})
-        labels = result["labels"]
-        if hasattr(labels, "tolist"):
-            labels = labels.tolist()
-        return (encoded, labels[0])
+        labels, left_out = _mask_row(cut)
+        if len(encoded) > len(cut) and finds_lost_reasoning:
+            # Only the end of a chat tells which of its answers lost their reasoning.
+            whole, left_out = _mask_row(encoded)
+            labels = [label if kept != -100 else -100 for label, kept in zip(labels, whole)]
+        return (cut, labels, left_out)
 
     # Truncation can leave a row all -100, and mean cross_entropy is NaN on 0/0.
     def _has_valid_labels(labels):
@@ -9722,16 +9732,20 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
 
     max_workers = min(4, os.cpu_count() or 1)
     all_items = []
+    left_out_counts = []
     n_before_filter = 0
     n_removed = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         for result in executor.map(_process_text, all_texts):
             if result is not None:
                 n_before_filter += 1
+                left_out_counts.append(result[2])
                 if _has_valid_labels(result[1]):
-                    all_items.append(result)
+                    all_items.append(result[:2])
                 else:
                     n_removed += 1
+    if not _told_lost_reasoning:
+        _tell_lost_reasoning(left_out_counts)
 
     if n_removed > 0:
         print(
@@ -9744,7 +9758,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     if not all_items:
         raise ValueError(
             "No training data found after tokenization. "
-            "Check your dataset and formatting_func."
+            "Check your dataset, formatting_func and max_seq_length."
         )
 
     # Order must match create_ordered_batches so train_on_responses_only sees the same stream.

@@ -940,6 +940,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
     _keep_downloaded_keys = set()
     _composite_weight_keys = {}
     _packed_gguf_modules = {}
+    _token_tables = {} if merge_into_original else None
 
     inner_model = find_lora_base_model(model)
     for name, module in inner_model.named_modules():
@@ -1002,7 +1003,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
 
         elif name.endswith(".base_layer"):
             # base_layer alone is the untrained table; a TrainableTokensLayer exports its active trained rows.
-            tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]))
+            tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]), _token_tables)
             lora_weights[name[:-len(".base_layer")]].module = module if tokens is None else types.SimpleNamespace(
                 weight = tokens, bias = getattr(module, "bias", None),
             )
@@ -1259,8 +1260,9 @@ def _get_bias_overrides(biases, safetensor_keys, model_class_name):
     return overrides
 pass
 
-def _active_trainable_tokens_weight(module):
+def _active_trainable_tokens_weight(module, tables = None):
     # Base table with the active adapters' trained rows; None if none is active or already merged.
+    # Tied layers share one merge; `base` and `deltas` are held so their ids in `key` are never reused.
     deltas = getattr(module, "trainable_tokens_delta", None)
     if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
@@ -1268,8 +1270,14 @@ def _active_trainable_tokens_weight(module):
     active = [active] if isinstance(active, str) else list(active or ())
     active = [name for name in active if name in deltas]
     if not active: return None
+    base = module.base_layer._parameters.get("weight")
+    if base is None: base = module.base_layer
+    key = (id(base), id(deltas), tuple(active))
+    if tables is not None and key in tables: return tables[key][0]
     with torch.no_grad():
-        return module.get_merged_weights(active).detach()
+        table = module.get_merged_weights(active).detach()
+    if tables is not None: tables[key] = (table, base, deltas)
+    return table
 pass
 
 def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per_layer_rows = None):
@@ -1287,8 +1295,11 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per
         if is_saved: continue
         # A wrapper left here holds only an inactive adapter.
         while hasattr(module, "base_layer"): module = module.base_layer
-        if check_if_quantized(module): continue
-        weight = getattr(module, "weight", None)
+        # Reading a token wrapper's weight re-merges the whole table; use the copy merged above.
+        tokens = getattr(lora_weights.get(f"{name}.token_adapter"), "module", None)
+        source = tokens if isinstance(tokens, types.SimpleNamespace) else module
+        if check_if_quantized(source): continue
+        weight = getattr(source, "weight", None)
         if weight is None or weight.device.type == "meta": continue
         bias = getattr(module, "bias", None)
         bias = bias if isinstance(bias, torch.Tensor) else None
@@ -3258,11 +3269,44 @@ _FP8_CANONICAL_SCALE_SUFFIXES = (".weight_scale_inv", ".weight_scale", "_scale_i
 _FP4_PACKED_HEADER_DTYPES = ("I8", "U8")
 _FP4_SCALE_HEADER_DTYPE = "F8_E8M0"
 # bitsandbytes LLM.int8: int8 codes in <base>.weight, row absmax in <base>.SCB.
-_LLM_INT8_COMPANION_SUFFIXES = (".SCB", ".weight_format")
+# compressed-tensors int-quantized: int8 codes in <base>.weight, their scale in <base>.weight_scale.
+_INT8_OWN_SUFFIXES = (".SCB", ".weight_format", ".weight_g_idx", ".input_zero_point", ".output_scale", ".output_zero_point")
+_INT8_COMPANION_SUFFIXES = _INT8_OWN_SUFFIXES + (".weight_scale", ".weight_zero_point", ".input_scale")
 
 
-def _is_llm_int8_weight(key, dtype_of, has_key):
-    return key.endswith(".weight") and dtype_of(key) == "I8" and has_key(key[: -len(".weight")] + ".SCB")
+def _is_int8_weight(key, dtype_of, has_key):
+    if not key.endswith(".weight") or dtype_of(key) != "I8":
+        return False
+    base = key[: -len(".weight")]
+    return has_key(base + ".SCB") or dtype_of(base + ".weight_scale") in ("BF16", "F16", "F32", "F64")
+
+
+def _int8_dequantize(key, codes, scale, zero_point = None, group_of_column = None, block_size = None):
+    if group_of_column is not None and bool((group_of_column < 0).any()): group_of_column = None  # -1: in column order
+    def spread(stored):
+        x = stored.to(torch.float32)
+        if x.numel() == 1: return x.reshape(())
+        if x.ndim == 1: x = x.unsqueeze(1)
+        fits = x.ndim == codes.ndim
+        for dim, (have, want) in enumerate(zip(x.shape, codes.shape) if fits else ()):
+            if have in (1, want): continue
+            if group_of_column is not None and dim == codes.ndim - 1:
+                x = x.index_select(dim, group_of_column.long())
+                continue
+            size = block_size[dim] if block_size is not None and codes.ndim == 2 else 0
+            if not size or -(-want // size) != have:
+                if want % have: fits = False; break
+                size = want // have
+            x = x.repeat_interleave(size, dim).narrow(dim, 0, want)
+        if not fits:
+            raise RuntimeError(
+                f"Unsloth: the scale {tuple(stored.shape)} of the INT8 weight '{key}' {tuple(codes.shape)} does not divide it "
+                "into equal groups; cannot dequantize to 16bit. The merged model would be corrupted."
+            )
+        return x
+    values = codes.to(torch.float32)
+    if zero_point is not None: values -= spread(zero_point)
+    return values.mul_(spread(scale))
 
 
 def _dot_scale_is_companion(base, has_key):
@@ -3397,6 +3441,16 @@ def _is_mxfp8_compressed_tensors_config(quant_config):
     )
 pass
 
+def _is_int_quantized_config(quant_config):
+    """compressed-tensors INT8 with one code per byte; the packed layout has its own decoder."""
+    if not isinstance(quant_config, dict) or str(quant_config.get("quant_method", "")).lower() != "compressed-tensors":
+        return False
+    if isinstance(quant_config.get("quantization_config"), dict): quant_config = quant_config["quantization_config"]
+    groups = [g for g in (quant_config.get("config_groups") or {}).values() if isinstance(g, dict)]
+    formats = {str(g.get("format") or quant_config.get("format", "")).lower() for g in groups}
+    return bool(formats & {"int-quantized", "naive-quantized"}) and not any("pack" in f for f in formats)
+pass
+
 def _nvfp4_bases(keys):
     return {k[: -len(_NVFP4_PACKED_SUFFIX)] for k in keys if isinstance(k, str) and k.endswith(_NVFP4_PACKED_SUFFIX)}
 pass
@@ -3429,13 +3483,18 @@ def _fp8_dequantize_weight(file, header_metadata, weight_key, weight_block_size 
     W = file.get_tensor(weight_key)
     base = weight_key[: -len(".weight")] if weight_key.endswith(".weight") else weight_key
     if W.dtype == torch.int8 and weight_key.endswith(".weight"):
-        key = base + ".SCB"
-        SCB = file.get_tensor(key) if key in header_metadata else (
-            extra_scale_lookup(key) if extra_scale_lookup is not None else None)
-        if SCB is not None:
+        def companion(suffix):
+            key = base + suffix
+            if key in header_metadata: return file.get_tensor(key)
+            return extra_scale_lookup(key) if extra_scale_lookup is not None else None
+        SCB = companion(".SCB")
+        scale = companion(".weight_scale") if SCB is None else SCB.to(torch.float32).view(-1, 1) / 127.0
+        if scale is not None and scale.dtype in (torch.bfloat16, torch.float16, torch.float32, torch.float64):
             return (
-                W.to(torch.float32) * (SCB.to(torch.float32).view(-1, 1) / 127.0),
-                [base + s for s in _LLM_INT8_COMPANION_SUFFIXES if base + s in header_metadata],
+                _int8_dequantize(weight_key, W, scale) if SCB is not None else _int8_dequantize(
+                    weight_key, W, scale, companion(".weight_zero_point"), companion(".weight_g_idx"), weight_block_size,
+                ),
+                [base + s for s in _INT8_COMPANION_SUFFIXES if base + s in header_metadata],
             )
     if W.dtype not in _FP8_WEIGHT_DTYPES:
         return W, []
@@ -3546,7 +3605,7 @@ pass
 
 def _fp8_scale_key_weight_bases(scale_key):
     """Candidate weight keys that a companion scale belongs to."""
-    for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _LLM_INT8_COMPANION_SUFFIXES:
+    for suffix in (".weight_global_scale", ".weight_scale_2", ".input_global_scale", ".weight_zero_point") + _INT8_OWN_SUFFIXES:
         if scale_key.endswith(suffix):
             return (scale_key[: -len(suffix)] + ".weight",)
     for suffix in _FP8_SCALE_SUFFIXES:
@@ -3554,6 +3613,41 @@ def _fp8_scale_key_weight_bases(scale_key):
             base = scale_key[: -len(suffix)]
             return (base + ".weight", base)  # .weight_* -> <base>.weight ; fused -> <base>
     return ()
+pass
+
+def _refuse_codes_the_merge_keeps(headers, model_name, fp8 = False, packed = False, gptq = False, mxfp4 = False):
+    """The merged config names no format, so codes or scales left in the file would be read as the weights."""
+    entries = {k: v for header in headers for k, v in header.items() if k != "__metadata__"}
+    dtype_of = lambda k: (entries.get(k) or {}).get("dtype")  # noqa: E731
+    has_key = entries.__contains__
+    decoded, first = set(), None
+    for key, entry in entries.items():
+        dtype, leaf = entry["dtype"], key.rpartition(".")[-1]
+        if dtype in ("F64", "F32", "F16", "BF16", "BOOL", "C64"): continue
+        if leaf == "weight_packed": known = packed or (fp8 and dtype == "U8")
+        elif leaf == "qweight": known = gptq
+        elif dtype in _FP8_HEADER_DTYPES: known = fp8
+        elif leaf == "weight":
+            known = fp8 and (
+                _is_int8_weight(key, dtype_of, has_key) or _fp4_packed_scale_key(key, dtype_of, has_key) is not None
+                or _modelopt_nvfp4_scale_keys(key, dtype_of, has_key) is not None
+            )
+        elif ".experts" in key and len(entry["shape"]) > 2 and not _fp8_scale_key_weight_bases(key): known = mxfp4
+        else: continue
+        if known: decoded.add(key.removesuffix("_packed"))
+        elif not (dtype in _FP8_HEADER_DTYPES and _fp8_scale_key_weight_bases(key)): first = first or key
+    decoded.update(m.group(1) + ".weight" for m in map(_FP8_TABLE_SHARD.match, [k.removesuffix(".weight") for k in decoded]) if m)
+    if first is None:
+        first = next((
+            k for k in entries if k.endswith((".SCB", ".weight_scale", ".weight_zero_point"))
+            and decoded.isdisjoint(_fp8_scale_key_weight_bases(k))
+        ), None)
+    if first is None: return
+    raise RuntimeError(
+        f"Unsloth: `{model_name}` stores `{first}` ({entries[first]['dtype']}) in a quantized format that cannot be merged "
+        "to 16-bit yet: the merged model would hold its codes in place of the weights. Nothing was merged. Save the "
+        "adapter with `model.save_pretrained(...)` instead."
+    )
 pass
 
 class _Fp8KeySet(set):
@@ -3583,7 +3677,7 @@ def _collect_fp8_weight_keys(save_directory, filenames, sources = None):
         fp8_keys.update(base + ".weight" for base in _nvfp4_bases(header))
     fp8_keys.update(k for k in dtypes if _fp4_packed_scale_key(k, dtypes.get, dtypes.__contains__) is not None)
     fp8_keys.update(k for k in dtypes if _modelopt_nvfp4_scale_keys(k, dtypes.get, dtypes.__contains__) is not None)
-    fp8_keys.update(k for k in dtypes if _is_llm_int8_weight(k, dtypes.get, dtypes.__contains__))
+    fp8_keys.update(k for k in dtypes if _is_int8_weight(k, dtypes.get, dtypes.__contains__))
     fp8_keys = _Fp8KeySet(fp8_keys)
     fp8_keys.dot_scale_buffers = {
         k for k in dtypes
@@ -3751,13 +3845,13 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                     and cross_shard[weight][1] not in _FP8_HEADER_DTYPES + _FP4_PACKED_HEADER_DTYPES)
 
         fp4_scale_of, nvfp4_scales_of = {}, {}
-        llm_int8_keys = {key for key in safetensor_keys if _is_llm_int8_weight(key, _dtype_anywhere, _has_key_anywhere)}
-        for key in llm_int8_keys:
+        int8_keys = {key for key in safetensor_keys if _is_int8_weight(key, _dtype_anywhere, _has_key_anywhere)}
+        for key in int8_keys:
             scale_keys_to_drop.update(
-                key[: -len(".weight")] + s for s in _LLM_INT8_COMPANION_SUFFIXES if key[: -len(".weight")] + s in header_metadata
+                key[: -len(".weight")] + s for s in _INT8_COMPANION_SUFFIXES if key[: -len(".weight")] + s in header_metadata
             )
         for key in safetensor_keys:
-            if key not in llm_int8_keys and _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
+            if key not in int8_keys and _fp4_expert_missing_scale(key, _dtype_anywhere, _has_key_anywhere, fp4_experts):
                 raise RuntimeError(
                     f"Unsloth: fp4-packed expert weight '{key}' has no e8m0 scale in this export's shards; "
                     "cannot dequantize to 16bit. The merged model would be corrupted."
@@ -3811,7 +3905,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             if packed: shape = (*shape[:-1], 2 * shape[-1])
             lora_key, lora_stats = _lora_of(name)
             shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
-            if packed or key in llm_int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or lora_stats is not None:
+            if packed or key in int8_keys or header_metadata[key]["dtype"] in _FP8_HEADER_DTYPES or lora_stats is not None:
                 dtype = output_dtype
             if name in bias_overrides:
                 shape = tuple(bias_overrides[name].shape)
@@ -3847,7 +3941,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
                 scale_key = fp4_scale_of[key]
                 scale = file.get_tensor(scale_key) if scale_key in header_metadata else _load_cross_shard_scale(scale_key)
                 return _fp4_packed_dequantize(file.get_tensor(key), scale, key), True
-            was_fp8 = key in llm_int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
+            was_fp8 = key in int8_keys or header_metadata.get(key, {}).get("dtype") in _FP8_HEADER_DTYPES
             W, _scale_keys = _fp8_dequantize_weight(file, header_metadata, key, weight_block_size = weight_block_size, extra_scale_lookup = _load_cross_shard_scale, output_dtype = output_dtype)
             return W, was_fp8
 
@@ -4028,6 +4122,21 @@ def _hub_shard_headers(repo_id, filenames, sizes, revision, token):
             for key, info in tensors.items()
         }
     return headers
+
+
+def _hub_headers_before_download(repo_id, filenames, stand_ins, sizes, revision, token):
+    """None when the Hub does not answer: the caller then reads the downloaded files."""
+    from concurrent.futures import ThreadPoolExecutor
+    from huggingface_hub import try_to_load_from_cache
+    def header(filename):
+        path = stand_ins.get(filename) or try_to_load_from_cache(
+            repo_id, filename, cache_dir = _get_hf_cache_dir(), revision = revision)
+        if isinstance(path, str): return _read_shard_header(path)[1]
+        return _hub_shard_headers(repo_id, [filename], sizes, revision, token)[filename][1]
+    try:
+        with ThreadPoolExecutor(16) as pool: return list(pool.map(header, filenames))
+    except Exception:
+        return None
 
 
 def _write_stand_in(directory, filename, size_and_header):
@@ -5231,7 +5340,7 @@ def _dequantized_shard_bytes(file_path, output_element_size, fp4_experts = False
         dtype = value.get("dtype", "")
         if key.endswith(_SCALE_SUFFIXES):
             values = 0
-        elif dtype in ("F8_E4M3", "F8_E5M2") or _is_llm_int8_weight(key, dtype_of, has_key):
+        elif dtype in ("F8_E4M3", "F8_E5M2") or _is_int8_weight(key, dtype_of, has_key):
             values = numel
         elif dtype == "U8" and (key.endswith("_blocks") or key.endswith("weight_packed")):
             values = 2 * numel
@@ -6870,6 +6979,29 @@ def merge_and_overwrite_lora(
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
+    _refuse_kept_codes = None
+    if save_method == "merged_16bit":
+        _quant = _find_quantization_config(_source_config)
+        if (
+            (base_model_is_quantized or _quant is not None or (
+                os.path.isfile(os.path.join(model_name, "hf_quant_config.json")) if is_local_path
+                else "hf_quant_config.json" in (_hub_files or ())
+            )) and str((_quant or {}).get("quant_method", "")).lower() != "bitnet"
+        ):
+            _refuse_kept_codes = functools.partial(
+                _refuse_codes_the_merge_keeps, model_name = model_name,
+                fp8 = base_model_is_quantized and quant_type == "fp8",
+                packed = _ct_int_schemes is not None or _ct_packed_format == "mxfp4-pack-quantized",
+                gptq = _gptq_awq is not None,
+                mxfp4 = _stacked_mxfp4 or (base_model_is_quantized and quant_type == "mxfp4"),
+            )
+            # gpt-oss' own MXFP4 is known, so its push asks the Hub for nothing more.
+            _source_headers = [_read_shard_header(os.path.join(model_name, f))[1] for f in safetensors_list] if is_local_path \
+                else None if base_model_is_quantized and quant_type == "mxfp4" else _hub_headers_before_download(model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
+            if _source_headers is not None:
+                _refuse_kept_codes(_source_headers)
+                _refuse_kept_codes = None
+
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
     _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
         _fp8_quant_config_on_disk(model_name, token)
@@ -7405,6 +7537,11 @@ def merge_and_overwrite_lora(
 
     # Native mxfp4 save does not write a LoRA on a packed tensor. Read before the FP8 pre-rewrite clears quant_type.
     _count_packed_mxfp4 = not (base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4")
+
+    if _refuse_kept_codes is not None:
+        _refuse_kept_codes([
+            _read_shard_header(_deferred_sources.get(f) or os.path.join(save_directory, f))[1] for f in final_safetensors_list
+        ])
 
     if _stacked_mxfp4:
         if push_to_hub and low_disk_space_usage:
@@ -9769,7 +9906,7 @@ def _fp8_block_size_on_disk(model_name_or_path, token = None):
 pass
 
 def _fp8_block_size_of(quant):
-    block = quant.get("weight_block_size")
+    block, columns = quant.get("weight_block_size"), None
     if block is None:
         # compressed-tensors names it per group; the loaded config object does not expose the groups.
         for group in (quant.get("config_groups") or {}).values():
@@ -9777,6 +9914,9 @@ def _fp8_block_size_of(quant):
             block = weights.get("block_structure") if isinstance(weights, dict) else None
             if block:
                 break
+            if isinstance(weights, dict) and weights.get("type") == "int" and weights.get("group_size"):
+                columns = columns or (1, weights["group_size"])
+    block = block or columns
     if isinstance(block, (list, tuple)) and len(block) == 2:
         try:
             return tuple(int(x) for x in block)
@@ -9872,6 +10012,9 @@ def check_model_quantization_status(model_name_or_path, token=None, local_ok=Tru
 
         # MXFP8: fp8 weights with e8m0 1x32 scales, decoded by the same FP8 rewrite.
         elif _is_mxfp8_compressed_tensors_config(quant_config):
+            return (True, "fp8")
+
+        elif _is_int_quantized_config(quant_config):
             return (True, "fp8")
 
         # LLM.int8: the FP8 rewrite decodes its codes too; reading them as 16bit weights breaks the merge.
