@@ -144,3 +144,25 @@ def test_plain_models_keep_their_logits(model, monkeypatch):
 def test_other_models_take_another_route(module, name):
     cls = getattr(importlib.import_module(f"transformers.models.{module}.modeling_{module}"), name)
     assert not fi._nested_causal_lm(cls, inspect.getsource(cls.forward))
+
+
+def test_the_head_inside_language_model_is_found(monkeypatch):
+    from transformers import PreTrainedModel
+    from unsloth_zoo.patching_utils import _expose_nested_lm_head
+
+    llama = _llama4()
+    assert not _expose_nested_lm_head(llama[0](llama[1]))  # finds its head itself
+    cls, config = _omni()
+    for name in ("get_output_embeddings", "set_output_embeddings"):
+        # Undone at the end, also what _expose_nested_lm_head sets.
+        monkeypatch.setattr(cls, name, getattr(PreTrainedModel, name), raising = False)
+    model = cls(config)
+    assert model.get_output_embeddings() is None
+    assert _expose_nested_lm_head(model) and not _expose_nested_lm_head(model)
+    head = model.language_model.lm_head
+    assert model.get_output_embeddings() is head
+    new = torch.nn.Linear(head.in_features, head.out_features, bias = False)
+    model.set_output_embeddings(new)
+    assert model.language_model.lm_head is new
+    model.resize_token_embeddings(VOCAB + 8)
+    assert model.get_input_embeddings().weight.shape[0] == model.get_output_embeddings().weight.shape[0] == VOCAB + 8
