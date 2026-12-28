@@ -120,7 +120,7 @@ pass
 
 
 def _on_card_of(nodes):
-    # The benchmark waits for the current card, then frees its buffers. For a layer on another card they were still in use.
+    # The benchmark waits for the current card, then frees its buffers: on another card they were still in use.
     try:
         device = nodes[0].get_device()
         if device.type == "cuda" and device.index is not None: return torch.cuda.device(device)
@@ -152,7 +152,7 @@ def _wrap_speedup_by_combo_kernel(original):
         except Exception:
             graph = None
         try:
-            with _on_card_of(args[0] if args else kwargs.get("nodes")):
+            with _on_card_of(args[0] if args else kwargs.get("nodes")) if benchmark else contextlib.nullcontext():
                 return original(self, *args, **kwargs)
         except RuntimeError as error:
             if _COMBO_DYNAMIC_REDUCTION not in str(error):
