@@ -5008,6 +5008,38 @@ def _ensure_mistral5_gradients(model_type) -> None:
     attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts = round_fp8, inverse, reduce_experts
 
 
+def _deepseek_v4_tiny_attention(language):
+    """A small pooled layer, to ask the installed mlx-vlm what it already does itself."""
+    from mlx_vlm.models.deepseek_v4.config import ModelConfig
+
+    return language.SparseCompressedAttention(ModelConfig(
+        num_hidden_layers = 1, hidden_size = 8, num_attention_heads = 1, head_dim = 8, qk_rope_head_dim = 4, q_lora_rank = 8,
+        o_groups = 1, o_lora_rank = 8, index_n_heads = 1, index_head_dim = 8, compress_ratios = [4],
+    ), 0)
+
+
+def _wrap_deepseek_v4_caches(language, wrap):
+    """Hand both pooled attentions ``wrap(attention, cache)`` for their cache."""
+    def patch(attention):
+        if hasattr(attention, "_attend"):
+            stock = attention._attend
+
+            def _attend(self, x, q, kv, q_residual, mask, cache, offset):
+                return stock(self, x, q, kv, q_residual, mask, wrap(self, cache), offset)
+
+            attention._attend = _attend
+        else:  # mlx-vlm up to 0.7.0
+            stock_call = attention.__call__
+
+            def __call__(self, x, mask = None, cache = None, position_offset = None):
+                return stock_call(self, x, mask, wrap(self, cache), position_offset)
+
+            attention.__call__ = __call__
+
+    patch(language.CompressedAttention)
+    patch(language.SparseCompressedAttention)
+
+
 def _ensure_deepseek_v4_causal_pools(model_type) -> None:
     """mlx-vlm masks V4's pooled memory only through a cache: in training a token read the pools of the answer it predicts."""
     if model_type != "deepseek_v4":
@@ -5019,6 +5051,12 @@ def _ensure_deepseek_v4_causal_pools(model_type) -> None:
     if getattr(language, "_unsloth_causal_pools", False):
         return
     import mlx.core as mx
+
+    def reads_ahead():
+        attention, mask = _deepseek_v4_tiny_attention(language), mx.tri(4, dtype = mx.bool_)
+        row = mx.arange(1.0, 33).reshape(1, 4, 8)
+        other = mx.concatenate([row[:, :3], -row[:, 3:]], axis = 1)
+        return not mx.array_equal(attention(row, mask)[:, :3], attention(other, mask)[:, :3])
 
     class RowPools:
         """PoolingCache's interface over one whole row."""
@@ -5037,29 +5075,11 @@ def _ensure_deepseek_v4_causal_pools(model_type) -> None:
             return mx.arange(length // self.ratio) < mx.arange(1, length + 1)[:, None] // self.ratio
 
     def causal(attention, cache):
-        if cache is None:
-            pools = RowPools(attention.compress_ratio)
-            cache = (None, pools, pools)
-        return cache
+        pools = RowPools(attention.compress_ratio)
+        return (None, pools, pools) if cache is None else cache
 
-    def patch(attention):
-        if hasattr(attention, "_attend"):
-            stock = attention._attend
-
-            def _attend(self, x, q, kv, q_residual, mask, cache, offset):
-                return stock(self, x, q, kv, q_residual, mask, causal(self, cache), offset)
-
-            attention._attend = _attend
-        else:  # mlx-vlm up to 0.7.0
-            stock_call = attention.__call__
-
-            def __call__(self, x, mask = None, cache = None, position_offset = None):
-                return stock_call(self, x, mask, causal(self, cache), position_offset)
-
-            attention.__call__ = __call__
-
-    patch(language.CompressedAttention)
-    patch(language.SparseCompressedAttention)
+    if reads_ahead():
+        _wrap_deepseek_v4_caches(language, causal)
     language._unsloth_causal_pools = True
 
 

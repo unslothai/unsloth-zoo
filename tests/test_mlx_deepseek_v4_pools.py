@@ -9,7 +9,7 @@ from mlx_vlm.models.deepseek_v4.config import ModelConfig
 
 from unsloth_zoo.mlx import loader, utils
 
-LENGTH, CHANGED = 301, 150
+LENGTH = 301
 
 
 def _model(index_topk):
@@ -33,21 +33,60 @@ def _model(index_topk):
 def test_a_training_row_reads_no_later_token(index_topk):
     model = _model(index_topk)
     row = mx.random.randint(3, 97, (2, LENGTH))
-    other = mx.concatenate([row[:, :CHANGED], mx.random.randint(3, 97, (2, LENGTH - CHANGED))], axis = 1)
     utils.acquire_mlx_training_patches()
     try:
-        logits, changed = model(row).logits, model(other).logits
+        logits = model(row).logits
+        for cut in (1, 3, 4, 127, 128, 150, LENGTH - 1):
+            other = mx.concatenate([row[:, :cut], mx.random.randint(3, 97, (2, LENGTH - cut))], axis = 1)
+            changed = model(other).logits
+            assert mx.array_equal(logits[:, :cut], changed[:, :cut]), cut
+            assert not mx.array_equal(logits[:, cut:], changed[:, cut:])
     finally:
         utils.release_mlx_training_patches()
-    assert mx.array_equal(logits[:, :CHANGED], changed[:, :CHANGED])
-    assert not mx.array_equal(logits[:, CHANGED:], changed[:, CHANGED:])
     cached = model(row, cache = model.make_cache()).logits
     assert mx.allclose(logits, cached, atol = 1e-4), mx.abs(logits - cached).max()
 
 
+def test_a_compiled_checkpointed_step_trains_the_same():
+    model = _model(20)
+    row = mx.random.randint(3, 97, (2, 40))
+
+    def step(compiled):
+        def loss(params):
+            model.update(params)
+            logits = model(row[:, :-1]).logits
+            return (mx.logsumexp(logits, axis = -1) - mx.take_along_axis(logits, row[:, 1:, None], axis = -1)[..., 0]).mean()
+
+        params = model.trainable_parameters()
+        out = (mx.compile if compiled else lambda f: f)(mx.value_and_grad(loss))(params)
+        mx.eval(out)
+        model.update(params)
+        return dict(tree_flatten(out))
+
+    utils.acquire_mlx_training_patches()
+    try:
+        plain = step(False)
+        utils.apply_gradient_checkpointing(model)
+        checkpointed = step(True)
+    finally:
+        utils.remove_gradient_checkpointing(model)
+        utils.release_mlx_training_patches()
+    assert mx.abs(plain["1.model.layers.1.attn.compressor.wkv.weight"]).max() > 0
+    for name, value in plain.items():
+        assert mx.allclose(value, checkpointed[name], rtol = 1e-2, atol = 1e-5), name
+
+
 def test_a_padded_row_scores_as_it_does_alone():
     model = _model(512)
-    row = mx.random.randint(3, 97, (1, CHANGED))
-    padded = mx.concatenate([row, mx.zeros((1, LENGTH - CHANGED), dtype = row.dtype)], axis = 1)
-    alone, beside = model(row).logits, model(padded).logits[:, :CHANGED]
+    row = mx.random.randint(3, 97, (1, 150))
+    padded = mx.concatenate([row, mx.zeros((1, LENGTH - 150), dtype = row.dtype)], axis = 1)
+    alone, beside = model(row).logits, model(padded).logits[:, :150]
     assert mx.allclose(alone, beside, atol = 1e-4), mx.abs(alone - beside).max()
+
+
+def test_an_mlx_vlm_that_hides_later_pools_itself_is_left_alone(monkeypatch):
+    _model(512)
+    repaired = language.SparseCompressedAttention.__call__, getattr(language.SparseCompressedAttention, "_attend", None)
+    monkeypatch.setattr(language, "_unsloth_causal_pools", False)
+    loader._ensure_deepseek_v4_causal_pools("deepseek_v4")
+    assert repaired == (language.SparseCompressedAttention.__call__, getattr(language.SparseCompressedAttention, "_attend", None))
