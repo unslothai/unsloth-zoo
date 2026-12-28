@@ -99,6 +99,35 @@ def test_a_small_lora_keeps_its_effect(first, bias, base_bias):
         assert (a.float() - b).norm() < 0.01 * b.norm()
 
 
+def _autocast(on=True):
+    return torch.autocast("cpu", BF16, enabled=on)
+
+
+def test_a_small_lora_on_a_float32_base_keeps_its_effect_under_autocast(first):
+    # FastModel with dtype=torch.float32: the trainer runs it under bfloat16 autocast.
+    layer, x = _layer(dtype=torch.float32, base_bias=True), _x().float()
+    want = _exact(layer, x)
+    first.clear()
+    with _autocast():
+        got = _grads(layer, x)
+    assert first == [True] and got[0].dtype == BF16
+    A, B = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+    assert B.dtype == torch.float32
+    term = (x @ A.t()) @ B.t()
+    with torch.no_grad(), _autocast():
+        saved = B.clone()
+        B.zero_()
+        off = layer(x)
+        B.copy_(saved)
+    kept = ((got[0].float() - off.float()) * term).sum() / term.square().sum()
+    assert 0.9 < kept < 1.1
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+    first.clear()
+    layer(x)
+    assert first == [False]  # nothing is rounded without autocast
+
+
 @pytest.fixture
 def padded(monkeypatch):
     from unsloth_zoo import rocm_gemm_ktail as kt

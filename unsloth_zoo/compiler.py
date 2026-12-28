@@ -4858,6 +4858,7 @@ import sys
 import os as torch_os
 import types as torch_types
 torch_bfloat16 = torch.bfloat16
+torch_float32 = torch.float32
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
 # 4-bit and other packed layers of a split model or with several adapters: 0.8% and 0.6% slower at 1 x 512 tokens (RTX 3060),
@@ -4937,10 +4938,8 @@ def lora_first_forward(self, x, args, kwargs):
             return None
     if ktail and len(adapters) > 1:
         return None
-    if torch.is_autocast_enabled(x.device.type):
-        dtype = torch.get_autocast_dtype(x.device.type)
-    else:
-        dtype = x.dtype
+    autocast = torch.is_autocast_enabled(x.device.type)
+    dtype = torch.get_autocast_dtype(x.device.type) if autocast else x.dtype
     if dtype is not torch_bfloat16:
         return None
     # 4-bit and int8 bases carry this method, set by Unsloth. Asked first: on a packed layer `weight` unpacks it all.
@@ -4959,12 +4958,14 @@ def lora_first_forward(self, x, args, kwargs):
         if (
             W.requires_grad
             or W.device != x.device
-            or W.dtype is not torch_bfloat16
+            # Autocast rounds the product of a float32 weight too.
+            or not (W.dtype is torch_bfloat16 or (autocast and W.dtype is torch_float32))
             or W.dim() != 2
             or type(W) is not torch.nn.Parameter
             or type(W.data) is not torch.Tensor
         ):
             return None
+        W = W.to(dtype)
     delta = base.bias
     for adapter in adapters:
         lora_bias = self.lora_B[adapter].bias
