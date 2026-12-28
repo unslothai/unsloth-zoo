@@ -19,6 +19,7 @@ a zoo without it, the stand-in stays off on a computer without a graphics card."
 
 import os
 import sys
+import warnings
 
 import torch
 
@@ -32,6 +33,48 @@ def stand_in_replaces_package():
         bool(getattr(sys.modules.get("bitsandbytes"), "__unsloth_shim__", False))
 
 
+# A 4-bit load takes this much above its weights and its largest layer. Measured: Qwen3-1.7B peaked 0.45 GB above them, and
+# Qwen3-0.6B was killed with 0.4 GB above them free. Like the 16-bit check, nothing is held back for the training.
+_LOAD_EXTRA = 1 << 29
+
+
+def _nf4_load_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+    """The most a 4-bit load of this model holds in RAM, or None when its config does not say."""
+    from . import loader
+
+    try:
+        from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+        config = kwargs.pop("config", None)
+        if not isinstance(config, PretrainedConfig):
+            config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
+                                                trust_remote_code = trust_remote_code, **kwargs)
+        with warnings.catch_warnings(), torch.device("meta"):
+            warnings.simplefilter("ignore")
+            model = AutoModelForCausalLM.from_config(config, trust_remote_code = trust_remote_code)
+    except Exception:
+        return None
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    packed = {id(module.weight): module.weight.numel() for module in model.modules()
+              if type(module) is torch.nn.Linear and module is not head}
+    width = 4 if dtype == torch.bfloat16 and not loader.cpu_bf16_supported() else 2 if dtype is None else \
+        torch.empty((), dtype = dtype).element_size()
+    # Half a byte per weight, and one float32 scale for 64 of them.
+    weights = sum(packed[id(p)] * 9 // 16 if id(p) in packed else p.numel() * width for p in model.parameters())
+    return weights + 2 * max(packed.values(), default = 0) + _LOAD_EXTRA
+
+
+def _check_4bit_fits(model_name, dtype, size, available, *args, **kwargs):
+    """Before, loading stopped here with an error. A load that the system kills would be worse."""
+    need = _nf4_load_bytes(model_name, dtype, *args, **kwargs)
+    if need is None or available is None or need <= available:
+        return
+    in_16bit = "" if size is None else f" and {size / 1024 ** 3:.1f} GB in 16-bit"
+    raise RuntimeError(
+        f"Unsloth: {model_name} needs about {need / 1024 ** 3:.1f} GB of free RAM to load in 4-bit{in_16bit}, but only "
+        f"{available / 1024 ** 3:.1f} GB are free. Close other programs or pick a smaller model. "
+        "UNSLOTH_CPU_LOAD_IN_4BIT=1 loads it in 4-bit anyway.")
+
+
 def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code, **kwargs):
     """(use 16-bit, its bytes, free bytes): without the package 16-bit always loaded where it fits."""
     from . import loader
@@ -42,6 +85,7 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
     if packed:
         base = loader._PREQUANTIZED_SUFFIX.sub("", model_name)
         if base == model_name or os.path.isdir(model_name):
+            _check_4bit_fits(model_name, dtype, None, loader.available_ram(), token, revision, trust_remote_code, **kwargs)
             return False, None, None  # no 16-bit weights to load instead
         model_name, revision = base, None
         kwargs.pop("config", None)
@@ -64,4 +108,6 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
             f"Unsloth: the 16-bit weights of {model_name} ({size / 1024 ** 3:.1f} GB) do not fit in the free RAM "
             f"({available / 1024 ** 3:.1f} GB). Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to load 4-bit (NF4) weights in every "
             "training process.")
+    if size > available:
+        _check_4bit_fits(model_name, dtype, size, available, token, revision, trust_remote_code, **kwargs)
     return size <= available, size, available

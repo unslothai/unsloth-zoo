@@ -49,6 +49,7 @@ def _load_kwargs(monkeypatch, path, bnb_cpu = True, **load):
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: bnb_cpu)
     # The quantization decision is under test, not whether this host's RAM fits the 16-bit weights.
     monkeypatch.setattr(loader, "available_ram", lambda: 0)
+    monkeypatch.setattr(loader, "stand_in_replaces_package", lambda: False)
     monkeypatch.setattr(loader, "_print", printed.append)
     with pytest.raises(_Captured):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, **load)
