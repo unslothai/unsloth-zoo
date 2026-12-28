@@ -4703,6 +4703,7 @@ def test_lazy_text_producer_rejects_mlx_valued_rows_before_parsing():
 
     _reject_probe({"text": mx.array([1, 2])})
     _reject_probe({"messages": mx.array([1, 2])})
+    _reject_probe({"input_ids": [1, 2, 3], "attention_mask": [True, 1, mx.array(0)]})
     _reject_probe(formatting_func=lambda item: {"text": mx.array([3, 4])})
 
 

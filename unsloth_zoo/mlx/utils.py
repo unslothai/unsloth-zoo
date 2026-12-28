@@ -5045,7 +5045,12 @@ def _contains_mlx_values(value):
     if isinstance(value, mx.array):
         return True
     if isinstance(value, (list, tuple)):
-        return any(_contains_mlx_values(element) for element in value)
+        for element in value:
+            if type(element) is int or type(element) is bool or type(element) is float:
+                continue
+            if _contains_mlx_values(element):
+                return True
+        return False
     if isinstance(value, Mapping):
         return any(_contains_mlx_values(element) for element in value.values())
     return False
