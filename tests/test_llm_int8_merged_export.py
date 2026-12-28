@@ -43,8 +43,8 @@ def _checkpoint(root, spec, sharded, kind = "bitsandbytes"):
         if kind == "static":
             tensors[base + ".weight_zero_point"] = zero.to(torch.int8)
             tensors[base + ".input_scale"], tensors[base + ".input_zero_point"] = torch.ones(1), torch.zeros(1, dtype = torch.int8)
-    tensors["model.other_codes.weight"] = torch.arange(6, dtype = torch.int8).reshape(2, 3)  # no scale: not ours
-    decoded["model.other_codes.weight"] = tensors["model.other_codes.weight"].clone()
+    tensors["model.other_codes"] = torch.arange(6, dtype = torch.int8).reshape(2, 3)  # a buffer, not a weight
+    decoded["model.other_codes"] = tensors["model.other_codes"].clone()
     with open(os.path.join(plain, "config.json")) as f:
         config = json.load(f)
     quant = {"quant_method": "bitsandbytes", "load_in_8bit": True, "load_in_4bit": False, "bnb_4bit_quant_type": "fp4",
