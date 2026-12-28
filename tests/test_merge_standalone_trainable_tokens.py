@@ -82,7 +82,6 @@ def _trained(tmp_path, tie, state = "active"):
 
 @pytest.fixture
 def table_builds(monkeypatch):
-    # PEFT's get_merged_weights copies the whole vocabulary table, so each extra call costs that much memory.
     pytest.importorskip("peft")
     from peft.tuners.trainable_tokens.layer import TrainableTokensLayer
     calls, original = [], TrainableTokensLayer.get_merged_weights

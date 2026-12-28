@@ -1262,7 +1262,7 @@ pass
 
 def _active_trainable_tokens_weight(module, tables = None):
     # Base table with the active adapters' trained rows; None if none is active or already merged.
-    # `tables` lets tied input and output layers share one, and holds the objects its keys name so no id is reused.
+    # Tied layers share one merge; `base` and `deltas` are held so their ids in `key` are never reused.
     deltas = getattr(module, "trainable_tokens_delta", None)
     if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
@@ -1295,7 +1295,7 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per
         if is_saved: continue
         # A wrapper left here holds only an inactive adapter.
         while hasattr(module, "base_layer"): module = module.base_layer
-        # PEFT merges the whole table at each read of a TrainableTokensWrapper's weight: use the one merged above.
+        # Reading a token wrapper's weight re-merges the whole table; use the copy merged above.
         tokens = getattr(lora_weights.get(f"{name}.token_adapter"), "module", None)
         source = tokens if isinstance(tokens, types.SimpleNamespace) else module
         if check_if_quantized(source): continue
