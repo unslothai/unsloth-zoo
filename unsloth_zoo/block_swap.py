@@ -1798,7 +1798,8 @@ def _wrap_adapter_state_dict(original):
         _ADAPTER_SAVE.left = left
         try:
             out = original(model, state_dict, adapter_name, *args, **kwargs)
-            if left and any(id(v) in left for v in out.values()):
+            # PEFT copies every entry when one is a DTensor: a copied placeholder is still empty.
+            if left and any(id(v) in left or (isinstance(v, torch.Tensor) and not v.numel()) for v in out.values()):
                 _ADAPTER_SAVE.left = None
                 return original(model, state_dict, adapter_name, *args, **kwargs)
             return out

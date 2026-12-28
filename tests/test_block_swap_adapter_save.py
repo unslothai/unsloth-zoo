@@ -197,13 +197,14 @@ def test_flag_is_cleared_after_an_exception():
     assert _reads(sw) == 2
 
 
-def test_a_kept_placeholder_reselects_from_the_real_weights():
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_kept_placeholder_reselects_from_the_real_weights(copied):
     model = _model()
     ref = {k: v.clone() for k, v in model.state_dict().items()}
     sw, _ = _swap(model)
 
     def keeps_everything(model, state_dict = None, adapter_name = "default"):
-        return dict(model.state_dict())
+        return {k: v.detach().cpu().contiguous() if copied else v for k, v in model.state_dict().items()}
 
     got = _bs._wrap_adapter_state_dict(keeps_everything)(model)
     _same(ref, got)
