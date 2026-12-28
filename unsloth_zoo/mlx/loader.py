@@ -7354,10 +7354,27 @@ def _lifted_bitsandbytes_stub():
             sys.meta_path.insert(min(index, len(sys.meta_path)), finder)
 
 
+def _import_bitsandbytes():
+    """The package, or Unsloth's stand-in where it is missing (UNSLOTH_BNB_SHIM=0 turns that off)."""
+    try:
+        import bitsandbytes  # noqa: F401
+    except ImportError:
+        try:
+            from unsloth import bnb_shim
+            off = bnb_shim._mode() == "off"
+            register = bnb_shim._register
+        except Exception:  # an older unsloth beside this zoo
+            off = True
+        if off:
+            raise
+        register("it is not installed", first=False, quiet=True)
+        import bitsandbytes  # noqa: F401
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub():
-        import bitsandbytes  # noqa: F401 — real wheel; ImportError => fall back
+        _import_bitsandbytes()
         import torch
         from transformers import AutoModelForCausalLM
 
