@@ -4843,6 +4843,8 @@ def sft_prepare_dataset(
             x for x in ("labels", "assistant_masks", "completion_mask")
             if x in column_names and (x != "completion_mask" or completion_only_loss)
         ]
+        # Such a TRL collator reads no mask beside labels.
+        if "labels" in targets and not trl_collator_applies_masks(): targets = ["labels"]
         dataset = _cut_tokenized_rows(dataset, column_names, args, max_seq_length, targets)
     if packing:
         try:

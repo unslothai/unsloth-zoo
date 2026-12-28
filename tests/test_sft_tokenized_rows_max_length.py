@@ -68,7 +68,7 @@ def test_rows_that_lose_their_answer_go(kind, answer):
     rows = _rows(answer)
     names = ("source", "input_ids")
     kept = [[row[k] for k in names] for row in _prepare(KINDS[kind](rows), completion_only_loss = True)]
-    assert kept ==[[_cut(row)[k] for k in names] for i, row in enumerate(rows) if i != 1]
+    assert kept == [[_cut(row)[k] for k in names] for i, row in enumerate(rows) if i != 1]
     kept = _prepare(KINDS[kind](rows), completion_only_loss = True, truncation_mode = "keep_end")
     assert [row["source"] for row in kept] == [row["source"] for row in rows]
 
@@ -77,6 +77,15 @@ def test_rows_that_lose_their_answer_go(kind, answer):
 def test_a_completion_mask_that_is_not_used_drops_no_row(kind):
     kept = _prepare(KINDS[kind](_rows("completion_mask")), completion_only_loss = False)
     assert len(list(kept)) == len(LENGTHS)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("applies", [True, False])
+def test_masks_beside_labels_count_only_where_trl_applies_them(kind, applies, monkeypatch):
+    monkeypatch.setattr(du, "trl_collator_applies_masks", lambda: applies)
+    row = {"input_ids": list(range(12)), "labels": list(range(12)), "assistant_masks": [0] * 10 + [1] * 2}
+    rows = [row, {**row, "assistant_masks": [1] * 12}]
+    assert len(list(_prepare(KINDS[kind](rows)))) == (1 if applies else 2)
 
 
 def test_nothing_left_to_train_on_is_said():
