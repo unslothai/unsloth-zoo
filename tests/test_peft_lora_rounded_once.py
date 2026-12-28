@@ -268,6 +268,25 @@ def test_a_packed_layer_with_two_adapters_rounds_once_only_on_request(first, mon
     assert first == [True, bool(on)]
 
 
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_layer_with_one_of_two_active_adapters(first, packed):
+    layer, x = _layer(), _x()
+    if packed:
+        layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
+    layer.set_adapter(["default", "on_other_layers"])
+    layer(x)
+    assert first == [not packed]
+
+
+def test_every_layer_of_a_chain_takes_the_fast_path(first):
+    split, two, plain = [_layer(size=0.1) for _ in range(3)]
+    _placed(split)
+    _two_adapters(two)
+    back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
+    _grads(nn.Sequential(split, back[0], two, back[1], plain), _x(39))
+    assert first == [True] * 3
+
+
 @pytest.mark.parametrize("change", [dict(offload=True), dict(no_grad=True)])
 def test_a_hook_that_does_more_than_move_the_input_still_runs(first, change):
     layer, x = _layer(), _x()

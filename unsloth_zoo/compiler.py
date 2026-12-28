@@ -4941,7 +4941,7 @@ def lora_first_forward(self, x, args, kwargs):
     add = getattr(base, "_unsloth_lora_add", None)
     if add is None and type(base) is not torch_nn_Linear:
         return None
-    if add is not None and len(adapters) > 1 and not torch_lora_first_more_packed:
+    if add is not None and len(self.active_adapters) > 1 and not torch_lora_first_more_packed:
         return None
     x2 = x.reshape(-1, x.shape[-1]).to(dtype)
     if add is not None:
