@@ -5828,7 +5828,7 @@ def _linear_recurrence(a, b):
 
 
 class _LinearRecurrence(torch.autograd.Function):
-    """The backward is the same recurrence from the last token to the first: torch's own is wrong before 2.16."""
+    """Torch's own autograd of this scan is wrong on 2.12 to 2.15, so the backward is written by hand."""
 
     @staticmethod
     def forward(ctx, a, b):
@@ -5853,7 +5853,6 @@ def _scan_channels(x, dt, A, B, C):
 
 
 def _scan_length(length):
-    """torch before 2.16 compiles the scan again for each length: 256, 384, 512, 768, 1024, ... share one graph each."""
     size = 256
     while size < length:
         size += size // 2 if size & (size - 1) == 0 else size // 3
@@ -5872,7 +5871,6 @@ def _selective_scan(hidden_states, dt, A, B, C, D = None, z = None, delta_bias =
     length = hidden_states.shape[2]
     inputs = hidden_states
     if torch.compiler.is_compiling() and _pointwise_scan_cannot_train():
-        # Zero steps at the end change nothing before them, and the state stays.
         pad = (0, _scan_length(length) - length)
         hidden_states, dt, B, C = (torch.nn.functional.pad(t, pad) for t in (hidden_states, dt, B, C))
     B, C = B.transpose(1, 2), C.transpose(1, 2)
@@ -5938,7 +5936,6 @@ def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
             if torch.compiler.is_compiling():
                 if scan_compiles and kwargs.get("use_associative_scan"):
                     if _pointwise_scan_cannot_train() and torch.is_grad_enabled() and x.shape[-1] > 1:
-                        # Inside the layer's graph the scan fixes the length, and each new length compiles the layer.
                         return scan_beside_graph(x, *args, **kwargs)
                     return _selective_scan(*args, **kwargs)
             elif x.shape[-1] > 1:
