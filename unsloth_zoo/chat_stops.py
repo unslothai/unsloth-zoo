@@ -61,14 +61,12 @@ def _not_the_users_chats():
 
 
 class _ChatStops:
-    """What a chat needs so that its answers train the token the model stops at. UNSLOTH_TRAIN_TO_STOP=0: nothing."""
     def __init__(self, tokenizer, render = None, model = None):
-        # The end of an answer and of a tool call that the template leaves out: (text, id).
         self.answer = self.call = self.harmony = None
         if not _trains_to_stop(): return
         added = _added_tokens(tokenizer)
         ids = {str(token): i for i, token in added.items()}
-        # gpt-oss: an answer kept as history ends in <|end|>, which stops nothing. The model has to write <|return|> there.
+        # gpt-oss: a kept answer ends in <|end|>, which stops nothing; the model must write <|return|>.
         if all(token in ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
             header = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
             self.harmony = header, ids["<|end|>"], ids["<|return|>"]
@@ -86,7 +84,7 @@ class _ChatStops:
         else: return
         if not isinstance(text, str) or not text.rstrip().endswith("Hello."): return
 
-        # GLM-4.5 and later write nothing after an answer: the model stops by writing the start of the next message.
+        # GLM-4.5 and later write nothing after an answer: the model stops by writing the next message's start.
         def opens_next(chat, message):
             text, longer = render(chat), render(chat + [message])
             rest = longer[len(text):].lstrip() if longer.startswith(text) else ""
@@ -98,8 +96,7 @@ class _ChatStops:
         try: self.answer = opens_next([user, answer], user)
         except Exception: pass
         self.answer = self.answer or (eos if eos[0] and eos[1] is not None else None)
-        # The token before the answer tells a rendered chat from plain text.
-        heads = [t for t in special if t and t in text[text.find("Hi") + 2 :]]
+        heads =[t for t in special if t and t in text[text.find("Hi") + 2 :]]
         self.header = max(heads, key = text.rfind, default = None)
         call = {"role": "assistant", "content": wrap(""), "tool_calls": [
             {"id": "call00001", "type": "function", "function": {"name": "f", "arguments": {"x": "y"}}}]}
@@ -108,20 +105,17 @@ class _ChatStops:
         self.call = self.call or self.answer
 
     def end(self, messages):
-        """(text, id) that the last message lacks, or None."""
         if self.answer is None or not messages or not isinstance(messages[-1], dict): return None
         if messages[-1].get("role") != "assistant": return None
         return self.call if messages[-1].get("tool_calls") else self.answer
 
     def end_of_text(self, text):
-        """What a rendered chat that ends in an answer lacks, or an empty string."""
         if self.answer is None or not self.header or not isinstance(text, str): return ""
         head = text.rfind(self.header)
         if head <= max(text.rfind(self.answer[0]), text.rfind(self.call[0])) or not text[head + len(self.header):].strip(): return ""
         return (self.call if text.rstrip().endswith("</tool_call>") else self.answer)[0]
 
     def labels(self, row, masks = None):
-        """Labels of a gpt-oss row: each final answer ends in <|return|>, unless the assistant goes on."""
         header, end, stop = self.harmony
         if not isinstance(row, list): row = list(row)
         labels, i = row.copy(), 0

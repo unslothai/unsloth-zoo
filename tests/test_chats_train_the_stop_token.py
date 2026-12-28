@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Chats that the trainer renders itself train the token that the model stops at."""
-
 from types import SimpleNamespace
 
 import pytest
@@ -78,7 +76,6 @@ def test_gpt_oss_reasoning_calls_and_partial_answers_keep_their_end():
     )
     ids = tokenizer(text, add_special_tokens = False)["input_ids"]
     assert tokenizer.decode(_ChatStops(tokenizer).labels(ids)) == text.replace("REST<|end|>", "REST<|return|>")
-    # Cut inside an answer.
     assert _ChatStops(tokenizer).labels(ids[:-8]) == ids[:-8]
 
 
@@ -120,7 +117,6 @@ def test_every_glm_answer_ends_in_the_next_message_start(name, kind, capsys, mon
     monkeypatch.setenv("UNSLOTH_TRAIN_TO_STOP", "0")
     assert "ANSWERONE.<|user|>" not in masked()
     text = _trained(tokenizer, *_prepare(tokenizer, rows))[0]
-    # As before: plain rows end in eos, rendered ones in nothing.
     assert text.endswith("ANSWERTWO.<|endoftext|>" if kind == "text" else "ANSWERTWO.")
 
 
@@ -152,7 +148,6 @@ def test_other_chats_stay_as_they_are(capsys, monkeypatch):
     assert "labels" not in data.column_names and "Unsloth: Your chat template" not in capsys.readouterr().out
     monkeypatch.setenv("UNSLOTH_TRAIN_TO_STOP", "0")
     assert _prepare(tokenizer, MESSAGES)[0][:] == data[:]
-    # A chat that ends in a question gets no end.
     glm = _tokenizer("unsloth/GLM-4.5-Air")
     monkeypatch.delenv("UNSLOTH_TRAIN_TO_STOP")
     data, _ = _prepare(glm, [{"messages": CHAT[:3]}])

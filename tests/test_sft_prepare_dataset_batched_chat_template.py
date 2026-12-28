@@ -34,7 +34,7 @@ def _conversation(i):
 def _keep_mask_columns(monkeypatch):
     # TRL >= 1.7 turns mask columns into labels in sft_prepare_dataset; these tests read masks.
     monkeypatch.setattr(dataset_utils, "trl_collator_applies_masks", lambda: True)
-    # One more call renders a probe, and the toy templates here write no end after an answer.
+    # Toy templates write no end after an answer; keep stop training off.
     monkeypatch.setenv("UNSLOTH_TRAIN_TO_STOP", "0")
 
 

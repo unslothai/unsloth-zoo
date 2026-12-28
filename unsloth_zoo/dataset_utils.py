@@ -1374,7 +1374,6 @@ def train_on_responses_only(
     if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
         harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
 
-    # GLM: an earlier answer is ended by the start of the next message.
     next_starts = ()
     if not getattr(_validating_parts, "on", False):
         _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -4383,8 +4382,7 @@ def sft_prepare_dataset(
             ), _model)
             # A label can differ from its input only in a "labels" column, which masks still apply to.
             if not (assistant_only_loss or do_prompt_completion) or trl_collator_ignores_labels(): stops.harmony = None
-            # Masked at once only where TRL's collator applies the masks; elsewhere the labels are built from both below.
-            _stop_masks = "assistant_masks" if trl_collator_applies_masks() else None
+            _stop_masks ="assistant_masks" if trl_collator_applies_masks() else None
 
             def _end_answer(messages, input_ids, masks):
                 end = stops.end(messages)
