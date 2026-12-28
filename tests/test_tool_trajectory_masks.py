@@ -123,6 +123,62 @@ def test_gpt_oss_notebook_markers_train_what_auto_detection_trains(end, last_res
     assert "<|call|>" not in _trained_text(tokenizer, input_ids, literal)
 
 
+GPT_OSS_ASSISTANT = {**GPT_OSS_PARTS, "response_part": "<|start|>assistant"}
+
+
+@pytest.mark.parametrize("parts", [GPT_OSS_PARTS, GPT_OSS_ASSISTANT, {}], ids = ["notebook", "assistant", "auto"])
+def test_every_gpt_oss_answer_is_trained_to_stop(parts):
+    tokenizer = _tokenizer("unsloth/gpt-oss-20b")
+    mask = train_on_responses_only(None, tokenizer = tokenizer, return_function = True, **parts)
+    text = tokenizer.apply_chat_template(CONVERSATION, tools = TOOLS, tokenize = False)
+    input_ids = tokenizer(text, add_special_tokens = False)["input_ids"]
+    labels = mask({"input_ids": [input_ids]})["labels"][0]
+    # The first answer is history, so it is read as <|end|>, which stops nothing, and trained as <|return|>, which stops.
+    assert "FINALANS_5521<|end|>" in text and "FINALANS_7777<|return|>" in text
+    end, stop = tokenizer.convert_tokens_to_ids(["<|end|>", "<|return|>"])
+    assert [(token, label) for token, label in zip(input_ids, labels) if label not in (-100, token)] == [(end, stop)]
+    trained = tokenizer.decode([label for label in labels if label != -100])
+    assert "FINALANS_5521<|return|>" in trained and "FINALANS_7777<|return|>" in trained
+
+
+def test_gpt_oss_only_stops_after_the_last_message_of_a_turn():
+    tokenizer = _tokenizer("unsloth/gpt-oss-20b")
+    mask = train_on_responses_only(None, tokenizer = tokenizer, return_function = True, **GPT_OSS_ASSISTANT)
+    turn = (
+        "<|channel|>analysis<|message|>THOUGHT<|end|>", "<|channel|>final<|message|>PART<|end|>",
+        "<|channel|>final <|constrain|>json<|message|>{}<|end|>",
+    )
+    question = "<|start|>user<|message|>Q<|end|>"
+    text = question + "".join("<|start|>assistant" + message for message in turn)
+    want = "".join(turn[:2]) + turn[2].replace("<|end|>", "<|return|>")
+
+    def trained(text, **own):
+        labels = mask({"input_ids": [tokenizer(text, add_special_tokens = False)["input_ids"]], **own})["labels"][0]
+        return tokenizer.decode([label for label in labels if label != -100])
+
+    assert trained(text) == trained(text + question) == want
+    # Reasoning without an answer is not one, and a target the dataset masks stays masked.
+    assert trained(question + "<|start|>assistant" + turn[0] + question) == turn[0]
+    masked = tokenizer(text, return_tensors = "np", add_special_tokens = False)["input_ids"]
+    masked[0, -1] = -100
+    assert trained(text, labels = masked) == want.removesuffix("<|return|>")
+
+
+def test_gpt_oss_stops_survive_packing_and_pickling():
+    import pickle
+
+    tokenizer = _tokenizer("unsloth/gpt-oss-20b")
+    make = lambda **own: train_on_responses_only(None, tokenizer = tokenizer, return_function = True, **own, **GPT_OSS_PARTS)
+    ids = tokenizer(tokenizer.apply_chat_template(CONVERSATION, tools = TOOLS, tokenize = False), add_special_tokens = False)["input_ids"]
+    alone = make()({"input_ids": [ids]})["labels"][0]
+    assert alone.count(tokenizer.convert_tokens_to_ids("<|return|>")) == 2
+    packed = {"input_ids": [ids + ids]}
+    for batch in (packed, {**packed, "seq_lengths": [[len(ids)] * 2]}):
+        assert pickle.loads(pickle.dumps(make()))(batch)["labels"][0] == alone + alone
+    last = make(last_response_only = True)({"input_ids": [ids]})["labels"][0]
+    assert tokenizer.decode([label for label in last if label != -100]) == "FINALANS_7777<|return|>"
+
+
 def _prepare(tokenizer, chat_template = None, fallback = False, assistant_only_loss = True, text = None, max_length = 4096, return_dataset = False):
     rows = [{"messages": CONVERSATION, "tools": TOOLS}] * 2
     if text is not None:
