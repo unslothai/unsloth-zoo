@@ -92,6 +92,13 @@ def test_a_blank_picture_or_one_bright_spot_stays_as_pillow_makes_it(value, spot
     assert _convert(blank).tobytes() == _pillow(blank).tobytes()
 
 
+def test_exactly_5_percent_of_hot_pixels_are_still_clipped():
+    scan = np.resize(np.arange(256, dtype = np.uint16), (100, 100))
+    scan[:5] = 60000
+    scan = Image.fromarray(scan)
+    assert _convert(scan).tobytes() == _pillow(scan).tobytes()
+
+
 def test_a_png_with_its_own_no_data_value_keeps_its_gray_levels():
     small = SCAN >> 9
     small[:, 4:] = 60000
@@ -157,7 +164,7 @@ def test_the_processors_see_the_scan(tmp_path):
 
 
 @pytest.mark.parametrize("processor_sizes", [False, True])
-def test_an_images_column_is_scaled_before_it_is_shrunk(processor_sizes):
+def test_an_images_column_is_scaled_before_it_is_shrunk(processor_sizes, monkeypatch):
     from types import SimpleNamespace
 
     collator = object.__new__(vision_utils.UnslothVisionDataCollator)
@@ -169,3 +176,5 @@ def test_an_images_column_is_scaled_before_it_is_shrunk(processor_sizes):
     want = _convert(noisy).resize((32, 32), Image.Resampling.LANCZOS)
     seen, = collator._resize_images_inplace([noisy])
     assert seen.tobytes() == want.tobytes()
+    monkeypatch.setenv("UNSLOTH_SCALE_GRAY16", "0")
+    assert collator._resize_images_inplace([noisy])[0].mode == noisy.mode

@@ -20,7 +20,7 @@ import functools
 import os
 import sys
 
-__all__ = ["patch_pillow_gray16"]
+__all__ = ["patch_pillow_gray16", "scales_gray16"]
 
 # Callers that feed vision models (diffusers and Studio's image pages keep Pillow's result). __main__: notebooks convert before inference.
 _PACKAGES = frozenset((
@@ -30,9 +30,13 @@ _PACKAGES = frozenset((
 _STUDIO_TRAINING = ("core.training.trainer", "core.training.worker", "utils.datasets")
 
 
-def _scales_for(caller):
-    return ((caller.partition(".")[0] in _PACKAGES or caller.startswith(_STUDIO_TRAINING))
-            and os.environ.get("UNSLOTH_SCALE_GRAY16", "1") != "0")
+def scales_gray16(image):
+    mode = getattr(image, "mode", None) or ""
+    return mode.startswith("I") and os.environ.get("UNSLOTH_SCALE_GRAY16", "1") != "0"
+
+
+def _feeds_a_vision_model(caller):
+    return caller.partition(".")[0] in _PACKAGES or caller.startswith(_STUDIO_TRAINING)
 
 
 def _scaled(image):
@@ -45,11 +49,9 @@ def _scaled(image):
         sample = sample[np.random.default_rng(0).integers(0, sample.size, 1 << 18)]
     # Saturated or "no data" pixels must not set the white level; a PNG can name its own as the transparent value.
     sample = sample[(sample != 65535) & (sample != image.info.get("transparency", 65535))]
-    if not sample.size:
+    if np.count_nonzero(sample > 255) <= 0.05 * sample.size:
         return image
-    clipped, white = np.percentile(sample, (95, 99.65))
-    if clipped <= 255:
-        return image
+    white = np.percentile(sample, 99.65)
     # Not convert("I"): Pillow clips I;16N there too.
     scaled = Image.fromarray((pixels * np.float32(255.001 / white)).astype(np.int32))
     scaled.info = image.info.copy()
@@ -67,8 +69,8 @@ def patch_pillow_gray16():
 
     @functools.wraps(original)
     def convert(self, mode = None, *args, **kwargs):
-        if (mode in ("RGB", "RGBA") and self.mode.startswith("I") and 0 not in self.size
-                and _scales_for(sys._getframe(1).f_globals.get("__name__") or "")):
+        if (mode in ("RGB", "RGBA") and scales_gray16(self) and 0 not in self.size
+                and _feeds_a_vision_model(sys._getframe(1).f_globals.get("__name__") or "")):
             self.load()
             scaled = _scaled(self)
             if scaled is not self and mode == "RGBA" and "transparency" in self.info:

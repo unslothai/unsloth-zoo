@@ -121,6 +121,7 @@ def _processor_image_size(image_processor, width, height):
 
 
 def _shrink_to_processor_size(image_processor, img):
+    from .pillow_gray16 import scales_gray16  # not at the top: this file is also loaded by its path
     w, h = img.size
     target = _processor_image_size(image_processor, w, h)
     if target is None or target[0] * target[1] >= w * h: return img
@@ -130,5 +131,5 @@ def _shrink_to_processor_size(image_processor, img):
         smaller = (round(w * scale), round(h * scale))
         if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: return img
         target = smaller
-    if img.mode in ("1", "P") or img.mode.startswith("I"): img = img.convert("RGB")  # PIL resizes 1 and P with NEAREST, and 16 bits must be scaled first
+    if img.mode in ("1", "P") or scales_gray16(img): img = img.convert("RGB")  # PIL resizes 1 and P with NEAREST, and 16 bits must be scaled first
     return img.resize(target, getattr(image_processor, "resample", None))

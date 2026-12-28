@@ -46,7 +46,7 @@ except ImportError:  # a --no-deps install can lack pillow
             )
 
     Image = _MissingPillow("PIL.Image")
-from .pillow_gray16 import patch_pillow_gray16
+from .pillow_gray16 import patch_pillow_gray16, scales_gray16
 patch_pillow_gray16()
 import base64
 import contextvars
@@ -2725,7 +2725,7 @@ class UnslothVisionDataCollator:
         for i, img in enumerate(image):
             if isinstance(img, (np.ndarray, torch.Tensor)):
                 img = image[i] = _array_to_pil(img)
-            if getattr(img, "mode", "RGB").startswith("I"): img = image[i] = img.convert("RGB")  # scale a 16-bit scan before the resize
+            if scales_gray16(img): img = image[i] = img.convert("RGB")  # scale a 16-bit scan before the resize
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
                 continue
