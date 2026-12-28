@@ -5023,14 +5023,14 @@ def _wrap_deepseek_v4_caches(language, wrap):
             stock = attention._attend
 
             def _attend(self, x, q, kv, q_residual, mask, cache, offset):
-                return stock(self, x, q, kv, q_residual, mask, wrap(self, cache), offset)
+                return stock(self, x, q, kv, q_residual, mask, wrap(self, x, cache), offset)
 
             attention._attend = _attend
         else:  # mlx-vlm up to 0.7.0
             stock_call = attention.__call__
 
             def __call__(self, x, mask = None, cache = None, position_offset = None):
-                return stock_call(self, x, mask, wrap(self, cache), position_offset)
+                return stock_call(self, x, mask, wrap(self, x, cache), position_offset)
 
             attention.__call__ = __call__
 
@@ -5070,7 +5070,7 @@ def _ensure_deepseek_v4_causal_pools(model_type) -> None:
         def make_mask(self, length, offset = 0):
             return mx.arange(length // self.ratio) < mx.arange(1, length + 1)[:, None] // self.ratio
 
-    def causal(attention, cache):
+    def causal(attention, x, cache):
         pools = RowPools(attention.compress_ratio)
         return (None, pools, pools) if cache is None else cache
 
@@ -5322,21 +5322,24 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
 
     class Overlap:
-        def __init__(self, pools, before):
-            self.pools, self.before, self.make_mask = pools, before, pools.make_mask
+        """Pools that only count. ``compressor`` reads the tokens of a finished pool, and the 4 before them, from ``before``."""
+
+        def __init__(self, compressor, pools, before):
+            self.compressor, self.pools, self.before, self.make_mask = compressor, pools, before, pools.make_mask
 
         def accumulate_windows(self, kv, gate, offset):
             pools, before, ratio = self.pools, self.before, self.pools.ratio
             behind = kv.shape[1] + ratio + np.array(pools.remainder) - np.array(getattr(pools, "left_padding", 0))
             made = getattr(pools, "_pool_lengths", [pools.offset])
-            before.update_and_fetch(kv[:, None], gate[:, None])
-            # Zero width: the pools only count. The tokens come from ``before``, one full window earlier.
-            ready, _, base = pools.accumulate_windows(kv[..., :0], gate[..., :0], offset)
+            # A slice of ``kv`` would have mlx compute it for every token.
+            nothing = mx.zeros((*kv.shape[:2], 0), dtype = kv.dtype)
+            ready, _, base = pools.accumulate_windows(nothing, nothing, offset)
             if not ready.shape[1]:
-                return kv[:, :0], gate[:, :0], base
+                return nothing, nothing, base
             at = before._idx - behind.reshape(-1, 1) + np.arange(ratio + ready.shape[1])
             at = mx.array(at % before.keys.shape[2])[..., None]
-            kv, gate = (mx.take_along_axis(x[:, 0], at, axis = 1) for x in (before.keys, before.values))
+            x = mx.take_along_axis(before.keys[:, 0], at, axis = 1)
+            kv, gate = self.compressor.wkv(x), self.compressor.wgate(x)
             if not all(made):
                 alone = mx.array(made)[:, None, None] == 0
                 gate = mx.where(alone & (mx.arange(gate.shape[1])[:, None] < ratio), -mx.inf, gate)
@@ -5345,13 +5348,14 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         def update_and_fetch(self, pooled):
             return self.pools.update_and_fetch(pooled[:, 1:])
 
-    def overlapping(attention, cache):
-        if isinstance(cache, CacheList) and len(cache.caches) == 5:
-            local, pools, index, before, index_before = cache.caches
-            if before.keys is None and not pools.empty():
-                return cache  # state from plain mlx-vlm, without the windows
-            return local, Overlap(pools, before), Overlap(index, index_before)
-        return cache
+    def overlapping(attention, x, cache):
+        if not isinstance(cache, CacheList) or len(cache.caches) != 4:
+            return cache
+        local, pools, index, before = cache.caches
+        if before.keys is None and not pools.empty():
+            return cache  # state from plain mlx-vlm, without the tokens
+        before.update_and_fetch(x[:, None], mx.zeros((x.shape[0], 1, x.shape[1], 0)))
+        return local, Overlap(attention.compressor, pools, before), Overlap(attention.indexer.compressor, index, before)
 
     if forgets():
         _wrap_deepseek_v4_caches(language, overlapping)
@@ -5362,7 +5366,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
             for entry in caches:
                 pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
                 if [pool.ratio for pool in pools] == [4, 4]:
-                    entry.caches = (*entry.caches, *(RotatingKVCache(max_size = 8) for _ in pools))
+                    entry.caches = (*entry.caches, RotatingKVCache(max_size = 8))
             return caches
 
         language.LanguageModel.make_cache = make_cache
