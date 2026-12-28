@@ -6682,6 +6682,7 @@ def merge_and_overwrite_lora(
             if _hub_revision is None: return False
             paths = {}
             _stand_in_folder = tempfile.TemporaryDirectory(prefix = "unsloth-headers-", ignore_cleanup_errors = True)
+            _UPLOAD_FOLDERS.get().append(_stand_in_folder.name)
             if not _try_copy_all_from_cache(
                 model_name, safetensors_list, _stand_in_folder.name, _get_hf_cache_dir(), token,
                 revision = _hub_revision, defer = lambda _: True, deferred = paths,

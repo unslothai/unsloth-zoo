@@ -1122,10 +1122,10 @@ def test_16bit_push_of_mxfp4_counts_the_packed_and_the_16bit_shard(tmp_path, mon
     with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
         _counted_push(m, tmp_path, model, name, quota, failing = sorted(expected)[1])
     assert not (tmp_path / "me" / "out").exists()
-    assert not [p for p in (tmp_path / "tmp").rglob("*.safetensors") if p.stat().st_blocks * 512 > 64 * 1024]
+    assert not os.listdir(tmp_path / "tmp")
     held.clear(), downloads.clear()
     sent, _ = _counted_push(monkeypatch, tmp_path, model, name, quota)
-    assert sent == expected and before == _digests(base)
+    assert sent == expected and before == _digests(base) and not os.listdir(tmp_path / "tmp")
     assert len(indexes) == 3 and indexes[0] == indexes[1] == indexes[2] and set(indexes[0]["weight_map"].values()) == set(sent)
     assert len(held) == 3 and max(held) <= needed
     assert sorted(downloads) == (sorted(sent) if source == "cold" else [])
