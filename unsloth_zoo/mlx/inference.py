@@ -18505,6 +18505,41 @@ class TreeBlock(NamedTuple):
         return TreeBlock(self.depth[:rows], self.path[:rows], self.fork[:rows], self.back[:rows])
 
 
+# `g`: what `mx.random.gumbel` gives `token` of `V` under `key`. Pasted, since out-of-line Metal functions can return wrong values.
+_GUMBEL_SOURCE = r"""
+    const uint half_size = V / 2;
+    const uint odd = V % 2;
+    const uint grid_y = half_size + odd;
+    const bool second = token >= grid_y;
+    const uint y = second ? (token - grid_y) : token;
+    const bool drop_last = odd && (y == half_size);
+    const uint2 count = uint2(y, drop_last ? 0u : (y + grid_y));
+    const uint3 ks = uint3(key.x, key.y, key.x ^ key.y ^ 0x1BD11BDAu);
+    uint2 st = uint2(count.x + ks[0], count.y + ks[1]);
+    constexpr uint32_t rot0[4] = {13, 15, 26, 6};
+    constexpr uint32_t rot1[4] = {17, 29, 16, 24};
+    for (int i = 0; i < 5; ++i) {
+        if ((i & 1) == 0) {
+            for (int q = 0; q < 4; ++q) {
+                st.x += st.y;
+                st.y = (st.y << rot0[q]) | (st.y >> (32 - rot0[q]));
+                st.y ^= st.x;
+            }
+        } else {
+            for (int q = 0; q < 4; ++q) {
+                st.x += st.y;
+                st.y = (st.y << rot1[q]) | (st.y >> (32 - rot1[q]));
+                st.y ^= st.x;
+            }
+        }
+        st.x += ks[(i + 1) % 3];
+        st.y += ks[(i + 2) % 3] + uint(i + 1);
+    }
+    const uint32_t bits = second ? st.y : st.x;
+    const float u = min(float(bits) * (1.0f / 4294967296.0f), as_type<float>(0x3F7FFFFFu));
+    const float g = -metal::precise::log(-metal::precise::log(u));
+"""
+
 # Best-first tree: score sums log sigmoid(alpha + beta * logit q) along the path; output in preorder, or in selection order if TAKEN.
 _DRAFT_TREE_KERNEL = r"""
     constexpr uint CAP = FRONTIER;
@@ -18538,7 +18573,22 @@ _DRAFT_TREE_KERNEL = r"""
                 total += float(pred[previous * RANK + r]) * float(hidden[position * RANK + r]) * float(succ[token * RANK + r]);
             }
             total = simd_sum(total);
-            if (lane == 0) scores[candidate] = float(unary[position * TOP + candidate]) + total;
+            if (lane == 0) {
+                float sc = float(unary[position * TOP + candidate]) + total;
+                if (NOISY) {
+                    const ulong seed64 = (ulong(noise_cfg[1]) << 32) | ulong(noise_cfg[0]);
+                    const ulong pos64 = ulong(uint(noise_pos[0]) + uint(position));
+                    ulong x = seed64 + (pos64 + 1ull) * 0x9E3779B97F4A7C15ull;
+                    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ull;
+                    x = (x ^ (x >> 27)) * 0x94D049BB133111EBull;
+                    x = x ^ (x >> 31);
+                    const uint2 key = uint2(uint(x >> 32), uint(x));
+                    const uint V = noise_cfg[2];
+                    @GUMBEL@
+                    sc = sc * noise_scale[0] + noise_scale[1] * g;
+                }
+                scores[candidate] = sc;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (thread_index_in_threadgroup == 0) {
@@ -18662,10 +18712,11 @@ _DRAFT_TREE_ACCEPT = r"""
 @functools.cache
 def _draft_tree_kernels():
     return (mx.fast.metal_kernel(
-        name = "unsloth_draft_tree", input_names = ["pred", "hidden", "succ", "unary", "ids", "anchor", "calibration"],
+        name = "unsloth_draft_tree",
+        input_names = ["pred", "hidden", "succ", "unary", "ids", "anchor", "calibration", "noise_pos", "noise_cfg", "noise_scale"],
         output_names = ["tree_tokens", "tree_depth", "tree_parent", "tree_path", "tree_fork", "tree_back", "tree_rank", "tree_score",
                         "tree_logq"],
-        compile_options = {"math_mode": "safe"}, source = _DRAFT_TREE_KERNEL),
+        compile_options = {"math_mode": "safe"}, source = _DRAFT_TREE_KERNEL.replace("@GUMBEL@", _GUMBEL_SOURCE)),
         mx.fast.metal_kernel(name = "unsloth_draft_tree_accept", input_names = ["tokens", "parent", "target", "L"],
                              output_names = ["path", "accepted"], source = _DRAFT_TREE_ACCEPT))
 
@@ -18687,13 +18738,13 @@ class DraftTree(NamedTuple):
 _TAKEN_TREE_ROWS = 10  # a gated delta layer keeps eight forked states, and the last two rows fork none
 
 
-def draft_tree(selector, hidden, anchor, candidates, unary, rows, taken = False, calibration = None, *, attention_only = False):
+def draft_tree(selector, hidden, anchor, candidates, unary, rows, taken = False, calibration = None, *, attention_only = False, noise = None):
     """`calibration` is float32 [2, depths]: alpha and beta rows mapping the selector's probabilities."""
     return _lattice_tree(selector.predecessor_codebook.weight, selector.hidden_projection(hidden), selector.successor_codebook.weight,
-                         anchor, candidates, unary, rows, taken, calibration, attention_only = attention_only)
+                         anchor, candidates, unary, rows, taken, calibration, attention_only = attention_only, noise = noise)
 
 
-def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken = False, calibration = None, *, attention_only = False):
+def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken = False, calibration = None, *, attention_only = False, noise = None):
     """`draft_tree` over edges `sum_r pred[parent][r] * projected[position][r] * succ[token][r]`, tables indexed by `candidates`' ids."""
     if taken and rows > _TAKEN_TREE_ROWS and not attention_only:
         raise RuntimeError(f"a draft tree in taking order holds at most {_TAKEN_TREE_ROWS} rows")
@@ -18701,10 +18752,21 @@ def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken 
     length, depth = projected.shape[1], min(rows - 1, candidates.shape[1])
     if calibration is None:
         calibration = mx.array([[0.0], [1.0]])
+    if noise is None:
+        noisy = False
+        noise_pos, noise_cfg, noise_scale = mx.array([0], mx.int32), mx.array([0] * 3, mx.uint32), mx.array([0.0] * 2, mx.float32)   # `mx.zeros` would dispatch
+    else:
+        seed, base_pos, inv_temp, share, vocab = noise
+        noisy = True
+        noise_pos = (base_pos.reshape(1).astype(mx.int32)
+                     if isinstance(base_pos, mx.array) else mx.array([int(base_pos)], mx.int32))
+        s64 = int(seed) & ((1 << 64) - 1)
+        noise_cfg = mx.array([s64 & 0xFFFFFFFF, (s64 >> 32) & 0xFFFFFFFF, int(vocab)], mx.uint32)
+        noise_scale = mx.array([float(inv_temp), float(share)], mx.float32)
     outputs = _draft_tree_kernels()[0](
-        inputs = [pred, projected, succ, unary, candidates, anchor, calibration],
+        inputs = [pred, projected, succ, unary, candidates, anchor, calibration, noise_pos, noise_cfg, noise_scale],
         template = [("TOP", top), ("LENGTH", length), ("RANK", projected.shape[-1]), ("FRONTIER", rows), ("A", depth + 1),
-                    ("TAKEN", taken), ("DEPTHS", calibration.shape[1])],
+                    ("TAKEN", taken), ("DEPTHS", calibration.shape[1]), ("NOISY", noisy)],
         grid = (32 * top, 1, 1), threadgroup = (32 * top, 1, 1),
         output_shapes = [(rows,), (rows,), (rows,), (rows, depth + 1), (rows,), (rows,), (rows,), (rows,), (rows,)],
         output_dtypes = [mx.int32] * 7 + [mx.float32] * 2)
@@ -18753,6 +18815,225 @@ def _normalized_tree_argmax(logits):
         grid = (32 * tiles, rows, 1), threadgroup = (32, 1, 1),
         output_shapes = [(rows, tiles)] * 2, output_dtypes = [mx.float32, mx.uint32])
     return mx.take_along_axis(ids, mx.argmax(values, axis = -1, keepdims = True), axis = -1)[:, 0]
+
+
+_SAMPLED_TOPK_PASS1 = r"""
+    constexpr uint K = TOP_K;
+    constexpr uint STRIDE = TILE_ELEMS / 32;
+    const uint lane = thread_index_in_simdgroup;
+    const uint tile = threadgroup_position_in_grid.x;
+    const uint r = threadgroup_position_in_grid.y;
+    const uint n = x_shape[1];
+    const uint start = tile * TILE_ELEMS;
+    const uint tiles = (n + TILE_ELEMS - 1) / TILE_ELEMS;
+
+    threadgroup float vals[K];
+    threadgroup uint ids[K];
+    threadgroup float lane_v[32];
+    threadgroup uint lane_i[32];
+    for (uint k = lane; k < K; k += 32) {
+        vals[k] = -INFINITY;
+        ids[k] = 0xffffffffu;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mass = 0.0f;
+    float kth_v = -INFINITY;
+    uint kth_i = 0xffffffffu;
+    const T nr = HAS_NORM ? norm[r] : T(0.0f);
+
+    for (uint j = 0; j < STRIDE; ++j) {
+        uint i = start + j * 32 + lane;
+        float v = -INFINITY;
+        if (i < n) {
+            T lp = HAS_NORM ? T(x[size_t(r) * n + i] - nr) : x[size_t(r) * n + i];
+            v = float(lp);
+            if (NEED_MASS) mass += metal::precise::exp(v);
+        }
+        bool hit = (i < n) && (v > kth_v || (v == kth_v && i < kth_i));
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+        if (mask != 0) {
+            lane_v[lane] = v;
+            lane_i[lane] = i;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                while (mask != 0) {
+                    uint b = ctz(mask);
+                    mask &= mask - 1;
+                    float cv = lane_v[b];
+                    uint ci = lane_i[b];
+                    if (cv > vals[K - 1] || (cv == vals[K - 1] && ci < ids[K - 1])) {
+                        uint pos = K - 1;
+                        while (pos > 0 && (cv > vals[pos - 1] || (cv == vals[pos - 1] && ci < ids[pos - 1]))) {
+                            vals[pos] = vals[pos - 1];
+                            ids[pos] = ids[pos - 1];
+                            --pos;
+                        }
+                        vals[pos] = cv;
+                        ids[pos] = ci;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            kth_v = vals[K - 1];
+            kth_i = ids[K - 1];
+        }
+    }
+    float tmass = NEED_MASS ? simd_sum(mass) : 0.0f;
+    for (uint k = lane; k < K; k += 32) {
+        size_t o = (size_t(r) * tiles + tile) * K + k;
+        out_v[o] = vals[k];
+        out_i[o] = ids[k];
+    }
+    if (lane == 0) {
+        out_m[size_t(r) * tiles + tile] = tmass;
+    }
+"""
+
+_SAMPLED_TOPK_PASS2 = r"""
+    constexpr uint K = TOP_K;
+    const uint lane = thread_index_in_simdgroup;
+    const uint r = threadgroup_position_in_grid.y;
+    const uint tiles = in_m_shape[1];
+    const uint total_in = tiles * K;
+
+    threadgroup float vals[K];
+    threadgroup uint ids[K];
+    threadgroup float lane_v[32];
+    threadgroup uint lane_i[32];
+    for (uint k = lane; k < K; k += 32) {
+        vals[k] = -INFINITY;
+        ids[k] = 0xffffffffu;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float mass = 0.0f;
+    for (uint t = lane; t < tiles; t += 32) {
+        mass += in_m[size_t(r) * tiles + t];
+    }
+    float total_mass = simd_sum(mass);
+
+    float kth_v = -INFINITY;
+    uint kth_i = 0xffffffffu;
+    const size_t base = size_t(r) * total_in;
+    for (uint off = 0; off < total_in; off += 32) {
+        uint idx = off + lane;
+        float v = idx < total_in ? in_v[base + idx] : -INFINITY;
+        uint id = idx < total_in ? in_i[base + idx] : 0xffffffffu;
+        bool hit = (idx < total_in) && (v > kth_v || (v == kth_v && id < kth_i));
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+        if (mask != 0) {
+            lane_v[lane] = v;
+            lane_i[lane] = id;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                while (mask != 0) {
+                    uint b = ctz(mask);
+                    mask &= mask - 1;
+                    float cv = lane_v[b];
+                    uint ci = lane_i[b];
+                    if (cv > vals[K - 1] || (cv == vals[K - 1] && ci < ids[K - 1])) {
+                        uint pos = K - 1;
+                        while (pos > 0 && (cv > vals[pos - 1] || (cv == vals[pos - 1] && ci < ids[pos - 1]))) {
+                            vals[pos] = vals[pos - 1];
+                            ids[pos] = ids[pos - 1];
+                            --pos;
+                        }
+                        vals[pos] = cv;
+                        ids[pos] = ci;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            kth_v = vals[K - 1];
+            kth_i = ids[K - 1];
+        }
+    }
+    if (lane == 0) {
+        float thresh_p = -INFINITY;
+        const float top_p = params[0];
+        if (top_p > 0.0f && top_p < 1.0f) {
+            float cum = 0.0f;
+            const float cutoff = top_p * total_mass;
+            for (uint j = 0; j < K; ++j) {
+                if (j > 0 && cum >= cutoff) {
+                    thresh_p = vals[j - 1];
+                    break;
+                }
+                cum += metal::precise::exp(vals[j]);
+            }
+        }
+        const float thresh_min = HAS_MIN_P ? float(T(vals[0]) + typed[0]) : -INFINITY;
+        const float thresh = max(thresh_p, thresh_min);
+
+        const uint2 key = uint2(keys[r * 2], keys[r * 2 + 1]);
+        float best = -INFINITY;
+        uint best_id = 0xffffffffu;
+        float best_lp = -INFINITY;
+        for (uint j = 0; j < K; ++j) {
+            const float v = vals[j];
+            if (v < thresh) break;
+            const uint token = ids[j];
+            @GUMBEL@
+            const float sc = g + float(T(v) * typed[1]);
+            if (sc > best || (sc == best && token < best_id)) {
+                best = sc;
+                best_id = token;
+                best_lp = v;
+            }
+        }
+        out_tok[r] = best_id == 0xffffffffu ? 0 : best_id;   // no finite logit
+        out_lp[r] = best_lp;
+    }
+"""
+
+
+@functools.cache
+def _sampled_topk_kernels():
+    return (
+        mx.fast.metal_kernel(name = "unsloth_sampled_topk_p1", input_names = ["x", "norm"],
+                             output_names = ["out_v", "out_i", "out_m"], compile_options = {"math_mode": "safe"},
+                             source = _SAMPLED_TOPK_PASS1),
+        mx.fast.metal_kernel(name = "unsloth_sampled_topk_p2", input_names = ["in_v", "in_i", "in_m", "keys", "params", "typed"],
+                             output_names = ["out_tok", "out_lp"], compile_options = {"math_mode": "safe"},
+                             source = _SAMPLED_TOPK_PASS2.replace("@GUMBEL@", _GUMBEL_SOURCE)),
+    )
+
+
+def _sampled_top_k_logits(x, keys, top_k, temperature, top_p = 1.0, min_p = 0.0, *, norm = None):
+    """Exact top_p -> min_p -> top_k -> categorical without full-vocab sorts; norm=None reads normalized logprobs."""
+    rows, vocab = x.shape
+    # Past these limits float32 loses the temperature or the nucleus.
+    if (not 0 < top_k <= 64 or vocab <= top_k or not 1e-30 <= temperature <= 1e30 or 1 - 1e-6 < top_p < 1
+            or x.dtype not in (mx.float32, mx.bfloat16)
+            or not mx.metal.is_available() or mx.default_device() != mx.gpu):
+        return None
+    x = mx.contiguous(x)
+    keys = mx.contiguous(keys)
+    tile_elems = 4096
+    tiles = (vocab + tile_elems - 1) // tile_elems
+    has_norm = norm is not None
+    need_mass = 0.0 < top_p < 1.0
+    norm_in = mx.contiguous(norm) if has_norm else mx.zeros((rows,), x.dtype)
+    k1, k2 = _sampled_topk_kernels()
+    v1, i1, m1 = k1(
+        inputs = [x, norm_in],
+        template = [("T", x.dtype), ("TOP_K", top_k), ("TILE_ELEMS", tile_elems),
+                    ("HAS_NORM", has_norm), ("NEED_MASS", need_mass)],
+        grid = (32 * tiles, rows, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(rows, tiles, top_k), (rows, tiles, top_k), (rows, tiles)],
+        output_dtypes = [mx.float32, mx.uint32, mx.float32],
+    )
+    # Rounded here: Metal turns a float read from a buffer into bfloat16 with half's bits.
+    typed = mx.array([math.log(min_p) if min_p > 0 else 0.0, 1.0 / temperature], x.dtype)
+    tok, lp = k2(
+        inputs = [v1, i1, m1, keys, mx.array([top_p], mx.float32), typed],
+        template = [("T", x.dtype), ("TOP_K", top_k), ("V", vocab), ("HAS_MIN_P", min_p > 0)],
+        grid = (32, rows, 1), threadgroup = (32, 1, 1),
+        output_shapes = [(rows,), (rows,)],
+        output_dtypes = [mx.uint32, mx.float32],
+    )
+    return tok, lp.astype(x.dtype)
 
 
 def draft_tree_accept(tree, target):
@@ -20218,9 +20499,9 @@ class _ProposalLattice(NamedTuple):
         previous = mx.concatenate([leading, self.candidates[:, :-1]], axis = 1)
         return _selector_walk(selector, previous, self.hidden, self.candidates, self.unary)
 
-    def tree(self, selector, rows, taken, calibration, attention_only):
+    def tree(self, selector, rows, taken, calibration, attention_only, *, noise = None):
         return draft_tree(selector, self.hidden, self.anchor, self.candidates, self.unary, rows, taken, calibration,
-                          attention_only = attention_only)
+                          attention_only = attention_only, noise = noise)
 
 
 def _sparse_proposal_lattice(selector, hidden, anchor, ids, values, multiplier):
@@ -20323,7 +20604,7 @@ class _SparseDrafter:
             retain(lattice)
         return lattice.chain(selector).astype(token_dtype)
 
-    def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None, *, attention_only = False, retain = None):
+    def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None, *, attention_only = False, retain = None, noise = None):
         """This block's best-first `DraftTree` of `rows` rows, in taking order with `taken`."""
         outer_checks = getattr(_VERIFY_STATE, "verify_checks", None)
         _VERIFY_STATE.verify_checks = {}
@@ -20349,7 +20630,8 @@ class _SparseDrafter:
                 lattice = _sparse_proposal_lattice(selector, proposed, anchor, *shortlist, model.config.output_multiplier)
                 if retain is not None:
                     retain(lattice)
-            return lattice.tree(selector, rows, taken, calibration, attention_only)
+            return lattice.tree(selector, rows, taken, calibration, attention_only,
+                                **({} if noise is None else {"noise": noise}))
         finally:
             _VERIFY_STATE.verify_checks = outer_checks
 
@@ -20393,7 +20675,7 @@ class _MarkovTreeDrafter:
     def __call__(self, *args, **kwargs):
         return self.original(*args, **kwargs)
 
-    def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None):
+    def tree(self, last_bonus, hidden, cache, block_size, rows, scan = None, taken = False, calibration = None, *, noise = None):
         model = self.model
         markov, length, own = model.markov_head, int(block_size) - 1, bool(model.config.sample_from_anchor)
         if model.draft_block != self.original or model.training or not _bindings_intact(self.bindings):
