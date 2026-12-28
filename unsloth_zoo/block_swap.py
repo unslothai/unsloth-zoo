@@ -5368,6 +5368,7 @@ class _HostLoad:
         self.disk, self.disk_sizes = set(), []
         # None: not looked up yet; False: the checkpoint has no index.
         self.model_ref, self.ckpt_index = None, None
+        # Set by unsloth's loader: called with a layer about to go to disk.
         self.before_spill = None
 
     def bind(self, model):
