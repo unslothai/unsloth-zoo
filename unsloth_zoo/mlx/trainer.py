@@ -576,6 +576,7 @@ from .utils import (
     padding_free_mixer_classes,
     remove_padding_free,
     make_padding_free_loss_fn,
+    whole_lora_sums,
     _get_transformer_layers,
     _is_vlm_model,
     _mlx_norm_path_part_is_norm,
@@ -5529,7 +5530,8 @@ class MLXTrainer:
                 if self._default_memory_limit is not None:
                     _PEAK.mark()
                     self._lift_memory_limit(mx.get_active_memory())
-                return self._train_inner()
+                with whole_lora_sums():
+                    return self._train_inner()
         finally:
             if getattr(self, "_audio_merge_patched", False):
                 remove_audio_merge_patch(self.model)
@@ -10568,7 +10570,7 @@ class MLXDecisionTrainer:
                 prior = mx.set_cache_limit(mx.get_peak_memory())
             MLXTrainer._setup_report_to_callbacks(reporters)
             self._report_to = reporters._report_to_callbacks
-            with getattr(self.model, "training_run", contextlib.nullcontext)():
+            with getattr(self.model, "training_run", contextlib.nullcontext)(), whole_lora_sums():
                 return self._train(resume_from_checkpoint)
         finally:
             self._report_to = (None, None)

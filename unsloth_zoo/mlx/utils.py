@@ -1144,6 +1144,39 @@ def _lora_launch_works(dtype, rank):
         return False
 
 
+def _is_stock_lora_call(call):
+    return (call.__module__, call.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__")
+
+
+@contextlib.contextmanager
+def whole_lora_sums():
+    """In training, add the LoRA inside the product of a 16-bit layer. mlx-lm rounds the product to 16 bit first, and
+    a LoRA below half a step of that rounding is then lost: of one 0.0002 times the layer's output 13 to 25% arrived.
+    Layers without quantized weights only: a quantized product would have to run in float32, which costs more than 4%
+    of a step. UNSLOTH_MLX_WHOLE_LORA=0 turns it off."""
+    from mlx_lm.tuner.lora import LoRALinear
+    stock = LoRALinear.__call__
+    if os.environ.get("UNSLOTH_MLX_WHOLE_LORA", "1") == "0" or not _is_stock_lora_call(stock):
+        yield
+        return
+
+    def whole(self, x):
+        linear = self.linear
+        if type(linear) is not nn.Linear or x.dtype not in (mx.bfloat16, mx.float16) or linear.weight.dtype != x.dtype:
+            return stock(self, x)
+        z = (self.dropout(x) @ self.lora_a) @ self.lora_b
+        y = mx.addmm((self.scale * z).astype(x.dtype), x, linear.weight.T)
+        return y + linear.bias if "bias" in linear else y
+
+    whole._unsloth_stock_lora_call = stock
+    LoRALinear.__call__ = whole
+    try:
+        yield
+    finally:
+        if LoRALinear.__call__ is whole:
+            LoRALinear.__call__ = stock
+
+
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
@@ -1154,9 +1187,10 @@ def lean_lora_calls(call=None):
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
-    stock = LoRALinear.__call__
-    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
-               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    outside = LoRALinear.__call__
+    # A rollout or an evaluation that generates inside training: `whole_lora_sums` rests meanwhile.
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    install = os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0" and _is_stock_lora_call(stock)
     add, last = _add_lora() if install else None, [None, None]
     single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
@@ -1183,7 +1217,7 @@ def lean_lora_calls(call=None):
     finally:
         _LORA_DRAFTING[0] -= drafts
         if LoRALinear.__call__ is lean:
-            LoRALinear.__call__ = stock
+            LoRALinear.__call__ = outside
         last[:] = None, None
 
 
