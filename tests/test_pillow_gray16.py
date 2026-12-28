@@ -21,8 +21,16 @@ def _file(image, kind):
     return file.getvalue()
 
 
+def _convert(image, mode = "RGB", caller = "transformers.image_transforms"):
+    return eval("image.convert(mode)", {"__name__": caller, "image": image, "mode": mode})
+
+
+def _pillow(image, mode = "RGB"):
+    return Image.Image.convert.__wrapped__(image, mode)
+
+
 def _gray(image, mode = "RGB"):
-    return np.asarray(image.convert(mode))[..., 0].astype(int)
+    return np.asarray(_convert(image, mode))[..., 0].astype(int)
 
 
 @pytest.mark.parametrize("mode", ["RGB", "RGBA"])
@@ -44,17 +52,74 @@ def test_a_few_hot_pixels_do_not_darken_the_rest():
     assert np.median(np.abs(_gray(Image.fromarray(scan)) - (SCAN >> 8))) <= 1
 
 
-@pytest.mark.parametrize("missing", [1, 80])
+@pytest.mark.parametrize("missing", [1, 80, 2000])
 def test_values_that_fit_8_bits_are_kept(missing):
     small = SCAN >> 9
-    small.flat[:missing] = 65535  # "no data", 2% of the picture at most: Pillow clips it
+    small.flat[:missing] = 65535  # "no data": Pillow clips it
     assert np.array_equal(_gray(Image.fromarray(small)), np.minimum(small, 255))
 
 
+def test_no_data_does_not_darken_the_rest():
+    scan = SCAN >> 4
+    scan[:, :20] = 65535
+    assert np.abs(_gray(Image.fromarray(scan)) - (SCAN >> 8))[:, 20:].max() <= 3
+
+
+@pytest.mark.parametrize("mode", ["I", "I;16", "I;16L", "I;16B", "I;16N"])
+def test_every_16_bit_mode_is_scaled(mode):
+    if mode == "I":
+        scan = Image.fromarray(SCAN.astype(np.int32))
+    else:
+        scan = Image.frombytes(mode, (64, 64), SCAN.astype({"B": ">u2", "N": "=u2"}.get(mode[-1], "<u2")).tobytes())
+    assert np.abs(_gray(scan) - (SCAN >> 8)).max() <= 2
+
+
+@pytest.mark.parametrize("value", [0, 200, 30000, 65535])
+@pytest.mark.parametrize("spot", [False, True])
+def test_a_blank_picture_or_one_bright_spot_stays_as_pillow_makes_it(value, spot):
+    blank = np.full((64, 64), value, np.uint16)
+    if spot and value < 256:
+        blank[30:33, 40:43] = 60000
+    blank = Image.fromarray(blank)
+    assert _convert(blank).tobytes() == _pillow(blank).tobytes()
+
+
+@pytest.mark.parametrize("key", [0, 7, 65535])
+def test_transparent_pixels_stay_transparent(key):
+    pixels = SCAN.copy()
+    pixels[5:20, 5:20] = key
+    scan = Image.fromarray(pixels)
+    scan.info["transparency"] = key
+    got = np.asarray(_convert(scan, "RGBA")).astype(int)
+    assert np.array_equal(got[..., 3], np.asarray(_pillow(scan, "RGBA"))[..., 3])
+    assert np.abs(got[..., 0] - (pixels >> 8)).max() <= 2
+
+
 @pytest.mark.parametrize("mode", ["L", "1", "P", "I", "F"])
-def test_masks_and_other_modes_stay_as_pillow_makes_them(mode):
+def test_masks_and_other_targets_stay_as_pillow_makes_them(mode):
     scan = Image.fromarray(SCAN)
-    assert scan.convert(mode).tobytes() == Image.Image.convert.__wrapped__(scan, mode).tobytes()
+    assert _convert(scan, mode).tobytes() == _pillow(scan, mode).tobytes()
+
+
+@pytest.mark.parametrize("source", ["1", "L", "LA", "P", "RGB", "RGBA", "CMYK", "F"])
+@pytest.mark.parametrize("mode", ["RGB", "RGBA"])
+def test_8_bit_and_float_pictures_stay_as_pillow_makes_them(source, mode):
+    noise = Image.fromarray(np.random.default_rng(0).integers(0, 256, (64, 64, 3)).astype(np.uint8))
+    picture = Image.fromarray(SCAN.astype(np.float32)) if source == "F" else _pillow(noise, source)
+    assert _convert(picture, mode).tobytes() == _pillow(picture, mode).tobytes()
+
+
+@pytest.mark.parametrize("caller, scaled", [
+    ("transformers_modules.org.processing", True), ("mlx_vlm.utils", True), ("trl.data_utils", True),
+    ("__main__", True), ("utils.datasets.format_conversion", True), ("core.training.worker", True),
+    ("diffusers.image_processor", False), ("core.inference.diffusion_controlnet", False), ("core.inference.image_gallery", False),
+    ("core.training.diffusion_h3_image_trainer", False), ("somebody_elses.module", False), ("", False),
+])
+def test_only_pictures_for_vision_models_are_scaled(caller, scaled, monkeypatch):
+    scan = Image.fromarray(SCAN)
+    assert (_convert(scan, caller = caller).tobytes() != _pillow(scan).tobytes()) is scaled
+    monkeypatch.setenv("UNSLOTH_SCALE_GRAY16", "0")
+    assert _convert(scan, caller = caller).tobytes() == _pillow(scan).tobytes()
 
 
 def test_the_processors_see_the_scan(tmp_path):
@@ -68,6 +133,7 @@ def test_the_processors_see_the_scan(tmp_path):
         convert_to_rgb(Image.open(io.BytesIO(png))),
         image_utils.load_image(str(tmp_path / "scan.png")),
     ):
+        assert image.tobytes() == _convert(Image.fromarray(SCAN)).tobytes()
         assert len(np.unique(np.asarray(image))) == 256
 
 
@@ -81,6 +147,6 @@ def test_an_images_column_is_scaled_before_it_is_shrunk(processor_sizes):
     collator.processor = SimpleNamespace(image_processor = SimpleNamespace(
         do_resize = True, size = {"height": 32, "width": 32}, resample = Image.Resampling.LANCZOS))
     noisy = Image.fromarray(np.random.default_rng(0).integers(0, 4096, (64, 64)).astype(np.uint16))
-    want = noisy.convert("RGB").resize((32, 32), Image.Resampling.LANCZOS)
+    want = _convert(noisy).resize((32, 32), Image.Resampling.LANCZOS)
     seen, = collator._resize_images_inplace([noisy])
     assert seen.tobytes() == want.tobytes()

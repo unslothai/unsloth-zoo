@@ -2708,7 +2708,7 @@ class UnslothVisionDataCollator:
         for i, img in enumerate(image):
             if isinstance(img, (np.ndarray, torch.Tensor)):
                 img = image[i] = _array_to_pil(img)
-            if getattr(img, "mode", "RGB")[0] == "I": img = image[i] = img.convert("RGB")  # scale a 16-bit scan before the resize
+            if getattr(img, "mode", "RGB").startswith("I"): img = image[i] = img.convert("RGB")  # scale a 16-bit scan before the resize
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
                 continue
