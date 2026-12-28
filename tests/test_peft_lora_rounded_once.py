@@ -26,7 +26,7 @@ def patched(tmp_path_factory):
     before = LoraLinear.forward
     patch_lora_forwards({})
     assert "lora_first_forward" in LoraLinear.forward.__code__.co_names
-    # Every compiled test traces this one forward again; torch's own limit is 8, a FastModel load sets 1024.
+    # Compiled tests retrace this forward; torch's default limit of 8 is too low, FastModel sets 1024.
     with torch._dynamo.config.patch(cache_size_limit=1024):
         yield
     LoraLinear.forward = before
@@ -364,7 +364,7 @@ def test_a_compiled_layer_writes_both_products_to_one_buffer(monkeypatch):
         pytest.skip("this torch keeps PEFT's order while compiling")
     layer, x = _layer(), _x(32)
     want, calls = _grads(layer, x), []
-    if not hasattr(torch.ops.unsloth, "lora_first_addmm"):  # core's op
+    if not hasattr(torch.ops.unsloth, "lora_first_addmm"):
 
         @torch.library.custom_op("unsloth::lora_first_addmm", mutates_args=())
         def op(X: torch.Tensor, Wt: torch.Tensor, XA: torch.Tensor, Bt: torch.Tensor, alpha: float) -> torch.Tensor:
