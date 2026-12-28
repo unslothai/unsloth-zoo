@@ -21,7 +21,7 @@ from torch.autograd import Function
 from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
-from unsloth_zoo.rocm_gemm_ktail import spare_rows
+from unsloth_zoo.rocm_gemm_ktail import ktail_pad, spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
 from unsloth_zoo.packed_experts import CPU_BF16_NATIVE as _CPU_BF16_NATIVE
@@ -501,6 +501,14 @@ def _record_grouped_mm_sync(kind):
         )
 
 
+def _spare_rows_for_matmul(x):
+    """For `@`: under autocast it would cast a padded copy once more, into memory with no room behind it."""
+    dtype = _autocast_dtype(x.device.type) if ktail_pad(x) else None
+    if dtype is not None and x.dtype not in (dtype, torch.float64):
+        x = x.to(dtype)
+    return spare_rows(x)
+
+
 def _contiguous_grad(grad):
     return spare_rows(grad.contiguous())
 
@@ -583,6 +591,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         return _grouped_wgrad_traced(inputs, grad_output, offsets)
     _count_grouped_mm_sync("loop")
     out = inputs.new_zeros((offsets.shape[0], inputs.shape[1], grad_output.shape[1]))
+    inputs, grad_output = _spare_rows_for_matmul(inputs), _spare_rows_for_matmul(grad_output)
     start = 0
     for g, end in enumerate(offsets.tolist()):
         if end > start:
@@ -737,14 +746,14 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
 
 @_assume_constant_result
 def _triton_grouped_mm_lora_max_rank(index):
-    """128 on gfx1201 (R9700 / RX 9070, where the per-expert loop is 2 to 40 times slower at every rank), else 32."""
+    """128 on Radeon RX 9000 (gfx1200, gfx1201: the per-expert loop is 1.1 to 40 times slower at every rank), else 32."""
     if index is None or os.environ.get("UNSLOTH_ROCM_WIDE_LORA", "1") == "0" or not is_rocm_torch(torch):
         return 32
     try:
         arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
     except Exception:
         return 32
-    return 128 if arch.split(":")[0].strip().lower() == "gfx1201" else 32
+    return 128 if arch.split(":")[0].strip().lower() in ("gfx1200", "gfx1201") else 32
 
 
 def _triton_grouped_mm_kind(K, N, E, index = None):
@@ -1196,9 +1205,9 @@ class _ManualGroupedMM(torch.autograd.Function):
                         torch.matmul(inputs[start:end].transpose(-2, -1), g,
                                      out = grad_weight[expert_idx])
                     else:
-                        x = spare_rows(inputs[start:end].to(compute_dtype))
+                        x = _spare_rows_for_matmul(inputs[start:end].to(compute_dtype))
                         grad_weight[expert_idx] = (
-                            x.transpose(-2, -1) @ spare_rows(g)).to(weight.dtype)
+                            x.transpose(-2, -1) @ _spare_rows_for_matmul(g)).to(weight.dtype)
             start = end
         return grad_inputs, grad_weight, None
 
@@ -1407,7 +1416,8 @@ def _grouped_wgrad_traced(inputs, grad_output, offsets):
     masks = [(expert == e).unsqueeze(-1) for e in range(offsets.shape[0])]
     # Cast after the stack: CPU autocast's stack promotion rejects a list in the other 16-bit dtype.
     return torch.stack([
-        spare_rows(torch.where(m, inputs, zero_x)).transpose(0, 1) @ spare_rows(torch.where(m, grad_output, zero_g))
+        _spare_rows_for_matmul(torch.where(m, inputs, zero_x)).transpose(0, 1)
+        @ _spare_rows_for_matmul(torch.where(m, grad_output, zero_g))
         for m in masks
     ]).to(inputs.dtype) if masks else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
 
@@ -1766,7 +1776,7 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
 
 
-def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None):
+def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None, keep_slot = None):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
     if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
         return None   # explicit off: never import the kernel module
@@ -1796,7 +1806,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
         return None
     preprocess = lambda w: preprocess_weight(w, proj_type, hidden_dim, model_type, experts_module = experts_module)
     addend = None if lora is None else lambda: _separated_lora_delta(inputs, lora, offsets)
-    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend)
+    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend, keep_slot = keep_slot, proj = proj_type)
 
 
 # UNSLOTH_MOE_SELECTIVE_DEQUANT: auto = num_rows experts if rows <= 7/8 E; 1 = routed set; 0 = full stack.
@@ -2360,18 +2370,19 @@ def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
 
 
 @_assume_constant_result
-def _rocm_joins_lora(index):
-    """Measured on an RX 9060 XT (gfx1200) and a Radeon AI PRO R9700, the same chip as RX 9070 (gfx1201)."""
+def _rocm_joins_lora(index, gguf = False):
     arch = str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "") or "")
-    return arch.split(":")[0].strip().lower() in ("gfx1200", "gfx1201")
+    return arch.split(":")[0].strip().lower() in (("gfx1151", "gfx1200", "gfx1201") if gguf else ("gfx1200", "gfx1201"))
 
 
-def _lora_joins_packed_base(inputs) -> bool:
+def _lora_joins_packed_base(inputs, param = None) -> bool:
     """The kernels add the LoRA term to a packed product before it is rounded, so that a small LoRA is not rounded away.
     UNSLOTH_LORA_FIRST_PEFT=0 adds it to the rounded product. Other Radeon cards are not measured and keep that order."""
     if inputs.dtype not in (torch.bfloat16, torch.float16) or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
         return False
-    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(inputs.device.index or 0):
+    if inputs.device.type == "cuda" and is_rocm_torch(torch) and not _rocm_joins_lora(
+        inputs.device.index or 0, getattr(param, "packed_format", None) == "gguf",
+    ):
         return False
     utils = sys.modules.get("unsloth.kernels.utils")
     return utils is None or bool(getattr(utils, "LORA_FUSED_PASSES", True))
@@ -2411,7 +2422,7 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
 def _gguf_width(layout, inputs):
     """Output width of GGUF experts whose kernel adds the LoRA output before it rounds, else None."""
     param, transpose_b = layout
-    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs):
+    if getattr(param, "packed_format", None) != "gguf" or not _lora_joins_packed_base(inputs, param):
         return None
     return int(param.packed_dims()[1 if transpose_b else 2])
 
@@ -6743,7 +6754,7 @@ def forward_native_grouped_mm(
             if width is not None:
                 lora_delta = _stashed_gate_up_lora.add_rows(None, permuted_input, routed_experts, width)
                 routed_experts = None
-            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input):
+            elif gate_up_lora is not None and _lora_joins_packed_base(permuted_input, _gate_up_layout[0]):
                 lora_delta = _separated_lora_delta(permuted_input, gate_up_lora, offsets)
                 gate_up_lora = None
             mm1_out = _mxfp4_base_grouped_mm(
@@ -6754,7 +6765,7 @@ def forward_native_grouped_mm(
         else:
             joined = gate_up_lora if gate_up_lora is not None and _lora_joins_packed_base(permuted_input) else None
             mm1_out = _nf4_fused_base_mm(
-                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined,
+                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined, keep_slot,
             )
             mm1_out_fused = mm1_out is not None
             if mm1_out_fused and joined is not None:
@@ -6914,7 +6925,7 @@ def forward_native_grouped_mm(
                 routed_experts = flat_top_k[sorted_indices] if routed_experts is None else routed_experts
                 lora_delta = _stashed_down_lora.add_rows(None, inter, routed_experts, width)
                 down_by_rows = False
-            elif down_lora is not None and _lora_joins_packed_base(inter):
+            elif down_lora is not None and _lora_joins_packed_base(inter, _down_layout[0]):
                 lora_delta = _separated_lora_delta(inter, down_lora, offsets)
                 down_lora = None
             mm2_out = _mxfp4_base_grouped_mm(
@@ -6924,7 +6935,7 @@ def forward_native_grouped_mm(
             del lora_delta
         else:
             joined = down_lora if down_lora is not None and _lora_joins_packed_base(inter) else None
-            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined)
+            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined, keep_slot)
             if mm2_out is not None and joined is not None:
                 down_lora = None
         if _down_layout is None and mm2_out is None:

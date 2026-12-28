@@ -1404,11 +1404,14 @@ class _CkptFile:
                 if getattr(e, "errno", None) != 22:  # EINVAL: O_DIRECT accepted at open, refused per read
                     raise
                 self._retire_direct(dfd)
-        if self._pread_full(self.fd, offset, memoryview(dst.numpy()), n) < n:
-            raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
+        self.read_buffered(offset, memoryview(dst.numpy()))
         if drop:
             # Training rereads every disk layer each step: keep the page cache for the host tier.
             self._drop(offset, n)
+
+    def read_buffered(self, offset, view):
+        if self._pread_full(self.fd, offset, view, len(view)) < len(view):
+            raise OSError(f"Unsloth: short read from the checkpoint file {self.path} at {offset}")
 
     def close(self, _close = _close_file):
         for attr in ("fd", "dfd", "dead"):
@@ -1701,7 +1704,7 @@ class CheckpointRegion:
         self._plans[key] = plan
         return plan
 
-    def read(self, offset, dst, drop = True):
+    def read(self, offset, dst, drop = True, *, view = None):
         """`drop` = False leaves what is read in the page cache (a generate's experts, read again soon)."""
         import bisect
         n = dst.numel()
@@ -1715,12 +1718,15 @@ class CheckpointRegion:
             lo, hi = max(v, offset), min(v + m, end)
             if lo > covered:
                 dst[covered - offset:lo - offset].zero_()
-            piece = dst[lo - offset:hi - offset]
             if isinstance(src, _CkptFile):
-                src.read_into(off + lo - v, piece, drop = drop)
+                # `view`: dst's bytes, so the worker makes no Tensor and NumPy array per piece.
+                if view is not None and not drop:
+                    src.read_buffered(off + lo - v, view[lo - offset:hi - offset])
+                else:
+                    src.read_into(off + lo - v, dst[lo - offset:hi - offset], drop = drop)
             else:
                 buf, owner = read_bytes(src, off + lo - v, hi - lo)
-                piece.copy_(buf)
+                dst[lo - offset:hi - offset].copy_(buf)
                 del owner
             covered = hi
         if covered < end:

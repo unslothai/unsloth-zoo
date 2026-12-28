@@ -41,7 +41,7 @@ _OP_NS = "unsloth_zoo"
 
 # Rows per expert up to which an unset UNSLOTH_MOE_NF4_FUSED means "auto"; unlisted devices stay off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
-DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 9): 64}
+DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 6): 64, (8, 9): 64}
 
 
 _DEFAULT_AUTO_ROWS = {}
@@ -70,11 +70,22 @@ def _default_auto_rows(device) -> int:
     return _default_auto_rows_for(index)
 
 
+@torch.compiler.assume_constant_result
+def _sm75_default(index):
+    from .moe_grouped_sm75 import sm75_on
+    try:
+        return sm75_on(index)
+    except Exception:
+        return False
+
+
 def nf4_fused_mode(device = None) -> str:
-    """'0' off, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
+    """'0' off, 'sm75' implicit Turing, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
         # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).
+        if getattr(device, "type", None) == "cuda" and _sm75_default(device.index):
+            return "0" if _dequant_policy_explicit() else "sm75"
         return "auto" if _default_auto_rows(device) and not _dequant_policy_explicit() else "0"
     mode = raw.strip().lower()
     if mode in ("1", "true", "on", "yes"):
@@ -307,6 +318,22 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
     if M == 0:
         return out if addend is None else addend.to(a.dtype).clone()
     E = ends.shape[0]
+    if addend is None and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is None and _sm75_default(a.device.index):
+        from .moe_grouped_sm75 import sm75_nf4_mm
+        key = (inner, outer, s_i, s_j)
+        try:
+            if (key not in FAILED_SHAPES and blocksize == 64 and nested and blocksize2 == 256
+                and sm75_nf4_mm(a, packed, out, ends, s_i == 1, w_dtype == torch.bfloat16,
+                                absmax, code2, absmax2, offset, code)):
+                NF4_FUSED_STATS["launches"] += 1
+                return out
+        except _passthrough_errors():
+            raise
+        except Exception as exc:
+            FAILED_SHAPES[key] = str(exc)[:800]
+            logger.warning(f"Unsloth: sm75 NF4 failed, using decoded weights: {exc}")
+        return _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
+                                   s_i, s_j, blocksize, blocksize2, nested, w_dtype)
     if s_j == 1 and outer % 2 == 0:
         pair = 1
     elif s_i == 1 and inner % 2 == 0:
@@ -641,15 +668,39 @@ def nf4_auto_in_op() -> bool:
     return not _dequant_policy_explicit()
 
 
-def nf4_grouped_mm(x, offsets, spec, addend = None):
+class _KeptProduct(torch.autograd.Function):
+    """Returns the first pass's product (LoRA included); the list box keeps it out of autograd's inputs."""
+
+    @staticmethod
+    def forward(ctx, x, addend, tensors, meta, box):
+        ctx.save_for_backward(*tensors)
+        ctx.meta, ctx.addend_dtype = meta, None if addend is None else addend.dtype
+        return box.pop()
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx = torch.ops.unsloth_zoo.nf4_grouped_mm_dx(grad, *ctx.saved_tensors, *ctx.meta) if ctx.needs_input_grad[0] else None
+        return dx, grad.to(ctx.addend_dtype) if ctx.needs_input_grad[1] else None, None, None, None
+
+
+def nf4_grouped_mm(x, offsets, spec, addend = None, keep_slot = None, proj = None):
     """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N].
     `addend` [M, N] (the LoRA term) joins the fp32 sum before it is rounded."""
     op, args = (_OP, (x,)) if addend is None else (_ADD_OP, (x, addend))
-    return op(
-        *args, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
-        offsets, spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"],
-        spec["nested"], spec["w_dtype"],
-    )
+    tensors = (spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"], offsets)
+    meta = (spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"], spec["nested"], spec["w_dtype"])
+    keeps = False
+    if keep_slot is not None:
+        from unsloth_zoo.temporary_patches.moe_fp8_grouped import _keeps_base
+        keeps = _keeps_base(keep_slot, x, spec["N"]) and keep_slot.replaying == torch.is_grad_enabled()
+    if keeps and keep_slot.replaying:
+        kept = keep_slot.take(f"{proj}_nf4", x.shape[0], x.dtype, x.device)
+        if kept is not None:
+            return _KeptProduct.apply(x, addend, tensors, meta, [kept])
+    out = op(*args, *tensors, *meta)
+    if keeps and not keep_slot.replaying:
+        keep_slot.store(f"{proj}_nf4", out)
+    return out
 
 
 def _unwrap(param):
@@ -661,6 +712,8 @@ def _unwrap(param):
 def _device_ok(device, mode) -> bool:
     if device.type != "cuda" or is_rocm_torch(torch):
         return False
+    if mode == "sm75":
+        return _sm75_default(device.index)
     if mode == "force":
         return True
     return torch.cuda.get_device_capability(device)[0] >= 8
@@ -746,7 +799,7 @@ def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
     }
 
 
-def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None):
+def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, keep_slot = None, proj = None):
     mode = nf4_fused_mode(inputs.device)
     # Unset auto never takes the in-op branch (no LoRA fold / kept base there).
     in_op = (mode == "auto" and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is not None and nf4_auto_in_op()
@@ -766,6 +819,16 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None):
         or inputs.device != spec["packed"].device
     ):
         return None
+    if mode == "sm75":
+        from .moe_grouped_sm75 import NF4_ROWS_PER_EXPERT
+        K, N, E = spec["K"], spec["N"], spec["num_experts"]
+        if (
+            addend is not None or inputs.dtype != torch.float16 or offsets.ndim != 1
+            or not 64 <= E <= 1024 or not E < inputs.shape[0] <= NF4_ROWS_PER_EXPERT * E
+            or K % 64 or N % 64 or min(K, N) < 64 or max(K, N) > 8192
+            or not spec["nested"] or spec["blocksize"] != 64 or spec["blocksize2"] != 256
+        ):
+            return None
     if FAILED_SHAPES:
         K, N = spec["K"], spec["N"]
         s_k, s_n = _strides(spec["kn_layout"], K, N)
@@ -782,7 +845,7 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None):
         if addend is not None:
             out = out + addend
     else:
-        out = nf4_grouped_mm(inputs, offsets, spec, addend)
+        out = nf4_grouped_mm(inputs, offsets, spec, addend, keep_slot, proj)
     if not torch.compiler.is_compiling():
         NF4_FUSED_STATS["calls"] += 1
     return out

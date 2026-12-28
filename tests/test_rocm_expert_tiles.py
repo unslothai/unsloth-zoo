@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Radeon R9700 and RX 9070 cards take a measured tile per packed expert format; every other card keeps its rule."""
+"""Radeon R9700 and RX 9000 cards take a measured tile per packed expert format; every other card keeps its rule."""
 
 import contextlib
 from collections import defaultdict
@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from unsloth_zoo import mxfp4_gemm as MX
 from unsloth_zoo import rocm_expert_tiles as RT
@@ -46,18 +47,55 @@ def test_measured_cards_have_tiles(card, arch):
     assert MX._rocm_config(GPU, "mxfp4", 48 * 8, 8, FORWARD)[0] is not None
 
 
-@pytest.mark.parametrize("arch,on", [("gfx1201", True), ("gfx1200", False)])
-def test_what_only_the_r9700_was_timed_with(card, arch, on):
+@pytest.mark.parametrize("arch", ["gfx1200", "gfx1201"])
+def test_both_rx_9000_chips_have_every_format(card, arch):
     card(arch)
-    for name in RT._R9700_ONLY:
+    for name in ("mxfp8", "IQ1_M", "IQ2_S", "IQ3_S", "Q2_K", "Q3_K", "Q4_1"):
         fmt = name if name == "mxfp8" else "gguf"
-        found = [RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS]
-        # The ternary types have no tile of their own: only the LoRA inside was timed.
-        assert any(found) is (on and not name.startswith("TQ")) and RT.rocm_tiles_on(0, name) is on
-    assert RT.rocm_tiles_on(0)
+        assert any(RT.rocm_expert_tile(0, fmt, rows, trans_b, name) for trans_b in (FORWARD, BACKWARD) for rows in ROWS)
+    for ggml_type in ops._RX9000_ADDEND:
+        assert not ops._rocm_adds_after(GPU, ggml_type, 32, BACKWARD)
+    card("gfx1100")
+    for ggml_type in ops._RX9000_ADDEND:
+        assert ops._rocm_adds_after(GPU, ggml_type, 32, BACKWARD)
 
 
-@pytest.mark.parametrize("arch,rocm", [("gfx1151", True), ("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
+def test_radeon_8060s_has_the_gguf_tiles_only(card):
+    card("gfx1151")
+    here = {(t, rows, d): ops._grouped_tile(GPU, t, rows, d) for t in GGML_BLOCK for rows in ROWS for d in (FORWARD, BACKWARD)}
+    assert all(MX._rocm_config(GPU, fmt, rows * 8, 8, d) == (None, False) for fmt in ("mxfp4", "nvfp4", "mxfp8") for rows in ROWS for d in (FORWARD, BACKWARD))
+    assert here[T.Q8_0, 24, FORWARD] and not here[T.Q8_0, 48, FORWARD] and here[T.Q8_0, 48, BACKWARD]
+    assert not any(ops._rocm_adds_after(GPU, t, rows, d) for t, rows, d in here)
+    card("gfx1201")
+    assert ops._rocm_adds_after(GPU, T.Q2_K, 8, FORWARD)
+    for (t, rows, d), tile in here.items():
+        other = ops._grouped_tile(GPU, t, rows, d)
+        if tile is None and other is not None:
+            assert (t, d) == (T.Q3_K, BACKWARD) and rows <= 16 or (t, d) in {(T.Q8_0, FORWARD), (T.Q2_0, FORWARD), (T.IQ4_XS, FORWARD)} and rows > 32
+            continue
+        if t == T.MXFP4:
+            assert tile[4] in (1, 3) and other[4] in (2, 4) and tile[4] == other[4] - 1
+            tile, other = tile[:4] + tile[5:], other[:4] + other[5:]
+        assert tile == other
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_two_radeon_chips_in_one_pc_keep_their_own_tiles(card, monkeypatch, compiled):
+    card("gfx1151")
+    archs = ("gfx1151", "gfx1201")
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: SimpleNamespace(gcnArchName = archs[index]))
+
+    def picks(x):
+        return x + 1, ops._grouped_tile(x.device, T.MXFP4, 48, FORWARD)[4], ops._grouped_tile(x.device, T.Q8_0, 48, FORWARD) is None
+
+    with FakeTensorMode(allow_non_fake_inputs = True):
+        rows = [torch.empty(2, device = f"cuda:{index}") for index in (0, 1)]
+    run = torch.compile(picks, backend = "eager", fullgraph = True) if compiled else picks
+    for index in (0, 1, 0, 1):
+        assert run(rows[index])[1:] == ((1, True), (2, False))[index]
+
+
+@pytest.mark.parametrize("arch,rocm", [("gfx1100", True), ("gfx1030", True), ("gfx942", True), ("", True), ("", False)])
 def test_other_cards_keep_the_general_rule(card, arch, rocm):
     card(arch, rocm)
     for trans_b in (FORWARD, BACKWARD):
@@ -74,7 +112,7 @@ def test_switch_brings_the_general_rule_back(card, monkeypatch, name, gguf_only)
     assert (MX._rocm_config(GPU, "mxfp4", 400, 8, FORWARD)[0] is None) is not gguf_only
 
 
-@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1200", True, ("nvfp4",)), ("gfx1151", True, False), ("", False, True)])
+@pytest.mark.parametrize("arch,rocm,on", [("gfx1201", True, True), ("gfx1200", True, True), ("gfx1151", True, False), ("", False, True)])
 def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch, arch, rocm, on):
     card(arch, rocm)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
@@ -87,8 +125,8 @@ def test_nvfp4_and_mxfp8_kernels_run_on_measured_radeon_cards(card, monkeypatch,
     monkeypatch.setattr(torch.cuda, "device", lambda index: contextlib.nullcontext())
     monkeypatch.setattr(MX, "_PACKED_AVAILABLE", {})
     for fmt in ("nvfp4", "mxfp8"):
-        assert MX.packed_grouped_mm_available(GPU, fmt) is (on if isinstance(on, bool) else fmt in on)
-    assert probed == (["nvfp4", "mxfp8"] if on is True else list(on or ()))
+        assert MX.packed_grouped_mm_available(GPU, fmt) is on
+    assert probed == (["nvfp4", "mxfp8"] if on else [])
 
 
 def test_table_is_well_formed():
@@ -148,17 +186,18 @@ def test_launch_takes_the_tile_and_its_unpacker(card, monkeypatch, ggml_type, tr
     assert call.get("N_FIRST", False) is bool(columns_first)
 
 
+@pytest.mark.parametrize("arch,words,single", [("gfx1201", 4, 2), ("gfx1151", 3, 1)])
 @pytest.mark.parametrize("trans_b", [FORWARD, BACKWARD])
-def test_mxfp4_blocks_are_read_as_words_only_when_aligned(card, monkeypatch, trans_b):
-    card("gfx1201")
-    assert ops._grouped_tile(GPU, T.MXFP4, 24, trans_b)[4] == 4
-    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 4
+def test_mxfp4_blocks_are_read_as_words_only_when_aligned(card, monkeypatch, trans_b, arch, words, single):
+    card(arch)
+    assert ops._grouped_tile(GPU, T.MXFP4, 24, trans_b)[4] == words
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == words
     monkeypatch.setattr(ops, "_words_aligned", lambda packed: False)
-    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == single
     monkeypatch.undo()
-    card("gfx1201")
+    card(arch)
     monkeypatch.setenv("UNSLOTH_GGUF_MXFP4_WORDS", "0")
-    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == 2
+    assert _gguf_launch(monkeypatch, T.MXFP4, 24, trans_b)[0]["IQ_GROUPS"] == single
 
 
 def test_tile_that_does_not_fit_gives_the_general_rule(card, monkeypatch):
@@ -302,8 +341,10 @@ def test_product_and_gradient_take_the_same_side(monkeypatch, ggml_type, rows):
     packed = random_packed(ggml_type, E * N, K, seed = 0, special = False).reshape(E, N, -1).cuda()
     counts = torch.full((E,), rows, dtype = torch.int32, device = "cuda")
     seen = {}
+    if not (RT._card(0) and ops._grouped_tile(torch.device("cuda", 0), ggml_type, rows, FORWARD)):
+        pytest.skip("no measured tile here")
     for on in (True, False):
-        monkeypatch.setattr(RT, "_CARD", {0: on})
+        monkeypatch.setattr(RT, "_CARD", {} if on else {0: False})
         x = torch.randn(E * rows, K, generator = torch.Generator().manual_seed(0)).to("cuda", torch.bfloat16).requires_grad_()
         launches.clear()
         y = ops.gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)

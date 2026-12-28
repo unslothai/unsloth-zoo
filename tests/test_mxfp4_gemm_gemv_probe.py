@@ -24,9 +24,9 @@ def test_probe_runs_the_decode_gemv(monkeypatch, corrupt):
         pytest.skip("Triton < 3.3: the version gate answers before the probe, so the GEMV check never runs")
     real, calls = mg._launch_gemv, []
 
-    def gemv(x, blocks, scales, counts, out, launcher):
+    def gemv(x, blocks, scales, counts, out, launcher, addend = None):
         calls.append(x.shape[0])
-        out = real(x, blocks, scales, counts, out, launcher)
+        out = real(x, blocks, scales, counts, out, launcher, addend)
         return out.neg_() if corrupt else out
 
     monkeypatch.setattr(mg, "_launch_gemv", gemv)

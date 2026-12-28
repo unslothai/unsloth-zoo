@@ -46,7 +46,7 @@ class _VocabOps(TorchDispatchMode):
         return out
 
 
-def _run(monkeypatch, quantile, coef):
+def _run(monkeypatch, quantile, coef, sample_weight = None):
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
@@ -72,12 +72,18 @@ def _run(monkeypatch, quantile, coef):
         get_high_entropy_mask = lambda ent, mask, q: torch.ones_like(mask, dtype = torch.bool),
         _metrics = {"train": {}, "eval": {}}, control = types.SimpleNamespace(should_evaluate = False),
     )
+    if sample_weight is not None:
+        args.use_adaptive_entropy = True
+        args.entropy_target, args.entropy_coef_delta = 3.0, 0.005
+        args.entropy_coef_min, args.entropy_coef_max = 0.0, 1.0
+        trainer.accelerator.reduce = lambda tensor, reduction: tensor
+        trainer._metrics["train"]["entropy_coef"] = []
     ids = IDS
     counter = _VocabOps()
     with counter:
         rr.grpo_accumulated_loss(
             trainer, ids, torch.ones_like(ids), 3, MASK, torch.ones(2), None, None,
-            loss_type = "grpo", num_items_in_batch = int(MASK.sum()),
+            loss_type = "grpo", num_items_in_batch = int(MASK.sum()), sample_weight = sample_weight,
         )
     with torch.no_grad():
         logits = model(IDS, logits_to_keep = 4).logits[:, :-1].float()
@@ -85,6 +91,15 @@ def _run(monkeypatch, quantile, coef):
         entropies = -(log_p.exp() * log_p).sum(-1)
     want = (entropies * MASK).sum() / MASK.sum()
     return trainer, want, counter.count
+
+
+def test_adaptive_controller_excludes_rows_without_changing_logged_entropy(monkeypatch):
+    trainer, want, _ = _run(monkeypatch, 1.0, 0.01, sample_weight = torch.tensor([0.0, 1.0]))
+    with torch.no_grad():
+        logits = trainer.model(IDS[1:]).logits[0, 1]
+        kept_entropy = torch.distributions.Categorical(logits = logits).entropy()
+    assert trainer._last_world_entropy == pytest.approx(kept_entropy.item())
+    torch.testing.assert_close(trainer._unsloth_grpo_entropy_mean, want)
 
 
 @pytest.mark.parametrize("quantile, coef", [(0.5, 0.0), (1.0, 0.1), (0.2, 0.05)])

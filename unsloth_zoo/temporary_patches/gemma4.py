@@ -3,6 +3,7 @@
 
 import ast
 import contextlib
+import functools
 import inspect
 import linecache
 import sys
@@ -767,6 +768,33 @@ def patch_Gemma4AudioAttention():
     Gemma4AudioAttention.forward = forward
 pass
 TEMPORARY_PATCHES.append(patch_Gemma4AudioAttention)
+
+
+def patch_Gemma4AudioModel_eager_mask():
+    """Older transformers 5.x: the audio attention reads True as "attend", but attn_implementation = "eager" hands it a
+    float mask, where 0 means "attend". The audio encoder then saw only what it should ignore."""
+    try:
+        from transformers.models.gemma4 import modeling_gemma4
+        attention = getattr(modeling_gemma4, "Gemma4AudioAttention", None)
+        original = getattr(getattr(modeling_gemma4, "Gemma4AudioModel", None), "_convert_4d_mask_to_blocked_5d", None)
+        # Newer versions pad the float mask with its blocking value.
+        if attention is None or original is None or "finfo" in original.__code__.co_names:
+            return
+    except Exception:
+        return
+    if getattr(original, "_unsloth_eager_mask", False):
+        return
+
+    @functools.wraps(original)
+    def _convert_4d_mask_to_blocked_5d(self, mask_4d):
+        if torch.is_floating_point(mask_4d):
+            mask_4d = mask_4d == 0
+        return original(self, mask_4d)
+
+    _convert_4d_mask_to_blocked_5d._unsloth_eager_mask = True
+    modeling_gemma4.Gemma4AudioModel._convert_4d_mask_to_blocked_5d = _convert_4d_mask_to_blocked_5d
+pass
+TEMPORARY_PATCHES.append(patch_Gemma4AudioModel_eager_mask)
 
 
 # Lets PeftModel.from_pretrained load adapters saved against Gemma4ClippableLinear's inner .linear.

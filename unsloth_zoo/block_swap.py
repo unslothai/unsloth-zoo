@@ -1787,8 +1787,6 @@ def _adapter_save_keeps_no_frozen_weight(model, state_dict, adapter_name):
     return (
         config.peft_type == PeftType.LORA
         and getattr(config, "bias", None) == "none"
-        and not getattr(config, "modules_to_save", None)
-        and getattr(config, "trainable_token_indices", None) is None
     )
 
 
@@ -1800,7 +1798,8 @@ def _wrap_adapter_state_dict(original):
         _ADAPTER_SAVE.left = left
         try:
             out = original(model, state_dict, adapter_name, *args, **kwargs)
-            if left and any(id(v) in left for v in out.values()):
+            # PEFT copies every entry when one is a DTensor: a copied placeholder is still empty.
+            if left and any(id(v) in left or (isinstance(v, torch.Tensor) and not v.numel()) for v in out.values()):
                 _ADAPTER_SAVE.left = None
                 return original(model, state_dict, adapter_name, *args, **kwargs)
             return out
@@ -5341,6 +5340,17 @@ def _param_kind(layer, name, p):
     return "dense"
 
 
+def _finish_loading(model, layer, before_spill = None):
+    """Run the before-spill hooks and finalize_packed on a layer: after a spill its weights are placeholders."""
+    for finish in (*(getattr(model, "_unsloth_before_spill", None) or {}).values(), before_spill):
+        if finish is not None:
+            finish(layer)
+    for module in tuple(layer.modules()):
+        finish = getattr(type(module), "finalize_packed", None)
+        if callable(finish):
+            finish(module)
+
+
 class _HostLoad:
 
     def __init__(self, n, placement, embeddings = False):
@@ -5358,6 +5368,8 @@ class _HostLoad:
         self.disk, self.disk_sizes = set(), []
         # None: not looked up yet; False: the checkpoint has no index.
         self.model_ref, self.ckpt_index = None, None
+        # Set by unsloth's loader: called with a layer about to go to disk.
+        self.before_spill = None
 
     def bind(self, model):
         if self.layers is not None:
@@ -5554,6 +5566,7 @@ class _HostLoad:
 
     def _spill_layer(self, i, layer):
         mod = _disk()
+        _finish_loading(self.model_ref() if self.model_ref is not None else None, layer, self.before_spill)
         with torch.no_grad():
             for p in layer.parameters():
                 if p.is_floating_point():

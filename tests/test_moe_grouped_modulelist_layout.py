@@ -10,6 +10,7 @@ from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
 from unsloth_zoo.temporary_patches import moe_ready_epoch
 
 import test_moe_grouped_modulelist_lora as L  # noqa: E402  (pytest puts tests/ on sys.path)
+from test_mxfp4_stacked_experts import _assert_rounded_once  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not (L.DEV == "cuda" and ML._grouped_mm_supported()),
@@ -90,6 +91,31 @@ def _assert_bitwise(new, ref):
         assert torch.equal(g[k], rg[k]), k
 
 
+def _one_kernel_for_view_and_copy(monkeypatch):
+    """torch's bf16 product may pick another kernel for a view (RTX 3090)."""
+    real = torch._grouped_mm
+
+    def product(x, w, offs = None, **kwargs):
+        out = real(x, w, offs = offs, **kwargs)
+        if w.is_contiguous():
+            return out
+        dy = torch.randn(out.shape, generator = torch.Generator().manual_seed(7)).to(out)
+        pairs = []
+        with torch.enable_grad():
+            for weight in (w, w.contiguous()):
+                rows = x.detach().clone().requires_grad_(True)
+                y = real(rows, weight.detach(), offs = offs, **kwargs)
+                pairs.append((y.detach(), torch.autograd.grad(y, rows, dy)[0]))
+        if all(torch.equal(a, b) for a, b in zip(*pairs)):
+            return out
+        for y, dx in pairs:
+            _assert_rounded_once(y, x, w, offs, or_as_mm = True)
+            _assert_rounded_once(dx, dy, w.transpose(1, 2), offs, or_as_mm = True)
+        return real(x, w.contiguous(), offs = offs, **kwargs)
+
+    monkeypatch.setattr(torch, "_grouped_mm", product)
+
+
 def _inputs(dt, routing, seed = 1):
     torch.manual_seed(seed)
     x = torch.randn(1, L.T, L.H, device = "cuda", dtype = dt)
@@ -129,6 +155,8 @@ def test_view_layout_bitwise_equals_copy_layout(lora, backend, dt, base, policy,
     views = []
     real_ok = ML._view_weight_ok
     monkeypatch.setattr(ML, "_view_weight_ok", lambda w: views.append(real_ok(w)) or views[-1])
+    if backend == "torch" and dt == torch.bfloat16:
+        _one_kernel_for_view_and_copy(monkeypatch)
     new = _step(blk, x, gout, ckpt = False)
     monkeypatch.setattr(ML, "_view_weight_ok", real_ok)
     if backend == "torch":
