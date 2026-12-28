@@ -1485,9 +1485,11 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
-            # GLM-4-0414 has no preceding end token. A role followed by its newline opens the turn.
-            if row[i] in glm_role_stops and i + 1 < len(row) and tokenizer.decode([row[i + 1]]).startswith("\n"):
-                continue
+            # GLM-4-0414 has no preceding end token. Only admit unanchored results between assistant turns.
+            if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
+                resume = next((j for j in range(i + 1, visible) if row[j] in forged_stop_ids), visible)
+                if row[resume : resume + len_A_must] == A_must:
+                    continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
             anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
             k = i - 1
