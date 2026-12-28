@@ -5649,7 +5649,8 @@ def collect_mlx_texts(target, item, *, dataset_text_field="text", is_vlm=False):
         dataset_text_field=dataset_text_field,
         is_vlm=is_vlm,
     )
-    return [text] if text else []
+    own = item.get("chat_template_kwargs") if isinstance(item, Mapping) else None
+    return [text + _mlx_chat_stops(target).end_of_text(text, own)] if text else []
 
 
 def _render_mlx_prompt_completion_texts(
@@ -5742,8 +5743,29 @@ def _apply_mlx_chat_template_dict(tokenizer, messages, _unsloth_state=None, /, *
     return value
 
 
-def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None):
-    labels = list(input_ids)
+_MLX_CHAT_STOPS = weakref.WeakKeyDictionary()
+
+
+def _mlx_chat_stops(tokenizer):
+    from unsloth_zoo.chat_stops import _ChatStops, _response_tokenizer, _tell_chat_stops, _trains_to_stop
+    key = str(getattr(tokenizer, "chat_template", None)), _trains_to_stop()
+    try:
+        known, stops = _MLX_CHAT_STOPS[tokenizer]
+        if known == key: return stops
+    except (KeyError, TypeError):
+        pass
+    stops = _ChatStops(
+        _response_tokenizer(tokenizer)[0],
+        lambda messages: tokenizer.apply_chat_template(messages, tokenize=False),
+    )
+    if stops.answer is not None: _tell_chat_stops(stops)
+    try: _MLX_CHAT_STOPS[tokenizer] = key, stops
+    except TypeError: pass
+    return stops
+
+
+def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None, stops=None):
+    labels = list(input_ids) if stops is None or not stops.harmony else stops.labels(input_ids)
     if completion_mask is not None:
         labels = [
             int(label) if int(mask) != 0 else -100
@@ -5858,6 +5880,11 @@ def _tokenize_mlx_conversational_prompt_completion(
         _validate_mlx_assistant_mask(
             input_ids, [0] * len(input_ids), source="conversational"
         )
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(completion_messages, template_kwargs)
+    if end is not None:
+        input_ids = [*input_ids, end[1]]
+        if assistant_mask is not None: assistant_mask = [*assistant_mask, 1]
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
         prompt_ids,
@@ -5865,6 +5892,7 @@ def _tokenize_mlx_conversational_prompt_completion(
         append_eos=False,
         completion_only_loss=completion_only_loss,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
 
 
@@ -5956,6 +5984,7 @@ def _mask_mlx_prompt_completion_labels(
     append_eos=True,
     completion_only_loss=None,
     assistant_mask=None,
+    stops=None,
 ):
     if input_ids[:len(prompt_ids)] != prompt_ids:
         warnings.warn(
@@ -5977,6 +6006,7 @@ def _mask_mlx_prompt_completion_labels(
         input_ids,
         completion_mask=completion_mask,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
     return input_ids, labels
 
@@ -6055,8 +6085,12 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         _validate_mlx_assistant_mask(input_ids, assistant_mask, source="text")
     else:
         _validate_mlx_assistant_mask(input_ids, [0] * len(input_ids), source="text")
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(messages, template_kwargs)
+    if end is not None:
+        input_ids, assistant_mask = [*input_ids, end[1]], assistant_mask and [*assistant_mask, 1]
     labels = (
-        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask)
+        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask, stops=stops)
         if assistant_mask is not None else None
     )
     return input_ids, labels

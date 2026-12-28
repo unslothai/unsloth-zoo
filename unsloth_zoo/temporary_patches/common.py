@@ -219,7 +219,7 @@ def _adds_onto_a_product(node):
     if inductor_config.max_autotune or inductor_config.max_autotune_gemm or inductor_config.triton.native_matmul:
         return False
     aten, first = torch.ops.aten, node.args[0]
-    if getattr(first, "target", None) not in (aten.addmm.default, aten.mm.default):
+    if getattr(first, "target", None) not in (aten.addmm.default, aten.addmm_.default, aten.mm.default):
         return False
     from torch._inductor.fx_utils import get_node_storage
     storage = get_node_storage(first)

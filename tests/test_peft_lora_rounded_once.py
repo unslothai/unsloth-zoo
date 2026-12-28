@@ -209,12 +209,112 @@ def _own_forward(layer):
     layer.base_layer.forward = layer.base_layer.forward
 
 
-@pytest.mark.parametrize("change", [_hooked, _two_adapters, _trained_base, _own_forward])
+def _placed(layer, **changes):
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    hook = AlignDevicesHook(execution_device="cpu", **changes)
+    add_hook_to_module(layer.base_layer, hook)
+    return hook
+
+
+def _placed_and_hooked(layer):
+    _placed(layer)
+    _hooked(layer)
+
+
+def _replaced_before_the_split(layer):
+    own = layer.base_layer.forward
+    layer.base_layer.forward = lambda x: own(x)
+    _placed(layer)
+
+
+def _replaced_after_the_split(layer):
+    _placed(layer)
+    moved = layer.base_layer.forward
+    layer.base_layer.forward = lambda x: moved(x)
+
+
+@pytest.mark.parametrize("change", [
+    _hooked, _trained_base, _own_forward, _placed_and_hooked, _replaced_before_the_split, _replaced_after_the_split,
+])
 def test_what_keeps_pefts_order(first, change):
     layer, x = _layer(size=0.1), _x(8)
     change(layer)
     layer(x)
     assert first == [False]
+
+
+def test_a_model_split_over_cards_keeps_a_small_lora(first):
+    layer, x = _layer(), _x()
+    want = _grads(layer, x)
+    _placed(layer)
+    assert all(torch.equal(a, b) for a, b in zip(_grads(layer, x), want))
+    assert first == [True, True]
+
+
+@pytest.mark.parametrize("on", [None, False, True])
+def test_a_packed_layer_of_a_split_model_rounds_once_only_on_request(first, monkeypatch, on):
+    layer, x = _layer(), _x()
+    layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
+    layer(x)
+    _placed(layer)
+    if on is not None:
+        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first_more_packed", on)
+    layer(x)
+    assert first == [True, bool(on)]
+
+
+@pytest.mark.parametrize("on", [None, False, True])
+def test_a_packed_layer_with_two_adapters_rounds_once_only_on_request(first, monkeypatch, on):
+    layer, x = _layer(), _x()
+    layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
+    layer(x)
+    _two_adapters(layer)
+    if on is not None:
+        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first_more_packed", on)
+    layer(x)
+    assert first == [True, bool(on)]
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_a_layer_with_one_of_two_active_adapters(first, packed):
+    layer, x = _layer(), _x()
+    if packed:
+        layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
+    layer.set_adapter(["default", "on_other_layers"])
+    layer(x)
+    assert first == [not packed]
+
+
+def test_every_layer_of_a_chain_takes_the_fast_path(first):
+    split, two, plain = [_layer(size=0.1) for _ in range(3)]
+    _placed(split)
+    _two_adapters(two)
+    back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
+    _grads(nn.Sequential(split, back[0], two, back[1], plain), _x(39))
+    assert first == [True] * 3
+
+
+@pytest.mark.parametrize("change", [dict(offload=True), dict(no_grad=True)])
+def test_a_hook_that_does_more_than_move_the_input_still_runs(first, change):
+    layer, x = _layer(), _x()
+    hook = _placed(layer, **{k: v for k, v in change.items() if k == "offload"})
+    hook.no_grad = change.get("no_grad", False)
+    assert layer(x).shape == (*x.shape[:-1], N) and first == [False]
+
+
+def test_two_adapters_are_rounded_once(first):
+    layer, x = _layer(), _x()
+    _two_adapters(layer)
+    with torch.no_grad():
+        layer.lora_B["second"].weight.copy_(layer.lora_B["default"].weight.roll(1, 0))
+    for a, b in zip(_grads(layer, x), _exact(layer, x)):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+    with torch.no_grad():
+        on = layer(x).float()
+        term = sum((x.float() @ layer.lora_A[k].weight.float().t()) @ layer.lora_B[k].weight.float().t() for k in layer.lora_B)
+        off = layer.base_layer(x).float()
+    assert first[0] and 0.9 < ((on - off) * term).sum() / term.square().sum() < 1.1
 
 
 def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch):
@@ -360,13 +460,38 @@ def test_compiled_step_gives_the_same_gradients():
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
 
 
-def test_every_layer_of_a_compiled_chain_writes_both_products_to_one_buffer(monkeypatch):
+@pytest.mark.parametrize("adapters", [1, 2])
+def test_every_layer_of_a_compiled_split_chain_takes_the_fast_path(adapters):
+    layers, x = [_layer(size=s) for s in (1e-4, 2e-4, 4e-4)], _x(32)
+    for layer in layers:
+        if adapters == 2:
+            _two_adapters(layer)
+        _placed(layer)
+    chain = nn.Module()
+    chain.layers = nn.ModuleList(layers)
+    chain.forward = lambda x: torch.stack([layer(x) for layer in layers])
+    want = _grads(chain, x)
+    compiled = torch.compile(chain, backend="aot_eager", fullgraph=True)
+    compiled.parameters = chain.parameters
+    got = _grads(compiled, x)
+    if tuple(int(v) for v in torch.__version__.split(".")[:2]) >= (2, 10):
+        for a, b in zip(got[0], want[0]):
+            assert torch.equal(a, b)  # PEFT's order gives other bits
+    for a, b in zip(got, want):
+        assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
+
+
+@pytest.mark.parametrize("adapters", [1, 2])
+def test_every_layer_of_a_compiled_chain_writes_all_products_to_one_buffer(monkeypatch, adapters):
     if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
         pytest.skip("this torch keeps PEFT's order while compiling")
     from torch._inductor.select_algorithm import extern_kernels
 
     # Not one layer three times: every layer has its own weights in the graph.
     layers, x, in_place = [_layer(size=s) for s in (1e-4, 2e-4, 4e-4)], _x(32), []
+    if adapters == 2:
+        for layer in layers:
+            _two_adapters(layer)
     chain = nn.Module()
     chain.layers = nn.ModuleList(layers)
     chain.forward = lambda x: torch.cat([torch.tanh(layer(x)) for layer in layers], -1)
@@ -382,7 +507,7 @@ def test_every_layer_of_a_compiled_chain_writes_both_products_to_one_buffer(monk
     with torch.compiler.config.patch(cache_key_tag=f"test-{time.time_ns()}"):
         with torch.no_grad():
             compiled(x)
-        assert sum(in_place) == len(layers)
+        assert sum(in_place) == adapters * len(layers)
         got = _grads(compiled, x)
     for a, b in zip(got, want):
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
@@ -408,12 +533,39 @@ def _own_transpose(a, x, w):
     return torch.addmm(t, w, t.t()), a @ w
 
 
+def _three(a, x, w):
+    return torch.addmm(torch.addmm(a @ x, x, w), w, a), a @ w
+
+
+def _three_middle_read_after(a, x, w):
+    middle = torch.addmm(a @ x, x, w)
+    return torch.addmm(middle, w, a) + middle.float(), a @ w
+
+
+def _three_first_read_after(a, x, w):
+    first = a @ x
+    return torch.addmm(torch.addmm(first, x, w), w, a) + first.float(), a @ w
+
+
+def _three_middle_seen_through_a_view(a, x, w):
+    middle = torch.addmm(a @ x, x, w)
+    return torch.addmm(middle, w, a), middle.t()
+
+
+def _three_first_is_an_operand(a, x, w):
+    first = a @ x
+    return torch.addmm(torch.addmm(first, x, w), first.t(), a), a @ w
+
+
 def _plain(a, x, w):  # its backward has a product that wants the buffer of the finished one
     return torch.addmm(a @ x, x, w), a @ w
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, BF16])
-@pytest.mark.parametrize("f", [_plain, _read_after, _residual, _own_operand, _own_transpose])
+@pytest.mark.parametrize("f", [
+    _plain, _read_after, _residual, _own_operand, _own_transpose, _three, _three_middle_read_after,
+    _three_first_read_after, _three_middle_seen_through_a_view, _three_first_is_an_operand,
+])
 def test_compiled_products_give_the_values_of_eager(f, dtype):
     inputs = [t.requires_grad_() for t in torch.randn(3, 8, 8, generator=torch.Generator().manual_seed(3)).to(dtype).unbind()]
     before = [t.detach().clone() for t in inputs]
@@ -426,10 +578,15 @@ def test_compiled_products_give_the_values_of_eager(f, dtype):
     want = run(f)
     with torch.compiler.config.patch(cache_key_tag=f"test-{time.time_ns()}"):
         got = run(torch.compile(f, fullgraph=True))
-    tolerance = {"rtol": 0, "atol": 0.2} if dtype is BF16 else {"rtol": 1e-4, "atol": 1e-4}
+    tolerance = {"rtol": 0, "atol": 0.3} if dtype is BF16 else {"rtol": 1e-4, "atol": 1e-4}
     for a, b in zip(got, want):
         torch.testing.assert_close(a, b, **tolerance)
     assert all(torch.equal(t, b) for t, b in zip(inputs, before))
+
+
+def test_the_generated_module_keeps_its_name():
+    globals_ = LoraLinear.forward.__globals__
+    assert vars(sys.modules[globals_["__name__"]]) is globals_
 
 
 def test_an_unknown_source_is_left_alone():

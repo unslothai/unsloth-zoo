@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import shutil
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -1491,3 +1492,27 @@ def test_several_longer_tables_in_one_file_and_a_write_that_fails(tmp_path, monk
     monkeypatch.setattr(S, "_with_live_vocab_rows", full_disk)
     with pytest.raises(RuntimeError, match = "No space left"): merge()
     assert os.listdir(folder) == ["model.safetensors"] and (folder / "model.safetensors").read_bytes() == path.read_bytes()
+
+
+@pytest.mark.parametrize("new", [0, 11])
+def test_a_trained_table_that_is_a_view_of_a_larger_buffer_goes_into_its_slot(tmp_path, monkeypatch, new):
+    # FSDP2 gathers a table with an uneven number of rows into a buffer with spare rows.
+    from collections import defaultdict
+    from safetensors.torch import load_file, save_file
+    from unsloth_zoo import saving_utils as S
+
+    base = {"model.embed_tokens.weight": torch.randn(64, 8), "lm_head.weight": torch.randn(64, 8), "model.z": torch.randn(3)}
+    save_file(base, str(tmp_path / "base.safetensors"), metadata = {"format": "pt"})
+    folder = tmp_path / "out"
+    folder.mkdir()
+    tables = {name: torch.randn(64 + new + 1, 8)[:-1] for name in ("model.embed_tokens", "lm_head")}
+    assert all(t.untyped_storage().nbytes() > t.nbytes for t in tables.values())
+    lora = defaultdict(lambda: None)
+    lora.update({name: S.LoraStats(SimpleNamespace(weight = table), None, None, 0) for name, table in tables.items()})
+    monkeypatch.setattr(S, "_stream_rewrite_resized_shard", lambda *a, **k: pytest.fail("a second file was written"))
+    S._merge_and_overwrite_lora(
+        save_directory = str(folder), filename = "model.safetensors", lora_weights = lora, output_dtype = torch.float32,
+        model_class_name = "LlamaForCausalLM", source_path = str(tmp_path / "base.safetensors"))
+    saved = load_file(str(folder / "model.safetensors"))
+    assert all(torch.equal(saved[f"{name}.weight"], table) for name, table in tables.items())
+    assert torch.equal(saved["model.z"], base["model.z"])

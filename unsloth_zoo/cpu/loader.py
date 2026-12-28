@@ -34,6 +34,7 @@ from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
+from .without_bitsandbytes import stand_in_replaces_package, use_16bit_without_package
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
 from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
@@ -1550,6 +1551,17 @@ class FastCPUModel:
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
                 use_4bit, skipped_4bit = False, f"prequantized_{quant_method}"
+        if use_4bit and not user_quantization and stand_in_replaces_package() and cpu_bnb_4bit_supported():
+            use_16bit, size, available = use_16bit_without_package(
+                model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
+                lambda repo: pinned(repo, asked_revision), architecture_skip_modules = architecture_skip_modules,
+                **{k: v for k, v in dict(probe_kwargs, config = kwargs.get("config")).items() if v is not None})
+            if use_16bit:
+                sizes = "" if size is None else \
+                    f": they fit in RAM ({size / 1024 ** 3:.2f} GB of {available / 1024 ** 3:.1f} GB free)"
+                _print(f"load_in_4bit = True without bitsandbytes, loading 16-bit weights instead{sizes}. "
+                       "Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit (NF4) weights.")
+                use_4bit, skipped_4bit = False, "fits_in_ram"
         if dtype == torch.bfloat16 and not cpu_bf16_supported():
             # Full finetuning stays in bf16 unless bf16 crashes: float32 would double its weights and AdamW states.
             if cpu_bf16_crashes():
