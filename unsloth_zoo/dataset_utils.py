@@ -20,6 +20,7 @@ import os
 from bisect import bisect_left as _bisect_left
 from types import SimpleNamespace as _SimpleNamespace
 import torch
+from .chat_stops import _ChatStops, _added_tokens, _response_tokenizer, _tell_chat_stops
 
 def _iterable_batch_size(dataset, default = 1000):
     """A fresh streaming dataset's _ex_iterable has no batch_size; the default matches datasets' own map default."""
@@ -186,30 +187,6 @@ import threading as _threading
 _validating_parts = _threading.local()
 # Shortened response marker -> the full one, per chat template.
 _SHORTENED_MARKERS = {}
-
-
-def _added_tokens(tokenizer):
-    try:
-        return getattr(tokenizer, "added_tokens_decoder", None) or {}
-    except NotImplementedError:
-        return {}
-
-
-def _response_tokenizer(processor):
-    inner = getattr(processor, "tokenizer", processor)
-    # The Mistral wrapper owns apply_chat_template. Its inner engine does not.
-    tok = processor if hasattr(inner, "instruct_tokenizer") else inner
-    instruct = getattr(getattr(tok, "tokenizer", None), "instruct_tokenizer", None)
-    if instruct is None:
-        return tok, {}
-    if hasattr(tok, "all_special_tokens"):
-        return tok, dict(zip(tok.all_special_tokens, tok.all_special_ids))
-    vocab = instruct.tokenizer
-    ids = getattr(vocab, "special_ids", None)
-    if ids is None:
-        ids = getattr(vocab, "_control_tokens", None) or tok._all_special_ids()
-    return tok, {vocab.id_to_piece(i): i for i in ids}
-
 
 def get_chat_template_parts(tokenizer, *, _contextual = None):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat template."""
@@ -1397,6 +1374,14 @@ def train_on_responses_only(
     if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
         harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
 
+    # GLM: the start of the next message ends an earlier answer.
+    next_starts = ()
+    if not getattr(_validating_parts, "on", False):
+        _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        if getattr(_render_tok, "chat_template", None) is not None:
+            _stops = _ChatStops(tokenizer, lambda messages: _render_tok.apply_chat_template(messages, tokenize = False))
+            if _stops.answer is not None: next_starts = {_stops.answer[1], _stops.call[1]} - {eos_token_id}
+
     # Gemma 4 and FunctionGemma put tool results inside the model's turn; a response span must not train on them.
     tool_result_ids = [
         (token_ids[opener], token_ids[closer], token_ids.get(turn))
@@ -2021,6 +2006,8 @@ def train_on_responses_only(
                     k = turn.index(harmony_final[0]) + 1 if harmony_final[0] in turn else 0
                     if turn[max(k - len(harmony_final), 0) : k] == harmony_final[::-1]:
                         labels[user_j - 1] = token_ids["<|return|>"]
+                elif next_starts and user_j < n and input_ids[user_j] in next_starts:
+                    labels[user_j] = (old_labels if use_old_labels else source_ids)[user_j]
 
             # An opener directly after a result's closer is the tool's next result, so it is masked as well.
             for opener, closer, turn in tool_result_ids:
@@ -4116,6 +4103,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
+    from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -4276,9 +4264,14 @@ def sft_prepare_dataset(
             except Exception:
                 pass
 
+        text_stops = _ChatStops(tokenizer, None if do_messages or do_prompt_completion or not chat_template else
+            lambda messages: processing_class.apply_chat_template(messages, tokenize = False), _model)
+        if text_stops.end_of_text(test_text): _tell_chat_stops(text_stops)
+
         def _with_eos(text):
             if not _text_eos or not isinstance(text, str) or text.rstrip().endswith(_text_ends):
                 return text
+            if text_stops.answer is not None and (end := text_stops.end_of_text(text)): return text + end
             if _auto_eos and not _starts_with_bos(text, bos_token):
                 return text
             return text + _text_eos
@@ -4385,6 +4378,20 @@ def sft_prepare_dataset(
                     ]
                 return messages
 
+            stops = _ChatStops(tokenizer, lambda messages: processing_class.apply_chat_template(
+                _clean_messages(messages), tokenize = False, **_shared_template_kwargs,
+            ), _model)
+            # A label can differ from its input only in a "labels" column, which masks still apply to.
+            if not (assistant_only_loss or do_prompt_completion) or trl_collator_ignores_labels(): stops.harmony = None
+            _stop_masks = "assistant_masks" if trl_collator_applies_masks() else None
+
+            def _end_answer(messages, input_ids, masks, own = None):
+                end = stops.end(messages, own)
+                if end is not None:
+                    input_ids = list(input_ids) + [end[1]]
+                    if masks is not None: masks = list(masks) + [1]
+                return input_ids, masks
+
         if do_prompt_completion:
             _eos_token = getattr(tokenizer, 'eos_token', None)
 
@@ -4408,6 +4415,7 @@ def sft_prepare_dataset(
                         result["assistant_masks"] = [int(x != -100) for x in labels]
                     else:
                         result["assistant_masks"] = list(pc_masks)
+                if _is_conv and stops.harmony: result["labels"] = stops.labels(pc_ids, result.get(_stop_masks))
                 # unsloth's sft_trainer_prepare_dataset requires this exact guard line: keep it verbatim.
                 if pc_has_limit:
                     if do_truncation and max_seq_length > 0:
@@ -4446,6 +4454,7 @@ def sft_prepare_dataset(
                     pc_ids = pc_processed["input_ids"]
                     if assistant_only_loss and not marker_masks:
                         pc_masks = pc_processed["assistant_masks"]
+                    pc_ids, pc_masks = _end_answer(completion, pc_ids, pc_masks, example.get("chat_template_kwargs"))
                 else:
                     _completion = _pc_completion(example)
                     prompt_ids = _tokenize_one_bos(
@@ -4490,6 +4499,8 @@ def sft_prepare_dataset(
                         pc_ids = pc_processed["input_ids"]
                         pc_masks = pc_processed["assistant_masks"] if assistant_only_loss and not marker_masks \
                             else [None] * len(batch_rows)
+                        if stops.answer is not None:
+                            pc_ids, pc_masks = zip(*map(_end_answer, batch_pcs, pc_ids, pc_masks))
                     else:
                         prompt_ids = _tokenize_one_bos(
                             tokenizer, [rows[i]["prompt"] for i in batch_rows], bos_token, add_special_tokens,
@@ -4522,6 +4533,7 @@ def sft_prepare_dataset(
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
             # Prompt-history assistant turns are no target while completion_mask applies.
+            if _is_conv: _tell_chat_stops(stops, dataset)
             pc_completion_only = getattr(self, "completion_only_loss", None)
             if pc_completion_only is None:
                 pc_completion_only = getattr(args, "completion_only_loss", None)
@@ -4542,6 +4554,7 @@ def sft_prepare_dataset(
                         result["assistant_masks"] = [int(x != -100) for x in labels]
                     else:
                         result["assistant_masks"] = list(masks)
+                if stops.harmony: result["labels"] = stops.labels(input_ids, result.get(_stop_masks))
                 if truncate_messages:
                     result = {k: v[message_cut] for k, v in result.items()}
                 if _needs_token_type_ids:
@@ -4565,13 +4578,13 @@ def sft_prepare_dataset(
                 if input_ids and isinstance(input_ids[0], list):
                     input_ids = input_ids[0]
                 masks = labels = None
-                if assistant_only_loss:
-                    if marker_masks:
-                        labels = response_labels({"input_ids": [list(input_ids)]})["labels"][0]
-                    else:
-                        masks = processed["assistant_masks"]
-                        if masks and isinstance(masks[0], list):
-                            masks = masks[0]
+                if assistant_only_loss and not marker_masks:
+                    masks = processed["assistant_masks"]
+                    if masks and isinstance(masks[0], list):
+                        masks = masks[0]
+                input_ids, masks = _end_answer(messages, input_ids, masks, example.get("chat_template_kwargs"))
+                if assistant_only_loss and marker_masks:
+                    labels = response_labels({"input_ids": [list(input_ids)]})["labels"][0]
                 return _messages_result(input_ids, masks, labels)
 
             def _tokenize_messages_rows(rows):
@@ -4595,6 +4608,9 @@ def sft_prepare_dataset(
                     masks = processed["assistant_masks"] if assistant_only_loss and not marker_masks \
                         else [None] * len(batch_rows)
                     _check_batch_lengths(batch_rows, input_ids, masks)
+                    if stops.answer is not None:
+                        input_ids, masks = zip(*map(_end_answer, batch_messages, input_ids, masks))
+                        input_ids = list(input_ids)
                     labels = [None] * len(batch_rows)
                     if assistant_only_loss and marker_masks:
                         labels = response_labels({"input_ids": input_ids})["labels"]
@@ -4615,6 +4631,7 @@ def sft_prepare_dataset(
                         batched=_batch_map,
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
+            _tell_chat_stops(stops, dataset)
             if assistant_only_loss:
                 dataset = _drop_rows_without_target(dataset, ["assistant_masks"])
         else:
@@ -4632,10 +4649,11 @@ def sft_prepare_dataset(
         pass
     pass
 
-    # Imported here: this function's source is copied into the compiled trainer module.
-    from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
     column_names = set(next(iter(dataset), {}).keys())
-    if "labels" not in column_names and not trl_collator_applies_masks():
+    # Labels made above still need the masks; those of the caller do not.
+    own_labels = "labels" in column_names and "labels" not in used_column_names
+    if own_labels: used_column_names.append("labels")
+    if ("labels" not in column_names or own_labels) and not trl_collator_applies_masks():
         completion_only_loss = getattr(self, "completion_only_loss", None)
         if completion_only_loss is None:
             completion_only_loss = getattr(args, "completion_only_loss", None)
@@ -4645,6 +4663,7 @@ def sft_prepare_dataset(
         if not completion_only_loss and "completion_mask" in mask_columns:
             mask_columns.remove("completion_mask")
         if mask_columns:
+            label_source = "labels" if own_labels else "input_ids"
             def _labels_row(input_ids, masks):
                 # Unrolled for one or two masks: all(m) builds a list per token.
                 if len(masks) == 1:
@@ -4653,11 +4672,11 @@ def sft_prepare_dataset(
                     return [t if a and b else -100 for t, a, b in zip(input_ids, masks[0], masks[1])]
                 return [t if all(m) else -100 for t, *m in zip(input_ids, *masks)]
             def _build_labels(example):
-                return {"labels": _labels_row(example["input_ids"], [example[x] for x in mask_columns])}
+                return {"labels": _labels_row(example[label_source], [example[x] for x in mask_columns])}
             def _build_labels_batched(batch):
                 return {"labels": [
                     _labels_row(input_ids, masks)
-                    for input_ids, *masks in zip(batch["input_ids"], *(batch[x] for x in mask_columns))
+                    for input_ids, *masks in zip(batch[label_source], *(batch[x] for x in mask_columns))
                 ]}
             label_kwargs = {}
             if _batched_columns(dataset):
@@ -4683,7 +4702,7 @@ def sft_prepare_dataset(
             )
             if not keep_masks:
                 used_column_names = [x for x in used_column_names if x not in mask_columns]
-            used_column_names = used_column_names + ["labels"]
+            if not own_labels: used_column_names = used_column_names + ["labels"]
     pass
     if packing:
         try:

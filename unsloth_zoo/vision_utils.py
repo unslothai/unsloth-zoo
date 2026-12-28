@@ -1636,6 +1636,7 @@ try:
     LANCZOS = Image.Resampling.LANCZOS
 except ImportError:
     LANCZOS = None  # no pillow: resize is never reached, every image path needs PIL first
+from .dataset_utils import _ChatStops, _response_tokenizer, _tell_chat_stops
 from .dataset_utils import train_on_responses_only as _train_on_responses_only
 
 
@@ -2083,7 +2084,7 @@ class UnslothVisionDataCollator:
         "resize_dimension", "snap_to_patch_size",
         "completion_only_loss", "pad_to_multiple_of", "size_func",
         "_seen_supervised", "_warned_unsupervised", "audio_call_kwarg",
-        "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images",
+        "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images", "_chat_stops",
     )
 
     def __init__(
@@ -2243,6 +2244,10 @@ class UnslothVisionDataCollator:
             processor, model, "image" if has_images else "audio",
         )
         self.split_generation_prompt = _generation_prompt_fuses_answer(processor, self.chat_template_kwargs)
+        self._chat_stops = _ChatStops(
+            _response_tokenizer(processor)[0], lambda messages: self._apply_chat_template(messages, tokenize = False), model,
+        )
+        _tell_chat_stops(self._chat_stops)
         return
 
     def _get_padding_token_ids_on_device(self, device):
@@ -2259,10 +2264,15 @@ class UnslothVisionDataCollator:
             import json
             tools = json.loads(tools) if tools.strip() else None
         tool_kwargs = {"tools": tools} if tools else {}  # never tools = []: some templates render an empty tool block
-        return self.processor.apply_chat_template(
-            messages,
-            **{**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs},
-        )
+        merged = {**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs}
+        text = self.processor.apply_chat_template(messages, **merged)
+        # getattr: subclasses may skip __init__.
+        stops = getattr(self, "_chat_stops", None)
+        if stops is not None and isinstance(text, str):
+            # The collator's own template is the one the stops were found with.
+            end = stops.end(messages, {**merged, "chat_template": (row_kwargs or {}).get("chat_template")})
+            if end is not None: text += end[0]
+        return text
 
     def __call__(self, examples):
         batch = self._collate(examples)
