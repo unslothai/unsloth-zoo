@@ -107,12 +107,13 @@ def _parts(n, width):
     return max(1, (n + rows - 1) // rows)
 
 
-def _router_dots(a, d):
-    if a.numel() <= _CHUNK_ELEMENTS:
-        return (a.float() * d.float()).sum(-1)
-    parts = _parts(*a.shape)
-    chunks = zip(a.tensor_split(parts), d.tensor_split(parts))
-    return torch.cat([(x.float() * y.float()).sum(-1) for x, y in chunks])
+def _router_dots(gu, d):
+    # The activation is built per chunk too, so no full [M, I] temporary is live.
+    if d.numel() <= _CHUNK_ELEMENTS:
+        return (_swiglu(gu).float() * d.float()).sum(-1)
+    parts = _parts(*d.shape)
+    chunks = zip(gu.tensor_split(parts), d.tensor_split(parts))
+    return torch.cat([(_swiglu(x).float() * y.float()).sum(-1) for x, y in chunks])
 
 
 def _combine_input_grad(d_x, order, T, k):
@@ -142,8 +143,8 @@ def _backward(grad, hidden, index, weights, gate_up, down, transposed):
         FROZEN_EXPERTS_STATS["gate_up_recomputed"] += 1
     kept = None
     d = pe._own_grouped_impl(_scaled_rows(grad, order, w, k), down, counts, not transposed[1])
-    # Release the activation before allocating the two halves of the gate/up gradient.
-    d_w = (_router_dots(_swiglu(gu), d) / w.float()).to(weights.dtype)
+    # No full activation: the router dots build it per chunk, before the gate/up gradient.
+    d_w = (_router_dots(gu, d) / w.float()).to(weights.dtype)
     d_gu = _swiglu(gu, d)
     del d, gu
     d_x = pe._own_grouped_impl(d_gu, gate_up, counts, not transposed[0])

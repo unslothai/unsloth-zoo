@@ -196,6 +196,31 @@ def test_frozen_backward_bounds_routed_temporaries(host, monkeypatch, dtype, wei
         torch.testing.assert_close(got, want, atol = 0, rtol = 0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_router_dot_activation_is_built_in_chunks(host, monkeypatch, dtype):
+    layers, x = _model(1, dtype)
+    x = x[:11]
+    index = torch.arange(len(x) * K).view(-1, K) % E
+    weights = torch.linspace(-0.5, 0.5, index.numel()).view_as(index)
+    args = (x.flip(0), x, index, weights, layers[0].gate_up_proj, layers[0].down_proj, (True, True))
+    with torch.no_grad():
+        expected = FE._backward(*args)
+
+    swiglu, rows = FE._swiglu, []
+    def traced(gate_up, grad = None):
+        if grad is None:
+            rows.append(gate_up.shape[0])
+        return swiglu(gate_up, grad)
+
+    monkeypatch.setattr(FE, "_swiglu", traced)
+    monkeypatch.setattr(FE, "_CHUNK_ELEMENTS", 5 * I, raising = False)
+    with torch.no_grad():
+        actual = FE._backward(*args)
+    assert sum(rows) == index.numel() and max(rows) * I <= 5 * I
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, atol = 0, rtol = 0)
+
+
 def test_a_replay_takes_the_kept_output(host):
     layers, x = _model()
     KO.step_begin(1)
