@@ -38,7 +38,6 @@ def _a100_route(N, K, M):
 
 
 def _one_launch_route(N, K, M):
-    """Faster than bitsandbytes at 1 to 32 rows on every card timed, except the rows _rtx_40_route and _l4_route skip."""
     return _ONE_LAUNCH if M <= 32 and _base_linear() else None
 
 
@@ -55,7 +54,6 @@ def _l4_route(N, K, M):
 def _card_route(name, arch):
     if name in _CARD_ROUTES:
         return _CARD_ROUTES[name]
-    # Other professional cards of these chips are not measured.
     if name == "Tesla T4" or name.startswith("NVIDIA GeForce RTX 50"):
         return _one_launch_route
     return _GEFORCE_RTX_ROUTES.get(arch) if name.startswith("NVIDIA GeForce RTX") else None
