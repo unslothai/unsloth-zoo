@@ -16,11 +16,13 @@ __all__ = [
     "require_model_marker",
     "EMPTY_LOGITS",
     "unsloth_fused_lm_head_loss",
+    "nested_causal_lm_loss",
 ]
 
 import ast
 import builtins
 import dis
+import functools
 import hashlib
 import importlib.abc
 import importlib.util
@@ -201,6 +203,89 @@ def _can_fuse_loss(loss_function):
 
 def _decoder_only(cls):
     return not getattr(getattr(cls, "config_class", None), "is_encoder_decoder", False)
+
+
+def _nested_causal_lm(cls, source) -> bool:
+    """A forward that runs `self.language_model`, a causal LM with its own head, and takes the loss from its logits."""
+    try:
+        fn = ast.parse(textwrap.dedent(source)).body[0]
+    except (SyntaxError, IndexError):
+        return False
+    calls = [n for n in ast.walk(fn) if isinstance(n, ast.Call) and ast.unparse(n.func) == "self.language_model"]
+    if (
+        "labels" not in {a.arg for a in (*fn.args.args, *fn.args.kwonlyargs)}
+        or len(calls) != 1
+        or any(k.arg == "labels" for k in calls[0].keywords)
+        or all(k.arg is not None for k in calls[0].keywords)
+        # Qwen 2 Audio in Transformers 4 stretches the labels itself.
+        or any(isinstance(n, ast.Name) and n.id == "labels" and isinstance(n.ctx, ast.Store) for n in ast.walk(fn))
+    ):
+        return False
+    built = {}
+    for klass in reversed(cls.__mro__):
+        try:
+            init = ast.parse(textwrap.dedent(inspect.getsource(klass.__dict__["__init__"])))
+        except (KeyError, OSError, TypeError, SyntaxError):
+            continue
+        for node in ast.walk(init):
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+                built.update({ast.unparse(t): ast.unparse(node.value.func) for t in node.targets})
+    return "self.lm_head" not in built and "ForCausalLM" in built.get("self.language_model", "")
+
+
+def nested_causal_lm_loss(mask_padding = False):
+    """Gives the labels to the nested causal LM, whose fused loss needs no full logits. mask_padding: Llama 4 in
+    Transformers 4 leaves out targets with attention_mask 0."""
+
+    def decorate(forward):
+
+        @functools.wraps(forward)
+        def wrapped(self, *args, **kwargs):
+            labels = kwargs.get("labels")
+            if labels is None:
+                return forward(self, *args, **kwargs)
+            unlabelled = {**kwargs, "labels": None}
+            if os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1":
+                return forward(self, *args, **unlabelled)
+            inner = self.language_model
+            if (
+                os.environ.get("UNSLOTH_RETURN_LOGITS", "0") != "0"
+                or not _fuses_model(self)
+                or not _can_fuse_loss(getattr(self, "loss_function", None))
+                or kwargs.get("return_dict", None) is False
+                or kwargs.get("logits_to_keep", None) not in (None, 0)
+            ):
+                return forward(self, *args, **kwargs)
+            losses = []
+
+            def give(module, inner_args, inner_kwargs):
+                embeds, mask, target = inner_kwargs.get("inputs_embeds"), inner_kwargs.get("attention_mask"), labels
+                if embeds is None or embeds.shape[:2] != labels.shape:
+                    return None
+                if mask_padding and mask is not None:
+                    # Prefix tuning makes the mask longer than the labels.
+                    target = labels.masked_fill(mask[:, -labels.shape[1]:].to(labels.device) == 0, -100)
+                return inner_args, {**inner_kwargs, "labels": target}
+
+            def take(module, inner_args, output):
+                losses.append((getattr(output, "loss", None), getattr(output, "logits", None)))
+
+            if hasattr(self, "accelerator_scaler"):
+                inner.accelerator_scaler = self.accelerator_scaler
+            handles = [inner.register_forward_pre_hook(give, with_kwargs = True), inner.register_forward_hook(take)]
+            try:
+                outputs = forward(self, *args, **unlabelled)
+            finally:
+                for handle in handles:
+                    handle.remove()
+            if not losses or losses[-1][0] is None:
+                return forward(self, *args, **kwargs)
+            loss, logits = losses[-1]
+            return type(outputs)(**{**outputs, "loss": loss, "logits": logits})
+
+        return wrapped
+
+    return decorate
 
 
 def install_for_class(cls) -> bool:
