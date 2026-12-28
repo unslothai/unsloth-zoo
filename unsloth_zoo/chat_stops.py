@@ -83,7 +83,7 @@ class _ChatStops:
             break
         else: return
         if not isinstance(text, str) or not text.rstrip().endswith("Hello."): return
-
+        reply = text[text.find("Hi") + 2 :]
         # GLM-4.5 and later write nothing after an answer: the model stops by writing the next message's start.
         def opens_next(chat, message):
             text, longer = render(chat), render(chat + [message])
@@ -91,13 +91,15 @@ class _ChatStops:
             token = max((t for t in special if t and rest.startswith(t)), key = len, default = None)
             stops = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
             stops = [stops] if isinstance(stops, int) else stops
-            return None if token is None or (stops and special[token] not in stops) else (token, special[token])
+            # Without the model: a token that opens the answer too, like <|im_start|>, stops nothing.
+            known = token is not None and (special[token] in stops if stops else token not in reply)
+            return (token, special[token]) if known else None
         eos = getattr(tokenizer, "eos_token", None), getattr(tokenizer, "eos_token_id", None)
         try: self.answer = opens_next([user, answer], user)
         except Exception: pass
         self.answer = self.answer or (eos if eos[0] and eos[1] is not None else None)
         # The token before the answer tells a rendered chat from plain text.
-        heads = [t for t in special if t and t in text[text.find("Hi") + 2 :]]
+        heads = [t for t in special if t and t in reply]
         self.header = max(heads, key = text.rfind, default = None)
         call = {"role": "assistant", "content": wrap(""), "tool_calls": [
             {"id": "call00001", "type": "function", "function": {"name": "f", "arguments": {"x": "y"}}}]}
