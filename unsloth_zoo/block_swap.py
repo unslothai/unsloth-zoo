@@ -1809,6 +1809,36 @@ def _wrap_adapter_state_dict(original):
     return get_peft_model_state_dict
 
 
+def adapter_state_dict(model):
+    """model.state_dict() to pass to PEFT's save: a frozen weight of a swapped layer that it leaves out is not read."""
+    names = list(getattr(model, "peft_config", None) or ())
+    if not names or not all(_adapter_save_keeps_no_frozen_weight(model, None, name) for name in names):
+        return model.state_dict()
+    prev = getattr(_ADAPTER_SAVE, "left", None)
+    left = _ADAPTER_SAVE.left = set()
+    try:
+        state_dict = model.state_dict()
+    finally:
+        _ADAPTER_SAVE.left = prev
+    if left and _peft_saves_a_placeholder(model, state_dict, names, left):
+        return model.state_dict()
+    return state_dict
+
+
+def _peft_saves_a_placeholder(model, state_dict, names, left):
+    # PEFT can gather a DTensor, which hangs when only one rank saves.
+    if any(type(v).__name__ == "DTensor" for v in state_dict.values()):
+        return True
+    from peft.utils.save_and_load import get_peft_model_state_dict
+    return any(
+        id(v) in left or (isinstance(v, torch.Tensor) and not v.numel())
+        for name in names
+        # True, not "auto": that one can ask the Hugging Face Hub.
+        for v in get_peft_model_state_dict(
+            model, state_dict = state_dict, adapter_name = name, save_embedding_layers = True).values()
+    )
+
+
 def _live_swaps_of(model):
     return {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())} if _LIVE_SWAPS else {}
 

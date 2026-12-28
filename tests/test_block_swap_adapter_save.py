@@ -211,6 +211,42 @@ def test_a_kept_placeholder_reselects_from_the_real_weights(copied):
     assert _bs._ADAPTER_SAVE.left is None
 
 
+@pytest.mark.parametrize("kw", [{}, {"use_dora": True}, {"trainable_token_indices": {"embed_tokens": [1, 5]}},
+                                {"modules_to_save": ["up"]}, {"bias": "all"}])
+def test_a_state_dict_made_for_the_save_reads_no_swapped_weight(tmp_path, kw):
+    torch.manual_seed(0)
+    model = peft.get_peft_model(_WithTable(), peft.LoraConfig(r = 4, target_modules = ["w"], **{"bias": "none", **kw}))
+    if not kw:
+        model.add_adapter("other", peft.LoraConfig(r = 2, target_modules = ["up"]))
+    model.save_pretrained(str(tmp_path / "ref"))
+    sw, _ = _swap(model)
+    model.save_pretrained(str(tmp_path / "swap"), state_dict = _bs.adapter_state_dict(model))
+    assert _reads(sw) == (2 if kw.get("bias") == "all" else 0)
+    assert _sha(tmp_path / "ref") == _sha(tmp_path / "swap")
+    if not kw:
+        assert _sha(tmp_path / "ref" / "other") == _sha(tmp_path / "swap" / "other")
+    assert _bs._ADAPTER_SAVE.left is None
+
+
+@pytest.mark.parametrize("why", ["selected", "copied", "dtensor", "not_peft"])
+def test_a_state_dict_made_for_the_save_reads_what_peft_can_keep(monkeypatch, why):
+    import peft.utils.save_and_load as sl
+    model = _model()
+    ref = {k: v.clone() for k, v in model.state_dict().items()}
+    _swap(model)
+    if why in ("selected", "copied"):
+        monkeypatch.setattr(sl, "get_peft_model_state_dict", lambda model, state_dict, **_: {
+            k: v.clone() if why == "copied" else v for k, v in state_dict.items()})
+    elif why == "dtensor":
+        DTensor = type("DTensor", (torch.Tensor,), {})
+        model.register_buffer("sharded", torch.ones(2).as_subclass(DTensor))
+        ref["sharded"] = torch.ones(2)
+        monkeypatch.setattr(sl, "get_peft_model_state_dict", lambda *a, **k: pytest.fail("can hang on one rank"))
+    else:
+        model.peft_config = {}
+    _same(ref, _bs.adapter_state_dict(model))
+
+
 def test_patch_is_idempotent():
     import peft.peft_model as pm
     import peft.utils.save_and_load as sl
