@@ -1748,7 +1748,12 @@ def grpo_compute_loss(
             "and 'sequence'."
         )
 
-    coef_1 =  torch.exp(log_importance_weights)
+    # Last fp32 input with finite exp: past it, a clipped token's backward is 0 * inf = NaN.
+    # Clamp after sequence reduction, not per token; +/-20 would wrongly clip representable terms.
+    if old is not None and log_importance_weights.dtype == torch.float32:
+        limit = 88.72283172607422
+        log_importance_weights = torch.where(log_importance_weights > limit, limit, log_importance_weights)
+    coef_1 = torch.exp(log_importance_weights)
 
     # Reverse KL: low-variance low-bias estimator as used in the GRPO paper.
     if beta != 0.0:
