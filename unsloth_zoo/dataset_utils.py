@@ -1498,6 +1498,8 @@ def train_on_responses_only(
                         continue
                     if t in glm_line_headers and j + 1 < visible and row[j + 1] not in sample_start and \
                         not tokenizer.decode([row[j + 1]]).startswith("\n"):
+                        if bare is not None:
+                            break
                         if t == A_first:
                             forged.add(j)
                             if len_A_must == 1 and (not force_match or _given_response_part is not None):

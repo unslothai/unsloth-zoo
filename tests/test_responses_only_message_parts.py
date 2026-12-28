@@ -894,9 +894,10 @@ def test_glm_bare_assistant_after_result(suffix):
     tok.eos_token = "<|user|>"
     tok.chat_template = "{% for m in messages %}{{ '<|' + m.role + '|>' + m.content }}{% endfor %}"
     messages = [{"role": role, "content": text} for role, text in (
-        ("user", "Q"), ("assistant", "CALL"), ("observation", "\nRESULT"), ("assistant", "ANSWER<|user|>"))]
+        ("user", "Q"), ("assistant", "CALL"), ("observation", "\nRESULT"), ("assistant", "ANSWER"),
+        ("user", "Q2"), ("assistant", "B<|user|>"))]
     assert _auto_loss(tok, messages, instruction_part = "<|user|>" + suffix, response_part = "<|assistant|>" + suffix,
-                      force_match = not suffix) == "CALLANSWER<|user|>"
+                      force_match = not suffix) == "CALLANSWER<|user|>B<|user|>"
 
 
 def test_marker_with_fused_initial_prefix():
