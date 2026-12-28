@@ -36,6 +36,30 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
     assert ((_bf16_order(got) - _bf16_order(want)).abs().le(1) | cancelled).all(), msg
 
 
+def _assert_rounded_once(got, rows, weight, ends, addend = None, or_as_mm = False):
+    """got = rows @ weight[e] (+ addend), summed in float32 in any order, then rounded to bf16 once."""
+    start = 0
+    for w, end in zip(weight, ends.tolist()):
+        x, w = rows[start:end].detach().double(), w.detach().double()
+        exact = x @ w
+        if addend is not None:
+            exact = exact + addend[start:end].detach().double()
+        half_step = lambda v: 2.0 ** (torch.frexp(v)[1] - 1).double() * torch.finfo(torch.bfloat16).eps / 2 * (v != 0)
+        size = x.abs() @ w.abs()
+        once = half_step(exact) + w.shape[0] * 2.0 ** -23 * size
+        error = lambda y: (y.detach().double() - exact).abs()
+        found = error(got[start:end])
+        if not (found <= once).all():
+            # cuBLAS on sm86 rounds partial sums of large blocks to bf16 as well, in torch.mm too.
+            assert or_as_mm, "rounded more than once"
+            mm = error(torch.mm(x.to(got.dtype), w.to(got.dtype)))
+            assert (mm > once).any(), "torch.mm rounds this block once"
+            rms = lambda e: e.square().mean().sqrt()
+            assert rms(found) <= min(1.1 * rms(mm), 1.6 * rms(error(exact.float().to(got.dtype)))), "worse than torch.mm"
+            assert (found <= once + 3 * half_step(size)).all(), "one value is wrong"
+        start = end
+
+
 class _Situ(nn.Module):
     def forward(self, x):
         d = x.shape[-1] // 2
@@ -112,7 +136,7 @@ def _routing(tokens = 48, top_k = 2, experts = None, seed = 1):
     return x.to(DEVICE), idx.to(DEVICE), weight.to(DEVICE)
 
 
-def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None):
+def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None, joined = None):
     T, k = idx.shape
     order = torch.argsort(idx.reshape(-1), stable = True)
     rows = x[order // k]
@@ -120,7 +144,10 @@ def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None):
     gate_up = mu._grouped_mm_with_backward_fix(rows, gate_up_w, offsets)
     if lora is not None:
         first, second, scaling = lora
-        gate_up = gate_up + mu._apply_lora_grouped_mm(rows, first, second, offsets, scaling)
+        delta = mu._apply_lora_grouped_mm(rows, first, second, offsets, scaling)
+        gate_up = gate_up + delta
+        if joined is not None:
+            gate_up = joined(gate_up, rows, offsets, delta)
     out = mu._grouped_mm_with_backward_fix(module._activate(gate_up).to(rows.dtype), down_w, offsets)
     unsorted = torch.empty_like(out)
     unsorted[order] = out

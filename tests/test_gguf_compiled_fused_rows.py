@@ -105,3 +105,35 @@ def test_a_product_one_launch_can_take_stays_an_op(route, monkeypatch):
     torch._dynamo.reset()
     assert route(4, 1) == [True]
     assert route(3, 3)[-1:] == [False]
+
+
+@pytest.mark.parametrize("dynamic", [False, None, True])
+def test_every_layer_of_a_chain_keeps_the_kernel_when_its_sizes_change(route, monkeypatch, dynamic):
+    asked, launches = set(), []
+
+    def launch(x, packed, ggml_type, shape, bias, trans_b):
+        launches.append(tuple(shape))
+        return x + 1
+
+    monkeypatch.setattr(gguf_ops, "_COMPILED_DENSE_ELEMS", 1 << 60)  # only the kernel below keeps the op
+    monkeypatch.setattr(gguf_ops, "ONE_LAUNCH", [(lambda index, t, n, k: asked.add((type(n), n, k)) or k // 64, None)])
+    monkeypatch.setattr(gguf_ops, "_linear_impl", launch)
+    monkeypatch.setattr(gguf_ops, "_dequant_traced", lambda packed, t, shape, dtype: torch.zeros(*shape, dtype = dtype))
+
+    def chain(x, weights):
+        for packed in weights:
+            x = gguf_linear(x, packed, T.Q4_K, (packed.shape[0], x.shape[-1]))
+        return x
+
+    torch._dynamo.reset()
+    compiled = torch.compile(chain, backend = "eager", fullgraph = True, dynamic = dynamic)
+    for size in (256, 512, 768, 256):
+        weights = [random_packed(T.Q4_K, size, size, special = False).reshape(size, -1) for _ in range(4)]
+        for rows in (size // 64, size // 64 + 1):
+            launches.clear()
+            with torch.no_grad():
+                out = compiled(torch.zeros(rows, size, dtype = torch.bfloat16), weights)
+            took = rows == size // 64
+            assert launches == [(size, size)] * 4 * took, (size, rows)
+            assert (out == 4 * took).all(), (size, rows)
+    assert asked == {(int, size, size) for size in (256, 512, 768)}
