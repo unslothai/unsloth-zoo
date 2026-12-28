@@ -183,7 +183,7 @@ class _LoRAKTail(torch.autograd.Function):
         grad, x, A, B = grad.to(dt), x.to(dt), A.to(dt), B.to(dt)
         s = ctx.scaling
         need_result, need_x, need_A, need_B = ctx.needs_input_grad[:4]
-        d_xA = torch.mm(grad, B).mul_(s)
+        d_xA = torch.mm(grad, B).mul_(s).to(dt)  # an autocast around backward() casts mm, but not addmm_
         d_B = tokens_mm(grad.t(), xA, s) if need_B else None
         d_A = tokens_mm(d_xA.t(), x) if need_A else None
         d_x = d_xA @ A if need_x else None

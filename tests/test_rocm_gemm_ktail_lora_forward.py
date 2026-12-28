@@ -255,6 +255,19 @@ def test_padded_backward_outside_autocast(force):
         assert _rel(a, b) < 2e-2
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_backward_inside_autocast_after_a_forward_outside(force, dtype):
+    force(True)
+    lora_A, lora_B, x, _, cot = _case(dtype, False)
+    params = (x, lora_A.weight, lora_B.weight)
+    out = kt.lora_ktail_forward(None, x, *params[1:], 0.5)
+    want = torch.autograd.grad(out, params, cot.reshape(out.shape), retain_graph = True)
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        got = torch.autograd.grad(out, params, cot.reshape(out.shape))
+    for a, b in zip(got, want):
+        assert a.dtype == b.dtype == dtype and _rel(a, b) < 2e-2
+
+
 def test_result_gradient_kept_exact_under_autocast():
     # fp32 output (no-addmm route): the base-layer result's gradient is passed through unrounded.
     lora_A, lora_B, x, W, cot = _case(torch.float32, False)
