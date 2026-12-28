@@ -5006,6 +5006,27 @@ def _patched_converter(converter):
         return llama_cpp._download_convert_hf_to_gguf()[0]
 
 
+@contextlib.contextmanager
+def _folder_with_name(folder, name):
+    """llama.cpp reads the model's name, base name and finetune from the folder: give it the user's, as on a GPU."""
+    parent = None
+    named = folder
+    if os.path.basename(folder) != name:
+        try:
+            parent = tempfile.mkdtemp(prefix = ".unsloth_gguf_", dir = os.path.dirname(folder))
+            os.rename(folder, os.path.join(parent, name))
+            named = os.path.join(parent, name)
+        except OSError:
+            pass  # only the name is lost
+    try:
+        yield named
+    finally:
+        if named != folder:
+            os.rename(named, folder)
+        if parent is not None:
+            shutil.rmtree(parent, ignore_errors = True)
+
+
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     refuse = getattr(self, "unsloth_refuse_merged_gguf", None)
     if callable(refuse):
@@ -5027,11 +5048,11 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
                                                 base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     quantizer, converter = install_llama_cpp(print_output = False)
     converter = _patched_converter(converter)
-    base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
+    base_name = os.path.basename(os.path.abspath(save_directory)) or "model"
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
-    with _converter_remote_code(approved):
+    with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
         outputs, _ = convert_to_gguf(
-            os.path.join(save_directory, base_name), merged_directory, model_dtype = "bf16",
+            os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
             quantization_type = first, converter_location = converter,
         )
     first_file = outputs[0]
@@ -5041,9 +5062,9 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
             continue
         if method in unrounded:
             # Convert from the unrounded staging checkpoint; llama-quantize would re-cast the bf16 GGUF.
-            with _converter_remote_code(approved):
+            with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
                 direct_outputs, _ = convert_to_gguf(
-                    os.path.join(save_directory, base_name), merged_directory, model_dtype = "bf16",
+                    os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
                     quantization_type = method, converter_location = converter,
                 )
             results.extend(direct_outputs)
