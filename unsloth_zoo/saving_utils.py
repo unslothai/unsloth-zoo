@@ -940,6 +940,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
     _keep_downloaded_keys = set()
     _composite_weight_keys = {}
     _packed_gguf_modules = {}
+    _token_tables = {} if merge_into_original else None
 
     inner_model = find_lora_base_model(model)
     for name, module in inner_model.named_modules():
@@ -1002,7 +1003,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
 
         elif name.endswith(".base_layer"):
             # base_layer alone is the untrained table; a TrainableTokensLayer exports its active trained rows.
-            tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]))
+            tokens = _active_trainable_tokens_weight(inner_model.get_submodule(name[:-len(".base_layer")]), _token_tables)
             lora_weights[name[:-len(".base_layer")]].module = module if tokens is None else types.SimpleNamespace(
                 weight = tokens, bias = getattr(module, "bias", None),
             )
@@ -1259,8 +1260,9 @@ def _get_bias_overrides(biases, safetensor_keys, model_class_name):
     return overrides
 pass
 
-def _active_trainable_tokens_weight(module):
+def _active_trainable_tokens_weight(module, tables = None):
     # Base table with the active adapters' trained rows; None if none is active or already merged.
+    # Tied layers share one merge; `base` and `deltas` are held so their ids in `key` are never reused.
     deltas = getattr(module, "trainable_tokens_delta", None)
     if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
@@ -1268,8 +1270,14 @@ def _active_trainable_tokens_weight(module):
     active = [active] if isinstance(active, str) else list(active or ())
     active = [name for name in active if name in deltas]
     if not active: return None
+    base = module.base_layer._parameters.get("weight")
+    if base is None: base = module.base_layer
+    key = (id(base), id(deltas), tuple(active))
+    if tables is not None and key in tables: return tables[key][0]
     with torch.no_grad():
-        return module.get_merged_weights(active).detach()
+        table = module.get_merged_weights(active).detach()
+    if tables is not None: tables[key] = (table, base, deltas)
+    return table
 pass
 
 def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per_layer_rows = None):
@@ -1287,8 +1295,11 @@ def _untargeted_vocab_modules(base_model, lora_weights, tie_word_embeddings, per
         if is_saved: continue
         # A wrapper left here holds only an inactive adapter.
         while hasattr(module, "base_layer"): module = module.base_layer
-        if check_if_quantized(module): continue
-        weight = getattr(module, "weight", None)
+        # Reading a token wrapper's weight re-merges the whole table; use the copy merged above.
+        tokens = getattr(lora_weights.get(f"{name}.token_adapter"), "module", None)
+        source = tokens if isinstance(tokens, types.SimpleNamespace) else module
+        if check_if_quantized(source): continue
+        weight = getattr(source, "weight", None)
         if weight is None or weight.device.type == "meta": continue
         bias = getattr(module, "bias", None)
         bias = bias if isinstance(bias, torch.Tensor) else None
