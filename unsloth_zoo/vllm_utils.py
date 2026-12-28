@@ -3156,16 +3156,28 @@ pass
 
 
 def keep_muse_video_like_vllm(config):
-    """With a vLLM that cannot compress Muse Glimmer 1.5 videos, training does not either."""
-    if getattr(config, "model_type", None) != "muse_glimmer": return
-    if (getattr(getattr(config, "vision_config", None), "video_compression_ratio", None) or 1) == 1: return
+    """True if this vLLM cannot compress Muse Glimmer 1.5 videos: its processor and training keep whole frames."""
+    if getattr(config, "model_type", None) != "muse_glimmer": return False
+    if (getattr(getattr(config, "vision_config", None), "video_compression_ratio", None) or 1) == 1: return False
     try:
         from vllm.model_executor.models import muse_glimmer
-        if "video_compression_ratio" in inspect.getsource(muse_glimmer): return
+        if "video_compression_ratio" in inspect.getsource(muse_glimmer): return False
+        info = muse_glimmer.MuseGlimmerProcessingInfo
+        get_hf_processor = info.get_hf_processor
     except Exception:
-        return
-    # Read at every call, also by the workers of a data loader.
-    os.environ.setdefault("UNSLOTH_MUSE_VIDEO_COMPRESSION", "0")
+        return False
+    if hasattr(get_hf_processor, "__wrapped__"): return True
+
+    # vLLM's processor runs in this process, where a model without vLLM may turn the compression on.
+    @functools.wraps(get_hf_processor)
+    def whole_frames(self, **kwargs):
+        processor = get_hf_processor(self, **kwargs)
+        video = getattr(processor, "video_processor", None)
+        if video is not None: video._unsloth_whole_frames = None
+        return processor
+
+    info.get_hf_processor = whole_frames
+    return True
 pass
 
 

@@ -11,7 +11,7 @@ import types
 import pytest
 import torch
 
-from unsloth_zoo.patching_utils import _pool_muse_video, _use_muse_video_compression
+from unsloth_zoo.patching_utils import _muse_video_pool, _pool_muse_video, _use_muse_video_compression
 
 try:
     from transformers import MuseGlimmerConfig
@@ -156,17 +156,47 @@ def test_copies_and_new_processes_compress_too(tmp_path):
     assert f"GRID {_video(processor)[1].tolist()}" in run.stdout, run.stderr[-2000:]
 
 
-@pytest.mark.parametrize("ratio, source, expected", [(4, "", "0"), (4, "video_compression_ratio", None), (1, "", None)])
-def test_training_follows_a_vllm_which_cannot_compress(ratio, source, expected, monkeypatch):
+def _fake_vllm(monkeypatch, source, processor = None):
     vllm_utils = pytest.importorskip("unsloth_zoo.vllm_utils")
     name = "vllm.model_executor.models"
     models = types.ModuleType(name)
     models.muse_glimmer = types.ModuleType(name + ".muse_glimmer")
+    models.muse_glimmer.MuseGlimmerProcessingInfo = type("Info", (), {"get_hf_processor": lambda self, **kwargs: processor})
     for part in ("vllm", "vllm.model_executor"): monkeypatch.setitem(sys.modules, part, types.ModuleType(part))
     monkeypatch.setitem(sys.modules, name, models)
     monkeypatch.setattr(vllm_utils.inspect, "getsource", lambda module: source)
-    monkeypatch.setenv("UNSLOTH_MUSE_VIDEO_COMPRESSION", "x")  # restored afterwards
-    monkeypatch.delenv("UNSLOTH_MUSE_VIDEO_COMPRESSION")
-    vllm_utils.keep_muse_video_like_vllm(types.SimpleNamespace(
-        model_type = "muse_glimmer", vision_config = types.SimpleNamespace(video_compression_ratio = ratio)))
-    assert os.environ.get("UNSLOTH_MUSE_VIDEO_COMPRESSION") == expected
+    return vllm_utils, models.muse_glimmer.MuseGlimmerProcessingInfo
+
+
+@pytest.mark.parametrize("ratio, source, whole", [(4, "", True), (4, "video_compression_ratio", False), (1, "", False)])
+def test_only_a_vllm_which_cannot_compress_keeps_whole_frames(ratio, source, whole, monkeypatch):
+    processor = types.SimpleNamespace(video_processor = types.SimpleNamespace(video_compression_ratio = 4))
+    vllm_utils, info = _fake_vllm(monkeypatch, source, processor)
+    config = types.SimpleNamespace(
+        model_type = "muse_glimmer", vision_config = types.SimpleNamespace(video_compression_ratio = ratio))
+    for _ in range(2): assert vllm_utils.keep_muse_video_like_vllm(config) is whole
+    assert _muse_video_pool(info().get_hf_processor().video_processor) == (1 if whole else 2)
+    assert "UNSLOTH_MUSE_VIDEO_COMPRESSION" not in os.environ
+
+
+@needs_muse
+@pytest.mark.skipif(NATIVE, reason = "Transformers reads the setting itself")
+def test_a_model_with_vllm_and_one_without_live_in_one_process(monkeypatch, tmp_path):
+    engine, trained, plain = _processor(4), _processor(4), _processor(4)
+    vllm_utils, info = _fake_vllm(monkeypatch, "", engine)
+    with_vllm, without = _model(4), _model(4)
+    with_vllm.vllm_engine = object()
+    vllm_utils.keep_muse_video_like_vllm(with_vllm.config)
+    _use_muse_video_compression(with_vllm, trained)
+    before = _video(trained)
+    _use_muse_video_compression(without, plain)
+    engine = info().get_hf_processor()
+    copied = copy.copy(trained)
+    copied.video_processor = pickle.loads(pickle.dumps(trained.video_processor))
+    for processor, model, pool in ((trained, with_vllm, 1), (engine, with_vllm, 1), (copied, with_vllm, 1), (plain, without, 2)):
+        pixels, grid, tokens = _video(processor)
+        assert tokens == int(grid.prod()) // (4 * pool**2) == len(model.model.get_video_features(pixels, grid).pooler_output[0])
+        assert torch.equal(grid, before[1]) is (pool == 1)
+    trained.video_processor.save_pretrained(tmp_path)
+    loaded = MuseGlimmerVideoProcessor.from_pretrained(tmp_path)
+    assert loaded.video_compression_ratio == 4 and _muse_video_pool(loaded) == 2

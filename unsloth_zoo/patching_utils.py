@@ -666,10 +666,10 @@ def _protect_muse_glimmer_vision(model):
     tower.ln_post.float().register_forward_hook(lambda module, args, output: output.half())
 
 
-def _muse_video_pool(config):
+def _muse_video_pool(owner, config = None):
     """Muse Glimmer 1.5 averages 2 x 2 patches of each video frame: `video_compression_ratio` = 4."""
-    if os.environ.get("UNSLOTH_MUSE_VIDEO_COMPRESSION", "1") == "0": return 1
-    return math.isqrt(getattr(config, "video_compression_ratio", None) or 1)
+    if os.environ.get("UNSLOTH_MUSE_VIDEO_COMPRESSION", "1") == "0" or hasattr(owner, "_unsloth_whole_frames"): return 1
+    return math.isqrt(getattr(owner if config is None else config, "video_compression_ratio", None) or 1)
 
 
 def _restore_muse_video_processor(cls, state):
@@ -712,7 +712,7 @@ def _pool_muse_video(features, grid_thw, merge, pool):
         h, h_rest = divmod(h, merge * pool); w, w_rest = divmod(w, merge * pool)
         if h_rest or w_rest: raise ValueError(f"Unsloth: a video needs a multiple of {merge * pool} patches per side.")
         x = x.reshape(t, h * pool, w * pool, dim, merge, merge).permute(0, 1, 4, 2, 5, 3)
-        x = x.reshape(t, h, merge, pool, w, merge, pool, dim).float().mean((3, 6)).to(features.dtype)
+        x = x.reshape(t, h, merge, pool, w, merge, pool, dim).contiguous().float().mean((3, 6)).to(features.dtype)
         out.append(x.permute(0, 1, 3, 5, 2, 4).reshape(-1, features.shape[-1]))
     return out
 
@@ -725,8 +725,15 @@ def _use_muse_video_compression(model, processor):
     get_video_features = getattr(type(inner), "get_video_features", None)
     if get_video_features is None or _muse_video_pool(config) == 1: return
     if hasattr(type(inner.vision_tower), "_pool_video_features"): return
-    _patch_muse_video_processor()
     video = getattr(processor, "video_processor", None)
+    if getattr(model, "vllm_engine", None) is not None:
+        from .vllm_utils import keep_muse_video_like_vllm
+        if keep_muse_video_like_vllm(model.config):
+            for owner in (inner, video):
+                # None is not written to the processor's JSON file.
+                if owner is not None: owner._unsloth_whole_frames = None
+            return
+    _patch_muse_video_processor()
     if video is not None and not hasattr(video, "video_compression_ratio"):
         video.video_compression_ratio = config.video_compression_ratio
     if hasattr(get_video_features, "_unsloth_muse_video"): return
@@ -736,7 +743,7 @@ def _use_muse_video_compression(model, processor):
     @functools.wraps(get_video_features)
     def pooled_video_features(self, pixel_values_videos, video_grid_thw = None, **kwargs):
         config = self.config.vision_config
-        pool = _muse_video_pool(config)
+        pool = _muse_video_pool(self, config)
         if pool == 1: return get_video_features(self, pixel_values_videos, video_grid_thw, return_dict = True, **kwargs)
         output = self.vision_tower(pixel_values = pixel_values_videos, grid_thw = video_grid_thw, **kwargs)
         pooled = _pool_muse_video(output.last_hidden_state, video_grid_thw, config.merge_size, pool)
