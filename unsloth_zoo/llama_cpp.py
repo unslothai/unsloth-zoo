@@ -6114,6 +6114,25 @@ def _verify_run_outputs(files, description, required, quantization_type,
         return False
 
 
+def _phi3_general_name(input_folder, architecture = None):
+    """llama.cpp drops whitespace after Phi-3 special tokens only for names with "phi-3" or "phi3"."""
+    def read(name):
+        with open(os.path.join(input_folder, name), encoding = "utf-8") as f: return json.load(f)
+    try:
+        drops = {token["content"]: token.get("rstrip", False) for token in read("tokenizer.json")["added_tokens"]}
+        # Beside a tokenizer.model, non-Phi converters take added tokens from tokenizer_config.json, not tokenizer.json.
+        if not str(architecture).startswith("Phi") and os.path.exists(os.path.join(input_folder, "tokenizer.model")):
+            written = read("tokenizer_config.json")["added_tokens_decoder"].values()
+            if "<|endoftext|>" not in [token["content"] for token in written]: return None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError): return None
+    # Under a "phi-3" name, llama.cpp refuses a file lacking the tokens below and drops whitespace after the rest.
+    keeps = {"<unk>", "<s>", "<|endoftext|>"}
+    if not keeps | {"</s>", "<|user|>"} <= drops.keys(): return None
+    if not all(drop for token, drop in drops.items() if token not in keeps | {"<|placeholder6|>"}): return None
+    name = os.path.basename(os.path.abspath(input_folder))
+    return name if re.search("phi-?3", name, re.IGNORECASE) else f"Phi-3 {name}"
+
+
 def convert_to_gguf(
     model_name,
     input_folder,
@@ -6329,7 +6348,9 @@ def convert_to_gguf(
             return False
     _cwd_writable = _dir_is_writable(os.getcwd())
 
+    general_name = _phi3_general_name(input_folder, _architecture)
     for args, output_file, description, required in runs_to_do:
+        if general_name: args = {**args, "--model-name": general_name}
         # Redirect only bare filenames; input_folder is probed too, since it may be read-only.
         if (not _cwd_writable
                 and not os.path.isabs(output_file)

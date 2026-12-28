@@ -740,7 +740,7 @@ from unsloth_zoo.loss_utils import (
     unsloth_fused_ce_loss,
 )
 from unsloth_zoo.fused_losses.forward_adapter import lm_head_fake_quantize, lm_head_input, lm_head_needs_module_forward, lm_head_weight_meta, unsloth_fused_lm_head_loss
-from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model
+from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss, _fuses_model, nested_causal_lm_loss
 from unsloth_zoo.compiler import lm_head_on_old_cuda_arch
 from unsloth_zoo.fused_losses.cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs, unsloth_fsdp_unshard
 from unsloth_zoo.fused_losses.aux_loss import unsloth_ga_scale_aux_loss
@@ -5472,7 +5472,7 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
         from unsloth_zoo.fused_losses.ast_rewriter import inline_softcap_modules
         new_source = inline_softcap_modules(new_source, module_class)
     # Fused CE reads lm_head.weight, which Roberta-style composite heads lack.
-    from unsloth_zoo.fused_losses.forward_install import _head_built_as_linear
+    from unsloth_zoo.fused_losses.forward_install import _decoder_only, _head_built_as_linear, _nested_causal_lm
     # Only classes defined here: an imported one (4.x Blenderbot) lacks its base classes.
     defined_here = getattr(module_class, "__module__", None) == modeling_module_name
     if not _head_built_as_linear(module_class, "lm_head"):
@@ -5493,6 +5493,11 @@ def _fused_lm_head_forward(module, module_class, modeling_module_name, source, i
                 fused_source, route = count_source, "count"
         # From the rewrite above or the import hook; otherwise GRPO's wrapper asks for every layer's hidden states.
         supports_return_hidden_states = "UNSLOTH_RETURN_HIDDEN_STATES" in fused_source
+        if route in (None, "count") and _decoder_only(module_class) and _nested_causal_lm(module_class, source):
+            indent = fused_source[:len(fused_source) - len(fused_source.lstrip())]
+            mask_padding = "shift_attention_mask" in source
+            fused_source = f"{indent}@nested_causal_lm_loss(mask_padding = {mask_padding})\n{fused_source}"
+            route, supports_return_hidden_states = "nested", True
     if route is not None:
         from unsloth_zoo.fused_losses.aux_loss import rewrite_aux_loss_ga
         fused_source = rewrite_aux_loss_ga(fused_source)
