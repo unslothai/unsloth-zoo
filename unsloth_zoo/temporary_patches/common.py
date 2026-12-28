@@ -131,8 +131,7 @@ pass
 
 
 def _wrap_speedup_by_combo_kernel(original):
-    """Skip groups whose benchmark is banned (determinism) or whose dynamic reduction raises (torch 2.10-2.13).
-    Others are timed on their own card."""
+    """Skip groups whose benchmark is banned (determinism) or whose dynamic reduction raises (torch 2.10-2.13)."""
     import torch._inductor.config as inductor_config
     from torch._inductor.virtualized import V
     dynamic_reduction_raises = (2, 10) <= _torch_major_minor() < (2, 14)
