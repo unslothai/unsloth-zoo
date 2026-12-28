@@ -1148,13 +1148,12 @@ def _is_stock_lora_call(call):
     return (call.__module__, call.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__")
 
 
-_LORA_CALLS = []  # the replacements that are installed, the newest last
+_LORA_CALLS = []
 
 
 @contextlib.contextmanager
 def _lora_call(ours, stock):
-    """Run `ours` in LoRALinear. A stream left open can end after the training around it, or begin before it, so each
-    exit takes out its own call and leaves the newest of the others."""
+    """Contexts can exit out of order, so each removes only its own call and restores the newest left."""
     from mlx_lm.tuner.lora import LoRALinear
     ours._unsloth_stock_lora_call = stock
     _LORA_CALLS.append(ours)
@@ -1169,10 +1168,7 @@ def _lora_call(ours, stock):
 
 @contextlib.contextmanager
 def whole_lora_sums():
-    """In training, add the LoRA inside the product of a 16-bit layer. mlx-lm rounds the product to 16 bit first, and
-    a LoRA below half a step of that rounding is then lost: of one 0.0002 times the layer's output 13 to 25% arrived.
-    Layers without quantized weights only: a quantized product would have to run in float32, which costs more than 4%
-    of a step. UNSLOTH_MLX_WHOLE_LORA=0 turns it off."""
+    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step."""
     from mlx_lm.tuner.lora import LoRALinear
     outside = LoRALinear.__call__
     stock = getattr(outside, "_unsloth_stock_lora_call", outside)
@@ -1203,7 +1199,6 @@ def lean_lora_calls(call=None):
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
     outside = LoRALinear.__call__
-    # A rollout or an evaluation that generates inside training: `whole_lora_sums` rests meanwhile.
     stock = getattr(outside, "_unsloth_stock_lora_call", outside)
     install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0" and _is_stock_lora_call(stock)
                and getattr(outside, "__name__", None) != "lean")
@@ -1212,7 +1207,7 @@ def lean_lora_calls(call=None):
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
-        if self.training:  # a training step beside an open stream
+        if self.training:
             return (outside if outside in _LORA_CALLS else stock)(self, x)
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
         if self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:

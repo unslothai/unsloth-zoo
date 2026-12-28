@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A small LoRA on a 16-bit layer reaches the layer's output in training instead of being rounded away."""
-
 import pytest
 
 mx = pytest.importorskip("mlx.core")
@@ -31,7 +29,6 @@ def _layer(dtype = mx.bfloat16, bias = False, quantized = False, dropout = 0.0):
 
 
 def _share(layer, x, small = 2e-4):
-    """How much of a LoRA of `small` times the layer's output changes the output."""
     exact = lambda: x.astype(mx.float32) @ layer.linear.weight.astype(mx.float32).T
     lora_of = lambda: layer.scale * ((x.astype(mx.float32) @ layer.lora_a) @ layer.lora_b)
     layer.lora_b = layer.lora_b * (small * mx.linalg.norm(exact()) / mx.linalg.norm(lora_of()))
@@ -121,7 +118,6 @@ def test_a_stream_left_open_neither_stops_nor_keeps_it(stream_first, training_en
 
 @pytest.mark.parametrize("quantized", [False, True])
 def test_a_compiled_checkpointed_step_uses_it(quantized, monkeypatch):
-    """Dropout, checkpointing and the compiled step around the changed layer."""
     calls = []
     real = utils.mx.addmm
     monkeypatch.setattr(utils.mx, "addmm", lambda *a, **k: calls.append(1) or real(*a, **k))
