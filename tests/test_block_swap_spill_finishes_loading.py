@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Weights that are rebuilt after a load (MXFP4 blocks and scales into one stack) and layers that go to disk while loading."""
-
 import pytest
 import torch
 import torch.nn as nn
@@ -78,7 +76,6 @@ def test_an_mxfp4_stack_is_whole_before_its_layer_goes_to_disk(load):
         state.evict(i)
     assert state.disk == set(state.indices)
     for i, layer in enumerate(model.layers):
-        # What the loader calls once the model is loaded.
         layer.experts.finalize_packed()
         layer.experts.finalize()
         for name in STACKS:

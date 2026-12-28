@@ -5341,7 +5341,7 @@ def _param_kind(layer, name, p):
 
 
 def _finish_loading(model, layer, before_spill = None):
-    """What rebuilds a layer's weights from the checkpoint's runs now: after the spill it would find placeholders."""
+    """Run the before-spill hooks and finalize_packed on a layer: after a spill its weights are placeholders."""
     for finish in (*(getattr(model, "_unsloth_before_spill", None) or {}).values(), before_spill):
         if finish is not None:
             finish(layer)
@@ -5368,7 +5368,6 @@ class _HostLoad:
         self.disk, self.disk_sizes = set(), []
         # None: not looked up yet; False: the checkpoint has no index.
         self.model_ref, self.ckpt_index = None, None
-        # Set by the loader: called with a loaded layer that is about to go to disk.
         self.before_spill = None
 
     def bind(self, model):
