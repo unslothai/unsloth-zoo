@@ -8,6 +8,7 @@ import types
 
 import pytest
 import torch
+import torch._dynamo
 from torch import nn
 
 import unsloth_zoo  # noqa: F401
@@ -25,7 +26,9 @@ def patched(tmp_path_factory):
     before = LoraLinear.forward
     patch_lora_forwards({})
     assert "lora_first_forward" in LoraLinear.forward.__code__.co_names
-    yield
+    # Compiled tests retrace this forward; torch's default limit of 8 is too low, FastModel sets 1024.
+    with torch._dynamo.config.patch(cache_size_limit=1024):
+        yield
     LoraLinear.forward = before
 
 
@@ -205,12 +208,61 @@ def _own_forward(layer):
     layer.base_layer.forward = layer.base_layer.forward
 
 
-@pytest.mark.parametrize("change", [_hooked, _two_adapters, _trained_base, _own_forward])
+def _placed(layer, **changes):
+    from accelerate.hooks import AlignDevicesHook, add_hook_to_module
+
+    hook = AlignDevicesHook(execution_device="cpu", **changes)
+    add_hook_to_module(layer.base_layer, hook)
+    return hook
+
+
+def _placed_and_hooked(layer):
+    _placed(layer)
+    _hooked(layer)
+
+
+def _replaced_after_the_split(layer):
+    _placed(layer)
+    moved = layer.base_layer.forward
+    layer.base_layer.forward = lambda x: moved(x)
+
+
+@pytest.mark.parametrize("change", [_hooked, _trained_base, _own_forward, _placed_and_hooked, _replaced_after_the_split])
 def test_what_keeps_pefts_order(first, change):
     layer, x = _layer(size=0.1), _x(8)
     change(layer)
     layer(x)
     assert first == [False]
+
+
+def test_a_model_split_over_cards_keeps_a_small_lora(first):
+    layer, x = _layer(), _x()
+    want = _grads(layer, x)
+    _placed(layer)  # accelerate hooks every layer of a split model
+    assert all(torch.equal(a, b) for a, b in zip(_grads(layer, x), want))
+    assert first == [True, True]
+
+
+@pytest.mark.parametrize("change", [dict(offload=True), dict(no_grad=True)])
+def test_a_hook_that_does_more_than_move_the_input_still_runs(first, change):
+    layer, x = _layer(), _x()
+    hook = _placed(layer, **{k: v for k, v in change.items() if k == "offload"})
+    hook.no_grad = change.get("no_grad", False)
+    assert layer(x).shape == (*x.shape[:-1], N) and first == [False]
+
+
+def test_two_adapters_are_rounded_once(first):
+    layer, x = _layer(), _x()
+    _two_adapters(layer)
+    with torch.no_grad():
+        layer.lora_B["second"].weight.copy_(layer.lora_B["default"].weight.roll(1, 0))
+    for a, b in zip(_grads(layer, x), _exact(layer, x)):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+    with torch.no_grad():
+        on = layer(x).float()
+        term = sum((x.float() @ layer.lora_A[k].weight.float().t()) @ layer.lora_B[k].weight.float().t() for k in layer.lora_B)
+        off = layer.base_layer(x).float()
+    assert first[0] and 0.9 < ((on - off) * term).sum() / term.square().sum() < 1.1
 
 
 def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch):
