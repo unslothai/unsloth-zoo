@@ -47,10 +47,15 @@ def _rtx_40_route(N, K, M):
     return None if M in (2, 3) else _one_launch_route(N, K, M)
 
 
+def _l4_route(N, K, M):
+    # One and two rows are 1% and 3% slower, three are not timed.
+    return _one_launch_route(N, K, M) if M >= 4 else None
+
+
 def _card_route(name, arch):
     if name in _CARD_ROUTES:
         return _CARD_ROUTES[name]
-    # Professional cards of the same chips are not measured.
+    # Other professional cards of these chips are not measured.
     if name == "Tesla T4" or name.startswith("NVIDIA GeForce RTX 50"):
         return _one_launch_route
     return _GEFORCE_RTX_ROUTES.get(arch) if name.startswith("NVIDIA GeForce RTX") else None
@@ -59,8 +64,11 @@ def _card_route(name, arch):
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _GEFORCE_RTX_ROUTES = {(8, 6): _one_launch_route, (8, 9): _rtx_40_route}
 _FORCE_ARCH = (8, 0)
-# These two also gain at 2 rows, which _rtx_40_route leaves to bitsandbytes.
-_CARD_ROUTES = {"NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route}
+_CARD_ROUTES = {
+    # These two also gain at 2 rows, which _rtx_40_route leaves to bitsandbytes.
+    "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
+    "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route,
+}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
 
