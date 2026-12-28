@@ -176,3 +176,60 @@ def test_nested_quantization_config_falls_back():
     config = _tiny_gemma3()
     config.text_config.quantization_config = {"quant_method": "bitsandbytes", "load_in_4bit": True}
     assert vllm_utils.vllm_weights_memory_usage(config, load_in_4bit = True) is None
+
+
+def _bytes(config, kept, scale = 1.0):
+    """Quantized layers at 1.25 bytes, embeddings, lm_head and everything `kept` names at 2."""
+    total = 0
+    for name, p in AutoModelForCausalLM.from_config(config).named_parameters():
+        full = p.ndim == 1 or "embed_tokens" in name or "lm_head" in name or any(k in name for k in kept)
+        total += p.numel() * (2 if full else 1.25)
+    return int(total)
+
+
+@pytest.mark.parametrize("tail, kept", [
+    ("0", (".experts.", ".gate.")),
+    ("0.5", (".experts.", ".gate.", "layers.1.")),
+])
+def test_online_fp8_keeps_what_vllm_keeps_in_16_bit(monkeypatch, tail, kept):
+    monkeypatch.setenv("UNSLOTH_FP8_BF16_TAIL", tail)
+    config = _tiny_moe(tie_word_embeddings = False)
+    ignore = [*vllm_utils._vllm_online_fp8_moe_ignore(config), *vllm_utils._vllm_online_fp8_bf16_tail_ignore(config)]
+    assert vllm_utils.vllm_weights_memory_usage(config, load_in_8bit = True, keep_16bit = ignore) == _bytes(config, kept)
+    dense = Qwen3Config(
+        vocab_size = 512, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16, tie_word_embeddings = False,
+    )
+    ignore = vllm_utils._vllm_online_fp8_bf16_tail_ignore(dense)
+    assert vllm_utils.vllm_weights_memory_usage(dense, load_in_8bit = True, keep_16bit = ignore) == _bytes(dense, kept[2:])
+
+
+@pytest.mark.parametrize("name, fp8_mode, version, bits8", [
+    ("unsloth/Qwen3.5-9B", "row", "0.12.0", True),
+    ("unsloth/Qwen3.5-9B", "block", "0.31.0", True),
+    ("unsloth/Qwen3.5-9B", "row", "0.11.2", False), # vLLM does not convert
+    ("unsloth/Qwen3.5-9B", None, "0.31.0", False),
+    ("unsloth/Qwen3-8B-FP8", None, "0.31.0", True),
+])
+def test_load_vllm_prices_online_fp8_as_fp8(monkeypatch, name, fp8_mode, version, bits8):
+    class Stop(Exception):
+        pass
+
+    seen = {}
+    def stop(*args, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+    monkeypatch.setattr(vllm_utils, "vllm_version", version, raising = False)
+    monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", "cuda")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 9))
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: 0, raising = False)
+    monkeypatch.setattr(vllm_utils, "get_mem_info", lambda: (16 * 1024**3, 16 * 1024**3))
+    monkeypatch.setattr(vllm_utils, "approximate_vllm_memory_usage", stop)
+    config = _tiny_moe()
+    with pytest.raises(Stop):
+        vllm_utils.load_vllm(
+            model_name = name, config = config, use_bitsandbytes = False, enable_lora = False, fp8_mode = fp8_mode,
+        )
+    assert seen["load_in_8bit"] is bits8
+    full = vllm_utils.vllm_weights_memory_usage(config)
+    assert (seen["weight_bytes"] < full) is bits8

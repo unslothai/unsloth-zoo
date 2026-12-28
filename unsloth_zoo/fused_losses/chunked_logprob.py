@@ -18,7 +18,7 @@ from unsloth_zoo.fused_losses.stable_softmax import target_logprob, target_grad
 from typing import Optional
 
 from unsloth_zoo.rocm_build import is_rocm_torch
-from unsloth_zoo.rocm_gemm_ktail import token_parts
+from unsloth_zoo.rocm_gemm_ktail import spare_rows, token_parts
 from unsloth_zoo.utils import _is_out_of_memory
 from unsloth_zoo.temporary_patches.common import CHUNK_ALIGN_ROWS, torch_compile_options
 
@@ -119,7 +119,7 @@ class _Fp32OutLinear(torch.autograd.Function):
             grad_x = torch.mm(g, w, out_dtype = torch.float32)
             grad_x = (grad_x if scale is None else grad_x * scale).to(x.dtype)
         if need_w:
-            grad_w = torch.mm(g.t(), x.to(w.dtype), out_dtype = torch.float32)
+            grad_w = torch.mm(spare_rows(g).t(), spare_rows(x.to(w.dtype)), out_dtype = torch.float32)
             grad_w = (grad_w if scale is None else grad_w * scale).to(w.dtype)
         grad_b = grad.sum(0).to(ctx.bias_dtype) if (need_b and ctx.has_bias) else None
         return grad_x, grad_w, grad_b

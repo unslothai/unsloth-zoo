@@ -125,17 +125,24 @@ def _virtual_kv_heads(query, key, value):
 
 def _flex(query, key, value, block_mask, scale, score_mod = None):
     key, value = _virtual_kv_heads(query, key, value)
-    # dynamic=None: static for first length (much faster if fixed), varying lengths go dynamic.
-    from unsloth_zoo.flex_attention.utils import flex_attention, decode_kernel_kwargs
-    # Queries under 128 rows can go to flex_decoding, which cannot compile on some torch / Triton pairs.
-    return flex_attention(
+    from . import utils
+    kwargs = utils.decode_kernel_kwargs()
+    if utils._LEGACY_CUDA_FLEX and query.is_cuda and query.shape[2] < _TILE:
+        # flex_decoding must fit every query sharing a KV head in one BLOCK_M.
+        block_m = utils.PREFILL_KERNEL_OPTIONS.get("BLOCK_M")
+        if block_m and query.shape[2] * (query.shape[1] // key.shape[1]) > block_m:
+            kwargs = {"kernel_options": dict(utils.PREFILL_KERNEL_OPTIONS)}
+    return utils.flex_attention(
         query, key, value, score_mod = score_mod, block_mask = block_mask, scale = scale,
-        enable_gqa = query.shape[1] != key.shape[1], **decode_kernel_kwargs(),
+        enable_gqa = query.shape[1] != key.shape[1], **kwargs,
     )
 
 
 def _pack_ascending(selected):
+    from . import utils
     n_kv = selected.shape[-1]
+    if utils._LEGACY_CUDA_FLEX and selected.is_cuda and n_kv == 1:
+        return utils._single_column(selected)
     ar = torch.arange(n_kv, device = selected.device, dtype = torch.int32)
     num = selected.sum(dim = -1, dtype = torch.int32)
     # Stable: unselected tail stays ascending, as in create_block_mask's lists.

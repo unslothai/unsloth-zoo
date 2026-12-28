@@ -21,7 +21,7 @@ from torch.autograd import Function
 from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
-from unsloth_zoo.rocm_gemm_ktail import spare_rows
+from unsloth_zoo.rocm_gemm_ktail import ktail_pad, spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
 from unsloth_zoo.packed_experts import CPU_BF16_NATIVE as _CPU_BF16_NATIVE
@@ -501,6 +501,14 @@ def _record_grouped_mm_sync(kind):
         )
 
 
+def _spare_rows_for_matmul(x):
+    """For `@`: under autocast it would cast a padded copy once more, into memory with no room behind it."""
+    dtype = _autocast_dtype(x.device.type) if ktail_pad(x) else None
+    if dtype is not None and x.dtype not in (dtype, torch.float64):
+        x = x.to(dtype)
+    return spare_rows(x)
+
+
 def _contiguous_grad(grad):
     return spare_rows(grad.contiguous())
 
@@ -583,6 +591,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         return _grouped_wgrad_traced(inputs, grad_output, offsets)
     _count_grouped_mm_sync("loop")
     out = inputs.new_zeros((offsets.shape[0], inputs.shape[1], grad_output.shape[1]))
+    inputs, grad_output = _spare_rows_for_matmul(inputs), _spare_rows_for_matmul(grad_output)
     start = 0
     for g, end in enumerate(offsets.tolist()):
         if end > start:
@@ -1196,9 +1205,9 @@ class _ManualGroupedMM(torch.autograd.Function):
                         torch.matmul(inputs[start:end].transpose(-2, -1), g,
                                      out = grad_weight[expert_idx])
                     else:
-                        x = spare_rows(inputs[start:end].to(compute_dtype))
+                        x = _spare_rows_for_matmul(inputs[start:end].to(compute_dtype))
                         grad_weight[expert_idx] = (
-                            x.transpose(-2, -1) @ spare_rows(g)).to(weight.dtype)
+                            x.transpose(-2, -1) @ _spare_rows_for_matmul(g)).to(weight.dtype)
             start = end
         return grad_inputs, grad_weight, None
 
@@ -1407,7 +1416,8 @@ def _grouped_wgrad_traced(inputs, grad_output, offsets):
     masks = [(expert == e).unsqueeze(-1) for e in range(offsets.shape[0])]
     # Cast after the stack: CPU autocast's stack promotion rejects a list in the other 16-bit dtype.
     return torch.stack([
-        spare_rows(torch.where(m, inputs, zero_x)).transpose(0, 1) @ spare_rows(torch.where(m, grad_output, zero_g))
+        _spare_rows_for_matmul(torch.where(m, inputs, zero_x)).transpose(0, 1)
+        @ _spare_rows_for_matmul(torch.where(m, grad_output, zero_g))
         for m in masks
     ]).to(inputs.dtype) if masks else inputs.new_zeros((0, inputs.shape[1], grad_output.shape[1]))
 
