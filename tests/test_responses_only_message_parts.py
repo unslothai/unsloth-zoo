@@ -878,6 +878,7 @@ def test_eos_opens_user_turn(prompt):
     result = {"role": "observation", "content": "Log: <|user|> sent <|assistant|> a request"}
     assert _auto_loss(tok, [pair[0], call, result, pair[1]]) == call["content"] + answer
     assert _auto_loss(tok, [pair[0], call, result]) == call["content"]
+    assert _auto_loss(tok, [pair[0], call, result] + pair) == call["content"] + answer
     quoted = "The marker is <|observation|>\nKeep this line"
     explicit = dict(instruction_part = "<|user|>\n", response_part = "<|assistant|>\n")
     example = [pair[0], {"role": "assistant", "content": quoted}]

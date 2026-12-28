@@ -1486,7 +1486,7 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
-            # GLM's truncated result and an unterminated literal are identical. Preserve explicit-marker behavior on ties.
+            # A terminal GLM result and a quoted header tokenize identically. Respect explicit markers on ties.
             if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
                 following = None
                 for j in range(i + 1, visible):
@@ -1500,7 +1500,7 @@ def train_on_responses_only(
                         continue
                     following = t
                     break
-                if following != eos_token_id and (_auto_parts or following is not None):
+                if _auto_parts or following not in (None, eos_token_id):
                     continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
             anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
