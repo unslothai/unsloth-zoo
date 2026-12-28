@@ -1554,7 +1554,7 @@ class FastCPUModel:
         if use_4bit and not user_quantization and stand_in_replaces_package() and cpu_bnb_4bit_supported():
             use_16bit, size, available = use_16bit_without_package(
                 model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
-                lambda repo: pinned(repo, asked_revision),
+                lambda repo: pinned(repo, asked_revision), architecture_skip_modules = architecture_skip_modules,
                 **{k: v for k, v in dict(probe_kwargs, config = kwargs.get("config")).items() if v is not None})
             if use_16bit:
                 sizes = "" if size is None else \

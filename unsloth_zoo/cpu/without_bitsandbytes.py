@@ -66,7 +66,8 @@ def _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwa
 _LOAD_EXTRA = 1 << 29
 
 
-def _nf4_load_bytes(model_name, dtype, packed_checkpoint, token, revision, trust_remote_code, **kwargs):
+def _nf4_load_bytes(model_name, dtype, packed_checkpoint, token, revision, trust_remote_code,
+                    architecture_skip_modules = None, **kwargs):
     """The most a 4-bit load of this model holds in RAM, or None when its config does not say."""
     from . import loader
 
@@ -83,8 +84,15 @@ def _nf4_load_bytes(model_name, dtype, packed_checkpoint, token, revision, trust
     except Exception:
         return None
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
-    packed = {id(module.weight): module.weight.numel() for module in model.modules()
-              if type(module) in (torch.nn.Linear, Conv1D) and module is not head}
+    if packed_checkpoint:
+        skips = (loader._quant_config_of(config) or {}).get("llm_int8_skip_modules") or ()
+    else:  # as from_pretrained builds them
+        from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
+        types = loader._checkpoint_model_types(model_name, config = config) if architecture_skip_modules else ()
+        skips = [*SKIP_QUANTIZATION_MODULES, *(types and architecture_skip_modules(types) or ())]
+    packed = {id(module.weight): module.weight.numel() for name, module in model.named_modules()
+              if type(module) in (torch.nn.Linear, Conv1D) and module is not head
+              and not any(f".{skip}." in f".{name}." for skip in skips)}
     largest = max(packed.values(), default = 0)
     # Experts that transformers keeps in one stack: 4-bit only where the checkpoint holds them so (load_4bit_experts).
     stacks = {id(p): p.numel() for name, p in model.named_parameters() if ".experts." in name and p.dim() == 3}
@@ -112,7 +120,7 @@ def _check_4bit_fits(model_name, dtype, packed_checkpoint, size, available, *arg
 
 
 def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
-                              revision_of, **kwargs):
+                              revision_of, architecture_skip_modules = None, **kwargs):
     """(use 16-bit, its bytes, free bytes). `revision_of(repo)`: what the load asks of the 16-bit repo."""
     from . import loader
 
@@ -125,7 +133,8 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
             dtype, _ = loader._unquantized_load_dtype(name, dtype, True, "", token = token, revision = at,
                                                       trust_remote_code = trust_remote_code, **config)
         _check_4bit_fits(name, dtype, quant_method == "bitsandbytes", size,
-                         loader.available_ram() if available is None else available, token, at, trust_remote_code, **config)
+                         loader.available_ram() if available is None else available, token, at, trust_remote_code,
+                         architecture_skip_modules = architecture_skip_modules, **config)
         return False, size, available
 
     if packed:

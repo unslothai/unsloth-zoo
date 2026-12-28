@@ -217,6 +217,31 @@ def test_what_a_4bit_load_needs(tmp_path, monkeypatch):
     assert W._nf4_load_bytes(str(tmp_path / "none"), torch.bfloat16, False, None, None, False) is None
 
 
+@pytest.mark.parametrize("skips", ["the checkpoint's", "Unsloth's own", "the architecture's"])
+def test_layers_that_stay_in_16bit_count_as_16bit(tmp_path, monkeypatch, skips):
+    from unsloth_zoo import peft_utils
+    from unsloth_zoo.cpu import without_bitsandbytes as W
+    import torch
+
+    def need(path, packed, **kwargs):
+        return W._nf4_load_bytes(path, torch.float32, packed, None, None, False, **kwargs)
+
+    plain = _write(tmp_path / "plain")
+    if skips == "the checkpoint's":
+        quant = dict(BNB, llm_int8_skip_modules = ["lm_head", "model.layers.0.mlp"])
+        got = need(_write(tmp_path / "packed", quantization_config = quant), True)
+    elif skips == "Unsloth's own":
+        monkeypatch.setattr(peft_utils, "SKIP_QUANTIZATION_MODULES", ["lm_head", "mlp"])
+        got = need(plain, False)
+        monkeypatch.undo()
+    else:
+        got = need(plain, False, architecture_skip_modules = lambda types: ["mlp"] if types == ["qwen3"] else [])
+    mlp = 3 * _CONFIG["hidden_size"] * _CONFIG["intermediate_size"]
+    # The largest quantized layer is then a query projection.
+    largest = 2 * (_CONFIG["hidden_size"] * _CONFIG["intermediate_size"] - _CONFIG["hidden_size"] * 16)
+    assert got - need(plain, False) == mlp * 4 - mlp * 9 // 16 - largest
+
+
 def test_gpt2_projections_count_as_4bit(tmp_path):
     import torch
     import transformers
