@@ -4,6 +4,7 @@
 """A small LoRA keeps its effect on a bfloat16 base: the base product adds onto the LoRA term."""
 import copy
 import sys
+import time
 import types
 
 import pytest
@@ -359,37 +360,76 @@ def test_compiled_step_gives_the_same_gradients():
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
 
 
-def test_a_compiled_layer_writes_both_products_to_one_buffer(monkeypatch):
+def test_every_layer_of_a_compiled_chain_writes_both_products_to_one_buffer(monkeypatch):
     if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
         pytest.skip("this torch keeps PEFT's order while compiling")
-    layer, x = _layer(), _x(32)
-    want, calls = _grads(layer, x), []
-    if not hasattr(torch.ops.unsloth, "lora_first_addmm"):
+    from torch._inductor.select_algorithm import extern_kernels
 
-        @torch.library.custom_op("unsloth::lora_first_addmm", mutates_args=())
-        def op(X: torch.Tensor, Wt: torch.Tensor, XA: torch.Tensor, Bt: torch.Tensor, alpha: float) -> torch.Tensor:
-            return torch.mm(XA, Bt).mul_(alpha).addmm_(X, Wt)
+    # Not one layer three times: every layer has its own weights in the graph.
+    layers, x, in_place = [_layer(size=s) for s in (1e-4, 2e-4, 4e-4)], _x(32), []
+    chain = nn.Module()
+    chain.layers = nn.ModuleList(layers)
+    chain.forward = lambda x: torch.cat([torch.tanh(layer(x)) for layer in layers], -1)
+    want, real = _grads(chain, x), extern_kernels.addmm
 
-        op.register_fake(lambda X, Wt, XA, Bt, alpha: X.new_empty((X.shape[0], Wt.shape[1])))
-        op.register_autograd(
-            lambda ctx, g: (g @ ctx.saved_tensors[0].t(), None, g @ ctx.saved_tensors[2].t(), ctx.saved_tensors[1].t() @ g, None),
-            setup_context=lambda ctx, inputs, output: ctx.save_for_backward(*inputs[1:4]),
-        )
+    def addmm(out_, *args, out, **kwargs):
+        in_place.append(out is out_)
+        return real(out_, *args, out=out, **kwargs)
 
-    def backend(graph, inputs):
-        calls.extend(str(node.target) for node in graph.graph.nodes if "addmm" in str(node.target))
-        return graph
-
-    utils = types.SimpleNamespace(
-        LORA_FUSED_PASSES=True, _HAS_LORA_FIRST_OP=True, _exporting=lambda: False,
-        _is_dynamo_compiling=torch.compiler.is_dynamo_compiling,
-    )
-    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
-    compiled = torch.compile(layer, backend=backend, fullgraph=True)
-    compiled.parameters = layer.parameters
-    for a, b in zip(_grads(compiled, x), want):
+    monkeypatch.setattr(extern_kernels, "addmm", addmm)
+    compiled = torch.compile(chain, fullgraph=True)
+    compiled.parameters = chain.parameters
+    with torch.compiler.config.patch(cache_key_tag=f"test-{time.time_ns()}"):
+        with torch.no_grad():
+            compiled(x)
+        assert sum(in_place) == len(layers)
+        got = _grads(compiled, x)
+    for a, b in zip(got, want):
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
-    assert len(calls) == 1 and "lora_first_addmm" in calls[0]
+
+
+def _read_after(a, x, w):
+    term = a @ x
+    return torch.addmm(term, x, w) + term.float(), torch.addmm(a, x, w)
+
+
+def _residual(a, x, w):
+    h = a @ x
+    return h + h @ w, torch.addmm(x @ w, w, a)
+
+
+def _own_operand(a, x, w):
+    t = a @ x
+    return torch.addmm(t, t, w), a @ w
+
+
+def _own_transpose(a, x, w):
+    t = a @ x
+    return torch.addmm(t, w, t.t()), a @ w
+
+
+def _plain(a, x, w):  # its backward has a product that wants the buffer of the finished one
+    return torch.addmm(a @ x, x, w), a @ w
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, BF16])
+@pytest.mark.parametrize("f", [_plain, _read_after, _residual, _own_operand, _own_transpose])
+def test_compiled_products_give_the_values_of_eager(f, dtype):
+    inputs = [t.requires_grad_() for t in torch.randn(3, 8, 8, generator=torch.Generator().manual_seed(3)).to(dtype).unbind()]
+    before = [t.detach().clone() for t in inputs]
+
+    def run(f):
+        out = f(*inputs)
+        dy = [torch.randn(y.shape, generator=torch.Generator().manual_seed(4)).to(y.dtype) for y in out]
+        return [*(y.detach().clone() for y in out), *torch.autograd.grad(out, inputs, dy)]
+
+    want = run(f)
+    with torch.compiler.config.patch(cache_key_tag=f"test-{time.time_ns()}"):
+        got = run(torch.compile(f, fullgraph=True))
+    tolerance = {"rtol": 0, "atol": 0.2} if dtype is BF16 else {"rtol": 1e-4, "atol": 1e-4}
+    for a, b in zip(got, want):
+        torch.testing.assert_close(a, b, **tolerance)
+    assert all(torch.equal(t, b) for t, b in zip(inputs, before))
 
 
 def test_an_unknown_source_is_left_alone():
