@@ -93,6 +93,28 @@ with torch.no_grad():
     b = attn(x.clone(), position_embeddings = cos_sin, attention_mask = mask1)[0]
 assert torch.allclose(a, b, rtol = 1e-5, atol = 1e-6)
 
+# The plan counts what one row really holds: its scores, a float32 copy of them and the float32 result.
+class PeakScores(TorchDispatchMode):
+    held = 0
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        out = func(*args, **(kwargs or {}))
+        if func.overloadpacket is torch.ops.aten._softmax:
+            copy = 0 if x.dtype == torch.float32 else args[0].nbytes
+            PeakScores.held = x.element_size() * out.numel() + copy + out.nbytes
+        return out
+
+for dtype in (torch.float32, torch.bfloat16):
+    attn, x, mask = attn.to(dtype), x.to(dtype), mask.to(dtype)
+    cos_sin = tuple(t.to(dtype) for t in cos_sin)
+    G._EAGER_ATTENTION_CHUNK_BYTES = 1 << 40
+    with torch.no_grad(), PeakScores():
+        attn(x.clone(), position_embeddings = cos_sin, attention_mask = mask)
+    G._EAGER_ATTENTION_CHUNK_BYTES = PeakScores.held
+    assert run()[1] == 1, dtype
+    G._EAGER_ATTENTION_CHUNK_BYTES = PeakScores.held - 1
+    assert run()[1] == 2, dtype
+attn, x, mask, cos_sin = attn.float(), x.float(), mask.float(), rope(x.float(), pos)
+
 if torch.cuda.is_available():
     # By default the budget is half the free CUDA memory: single shot while it fits, chunks once it does not.
     G._EAGER_ATTENTION_CHUNK_BYTES = None

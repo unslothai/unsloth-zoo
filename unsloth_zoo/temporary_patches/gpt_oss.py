@@ -31,6 +31,7 @@ from .common import (
 )
 from importlib.metadata import version as importlib_version
 from unsloth_zoo.decode_graph_state import in_graph_generate as _in_graph_generate
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.utils import Version
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param
@@ -3238,7 +3239,9 @@ def patch_GptOssAttention():
         # Softmax is per row, so chunking the query rows is exact.
         rows = qlen
         if qlen > 1 and not module.training and not torch.compiler.is_compiling():
-            per_row = bsz * n_heads * (kvlen + 1) * (query.element_size() + 4)
+            # Softmax holds a float32 result, and a float32 copy of scores in another dtype.
+            softmax_bytes = 4 if query.dtype == torch.float32 else 8
+            per_row = bsz * n_heads * (kvlen + 1) * (query.element_size() + softmax_bytes)
             budget = _EAGER_ATTENTION_CHUNK_BYTES
             if getattr(module, "layer_idx", 0) == 0:
                 _EAGER_ATTENTION_FREE[0] = None  # a new forward; sliding layer 0 may skip the query below
@@ -3246,7 +3249,7 @@ def patch_GptOssAttention():
                 # Chunking costs prefill speed, so split only when one shot would not fit; query memory once per forward.
                 key_id = (query.device, bsz, qlen)
                 if _EAGER_ATTENTION_FREE[0] != key_id:
-                    free, _ = torch.cuda.mem_get_info(query.device)
+                    free, _ = cuda_free_bytes(query.device)
                     cached = torch.cuda.memory_reserved(query.device) - torch.cuda.memory_allocated(query.device)
                     # Later layers still append this prefill's qlen K/V rows to the cache.
                     kv_cache = (key.numel() + value.numel()) // key.shape[-2] * qlen * key.element_size() * getattr(module.config, "num_hidden_layers", 1)
