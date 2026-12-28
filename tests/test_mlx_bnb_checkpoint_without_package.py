@@ -35,8 +35,7 @@ torch.manual_seed(0)
 LlamaForCausalLM(LlamaConfig(vocab_size = 64, hidden_size = 96, intermediate_size = 160, num_hidden_layers = 2, num_attention_heads = 4,
     num_key_value_heads = 2, max_position_embeddings = 64)).save_pretrained("dense")
 ids = (torch.arange(48).view(2, 24) * 7) % 64
-with loader._lifted_bitsandbytes_stub():
-    loader._import_bitsandbytes()
+with loader._lifted_bitsandbytes_stub(), loader._package_or_own_bitsandbytes():
     import bitsandbytes as bnb
     model = AutoModelForCausalLM.from_pretrained("dense", torch_dtype = torch.float32, device_map = {"": "cpu"},
         quantization_config = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4", bnb_4bit_use_double_quant = NESTED))
@@ -61,12 +60,51 @@ def test_checkpoint_is_unpacked(tmp_path, nested):
     assert not still_quantized and stub_is_back
 
 
-def test_switched_off_asks_for_the_package(tmp_path):
+def test_nothing_of_the_stand_in_stays(tmp_path):
+    """Three loads in threads and a failing one, with transformers' module for bitsandbytes imported before them."""
+    start, pack = BODY.replace("NESTED", "True").split("out = loader._deq")[0].split("from transformers import", 1)
     body = """
-import json, unsloth
+import importlib.metadata, threading
+import transformers.integrations.bitsandbytes as integration
+import transformers.utils.import_utils as tu, peft.import_utils as pu, accelerate.utils.imports as au
+from unsloth import bnb_shim
+def version():
+    try: return importlib.metadata.version("bitsandbytes")
+    except importlib.metadata.PackageNotFoundError: return None
+def state():
+    return [version(), bnb_shim.is_active(), [type(f).__name__ for f in sys.meta_path], sorted(m for m in sys.modules if m.startswith("bitsandbytes")),
+        loader._bitsandbytes_is_stubbed(), hasattr(integration, "bnb"), os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE"),
+        tu.is_bitsandbytes_available(), pu.is_bnb_available(), pu.is_bnb_4bit_available(), au.is_bnb_available(), au.is_4bit_bnb_available()]
+before = state()
+from transformers import""" + pack + """
+kept, errors = [], []
+functional = loader._OWN_BITSANDBYTES_MODULES["bitsandbytes.functional"]
+functional._keep_cpu_dense = lambda *a: kept.append(1)
+def load(folder):
+    try: shutil.rmtree(loader._dequantize_bnb_to_tempdir(os.path.abspath(folder), token = None, trust_remote_code = False))
+    except Exception as error: errors.append(repr(error))
+threads = [threading.Thread(target = load, args = ("packed",)) for _ in range(3)]
+for t in threads: t.start()
+for t in threads: t.join()
+loaded = list(errors)
+load("missing")
+print("OUT " + json.dumps([before, state(), loaded, len(errors), len(kept)]))
+"""
+    before, after, loaded, failed, kept = _run(tmp_path, start + body)
+    assert loaded == [] and failed == 1
+    assert after == before
+    assert kept == 0  # no second copy of the model in RAM
+
+
+@pytest.mark.parametrize("env, load_in_8bit", [("0", False), ("auto", True)])
+def test_switched_off_or_8bit_asks_for_the_package(tmp_path, env, load_in_8bit):
+    body = f"""
+import json, os, unsloth
+os.environ["UNSLOTH_BNB_SHIM"] = "{env}"
 from unsloth_zoo.mlx import loader
-try:
-    with loader._lifted_bitsandbytes_stub(): loader._import_bitsandbytes(); got = "imported"
+from unsloth_zoo.stubs import bitsandbytes_stub
+if not loader._bitsandbytes_is_stubbed(): bitsandbytes_stub.inject_into_sys_modules()
+try: got = loader._dequantize_bnb_to_tempdir("x", token = None, trust_remote_code = False, load_in_8bit = {load_in_8bit})
 except ImportError as error: got = str(error)
 print("OUT " + json.dumps(got))
 """
