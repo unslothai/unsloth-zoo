@@ -2413,6 +2413,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 _w_lin = _fused_dev[_idx].transpose(0, 1).contiguous()
                 _merged_lin = _merge_lora(_w_lin, _ls, _fused_key + f".{_idx}", use_dequant_base = use_dequant_base)
                 _fused_dev[_idx] = _merged_lin.transpose(0, 1)
+                del _w_lin, _merged_lin
                 _merged_any = True
                 if _lk not in counted_lora_modules:
                     count += 1
@@ -2425,6 +2426,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     required = True,
                 )
                 processed_mxfp4_keys.add(_fused_key)
+            del _fused_W, _fused_dev, _base_rows
 
     _moe_lora_to_shard_prefix = {}
     for lora_key in converted_lora_weights.keys():
@@ -2495,6 +2497,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         gate_up_W.dtype,
                         required = True,
                     )
+                    # Free now: the next read and FP32 build both run before these names are rebound.
+                    del gate_up_W, merged_gate_up
                     processed_mxfp4_keys.add(gate_up_key)
                     module_updated = True
                     if UNSLOTH_ENABLE_LOGGING and debug_logged < 8:
@@ -2529,6 +2533,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         down_W.dtype,
                         required = True,
                     )
+                    del down_W, merged_down
                     processed_mxfp4_keys.add(down_key)
                     module_updated = True
                     if UNSLOTH_ENABLE_LOGGING and debug_logged < 8:
@@ -5796,8 +5801,7 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
             if dtype is torch.float32:
                 state["weight_scale"] = state["weight_scale"].to(dtype)  # the decode is rounded to the dtype of the scale
             state = {k: v.to(device) for k, v in state.items()}
-            weight = _decompress_int_packed(state, bases[base])
-            tensors[base + ".weight"] = weight.to(dtype)
+            tensors[base + ".weight"] = _decompress_int_packed(state, bases[base]).to(dtype)
     tensors.save()
     keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)
     os.replace(path + ".unsloth_tmp", path)
@@ -6123,11 +6127,14 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
                     deltas.clear()
                     deltas[cache_key] = _expert_lora_delta(stacks[stack_path][1], cache_key[1], index)
                 if deltas[cache_key] is not None:
-                    delta = _expert_slice(deltas[cache_key][None], stacks[stack_path][0], 0, proj)
                     base_rows = _sample_rows(weight)
-                    weight = _with_base_rows(weight + delta.to(weight.device), base_rows)
+                    weight = _with_base_rows(
+                        weight + _expert_slice(deltas[cache_key][None], stacks[stack_path][0], 0, proj).to(weight.device),
+                        base_rows,
+                    )
                     weight = _store_merged(weight, dtype, base + ".weight")
             tensors[base + ".weight"] = weight.to(dtype)
+            del weight
     tensors.save()
     keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)
     os.replace(path + ".unsloth_tmp", path)

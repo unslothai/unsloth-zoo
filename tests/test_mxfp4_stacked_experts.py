@@ -889,6 +889,32 @@ def test_merged_16bit_rewrite_streams_one_shard_at_a_time(tmp_path):
         _assert_bf16_within_one_ulp(got[k], v, k)
 
 
+def test_merged_16bit_rewrite_frees_each_expert_before_the_next_one(tmp_path, monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from unsloth_zoo import mxfp4_dequant, saving_utils
+
+    packed_model, _ = _peft_pair()
+    filenames = _write_expert_shards(str(tmp_path), _checkpoint_bytes(0), {"model.safetensors": ["model.other.weight"] + _all_expert_keys()})
+
+    def track(owner, name):
+        real, previous = getattr(owner, name), []
+
+        def check_next(*args, **kwargs):
+            assert all(ref.expired() for ref in previous), name
+            out = real(*args, **kwargs)
+            previous.append(StorageWeakRef(out.untyped_storage()))
+            return out
+
+        monkeypatch.setattr(owner, name, check_next)
+        return previous
+
+    decoded = track(mxfp4_dequant, "mxfp4_dequantize_torch")
+    merged = track(saving_utils, "_store_merged")
+    deltas = track(saving_utils, "_expert_lora_delta")
+    saving_utils._dequantize_compressed_mxfp4_shards(str(tmp_path), filenames, {}, packed_model)
+    assert len(decoded) == len(merged) == 3 * E and len(deltas) >= 2 * E
+
+
 def test_the_lora_completeness_check_sees_the_decoded_export_before_any_rewrite(tmp_path):
     import ast
     import inspect
