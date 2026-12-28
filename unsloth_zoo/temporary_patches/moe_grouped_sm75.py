@@ -108,6 +108,91 @@ DEV void gguf_load(unit& r, const u16* row, int col) {
     const u16* block = row + (col / 256) * (GGUF_BYTES / 2);
     const unsigned char* p = (const unsigned char*)block;
     const int j = col & 255, group = j / 32;
+#if GGUF_BYTES == 66 || GGUF_BYTES == 74 || GGUF_BYTES == 82 || GGUF_BYTES == 98 || GGUF_BYTES == 110
+    // One grid of eight magnitudes (IQ2) or two grids of four (IQ3).
+    const int e = j / 8;
+#if GGUF_BYTES == 66 || GGUF_BYTES == 98
+    // XXS blocks only have two-byte alignment. Four 7-bit signs share a scale.
+    const int off = GGUF_BYTES == 66 ? 3 + 4 * group : 33 + 2 * group;
+    const u32 aux = block[off] | (u32(block[off + 1]) << 16);
+    const u32 s = (aux >> (7 * (e & 3))) & 127;
+    const float d = gguf_half(block[0]) * (0.5f + (aux >> 28)) * (GGUF_BYTES == 66 ? 0.25f : 0.5f);
+#elif GGUF_BYTES == 74 || GGUF_BYTES == 82
+    const int sc = (p[GGUF_BYTES - 8 + group] >> (4 * ((j / 16) & 1))) & 15;
+    const float d = gguf_half(block[0]) * (0.5f + sc) * 0.25f;
+#if GGUF_BYTES == 74
+    const u32 s = block[1 + e] >> 9;
+#endif
+#else
+    const int sc = (p[106 + group / 2] >> (4 * (group & 1))) & 15;
+    const float d = gguf_half(block[0]) * (1 + 2 * sc);
+#endif
+#if GGUF_BYTES == 82 || GGUF_BYTES == 110
+    const int high = (p[66 + group] >> (2 * (e & 3))) & 3;
+    const u32 signs = p[(GGUF_BYTES == 82 ? 34 : 74) + e];
+#else
+#if GGUF_BYTES == 98
+    const int high = 0;
+#endif
+    const u32 signs = s | ((__popc(s) & 1) << 7);
+#endif
+#if GGUF_BYTES == 66 || GGUF_BYTES == 74 || GGUF_BYTES == 82
+#if GGUF_BYTES == 66
+    const int code = p[2 + 8 * group + (e & 3)];
+#elif GGUF_BYTES == 74
+    const int code = block[1 + e] & 511;
+#else
+    const int code = p[2 + e] | (high << 8);
+#endif
+    const unsigned long long v = iq_grid[code];
+    const u32 a = u32(v), b = u32(v >> 32);
+#else
+    const u32 codes = block[1 + e];
+    const u32 a = iq_grid[(codes & 255) | ((high & 1) << 8)];
+    const u32 b = iq_grid[(codes >> 8) | ((high & 2) << 7)];
+#endif
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const u32 q = (i < 2 ? a : b) >> (16 * (i & 1));
+        const u32 mask = signs >> (2 * i);
+        r.w[i] = F2H(d * (q & 255)) | (F2H(d * ((q >> 8) & 255)) << 16);
+        r.w[i] ^= ((mask & 1) << 15) | ((mask & 2) << 30);
+    }
+#elif GGUF_BYTES == 50 || GGUF_BYTES == 56
+    // Eight ternary values per 11-bit code; (q - 1) +/- 1/8 = (8 q - bias) / 8.
+    const int e = j / 8;
+#if GGUF_BYTES == 50
+    const u32 h = block[17 + group];
+    const u32 code = p[2 + e] | (((h >> (3 * (e & 3))) & 7) << 8);
+    const int bias = (h & 0x8000) ? 9 : 7;
+    const float d = gguf_half(block[0]) * (2 * ((h >> 12) & 7) + 1) * 0.125f;
+#else
+    // Each of the four scale words carries one nibble of the block's scale.
+    const u16 scale = (block[24] >> 12) | ((block[25] >> 8) & 0xf0)
+                    | ((block[26] >> 4) & 0xf00) | (block[27] & 0xf000);
+    const int sc = (block[24 + j / 64] >> (3 * ((j / 16) & 3))) & 7;
+    const u32 h = p[32 + e / 2] >> (4 * (e & 1));
+    const u32 code = p[e] | ((h & 7) << 8);
+    const int bias = (h & 8) ? 9 : 7;
+    const float d = gguf_half(scale) * (2 * sc + 1) * 0.125f;
+#endif
+    const u32 grid = iq_grid[code];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const u32 q = grid >> (4 * i);
+        r.w[i] = F2H(d * (int(8 * (q & 3)) - bias)) | (F2H(d * (int(8 * ((q >> 2) & 3)) - bias)) << 16);
+    }
+#elif GGUF_BYTES == 136
+    const int low = (p[4 + group / 2] >> (4 * (group & 1))) & 15;
+    const int high = (block[1] >> (2 * group)) & 3;
+    const float d = gguf_half(block[0]) * ((low | (high << 4)) - 32);
+    const octet lo = *(const octet*)(p + 8 + group * 16 + (j & 15));
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const u32 q = lo.v[i] >> (4 * ((j / 16) & 1));
+        r.w[i] = F2H(d * iq_grid[q & 15]) | (F2H(d * iq_grid[(q >> 8) & 15]) << 16);
+    }
+#else
 #if GGUF_BYTES == 210
     const float d = gguf_half(block[104]) * (int)((const signed char*)p)[192 + j / 16];
     const int low = (j / 128) * 64 + j % 64, high = 128 + (j / 128) * 32 + j % 32;
@@ -137,6 +222,7 @@ DEV void gguf_load(unit& r, const u16* row, int col) {
         r.w[i] = F2H(d * (q & 31) - m) | (F2H(d * (q >> 8) - m) << 16);
 #endif
     }
+#endif
 }
 #endif
 DEV void load_b(unit* rb, const u16* w, int stride, int n0, int outer, int k, int inner, int tid) {
@@ -494,8 +580,32 @@ def sm75_grouped_mm(inputs, weight, offsets, config = None):
     return out
 
 
+def _gguf_source(config, trans_b, block_bytes):
+    prefix = f"#define GGUF_BYTES {block_bytes}\n"
+    # Table name, codes and bytes per code. Only this type's table goes into the cached module.
+    grids = {
+        66: ("iq2xxs", 256, 8), 74: ("iq2xs", 512, 8), 82: ("iq2s", 1024, 8),
+        98: ("iq3xxs", 256, 4), 110: ("iq3s", 512, 4), 136: ("iq4nl", 16, 1),
+        50: ("iq1s", 2048, 2), 56: ("iq1s", 2048, 2),
+    }
+    if block_bytes in grids:
+        from unsloth_zoo.gguf_kernels import formats
+
+        name, size, width = grids[block_bytes]
+        if name == "iq1s":  # packed: two bits per value
+            grid = bytes.fromhex(formats._IQ1S_GRID_HEX)
+        else:
+            start = formats.TABLE_OFFSETS[name]
+            grid = formats.table_values()[start : start + size * width]
+        ctype = {1: "signed char", 2: "unsigned short", 4: "unsigned int", 8: "unsigned long long"}[width]
+        if width > 1:
+            grid = [int.from_bytes(bytes(grid[i : i + width]), "little") for i in range(0, len(grid), width)]
+        prefix += f"static __device__ const {ctype} iq_grid[] = {{" + ",".join(map(str, grid)) + "};\n"
+    return prefix + gemm_source(config, trans_b, True)
+
+
 def sm75_gguf_mm(inputs, packed, out, counts, trans_b, block_bytes):
-    """Like sm75_grouped_mm, with 256 values per K-quant block and no dense weight allocation."""
+    """Like sm75_grouped_mm, with 256 values per packed block and no dense weight allocation."""
     M, inner = inputs.shape
     E, outer = counts.numel(), out.shape[1]
     N, K = (outer, inner) if trans_b else (inner, outer)
@@ -504,7 +614,7 @@ def sm75_gguf_mm(inputs, packed, out, counts, trans_b, block_bytes):
     ends = counts.cumsum(0, dtype = torch.int32)
     return _launch(
         inputs.device.index, ("gguf", block_bytes, trans_b),
-        lambda: f"#define GGUF_BYTES {block_bytes}\n" + gemm_source(config, trans_b, True), "sm75_gemm",
+        lambda: _gguf_source(config, trans_b, block_bytes), "sm75_gemm",
         (M // config[0] + E + 1) * -(-outer // config[1]), 32 * config[3] * config[4],
         [inputs, packed, out, ends, M, E, inner, outer, inner, N * stride, stride, outer],
     )

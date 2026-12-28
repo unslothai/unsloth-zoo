@@ -3991,6 +3991,8 @@ def _prepare_shard_merge(*, model, **kwargs):
         if offload_active() and all(
             _adapter_save_keeps_no_frozen_weight(model, None, name)
             and not getattr(config, "lora_bias", False)
+            and not getattr(config, "modules_to_save", None)
+            and getattr(config, "trainable_token_indices", None) is None
             for name, config in configs.items()
         ) and not any(
             # A meta stand-in misprices a wrapper's inner storage or a local shard.
