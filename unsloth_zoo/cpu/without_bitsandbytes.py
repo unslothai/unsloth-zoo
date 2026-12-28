@@ -120,9 +120,12 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
         return False, None, None
     packed = quant_method is not None or loader._PREQUANTIZED_SUFFIX.search(model_name) is not None
 
-    def keep_4bit(size = None, available = None, asked = (model_name, dtype, quant_method == "bitsandbytes"),
-                  where = (token, revision, trust_remote_code), config = dict(kwargs)):
-        _check_4bit_fits(*asked, size, loader.available_ram() if available is None else available, *where, **config)
+    def keep_4bit(size = None, available = None, name = model_name, dtype = dtype, at = revision, config = dict(kwargs)):
+        if auto_dtype:  # the load keeps the dtype that the checkpoint was saved in
+            dtype, _ = loader._unquantized_load_dtype(name, dtype, True, "", token = token, revision = at,
+                                                      trust_remote_code = trust_remote_code, **config)
+        _check_4bit_fits(name, dtype, quant_method == "bitsandbytes", size,
+                         loader.available_ram() if available is None else available, token, at, trust_remote_code, **config)
         return False, size, available
 
     if packed:

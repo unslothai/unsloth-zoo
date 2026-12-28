@@ -184,6 +184,21 @@ def test_4bit_that_does_not_fit_either_stops_with_the_numbers(tmp_path, monkeypa
         assert _load(monkeypatch, path, size // 2, need = 3 << 30, **other)[0]
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("asked, stored, counted", [
+    ("auto", "float32", "float32"), ("auto", "bfloat16", "bfloat16"), (None, "float32", "bfloat16")])
+def test_the_count_uses_the_dtype_that_loads(tmp_path, monkeypatch, packed, asked, stored, counted):
+    import torch
+    from unsloth_zoo.cpu import loader, without_bitsandbytes as W
+
+    path = _write(tmp_path, torch_dtype = stored, **(dict(quantization_config = BNB) if packed else {}))
+    seen = []
+    monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: True)
+    monkeypatch.setattr(W, "_nf4_load_bytes", lambda name, dtype, *a, **k: seen.append(dtype) or 0)
+    assert _load(monkeypatch, path, 1 << 10, need = None, load = dict(dtype = asked))[0]
+    assert seen == [getattr(torch, counted)]
+
+
 def test_what_a_4bit_load_needs(tmp_path, monkeypatch):
     import torch
     from unsloth_zoo.cpu import loader, without_bitsandbytes as W
