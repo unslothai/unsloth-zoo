@@ -16,7 +16,6 @@ ENDS = [40, 110, 110, 149]
 
 
 class _RowSums(TorchDispatchMode):
-
     def __init__(self, wide_in, wide_out):
         super().__init__()
         self.wide, self.behind = (wide_in, wide_out), []
@@ -24,10 +23,8 @@ class _RowSums(TorchDispatchMode):
     def __torch_dispatch__(self, func, types, args = (), kwargs = None):
         out = func(*args, **(kwargs or {}))
         if func.overloadpacket.__name__ in ("mm", "matmul") and (args[0].shape[0], args[1].shape[1]) == self.wide:
-            rows = args[0].shape[1]
             self.behind.append(tuple(
-                t.untyped_storage().nbytes() // (t.itemsize * wide) - t.storage_offset() // wide - rows
-                for t, wide in zip(args, self.wide)
+                t.untyped_storage().nbytes() - t.itemsize * (t.storage_offset() + t.numel()) for t in args
             ))
         return out
 
@@ -39,7 +36,7 @@ def padded(request, monkeypatch):
     return request.param
 
 
-WIDTHS = [(24, 20), (128, 20), (24, 128), (128, 64)]
+WIDTHS = [(24, 20), (512, 20), (24, 512), (512, 256), (512, 1024)]
 
 
 def _case(wide_in, wide_out, dtype = torch.float32):
@@ -56,7 +53,7 @@ def _check(behind, padded, widths, products, dw, want):
     assert len(behind) == products
     for side, wide in enumerate(widths):
         least = min(rows[side] for rows in behind)
-        assert least == (64 if padded and wide % 64 else 0), (side, wide)
+        assert least >= kt._SPARE if padded and wide % 512 else least == 0, (side, wide)
     torch.testing.assert_close(dw.double(), want, rtol = 1e-5, atol = 1e-5)
 
 
@@ -90,8 +87,8 @@ def test_torch_grouped_mm_gets_spare_rows(padded, widths, monkeypatch):
     x, _, grad, offsets, _ = _case(*widths)
     mu._grouped_mm_fp16_wgrad_eager(x, grad, offsets)
     for t, wide in zip(given[0], widths):
-        rows = t.untyped_storage().nbytes() // (t.itemsize * wide)
-        assert rows == ENDS[-1] + (64 if padded and wide % 64 else 0)
+        behind = t.untyped_storage().nbytes() - t.nbytes
+        assert behind == (kt._SPARE if padded and wide % 512 else 0)
 
 
 class _GroupedOperands(TorchDispatchMode):
@@ -135,8 +132,8 @@ def test_lora_chain_on_torch_grouped_mm(padded, monkeypatch):
     assert len(products) == 2 * layers
     for a, b in products:
         operand = a if a.shape[0] == rank else b
-        rows = operand.untyped_storage().nbytes() // (operand.itemsize * rank)
-        assert rows == ENDS[-1] + (64 if padded else 0)
+        behind = operand.untyped_storage().nbytes() - operand.itemsize * ENDS[-1] * rank
+        assert behind == (kt._SPARE if padded else 0)
     for ours, loop in zip(got, grads(False, _GroupedOperands())):
         torch.testing.assert_close(ours, loop, rtol = 1e-4, atol = 1e-5)
 
@@ -152,6 +149,27 @@ def test_traced_loops(padded, widths):
     with _RowSums(*widths) as seen:
         out.backward(grad)
     _check(seen.behind, padded, widths, len(ENDS), w.grad, want)
+
+
+@pytest.mark.parametrize("dtypes", [(torch.float32, torch.float32), (torch.bfloat16, torch.float32), (torch.float32, torch.bfloat16)])
+@pytest.mark.parametrize("path", ["loop", "traced", "backward"])
+def test_backward_inside_autocast(padded, monkeypatch, path, dtypes):
+    monkeypatch.setattr(mu, "_grouped_mm_supported_on", lambda device: False)
+    x, w, grad, offsets, want = _case(24, 20)
+    x, grad = x.to(dtypes[0]), grad.to(dtypes[1])
+    if path == "backward":
+        x, w = x.requires_grad_(), w.to(dtypes[0]).requires_grad_()
+        out = mu._manual_grouped_mm_eager(x, w, offsets)
+    with torch.autocast("cpu", dtype = torch.bfloat16), _RowSums(24, 20) as seen:
+        if path == "backward":
+            dw, = torch.autograd.grad(out, w, grad.to(out.dtype), create_graph = True)
+        else:
+            dw = (mu._grouped_mm_fp16_wgrad_eager if path == "loop" else mu._grouped_wgrad_traced)(x, grad, offsets)
+    assert len(seen.behind) == (len(ENDS) if path == "traced" else 3)
+    if padded:
+        assert min(min(pair) for pair in seen.behind) >= kt._SPARE, seen.behind
+    assert dw.dtype == dtypes[0]
+    torch.testing.assert_close(dw.double(), want, rtol = 0.03, atol = 0.05)
 
 
 _GUARDED = """

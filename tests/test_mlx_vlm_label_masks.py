@@ -833,6 +833,7 @@ def test_vlm_gemma4_images_reach_the_processor_unshrunk():
     ("smolvlm", "SmolVLMImageProcessor", dict(size={"longest_edge": 1536}, max_image_size={"longest_edge": 384}), (1536, 1152)),
     ("mllama", "MllamaImageProcessor", dict(size={"height": 560, "width": 560}, max_image_tiles=4), (1120, 840)),
     ("gemma3", "Gemma3ImageProcessor", dict(size={"height": 896, "width": 896}), (896, 896)),
+    ("llava", "CLIPImageProcessor", dict(size={"shortest_edge": 336}), (448, 336)),
 ])
 def test_vlm_images_with_a_fixed_token_count_shrink_to_the_processor_size(model_type, name, options, seen, monkeypatch):
     import importlib
@@ -843,15 +844,16 @@ def test_vlm_images_with_a_fixed_token_count_shrink_to_the_processor_size(model_
 
     from unsloth_zoo.mlx.utils import _resize_vlm_images, _resolve_vlm_image_size
 
-    module = importlib.import_module(f"transformers.models.{model_type}")
+    module = importlib.import_module(f"transformers.models.{'clip' if model_type == 'llava' else model_type}")
     image_processor = getattr(module, name + "Pil", None) or getattr(module, name)
     processor = SimpleNamespace(image_processor=image_processor(**options))
     config = {"model_type": model_type, "vision_config": {"image_size": 512}}
     # vision_utils imports torch, which a default Mac install does not have.
     monkeypatch.setitem(sys.modules, "unsloth_zoo.vision_utils", None)
-    images = [Image.new("RGB", size) for size in ((4000, 3000), (640, 480))]
+    small = (400, 300) if model_type == "llava" else (640, 480)
+    images = [Image.new("RGB", size) for size in ((4000, 3000), small)]
     shrink = _resolve_vlm_image_size(None, config, processor)
-    assert [image.size for image in _resize_vlm_images(images, shrink)] == [seen, (640, 480)]
+    assert [image.size for image in _resize_vlm_images(images, shrink)] == [seen, small]
     assert _resolve_vlm_image_size(256, config, processor) == 256
     assert _resolve_vlm_image_size(None, dict(config, model_type="internvl"), processor) == 512
     processor.image_processor.do_resize = False

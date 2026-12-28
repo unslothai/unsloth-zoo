@@ -76,6 +76,7 @@ VLM_PLACEHOLDER_TOKENS = IMAGE_TOKENS + AUDIO_TOKENS
 # Token count is fixed for these models, so a 512 pixel limit would only blur.
 _FIXED_BUDGET_MODEL_TYPES = (
     "gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma", "idefics3", "smolvlm", "mllama",
+    "llava", "vipllava",
 )
 
 
@@ -107,6 +108,12 @@ def _processor_image_size(image_processor, width, height):
         height, width = module.get_image_size_fit_to_canvas(height, width, *grid, tile)
         # 1600x801 gets 4 tiles, but only 2 once it is 1120x560: such an image stays whole.
         return (int(width), int(height)) if tuple(canvas(height, width, tiles, tile)) == grid else None
+    # Padding (LLaVA) and whole patches (Pixtral) keep the aspect ratio, so `size` is not the output size.
+    if getattr(image_processor, "do_pad", False) or getattr(image_processor, "patch_size", None): return None
+    shortest = size_of("shortest_edge")
+    if shortest and getattr(image_processor, "do_center_crop", False):
+        long_side = int(shortest * max(width, height) / min(width, height))
+        return (long_side, shortest) if width >= height else (shortest, long_side)
     height, width = size_of("height"), size_of("width")
     if height and width and not getattr(image_processor, "do_pan_and_scan", False):
         return int(width), int(height)

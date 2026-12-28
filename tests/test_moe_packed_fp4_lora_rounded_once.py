@@ -420,13 +420,13 @@ def _exact(x, dense, counts, addend, trans_b):
 @pytest.mark.parametrize("rows", [1, 60, 900, 3000])
 @pytest.mark.parametrize("trans_b", [True, False])
 @pytest.mark.parametrize("fmt", ["nvfp4", "mxfp4", "mxfp8", "gguf", "fp8_block"])
-def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
+def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype, monkeypatch):
     """Every route within one rounding of float64."""
     if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
         pytest.skip("no bfloat16")
     from unsloth_zoo.rocm_build import is_rocm_torch
     from unsloth_zoo.rocm_expert_tiles import rocm_tiles_on
-    if is_rocm_torch(torch) and fmt in ("nvfp4", "mxfp4", "mxfp8") and not rocm_tiles_on(0, fmt):
+    if is_rocm_torch(torch) and fmt in ("nvfp4", "mxfp4", "mxfp8") and not rocm_tiles_on(0):
         pytest.skip("this Radeon unpacks these experts first")
     from unsloth_zoo.packed_experts import packed_expert_grouped_linear
     n_exp, N, K = 8, 160, 128
@@ -456,7 +456,16 @@ def test_kernels_add_before_they_round(fmt, trans_b, rows, dtype):
     counts = torch.bincount(torch.randint(0, n_exp, (rows,), generator = g), minlength = n_exp)
     x = torch.randn(rows, K if trans_b else N, generator = g).to(dtype).cuda().requires_grad_(True)
     addend = (torch.randn(rows, N if trans_b else K, generator = g) * 1e-3).to(dtype).cuda().requires_grad_(True)
+    float_weights = []
+    if fmt == "gguf" and trans_b:
+        from unsloth_zoo.gguf_kernels import ops
+        few = ops._few_rows(x, 8, (n_exp, N, K))
+        if few is not None:
+            grouped_rows = few.grouped_rows
+            monkeypatch.setattr(few, "grouped_rows", lambda *a: float_weights.append(grouped_rows(*a)) or float_weights[-1])
     y = product(x, counts.to("cuda", torch.int32), addend)
+    if any(float_weights):  # this kernel does not round the weights
+        dense = p.dequantize(torch.float32)
     want = _exact(x.detach(), dense, counts, addend.detach(), trans_b)
     ulp = torch.finfo(dtype).eps
     error = (y.detach().double().cpu() - want).abs()
@@ -502,8 +511,8 @@ def test_radeon_adds_the_lora_afterwards_where_the_kernel_was_slower(monkeypatch
     assert not ops._rocm_adds_after(gpu, T.Q4_K, 500, True) and not ops._rocm_adds_after(gpu, T.Q4_K, 500, False)
     assert not ops._rocm_adds_after(gpu, T.MXFP4, 40, True) and ops._rocm_adds_after(gpu, T.MXFP4, 40, False)
     assert not ops._rocm_adds_after(gpu, T.Q6_K, 32, True) and ops._rocm_adds_after(gpu, T.Q6_K, 33, True)
-    for on in (True, False):  # timed on the R9700 only
-        monkeypatch.setattr(ops, "rocm_tiles_on", lambda index, name, on = on: on)
+    for on in (True, False):  # timed on Radeon RX 9000 only
+        monkeypatch.setattr(ops, "rocm_tiles_on", lambda index, on = on: on)
         for ggml_type in (T.Q2_K, T.IQ1_M, T.TQ1_0, T.TQ2_0):
             assert ops._rocm_adds_after(gpu, ggml_type, 17, True) is not on
             assert ops._rocm_adds_after(gpu, ggml_type, 8, False) is not on

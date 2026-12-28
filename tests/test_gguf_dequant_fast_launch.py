@@ -115,7 +115,7 @@ def radeon(monkeypatch):
 
 
 @pytest.mark.parametrize("arch,rocm,timed", [
-    ("gfx1151", True, True), ("gfx1201:xnack-", True, True), ("gfx1200", True, False), ("gfx1100", True, False), ("", True, False), ("", False, False),
+    ("gfx1151", True, True), ("gfx1201:xnack-", True, True), ("gfx1200", True, True), ("gfx1100", True, False), ("", True, False), ("", False, False),
 ])
 def test_only_timed_radeon_chips_take_the_long_tile(radeon, monkeypatch, arch, rocm, timed):
     monkeypatch.delenv("UNSLOTH_GGUF_DEQUANT_TILES", raising = False)
@@ -126,7 +126,7 @@ def test_only_timed_radeon_chips_take_the_long_tile(radeon, monkeypatch, arch, r
     assert ops._dequant_tile(256, 4096, 2**27, 0) == (16, 1)
 
 
-@pytest.mark.parametrize("arch", ["gfx1151", "gfx1201"])
+@pytest.mark.parametrize("arch", ["gfx1151", "gfx1200", "gfx1201"])
 @pytest.mark.parametrize("experts", [False, True])
 def test_tile_of_every_width(radeon, arch, experts):
     radeon(arch)

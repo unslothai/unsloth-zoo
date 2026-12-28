@@ -651,6 +651,9 @@ class _SupervisedRowLabels:
     def __call__(self, features):
         batch = self.collate(features)
         labels = batch.get("labels")
+        # Match compute_loss before Trainer counts the accumulation window.
+        if labels is None:
+            labels = batch.get("input_ids")
         if labels is not None:
             labels = labels.clone()
             labels[:, 0] = -100

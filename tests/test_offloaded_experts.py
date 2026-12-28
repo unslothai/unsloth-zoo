@@ -127,6 +127,7 @@ def card(monkeypatch):
     for name in ("synchronize", "empty_cache", "current_stream", "stream"):
         monkeypatch.setattr(torch.cuda, name, lambda *a, **k: _Event())
     monkeypatch.setattr(torch.cuda, "Event", lambda **k: _Event())
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a, **k: 0)  # raises for a card that is not there
     monkeypatch.setattr(oe, "_MIN_STACK_BYTES", 256)
     monkeypatch.setattr(oe.OffloadedExperts, "_stage", lambda self, n: emulated(n, dtype = torch.uint8))
 
@@ -364,6 +365,15 @@ def test_a_compiled_grouped_forward_starts_to_ask_for_experts():
     assert filled == [[1.0, 1.0]]
 
 
+class _IndexWithoutCuda(torch.overrides.TorchFunctionMode):
+    """rows[ids] of a fake CUDA tensor asks for the CUDA runtime, which a CPU build of torch lacks; index_select does not."""
+
+    def __torch_function__(self, func, types, args = (), kwargs = None):
+        if func is torch.Tensor.__getitem__ and isinstance(args[1], torch.Tensor):
+            return args[0].index_select(0, args[1])
+        return func(*args, **(kwargs or {}))
+
+
 @pytest.mark.parametrize("offloaded", [False, True])
 def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloaded):
     """UNSLOTH_MOE_GROUPED_CACHE=1 keeps the dense stacks of the first forward."""
@@ -390,7 +400,7 @@ def test_grouped_forward_keeps_no_stack_of_offloaded_experts(monkeypatch, offloa
     monkeypatch.setattr(grouped, "_block_projs", lambda *a: None)
     monkeypatch.setattr(grouped, "_grouped_mm_fix", product)
     monkeypatch.setattr(grouped, "_grouped_expert_gemm", lambda x, offs, build, recompute: product(x, build(), offs))
-    with FakeTensorMode(), torch.no_grad():
+    with FakeTensorMode(), _IndexWithoutCuda(), torch.no_grad():
         block.gate = lambda x: torch.empty(len(x), 4, dtype = x.dtype, device = x.device)
         for _ in range(2):
             grouped.grouped_moe_forward(block, torch.empty(1, 3, 8, dtype = torch.bfloat16, device = "cuda:0"))
@@ -754,3 +764,185 @@ def test_a_layer_offloaded_again_rebuilds_its_dropped_nf4_table(card):
     assert not _swap([layer]).blocks[0].unbuilt
     layer.experts.__dict__["_unsloth_routed_moe"] = None
     assert _swap([Layer(1), layer]).blocks[1].unbuilt
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_disk_experts_read_only_misses_in_batches(tmp_path, monkeypatch, listed):
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+
+    disk = oe._disk()
+    count, width, start = 64, 1536, 512
+    data = torch.arange(count * width, dtype = torch.int32).remainder(251).byte().view(count, width)
+    path = tmp_path / "experts.bin"
+    path.write_bytes(data.numpy().tobytes())
+    f = disk._CkptFile(str(path))
+    region = disk.CheckpointRegion(types.SimpleNamespace(directory = str(tmp_path)), start + data.numel())
+    region.map(start, data.numel(), f, 0)
+    def rows(i):
+        return oe._DiskRows(types.SimpleNamespace(store = region, offset = start + width * i), width)
+    src = [rows(i) for i in range(count)] if listed else rows(0)
+    dst = torch.full_like(data, 255)
+    missed = np.arange(1, count, 2)
+    reader = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    reader.np = np
+    reader._stage = lambda n: torch.empty(n, dtype = torch.uint8)
+    calls, submitted = [], []
+    read = disk._CkptFile._pread_full
+    def trace(self, fd, off, mv, need):
+        calls.append((off, need))
+        return read(self, fd, off, mv, need)
+    monkeypatch.setattr(disk._CkptFile, "_pread_full", trace)
+    monkeypatch.setattr(oe, "_BATCH_DISK_READS", True, raising = False)
+    try:
+        with ThreadPoolExecutor(max_workers = oe._READERS) as pool:
+            reader.readers = pool
+            submit = pool.submit
+            def track(*args):
+                submitted.append(1)
+                return submit(*args)
+            monkeypatch.setattr(pool, "submit", track)
+            reader._read(types.SimpleNamespace(source = [src], scratch = [dst]), missed)
+    finally:
+        f.close()
+    assert torch.equal(dst[1::2], data[1::2]) and (dst[::2] == 255).all()
+    assert len(submitted) <= oe._READERS
+    assert sorted(calls) == [(i * width, width) for i in missed]
+
+
+def _disk_reader(monkeypatch):
+    import numpy as np
+
+    disk = oe._disk()
+    aligned = disk._aligned_empty
+    monkeypatch.setattr(disk, "_aligned_empty", lambda n, pin: aligned(n, False))
+    reader = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    reader.np, reader.streams, reader.staging, reader.staged, reader.readers = np, {}, None, 0, None
+    return disk, reader
+
+
+@pytest.mark.parametrize("batched", [False, True])
+def test_disk_experts_of_every_layout_have_their_bytes(tmp_path, monkeypatch, batched):
+    disk, reader = _disk_reader(monkeypatch)
+    if disk.disk_tier_reason() is not None:
+        pytest.skip(disk.disk_tier_reason())
+    count, half = 40, 1027
+    row, total = 2 * half, 2 * half * count
+    monkeypatch.setattr(oe, "_BATCH_DISK_READS", batched)
+    monkeypatch.setattr(oe, "_STAGING_BYTES", 128 << 10)   # several batches, and the buffer wraps
+    data = torch.randint(0, 256, (total + 13,), dtype = torch.uint8, generator = torch.Generator().manual_seed(0))
+    path = tmp_path / "experts.bin"
+    path.write_bytes(data.numpy().tobytes())
+    f = disk._CkptFile(str(path))
+    spill = disk.SpillFile(1 << 20, str(tmp_path))
+    monkeypatch.setattr(disk, "_shared_spill", lambda n: spill)
+    index = types.SimpleNamespace(directory = str(tmp_path))
+    try:
+        halves = disk.CheckpointRegion(index, total + 512)
+        for i in range(2 * count):   # both parts of an expert, from two places in the file
+            halves.map(512 + i * half, half, f, 13 + (i // 2 + i % 2 * count) * half)
+        parts = data[13:].view(2, count, half).transpose(0, 1).reshape(count, row)
+        pieces = disk.CheckpointRegion(index, total)
+        mixed = torch.zeros(total, dtype = torch.uint8)
+        for n, lo in enumerate(range(0, total, 3000)):   # file, spill and unmapped bytes across the rows
+            hi = min(lo + 3000, total)
+            if n % 3 == 0:
+                pieces.map(lo, hi - lo, f, lo + 5)
+                mixed[lo:hi] = data[lo + 5:hi + 5]
+            elif n % 3 == 1:
+                mixed[lo:hi] = data[lo:hi].flip(0)
+                pieces.write_region([(mixed[lo:hi].clone(), 0)], hi - lo, at = lo)
+        at = spill.write_region([(data[:total].clone(), 512)], total + 512)
+        def rows(store, offset):
+            return oe._DiskRows(types.SimpleNamespace(store = store, offset = offset), row)
+        source = [rows(halves, 512), rows(spill, at + 512), [rows(pieces, i * row) for i in range(count)]]
+        want = [parts, data[:total].view(count, row), mixed.view(count, row)]
+        for order in (source, source[::-1]):
+            got = [torch.full((count, row), 255, dtype = torch.uint8) for _ in source]
+            miss = reader.np.arange(1, count)
+            reader._read(types.SimpleNamespace(source = order, scratch = got), miss)
+            for g, w in zip(got, want if order is source else want[::-1]):
+                assert torch.equal(g[1:], w[1:]) and (g[0] == 255).all()
+    finally:
+        reader.readers.shutdown()
+        spill.close()
+        f.close()
+
+
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+@pytest.mark.parametrize("batched", [False, True])
+def test_a_failed_disk_read_leaves_no_reader_on_the_staging_buffer(tmp_path, monkeypatch, batched, error):
+    import time
+
+    disk, reader = _disk_reader(monkeypatch)
+    count, row = 64, 4096
+    monkeypatch.setattr(oe, "_BATCH_DISK_READS", batched)
+    path = tmp_path / "experts.bin"
+    path.write_bytes(bytes(count * row))
+    f = disk._CkptFile(str(path))
+    region = disk.CheckpointRegion(types.SimpleNamespace(directory = str(tmp_path)), count * row)
+    region.map(0, count * row, f, 0)
+    pread, running = disk._pread, set()
+
+    def slow(fd, mv, offset):
+        if offset // row == count - 1:   # read first
+            time.sleep(0.02)
+            raise error("read")
+        running.add(offset)
+        time.sleep(0.05)
+        got = pread(fd, mv, offset)
+        running.discard(offset)
+        return got
+
+    monkeypatch.setattr(disk, "_pread", slow)
+    source = oe._DiskRows(types.SimpleNamespace(store = region, offset = 0), row)
+    e = types.SimpleNamespace(source = [source], scratch = [torch.zeros(count, row, dtype = torch.uint8)])
+    try:
+        with pytest.raises(error, match = "read"):
+            reader._read(e, reader.np.arange(count))
+        assert not running
+    finally:
+        reader.readers.shutdown()
+        f.close()
+
+
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_every_layer_of_a_chain_reads_the_checkpoint_in_groups(card, tmp_path, monkeypatch, experts):
+    disk = oe._disk()
+    layers = [Layer(s, experts) for s in range(5)]
+    xs = [torch.randn(8, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s in range(3)]
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+    sw, files, groups = _swap(layers), [], []
+    for i, b in enumerate(sw.blocks):
+        path = tmp_path / f"{i}.bin"
+        host = [h.detach().reshape(-1).view(torch.uint8) for h in b.host]
+        path.write_bytes(b"".join(h.numpy().tobytes() for h in host))
+        files.append(disk._CkptFile(str(path)))
+        region, at, refs = disk.CheckpointRegion(types.SimpleNamespace(directory = str(tmp_path)), 1 << 16), 0, []
+        for h in host:
+            region.map(at, len(h), files[-1], at)
+            refs.append(types.SimpleNamespace(store = region, offset = at, nbytes = len(h)))
+            at += len(h)
+        b.disk = {"refs": refs}
+    run = oe._read_jobs
+    monkeypatch.setattr(oe, "_read_jobs", lambda jobs: (groups.append(jobs), run(jobs))[1])
+    monkeypatch.setattr(oe, "_WHOLE_ROUTES", 1 << 20)
+    try:
+        assert sw.lift_experts({_CARD: _room(sw, 0)}) == len(layers)
+        with torch.no_grad():
+            for x, y in zip(xs, want):
+                assert torch.equal(_run(sw, layers, x), y)
+        assert all(view is not None for jobs in groups for _, _, _, view in jobs)
+        for b in sw.blocks:
+            store = b.disk["refs"][0].store
+            sizes = [len(jobs) for jobs in groups if jobs[0][0].store is store]
+            assert max(sizes) > 1 and len(sizes) < sum(sizes)
+    finally:
+        sw.unlift()
+        for f in files:
+            f.close()
