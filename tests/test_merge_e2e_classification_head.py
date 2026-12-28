@@ -129,20 +129,49 @@ def test_a_padded_batch_scores_the_same_after_the_merge(tmp_path, base_class, ba
         assert torch.allclose(reloaded(ids, attention_mask=mask).logits, want, atol=1e-5)
 
 
-@pytest.mark.parametrize("live_nested", [True, False])
-def test_the_padding_id_reaches_a_nested_text_config(tmp_path, live_nested):
-    """Qwen3.5 and Gemma 3 read it from text_config, also when only the text part was loaded."""
-    from types import SimpleNamespace
+class _LiveModel(torch.nn.Module):
+    def __init__(self, config, head):
+        super().__init__()
+        self.config = config
+        module = torch.nn.Linear(2, 2)
+        module.modules_to_save = torch.nn.ModuleDict()
+        setattr(self, head, module)
+
+
+def _config_after_the_merge(tmp_path, config, head="score"):
     from unsloth_zoo.saving_utils import _carry_over_trained_head_config
 
-    text = SimpleNamespace(pad_token_id=9)
-    config = SimpleNamespace(pad_token_id=None if live_nested else 9, get_text_config=lambda: text)
-    base = {"model_type": "x", "text_config": {"model_type": "x_text"}}
+    base = {"model_type": "x", "pad_token_id": 1, "text_config": {"model_type": "x_text", "pad_token_id": 2}}
     (tmp_path / "config.json").write_text(json.dumps(base), encoding="utf-8")
-    _carry_over_trained_head_config(str(tmp_path), SimpleNamespace(config=config))
+    _carry_over_trained_head_config(str(tmp_path), _LiveModel(config, head))
     data = _exported_config(str(tmp_path))
-    assert data["text_config"] == {"model_type": "x_text", "pad_token_id": 9}
-    assert data.get("pad_token_id") == (None if live_nested else 9)
+    return data["pad_token_id"], data["text_config"]["pad_token_id"]
+
+
+@pytest.mark.parametrize("root, text, want", [
+    (9, None, (9, 9)), (None, 9, (9, 9)), (8, 9, (8, 9)), (None, None, (1, 2)),
+])
+def test_the_padding_id_reaches_a_nested_text_config(tmp_path, root, text, want):
+    """Qwen3.5 and Gemma 3 read it from text_config."""
+    from types import SimpleNamespace
+
+    nested = SimpleNamespace(pad_token_id=text)
+    config = SimpleNamespace(pad_token_id=root, text_config=nested, get_text_config=lambda: nested)
+    assert _config_after_the_merge(tmp_path, config) == want
+
+
+def test_a_text_only_load_writes_the_padding_id_to_both_places(tmp_path):
+    from types import SimpleNamespace
+
+    flat = SimpleNamespace(pad_token_id=9)
+    flat.get_text_config = lambda: flat
+    assert _config_after_the_merge(tmp_path, flat) == (9, 9)
+
+
+def test_a_trained_projection_that_is_no_classifier_keeps_the_padding_id(tmp_path):
+    from types import SimpleNamespace
+
+    assert _config_after_the_merge(tmp_path, SimpleNamespace(pad_token_id=9), "embedding_proj_layer") == (1, 2)
 
 
 def test_the_head_bias_travels_with_its_weight():
