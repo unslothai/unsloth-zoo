@@ -66,12 +66,12 @@ _PAGE = 4096
 def _with_spare(x):
     rows, cols = x.shape
     down, along = x.stride()
-    fast = cols if along == 1 else rows
     if not KTAIL_FORCE:
+        # PyTorch clones other layouts (expanded, strided) row by row, and such a clone has no spare memory.
+        as_is = down >= cols if along == 1 else down == 1 and along >= rows
+        fast = rows if as_is and along != 1 else cols
         if x.numel() == 0 or fast % _WIDTH == 0:
             return x
-        # PyTorch clones other layouts (expanded, strided), and such a clone has no spare memory.
-        as_is = down >= cols if along == 1 else down == 1 and along >= rows
         last = x.data_ptr() + ((rows - 1) * down + (cols - 1) * along + 1) * x.element_size()
         if as_is and -last % _PAGE >= _SPARE:
             return x

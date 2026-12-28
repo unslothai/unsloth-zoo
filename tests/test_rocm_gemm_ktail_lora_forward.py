@@ -288,6 +288,26 @@ def test_only_an_input_at_the_end_of_its_memory_is_copied(monkeypatch, behind, c
     assert kt._with_spare(wide) is wide
 
 
+@pytest.mark.parametrize("layout", ["expanded", "stepped"])
+def test_the_width_limit_needs_a_layout_that_blas_takes(monkeypatch, layout):
+    monkeypatch.setattr(kt, "KTAIL_FORCE", False)
+    x = torch.randn(1, 512).expand(77, 512) if layout == "expanded" else torch.randn(77, 1024)[:, ::2]
+    y = kt._with_spare(x.t())  # cloned as [512, 77], contiguous along the tokens
+    assert torch.equal(y, x.t()) and y.stride() == (1, 512) and y.untyped_storage().nbytes() - y.nbytes == kt._SPARE
+    dense = x.contiguous()
+    assert kt._with_spare(dense.t()).data_ptr() == dense.data_ptr()
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 12, 192])
+def test_compiled_code_gets_as_much_spare_memory(monkeypatch, width):
+    monkeypatch.setattr(kt, "KTAIL_FORCE", True)
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    x = torch.randn(77, width).to(torch.bfloat16)
+    y = kt.spare_rows(x)
+    assert torch.equal(x, y) and y.untyped_storage().nbytes() - y.nbytes >= kt._SPARE
+
+
 @pytest.mark.parametrize("name, copied", [("expand_rows", True), ("expand_cols", True), ("expand_all", True), ("step_cols", True),
                                           ("step_rows", False), ("slice", False)])
 @pytest.mark.parametrize("transposed", [False, True])
