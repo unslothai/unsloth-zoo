@@ -15,8 +15,8 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-"""Transparent pictures as the stock image processor sees them: white behind them on Transformers 5.27, alpha dropped by
-most processors before that. A dropped alpha shows the hidden color: black text on transparent black is a black page."""
+"""Transparent pictures as the stock image processor sees them: white behind them since Transformers 5.21, alpha dropped
+by most processors before that. A dropped alpha shows the hidden color: black text on transparent black is a black page."""
 
 import weakref
 
@@ -39,8 +39,12 @@ def _on_white(image):
 
 
 def _values(output):
+    """Every array in it: the pixels are not always under "pixel_values" (Phi-4), nor always float32 (Llama 4)."""
     import numpy as np
-    return [np.asarray(x, dtype = np.float32) for x in output["pixel_values"]]
+    if hasattr(output, "keys"): output = [output[key] for key in sorted(output.keys())]
+    if isinstance(output, (list, tuple)): return [x for part in output for x in _values(part)]
+    if hasattr(output, "cpu"): output = output.float().cpu()
+    return [np.asarray(output)]
 
 
 def _probe(image_processor, keyed):
@@ -57,7 +61,7 @@ def _probe(image_processor, keyed):
     try:
         if image_processor is None:
             from transformers.image_transforms import convert_to_rgb
-            # Before 5.27 there is no `return_numpy`, and the alpha is dropped.
+            # Before 5.21 there is no `return_numpy`, and the alpha is dropped.
             return "white" if (convert_to_rgb(clear, return_numpy = True) == 255).all() else "drop"
         got, black, white = (
             _values(image_processor(images = [image], return_tensors = "pt"))
@@ -65,9 +69,12 @@ def _probe(image_processor, keyed):
         )
     except Exception:
         return "drop"  # it takes only RGB
-    for rule, want in (("drop", black), ("white", white)):
-        if len(got) == len(want) and all(map(np.array_equal, got, want)): return rule
-    return "own"
+    def same(a, b): return len(a) == len(b) and all(map(np.array_equal, a, b))
+    if same(black, white): return _probe(None, keyed)  # Pix2Struct normalizes each picture: one color tells nothing
+    if same(got, black): return "drop"
+    if same(got, white): return "white"
+    # Four channels came out (Fuyu): the model takes only RGB.
+    return "own" if [x.shape for x in got] == [x.shape for x in black] else "drop"
 
 
 def _rule(image_processor, keyed):

@@ -5,6 +5,7 @@
 
 import base64
 import io
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +25,10 @@ PROCESSORS = {
     "muse_glimmer": ("MuseGlimmerImageProcessor", {}),
     "pixtral": ("PixtralImageProcessor", dict(patch_size = 16)),
     "inkling2": ("Inkling2ImageProcessor", {}),
+    "llama4": ("Llama4ImageProcessor", {}),
+    "phi4_multimodal": ("Phi4MultimodalImageProcessor", {}),
+    "video_llava": ("VideoLlavaImageProcessor", {}),
+    "pix2struct": ("Pix2StructImageProcessor", {}),
 }
 
 
@@ -70,12 +75,12 @@ def _open(png):
 
 def _image_processor(family):
     name, options = PROCESSORS[family]
-    cls = getattr(transformers, name, None)
-    if cls is None: pytest.skip(f"this transformers has no {name}")
+    cls = getattr(transformers, name, None) or getattr(transformers, name + "Fast", None)
+    if cls is None: pytest.skip(reason = f"this transformers has no {name}")
     try:
         return cls(**options)
     except ImportError as error:
-        pytest.skip(str(error))
+        pytest.skip(reason = f"{name} needs a package that is not installed: {error}")
 
 
 def _collator(image_processor, model_type = "qwen3_vl", **kwargs):
@@ -103,7 +108,8 @@ def _through(collator, *, message = None, column = None):
 
 
 def _values(image_processor, image):
-    return [np.asarray(x) for x in image_processor(images = [image], return_tensors = "pt")["pixel_values"]]
+    output = image_processor(images = [image], return_tensors = "pt")
+    return [torch.as_tensor(output[key]).float().numpy() for key in sorted(output)]
 
 
 def _same(a, b):
@@ -182,6 +188,28 @@ def test_a_processor_that_only_takes_rgb_gets_rgb():
         return {"pixel_values": [np.asarray(images[0])]}
     image = _through(_collator(image_processor), column = _icon())
     assert image.mode == "RGB" and np.array_equal(np.asarray(image), np.asarray(_icon().convert("RGB")))
+
+
+def test_a_processor_that_keeps_four_channels_gets_rgb():
+    """Fuyu: the processor passes the alpha on, and the model has no weights for it."""
+    def image_processor(images, return_tensors):
+        return {"images": [[torch.from_numpy(np.array(images[0])).permute(2, 0, 1)]]}
+    assert image_alpha.picture_to_rgb(_icon(), image_processor).mode == "RGB"
+
+
+def test_threads_share_a_processor():
+    image_processor, icon = _image_processor("qwen3_vl"), _icon()
+    want = np.asarray(image_alpha.picture_to_rgb(icon, _image_processor("qwen3_vl")))
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(lambda _: np.asarray(image_alpha.picture_to_rgb(icon, image_processor)), range(32)))
+    assert all(np.array_equal(x, want) for x in got)
+
+
+def test_frames_of_a_video_follow_the_same_rule():
+    image_processor, icon = _image_processor("qwen3_vl"), _icon()
+    want = np.asarray(image_alpha.picture_to_rgb(icon, image_processor))
+    frames = vision_utils.fetch_video({"video": [icon, icon.convert("RGB")] * 2}, clip_frames = 4, image_processor = image_processor)
+    assert {frame.mode for frame in frames} == {"RGB"} and np.array_equal(np.asarray(frames[0]), want)
 
 
 def test_white_behind_every_color_and_alpha_as_transformers_does():
