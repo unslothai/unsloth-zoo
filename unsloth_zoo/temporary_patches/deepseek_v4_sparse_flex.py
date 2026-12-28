@@ -161,18 +161,11 @@ def _flex_applies(module, query, key, value, attention_mask, dropout, kwargs):
     return min_keys is not None and key.shape[2] >= min_keys
 
 
-def _pack(selected, num_blocks):
-    """Returns count [B,1,nq] and ascending indices [B,1,nq,nk]."""
-    count = selected.sum(dim = -1, dtype = torch.int32)
-    order = torch.arange(num_blocks, device = selected.device)
-    indices = torch.where(selected, order, num_blocks).argsort(dim = -1, stable = True).to(torch.int32)
-    return count.unsqueeze(1), indices.unsqueeze(1)
-
-
 def deepseek_v4_block_mask(attention_mask, batch):
     """Entries <= half the dtype min are hard-masked; others are added as bias."""
     from torch.nn.attention.flex_attention import BlockMask
     from unsloth_zoo.flex_attention.sparse import additive_bias_present
+    from unsloth_zoo.flex_attention.sparse_blocks import _pack_ascending
 
     q_len, kv_len = attention_mask.shape[-2], attention_mask.shape[-1]
     nq, nk = -(-q_len // _BLOCK), -(-kv_len // _BLOCK)
@@ -191,8 +184,8 @@ def deepseek_v4_block_mask(attention_mask, batch):
     tiles = table.view(batch, nq, _BLOCK, nk, _BLOCK)
     any_visible = tiles.any(dim = 4).any(dim = 2)
     all_visible = tiles.all(dim = 4).all(dim = 2)
-    partial_count, partial_index = _pack(any_visible & ~all_visible, nk)
-    full_count, full_index = _pack(all_visible, nk)
+    partial_count, partial_index = _pack_ascending((any_visible & ~all_visible).unsqueeze(1))
+    full_count, full_index = _pack_ascending(all_visible.unsqueeze(1))
 
     def mask_mod(b, h, q_idx, kv_idx):
         return table[b, q_idx, kv_idx]
