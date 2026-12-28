@@ -5046,7 +5046,12 @@ def _contains_mlx_values(value):
     if isinstance(value, mx.array):
         return True
     if isinstance(value, (list, tuple)):
-        return any(_contains_mlx_values(element) for element in value)
+        for element in value:
+            if type(element) is int or type(element) is bool or type(element) is float:
+                continue
+            if _contains_mlx_values(element):
+                return True
+        return False
     if isinstance(value, Mapping):
         return any(_contains_mlx_values(element) for element in value.values())
     return False
@@ -6095,8 +6100,7 @@ def _prepare_labeled_text_dataset(
     return formatted
 
 
-def _coerce_mlx_token_list(value, field_name, state=None):
-    """MLX-valued fields clear host_valued: converting them is MLX work the prefetch producer must reject."""
+def _materialize_mlx_token_field(value, field_name, state):
     if state is not None and _contains_mlx_values(value):
         if state.get("reject_mlx_valued"):
             raise ValueError(
@@ -6106,13 +6110,29 @@ def _coerce_mlx_token_list(value, field_name, state=None):
                 "(synchronous mode) for MLX-valued rows."
             )
         state["host_valued"] = False
-    if hasattr(value, "tolist"):
-        value = value.tolist()
+    return value.tolist() if hasattr(value, "tolist") else value
+
+
+def _coerce_mlx_token_list(value, field_name, state=None):
+    value = _materialize_mlx_token_field(value, field_name, state)
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"Unsloth MLX: pretokenized '{field_name}' must be a sequence.")
     if value and isinstance(value[0], (list, tuple)):
         raise ValueError(f"Unsloth MLX: pretokenized '{field_name}' must be one sequence.")
     return [int(token) for token in value]
+
+
+def _mlx_pretokenized_bounds(mask, length):
+    if not isinstance(mask, (list, tuple)) or len(mask) != length:
+        return 0, length
+    kept = mask.count(1)
+    if not 0 < kept < length or kept + mask.count(0) != length:
+        return 0, length
+    start = mask.index(1)
+    # Length-based batches cannot represent holes. Never splice separate spans.
+    if 0 in mask[start:start + kept]:
+        return 0, length
+    return start, start + kept
 
 
 def _mlx_text_pad_id(tokenizer):
@@ -6146,6 +6166,8 @@ def _tokenize_mlx_pretokenized_row(
     completion_only_loss=None,
     assistant_only_loss=False,
     state=None,
+    max_seq_length=None,
+    view=None,
 ):
     if not isinstance(item, Mapping) or "input_ids" not in item:
         return None
@@ -6201,6 +6223,26 @@ def _tokenize_mlx_pretokenized_row(
             assistant_mask=assistant_mask,
         )
 
+    attention = item.get("attention_mask")
+    start, stop = 0, len(input_ids)
+    if attention is not None:
+        attention = _materialize_mlx_token_field(attention, "attention_mask", state)
+        start, stop = _mlx_pretokenized_bounds(attention, len(input_ids))
+    if max_seq_length is not None:
+        stop = min(stop, start + max_seq_length)
+    if start or stop < len(input_ids):
+        input_ids = input_ids[start:stop]
+        if labels is not None:
+            labels = labels[start:stop]
+    if view is not None:
+        for field in ("attention_mask", "completion_mask", "assistant_masks"):
+            mask = attention if field == "attention_mask" else item.get(field)
+            if hasattr(mask, "tolist"):
+                mask = mask.tolist()
+            if isinstance(mask, (list, tuple)) and (
+                not mask or not isinstance(mask[0], (list, tuple))
+            ):
+                view[field] = list(mask[start:stop])
     return input_ids, labels
 
 
@@ -6372,15 +6414,6 @@ class _MLXIterableTokenizedDatasetView:
             row.pop("labels", None)
             if labels is not None:
                 row["labels"] = list(labels)
-            if isinstance(source, Mapping) and "input_ids" in source:
-                for field in ("completion_mask", "assistant_masks"):
-                    mask = row.get(field)
-                    if hasattr(mask, "tolist"):
-                        mask = mask.tolist()
-                    if isinstance(mask, (list, tuple)) and (
-                        not mask or not isinstance(mask[0], (list, tuple))
-                    ):
-                        row[field] = list(mask)[:len(input_ids)]
             yield row
 
 
@@ -13273,24 +13306,20 @@ def _iter_lazy_tokenized_text_rows(
                 item_has_completion_boundary,
                 row_has_completion_boundary,
             )
+            view = None
+            if include_source and isinstance(row, Mapping) and "input_ids" in row:
+                view = dict(prepared_source)
             tokenized = _tokenize_mlx_pretokenized_row(
                 row,
                 completion_only_loss=row_completion_only_loss,
                 assistant_only_loss=assistant_only_loss,
                 state=state,
+                max_seq_length=max_seq_length,
+                view=view,
             )
             if tokenized is not None:
                 ids, labels = tokenized
                 source_labels = labels
-                if max_seq_length is not None:
-                    ids = ids[:max_seq_length]
-                    labels = (
-                        labels[:max_seq_length] if labels is not None else None
-                    )
-                    source_labels = (
-                        source_labels[:max_seq_length]
-                        if source_labels is not None else None
-                    )
                 source_usable = (
                     len(ids) >= 2
                     and _labeled_row_has_supervision(source_labels, len(ids))
@@ -13328,7 +13357,7 @@ def _iter_lazy_tokenized_text_rows(
                     completion_mode=row_completion_only_loss,
                 )
                 if usable:
-                    yield _output(prepared_source, ids, labels)
+                    yield _output(view, ids, labels)
                 continue
 
             _require_assistant_conversation(row)
