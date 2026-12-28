@@ -38,7 +38,7 @@ def _a100_route(N, K, M):
 
 
 def _one_launch_route(N, K, M):
-    """Faster than bitsandbytes at 1 to 32 rows on every card timed, except 2 rows on an RTX 4060 Ti."""
+    """Faster than bitsandbytes at 1 to 32 rows on every card timed, except the rows _rtx_40_route and _l4_route skip."""
     return _ONE_LAUNCH if M <= 32 and _base_linear() else None
 
 
