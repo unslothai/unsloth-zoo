@@ -2076,10 +2076,9 @@ def train_on_responses_only(
         reasoning_head = lost_reasoning and lost_reasoning[0][0]
         if getattr(_args, "truncation_mode", None) != "keep_end":
             max_length = getattr(_args, "max_length", None) or getattr(_args, "max_seq_length", None)
-        # TRL 1.0 - 1.7 cut the rows only in their collator.
+        # TRL 1.0 - 1.7 cut the rows only in their collator, and only the padding-free one is kept below.
         collator = getattr(trainer, "data_collator", None)
-        if any(base.__name__ == "DataCollatorForLanguageModeling" for base in type(collator).__mro__):
-            collator_cut = getattr(collator, "max_length", None)
+        if is_trl_padding_free_collator(collator): collator_cut = getattr(collator, "max_length", None)
     if return_function:
         # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
         return _ResponseMasker(_train_on_responses_only, dict(
