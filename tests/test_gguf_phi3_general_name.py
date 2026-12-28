@@ -68,7 +68,6 @@ def test_other_models_keep_their_name(llama_cpp, tmp_path, monkeypatch, tokens):
     ("Phi3ForCausalLM", {}, "Phi-3 model"),
 ])
 def test_no_phi_3_name_when_the_converter_misses_its_tokens(llama_cpp, tmp_path, monkeypatch, architecture, config, name):
-    # llama.cpp refuses to load a "phi-3" GGUF without <|endoftext|>.
     monkeypatch.chdir(tmp_path)
     files = {"tokenizer.model": "", "tokenizer_config.json": json.dumps(config)}
     assert _named(llama_cpp, tmp_path, "model", PHI3, architecture, files) == [name]
