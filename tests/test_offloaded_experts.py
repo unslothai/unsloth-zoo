@@ -824,6 +824,8 @@ def _disk_reader(monkeypatch):
 @pytest.mark.parametrize("batched", [False, True])
 def test_disk_experts_of_every_layout_have_their_bytes(tmp_path, monkeypatch, batched):
     disk, reader = _disk_reader(monkeypatch)
+    if disk.disk_tier_reason() is not None:
+        pytest.skip(disk.disk_tier_reason())
     count, half = 40, 1027
     row, total = 2 * half, 2 * half * count
     monkeypatch.setattr(oe, "_BATCH_DISK_READS", batched)
