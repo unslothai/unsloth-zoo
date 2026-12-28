@@ -25,6 +25,7 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
+from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
 from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
@@ -566,7 +567,7 @@ def _refuse_network_share_image(path):
     return path
 
 
-def _decode_image(image) -> Image.Image:
+def _decode_image(image, image_processor=None) -> Image.Image:
     # datasets Image(decode=False) rows are {"bytes": None, "path": <str>}; the path may be a URL.
     if isinstance(image, dict) and not image.get("bytes") and isinstance(image.get("path"), str):
         image = image["path"]
@@ -607,14 +608,13 @@ def _decode_image(image) -> Image.Image:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
     if image_obj is not image:
         image_obj = turn_upright(image_obj)
-    if image_obj.mode != "RGB":
-        return image_obj.convert("RGB")
-    return image_obj
+    return picture_to_rgb(image_obj, image_processor)
 
 
 def fetch_image(
     ele: dict,
     size_factor: int = IMAGE_FACTOR,
+    image_processor = None,
 ) -> Image.Image:
     if "image" in ele:
         image = ele["image"]
@@ -622,7 +622,7 @@ def fetch_image(
         image = ele["image_url"]
         if isinstance(image, dict) and "url" in image:
             image = image["url"]
-    image = _decode_image(image)
+    image = _decode_image(image, image_processor)
     if "resized_height" in ele and "resized_width" in ele:
         resized_height, resized_width = smart_resize(
             ele["resized_height"],
@@ -1174,7 +1174,7 @@ def _data_uri_head(source: str) -> bytes:
     return unquote_to_bytes(payload[:256])
 
 
-def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False, clip_frames: Optional[int] = None) -> Union[torch.Tensor, list[Image.Image]]:
+def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False, clip_frames: Optional[int] = None, image_processor = None) -> Union[torch.Tensor, list[Image.Image]]:
     """With `clip_frames`, read that many frames and keep the size, unless `ele` sets its own rate or size."""
     keep_size = bool(clip_frames) and all(ele.get(k) is None for k in (
         "min_pixels", "max_pixels", "total_pixels", "resized_height", "resized_width",
@@ -1270,7 +1270,10 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
         process_info.pop("type", None)
         process_info.pop("video", None)
         images = [
-            fetch_image({"image": video_element, **process_info}, size_factor=None if keep_size else image_factor)
+            fetch_image(
+                {"image": video_element, **process_info}, size_factor=None if keep_size else image_factor,
+                image_processor=image_processor,
+            )
             for video_element in ele["video"]
    ]
         nframes = len(images) if clip_frames else ceil_by_factor(len(images), FRAME_FACTOR)
@@ -1534,8 +1537,8 @@ def process_vision_info(
     return_video_kwargs: bool = False,
     keep_image_size: bool = False,
     clip_frames: Optional[int] = None,
+    image_processor = None,
 ) -> Tuple[Union[List[Image.Image], None], Union[List[Union[torch.Tensor, List[Image.Image]]], None]]:
-    
     vision_infos = extract_vision_info(conversations)
    
     image_inputs = []
@@ -1544,10 +1547,13 @@ def process_vision_info(
 
     for vision_info in vision_infos:
         if "image" in vision_info or "image_url" in vision_info:
-            image_inputs.append(fetch_image(vision_info, size_factor=None if keep_image_size else size_factor))
+            image_inputs.append(fetch_image(
+                vision_info, size_factor=None if keep_image_size else size_factor, image_processor=image_processor,
+            ))
         elif "video" in vision_info:
             video_input, video_sample_fps = fetch_video(
                 vision_info, image_factor=size_factor, return_video_sample_fps=True, clip_frames=clip_frames,
+                image_processor=image_processor,
             )
             video_sample_fps_list.append(video_sample_fps)
             video_inputs.append(video_input)
@@ -1562,7 +1568,7 @@ def process_vision_info(
     return image_inputs, video_inputs
 
 
-def _process_videos_only(messages, size_factor, clip_frames=None):
+def _process_videos_only(messages, size_factor, clip_frames=None, image_processor=None):
     parts = [
         part for message in messages if isinstance(message.get("content"), list)
         for part in message["content"]
@@ -1572,6 +1578,7 @@ def _process_videos_only(messages, size_factor, clip_frames=None):
         return [], None
     _, videos, video_kwargs = process_vision_info(
         [{"content": parts}], size_factor=size_factor, return_video_kwargs=True, clip_frames=clip_frames,
+        image_processor=image_processor,
     )
     return videos, video_kwargs
 
@@ -2545,10 +2552,19 @@ class UnslothVisionDataCollator:
 
     def _load_column_images(self, images):
         # Idefics2-style processors fetch URLs unguarded, so decode here with the SSRF guard.
-        return [
-            _decode_image(img) if isinstance(img, (str, bytes, bytearray, dict)) else img
-            for img in images if img is not None
-        ]
+        image_processor = self._image_processor()
+        loaded = []
+        for img in images:
+            if img is None: continue
+            if isinstance(img, (str, bytes, bytearray, dict)):
+                img = _decode_image(img, image_processor)
+            elif isinstance(img, Image.Image) and has_transparency(img):
+                img = picture_to_rgb(img, image_processor)
+            loaded.append(img)
+        return loaded
+
+    def _image_processor(self):
+        return getattr(getattr(self, "processor", None), "image_processor", None)
 
     def _clip_frames(self):
         return _fixed_frame_count(getattr(getattr(self, "processor", None), "video_processor", None))
@@ -2557,7 +2573,9 @@ class UnslothVisionDataCollator:
         # images=None means no column value: fall back to images embedded in the messages.
         if example.get("images") is not None:
             image = self._load_column_images(example["images"])
-            video, video_kwarg = _process_videos_only(messages, self.patch_size*2, self._clip_frames())
+            video, video_kwarg = _process_videos_only(
+                messages, self.patch_size*2, self._clip_frames(), self._image_processor(),
+            )
         else:
             image, video, video_kwarg = process_vision_info(
                 messages,
@@ -2565,6 +2583,7 @@ class UnslothVisionDataCollator:
                 return_video_kwargs=True,
                 keep_image_size=True,
                 clip_frames=self._clip_frames(),
+                image_processor=self._image_processor(),
             )
             if image is None: image = []
             if video is None: video = []
@@ -2686,7 +2705,9 @@ class UnslothVisionDataCollator:
             # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
             if column is not None and len(column) > 0:
                 imgs = self._load_column_images(column)
-                vids, vids_kwarg = _process_videos_only(msg_list, self.patch_size*2, self._clip_frames())
+                vids, vids_kwarg = _process_videos_only(
+                    msg_list, self.patch_size*2, self._clip_frames(), self._image_processor(),
+                )
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
                     msg_list,
@@ -2694,6 +2715,7 @@ class UnslothVisionDataCollator:
                     return_video_kwargs=True,
                     keep_image_size=True,
                     clip_frames=self._clip_frames(),
+                    image_processor=self._image_processor(),
                 )
                 if imgs is None: imgs = []
                 if vids is None: vids = []
@@ -2723,7 +2745,7 @@ class UnslothVisionDataCollator:
 
         for i, img in enumerate(image):
             if isinstance(img, (np.ndarray, torch.Tensor)):
-                img = image[i] = _array_to_pil(img)
+                img = image[i] = self._array_to_rgb(img)
             if scales_gray16(img): img = image[i] = img.convert("RGB")  # scale a 16-bit scan before the resize
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
@@ -2755,12 +2777,16 @@ class UnslothVisionDataCollator:
 
         return image
 
+    def _array_to_rgb(self, array):
+        image = _array_to_pil(array)
+        return picture_to_rgb(image, self._image_processor()) if has_transparency(image) else image
+
     def _shrink_to_processor_size(self, images):
         """Resize larger images early so a batch does not hold every photo at full size."""
         image_processor = self.processor.image_processor
         for i, img in enumerate(images):
             if isinstance(img, (np.ndarray, torch.Tensor)):
-                img = images[i] = _array_to_pil(img)
+                img = images[i] = self._array_to_rgb(img)
             if not hasattr(img, "resize"): continue
             images[i] = _shrink_to_processor_size(image_processor, img)
         return images

@@ -5809,16 +5809,111 @@ def _pointwise_scan_cannot_train():
     return (2, 12) <= tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 16)
 
 
-def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
-    has_mambapy = scan_cannot_train and importlib.util.find_spec("mambapy") is not None
+def _combine_steps(left, right):
+    return left[0] * right[0], right[0] * left[1] + right[1]
 
-    def needs_pointwise_backward(args, kwargs):
-        if not (scan_cannot_train and torch.is_grad_enabled() and kwargs.get("use_associative_scan")):
-            return False
+
+def _linear_recurrence(a, b):
+    if torch.compiler.is_compiling():
+        from torch._higher_order_ops.associative_scan import associative_scan
+        mode = "pointwise" if a.device.type in _POINTWISE_SCAN_DEVICES else "generic"
+        return associative_scan(_combine_steps, (a, b), dim = 2, combine_mode = mode)[1]
+    a, states, reach, length = a.clone(), b.clone(), 1, b.shape[2]
+    while reach < length:
+        states[:, :, reach:] += a[:, :, reach:] * states[:, :, :-reach]
+        if reach * 2 < length:
+            a[:, :, reach:] = a[:, :, reach:] * a[:, :, :-reach]
+        reach *= 2
+    return states
+
+
+class _LinearRecurrence(torch.autograd.Function):
+    """Torch's own autograd of this scan is wrong on 2.12 to 2.15, so the backward is written by hand."""
+
+    @staticmethod
+    def forward(ctx, a, b):
+        states = _linear_recurrence(a, b)
+        ctx.save_for_backward(a, states)
+        return states
+
+    @staticmethod
+    def backward(ctx, grad):
+        a, states = ctx.saved_tensors
+        next_a = torch.cat((torch.zeros_like(a[:, :, :1]), a[:, :, 1:].flip(2)), 2)
+        grad_b = _linear_recurrence(next_a, grad.flip(2)).flip(2)
+        return grad_b * torch.cat((torch.zeros_like(states[:, :, :1]), states[:, :, :-1]), 2), grad_b
+
+
+def _scan_channels(x, dt, A, B, C):
+    discrete_A = torch.exp(A[None, :, None, :] * dt[:, :, :, None])
+    states = (dt.float() * x.float())[:, :, :, None] * B[:, None].float()
+    states = _LinearRecurrence.apply(discrete_A.to(states.dtype), states)
+    output = torch.matmul(states.transpose(1, 2).to(x.dtype), C.unsqueeze(-1)).squeeze(-1).transpose(1, 2)
+    return output, states[:, :, -1].clone()
+
+
+def _scan_length(length):
+    """torch before 2.16 compiles the scan again for each length: 256, 384, 512, 768, 1024, ... share one graph each."""
+    size = 256
+    while size < length:
+        size += size // 2 if size & (size - 1) == 0 else size // 3
+    return size
+
+
+_SCAN_CHUNK_ELEMENTS = 2 ** 24
+
+
+def _selective_scan(hidden_states, dt, A, B, C, D = None, z = None, delta_bias = None, delta_softplus = False,
+                    return_last_state = False, **kwargs):
+    if delta_bias is not None:
+        dt = dt + delta_bias.to(dt.dtype)[..., None]
+    if delta_softplus:
+        dt = torch.nn.functional.softplus(dt)
+    length = hidden_states.shape[2]
+    inputs = hidden_states
+    if torch.compiler.is_compiling() and _pointwise_scan_cannot_train():
+        pad = (0, _scan_length(length) - length)
+        hidden_states, dt, B, C = (torch.nn.functional.pad(t, pad) for t in (hidden_states, dt, B, C))
+    B, C = B.transpose(1, 2), C.transpose(1, 2)
+    batch, channels = hidden_states.shape[:2]
+    step = max(1, _SCAN_CHUNK_ELEMENTS // max(1, batch * length * A.shape[-1]))
+    if torch.compiler.is_compiling() or step >= channels:
+        output, last = _scan_channels(hidden_states, dt, A, B, C)
+        output = output[:, :, :length]
+    else:
+        run = _scan_channels
+        if torch.is_grad_enabled():
+            run = functools.partial(
+                torch.utils.checkpoint.checkpoint, run, use_reentrant = False, preserve_rng_state = False,
+            )
+        parts = [run(x, d, a, B, C) for x, d, a in zip(hidden_states.split(step, 1), dt.split(step, 1), A.split(step))]
+        output, last = (torch.cat(part, 1) for part in zip(*parts))
+    if D is not None:
+        output = output + inputs * D[None, :, None]
+    if z is not None:
+        output = output * torch.nn.functional.silu(z)
+    return (output, last) if return_last_state else output
+
+
+def _is_transformers_scan(obj):
+    try:
+        names = inspect.signature(obj.forward if isinstance(obj, torch.nn.Module) else obj).parameters
+        return list(names)[:10] == list(inspect.signature(_selective_scan).parameters)[:10]
+    except (TypeError, ValueError):
+        return False
+
+
+def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
+    is_scan = _is_transformers_scan(obj)
+    has_mambapy = (is_scan or scan_cannot_train) and importlib.util.find_spec("mambapy") is not None
+    scan_compiles = is_scan and Version(torch.__version__.split("+")[0]).release >= (2, 12)
+    compile_scan = scan_compiles and os.environ.get("UNSLOTH_COMPILE_DISABLE", "0") not in ("1", "partial")
+    compiled_scan = torch.compile(_selective_scan, dynamic = True) if compile_scan else None
+
+    def first_tensor(args, kwargs):
         if has_mambapy and kwargs.get("use_mambapy"):
-            return False
-        x = next((a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor)), None)
-        return x is not None and x.device.type in _POINTWISE_SCAN_DEVICES
+            return None
+        return next((a for a in (*args, *kwargs.values()) if isinstance(a, torch.Tensor)), None)
 
     def run_kernel(*args, **kwargs):
         return obj(*args, **kwargs)
@@ -5826,8 +5921,29 @@ def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
     # Plain disable, not _unless_decode: these kernels fail to trace in decode compile too.
     disabled = torch.compiler.disable(run_kernel, recursive = True)
 
+    def run_scan(x, *args, **kwargs):
+        on_gpu = x.device.type in _POINTWISE_SCAN_DEVICES
+        return (compiled_scan if on_gpu and compiled_scan is not None else _selective_scan)(*args, **kwargs)
+
+    scan_beside_graph = torch.compiler.disable(run_scan, recursive = True)
+
     def call(*args, **kwargs):
-        if package_kernel or _kernelized_now(obj) or needs_pointwise_backward(args, kwargs):
+        if package_kernel or _kernelized_now(obj):
+            return disabled(*args, **kwargs)
+        x = first_tensor(args, kwargs)
+        if x is None:
+            return obj(*args, **kwargs)
+        if is_scan:
+            if torch.compiler.is_compiling():
+                if scan_compiles and kwargs.get("use_associative_scan"):
+                    if _pointwise_scan_cannot_train() and torch.is_grad_enabled() and x.shape[-1] > 1:
+                        # Inside the layer's graph the scan fixes the length, and each new length compiles the layer.
+                        return scan_beside_graph(x, *args, **kwargs)
+                    return _selective_scan(*args, **kwargs)
+            elif x.shape[-1] > 1:
+                return run_scan(x, *args, **kwargs)
+        elif (scan_cannot_train and x.device.type in _POINTWISE_SCAN_DEVICES and torch.is_grad_enabled()
+              and kwargs.get("use_associative_scan")):
             return disabled(*args, **kwargs)
         return obj(*args, **kwargs)
 
@@ -5851,7 +5967,7 @@ def disable_hub_mamba_ssm_kernels(modeling_file, UNSLOTH_ENABLE_LOGGING = False)
         package_kernel = bool(nonlocals.get("is_new_implementation"))
         is_module = isinstance(obj, torch.nn.Module)
         scan_cannot_train = nonlocals["func_name"] == "selective_scan_fn" and _pointwise_scan_cannot_train()
-        if not package_kernel and not is_module and not scan_cannot_train:
+        if not package_kernel and not is_module and not scan_cannot_train and not _is_transformers_scan(obj):
             continue  # torch reference only, nothing to keep out of the graph
         setattr(modeling_file, name, _disabled_kernel_call(obj, package_kernel, scan_cannot_train))
         wrapped += 1
