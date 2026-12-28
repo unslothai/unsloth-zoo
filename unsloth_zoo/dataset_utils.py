@@ -1645,12 +1645,14 @@ def train_on_responses_only(
     mask_out_groups  = tuple(mask_out_lookup.items())
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
+    _args = getattr(trainer, "args", None)
+    _packing = getattr(_args, "packing", False)
     _response_loss_masks = ("attention_mask",)
-    def _train_on_responses_only(examples, count = False):
+    def _train_on_responses_only(examples, count = False, packed = _packing):
         # Leave the original LazyBatch unread so Dataset.map can reuse its Arrow columns.
         if isinstance(examples, LazyBatch):
             examples = examples.copy()
-        result = _mask_documents(examples)
+        result = _mask_documents(examples, packed)
         if not count and any(left_out := [row[0] for row in result.pop(_LEFT_OUT, ())]) and not _told_lost_reasoning:
             worker = torch.utils.data.get_worker_info()
             if worker is None or worker.id == 0: _tell_lost_reasoning(left_out, " of this batch")
@@ -1689,12 +1691,12 @@ def train_on_responses_only(
             mask = mask.tolist()
         return mask if isinstance(mask, (list, tuple)) and len(mask) == n else None
 
-    def _mask_documents(examples):
+    def _mask_documents(examples, packed):
         # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
         seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
         if seq_lengths_ is None:
             # Such a packed row does not say where a chat starts, so another chat's answers could be left out.
-            return _train_on_rows(examples, whole_chats = not _packing)
+            return _train_on_rows(examples, whole_chats = not packed)
         input_ids_ = examples["input_ids"]
         use_tensors = type(input_ids_) is torch_Tensor
         rows_ = input_ids_.tolist() if hasattr(input_ids_, "tolist") else input_ids_
@@ -2064,8 +2066,6 @@ def train_on_responses_only(
         labels = torch.tensor(all_labels, dtype = torch.int64) if use_tensors else all_labels
         return {"labels": labels, _LEFT_OUT: left_out} if left_out else {"labels": labels}
     pass
-    _args = getattr(trainer, "args", None)
-    _packing = getattr(_args, "packing", False)
     if not last_response_only and not getattr(_validating_parts, "on", False) and \
         os.environ.get("UNSLOTH_TRAIN_ALL_ANSWERS", "0").strip().lower() not in ("1", "true", "yes", "on"):
         _told_lost_reasoning.clear()
@@ -2939,13 +2939,16 @@ def train_on_responses_only(
                 columns = getattr(dataset, "_format_columns", fmt.get("columns")),
                 output_all_columns = fmt.get("output_all_columns", False),
             )
+        eval_packing = getattr(_args, "eval_packing", None)
+        packed = {"packed": eval_packing} if dataset_name != "train_dataset" and eval_packing is not None else {}
         # Rank 0 first on a file-backed split: the other ranks then load its cached maps.
         with rank_zero_first(dataset):
             dataset, masked = _maybe_tokenize_dataset(dataset)
             if isinstance(dataset, IterableDataset):
-                dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True)
+                dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True,
+                    **({"fn_kwargs": packed} if packed else {}))
             elif not masked:
-                own = {"fn_kwargs": {"count": True}} if lost_reasoning else {}
+                own = {"fn_kwargs": {"count": True, **packed}} if lost_reasoning else {}
                 dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset), **own)
             if _LEFT_OUT in (getattr(dataset, "column_names", None) or ()):
                 left_out = list(dataset.with_format(None)[_LEFT_OUT])

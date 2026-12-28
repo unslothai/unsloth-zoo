@@ -106,6 +106,18 @@ def test_packing_that_hides_where_a_chat_starts_trains_every_answer():
     assert _trained(QWEN3, DIRECT, INLINE, packing = "wrapped") == ["A1", "A2", "A1", "<think>\nwhy2\n</think>\n\nA2"]
 
 
+@pytest.mark.parametrize("streaming", [False, True])
+def test_evaluation_can_be_packed_when_training_is_not(streaming):
+    trainer = _trainer(QWEN3, [CHAT], packing = False, eval_packing = True)
+    trainer.eval_dataset = trainer.eval_dataset.map(lambda row: {"input_ids": row["input_ids"] * 2})
+    if streaming:
+        trainer.train_dataset, trainer.eval_dataset = (split.to_iterable_dataset() for split in (trainer.train_dataset, trainer.eval_dataset))
+    train_on_responses_only(trainer, "<|im_start|>user\n", "<|im_start|>assistant\n")
+    trained, evaluated = (trainer.processing_class.decode([label for label in next(iter(split))["labels"] if label != -100])
+        for split in (trainer.train_dataset, trainer.eval_dataset))
+    assert "A1" not in trained and evaluated.count("A1") == 2
+
+
 @pytest.mark.parametrize("template, earlier", [
     (KEEPS, "<think>\nwhy{}\n</think>\n\nA{}"),
     (PREFILLS, "A{}"),
