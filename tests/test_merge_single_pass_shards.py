@@ -1397,6 +1397,7 @@ def test_a_disk_without_room_for_the_longer_file_still_says_so(tmp_path, monkeyp
 @pytest.mark.parametrize("source", ["source", "in place"])
 def test_several_longer_tables_in_one_file_and_a_write_that_fails(tmp_path, monkeypatch, source, tables_first):
     from collections import defaultdict
+    from safetensors.torch import load
     from unsloth_zoo import saving_utils as S
 
     if source == "in place" and os.name == "nt": pytest.skip("Windows rewrites the file afterwards")
@@ -1427,7 +1428,7 @@ def test_several_longer_tables_in_one_file_and_a_write_that_fails(tmp_path, monk
         expected = merge()
     monkeypatch.setattr(S, "_stream_rewrite_resized_shard", lambda *a, **k: pytest.fail("a second file was written"))
     assert merge() == expected
-    saved = H.read_safetensors_dir(str(folder))
+    saved = load(expected)
     assert all(torch.equal(saved[k], v.half()) for k, v in longer.items()) and all(torch.equal(saved[k], v) for k, v in rest.items())
 
     live_rows, calls = S._with_live_vocab_rows, []
