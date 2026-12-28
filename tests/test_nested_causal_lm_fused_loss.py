@@ -54,7 +54,6 @@ def model(request, monkeypatch):
     assert (route, support) == ("nested", True)
     mask_padding = "mask_padding = True" in source.splitlines()[0]
     monkeypatch.setattr(cls, "forward", fi.nested_causal_lm_loss(mask_padding)(cls.forward))
-    # Without a fused branch in the inner model the hidden states route returns plain logits.
     assert fi.install_for_class(type(model.language_model))
     fi.mark_model(model)
     fi.mark_model(model.language_model)
