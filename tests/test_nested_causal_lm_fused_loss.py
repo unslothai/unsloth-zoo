@@ -129,6 +129,14 @@ def test_hidden_states_route_ignores_the_labels(model, monkeypatch):
     assert out.logits.shape == (2, 12, 32)
 
 
+def test_router_logits_that_never_come_count_as_zero(monkeypatch):
+    cls, config = _llama4()
+    monkeypatch.setattr(cls, "forward", fi.nested_causal_lm_loss()(cls.forward))
+    model = cls(config)
+    assert model(**_batch(), output_router_logits = True).aux_loss == 0
+    assert not hasattr(model(**_batch()), "aux_loss")
+
+
 def test_plain_models_keep_their_logits(model, monkeypatch):
     monkeypatch.setattr(fi, "_fuses_model", lambda module: False)
     out, _ = _run(model, monkeypatch, False)

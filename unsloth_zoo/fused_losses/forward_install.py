@@ -239,8 +239,7 @@ def nested_causal_lm_loss(mask_padding = False):
 
     def decorate(forward):
 
-        @functools.wraps(forward)
-        def wrapped(self, *args, **kwargs):
+        def run(self, *args, **kwargs):
             labels = kwargs.get("labels")
             if labels is None:
                 return forward(self, *args, **kwargs)
@@ -282,6 +281,15 @@ def nested_causal_lm_loss(mask_padding = False):
                 return forward(self, *args, **kwargs)
             loss, logits = losses[-1]
             return type(outputs)(**{**outputs, "loss": loss, "logits": logits})
+
+        @functools.wraps(forward)
+        def wrapped(self, *args, **kwargs):
+            outputs = run(self, *args, **kwargs)
+            if kwargs.get("output_router_logits") and isinstance(outputs, dict) and not hasattr(outputs, "aux_loss"):
+                # Llama 4 takes the flag, but returns no router logits. TRL 1.10 to 1.14 reads aux_loss all the same.
+                import torch
+                outputs["aux_loss"] = torch.zeros((), device = self.device)
+            return outputs
 
         return wrapped
 
