@@ -379,6 +379,26 @@ def test_nf4_auto_above_cap_takes_kept_path(monkeypatch):
     assert NF.NF4_FUSED_STATS["launches"] > before and KB.KEEP_BASE_STATS["stored"] == 0
 
 
+@needs_gpu
+def test_packed_nf4_products_are_kept_too(monkeypatch):
+    pytest.importorskip("bitsandbytes")
+    from unsloth_zoo.temporary_patches import moe_nf4_grouped as NF
+    if not NF._device_ok(torch.device("cuda"), "1"):
+        pytest.skip("the fused NF4 GEMM needs CUDA sm80+ (not ROCm)")
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "1")
+    layers = nn.ModuleList([Layer(nf4 = True)]).train()
+    x0, runs = _x(), []
+    for keep, launches in (("0", 6), ("1", 4)):   # first pass, replay, input gradient; two products each
+        monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
+        before = NF.NF4_FUSED_STATS["launches"]
+        runs.append(_step(layers, x0))
+        assert NF.NF4_FUSED_STATS["launches"] == before + launches
+    assert KB.KEEP_BASE_STATS["reused"] == 2 and KB.kept_base_bytes() == 0
+    off, on = runs
+    assert torch.equal(on[0], off[0]) and torch.equal(on[1], off[1])
+    assert len(on[2]) == len(off[2]) == 5 and all(torch.equal(a, b) for a, b in zip(on[2], off[2]))
+
+
 class _Headroom(nn.Module):
 
     def __init__(self, layer, gib, state, outputs):
