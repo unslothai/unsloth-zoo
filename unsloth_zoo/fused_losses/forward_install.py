@@ -236,6 +236,7 @@ def _nested_causal_lm(cls, source) -> bool:
 def nested_causal_lm_loss(mask_padding = False):
     """Gives the labels to the nested causal LM, whose fused loss needs no full logits. mask_padding: Llama 4 in
     Transformers 4 leaves out targets with attention_mask 0."""
+    import torch
 
     def decorate(forward):
 
@@ -246,16 +247,22 @@ def nested_causal_lm_loss(mask_padding = False):
             unlabelled = {**kwargs, "labels": None}
             if os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1":
                 return forward(self, *args, **unlabelled)
-            inner = self.language_model
+            inner, keep = self.language_model, kwargs.get("logits_to_keep")
             if (
                 os.environ.get("UNSLOTH_RETURN_LOGITS", "0") != "0"
                 or not _fuses_model(self)
                 or not _can_fuse_loss(getattr(self, "loss_function", None))
                 or kwargs.get("return_dict", None) is False
-                or kwargs.get("logits_to_keep", None) not in (None, 0)
+                # Dynamo cannot trace the fused loss (mark_dynamic) when the whole model is compiled.
+                or torch.compiler.is_compiling()
+                or not (keep is None or (isinstance(keep, int) and keep == 0))
             ):
                 return forward(self, *args, **kwargs)
             losses = []
+            # A resize only updates the outer model; the stock loss of the inner one reshapes by this.
+            vocab_size = self.config.get_text_config().vocab_size
+            if getattr(inner, "vocab_size", vocab_size) != vocab_size:
+                inner.vocab_size = vocab_size
 
             def give(module, inner_args, inner_kwargs):
                 embeds, mask, target = inner_kwargs.get("inputs_embeds"), inner_kwargs.get("attention_mask"), labels
@@ -277,7 +284,7 @@ def nested_causal_lm_loss(mask_padding = False):
             finally:
                 for handle in handles:
                     handle.remove()
-            if not losses or losses[-1][0] is None:
+            if not isinstance(outputs, dict) or not losses or losses[-1][0] is None:
                 return forward(self, *args, **kwargs)
             loss, logits = losses[-1]
             return type(outputs)(**{**outputs, "loss": loss, "logits": logits})
@@ -287,7 +294,6 @@ def nested_causal_lm_loss(mask_padding = False):
             outputs = run(self, *args, **kwargs)
             if kwargs.get("output_router_logits") and isinstance(outputs, dict) and not hasattr(outputs, "aux_loss"):
                 # Llama 4 takes the flag, but returns no router logits. TRL 1.10 to 1.14 reads aux_loss all the same.
-                import torch
                 outputs["aux_loss"] = torch.zeros((), device = self.device)
             return outputs
 

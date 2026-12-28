@@ -94,6 +94,33 @@ def test_loss_and_gradients_equal_the_full_logits(model, monkeypatch):
         torch.testing.assert_close(grads[name], grad, rtol = 1e-3, atol = 1e-6, msg = name)
 
 
+@pytest.mark.parametrize("use_reentrant", [None, True, False])
+def test_compiled_layers_and_checkpointing_keep_the_fused_loss(model, monkeypatch, use_reentrant):
+    full, expected = _run(model, monkeypatch, True)
+    layers = [m for m in model.language_model.modules() if type(m).__name__ in ("Llama4TextDecoderLayer", "NemotronHBlock")]
+    assert len(layers) == 2
+    for layer in layers:
+        layer.compile(backend = "eager")
+    if use_reentrant is not None:
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": use_reentrant})
+        model.enable_input_require_grads()
+    for _ in range(2):
+        fused, grads = _run(model, monkeypatch, False)
+        assert not isinstance(fused.logits, torch.Tensor) or fused.logits.numel() == 0
+        torch.testing.assert_close(fused.loss, full.loss, rtol = 1e-5, atol = 1e-6)
+    for name, grad in grads.items():
+        torch.testing.assert_close(grad, expected[name], rtol = 1e-3, atol = 1e-6, msg = name)
+
+
+def test_compiling_the_whole_model_trains(model, monkeypatch):
+    full, _ = _run(model, monkeypatch, True)
+    model.compile(backend = "eager")
+    for _ in range(2):
+        out, grads = _run(model, monkeypatch, False)
+    torch.testing.assert_close(out.loss, full.loss, rtol = 1e-5, atol = 1e-6)
+    assert grads
+
+
 def test_the_labels_of_the_caller_stay_as_they_are(model, monkeypatch):
     batch = _batch()
     before = batch["labels"].clone()
@@ -110,7 +137,7 @@ def test_num_items_in_batch_is_the_divisor(model, monkeypatch):
 
 def test_a_custom_loss_function_is_called_with_full_logits(model, monkeypatch):
     if "self.loss_function(" not in inspect.getsource(inspect.unwrap(type(model).forward)):
-        pytest.skip("this forward has no loss_function")
+        pytest.skip(reason = "Llama 4 in Transformers 4 computes its loss inline, not with loss_function")
     seen = []
 
     def loss_function(logits, labels, *args, **kwargs):
@@ -127,6 +154,32 @@ def test_hidden_states_route_ignores_the_labels(model, monkeypatch):
     out = model(**_batch())
     assert out.loss is None
     assert out.logits.shape == (2, 12, 32)
+
+
+def test_logits_to_keep_as_a_tensor_gives_the_full_logits(model, monkeypatch):
+    out, _ = _run(model, monkeypatch, False, logits_to_keep = torch.arange(12))
+    assert out.logits.shape == (2, 12, VOCAB)
+
+
+def test_a_config_that_asks_for_tuples(model, monkeypatch):
+    if type(model).__name__.startswith("Llama4"):
+        pytest.skip(reason = "Llama 4 itself stops with this config in Transformers 5")
+    monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
+    model.config.return_dict = False
+    out = model(**_batch())
+    assert isinstance(out, tuple) and out[1].shape == (2, 12, VOCAB)
+
+
+def test_the_loss_after_a_resize_without_a_fused_inner_model(model, monkeypatch):
+    from transformers.loss.loss_utils import ForCausalLMLoss
+
+    model.language_model.resize_token_embeddings(VOCAB + 8)
+    model.config.get_text_config().vocab_size = VOCAB + 8
+    model.language_model.vocab_size = VOCAB  # as after a resize of the outer model
+    full, _ = _run(model, monkeypatch, True)
+    model.language_model.loss_function = lambda *args, **kwargs: ForCausalLMLoss(*args, **kwargs)
+    nested, _ = _run(model, monkeypatch, False)
+    torch.testing.assert_close(nested.loss, full.loss, rtol = 1e-5, atol = 1e-6)
 
 
 def test_router_logits_that_never_come_count_as_zero(monkeypatch):
@@ -174,3 +227,32 @@ def test_the_head_inside_language_model_is_found(monkeypatch):
     assert model.language_model.lm_head is new
     model.resize_token_embeddings(VOCAB + 8)
     assert model.get_input_embeddings().weight.shape[0] == model.get_output_embeddings().weight.shape[0] == VOCAB + 8
+
+
+@pytest.mark.parametrize("has_table, tie", [(False, None), (True, True), (True, False)])
+def test_a_config_that_wrongly_says_tied_keeps_its_head(has_table, tie):
+    from transformers import LlamaConfig, LlamaForCausalLM, PretrainedConfig, PreTrainedModel
+    from unsloth_zoo.patching_utils import _expose_nested_lm_head
+
+    class Outer(PreTrainedModel):
+        config_class = PretrainedConfig
+
+        def __init__(self, config):
+            super().__init__(config)
+            self.language_model = LlamaForCausalLM(LlamaConfig(
+                vocab_size = VOCAB, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1, num_attention_heads = 4,
+                tie_word_embeddings = False))
+
+        if has_table:
+            def get_input_embeddings(self):
+                return self.language_model.get_input_embeddings()
+
+    config = PretrainedConfig()
+    if tie is not None:
+        config.tie_word_embeddings = tie
+    model = Outer(config)
+    exposed = _expose_nested_lm_head(model)
+    if has_table:
+        assert exposed is not tie
+    model.tie_weights()
+    assert model.language_model.lm_head.weight is not model.language_model.model.embed_tokens.weight
