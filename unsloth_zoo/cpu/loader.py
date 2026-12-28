@@ -5006,23 +5006,31 @@ def _patched_converter(converter):
         return llama_cpp._download_convert_hf_to_gguf()[0]
 
 
+def _link_folder(folder, link):
+    try:
+        os.symlink(folder, link, target_is_directory = True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+        _winapi.CreateJunction(folder, link)  # unlike a symlink, needs no admin rights
+
+
 @contextlib.contextmanager
 def _folder_with_name(folder, name):
-    """llama.cpp reads the model's name, base name and finetune from the folder: give it the user's, as on a GPU."""
-    parent = None
-    named = folder
-    if os.path.basename(folder) != name:
-        try:
-            parent = tempfile.mkdtemp(prefix = ".unsloth_gguf_", dir = os.path.dirname(folder))
-            os.rename(folder, os.path.join(parent, name))
-            named = os.path.join(parent, name)
-        except OSError:
-            pass  # only the name is lost
+    """llama.cpp names the model after the folder it reads: a link with the user's name, as on a GPU.
+    Never a rename: an export that is killed would leave the merged model in a hidden folder."""
+    parent, named = None, folder
     try:
+        if os.path.basename(folder) != name:
+            with contextlib.suppress(OSError):  # without a link only the name is lost
+                parent = tempfile.mkdtemp(prefix = "unsloth_gguf_")
+                link = os.path.join(parent, name)
+                _link_folder(os.path.abspath(folder), link)
+                if os.path.isdir(link):  # a junction to a network drive is made, but leads nowhere
+                    named = link
         yield named
     finally:
-        if named != folder:
-            os.rename(named, folder)
         if parent is not None:
             shutil.rmtree(parent, ignore_errors = True)
 
