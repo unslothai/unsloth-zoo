@@ -2062,6 +2062,7 @@ def train_on_responses_only(
     _packing = getattr(_args, "packing", False)
     if not last_response_only and not getattr(_validating_parts, "on", False) and \
         os.environ.get("UNSLOTH_TRAIN_ALL_ANSWERS", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        _told_lost_reasoning.clear()
         lost_reasoning = _find_lost_reasoning()
         reasoning_head = lost_reasoning and lost_reasoning[0][0]
         if getattr(_args, "truncation_mode", None) != "keep_end":

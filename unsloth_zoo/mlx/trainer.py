@@ -10099,11 +10099,9 @@ def train_on_responses_only(
 ):
     """Masks non-response tokens; call after MLXTrainer(...), before trainer.train(); num_proc is ignored."""
     from unsloth_zoo.dataset_utils import (
-        _told_lost_reasoning,
         train_on_responses_only as _hf_train_on_responses_only,
     )
 
-    _told_lost_reasoning.clear()
     _source = tokenizer
     if _source is None and trainer is not None:
         _source = trainer.tokenizer
