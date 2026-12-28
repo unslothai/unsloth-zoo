@@ -98,8 +98,10 @@ def test_without_the_package_one_launch_takes_its_rows(monkeypatch, stand_in):
     ("NVIDIA A10", (8, 6), True), ("NVIDIA A10G", (8, 6), False), ("NVIDIA L40S", (8, 9), False), ("NVIDIA A40", (8, 6), False),
     ("NVIDIA H100", (9, 0), False), ("NVIDIA GeForce RTX 5070 Ti Laptop GPU", (12, 0), True),
     ("NVIDIA GeForce RTX 2050", (8, 6), False), ("NVIDIA GeForce RTX 4090 D", (8, 9), True),
+    ("NVIDIA GeForce RTX 4090 Laptop GPU", (8, 9), True), ("NVIDIA GeForce RTX 3080 Ti Laptop GPU", (8, 6), True),
+    ("NVIDIA A100 80GB PCIe", (8, 0), True), ("NVIDIA A100-SXM4-80GB", (8, 0), True),
 ])
-def test_vllm_does_without_bitsandbytes_only_where_grpo_was_timed(monkeypatch, name, capability, serves):
+def test_vllm_does_without_bitsandbytes_only_on_the_listed_series(monkeypatch, name, capability, serves):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)

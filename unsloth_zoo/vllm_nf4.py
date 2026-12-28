@@ -69,7 +69,7 @@ _CARD_ROUTES = {
     "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
     "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route,
 }
-# vLLM without the bitsandbytes package: whole GRPO steps were timed on these cards and series.
+# Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti; elsewhere only with it.
 _WITHOUT_PACKAGE = re.compile(r"Tesla T4$|NVIDIA (GeForce RTX [345]0\d\d\b|A100\b|A10$|L4$)")
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
