@@ -1776,7 +1776,7 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
 
 
-def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None):
+def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_type, experts_module, lora = None, keep_slot = None):
     """UNSLOTH_MOE_NF4_FUSED grouped GEMM on a frozen NF4 stack; None keeps the dequant path."""
     if os.environ.get("UNSLOTH_MOE_NF4_FUSED", None) in ("", "0"):
         return None   # explicit off: never import the kernel module
@@ -1806,7 +1806,7 @@ def _nf4_fused_base_mm(inputs, offsets, source, proj_type, hidden_dim, model_typ
         return None
     preprocess = lambda w: preprocess_weight(w, proj_type, hidden_dim, model_type, experts_module = experts_module)
     addend = None if lora is None else lambda: _separated_lora_delta(inputs, lora, offsets)
-    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend)
+    return maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = addend, keep_slot = keep_slot, proj = proj_type)
 
 
 # UNSLOTH_MOE_SELECTIVE_DEQUANT: auto = num_rows experts if rows <= 7/8 E; 1 = routed set; 0 = full stack.
@@ -6765,7 +6765,7 @@ def forward_native_grouped_mm(
         else:
             joined = gate_up_lora if gate_up_lora is not None and _lora_joins_packed_base(permuted_input) else None
             mm1_out = _nf4_fused_base_mm(
-                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined,
+                permuted_input, offsets, _gate_up_src, "gate_up", hidden_dim, model_type, self, joined, keep_slot,
             )
             mm1_out_fused = mm1_out is not None
             if mm1_out_fused and joined is not None:
@@ -6935,7 +6935,7 @@ def forward_native_grouped_mm(
             del lora_delta
         else:
             joined = down_lora if down_lora is not None and _lora_joins_packed_base(inter) else None
-            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined)
+            mm2_out = _nf4_fused_base_mm(inter, offsets, _down_src, "down", hidden_dim, model_type, self, joined, keep_slot)
             if mm2_out is not None and joined is not None:
                 down_lora = None
         if _down_layout is None and mm2_out is None:

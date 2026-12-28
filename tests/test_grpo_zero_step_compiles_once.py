@@ -64,7 +64,7 @@ def _skip(advantages, loss_type, seed, splits = None):
         "old_logps": old, "ref_logps": None, "sampling_per_token_logps": None,
         "left_pad_tokens_per_prompt": torch.zeros(ROWS, dtype = torch.long), "pad_eos_rows": None,
         # grpo_accumulated_loss sets this to None if the old_logps pass did not mark its prompt layout.
-        "prompt_real_mask": None, "_sampling_support": None,
+        "prompt_real_mask": None, "_sampling_support": None, "_sc_ids": None, "_store_old": False,
         "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,
         "logits_to_keep": COLS, "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": splits or 1, "multiplier": 1,
     }

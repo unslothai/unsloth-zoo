@@ -618,11 +618,35 @@ def _attach_tower_input_hooks(model):
         pass
 
 
+def _swap_height_and_width(module, args, kwargs):
+    # Not in-place: the tower reuses its grid after this.
+    if len(args) > 1: return (args[0], args[1][:, [0, 2, 1]], *args[2:]), kwargs
+    if kwargs.get("grid_thw") is not None: return args, {**kwargs, "grid_thw": kwargs["grid_thw"][:, [0, 2, 1]]}
+
+
+def _use_muse_position_order(embedder, ij):
+    """Muse Glimmer 1.0 looks up positions as (width, height), 1.5 as (height, width)."""
+    if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return
+    if _swap_height_and_width in embedder._forward_pre_hooks.values(): return
+    import inspect
+    try: source = inspect.getsource(type(embedder).forward)
+    except (OSError, TypeError): return
+    # Neither text is in a version which reads the flag itself.
+    wrong = "[:, [0, 2, 1]]," if ij else ","
+    if re.search(r"_indices_and_weights\(\s*grid_thw" + re.escape(wrong), source):
+        embedder.register_forward_pre_hook(_swap_height_and_width, with_kwargs = True)
+
+
 def _protect_muse_glimmer_vision(model):
     if getattr(getattr(model, "config", None), "model_type", None) != "muse_glimmer":
         return
-    tower = getattr(getattr(model, "model", None), "vision_tower", None)
-    if not getattr(getattr(tower, "patch_embedder", None), "use_ij_pos_encoding", False):
+    tower = getattr(getattr(model, "model", model), "vision_tower", None)
+    embedder = getattr(tower, "patch_embedder", None)
+    has_ij = getattr(embedder, "use_ij_pos_encoding", None)
+    if has_ij is None:
+        has_ij = bool(getattr(getattr(embedder, "config", None), "use_ij_pos_encoding", False))
+        if embedder is not None: _use_muse_position_order(embedder, has_ij)
+    if not has_ij:
         return
     projection = tower.layers[-1].mlp.fc2
     if projection.weight.dtype != torch.float16:

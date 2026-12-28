@@ -365,9 +365,11 @@ def _decode_audio(urls):
             # FFmpeg also reads playlists, which must not open what they name; DASH ignores the protocol list.
             options = {"protocol_whitelist": "none", "format_whitelist": ",".join(av.formats_available - {"dash"})}
             with av.open(data, container_options = options) as container:
+                # PyAV before 19 ends the process when it decodes a track FFmpeg has no decoder for.
+                track = next(s for s in container.streams.audio if s.codec_context is not None)
                 resampler, chunks = av.AudioResampler(format = "flt", layout = "mono", rate = _AUDIO_RATE), []
                 # A last empty frame hands over what the resampler still holds.
-                for frame in itertools.chain(container.decode(audio = 0), (None,)):
+                for frame in itertools.chain(container.decode(track), (None,)):
                     parts = [part.to_ndarray().reshape(-1) for part in resampler.resample(frame)]
                     chunks += parts
                     total += sum(map(len, parts))

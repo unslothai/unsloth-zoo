@@ -135,14 +135,14 @@ def _cap(monkeypatch, cap):
     monkeypatch.setattr(ng, "_DEFAULT_AUTO_ROWS", {})   # restored (real cache untouched) on teardown
 
 
-def test_default_mode_is_auto_only_on_sm120_and_sm89(monkeypatch):
+def test_default_mode_by_capability(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_NF4_FUSED", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_NF4_AUTO_MAX_ROWS", raising = False)
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
     cuda = torch.device("cuda", 0)
     assert ng.nf4_fused_mode() == "0"
     assert ng.nf4_fused_mode(torch.device("cpu")) == "0"
-    for cap, mode in (((7, 5), "0"), ((8, 0), "0"), ((8, 6), "0"), ((8, 9), "auto"), ((9, 0), "0"), ((10, 0), "0"),
+    for cap, mode in (((7, 5), "0"), ((8, 0), "0"), ((8, 6), "auto"), ((8, 9), "auto"), ((9, 0), "0"), ((10, 0), "0"),
                       ((12, 0), "auto"), ((12, 1), "auto")):
         _cap(monkeypatch, cap)
         assert ng.nf4_fused_mode(cuda) == mode, cap
@@ -152,6 +152,17 @@ def test_default_mode_is_auto_only_on_sm120_and_sm89(monkeypatch):
         assert ng.nf4_auto_fused(64 * 128, 128, cuda) and not ng.nf4_auto_fused(64 * 128 + 1, 128, cuda), cap
     monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: True)
     monkeypatch.setattr(ng, "_DEFAULT_AUTO_ROWS", {})
+    assert ng.nf4_fused_mode(cuda) == "0"
+
+
+def test_rtx_30_reads_packed_experts_for_short_batches_only(monkeypatch):
+    for name in ("NF4_FUSED", "NF4_AUTO_MAX_ROWS", "DEQUANT_CHUNK_EXPERTS", "SELECTIVE_DEQUANT", "EXPERT_CACHE"):
+        monkeypatch.delenv("UNSLOTH_MOE_" + name, raising = False)
+    monkeypatch.setattr(ng, "is_rocm_torch", lambda t = None: False)
+    _cap(monkeypatch, (8, 6))
+    cuda = torch.device("cuda", 0)
+    assert ng.nf4_auto_fused(2048 * 8, 256, cuda) and not ng.nf4_auto_fused(2049 * 8, 256, cuda)
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "0")
     assert ng.nf4_fused_mode(cuda) == "0"
 
 
@@ -339,3 +350,90 @@ def test_fp4_stacks_skip_the_nf4_row_cap(monkeypatch):
 
     assert mu._nf4_fused_base_mm(Inputs(), torch.zeros(4, dtype = torch.int32), FP4(), "gate_up", 8, "x", None) is None
     assert asked == []
+
+
+@pytest.mark.parametrize("lora", [False, True])
+@pytest.mark.parametrize("room, launches", [("64", 2), ("0", 3)])
+def test_an_eager_replay_takes_the_first_pass_product(monkeypatch, lora, room, launches):
+    from unsloth_zoo import gradient_checkpointing as gc
+    from unsloth_zoo.temporary_patches import moe_gc_keep_base as kb
+
+    calls = []
+    monkeypatch.setattr(ng, "_launch", lambda *a, **k: calls.append(1) or ng._launch_eager(*a, **k))
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", room)
+    names = ("packed", "absmax", "code", "absmax2", "code2", "offset")
+    spec = dict(zip(names, _stack(True)), K = K_, N = N_, kn_layout = True, blocksize = 64, blocksize2 = 256, nested = True, w_dtype = 1)
+    ends = torch.tensor([3, 3, 9, 16], dtype = torch.int32)
+    route = torch.zeros(16, 1, dtype = torch.int64)
+    module, scale = torch.nn.Module().train(), torch.full((1,), 0.5, requires_grad = True)
+
+    def layer(x, keep = True):
+        gc._moe_checkpoint_route_impl(route, route.float(), torch.is_grad_enabled())
+        slot = kb.keep_base_slot(module) if keep else None
+        return ng.nf4_grouped_mm(x, ends, spec, x[:, :N_].float() * scale if lora else None, slot, "down") * 2
+
+    x = torch.randn(16, K_, dtype = torch.bfloat16, requires_grad = True)
+    want = layer(x, False)
+    leaves = (x, scale) if lora else (x,)
+    grads = torch.autograd.grad(want.float().square().sum(), leaves)
+    calls.clear()
+    y = gc.Unsloth_Gradient_Checkpointer.apply(layer, x)
+    y.float().square().sum().backward()
+    assert torch.equal(y, want) and len(calls) == launches
+    assert all(torch.equal(leaf.grad, grad) for leaf, grad in zip(leaves, grads))
+
+
+def _packed(E, rows, cols, generator):
+    from bitsandbytes.nn import Params4bit
+    param = Params4bit(torch.randn(E * rows, cols, generator = generator) * cols ** -0.5, requires_grad = False,
+                       quant_type = "nf4", quant_storage = torch.uint8).to("cpu")
+    if param.quant_state is None:
+        pytest.skip("this bitsandbytes does not quantize on the CPU")
+    param._original_shape, param.quant_state.dtype = torch.Size((E, rows, cols)), torch.bfloat16
+    return param
+
+
+def test_every_layer_of_a_chain_reuses_its_products(monkeypatch):
+    pytest.importorskip("bitsandbytes")
+    from unsloth_zoo import gradient_checkpointing as gc
+    from unsloth_zoo.temporary_patches import moe_gc_keep_base as kb
+    from unsloth_zoo.temporary_patches import moe_utils as mu
+
+    calls = []
+    monkeypatch.setattr(ng, "_device_ok", lambda *a: True)
+    monkeypatch.setattr(ng, "_launch", lambda *a, **k: calls.append(1) or ng._launch_eager(*a, **k))
+    monkeypatch.setattr(mu, "_check_torch_grouped_mm_supported", lambda *a, **k: True)
+    monkeypatch.setenv("UNSLOTH_MOE_NF4_FUSED", "1")
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", "64")
+    E, H, W, R, layers, g = 6, 64, 48, 8, 5, torch.Generator().manual_seed(0)
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = torch.nn.Module()
+            self.experts.num_experts, self.experts.act_fn = E, torch.nn.SiLU()
+            self.experts.gate_up_proj, self.experts.down_proj = _packed(E, 2 * W, H, g), _packed(E, H, W, g)
+            sizes = ((H, R), (R, 2 * W), (W, R), (R, H))
+            self.lora = torch.nn.ParameterList([torch.randn(E, *size, generator = g) * 0.05 for size in sizes])
+
+        def forward(self, x):
+            weights, index = x[:, :E].float().softmax(-1).topk(2, -1)
+            index, weights = gc.moe_checkpoint_routing(self.experts, index, weights.to(x.dtype))
+            for name, (a, b) in (("gate_up_proj", self.lora[:2]), ("down_proj", self.lora[2:])):
+                setattr(self.experts, mu.moe_lora_stash_name(name), (a, b, 2.0))
+            return x + mu.forward_native_grouped_mm(self.experts, x, index, weights)
+
+    model = torch.nn.ModuleList([Layer() for _ in range(layers)]).train()
+    x0, runs = torch.randn(20, H, generator = g).to(torch.bfloat16), []
+    for keep, launches in (("0", 6), ("1", 4)):   # per layer: two products in each pass, two input gradients
+        monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", keep)
+        calls.clear()
+        model.zero_grad(set_to_none = True)
+        x = h = x0.clone().requires_grad_(True)
+        for layer in model:
+            h = gc.Unsloth_Gradient_Checkpointer.apply(layer, h)
+        h.float().square().mean().backward()
+        assert len(calls) == launches * layers
+        runs.append([h.detach(), x.grad] + [p.grad for p in model.parameters() if p.requires_grad])
+    assert len(runs[0]) == 2 + 4 * layers and all(torch.equal(a, b) for a, b in zip(*runs))
+    assert kb.kept_base_bytes() == 0

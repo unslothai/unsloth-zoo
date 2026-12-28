@@ -4,6 +4,7 @@
 """Public GGUF kernel entry points: Triton kernels on CUDA / ROCm, torch reference elsewhere."""
 
 import contextlib
+import operator
 import os
 import threading
 from typing import List, Optional
@@ -984,7 +985,9 @@ def _traced_linear_ok(x, packed, ggml_type, shape, bias, trans_b):
         M = M * d
     if M == 1:
         return False
-    one_launch = _one_launch_rows(x.device.index or 0, ggml_type, int(shape[0]), int(shape[1]))
+    # The kernel needs constant sizes: index() pins a size that is symbolic while tracing; int() does not.
+    one_launch = 0 if ONE_LAUNCH[0] is None else _one_launch_rows(
+        x.device.index or 0, ggml_type, operator.index(shape[0]), operator.index(shape[1]))
     if one_launch and x.dtype != torch.float32:
         return not M <= max(one_launch, _linear_fused_rows(x, ggml_type, shape, compiled = True))
     return not M <= _linear_fused_rows(x, ggml_type, shape, compiled = True)
@@ -1182,6 +1185,10 @@ def _rocm_adds_after(device, ggml_type, rows_per_expert, trans_b):
     return rows_per_expert > _ROCM_ADDEND_ROWS.get(ggml_type, (0, 0))[0 if trans_b else 1]
 
 
+# Routed rows per expert up to which one launch on the packed blocks beats decoding once.
+_SM75_ROWS_PER_EXPERT = dict.fromkeys((
+    T.Q4_K, T.Q5_K, T.Q6_K, T.IQ1_S, T.IQ1_M, T.IQ2_XXS, T.IQ2_XS, T.IQ2_S, T.IQ3_XXS, T.IQ3_S, T.IQ4_XS,
+), 64)
 _SM75_CHECKED = set()
 _SM75_FAILED = set()
 
@@ -1193,9 +1200,14 @@ def _sm75_check(device, ggml_type, block_bytes, trans_b, launch):
     p = torch.randint(256, (3, 64, block_bytes), generator = g, dtype = torch.uint8, device = "cpu")
     if ggml_type == T.Q6_K:
         p[..., 209] = 0x10
+    elif ggml_type == T.IQ1_M:
+        # The high byte of a scale that is spread over four words.
+        p[..., 53] = (p[..., 53] & 15) | 0x80
+        p[..., 55] = (p[..., 55] & 15) | 0x10
     else:
         p[..., 1] = 0x18
-        p[..., 3] = 0x24
+        if ggml_type in (T.Q4_K, T.Q5_K):
+            p[..., 3] = 0x24
     w = dequantize_reference(p, ggml_type, (3, 64, 256), torch.float16).float()
     if trans_b:
         w = w.transpose(1, 2)
@@ -1265,8 +1277,8 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
         # On Turing tl.dot lowers to FMA. Read the GGUF blocks in the tensor-core kernel instead.
-        if (not fused and addend is None and x.dtype == torch.float16 and ggml_type in (T.Q4_K, T.Q5_K, T.Q6_K)
-                and E >= 64 and M <= 64 * E and 0 < N <= 8192 and 0 < K <= 8192 and N % 8 == 0
+        if (not fused and addend is None and x.dtype == torch.float16
+                and M <= _SM75_ROWS_PER_EXPERT.get(ggml_type, 0) * E and E >= 64 and 0 < N <= 8192 and 0 < K <= 8192 and N % 8 == 0
                 and x.data_ptr() % 16 == 0 and packed.data_ptr() % 8 == 0
                 and _sm75_packed(x, packed, ggml_type, out, counts, trans_b)):
             return out

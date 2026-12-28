@@ -766,7 +766,9 @@ def _stack_view(module, name, cache):
             view = Fp8BlockExpertParam(weight.detach().view(torch.uint8), packed_scales = s, packed_block = block)
         for stale in [k for k in cache if k[0] == name]:
             cache.pop(stale, None)
-        cache[key] = view
+        # Offloaded experts write other rows to the same address without a new _version: a converted copy goes stale.
+        if s.data_ptr() == scale.data_ptr() or not getattr(scale, "_unsloth_routed_rows_only", False):
+            cache[key] = view
     return view
 
 

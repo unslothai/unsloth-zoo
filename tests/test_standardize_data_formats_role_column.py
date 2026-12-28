@@ -93,6 +93,17 @@ def test_an_unknown_role_still_raises():
         standardize_data_formats(Dataset.from_list(rows))
 
 
+@pytest.mark.parametrize("message", [
+    {"role": "tool", "content": "assistant"},
+    {"value": "gpt", "from": "tool"},
+    {" Role ": "tool", "Text": "hello"},
+])
+def test_conventional_fields_report_the_unknown_role(message):
+    dataset = Dataset.from_list([{"conversations": [message]}])
+    with pytest.raises(TypeError, match = r"\['tool'\] are not in aliases"):
+        standardize_data_formats(dataset)
+
+
 def test_a_non_sharegpt_dataset_is_returned_untouched():
     rows = [{"text": "hello"}]
     dataset = Dataset.from_list(rows)
@@ -286,7 +297,6 @@ def test_the_conventional_key_name_breaks_a_two_alias_tie(name):
 
 
 def test_an_unconventional_key_pair_still_uses_the_value_evidence():
-    """Key names may only break a tie the values cannot."""
     rows = [
         {"conversations": [{"speaker": "human", "utterance": "hello there"},
                            {"speaker": "gpt", "utterance": "hi"}]},
@@ -294,6 +304,12 @@ def test_an_unconventional_key_pair_still_uses_the_value_evidence():
     out = standardize_data_formats(Dataset.from_list(rows))
     assert [m["role"] for m in out[0]["conversations"]] == ["user", "assistant"]
     assert out[0]["conversations"][0]["content"] == "hello there"
+
+
+def test_custom_schema_can_use_role_as_the_content_field():
+    dataset = Dataset.from_list([{"conversations": [{"speaker": "gpt", "role": "hello"}]}])
+    out = standardize_data_formats(dataset)
+    assert out[0]["conversations"] == [{"role": "assistant", "content": "hello"}]
 
 
 def test_an_ordinary_dataset_is_unaffected_by_the_tie_break():

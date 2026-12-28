@@ -329,7 +329,7 @@ def test_writer_close_without_commit_leaves_destination(tmp_path):
     assert sorted(os.listdir(tmp_path)) == ["out.safetensors", "src.safetensors"]
 
 
-def _moe(tmp_path, family, shard_size):
+def _moe(tmp_path, family, shard_size, attention_only = False):
     """A tiny MoE with LoRA on its experts, attention, router and lm_head, whichever way this transformers names them."""
     import transformers as T
     from peft import LoraConfig, get_peft_model
@@ -351,6 +351,10 @@ def _moe(tmp_path, family, shard_size):
         base, safe_serialization = True, max_shard_size = shard_size)
     model = T.AutoModelForCausalLM.from_pretrained(base, dtype = torch.float32)
     model.config._name_or_path = base
+    if attention_only:
+        peft_model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "k_proj", "v_proj", "o_proj"]))
+        H.seed_lora(peft_model)
+        return base, peft_model
     linear = [n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear)]
     stacks = [n for n, p in model.named_parameters() if p.dim() == 3 and n.endswith(("gate_up_proj", "down_proj"))]
     if not stacks and not any(".experts." in n for n in linear):
@@ -563,15 +567,13 @@ def test_shard_merge_skips_frozen_disk_reads(tmp_path, monkeypatch, mode):
         for p, x in zip(params, saved):
             p.data = x
 
-@pytest.mark.parametrize("source", ["local", "cache"])
-def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
-    import json
+
+def _packed_gpt_oss(tmp_path, monkeypatch, attention_only = False):
     from pathlib import Path
     from safetensors.torch import load_file, save_file
-    from unsloth_zoo import saving_utils as S
 
     monkeypatch.setattr(H, "_MOE_I", 64)  # multiples of 32 for MXFP4
-    base, model = _moe(tmp_path, "gpt_oss", "5GB")
+    base, model = _moe(tmp_path, "gpt_oss", "5GB", attention_only)
     path = Path(base) / "model.safetensors"
     tensors = load_file(path)
     packed = {}
@@ -589,6 +591,14 @@ def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
     cfg = json.loads(config.read_text())
     cfg["quantization_config"] = {"quant_method": "mxfp4"}
     config.write_text(json.dumps(cfg))
+    return base, model, path
+
+
+@pytest.mark.parametrize("source", ["local", "cache"])
+def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
+    from unsloth_zoo import saving_utils as S
+
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch)
     original = _digests(base)
     name = base
     if source == "cache":
@@ -618,8 +628,9 @@ def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, 
 
     def used():
         files = {p.stat().st_ino: min(p.stat().st_size, getattr(p.stat(), "st_blocks", 1 << 40) * 512) for p in tmp_path.rglob("*") if p.is_file() and not p.is_symlink()}
-        held[0] = max(held[0], sum(size for ino, size in files.items() if ino not in known))
-        return held[0]
+        now = sum(size for ino, size in files.items() if ino not in known)
+        held[0] = max(held[0], now)
+        return now
 
     class Hub:
         def upload_folder(self, folder_path, **kw):
@@ -634,8 +645,8 @@ def _counted_push(monkeypatch, tmp_path, model, name, quota, temporary = False, 
             return list(sent)
 
     monkeypatch.setattr(S, "create_huggingface_repo", lambda **kw: ("me", "me/out", Hub()))
-    usage = shutil.disk_usage(tmp_path)
-    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = quota))
+    usage, start = shutil.disk_usage(tmp_path), used()
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = max(quota + start - used(), 0)))
     monkeypatch.setattr(S.tempfile, "tempdir", str(tmp_path / "tmp"))
     (tmp_path / "tmp").mkdir(exist_ok = True)
 
@@ -687,7 +698,7 @@ def test_a_push_needs_room_for_one_shard(tmp_path, monkeypatch, source):
         assert _digests(base) == before
 
 
-@pytest.mark.parametrize("why", ["restacked", "trained_head", "resized", "partial_cache"])
+@pytest.mark.parametrize("why", ["restacked", "partial_cache"])
 def test_a_push_that_needs_every_shard_still_asks_for_all(tmp_path, monkeypatch, why):
     from unsloth_zoo import saving_utils as S
 
@@ -696,12 +707,6 @@ def test_a_push_that_needs_every_shard_still_asks_for_all(tmp_path, monkeypatch,
     before, name = _digests(base), base
     if why == "restacked":
         monkeypatch.setattr(S, "has_single_experts", lambda *a: True)
-    elif why == "resized":
-        model.config.vocab_size += 8
-    elif why == "trained_head":
-        from peft import LoraConfig, get_peft_model
-        model = get_peft_model(model.unload(), LoraConfig(r = 4, target_modules = TARGETS, modules_to_save = ["lm_head"]))
-        H.seed_lora(model)
     else:
         name = _fake_cached_hub(monkeypatch, tmp_path, base)
         monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
@@ -823,7 +828,7 @@ def test_a_shard_without_its_weights_is_never_uploaded(tmp_path, monkeypatch, fa
     else:
         source = inspect.getsource(S.merge_and_overwrite_lora)
         line = {
-            "never_fetched": "        _fetch_shard(filename)\n        if _mxfp4_rewrite is not None:",
+            "never_fetched": "        _fetch_shard(filename)\n        file_path = os.path.join(save_directory, filename)",
             "in_the_folder": "    fix_tokenizer_config_json(tokenizer, save_directory)\n    if push_to_hub:\n        upload_items()",
         }[fault]
         assert source.count(line) == 1
@@ -986,3 +991,327 @@ def test_two_uploads_at_once_each_remove_their_own_folder(tmp_path):
     other.join()
     push("outer", outer)
     assert sorted(p.name for p in tmp_path.iterdir()) == ["outer", "second"]
+
+
+def _split_like_gpt_oss_20b(path):
+    from safetensors.torch import load_file, save_file
+
+    shards, weight_map = [{}, {}, {}], {}
+    for k, v in load_file(path).items():
+        i = 0 if ".layers.0." in k else 1 if ".layers.1." in k else 2
+        shards[i][k] = v.clone()
+    path.unlink()
+    for i, shard in enumerate(shards):
+        name = f"model-{i:05d}-of-00002.safetensors"
+        save_file(shard, path.parent / name, metadata = {"format": "pt"})
+        weight_map.update(dict.fromkeys(shard, name))
+    index = path.parent / "model.safetensors.index.json"
+    index.write_text(json.dumps({"weight_map": weight_map}))
+
+
+@pytest.mark.parametrize("source", ["local", "cache", "cold"])
+def test_mxfp4_push_keeps_one_packed_shard(tmp_path, monkeypatch, source):
+    from transformers import AutoConfig
+    from unsloth_zoo import saving_utils as S
+
+    if source == "cold" and os.name == "nt":
+        pytest.skip("needs sparse files")
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+    _split_like_gpt_oss_20b(path)
+    before = _digests(base)
+    sizes = [p.stat().st_size for p in path.parent.glob("*.safetensors")]
+    quota = max(sizes) + 24 * 1024
+    assert quota < sum(sizes)
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_PUSH_ONE_SHARD", "0")
+        expected, full = _counted_push(m, tmp_path, model, base, 10**9, save_method = "mxfp4")
+        assert full >= sum(sizes) and len(expected) == len(sizes)
+        assert any(expected[f] != before[f] for f in expected)
+    name = base
+    if source != "local":
+        if source == "cold":
+            name, downloads = _cold_hub(monkeypatch, tmp_path, base)
+        else:
+            import huggingface_hub
+            name = _fake_cached_hub(monkeypatch, tmp_path, base)
+            monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
+            monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo_id, filename, **k: str(path.parent / filename))
+            monkeypatch.setattr(S, "snapshot_download", lambda repo_id, local_dir, **k: shutil.copy(path.parent / "model.safetensors.index.json", local_dir))
+        config = AutoConfig.from_pretrained(base)
+        monkeypatch.setattr(AutoConfig, "from_pretrained", lambda *a, **k: config)
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: (name, False, "hub", True, "mxfp4"))
+    for switch in ("UNSLOTH_PUSH_ONE_SHARD", "UNSLOTH_MERGE_SINGLE_PASS"):
+        with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
+            m.setenv(switch, "0")
+            _counted_push(m, tmp_path, model, name, quota, save_method = "mxfp4")
+    sent, held = _counted_push(monkeypatch, tmp_path, model, name, quota, save_method = "mxfp4")
+    assert sent == expected and held <= quota
+    assert before == _digests(base)
+    if source == "cold":
+        assert sorted(downloads) == sorted(sent)
+    if source == "local":
+        with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
+            _counted_push(m, tmp_path, model, name, quota, failing = sorted(expected)[1], save_method = "mxfp4")
+        assert not (tmp_path / "me" / "out").exists()
+        assert _digests(base) == before
+
+
+def _written_16bit(path):
+    from unsloth_zoo import saving_utils as S
+    header = S._read_shard_header(path)[1]
+    return S._dequantized_shard_bytes(path, 2) - sum(
+        v["data_offsets"][1] - v["data_offsets"][0] for k, v in header.items() if k.endswith("_scales"))
+
+
+def _mxfp4_source(monkeypatch, tmp_path, base, source):
+    import huggingface_hub
+    from unsloth_zoo import saving_utils as S
+
+    if source == "local": return base, []
+    if source == "cold": name, downloads = _cold_hub(monkeypatch, tmp_path, base)
+    else:
+        name, downloads = _fake_cached_hub(monkeypatch, tmp_path, base), []
+        monkeypatch.setattr(S, "_resolve_hub_commit", lambda *a, **k: "0" * 40)
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda repo_id, filename, **k: os.path.join(base, filename))
+    monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: (name, False, "hub", True, "mxfp4"))
+    return name, downloads
+
+
+@pytest.mark.parametrize("source", ["local", "cache", "cold"])
+def test_16bit_push_of_mxfp4_counts_the_packed_and_the_16bit_shard(tmp_path, monkeypatch, source):
+    import huggingface_hub
+    from pathlib import Path
+    from unsloth_zoo import saving_utils as S
+
+    if source == "cold" and os.name == "nt":
+        pytest.skip("needs sparse files")
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch)
+    _split_like_gpt_oss_20b(path)
+    before = _digests(base)
+    shards = list(path.parent.glob("*.safetensors"))
+    needed = max(_written_16bit(p) + (p.stat().st_size if source == "cold" else 0) for p in shards)
+    name, downloads = _mxfp4_source(monkeypatch, tmp_path, base, source)
+    cached = _digests(tmp_path / "hub" / "models--fake--repo" / "blobs") if source == "cache" else None
+    headers, indexes, held = [], [], []
+    header, export, replace = huggingface_hub.HfApi.parse_safetensors_file_metadata, S._export_index_atomically, os.replace
+    monkeypatch.setattr(huggingface_hub.HfApi, "parse_safetensors_file_metadata",
+                        lambda self, repo_id, filename, **k: (headers.append(filename), header(self, repo_id, filename, **k))[1])
+    monkeypatch.setattr(S, "_export_index_atomically", lambda *a, **k: (indexes.append(json.loads(a[2])), export(*a, **k))[1])
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_PUSH_ONE_SHARD", "0")
+        expected, _ = _counted_push(m, tmp_path, model, name, 10**9)
+    order = downloads[:]
+    assert len(expected) == 3 and all(expected[f] != before[f] for f in expected)
+    downloads.clear()
+    assert _counted_push(monkeypatch, tmp_path, model, name, 10**9)[0] == expected
+    assert downloads == order and not headers
+    downloads.clear()
+    def measure(src, dst, *a, **k):
+        folder = Path(dst).resolve().parent
+        if Path(dst).name in expected and Path(src).resolve().parent == folder:
+            held.append(sum(p.stat().st_size for p in folder.iterdir() if p.is_file() and ".safetensors" in p.name))
+        return replace(src, dst, *a, **k)
+    monkeypatch.setattr(os, "replace", measure)
+    with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(m, tmp_path, model, name, needed - 1)
+    assert not held and not downloads
+    # The merge keeps 5% of the disk free.
+    quota = needed * 100 // 95 + 24 * 1024
+    with monkeypatch.context() as m, pytest.raises(OSError, match = "network"):
+        _counted_push(m, tmp_path, model, name, quota, failing = sorted(expected)[1])
+    assert not (tmp_path / "me" / "out").exists()
+    assert not os.listdir(tmp_path / "tmp")
+    held.clear(), downloads.clear()
+    sent, _ = _counted_push(monkeypatch, tmp_path, model, name, quota)
+    assert sent == expected and before == _digests(base) and not os.listdir(tmp_path / "tmp")
+    assert len(indexes) == 3 and indexes[0] == indexes[1] == indexes[2] and set(indexes[0]["weight_map"].values()) == set(sent)
+    assert len(held) == 3 and max(held) <= needed
+    assert sorted(downloads) == (sorted(sent) if source == "cold" else [])
+    if cached: assert cached == _digests(tmp_path / "hub" / "models--fake--repo" / "blobs")
+
+
+@pytest.mark.parametrize("source", ["local", "cache"])
+def test_16bit_push_of_mxfp4_that_fits_is_not_refused_for_the_free_5_percent(tmp_path, monkeypatch, source):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch)
+    _split_like_gpt_oss_20b(path)
+    needed = max(map(_written_16bit, path.parent.glob("*.safetensors")))
+    name, _ = _mxfp4_source(monkeypatch, tmp_path, base, source)
+    # A 4-bit model: the check of the whole size lets it through.
+    monkeypatch.setattr(S, "_save_size_in_bytes", lambda *a, **k: needed // 2)
+    usage = shutil.disk_usage(tmp_path)
+    def push(free):
+        with monkeypatch.context() as m:
+            m.setattr(S, "_source_config_dict", lambda *a, _real = S._source_config_dict, **k: (
+                m.setattr(shutil, "disk_usage", lambda path: usage._replace(free = free)), _real(*a, **k))[1])
+            return _counted_push(m, tmp_path, model, name, 10**9)[0]
+    if source == "cache":
+        monkeypatch.setattr(S, "_hub_shard_headers", lambda *a, **k: pytest.fail("the files are here"))
+    with pytest.raises(RuntimeError, match = "disk space"): push(needed - needed // 50)
+    assert len(push(needed)) == 3
+
+
+def test_16bit_push_of_mxfp4_that_cannot_go_one_by_one_asks_for_the_headers_once(tmp_path, monkeypatch):
+    import huggingface_hub
+    from unsloth_zoo import saving_utils as S
+
+    if os.name == "nt": pytest.skip("needs sparse files")
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch)
+    _split_like_gpt_oss_20b(path)
+    name, downloads = _mxfp4_source(monkeypatch, tmp_path, base, "cold")
+    asked, real = [], S._hub_shard_headers
+    monkeypatch.setattr(S, "_hub_shard_headers", lambda *a, **k: (asked.append(1), real(*a, **k))[1])
+    monkeypatch.setattr(S, "has_single_experts", lambda *a, **k: True)
+    biggest = max(p.stat().st_size for p in path.parent.glob("*.safetensors"))
+    with pytest.raises(RuntimeError, match = "disk space"): _counted_push(monkeypatch, tmp_path, model, name, biggest * 5 // 4)
+    assert len(asked) == 2 and not downloads  # Once for the folder, once for the temporary one.
+
+
+@pytest.mark.parametrize("missing", [0, 1, 2])
+@pytest.mark.parametrize("source", ["local", "cold"])
+def test_mxfp4_push_of_a_base_that_misses_a_file_stops_before_the_hub(tmp_path, monkeypatch, source, missing):
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    name, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+    _split_like_gpt_oss_20b(path)
+    gone = path.parent / f"model-{missing:05d}-of-00002.safetensors"
+    gone.unlink()
+    if source == "cold":
+        name, _ = _cold_hub(monkeypatch, tmp_path, name)
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: (name, False, "hub", True, "mxfp4"))
+    monkeypatch.setattr(S, "_prepare_shard_merge", lambda **k: pytest.fail("this creates the repository"))
+    for switch in ("1", "0"):
+        monkeypatch.setenv("UNSLOTH_PUSH_ONE_SHARD", switch)
+        with pytest.raises(RuntimeError, match = f"incomplete.*{gone.name}"):
+            _counted_push(monkeypatch, tmp_path, model, name, 10**9, save_method = "mxfp4")
+
+
+@pytest.mark.parametrize("push", [False, True])
+@pytest.mark.parametrize("source", ["local", "cold"])
+@pytest.mark.parametrize("kind", ["16bit", "mxfp4_to_16bit", "mxfp4"])
+def test_a_base_that_misses_a_file_is_never_merged(tmp_path, monkeypatch, kind, source, push):
+    from pathlib import Path
+    from unsloth_zoo import saving_utils as S
+
+    monkeypatch.chdir(tmp_path)
+    if kind == "16bit":
+        name, model = _build(tmp_path, "20KB")
+        gone = sorted(Path(name).glob("*.safetensors"))[1]
+    else:
+        name, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+        _split_like_gpt_oss_20b(path)
+        gone = path.parent / "model-00001-of-00002.safetensors"
+    gone.unlink()
+    if source == "cold":
+        name, downloads = _cold_hub(monkeypatch, tmp_path, name)
+        found = (name, False, "hub", kind != "16bit", None if kind == "16bit" else "mxfp4")
+        monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **k: found)
+    monkeypatch.setattr(S, "create_huggingface_repo", lambda **k: pytest.fail("this creates the repository"))
+    with pytest.raises(RuntimeError, match = f"incomplete.*{gone.name}"):
+        S.merge_and_overwrite_lora(
+            lambda *a, **k: name, model = model, save_directory = "me/out", push_to_hub = push, low_disk_space_usage = True,
+            token = "offline", output_dtype = torch.bfloat16, save_method = "mxfp4" if kind == "mxfp4" else "merged_16bit",
+        )
+    assert not (tmp_path / "me").exists()
+    if source == "cold": assert not downloads
+
+
+def test_an_index_of_an_older_save_does_not_stop_a_merge(tmp_path):
+    base, model = _build(tmp_path)
+    with open(os.path.join(base, "model.safetensors.index.json"), "w") as f:
+        json.dump({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}, f)
+    H.run_merge(model, base, str(tmp_path / "out"), save_dtype = torch.bfloat16)
+    assert (tmp_path / "out" / "model.safetensors").is_file()
+
+
+@pytest.mark.parametrize("attention_only", [True, False])
+def test_mxfp4_push_goes_file_by_file_only_without_expert_lora(tmp_path, monkeypatch, attention_only):
+    from unsloth_zoo import saving_utils as S
+
+    class Stop(Exception): pass
+    def prepare(**kwargs):
+        assert (kwargs["keeps_one_shard"] is not None) == attention_only
+        raise Stop
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only)
+    monkeypatch.setattr(S, "_prepare_shard_merge", prepare)
+    with pytest.raises(Stop):
+        _counted_push(monkeypatch, tmp_path, model, base, 10**9, save_method = "mxfp4")
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("kind", ["tables", "new_tokens", "new_tokens_lora", "new_tokens_tables", "new_tokens_no_config", "classifier", "two_heads", "big_head_32bit"])
+def test_a_push_of_trained_tables_needs_room_for_a_few_shards(tmp_path, monkeypatch, kind, cold):
+    from peft import LoraConfig, get_peft_model
+    from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification
+
+    if cold and os.name == "nt": pytest.skip("needs sparse files")
+    monkeypatch.chdir(tmp_path)
+    H.set_offline_cpu_env()
+    base, config = str(tmp_path / "base"), H.make_spec("llama").config
+    for name, value in dict(
+        tie_word_embeddings = False, num_hidden_layers = 12 if kind == "two_heads" else 8, hidden_size = 1024, intermediate_size = 2048,
+        num_attention_heads = 8, num_key_value_heads = 8, vocab_size = 4096,
+    ).items(): setattr(config, name, value)
+    if kind == "new_tokens": config.intermediate_size = 4096 + 64  # the new table gets the shape of an MLP weight
+    torch.manual_seed(H.SEED)
+    classify, wide = kind in ("classifier", "two_heads", "big_head_32bit"), kind == "big_head_32bit"
+    auto = AutoModelForSequenceClassification if classify and kind != "classifier" else AutoModelForCausalLM
+    auto.from_config(config).to(torch.float32 if wide else torch.bfloat16).save_pretrained(base, max_shard_size = "21MB")
+    if classify:
+        model = AutoModelForSequenceClassification.from_pretrained(
+            base, num_labels = 6000 if wide else 3, dtype = torch.float32, ignore_mismatched_sizes = True)
+        if kind == "two_heads": model.classifier = torch.nn.Linear(1024, 7)
+    else:
+        model = AutoModelForCausalLM.from_pretrained(base, dtype = torch.float32)
+    if kind.startswith("new_tokens"): model.resize_token_embeddings(4096 + 64)
+    if kind == "new_tokens_no_config":  # like some Gemma 3 configs
+        path = tmp_path / "base" / "config.json"
+        path.write_text(json.dumps({k: v for k, v in json.loads(path.read_text()).items() if k != "vocab_size"}))
+    model.config._name_or_path = base
+    tables = ["embed_tokens", "lm_head"]
+    model = get_peft_model(model, LoraConfig(
+        r = 4, target_modules = TARGETS + (tables if kind == "new_tokens_lora" else []),
+        modules_to_save = ["score", "classifier"][:1 + (kind == "two_heads")] if classify else tables if kind.endswith("tables") else None,
+    ))
+    H.seed_lora(model)
+    trained = [m.modules_to_save["default"] for m in model.base_model.model.modules() if getattr(m, "modules_to_save", None) is not None]
+    for module in trained: module.weight.data.add_(0.125)
+
+    H.run_merge(model, base, str(tmp_path / "expected"), save_dtype = torch.bfloat16)
+    expected = {f: d for f, d in _digests(tmp_path / "expected").items() if f.endswith(".safetensors")}
+    shutil.rmtree(tmp_path / "expected")
+    sizes = [os.path.getsize(os.path.join(base, f)) for f in expected]
+    assert len(sizes) >= 6
+    name = _cold_hub(monkeypatch, tmp_path, base)[0] if cold else base
+
+    files = {"tables": 1, "two_heads": 3}.get(kind, 2)
+    room = files * max(sizes)
+    if files > 1:
+        room += 4 * (2 * 64 * 1024 if kind.startswith("new_tokens") else sum(p.numel() for m in trained for p in m.parameters()))
+    enough = -(-(room + 64 * 1024**2 * (files > 1)) * 100 // 95) + 1
+    assert enough * 0.95 < sum(sizes)
+    with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(m, tmp_path, model, name, enough - 4096)
+    sent, held = _counted_push(monkeypatch, tmp_path, model, name, enough)
+    assert sent == expected
+    assert held < room + 2 * 1024**2
+
+
+def test_mxfp4_push_with_a_trained_head_still_asks_for_all(tmp_path, monkeypatch):
+    from peft import LoraConfig, get_peft_model
+
+    monkeypatch.chdir(tmp_path)
+    base, model, path = _packed_gpt_oss(tmp_path, monkeypatch, attention_only = True)
+    _split_like_gpt_oss_20b(path)
+    model = get_peft_model(model.unload(), LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"], modules_to_save = ["lm_head"]))
+    H.seed_lora(model)
+    with pytest.raises(RuntimeError, match = "disk space"):
+        _counted_push(
+            monkeypatch, tmp_path, model, base, max(p.stat().st_size for p in path.parent.glob("*.safetensors")) + 24 * 1024,
+            save_method = "mxfp4")

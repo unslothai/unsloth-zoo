@@ -92,6 +92,11 @@ def _one_launch_route(N, K, M):
     return _ONE_LAUNCH if M <= 32 and _base_linear() else None
 
 
+def _rtx_3060_route(N, K, M):
+    # Whole answers of Llama-3.2-3B: 1.5 to 2.5 times as fast. One row gains nothing, more than 16 are not timed.
+    return _one_launch_route(N, K, M) if 2 <= M <= 16 else None
+
+
 def _card_route(name):
     if name in _CARD_ROUTES:
         return _CARD_ROUTES[name]
@@ -102,7 +107,10 @@ def _card_route(name):
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _FORCE_ARCH = (8, 0)
 # By full name: an L4 or a smaller RTX 40 shares the architecture, not the speeds.
-_CARD_ROUTES = {"NVIDIA GeForce RTX 4090": _rtx_4090_route}
+_CARD_ROUTES = {
+    "NVIDIA GeForce RTX 3060": _rtx_3060_route,
+    "NVIDIA GeForce RTX 4090": _rtx_4090_route,
+}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
 
