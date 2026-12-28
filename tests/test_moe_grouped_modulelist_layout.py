@@ -109,8 +109,8 @@ def _one_kernel_for_view_and_copy(monkeypatch):
         if all(torch.equal(a, b) for a, b in zip(*pairs)):
             return out
         for y, dx in pairs:
-            _assert_rounded_once(y, x, w, offs)
-            _assert_rounded_once(dx, dy, w.transpose(1, 2), offs)
+            _assert_rounded_once(y, x, w, offs, or_as_mm = True)
+            _assert_rounded_once(dx, dy, w.transpose(1, 2), offs, or_as_mm = True)
         return real(x, w.contiguous(), offs = offs, **kwargs)
 
     monkeypatch.setattr(torch, "_grouped_mm", product)

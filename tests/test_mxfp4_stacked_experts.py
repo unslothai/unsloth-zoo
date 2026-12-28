@@ -36,7 +36,7 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
     assert ((_bf16_order(got) - _bf16_order(want)).abs().le(1) | cancelled).all(), msg
 
 
-def _assert_rounded_once(got, rows, weight, ends, addend = None):
+def _assert_rounded_once(got, rows, weight, ends, addend = None, or_as_mm = False):
     """got = rows @ weight[e] (+ addend), summed in float32 in any order, then rounded to bf16 once."""
     start = 0
     for w, end in zip(weight, ends.tolist()):
@@ -44,9 +44,19 @@ def _assert_rounded_once(got, rows, weight, ends, addend = None):
         exact = x @ w
         if addend is not None:
             exact = exact + addend[start:end].detach().double()
-        half_step = 2.0 ** (torch.frexp(exact)[1] - 1).double() * torch.finfo(torch.bfloat16).eps / 2 * (exact != 0)
-        summed = w.shape[0] * 2.0 ** -23 * (x.abs() @ w.abs())
-        assert ((got[start:end].detach().double() - exact).abs() <= half_step + summed).all()
+        half_step = lambda v: 2.0 ** (torch.frexp(v)[1] - 1).double() * torch.finfo(torch.bfloat16).eps / 2 * (v != 0)
+        size = x.abs() @ w.abs()
+        once = half_step(exact) + w.shape[0] * 2.0 ** -23 * size
+        error = lambda y: (y.detach().double() - exact).abs()
+        found = error(got[start:end])
+        if not (found <= once).all():
+            # cuBLAS on sm86 rounds partial sums of large blocks to bf16 as well, in torch.mm too.
+            assert or_as_mm, "rounded more than once"
+            mm = error(torch.mm(x.to(got.dtype), w.to(got.dtype)))
+            assert (mm > once).any(), "torch.mm rounds this block once"
+            rms = lambda e: e.square().mean().sqrt()
+            assert rms(found) <= min(1.1 * rms(mm), 1.6 * rms(error(exact.float().to(got.dtype)))), "worse than torch.mm"
+            assert (found <= once + 3 * half_step(size)).all(), "one value is wrong"
         start = end
 
 
