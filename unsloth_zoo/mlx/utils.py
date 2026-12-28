@@ -1144,6 +1144,50 @@ def _lora_launch_works(dtype, rank):
         return False
 
 
+def _is_stock_lora_call(call):
+    return (call.__module__, call.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__")
+
+
+_LORA_CALLS = []
+
+
+@contextlib.contextmanager
+def _lora_call(ours, stock):
+    """Contexts can exit out of order, so each removes only its own call and restores the newest left."""
+    from mlx_lm.tuner.lora import LoRALinear
+    ours._unsloth_stock_lora_call = stock
+    _LORA_CALLS.append(ours)
+    LoRALinear.__call__ = ours
+    try:
+        yield
+    finally:
+        _LORA_CALLS.remove(ours)
+        if hasattr(LoRALinear.__call__, "_unsloth_stock_lora_call"):
+            LoRALinear.__call__ = _LORA_CALLS[-1] if _LORA_CALLS else stock
+
+
+@contextlib.contextmanager
+def whole_lora_sums():
+    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step."""
+    from mlx_lm.tuner.lora import LoRALinear
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    if os.environ.get("UNSLOTH_MLX_WHOLE_LORA", "1") == "0" or not _is_stock_lora_call(stock):
+        yield
+        return
+
+    def whole(self, x):
+        linear = self.linear
+        if type(linear) is not nn.Linear or x.dtype not in (mx.bfloat16, mx.float16) or linear.weight.dtype != x.dtype:
+            return stock(self, x)
+        z = (self.dropout(x) @ self.lora_a) @ self.lora_b
+        y = mx.addmm((self.scale * z).astype(x.dtype), x, linear.weight.T)
+        return y + linear.bias if "bias" in linear else y
+
+    with _lora_call(whole, stock):
+        yield
+
+
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
@@ -1154,16 +1198,19 @@ def lean_lora_calls(call=None):
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
-    stock = LoRALinear.__call__
-    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
-               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0" and _is_stock_lora_call(stock)
+               and getattr(outside, "__name__", None) != "lean")
     add, last = _add_lora() if install else None, [None, None]
     single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
+        if self.training:
+            return (outside if outside in _LORA_CALLS else stock)(self, x)
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
-        if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
+        if self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
         y = self.linear(x)
         if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
@@ -1176,14 +1223,11 @@ def lean_lora_calls(call=None):
         return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
 
     _LORA_DRAFTING[0] += drafts
-    if install:
-        LoRALinear.__call__ = lean
     try:
-        yield
+        with _lora_call(lean, stock) if install else contextlib.nullcontext():
+            yield
     finally:
         _LORA_DRAFTING[0] -= drafts
-        if LoRALinear.__call__ is lean:
-            LoRALinear.__call__ = stock
         last[:] = None, None
 
 
