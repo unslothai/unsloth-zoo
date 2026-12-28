@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""fp16 training: MXFP4 gpt-oss experts return float32 so the residual stream does not overflow. CPU only."""
 
 import contextlib
 import types
@@ -33,7 +18,7 @@ class _Experts(torch.nn.Module):
         super().__init__()
         self.num_experts, self.alpha, self.limit = E, 1.702, 7.0
         self.gate_up_proj = (torch.randn(E, H, 2 * I, generator = gen) * 0.3).to(torch.bfloat16)
-        # Expert outputs past float16's range (gpt-oss-20b reaches ~1e5).
+        # Expert outputs exceed float16's range.
         self.down_proj = (torch.randn(E, I, H, generator = gen) * 600.0).to(torch.bfloat16)
         self.gate_up_proj_bias = torch.nn.Parameter(torch.randn(E, 2 * I, generator = gen) * 0.1)
         self.down_proj_bias = torch.nn.Parameter(torch.randn(E, H, generator = gen) * 0.1)
@@ -62,7 +47,7 @@ def setup(monkeypatch):
 
 
 def _reference(module, x, experts, weights):
-    """float64 experts forward on the bf16 roundings the dequant path makes (input, pre-activation, SwiGLU output)."""
+    """The reference rounds to bf16 where the dequant path does."""
     xb = x.to(torch.bfloat16).double()
     out = torch.zeros(T, H, dtype = torch.float64)
     for slot in range(K):
@@ -104,11 +89,11 @@ def test_kill_switch_keeps_the_fp16_output(setup, monkeypatch):
     module, x, experts, weights, routes = setup
     out, _ = _forward(module, x, routes, torch.float16)
     assert out.dtype == torch.float16
-    assert not torch.isfinite(out).all()  # what main returned: the overflow this change removes
+    assert not torch.isfinite(out).all()  # This is the overflow the float32 return avoids.
 
 
 def test_stock_attention_keeps_the_fp16_output(setup, monkeypatch):
-    # UNSLOTH_COMPILE_DISABLE=1 / UNSLOTH_ENABLE_FLEX_ATTENTION=0: no attention input cast, so no float32 stream.
+    # UNSLOTH_COMPILE_DISABLE=1 or flex off means no attention input cast, so keep fp16.
     monkeypatch.setattr(go, "_GPT_OSS_FLEX_SINK_ATTENTION_INSTALLED", False)
     module, x, experts, weights, routes = setup
     out, _ = _forward(module, x, routes, torch.float16)
@@ -162,7 +147,7 @@ def test_attention_input_meets_a_dense_fp16_projection():
 
 @pytest.mark.parametrize("positional", [False, True])
 def test_tensor_routed_call_keeps_fp16(setup, monkeypatch, positional):
-    # Stock / transformers 5.x MLPs run their own float16 router: a float32 output would reach it next layer.
+    # Stock and transformers 5.x MLPs run a float16 router, which rejects float32 input.
     module, x, experts, weights, routes = setup
     monkeypatch.setattr(go, "_mxfp4_routing_from_topk", lambda module, indices, weights: routes)
     module.train()
@@ -173,4 +158,4 @@ def test_tensor_routed_call_keeps_fp16(setup, monkeypatch, positional):
         out = go.forward_mxfp4_gpt_oss_with_lora(module, xin, router_indices = experts, routing_weights = weights)
     assert out.dtype == torch.float16
     router = torch.nn.Linear(H, E).to(torch.float16)
-    router(xin + out)  # the next layer's stock router, no autocast: no dtype error
+    router(xin + out)

@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Score centering keeps GRPO sequence packing on: the packed forward gathers the centering head at the packed
-completion rows, and the centered loss inputs match the padded loop's in fp64."""
 
 import inspect
 import types
@@ -42,8 +26,7 @@ _REAL_FORWARD = _rl.UnslothEfficientGRPO.forward
 
 
 class _Model(torch.nn.Module):
-    """Token-local decoder (no attention), so the packed and padded forwards are equal and only the row
-    bookkeeping differs."""
+    """Token-local decoder, so the packed and padded forwards are equal."""
 
     def __init__(self):
         super().__init__()
@@ -71,9 +54,9 @@ def _heads():
     ids = torch.randint(0, VOCAB, (INPUT_IDS.shape[0], LOGITS_TO_KEEP, K), generator = g).to(torch.int32)
     logps = torch.log_softmax(torch.randn(INPUT_IDS.shape[0], LOGITS_TO_KEEP, VOCAB, generator = g), -1)
     logps = logps.gather(-1, ids.long()).to(torch.float32)
-    ids[2] = -1  # an unmatched row
+    ids[2] = -1
     logps[2] = -float("inf")
-    ids[1, 3, 1:] = -1  # a short head
+    ids[1, 3, 1:] = -1
     logps[1, 3, 1:] = -float("inf")
     return ids, logps
 
@@ -137,15 +120,18 @@ def test_score_centering_keeps_sequence_packing(monkeypatch, bins):
     mask = padded["mask"].bool()
     assert torch.equal(mask, packed["mask"].bool())
     assert (packed["new"][mask] - padded["new"][mask]).abs().max().item() < 1e-6
-    assert padded["sc"].abs().max().item() > 0  # the term is not trivially zero
+    assert padded["sc"].abs().max().item() > 0
     assert (packed["sc"][mask] - padded["sc"][mask]).abs().max().item() < 1e-6
     for a, b in zip(packed_grads, padded_grads):
         assert (a - b).abs().max().item() < 1e-6
 
 
-def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch):
+@pytest.mark.parametrize("fused", [False, True])
+def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch, fused):
+    monkeypatch.setenv(_sc.SCORE_CENTERING_FUSED_ENV, "1" if fused else "0")
+    name = "grpo_fused_logps_and_head" if fused else "grpo_topk_head_logprobs"
     padded, padded_grads, _ = _run(monkeypatch, packing = False)
-    real, calls = _sc.grpo_topk_head_logprobs, []
+    real, calls = getattr(_sc, name), []
 
     def second_bin_oom(*args, **kwargs):
         calls.append(1)
@@ -153,7 +139,7 @@ def test_a_packed_centering_oom_falls_back_to_the_padded_term(monkeypatch):
             raise torch.cuda.OutOfMemoryError("CUDA out of memory")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(_sc, "grpo_topk_head_logprobs", second_bin_oom)
+    monkeypatch.setattr(_sc, name, second_bin_oom)
     fallback, fallback_grads, packed_calls = _run(monkeypatch, packing = True, bins = [(0, 2), (2, 4)])
     assert packed_calls == 2 and len(calls) > 2  # both bins ran, then the padded loop scored the heads
     mask = padded["mask"].bool()

@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -143,3 +130,34 @@ def test_excluded_embedding_targets_still_train_the_tables(exclude):
     saved = model.peft_config["default"].modules_to_save or []
     for table in ("embed_tokens", "lm_head"):
         assert any(str(m).endswith(table) for m in saved), saved
+
+
+@pytest.mark.parametrize("input_only", [False, True])
+def test_sparse_adapter_restores_added_tokens_in_spare_rows(tmp_path, input_only):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    from unsloth_zoo.tokenizer_utils import add_new_tokens
+
+    base = tmp_path / "base"
+    adapter = tmp_path / "adapter"
+    _model(False, marked = False).save_pretrained(base)
+    backend = Tokenizer(WordLevel({f"t{i}": i for i in range(64)}, unk_token = "t3"))
+    PreTrainedTokenizerFast(tokenizer_object = backend, pad_token = "t0", eos_token = "t2",
+                            unk_token = "t3").save_pretrained(base)
+    load = dict(dtype = torch.float32, use_gradient_checkpointing = False, load_in_4bit = False)
+    model, tokenizer = FastCPUModel.from_pretrained(str(base), **load)
+    # Both tokens fit. PEFT sees an unchanged vocab_size and saves only the trained rows.
+    add_new_tokens(model, tokenizer, ["<a>", "<b>"], method = "interpolation", interpolation = 0.75)
+    indices = {"embed_tokens": [64, 65]} if input_only else [64]
+    model = FastCPUModel.get_peft_model(
+        model, r = 4, target_modules = ["q_proj"], trainable_token_indices = indices,
+        use_gradient_checkpointing = False,
+    )
+    model.save_pretrained(adapter)
+    tokenizer.save_pretrained(adapter)
+    restored, tok = FastCPUModel.from_pretrained(str(adapter), **load)
+    assert tok.convert_tokens_to_ids(["<a>", "<b>"]) == [64, 65]
+    for actual, expected in zip(_new_rows(restored), _new_rows(model)):
+        assert torch.equal(actual, expected)

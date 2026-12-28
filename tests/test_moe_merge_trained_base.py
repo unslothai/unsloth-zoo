@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""A live experts module's MERGE_BASE_HOOK sets the base the MoE expert LoRA merges onto (CPU)."""
 
 import pytest
 import torch
@@ -16,11 +15,11 @@ from unsloth_zoo.saving_utils import (
     _merge_moe_up_expert,
 )
 
-MERGE_BASE_HOOK = "_unsloth_merge_base"  # the name Unsloth sets; kept literal so the merge base runs this file too
+MERGE_BASE_HOOK = "_unsloth_merge_base"  # Name Unsloth sets; kept literal so the merge base runs this file too.
 E, r, I, H, ALPHA = 4, 2, 8, 12, 2.0
 
 
-class _Wrapper(torch.nn.Module):  # a PEFT ParamWrapper: the experts module sits below one or more base_layer links
+class _Wrapper(torch.nn.Module):
     def __init__(self, base):
         super().__init__()
         self.base_layer = base
@@ -47,7 +46,7 @@ def _calls():
 
     def hook(name, W, role, expert_idx = None):
         calls.append((name, role, expert_idx, tuple(W.shape)))
-        return (W * 0.5).round(decimals = 1)  # a "rounded" base, unlike W
+        return (W * 0.5).round(decimals = 1)
 
     return hook, calls
 
@@ -96,7 +95,7 @@ def test_without_a_hook_or_when_it_declines_the_checkpoint_base_is_kept():
 
 
 def test_a_hook_that_cannot_map_its_stack_stops_the_merge():
-    """Raised, not recorded as a skipped expert: a fallback would write the checkpoint base unmerged."""
+    """A recorded fallback would write the checkpoint base unmerged."""
     A, B = torch.randn(E * r, H), torch.randn(2 * I, E * r)
     W = torch.randn(I, H)
 
@@ -116,8 +115,7 @@ def test_the_hook_name_is_exported_for_unsloth_to_check():
 
 
 def test_chained_expert_wrappers_keep_their_experts_module():
-    """LoRA on gate_up_proj and down_proj nests one ParamWrapper in the other; the outer one gets no `.module`, so
-    without `experts_module` its merge could not find the experts module's hook."""
+    """The outer ParamWrapper gets no `.module`; its merge needs `experts_module` to find the hook."""
     peft = pytest.importorskip("peft")
     transformers = pytest.importorskip("transformers")
     torch.manual_seed(0)
@@ -135,12 +133,11 @@ def test_chained_expert_wrappers_keep_their_experts_module():
     stats = [s for s in lora_weights.values() if getattr(s, "parameter_name", None)]
     assert {s.parameter_name for s in stats} == {"gate_up_proj", "down_proj"}
     assert all(s.experts_module is experts for s in stats)
-    assert any(s.module is None for s in stats)  # the outer wrapper: why experts_module is needed
+    assert any(s.module is None for s in stats)
 
 
 def test_the_hooks_live_tensor_is_never_modified_by_the_merge(monkeypatch):
-    """The hook may return the live float32 stack itself; the in-place fused merge must not write into it (a merge
-    on the stack's own device in its own dtype makes no copy of its own)."""
+    """The hook may return the live stack, so the in-place fused merge must not write into it."""
     monkeypatch.setattr(SU, "_active_merge_device", lambda: "cpu")
     torch.manual_seed(4)
     live = torch.randn(E, 2 * I, H)

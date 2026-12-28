@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import sys
 import types
@@ -31,25 +18,110 @@ def _clean(monkeypatch):
     vllm_nf4._reset()
 
 
-def _route_on(monkeypatch, capability, env = None, kernels = ("k",), hip = None):
+def _route_on(monkeypatch, capability, env = None, kernels = ("k",), hip = None, name = "a card"):
     if env is not None:
         monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", env)
     monkeypatch.setattr(vllm_nf4, "_KERNELS", kernels)
     monkeypatch.setattr(torch.version, "hip", hip)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device = None: capability)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda device = None: name)
     vllm_nf4._reset()
     return vllm_nf4._route(torch.device("cuda", 0))
 
 
-def test_only_a100_routes_by_default(monkeypatch):
+def test_an_unknown_card_routes_by_its_architecture(monkeypatch):
     assert _route_on(monkeypatch, (8, 0)) is vllm_nf4._a100_route
-    for capability in ((8, 9), (7, 5), (9, 0), (10, 0), (12, 0), (8, 6)):
+    for capability in ((7, 5), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0)):
         assert _route_on(monkeypatch, capability) is None, capability
+
+
+@pytest.mark.parametrize("name,capability", [("Tesla T4", (7, 5)), ("NVIDIA GeForce RTX 5060 Ti", (12, 0))])
+def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability):
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    route = _route_on(monkeypatch, capability, name = name)
+    assert [route(3072, 3072, m) for m in (1, 2, 32, 33)] == [vllm_nf4._ONE_LAUNCH] * 3 + [None]
+    assert _route_on(monkeypatch, capability, name = name, env = "0") is None
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
+    assert route(3072, 3072, 1) is None
+
+
+@pytest.mark.parametrize("name,capability,kept", [
+    ("NVIDIA GeForce RTX 3060", (8, 6), ()),
+    ("NVIDIA GeForce RTX 3080 Laptop GPU", (8, 6), ()),
+    ("NVIDIA GeForce RTX 4060 Ti", (8, 9), (2, 3)),
+    ("NVIDIA GeForce RTX 4070 Laptop GPU", (8, 9), (2, 3)),
+    ("NVIDIA GeForce RTX 4080", (8, 9), ()),
+    ("NVIDIA GeForce RTX 4090", (8, 9), ()),
+    ("NVIDIA A10", (8, 6), ()),
+    ("NVIDIA L4", (8, 9), (1, 2, 3)),
+])
+def test_rtx_30_and_40_chips_take_the_base_in_one_launch(monkeypatch, name, capability, kept):
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    route = _route_on(monkeypatch, capability, name = name)
+    for rows in range(1, 34):
+        assert route(3072, 8192, rows) == (None if rows in kept or rows > 32 else vllm_nf4._ONE_LAUNCH), rows
+    assert _route_on(monkeypatch, capability, name = name, env = "0") is None
+    assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)
+    assert route(3072, 8192, 8) is None
+
+
+def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
+    for name in ("NVIDIA RTX PRO 6000 Blackwell Server Edition", "NVIDIA GeForce RTX 2080 Ti"):
+        assert _route_on(monkeypatch, (12, 0), name = name) is None, name
+
+
+@pytest.mark.parametrize("name,capability", [
+    ("NVIDIA L40S", (8, 9)), ("NVIDIA L40", (8, 9)), ("NVIDIA RTX 6000 Ada Generation", (8, 9)),
+    ("NVIDIA A10G", (8, 6)), ("NVIDIA A40", (8, 6)), ("NVIDIA RTX A6000", (8, 6)),
+])
+def test_untimed_professional_cards_keep_the_package(monkeypatch, name, capability):
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    assert _route_on(monkeypatch, capability, name = name) is None
+    assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
+
+
+@pytest.mark.parametrize("answer", ["written", "refused", "error"])
+def test_one_launch_or_the_package(monkeypatch, answer):
+    states = {0: types.SimpleNamespace(shape = (4, 64)), 1: types.SimpleNamespace(shape = (2, 64))}
+
+    def ours(x, W, qs, out):
+        if answer == "error":
+            raise RuntimeError("no launch")
+        return None if answer == "refused" else out.fill_(7)
+
+    package = types.SimpleNamespace(matmul_4bit = lambda x, w, state: torch.full((x.shape[0], state.shape[0]), 5, dtype = x.dtype))
+    monkeypatch.setitem(sys.modules, "bitsandbytes", package)
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", ours)
+    monkeypatch.setattr(vllm_nf4, "_KERNELS", (None, None, None, None))
+    monkeypatch.setattr(vllm_nf4, "_route", lambda device: vllm_nf4._one_launch_route)
+    monkeypatch.setattr(vllm_nf4, "_shard_ok", lambda *a: True)
+    weight = torch.zeros(192, 1, dtype = torch.uint8)
+    weight.bnb_quant_state = states
+
+    class Card(torch.Tensor):
+        is_cuda = True
+
+    x, out = torch.randn(3, 64, dtype = torch.float16).as_subclass(Card), torch.empty(3, 6, dtype = torch.float16)
+    monkeypatch.setattr(vllm_nf4, "_DEVICE_ROUTES", {})
+    vllm_nf4._apply_nf4(x, weight, torch.tensor([0, 128, 192]), out)
+    assert torch.equal(out, torch.full_like(out, 7 if answer == "written" else 5))
 
 
 def test_kill_switch_and_force(monkeypatch):
     assert _route_on(monkeypatch, (8, 0), env = "0") is None
     assert _route_on(monkeypatch, (8, 9), env = "1") is vllm_nf4._a100_route
+
+
+def test_kill_switch_accepts_false_words(monkeypatch):
+    for env in ("false", "off", "no", " False "):
+        assert _route_on(monkeypatch, (8, 0), env = env) is None, env
+    assert _route_on(monkeypatch, (8, 0), env = "auto") is vllm_nf4._a100_route
+
+
+def test_force_accepts_true_words(monkeypatch):
+    for env in ("true", "on", "yes", " TRUE "):
+        assert _route_on(monkeypatch, (8, 9), env = env) is vllm_nf4._a100_route, env
 
 
 def test_no_kernels_no_route(monkeypatch):

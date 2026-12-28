@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Native DeepSeek-V4.1 experts on Unsloth's MoE backend match the native sorted loop, MXFP4 stacks included."""
 
 import os
 import sys
@@ -224,13 +209,13 @@ def test_cpu_standalone_load_keeps_the_native_loop(monkeypatch):
     monkeypatch.setattr(module, "_native_modeling", lambda: called.append(1) or IMPL.modeling)
     monkeypatch.delenv("UNSLOTH_DSV41_MOE_BACKEND", raising = False)
     forward = IMPL.modeling.DeepseekV41Experts.__dict__.get("forward")
-    module.patch_deepseek_v41_moe()  # must not raise, must not touch the class
+    module.patch_deepseek_v41_moe()
     assert IMPL.modeling.DeepseekV41Experts.__dict__.get("forward") is forward
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "the Triton MoE backend needs CUDA")
 def test_triton_backend_under_compile_matches_its_non_reentrant_recompute(patched, monkeypatch):
-    # The tuner ran on the first traced call only, so the recompute saved different tensors (CheckpointError).
+    # Guards a CheckpointError: the tuner ran only on the first traced call, so recompute differed.
     pytest.importorskip("unsloth.kernels.moe.grouped_gemm.interface")
     from unsloth_zoo.temporary_patches.deepseek_v41 import patch_deepseek_v41_gradient_checkpointing
     from unsloth_zoo.temporary_patches.moe_utils import get_forward_moe_backend
@@ -249,12 +234,12 @@ def test_triton_backend_under_compile_matches_its_non_reentrant_recompute(patche
 
     monkeypatch.setitem(backend, "forward_triton_grouped_gemm", counted)
     block = IMPL.modeling.DeepseekV41SparseMoeBlock
-    # aot_eager keeps what fails (Dynamo graphs + AOT autograd saved tensors) without Inductor codegen.
+    # aot_eager keeps the failing parts (Dynamo + AOT saved tensors) without Inductor codegen.
     monkeypatch.setattr(block, "forward", torch.compile(block.forward, dynamic = True, backend = "aot_eager"))
     try:
         if backend["select_moe_backend"]() != "unsloth_triton":
             pytest.skip("the Triton MoE backend is not available here")
-        # A ratio-2 and a ratio-1 layer: both KV / index sources (compressors present), the candidates on the second.
+        # Ratio-2 and ratio-1 layers are both KV / index sources; candidates are on the second.
         config = IMPL.TextConfig(
             vocab_size = 256, hidden_size = H, num_hidden_layers = 2, num_attention_heads = 2, head_dim = 64,
             qk_rope_head_dim = 16, q_lora_rank = 32, o_groups = 2, o_lora_rank = 16, moe_intermediate_size = I,

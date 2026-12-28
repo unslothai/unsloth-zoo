@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Eval-mode generate / for_inference on a PEFT model upcasts only frozen bf16-stored projections; modules_to_save stay bf16."""
 
 import pytest
 import torch
@@ -74,3 +59,25 @@ def test_eval_generate_keeps_trainable_stored_weights_bf16(switch):
         loader.FastCPUModel.for_training(lora)
     step()  # bf16 weight vs fp32 would hit AdamW's Float / BFloat16 mismatch
     assert {w.dtype for w in saved} == {torch.bfloat16}
+
+
+def test_disable_adapter_generate_keeps_trainable_bf16():
+    """disable_adapter() clears requires_grad on modules_to_save copies; they must stay bf16."""
+    lora = _model()
+    saved = _stored(lora, True)
+    optimizer = torch.optim.AdamW([p for p in lora.parameters() if p.requires_grad], lr = 1e-3, foreach = False)
+
+    def step():
+        optimizer.zero_grad()
+        lora(input_ids = _IDS, labels = _IDS).loss.backward()
+        optimizer.step()
+
+    lora.train()
+    step()
+    lora.eval()
+    with lora.disable_adapter():
+        lora.generate(input_ids = _IDS[:, :3], max_new_tokens = 4, do_sample = False, pad_token_id = 0)
+    lora.train()
+    dtypes = sorted({str(w.dtype) for w in saved})
+    assert dtypes == ["torch.bfloat16"], f"{len(saved)} trained modules_to_save weights are {dtypes} after the eval"
+    step()

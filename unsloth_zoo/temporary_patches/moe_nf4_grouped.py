@@ -1,27 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Grouped GEMM over expert-sorted rows decoding bitsandbytes NF4 expert stacks in the K loop.
-
-Decode matches dequantize_4bit bitwise (same fp32 rounding order); backward is dX only via swapped
-strides on the packed tensors, so no dense expert stack is ever allocated.
-UNSLOTH_MOE_NF4_FUSED=1 (CUDA sm80+, not ROCm), =auto (sm80+, at most UNSLOTH_MOE_NF4_AUTO_MAX_ROWS rows per
-expert, default 32 on sm80 and 128 elsewhere: slower than dequant from 64 on A100, 256 on L4), =force (any CUDA;
-sm75 is 60x+ slower). auto decides inside one opaque op on the runtime row count, so crossing the cap never
-recompiles (UNSLOTH_MOE_NF4_AUTO_IN_OP=0 restores the Python-side choice). UNSLOTH_MOE_NF4_AUTOTUNE=1 tunes tiles
-per shape (bits then follow the pick)."""
+"""Grouped GEMM over expert-sorted rows; its K-loop NF4 decode matches bitsandbytes dequantize_4bit bitwise."""
 
 __all__ = [
     "NF4_FUSED_STATS",
@@ -53,23 +32,22 @@ except Exception:  # pragma: no cover
     triton = None
     tl = None
 
-# calls and fallbacks count eager dispatch decisions; launches count kernel runs (forward and dX) inside the op, so compiled callers are counted too.
+# calls and fallbacks count eager dispatch decisions; launches count kernel runs inside the op.
 NF4_FUSED_STATS = {"calls": 0, "fallbacks": 0, "launches": 0}
 _DISABLED_REASON = None   # set by hand / tests: every stack takes the dequant path
-FAILED_SHAPES = {}        # (inner, outer, s_i, s_j) -> reason: a build or launch failed for that GEMM
+FAILED_SHAPES = {}        # (inner, outer, s_i, s_j) -> reason a build or launch failed
 _OP_NS = "unsloth_zoo"
 
 
-# UNSLOTH_MOE_NF4_FUSED unset: "auto" up to this many rows per expert, per capability (exact, then major), only where
-# a whole training step measured faster (A100 (8, 0) lost at 64 rows), else off.
+# Rows per expert up to which an unset UNSLOTH_MOE_NF4_FUSED means "auto"; unlisted devices stay off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
-DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 9): 64}
+DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 6): 64, (8, 9): 64}
 
 
 _DEFAULT_AUTO_ROWS = {}
 
 
-# A constant to Dynamo: a traced read of the dict would guard on it and recompile once the first call fills it.
+# Constant to Dynamo: a traced read of the dict would guard on it and recompile once it is filled.
 @torch.compiler.assume_constant_result
 def _default_auto_rows_for(index) -> int:
     rows = _DEFAULT_AUTO_ROWS.get(index)
@@ -92,12 +70,22 @@ def _default_auto_rows(device) -> int:
     return _default_auto_rows_for(index)
 
 
+@torch.compiler.assume_constant_result
+def _sm75_default(index):
+    from .moe_grouped_sm75 import sm75_on
+    try:
+        return sm75_on(index)
+    except Exception:
+        return False
+
+
 def nf4_fused_mode(device = None) -> str:
-    """'0' off, '1' sm80+ CUDA, 'auto' sm80+ CUDA at or below AUTO_MAX_ROWS rows per expert, 'force' any CUDA device.
-    Unset: 'auto' on the devices in DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY / _BY_MAJOR (device given), else '0'."""
+    """'0' off, 'sm75' implicit Turing, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
         # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).
+        if getattr(device, "type", None) == "cuda" and _sm75_default(device.index):
+            return "0" if _dequant_policy_explicit() else "sm75"
         return "auto" if _default_auto_rows(device) and not _dequant_policy_explicit() else "0"
     mode = raw.strip().lower()
     if mode in ("1", "true", "on", "yes"):
@@ -107,14 +95,11 @@ def nf4_fused_mode(device = None) -> str:
     return "0"
 
 
-# Average rows per expert (tokens * top_k / E) at or below which "auto" fuses, since dequant is most of the current
-# path's time there; crossover measured on L4 bf16.
+# Average rows per expert at or below which "auto" fuses: dequant dominates the dequant path there.
 AUTO_MAX_ROWS = 128
 
 
-# Per compute capability, from fused vs dequant + grouped GEMM forward + dX at Qwen3.6 / gemma-4 expert shapes:
-# A100 (sm80) layer-level fused wins 1.15-1.45x at 16-32 rows per expert, but a whole Qwen3.6-shaped QLoRA step at 64
-# was 3% slower, so the cap is 32; L4 (sm89) wins to 128 (1.2-1.9x) and loses at 256. Other GPUs keep 128.
+# Per compute capability: whole training steps on A100 (sm80) lose at 64 rows per expert.
 AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 0): 32}
 
 
@@ -223,12 +208,13 @@ if triton is not None:
     # M / M_HINT are never read in the body (M_HINT is only the autotune key), so not specialized.
     @triton.jit(do_not_specialize = ["M", "M_HINT"])
     def _nf4_grouped_kernel(
-        A, Q, ABSMAX, CODE2, ABSMAX2, OFFSET, CODE, ENDS, C,
+        A, Q, ABSMAX, CODE2, ABSMAX2, OFFSET, CODE, ENDS, C, ADDEND,
         M, M_HINT,
         NUM_E: tl.constexpr, E_POW2: tl.constexpr,  # num experts / num experts pow2
         I: tl.constexpr, J: tl.constexpr, S_I: tl.constexpr, S_J: tl.constexpr,  # weight in / out dims and their strides
         PAIR: tl.constexpr,                 # 1: bytes pair along J, 2: along I, 0: per element
         BS: tl.constexpr, BS2: tl.constexpr, NESTED: tl.constexpr, W_DT: tl.constexpr,  # nf4 block / nested block / double quant / weight dtype
+        HAS_ADD: tl.constexpr,              # 1: add ADDEND to the fp32 sum before it is rounded
         BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, LUT: tl.constexpr,  # tile M / N / K, nf4 code select
         MSUB: tl.constexpr,                 # M sub-tiles sharing one decoded weight tile
     ):
@@ -304,16 +290,19 @@ if triton is not None:
             if MSUB == 2:
                 a1 = tl.load(A + offs_m1[:, None] * I + offs_k[None, :], mask = mask_m1[:, None] & mask_k[None, :], other = 0.0)
                 acc1 = tl.dot(a1, b, acc1)
+        if HAS_ADD:
+            acc += tl.load(ADDEND + offs_m[:, None] * J + offs_n[None, :], mask = mask_m[:, None] & mask_n[None, :], other = 0.0).to(tl.float32)
         tl.store(C + offs_m[:, None] * J + offs_n[None, :], acc.to(out_dt), mask = mask_m[:, None] & mask_n[None, :])
         if MSUB == 2:
+            if HAS_ADD:
+                acc1 += tl.load(ADDEND + offs_m1[:, None] * J + offs_n[None, :], mask = mask_m1[:, None] & mask_n[None, :], other = 0.0).to(tl.float32)
             tl.store(C + offs_m1[:, None] * J + offs_n[None, :], acc1.to(out_dt), mask = mask_m1[:, None] & mask_n[None, :])
 
     _TL_DTYPES = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}
 
 
 def _passthrough_errors():
-    """Not kernel faults, so never a reason to fall back or blacklist a shape: OOM (the caller may free memory and
-    retry) and checkpoint control flow (the shared moe_triton_kernels policy)."""
+    """Not kernel faults, so never a reason to blacklist a shape: OOM and checkpoint control flow."""
     try:
         from unsloth_zoo.temporary_patches.moe_triton_kernels import _autograd_control_flow_errors
         flow = _autograd_control_flow_errors()
@@ -322,12 +311,29 @@ def _passthrough_errors():
     return flow + (torch.cuda.OutOfMemoryError,)
 
 
-def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j, blocksize, blocksize2, nested, w_dtype):
+def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j, blocksize, blocksize2, nested, w_dtype,
+            addend = None):
     M = a.shape[0]
     out = a.new_empty((M, outer))
     if M == 0:
-        return out
+        return out if addend is None else addend.to(a.dtype).clone()
     E = ends.shape[0]
+    if addend is None and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is None and _sm75_default(a.device.index):
+        from .moe_grouped_sm75 import sm75_nf4_mm
+        key = (inner, outer, s_i, s_j)
+        try:
+            if (key not in FAILED_SHAPES and blocksize == 64 and nested and blocksize2 == 256
+                and sm75_nf4_mm(a, packed, out, ends, s_i == 1, w_dtype == torch.bfloat16,
+                                absmax, code2, absmax2, offset, code)):
+                NF4_FUSED_STATS["launches"] += 1
+                return out
+        except _passthrough_errors():
+            raise
+        except Exception as exc:
+            FAILED_SHAPES[key] = str(exc)[:800]
+            logger.warning(f"Unsloth: sm75 NF4 failed, using decoded weights: {exc}")
+        return _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
+                                   s_i, s_j, blocksize, blocksize2, nested, w_dtype)
     if s_j == 1 and outer % 2 == 0:
         pair = 1
     elif s_i == 1 and inner % 2 == 0:
@@ -339,11 +345,11 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
     key = (inner, outer, s_i, s_j)
     if _DISABLED_REASON is not None or key in FAILED_SHAPES:
         return _launch_eager(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
-                             blocksize, blocksize2, nested, w_dtype)
+                             blocksize, blocksize2, nested, w_dtype, addend = addend)
     NF4_FUSED_STATS["launches"] += 1
     try:
         _run_kernel(a, out, grid, packed, absmax, code2, absmax2, offset, code, ends, M, m_hint, E,
-                    inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype)
+                    inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype, addend = addend)
     except Exception as exc:
         NF4_FUSED_STATS["launches"] -= 1
         if isinstance(exc, _passthrough_errors()):
@@ -351,22 +357,15 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
                 raise exc
             finally:
                 del exc   # its traceback holds this frame: keeping it pins the failed call's tensors
-        # A Triton build or launch failure: decode in torch for this call; the stack takes the dequant path after.
+        # Decode in torch for this call; later calls for this shape take the dequant path.
         FAILED_SHAPES[key] = f"{type(exc).__name__}: {exc}"[:800]
         logger.warning(f"Unsloth: the NF4 fused grouped GEMM failed for {key}, using the dequant path: {FAILED_SHAPES[key]}")
         return _launch_eager(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
-                             blocksize, blocksize2, nested, w_dtype)
+                             blocksize, blocksize2, nested, w_dtype, addend = addend)
     return out
 
 
-# Tiles by average rows per expert. Fixed, not autotuned by default: configs that lower tl.dot to
-# different MMA instructions round differently, so a timing-picked config would make the bits
-# depend on the run. UNSLOTH_MOE_NF4_AUTOTUNE=1 tunes per shape instead.
-# The select-tree codebook (LUT 1) beat the gather 3-6x in every tuned shape; pairs along N take
-# BN 64 so a tile row stays in one 64-element absmax block (one scale per row); per-element decode
-# (odd contiguous dim) takes small tiles, its int64 index tiles are register heavy.
-# From 256 rows per expert two BM 64 row blocks share each decoded tile (MSUB 2): 3-7% faster on
-# L4 than BM 128 / 256 there; BM 256 and MSUB 2 at BM 128 were slower everywhere.
+# Fixed by default: a timing-picked config may use other MMA instructions and round differently.
 def _fixed_config(m_hint, inner, outer, pair):
     bm = 16 if m_hint <= 16 else 32 if m_hint <= 32 else 64 if m_hint <= 64 else 128
     msub = 1
@@ -383,13 +382,15 @@ CONFIGS_USED = {}
 
 
 def _run_kernel(a, out, grid, packed, absmax, code2, absmax2, offset, code, ends, M, m_hint, E,
-                inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype):
-    args = (a, packed, absmax, code2, absmax2, offset, code, ends, out, M, m_hint)
+                inner, outer, s_i, s_j, pair, blocksize, blocksize2, nested, w_dtype, addend = None):
+    has_add = addend is not None
+    addend = addend.contiguous() if has_add else out
+    args = (a, packed, absmax, code2, absmax2, offset, code, ends, out, addend, M, m_hint)
     kwargs = dict(
         NUM_E = E, E_POW2 = max(16, triton.next_power_of_2(E)),
         I = inner, J = outer, S_I = s_i, S_J = s_j, PAIR = pair,
         BS = blocksize, BS2 = blocksize2, NESTED = nested, W_DT = _TL_DTYPES[w_dtype],
-        enable_fp_fusion = False,
+        HAS_ADD = has_add, enable_fp_fusion = False,
     )
     with torch.cuda.device(a.device):
         if os.environ.get("UNSLOTH_MOE_NF4_AUTOTUNE", "0") == "1":
@@ -416,16 +417,19 @@ def _decode_torch(packed, absmax, code2, absmax2, offset, code, numel, blocksize
 
 
 def _launch_eager(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
-                  blocksize, blocksize2, nested, w_dtype):
+                  blocksize, blocksize2, nested, w_dtype, addend = None):
     E = ends.shape[0]
     flat = _decode_torch(packed, absmax, code2, absmax2, offset, code, E * inner * outer,
                          blocksize, blocksize2, nested, w_dtype)
     w = flat.as_strided((E, inner, outer), (inner * outer, s_i, s_j)).to(a.dtype)
-    out = a.new_zeros((a.shape[0], outer))
+    out = a.new_zeros((a.shape[0], outer)) if addend is None else addend.to(a.dtype).clone()
     lo = 0
     for e, hi in enumerate(ends.tolist()):
         if hi > lo:
-            out[lo:hi] = (a[lo:hi].float() @ w[e].float()).to(a.dtype)
+            acc = a[lo:hi].float() @ w[e].float()
+            if addend is not None:
+                acc = acc + addend[lo:hi].float()
+            out[lo:hi] = acc.to(a.dtype)
         lo = hi
     return out
 
@@ -487,11 +491,42 @@ def _register_ops():
         return (dx,) + (None,) * 14
 
     nf4_grouped_mm_op.register_autograd(_backward, setup_context = _setup_context)
+
+    @torch.library.custom_op(f"{_OP_NS}::nf4_grouped_add_mm", mutates_args = ())
+    def nf4_grouped_add_mm_op(
+        x: torch.Tensor, addend: torch.Tensor, packed: torch.Tensor, absmax: torch.Tensor, code: torch.Tensor,
+        absmax2: torch.Tensor, code2: torch.Tensor, offset: torch.Tensor, offsets: torch.Tensor,
+        K: int, N: int, kn_layout: bool, blocksize: int, blocksize2: int, nested: bool, w_dtype: int,
+    ) -> torch.Tensor:
+        s_i, s_j = _strides(kn_layout, K, N)
+        return _launch(x.contiguous(), packed, absmax, code2, absmax2, offset, code, offsets,
+                       K, N, s_i, s_j, blocksize, blocksize2, nested, _W_DTYPE_CODE[w_dtype], addend = addend)
+
+    @nf4_grouped_add_mm_op.register_fake
+    def _(x, addend, packed, absmax, code, absmax2, code2, offset, offsets, K, N, kn_layout, blocksize, blocksize2,
+          nested, w_dtype):
+        return x.new_empty((x.shape[0], N))
+
+    def _setup_add_context(ctx, inputs, output):
+        x, addend, packed, absmax, code, absmax2, code2, offset, offsets = inputs[:9]
+        ctx.save_for_backward(packed, absmax, code, absmax2, code2, offset, offsets)
+        ctx.meta = tuple(inputs[9:])
+        ctx.addend_dtype = addend.dtype
+
+    def _backward_add(ctx, grad):
+        dx = dadd = None
+        if ctx.needs_input_grad[0]:
+            dx = torch.ops.unsloth_zoo.nf4_grouped_mm_dx(grad, *ctx.saved_tensors, *ctx.meta)
+        if ctx.needs_input_grad[1]:
+            dadd = grad if grad.dtype == ctx.addend_dtype else grad.to(ctx.addend_dtype)
+        return (dx, dadd) + (None,) * 14
+
+    nf4_grouped_add_mm_op.register_autograd(_backward_add, setup_context = _setup_add_context)
     return torch.ops.unsloth_zoo.nf4_grouped_mm.default
 
 
 def _dequant_flat(packed, absmax, code2, absmax2, offset, code, numel, blocksize, blocksize2, nested, w_dtype):
-    """The whole stack decoded flat [numel] in w_dtype by the zoo NF4 dequant kernel (bitsandbytes bits), else torch."""
+    """The whole stack decoded flat [numel] in w_dtype, with the same bits as bitsandbytes."""
     if code.numel() == 16:
         try:
             from bitsandbytes.functional import QuantState, dequantize_4bit
@@ -503,7 +538,7 @@ def _dequant_flat(packed, absmax, code2, absmax2, offset, code, numel, blocksize
                 from unsloth_zoo.temporary_patches.moe_triton_kernels import nf4_dequant_triton
                 out = nf4_dequant_triton(packed, qs, (numel,))
             if out is None and numel < 2**31:
-                # bitsandbytes' own decode (the same bits) before the torch one, which peaks at ~10x the stack.
+                # bitsandbytes' decode comes before the torch one, which peaks at about 10x the stack.
                 out = dequantize_4bit(packed.reshape(-1, 1), qs).reshape(-1)
             if out is not None:
                 return out
@@ -518,8 +553,7 @@ def _dequant_flat(packed, absmax, code2, absmax2, offset, code, numel, blocksize
 
 def _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
                         blocksize, blocksize2, nested, w_dtype):
-    """What the dequant path computes: decode the stack, then the policy grouped GEMM on its [E, inner, outer] view
-    (the same strides preprocess_weight gives, so the same kernel and rounding)."""
+    """Dequant path: the strides match preprocess_weight, so the kernel and rounding match too."""
     from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
     E = ends.shape[0]
     flat = _dequant_flat(packed, absmax, code2, absmax2, offset, code, E * inner * outer,
@@ -527,8 +561,7 @@ def _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, i
     w = flat.as_strided((E, inner, outer), (inner * outer, s_i, s_j))
     if w.dtype != a.dtype:
         w = w.to(a.dtype)
-    # Autocast stays on inside a custom op: without this an fp16 input under bf16 autocast returns bf16 above the cap
-    # while the fused branch and the fake impl return fp16.
+    # Autocast stays on inside a custom op and would return bf16 for an fp16 input, unlike the fake impl.
     with torch.no_grad(), torch.autocast(device_type = a.device.type, enabled = False):
         return _grouped_mm_with_backward_fix(a, w, ends)
 
@@ -538,8 +571,7 @@ AUTO_STATS = {"fused": 0, "dequant": 0}
 
 def _auto_launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
                  blocksize, blocksize2, nested, w_dtype, max_rows):
-    """Runtime choice inside the op: fused while rows <= max_rows * E, else dequant + grouped GEMM (the same rule as
-    nf4_auto_fused, so a cap <= 0 never fuses a nonempty input)."""
+    """Must use the same rule as nf4_auto_fused: fused while rows <= max_rows * E."""
     if a.shape[0] > max_rows * ends.shape[0]:
         AUTO_STATS["dequant"] += 1
         return _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j,
@@ -550,7 +582,7 @@ def _auto_launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, o
 
 
 def _register_auto_ops():
-    """unsloth_zoo::nf4_grouped_mm_auto: one opaque node whatever the row count, so crossing the cap never recompiles."""
+    """One opaque node whatever the row count, so crossing the cap never recompiles."""
     if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
         return None
     try:
@@ -558,8 +590,7 @@ def _register_auto_ops():
     except (AttributeError, RuntimeError):
         pass
 
-    # Above the cap the dequant path's grouped GEMM may read group bounds on the host (a sync), and a failed launch
-    # falls back to a per-expert loop that does: a CUDA graph must not capture either op (as manual_grouped_mm).
+    # The dequant path and the failed-launch fallback may sync with the host: CUDA graphs must not capture them.
     tags = {}
     if hasattr(torch, "Tag") and hasattr(torch.Tag, "cudagraph_unsafe"):
         import inspect
@@ -612,6 +643,7 @@ def _register_auto_ops():
 
 
 _OP = _register_ops() if triton is not None else None
+_ADD_OP = torch.ops.unsloth_zoo.nf4_grouped_add_mm.default if _OP is not None else None
 _AUTO_OP = _register_auto_ops() if triton is not None else None
 
 
@@ -623,27 +655,52 @@ def _dequant_policy_explicit() -> bool:
         return True
     if _parse_expert_cache_mode is None:
         return False
-    # The cache declines compiled callers unless UNSLOTH_MOE_EXPERT_CACHE_TRACED=1, so its opt-in does not count there.
+    # The cache declines compiled callers unless UNSLOTH_MOE_EXPERT_CACHE_TRACED=1.
     if torch.compiler.is_compiling() and os.environ.get("UNSLOTH_MOE_EXPERT_CACHE_TRACED", "0") != "1":
         return False
     return _parse_expert_cache_mode(os.environ.get("UNSLOTH_MOE_EXPERT_CACHE", "0")) is not None
 
 
 def nf4_auto_in_op() -> bool:
-    """UNSLOTH_MOE_NF4_AUTO_IN_OP (default 1): 'auto' decides fused vs dequant inside one op on the runtime rows;
-    0 restores the Python-side choice (a Dynamo guard on rows, one recompile when crossing the cap)."""
+    """Whether 'auto' decides inside one op; otherwise a Dynamo guard on rows recompiles at the cap."""
     if os.environ.get("UNSLOTH_MOE_NF4_AUTO_IN_OP", "1") == "0":
         return False
     return not _dequant_policy_explicit()
 
 
-def nf4_grouped_mm(x, offsets, spec):
-    """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N]."""
-    return _OP(
-        x, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
-        offsets, spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"],
-        spec["nested"], spec["w_dtype"],
-    )
+class _KeptProduct(torch.autograd.Function):
+    """Returns the first pass's product (LoRA included); the list box keeps it out of autograd's inputs."""
+
+    @staticmethod
+    def forward(ctx, x, addend, tensors, meta, box):
+        ctx.save_for_backward(*tensors)
+        ctx.meta, ctx.addend_dtype = meta, None if addend is None else addend.dtype
+        return box.pop()
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx = torch.ops.unsloth_zoo.nf4_grouped_mm_dx(grad, *ctx.saved_tensors, *ctx.meta) if ctx.needs_input_grad[0] else None
+        return dx, grad.to(ctx.addend_dtype) if ctx.needs_input_grad[1] else None, None, None, None
+
+
+def nf4_grouped_mm(x, offsets, spec, addend = None, keep_slot = None, proj = None):
+    """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N].
+    `addend` [M, N] (the LoRA term) joins the fp32 sum before it is rounded."""
+    op, args = (_OP, (x,)) if addend is None else (_ADD_OP, (x, addend))
+    tensors = (spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"], offsets)
+    meta = (spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"], spec["nested"], spec["w_dtype"])
+    keeps = False
+    if keep_slot is not None:
+        from unsloth_zoo.temporary_patches.moe_fp8_grouped import _keeps_base
+        keeps = _keeps_base(keep_slot, x, spec["N"]) and keep_slot.replaying == torch.is_grad_enabled()
+    if keeps and keep_slot.replaying:
+        kept = keep_slot.take(f"{proj}_nf4", x.shape[0], x.dtype, x.device)
+        if kept is not None:
+            return _KeptProduct.apply(x, addend, tensors, meta, [kept])
+    out = op(*args, *tensors, *meta)
+    if keeps and not keep_slot.replaying:
+        keep_slot.store(f"{proj}_nf4", out)
+    return out
 
 
 def _unwrap(param):
@@ -655,6 +712,8 @@ def _unwrap(param):
 def _device_ok(device, mode) -> bool:
     if device.type != "cuda" or is_rocm_torch(torch):
         return False
+    if mode == "sm75":
+        return _sm75_default(device.index)
     if mode == "force":
         return True
     return torch.cuda.get_device_capability(device)[0] >= 8
@@ -675,8 +734,7 @@ def _layout_from_preprocess(shape, preprocess):
 
 
 def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
-    """Tensors and flags for nf4_grouped_mm, or None when this stack must take the dequant path.
-    preprocess maps a [E, a, b] tensor to the grouped_mm [E, K, N] weight (layout probe on meta)."""
+    """Arguments for nf4_grouped_mm, or None for the dequant path; preprocess maps [E, a, b] to [E, K, N]."""
     mode = nf4_fused_mode(getattr(_unwrap(param), "device", None)) if mode is None else mode
     if mode == "0" or _OP is None or _DISABLED_REASON is not None:
         return None
@@ -741,8 +799,7 @@ def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
     }
 
 
-def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess):
-    """Fused NF4 base GEMM for a frozen 4-bit expert stack, or None to keep the current path."""
+def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, keep_slot = None, proj = None):
     mode = nf4_fused_mode(inputs.device)
     # Unset auto never takes the in-op branch (no LoRA fold / kept base there).
     in_op = (mode == "auto" and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is not None and nf4_auto_in_op()
@@ -762,20 +819,33 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess):
         or inputs.device != spec["packed"].device
     ):
         return None
+    if mode == "sm75":
+        from .moe_grouped_sm75 import NF4_ROWS_PER_EXPERT
+        K, N, E = spec["K"], spec["N"], spec["num_experts"]
+        if (
+            addend is not None or inputs.dtype != torch.float16 or offsets.ndim != 1
+            or not 64 <= E <= 1024 or not E < inputs.shape[0] <= NF4_ROWS_PER_EXPERT * E
+            or K % 64 or N % 64 or min(K, N) < 64 or max(K, N) > 8192
+            or not spec["nested"] or spec["blocksize"] != 64 or spec["blocksize2"] != 256
+        ):
+            return None
     if FAILED_SHAPES:
         K, N = spec["K"], spec["N"]
         s_k, s_n = _strides(spec["kn_layout"], K, N)
         if (K, N, s_k, s_n) in FAILED_SHAPES or (N, K, s_n, s_k) in FAILED_SHAPES:
             return None
     offsets = offsets if offsets.dtype == torch.int32 else offsets.to(torch.int32)
+    addend = None if addend is None else addend()
     if in_op:
         out = _AUTO_OP(
             inputs, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
             offsets, spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"],
             spec["nested"], spec["w_dtype"], nf4_auto_max_rows(inputs.device),
         )
+        if addend is not None:
+            out = out + addend
     else:
-        out = nf4_grouped_mm(inputs, offsets, spec)
+        out = nf4_grouped_mm(inputs, offsets, spec, addend, keep_slot, proj)
     if not torch.compiler.is_compiling():
         NF4_FUSED_STATS["calls"] += 1
     return out

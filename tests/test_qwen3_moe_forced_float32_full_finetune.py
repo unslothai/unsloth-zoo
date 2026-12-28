@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen3-MoE float32 patches must follow each Linear dtype, not hard-cast to float16 (broke q_proj);
-UNSLOTH_FORCE_FLOAT32=1 gates them; fp16 paths unchanged."""
+"""Float32 patches must follow each Linear's dtype."""
 
 import json
 import os
@@ -57,7 +43,9 @@ for fn in TEMPORARY_PATCHES:
     except Exception:
         pass
 import transformers.models.qwen3_moe.modeling_qwen3_moe as q
-assert "float32" in q.Qwen3MoeAttention.forward.__code__.co_filename, "float32 patches not applied"
+import inspect
+# transformers 5.24+ callers pass `cache=`: the patch is wrapped in a cache-kwarg adapter.
+assert "float32" in inspect.unwrap(q.Qwen3MoeAttention.forward).__code__.co_filename, "float32 patches not applied"
 loss, grads = full_ft(build(torch.float32))
 torch.save(grads, os.path.join(OUT, "patched.pt"))
 # The fp16 paths the patches exist for must still run: autocast training and no-autocast eval.

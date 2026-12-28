@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
@@ -119,6 +106,21 @@ def test_video_part_payload_decodes_through_fetch_video(monkeypatch):
     assert len(videos) == 1
     assert video_kwargs["fps"] == [1.5]
     assert calls and calls[0][0] == {"type": "video", "video": "clips/a.mp4"}
+
+
+def test_a_missing_clip_file_names_its_path(monkeypatch, tmp_path):
+    import unsloth_zoo.vision_utils as vu
+
+    def unreadable(info, **kwargs):
+        raise ValueError("nframes should in interval [2, 0], but got 0.")
+
+    monkeypatch.setattr(vu, "fetch_video", unreadable)
+    with pytest.raises(FileNotFoundError, match = "video file not found: .*gone.mp4"):
+        _extract_vlm_media({}, _video_messages((tmp_path / "gone.mp4").as_uri()), None)
+    (tmp_path / "broken.mp4").write_bytes(b"")
+    for source in (str(tmp_path), str(tmp_path / "broken.mp4"), "concat:a.mp4|b.mp4", "file://host/share/gone.mp4"):
+        with pytest.raises(ValueError, match = "nframes"):
+            _extract_vlm_media({}, _video_messages(source), None)
 
 
 def test_top_level_videos_column_and_bare_placeholder(monkeypatch):
@@ -298,6 +300,50 @@ def test_collate_resizes_frames_with_the_cuda_factor(monkeypatch, patch, factor)
     assert factors == [factor]
 
 
+@pytest.mark.parametrize("num_frames, frames", [(32, 32), (None, None)])
+def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames, frames):
+    """Gemma 4 takes 32 frames per clip: the file is read at that count, as on CUDA."""
+    import unsloth_zoo.vision_utils as vu
+    from transformers.video_processing_utils import BaseVideoProcessor
+    from unsloth_zoo.mlx.grpo import _grpo_videos
+    from unsloth_zoo.mlx.preference import _encode_vision_kto_row, tokenize_vision_preference_row
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    counts = []
+    monkeypatch.setattr(
+        vu, "fetch_video",
+        lambda info, **k: (counts.append(k.get("clip_frames")), (np.zeros((2, 4, 4, 3), np.uint8), 1.0))[1],
+    )
+    processor = _FakeVideoProcessor()
+    processor.video_processor = type("VP", (), {
+        "sample_frames": BaseVideoProcessor.sample_frames, "do_sample_frames": True,
+        "num_frames": num_frames, "patch_size": 16, "model_input_names": ["num_frames_per_video"],
+    })()
+    _collate_vlm_batch([_collate_row("clips/a.mp4")], processor, 64, None)
+    prompt = [{"role": "user", "content": [{"type": "video", "video": "clips/b.mp4"}]}]
+    answer = [{"role": "assistant", "content": "ok"}]
+    row = {"prompt": prompt, "completion": answer}
+    try:
+        _collate_vlm_batch([row], processor, 64, None)
+    except Exception:
+        pass   # the stand-in processor cannot finish a prompt / completion row; the clip is read before that
+    assert len(counts) == 2 and set(counts) == {frames}
+
+    counts.clear()
+    _grpo_videos({"prompt": prompt}, processor)
+    for read in (
+        lambda: tokenize_vision_preference_row(
+            processor, {"prompt": prompt, "chosen": answer, "rejected": answer}, length_policy=None),
+        lambda: _encode_vision_kto_row(
+            processor, {"prompt": prompt, "completion": answer}, extracted=False, image_size=None, image_reader=None),
+    ):
+        try:
+            read()
+        except Exception:
+            pass
+    assert counts == [frames] * 3
+
+
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):
     import unsloth_zoo.vision_utils as vu
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
@@ -419,6 +465,17 @@ def test_video_refused_for_families_whose_embedder_drops_videos(model_type):
         _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]])
 
 
+def test_unknown_clip_rate_is_omitted_not_passed_as_none():
+    class Processor(_FakeVideoProcessor):
+        def __call__(self, **kwargs):
+            assert "fps" not in kwargs
+            return super().__call__(**kwargs)
+
+    processor = Processor()
+    _processor_vlm_inputs(processor, ["t1"], [[]], 32, all_videos = [["clip-a"]], all_video_kwargs = [{}])
+    assert processor.seen["videos"] == ["clip-a"]
+
+
 def test_video_accepted_for_qwen_vl_stamp():
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = "qwen2_5_vl"
@@ -428,10 +485,11 @@ def test_video_accepted_for_qwen_vl_stamp():
 
 @pytest.mark.parametrize("model_type", [None, "lfm3_vl", "qwen2_5_vl"])
 def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(model_type, monkeypatch):
-    import unsloth_zoo.mlx.compile as mc
+    import sys
+    from types import SimpleNamespace
 
-    # An uninstalled Qwen replacement (patch_mode="unpatched") leaves upstream's one-stream embedder.
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", set())
+    model = SimpleNamespace(get_input_embeddings=lambda: None)
+    monkeypatch.setitem(sys.modules, f"mlx_vlm.models.{model_type}", SimpleNamespace(Model=model))
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     with pytest.raises(ValueError, match = "cannot mix images and videos"):
@@ -441,11 +499,14 @@ def test_mixed_image_and_video_batch_is_refused_for_single_stream_embedders(mode
         )
 
 
-@pytest.mark.parametrize("model_type", ["qwen2_5_vl", "qwen3_5", "gemma4"])
-def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type, monkeypatch):
+@pytest.mark.parametrize("model_type", [
+    "qwen2_5_vl", "qwen3_5", "qwen3_vl_moe", "qwen4", "prism_hadamard_qwen35", "qwen3_omni_moe", "gemma4",
+])
+def test_mixed_image_and_video_batch_reaches_two_stream_embedders(model_type):
     import unsloth_zoo.mlx.compile as mc
 
-    monkeypatch.setattr(mc, "_MIXED_MEDIA_ARCHES", {"qwen2_5_vl", "qwen3_5"})
+    pytest.importorskip(f"mlx_vlm.models.{model_type}")
+    mc.install_mlx_compile_patches()
     processor = _FakeVideoProcessor()
     processor._unsloth_model_type = model_type
     _processor_vlm_inputs(processor, ["t1", "t2"], [["img"], []], 32, all_videos = [[], ["clip-a"]])
@@ -499,8 +560,7 @@ def test_video_positions_match_mlx_vlm_rope_index(model_type, module):
     frame = [start] + [video] * 4 + [end]
     batch, timing = {}, ()
     if model_type == "qwen2_5_vl":
-        # Two clips sampled at different rates: each spaces its frames by its own seconds per grid. At 1.2 fps the
-        # fourth grid lands on 10 in float32 but 9 in float64.
+        # At 1.2 fps grid 4 is 10 in float32 but 9 in float64.
         ids = [1, 2] + [start] + [video] * 8 + [end] + [5] + [start] + [video] * 16 + [end] + [6]
         grid = np.array([[2, 4, 4], [4, 4, 4]], dtype = np.int32)
         timing = (1.0, float(np.float32(2 / 1.2)))

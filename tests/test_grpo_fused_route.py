@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""fused_linear_grpo_loss route must match the log-prob route: loss, metrics and gradients."""
 import math
 import os
 import types
@@ -29,7 +15,7 @@ import unsloth_zoo.rl_replacements as rr
 H, V, LTK = 8, 13, 5
 # GRPO_FUSED_ROUTE_DEVICE=cuda runs the same comparisons on a GPU (float32, no autocast).
 DEVICE = torch.device(os.environ.get("GRPO_FUSED_ROUTE_DEVICE", "cpu"))
-# Prompt 3 + completion 5, pad 0: left pads on rows 1 and 3, completions ending early (pads after EOS) on 0 and 2.
+# Prompt 3 + completion 5, pad 0: left pads on rows 1 and 3, early ends on 0 and 2.
 INPUT_IDS = torch.tensor([
     [4, 5, 6, 7, 8, 9, 3, 0],
     [0, 5, 6, 2, 10, 11, 12, 7],
@@ -59,7 +45,7 @@ class _Model(torch.nn.Module):
         return self.head
 
     def forward(self, input_ids = None, attention_mask = None, logits_to_keep = None, **kwargs):
-        # Position-local, so a PrefixGrouper stream (prefix once, then each suffix) gives every row's own hidden states
+        # Position-local, so a PrefixGrouper stream gives each row its own hidden states.
         _Model.pg_forwards += kwargs.get("prefix_seg_info", None) is not None
         hidden = torch.tanh(self.mix(self.emb(input_ids))) * 2.0
         return types.SimpleNamespace(logits = hidden)
@@ -91,7 +77,6 @@ def _trainer(model, beta = 0.0, scaler = None, entropy_coef = 0.0, use_vllm = Fa
 
 
 def _side_inputs(seed = 0, input_ids = INPUT_IDS, ltk = LTK):
-    """old / ref / vLLM log-probs near the policy's own, on the [rows, W] grid the loss reads."""
     model = _Model()
     pad = rr.calculate_pad_tokens_in_prompt(input_ids, ltk, 0)
     W = ltk + int(pad.max())
@@ -193,8 +178,25 @@ def test_entropy_bonus_folds_into_the_loss(monkeypatch, packed, loss_type):
              entropy_coef = 0.05)
 
 
+
+@pytest.mark.parametrize("packed", [False, True], ids = ["padded", "packed"])
+def test_entropy_bonus_keeps_entropy_metric(monkeypatch, packed):
+    made = []
+    make = _trainer
+    monkeypatch.setitem(globals(), "_trainer", lambda *a, **k: made.append(make(*a, **k)) or made[-1])
+    kw = dict(packed = packed, beta = 0.04, old = OLD, ref = REF, adv = ADV, entropy_coef = 0.05, without_entropy = False)
+    _, _, n_fused = _run(True, monkeypatch, **kw)
+    _, _, n_base = _run(False, monkeypatch, **kw)
+    assert n_fused == 1 and n_base == 0
+    got, want = (getattr(t, "_unsloth_grpo_entropy_mean", None) for t in made[-2:])
+    assert want is not None
+    assert got is not None, "the fused route scored entropies but left no entropy metric"
+    assert not got.requires_grad
+    torch.testing.assert_close(got.double().cpu(), want.double().cpu(), rtol = 1e-5, atol = 1e-6)
+
+
 def _prefix_grouper_funcs(monkeypatch):
-    """unsloth's PrefixGrouper layout builder, loaded from its own file (importing unsloth needs a GPU stack)."""
+    """Loaded from its own file because importing unsloth needs a GPU stack."""
     import importlib.util
     import sys
     spec = importlib.util.find_spec("unsloth")
@@ -216,8 +218,7 @@ def _prefix_grouper_funcs(monkeypatch):
             s.loader.exec_module(m)
         mods[name] = sys.modules[full]
     pg = mods["prefix_grouper"]
-    # unsloth#18405 keeps calls saving under ~1024 prompt tokens on the packed path; this
-    # 2 x 3 fixture saves a handful, and what is under test is the grouped forward itself.
+    # unsloth#18405 packs calls saving few prompt tokens; force grouping on this tiny fixture.
     if hasattr(pg, "_MIN_SAVED"):
         monkeypatch.setattr(pg, "_MIN_SAVED", 0)
     built = []
@@ -226,11 +227,10 @@ def _prefix_grouper_funcs(monkeypatch):
         layout = pg.build_group_layout(*args, **kwargs)
         built.append(layout)
         return layout
-    # enabled, no first-use verify (trusted), so the grouped forward feeds the loss directly
+    # Enabled and trusted (no first-use verify), so the grouped forward feeds the loss.
     return (build, lambda: True, lambda: False, pg.tol_ok, pg.TOL_KILL), built
 
 
-# Two prompts x 3 completions: prompt 4 (one shares a left pad), completion 4 (pads after EOS on two rows).
 PG_IDS = torch.tensor([
     [0, 5, 6, 7, 10, 11, 12, 3],
     [0, 5, 6, 7, 8, 1, 0, 0],
@@ -251,7 +251,6 @@ def test_prefix_grouper_forward_matches_log_prob_route(monkeypatch, loss_type, b
     before = _Model.pg_forwards
     _compare(monkeypatch, loss_type = loss_type, beta = beta, old = old, ref = ref, adv = adv, bias = bias,
              input_ids = PG_IDS, ltk = PG_LTK, pg_funcs = funcs, num_generations = 3)
-    # both arms grouped the batch and ran the shared-prefix forward (fused once, log-prob route once)
     assert len(built) == 2 and all(x is not None for x in built)
     assert _Model.pg_forwards - before == 2
 
@@ -261,12 +260,12 @@ def test_vllm_importance_sampling_ratio(monkeypatch, mode):
     out, _ = _compare(monkeypatch, loss_type = "dapo", beta = 0.0, old = OLD, ref = REF, sampling = SAMPLING,
                       adv = ADV, use_vllm = True, is_correction = True, vllm_importance_sampling_mode = mode,
                       loss_kwargs = dict(use_vllm = True))
-    assert out[4] is not None and out[4].numel() > 0  # flat_is_ratio reaches the metrics
+    assert out[4] is not None and out[4].numel() > 0
 
 
 def test_sample_weight_truncated_rows_bias_and_frozen_head(monkeypatch):
     mask = (INPUT_IDS[:, -LTK:] != 0).long()
-    mask[2] = 0  # a truncated completion TRL zeroed
+    mask[2] = 0
     _compare(monkeypatch, loss_type = "grpo", beta = 0.04, old = OLD, ref = REF, adv = ADV, completion_mask = mask,
              mask_truncated_completions = True, loss_kwargs = dict(sample_weight = torch.rand(ROWS) / 10))
     _compare(monkeypatch, loss_type = "dapo", old = OLD, adv = ADV, bias = True)
@@ -290,9 +289,8 @@ def test_trainable_head_defaults_to_the_log_prob_route(monkeypatch):
 
 def test_mixed_precision_scale_and_deepspeed_upstream(monkeypatch):
     scaler = types.SimpleNamespace(get_scale = lambda: 1024.0)
-    # The scaler multiplies the gradient; grad_output (here 0.25) is ignored, as in UnslothEfficientGRPO.
+    # The scaler multiplies the gradient; grad_output is ignored.
     _compare(monkeypatch, loss_type = "dapo", old = OLD, adv = ADV, scaler = scaler, backward_scale = 0.25)
-    # DeepSpeed (no scaler): grad_output times upstream_scale
     _compare(monkeypatch, loss_type = "grpo", old = OLD, adv = ADV, is_deepspeed_enabled = True,
              loss_is_scaled_for_ga = False, compute_loss_func = None, backward_scale = 0.25,
              entropy_coef = 0.05, head_grad = True)
@@ -334,7 +332,7 @@ def test_route_decisions():
     assert not rr.grpo_fused_route_ok(ok, entropy_mask_on = True)
     assert not rr.grpo_fused_route_ok(ok, rollout_logps_as_old = True)
     assert not rr.grpo_fused_route_ok(ok, support_kwargs = {"support_top_k": 5})
-    assert rr.grpo_fused_route_ok(ok, pixel_values = torch.ones(1))  # vision batches take it (test_grpo_vision_fused_route)
+    assert rr.grpo_fused_route_ok(ok, pixel_values = torch.ones(1))
     assert not rr.grpo_fused_route_ok(ok, zero3_head = (torch.ones(1), None))
     for lt in ("grpo", "bnpo", "dr_grpo", "dapo", "luspo", "cispo", "sapo"):
         assert rr.grpo_fused_route_ok({**ok, "loss_type": lt})
@@ -412,8 +410,6 @@ def test_token_weights_reproduce_grpo_compute_loss(loss_type, sample_weight):
               current_gradient_accumulation_steps = 3, steps_per_generation = 2, num_processes = 2)
     if sample_weight:
         kw["sample_weight"] = torch.rand(5, generator = g)
-    # grpo_compute_loss with cispo and a zero advantage-free trick: build loss_i from new = loss_i, old = None
-    # would not isolate the normaliser, so compare against its normaliser branch directly.
     w = rr.grpo_fused_token_weights(mask, kw).double()
     m = mask.double()
     ga, spg, npr = 3, 2, 2
@@ -433,7 +429,6 @@ def test_token_weights_reproduce_grpo_compute_loss(loss_type, sample_weight):
 
 
 def test_unsloth_kl_clamps_match_grpo_compute_loss():
-    """The op's k3 term saturates where grpo_compute_loss clamps: |ref - logp| > 20 and a KL past 10."""
     lp = torch.tensor([-1.0, -2.0, -30.0, -0.5, -3.0], dtype = torch.float64, requires_grad = True)
     ref = torch.tensor([-1.2, -25.0, -1.0, -14.0, -2.9], dtype = torch.float64)
     old = torch.tensor([-1.1, -2.1, -29.0, -0.4, -3.2], dtype = torch.float64)
@@ -465,7 +460,6 @@ def test_on_policy_without_old_logps():
 
 
 def test_fused_route_loss_compiles_without_graph_breaks():
-    """The routed op call (precomputed weights, on-policy) is one fullgraph frame."""
     g = torch.Generator().manual_seed(2)
     h = torch.randn(1, 9, H, generator = g)
     W = torch.randn(V, H, generator = g)

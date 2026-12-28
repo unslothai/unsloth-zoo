@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Grouped decode GEMV of gguf_grouped_mm (at most one row per two experts): route, each row bitwise the one-row
-GEMV of its expert, fp64 bound, kill switch, CUDA graph capture with new routing per replay, compile without breaks.
-On by default below sm80 only; UNSLOTH_GGUF_GROUPED_GEMV=1 runs it here on any GPU."""
+"""On by default below sm80 only; UNSLOTH_GGUF_GROUPED_GEMV=1 runs it here on any GPU."""
 
 import pytest
 import torch
@@ -30,6 +15,11 @@ cuda = pytest.mark.skipif(
     reason = "needs CUDA and the Triton GGUF kernels",
 )
 TYPES = [T.Q4_K, T.Q5_K, T.Q6_K, T.Q8_0, T.Q4_0, T.Q2_K, T.Q3_K, T.IQ4_XS, T.IQ2_XXS, T.MXFP4, T.NVFP4]
+
+
+@pytest.fixture(autouse = True)
+def _no_newer_kernel_first(monkeypatch):
+    monkeypatch.setattr(gguf_ops, "_FEW_ROWS", False)  # unsloth's one-read kernels take these rows before this one
 
 
 def _half():
@@ -118,11 +108,9 @@ def test_decode_gemv_cutoff_backward_and_kill_switch(monkeypatch):
     calls = _count_launches(monkeypatch)
     y = gguf_grouped_mm(x, packed, T.Q4_K, (E, N, K), counts)
     assert calls["gemv"] == 1
-    # backward (x @ W[e]) never takes the GEMV
     calls.update(gemv = 0)
     (dx,) = torch.autograd.grad(y, x, torch.randn_like(y))
     assert calls["gemv"] == 0 and dx.shape == x.shape
-    # more than one row per two experts: the tile kernel / fallback as before
     x5 = (torch.randn(5, K, device = "cuda") * 0.05).to(dtype)
     c5 = torch.tensor([1, 0, 2, 0, 0, 2, 0, 0], dtype = torch.int32, device = "cuda")
     gguf_grouped_mm(x5, packed, T.Q4_K, (E, N, K), c5)
@@ -159,8 +147,9 @@ def test_decode_gemv_cuda_graph_replays_new_routing(ggml_type, monkeypatch):
         out = gguf_grouped_mm(x, packed, ggml_type, (E, N, K), counts)
     assert calls["gemv"] == 1 and calls["dequant"] == 0
     monkeypatch.undo()
-    # undo() also dropped the switch: the eager reference must take the GEMV too
+    # undo() also dropped these: the eager reference must take the GEMV too
     monkeypatch.setenv("UNSLOTH_GGUF_GROUPED_GEMV", "1")
+    monkeypatch.setattr(gguf_ops, "_FEW_ROWS", False)
     for seed in range(1, 4):
         _, c = _decode_routing(E, 2, 8, seed = seed)
         counts.copy_(c)

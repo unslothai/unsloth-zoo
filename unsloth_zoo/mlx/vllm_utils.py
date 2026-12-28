@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""vLLM on Apple Silicon through the vllm-metal platform plugin: the MLX counterpart of ``unsloth_zoo.vllm_utils``."""
+"""vLLM on Apple Silicon through the vllm-metal platform plugin."""
 
 import atexit
 import contextlib
@@ -46,7 +33,7 @@ _INSTALL_HINT = (
 )
 _LORA_IDS = itertools.count(1)
 _scratch_root = None
-# The in-process engine whose live adapter (``engine._unsloth_live_lora``) a request path names; no file is there.
+# Maps an in-memory request path to the engine holding its live adapter; no file exists there.
 _IN_MEMORY_LORAS = weakref.WeakValueDictionary()
 _IN_MEMORY_ROOT = "/unsloth-in-memory-lora/"
 _IN_MEMORY_PATHS = (f"{_IN_MEMORY_ROOT}{n}" for n in itertools.count(1))
@@ -78,7 +65,6 @@ def vllm_metal_available():
 
 
 def use_vllm(fast_inference):
-    """Whether ``fast_inference=True`` gets a vLLM engine (vllm-metal) instead of MLX batched generation."""
     choice = os.environ.get(VLLM_ENV, "").strip()
     if choice not in ("", "0", "1"):
         raise ValueError(f"Unsloth MLX: {VLLM_ENV}={choice!r}; expected 0 (MLX generation) or 1 (vLLM).")
@@ -149,7 +135,7 @@ def _counterpart(engine_model, model):
 
 
 def _share_weights(engine_model, model):
-    """Point the engine's lazy arrays at ``model``'s when every name and shape matches; float precision may differ."""
+    """Share model's arrays with the engine when every name and shape matches; float precision may differ."""
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_unflatten
 
@@ -157,7 +143,7 @@ def _share_weights(engine_model, model):
     bare = _bare_path(model)
     trained = {bare(name): array for name, array in tree_flatten(model.parameters())}
     floating = lambda a: mx.issubdtype(a.dtype, mx.floating)
-    # Integer dtypes must match: packed weights and uint8 scales of another quantization mode can share a shape.
+    # Integer dtypes must match: packed weights of another quantization mode can share a shape.
     if any(name not in trained or trained[name].shape != array.shape
            or (trained[name].dtype != array.dtype and not (floating(array) and floating(trained[name])))
            for name, array in wanted.items()):
@@ -172,15 +158,15 @@ def _in_process_engine_loads(model):
     try:
         import vllm_metal.v1.model_lifecycle as lifecycle
     except ImportError:
-        yield
+        yield ()
         return
     from .utils import exempt_from_gradient_checkpointing
 
     original, original_vlm = lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model
-    outcomes = []
+    outcomes, whole = [], []
 
     def shared(load_engine, lazy):
-        # Lazy so replaced checkpoint arrays are never read; inside the load, since the runner compiles over them next.
+        # Lazy so that replaced checkpoint arrays are never read.
         engine_model, *rest = load_engine(True)
         source = _counterpart(engine_model, model)
         outcomes.append(_share_weights(_quantize_like(engine_model, source), source))
@@ -196,23 +182,25 @@ def _in_process_engine_loads(model):
         return shared(lambda lazy: original(model_path, lazy=lazy, **kwargs), lazy)
 
     def load_vlm(model_path, lazy=False, **kwargs):
+        whole.append(model_path)
         return shared(lambda lazy: (original_vlm(model_path, lazy=lazy, **kwargs),), lazy)[0]
 
-    try:  # Gemma 4 serves vision from towers of an mlx-vlm composite it loads itself, next to the mlx-lm text model.
+    try:  # Gemma 4 serves vision from an mlx-vlm composite it loads itself, next to the mlx-lm text model.
         from vllm_metal.multimodal.gemma4.sidecar import Gemma4VisionSidecar
     except ImportError:
         Gemma4VisionSidecar = None
     original_sidecar = Gemma4VisionSidecar and Gemma4VisionSidecar.__dict__["load"]
 
     def load_sidecar(cls, model_path, **kwargs):
-        return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
-
+        try:
+            return original_sidecar.__func__(cls, model_path, **{"load_composite": lambda path: load_vlm(path, lazy=True), **kwargs})
+        finally:
+            whole.clear()
     lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = load, load_vlm
     if Gemma4VisionSidecar is not None:
         Gemma4VisionSidecar.load = classmethod(load_sidecar)
     try:
-        yield
-        # Only an engine holding the training arrays samples from the base being trained (see the GRPO trainer).
+        yield whole
         model._unsloth_vllm_shared = bool(outcomes) and all(outcomes)
     finally:
         lifecycle.mlx_lm_load_model, lifecycle.mlx_vlm_load_model = original, original_vlm
@@ -220,10 +208,20 @@ def _in_process_engine_loads(model):
             Gemma4VisionSidecar.load = original_sidecar
 
 
+def _image_placeholders(engine):
+    config = engine.llm_engine.vllm_config.model_config
+    if config.multimodal_config is None or not config.multimodal_config.get_limit_per_prompt("image"):
+        return None
+    text = config.hf_config.get_text_config()
+    found = {getattr(holder, f"{kind}_token_{end}", None) for holder in (config.hf_config, text)
+             for kind in ("image", "video", "audio") for end in ("id", "index")}
+    return tuple(sorted(i for i in found if type(i) is int and 0 <= i < text.vocab_size))
+
+
 def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_rank=64, enable_lora=True, seed=0):
     """In-process vllm-metal engine on ``model``'s checkpoint, sharing its weights."""
     if getattr(model, "_unsloth_full_finetuning", False):
-        # As on CUDA: the engine keeps the loaded base, which full fine-tuning replaces at every optimizer step.
+        # The engine keeps the loaded base, which full fine-tuning replaces at every optimizer step.
         raise NotImplementedError(
             "Unsloth: `fast_inference=True` cannot be used together with `full_finetuning=True`. "
             "Workaround: disable fast_inference, or use parameter-efficient fine-tuning (LoRA)."
@@ -243,6 +241,8 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
         max_model_len=int(max_seq_length),
         gpu_memory_utilization=float(gpu_memory_utilization),
         seed=seed,
+        # The sampler's own distribution, as CUDA Unsloth reports it (vLLM's default is raw_logprobs).
+        logprobs_mode="processed_logprobs",
         # Consent from_pretrained recorded; its loader scope has ended by now.
         trust_remote_code=bool(getattr(model, "_unsloth_trust_remote_code", False)),
     )
@@ -259,16 +259,41 @@ def load_vllm(model, *, max_seq_length, gpu_memory_utilization=0.5, max_lora_ran
 
     token = _MLX_MODEL_FILE_TRUST.set(engine_kwargs["trust_remote_code"])
     try:
-        with _in_process_engine_loads(model):
+        with _in_process_engine_loads(model) as whole:
             engine = LLM(**engine_kwargs)
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
+    engine._unsloth_placeholder_ids = _image_placeholders(engine) if whole else None
     engine._unsloth_in_memory_lora = _serve_in_memory_loras(engine)
     return engine
 
 
+@contextlib.contextmanager
+def untruncated_logprobs():
+    from vllm_metal.v1.model_runner import Sampler
+
+    sample, apply_temperature = Sampler.sample, Sampler.apply_temperature
+    scaled = []
+
+    def record(*args, **kwargs):
+        logits = apply_temperature(*args, **kwargs)
+        scaled.append(logits.log_softmax(-1))  # before the filters edit logits in place
+        return logits
+
+    def reported(self, *args, **kwargs):
+        scaled.clear()
+        sampled, logprobs = sample(self, *args, **kwargs)
+        return sampled, scaled.pop() if scaled and logprobs is not None else logprobs
+
+    Sampler.sample, Sampler.apply_temperature = reported, staticmethod(record)
+    try:
+        yield
+    finally:
+        Sampler.sample, Sampler.apply_temperature = sample, staticmethod(apply_temperature)
+
+
 def _serve_in_memory_loras(engine):
-    """vllm-metal's adapter loader answers in-memory request paths from ``_IN_MEMORY_LORAS``; False without it."""
+    """vllm-metal's adapter loader answers in-memory paths from _IN_MEMORY_LORAS; False without it."""
     try:
         from vllm_metal.v1.lora import worker_manager
     except ImportError:
@@ -276,7 +301,7 @@ def _serve_in_memory_loras(engine):
     add_request = engine.llm_engine.add_request
 
     def checked_add_request(*args, lora_request=None, **kwargs):
-        # Refuse here, where vLLM aborts the batch cleanly: a load failing mid-step leaves the engine unusable.
+        # Refuse here, where vLLM aborts cleanly: a load failing mid-step leaves the engine unusable.
         path = getattr(lora_request, "lora_path", "")
         if path.startswith(_IN_MEMORY_ROOT) and path not in _IN_MEMORY_LORAS:
             raise ValueError(
@@ -309,8 +334,7 @@ def _serve_in_memory_loras(engine):
 
 
 def plain_lora(model):
-    """Whether vLLM's LoRA reproduces the trained policy: every adapter a plain ``LoRALinear`` and nothing but LoRA A/B
-    trainable. DoRA, QAT, MoE expert LoRA, trained full modules and full fine-tuning keep MLX generation."""
+    """Whether all adapters are plain LoRA; DoRA, QAT, MoE expert LoRA and full fine-tuning keep MLX generation."""
     from mlx.utils import tree_flatten
     from mlx_lm.tuner.lora import LoRALinear
 
@@ -321,8 +345,16 @@ def plain_lora(model):
     return bool(modules) and all(type(m) is LoRALinear for _, m in modules) and all(n in ("lora_a", "lora_b") for n in trainable)
 
 
+def image_placeholders(model):
+    from .utils import iter_mlx_lora_modules
+
+    if any("language_model" not in name.split(".") for name, _ in iter_mlx_lora_modules(model)):
+        return None
+    return getattr(model.vllm_engine, "_unsloth_placeholder_ids", None)
+
+
 def _live_adapter(model):
-    """The live LoRA per module as PEFT's (A = lora_a.T, B = lora_b.T, scale); None when only a PEFT dir can carry it."""
+    """Live LoRA per module in PEFT layout (A = lora_a.T, B = lora_b.T, scale); None unless plain LoRA."""
     import mlx.core as mx
 
     from .utils import iter_mlx_lora_modules
@@ -351,7 +383,7 @@ def _scratch_dir(parent=None):
 
 
 def save_lora(model, save_directory):
-    """Write the live LoRA in PEFT format, replacing the adapter files of an earlier save as PEFT's save_pretrained does."""
+    """Write the live LoRA in PEFT format, replacing adapter files of an earlier save."""
     target = os.path.abspath(os.fspath(save_directory))
     if os.path.exists(os.path.join(target, MLX_WEIGHTS_FILE)):
         raise ValueError(
@@ -386,7 +418,7 @@ def _peft_dir(path, model_type=None):
 
 
 def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=None):
-    """A ``LoRARequest`` for the engine: the adapter saved at ``save_directory``, or the live adapter when ``load_tensors``."""
+    """A LoRARequest for the adapter saved at save_directory, or the live adapter when load_tensors."""
     if getattr(model, "vllm_engine", None) is None:
         raise RuntimeError(
             "Unsloth MLX: load_lora needs the vLLM engine that from_pretrained(fast_inference=True) "
@@ -396,7 +428,7 @@ def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=No
 
     adapter = _live_adapter(model) if load_tensors and getattr(model.vllm_engine, "_unsloth_in_memory_lora", False) else None
     if adapter is not None:
-        # One live adapter per engine: vllm-metal keeps every request it served, so each unreleased snapshot would stay.
+        # One live adapter per engine: vllm-metal keeps every request it served, so snapshots would pile up.
         if getattr(model.vllm_engine, "_unsloth_live_lora", None) is not None:
             release_lora(model, model.vllm_engine._unsloth_live_lora[0])
         path = next(_IN_MEMORY_PATHS)
@@ -421,7 +453,7 @@ def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=No
 
 
 def release_lora(model, request):
-    """Drop a request's adapter from the engine and delete its in-memory arrays or directory when Unsloth created it."""
+    """Drop a request's adapter from the engine and delete its arrays or the directory Unsloth created."""
     model.vllm_engine.llm_engine.remove_lora(request.lora_int_id)
     if _IN_MEMORY_LORAS.pop(request.lora_path, None) is not None:
         model.vllm_engine._unsloth_live_lora = None

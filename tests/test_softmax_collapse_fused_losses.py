@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Softmax collapse (arXiv 2610.31642): a target leading others by over ~16.6 nats gave loss 0 and grad 0 in fused
-paths; checked vs a target-excluded fp64 oracle (F.cross_entropy fp64 collapses at ~36.7 nats)."""
+"""arXiv 2610.31642; the oracle excludes the target because fp64 CE collapses too."""
 
 import math
 
@@ -32,7 +18,7 @@ MARGINS = [5.0, 17.0, 25.0, 40.0, 80.0]  # past ~87 nats float32 results are sub
 
 
 def _logits(margin, rows = 3):
-    # Row r: target (7 * r + 3) % V leads V - 1 zero logits by `margin` over their logsumexp.
+    # Row r's target leads V - 1 zero logits by `margin` over their logsumexp.
     target = torch.tensor([(7 * r + 3) % V for r in range(rows)])
     z = torch.zeros(rows, V, dtype = torch.float64)
     z[torch.arange(rows), target] = margin + math.log(V - 1)
@@ -40,7 +26,6 @@ def _logits(margin, rows = 3):
 
 
 def _oracle(z, target):
-    """fp64 log p_t and d log p_t / d z_t from the target-excluded form."""
     z = z.double().clone().requires_grad_()
     z_t = z.gather(-1, target[:, None])
     others = (z - z_t).masked_fill(F.one_hot(target, z.shape[-1]).bool(), -float("inf"))
@@ -139,7 +124,7 @@ def test_grpo_selective_log_softmax(margin):
 def test_grpo_truncated_support(margin):
     z, t = _logits(margin)
     rows = torch.arange(3)
-    z[rows, (t + 1) % V] = 1.0  # one runner-up per row that survives top_k = 2 (gap grows with margin)
+    z[rows, (t + 1) % V] = 1.0
     x = z.float().clone().requires_grad_()
     logp = rl.chunked_selective_log_softmax(x[None], t[None], chunks = 1, support_top_k = 2)[0]
     logp.sum().backward()
@@ -189,7 +174,6 @@ def test_ordinary_logits_match_stock():
 def test_tie_gradient_and_empty_rows():
     from unsloth_zoo.fused_losses.stable_softmax import cross_entropy_rows, smoothed_nll
 
-    # Target logit equal to the logsumexp of the others: d nll / dz = p - onehot = [-0.5, 0.5].
     for fn in (lambda z, t: smoothed_nll(z, t), lambda z, t: cross_entropy_rows(z, t)):
         z = torch.zeros(1, 2, requires_grad = True)
         fn(z, torch.tensor([0])).sum().backward()
@@ -205,8 +189,7 @@ def test_tie_gradient_and_empty_rows():
 @pytest.mark.parametrize("backend", [None, "aot_eager", "inductor"])
 @pytest.mark.parametrize("label_smoothing", [0.0, 0.1])
 def test_tie_gradient_independent_of_clamp_boundary_derivative(backend, label_smoothing):
-    # torch 2.14 made clamp_min / clamp_max derivatives zero at the bound (was 1), zeroing the softplus grad at x = 0
-    # and the row grad at a tie; fp64 oracle: (1 - eps)(p - onehot) + eps(p - 1 / V).
+    # torch 2.14 zeroes clamp derivatives at the bound; fp64 oracle: (1-eps)(p-onehot) + eps(p-1/V).
     from unsloth_zoo.fused_losses.stable_softmax import _softplus, smoothed_nll
 
     x = torch.zeros(1, dtype = torch.float64, requires_grad = True)
@@ -234,11 +217,10 @@ def _has_inductor_cpu():
 def test_rows_ce_offset_logits_and_float64():
     from unsloth_zoo.fused_losses.stable_softmax import cross_entropy_rows
 
-    # A large shared offset: the backward must normalise like the forward ([-0.5, 0.5], as stock).
     z = torch.tensor([[1e8, 1e8]], requires_grad = True)
     cross_entropy_rows(z, torch.tensor([0])).sum().backward()
     assert torch.equal(z.grad, torch.tensor([[-0.5, 0.5]]))
-    # float64 logits keep float64 math: 1e8 and 1e8 + 1 are equal in float32.
+    # 1e8 and 1e8 + 1 are equal in float32.
     z = torch.tensor([[1e8, 1e8 + 1]], dtype = torch.float64, requires_grad = True)
     nll = cross_entropy_rows(z, torch.tensor([0]))
     ref = F.cross_entropy(z.detach(), torch.tensor([0]), reduction = "none")
@@ -255,7 +237,7 @@ def test_smoothed_nll_offset_and_negative_tail():
     nll.sum().backward()
     assert torch.allclose(nll, torch.tensor([math.log(3.0)]))
     assert torch.allclose(z.grad, torch.tensor([[-2 / 3, 1 / 3, 1 / 3]]))
-    # Margin 90: the non-target gradient e^-90 is a float32 subnormal, still nonzero.
+    # e^-90 is a float32 subnormal, still nonzero.
     z = torch.tensor([[90.0, 0.0]], requires_grad = True)
     smoothed_nll(z, torch.tensor([0])).sum().backward()
     assert z.grad[0, 1] > 0 and z.grad[0, 0] < 0
@@ -264,7 +246,6 @@ def test_smoothed_nll_offset_and_negative_tail():
 def test_trailing_target_and_smoothing_offset():
     from unsloth_zoo.fused_losses.stable_softmax import cross_entropy_rows, smoothed_nll
 
-    # Target 1e8 below 256 equal others: logsumexp = log 256, gradients sum to 0 (z_t - logp cancels).
     z = torch.zeros(1, 257)
     z[0, 0] = -1e8
     x = z.clone().requires_grad_()
@@ -274,7 +255,6 @@ def test_trailing_target_and_smoothing_offset():
     x = z.clone().requires_grad_()
     smoothed_nll(x, torch.tensor([0])).sum().backward()
     assert torch.allclose(x.grad[0, 1:], torch.full((256,), 1 / 256))
-    # Label smoothing is offset invariant: three equal 1e8 logits give log 3.
     s = smoothed_nll(torch.full((1, 3), 1e8), torch.tensor([0]), label_smoothing = 0.1)
     assert torch.allclose(s, torch.tensor([math.log(3.0)]))
 

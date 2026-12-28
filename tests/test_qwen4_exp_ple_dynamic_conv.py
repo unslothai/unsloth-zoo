@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Qwen4Exp's PLE short conv must not recompile per sequence length: Inductor's conv backward
-specializes the length, so the traced path uses shifted multiply-adds."""
+"""Inductor's conv backward specializes sequence length."""
 
 import os
 
@@ -60,6 +46,13 @@ def _conv_step(fn, ple, length, device, dtype, seed = 0):
     return out.detach(), xgrad, wgrad
 
 
+def _causal(ple):
+    """Not ple._short_conv: newer transformers call causal_conv1d_fn there, which never reaches ple.conv1d."""
+    conv = ple.conv1d
+    left = (conv.kernel_size[0] - 1) * conv.dilation[0]
+    return lambda x: conv(torch.nn.functional.pad(x.transpose(1, 2), (left, 0))).transpose(1, 2)
+
+
 def test_ple_conv_is_the_dynamic_subclass_and_keeps_its_state():
     ple = _ple()
     assert type(ple.conv1d) is zoo_qwen4_exp.UnslothDilatedDepthwiseConv1d
@@ -75,14 +68,14 @@ def test_kill_switch_keeps_nn_conv1d(monkeypatch):
 def test_traced_conv_matches_nn_conv1d_in_float64():
     ple = _ple(dtype = torch.float64)
     reference = torch.nn.Conv1d.forward
-    compiled = torch.compile(lambda x: ple._short_conv(x, None), backend = "aot_eager", fullgraph = True)
+    compiled = torch.compile(_causal(ple), backend = "aot_eager", fullgraph = True)
     torch._dynamo.reset()
     try:
         for length in LENGTHS[:3]:
             got = _conv_step(compiled, ple, length, "cpu", torch.float64)
             ple.conv1d.__class__.forward, saved = reference, ple.conv1d.__class__.forward
             try:
-                want = _conv_step(lambda x: ple._short_conv(x, None), ple, length, "cpu", torch.float64)
+                want = _conv_step(_causal(ple), ple, length, "cpu", torch.float64)
             finally:
                 ple.conv1d.__class__.forward = saved
             for a, b in zip(got, want):
@@ -96,13 +89,13 @@ def test_traced_conv_matches_nn_conv1d_in_float64():
 def test_inductor_compiles_the_ple_conv_once_across_lengths():
     from torch._dynamo.utils import counters
     ple = _ple("cuda")
-    compiled = torch.compile(lambda x: ple._short_conv(x, None))
+    compiled = torch.compile(_causal(ple))
     torch._dynamo.reset()
     counters.clear()
     try:
         for length in LENGTHS:
             got = _conv_step(compiled, ple, length, "cuda", torch.float32)
-            want = _conv_step(lambda x: ple._short_conv(x, None), ple, length, "cuda", torch.float32)
+            want = _conv_step(_causal(ple), ple, length, "cuda", torch.float32)
             for a, b in zip(got, want):
                 torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-4)
         assert counters["stats"]["unique_graphs"] == 1, dict(counters["stats"])

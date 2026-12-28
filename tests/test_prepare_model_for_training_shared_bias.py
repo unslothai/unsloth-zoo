@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Each owner of a tied float16 bias needs the master cast; named_parameters() dedups tied owners."""
+"""named_parameters() dedups tied owners, but each owner needs the master cast."""
 import pytest
 import torch
 
@@ -54,7 +41,6 @@ def test_float16_shared_bias_owners(kind):
         model, use_gradient_checkpointing=False, use_reentrant=False,
         full_finetuning=False,
     )
-    # Before the fix this forward raised: decoder.bias is Float, decoder.weight Half.
     logits = model(input_ids=input_ids).logits
     torch.testing.assert_close(logits, expected, rtol=0, atol=0)
     assert master is head._parameters["bias"] is head.decoder._parameters["bias"]

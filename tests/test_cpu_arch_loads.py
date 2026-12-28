@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 import torch
@@ -217,8 +204,7 @@ def test_composite_config_without_a_causal_lm_class_loads_its_text_model(monkeyp
 
 
 def test_reloaded_trainable_token_deltas_keep_the_added_rows(monkeypatch, tmp_path):
-    """Added tokens trained as trainable_token_indices deltas, saved without the full table: the reload grows the
-    table to the highest trained index, as the tokenizer-size resize did before."""
+    """The reload grows the table to the highest trained index."""
     import transformers
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.cpu.loader import FastCPUModel, _adapter_vocab_rows
@@ -245,3 +231,185 @@ def test_reloaded_trainable_token_deltas_keep_the_added_rows(monkeypatch, tmp_pa
     with torch.no_grad():
         # The added lm_head rows were never saved (random on both sides); the base rows must match exactly.
         assert torch.allclose(model(input_ids = ids).logits[..., :64], expected, atol = 1e-5)
+
+
+def _tiny_aya_vision(path, layout, tied):
+    from safetensors.torch import load_file, save_file
+    from transformers import AyaVisionConfig, AyaVisionForConditionalGeneration
+    text = dict(model_type = "cohere2", vocab_size = 128, hidden_size = 64, intermediate_size = 128,
+                num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16,
+                logit_scale = 1.0, tie_word_embeddings = tied, layer_types = ["sliding_attention", "full_attention"], sliding_window = 8)
+    vision = dict(model_type = "siglip_vision_model", hidden_size = 32, intermediate_size = 64,
+                  num_hidden_layers = 1, num_attention_heads = 2, image_size = 32, patch_size = 8)
+    torch.manual_seed(0)
+    model = AyaVisionForConditionalGeneration(AyaVisionConfig(text_config = text, vision_config = vision,
+                                                               tie_word_embeddings = tied))
+    with torch.no_grad():
+        for p in model.parameters():
+            p.normal_(0, 0.2)
+    assert (model.get_output_embeddings().weight is model.get_input_embeddings().weight) == tied
+    model.save_pretrained(path)
+    state = load_file(path / "model.safetensors")
+    legacy = {"language_model.model.": "language_model.", "language_model.lm_head.": "lm_head.",
+              "vision_tower.": "vision_tower.", "multi_modal_projector.": "multi_modal_projector."}
+    renamed = {}
+    for key, value in state.items():
+        key = key.removeprefix("model.")
+        if key.startswith(("lm_head.", "language_model.lm_head.")):
+            key = "language_model.lm_head." + key.split("lm_head.", 1)[1]
+        elif key.startswith("language_model.") and not key.startswith("language_model.model."):
+            key = "language_model.model." + key.removeprefix("language_model.")
+        if layout == "v5":
+            for old, new in legacy.items():
+                if key.startswith(old):
+                    key = ("lm_head." if new == "lm_head." else "model." + new) + key[len(old):]
+                    break
+        renamed[key] = value.contiguous()
+    save_file(renamed, path / "model.safetensors", metadata = {"format": "pt"})
+    return model
+
+
+@pytest.mark.parametrize("name", ["SmolVLM", "Idefics3", "Idefics2"])
+def test_text_model_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, name):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    text = dict(
+        model_type = "mistral" if name == "Idefics2" else "llama", vocab_size = 128, hidden_size = 32,
+        intermediate_size = 48, num_hidden_layers = 2, num_attention_heads = 4, num_key_value_heads = 2, pad_token_id = 0,
+    )
+    vision = dict(
+        hidden_size = 32, intermediate_size = 48, num_hidden_layers = 1, num_attention_heads = 2, image_size = 28,
+        patch_size = 14,
+    )
+    config = getattr(transformers, name + "Config")(
+        text_config = text, vision_config = vision, image_token_id = 100, tie_word_embeddings = False
+    )
+    torch.manual_seed(0)
+    full = getattr(transformers, name + "ForConditionalGeneration")(config).float().eval()
+    full.save_pretrained(tmp_path / "full")
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(128))
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path / "full"), load_in_4bit = False, dtype = torch.float32)
+    assert type(model).__name__ == ("MistralForCausalLM" if name == "Idefics2" else "LlamaForCausalLM")
+    ids = torch.tensor([[1, 5, 9, 13, 17, 21]])
+    with torch.no_grad():
+        torch.testing.assert_close(model.eval()(input_ids = ids).logits, full(input_ids = ids).logits, rtol = 0, atol = 1e-4)
+    model.save_pretrained(tmp_path / "text")
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "text", dtype = torch.float32)
+    for key, value in reloaded.state_dict().items():
+        assert torch.equal(value, model.state_dict()[key]), key
+
+
+@pytest.mark.parametrize("tied", [True, False], ids = ["tied", "untied"])
+@pytest.mark.parametrize("layout", ["legacy", "v5"])
+def test_llava_style_checkpoint_loads_its_text_weights(monkeypatch, tmp_path, layout, tied):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    pytest.importorskip("transformers.models.aya_vision")
+    full = _tiny_aya_vision(tmp_path / "aya", layout, tied)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(128))
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path / "aya"), load_in_4bit = False, dtype = torch.float32)
+    assert type(model).__name__ == "Cohere2ForCausalLM"
+    text = full.get_decoder() if hasattr(full, "get_decoder") else full.model.language_model
+    expected = {"model." + k: v for k, v in text.state_dict().items()}
+    got = model.state_dict()
+    assert set(expected) <= set(got)
+    for name, value in expected.items():
+        assert torch.equal(got[name], value), name
+    assert torch.equal(model.get_output_embeddings().weight, full.get_output_embeddings().weight)
+    assert (model.get_output_embeddings().weight is model.get_input_embeddings().weight) == tied
+    ids = torch.tensor([[1, 5, 9, 13, 17, 21]])
+    with torch.no_grad():
+        ours = model(input_ids = ids).logits
+        reference = full.eval()(input_ids = ids).logits
+    torch.testing.assert_close(ours, reference, rtol = 0, atol = 1e-4, msg = lambda m: f"text logits: {m}")
+    model.save_pretrained(tmp_path / "text")
+    reloaded = transformers.AutoModelForCausalLM.from_pretrained(tmp_path / "text", dtype = torch.float32)
+    for name, value in reloaded.state_dict().items():
+        assert torch.equal(value, got[name]), name
+
+
+def _small_llama(path, tied = False):
+    from safetensors.torch import load_file
+    from transformers import LlamaConfig, LlamaForCausalLM
+    config = LlamaConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 48, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 2, tie_word_embeddings = tied,
+    )
+    LlamaForCausalLM(config).save_pretrained(path)
+    return load_file(path / "model.safetensors")
+
+
+@pytest.mark.parametrize("case", ["renamed", "one_tensor"])
+def test_missing_base_weights_stop_the_load(monkeypatch, tmp_path, case):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    from safetensors.torch import save_file
+    state = _small_llama(tmp_path)
+    if case == "renamed":
+        state = {key.replace("model.", "model.other_name.", 1): value for key, value in state.items()}
+    else:
+        del state["model.layers.1.mlp.up_proj.weight"]
+    save_file(state, tmp_path / "model.safetensors", metadata = {"format": "pt"})
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
+    with pytest.raises(ValueError, match = "was not loaded"):
+        FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32)
+
+
+@pytest.mark.parametrize("case", ["tied", "no_head", "reward_head"])
+def test_a_tied_or_new_head_still_loads(monkeypatch, tmp_path, case):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    from safetensors.torch import save_file
+    state = _small_llama(tmp_path, tied = case == "tied")
+    state.pop("lm_head.weight", None)
+    save_file(state, tmp_path / "model.safetensors", metadata = {"format": "pt"})
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
+    kwargs = dict(num_labels = 1) if case == "reward_head" else {}
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32, **kwargs)
+    assert torch.equal(model.model.layers[1].mlp.up_proj.weight, state["model.layers.1.mlp.up_proj.weight"])
+
+
+def test_a_classifier_on_a_masked_lm_checkpoint_gets_a_new_pooler(monkeypatch, tmp_path):
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    config = transformers.BertConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 48, num_hidden_layers = 1, num_attention_heads = 4,
+    )
+    saved = transformers.BertForMaskedLM(config)
+    saved.save_pretrained(tmp_path)
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
+    model, _ = FastCPUModel.from_pretrained(str(tmp_path), load_in_4bit = False, dtype = torch.float32, num_labels = 2)
+    assert model.bert.pooler is not None
+    assert torch.equal(model.bert.embeddings.word_embeddings.weight, saved.bert.embeddings.word_embeddings.weight)
+
+
+def test_remote_code_with_its_own_from_pretrained_still_loads(monkeypatch, tmp_path, own_remote_code_cache):
+    import json
+    import transformers
+    from unsloth_zoo.cpu.loader import FastCPUModel
+    path = tmp_path / "wrapped_llama"
+    _small_llama(path)
+    (path / "modeling_wrapped.py").write_text(
+        "from transformers import LlamaConfig, LlamaForCausalLM\n"
+        "class WrappedConfig(LlamaConfig):\n"
+        "    model_type = 'wrapped_llama'\n"
+        "class WrappedForCausalLM(LlamaForCausalLM):\n"
+        "    config_class = WrappedConfig\n"
+        "    @classmethod\n"
+        "    def from_pretrained(cls, name, *args, **kwargs):\n"
+        "        model = super().from_pretrained(name, *args, **kwargs)\n"
+        "        model.wrapped = True\n"
+        "        return model\n"
+    )
+    config = json.loads((path / "config.json").read_text())
+    config.update(
+        model_type = "wrapped_llama", architectures = ["WrappedForCausalLM"],
+        auto_map = {"AutoConfig": "modeling_wrapped.WrappedConfig",
+                    "AutoModelForCausalLM": "modeling_wrapped.WrappedForCausalLM"},
+    )
+    (path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _StubTokenizer(64))
+    model, _ = FastCPUModel.from_pretrained(
+        str(path), load_in_4bit = False, dtype = torch.float32, trust_remote_code = True
+    )
+    assert model.wrapped

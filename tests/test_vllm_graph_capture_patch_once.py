@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """patch_vllm() runs on every fast_inference load: its wrappers must not nest per load."""
 
@@ -75,7 +62,6 @@ def test_repeated_patch_wraps_capture_once(monkeypatch, version):
         assert result in ("captured", "captured_v0")
         assert captures and captures[0] is not gc.collect
         assert gc.collect.__name__ == "collect"
-        # Main ran this once per patch_vllm() call: 4 here.
         assert len(collects) == 1
 
 
@@ -111,11 +97,18 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
     AsyncLLMEngine = type("AsyncLLMEngine", (_Engine,), {"vllm_config": engine_config})
     MemAllocator = type("CuMemAllocator", (), {})
     def stub(*args, **kwargs): return None
-    monkeypatch.setitem(sys.modules, "vllm.device_allocator", types.ModuleType("vllm.device_allocator"))
-    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", types.SimpleNamespace(
+    # Stub the whole package chain, or the import fails with "No module named 'vllm'" without vLLM.
+    vllm_pkg = types.ModuleType("vllm")
+    allocator_pkg = types.ModuleType("vllm.device_allocator")
+    cumem = types.ModuleType("vllm.device_allocator.cumem")
+    cumem.__dict__.update(
         CuMemAllocator = MemAllocator, AllocationData = object,
         unmap_and_release = stub, create_and_map = stub, libcudart = None,
-    ))
+    )
+    vllm_pkg.device_allocator, allocator_pkg.cumem = allocator_pkg, cumem
+    monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator", allocator_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.device_allocator.cumem", cumem)
     monkeypatch.setitem(sys.modules, "vllm.utils", types.SimpleNamespace(is_pin_memory_available = stub))
     monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", "cuda")
     monkeypatch.setattr(

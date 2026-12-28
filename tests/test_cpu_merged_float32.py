@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""CPU save_pretrained_merged(save_method = "merged_16bit", dtype = torch.float32) writes float32 weights with the
-merged LoRA delta unrounded, as the GPU export documents; without dtype the export stays 16-bit."""
 
 import copy
 import glob
@@ -109,8 +93,7 @@ def test_bf16_adapters_merge_in_float32(tmp_path, monkeypatch, stream):
 @pytest.mark.parametrize("host_bf16", [True, False], ids = ["bf16_host", "no_bf16_host"])
 @pytest.mark.parametrize("stream", [True, False])
 def test_default_merged_16bit_stays_16bit(tmp_path, monkeypatch, stream, host_bf16):
-    # Only dtype = torch.float32 widens the export. The 16-bit dtype follows the host (_merged_16bit_dtype): float16
-    # on a CPU without native bf16 (GitHub's AMD runners), so pin the host instead of reading the runner's.
+    # The 16-bit export dtype follows the host (float16 without native bf16), so pin the host.
     from unsloth_zoo.cpu import loader
     monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if stream else "0")
     monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: host_bf16)
@@ -132,3 +115,32 @@ def test_full_finetune_bf16_widens_to_float32(tmp_path):
     assert all(v.dtype == torch.float32 for v in floats.values())
     assert all(torch.equal(v, reference[k]) for k, v in floats.items())
     assert next(model.parameters()).dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("path", ["stream", "copy", "push"])
+def test_mixed_dtype_full_model_widens_every_tensor(tmp_path, monkeypatch, path):
+    # Bf16StoredLinear projections stay bf16 while model.dtype (first parameter) reads float32.
+    from unsloth_zoo.cpu import loader
+    from unsloth_zoo.cpu.ops import store_frozen_linears_in_bf16
+    monkeypatch.setenv("UNSLOTH_CPU_STREAM_MERGE", "1" if path == "stream" else "0")
+    model = _model(torch.bfloat16, lora = False)
+    stored = store_frozen_linears_in_bf16(model)
+    live = {n: p.dtype for n, p in model.named_parameters()}
+    assert stored > 0 and model.dtype == torch.float32 and torch.bfloat16 in live.values(), (stored, model.dtype)
+    reference = _reference(model)
+    if path == "push":
+        merged, _ = loader._merged_copy(model, "merged_float32")
+        floats = {k: v for k, v in merged.state_dict().items() if v.is_floating_point()}
+        assert merged is not model, "the float32 export must be a copy, not the live mixed-dtype model"
+    else:
+        loader.save_pretrained_merged(model, str(tmp_path / path), save_method = "merged_16bit",
+                                      dtype = torch.float32, safe_serialization = True)
+        tensors, config = _read(tmp_path / path)
+        floats = {k: v for k, v in tensors.items() if v.is_floating_point()}
+        assert config.get("dtype", config.get("torch_dtype")) == "float32"
+    narrow = sorted(k for k, v in floats.items() if v.dtype != torch.float32)
+    assert floats, path
+    assert not narrow, f"{path}: {len(narrow)} of {len(floats)} tensors not float32, e.g. {narrow[:3]}"
+    worst = max((v.float() - reference[k]).abs().max().item() for k, v in floats.items())
+    assert worst == 0, f"{path}: max abs diff {worst}"
+    assert {n: p.dtype for n, p in model.named_parameters()} == live, "the live model's dtypes changed"

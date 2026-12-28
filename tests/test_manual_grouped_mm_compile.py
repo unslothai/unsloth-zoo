@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Per-group grouped GEMM fallback under torch.compile: no-grad is one opaque op, grad keeps the guarded eager path."""
 
@@ -83,7 +70,10 @@ def test_autocast_dtype_matches_eager(x_dtype, w_dtype):
 
 @needs_op
 @pytest.mark.parametrize("backend", ["eager", "aot_eager"])
-def test_compiled_training_keeps_the_routing_guard_under_checkpoint_replay(backend):
+def test_compiled_training_keeps_the_routing_guard_under_checkpoint_replay(backend, monkeypatch):
+    # Pin the manual loop (it holds the guard); a working torch._grouped_mm would bypass it.
+    monkeypatch.setattr(M, "_check_torch_grouped_mm_supported", lambda *args, **kwargs: False)
+    monkeypatch.setattr(M, "_triton_grouped_mm_wanted", lambda *args, **kwargs: False)
     seen = {"n": 0}
 
     def region(x, w):

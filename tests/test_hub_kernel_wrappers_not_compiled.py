@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Hub-kernel wrapper functions must be emitted bare, not torch.compile'd."""
 
 import json
 import os
@@ -50,12 +35,15 @@ modeling = importlib.import_module(f"transformers.models.{MT}.modeling_{MT}")
 hub = [n for n in ("causal_conv1d_update", "causal_conv1d_fn", "mamba2_split_conv1d_scan_combined",
                    "mamba2_selective_state_update", "mamba2_chunk_scan",
                    "torch_chunk_gated_delta_rule", "torch_recurrent_gated_delta_rule") if hasattr(modeling, n)]
+# transformers 5.25+ with `kernels` installed: the wrapper is a Func module the compiler leaves as shipped.
+func_modules = [n for n in hub if isinstance(getattr(modeling, n), torch.nn.Module)]
 buf = io.StringIO()
 with contextlib.redirect_stdout(buf):
     unsloth_compile_transformers(model_type = MT, fast_lora_forwards = False, fullgraph = True,
                                  import_from_cache = False, disable = False, supports_sdpa = [None])
 generated = open(os.path.join("unsloth_compiled_cache", f"unsloth_compiled_module_{MT}.py"), encoding = "utf-8").read()
-print("@@@" + json.dumps({"generated": generated, "hub": hub, "log": buf.getvalue()[-6000:]}))
+print("@@@" + json.dumps({"generated": generated, "hub": hub, "func_modules": func_modules,
+                          "log": buf.getvalue()[-6000:]}))
 '''
 
 
@@ -88,7 +76,6 @@ def _compile(tmp_path, model_type):
 
 
 def _uses_hub_kernel_fallback(model_type):
-    """Whether this transformers wraps any of the model's functions in a hub-kernel fallback."""
     try:
         spec = importlib.util.find_spec(f"transformers.models.{model_type}.modeling_{model_type}")
     except ModuleNotFoundError:  # the model is newer than this transformers
@@ -108,6 +95,8 @@ def test_nemotron_h_hub_kernel_functions_are_not_compiled(tmp_path):
     checked = 0
     for name in hub:
         if f"\ndef {name}(" not in generated:
+            # A kernels Func module is not re-emitted, so it cannot be compiled.
+            checked += name in payload.get("func_modules", ())
             continue
         decs = _decorators_of(generated, name)
         assert any("use_kernel_func_from_hub_with_fallback" in d for d in decs), (name, decs)

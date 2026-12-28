@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import torch
-import torch.nn as nn
 import inspect
 from typing import Optional, Tuple
 from .common import TEMPORARY_PATCHES
@@ -32,23 +18,19 @@ def patch_PixtralAttention():
     except Exception as e:
         return raise_error("PixtralAttention", e)
 
-    def __init__(self, config):
-        super(transformers.models.pixtral.modeling_pixtral.PixtralAttention, self).__init__()
-        self.config = config
-        self.embed_dim = config.hidden_size
-        self.num_heads = config.num_attention_heads
-        self.head_dim = self.embed_dim // self.num_heads
+    target_cls = transformers.models.pixtral.modeling_pixtral.PixtralAttention
+    # Re-running the patch must wrap the stock __init__, not our previous wrapper.
+    _original_init = getattr(target_cls.__init__, "_unsloth_original_init", target_cls.__init__)
 
+    # With kernels installed the stock __init__ takes (*args, **kwargs); patch_function checks the signature.
+    def __init__(self, *args, **kwargs):
+        # Run the stock __init__: transformers 5.27's forward reads the _kernel_funcs it sets.
+        _original_init(self, *args, **kwargs)
         self.scale = self.head_dim**-0.5
         self.scaling = self.scale
         self.is_causal = False
-        self.dropout = config.attention_dropout
-
-        self.k_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.v_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.q_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
-        self.o_proj = nn.Linear(self.embed_dim, self.embed_dim, bias=False)
     pass
+    __init__._unsloth_original_init = _original_init
 
     def forward(
         self,
@@ -102,10 +84,7 @@ def patch_PixtralAttention():
         attn_output = self.o_proj(attn_output)
         return attn_output, None
 
-    # Wrap so check_args_kwargs accepts removed params (e.g. output_attentions in
-    # v5), but keep the original __signature__ so inspect.signature (used by
-    # transformers._validate_model_kwargs) still sees the real named parameters.
-    target_cls = transformers.models.pixtral.modeling_pixtral.PixtralAttention
+    # Accept params v5 removed, but keep the original __signature__ for transformers._validate_model_kwargs.
     _original_forward = target_cls.forward
     _original_forward_signature = inspect.signature(_original_forward)
     _full_forward = forward

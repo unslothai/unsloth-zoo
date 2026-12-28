@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """The fully masked label scan reads Arrow offsets and values and finds the same rows as the per-row scan."""
 
@@ -133,11 +120,7 @@ def _token_rows(n, seed):
 
 def _mask(dataset):
     trainer = types.SimpleNamespace(train_dataset = dataset, eval_dataset = None, args = types.SimpleNamespace(packing = False))
-    try:
-        train_on_responses_only(trainer, "<|user|>", "<|assistant|>", tokenizer = _StubTokenizer())
-    except ValueError as error:
-        # Torch-formatted ragged rows are refused on main too; the refusal must not change.
-        return str(error)
+    train_on_responses_only(trainer, "<|user|>", "<|assistant|>", tokenizer = _StubTokenizer())
     out = trainer.train_dataset.with_format(None)
     return out["input_ids"], out["labels"]
 
@@ -162,6 +145,5 @@ def test_masked_split_matches_the_row_by_row_scan(monkeypatch, fmt, capsys):
     slow = _mask(dataset)
     assert fast == slow
     assert fast_log == capsys.readouterr().out
-    if fmt == "torch" and isinstance(fast, str): return
     assert "Removed" in fast_log
     assert all(ASSISTANT_ID in row for row in fast[0])

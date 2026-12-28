@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import os
@@ -88,10 +75,7 @@ def _make_qwen_moe_experts_forward(module_name: Optional[str] = None):
 
 
 def _make_qwen_moe_sparse_moe_block_forward(use_shared_expert: bool, module_name: Optional[str] = None):
-    # On B200/torch 2.13.0: fullgraph=True fails on stale global; fullgraph=False leaves 8
-    # torch._C.Generator breaks, not the routing counter. PR 608 measured 1.03-1.04x end to end and
-    # capture clashes with grad checkpointing; do not remove without end-to-end data. Decode traces
-    # it; training disables it.
+    # Do not compile for training: fullgraph=True fails and capture clashes with gradient checkpointing.
     @torch_compiler_disable_unless_decode(recursive = True)
     def sparse_moe_block_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         use_shared_expert = hasattr(self, "shared_expert") and hasattr(self, "shared_expert_gate")
@@ -174,7 +158,7 @@ def _patch_causal_lm_forward_for_hidden_states(
         if past_key_values is None:
             past_key_values = _cache
         RETURN_HIDDEN_STATES = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
-
+        # From transformers 5.27 an explicit None overrides config.output_router_logits and drops the aux loss.
         if not RETURN_HIDDEN_STATES:
             return _original_causal_lm_forward(
                 self,
@@ -185,7 +169,7 @@ def _patch_causal_lm_forward_for_hidden_states(
                 inputs_embeds=inputs_embeds,
                 labels=labels,
                 use_cache=use_cache,
-                output_router_logits=output_router_logits,
+                **({} if output_router_logits is None else {"output_router_logits": output_router_logits}),
                 cache_position=cache_position,
                 logits_to_keep=logits_to_keep,
                 **kwargs,
@@ -198,7 +182,7 @@ def _patch_causal_lm_forward_for_hidden_states(
             **{_cache_kwarg: past_key_values},
             inputs_embeds=inputs_embeds,
             use_cache=use_cache,
-            output_router_logits=output_router_logits,
+            **({} if output_router_logits is None else {"output_router_logits": output_router_logits}),
             cache_position=cache_position,
             **kwargs,
         )
@@ -226,7 +210,7 @@ def _patch_causal_lm_forward_for_hidden_states(
     _patched_causal_lm_forward.__wrapped__ = _original_causal_lm_forward
     _patched_causal_lm_forward._unsloth_hidden_states_wrapper = True
     causal_lm_cls.forward = _patched_causal_lm_forward
-    # unsloth's GRPO reads this marker and skips its output_hidden_states fallback, which keeps every layer's hidden states.
+    # unsloth's GRPO reads this marker to skip its memory-heavy output_hidden_states fallback.
     causal_lm_cls.__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__ = True
     if UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: Patched {model_label}.forward for GRPO hidden states.")
@@ -234,14 +218,8 @@ def _patch_causal_lm_forward_for_hidden_states(
 
 def patch_qwen3_moe():
     # https://github.com/huggingface/transformers/blob/v4.57.3/src/transformers/models/qwen3_moe/modeling_qwen3_moe.py#L213
-    # Transformers >= 5       uses self.gate_up_proj = nn.Parameter(...)
-    # whilst old transformers uses self.experts = nn.ModuleList(...)
 
-    # Patch ParamWrapper.forward for MoE separated LoRA.
-    # Ordering is load-bearing: this unconditional call installs the
-    # peft.get_peft_model wrapper during the import-time patch pass, before
-    # unsloth.models.llama/vision capture their get_peft_model alias. Do not
-    # gate it by model name or move it below the qwen3 import check.
+    # unsloth.models captures get_peft_model at import: call this unconditionally, before the qwen3 check.
     patch_param_wrapper_for_moe()
 
     try:
@@ -259,7 +237,6 @@ def patch_qwen3_moe():
 
     if old_transformers:
         def old_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            """ """
             batch_size, sequence_length, hidden_dim = hidden_states.shape
             hidden_states = hidden_states.view(-1, hidden_dim)
             # router_logits: (batch * sequence_length, n_experts)
@@ -267,33 +244,24 @@ def patch_qwen3_moe():
 
             routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
             routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
-            if self.norm_topk_prob:  # only diff with mixtral sparse moe block!
+            if self.norm_topk_prob:
                 routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
-            # we cast back to the input dtype
             routing_weights = routing_weights.to(hidden_states.dtype)
 
             final_hidden_states = torch.zeros(
                 (batch_size * sequence_length, hidden_dim), dtype=hidden_states.dtype, device=hidden_states.device
             )
 
-            # One hot encode the selected experts to create an expert mask
-            # this will be used to easily index which expert is going to be sollicitated
             expert_mask = torch.nn.functional.one_hot(selected_experts, num_classes=self.num_experts).permute(2, 1, 0)
 
-            # Loop over all available experts in the model and perform the computation on each expert
             expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
             for expert_idx in expert_hit:
                 expert_layer = self.experts[expert_idx]
                 idx, top_x = torch.where(expert_mask[expert_idx].squeeze(0))
 
-                # Index the correct hidden states and compute the expert hidden state for
-                # the current expert. We need to make sure to multiply the output hidden
-                # states by `routing_weights` on the corresponding tokens (top-1 and top-2)
                 current_state = hidden_states[None, top_x].reshape(-1, hidden_dim)
                 current_hidden_states = expert_layer(current_state) * routing_weights[top_x, idx, None]
 
-                # However `index_add_` only support torch tensors for indexing so we'll use
-                # the `top_x` tensor here.
                 final_hidden_states.index_add_(0, top_x, current_hidden_states.to(hidden_states.dtype))
             final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
             return final_hidden_states, router_logits
@@ -308,9 +276,8 @@ def patch_qwen3_moe():
             else:
                 routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float32)
                 routing_weights, selected_experts = torch.topk(routing_weights, self.top_k, dim=-1)
-                if self.norm_topk_prob:  # only diff with mixtral sparse moe block!
+                if self.norm_topk_prob:
                     routing_weights = routing_weights / routing_weights.sum(dim=-1, keepdim=True)
-            # we cast back to the input dtype
             routing_weights = routing_weights.to(hidden_states.dtype)
             router_scores = torch.zeros_like(router_logits, dtype = hidden_states.dtype).scatter_(1, selected_experts, routing_weights)
             return router_scores, selected_experts, router_logits
@@ -328,33 +295,30 @@ def patch_qwen3_moe():
 
             hidden_states = hidden_states.view(-1, hidden_dim)
             router_scores, selected_experts, router_logits = router_forward(self, hidden_states)
+            # The replay's compiled router can round a top-k tie the other way: take the first pass's experts.
+            try:
+                from unsloth_zoo.gradient_checkpointing import moe_checkpoint_routing
+            except ImportError:
+                moe_checkpoint_routing = None
+            if moe_checkpoint_routing is not None:
+                selected_experts, router_scores = moe_checkpoint_routing(self, selected_experts, router_scores)
             final_hidden_states = torch.zeros(
                 (batch_size * sequence_length, hidden_dim), dtype=torch.float32, device=hidden_states.device
             )
 
-            # one hot encode the selected experts to create an expert mask
-            # this will be used to easily index which expert is going to be sollicitated
-            # Loop over all available experts in the model and perform the computation on each expert
             for expert_idx in range(self.num_experts):
                 expert_layer = self.experts[expert_idx]
                 token_idx, _ = torch.where(selected_experts == expert_idx)
 
-                # Index the correct hidden states and compute the expert hidden state for
-                # the current expert. We need to make sure to multiply the output hidden
-                # states by `routing_weights` on the corresponding tokens (top-1 and top-2)
                 current_state = hidden_states[token_idx].reshape(-1, hidden_dim)
                 current_hidden_states = expert_layer(current_state) * router_scores[token_idx, expert_idx, None]
 
-                # However `index_add_` only support torch tensors for indexing so we'll use
-                # the `top_x` tensor here.
                 final_hidden_states.index_add_(0, token_idx, current_hidden_states.to(torch.float32))
 
             if is_3d:
                 final_hidden_states = final_hidden_states.reshape(batch_size, sequence_length, hidden_dim)
             return final_hidden_states.to(hidden_states.dtype), router_logits
     else:
-        # New transformers (5.0+) with stacked expert weights; uses Triton
-        # grouped GEMM kernels.
         _qwen3_lora_extractor = _make_qwen_moe_lora_extractor()
 
         transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeExperts._unsloth_lora_extractor_fn = staticmethod(_qwen3_lora_extractor)
@@ -365,16 +329,12 @@ def patch_qwen3_moe():
             module_name=__name__,
         )
 
-    # Old transformers: patch Qwen3MoeSparseMoeBlock.
-    # New transformers: patch Qwen3MoeExperts (which has the expert loop).
     if old_transformers:
         patch_function(transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeSparseMoeBlock, "forward", forward)
     else:
         patch_function(transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeExperts, "forward", forward)
         patch_function(transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeSparseMoeBlock, "forward", sparse_moe_block_forward)
 
-    # Patch Qwen3MoeForCausalLM.forward for GRPO: return hidden_states instead
-    # of logits when UNSLOTH_RETURN_HIDDEN_STATES=1.
     try:
         from transformers.models.qwen3_moe.modeling_qwen3_moe import (
             Qwen3MoeForCausalLM,
@@ -398,7 +358,7 @@ TEMPORARY_PATCHES.append(patch_qwen3_moe)
 
 
 def patch_moe_backend_selection():
-    # Imports select nothing (moe_utils._select_moe_backend_eagerly): probe here, at model load, before a trace.
+    # Imports select no MoE backend: probe here, at model load, before a trace.
     warm_moe_backend_selection()
 pass
 TEMPORARY_PATCHES.append(patch_moe_backend_selection)

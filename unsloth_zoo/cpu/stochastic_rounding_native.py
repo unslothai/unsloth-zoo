@@ -1,31 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Native single-pass step for stochastic_rounding.py, built at first use where a C++ compiler exists.
-
-The eager step makes about five passes over every weight chunk around torch's fused AdamW (zero, copy, add, add
-noise, and, copy back). This step runs the same chunks in one C++ call per parameter group: worker threads each
-take a cache-sized slice, call torch's own fused AdamW kernel on it (so moments and the update are torch's, bit for
-bit) and then form weight * (1 - lr * wd) + update, add the same table noise (computed in registers rather than read)
-and truncate in a single pass. The result is bit-identical to the eager step.
-
-Never needed: a missing or failing compiler, or UNSLOTH_CPU_SR_NATIVE=0 keep the eager step. On Windows the compiler
-is MSVC (cl.exe on PATH, else the newest Visual Studio with the C++ tools, found by vswhere); without one the eager
-step stays, silently. The build is cached under TORCH_EXTENSIONS_DIR, never from a folder another account can write.
-"""
+"""Native single-pass step, bit-identical to the eager step in stochastic_rounding.py, which is the fallback."""
 
 __all__ = ["native_sr_step", "native_sr_available", "native_adamw4bit_step"]
 
@@ -529,8 +505,6 @@ def _msvc_arch():
 
 @functools.cache
 def _msvc_env():
-    """The environment cl.exe runs in: this one when cl is on PATH, else that of vcvarsall from the newest Visual
-    Studio with the C++ tools for this machine (found by vswhere). None when there is no MSVC."""
     import shutil
     if shutil.which("cl"):
         return dict(os.environ)
@@ -541,21 +515,21 @@ def _msvc_env():
         return None
     tools = "Microsoft.VisualStudio.Component.VC.Tools." + ("ARM64" if arm else "x86.x64")
     found = subprocess.run([vswhere, "-latest", "-products", "*", "-requires", tools, "-property",
-                            "installationPath"], capture_output = True, text = True, timeout = 60).stdout.strip()
+                            "installationPath", "-utf8"], capture_output = True, encoding = "utf-8", errors = "replace",
+                           timeout = 60).stdout.strip()
     vcvars = os.path.join(found.splitlines()[0], "VC", "Auxiliary", "Build", "vcvarsall.bat") if found else ""
     if not os.path.isfile(vcvars):
         return None
-    # VSCMD_SKIP_SENDTELEMETRY: see loader._load_msvc_environment.
-    run = subprocess.run(f'cmd /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
-                         text = True, errors = "replace", timeout = 300,
+    # cmd /u pipes `set` as UTF-16; /d stops an AutoRun command from misaligning that stream.
+    run = subprocess.run(f'cmd /d /u /s /c ""{vcvars}" {"arm64" if arm else "x64"} >nul && set"', capture_output = True,
+                         encoding = "utf-16-le", errors = "replace", timeout = 300,
                          env = {**os.environ, "VSCMD_SKIP_SENDTELEMETRY": "1"})
     env = dict(line.split("=", 1) for line in run.stdout.splitlines() if "=" in line and not line.startswith("="))
     return env if run.returncode == 0 and any(k.upper() == "PATH" for k in env) else None
 
 
 def _windows_commands():
-    """cl.exe command lines to try in order: /fp:precise keeps every float operation as written (the fused
-    multiply-add is the explicit std::fmaf), so the result is the eager step's bit for bit."""
+    """/fp:precise keeps float operations as written, so the result matches the eager step bit for bit."""
     from torch.utils import cpp_extension
     lib_dir = os.path.join(os.path.dirname(torch.__file__), "lib")
     flags = ["/nologo", "/O2", "/fp:precise", "/DNDEBUG", "/LD", *cpp_extension.COMMON_MSVC_FLAGS]
@@ -705,8 +679,7 @@ def _owned_regular_file(path):
         st = os.lstat(path)
     except OSError:
         return False
-    # Folder is ours and 0700, so file mode bits don't matter (umask 002 builds stay reused). Windows has no uid:
-    # the folder sits in this account's profile.
+    # Mode bits are not checked as the folder is ours and 0700; Windows has no uid.
     if not stat.S_ISREG(st.st_mode) or (os.name != "nt" and st.st_uid != os.geteuid()):
         try:
             os.unlink(path)
@@ -759,8 +732,7 @@ def _compiler_disable(fn):
 @_compiler_disable  # a graph break under torch.compile: the op works on raw CPU memory, never on fake tensors
 def native_sr_step(weights, grads, exp_avgs, exp_avg_sqs, max_exp_avg_sqs, steps, indices, group, grad_scale,
                    seed, chunk, period, slice_size):
-    """One stochastically rounded AdamW step over a parameter group's tracked weights. Returns False (nothing done)
-    when the native op is unavailable."""
+    """Returns False, with nothing done, when the native op is unavailable."""
     op = _load() if _enabled() else None
     if op is None:
         return False
@@ -779,10 +751,7 @@ def _adamw4bit_enabled():
 @_compiler_disable
 def native_adamw4bit_step(weight, grad, state, table, beta1, beta2, eps, wd_factor, step_size, inv_sqrt_bc2,
                           seed, columns):
-    """One AdamW4bit step (unsloth/optimizers/adamw_4bit.py, optim = "adamw_4bit_unsloth") of a contiguous CPU
-    float32 / bfloat16 weight in one fused pass, in place on the weight and its 4-bit state. `columns` is the
-    weight's last dim when the state keeps a column normalizer (v_col), else 0. Returns False (nothing done) when
-    the native op is unavailable or does not apply; UNSLOTH_CPU_ADAMW4BIT_NATIVE=0 keeps the torch path."""
+    """`columns` is the weight's last dim when the state has v_col, else 0; False means nothing was done."""
     if not _adamw4bit_enabled():
         return False
     if weight.device.type != "cpu" or weight.dtype not in (torch.float32, torch.bfloat16) or grad.dtype != weight.dtype:

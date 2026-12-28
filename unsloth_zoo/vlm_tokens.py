@@ -1,27 +1,10 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Lesser General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU General Public License for more details.
-#
-# You should have received a copy of the GNU Lesser General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Single source of truth for VLM placeholder tokens.
+"""Shared by CUDA and MLX: import neither torch nor mlx here."""
 
-These are the image/video/audio special tokens that stand in for media content
-and must never contribute to the language-modeling loss. Both backends consume
-these lists so they cannot drift apart: the CUDA collator via
-``unsloth_zoo.vision_utils`` and the MLX trainer via ``unsloth_zoo.mlx.utils``.
-Keep this module import-light (no torch / mlx) so either backend can import it.
-"""
+import sys
+from collections.abc import Mapping
 
 __all__ = [
     "IMAGE_TOKENS",
@@ -30,39 +13,39 @@ __all__ = [
 ]
 
 IMAGE_TOKENS = [
-    "<|image|>",          # Llama 3.2 Vision, Phi 3.5, Gemma 4
-    "<|vision_start|>",   # Qwen
-    "<|vision_end|>",     # Qwen
-    "<|vision_pad|>",     # Qwen
-    "<|image_pad|>",      # Qwen
-    "<|video_pad|>",      # Qwen
-    "<image>",            # PaliGemma, Llava, InternVL
-    "</image>",           # InternVL
-    "[IMG]",              # Mistral
-    "[IMG_BREAK]",        # Mistral
-    "[IMG_END]",          # Mistral
-    "<image_soft_token>", # Gemma 3 / 3n
-    "<start_of_image>",   # Gemma 3 / 3n
-    "<end_of_image>",     # Gemma 3 / 3n
-    "<|image>",           # Gemma 4 (begin image; <|image|> already listed above)
-    "<image|>",           # Gemma 4 (end image)
-    "<|video|>",          # Gemma 4
-    "<|START_OF_IMG|>",   # Cohere
-    "<|END_OF_IMG|>",     # Cohere
-    "<|IMG_LINE_BREAK|>", # Cohere
-    "<|IMG_PATCH|>",      # Cohere
-    "<img>",              # InternVL / Nemotron Nano Omni (begin image)
-    "</img>",             # InternVL / Nemotron Nano Omni (end image)
-    "<IMG_CONTEXT>",      # InternVL (repeated image-context token expanded between <img>...</img>)
-    "<video>",            # Nemotron Nano Omni
-    "<|IMAGE|>",          # Qwen2.5-Omni
-    "<|VIDEO|>",          # Qwen2.5-Omni
-    "<|vision_bos|>",     # Qwen2.5-Omni (begin vision)
-    "<|vision_eos|>",     # Qwen2.5-Omni (end vision)
-    "<|media_begin|>",    # Kimi K2.5 / K2.7 (begin media)
-    "<|media_content|>",  # Kimi K2.5 / K2.7
-    "<|media_pad|>",      # Kimi K2.5 / K2.7 (one per image, expanded by the model)
-    "<|media_end|>",      # Kimi K2.5 / K2.7 (end media)
+    "<|image|>",
+    "<|vision_start|>",
+    "<|vision_end|>",
+    "<|vision_pad|>",
+    "<|image_pad|>",
+    "<|video_pad|>",
+    "<image>",
+    "</image>",
+    "[IMG]",
+    "[IMG_BREAK]",
+    "[IMG_END]",
+    "<image_soft_token>",
+    "<start_of_image>",
+    "<end_of_image>",
+    "<|image>",
+    "<image|>",
+    "<|video|>",
+    "<|START_OF_IMG|>",
+    "<|END_OF_IMG|>",
+    "<|IMG_LINE_BREAK|>",
+    "<|IMG_PATCH|>",
+    "<img>",
+    "</img>",
+    "<IMG_CONTEXT>",
+    "<video>",
+    "<|IMAGE|>",
+    "<|VIDEO|>",
+    "<|vision_bos|>",
+    "<|vision_eos|>",
+    "<|media_begin|>",
+    "<|media_content|>",
+    "<|media_pad|>",
+    "<|media_end|>",
     "<im_start>",
     "<im_end>",
     "<im_patch>",
@@ -74,19 +57,79 @@ IMAGE_TOKENS = [
 ]
 
 AUDIO_TOKENS = [
-    "<|audio|>",          # Gemma 4
-    "<|audio>",           # Gemma 4 (begin audio)
-    "<audio|>",           # Gemma 4 (end audio)
-    "<audio_soft_token>", # Gemma 3n
-    "<start_of_audio>",   # Gemma 3n (begin audio)
-    "<end_of_audio>",     # Gemma 3n (end audio)
+    "<|audio|>",
+    "<|audio>",
+    "<audio|>",
+    "<audio_soft_token>",
+    "<start_of_audio>",
+    "<end_of_audio>",
     "<so_embedding>",     # Nemotron Nano Omni (sound)
-    "<so_start>",         # Nemotron Nano Omni (begin sound)
-    "<so_end>",           # Nemotron Nano Omni (end sound)
-    "<|AUDIO|>",          # Qwen2.5-Omni
-    "<|audio_bos|>",      # Qwen2.5-Omni (begin audio)
-    "<|audio_eos|>",      # Qwen2.5-Omni (end audio)
+    "<so_start>",
+    "<so_end>",
+    "<|AUDIO|>",
+    "<|audio_bos|>",
+    "<|audio_eos|>",
 ]
 
-# Combined list for callers that mask every media placeholder at once.
 VLM_PLACEHOLDER_TOKENS = IMAGE_TOKENS + AUDIO_TOKENS
+
+# Token count is fixed for these models, so a 512 pixel limit would only blur.
+_FIXED_BUDGET_MODEL_TYPES = (
+    "gemma3", "gemma3n", "gemma4", "gemma4_unified", "paligemma", "idefics3", "smolvlm", "mllama",
+    "llava", "vipllava",
+)
+
+
+def _processor_image_size(image_processor, width, height):
+    if not getattr(image_processor, "do_resize", False): return None
+    module = sys.modules.get(type(image_processor).__module__)
+    preserving = getattr(module, "get_aspect_ratio_preserving_size", None)
+    tokens = getattr(image_processor, "max_soft_tokens", None)
+    if preserving is not None and tokens:
+        pooling = image_processor.pooling_kernel_size
+        try:
+            height, width = preserving(height, width, image_processor.patch_size, tokens * pooling ** 2, pooling)
+        except ValueError:
+            return None
+        return width, height
+    size = getattr(image_processor, "size", None)
+    size_of = size.get if isinstance(size, Mapping) else lambda k: getattr(size, k, None)
+    longest = size_of("longest_edge")
+    if longest and getattr(image_processor, "max_image_size", None):
+        # Matches Idefics3 / SmolVLM, which round the short side up to even.
+        aspect = width / height
+        side = int(longest / aspect if width >= height else longest * aspect)
+        side = max(1, side + side % 2)
+        return (longest, side) if width >= height else (side, longest)
+    canvas = getattr(module, "get_optimal_tiled_canvas", None)
+    if canvas is not None:  # Mllama: `size` is one tile, not the output size
+        tiles, tile = image_processor.max_image_tiles, size_of("height")
+        grid = tuple(canvas(height, width, tiles, tile))
+        height, width = module.get_image_size_fit_to_canvas(height, width, *grid, tile)
+        # 1600x801 gets 4 tiles, but only 2 once it is 1120x560: such an image stays whole.
+        return (int(width), int(height)) if tuple(canvas(height, width, tiles, tile)) == grid else None
+    # Padding (LLaVA) and whole patches (Pixtral) keep the aspect ratio, so `size` is not the output size.
+    if getattr(image_processor, "do_pad", False) or getattr(image_processor, "patch_size", None): return None
+    shortest = size_of("shortest_edge")
+    if shortest and getattr(image_processor, "do_center_crop", False):
+        long_side = int(shortest * max(width, height) / min(width, height))
+        return (long_side, shortest) if width >= height else (shortest, long_side)
+    height, width = size_of("height"), size_of("width")
+    if height and width and not getattr(image_processor, "do_pan_and_scan", False):
+        return int(width), int(height)
+    return None
+
+
+def _shrink_to_processor_size(image_processor, img):
+    from .pillow_gray16 import scales_gray16  # not at the top: this file is also loaded by its path
+    w, h = img.size
+    target = _processor_image_size(image_processor, w, h)
+    if target is None or target[0] * target[1] >= w * h: return img
+    if _processor_image_size(image_processor, *target) != target:
+        # Gemma 4 would stretch 1008x576 again to 1056x576; keep the aspect ratio at 2x the target.
+        scale = 2 * max(target[0] / w, target[1] / h)
+        smaller = (round(w * scale), round(h * scale))
+        if scale >= 1 or _processor_image_size(image_processor, *smaller) != target: return img
+        target = smaller
+    if img.mode in ("1", "P") or scales_gray16(img): img = img.convert("RGB")  # PIL resizes 1 and P with NEAREST, and 16 bits must be scaled first
+    return img.resize(target, getattr(image_processor, "resample", None))

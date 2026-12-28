@@ -1,4 +1,4 @@
-"""Regression tests: PEFT's bias choice must survive prepare_model_for_training; CPU-only tiny Llama."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import os
 import pytest
 import torch
@@ -47,7 +47,6 @@ def _trainable_bias_count(model):
 
 
 def test_peft_bias_all_stays_trainable():
-    """bias='all': every bias PEFT enabled stays trainable after prepare."""
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
@@ -68,7 +67,6 @@ def test_peft_bias_all_stays_trainable():
 
 
 def test_peft_bias_none_stays_frozen():
-    """bias='none' (default): no biases trainable before or after -> unchanged."""
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
@@ -81,7 +79,6 @@ def test_peft_bias_none_stays_frozen():
 
 
 def test_peft_trainable_bias_keeps_module_dtype():
-    """A trainable bias keeps its Linear's bf16 dtype; fp32 would mismatch the matmul dtype."""
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
@@ -99,7 +96,6 @@ def test_peft_trainable_bias_keeps_module_dtype():
 
 
 def test_peft_bias_gradient_flows_after_backward():
-    """With bias='all' on CPU, trainable biases get a finite grad after backward; frozen weights get none."""
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
@@ -110,7 +106,7 @@ def test_peft_bias_gradient_flows_after_backward():
     )
 
     input_ids = torch.randint(0, 64, (1, 8))
-    # Compute loss from logits: labels= hits fused CUDA CE, which aborts on a CPU-only build.
+    # labels= would hit fused CUDA CE, which aborts on a CPU-only build.
     logits = model(input_ids=input_ids).logits.float()
     loss = torch.nn.functional.cross_entropy(
         logits.view(-1, logits.size(-1)), input_ids.view(-1))
@@ -128,10 +124,9 @@ def test_peft_bias_gradient_flows_after_backward():
 
 
 def test_non_peft_model_biases_stay_frozen():
-    """Non-PEFT biases start requires_grad=True but stay frozen on the LoRA path; only PEFT keeps bias."""
     from unsloth_zoo.training_utils import prepare_model_for_training
 
-    model = _tiny_llama()  # plain LlamaForCausalLM, no PEFT
+    model = _tiny_llama()
     assert any(p.requires_grad for n, p in model.named_parameters()
                if n.endswith(".bias")), "fresh nn.Linear biases default to trainable"
 
@@ -144,7 +139,6 @@ def test_non_peft_model_biases_stay_frozen():
 
 
 def test_modules_to_save_bias_not_preserved_on_bias_none():
-    """modules_to_save is trained as a whole, not via the PEFT bias branch."""
     pytest.importorskip("peft")
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.training_utils import prepare_model_for_training
@@ -174,10 +168,11 @@ def test_modules_to_save_bias_not_preserved_on_bias_none():
 
 @pytest.mark.parametrize("bias", ["all", "lora_only"])
 def test_peft_trainable_bias_float16_gets_float32_master(bias):
-    """float16: trainable biases get float32 masters so the GradScaler can unscale them."""
+    """float16 needs float32 bias masters so the GradScaler can unscale them."""
     pytest.importorskip("peft")
     from unsloth_zoo.training_utils import prepare_model_for_training
 
+    torch.manual_seed(0)
     model = _lora(_tiny_llama(dtype=torch.float16), bias=bias)
     trainable_before = _trainable_bias_count(model)
     assert trainable_before > 0
@@ -190,10 +185,11 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
     trainable = {n: p.dtype for n, p in params.items() if p.requires_grad}
     assert set(trainable.values()) == {torch.float32}, trainable
     base_w = next(n for n in params if n.endswith("q_proj.base_layer.weight"))
-    assert params[base_w].dtype == torch.float16  # frozen base stays float16
+    assert params[base_w].dtype == torch.float16
 
     opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=1e-2)
-    scaler = torch.amp.GradScaler("cpu")
+    # Small scale avoids a float16 overflow that would make GradScaler skip the step.
+    scaler = torch.amp.GradScaler("cpu", init_scale=2.0**8)
     input_ids = torch.randint(0, 64, (2, 8))
     with torch.autocast("cpu", dtype=torch.float16):
         logits = model(input_ids=input_ids).logits
@@ -204,7 +200,9 @@ def test_peft_trainable_bias_float16_gets_float32_master(bias):
               if n.endswith(".bias") and p.requires_grad}
     scaler.unscale_(opt)
     scaler.step(opt)
+    scale = scaler.get_scale()
     scaler.update()
+    assert scaler.get_scale() >= scale, "the scaled float16 backward overflowed, so GradScaler skipped the step"
     moved = [n for n, b in biases.items() if not torch.equal(b, params[n].detach())]
     assert moved, "no trainable bias was updated"
 
@@ -230,7 +228,6 @@ def _trainable_biases(model):
 
 @pytest.mark.parametrize("bias", ["all", "lora_only"])
 def test_float16_bias_master_runs_without_autocast(bias):
-    """eval / generate outside autocast: the float32 master is cast to float16 in forward."""
     pytest.importorskip("peft")
     model = _float16_bias_model(bias)
     masters = _trainable_biases(model)
@@ -248,7 +245,6 @@ def test_float16_bias_master_runs_without_autocast(bias):
 
 
 def test_float16_bias_master_trains_without_autocast():
-    """A no-autocast float16 step: the bias gradient lands on the float32 master, so the GradScaler unscales it."""
     pytest.importorskip("peft")
     model = _float16_bias_model("all")
     params = _trainable_biases(model)
@@ -267,7 +263,6 @@ def test_float16_bias_master_trains_without_autocast():
 
 
 def test_float16_bias_master_compiles():
-    """The cast hook traces in one graph and matches eager."""
     pytest.importorskip("peft")
     from torch._dynamo.testing import CompileCounter
 
@@ -288,7 +283,6 @@ def test_float16_bias_master_compiles():
 
 
 def test_float16_bias_master_merges_in_the_model_dtype(tmp_path):
-    """Merged exports write the trained bias in the float16 save dtype, and PEFT's merge still runs."""
     pytest.importorskip("peft")
     from safetensors import safe_open
     import _merge_e2e_helpers as H
@@ -322,7 +316,6 @@ def test_float16_bias_master_merges_in_the_model_dtype(tmp_path):
 @pytest.mark.parametrize("bias", ["all", "lora_only"])
 @pytest.mark.parametrize("target", [torch.float32, torch.bfloat16])
 def test_float16_bias_master_follows_a_later_model_cast(bias, target):
-    """model.float() / model.bfloat16() after prepare: the cast follows the current dtype."""
     pytest.importorskip("peft")
     model = _float16_bias_model(bias).to(target)
     with torch.no_grad():
@@ -332,7 +325,6 @@ def test_float16_bias_master_follows_a_later_model_cast(bias, target):
 
 @pytest.mark.parametrize("target", [torch.float32, torch.bfloat16])
 def test_float16_bias_master_merged_then_cast(target):
-    """The hooks survive merge_and_unload: a merged model cast to float32 / bfloat16 still runs a plain forward."""
     pytest.importorskip("peft")
     merged = _float16_bias_model("all").merge_and_unload().to(target)
     with torch.no_grad():
@@ -355,7 +347,7 @@ def test_float16_bias_master_runs_under_accelerate_cpu_offload():
 
 
 def _replicate_on_cpu(module):
-    """torch.nn.parallel.replicate without CUDA keeps the cast on replicas."""
+    """Mimics torch.nn.parallel.replicate without CUDA."""
     replica = module._replicate_for_data_parallel()
     replica._former_parameters = {}
     for key, child in module._modules.items():
@@ -371,7 +363,6 @@ def _replicate_on_cpu(module):
 
 
 def test_float16_bias_master_runs_on_data_parallel_replicas():
-    """DataParallel replicas hold the bias as a plain attribute and still see the cast."""
     pytest.importorskip("peft")
     model = _float16_bias_model("all")
     input_ids = torch.randint(0, 64, (1, 5))
@@ -385,8 +376,36 @@ def test_float16_bias_master_runs_on_data_parallel_replicas():
     assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in masters.values())
 
 
+def _hub_kernel_func_pickle():
+    """Hub-kernel function modules pickle by module global, since their local classes can't pickle."""
+    import importlib
+    import pickle
+    import sys
+    import types
+
+    where = {}
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith("transformers.models."):
+            continue
+        for attr, value in list(vars(module).items()):
+            if isinstance(value, torch.nn.Module) and "<locals>" in type(value).__qualname__:
+                where[id(value)] = (name, attr)
+
+    class Pickler(pickle.Pickler):
+        def reducer_override(self, obj):
+            if id(obj) in where:
+                name, attr = where[id(obj)]
+                return getattr, (importlib.import_module(name), attr)
+            if isinstance(obj, types.ModuleType) and obj.__name__ in {name for name, _ in where.values()}:
+                return importlib.import_module, (obj.__name__,)
+            return NotImplemented
+
+    module = types.ModuleType("pickle")
+    module.Pickler = Pickler
+    return module
+
+
 def test_float16_bias_master_keeps_state_dict_and_pickles():
-    """state_dict keys and dtypes unchanged; `.bias` outside forward is the float32 Parameter."""
     pytest.importorskip("peft")
     import copy
     import io
@@ -402,7 +421,7 @@ def test_float16_bias_master_keeps_state_dict_and_pickles():
     with torch.no_grad():
         expected = model(input_ids=input_ids).logits
     buffer = io.BytesIO()
-    torch.save(model, buffer)
+    torch.save(model, buffer, pickle_module=_hub_kernel_func_pickle())
     buffer.seek(0)
     for clone in (copy.deepcopy(model), torch.load(buffer, weights_only=False)):
         with torch.no_grad():
@@ -410,7 +429,6 @@ def test_float16_bias_master_keeps_state_dict_and_pickles():
 
 
 class _AttentionNet(torch.nn.Module):
-    """A LoRA target feeding nn.MultiheadAttention, which reads out_proj.bias functionally."""
 
     def __init__(self, add_bias_kv):
         super().__init__()
@@ -434,7 +452,7 @@ def test_float16_bias_master_multihead_attention(add_bias_kv):
 
     torch.manual_seed(0)
     model = get_peft_model(_AttentionNet(add_bias_kv).half(), LoraConfig(r=4, target_modules=["fc"], bias="all"))
-    # PEFT < 0.19 also marks in_proj_bias / bias_k / bias_v ("bias" in name); later only names ending ".bias".
+    # PEFT < 0.19 also marks in_proj_bias / bias_k / bias_v; later only names ending ".bias".
     peft_biases = {n for n, p in model.named_parameters() if p.requires_grad and "lora_" not in n}
     prepare_model_for_training(
         model, use_gradient_checkpointing=False, use_reentrant=False, full_finetuning=False,
@@ -492,7 +510,6 @@ def test_float16_bias_master_survives_unmerge_in_forward():
 
 
 def test_float16_bias_master_peft_multihead_attention():
-    """PEFT's lora.MultiheadAttention: the base attention still casts out_proj's bias."""
     pytest.importorskip("peft")
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.training_utils import prepare_model_for_training

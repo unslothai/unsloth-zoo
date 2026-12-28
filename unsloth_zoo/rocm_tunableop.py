@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Opt-in ROCm TunableOp tuning reused across sequence lengths (UNSLOTH_ROCM_TUNABLEOP=1, torch >= 2.15 wildcard
-fallback): step 1 is tuned, then its token-dimension rows get '*' twins. No-op off ROCm, before 2.15, or when any
-PYTORCH_TUNABLEOP_* variable is set."""
+"""Opt-in ROCm TunableOp (torch >= 2.15); no-op when any PYTORCH_TUNABLEOP_* variable is set."""
 
 import hashlib
 import os
@@ -38,7 +23,7 @@ __all__ = ["ENV", "enabled", "available", "wildcard_rows", "table_text", "instal
 
 ENV = "UNSLOTH_ROCM_TUNABLEOP"
 FILE_ENV = "UNSLOTH_ROCM_TUNABLEOP_FILE"
-# Per-candidate tuning budget: 15 ms tuned Qwen3-0.6B / 1.7B LoRA in 165 s / 431 s on gfx1151.
+# Per-candidate tuning budget.
 MAX_TUNING_MS = 15
 _GEMM_SIG = re.compile(r"^([nt]{2})_(\d+)_(\d+)_(\d+)_ld_(\d+)_(\d+)_(\d+)$")
 _API = ("enable", "tuning_enable", "wildcard_fallback_enable", "get_results", "get_validators", "read_file",
@@ -52,7 +37,6 @@ def enabled(environ = None):
 
 
 def available(torch_module):
-    """ROCm torch with the torch 2.15 wildcard fallback API."""
     try:
         if not is_rocm_torch(torch_module):
             return False
@@ -67,8 +51,7 @@ def _user_owns(environ):
 
 
 def wildcard_rows(results, tokens):
-    """Wildcard twins of tuned plain GEMM rows whose M, N or K equals the step's token count (exactly one of them, so a
-    model dimension that happens to equal the token count is never widened). Leading dims equal to it widen too."""
+    """Exactly one of M, N, K may equal the token count, so an equal model dimension is never widened."""
     tokens = str(int(tokens))
     have = {(str(r[0]), str(r[1])) for r in results}
     out = []
@@ -135,7 +118,7 @@ def _tokens(args, kwargs):
 
 
 def _partial(path):
-    # TunableOp appends rows while tuning: an interrupted run must not leave a table later runs load as finished.
+    # TunableOp appends rows while tuning: an interrupted run must not leave a table that looks finished.
     return f"{path}.partial"
 
 
@@ -159,23 +142,26 @@ def _finalize(tun, path, tokens):
 
 
 def _watch_backward(model, seen):
-    """False with a hook that flips seen["backward"] on the first gradient of the earliest trainable parameter (the
-    last computed in backward); True when there is none to watch, so the second training forward finalizes."""
+    """False while hooks await a gradient, True when nothing can be watched."""
     try:
-        param = next(p for p in model.parameters() if getattr(p, "requires_grad", False))
+        params = [p for p in model.parameters() if getattr(p, "requires_grad", False)]
     except Exception:
+        return True
+    if not params:
         return True
     hooks = []
 
     def on_grad(grad):
         seen["backward"] = True
-        hooks.pop().remove()
+        while hooks:
+            hooks.pop().remove()
 
-    try:
-        hooks.append(param.register_hook(on_grad))
-    except Exception:
-        return True
-    return False
+    for param in params:
+        try:
+            hooks.append(param.register_hook(on_grad))
+        except Exception:
+            pass
+    return not hooks
 
 
 def install_tunableop(torch_module, model, environ = None):
@@ -192,7 +178,7 @@ def install_tunableop(torch_module, model, environ = None):
     tun.set_filename(path, False)
     tun.enable(True)
     tun.tuning_enable(False)
-    # read_file is False when torch rejects the table (another hipBLASLt / rocBLAS / GPU arch): retune then.
+    # read_file is False when torch rejects the table (another hipBLASLt / rocBLAS / GPU arch): retune.
     if os.path.isfile(path) and tun.read_file(path):
         tun.wildcard_fallback_enable(True)
         TUNABLEOP_STATE.update(phase = "cached", path = path)
@@ -205,11 +191,11 @@ def install_tunableop(torch_module, model, environ = None):
     seen = {"calls": 0, "tokens": None}
 
     grad_enabled = getattr(torch_module, "is_grad_enabled", lambda: True)
-    # Several forwards can precede the first backward (chunked GRPO): finalize only once a backward has run.
+    # Several forwards can precede the first backward (chunked GRPO): finalize once a backward has run.
     seen["backward"] = _watch_backward(model, seen)
 
     def pre_hook(module, args, kwargs):
-        # Eval / generation / warm-up forwards run no backward: only gradient-enabled forwards count as steps.
+        # Eval, generation and warm-up forwards run no backward, so they do not count as steps.
         if not grad_enabled():
             return None
         seen["calls"] += 1

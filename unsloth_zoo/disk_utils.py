@@ -1,32 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Disk sizing helpers, plus the one place that decides "are we on Kaggle?".
-
-Both problems here are the same one seen twice: an export needs more disk than
-the filesystem it was pointed at can give.
-
-1. Kaggle's working directory is ~20GB while the /tmp overlay on the same
-   kernel is terabytes, so an export that cannot fit in one fits in the other.
-2. An under-estimated export size is worse than no estimate: it reports safety
-   it never checked. See `estimate_gguf_export_bytes` for the arithmetic.
-
-Nothing here imports torch at module level, so it stays importable on hosts
-where torch is broken or absent.
-"""
+"""Never import torch at module level: this must stay importable where torch is broken or absent."""
 
 import os
 import shutil
@@ -45,14 +20,13 @@ __all__ = [
     "kaggle_tmp_redirect",
 ]
 
-# Module level so tests can point these at a scratch tree, since a real /tmp is slow and may be forbidden on locked-down CI machines.
 KAGGLE_TMP = "/tmp"
 KAGGLE_WORKING = "/kaggle/working"
 
 _FALSE = ("0", "false", "no", "off", "")
 _TRUE = ("1", "true", "yes", "on")
 
-# Slack for tokenizer files, the config, llama.cpp's build tree and the filesystem reserve, so a merge does not fail on the last megabyte.
+# Slack for tokenizer files, config, llama.cpp's build tree and the filesystem reserve.
 DISK_SLACK_BYTES = 2 * 1024**3
 
 
@@ -70,7 +44,7 @@ def is_kaggle_environment():
 
 
 def is_colab_environment():
-    """True when any COLAB_* env var is set; Kaggle kernels export COLAB_* too, so it only means hosted notebook, which both callers treat alike."""
+    """Kaggle kernels export COLAB_* too, so True only means a hosted notebook."""
     for key in os.environ:
         if key.startswith("COLAB_"):
             return True
@@ -95,12 +69,24 @@ def free_bytes(path):
 
 
 def _is_uint8(param):
-    # str() rather than a torch import: this module stays importable without it.
     return str(getattr(param, "dtype", "")) == "torch.uint8"
 
 
+def _shape_numel(shape):
+    n = 1
+    for dim in shape:
+        n *= int(dim)
+    return n
+
+
 def logical_numel(param, name = ""):
-    """Not numel(): bnb packs 2 4-bit params/uint8; MXFP4 _blocks count 2x, _scales count 0."""
+    """Logical element count; numel() is wrong for packed storage."""
+    try:
+        shape = getattr(param, "_original_shape", None)
+        if shape is not None:
+            return _shape_numel(shape)
+    except Exception:
+        pass
     if name and _is_uint8(param):
         if name.endswith("_scales"):
             return 0
@@ -112,10 +98,7 @@ def logical_numel(param, name = ""):
     try:
         shape = getattr(getattr(param, "quant_state", None), "shape", None)
         if shape is not None:
-            n = 1
-            for dim in shape:
-                n *= int(dim)
-            return n
+            return _shape_numel(shape)
     except Exception:
         pass
     try:
@@ -124,10 +107,24 @@ def logical_numel(param, name = ""):
         return 0
 
 
-def model_logical_numel(model):
-    """Total logical parameter count, or 0 if unmeasurable; iterates named_parameters() since MXFP4 packing is only identifiable by name."""
+def _packed_gguf_numel(model):
+    found = {}
     try:
-        return sum(logical_numel(p, n) for n, p in model.named_parameters())
+        for module in model.modules():
+            params = getattr(module, "_parameters", None)
+            packed = params.get("weight_packed") if isinstance(params, dict) else None
+            if packed is not None and _is_uint8(packed) and hasattr(module, "in_features"):
+                found[id(packed)] = int(module.out_features) * int(module.in_features)
+    except Exception:
+        return {}
+    return found
+
+
+def model_logical_numel(model):
+    """Total logical parameters, or 0 if unmeasurable; MXFP4 packing is only identifiable by parameter name."""
+    packed = _packed_gguf_numel(model)
+    try:
+        return sum(packed.get(id(p)) or logical_numel(p, n) for n, p in model.named_parameters())
     except Exception:
         pass
     try:
@@ -137,7 +134,6 @@ def model_logical_numel(model):
 
 
 def model_16bit_bytes(model):
-    """On-disk size of a 16-bit save: 2 bytes per LOGICAL parameter."""
     return model_logical_numel(model) * 2
 
 
@@ -187,7 +183,7 @@ GGUF_QUANT_ALIASES = {
 
 
 def gguf_bits_per_weight(quantization_type):
-    """Bits per weight for a GGUF type; unknown types fall back to q8_0, since guessing small for an unknown quant is the failure this module exists to stop."""
+    """Unknown types fall back to q8_0, since guessing too small lets an export run out of disk."""
     name = str(quantization_type or "f16").strip().lower()
     name = GGUF_QUANT_ALIASES.get(name, name)
     return GGUF_BITS_PER_WEIGHT.get(name, GGUF_BITS_PER_WEIGHT["q8_0"])
@@ -201,36 +197,7 @@ def estimate_gguf_export_bytes(
     n_parameters = None,
     base_cache_copy = False,
 ):
-    """Peak bytes a `save_pretrained_gguf` needs on one filesystem.
-
-    Returns 0 when nothing can be measured, so callers never block on a guess.
-
-    The peak is not the sum of the outputs, and that is the whole point. A
-    LoRA export lays these on the same disk, deleting nothing in between:
-
-      1. the 16-bit HF merge, 2 bytes per logical parameter (`needs_merge`;
-         pass False for a model already on disk in HF format),
-      2. the intermediate GGUF at `first_conversion` (f16 unless asked
-         otherwise), which llama-quantize reads from,
-      3. every requested quantized GGUF.
-
-    So a 14GB merge plus a 4GB q4_k_m peaks near 32GB, not 18GB. Sizing it at
-    "two copies of the model" is what let Gemma4 (26B A4B) Vision, Gemma4
-    (31B) Vision and Qwen3 32B pass the guard, finish their merges, then die
-    partway through a GGUF shard with "Not enough free space to write".
-
-    `base_cache_copy` adds a FOURTH copy: before merging a LoRA, unsloth
-    pre-warms the Hugging Face cache with the full-precision base. Gemma4
-    (31B) Vision in full: 174GB free, minus a 62GB cached base, minus a 62GB
-    merge, leaves 50GB - and it died at 48GB of a 65GB shard. Three copies
-    would have called that export safe.
-
-    The first conversion is counted whether or not the export keeps it: a file
-    has to be written before it can be deleted, `llama-quantize` is file to
-    file so it must stay readable for every quant in the loop, and
-    `unsloth/save.py` unlinks it only once that loop has finished (17.7GB on
-    Gemma4 31B Vision).
-    """
+    """Peak bytes on one filesystem, or 0 if unmeasurable; the merge and all GGUFs coexist, so every copy counts."""
     if n_parameters is None:
         n_parameters = model_logical_numel(model) if model is not None else 0
     n_parameters = int(n_parameters or 0)
@@ -250,8 +217,7 @@ def estimate_gguf_export_bytes(
     first = str(first_conversion or "f16").strip().lower()
     first = GGUF_QUANT_ALIASES.get(first, first)
 
-    # A method equal to the initial conversion is already on disk and gets no
-    # second pass, exactly as save_to_gguf does.
+    # save_to_gguf runs no second pass for a method equal to the initial conversion.
     resolved = []
     for method in methods:
         name = str(method).strip().lower()
@@ -275,9 +241,7 @@ def kaggle_tmp_redirect(
     what = "export",
     subdirectory = "unsloth_saves",
 ):
-    """Returns (directory, message), unchanged if nothing moves; only relative paths under /kaggle/working, in a Kaggle
-    kernel, unless UNSLOTH_KAGGLE_USE_TMP is false, when /tmp can hold what /kaggle/working cannot; never move a
-    caller-named dir; UNSLOTH_KAGGLE_USE_TMP=1 moves whenever /tmp is roomier."""
+    """Moves only relative Kaggle working paths; UNSLOTH_KAGGLE_USE_TMP=1 moves if /tmp is roomier, 0 never moves."""
     if not is_kaggle_environment():
         return save_directory, None
 
@@ -288,7 +252,6 @@ def kaggle_tmp_redirect(
 
     path = str(save_directory)
     if os.path.isabs(path):
-        # The caller named a filesystem location. Honour it.
         return save_directory, None
 
     resolved = os.path.abspath(path)
@@ -296,7 +259,7 @@ def kaggle_tmp_redirect(
     try:
         inside = os.path.commonpath([resolved, working]) == working
     except Exception:
-        # Different Windows drives, or anything else commonpath dislikes.
+        # commonpath raises on different Windows drives.
         inside = False
     if not inside:
         return save_directory, None
@@ -306,7 +269,6 @@ def kaggle_tmp_redirect(
     if free_tmp is None or free_working is None:
         return save_directory, None
     if free_tmp <= free_working:
-        # /tmp is no roomier, so moving buys nothing but a surprise.
         return save_directory, None
     if not always:
         if need_bytes <= 0:
@@ -314,7 +276,7 @@ def kaggle_tmp_redirect(
         if free_working >= need_bytes:
             return save_directory, None
         if free_tmp < need_bytes:
-            # If /tmp cannot hold it either, keep the caller's path so its own guard raises the real error, not a move that fails too.
+            # /tmp cannot hold it either: keep the caller's path so its own guard raises the real error.
             return save_directory, None
 
     relative = os.path.relpath(resolved, working)

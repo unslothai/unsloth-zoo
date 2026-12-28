@@ -1,26 +1,11 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""torch 2.10 - 2.13 raise "Dynamic shape on reduction dimension is not supported" benchmarking a combo kernel with a
-dynamic persistent reduction (DeepSeek-V4.1 pipeline stage backward); Unsloth skips that group."""
+"""torch 2.10 - 2.13 cannot benchmark a combo kernel with a dynamic persistent reduction."""
 
 import pytest
 import torch._inductor.config as _inductor_config
 
-# torch < 2.5 has neither option (the declared floor is 2.4); combo kernels are off there anyway.
 _needs_options = pytest.mark.skipif(
     not all(hasattr(_inductor_config, k) for k in ("deterministic", "benchmark_combo_kernel")),
     reason = "torch lacks inductor config.deterministic / benchmark_combo_kernel",
@@ -51,8 +36,7 @@ def test_dynamic_reduction_group_is_skipped():
 @_needs_options
 @pytest.mark.parametrize("torch_version", [(2, 13), (2, 14)])
 def test_other_errors_still_raise(monkeypatch, torch_version):
-    # Pinned on both sides of the 2.14 cut and with the benchmark on: with it off, torch 2.10 - 2.13 refuse a group
-    # whose nodes can't be read (these stand-ins) before the original runs, so nothing would reach the except branch.
+    # With the benchmark off, torch 2.10 - 2.13 refuse these stand-ins before the except branch.
     import torch._inductor.config as config
     from unsloth_zoo.temporary_patches import common
     monkeypatch.setattr(common, "_torch_major_minor", lambda: torch_version)
@@ -88,7 +72,7 @@ def test_scheduler_is_patched_on_import():
 
 @_needs_options
 def test_graph_state_restored_after_skip():
-    # torch < 2.14 leaves its throwaway copies of these on V.graph when the benchmark codegen raises.
+    # torch < 2.14 leaves copies of these on V.graph when benchmark codegen raises.
     import torch._inductor.config as config
     from torch._inductor.virtualized import V
 
@@ -135,3 +119,57 @@ def test_dynamic_reduction_kept_out_of_group_without_benchmark(monkeypatch):
     wrapped, calls = _wrapped(None)
     with config.patch({"deterministic": False, "benchmark_combo_kernel": False}):
         assert wrapped(object(), [_Node(sympy.Integer(64)), _Node(s + 1)]) is True
+
+
+class _CardNode:
+    def __init__(self, *device):
+        self.device = device
+
+    def get_device(self):
+        import torch
+        return torch.device(*self.device)
+
+    def is_reduction(self):
+        return False
+
+
+@pytest.fixture
+def current_card(monkeypatch):
+    import torch
+    current = [0]
+
+    def exchange(index):
+        before = current[0]
+        if index >= 0: current[0] = index
+        return before
+    monkeypatch.setattr(torch.cuda, "_exchange_device", exchange)
+    monkeypatch.setattr(torch.cuda, "_maybe_exchange_device", exchange)
+    return current
+
+
+@_needs_options
+@pytest.mark.parametrize("benchmark, expected", [(True, [1, 0, 1, 1, 0, 0]), (False, [0] * 6)])
+def test_a_group_is_timed_on_its_own_card(current_card, benchmark, expected):
+    import torch._inductor.config as config
+    from unsloth_zoo.temporary_patches.common import _wrap_speedup_by_combo_kernel
+    timed_on = []
+    wrapped = _wrap_speedup_by_combo_kernel(lambda self, nodes: timed_on.append(current_card[0]) or True)
+    groups = [("cuda", 1), ("cuda", 0), ("cuda", 1), ("cuda", 1), ("cuda",), ("cpu",)]
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": benchmark}):
+        for device in groups:
+            assert wrapped(object(), nodes = [_CardNode(*device)]) is True
+            assert current_card == [0]
+    assert timed_on == expected
+
+
+@_needs_options
+@pytest.mark.parametrize("message", ["Dynamic shape on reduction dimension is not supported", "other failure"])
+def test_current_card_comes_back_after_an_error(current_card, message):
+    import torch._inductor.config as config
+    wrapped, calls = _wrapped(RuntimeError(message))
+    with config.patch({"deterministic": False, "benchmark_combo_kernel": True}):
+        if message == "other failure":
+            with pytest.raises(RuntimeError, match = message): wrapped(object(), [_CardNode("cuda", 1)])
+        else:
+            assert wrapped(object(), [_CardNode("cuda", 1)]) is False
+    assert len(calls) == 1 and current_card == [0]

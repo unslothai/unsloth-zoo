@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Split path only when causal_conv1d is unusable, patch before or after modeling import."""
 
@@ -58,6 +45,11 @@ case, misc = sys.argv[1], sys.argv[2]
 if case != "conv_ok":
     sys.modules["causal_conv1d"] = None
 import torch
+import transformers.integrations.hub_kernels as _hk_devices
+# transformers 5.26+ runs these packages only on CUDA inputs; the CPU stubs stand in for the CUDA kernels.
+for _pkg in ("mamba_ssm", "causal_conv1d"):
+    if _pkg in getattr(_hk_devices, "_PACKAGE_SUPPORTED_DEVICES", {}):
+        _hk_devices._PACKAGE_SUPPORTED_DEVICES[_pkg] = (*_hk_devices._PACKAGE_SUPPORTED_DEVICES[_pkg], "cpu")
 
 src = open(misc, encoding = "utf-8").read()
 ns = {"torch": torch, "importlib": importlib, "functools": functools,

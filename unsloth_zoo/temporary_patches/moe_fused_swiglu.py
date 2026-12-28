@@ -1,24 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Fused MoE SwiGLU / gpt-oss clamped SwiGLU / Inkling 2 softcapped SwiGLU over gate_up that saves only gate_up for
-backward.
-
-eager_rounding=True replays the eager ATen op chain (bit-identical fwd + bwd); False rounds once.
-UNSLOTH_MOE_FUSED_SWIGLU: 0 off, 1 eager frames only (default), 2 also compiled frames. CUDA only
-(no ROCm: div.rn / rcp.rn pinned through PTX); a failed launch falls back to the eager chain."""
+"""Fused MoE SwiGLU saving only gate_up for backward; eager_rounding=True matches the eager chain bit for bit."""
 
 __all__ = [
     "ACT_SILU",
@@ -40,6 +22,7 @@ import warnings
 
 import torch
 import torch.nn.functional as F
+from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
@@ -51,8 +34,7 @@ except Exception:  # pragma: no cover - no Triton / libdevice, no fused kernel
 
 ACT_SILU = 0
 ACT_GPTOSS = 1
-# Inkling 2: tanh(g / cg) * cg * sigmoid(g) * (tanh(u / cu) * cu), all in fp32 from 16-bit gate_up, one rounding at the
-# end. The kernels take cg as alpha and cu as limit.
+# tanh(g / cg) * cg * sigmoid(g) * (tanh(u / cu) * cu) in fp32; the kernels take cg as alpha, cu as limit.
 ACT_INKLING_SOFTCAP = 2
 
 # [forward, backward] launches, for engagement tests.
@@ -99,7 +81,7 @@ def fused_swiglu_supported(gate_up: torch.Tensor) -> bool:
         and not _STATE["failed"]
         and (_STATE["compiled"] or not torch.compiler.is_compiling())
         and gate_up.is_cuda
-        and (torch.compiler.is_compiling() or type(gate_up) is torch.Tensor)  # no DTensor / subclasses
+        and (torch.compiler.is_compiling() or type(gate_up) is torch.Tensor and not is_cpp_fake_tensor(gate_up))
         and not is_rocm_torch(torch)
         and gate_up.dtype in _DTYPES
         and (gate_up.dtype != torch.bfloat16 or _bf16_capable(gate_up))
@@ -491,8 +473,7 @@ class _FusedSwiGLU(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         (gate_up,) = ctx.saved_tensors
-        # create_graph; for Inkling also batched grads (a pointerless BatchedTensor) and torch modes (make_fx would
-        # record the empty output, not the raw Triton write): PyTorch replay.
+        # create_graph, and for Inkling also batched grads and torch modes, need the PyTorch replay.
         if torch.is_grad_enabled() or (
             ctx.cfg[0] == ACT_INKLING_SOFTCAP and (_functorch_active(grad) or torch_mode_active())
         ):
@@ -563,11 +544,10 @@ def _functorch_active(grad = None):
 
 
 def torch_mode_active() -> bool:
-    # Dispatch modes (make_fx, FakeTensor, selective checkpoint) and function modes (pre-dispatch make_fx, op overrides,
-    # torch.device): they see neither the raw Triton write nor its fp32 math.
+    # Torch modes do not see the raw Triton write.
     pre_dispatch = getattr(torch._ops, "_len_torch_dispatch_stack_pre_dispatch", None)
     return (
-        torch._C._len_torch_dispatch_stack() > 0
+        dispatch_modes_active() > 0
         or torch._C._len_torch_function_stack() > 0
         or (pre_dispatch is not None and pre_dispatch() > 0)
     )
@@ -585,7 +565,7 @@ def _identity(t):
 
 
 def _detached(t):
-    # A probe failing before its backward leaves the graph unfreed: an op saving its own output would hold itself.
+    # If a probe fails before its backward, an op saving its own output would keep itself alive.
     return t.detach()
 
 
@@ -601,9 +581,7 @@ def fused_swiglu_self_check(device, dtype, act, interleaved, alpha = 1.702, limi
         if torch.cuda.is_current_stream_capturing():
             return False
     ok = False
-    # First call may sit in a non-reentrant checkpoint region; own saved_tensors_hooks (innermost wins) keep the
-    # probe self-contained, since outer hooks would count its tensors (CheckpointError) and its grad would trigger a
-    # nested recompute.
+    # Own hooks: outer checkpoint hooks would count the probe's tensors (CheckpointError).
     try:
         hooks = torch.autograd.graph.saved_tensors_hooks(_detached, _identity)
         hooks.__enter__()

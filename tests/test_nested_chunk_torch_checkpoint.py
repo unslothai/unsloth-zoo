@@ -1,26 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Chunk loops that checkpoint each chunk with use_reentrant = False (GRPO score centering, the sparse attention
-reference, the CPU chunked log-probs, the EAGLE3 / DSpark / draft-head losses, the mHC projection) must reach
-torch's own non-reentrant checkpoint while smart gradient checkpointing has replaced
-torch.utils.checkpoint.checkpoint with unsloth_checkpoint. Through the replacement every chunk runs the
-reentrant, CPU-offloading UnslothCheckpointFunction: it bumps LAST_GC_INDEX / CURRENT_GC_INDEX (so the
-"skip offloading the last layer" slot lands on a head chunk instead of the last decoder layer) and drops the
-grads of parameters a chunk only reaches through a closure. CPU only: the offload branch is kept out of reach."""
+"""Chunk loops must reach torch's own non-reentrant checkpoint even under smart gradient checkpointing."""
 
 import functools
 import importlib.util
@@ -34,8 +15,7 @@ gc = pytest.importorskip("unsloth_zoo.gradient_checkpointing")
 
 
 def _install_smart_gc(monkeypatch):
-    """unsloth_checkpoint installed as torch.utils.checkpoint.checkpoint, as patch_unsloth_smart_gradient_checkpointing
-    does; the pinned offload buffers need an accelerator, so MINIMUM_SIZE keeps every activation on device."""
+    """Pinned offload buffers need an accelerator, so MINIMUM_SIZE keeps every activation on device."""
     gc._capture_pristine_checkpoint_once()
     pristine = torch_checkpoint._unsloth_pristine_checkpoint
     state = dict(
@@ -73,7 +53,7 @@ def _counters():
 
 
 def _fresh(name):
-    """A second copy of a zoo module, executed now: what a module imported after smart GC was installed binds."""
+    """A fresh copy binds what a module imported after smart GC was installed would bind."""
     spec = importlib.util.find_spec(name)
     spec = importlib.util.spec_from_file_location(name + "_fresh_copy", spec.origin)
     module = importlib.util.module_from_spec(spec)
@@ -98,7 +78,7 @@ def _score_centering(fresh):
 def _sparse_attention(fresh, monkeypatch):
     from unsloth_zoo import sparse_attention as sa
 
-    monkeypatch.setattr(sa, "_TORCH_CHUNK_ELEMS", 3 * 4 * 4)  # 4 query rows per chunk
+    monkeypatch.setattr(sa, "_TORCH_CHUNK_ELEMS", 3 * 4 * 4)
     g = _gen()
     q = torch.randn(1, 12, 2, 4, generator = g).requires_grad_()
     kv = torch.randn(1, 10, 4, generator = g).requires_grad_()
@@ -201,7 +181,6 @@ SITES = {
     "dspark": _dspark,
     "mhc_projection": _mhc,
 }
-# Sites that used to bind checkpoint at import: also checked as imported after smart GC was installed.
 IMPORT_BOUND = ("draft_head_losses", "dspark", "mhc_projection")
 
 
@@ -220,7 +199,7 @@ CASES = [(site, False) for site in SITES] + [(site, True) for site in IMPORT_BOU
 
 @pytest.mark.parametrize("site,fresh", CASES, ids = [f"{s}{'-imported_after_patch' if f else ''}" for s, f in CASES])
 def test_chunk_loop_uses_torch_checkpoint_under_smart_gc(site, fresh, monkeypatch):
-    want_loss, want_grads, _ = _run(site, monkeypatch)  # torch's own checkpoint installed
+    want_loss, want_grads, _ = _run(site, monkeypatch)
     with monkeypatch.context() as patch:
         engaged = _install_smart_gc(patch)
         before = _counters()
@@ -236,8 +215,6 @@ def test_chunk_loop_uses_torch_checkpoint_under_smart_gc(site, fresh, monkeypatc
 
 
 def test_head_chunks_leave_the_last_layer_slot_to_the_last_decoder_layer(smart_gc):
-    """Three checkpointed decoder layers then the score-centering head chunks, two steps: LAST_GC_INDEX must count
-    the layers only, so the next step still skips offloading the last decoder layer."""
     from unsloth_zoo.score_centering import grpo_topk_head_logprobs
 
     g = _gen()
@@ -250,14 +227,11 @@ def test_head_chunks_leave_the_last_layer_slot_to_the_last_decoder_layer(smart_g
             h = torch_checkpoint.checkpoint(lambda x, w = w: torch.tanh(x @ w), h, use_reentrant = False)
         grpo_topk_head_logprobs(h, head, ids, chunks = 4).sum().backward()
     assert gc.LAST_GC_INDEX == 3, gc.LAST_GC_INDEX
-    assert len(smart_gc.offloads) == 6  # the layers still go through Unsloth's offloading checkpoint
+    assert len(smart_gc.offloads) == 6
     assert all(w.grad is not None for w in weights) and head.grad is not None
 
 
 def test_closure_only_params_keep_their_grads(smart_gc, monkeypatch):
-    """EAGLE3's chunk reaches the drafter head only through its closure. With explicit inputs that need no grad
-    the reentrant replacement records nothing for the chunk and the head gets no grad; torch's own checkpoint
-    gives the head the grad an unpatched run does."""
     from unsloth_zoo.speculative.eagle3 import eagle3_chunked_loss
 
     def head_grad():
@@ -286,10 +260,10 @@ def test_torch_checkpoint_resolution(monkeypatch):
     pristine = getattr(torch_checkpoint, "_unsloth_pristine_checkpoint", None) or torch_checkpoint.checkpoint
     monkeypatch.delattr(torch_checkpoint, "_unsloth_pristine_checkpoint", raising = False)
     monkeypatch.setattr(torch_checkpoint, "checkpoint", pristine)
-    assert gc._torch_checkpoint() is pristine  # never patched
+    assert gc._torch_checkpoint() is pristine
     monkeypatch.setattr(torch_checkpoint, "_old_checkpoint", pristine, raising = False)
     monkeypatch.setattr(torch_checkpoint, "checkpoint", gc.unsloth_checkpoint)
-    assert gc._torch_checkpoint() is pristine  # patched before the stash existed
+    assert gc._torch_checkpoint() is pristine
     monkeypatch.setattr(torch_checkpoint, "_unsloth_pristine_checkpoint", pristine, raising = False)
     monkeypatch.setattr(torch_checkpoint, "_old_checkpoint", gc.unsloth_gradient_checkpoint)
-    assert gc._torch_checkpoint() is pristine  # stacked shims: the set-once stash wins
+    assert gc._torch_checkpoint() is pristine

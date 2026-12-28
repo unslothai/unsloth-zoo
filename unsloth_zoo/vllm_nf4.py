@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Unsloth's NF4 kernels for vLLM's bitsandbytes 4-bit layers, in a custom op that torch.compile keeps opaque."""
 
@@ -24,7 +11,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 __all__ = ["apply_nf4", "STATS"]
 
-_GEMV, _GEMV_WIDE, _DEQUANT = 1, 2, 3
+_GEMV, _GEMV_WIDE, _DEQUANT, _ONE_LAUNCH = 1, 2, 3, 4
 
 
 def _gemv_k_waste(K):
@@ -50,14 +37,43 @@ def _a100_route(N, K, M):
     return None
 
 
+def _one_launch_route(N, K, M):
+    return _ONE_LAUNCH if M <= 32 and _base_linear() else None
+
+
+def _rtx_40_route(N, K, M):
+    # Two rows are 5% slower on an RTX 4060 Ti, three are not timed.
+    return None if M in (2, 3) else _one_launch_route(N, K, M)
+
+
+def _l4_route(N, K, M):
+    # One and two rows are 1% and 3% slower, three are not timed.
+    return _one_launch_route(N, K, M) if M >= 4 else None
+
+
+def _card_route(name, arch):
+    if name in _CARD_ROUTES:
+        return _CARD_ROUTES[name]
+    if name == "Tesla T4" or name.startswith("NVIDIA GeForce RTX 50"):
+        return _one_launch_route
+    return _GEFORCE_RTX_ROUTES.get(arch) if name.startswith("NVIDIA GeForce RTX") else None
+
+
 _ARCH_ROUTES = {(8, 0): _a100_route}
+_GEFORCE_RTX_ROUTES = {(8, 6): _one_launch_route, (8, 9): _rtx_40_route}
 _FORCE_ARCH = (8, 0)
+_CARD_ROUTES = {
+    # These two also gain at 2 rows, which _rtx_40_route leaves to bitsandbytes.
+    "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
+    "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route,
+}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
-STATS = {"gemv": 0, "dequant": 0, "bnb": 0}
+STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
 
 _OP = None
 _OP_ERROR = None
 _KERNELS = None
+_BASE_LINEAR = None
 _DEVICE_ROUTES = {}
 _SHAPE_ROUTES = {}
 
@@ -68,7 +84,13 @@ def _reset():
 
 
 def _env():
-    return os.environ.get("UNSLOTH_VLLM_NF4_KERNELS", "auto")
+    # Same words as UNSLOTH_VLLM_REPLAYSSM: off -> "0", on -> "1" (force).
+    env = os.environ.get("UNSLOTH_VLLM_NF4_KERNELS", "auto").strip().lower()
+    if env in ("0", "false", "no", "off"):
+        return "0"
+    if env in ("1", "true", "yes", "on"):
+        return "1"
+    return env
 
 
 def _load_kernels():
@@ -91,6 +113,16 @@ def _load_kernels():
     return _KERNELS
 
 
+def _base_linear():
+    global _BASE_LINEAR
+    if _BASE_LINEAR is None:
+        try:
+            from unsloth.kernels.nf4_lora_rows_cuda import nf4_base_linear as _BASE_LINEAR
+        except Exception:  # an older unsloth beside this zoo
+            _BASE_LINEAR = False
+    return _BASE_LINEAR
+
+
 def _route(device):
     index = device.index
     route = _DEVICE_ROUTES.get(index, 0)
@@ -98,11 +130,13 @@ def _route(device):
         route = None
         env = _env()
         if env != "0" and device.type == "cuda" and _load_kernels():
+            arch = name = None
             try:
                 arch = torch.cuda.get_device_capability(device)
+                name = torch.cuda.get_device_name(device)
             except Exception:
-                arch = None
-            route = _ARCH_ROUTES.get(_FORCE_ARCH if env == "1" else arch)
+                pass
+            route = _ARCH_ROUTES[_FORCE_ARCH] if env == "1" else _card_route(name or "", arch) or _ARCH_ROUTES.get(arch)
         _DEVICE_ROUTES[index] = route
     return route
 
@@ -125,10 +159,15 @@ def _shard_ok(qs, W, x, unpack):
 
 def _run_kernel(kind, kernels, x, W, qs, view, M, size):
     gemv_nf4, gemv_nf4_rows, fast_dequantize, unpack = kernels
+    if kind == _ONE_LAUNCH:
+        if _base_linear()(x, W, qs, view) is None:
+            return False
+        STATS["one_launch"] += 1
+        return True
     if kind == _DEQUANT:
         torch.mm(x, fast_dequantize(W, qs).t(), out = view)
         STATS["dequant"] += 1
-        return
+        return True
     absmax, shape, dtype, blocksize, code, code2, absmax2, offset, blocksize2 = unpack(qs)
     if M == 1:
         gemv_nf4(
@@ -141,6 +180,7 @@ def _run_kernel(kind, kernels, x, W, qs, view, M, size):
             view.unsqueeze(1), max_rows = M if kind == _GEMV_WIDE else None,
         )
     STATS["gemv"] += 1
+    return True
 
 
 def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out: torch.Tensor) -> None:
@@ -169,7 +209,8 @@ def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out
                 kind = None
         if kind is not None:
             try:
-                _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size)
+                if not _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size):
+                    kind = None
             except Exception as error:
                 if isinstance(error, torch.cuda.OutOfMemoryError):
                     raise

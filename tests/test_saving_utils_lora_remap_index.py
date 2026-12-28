@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """The reversed-key index must return exactly the linear scan's candidates: a wrong list routes a LoRA delta onto the wrong tensor."""
 
@@ -49,6 +36,7 @@ def _linear_candidates(keys, k):
         for suffix in (k + ".weight", k + ".linear.weight")
         for sf_key in keys
         if sf_key.endswith(suffix) and sf_key[: -len(suffix)]
+        and (sf_key[: -len(suffix)].endswith(".") or k.startswith("model."))
     ))
 
 
@@ -164,3 +152,10 @@ def test_vote_signature_buckets_match_unfiltered_scan(monkeypatch):
             m.setattr(su, "_component_signature", lambda parts: ())
             expected = _items(su._infer_prefix_and_remap(_lw(lora), list(disk)))
         assert _items(su._infer_prefix_and_remap(_lw(lora), list(disk))) == expected, (lora, disk)
+
+
+def test_prefix_inference_stops_at_module_boundaries():
+    head = object()
+    weights = collections.defaultdict(object, {"classifier": head})
+    assert su._infer_prefix_and_remap(weights, ["pre_classifier.weight", "pre_classifier.bias"]) is None
+    assert su._infer_prefix_and_remap(weights, ["distilbert.classifier.weight"]) == {"distilbert.classifier": head}

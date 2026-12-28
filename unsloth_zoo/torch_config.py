@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """torch >= 2.12 config is per thread; publish values so autograd's device thread (checkpoint recompute) sees them."""
 
@@ -20,8 +7,10 @@ __all__ = [
     "set_torch_config",
     "publish_torch_config",
     "torch_config_is_per_thread",
+    "tag_inductor_cache",
 ]
 
+import os
 import sys
 from contextvars import ContextVar
 
@@ -88,3 +77,19 @@ def set_torch_config(config_module, name, value, force = False):
     setattr(config_module, name, value)
     _publish(config_module, name, value, force)
     return value
+
+
+def tag_inductor_cache(tag):
+    """Add `tag` to the compile cache key, which does not see our patches."""
+    try:
+        import torch.compiler.config as config
+    except ImportError:
+        return
+    current = getattr(config, "cache_key_tag", None)
+    if not isinstance(current, str):
+        return
+    tags = [t for t in current.split(",") if t]
+    if tag not in tags:
+        set_torch_config(config, "cache_key_tag", ",".join(tags + [tag]))
+    # Inductor compile workers read the tag from the environment at startup.
+    os.environ["TORCH_COMPILE_CACHE_KEY_TAG"] = config.cache_key_tag
