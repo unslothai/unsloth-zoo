@@ -162,22 +162,17 @@ def test_the_models_stop_tokens_decide():
         assert _ChatStops(tokenizer, render, model).answer[0] == wanted
 
 
-def test_a_token_that_opens_every_message_is_no_stop():
-    from tokenizers.processors import TemplateProcessing
+@pytest.mark.parametrize("start", ["<|im_start|>", ""])
+def test_a_template_without_an_end_or_a_role_token_keeps_its_rows(start):
     tokenizer = _tokenizer("unsloth/Qwen3-0.6B")
-    tokenizer.chat_template = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{{ m['content'] }}\n{% endfor %}"
+    tokenizer.chat_template = "{% for m in messages %}" + start + "{{ m['role'] }}\n{{ m['content'] }}\n{% endfor %}"
     data, _ = _prepare(tokenizer, MESSAGES)
     ids = data[0]["input_ids"]
-    assert tokenizer.decode(ids).endswith("ANSWERTWO.\n<|im_end|>")
+    assert tokenizer.decode(ids).endswith("ANSWERTWO.\n")
     labels = train_on_responses_only(
-        None, instruction_part = "<|im_start|>user\n", response_part = "<|im_start|>assistant\n", tokenizer = tokenizer, return_function = True,
+        None, instruction_part = f"{start}user\n", response_part = f"{start}assistant\n", tokenizer = tokenizer, return_function = True,
     )({"input_ids": [ids]})["labels"][0]
     assert tokenizer.convert_tokens_to_ids("<|im_start|>") not in labels
-    # A tokenizer that adds eos itself.
-    eos = tokenizer.eos_token
-    tokenizer._tokenizer.post_processor = TemplateProcessing(single = f"$A {eos}", special_tokens = [(eos, tokenizer.eos_token_id)])
-    data, _ = _prepare(tokenizer, _text_rows(tokenizer))
-    assert tokenizer.decode(data[0]["input_ids"]).endswith("ANSWERTWO.\n<|im_end|>")
 
 
 def test_other_chats_stay_as_they_are(capsys, monkeypatch):

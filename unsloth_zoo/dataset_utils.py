@@ -4271,7 +4271,7 @@ def sft_prepare_dataset(
         def _with_eos(text):
             if not _text_eos or not isinstance(text, str) or text.rstrip().endswith(_text_ends):
                 return text
-            if text_stops.answer is not None and (end := text_stops.end_of_text(text)) not in ("", _text_eos): return text + end
+            if text_stops.answer is not None and (end := text_stops.end_of_text(text)): return text + end
             if _auto_eos and not _starts_with_bos(text, bos_token):
                 return text
             return text + _text_eos

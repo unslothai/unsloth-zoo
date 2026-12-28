@@ -93,24 +93,25 @@ class _ChatStops:
         def opens_next(chat, message):
             text, longer = render(chat), render(chat + [message])
             rest = longer[len(text):].lstrip() if longer.startswith(text) else ""
-            token = max((t for t in special if t and rest.startswith(t)), key = len, default = None)
-            stops = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
-            stops = [stops] if isinstance(stops, int) else stops
-            # Without the model: a token that opens the answer too, like <|im_start|>, stops nothing.
-            known = token is not None and (special[token] in stops if stops else token not in reply)
-            return (token, special[token]) if known else None
+            return max((t for t in special if t and rest.startswith(t)), key = len, default = None)
+        try: token = opens_next([user, answer], user)
+        except Exception: return
+        # A token that opens the answer too, like <|im_start|>, stops nothing: such chats stay as they are.
+        if token is None or token in reply: return
+        stops = getattr(getattr(model, "generation_config", None), "eos_token_id", None)
+        stops = [stops] if isinstance(stops, int) else stops
         eos = getattr(tokenizer, "eos_token", None), getattr(tokenizer, "eos_token_id", None)
-        try: self.answer = opens_next([user, answer], user)
-        except Exception: pass
-        self.answer = self.answer or (eos if eos[0] and eos[1] is not None else None)
+        if not stops or special[token] in stops: self.answer = token, special[token]
+        elif eos[0] and eos[1] is not None: self.answer = eos
+        else: return
         # The token before the answer tells a rendered chat from plain text.
-        heads = [t for t in special if t and t in reply]
-        self.header = max(heads, key = text.rfind, default = None)
+        self.header = max((t for t in special if t and t in reply), key = text.rfind, default = None)
+        self.call = self.answer
         call = {"role": "assistant", "content": wrap(""), "tool_calls": [
             {"id": "call00001", "type": "function", "function": {"name": "f", "arguments": {"x": "y"}}}]}
-        try: self.call = opens_next([user, call], {"role": "tool", "content": wrap("z"), "tool_call_id": "call00001"})
-        except Exception: pass
-        self.call = self.call or self.answer
+        try: token = opens_next([user, call], {"role": "tool", "content": wrap("z"), "tool_call_id": "call00001"})
+        except Exception: return
+        if token and token not in reply and (not stops or special[token] in stops): self.call = token, special[token]
 
     def end(self, messages, own = None):
         if self.answer is None or not messages or not isinstance(messages[-1], dict): return None
