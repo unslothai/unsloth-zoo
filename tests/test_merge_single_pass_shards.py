@@ -479,7 +479,7 @@ def test_expert_stack_lifetime(tmp_path, monkeypatch, single, per_linear):
     if not single:
         shutil.copyfile(src, tmp_path / "model.safetensors")
     _merge_one(tmp_path, lora, source = src if single else None)
-    assert len(previous) == 12  # Four reads, FP32 stacks and stored results.
+    assert len(previous) == 12
     saved = load_file(str(tmp_path / "model.safetensors"))
     for key in tensors:
         if ".experts." in key:

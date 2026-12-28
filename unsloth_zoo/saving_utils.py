@@ -2497,7 +2497,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         gate_up_W.dtype,
                         required = True,
                     )
-                    # The next merge builds a new FP32 stack before rebinding these locals.
+                    # Free now: the next read and FP32 build both run before these names are rebound.
                     del gate_up_W, merged_gate_up
                     processed_mxfp4_keys.add(gate_up_key)
                     module_updated = True
