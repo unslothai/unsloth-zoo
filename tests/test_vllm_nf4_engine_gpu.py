@@ -111,7 +111,7 @@ def test_the_base_in_one_launch(kind, nested, dtype, monkeypatch):
     if dtype is torch.bfloat16 and not torch.cuda.is_bf16_supported(including_emulation = False): pytest.skip("no bf16")
     monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", "auto")
     monkeypatch.setattr(vllm_nf4, "_ARCH_ROUTES", {})
-    monkeypatch.setattr(vllm_nf4, "_card_route", lambda name: vllm_nf4._one_launch_route)
+    monkeypatch.setattr(vllm_nf4, "_card_route", lambda name, arch: vllm_nf4._one_launch_route)
     vllm_nf4._reset()
     weight = _layer(SHARDS[kind], nested, dtype)
     for M in ROWS:
