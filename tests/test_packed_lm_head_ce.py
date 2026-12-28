@@ -370,6 +370,41 @@ def test_fix_untrained_tokens_packed_head_flags_the_dense_rows_without_reading_w
     assert _untrained_token_ids(PackedHead) == expected
 
 
+@pytest.mark.parametrize("chunk, target", [(1, 0), (3, 4), (5, 2)])
+@pytest.mark.parametrize("dtype, softcap", [(torch.float32, 0.0), (torch.bfloat16, 40.0)])
+def test_packed_head_keeps_confident_target_loss_and_gradient(monkeypatch, chunk, target, dtype, softcap):
+    # Only the target contributes to the first hidden coordinate. Subtracting
+    # its whole row from the softmax mean used to give zero in float32.
+    monkeypatch.setattr(packed_head, "_VOCAB_CHUNK", chunk)
+    table = torch.tensor([[0., 1.]], dtype = dtype).repeat(5, 1)
+    table[target] = torch.tensor([20., 0.], dtype = dtype)
+    head = PackedHead(table)
+    hidden = torch.tensor([[[1., 0.], [0., 0.]]], dtype = dtype, requires_grad = True)
+    labels = torch.tensor([[-100, target]])
+    h64 = hidden.detach().double().requires_grad_()
+    ref = _reference(h64, table, labels, softcap = softcap)
+    ref.backward()
+    kwargs = dict(lm_head_module = head, logit_softcapping = softcap)
+    loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, **kwargs)
+    loss.backward()
+    with torch.no_grad():
+        eval_loss = unsloth_fused_ce_loss(None, hidden, None, None, labels, **kwargs)
+    for actual in (loss, eval_loss):
+        torch.testing.assert_close(actual.double(), ref, rtol = 1e-5, atol = 0)
+    rtol = 4e-3 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(hidden.grad.double(), h64.grad, rtol = rtol, atol = 0)
+    assert head.decoded_rows == 2 * head.out_features
+
+
+def test_packed_head_single_token_vocabulary():
+    hidden = torch.ones(1, 2, 2, requires_grad = True)
+    head = PackedHead(torch.ones(1, 2))
+    loss = packed_head.packed_head_ce_loss(head, hidden, torch.tensor([[-100, 0]]))
+    loss.backward()
+    assert loss.item() == 0.0
+    assert torch.equal(hidden.grad, torch.zeros_like(hidden))
+
+
 def test_packed_head_fp16_keeps_tiny_probabilities_under_a_grad_scaler():
     V, H = 1000, 1
     table = torch.full((V, H), -20.0, dtype = torch.float16)
