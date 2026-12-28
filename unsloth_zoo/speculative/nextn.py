@@ -395,7 +395,14 @@ def pack_experts(state_dict, reference):
         if order != list(range(len(order))):
             raise ValueError(f"Unsloth: MTP experts under `{prefix}` are not numbered 0..E-1.")
         if f"{prefix}.gate_up_proj" in reference:
-            packed = torch.stack([torch.cat([experts[e]["gate_proj"], experts[e]["up_proj"]], 0) for e in order])
+            # Stack interleaved projections once. Joining each pair first would keep a second
+            # copy of every gate/up weight alive until the outer stack completes.
+            parts = [experts[e][key] for e in order for key in ("gate_proj", "up_proj")]
+            if all(t.shape == parts[0].shape and t.dtype == parts[0].dtype for t in parts):
+                packed = torch.stack(parts).unflatten(0, (len(order), 2)).flatten(1, 2)
+            else:
+                # Preserve per-expert shape checks and dtype promotion for heterogeneous inputs.
+                packed = torch.stack([torch.cat([experts[e]["gate_proj"], experts[e]["up_proj"]], 0) for e in order])
             out[f"{prefix}.gate_up_proj"] = _match_shape(packed, reference[f"{prefix}.gate_up_proj"])
         elif f"{prefix}.up_proj" in reference:
             packed = torch.stack([experts[e]["up_proj"] for e in order])
@@ -464,6 +471,9 @@ def build_nextn_head(config, state_dict = None, dtype = None, device = None, str
             # to_empty leaves persistent buffers the checkpoint lacks uninitialised.
             if name in reference and name not in state_dict and buffer.is_floating_point():
                 buffer.zero_()
+        # load_state_dict copied the weights. Drop the packed tensors and the state_dict
+        # views of the old parameters before allocating the cast head.
+        del state_dict, reference
     if dtype is not None:
         head = cast_nextn_head(head, dtype)
     return head
