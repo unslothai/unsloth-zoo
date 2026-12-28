@@ -437,7 +437,6 @@ def _merge_one(directory, lora, source = None):
 @pytest.mark.parametrize("single", [False, True])
 @pytest.mark.parametrize("per_linear", [False, True])
 def test_expert_stack_lifetime(tmp_path, monkeypatch, single, per_linear):
-    """A completed expert stack must be reclaimable before we merge the next one."""
     import weakref
     from safetensors.torch import load_file
     from unsloth_zoo import saving_utils as S
