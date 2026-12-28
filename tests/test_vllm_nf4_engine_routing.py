@@ -81,6 +81,38 @@ def test_untimed_professional_cards_keep_the_package(monkeypatch, name, capabili
     assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
 
 
+@pytest.mark.parametrize("stand_in", [True, False])
+def test_without_the_package_one_launch_takes_its_rows(monkeypatch, stand_in):
+    ours, a100 = vllm_nf4._ONE_LAUNCH, vllm_nf4._a100_route
+    monkeypatch.setitem(sys.modules, "bitsandbytes", types.SimpleNamespace(__unsloth_shim__ = stand_in))
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    package = ours if stand_in else None
+    assert [vllm_nf4._choice(vllm_nf4._rtx_40_route, 3072, 3072, m) for m in (1, 2, 3, 32, 33)] == [ours, package, package, ours, None]
+    assert vllm_nf4._choice(a100, 4096, 4096, 1) == vllm_nf4._GEMV
+    assert a100(16384, 4096, 1) is None and vllm_nf4._choice(a100, 16384, 4096, 1) == package
+
+
+@pytest.mark.parametrize("name,capability,serves", [
+    ("Tesla T4", (7, 5), True), ("NVIDIA GeForce RTX 3090", (8, 6), True), ("NVIDIA GeForce RTX 4060 Ti", (8, 9), True),
+    ("NVIDIA GeForce RTX 5060 Ti", (12, 0), True), ("NVIDIA A100-SXM4-40GB", (8, 0), True), ("NVIDIA A100-PCIE-40GB", (8, 0), True), ("NVIDIA L4", (8, 9), True),
+    ("NVIDIA A10", (8, 6), True), ("NVIDIA A10G", (8, 6), False), ("NVIDIA L40S", (8, 9), False), ("NVIDIA A40", (8, 6), False),
+    ("NVIDIA H100", (9, 0), False), ("NVIDIA GeForce RTX 5070 Ti Laptop GPU", (12, 0), True),
+    ("NVIDIA GeForce RTX 2050", (8, 6), False), ("NVIDIA GeForce RTX 4090 D", (8, 9), True),
+])
+def test_vllm_does_without_bitsandbytes_only_where_grpo_was_timed(monkeypatch, name, capability, serves):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
+    _route_on(monkeypatch, capability, name = name, env = "auto")
+    assert vllm_nf4.serves_without_bitsandbytes() is serves
+    for env in ("0", "1"):  # off, and the A100's choices
+        monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", env)
+        assert vllm_nf4.serves_without_bitsandbytes() is (env == "1" and "A100" in name)
+    monkeypatch.setenv("UNSLOTH_VLLM_NF4_KERNELS", "auto")
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
+    assert vllm_nf4.serves_without_bitsandbytes() is False
+
+
 @pytest.mark.parametrize("answer", ["written", "refused", "error"])
 def test_one_launch_or_the_package(monkeypatch, answer):
     states = {0: types.SimpleNamespace(shape = (4, 64)), 1: types.SimpleNamespace(shape = (2, 64))}
