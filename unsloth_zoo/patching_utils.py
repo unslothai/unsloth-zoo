@@ -625,11 +625,13 @@ def _swap_height_and_width(module, args, kwargs):
 
 
 def _use_muse_position_order(embedder, ij):
+    """Muse Glimmer 1.0 looks up positions as (width, height), 1.5 as (height, width)."""
     if os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") == "0": return
     if _swap_height_and_width in embedder._forward_pre_hooks.values(): return
     import inspect
     try: source = inspect.getsource(type(embedder).forward)
     except (OSError, TypeError): return
+    # Neither text is in a version which reads the flag itself.
     wrong = "[:, [0, 2, 1]]," if ij else ","
     if re.search(r"_indices_and_weights\(\s*grid_thw" + re.escape(wrong), source):
         embedder.register_forward_pre_hook(_swap_height_and_width, with_kwargs = True)
