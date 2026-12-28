@@ -1262,7 +1262,7 @@ pass
 
 def _active_trainable_tokens_weight(module, tables = None):
     # Base table with the active adapters' trained rows; None if none is active or already merged.
-    # `tables` keeps the merged tables: tied input and output layers then share one.
+    # `tables` lets tied input and output layers share one, and holds the objects its keys name so no id is reused.
     deltas = getattr(module, "trainable_tokens_delta", None)
     if deltas is None or not callable(getattr(module, "get_merged_weights", None)): return None
     if getattr(module, "disable_adapters", False) or getattr(module, "merged", False): return None
@@ -1271,11 +1271,12 @@ def _active_trainable_tokens_weight(module, tables = None):
     active = [name for name in active if name in deltas]
     if not active: return None
     base = module.base_layer._parameters.get("weight")
-    key = (id(module.base_layer if base is None else base), id(deltas), tuple(active))
-    if tables is not None and key in tables: return tables[key]
+    if base is None: base = module.base_layer
+    key = (id(base), id(deltas), tuple(active))
+    if tables is not None and key in tables: return tables[key][0]
     with torch.no_grad():
         table = module.get_merged_weights(active).detach()
-    if tables is not None: tables[key] = table
+    if tables is not None: tables[key] = (table, base, deltas)
     return table
 pass
 
