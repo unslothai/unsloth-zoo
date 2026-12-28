@@ -364,6 +364,36 @@ def test_one_token_of_a_reply_adds_the_lora_as_the_prompt_does(first, core, comp
     assert not torch.equal(old, prompt)
 
 
+@pytest.mark.parametrize("rows", [1, 2, 8])
+def test_one_token_with_two_adapters_needs_no_launch_more_than_pefts_order(first, core, rows):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Launches(TorchDispatchMode):
+        names = ("mm", "addmm", "addmm_", "add", "add_", "mul", "mul_", "fill_", "zero_", "new_zeros", "zeros")
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            name = func.overloadpacket.__name__
+            self.seen += [name] if name in self.names else []
+            return func(*args, **(kwargs or {}))
+
+    layer, x = _layer().eval(), _x(rows).reshape(-1, 1, K)[:rows]
+    _two_adapters(layer)
+    layer.scaling["second"] = 0.5
+    with torch.no_grad():
+        layer.lora_B["second"].weight.copy_(layer.lora_B["default"].weight.roll(1, 0))
+        prompt = layer(x.view(1, rows, K)).view(rows, 1, N) if rows > 1 else None
+        with Launches() as step:
+            step.seen = []
+            got = layer(x)
+        seen = step.seen
+        core._DECODE_LORA_FIRST = False
+        with Launches() as step:
+            step.seen = []
+            layer(x)
+    assert len(seen) == 5 == len(step.seen), (seen, step.seen)
+    assert prompt is None or torch.equal(got, prompt)
+
+
 def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
     utils = types.SimpleNamespace(LORA_FUSED_PASSES=False)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)

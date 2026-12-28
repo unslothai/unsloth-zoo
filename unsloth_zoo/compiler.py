@@ -4973,6 +4973,9 @@ def lora_first_forward(self, x, args, kwargs):
             delta = lora_bias if delta is None else delta.to(dtype) + lora_bias
     if delta is not None:
         delta = delta.to(dtype)
+    # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
+    scale_later = decode is not None and add is None and delta is None and not compiling
+    scale = 1
     for adapter in adapters:
         A, B, scaling = self.lora_A[adapter].weight, self.lora_B[adapter].weight, self.scaling[adapter]
         if decode is not None and not compiling:
@@ -4985,19 +4988,23 @@ def lora_first_forward(self, x, args, kwargs):
         xA = dropped @ A.to(dtype).t()
         xA = xA.reshape(-1, xA.shape[-1])
         Bt = B.to(dtype).t()
-        if decode is not None and add is None and delta is None and len(adapters) == 1 and not compiling:
-            # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
-            delta = xA @ Bt
-            if x2.shape[0] < 8:
-                return decode._add_product(delta.addmm_, x2, W.t(), scaling).view(*x.shape[:-1], -1)
-            # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
-            return delta.addmm_(x2, W.t(), beta = scaling).view(*x.shape[:-1], -1)
-        if delta is None:
+        if scale_later:
+            if delta is None:
+                delta, scale = xA @ Bt, scaling
+            else:
+                delta, scale = delta.addmm_(xA, Bt, beta = scale, alpha = scaling), 1
+        elif delta is None:
             delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
         else:
             delta = torch_addmm(delta, xA, Bt, alpha = scaling)
     if add is not None:
         output = add(delta)
+    elif scale_later:
+        if len(adapters) == 1 and x2.shape[0] < 8:
+            output = decode._add_product(delta.addmm_, x2, W.t(), scale)
+        else:
+            # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
+            output = delta.addmm_(x2, W.t(), beta = scale)
     else:
         output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
     return output.view(*x.shape[:-1], output.shape[-1])
