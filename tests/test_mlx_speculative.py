@@ -1877,6 +1877,54 @@ def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
     assert row.stats.mtp.copy_retry_at == 2 * c._base_backoff and row.stats.backoff["copy"] == c._base_backoff
 
 
+@pytest.mark.parametrize("prose, draft, native", [(0, 0.018, True), (250, 0.018, True), (250, 0.040, True), (250, 0.018, False)])
+def test_mtp_reply_scores_the_copies_it_did_not_run(prose, draft, native):
+    passage = list(range(100, 228))
+    script, at, copied, scored = [*([*passage[:5], 9] * 50)[:prose], *passage], 0, [], []
+    c = DraftController(max_depth = 1)
+    c._mtp_costs, c.plain_cost[1], c.copy_acceptance = {1: deque([draft] * 4)} if native else None, _Ema(0.014, 2), _Ema(0.05, 200)
+    row = S._Row(S.EngineRow(None, 1, [7, *passage, 8], max_tokens = 1000), c)
+    row.draft, seed, record_plain, observe = SimpleNamespace(ready = True), row.state.stats.copy.count, c.record_plain, c.observe_offer
+    c.observe_offer = lambda state, emitted: scored.append((at, [*state.copy_offer[:1]] == emitted[:1])) or observe(state, emitted)
+    c.observe_interval = lambda _: None
+    c.record_plain = lambda rows, steps, *_: record_plain(rows, steps, steps * 0.014, 0.014 if steps > 2 else None)
+
+    def step(*_, ahead = 0):
+        nonlocal at
+        at += 1
+        return S.mx.array([script[at - 1]]), None, S.mx.zeros((1, 1, 1))
+
+    def verify(plan, states):
+        nonlocal at
+        spec, count = plan.rows[0], int(draft < 0.020)
+        if spec.source == "copy":
+            offer = row.proposer.propose(row.tokens, spec.length)
+            count = next((i for i, token in enumerate(offer) if token != script[at + i]), len(offer))
+            copied.append((at, count))
+        seconds = draft if spec.source == "draft" else 0.018 + 0.0025 * spec.length
+        c.record_round(plan, states, [count], seconds = seconds)
+        at += count + 1
+        return [row.take(script[at - count - 1 : at])]
+
+    engine = _bare_engine(S.SpeculativeEngine, controller = c, cache = [], _rows = [row], _step = step, _round = verify,
+                          _stream = S.mx.cpu, drafter = SimpleNamespace(push = lambda *_: None))
+    while at < len(script) - 17:
+        row.max_tokens = row.emitted + len(script) - at
+        list(engine.step())
+    late = sum(count for start, count in copied if start >= prose)
+    assert (late > 70) == native and sum(start < prose for start, _ in copied) < 10
+    assert row.state.stats.copy.count - seed <= at and all(right for start, right in scored if start > prose + 8)
+
+
+@pytest.mark.parametrize("emitted, samples", [([5, 9, 7], [1, 0]), ([5], [1]), ([5, 6, 7, 8], [1, 1, 1])])
+def test_mtp_unused_offer_is_scored_like_a_copy_round(emitted, samples):
+    c, row = _native_mtp([[0.018] * 3], depth = 1)
+    row.stats.copy, row.copy_offer, shared = Mock(), [5, 6, 7], (c.copy_acceptance.value, c.copy_acceptance.count)
+    c.observe_offer(row, emitted)
+    assert [call.args[0] for call in row.stats.copy.update.call_args_list] == samples
+    assert (c.copy_acceptance.value, c.copy_acceptance.count) == shared
+
+
 def test_mtp_short_tail_without_an_eligible_price_uses_plain():
     c, row = _native_mtp([[], [], [0.010] * 2])
     c.plain_cost.clear()

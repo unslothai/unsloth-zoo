@@ -377,6 +377,7 @@ class RowState:
     folded_replay: bool = False
     priming: int = 0
     mtp_backlog: int | None = None
+    copy_offer: Sequence[int] = ()
 
 
 @dataclass
@@ -1450,6 +1451,13 @@ class DraftController:
         self._measured_at[self._identity(plan, bucket)] = self.steps
         if verify.count >= 2 and (self._cycle_ready(rows) if plan.trim else not plan.split):
             self._priced_round = (bucket, self.round_seconds(plan, rows))
+
+    def observe_offer(self, state: RowState, emitted: Sequence[int]) -> None:
+        """Score a copy that was offered but not run by the tokens the reply emitted instead."""
+        for guess, token in zip(state.copy_offer, emitted):
+            state.stats.copy.update(float(guess == token), self.acceptance_alpha)
+            if guess != token:
+                break
 
     def _record_mtp_round(self, plan: RoundPlan, rows: Sequence[RowState], seconds: float, first_use: bool) -> None:
         previous, self._mtp_previous, self._mtp_interval = self._mtp_previous, None, None
@@ -2552,6 +2560,10 @@ class SpeculativeEngine:
             for taken in [emitted] if emitted is not None else run_plain(max(1, plan.length), states, waiting):
                 plain += emitted is None
                 self._observe_step_commit(taken)
+                if states and states[0].copy_offer:
+                    if emitted is None or plan.rows[0].source != "copy":
+                        self.controller.observe_offer(states[0], taken[0])
+                    states[0].copy_offer = ()
                 if yielded and plain > 1:   # credited as decoded: a consumer may stop at EOS without resuming the window
                     tree_budget.plain_step()
                 yielded_at = time.perf_counter() if emitted is None else None
@@ -2602,9 +2614,8 @@ class SpeculativeEngine:
         for row in self._rows:
             state = replace(row.state) if snapshot else row.state
             state.remaining = row.remaining
-            state.copy_available = (
-                0 if skip_copy else (len(row.proposer.propose(row.tokens, self.controller.max_copy)) if row.speculates else 0)
-            )
+            offer = row.proposer.propose(row.tokens, self.controller.max_copy) if row.speculates and not skip_copy else []
+            state.copy_offer, state.copy_available = offer if solo_mtp else (), len(offer)
             state.can_draft = row.draft is not None and row.draft.ready
             state.mtp_backlog = len(row.draft.tokens) if solo_mtp and isinstance(row.draft, HeadRow) else None
             state.catch_up = getattr(row.draft, "pending_pairs", 0)
