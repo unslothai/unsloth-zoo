@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Llama 4 and Nemotron 3 Omni keep their head in self.language_model: labels given to the outer forward still get the
-fused loss, with the loss and gradients of the full logits."""
-
 import importlib
 import inspect
 
@@ -197,8 +194,8 @@ def test_plain_models_keep_their_logits(model, monkeypatch):
 
 
 @pytest.mark.parametrize("module, name", [
-    ("qwen2_audio", "Qwen2AudioForConditionalGeneration"),  # stretches the labels itself or has its own head
-    ("voxtral", "VoxtralForConditionalGeneration"),  # hands the labels on already
+    ("qwen2_audio", "Qwen2AudioForConditionalGeneration"),
+    ("voxtral", "VoxtralForConditionalGeneration"),
     ("llama4", "Llama4ForCausalLM"),
     ("llava", "LlavaForConditionalGeneration"),
 ])
@@ -212,7 +209,7 @@ def test_the_head_inside_language_model_is_found(monkeypatch):
     from unsloth_zoo.patching_utils import _expose_nested_lm_head
 
     llama = _llama4()
-    assert not _expose_nested_lm_head(llama[0](llama[1]))  # finds its head itself
+    assert not _expose_nested_lm_head(llama[0](llama[1]))
     cls, config = _omni()
     for name in ("get_output_embeddings", "set_output_embeddings"):
         # Undone at the end, also what _expose_nested_lm_head sets.

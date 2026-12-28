@@ -206,7 +206,6 @@ def _decoder_only(cls):
 
 
 def _nested_causal_lm(cls, source) -> bool:
-    """A forward that runs `self.language_model`, a causal LM with its own head, and takes the loss from its logits."""
     try:
         fn = ast.parse(textwrap.dedent(source)).body[0]
     except (SyntaxError, IndexError):
@@ -234,8 +233,7 @@ def _nested_causal_lm(cls, source) -> bool:
 
 
 def nested_causal_lm_loss(mask_padding = False):
-    """Gives the labels to the nested causal LM, whose fused loss needs no full logits. mask_padding: Llama 4 in
-    Transformers 4 leaves out targets with attention_mask 0."""
+    """Gives labels to the nested causal LM. mask_padding: Llama 4 in Transformers 4 leaves out targets with attention_mask 0."""
     import torch
 
     def decorate(forward):
@@ -259,7 +257,7 @@ def nested_causal_lm_loss(mask_padding = False):
             ):
                 return forward(self, *args, **kwargs)
             losses = []
-            # A resize only updates the outer model; the stock loss of the inner one reshapes by this.
+            # A resize leaves the inner vocab_size stale; its stock loss reshapes logits by it.
             vocab_size = self.config.get_text_config().vocab_size
             if getattr(inner, "vocab_size", vocab_size) != vocab_size:
                 inner.vocab_size = vocab_size
@@ -293,7 +291,7 @@ def nested_causal_lm_loss(mask_padding = False):
         def wrapped(self, *args, **kwargs):
             outputs = run(self, *args, **kwargs)
             if kwargs.get("output_router_logits") and isinstance(outputs, dict) and not hasattr(outputs, "aux_loss"):
-                # Llama 4 takes the flag, but returns no router logits. TRL 1.10 to 1.14 reads aux_loss all the same.
+                # Llama 4 returns no router logits; TRL 1.10 to 1.14 reads aux_loss anyway.
                 outputs["aux_loss"] = torch.zeros((), device = self.device)
             return outputs
 
