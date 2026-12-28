@@ -1367,3 +1367,127 @@ def test_mxfp4_push_with_a_trained_head_still_asks_for_all(tmp_path, monkeypatch
         _counted_push(
             monkeypatch, tmp_path, model, base, max(p.stat().st_size for p in path.parent.glob("*.safetensors")) + 24 * 1024,
             save_method = "mxfp4")
+
+
+@pytest.mark.parametrize("source", ["source", "in place"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("trained_head", [False, True])
+def test_new_tokens_are_merged_without_a_second_file_or_table(tmp_path, monkeypatch, source, dtype, trained_head):
+    from collections import defaultdict
+    from types import SimpleNamespace
+    from safetensors.torch import load_file, save_file
+    from unsloth_zoo import saving_utils as S
+
+    torch.manual_seed(0)
+    rows, cols, new = 9000, 16, 3
+    base = {
+        "model.a.weight": torch.randn(7, 3), "model.embed_tokens.weight": torch.randn(rows, cols),
+        "model.layers.0.mlp.up_proj.weight": torch.randn(24, 16), "model.z": torch.randn(5), "lm_head.weight": torch.randn(rows, cols),
+    }
+    base = {k: v.to(dtype) for k, v in base.items()}
+    live = torch.cat([base["model.embed_tokens.weight"], torch.ones(new, cols, dtype = dtype)])
+    live[[5, 8999]] += 1
+    head = torch.cat([base["lm_head.weight"] * 2, torch.ones(new, cols, dtype = dtype)])
+    lora = defaultdict(lambda: None)
+    lora["model.layers.0.mlp.up_proj"] = S.LoraStats(None, torch.randn(2, 16), torch.randn(24, 2), 0.5)
+    vocab = {"model.embed_tokens": (live, None)}
+    if trained_head:
+        lora["lm_head"] = S.LoraStats(SimpleNamespace(weight = head), None, None, 0)
+    else:
+        vocab["lm_head"] = head, None
+    path = tmp_path / "base.safetensors"
+    save_file(base, str(path), metadata = {"format": "pt"})
+
+    def merge(name):
+        folder = tmp_path / name
+        folder.mkdir()
+        if source == "in place": shutil.copyfile(path, folder / "model.safetensors")
+        S._merge_and_overwrite_lora(
+            save_directory = str(folder), filename = "model.safetensors", lora_weights = lora, output_dtype = dtype,
+            model_class_name = "LlamaForCausalLM", source_path = str(path) if source == "source" else None, vocab_modules = vocab)
+        assert os.listdir(folder) == ["model.safetensors"]
+        return (folder / "model.safetensors").read_bytes()
+
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_MERGE_GROWN_SLOTS", "0")
+        expected = merge("two files")
+    chunks, live_rows = [], S._with_live_vocab_rows
+    monkeypatch.setattr(S, "_with_live_vocab_rows", lambda W, live: chunks.append(len(live)) or live_rows(W, live))
+    if source == "source" or os.name != "nt":
+        monkeypatch.setattr(S, "_stream_rewrite_resized_shard", lambda *a, **k: pytest.fail("a second file was written"))
+    assert merge("one file") == expected
+    if source == "source" or os.name != "nt": assert chunks == [8192, 811] * (1 if trained_head else 2)
+    with monkeypatch.context() as m:
+        m.setattr(S._SinglePassShardWriter, "_kernel_copy", property(lambda self: False, lambda self, value: None), raising = False)
+        assert merge("plain copy") == expected
+    saved = load_file(str(tmp_path / "one file" / "model.safetensors"))
+    assert torch.equal(saved["model.embed_tokens.weight"], live) and torch.equal(saved["lm_head.weight"], head)
+    assert torch.equal(saved["model.z"], base["model.z"]) and torch.equal(saved["model.a.weight"], base["model.a.weight"])
+    assert not torch.equal(saved["model.layers.0.mlp.up_proj.weight"], base["model.layers.0.mlp.up_proj.weight"])
+
+
+def test_a_disk_without_room_for_the_longer_file_still_says_so(tmp_path, monkeypatch):
+    from collections import defaultdict
+    from safetensors.torch import save_file
+    from unsloth_zoo import saving_utils as S
+
+    table = torch.randn(64, 8)
+    save_file({"model.embed_tokens.weight": table}, str(tmp_path / "model.safetensors"), metadata = {"format": "pt"})
+    before = (tmp_path / "model.safetensors").read_bytes()
+    usage = shutil.disk_usage(tmp_path)
+    monkeypatch.setattr(shutil, "disk_usage", lambda path: usage._replace(free = 4096))
+    monkeypatch.delenv("UNSLOTH_ALLOW_NON_ATOMIC_RESIZED_REWRITE", raising = False)
+    with pytest.raises(RuntimeError, match = "not enough free disk"):
+        S._merge_and_overwrite_lora(
+            save_directory = str(tmp_path), filename = "model.safetensors", lora_weights = defaultdict(lambda: None),
+            output_dtype = torch.float32, model_class_name = "LlamaForCausalLM",
+            vocab_modules = {"model.embed_tokens": (torch.cat([table, table[:1]]), None)})
+    assert os.listdir(tmp_path) == ["model.safetensors"] and (tmp_path / "model.safetensors").read_bytes() == before
+
+
+@pytest.mark.parametrize("tables_first", [False, True])
+@pytest.mark.parametrize("source", ["source", "in place"])
+def test_several_longer_tables_in_one_file_and_a_write_that_fails(tmp_path, monkeypatch, source, tables_first):
+    from collections import defaultdict
+    from safetensors.torch import load
+    from unsloth_zoo import saving_utils as S
+
+    if source == "in place" and os.name == "nt": pytest.skip("Windows rewrites the file afterwards")
+    torch.manual_seed(0)
+    tables = {f"model.{name}.weight": torch.randn(rows, cols).half() for name, rows, cols in (
+        ("embed_tokens", 8192, 6), ("embed_tokens_per_layer", 8191, 10), ("lm_head", 100, 6))}
+    rest = {"model.count": torch.arange(5).to(torch.uint8), "model.empty": torch.zeros(0, 4).half(), "model.z": torch.randn(7).half()}
+    base, header, offset = {**tables, **rest} if tables_first else {**rest, **tables}, {}, 0
+    for key, value in base.items():
+        header[key] = {"dtype": "U8" if value.dtype == torch.uint8 else "F16", "shape": list(value.shape), "data_offsets": [offset, offset + value.nbytes]}
+        offset += value.nbytes
+    header = json.dumps(header).encode()
+    path, folder = tmp_path / "base.safetensors", tmp_path / "out"
+    path.write_bytes(len(header).to_bytes(8, "little") + header + b"".join(v.numpy().tobytes() for v in base.values()))
+    folder.mkdir()
+    longer = {key: torch.cat([value.float(), torch.randn(8193, value.shape[1])]) for key, value in tables.items()}
+
+    def merge():
+        shutil.copyfile(path, folder / "model.safetensors")
+        S._merge_and_overwrite_lora(
+            save_directory = str(folder), filename = "model.safetensors", lora_weights = defaultdict(lambda: None),
+            output_dtype = torch.float16, model_class_name = "LlamaForCausalLM", source_path = str(path) if source == "source" else None,
+            vocab_modules = {key[:-len(".weight")]: (value, None) for key, value in longer.items()})
+        return (folder / "model.safetensors").read_bytes()
+
+    with monkeypatch.context() as m:
+        m.setenv("UNSLOTH_MERGE_GROWN_SLOTS", "0")
+        expected = merge()
+    monkeypatch.setattr(S, "_stream_rewrite_resized_shard", lambda *a, **k: pytest.fail("a second file was written"))
+    assert merge() == expected
+    saved = load(expected)
+    assert all(torch.equal(saved[k], v.half()) for k, v in longer.items()) and all(torch.equal(saved[k], v) for k, v in rest.items())
+
+    live_rows, calls = S._with_live_vocab_rows, []
+    def full_disk(W, live):
+        calls.append(len(live))
+        if len(calls) == 4: raise OSError(28, "No space left on device")
+        return live_rows(W, live)
+    monkeypatch.setattr(S, "_with_live_vocab_rows", full_disk)
+    with pytest.raises(RuntimeError, match = "No space left"): merge()
+    assert os.listdir(folder) == ["model.safetensors"] and (folder / "model.safetensors").read_bytes() == path.read_bytes()
