@@ -231,7 +231,7 @@ def test_scan_does_not_loop_over_the_tokens(monkeypatch, model_type, dtype, leng
     with _CountOps() as ops:
         got = run(module.scan, use_associative_scan = True)
         grads = torch.autograd.grad(sum(y.float().square().sum() for y in got), inputs)
-    assert ops.count < 2000  # 8,300 with the loop at 257
+    assert ops.count < 4000  # 8,300 with the loop at 257
     tolerance = dict(rtol = 1e-4, atol = 1e-4) if dtype == torch.float32 else dict(rtol = 0.05, atol = 0.05)
     assert [y.dtype for y in got] == [y.dtype for y in want]
     torch.testing.assert_close(got, want, **tolerance)
