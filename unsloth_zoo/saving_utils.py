@@ -9491,6 +9491,12 @@ def _carry_over_trained_head_config(save_directory, model, model_class_name = No
             value = {str(k) : v for k, v in value.items()}
             data.pop("num_labels", None)  # id2label sets the count
         data[field] = value
+    # The head scores the last token that is not this ID, so the base model's ID would score padding.
+    get_text_config = getattr(trained_config, "get_text_config", lambda: trained_config)
+    for section, source in ((data, trained_config), (data.get("text_config"), get_text_config())):
+        pad_token_id = getattr(source, "pad_token_id", None)
+        if isinstance(section, dict) and pad_token_id is not None:
+            section["pad_token_id"] = pad_token_id
     config_path.write_text(json.dumps(data, indent = 2), encoding = "utf-8")
 pass
 

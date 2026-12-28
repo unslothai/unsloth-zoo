@@ -97,6 +97,54 @@ def test_label_maps_and_architecture_follow_the_head(tmp_path):
     assert data["problem_type"] == "single_label_classification"
 
 
+@pytest.mark.parametrize("base_pad", [None, 7], ids=["base-has-none", "base-has-another"])
+@pytest.mark.parametrize("base_class", ["AutoModelForCausalLM", "AutoModelForSequenceClassification"])
+def test_a_padded_batch_scores_the_same_after_the_merge(tmp_path, base_class, base_pad):
+    """The head reads the last token that is not config.pad_token_id."""
+    import transformers
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    if not H.family_available("llama"):
+        pytest.skip("llama unavailable")
+    base, out = str(tmp_path / "base"), str(tmp_path / "out")
+    config = H.make_spec("llama").config
+    config.pad_token_id = base_pad
+    torch.manual_seed(H.SEED)
+    getattr(transformers, base_class).from_config(config).save_pretrained(base)
+    model = transformers.AutoModelForSequenceClassification.from_pretrained(base)
+    model.config._name_or_path = base
+    model.config.pad_token_id = 9
+    peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj"], task_type="SEQ_CLS")).eval()
+    H.seed_lora(peft_model)
+    ids = torch.tensor([[5, 3, 11, 12], [5, 3, 9, 9]])
+    mask = (ids != 9).long()
+    with torch.no_grad():
+        want = peft_model(ids, attention_mask=mask).logits
+
+    H.run_merge(peft_model, base, out, save_dtype=torch.float32)
+
+    reloaded = transformers.AutoModelForSequenceClassification.from_pretrained(out, local_files_only=True).eval()
+    with torch.no_grad():
+        assert torch.allclose(reloaded(ids, attention_mask=mask).logits, want, atol=1e-5)
+
+
+@pytest.mark.parametrize("live_nested", [True, False])
+def test_the_padding_id_reaches_a_nested_text_config(tmp_path, live_nested):
+    """Qwen3.5 and Gemma 3 read it from text_config, also when only the text part was loaded."""
+    from types import SimpleNamespace
+    from unsloth_zoo.saving_utils import _carry_over_trained_head_config
+
+    text = SimpleNamespace(pad_token_id=9)
+    config = SimpleNamespace(pad_token_id=None if live_nested else 9, get_text_config=lambda: text)
+    base = {"model_type": "x", "text_config": {"model_type": "x_text"}}
+    (tmp_path / "config.json").write_text(json.dumps(base), encoding="utf-8")
+    _carry_over_trained_head_config(str(tmp_path), SimpleNamespace(config=config))
+    data = _exported_config(str(tmp_path))
+    assert data["text_config"] == {"model_type": "x_text", "pad_token_id": 9}
+    assert data.get("pad_token_id") == (None if live_nested else 9)
+
+
 def test_the_head_bias_travels_with_its_weight():
     """Unit level because Llama builds score with bias=False."""
     import collections
