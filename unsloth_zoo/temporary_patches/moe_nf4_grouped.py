@@ -41,7 +41,7 @@ _OP_NS = "unsloth_zoo"
 
 # Rows per expert up to which an unset UNSLOTH_MOE_NF4_FUSED means "auto"; unlisted devices stay off.
 DEFAULT_AUTO_MAX_ROWS_BY_MAJOR = {12: 64}
-DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 6): 32, (8, 9): 64}
+DEFAULT_AUTO_MAX_ROWS_BY_CAPABILITY = {(8, 6): 64, (8, 9): 64}
 
 
 _DEFAULT_AUTO_ROWS = {}
@@ -641,15 +641,39 @@ def nf4_auto_in_op() -> bool:
     return not _dequant_policy_explicit()
 
 
-def nf4_grouped_mm(x, offsets, spec, addend = None):
+class _KeptProduct(torch.autograd.Function):
+    """Returns the first pass's product (LoRA included); the list box keeps it out of autograd's inputs."""
+
+    @staticmethod
+    def forward(ctx, x, addend, tensors, meta, box):
+        ctx.save_for_backward(*tensors)
+        ctx.meta, ctx.addend_dtype = meta, None if addend is None else addend.dtype
+        return box.pop()
+
+    @staticmethod
+    def backward(ctx, grad):
+        dx = torch.ops.unsloth_zoo.nf4_grouped_mm_dx(grad, *ctx.saved_tensors, *ctx.meta) if ctx.needs_input_grad[0] else None
+        return dx, grad.to(ctx.addend_dtype) if ctx.needs_input_grad[1] else None, None, None, None
+
+
+def nf4_grouped_mm(x, offsets, spec, addend = None, keep_slot = None, proj = None):
     """x [M, K] sorted by expert, offsets int32 [E] inclusive row ends (offsets[-1] == M) -> [M, N].
     `addend` [M, N] (the LoRA term) joins the fp32 sum before it is rounded."""
     op, args = (_OP, (x,)) if addend is None else (_ADD_OP, (x, addend))
-    return op(
-        *args, spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"],
-        offsets, spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"],
-        spec["nested"], spec["w_dtype"],
-    )
+    tensors = (spec["packed"], spec["absmax"], spec["code"], spec["absmax2"], spec["code2"], spec["offset"], offsets)
+    meta = (spec["K"], spec["N"], spec["kn_layout"], spec["blocksize"], spec["blocksize2"], spec["nested"], spec["w_dtype"])
+    keeps = False
+    if keep_slot is not None:
+        from unsloth_zoo.temporary_patches.moe_fp8_grouped import _keeps_base
+        keeps = _keeps_base(keep_slot, x, spec["N"]) and keep_slot.replaying == torch.is_grad_enabled()
+    if keeps and keep_slot.replaying:
+        kept = keep_slot.take(f"{proj}_nf4", x.shape[0], x.dtype, x.device)
+        if kept is not None:
+            return _KeptProduct.apply(x, addend, tensors, meta, [kept])
+    out = op(*args, *tensors, *meta)
+    if keeps and not keep_slot.replaying:
+        keep_slot.store(f"{proj}_nf4", out)
+    return out
 
 
 def _unwrap(param):
@@ -746,7 +770,7 @@ def nf4_grouped_spec(param, preprocess, compute_dtype, mode = None):
     }
 
 
-def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None):
+def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, keep_slot = None, proj = None):
     mode = nf4_fused_mode(inputs.device)
     # Unset auto never takes the in-op branch (no LoRA fold / kept base there).
     in_op = (mode == "auto" and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is not None and nf4_auto_in_op()
@@ -782,7 +806,7 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None):
         if addend is not None:
             out = out + addend
     else:
-        out = nf4_grouped_mm(inputs, offsets, spec, addend)
+        out = nf4_grouped_mm(inputs, offsets, spec, addend, keep_slot, proj)
     if not torch.compiler.is_compiling():
         NF4_FUSED_STATS["calls"] += 1
     return out
