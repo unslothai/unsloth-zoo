@@ -4856,6 +4856,7 @@ pass
 
 import sys
 import os as torch_os
+import types as torch_types
 torch_bfloat16 = torch.bfloat16
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
@@ -4871,7 +4872,7 @@ def lora_first_wanted():
 def lora_input_already_there(module, x):
     # A model split over several cards has accelerate's hook on every layer. It moves the input to the layer's card.
     state = module.__dict__
-    hook, forward, own = state["_hf_hook"], state.get("forward"), state.get("_old_forward")
+    hook, forward = state["_hf_hook"], state.get("forward")
     return (
         # Not the plain name: create_new_function would import the peft module's over the generated module's own.
         type(hook).__qualname__ == "AlignDevicesHook"
@@ -4879,7 +4880,10 @@ def lora_input_already_there(module, x):
         and not (hook.offload or hook.no_grad)
         and hook.execution_device in (x.device, str(x.device), x.device.index)
         and getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
-        and getattr(own, "__func__", None) is type(module).forward
+        # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
+        and "_old_forward" in state
+        and isinstance(module._old_forward, torch_types.MethodType)
+        and module._old_forward.__func__ is type(module).forward
     )
 
 def lora_plain_module(module, x):
@@ -4909,6 +4913,9 @@ def lora_first_forward(self, x, args, kwargs):
     # base_layer(x) + LoRA with one rounding: the LoRA term is written first and the base GEMM adds itself onto it.
     # The other order rounds the base output to bfloat16 first, so a LoRA term under half a step of it is lost.
     # Same GEMMs and one output buffer less. None: base_layer(x), then lora_forward.
+    compiling = torch_is_compiling()
+    if compiling and torch_lora_no_compiled_addmm:
+        return None  # before any look at a hook: torch 2.6 breaks the graph there
     adapters = [adapter for adapter in self.active_adapters if adapter in self.lora_A.keys()]
     base = self.base_layer
     if args or kwargs or not adapters or x.dim() < 2 or not lora_first_wanted() or not lora_plain_module(base, x):
@@ -4934,8 +4941,7 @@ def lora_first_forward(self, x, args, kwargs):
         dtype = torch.get_autocast_dtype(x.device.type)
     else:
         dtype = x.dtype
-    compiling = torch_is_compiling()
-    if dtype is not torch_bfloat16 or (compiling and torch_lora_no_compiled_addmm):
+    if dtype is not torch_bfloat16:
         return None
     # 4-bit and int8 bases carry this method, set by Unsloth. Asked first: on a packed layer `weight` unpacks it all.
     add = getattr(base, "_unsloth_lora_add", None)

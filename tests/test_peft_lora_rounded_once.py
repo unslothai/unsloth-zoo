@@ -222,13 +222,21 @@ def _placed_and_hooked(layer):
     _hooked(layer)
 
 
+def _replaced_before_the_split(layer):
+    own = layer.base_layer.forward
+    layer.base_layer.forward = lambda x: own(x)
+    _placed(layer)
+
+
 def _replaced_after_the_split(layer):
     _placed(layer)
     moved = layer.base_layer.forward
     layer.base_layer.forward = lambda x: moved(x)
 
 
-@pytest.mark.parametrize("change", [_hooked, _trained_base, _own_forward, _placed_and_hooked, _replaced_after_the_split])
+@pytest.mark.parametrize("change", [
+    _hooked, _trained_base, _own_forward, _placed_and_hooked, _replaced_before_the_split, _replaced_after_the_split,
+])
 def test_what_keeps_pefts_order(first, change):
     layer, x = _layer(size=0.1), _x(8)
     change(layer)
@@ -449,6 +457,27 @@ def test_compiled_step_gives_the_same_gradients():
     compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
     compiled.parameters = layer.parameters
     for a, b in zip(_grads(compiled, x), want):
+        assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
+
+
+@pytest.mark.parametrize("adapters", [1, 2])
+def test_every_layer_of_a_compiled_split_chain_takes_the_fast_path(adapters):
+    layers, x = [_layer(size=s) for s in (1e-4, 2e-4, 4e-4)], _x(32)
+    for layer in layers:
+        if adapters == 2:
+            _two_adapters(layer)
+        _placed(layer)
+    chain = nn.Module()
+    chain.layers = nn.ModuleList(layers)
+    chain.forward = lambda x: torch.stack([layer(x) for layer in layers])
+    want = _grads(chain, x)
+    compiled = torch.compile(chain, backend="aot_eager", fullgraph=True)
+    compiled.parameters = chain.parameters
+    got = _grads(compiled, x)
+    if tuple(int(v) for v in torch.__version__.split(".")[:2]) >= (2, 10):
+        for a, b in zip(got[0], want[0]):
+            assert torch.equal(a, b)  # PEFT's order gives other bits
+    for a, b in zip(got, want):
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
 
 
