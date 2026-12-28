@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-import contextlib
 import importlib.util
 import json
 import os
@@ -155,7 +154,6 @@ def test_importing_unsloth_zoo_registers_it():
 @pytest.mark.parametrize("shape", [(33, 384), (1, 33, 384)])
 def test_torch_compile_does_not_fuse_the_bias_back(monkeypatch, shape):
     module = _load()
-    import torch._dynamo
     from torch._inductor import config
     from torch._inductor.graph import GraphLowering
 
@@ -167,12 +165,9 @@ def test_torch_compile_does_not_fuse_the_bias_back(monkeypatch, shape):
         return run(self, *args, **kwargs)
 
     monkeypatch.setattr(GraphLowering, "run", spy)
-    # An earlier test in this process may have left torch.compile off, or its errors hidden.
-    stance = getattr(torch.compiler, "set_stance", contextlib.nullcontext)("default")
-    dynamo = torch._dynamo.config.patch(disable = False, suppress_errors = False)
-    # A cache hit builds no graph to look at.
-    with torch.no_grad(), stance, dynamo, config.patch(fx_graph_cache = False):
-        torch.compile(lambda x: module._add_bias(F.linear(x, weight), bias), fullgraph = True)(torch.randn(shape))
+    # A cache hit builds no graph to look at. TORCHINDUCTOR_FX_GRAPH_CACHE, which Unsloth sets, overrides fx_graph_cache.
+    with torch.no_grad(), config.patch(force_disable_caches = True):
+        torch.compile(lambda x: module._add_bias(F.linear(x, weight), bias))(torch.randn(shape))
     assert any("aten.mm" in name for name in seen)
     assert not any("addmm" in name for name in seen)
 
