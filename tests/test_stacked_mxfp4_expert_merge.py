@@ -5,6 +5,7 @@
 
 import json
 import os
+import shutil
 
 import pytest
 import torch
@@ -50,6 +51,42 @@ def test_blocks_and_scales_become_dense_stacks(tmp_path, dtype):
     assert sorted(os.listdir(tmp_path)) == ["a.safetensors", "b.safetensors"]
 
 
+def test_shards_read_from_the_base_folder_leave_it_alone(tmp_path):
+    base, out = tmp_path / "base", tmp_path / "out"
+    base.mkdir(), out.mkdir()
+    blocks, scales = _packed(2, 64, 64, 0)
+    save_file({EXPERTS + "down_blocks": blocks, EXPERTS + "down_scales": scales}, base / "a.safetensors")
+    save_file({"norm.weight": torch.ones(2)}, base / "b.safetensors")
+    os.chmod(base / "a.safetensors", 0o400)
+    before = (base / "a.safetensors").read_bytes()
+    sources = {name: str(base / name) for name in ("a.safetensors", "b.safetensors")}
+    saving_utils._decode_stacked_mxfp4_shards(str(out), list(sources), sources = sources)
+    # The merge itself writes the shard that holds no experts.
+    assert list(sources) == ["b.safetensors"] and os.listdir(out) == ["a.safetensors"]
+    assert (base / "a.safetensors").read_bytes() == before and os.access(out / "a.safetensors", os.W_OK)
+    assert torch.equal(load_file(out / "a.safetensors")[EXPERTS + "down_proj"], mxfp4_dequantize_torch(blocks, scales))
+
+
+def test_an_interrupted_decode_leaves_no_half_file(tmp_path, monkeypatch):
+    from unsloth_zoo import mxfp4_dequant
+
+    blocks, scales = _packed(2, 64, 64, 0)
+    save_file({EXPERTS + "down_blocks": blocks, EXPERTS + "down_scales": scales}, tmp_path / "a.safetensors")
+    before = (tmp_path / "a.safetensors").read_bytes()
+
+    calls = [mxfp4_dequant.mxfp4_dequantize_torch]
+
+    def stop(*args, **kwargs):
+        if calls:
+            return calls.pop()(*args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mxfp4_dequant, "mxfp4_dequantize_torch", stop)
+    with pytest.raises(KeyboardInterrupt):
+        saving_utils._decode_stacked_mxfp4_shards(str(tmp_path), ["a.safetensors"])
+    assert os.listdir(tmp_path) == ["a.safetensors"] and (tmp_path / "a.safetensors").read_bytes() == before
+
+
 def test_blocks_without_scales_are_refused(tmp_path):
     save_file({EXPERTS + "down_blocks": _packed(2, 64, 64, 0)[0]}, tmp_path / "a.safetensors")
     with pytest.raises(RuntimeError, match = "miss the blocks or scales"):
@@ -85,6 +122,16 @@ def test_expert_loras_reach_the_merged_checkpoint(tmp_path, monkeypatch, trained
             if "lora_" in name:
                 p.normal_(std = 0.25)
     out = tmp_path / "merged"
+    if trained == "experts":
+        # Room for the packed files, not for the decoded ones: nothing is written.
+        with monkeypatch.context() as patch:
+            decoded = sum(v.nbytes * (4 if k.endswith("_blocks") else not k.endswith("_scales")) for k, v in state.items())
+            free = (os.path.getsize(base / "model.safetensors") + decoded) // 2
+            patch.setattr(saving_utils, "_REFRESH_DISK_MARGIN", 0)
+            patch.setattr(saving_utils.shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(free * 9, 0, free))
+            with pytest.raises(RuntimeError, match = "Not enough disk space to dequantize"):
+                saving_utils.merge_and_overwrite_lora(lambda name, **k: name, model, save_directory = str(out))
+        assert os.listdir(out) == []
     saving_utils.merge_and_overwrite_lora(lambda name, **k: name, model, save_directory = str(out))
     saved = load_file(out / "model.safetensors")
     with open(out / "config.json") as f:

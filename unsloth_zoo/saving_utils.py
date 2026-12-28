@@ -6178,60 +6178,56 @@ pass
 
 @torch.inference_mode()
 @_removes_unfinished_shards
-def _decode_stacked_mxfp4_shards(save_directory, filenames, output_dtype = None):
+def _decode_stacked_mxfp4_shards(save_directory, filenames, output_dtype = None, sources = None):
     """`gate_up_blocks` + `gate_up_scales` become the dense `gate_up_proj` that the merge writes expert LoRAs into."""
     from .mxfp4_dequant import mxfp4_dequantize_torch
 
-    dtype, device, headers = output_dtype or torch.bfloat16, _active_merge_device(), {}
-    for filename in filenames:
-        headers[filename] = _read_shard_header(os.path.join(save_directory, filename))[1]
-    locations = {key: filename for filename, header in headers.items() for key in header if _STACKED_MXFP4.match(key)}
-    alone = sorted(k for k in locations if (k[: -len("blocks")] + "scales" if k.endswith("blocks") else k[: -len("scales")] + "blocks") not in locations)
+    dtype, device = output_dtype or torch.bfloat16, _active_merge_device()
+    sources = {} if sources is None else sources
+    paths = {f: sources.get(f) or os.path.join(save_directory, f) for f in filenames}
+    headers = {f: _read_shard_header(path)[1] for f, path in paths.items()}
+    where = {key: paths[f] for f, header in headers.items() for key in header if _STACKED_MXFP4.match(key)}
+    def partner(key): return key[:-6] + ("scales" if key.endswith("blocks") else "blocks")
+    alone = sorted(key for key in where if partner(key) not in where)
     if alone:
         raise RuntimeError(
-            f"Unsloth: the MXFP4 experts in `{save_directory}` miss the blocks or scales that belong to {alone[:3]}, "
+            f"Unsloth: the MXFP4 experts in the base model miss the blocks or scales that belong to {alone[:3]}, "
             "so the merged_16bit export cannot decode them."
         )
-    elsewhere = _read_tensors_by_shard(save_directory, locations, [
-        k for k in locations if k.endswith("scales") and locations[k] != locations[k[: -len("scales")] + "blocks"]
+    # Read first: a shard in `save_directory` loses its scales when it is rewritten.
+    elsewhere = _read_tensors_by_shard("", where, [
+        key for key in where if key.endswith("scales") and where[key] != where[partner(key)]
     ])
     for filename, header in headers.items():
-        if not any(key in locations for key in header):
-            continue
-        path, expected = os.path.join(save_directory, filename), {}
-        for key in header:
-            if key == "__metadata__" or key in locations and key.endswith("scales"):
-                continue
-            kind, shape = _stored_as(header[key])
-            if key in locations:
-                experts, rows, groups, width = shape
-                expected[key[: -len("blocks")] + "proj"] = (dtype, (experts, rows, groups * width * 2))
-            else:
-                expected[key] = (kind, shape)
-        with safe_open(path, framework = "pt", device = "cpu") as f:
-            precreate_private_temp(path + ".unsloth_tmp", path)
-            tensors = _ShardOnDisk(path + ".unsloth_tmp", expected, f.metadata() or {"format": "pt"})
+        if where.keys().isdisjoint(header): continue
+        expected = {}
+        for key, entry in header.items():
+            if key == "__metadata__" or (key in where and key.endswith("scales")): continue
+            kind, shape = _stored_as(entry)
+            if key in where: key, kind, shape = key[:-6] + "proj", dtype, (*shape[:2], shape[2] * shape[3] * 2)
+            expected[key] = (kind, shape)
+        source, final = paths[filename], os.path.join(save_directory, filename)
+        temporary = final + ".unsloth_tmp"
+        with safe_open(source, framework = "pt", device = "cpu") as f:
+            precreate_private_temp(temporary, source)
+            tensors = _ShardOnDisk(temporary, expected, f.metadata() or {"format": "pt"})
             for key in f.keys():
-                if key not in locations:
+                if key not in where:
                     tensors[key] = f.get_tensor(key)
-                    continue
-                if key.endswith("scales"):
-                    continue
-                name, scales_key = key[: -len("blocks")] + "proj", key[: -len("blocks")] + "scales"
-                blocks = f.get_slice(key)
-                scales = elsewhere[scales_key] if scales_key in elsewhere else f.get_tensor(scales_key)
-                offset = tensors._slots[name]
-                # One expert at a time: a whole stack can be many GB.
-                for index in range(expected[name][1][0]):
-                    weight = mxfp4_dequantize_torch(
-                        blocks[index].to(device), scales[index].to(device), dtype = torch.float32,
-                    ).to(dtype).cpu().contiguous()
-                    data = memoryview(weight.view(torch.uint8).numpy())
-                    tensors.put((name,), offset, data)
-                    offset += data.nbytes
+                elif key.endswith("blocks"):
+                    name, blocks, scales = key[:-6] + "proj", f.get_slice(key), elsewhere.get(partner(key))
+                    if scales is None: scales = f.get_tensor(partner(key))
+                    # One expert at a time: a whole stack can be many GB.
+                    for index in range(len(scales)):
+                        weight = mxfp4_dequantize_torch(
+                            blocks[index].to(device), scales[index].to(device), dtype = torch.float32,
+                        ).to(dtype).cpu().contiguous()
+                        data = memoryview(weight.view(torch.uint8).numpy())
+                        tensors.put((name,), tensors._slots[name] + index * data.nbytes, data)
         tensors.save()
-        keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)
-        os.replace(path + ".unsloth_tmp", path)
+        keep_mode(temporary, final, source_mode = stat.S_IMODE(os.stat(source).st_mode), add = stat.S_IWUSR)
+        os.replace(temporary, final)
+        sources.pop(filename, None)
 pass
 
 
@@ -6901,6 +6897,10 @@ def merge_and_overwrite_lora(
         pass
     pass
 
+    if _stacked_mxfp4 and is_local_path:
+        _check_disk_for_dequantized_export(
+            save_directory, safetensors_list, output_dtype, sources = {f: os.path.join(model_name, f) for f in safetensors_list},
+        )
     _stale_shards = set()
     _new_sizes = {}
     _previous_metadata = None
@@ -7153,8 +7153,8 @@ def merge_and_overwrite_lora(
     _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
         (save_method == "merged_16bit" or _push_packed_mxfp4)
-        # FP8, NVFP4 and native MXFP4 rebuild each output shard from its source.
-        and (_fp8_only or _native_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
+        # FP8, NVFP4 and MXFP4 rebuild each output shard from its source.
+        and (_fp8_only or _native_mxfp4 or _stacked_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
         and not upcast_to_float32
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
@@ -7410,8 +7410,10 @@ def merge_and_overwrite_lora(
     _count_packed_mxfp4 = not (base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4")
 
     if _stacked_mxfp4:
-        _check_disk_for_dequantized_export(save_directory, final_safetensors_list, output_dtype)
-        _decode_stacked_mxfp4_shards(save_directory, final_safetensors_list, output_dtype)
+        if push_to_hub and low_disk_space_usage:
+            print("Unsloth: The MXFP4 experts are decoded before the first upload, so the disk must hold the whole 16-bit model.")
+        _check_disk_for_dequantized_export(save_directory, final_safetensors_list, output_dtype, sources = _deferred_sources)
+        _decode_stacked_mxfp4_shards(save_directory, final_safetensors_list, output_dtype, _deferred_sources)
 
     # Decoded per shard in the merge loop, so low-disk upload still streams.
     _mxfp4_rewrite = _int_rewrite = _disk_view = None
