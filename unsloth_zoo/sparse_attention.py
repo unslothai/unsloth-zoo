@@ -453,7 +453,7 @@ def _flex_kernel_options(q):
 
 
 def _pack(selected, num_blocks):
-    from .flex_attention.sparse_blocks import _pack_ascending
+    from unsloth_zoo.flex_attention.sparse_blocks import _pack_ascending
     return _pack_ascending(selected.unsqueeze(1))
 
 

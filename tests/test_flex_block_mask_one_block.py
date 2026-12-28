@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import sys
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -126,6 +127,30 @@ def test_fixed_torch_keeps_the_compiled_builder(monkeypatch):
     BS = utils.FLEX_ATTENTION_BLOCK_SIZE
     assert utils._compile_block_mask(4, 64, BS, BS)
     assert utils._compile_block_mask(None, None, 1, 4096)
+
+
+@pytest.mark.skipif(not torch.__version__.startswith(("2.6.", "2.7.", "2.8.", "2.9.")), reason = "legacy Dynamo")
+def test_offset_mask_inside_fullgraph():
+    import torch.nn.attention.flex_attention as flex
+    import transformers.generation.utils as generation
+    from transformers import masking_utils
+    from unsloth_zoo.temporary_patches.misc import patch_transformers_masks
+
+    def build(x):
+        mod = masking_utils.add_offsets_to_mask_function(masking_utils.causal_mask_function, 1, 0)
+        mask = flex.create_block_mask(mod, 2, None, x.shape[0], x.shape[0], device = x.device)
+        return tuple(getattr(mask, name) for name in NAMES)
+
+    with patch.dict(vars(masking_utils)), patch.dict(vars(generation)), \
+         patch.object(flex, "_get_mod_type", flex._get_mod_type), patch.object(flex.BlockMask, "to", flex.BlockMask.to):
+        patch_transformers_masks()
+        compiled = torch.compile(build, backend = "eager", dynamic = True, fullgraph = True)
+        try:
+            for n in (300, 64):
+                x = torch.empty(n)
+                torch.testing.assert_close(compiled(x), build(x))
+        finally:
+            torch._dynamo.reset()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason = "flex attention block masks need CUDA")

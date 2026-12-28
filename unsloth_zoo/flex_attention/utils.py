@@ -34,7 +34,8 @@ import torch
 import functools
 from unsloth_zoo.temporary_patches.common import torch_compile, _torch_compile
 FLEX_ATTENTION_KV_INCREMENT = 512
-_TORCH_210 = torch.__version__.startswith("2.10.") and torch.version.cuda is not None
+_TORCH_VERSION = tuple(int(x) for x in torch.__version__.split(".")[:2])
+_LEGACY_CUDA_FLEX = torch.version.cuda is not None and (2, 6) <= _TORCH_VERSION < (2, 11)
 
 
 def _single_column(mask):
@@ -56,7 +57,7 @@ def _patch_block_counts(flex):
 
     @functools.wraps(original)
     def ordered(dense_mask):
-        # Inductor 2.10 can reduce two entries for a single tile, including the Q transpose.
+        # Inductor can reduce two entries for a single tile, including the Q transpose.
         if torch.compiler.is_compiling() and dense_mask.is_cuda and dense_mask.shape[-1] == 1:
             return _single_column(dense_mask)
         return original(dense_mask)
@@ -136,10 +137,8 @@ try:
     # Max bool elements of a dense mask built eagerly; above it, compile to keep memory O(blocks).
     _EAGER_BLOCK_MASK_MAX_ELEMENTS = 1 << 27
 
-    _ONE_BLOCK_MISCOMPILE = tuple(int(x) for x in torch.__version__.split(".")[:2]) < (
-        (2, 11) if torch.version.cuda is not None else (2, 13)
-    )
-    if _TORCH_210:
+    _ONE_BLOCK_MISCOMPILE = _TORCH_VERSION < ((2, 11) if torch.version.cuda is not None else (2, 13))
+    if _LEGACY_CUDA_FLEX:
         import torch.nn.attention.flex_attention as _flex_module
         _ONE_BLOCK_MISCOMPILE = not _patch_block_counts(_flex_module)
 

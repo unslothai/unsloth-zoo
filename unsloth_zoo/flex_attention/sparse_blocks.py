@@ -127,7 +127,7 @@ def _flex(query, key, value, block_mask, scale, score_mod = None):
     key, value = _virtual_kv_heads(query, key, value)
     from . import utils
     kwargs = utils.decode_kernel_kwargs()
-    if utils._TORCH_210 and query.is_cuda and query.shape[2] < _TILE:
+    if utils._LEGACY_CUDA_FLEX and query.is_cuda and query.shape[2] < _TILE:
         # flex_decoding must fit every query sharing a KV head in one BLOCK_M.
         block_m = utils.PREFILL_KERNEL_OPTIONS.get("BLOCK_M")
         if block_m and query.shape[2] * (query.shape[1] // key.shape[1]) > block_m:
@@ -141,7 +141,7 @@ def _flex(query, key, value, block_mask, scale, score_mod = None):
 def _pack_ascending(selected):
     from . import utils
     n_kv = selected.shape[-1]
-    if utils._TORCH_210 and selected.is_cuda and n_kv == 1:
+    if utils._LEGACY_CUDA_FLEX and selected.is_cuda and n_kv == 1:
         return utils._single_column(selected)
     ar = torch.arange(n_kv, device = selected.device, dtype = torch.int32)
     num = selected.sum(dim = -1, dtype = torch.int32)
