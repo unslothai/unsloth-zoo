@@ -235,7 +235,10 @@ def test_short_sparse_gqa():
     def causal(b, h, q, k):
         return q >= k
 
-    q, k, v = [torch.randn(1, h, 32, 64, device = "cuda", dtype = torch.float16, requires_grad = True)
+    # Triton 3.3.1 fails even plain FP16 Flex on Turing ("Unsupported conversion from f16 to f16").
+    turing_27 = torch.__version__.startswith("2.7.") and torch.cuda.get_device_capability() == (7, 5)
+    dtype = torch.float32 if turing_27 else torch.float16
+    q, k, v = [torch.randn(1, h, 32, 64, device = "cuda", dtype = dtype, requires_grad = True)
                for h in (4, 1, 1)]
     mask = create_block_mask(causal, 1, 1, 32, 32, device = "cuda")
     got = _flex(q, k, v, mask, 0.125)
