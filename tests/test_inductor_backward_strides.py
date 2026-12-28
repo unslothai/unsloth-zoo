@@ -31,10 +31,10 @@ def padded_matmuls(monkeypatch):
             monkeypatch.setattr(pad_mm, name, lambda *args: True)
     monkeypatch.setattr(pad_mm, "pad_mm", lambda *args, **kwargs: padded.append(1) or pad_mm_op(*args, **kwargs))
     monkeypatch.setattr(config, "force_shape_pad", True)
-    monkeypatch.setattr(config, "fx_graph_cache", False)
     before = torch.backends.mkldnn.set_flags(False)
     torch._dynamo.reset()
-    yield padded
+    with config.patch(force_disable_caches = True):  # a cache hit pads nothing
+        yield padded
     torch.backends.mkldnn.set_flags(*before)
     torch._dynamo.reset()
 

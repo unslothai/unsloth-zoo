@@ -63,7 +63,7 @@ def test_compiled_grouped_mm_backward_has_no_atomics_and_is_bitwise_reproducible
         torch.cuda.synchronize()
         return [xg.grad.clone()] + [t.grad.clone() for a, b, _ in lora.values() for t in (a, b)]
 
-    with torch._inductor.config.patch(fx_graph_cache = False):
+    with torch._inductor.config.patch(force_disable_caches = True):
         first, codes = run_and_get_code(step)
         assert not any("tl.atomic_add(" in c for c in codes), "routed gather backward lowered to atomics"
         rel = ((first[0].double() - xe.grad.double()).norm() / xe.grad.double().norm()).item()
