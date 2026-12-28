@@ -4221,7 +4221,7 @@ def prepare_saving(
 pass
 
 
-def _remove_quantization_config(config_path: Path):
+def _remove_quantization_config(config_path: Path, stacked_mxfp4 = False):
     assert config_path.exists(), "Given config does not exist"
     with open(config_path, "r", encoding = "utf-8") as f:
         config = json.load(f)
@@ -4235,6 +4235,8 @@ def _remove_quantization_config(config_path: Path):
                 and qc.get("linear_class") == "autobitlinear" and qc.get("quantization_mode") == "online"
             if "quantization_config" in obj and not bitnet_online:
                 del obj["quantization_config"]
+                removed = True
+            if stacked_mxfp4 and obj.pop("unsloth_experts_format", None) is not None:
                 removed = True
             for value in obj.values():
                 if _strip_quantization_config(value):
@@ -6162,6 +6164,77 @@ def _dequantize_compressed_mxfp4_shards(save_directory, filenames, lora_weights,
 pass
 
 
+_STACKED_MXFP4 = re.compile(r"^(.*\.experts\.(?:gate_up|down))_(blocks|scales)$")
+
+
+def _merges_into_stacked_mxfp4(config, model):
+    """Expert LoRAs over a DeepSeek-V4.1 checkpoint converted by Unsloth: whole expert stacks in MXFP4."""
+    config = config or {}
+    return any(
+        (part or {}).get("unsloth_experts_format") == "mxfp4" for part in (config, config.get("text_config"))
+    ) and any(name.rpartition(".")[2] == "experts" and hasattr(module, "lora_A") for name, module in model.named_modules())
+pass
+
+
+@torch.inference_mode()
+@_removes_unfinished_shards
+def _decode_stacked_mxfp4_shards(save_directory, filenames, output_dtype = None):
+    """`gate_up_blocks` + `gate_up_scales` become the dense `gate_up_proj` that the merge writes expert LoRAs into."""
+    from .mxfp4_dequant import mxfp4_dequantize_torch
+
+    dtype, device, headers = output_dtype or torch.bfloat16, _active_merge_device(), {}
+    for filename in filenames:
+        headers[filename] = _read_shard_header(os.path.join(save_directory, filename))[1]
+    locations = {key: filename for filename, header in headers.items() for key in header if _STACKED_MXFP4.match(key)}
+    alone = sorted(k for k in locations if (k[: -len("blocks")] + "scales" if k.endswith("blocks") else k[: -len("scales")] + "blocks") not in locations)
+    if alone:
+        raise RuntimeError(
+            f"Unsloth: the MXFP4 experts in `{save_directory}` miss the blocks or scales that belong to {alone[:3]}, "
+            "so the merged_16bit export cannot decode them."
+        )
+    elsewhere = _read_tensors_by_shard(save_directory, locations, [
+        k for k in locations if k.endswith("scales") and locations[k] != locations[k[: -len("scales")] + "blocks"]
+    ])
+    for filename, header in headers.items():
+        if not any(key in locations for key in header):
+            continue
+        path, expected = os.path.join(save_directory, filename), {}
+        for key in header:
+            if key == "__metadata__" or key in locations and key.endswith("scales"):
+                continue
+            kind, shape = _stored_as(header[key])
+            if key in locations:
+                experts, rows, groups, width = shape
+                expected[key[: -len("blocks")] + "proj"] = (dtype, (experts, rows, groups * width * 2))
+            else:
+                expected[key] = (kind, shape)
+        with safe_open(path, framework = "pt", device = "cpu") as f:
+            precreate_private_temp(path + ".unsloth_tmp", path)
+            tensors = _ShardOnDisk(path + ".unsloth_tmp", expected, f.metadata() or {"format": "pt"})
+            for key in f.keys():
+                if key not in locations:
+                    tensors[key] = f.get_tensor(key)
+                    continue
+                if key.endswith("scales"):
+                    continue
+                name, scales_key = key[: -len("blocks")] + "proj", key[: -len("blocks")] + "scales"
+                blocks = f.get_slice(key)
+                scales = elsewhere[scales_key] if scales_key in elsewhere else f.get_tensor(scales_key)
+                offset = tensors._slots[name]
+                # One expert at a time: a whole stack can be many GB.
+                for index in range(expected[name][1][0]):
+                    weight = mxfp4_dequantize_torch(
+                        blocks[index].to(device), scales[index].to(device), dtype = torch.float32,
+                    ).to(dtype).cpu().contiguous()
+                    data = memoryview(weight.view(torch.uint8).numpy())
+                    tensors.put((name,), offset, data)
+                    offset += data.nbytes
+        tensors.save()
+        keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)
+        os.replace(path + ".unsloth_tmp", path)
+pass
+
+
 def _save_remote_code_files(model, save_directory):
     """The config only writes its own file; `trust_remote_code` reload needs the modeling files too."""
     base = find_lora_base_model(model)
@@ -6673,6 +6746,7 @@ def merge_and_overwrite_lora(
             if not _source_config: return False
             if (
                 (not _push_from_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
+                or _merges_into_stacked_mxfp4(_source_config, model)
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
@@ -6799,6 +6873,7 @@ def merge_and_overwrite_lora(
         _packed_quant = _find_quantization_config(_source_config) or {}
         if str(_packed_quant.get("quant_method", "")).lower() in ("gptq", "awq"):
             _gptq_awq = _gptq_awq_layout(_packed_quant)[0]
+    _stacked_mxfp4 = save_method == "merged_16bit" and _merges_into_stacked_mxfp4(_source_config, model)
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
@@ -6966,7 +7041,7 @@ def merge_and_overwrite_lora(
             _restore_checkpoint_config_keys(
                 Path(save_directory) / "config.json", source_config, type(base_config), carried = carried_rope_keys,
             )
-        _remove_quantization_config(config_path = Path(save_directory) / "config.json")
+        _remove_quantization_config(config_path = Path(save_directory) / "config.json", stacked_mxfp4 = _stacked_mxfp4)
         _remove_transformers_version(config_path = Path(save_directory) / "config.json")
         add_transformers_4_config_keys(Path(save_directory) / "config.json")
         if upcast_to_float32:
@@ -7013,7 +7088,7 @@ def merge_and_overwrite_lora(
     safe_tensor_index_files = ["model.safetensors.index.json"] if (len(safetensors_list) > 1 or is_hf_sharded or _has_nested_shard) else []
 
     _ct_mxfp4_dequant = _ct_packed_format == "mxfp4-pack-quantized"
-    _ct_dequant = _ct_mxfp4_dequant or _ct_int_schemes is not None or _gptq_awq is not None
+    _ct_dequant = _ct_mxfp4_dequant or _ct_int_schemes is not None or _gptq_awq is not None or _stacked_mxfp4
 
     # The original index lists scale keys, so it goes stale on dequant; FP8 dequantizes only on merged_16bit.
     _is_quant_dequant = (
@@ -7333,6 +7408,10 @@ def merge_and_overwrite_lora(
 
     # Native mxfp4 save does not write a LoRA on a packed tensor. Read before the FP8 pre-rewrite clears quant_type.
     _count_packed_mxfp4 = not (base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4")
+
+    if _stacked_mxfp4:
+        _check_disk_for_dequantized_export(save_directory, final_safetensors_list, output_dtype)
+        _decode_stacked_mxfp4_shards(save_directory, final_safetensors_list, output_dtype)
 
     # Decoded per shard in the merge loop, so low-disk upload still streams.
     _mxfp4_rewrite = _int_rewrite = _disk_view = None
