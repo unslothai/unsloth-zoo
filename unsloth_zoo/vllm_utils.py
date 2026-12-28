@@ -3136,7 +3136,7 @@ def patch_vllm_muse_glimmer_positions(config):
         return False
     if "use_ij_pos_encoding" in source: return False
     if hasattr(positions, "__wrapped__"): return True
-    encoder._unsloth_swap_positions = False # Encoders built before this patch keep their order.
+    encoder._unsloth_swap_positions = False
     swaps = "grid_height, grid_width = grid_width, grid_height" in source
 
     @functools.wraps(init)

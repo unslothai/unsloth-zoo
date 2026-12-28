@@ -138,7 +138,6 @@ def test_vllm_generates_with_the_order_the_model_trains_with(encoder, whole, ij,
     for i in range(1, 5):
         parent = ".".join(name.split(".")[:i])
         monkeypatch.setitem(sys.modules, parent, types.ModuleType(parent))
-    # A fresh class: the patch changes it in place.
     fresh = type(encoder)(encoder.__name__, (encoder,), {"__init__": encoder.__init__, "_get_pos_emb": encoder._get_pos_emb})
     monkeypatch.setattr(inspect, "getsource", lambda cls, original = inspect.getsource: original(encoder))
     sys.modules[name].MuseGlimmerVisionEncoder = fresh
