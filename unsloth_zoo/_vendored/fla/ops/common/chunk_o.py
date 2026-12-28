@@ -13,7 +13,7 @@ import triton.language as tl
 
 from fla.ops.common.backends import dispatch
 from fla.ops.utils import prepare_chunk_indices
-from fla.ops.utils.cache import fla_cache_autotune
+from fla.ops.utils.cache import _autotune_prune_enabled, fla_cache_autotune
 from fla.ops.utils.op import exp2
 from fla.utils import (
     IS_NVIDIA,
@@ -204,22 +204,36 @@ def chunk_fwd_kernel_o(
         b_o = b_o * exp2(b_g)[:, None]
         b_A = b_A * exp2(b_g[:, None] - b_g[None, :])
     m_A = (o_t[:, None] >= o_t[None, :]) & (m_t[:, None] & m_t)
-    b_A = tl.where(m_A, b_A, 0)
+    b_A = tl.where(m_A, b_A * scale if PRESCALE else b_A, 0)
 
     p_v = v + o_t[:, None] * (HV*V) + o_v[None, :]
     p_o = o + o_t[:, None] * (HV*V) + o_v[None, :]
 
     b_v = tl.load(p_v, mask=m_t[:, None] & (o_v < V)[None, :], other=0.0)
     if PRESCALE:
-        b_o = b_o * scale + tl.dot((b_A * scale).to(b_v.dtype), b_v)
+        b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v)
     else:
         b_o = b_o * scale + tl.dot(b_A.to(b_v.dtype), b_v) * scale
     tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=m_t[:, None] & (o_v < V)[None, :])
 
 
+def _turing_dqkwg_tile(k, K, V, BT, g, g_gamma, dw):
+    return (
+        K == V == BT == 64 and g is None and g_gamma is None and dw is None
+        and IS_NVIDIA and TRITON_ABOVE_3_8_0 and k.dtype == torch.float16
+        and k.is_cuda and torch.cuda.get_device_capability(k.device) == (7, 5)
+    )
+
+
 # Unsloth: with a 4-byte operand and V > BV, multi-stage configs overflow shared memory; keep single-stage there.
 def _prune_bwd_dqkwg_configs(configs, named_args, **kwargs):
     args = {**named_args, **kwargs}
+    if args.get('BK') == 64 and args['BV'] == 32 and _autotune_prune_enabled() and _turing_dqkwg_tile(
+        args['k'], args['K'], args['V'], args['BT'], args['g'], args['g_gamma'], args['dw']
+    ):
+        for config in configs:
+            if config.num_warps == 8 and config.num_stages == 2:
+                return [config]
     wide = any(args[n] is not None and args[n].element_size() == 4 for n in ('q', 'k', 'v', 'do', 'h', 'dh'))
     if wide and args['V'] > args['BV']:
         return configs
@@ -411,13 +425,11 @@ def chunk_bwd_kernel_dqkwg(
         tl.store(p_dk, b_dk.to(p_dk.dtype.element_ty), mask=m_qk)
 
     else:
-        b_ds = tl.where(m_A, b_ds, 0)
+        b_ds = tl.where(m_A, b_ds * scale if PRESCALE else b_ds, 0).to(b_k.dtype)
         if PRESCALE:
-            b_ds = (b_ds * scale).to(b_k.dtype)
             b_dq = b_dq * scale + tl.dot(b_ds, b_k)
             b_dk += tl.dot(tl.trans(b_ds), b_q)
         else:
-            b_ds = b_ds.to(b_k.dtype)
             b_dq += tl.dot(b_ds, b_k)
             b_dk += tl.dot(tl.trans(b_ds), b_q) * scale
             b_dq *= scale
@@ -871,6 +883,10 @@ def chunk_bwd_dqkwg(
             "here because this vendored snapshot prunes the TileLang kernels. To take "
             "the slower pure-PyTorch path instead, set UNSLOTH_DISABLE_HOPPER_FLA_BWD=1."
         )
+
+    # Turing: keep V tiled for shared memory, but compute the score gradient only once.
+    if BK == 32 and _turing_dqkwg_tile(k, K, V, BT, g, g_gamma, w):
+        BK = 64
 
     NK = triton.cdiv(K, BK)
     dq = q.new_empty(B, T, HV, K)

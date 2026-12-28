@@ -98,6 +98,33 @@ def test_chunk_o_fp16_score_range():
     assert all(error == 0 for error in errors.values()), errors
 
 
+def test_chunk_o_turing_autotune_scope():
+    counts = _child(
+        """
+        from fla.ops.common import chunk_o as C
+
+        C.IS_NVIDIA = C.TRITON_ABOVE_3_8_0 = True
+        torch.cuda.get_device_capability = lambda device: (7, 5) if device == 1 else (8, 0)
+        os.environ["UNSLOTH_FLA_AUTOTUNE_PRUNE"] = "1"
+        os.environ["UNSLOTH_FLA_FULL_AUTOTUNE"] = "0"
+        k = types.SimpleNamespace(dtype=torch.float16, is_cuda=True, device=1, element_size=lambda: 2)
+        args = dict(k=k, q=k, v=k, do=k, h=k, dh=k, g=None, g_gamma=None, dw=None,
+                    K=64, V=64, BT=64, BK=64, BV=32)
+        configs = C.chunk_bwd_kernel_dqkwg.fn.configs
+        def count(**kw):
+            return len(C._prune_bwd_dqkwg_configs(configs, args, **kw))
+        counts = [count(), count(g=k), count(BK=32)]
+        k.device = 0
+        counts.append(count())
+        k.device = 1
+        os.environ["UNSLOTH_FLA_FULL_AUTOTUNE"] = "1"
+        counts.append(count())
+        print("RESULT", json.dumps(counts))
+        """
+    )
+    assert counts[0] == 1 and min(counts[1:]) > 1, counts
+
+
 def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
     res = _child(
         """

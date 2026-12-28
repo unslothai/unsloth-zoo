@@ -146,6 +146,7 @@ exported_api =
 modifications =
     - Adapted fla PR #2056 in ops/common/chunk_o.py: scale shrinking FP16
       scores before the cast, but keep amplifying scales after the dot.
+      Use one key tile for ungated FP16 width 64 on Turing.
     - Narrowed package __init__ exports for fla, fla.ops, fla.modules and
       fla.ops.gated_delta_rule so importing the package does not eagerly pull
       fla.layers / fla.models / "import every op" (see the "Modified by Unsloth"
