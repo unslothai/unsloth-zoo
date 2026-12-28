@@ -2444,6 +2444,7 @@ def _with_granite_layer_types_patch(install):
     def wrapped(llama_cpp_folder = LLAMA_CPP_DEFAULT_DIR, *args, **kwargs):
         result = install(llama_cpp_folder, *args, **kwargs)
         _patch_granite_layer_types(llama_cpp_folder)
+        _patch_old_layer_names(llama_cpp_folder)
         return result
     return wrapped
 pass
@@ -4285,6 +4286,7 @@ def _download_convert_hf_to_gguf(name = "unsloth_convert_hf_to_gguf", staged_tag
     # Outside the cache on purpose: a checkout replaced after the first conversion still needs the Qwen3.5 aliases.
     _llama_cpp_dir = _get_llama_cpp_dir(local_script_info)
     _patch_tensor_mapping_for_qwen35(_llama_cpp_dir)
+    _patch_old_layer_names(_llama_cpp_dir)
     # Purge before building the cache key, so the key describes the tree the converter will run against.
     trusted_local = _converter_is_trusted_local(
         local_script_info[0] if local_script_info is not None else None
@@ -4674,6 +4676,40 @@ def _patch_tensor_mapping_for_qwen35(llama_cpp_dir: str):
         return
     # Atomic: this runs outside the patcher cache, so two exports can reach it at once.
     _atomic_write_bytes(tensor_mapping_path, patched.encode("utf-8"))
+
+
+_OLD_LAYER_NAMES = (
+    # Until 3 December 2026. Without a ratio llama.cpp attends to every token instead of the indexed ones.
+    ("qwen4exp.py", b'== "full_attention"', (
+        (b'ratio if layer_types[i] == "full_attention" else 0', b'0 if layer_types[i] == "linear_attention" else ratio'),
+    )),
+    # Until 26 August 2026. Nemotron-H then has neither Mamba nor attention layers.
+    ("nemotron.py", b'== "mamba"', (
+        (b'if val == "mamba"]', b'if val in ("mamba", "linear_attention")]'),
+        (b'if val == "attention"]', b'if val in ("attention", "full_attention")]'),
+    )),
+)
+
+
+def _patch_old_layer_names(llama_cpp_dir: str):
+    for name, old_name, edits in _OLD_LAYER_NAMES:
+        path = os.path.join(llama_cpp_dir, "conversion", name)
+        try:
+            with open(path, "rb") as f: content = f.read()
+        except OSError:
+            continue
+        patched = content
+        for old, new in edits: patched = patched.replace(old, new)
+        error = "its text is not the one Unsloth knows" if old_name in patched else None
+        try:
+            if patched != content: _atomic_write_bytes(path, patched)
+        except OSError as e:
+            error = e
+        if error is not None:
+            logger.warning(
+                f"Unsloth: {path} only knows the old names of some layers and could not be corrected "
+                f"({error}). GGUF files of this model family can be wrong: please use a newer llama.cpp."
+            )
 
 
 def _split_str_to_n_bytes(split_str: str) -> int:

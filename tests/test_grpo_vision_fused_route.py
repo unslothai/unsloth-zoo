@@ -175,3 +175,56 @@ def test_uneven_chunks_match_one_chunk_and_the_per_row_reference(monkeypatch, fu
     mask = INPUT_IDS[:, -LTK:] != 0
     new = torch.log(one[5].detach().double().cpu()) + OLD.double()
     torch.testing.assert_close(new[mask], REF_LOGPS[mask], rtol = 1e-4, atol = 1e-5)
+
+
+class _LoraVLM(_VLM):
+    """LoRA inside the projection of every token; `extra` adds a trained weight that a text step never reaches."""
+
+    def __init__(self, extra = None):
+        super().__init__()
+        self.requires_grad_(False)
+        self.mix.lora_A = torch.nn.Linear(H, 2, bias = False)
+        self.mix.lora_B = torch.nn.Linear(2, H, bias = False)
+        self.mix.register_forward_hook(lambda m, x, y: y + m.lora_B(m.lora_A(x[0])))
+        if extra is not None:
+            setattr(self, extra, torch.nn.Linear(2, 2))
+
+
+def _equal_rewards(monkeypatch, on, old = None, model = None, no_state = ()):
+    monkeypatch.setattr(fg, "GRPO_FWD_GRAD", False)
+    monkeypatch.setenv("UNSLOTH_GRPO_EQUAL_REWARDS_NO_BACKWARD", "1" if on else "0")
+    model = model or _LoraVLM()
+    trainer = _trainer(model.train(), 2, 0.0, 0.0)
+    trainer.state = types.SimpleNamespace(global_step = 503, _unsloth_grpo_first_step = 500)
+    trainer._metrics = {"train": {}}
+    trainer.optimizer = types.SimpleNamespace(
+        state = {p: {"step": 1} for n, p in model.named_parameters() if n.removesuffix(".weight") not in no_state})
+    mask = (INPUT_IDS[:, -LTK:] != 0).long()
+    out = rr.grpo_accumulated_loss(
+        trainer, INPUT_IDS, (INPUT_IDS != 0).long(), LTK, mask, torch.zeros(ROWS), old, None,
+        loss_type = "dr_grpo", epsilon_low = 0.2, epsilon_high = 0.28, max_completion_length = LTK,
+        num_items_in_batch = mask.sum().float(), current_gradient_accumulation_steps = 1, num_processes = 1,
+        importance_sampling_level = "sequence", sampling_per_token_logps = None, pixel_values = PIXELS,
+        image_grid_thw = GRID, num_images = NUM_IMAGES,
+    )
+    out[0].backward()
+    return out, {n: p.grad for n, p in model.named_parameters() if p.requires_grad}, model.forwards, trainer._metrics
+
+
+def test_equal_rewards_for_pictures_need_no_forward(monkeypatch):
+    base, base_grads, base_forwards, base_metrics = _equal_rewards(monkeypatch, False)
+    head, head_grads, head_forwards, head_metrics = _equal_rewards(monkeypatch, True)
+    assert base_forwards == [3, 2] and head_forwards == [] and base_metrics == head_metrics
+    for a, b in zip(base, head):
+        assert (a is None) == (b is None) and (a is None or torch.equal(a.detach(), b.detach()))
+    assert base_grads.keys() == head_grads.keys() and len(head_grads) == 2
+    for name, grad in base_grads.items():
+        assert torch.equal(grad, head_grads[name]) and not grad.any(), name
+
+
+@pytest.mark.parametrize("case", ["old scores", "full finetuning", "audio LoRA", "LoRA that no step reached"])
+def test_pictures_are_scored_otherwise(monkeypatch, case):
+    kw = {"old scores": dict(old = OLD), "full finetuning": dict(model = _LoraVLM("projector")),
+          "audio LoRA": dict(model = _LoraVLM("audio_lora_A")),
+          "LoRA that no step reached": dict(no_state = ("mix.lora_A",))}[case]
+    assert _equal_rewards(monkeypatch, True, **kw)[2] == [3, 2]

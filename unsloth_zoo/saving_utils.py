@@ -297,6 +297,10 @@ def create_huggingface_repo(
             )
     username = repo_id.split("/")[0]
 
+    from .hub_card import hub_card_exists
+    if hub_card_exists(api, repo_id) is not False:
+        return username, repo_id, api
+
     # A local path in the card fails Hugging Face validation.
     base_model = model.config._name_or_path
     if os.path.exists(base_model) and os.path.isdir(base_model):
@@ -315,9 +319,7 @@ def create_huggingface_repo(
     )
     card = ModelCard(content)
     card.push_to_hub(repo_id, token = token, commit_message = "Unsloth Model Card")
-
-    hf_api = HfApi(token = token)
-    return username, repo_id, hf_api
+    return username, repo_id, api
 pass
 
 
@@ -4026,6 +4028,35 @@ def _write_stand_in(directory, filename, size_and_header):
     return path
 
 
+def _upload_room(base_model, paths, shard_size):
+    """Most bytes an upload shard by shard holds at once, with 4 bytes a value: a 32-bit base keeps its dtype."""
+    def table(getter):
+        try: return getattr(base_model, getter)()
+        except Exception: return None
+    heads = [m for m in base_model.modules() if getattr(m, "modules_to_save", None) is not None]
+    if heads:
+        tables = [table("get_input_embeddings")]
+        if not getattr(base_model.config, "tie_word_embeddings", False): tables.append(table("get_output_embeddings"))
+        heads = [m for m in heads if not any(m is t for t in tables)]
+    values = sum(p.numel() for m in heads for p in m.modules_to_save.parameters())
+    # The files tell the old length: some configs (Gemma 3) leave `vocab_size` out.
+    stored = [(key.split(".")[-2:-1], tuple(entry.get("shape", ()))) for path in paths for key, entry in _read_shard_header(path)[1].items()]
+    resized = False
+    for getter in ("get_input_embeddings", "get_per_layer_input_embeddings"):
+        module = table(getter)
+        shape = tuple(getattr(getattr(module, "weight", None), "shape", ()))
+        names = [n.split(".")[-1:] for n, m in base_model.named_modules() if m is module]
+        shapes = {s for name, s in stored if name in names} or {s for _, s in stored}
+        if len(shape) != 2 or shape in shapes: continue
+        resized, (rows, width) = True, shape
+        old_rows = max((s[0] for s in shapes if len(s) == 2 and s[1] == width and s[0] < rows), default = 0)
+        values += 2 * (rows - old_rows) * width # The output table grows as well.
+    # A head that is new to the base waits in one shard; a tensor of another length is written beside its old shard.
+    shards = 1 + bool(heads) + (resized or len(heads) > 1)
+    return shard_size if shards == 1 else shards * shard_size + 4 * values + 64 * 1024 * 1024 # The rewrites keep that much free.
+pass
+
+
 def prepare_saving(
     model,
     save_directory,
@@ -4089,8 +4120,10 @@ def prepare_saving(
     def too_small(free):
         # A base not on this disk yet is downloaded whole, and can exceed save_size.
         if free >= max(save_size, source_size): return False
-        # An upload that removes each shard before it writes the next never holds more than one.
-        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes and keeps_one_shard(): return False
+        # An upload that removes each shard before it writes the next needs room for one, or a few: see _upload_room.
+        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes:
+            room = keeps_one_shard()
+            if room and free >= room: return False
         return free < save_size
 
     # A push deletes its folder at the end, so it only takes one that it made itself.
@@ -6609,23 +6642,25 @@ def merge_and_overwrite_lora(
         def _keeps_one_shard():
             nonlocal _stand_in_folder
             if not _source_config: return False
-            text, vocab_size = _source_config.get("text_config") or _source_config, _config_vocab_size(config)
             if (
                 (not _push_packed_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
-                or any(getattr(m, "modules_to_save", None) is not None for m in model.modules())
-                or text.get("vocab_size", vocab_size) != vocab_size
                 or (not _push_packed_mxfp4 and should_split_shards(
                     DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
                     config, safetensors_list, max_size_in_bytes,
                 ))
             ): return False
             base = find_lora_base_model(model)
+            if _push_packed_mxfp4 and any(getattr(m, "modules_to_save", None) is not None for m in base.modules()): return False
+            def room_for(paths):
+                if has_single_experts(paths, base): return False
+                room = _upload_room(base, paths, max_size_in_bytes)
+                return room if room == max_size_in_bytes or not _push_packed_mxfp4 else False
             if is_local_path:
-                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and not has_single_experts(
-                    [os.path.join(model_name, f) for f in safetensors_list], base)
+                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and room_for(
+                    [os.path.join(model_name, f) for f in safetensors_list])
             if _hub_revision is None: return False
             paths = {}
             _stand_in_folder = tempfile.TemporaryDirectory(prefix = "unsloth-headers-", ignore_cleanup_errors = True)
@@ -6641,10 +6676,9 @@ def merge_and_overwrite_lora(
                     print(f"Unsloth: the files of `{model_name}` cannot be downloaded and uploaded one by one: {error}")
                     return False
                 _stand_ins.update(paths)
-            if has_single_experts(paths.values(), base):
-                _stand_ins.clear()
-                return False
-            return True
+            room = room_for(paths.values())
+            if not room: _stand_ins.clear()
+            return room
 
         (
             username, repo_id, hf_api, token,
@@ -6743,7 +6777,7 @@ def merge_and_overwrite_lora(
         if empty:
             raise RuntimeError(f"Unsloth: the weights of {sorted(empty)} were never downloaded, so they are not uploaded.")
         if filename is None:
-            hf_api.upload_folder(folder_path = save_directory, **extras,)
+            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md"], **extras)
         else:
             hf_api.upload_file(
                 path_or_fileobj = os.path.join(save_directory, filename),
