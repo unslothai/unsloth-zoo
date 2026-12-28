@@ -38,7 +38,7 @@ def _a100_route(N, K, M):
 
 
 def _one_launch_route(N, K, M):
-    """Ahead of bitsandbytes at 1 to 32 rows on every card timed: whole answers of Llama-3.2-3B."""
+    """Faster than bitsandbytes at 1 to 32 rows on every card timed."""
     return _ONE_LAUNCH if M <= 32 and _base_linear() else None
 
 
@@ -59,7 +59,7 @@ def _card_route(name, arch):
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _GEFORCE_RTX_ROUTES = {(8, 6): _one_launch_route, (8, 9): _rtx_40_route}
 _FORCE_ARCH = (8, 0)
-# By full name, before the architecture: two rows gain here.
+# These two also gain at 2 and 3 rows, which _rtx_40_route leaves to bitsandbytes.
 _CARD_ROUTES = {"NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route}
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
