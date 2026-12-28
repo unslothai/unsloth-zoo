@@ -5814,7 +5814,6 @@ def _combine_steps(left, right):
 
 
 def _linear_recurrence(a, b):
-    """s[t] = a[t] * s[t - 1] + b[t] along dim 2, without a step per token."""
     if torch.compiler.is_compiling():
         from torch._higher_order_ops.associative_scan import associative_scan
         mode = "pointwise" if a.device.type in _POINTWISE_SCAN_DEVICES else "generic"
@@ -5846,7 +5845,6 @@ class _LinearRecurrence(torch.autograd.Function):
 
 
 def _scan_channels(x, dt, A, B, C):
-    """x, dt: batch, channels, length. A: channels, states. B, C: batch, length, states."""
     discrete_A = torch.exp(A[None, :, None, :] * dt[:, :, :, None])
     states = (dt.float() * x.float())[:, :, :, None] * B[:, None].float()
     states = _LinearRecurrence.apply(discrete_A.to(states.dtype), states)
@@ -5867,7 +5865,6 @@ _SCAN_CHUNK_ELEMENTS = 2 ** 24
 
 def _selective_scan(hidden_states, dt, A, B, C, D = None, z = None, delta_bias = None, delta_softplus = False,
                     return_last_state = False, **kwargs):
-    """`mamba_selective_scan` of transformers without its loop over the tokens."""
     if delta_bias is not None:
         dt = dt + delta_bias.to(dt.dtype)[..., None]
     if delta_softplus:
@@ -5880,7 +5877,6 @@ def _selective_scan(hidden_states, dt, A, B, C, D = None, z = None, delta_bias =
         hidden_states, dt, B, C = (torch.nn.functional.pad(t, pad) for t in (hidden_states, dt, B, C))
     B, C = B.transpose(1, 2), C.transpose(1, 2)
     batch, channels = hidden_states.shape[:2]
-    # Channels are independent: a long input runs in chunks, and the backward recomputes each instead of keeping it.
     step = max(1, _SCAN_CHUNK_ELEMENTS // max(1, batch * length * A.shape[-1]))
     if torch.compiler.is_compiling() or step >= channels:
         output, last = _scan_channels(hidden_states, dt, A, B, C)
@@ -5945,7 +5941,7 @@ def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
                         # Inside the layer's graph the scan fixes the length, and each new length compiles the layer.
                         return scan_beside_graph(x, *args, **kwargs)
                     return _selective_scan(*args, **kwargs)
-            elif x.shape[-1] > 1:  # transformers loops over the tokens here
+            elif x.shape[-1] > 1:
                 return run_scan(x, *args, **kwargs)
         elif (scan_cannot_train and x.device.type in _POINTWISE_SCAN_DEVICES and torch.is_grad_enabled()
               and kwargs.get("use_associative_scan")):

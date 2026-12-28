@@ -263,7 +263,6 @@ def test_scan_lengths_share_a_graph():
         for got, want in zip(run(scan, length), run(compiler._selective_scan, length)):
             torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-4)
         seen[length] = len(graphs)
-    # 257 to 384 tokens and 513 to 768 tokens, not one graph for each length.
     assert seen[310] == seen[300] and seen[640] == seen[700], seen
 
 
