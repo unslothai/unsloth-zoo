@@ -233,7 +233,7 @@ def _nested_causal_lm(cls, source) -> bool:
 
 
 def nested_causal_lm_loss(mask_padding = False):
-    """mask_padding: Llama 4 in Transformers 4 leaves out targets with attention_mask 0."""
+    """Gives labels to the nested causal LM. mask_padding: Llama 4 in Transformers 4 leaves out targets with attention_mask 0."""
     import torch
 
     def decorate(forward):
