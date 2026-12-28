@@ -4122,11 +4122,12 @@ def prepare_saving(
         # A packed shard grows up to 4 times in 16-bit, beside its own file: ask for the real sizes when that may not fit.
         if decodes_shards and element_size == 2 and free < max(save_size, source_size + 4 * min_size_in_bytes):
             room = keeps_one_shard()
-            if room: return free < room
+            # `free` leaves out 5% of the disk: no reason to refuse what the check below lets through.
+            if room: return free < (int(room * 0.95) if free >= save_size else room)
         # A base not on this disk yet is downloaded whole, and can exceed save_size.
         if free >= max(save_size, source_size): return False
         # An upload that removes each shard before it writes the next needs room for one, or a few: see _upload_room.
-        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes:
+        if keeps_one_shard is not None and not decodes_shards and element_size <= 2 and free >= min_size_in_bytes:
             room = keeps_one_shard()
             if room and free >= room: return False
         return free < save_size
@@ -6669,7 +6670,10 @@ def merge_and_overwrite_lora(
                 if _push_packed_mxfp4: return room
                 # A download stays until its 16-bit shard is written. A file of the cache or a local folder is not ours to count.
                 downloads = {path: _hub_shard_sizes[f] for f, path in _stand_ins.items()}
-                return max(_dequantized_shard_bytes(p, 2) + downloads.get(p, 0) for p in paths)
+                def written(path):
+                    offsets = [v["data_offsets"] for k, v in _read_shard_header(path)[1].items() if k.endswith("_scales")]
+                    return _dequantized_shard_bytes(path, 2) - sum(end - start for start, end in offsets)
+                return max(written(p) + downloads.get(p, 0) for p in paths)
             if is_local_path:
                 return _local_snapshot_is_complete(model_name, allow_zero_based = _push_from_mxfp4) and room_for(
                     [os.path.join(model_name, f) for f in safetensors_list])
