@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from mlx_simulation import mlx_is_simulated
+
 av = pytest.importorskip("av")
 np = pytest.importorskip("numpy")
 pytest.importorskip("torch")
@@ -77,6 +79,8 @@ def test_a_file_object_is_left_at_its_position(tmp_path):
 
 def test_decision_sound_without_a_decoder_is_refused(tmp_path):
     pytest.importorskip("mlx.core", exc_type = ImportError)
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx: the process this test starts has no stand-in")
     code = (
         "import sys, base64; from unsloth_zoo.mlx import decision as d; "
         "d._decode_audio(['data:audio/mp4;base64,' + base64.b64encode(open(sys.argv[1], 'rb').read()).decode()])"
