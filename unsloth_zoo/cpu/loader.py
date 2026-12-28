@@ -5013,17 +5013,16 @@ def _link_folder(folder, link):
         if os.name != "nt":
             raise
         import _winapi
-        _winapi.CreateJunction(folder, link)  # unlike a symlink, needs no admin rights
+        _winapi.CreateJunction(folder, link)
 
 
 @contextlib.contextmanager
 def _folder_with_name(folder, name):
-    """llama.cpp names the model after the folder it reads: a link with the user's name, as on a GPU.
-    Never a rename: an export that is killed would leave the merged model in a hidden folder."""
+    """Link, never rename: llama.cpp names the GGUF after the folder, and a killed export would strand the model."""
     parent, named = None, folder
     try:
         if os.path.basename(folder) != name:
-            with contextlib.suppress(OSError):  # without a link only the name is lost
+            with contextlib.suppress(OSError):
                 parent = tempfile.mkdtemp(prefix = "unsloth_gguf_")
                 link = os.path.join(parent, name)
                 _link_folder(os.path.abspath(folder), link)

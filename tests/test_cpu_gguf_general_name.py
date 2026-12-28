@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""llama.cpp names a GGUF after the folder that it converts: that has to be the user's folder."""
 
 import os
 import tempfile
@@ -24,7 +23,6 @@ def export(tmp_path_factory, monkeypatch):
 
     def convert(model_name, input_folder, quantization_type, **kwargs):
         assert os.listdir(input_folder) == ["config.json"]
-        # A killed export runs no cleanup, so the merged model may not move meanwhile.
         assert os.listdir(os.path.join(os.path.dirname(model_name), "merged_16bit")) == ["config.json"]
         seen.append(os.path.basename(os.path.abspath(input_folder)))
         if quantization_type == "f32":
