@@ -385,9 +385,7 @@ class _CallState:
                     self.modules.append(mod)
         self.start = [{k: v for k, v in mod.__dict__.items() if k not in _MODULE_INTERNALS} for mod in self.modules]
         self.views, self.keys = {}, set()
-        # Each handoff visits the whole decoder. Skip only modules unchanged since
-        # window entry. Never refresh a version: a newly assigned empty list can
-        # acquire tensors later without a second write to the module dictionary.
+        # Never refresh a version: a newly assigned empty list can gain tensors later without a dict write.
         self.versions = None
         if _dict_version is not None and os.environ.get("UNSLOTH_LAYER_MAJOR_DICT_GUARD", "1") != "0":
             self.versions = [_dict_version(mod.__dict__) for mod in self.modules]
