@@ -3299,7 +3299,6 @@ def test_grpo_first_passes_keep_the_old_log_probs_a_forward_scores(tmp_path, mon
 @metal_only
 @pytest.mark.parametrize("head", ["dense", "quantized", "softcap"])
 def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
-    from types import SimpleNamespace
     from unsloth_zoo.mlx import grpo as g
     mx.random.seed(947)
     _record_cce_rows(monkeypatch, flags := [])
@@ -3316,8 +3315,9 @@ def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
     flat = lambda out: [*out[0], *(value for _, value in tree_flatten(out[1]))]
     assert all(mx.allclose(want, got, atol=1e-4, rtol=2e-4).item() for want, got in zip(flat(expected), flat(actual)))
     assert flags == [head == "quantized"] * (head != "softcap")
-    plan = SimpleNamespace(with_reference=False, score_temperature=0.7, _prefix=False, truncated_support=None)
-    g.GRPOBatchPlan.bind(plan, model, [], trainer_state=None, scorer=cce._unsloth_grpo_scorer)
+    plan = object.__new__(g.GRPOBatchPlan)  # the real methods, so bind may call any of them
+    vars(plan).update(with_reference=False, score_temperature=0.7, _prefix=False, truncated_support=None, stop_ids_for=lambda _: ())
+    plan.bind(model, [], trainer_state=None, scorer=cce._unsloth_grpo_scorer)
     # Old-policy and eval scores, taken while training, keep the loss-only kernel.
     mx.eval(plan._logps(model, tokens, batch[1]), g.make_grpo_eval_fn(objective, scorer=cce._unsloth_grpo_scorer)(model, *batch))
     assert not any(flags[1:])
