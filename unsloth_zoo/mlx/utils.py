@@ -19178,28 +19178,8 @@ def _push_lora_adapters_to_hub(
     api = HfApi(token=token)
     _ensure_hub_repo_visibility(api, repo_id, private)
 
-    if tags:
-        try:
-            from huggingface_hub import ModelCard
-            card_path = save_directory / "README.md"
-            # Fresh adapter dirs have no README, so ModelCard.load() would raise and drop the tags.
-            if not card_path.exists():
-                card_path.write_text(
-                    "---\n"
-                    "library_name: mlx\n"
-                    "tags:\n"
-                    "- mlx\n"
-                    "- unsloth\n"
-                    "---\n",
-                    encoding="utf-8",
-                )
-            card = ModelCard.load(card_path)
-            existing = list(getattr(card.data, "tags", None) or [])
-            merged = list(dict.fromkeys(existing + list(tags) + ["mlx", "unsloth"]))
-            card.data.tags = merged
-            card.save(card_path)
-        except Exception as exc:
-            print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
+    from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
     # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
     _lora_allow_patterns = [
@@ -19220,13 +19200,14 @@ def _push_lora_adapters_to_hub(
         "spiece.model",
         "config.json",
         "generation_config.json",
-        "README.md",
         ".gitattributes",
     ]
+    if keep_card is False:
+        _lora_allow_patterns.append("README.md")
 
-    # upload_large_folder is the last resort: it drops commit_message, commit_description and create_pr.
+    commit = None
     try:
-        api.upload_folder(
+        commit = api.upload_folder(
             folder_path=str(save_directory),
             repo_id=repo_id,
             repo_type="model",
@@ -19252,6 +19233,8 @@ def _push_lora_adapters_to_hub(
             revision=revision,
             allow_patterns=_lora_allow_patterns,
         )
+    if keep_card:
+        add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed LoRA adapters to https://huggingface.co/{repo_id}")
 
 
@@ -19940,30 +19923,10 @@ def push_to_hub_merged(
     api = HfApi(token=token)
     _ensure_hub_repo_visibility(api, repo_id, private)
 
-    if tags:
-        try:
-            from huggingface_hub import ModelCard
-            card_path = save_directory / "README.md"
-            # ModelCard.load() crashes without a README, which would silently lose the requested tags.
-            if not card_path.exists():
-                card_path.write_text(
-                    "---\n"
-                    "library_name: mlx\n"
-                    "tags:\n"
-                    "- mlx\n"
-                    "- unsloth\n"
-                    "---\n",
-                    encoding="utf-8",
-                )
-            card = ModelCard.load(card_path)
-            existing = list(getattr(card.data, "tags", None) or [])
-            merged = list(dict.fromkeys(existing + list(tags) + ["mlx", "unsloth"]))
-            card.data.tags = merged
-            card.save(card_path)
-        except Exception as exc:
-            print(f"Unsloth: Could not set tags in model card ({exc}); continuing.")
+    from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
-    upload_filter = {}
+    upload_filter = {} if keep_card is False else {"ignore_patterns": ["README.md"]}
     if before_save is not None:
         import glob
         # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
@@ -19973,10 +19936,10 @@ def push_to_hub_merged(
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
-    # upload_large_folder resumes multi-GB uploads but drops commit metadata and create_pr.
+    commit = None
     if _caller_wants_commit_metadata:
         try:
-            api.upload_folder(
+            commit = api.upload_folder(
                 folder_path=str(save_directory),
                 repo_id=repo_id,
                 repo_type="model",
@@ -20022,6 +19985,8 @@ def push_to_hub_merged(
                 revision=revision,
                 **upload_filter,
             )
+    if keep_card:
+        add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
 
 
