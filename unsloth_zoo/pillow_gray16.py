@@ -40,8 +40,9 @@ def _scaled(image):
     import numpy as np
     from PIL import Image
     pixels = np.asarray(image)
-    step = int(pixels.size ** 0.5) // 512 or 1
-    sample = pixels[::step, ::step]
+    sample = pixels.ravel()
+    if sample.size > 1 << 18:  # random: a regular grid can hit only the bad pixels of a detector
+        sample = sample[np.random.default_rng(0).integers(0, sample.size, 1 << 18)]
     sample = sample[sample != 65535]  # saturated or "no data": white either way
     if not sample.size:
         return image

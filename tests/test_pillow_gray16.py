@@ -59,6 +59,14 @@ def test_values_that_fit_8_bits_are_kept(missing):
     assert np.array_equal(_gray(Image.fromarray(small)), np.minimum(small, 255))
 
 
+@pytest.mark.parametrize("period", [2, 3, 4])
+def test_a_regular_grid_of_hot_pixels_does_not_darken_a_large_picture(period):
+    large = np.tile(SCAN >> 9, (32, 32))
+    large[::period, ::period * 8] = 60000
+    large = Image.fromarray(large)
+    assert _convert(large).tobytes() == _pillow(large).tobytes()
+
+
 def test_no_data_does_not_darken_the_rest():
     scan = SCAN >> 4
     scan[:, :20] = 65535
