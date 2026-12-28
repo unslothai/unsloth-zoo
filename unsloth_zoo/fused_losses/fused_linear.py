@@ -1193,17 +1193,17 @@ def _torch_dz(x, bias, tgt, lse, lpt, inv_t, scale, cap, coef_row, smooth_keep, 
     p = torch.exp(z - lse.to(sd).unsqueeze(-1))
     n_total = z.shape[-1] if n_total is None else n_total
     valid = (tgt >= 0) & (tgt < n_total)
-    cols = torch.arange(col0, col0 + z.shape[-1], device = z.device)
-    onehot = (cols.unsqueeze(0) == tgt.unsqueeze(-1)).to(sd)
     coef = torch.where(valid, coef_row.to(sd), torch.zeros_like(coef_row, dtype = sd))
-    dz = coef.unsqueeze(-1) * (p - smooth_keep * onehot - smooth_each)
+    # The scatter below supplies the complete target gradient, including label smoothing.
+    dz = coef.unsqueeze(-1) * (p - smooth_each)
     lp = lpt.to(sd)
     dzt = coef * (torch.expm1(lp) + (1.0 - smooth_keep - smooth_each))
     if ge is not None:
         gev = torch.where(valid, ge.to(sd), torch.zeros_like(ge, dtype = sd))
         lpz = (z - lse.to(sd).unsqueeze(-1)).clamp(min = torch.finfo(sd).min)
         dz = dz - gev.unsqueeze(-1) * p * (lpz + ent.to(sd).unsqueeze(-1))
-        dzt = dzt - gev * torch.exp(lp) * (lp + ent.to(sd))
+        # A masked target has zero entropy gradient, including when gev is zero.
+        dzt = dzt - gev * torch.exp(lp) * (lp.clamp_min(torch.finfo(sd).min) + ent.to(sd))
     inside = valid & (tgt >= col0) & (tgt < col0 + z.shape[-1])
     lc = (tgt - col0).clamp(0, z.shape[-1] - 1).unsqueeze(-1)
     dz = dz.scatter_(-1, lc, torch.where(inside, dzt, dz.gather(-1, lc).squeeze(-1)).unsqueeze(-1))
