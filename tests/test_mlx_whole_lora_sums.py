@@ -101,6 +101,24 @@ def test_an_error_in_training_removes_it():
     assert lora.LoRALinear.__call__ is STOCK
 
 
+@pytest.mark.parametrize("stream_first", [False, True])
+@pytest.mark.parametrize("training_ends_first", [False, True])
+def test_a_stream_left_open_neither_stops_nor_keeps_it(stream_first, training_ends_first):
+    layer, x = _layer()
+    expected = layer(x)
+    with utils.whole_lora_sums():
+        whole = layer(x)
+    training, stream = utils.whole_lora_sums(), utils.lean_lora_calls()
+    for context in (stream, training) if stream_first else (training, stream):
+        context.__enter__()
+    assert mx.array_equal(layer(x), whole).item()
+    first, last = (training, stream) if training_ends_first else (stream, training)
+    first.__exit__(None, None, None)
+    assert mx.array_equal(layer(x), expected if training_ends_first else whole).item()
+    last.__exit__(None, None, None)
+    assert lora.LoRALinear.__call__ is STOCK and not utils._LORA_CALLS
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 def test_a_compiled_checkpointed_step_uses_it(quantized, monkeypatch):
     """Dropout, checkpointing and the compiled step around the changed layer."""
