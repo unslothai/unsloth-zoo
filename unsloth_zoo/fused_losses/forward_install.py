@@ -245,12 +245,14 @@ def nested_causal_lm_loss(mask_padding = False):
             unlabelled = {**kwargs, "labels": None}
             if os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1":
                 return forward(self, *args, **unlabelled)
-            inner, keep = self.language_model, kwargs.get("logits_to_keep")
+            inner, keep, return_dict = self.language_model, kwargs.get("logits_to_keep"), kwargs.get("return_dict")
+            if return_dict is None:
+                return_dict = getattr(self.config, "return_dict", True)
             if (
                 os.environ.get("UNSLOTH_RETURN_LOGITS", "0") != "0"
                 or not _fuses_model(self)
                 or not _can_fuse_loss(getattr(self, "loss_function", None))
-                or kwargs.get("return_dict", None) is False
+                or return_dict is False
                 # Dynamo cannot trace the fused loss (mark_dynamic) when the whole model is compiled.
                 or torch.compiler.is_compiling()
                 or not (keep is None or (isinstance(keep, int) and keep == 0))
@@ -282,7 +284,7 @@ def nested_causal_lm_loss(mask_padding = False):
             finally:
                 for handle in handles:
                     handle.remove()
-            if not isinstance(outputs, dict) or not losses or losses[-1][0] is None:
+            if not losses or losses[-1][0] is None:
                 return forward(self, *args, **kwargs)
             loss, logits = losses[-1]
             return type(outputs)(**{**outputs, "loss": loss, "logits": logits})

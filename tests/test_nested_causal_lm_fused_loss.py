@@ -163,7 +163,10 @@ def test_a_config_that_asks_for_tuples(model, monkeypatch):
         pytest.skip(reason = "Llama 4 itself stops with this config in Transformers 5")
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", "0")
     model.config.return_dict = False
+    calls = []
+    model.language_model.register_forward_hook(lambda *args: calls.append(1))
     out = model(**_batch())
+    assert len(calls) == 1
     assert isinstance(out, tuple) and out[1].shape == (2, 12, VOCAB)
 
 
