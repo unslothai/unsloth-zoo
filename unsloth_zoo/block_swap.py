@@ -1830,13 +1830,20 @@ def _peft_saves_a_placeholder(model, state_dict, names, left):
     if any(type(v).__name__ == "DTensor" for v in state_dict.values()):
         return True
     from peft.utils.save_and_load import get_peft_model_state_dict
-    return any(
-        id(v) in left or (isinstance(v, torch.Tensor) and not v.numel())
-        for name in names
-        # True, not "auto": that one can ask the Hugging Face Hub.
-        for v in get_peft_model_state_dict(
-            model, state_dict = state_dict, adapter_name = name, save_embedding_layers = True).values()
-    )
+    # PEFT 0.21 and newer take keys times modules: spare them the LoRA tensors, which are no placeholders.
+    state_dict = {k: v for k, v in state_dict.items()
+                  if "lora_" not in k or not isinstance(v, torch.Tensor) or not v.numel()}
+    try:
+        return any(
+            id(v) in left or (isinstance(v, torch.Tensor) and not v.numel())
+            for name in names
+            # True, not "auto": that one can ask the Hugging Face Hub.
+            for v in get_peft_model_state_dict(
+                model, state_dict = state_dict, adapter_name = name, save_embedding_layers = True).values()
+        )
+    except Exception:
+        # A model without a getter for its tables fails here, but not in a save that leaves them out.
+        return True
 
 
 def _live_swaps_of(model):

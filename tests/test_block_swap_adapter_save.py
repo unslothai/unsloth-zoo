@@ -228,7 +228,7 @@ def test_a_state_dict_made_for_the_save_reads_no_swapped_weight(tmp_path, kw):
     assert _bs._ADAPTER_SAVE.left is None
 
 
-@pytest.mark.parametrize("why", ["selected", "copied", "dtensor", "not_peft"])
+@pytest.mark.parametrize("why", ["selected", "copied", "dtensor", "not_peft", "no_table_getter"])
 def test_a_state_dict_made_for_the_save_reads_what_peft_can_keep(monkeypatch, why):
     import peft.utils.save_and_load as sl
     model = _model()
@@ -242,9 +242,39 @@ def test_a_state_dict_made_for_the_save_reads_what_peft_can_keep(monkeypatch, wh
         model.register_buffer("sharded", torch.ones(2).as_subclass(DTensor))
         ref["sharded"] = torch.ones(2)
         monkeypatch.setattr(sl, "get_peft_model_state_dict", lambda *a, **k: pytest.fail("can hang on one rank"))
-    else:
+    elif why == "not_peft":
         model.peft_config = {}
+    else:
+        def missing():
+            raise NotImplementedError
+
+        model.get_input_embeddings = model.get_output_embeddings = missing
     _same(ref, _bs.adapter_state_dict(model))
+    assert _bs._ADAPTER_SAVE.left is None
+
+
+def test_a_state_dict_made_for_the_save_leaves_other_threads_the_weights():
+    import threading
+    model = _model()
+    ref = {k: v.clone() for k, v in model.state_dict().items()}
+    _swap(model)
+    inside, read, seen = threading.Event(), threading.Event(), []
+
+    def pause(module, state_dict, prefix, local_metadata):
+        if threading.current_thread() is saver:
+            inside.set()
+            read.wait(10)
+
+    model.base_model.model.layers[0]._register_state_dict_hook(pause)
+    saver = threading.Thread(target = lambda: seen.append(_bs.adapter_state_dict(model)))
+    saver.start()
+    assert inside.wait(10)
+    try:
+        _same(ref, model.state_dict())
+    finally:
+        read.set()
+        saver.join()
+    assert seen and any(not v.numel() for v in seen[0].values())
 
 
 def test_patch_is_idempotent():
