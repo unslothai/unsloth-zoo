@@ -29,7 +29,7 @@ def _write(path, **extra):
     return str(path)
 
 
-def _load(monkeypatch, path, ram, shim = True, platform = "linux", ranks = 1, card = False, load = {}, **env):
+def _load(monkeypatch, path, ram, shim = True, platform = "linux", ranks = 1, card = False, load = {}, need = 0, **env):
     """(is a 4-bit config passed, what loads, printed lines)."""
     import torch
     import transformers
@@ -54,6 +54,8 @@ def _load(monkeypatch, path, ram, shim = True, platform = "linux", ranks = 1, ca
         m.setattr(torch.cuda, "is_available", lambda: card)
         m.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
         m.setattr(loader, "available_ram", lambda: ram)
+        if need is not None:  # these models are tiny: the fixed part of a load would decide alone
+            m.setattr(without_bitsandbytes, "_nf4_load_bytes", lambda *a, **k: need)
         m.setattr(loader, "_multi_process", lambda: ranks > 1)
         m.setattr(loader, "_print", printed.append)
         with pytest.raises(_Captured):
@@ -145,3 +147,38 @@ def test_every_rank_loads_the_same_weights(tmp_path, monkeypatch):
     with pytest.raises(RuntimeError, match = "UNSLOTH_CPU_LOAD_IN_4BIT=1"):
         _load(monkeypatch, path, size // 2, ranks = 2)
     assert _load(monkeypatch, path, size // 2, ranks = 2, UNSLOTH_CPU_LOAD_IN_4BIT = "1")[0]
+
+
+def test_4bit_that_does_not_fit_either_stops_with_the_numbers(tmp_path, monkeypatch):
+    """Loading stopped with an error there before; the system would kill a load that runs out of RAM."""
+    path = _write(tmp_path / "plain")
+    folder = _write(tmp_path / "packed", quantization_config = BNB)
+    size = _bytes(path)
+    for where in (path, folder):
+        with pytest.raises(RuntimeError, match = r"needs about 3\.0 GB of free RAM to load in 4-bit.*only 0\.0 GB are free") as e:
+            _load(monkeypatch, where, size // 2, need = 3 << 30)
+        assert "UNSLOTH_CPU_LOAD_IN_4BIT=1" in str(e.value)
+        assert ("in 16-bit" in str(e.value)) == (where == path)
+        assert _load(monkeypatch, where, size // 2, need = 3 << 30, UNSLOTH_CPU_LOAD_IN_4BIT = "1")[0]
+    assert _load(monkeypatch, folder, 3 << 30, need = 3 << 30)[0]
+    # The package, Windows and a stand-in that was asked for never stopped there.
+    for other in (dict(shim = False), dict(platform = "win32"), dict(UNSLOTH_BNB_SHIM = "1")):
+        assert _load(monkeypatch, path, size // 2, need = 3 << 30, **other)[0]
+
+
+def test_what_a_4bit_load_needs(tmp_path, monkeypatch):
+    import torch
+    from unsloth_zoo.cpu import loader, without_bitsandbytes as W
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    path = _write(tmp_path / "plain")
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(AutoConfig.from_pretrained(path))
+    head = model.get_output_embeddings()
+    linear = [m.weight.numel() for m in model.modules() if type(m) is torch.nn.Linear and m is not head]
+    rest = sum(p.numel() for p in model.parameters()) - sum(linear)
+    for native, width in ((False, 4), (True, 2)):
+        monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: native)
+        need = W._nf4_load_bytes(path, torch.bfloat16, None, None, False) - W._LOAD_EXTRA
+        assert abs(need - (sum(linear) * 0.5625 + rest * width + 2 * max(linear))) < len(linear)
+    assert W._nf4_load_bytes(str(tmp_path / "none"), torch.bfloat16, None, None, False) is None
