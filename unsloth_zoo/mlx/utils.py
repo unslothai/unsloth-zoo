@@ -7360,7 +7360,7 @@ def _extract_vlm_media(
                             if any(key in part for key in ("resized_height", "resized_width", "min_pixels", "max_pixels")):
                                 from unsloth_zoo.vision_utils import fetch_image
                                 image = _resize_vlm_images([image], None)[0]
-                                image = fetch_image({**part, "image": image})
+                                image = fetch_image({**part, "image": image}, image_processor=False)
                             images.append(image)
                 elif part_type in ("video", "video_url", "input_video"):
                     has_video_parts = True
