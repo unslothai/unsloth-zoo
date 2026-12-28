@@ -1466,6 +1466,7 @@ def train_on_responses_only(
     glm_role_stops = ()
     if Q_first == eos_token_id == token_ids.get("<|user|>") and A_first == token_ids.get("<|assistant|>"):
         glm_role_stops = (token_ids.get("<|observation|>"), token_ids.get("<|system|>"))
+    need_visible_end = check_think_closer or glm_role_stops
 
     def _forged_is_blank(token):
         blank = forged_blank.get(token)
@@ -1485,10 +1486,10 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
-            # GLM-4-0414 has no preceding end token. Only admit unanchored results between assistant turns.
+            # GLM has no end token before a result. A following user EOS closes a quoted example, not a result.
             if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
-                resume = next((j for j in range(i + 1, visible) if row[j] in forged_stop_ids), visible)
-                if row[resume : resume + len_A_must] == A_must:
+                following = next((row[j] for j in range(i + 1, visible) if row[j] in forged_stop_ids), None)
+                if following != eos_token_id:
                     continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
             anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids
@@ -1648,10 +1649,10 @@ def train_on_responses_only(
             if sum(lengths) != len(row):
                 lengths = [len(row)]
             start = 0
-            mask = _row_attention(examples, r, len(row)) if check_think_closer else None
+            mask = _row_attention(examples, r, len(row)) if need_visible_end else None
             for length in lengths:
                 docs.append(row[start : start + length])
-                if check_think_closer:
+                if need_visible_end:
                     doc_masks.append(None if mask is None else mask[start : start + length])
                 if old_ is not None:
                     doc_labels.append(None if old_[r] is None else old_[r][start : start + length])
@@ -1704,7 +1705,7 @@ def train_on_responses_only(
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 if forged_tool_pairs: tool_ranges = _tool_ranges(source_list)
                 visible = n
-                if check_think_closer:
+                if need_visible_end:
                     mask = _row_attention(examples, r, n)
                     if mask is not None:
                         while visible and mask[visible - 1] == 0:
