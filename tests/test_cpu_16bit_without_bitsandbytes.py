@@ -152,6 +152,17 @@ def test_offline_loads_what_is_there(tmp_path, monkeypatch, base, revision, load
             _load(monkeypatch, "org/x-bnb-4bit", 1 << 30, need = 3 << 30, load = load)
 
 
+def test_the_callers_config_of_a_4bit_repo_keeps_its_weights(tmp_path, monkeypatch):
+    from transformers import AutoConfig
+
+    _cached(tmp_path, "org/x", "a" * 40)
+    _cached(tmp_path, "org/x-bnb-4bit", "b" * 40, quantization_config = BNB)
+    hub = dict(cache_dir = str(tmp_path), local_files_only = True)
+    for repo, loads in (("org/x-bnb-4bit", "org/x-bnb-4bit"), ("org/x", "org/x")):
+        load = dict(hub, config = AutoConfig.from_pretrained(repo, **hub))
+        assert _load(monkeypatch, "org/x-bnb-4bit", 1 << 40, load = load)[1] == loads
+
+
 def test_every_rank_loads_the_same_weights(tmp_path, monkeypatch):
     path = _write(tmp_path)
     size = _bytes(path)

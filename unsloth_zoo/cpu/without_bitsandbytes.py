@@ -128,8 +128,9 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
 
     if packed:
         base = loader._PREQUANTIZED_SUFFIX.sub("", model_name)
-        if base == model_name or os.path.isdir(model_name):
-            return keep_4bit()  # no 16-bit weights to load instead
+        its_config = quant_method is not None and kwargs.get("config") is not None  # does not fit 16-bit weights
+        if base == model_name or os.path.isdir(model_name) or its_config:
+            return keep_4bit()
         kwargs.pop("config", None)
         base_revision = revision_of(base)
         if _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwargs):
