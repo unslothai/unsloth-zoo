@@ -6020,7 +6020,7 @@ def _phi3_general_name(input_folder):
         with open(os.path.join(input_folder, "tokenizer.json"), encoding = "utf-8") as f:
             drops = {token["content"]: token.get("rstrip", False) for token in json.load(f)["added_tokens"]}
     except (OSError, ValueError, KeyError, TypeError): return None
-    # llama.cpp refuses a "phi-3" name lacking these tokens (Phi-4-mini), where every other token drops whitespace.
+    # Under a "phi-3" name llama.cpp refuses a file without these tokens (Phi-4-mini) and all others drop whitespace.
     keeps = {"<unk>", "<s>", "<|endoftext|>"}
     if not keeps | {"</s>", "<|user|>"} <= drops.keys(): return None
     if not all(drop for token, drop in drops.items() if token not in keeps | {"<|placeholder6|>"}): return None
