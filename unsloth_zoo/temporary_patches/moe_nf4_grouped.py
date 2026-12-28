@@ -320,8 +320,9 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
     E = ends.shape[0]
     if addend is None and os.environ.get("UNSLOTH_MOE_NF4_FUSED") is None and _sm75_default(a.device.index):
         from .moe_grouped_sm75 import sm75_nf4_mm
+        key = (inner, outer, s_i, s_j)
         try:
-            if (blocksize == 64 and nested and blocksize2 == 256
+            if (key not in FAILED_SHAPES and blocksize == 64 and nested and blocksize2 == 256
                 and sm75_nf4_mm(a, packed, out, ends, s_i == 1, w_dtype == torch.bfloat16,
                                 absmax, code2, absmax2, offset, code)):
                 NF4_FUSED_STATS["launches"] += 1
@@ -329,7 +330,7 @@ def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
         except _passthrough_errors():
             raise
         except Exception as exc:
-            FAILED_SHAPES[(inner, outer, s_i, s_j)] = str(exc)[:800]
+            FAILED_SHAPES[key] = str(exc)[:800]
             logger.warning(f"Unsloth: sm75 NF4 failed, using decoded weights: {exc}")
         return _dequant_grouped_mm(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer,
                                    s_i, s_j, blocksize, blocksize2, nested, w_dtype)
