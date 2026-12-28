@@ -4,28 +4,16 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 language = pytest.importorskip("mlx_vlm.models.deepseek_v4.language")
 
-from mlx.utils import tree_flatten, tree_unflatten
 from mlx_vlm.models.cache import CacheList
-from mlx_vlm.models.deepseek_v4.config import ModelConfig
 
+from test_mlx_deepseek_v4_pools import _model
 from unsloth_zoo.mlx import loader
 
 
 @pytest.fixture(scope = "module")
 def model():
     loader._ensure_deepseek_v4_pool_overlap("deepseek_v4")
-    mx.random.seed(0)
-    model = language.LanguageModel(ModelConfig(
-        vocab_size = 97, hidden_size = 64, moe_intermediate_size = 32, num_hidden_layers = 3, num_attention_heads = 4,
-        n_routed_experts = 4, num_experts_per_tok = 2, q_lora_rank = 32, qk_rope_head_dim = 8, head_dim = 32,
-        compress_ratios = [0, 4, 128], sliding_window = 8, o_groups = 2, o_lora_rank = 16, index_n_heads = 32,
-        index_head_dim = 16, index_topk = 512, hc_mult = 4, num_hash_layers = 0, num_nextn_predict_layers = 0,
-        max_position_embeddings = 512,
-    ))
-    weights = [(name, 0.2 * mx.random.normal(value.shape) if value.ndim > 1 and "norm" not in name else value.astype(mx.float32))
-               for name, value in tree_flatten(model.parameters()) if mx.issubdtype(value.dtype, mx.floating)]
-    model.update(tree_unflatten(weights))
-    return model.eval()
+    return _model(512).eval()
 
 
 def _read(model, ids, cache, sizes):
@@ -109,16 +97,10 @@ def test_rows_of_a_batch_keep_different_parts_of_a_draft(model):
         _same(got[row], want[row, 30 + n:60 + n])
 
 
-def test_drafts_do_not_pile_up_windows(model):
-    speculation = pytest.importorskip("mlx_vlm.speculative.cache_state")
+def test_what_is_kept_stays_small(model):
     ids, cache = mx.random.randint(3, 97, (1, 90)), model.make_cache()
-    _read(model, ids[:, :10], cache, [10])
-    for start in range(10, 90, 8):
-        round_ = speculation.start_speculative_cache(cache, 8)
-        got = _read(model, ids[:, start:start + 8], cache, [8])
-        round_.commit(8)
-    _same(got, _read(model, ids, model.make_cache(), [90])[:, -8:])
-    assert max(len(row) for row in cache[1].caches[1]._unsloth_windows) <= 3
+    _read(model, ids, cache, [80] + [1] * 10)
+    assert [kept.keys.shape[2] for kept in cache[1].caches[3:]] == [5, 5]
 
 
 def test_a_restored_state_keeps_its_memory(model):
@@ -130,9 +112,8 @@ def test_a_restored_state_keeps_its_memory(model):
     _same(_read(model, ids[:, 33:], restored, [1] * 27), _read(model, ids, model.make_cache(), [60])[:, 33:])
 
 
+@pytest.mark.skipif(not hasattr(language.PoolingCache, "prefix_cache_snapshot"), reason = "this mlx-vlm has no cache snapshots")
 def test_a_saved_prompt_keeps_its_memory(model):
-    if "prefix_cache_snapshot" not in vars(language.PoolingCache):
-        pytest.skip("this mlx-vlm's pooling cache has no snapshots of its own")
     ids = mx.random.randint(3, 97, (1, 60))
     cache = model.make_cache()
     _read(model, ids[:, :32], cache, [32])
@@ -143,3 +124,31 @@ def test_a_saved_prompt_keeps_its_memory(model):
     for leaf, snapshot in zip(leaves(restored), saved):
         leaf.prefix_cache_restore(snapshot)
     _same(_read(model, ids[:, 32:], restored, [1] * 28), _read(model, ids, model.make_cache(), [60])[:, 32:])
+
+
+def test_a_state_saved_by_plain_mlx_vlm_reads_as_it_does_there(model):
+    ids = mx.random.randint(3, 97, (1, 60))
+    ours, plain = model.make_cache(), model.make_cache()
+    plain[1].caches = plain[1].caches[:3]
+    first = [_read(model, ids[:, :33], cache, [33]) for cache in (ours, plain)]
+    assert mx.array_equal(*first)
+    rest = _read(model, ids[:, 33:], plain, [1] * 27)
+    ours[1].caches = ours[1].caches[:3]  # and the other way round: plain mlx-vlm reads our state
+    other = _read(model, ids[:, 33:], ours, [1] * 27)
+    assert rest.shape == other.shape and mx.isfinite(rest).all() and mx.isfinite(other).all()
+
+
+def test_an_mlx_vlm_that_keeps_the_window_itself_is_left_alone(monkeypatch):
+    stock = language.Compressor.__call__
+
+    def repaired(self, x, pool_cache, offset):
+        if pool_cache is None:
+            return stock(self, x, None, offset)
+        pool_cache.all = mx.concatenate([*([pool_cache.all] if hasattr(pool_cache, "all") else []), x], axis = 1)
+        return stock(self, pool_cache.all, None, 0)
+
+    monkeypatch.setattr(language.Compressor, "__call__", repaired)
+    monkeypatch.setattr(language, "_unsloth_pool_overlap", False)
+    before = language.LanguageModel.make_cache, language.SparseCompressedAttention.__call__
+    loader._ensure_deepseek_v4_pool_overlap("deepseek_v4")
+    assert before == (language.LanguageModel.make_cache, language.SparseCompressedAttention.__call__)

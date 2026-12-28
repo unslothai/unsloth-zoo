@@ -5310,7 +5310,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
     if model_type != "deepseek_v4":
         return
     try:
-        from mlx_vlm.models.cache import BatchPoolingCache, PoolingCache
+        from mlx_vlm.models.cache import CacheList, PoolingCache, RotatingKVCache
         from mlx_vlm.models.deepseek_v4 import language
     except ImportError:
         return
@@ -5318,112 +5318,72 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
         return
     import mlx.core as mx
 
-    def windows(cache, rows):
-        """Per row: its last full window, keyed by the row's pool count, and all since a draft began, as that may be rejected."""
-        held = getattr(cache, "_unsloth_windows", None)
-        if held is None:
-            held = cache._unsloth_windows = [{} for _ in range(rows)]
-        return held
+    def forgets():
+        compressor, cache = _deepseek_v4_tiny_attention(language).compressor, PoolingCache(4)
+        row = mx.arange(64.0).reshape(1, 8, 8) / 64
+        compressor(row[:, :4], cache, 0)
+        return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
+
+    def halves(x):
+        return mx.split(x, 2, axis = -1)
+
+    def join(first, second):
+        return mx.concatenate([first, second], axis = -1)
 
     class Overlap:
-        """A pooling cache that puts the window before in front of the new ones, and drops the pool that starts with it."""
+        """A pooling cache fed each token's second half with the first half of the token 4 earlier, which ``before`` holds."""
 
-        def __init__(self, cache):
-            self.cache, self.ahead = cache, 0
+        def __init__(self, pools, before):
+            self.pools, self.before, self.make_mask = pools, before, pools.make_mask
 
         def accumulate_windows(self, kv, gate, offset):
-            cache, ratio, rows = self.cache, self.cache.ratio, kv.shape[0]
-            ready_kv, ready_gate, base = cache.accumulate_windows(kv, gate, offset)
-            count = ready_kv.shape[1] // ratio
-            if not count:
-                return ready_kv, ready_gate, base
-            if isinstance(cache, BatchPoolingCache):
-                pools = list(cache._pool_lengths)
-                new = [(done - left) // ratio - pool for done, left, pool in zip(cache._processed, cache.remainder, pools)]
+            before, ratio, length = self.before, self.pools.ratio, kv.shape[1]
+            seen, alone = before.offset, None
+            if not isinstance(seen, int) or seen < ratio:
+                alone = mx.array(seen).reshape(-1, 1, 1) + mx.arange(length)[:, None] < ratio
+            (kv_a, kv_b), (gate_a, gate_b) = halves(kv), halves(gate)
+            held = [half[:, 0] for half in before.update_and_fetch(kv_a[:, None], gate_a[:, None])]
+            if length == 1:  # a ring, not in order
+                at = (before._idx - 1 - ratio) % held[0].shape[1]
+                kv_a, gate_a = (half[:, at:at + 1] for half in held)
             else:
-                pools, new = [cache.offset] * rows, [count] * rows
-            held = windows(cache, rows)
-            before = [row.get(pool) for row, pool in zip(held, pools)]
-            draft = getattr(cache, "_speculation", None)
-            for i, row in enumerate(held):
-                first = last = pools[i] + new[i]
-                if draft is not None:
-                    first = draft["pool_lengths"][i] if "pool_lengths" in draft else draft["pooled_length"]
-                for end in range(max(first, pools[i] + 1), last + 1):
-                    part = slice((end - pools[i] - 1) * ratio, (end - pools[i]) * ratio)
-                    row[end] = mx.contiguous(ready_kv[i, part]), mx.contiguous(ready_gate[i, part])
-                held[i] = {end: window for end, window in row.items() if end >= first}
-            if not any(before):
-                return ready_kv, ready_gate, base
-            self.ahead = 1
-            # A row without one: weight 0 in the next pool, and finite, as -inf gives the dropped pool NaN gradients.
-            empty = mx.zeros_like(ready_kv[0, :ratio]), mx.full(ready_gate[0, :ratio].shape, -1e4, dtype = ready_gate.dtype)
-            before_kv, before_gate = (mx.stack(part) for part in zip(*(window or empty for window in before)))
-            return mx.concatenate([before_kv, ready_kv], axis = 1), mx.concatenate([before_gate, ready_gate], axis = 1), base - ratio
+                kv_a, gate_a = (mx.pad(half, [(0, 0), (ratio, 0), (0, 0)])[:, -length - ratio:-ratio] for half in held)
+            if alone is not None:
+                gate_a = mx.where(alone, -mx.inf, gate_a)
+            kv, gate, base = self.pools.accumulate_windows(join(kv_a, kv_b), join(gate_a, gate_b), offset)
+            if not kv.shape[1]:
+                return kv, gate, base
+
+            def apart(x):  # The compressor pairs the halves itself: from one window more, whose pool update_and_fetch drops.
+                first, second = halves(x)
+                none = mx.zeros_like(first[:, :ratio])
+                return join(mx.concatenate([first, none], axis = 1), mx.concatenate([none, second], axis = 1))
+
+            return apart(kv), apart(gate), base - ratio
 
         def update_and_fetch(self, pooled):
-            return self.cache.update_and_fetch(pooled[:, self.ahead:])
+            return self.pools.update_and_fetch(pooled[:, 1:])
 
-    stock_call = language.Compressor.__call__
-
-    def __call__(self, x, pool_cache, offset):
-        if self.overlap and isinstance(pool_cache, (PoolingCache, BatchPoolingCache)):
-            pool_cache = Overlap(pool_cache)
-        return stock_call(self, x, pool_cache, offset)
-
-    language.Compressor.__call__ = __call__
-
-    # The windows follow their rows through batches.
-    stock_filter, stock_extend, stock_extract = BatchPoolingCache.filter, BatchPoolingCache.extend, BatchPoolingCache.extract
-    stock_merge = BatchPoolingCache.merge.__func__
-
-    def filter(self, batch_indices):
-        held = windows(self, len(self.remainder))
-        self._unsloth_windows = [held[i] for i in (batch_indices.tolist() if isinstance(batch_indices, mx.array) else batch_indices)]
-        stock_filter(self, batch_indices)
-
-    def extend(self, other):
-        self._unsloth_windows = windows(self, len(self.remainder)) + windows(other, len(other.remainder))
-        stock_extend(self, other)
-
-    def extract(self, idx):
-        cache = stock_extract(self, idx)
-        cache._unsloth_windows = [dict(windows(self, len(self.remainder))[idx])]
+    def overlapping(attention, cache):
+        if isinstance(cache, CacheList) and len(cache.caches) == 5:
+            local, pools, index, before, index_before = cache.caches
+            return local, Overlap(pools, before), Overlap(index, index_before)
         return cache
 
-    def merge(cls, caches, *args, **kwargs):
-        cache = stock_merge(cls, caches, *args, **kwargs)
-        cache._unsloth_windows = [dict(windows(row, 1)[0]) for row in caches]
-        return cache
+    if forgets():
+        _wrap_deepseek_v4_caches(language, overlapping)
+        stock_make_cache = language.LanguageModel.make_cache
 
-    BatchPoolingCache.filter, BatchPoolingCache.extend, BatchPoolingCache.extract = filter, extend, extract
-    BatchPoolingCache.merge = classmethod(merge)
+        def make_cache(self):
+            caches = stock_make_cache(self)
+            for entry in caches:
+                pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
+                if [pool.ratio for pool in pools] == [4, 4]:
+                    # Sliding windows, as the local attention's: batches, snapshots and rejected drafts treat them the same.
+                    entry.caches = (*entry.caches, *(RotatingKVCache(max_size = 5) for _ in pools))
+            return caches
 
-    # In the state too: callers evaluate it, and an unevaluated window would hold its whole prompt chunk.
-    def packed(cache):
-        return [[(end, *window) for end, window in row.items()] for row in getattr(cache, "_unsloth_windows", None) or ()]
-
-    def unpacked(rows):
-        return [{end: tuple(window) for end, *window in row} for row in rows] or None
-
-    def with_windows(stock):
-        def write(self, value):
-            stock.fset(self, value[:3])
-            self._unsloth_windows = unpacked(value[3] if len(value) > 3 else ())
-
-        return property(lambda self: (*stock.fget(self), rows) if any(rows := packed(self)) else stock.fget(self), write)
-
-    PoolingCache.state, BatchPoolingCache.state = with_windows(PoolingCache.state), with_windows(BatchPoolingCache.state)
-
-    if "prefix_cache_snapshot" in vars(PoolingCache):
-        stock_snapshot, stock_restore = PoolingCache.prefix_cache_snapshot, PoolingCache.prefix_cache_restore
-
-        def prefix_cache_restore(self, snapshot):
-            stock_restore(self, snapshot)
-            self._unsloth_windows = unpacked(snapshot.get("windows", ()))
-
-        PoolingCache.prefix_cache_snapshot = lambda self: {**stock_snapshot(self), "windows": packed(self)}
-        PoolingCache.prefix_cache_restore = prefix_cache_restore
+        language.LanguageModel.make_cache = make_cache
     language._unsloth_pool_overlap = True
 
 
