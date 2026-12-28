@@ -80,7 +80,6 @@ def _sm75_default(index):
 
 
 def nf4_fused_mode(device = None) -> str:
-    """'0' off, 'sm75' implicit Turing, '1' sm80+ CUDA, 'auto' sm80+ CUDA up to a rows-per-expert cap, 'force' any CUDA device."""
     raw = os.environ.get("UNSLOTH_MOE_NF4_FUSED")
     if raw is None:
         # An explicitly enabled dequant-path policy owns that path (expert cache stacks are admitted from it).
@@ -820,7 +819,6 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, kee
     ):
         return None
     if mode == "sm75":
-        # Only take frozen, nested NF4 stacks. Larger batches reuse the dense decode.
         from .moe_grouped_sm75 import NF4_ROWS_PER_EXPERT
         K, N, E = spec["K"], spec["N"], spec["num_experts"]
         if (

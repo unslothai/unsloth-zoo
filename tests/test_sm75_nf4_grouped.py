@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Turing should not have to expand a complete frozen NF4 expert stack."""
 import os
 
 import torch
@@ -61,7 +60,6 @@ def test_turing_nf4_forward_and_dx(monkeypatch):
 
 
 def _cpu_product(calls, broken = ()):
-    """Stands in for the kernel: the product it computes, on the CPU. broken: the directions that cannot launch."""
     def launch(x, packed, out, ends, trans_b, bf16, scales, table, scale2, offset, code):
         calls.append(trans_b)
         if trans_b in broken:
@@ -135,16 +133,15 @@ def chain(monkeypatch):
 
 
 def test_every_layer_of_a_chain_takes_the_packed_products(chain):
-    assert chain(5) == (4 * 5, 0)   # two products and two input gradients per layer
-    assert chain(5, checkpoint = True) == (4 * 5, 0)   # the replay reuses the kept products
-    assert chain(5, lora = True) == (2 * 5, 0)   # an expert LoRA joins its product before it is rounded, so that one is decoded
+    assert chain(5) == (4 * 5, 0)
+    assert chain(5, checkpoint = True) == (4 * 5, 0)
+    assert chain(5, lora = True) == (2 * 5, 0)   # an expert LoRA is added before rounding, so gate_up skips the packed path
 
 
 def test_a_failed_launch_is_not_tried_again(chain, caplog):
-    # Only the input gradient fails, after every layer of the chain has taken the packed forward.
     calls, decoded = chain(5, broken = (False,))
     lines = [r for r in caplog.records if "sm75 NF4 failed" in r.getMessage()]
-    assert calls == 2 * 5 + 2 and decoded == 2 * 5 and len(lines) == 2   # one try and one line for each shape
+    assert calls == 2 * 5 + 2 and decoded == 2 * 5 and len(lines) == 2
 
 
 @pytest.mark.parametrize("trans_b", [False, True])
