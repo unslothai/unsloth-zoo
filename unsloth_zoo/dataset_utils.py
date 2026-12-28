@@ -3657,7 +3657,7 @@ def _drop_rows_without_target(dataset, mask_columns):
 pass
 
 
-# Rows with these also hold placeholder tokens that must match them, so their tokens cannot be cut.
+# Rows with these hold placeholder tokens that must match them, so their tokens cannot be cut.
 _MEDIA_INPUTS = ("pixel_values", "input_features", "input_values", "audio_values", "input_audio_embeds")
 
 
@@ -3710,7 +3710,6 @@ pass
 
 
 def _cut_row_has_target(row, cap, targets):
-    # Only rows at the cap can have lost their answer to it.
     if len(row["input_ids"]) != cap: return True
     columns = [
         [x != -100 for x in row[name]] if name == "labels" else row[name]
@@ -3736,7 +3735,6 @@ pass
 
 
 def _longest_token_row(dataset):
-    """From the stored list lengths, without reading a token; None when the column is no list."""
     import pyarrow as pa
     import pyarrow.compute as pc
     column = dataset.data.column("input_ids")
@@ -3749,10 +3747,8 @@ pass
 
 
 def _cut_tokenized_rows(dataset, column_names, args, cap, targets):
-    """max_length for rows that arrive as input_ids: no collator cuts them, and TRL's own cut is not run here."""
     mode = getattr(args, "truncation_mode", None) or "keep_start"
     if not isinstance(cap, int) or cap <= 0 or mode not in ("keep_start", "keep_end"): return dataset
-    # Cutting packed rows would leave seq_lengths describing the old row.
     if "input_ids" not in column_names or "seq_lengths" in column_names: return dataset
     if any(media in name for name in column_names for media in _MEDIA_INPUTS): return dataset
     fn_kwargs = {"cap": cap, "keep_end": mode == "keep_end"}
@@ -3770,7 +3766,6 @@ def _cut_tokenized_rows(dataset, column_names, args, cap, targets):
     features = dataset.features.copy()
     for name, feature in dataset.features.items():
         if getattr(feature, "length", -1) == longest: features[name] = replace(feature, length = -1)
-    # One process: starting workers takes longer than slicing Arrow lists.
     cut = dataset.with_format("arrow").map(
         _cut_token_table, batched = True, fn_kwargs = fn_kwargs, features = features,
         desc = f"Unsloth: Cutting rows to max_length = {cap}", **_map_to_disk_kwargs(dataset),

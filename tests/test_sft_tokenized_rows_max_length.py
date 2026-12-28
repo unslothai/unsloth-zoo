@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Rows that arrive as input_ids are cut to max_length, as TRL alone cuts them."""
-
 from types import SimpleNamespace
 
 import pytest
@@ -70,8 +68,7 @@ def test_rows_that_lose_their_answer_go(kind, answer):
     rows = _rows(answer)
     names = ("source", "input_ids")
     kept = [[row[k] for k in names] for row in _prepare(KINDS[kind](rows), completion_only_loss = True)]
-    # The answer is the last two tokens: row 1 (12 tokens) loses both, row 3 (9 tokens) keeps one.
-    assert kept == [[_cut(row)[k] for k in names] for i, row in enumerate(rows) if i != 1]
+    assert kept ==[[_cut(row)[k] for k in names] for i, row in enumerate(rows) if i != 1]
     kept = _prepare(KINDS[kind](rows), completion_only_loss = True, truncation_mode = "keep_end")
     assert [row["source"] for row in kept] == [row["source"] for row in rows]
 
