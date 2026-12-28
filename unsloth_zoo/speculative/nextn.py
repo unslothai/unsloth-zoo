@@ -17,6 +17,7 @@ import re
 import torch
 import torch.nn as nn
 
+from .mtp import _training_mask
 from .mtp_families import mtp_family_for_config
 
 _PER_EXPERT = re.compile(r"^(.*experts)\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight$")
@@ -60,9 +61,13 @@ class _ChainKV:
 def _window_mask(mask, positions, cache, window):
     """Restrict an additive mask to sliding-window keys (attend iff q_pos - k_pos < window, as HF and llama.cpp); key positions are tracked on the cache."""
     key_positions = positions if cache.positions is None else torch.cat([cache.positions, positions], dim = 1)
-    distance = positions[:, :, None] - key_positions[:, None, :]
-    outside = (distance >= window)[:, None]
-    return mask.masked_fill(outside, torch.finfo(mask.dtype).min)
+    # For ordinary token indices, one cutoff per query avoids a [B, S, K]
+    # integer distance matrix. Preserve subtraction semantics for custom dtypes.
+    if positions.dtype == key_positions.dtype and positions.dtype in (torch.long, torch.int):
+        outside = key_positions[:, None, :] <= (positions - window)[:, :, None]
+    else:
+        outside = positions[:, :, None] - key_positions[:, None, :] >= window
+    return mask.masked_fill(outside[:, None], torch.finfo(mask.dtype).min)
 
 
 class _WeightOnlyLayerNorm(nn.Module):
@@ -289,20 +294,13 @@ class NextNHead(nn.Module):
         hidden_in = hidden_in.to(dtype)
         h0 = torch.cat([torch.zeros_like(hidden_in[:, :1]), hidden_in[:, :-1]], dim = 1)
         idx = torch.arange(S, device = device)
-        causal = idx[None, :] <= idx[:, None]
-        diagonal = idx[None, :] == idx[:, None]
-        block0 = (causal[None] & valid[:, None, :]) | diagonal[None]
-        neg = torch.finfo(dtype).min
+        training_mask = _training_mask(valid, idx, num_steps, dtype)
 
         def row_inputs(m):
             tokens = input_ids.new_zeros(B, S)
             if m < S:
                 tokens[:, : S - m] = input_ids[:, m:]
             return tokens
-
-        def mask_for(m):
-            allowed = torch.cat([block0] + [diagonal[None].expand(B, -1, -1)] * m, dim = -1)
-            return torch.zeros(allowed.shape, dtype = dtype, device = device).masked_fill(~allowed, neg)[:, None]
 
         caches = {}
         rows_done = {}
@@ -315,7 +313,8 @@ class NextNHead(nn.Module):
             out = None
             for m in range(rows_done.get(key, 0), k + 1):
                 normed, fed = self._run(
-                    head, self._embed(head, embed_tokens, row_inputs(m)), feedback[m], mask_for(m), position_ids + m, cache,
+                    head, self._embed(head, embed_tokens, row_inputs(m)), feedback[m],
+                    training_mask[..., : (m + 1) * S], position_ids + m, cache,
                 )
                 out = normed
                 if m == k and len(feedback) == k + 1:
