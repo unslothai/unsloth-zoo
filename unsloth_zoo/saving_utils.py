@@ -4121,7 +4121,7 @@ def prepare_saving(
         save_size = min(save_size, min_size_in_bytes)
 
     def too_small(free):
-        # A packed shard grows up to 4 times in 16-bit, beside its own file: ask for the real sizes when that may not fit.
+        # A packed shard grows up to 4x in 16-bit beside its own file: ask for real sizes when it may not fit.
         if decodes_shards and element_size == 2 and free < max(save_size, source_size + 4 * min_size_in_bytes):
             room = keeps_one_shard()
             # `free` leaves out 5% of the disk: no reason to refuse what the check below lets through.
@@ -6670,7 +6670,7 @@ def merge_and_overwrite_lora(
                 if not _push_from_mxfp4: return room
                 if room != max_size_in_bytes: return False
                 if _push_packed_mxfp4: return room
-                # A download stays until its 16-bit shard is written. A file of the cache or a local folder is not ours to count.
+                # A download stays until its 16-bit shard is written; a cached or local file is not ours to count.
                 downloads = {path: _hub_shard_sizes[f] for f, path in _stand_ins.items()}
                 def written(path):
                     offsets = [v["data_offsets"] for k, v in _read_shard_header(path)[1].items() if k.endswith("_scales")]

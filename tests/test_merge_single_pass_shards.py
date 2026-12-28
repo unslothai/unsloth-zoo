@@ -1141,7 +1141,7 @@ def test_16bit_push_of_mxfp4_that_fits_is_not_refused_for_the_free_5_percent(tmp
     _split_like_gpt_oss_20b(path)
     needed = max(map(_written_16bit, path.parent.glob("*.safetensors")))
     name, _ = _mxfp4_source(monkeypatch, tmp_path, base, source)
-    # A model loaded in 4-bit: the check of the whole size lets it through.
+    # A 4-bit model: the check of the whole size lets it through.
     monkeypatch.setattr(S, "_save_size_in_bytes", lambda *a, **k: needed // 2)
     usage = shutil.disk_usage(tmp_path)
     def push(free):
