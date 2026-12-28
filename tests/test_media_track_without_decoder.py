@@ -30,7 +30,6 @@ def _movie(path, picture, sound):
             out.mux(audio.encode(tone))
         out.mux(video.encode())
         out.mux(audio.encode())
-    # An unknown codec tag without the esds box that names the codec.
     tracks = path.read_bytes().split(b"stsd")
     for i, (known, old, new) in enumerate(((picture, b"mp4v", b"zpv1"), (sound, b"mp4a", b"ac-4")), 1):
         if not known:
@@ -54,14 +53,14 @@ READ = (
 )
 
 
-@pytest.mark.parametrize("threads", ["0", "1"])  # 0 is the plain decode of a datasets.map worker
+@pytest.mark.parametrize("threads", ["0", "1"])
 def test_a_picture_without_a_decoder_raises(tmp_path, monkeypatch, threads):
     monkeypatch.setenv("UNSLOTH_VIDEO_DECODE_THREADS", threads)
     status, text = _run(READ, _movie(tmp_path / "apv.mov", False, True))
     assert status == 1 and "H.264" in text, (status, text)
 
 
-@pytest.mark.parametrize("threads", ["0", "1"])  # 0 is the plain decode of a datasets.map worker
+@pytest.mark.parametrize("threads", ["0", "1"])
 def test_sound_without_a_decoder_does_not_stop_the_picture(tmp_path, monkeypatch, threads):
     monkeypatch.setenv("UNSLOTH_VIDEO_DECODE_THREADS", threads)
     status, text = _run(READ, _movie(tmp_path / "ac4.mov", True, False))

@@ -754,7 +754,7 @@ def _decode_video_pyav(
     frames = []
     with av.open(video_path) as container:
         stream = container.streams.video[0]
-        # PyAV before 19 ends the process when it decodes a track FFmpeg has no decoder for (APV, ProRes RAW).
+        # PyAV before 19 ends the process when it decodes a track FFmpeg has no decoder for.
         if getattr(stream, "codec_context", stream) is None:
             raise ValueError(f"FFmpeg has no decoder for the picture of {video_path}. Save it as H.264 or HEVC.")
         rate = stream.average_rate or stream.guessed_rate
@@ -798,7 +798,7 @@ def _has_track_without_decoder(video_path: str) -> bool:
             first = (*container.streams.video[:1], *container.streams.audio[:1])
             return any(getattr(stream, "codec_context", stream) is None for stream in first)
     except Exception:
-        return False  # read_video raises the real error
+        return False
 
 
 def _read_video_torchvision(
