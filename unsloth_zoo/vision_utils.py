@@ -788,8 +788,9 @@ def _decode_video_pyav(
 
 
 def _has_track_without_decoder(video_path: str) -> bool:
-    """torchvision's read_video decodes the first picture and sound track, which ends the process without a decoder."""
-    if "://" in str(video_path):
+    """torchvision's read_video decodes the first picture and sound track; sound without a decoder ends the process."""
+    # Opening a file object here would move its position for read_video.
+    if not isinstance(video_path, (str, os.PathLike)) or "://" in str(video_path):
         return False
     try:
         import av

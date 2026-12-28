@@ -68,6 +68,14 @@ def test_sound_without_a_decoder_does_not_stop_the_picture(tmp_path, monkeypatch
     assert status == 0 and "FRAMES 4" in text, (status, text)
 
 
+def test_a_file_object_is_left_at_its_position(tmp_path):
+    from unsloth_zoo import vision_utils
+
+    with open(_movie(tmp_path / "ok.mov", True, True), "rb") as movie:
+        assert not vision_utils._has_track_without_decoder(movie)
+        assert movie.tell() == 0
+
+
 def test_decision_sound_without_a_decoder_is_refused(tmp_path):
     pytest.importorskip("mlx.core", exc_type = ImportError)
     code = (
