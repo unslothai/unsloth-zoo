@@ -125,7 +125,7 @@ def test_a_small_lora_on_a_float32_base_keeps_its_effect_under_autocast(first):
         assert (a.float() - b).norm() < 0.01 * b.norm()
     first.clear()
     layer(x)
-    assert first == [False]  # nothing is rounded without autocast
+    assert first == [False]
 
 
 @pytest.fixture
