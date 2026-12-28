@@ -65,12 +65,19 @@ def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_typ
             return fused[0], n_correct
     with torch.no_grad():
         log_p = F.log_softmax(teacher_logits, dim = -1)
+        del teacher_logits
         p = log_p.exp()
     log_q = F.log_softmax(logits, dim = -1)
-    kl = (p * (log_p - log_q)).sum(-1)
-    if loss_type == "kl_div":
-        return kl.sum(), n_correct
+    del logits
+    # TV needs only probabilities. Drop full vocabulary temporaries before
+    # the next reduction, including when checkpoint replays this chunk.
+    if loss_type != "tv":
+        kl = (p * (log_p - log_q)).sum(-1)
+        if loss_type == "kl_div":
+            return kl.sum(), n_correct
+    del log_p
     q = log_q.exp()
+    del log_q
     tv = 0.5 * (p - q).abs().sum(-1)
     if loss_type == "tv":
         return tv.sum(), n_correct

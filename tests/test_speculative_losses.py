@@ -113,6 +113,43 @@ def test_all_ignored_is_zero_and_backward_safe():
     assert hidden.grad.abs().sum() == 0
 
 
+@pytest.mark.parametrize("loss_type", ["tv", "lk_hybrid", "kl_div"])
+def test_teacher_loss_chunk_respects_vocab_tensor_budget(loss_type, monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    rows, dim, vocab = 9, 7, 37
+    # A full chunk and a tail exercise checkpoint replay. Count live storage
+    # to avoid double-counting detached views and allocator caches.
+    nbytes = rows * vocab * 4
+    monkeypatch.setattr(losses, "LOGITS_BUDGET_BYTES", 6 * nbytes)
+
+    class Watch(TorchDispatchMode):
+        def __init__(self):
+            self.live = {}
+            self.peak = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.shape == (rows, vocab):
+                storage = out.untyped_storage()
+                if storage.nbytes() == nbytes:
+                    self.live = {ptr: ref for ptr, ref in self.live.items() if not ref.expired()}
+                    self.live[storage.data_ptr()] = StorageWeakRef(storage)
+                self.peak = max(self.peak, len(self.live))
+            return out
+
+    hidden = torch.randn(rows + 1, dim, dtype = torch.float32, device = "cpu", requires_grad = True)
+    weight = torch.randn(vocab, dim, dtype = hidden.dtype, device = hidden.device)
+    labels = torch.arange(rows + 1, device = hidden.device)
+    teacher = torch.randn_like(hidden)
+    with Watch() as watch:
+        loss, n, _ = losses.chunked_lm_loss(hidden, weight, labels, loss_type, teacher_hidden = teacher)
+        loss.backward()
+    assert n == rows + 1
+    assert 0 < watch.peak <= 6
+
+
 def test_lk_hybrid_lambda_is_stop_grad():
     # With lam detached, d(lk)/dh = lam * dKL + (1 - lam) * dTV exactly.
     torch.manual_seed(1)
