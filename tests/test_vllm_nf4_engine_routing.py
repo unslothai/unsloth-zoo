@@ -60,7 +60,7 @@ def test_rtx_30_and_40_take_the_base_in_one_launch(monkeypatch, name, capability
         assert route(3072, 8192, rows) == (None if rows in kept or rows > 32 else vllm_nf4._ONE_LAUNCH), rows
     assert _route_on(monkeypatch, capability, name = name, env = "0") is None
     assert _route_on(monkeypatch, capability, name = name, env = "1") is vllm_nf4._a100_route
-    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)  # an older unsloth beside this zoo
+    monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", False)
     assert route(3072, 8192, 8) is None
 
 

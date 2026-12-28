@@ -57,7 +57,6 @@ def _card_route(name, arch):
 
 
 _ARCH_ROUTES = {(8, 0): _a100_route}
-# GeForce RTX only: timed on an RTX 3060, 3090, 4060 Ti, 4080 and 4090, but on no professional card of these chips.
 _GEFORCE_RTX_ROUTES = {(8, 6): _one_launch_route, (8, 9): _rtx_40_route}
 _FORCE_ARCH = (8, 0)
 # By full name, before the architecture: two rows gain here.
