@@ -985,7 +985,7 @@ def _vision_batch(
             if (
                 key in ("input_ids", "attention_mask", "labels")
                 or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt
-                or key.startswith("_unsloth_")
+                or key.startswith("_unsloth_") and key != "_unsloth_second_per_grid_ts"
             ):
                 continue
             if _follows_prompt_layout(key, value, text_shape):

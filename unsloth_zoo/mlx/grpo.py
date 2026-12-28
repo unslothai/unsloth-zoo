@@ -1306,10 +1306,14 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False):
         **_media_inputs([images]),
     )
     ids = tuple(int(token) for token in _as_numpy_vlm_field(inputs, "input_ids")[0])
-    return ids, text, images, {
+    media = {
         key: value for key, value in inputs.items()
         if key not in ("input_ids", "attention_mask") and not key.startswith("_unsloth_")
     }
+    # mlx-vlm spaces Qwen2.5-VL's frames by it, as scoring does.
+    if inputs.get("_unsloth_second_per_grid_ts"):
+        media["second_per_grid_ts"] = np.array(inputs["_unsloth_second_per_grid_ts"], np.float32)
+    return ids, text, images, media
 
 
 def _grpo_vision_batch(processor, model_config, batch, lengths, media):
@@ -1346,7 +1350,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
     for key, value in outputs.items():
         if (
             key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS
-            or key in rebuilt or key.startswith("_unsloth_")
+            or key in rebuilt or key.startswith("_unsloth_") and key != "_unsloth_second_per_grid_ts"
         ):
             continue
         if _follows_prompt_layout(key, value, ids.shape):
