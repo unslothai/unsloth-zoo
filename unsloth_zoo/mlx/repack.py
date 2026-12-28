@@ -2717,7 +2717,7 @@ def repacked_input_derivative(group_size, split = False, *, vjp_only = False, bi
         return output
 
     def stock(x, tile, encoding):
-        arrays = matmul.simd_record_unpack(tile, bits) if simd else matmul.lane_unpack(tile, group_size, encoding, bits = bits)
+        arrays = matmul.simd_record_unpack(tile, bits, group_size) if simd else matmul.lane_unpack(tile, group_size, encoding, bits = bits)
         y = mx.quantized_matmul(x, *arrays, transpose = True,
                                 group_size = group_size, bits = bits)
         if not split:
@@ -3076,7 +3076,7 @@ class WeightSource(NamedTuple):
         if self.encoding is None:
             return tuple(self.arrays[_FIELDS.index(name)] for name in fields)
         if self.simd:
-            values = matmul.simd_record_unpack(self.arrays[0], self.bits)
+            values = matmul.simd_record_unpack(self.arrays[0], self.bits, self.group_size)
             return tuple(values[_FIELDS.index(name)] for name in fields)
         values = matmul.lane_unpack(self.arrays[0], self.group_size, self.encoding, fields, bits = self.bits)
         if self.dtype == self.encoding:
@@ -3218,7 +3218,7 @@ def _blocks_match(n, k, got, expected):
     return True
 
 
-def _stock_pack_layout(p, arrays, require_prefill):
+def _stock_shape(p, arrays):
     # Only the stock leaves survive conversion; the native one-row cache is not a leaf.
     scope_key = "_unsloth_nax_qmm_rows" if type(p) is not nn.QuantizedLinear else None
     keys = [k for k in p if k not in (ONE_ROW_CACHE, scope_key)]
@@ -3229,10 +3229,17 @@ def _stock_pack_layout(p, arrays, require_prefill):
     w, scales, biases = arrays
     n, groups = scales.shape
     k = groups * p.group_size
-    if (not matmul.lane_packable(n, k, p.group_size, p.bits, p.mode, scales.dtype)
-            or biases.dtype != scales.dtype or biases.shape != scales.shape
+    if (biases.dtype != scales.dtype or biases.shape != scales.shape
             or w.dtype != mx.uint32 or w.shape != (n, k * p.bits // 32)):
         return None
+    return n, k
+
+
+def _stock_pack_layout(p, arrays, require_prefill):
+    shape = _stock_shape(p, arrays)
+    if shape is None or not matmul.lane_packable(*shape, p.group_size, p.bits, p.mode, arrays[1].dtype):
+        return None
+    n, k = shape
     staged_start = _repacked_qmm_staged_start(n, k, p.group_size) if require_prefill else None
     if require_prefill and staged_start is None:
         return None
@@ -4890,13 +4897,16 @@ class _RecordSnapshot(NamedTuple):
                 flat = x.reshape(m, k)
                 step = matmul.LANE_QMM_MAX_ROWS
                 return mx.concatenate([self.project(flat[i:i + step]) for i in range(0, m, step)]).reshape(*x.shape[:-1], n)
-            if not x.size or not self.accepts(x.shape[-1], x.dtype):
-                y = mx.quantized_matmul(x, *matmul.simd_record_unpack(self.weight, self.bits), transpose=True, group_size=64, bits=self.bits)
+            if x.shape[-1] != k:
+                raise ValueError(f"expected {k} input features, got {x.shape[-1]}")
+            if not m:
+                return mx.zeros((*x.shape[:-1], n), mx.result_type(dtype, x.dtype))
+            flat = mx.stop_gradient(x).reshape(m, k)
+            if m <= matmul.LANE_QMM_MAX_ROWS or x.dtype != dtype:
+                out, = matmul.simd_record_products(flat, [self.weight], self.bits, prepared, group_size=self.group_size)
             else:
-                flat = mx.stop_gradient(x).reshape(m, k)
-                out = (matmul.simd_record_products(flat, [self.weight], self.bits, prepared)[0] if m <= matmul.LANE_QMM_MAX_ROWS
-                       else matmul.simd_record_prefill(flat, self.weight, self.bits))
-                y = repacked_input_derivative(64, bits=self.bits, simd=True)(x, out.reshape(*x.shape[:-1], n), self.weight)
+                out = matmul.simd_record_prefill(flat, self.weight, self.bits, self.group_size)
+            y = repacked_input_derivative(self.group_size, bits=self.bits, simd=True)(x, out.reshape(*x.shape[:-1], n), self.weight)
             return y if self.bias is None else y + self.bias
         if not x.size or not self.accepts(x.shape[-1], x.dtype):
             source = record_unpack(self.weight, n, k, dtype, self.bits, group_size=self.group_size)
@@ -4975,7 +4985,8 @@ def _plan_batched_member(projection, owners, session, *, grouped, verifier):
     operand = _stock_operand(projection)
     if operand is None or projection.training or projection.trainable_parameters():
         return None
-    source, n, groups, dtype, is_tile = operand
+    source, n, groups, dtype, layout = operand
+    is_tile = layout == "tile"
     gs, bits = projection.group_size, projection.bits
     k = groups * gs
     if (any(owners[id(value)] != 1 for value in source)
@@ -5281,25 +5292,27 @@ def _served_widths(model):
     return tuple(range(below + 1, tile + 1)) if tile in VERIFY_BANDS else ()
 
 
+def _target_layout(p, source, simd):
+    shape = _stock_shape(p, source)
+    if shape is None:
+        return None
+    dtype, (n, groups) = source[1].dtype, source[1].shape
+    if simd:
+        return _SIMD_PROFILE if matmul.simd_record_supported(n, groups, p.group_size, p.bits, dtype) else None
+    if matmul.lane_packable(*shape, p.group_size, p.bits, p.mode, dtype):
+        return "tile"
+    if dtype == mx.bfloat16 and "bias" not in p and record_supported(n, groups, p.bits, p.group_size):
+        return "record"
+
+
 def _stock_operand(projection, *, simd=False):
     if (not _stock_linear(projection) or projection.group_size not in matmul._LANE_GROUP_SIZES
             or projection.mode != "affine" or "__call__" in projection):
         return
     source = tuple(dict.get(projection, name) for name in _FIELDS)
-    if not all(isinstance(value, mx.array) and value.ndim == 2 for value in source):
-        return
-    w, scales, biases = source
-    n, groups = scales.shape
-    bits, dtype, gs = projection.bits, scales.dtype, projection.group_size
-    tile = _stock_pack_layout(projection, source, False) is not None
-    supported = (matmul.simd_record_supported(n, groups, gs, bits, dtype) if simd else
-                 tile or (dtype == mx.bfloat16 and "bias" not in projection and record_supported(n, groups, bits, gs)))
-    scope_key = "_unsloth_nax_qmm_rows" if type(projection) is not nn.QuantizedLinear else None
-    keys = [key for key in projection if key not in (ONE_ROW_CACHE, scope_key)]
-    if (supported and keys in (list(_FIELDS), [*_FIELDS, "bias"])
-            and ("bias" not in projection or isinstance(projection["bias"], mx.array)) and w.dtype == mx.uint32 and biases.dtype == dtype
-            and w.shape == (n, gs * bits * groups // 32) and biases.shape == scales.shape):
-        return source, n, groups, dtype, tile
+    layout = _target_layout(projection, source, simd)
+    if layout:
+        return source, *source[1].shape, source[1].dtype, layout
 
 
 def _repack_one(projection, owners, *, head, grouped=False, verifier=None):
@@ -5312,16 +5325,17 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
     operand = _stock_operand(projection, simd=simd)
     if operand is None or projection.training or projection.trainable_parameters():
         return None
-    source, n, groups, dtype, tile = operand
+    source, n, groups, dtype, layout = operand
+    tile = layout == "tile"
     if (any(owners[id(value)] != 1 for value in source)
             or not _exclusive(source) or inference.ane.prepared_source(projection)
             or not grouped and not simd and not _worth_alone(projection.bits, n, groups * projection.group_size, head, tile)):
         return None
-    if simd:
+    if layout == _SIMD_PROFILE:
         if head:
             return None
-        tile = matmul.simd_record_pack(source, projection.bits)
-        record = RepackedRecordLinear(tile, dtype, projection.get("bias"), bits=projection.bits)
+        tile = matmul.simd_record_pack(source, projection.bits, projection.group_size)
+        record = RepackedRecordLinear(tile, dtype, projection.get("bias"), bits=projection.bits, group_size=projection.group_size)
         vars(record)["_repack_profile"] = _SIMD_PROFILE
         return source, record
     if tile:

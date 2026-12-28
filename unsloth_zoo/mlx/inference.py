@@ -6631,7 +6631,7 @@ def _dense_simd_down(gate, up, residual, weights, *, bits = 4):
         return None
     operands = _dense_simd_swiglu_launch(rows, width, half, group_size)(inputs = [gate, up, table])
     if record:
-        y, = matmul.simd_record_products(gate.reshape(rows, width), [weights.weight], bits, operands, residual)
+        y, = matmul.simd_record_products(gate.reshape(rows, width), [weights.weight], bits, operands, residual, group_size)
         return y.reshape(1, rows, n)
     result = matmul._lane_simd_dense(gate.reshape(rows, -1), [weights], bits = bits, operands = operands, residual = residual)
     return result[0].reshape(residual.shape) if result is not None else None
@@ -13559,7 +13559,7 @@ def _dense_prefill_qmm(module, x, bindings):
         return (_tiled_prefill_qmm(module, x, w, scales, biases, M, N, K, bindings)
                 if module.__dict__.get("_unsloth_tiled_qmm") else None)
     if simd:
-        weight = matmul.simd_record_unpack(tile, bits, dense=True)[0]
+        weight = matmul.simd_record_unpack(tile, bits, group_size, dense=True)[0]
     elif tile is not None:
         weight = matmul.packed_dequantize(tile, group_size, x.dtype, dense_key = key, bits = bits)
         if weight is None:
@@ -13569,7 +13569,7 @@ def _dense_prefill_qmm(module, x, bindings):
     dense = x @ weight.T
     if verified is None:
         if simd:
-            native = matmul.simd_record_prefill(x.reshape(M, K), tile, bits).reshape(*x.shape[:-1], N)
+            native = matmul.simd_record_prefill(x.reshape(M, K), tile, bits, group_size).reshape(*x.shape[:-1], N)
         else:
             if tile is not None:
                 w, scales, biases = module.borrow()
@@ -17307,7 +17307,8 @@ def _dense_simd_fits(layer, x):
             and _dense_simd_weights(down, (1, x.shape[1], w.shape[1] * 32 // bits), x.dtype, bits = _DENSE_SIMD_BITS) is not None
             and _dense_simd_tables_available(down.group_size))
     if repack._live and (rec := repack.read_record(down)) is not None and rec.simd:
-        fits = rec.shape[0] == x.shape[-1] and rec.bias is None and _dense_simd_tables_available(64)
+        fits = rec.shape[0] == x.shape[-1] and rec.bias is None and _dense_simd_tables_available(rec.group_size)
+        fits = fits and _dense_simd_half(rec.group_size, bits) is not None
     if nax_on:   # projections on the tensor units read no table; the norms follow a 4-bit down projection
         if fits and _dense_simd_norm_width(x.shape[-1], down.group_size):
             layout = (down.group_size, 4)
@@ -19453,8 +19454,8 @@ def _lane_projections(ps, x, bindings):
         if has_repacked and (record := repack.read_record(p)) is not None:
             if record.simd:
                 if M and record.bias is None and record.accepts(K, x_dtype):
-                    reader = matmul.lane_qmms_reader(record.shape[0], K, 64, record.bits, x_dtype, rows=M, nax_on=False)
-                    groups.setdefault((64, record.bits, ("records", reader)), []).append((i, record.weight))
+                    reader = matmul.lane_qmms_reader(record.shape[0], K, record.group_size, record.bits, x_dtype, rows=M, nax_on=False)
+                    groups.setdefault((record.group_size, record.bits, ("records", reader)), []).append((i, record.weight))
             elif 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
                 route = record.profile.route(M)
                 if len(route) >= 4 or repack.record_exact_rows_route(record.shape[0], K, record.bits, route, M, record.group_size):
@@ -19545,8 +19546,8 @@ def _lane_projections(ps, x, bindings):
         indices, weights = zip(*group)
         flat = x.reshape(M, K)
         if isinstance(reader, tuple) and reader[0] == "records":
-            ops = dense[1] if table == (64, _dense_simd_half(64, bits)) and M <= 8 else None
-            ys = matmul.simd_record_products(flat, weights, bits, ops)
+            ops = dense[1] if table == (group_size, _dense_simd_half(group_size, bits)) and M <= 8 else None
+            ys = matmul.simd_record_products(flat, weights, bits, ops, group_size=group_size)
         elif isinstance(reader, tuple) and reader[0] == "simd_table":
             ys = matmul._lane_simd_dense(flat, weights, bits = bits, operands = dense[1])
         elif reader == "packed":

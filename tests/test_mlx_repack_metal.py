@@ -1855,57 +1855,71 @@ def test_repack_batch_cuts_evals_and_handles_partial_record_groups_and_rollback(
     assert counts[0] == 1 and [type(p) is repack.RepackedLinear for p in rb_all] == [False, False, True, True]
 
 
-@pytest.mark.parametrize("bits", [4, 5, 6, 8])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_simd_record_readers(bits, dtype, monkeypatch):
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_simd_record_readers(bits, dtype, gs, monkeypatch):
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    k = gs * 13
     with patch.object(nax, "_mlx_kernel_header", return_value=None):
-        assert not matmul.simd_record_supported(96, 13, 64, bits, dtype)
-    assert matmul.simd_record_supported(96, 13, 64, bits, dtype)
-    assert not matmul.simd_record_supported(96, 0, 64, bits, dtype)
-    assert not matmul.simd_record_supported(65536, 8000, 64, bits, dtype)
-    source = mx.quantize(mx.random.normal((96, 832), key=mx.random.key(bits)).astype(dtype), bits=bits)
-    tile = matmul.simd_record_pack(source, bits)
+        assert not matmul.simd_record_supported(96, 13, gs, bits, dtype)
+    assert matmul.simd_record_supported(96, 13, gs, bits, dtype) == (bits >= 3)
+    assert not matmul.simd_record_supported(96, 0, gs, bits, dtype)
+    assert not matmul.simd_record_supported(65536, 30000, gs, bits, dtype)
+    assert not matmul.simd_record_supported(65536, 16384, 32, 3, dtype)  # exactly 2**32 words with coefficients
+    source = mx.quantize(mx.random.normal((96, k), key=mx.random.key(bits)).astype(dtype), group_size=gs, bits=bits)
+    tile = matmul.simd_record_pack(source, bits, gs)
     assert tile.nbytes == sum(a.nbytes for a in source)
-    for a, b in zip(matmul.simd_record_unpack(tile, bits), source, strict=True):
+    for a, b in zip(matmul.simd_record_unpack(tile, bits, gs), source, strict=True):
         assert mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item()
-    x = mx.random.normal((4097, 832), key=mx.random.key(17)).astype(dtype)
-    ref = x[:2].astype(mx.float32) @ mx.dequantize(source[0], *(a.astype(mx.float32) for a in source[1:]), bits=bits).T
+    x = mx.random.normal((4097, k), key=mx.random.key(17)).astype(dtype)
+    ref = x[:2].astype(mx.float32) @ mx.dequantize(source[0], *(a.astype(mx.float32) for a in source[1:]), group_size=gs, bits=bits).T
     for m in (1, 2):
-        y, = matmul.simd_record_products(x[:m], [tile], bits)
+        y, = matmul.simd_record_products(x[:m], [tile], bits, group_size=gs)
         assert mx.allclose(y.astype(mx.float32), ref[:m], atol=0.001, rtol=0.004 if dtype == mx.bfloat16 else 0.0005).item()
     for m in range(3, 33):
-        y, = matmul.simd_record_products(x[:m], [tile], bits)
-        assert mx.array_equal(y.view(mx.uint16), matmul.lane_qmm(x[:m], *source, 64, bits).view(mx.uint16)).item()
-    assert mx.array_equal(matmul.simd_record_products(x[:3], [tile], bits)[0],
-                          matmul.simd_record_products(x[:4], [tile], bits)[0][:3]).item()
-    assert mx.array_equal(matmul.simd_record_unpack(tile, bits, dense=True)[0], mx.dequantize(*source, bits=bits)).item()
-    tiled = mx.tile(tile, (48,) + (1,) * (tile.ndim - 1))
-    for m in (8, 19):
-        actual, = matmul.simd_record_products(x[:m], [tiled], bits)
-        expected = matmul.lane_qmm(x[:m], *(mx.tile(a, (48, 1)) for a in source), 64, bits)
+        y, = matmul.simd_record_products(x[:m], [tile], bits, group_size=gs)
+        assert mx.array_equal(y.view(mx.uint16), matmul.lane_qmm(x[:m], *source, gs, bits).view(mx.uint16)).item()
+    assert mx.array_equal(matmul.simd_record_products(x[:3], [tile], bits, group_size=gs)[0],
+                          matmul.simd_record_products(x[:4], [tile], bits, group_size=gs)[0][:3]).item()
+    assert mx.array_equal(matmul.simd_record_unpack(tile, bits, gs, dense=True)[0], mx.dequantize(*source, group_size=gs, bits=bits)).item()
+    wide = bits == 3 and gs == 32
+    copies = 96 if wide else 48
+    tiled = mx.tile(tile, (copies,) + (1,) * (tile.ndim - 1))
+    for m in ((3, 4, 8, 19) if wide else (8, 19)):
+        with patch.object(matmul, "_lane_simd_kernel", wraps=matmul._lane_simd_kernel) as launch:
+            actual, = matmul.simd_record_products(x[:m], [tiled], bits, group_size=gs)
+            if m <= 4:
+                assert launch.call_args.args[8].columns == 4
+        expected = matmul.lane_qmm(x[:m], *(mx.tile(a, (copies, 1)) for a in source), gs, bits)
         assert mx.array_equal(actual, expected).item()
-    split = matmul.simd_record_prefill(x[:33], tile, bits).astype(mx.float32)
-    stock = mx.quantized_matmul(x[:33], *source, bits=bits).astype(mx.float32)
+    split = matmul.simd_record_prefill(x[:33], tile, bits, gs).astype(mx.float32)
+    stock = mx.quantized_matmul(x[:33], *source, group_size=gs, bits=bits).astype(mx.float32)
     assert mx.allclose(split, stock, atol=0.0001, rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
     for m, n in ((4096, 64), (4097, 96), (4097, 64)):
-        stock = mx.quantized_matmul(x[:m], *(a[:n] for a in source), transpose=True, bits=bits)
-        actual = matmul.simd_record_prefill(x[:m], tile[:n], bits)
+        stock = mx.quantized_matmul(x[:m], *(a[:n] for a in source), transpose=True, group_size=gs, bits=bits)
+        actual = matmul.simd_record_prefill(x[:m], tile[:n], bits, gs)
         if matmul.simd_qmm_available():
             assert mx.array_equal(actual, stock).item()
         else:   # MLX can still use its NAX reductions with our NAX kernels off.
-            assert mx.allclose(actual, stock, atol=0.0001, rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
+            w = mx.dequantize(*source, group_size=gs, bits=bits).astype(mx.float32)
+            ref = x[:m].astype(mx.float32) @ w[:n].T
+            errors = [mx.mean(mx.abs(y.astype(mx.float32) - ref)) for y in (actual, stock)]
+            assert errors[0].item() <= 1.01 * errors[1].item()
+            assert mx.allclose(actual.astype(mx.float32), stock.astype(mx.float32), atol=0.0002,
+                               rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_simd_record_target(monkeypatch, tmp_path, dtype):
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     from weakref import ref
     root = nn.Module()
-    root.parts = [_qlinear(512, 96, bits=5, dtype=dtype, freeze=True) for _ in range(4)]
+    root.parts = [_qlinear(512, 96, bits=5, group_size=gs, dtype=dtype, freeze=True) for _ in range(4)]
     root.lm_head = _qlinear(512, 96, freeze=True)
-    root.admitted = [_qlinear(512, 96, bits=b, dtype=dtype, freeze=True) for b in (4, 6)]
-    root.refused = [_qlinear(512, 96, bits=b, group_size=g, freeze=True) for b, g in ((2, 64), (3, 64), (4, 32), (5, 128))]
+    root.admitted = [_qlinear(512, 96, bits=b, group_size=gs, dtype=dtype, freeze=True) for b in (3, 4, 6)]
+    root.refused = [_qlinear(512, 96, bits=2, group_size=gs, freeze=True)]
     root.refused.extend([_qlinear(512, 88, freeze=True), _qlinear(512, 96, dtype=mx.float32, freeze=True)])
     root.eval()
     mx.eval(root.parameters())
@@ -1926,10 +1940,10 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype):
     assert repack._target_repackable(root)
     copies = [np.array(p.weight) for p in root.parts]
     pack = matmul.simd_record_pack
-    def fail_second(source, bits):
+    def fail_second(source, bits, gs):
         if repack.holds_repacked(root):
             raise RuntimeError("failed conversion")
-        return pack(source, bits)
+        return pack(source, bits, gs)
     with patch.object(matmul, "simd_record_pack", fail_second), pytest.raises(RuntimeError, match="failed conversion"):
         repack.repack_target(root)
     assert all(type(p) is nn.QuantizedLinear for p in covered)
@@ -1974,14 +1988,17 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype):
     pair = inference._lane_projections(root.parts[:2], x, inference._resolved_bindings(inference._NAX_QMM_CONTRACT))
     for i, p in enumerate(root.parts[:2]):
         assert np.array_equal(p.weight, copies[i])
-        ref_y = matmul.lane_qmm(x.reshape(24, 512), *p.borrow(), 64, 5).reshape(3, 8, 96)
+        ref_y = matmul.lane_qmm(x.reshape(24, 512), *p.borrow(), gs, 5).reshape(3, 8, 96)
         assert mx.array_equal(pair[i], ref_y).item() and mx.array_equal(p(x), ref_y).item()
     from mlx_vlm.speculative.ops.linear import _target_verify_quantized_linear
     with patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
         assert mx.array_equal(_target_verify_quantized_linear(p, x), p(x)).item()
+        mixed = p(x.astype(mx.float32))
+        assert mixed.dtype == mx.float32 and mixed.shape == (3, 8, 96)
         pair = inference._lane_projections(root.parts[:2], x[:1, :1], inference._resolved_bindings(inference._NAX_QMM_CONTRACT))
         for i in range(2):
             assert mx.array_equal(pair[i], root.parts[i](x[:1, :1])).item()
+    assert mx.allclose(mixed, mx.quantized_matmul(x.astype(mx.float32), *p.borrow(), group_size=gs, bits=5), atol=0.001).item()
     with patch.object(inference._VERIFY_STATE, "lane_low", True, create=True):
         for layer in (*root.admitted, p):
             steps = mx.concatenate([layer(row[None]) for row in x[0, :4]])
@@ -1991,32 +2008,32 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype):
     with patch.object(inference, "_LANE_LOW_ROWS", 0), patch.object(matmul, "_record_vector", side_effect=AssertionError):
         for m in (1, 2, 40):
             z = batch.reshape(40, 512)[:m]
-            expected = matmul.lane_qmm(z[:32], *p.borrow(), 64, 5)
+            expected = matmul.lane_qmm(z[:32], *p.borrow(), gs, 5)
             if m > 32:
-                expected = mx.concatenate([expected, matmul.lane_qmm(z[32:], *p.borrow(), 64, 5)])
+                expected = mx.concatenate([expected, matmul.lane_qmm(z[32:], *p.borrow(), gs, 5)])
             assert mx.array_equal(p(batch if m > 32 else z).reshape(m, 96), expected).item()
     source = p, repack.capture_source(p)
     rest = ane._remainder(source, columns=128)
     short = mx.tile(x[0], (9, 1))
     with patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
         y = rest(short[:, 128:], p.repacked)
-    suffix = p.weight[:, 20:], p.scales[:, 2:], p.biases[:, 2:]
-    tile = matmul.simd_record_pack(suffix, 5)
-    assert mx.array_equal(y, matmul.simd_record_prefill(short[:, 128:], tile, 5)).item()
-    stock = mx.quantized_matmul(short[:, 128:], *suffix, group_size=64, bits=5)
+    suffix = p.weight[:, 20:], p.scales[:, 128 // gs:], p.biases[:, 128 // gs:]
+    tile = matmul.simd_record_pack(suffix, 5, gs)
+    assert mx.array_equal(y, matmul.simd_record_prefill(short[:, 128:], tile, 5, gs)).item()
+    stock = mx.quantized_matmul(short[:, 128:], *suffix, group_size=gs, bits=5)
     assert mx.allclose(y, stock, atol=0.0001, rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
     other = mx.float16 if dtype == mx.bfloat16 else mx.bfloat16
     activations = short[:, 128:].astype(other)
     with patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
         actual = rest(activations, p.repacked)
-    expected = mx.quantized_matmul(activations, *suffix, group_size=64, bits=5)
+    expected = mx.quantized_matmul(activations, *suffix, group_size=gs, bits=5)
     assert actual.dtype == expected.dtype == mx.float32
     assert mx.allclose(actual, expected, atol=0.0001).item()
-    opposite = matmul.simd_record_pack((suffix[0], suffix[1].astype(other), suffix[2].astype(other)), 5)
+    opposite = matmul.simd_record_pack((suffix[0], suffix[1].astype(other), suffix[2].astype(other)), 5, gs)
     with pytest.raises(ValueError, match="dtype"):
-        matmul.simd_record_products(short[:1, 128:], [tile, opposite], 5)
+        matmul.simd_record_products(short[:1, 128:], [tile, opposite], 5, group_size=gs)
     assert mx.array_equal(ane._dequantized(source, slice(32, 80), slice(64, 448)),
-                          mx.dequantize(*p.borrow(), group_size=64, bits=5)[32:80, 64:448]).item()
+                          mx.dequantize(*p.borrow(), group_size=gs, bits=5)[32:80, 64:448]).item()
     if dtype == mx.bfloat16:
         residual = mx.ones((1, 8, 96), dtype=x.dtype)
         assert inference._dense_simd_down(x[:1], x[1:2], residual[:, :1], repack.read_record(p), bits=5) is None
@@ -2024,14 +2041,14 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype):
                               inference._dense_simd_down(x[:1], x[1:2], residual, p.borrow(), bits=5)).item()
     with patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
         y = p(short)
-    stock = mx.quantized_matmul(short, *p.borrow(), group_size=64, bits=5)
+    stock = mx.quantized_matmul(short, *p.borrow(), group_size=gs, bits=5)
     assert mx.allclose(y, stock, atol=0.0001, rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
     grad = mx.grad(lambda v: p(v).sum())(x)
-    assert mx.array_equal(grad, mx.grad(lambda v: mx.quantized_matmul(v, *p.borrow(), group_size=64, bits=5).sum())(x)).item()
+    assert mx.array_equal(grad, mx.grad(lambda v: mx.quantized_matmul(v, *p.borrow(), group_size=gs, bits=5).sum())(x)).item()
     prompt = mx.tile(x[0], (512, 1))
     with patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
         actual = p(prompt)
-    stock = mx.quantized_matmul(prompt, *p.borrow(), group_size=64, bits=5)
+    stock = mx.quantized_matmul(prompt, *p.borrow(), group_size=gs, bits=5)
     assert mx.allclose(actual, stock, atol=0.0001, rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
     assert inference.prefill_route(p, 64) == inference.prefill_route(p, 4096) == "compact"
     with inference.dense_prefill_linear(root), patch.object(matmul, "simd_record_unpack", wraps=matmul.simd_record_unpack) as unpack:
@@ -2039,7 +2056,7 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype):
         dense = p(mx.tile(prompt, (3, 1)))
         if inference._dense_prefill_serves():
             assert unpack.call_args.kwargs["dense"]
-            family = (96, 512, 5, 64, "affine", dtype, mx.uint32, dtype, dtype)
+            family = (96, 512, 5, gs, "affine", dtype, mx.uint32, dtype, dtype)
             with patch.dict(inference._DENSE_QMM_VERIFIED, {family: False}):
                 assert inference.prefill_route(p, 12288) == "compact"
                 p(mx.tile(prompt, (3, 1)))
