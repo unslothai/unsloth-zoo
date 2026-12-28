@@ -5853,6 +5853,7 @@ def _scan_channels(x, dt, A, B, C):
 
 
 def _scan_length(length):
+    """torch before 2.16 compiles the scan again for each length: 256, 384, 512, 768, 1024, ... share one graph each."""
     size = 256
     while size < length:
         size += size // 2 if size & (size - 1) == 0 else size // 3
@@ -5936,6 +5937,7 @@ def _disabled_kernel_call(obj, package_kernel, scan_cannot_train = False):
             if torch.compiler.is_compiling():
                 if scan_compiles and kwargs.get("use_associative_scan"):
                     if _pointwise_scan_cannot_train() and torch.is_grad_enabled() and x.shape[-1] > 1:
+                        # Inside the layer's graph the scan fixes the length, and each new length compiles the layer.
                         return scan_beside_graph(x, *args, **kwargs)
                     return _selective_scan(*args, **kwargs)
             elif x.shape[-1] > 1:

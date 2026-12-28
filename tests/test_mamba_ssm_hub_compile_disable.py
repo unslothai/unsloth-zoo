@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import functools
 import importlib.util
 import os
 import sys
@@ -179,6 +180,8 @@ def test_scan_gradients_match_the_plain_loop(monkeypatch, model_type, dynamic):
             monkeypatch.setattr(scan_module, "associative_scan",
                                 lambda *a, **k: scan(*a, **{**k, "combine_mode": "pointwise"}))
         monkeypatch.setattr(compiler, "_POINTWISE_SCAN_DEVICES", ("cpu",))
+        # Inductor has no pointwise scan on a CPU from torch 2.14.
+        monkeypatch.setattr(torch, "compile", functools.partial(torch.compile, backend = "aot_eager"))
     plain = getattr(modeling.mamba_selective_scan, "_unsloth_undisabled", modeling.mamba_selective_scan)
     module = types.ModuleType(modeling.__name__)
     module.scan = plain
