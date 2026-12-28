@@ -5313,6 +5313,7 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
     if getattr(language, "_unsloth_pool_overlap", False):
         return
     import mlx.core as mx
+    import numpy as np
 
     def forgets():
         compressor, cache = _deepseek_v4_tiny_attention(language).compressor, PoolingCache(4)
@@ -5326,16 +5327,20 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
 
         def accumulate_windows(self, kv, gate, offset):
             pools, before, ratio = self.pools, self.before, self.pools.ratio
-            started = kv.shape[1] + mx.array(pools.remainder).reshape(-1, 1)
+            behind = kv.shape[1] + ratio + np.array(pools.remainder) - np.array(getattr(pools, "left_padding", 0))
+            made = getattr(pools, "_pool_lengths", [pools.offset])
             before.update_and_fetch(kv[:, None], gate[:, None])
-            kv, gate, base = pools.accumulate_windows(kv, gate, offset)
-            if not kv.shape[1]:
-                return kv, gate, base
-            # The full window before the new ones goes in front; update_and_fetch drops the pool that starts with it.
-            at = (before._idx - started - ratio + mx.arange(ratio)) % before.keys.shape[2]
-            kv_before, gate_before = (mx.take_along_axis(x[:, 0], at[..., None], axis = 1) for x in (before.keys, before.values))
-            gate_before = mx.where(mx.array(pools.offset).reshape(-1, 1, 1) > 0, gate_before, -mx.inf)
-            return mx.concatenate([kv_before, kv], axis = 1), mx.concatenate([gate_before, gate], axis = 1), base - ratio
+            # Zero width: the pools only count. The tokens come from ``before``, one full window earlier.
+            ready, _, base = pools.accumulate_windows(kv[..., :0], gate[..., :0], offset)
+            if not ready.shape[1]:
+                return kv[:, :0], gate[:, :0], base
+            at = before._idx - behind.reshape(-1, 1) + np.arange(ratio + ready.shape[1])
+            at = mx.array(at % before.keys.shape[2])[..., None]
+            kv, gate = (mx.take_along_axis(x[:, 0], at, axis = 1) for x in (before.keys, before.values))
+            if not all(made):
+                alone = mx.array(made)[:, None, None] == 0
+                gate = mx.where(alone & (mx.arange(gate.shape[1])[:, None] < ratio), -mx.inf, gate)
+            return kv, gate, base - ratio
 
         def update_and_fetch(self, pooled):
             return self.pools.update_and_fetch(pooled[:, 1:])
@@ -5343,6 +5348,8 @@ def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
     def overlapping(attention, cache):
         if isinstance(cache, CacheList) and len(cache.caches) == 5:
             local, pools, index, before, index_before = cache.caches
+            if before.keys is None and not pools.empty():
+                return cache  # state from plain mlx-vlm, without the windows
             return local, Overlap(pools, before), Overlap(index, index_before)
         return cache
 
