@@ -239,7 +239,7 @@ def test_what_keeps_pefts_order(first, change):
 def test_a_model_split_over_cards_keeps_a_small_lora(first):
     layer, x = _layer(), _x()
     want = _grads(layer, x)
-    _placed(layer)  # accelerate hooks every layer of a split model
+    _placed(layer)
     assert all(torch.equal(a, b) for a, b in zip(_grads(layer, x), want))
     assert first == [True, True]
 
@@ -253,7 +253,7 @@ def test_a_packed_layer_of_a_split_model_rounds_once_only_on_request(first, monk
     if on is not None:
         monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first_more_packed", on)
     layer(x)
-    assert first == [True, bool(on)]  # None: the default
+    assert first == [True, bool(on)]
 
 
 @pytest.mark.parametrize("on", [None, False, True])
@@ -504,7 +504,7 @@ def _own_transpose(a, x, w):
     return torch.addmm(t, w, t.t()), a @ w
 
 
-def _three(a, x, w):  # as with two adapters
+def _three(a, x, w):
     return torch.addmm(torch.addmm(a @ x, x, w), w, a), a @ w
 
 
@@ -556,7 +556,6 @@ def test_compiled_products_give_the_values_of_eager(f, dtype):
 
 
 def test_the_generated_module_keeps_its_name():
-    # Before torch 2.14 Dynamo looks the globals up in the module of that name.
     globals_ = LoraLinear.forward.__globals__
     assert vars(sys.modules[globals_["__name__"]]) is globals_
 
