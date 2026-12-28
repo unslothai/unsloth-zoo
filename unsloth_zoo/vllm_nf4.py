@@ -69,7 +69,7 @@ _CARD_ROUTES = {
     "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
     "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route,
 }
-# Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti.
+# Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti; the others ran only with it.
 _WITHOUT_PACKAGE = re.compile(r"Tesla T4$|NVIDIA (GeForce RTX [345]0\d\d\b|A100\b|A10$|L4$)")
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
@@ -149,6 +149,7 @@ def serves_without_bitsandbytes():
     if route is None or not _base_linear():
         return False
     name = torch.cuda.get_device_name(device)
+    # UNSLOTH_VLLM_NF4_KERNELS=1 forces the A100 route on cards where it was not timed.
     if route is _a100_route and not name.startswith("NVIDIA A100"):
         return False
     return _WITHOUT_PACKAGE.match(name) is not None
