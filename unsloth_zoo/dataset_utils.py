@@ -1776,14 +1776,15 @@ def train_on_responses_only(
         text = tokenizer.decode(row[start : start + 64])
         return text.startswith(opener) and not text[len(opener):].lstrip().startswith(closer)
 
-    def _asks(gap):
-        # Qwen writes a tool result as a user turn, which is no question.
-        turns = tokenizer.decode(gap).split(instruction_part.strip())[1:]
+    def _asks(row, end, start):
+        # Qwen writes a tool result as a user turn, which is no question. A marker can start with the end of the answer.
+        end = max(end - len(tokenizer(instruction_part, add_special_tokens = False).input_ids), 0)
+        turns = tokenizer.decode(row[end : start]).split(instruction_part.strip())[1:]
         return not all(turn.lstrip().startswith("<tool_response>") for turn in turns)
 
     def _padded(examples, r, row):
         masks = examples.get("attention_mask") if hasattr(examples, "get") else None
-        if masks is not None: return 0 in masks[r]
+        if masks is not None and masks[r] is not None: return 0 in masks[r]
         return tokenizer.pad_token_id is not None and tokenizer.pad_token_id in (row[1], row[-1])
 
     def _train_on_rows(examples, whole_chats = True):
@@ -1997,7 +1998,7 @@ def train_on_responses_only(
                 plain = bool(spans) and first is None
                 cut = plain and bool(max_length) and n >= max_length and not _padded(examples, r, input_ids)
                 first = first or 0
-                while first and not _asks(input_ids[spans[first - 1][1] : spans[first][0]]): first -= 1
+                while first and not _asks(input_ids, spans[first - 1][1], spans[first][0]): first -= 1
                 left_out.append((first, int(plain and not cut), int(cut)))
                 if first: spans = spans[first:]
 

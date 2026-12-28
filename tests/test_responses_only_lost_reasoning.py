@@ -155,6 +155,13 @@ def test_last_response_only_is_unchanged(capfd):
     assert "will not be trained" not in capfd.readouterr().out
 
 
+def test_a_question_marker_may_start_with_the_end_of_the_answer():
+    trainer = _trainer(QWEN3, [CHAT, DIRECT])
+    train_on_responses_only(trainer, "<|im_end|>\n<|im_start|>user\n", "<|im_start|>assistant\n")
+    trained = [trainer.processing_class.decode([label for label in row if label != -100]) for row in trainer.train_dataset["labels"]]
+    assert "A1" not in trained[0] and "A2" not in trained[0] and "why3" in trained[0] and "A1" in trained[1]
+
+
 def test_a_pickled_masker_still_leaves_them_out():
     import pickle
 
@@ -176,7 +183,7 @@ def test_a_pickled_masker_still_knows_that_rows_are_packed():
     assert copy(row) == masker(row) == pickle.loads(pickle.dumps(copy))(row)
 
 
-@pytest.mark.parametrize("side, mask", [("right", True), ("right", False), ("left", True), ("left", False)])
+@pytest.mark.parametrize("side, mask", [("right", True), ("right", False), ("right", None), ("left", True), ("left", False)])
 def test_a_padded_chat_is_not_a_cut_one(side, mask):
     trainer = _trainer(QWEN3, [CHAT, DIRECT])
     tokenizer = trainer.processing_class
@@ -186,7 +193,7 @@ def test_a_padded_chat_is_not_a_cut_one(side, mask):
     tokenizer.padding_side = side
     batch = tokenizer.pad({"input_ids": rows}, padding = "max_length", max_length = trainer.args.max_length)
     trainer.train_dataset = trainer.eval_dataset = type(trainer.train_dataset).from_dict(
-        {name: batch[name] for name in ("input_ids", "attention_mask")[:1 + mask]})
+        {"input_ids": batch["input_ids"], **({} if mask is False else {"attention_mask": batch["attention_mask"] if mask else [[1] * len(batch["input_ids"][0]), None]})})
     trained = _train(trainer)
     assert len(trained) == 2 and "A1" in trained[1] and "A2" in trained[1]
 
