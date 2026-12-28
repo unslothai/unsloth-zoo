@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A DeepSeek-V4.1 checkpoint converted by Unsloth stores whole MXFP4 expert stacks: a merge must write their LoRAs."""
-
 import json
 import os
 import shutil
@@ -35,7 +33,6 @@ def _packed(experts, rows, columns, seed):
 def test_blocks_and_scales_become_dense_stacks(tmp_path, dtype):
     gate_up, down = _packed(3, 128, 64, 0), _packed(3, 64, 64, 1)
     norm = torch.arange(8, dtype = torch.float16)
-    # The scales of `gate_up` sit in the other file.
     save_file({EXPERTS + "gate_up_blocks": gate_up[0], "norm.weight": norm}, tmp_path / "a.safetensors", metadata = {"format": "pt"})
     save_file(
         {EXPERTS + "gate_up_scales": gate_up[1], EXPERTS + "down_blocks": down[0], EXPERTS + "down_scales": down[1]},
@@ -61,7 +58,6 @@ def test_shards_read_from_the_base_folder_leave_it_alone(tmp_path):
     before = (base / "a.safetensors").read_bytes()
     sources = {name: str(base / name) for name in ("a.safetensors", "b.safetensors")}
     saving_utils._decode_stacked_mxfp4_shards(str(out), list(sources), sources = sources)
-    # The merge itself writes the shard that holds no experts.
     assert list(sources) == ["b.safetensors"] and os.listdir(out) == ["a.safetensors"]
     assert (base / "a.safetensors").read_bytes() == before and os.access(out / "a.safetensors", os.W_OK)
     assert torch.equal(load_file(out / "a.safetensors")[EXPERTS + "down_proj"], mxfp4_dequantize_torch(blocks, scales))
@@ -123,7 +119,7 @@ def test_expert_loras_reach_the_merged_checkpoint(tmp_path, monkeypatch, trained
                 p.normal_(std = 0.25)
     out = tmp_path / "merged"
     if trained == "experts":
-        # Room for the packed files, not for the decoded ones: nothing is written.
+        # Room for the packed files, not the decoded ones.
         with monkeypatch.context() as patch:
             decoded = sum(v.nbytes * (4 if k.endswith("_blocks") else not k.endswith("_scales")) for k, v in state.items())
             free = (os.path.getsize(base / "model.safetensors") + decoded) // 2
@@ -138,7 +134,6 @@ def test_expert_loras_reach_the_merged_checkpoint(tmp_path, monkeypatch, trained
         written = json.load(f)
     packed = {k for k in saved if k.endswith(("_blocks", "_scales"))}
     if trained == "attention":
-        # Nothing to merge into the experts: they stay packed, as before.
         assert packed and written["unsloth_experts_format"] == "mxfp4"
         return
     assert not packed and "unsloth_experts_format" not in written

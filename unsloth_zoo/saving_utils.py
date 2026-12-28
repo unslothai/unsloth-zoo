@@ -6168,7 +6168,6 @@ _STACKED_MXFP4 = re.compile(r"^(.*\.experts\.(?:gate_up|down))_(blocks|scales)$"
 
 
 def _merges_into_stacked_mxfp4(config, model):
-    """Expert LoRAs over a DeepSeek-V4.1 checkpoint converted by Unsloth: whole expert stacks in MXFP4."""
     config = config or {}
     return any(
         (part or {}).get("unsloth_experts_format") == "mxfp4" for part in (config, config.get("text_config"))
@@ -6179,7 +6178,6 @@ pass
 @torch.inference_mode()
 @_removes_unfinished_shards
 def _decode_stacked_mxfp4_shards(save_directory, filenames, output_dtype = None, sources = None):
-    """`gate_up_blocks` + `gate_up_scales` become the dense `gate_up_proj` that the merge writes expert LoRAs into."""
     from .mxfp4_dequant import mxfp4_dequantize_torch
 
     dtype, device = output_dtype or torch.bfloat16, _active_merge_device()
@@ -7153,7 +7151,6 @@ def merge_and_overwrite_lora(
     _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
         (save_method == "merged_16bit" or _push_packed_mxfp4)
-        # FP8, NVFP4 and MXFP4 rebuild each output shard from its source.
         and (_fp8_only or _native_mxfp4 or _stacked_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
         and not upcast_to_float32
