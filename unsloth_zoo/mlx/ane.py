@@ -578,6 +578,8 @@ def _dequantized(source, rows = None, columns = None):
     _, weight = source
     group, bits = weight.group_size, weight.bits
     rows = slice(0, weight.arrays[0].shape[0]) if rows is None else rows
+    if weight.simd:
+        weight = weight._replace(arrays=weight.borrow(), encoding=None)
     if weight.encoding is not None:
         from .repack import repacked_dequantize_slice
 
@@ -708,15 +710,18 @@ def _piece(p, weight, scales, biases):
 class _PackedRemainder:
     def __init__(self, weight, rows, columns):
         self.bits, self.group_size = weight.bits, weight.group_size
+        self.simd = weight.simd
         self.encoding, self.dtype = weight.encoding, weight.dtype
         self.rows, self.columns = rows or 0, columns or 0
 
     def __call__(self, x, tile, int8 = False, *, checks = None):
-        from . import inference, nax, repack
+        from . import inference, matmul, nax, repack
 
         if tile is None:
             raise AneError("the packed source of the prepared split changed")
         tile = tile[self.rows:]
+        if self.simd:
+            return matmul.simd_record_prefill(x, tile, self.bits)
         if x.dtype != self.dtype:
             x = x.astype(mx.result_type(x, self.dtype))
         n, k = tile.shape[0], x.shape[1]

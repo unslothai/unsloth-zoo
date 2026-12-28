@@ -102,9 +102,13 @@ def _pins_stay_in_their_test(monkeypatch):
     """Models here outlive a test, and a drafter built for one pins its Fast Verify decision."""
     from unsloth_zoo.mlx import inference
     pin, pinned = inference.pin_fast_verify, []
-    monkeypatch.setattr(inference, "pin_fast_verify", lambda model, *args: pinned.append(inference._fast_verify_state(model)) or pin(model, *args))
+    monkeypatch.setattr(inference, "pin_fast_verify", lambda model, *args: pinned.append(model) or pin(model, *args))
     yield
-    for state in pinned:
+    for model in pinned:
+        state = inference._fast_verify_state(model)
+        with inference.repack.conversion_lock:
+            inference.repack.restore_model(model)
+            state.pop("_unsloth_repack_done", None)
         state.pop(inference._FAST_VERIFY_PIN, None)
         state.pop(inference._FAST_VERIFY_RETIRED, None)
         state.pop(inference._FAST_VERIFY_CALLER, None)

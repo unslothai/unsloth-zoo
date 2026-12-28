@@ -4766,12 +4766,15 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
     language = getattr(target, "language_model", target)
     state = vars(language)
     with conversion_lock:
+        already_packed = state.get("_unsloth_repack_done")
         token = inference._DRAFTER_PINNING.set(True)
         try:
             pinned = inference.pin_fast_verify(target, fast_verify)
         finally:
             inference._DRAFTER_PINNING.reset(token)
         with publication_lock:
+            if pinned and not already_packed and not inference.nax.nax_available():
+                state["_unsloth_trial_packing"] = True
             state[inference._FAST_VERIFY_PIN] = pinned
             state["_unsloth_drafter_leases"] = state.get("_unsloth_drafter_leases", 0) + 1
 
@@ -4790,9 +4793,13 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
     try:
         drafter = _build_pinned(wrapper, model, target, lazy, quantize, kwargs)
         weakref.finalize(drafter, release, owner)
+        with publication_lock:
+            state.pop("_unsloth_trial_packing", None)
         return drafter
     except BaseException:
-        release(owner)
+        with conversion_lock:
+            release(owner)
+            inference._rollback_trial_packing(target)
         raise
 
 
