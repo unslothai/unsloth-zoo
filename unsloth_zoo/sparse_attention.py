@@ -453,10 +453,8 @@ def _flex_kernel_options(q):
 
 
 def _pack(selected, num_blocks):
-    count = selected.sum(dim = -1, dtype = torch.int32)
-    order = torch.arange(num_blocks, device = selected.device)
-    indices = torch.where(selected, order, num_blocks).argsort(dim = -1, stable = True).to(torch.int32)
-    return count.unsqueeze(1), indices.unsqueeze(1)
+    from unsloth_zoo.flex_attention.sparse_blocks import _pack_ascending
+    return _pack_ascending(selected.unsqueeze(1))
 
 
 def _membership_block_mask(topk_idxs, kv_len):
