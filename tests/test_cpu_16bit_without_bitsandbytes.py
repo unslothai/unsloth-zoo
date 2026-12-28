@@ -138,6 +138,9 @@ def test_offline_loads_what_is_there(tmp_path, monkeypatch, base, revision, load
     _cached(tmp_path, "org/x-bnb-4bit", "b" * 40, ref = revision or "main", quantization_config = BNB)
     load = dict(cache_dir = str(tmp_path), local_files_only = True, revision = revision)
     assert _load(monkeypatch, "org/x-bnb-4bit", 1 << 40, load = load)[1] == loads
+    if loads != "org/x":
+        with pytest.raises(RuntimeError, match = "org/x-bnb-4bit needs about 3.0 GB"):
+            _load(monkeypatch, "org/x-bnb-4bit", 1 << 30, need = 3 << 30, load = load)
 
 
 def test_every_rank_loads_the_same_weights(tmp_path, monkeypatch):
@@ -179,6 +182,30 @@ def test_what_a_4bit_load_needs(tmp_path, monkeypatch):
     rest = sum(p.numel() for p in model.parameters()) - sum(linear)
     for native, width in ((False, 4), (True, 2)):
         monkeypatch.setattr(loader, "cpu_bf16_supported", lambda: native)
-        need = W._nf4_load_bytes(path, torch.bfloat16, None, None, False) - W._LOAD_EXTRA
+        need = W._nf4_load_bytes(path, torch.bfloat16, False, None, None, False) - W._LOAD_EXTRA
         assert abs(need - (sum(linear) * 0.5625 + rest * width + 2 * max(linear))) < len(linear)
-    assert W._nf4_load_bytes(str(tmp_path / "none"), torch.bfloat16, None, None, False) is None
+    assert W._nf4_load_bytes(str(tmp_path / "none"), torch.bfloat16, False, None, None, False) is None
+
+
+def test_experts_that_the_checkpoint_holds_in_4bit_count_as_4bit(tmp_path, monkeypatch):
+    import torch
+    import transformers
+    from unsloth_zoo.cpu import loader, without_bitsandbytes as W
+
+    path = str(tmp_path / "moe")
+    config = transformers.GptOssConfig(
+        vocab_size = 128, hidden_size = 64, intermediate_size = 64, num_hidden_layers = 1, num_attention_heads = 4,
+        num_key_value_heads = 2, head_dim = 16, num_local_experts = 4, num_experts_per_tok = 2, pad_token_id = 0,
+        layer_types = ["full_attention"])
+    config.save_pretrained(path)
+    with torch.device("meta"):
+        model = transformers.AutoModelForCausalLM.from_config(config)
+    stacks = sum(p.numel() for name, p in model.named_parameters() if ".experts." in name and p.dim() == 3)
+    assert stacks
+    key = "model.layers.0.mlp.experts.down_projs.0.weight"
+    need = {}
+    for state, keys in (("4-bit", [key, key + ".quant_state.bitsandbytes__nf4"]), ("16-bit", [key])):
+        monkeypatch.setattr(loader, "_checkpoint_keys", lambda *a, keys = keys, **k: keys)
+        need[state] = W._nf4_load_bytes(path, torch.float32, True, None, None, False)
+        assert W._nf4_load_bytes(path, torch.float32, False, None, None, False) >= need[state]
+    assert abs(need["16-bit"] - need["4-bit"] - stacks * (4 - 0.5625)) < 4

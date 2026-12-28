@@ -49,13 +49,13 @@ def _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwa
 _LOAD_EXTRA = 1 << 29
 
 
-def _nf4_load_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs):
+def _nf4_load_bytes(model_name, dtype, packed_checkpoint, token, revision, trust_remote_code, **kwargs):
     """The most a 4-bit load of this model holds in RAM, or None when its config does not say."""
     from . import loader
 
+    config = kwargs.pop("config", None)
     try:
         from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
-        config = kwargs.pop("config", None)
         if not isinstance(config, PretrainedConfig):
             config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
                                                 trust_remote_code = trust_remote_code, **kwargs)
@@ -67,16 +67,23 @@ def _nf4_load_bytes(model_name, dtype, token, revision, trust_remote_code, **kwa
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
     packed = {id(module.weight): module.weight.numel() for module in model.modules()
               if type(module) is torch.nn.Linear and module is not head}
+    largest = max(packed.values(), default = 0)
+    # Experts that transformers keeps in one stack: 4-bit only where the checkpoint holds them so (load_4bit_experts).
+    stacks = {id(p): p.numel() for name, p in model.named_parameters() if ".experts." in name and p.dim() == 3}
+    if stacks and packed_checkpoint and any(
+            ".experts." in key and "bitsandbytes__" in key
+            for key in loader._checkpoint_keys(model_name, token = token, revision = revision, **kwargs)):
+        packed.update(stacks)
     width = 4 if dtype == torch.bfloat16 and not loader.cpu_bf16_supported() else 2 if dtype is None else \
         torch.empty((), dtype = dtype).element_size()
     # Half a byte per weight, and one float32 scale for 64 of them.
     weights = sum(packed[id(p)] * 9 // 16 if id(p) in packed else p.numel() * width for p in model.parameters())
-    return weights + 2 * max(packed.values(), default = 0) + _LOAD_EXTRA
+    return weights + 2 * largest + _LOAD_EXTRA
 
 
-def _check_4bit_fits(model_name, dtype, size, available, *args, **kwargs):
+def _check_4bit_fits(model_name, dtype, packed_checkpoint, size, available, *args, **kwargs):
     """Before, loading stopped here with an error. A load that the system kills would be worse."""
-    need = _nf4_load_bytes(model_name, dtype, *args, **kwargs)
+    need = _nf4_load_bytes(model_name, dtype, packed_checkpoint, *args, **kwargs)
     if need is None or available is None or need <= available:
         return
     in_16bit = "" if size is None else f" and {size / 1024 ** 3:.1f} GB in 16-bit"
@@ -95,15 +102,20 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return False, None, None
     packed = quant_method is not None or loader._PREQUANTIZED_SUFFIX.search(model_name) is not None
+
+    def keep_4bit(size = None, available = None, asked = (model_name, dtype, quant_method == "bitsandbytes"),
+                  where = (token, revision, trust_remote_code), config = dict(kwargs)):
+        _check_4bit_fits(*asked, size, loader.available_ram() if available is None else available, *where, **config)
+        return False, size, available
+
     if packed:
         base = loader._PREQUANTIZED_SUFFIX.sub("", model_name)
         if base == model_name or os.path.isdir(model_name):
-            _check_4bit_fits(model_name, dtype, None, loader.available_ram(), token, revision, trust_remote_code, **kwargs)
-            return False, None, None  # no 16-bit weights to load instead
+            return keep_4bit()  # no 16-bit weights to load instead
         kwargs.pop("config", None)
         base_revision = revision_of(base)
         if _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwargs):
-            return False, None, None
+            return keep_4bit()
         model_name, revision = base, base_revision
     if dtype == torch.bfloat16 and loader.cpu_bf16_crashes():
         dtype = torch.float32
@@ -117,13 +129,11 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
         kwargs.pop("config", None)
         size, available = loader._16bit_weight_bytes(model_name, dtype, token, revision, trust_remote_code, **kwargs)
     if size is None or available is None:
-        return not packed, None, None
+        return keep_4bit() if packed else (True, None, None)
     if size > available and loader._multi_process():
         # Never 4-bit on one rank and 16-bit on another: each reads its own free RAM, and DDP then fails.
         raise RuntimeError(
             f"Unsloth: the 16-bit weights of {model_name} ({size / 1024 ** 3:.1f} GB) do not fit in the free RAM "
             f"({available / 1024 ** 3:.1f} GB). Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to load 4-bit (NF4) weights in every "
             "training process.")
-    if size > available:
-        _check_4bit_fits(model_name, dtype, size, available, token, revision, trust_remote_code, **kwargs)
-    return size <= available, size, available
+    return keep_4bit(size, available) if size > available else (True, size, available)
