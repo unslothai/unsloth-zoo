@@ -1031,7 +1031,12 @@ def train_on_responses_only(
     last_response_only = False,
     mask_out_tokens   = None,  # e.g. ["</think>"] - also mask these inside kept responses
 ):
-    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context."""
+    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context.
+
+    Qwen3, GLM-4.5 and Gemma 4 templates keep the reasoning only after the last question of a chat. In a chat that reasons,
+    the answers before it are not trained: they would teach the model to answer without reasoning. To train every answer, give
+    each one its own row that ends there. UNSLOTH_TRAIN_ALL_ANSWERS=1 (environment variable) trains them as they are.
+    """
     # All Unsloth Zoo code licensed under LGPLv3
     _auto_parts = False
     contextual = {}
@@ -1729,6 +1734,7 @@ def train_on_responses_only(
 
     lost_reasoning = reasoning_head = max_length = None
     def _find_lost_reasoning():
+        """How reasoning opens and closes, if the template drops it from earlier answers and a new chat is asked the same way."""
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         for field, as_list in _itertools.product(("reasoning_content", "reasoning", "thinking", None), (False, True)):
             wrap = lambda text: [{"type": "text", "text": text}] if as_list else text
@@ -1768,6 +1774,7 @@ def train_on_responses_only(
         return text.startswith(opener) and not text[len(opener):].lstrip().startswith(closer)
 
     def _asks(gap):
+        # Qwen writes a tool result as a user turn, which is no question.
         turns = tokenizer.decode(gap).split(instruction_part.strip())[1:]
         return not all(turn.lstrip().startswith("<tool_response>") for turn in turns)
 
