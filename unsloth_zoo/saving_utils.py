@@ -2413,6 +2413,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                 _w_lin = _fused_dev[_idx].transpose(0, 1).contiguous()
                 _merged_lin = _merge_lora(_w_lin, _ls, _fused_key + f".{_idx}", use_dequant_base = use_dequant_base)
                 _fused_dev[_idx] = _merged_lin.transpose(0, 1)
+                del _w_lin, _merged_lin
                 _merged_any = True
                 if _lk not in counted_lora_modules:
                     count += 1
@@ -2425,6 +2426,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                     required = True,
                 )
                 processed_mxfp4_keys.add(_fused_key)
+            del _fused_W, _fused_dev, _base_rows
 
     _moe_lora_to_shard_prefix = {}
     for lora_key in converted_lora_weights.keys():
@@ -2495,6 +2497,8 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         gate_up_W.dtype,
                         required = True,
                     )
+                    # The next merge builds a new FP32 stack before rebinding these locals.
+                    del gate_up_W, merged_gate_up
                     processed_mxfp4_keys.add(gate_up_key)
                     module_updated = True
                     if UNSLOTH_ENABLE_LOGGING and debug_logged < 8:
@@ -2529,6 +2533,7 @@ def _merge_moe_experts_file(mm, header_metadata, length_of_header, file, convert
                         down_W.dtype,
                         required = True,
                     )
+                    del down_W, merged_down
                     processed_mxfp4_keys.add(down_key)
                     module_updated = True
                     if UNSLOTH_ENABLE_LOGGING and debug_logged < 8:

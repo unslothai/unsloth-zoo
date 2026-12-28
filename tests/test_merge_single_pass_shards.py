@@ -434,6 +434,59 @@ def _merge_one(directory, lora, source = None):
     return (directory / "model.safetensors").read_bytes()
 
 
+@pytest.mark.parametrize("single", [False, True])
+@pytest.mark.parametrize("per_linear", [False, True])
+def test_expert_stack_lifetime(tmp_path, monkeypatch, single, per_linear):
+    """A completed expert stack must be reclaimable before we merge the next one."""
+    import weakref
+    from safetensors.torch import load_file
+    from unsloth_zoo import saving_utils as S
+
+    roles = ("down_proj", "gate_up_proj")
+    src, tensors, lora = _expert_shard(tmp_path, True, roles, torch.bfloat16)
+    if per_linear:
+        lora.clear()
+        for role in roles:
+            prefix = "model.layers.0.mlp.experts." + role
+            _, cols, rows = tensors[prefix].shape
+            lora[prefix + "s.0"] = S.LoraStats(None, torch.randn(2, cols), torch.randn(rows, 2), 0.5)
+
+    # Cross a layer boundary so both down and gate/up have a next read.
+    tensors.update({k.replace("layers.0.", "layers.1."): v.clone()
+                    for k, v in tensors.items() if ".experts." in k})
+    lora.update({k.replace("layers.0.", "layers.1."): v for k, v in lora.items()})
+    src = _shard_bytes(tmp_path, tensors)
+    previous = []
+    store, merge = S._store_merged, S._merge_moe_experts_file
+
+    def track_stack(weight, dtype, key):
+        result = store(weight, dtype, key)
+        if ".experts." in key and weight.ndim == 3:
+            previous.extend((weakref.ref(weight), weakref.ref(result)))
+        return result
+
+    def check_next_read(file, **kwargs):
+        class Reader:
+            def get_tensor(self, key):
+                assert all(ref() is None for ref in previous)
+                tensor = file.get_tensor(key)
+                previous.append(weakref.ref(tensor))
+                return tensor
+
+        return merge(file = Reader(), **kwargs)
+
+    monkeypatch.setattr(S, "_store_merged", track_stack)
+    monkeypatch.setattr(S, "_merge_moe_experts_file", check_next_read)
+    if not single:
+        shutil.copyfile(src, tmp_path / "model.safetensors")
+    _merge_one(tmp_path, lora, source = src if single else None)
+    assert len(previous) == 12  # Four reads, FP32 stacks and stored results.
+    saved = load_file(str(tmp_path / "model.safetensors"))
+    for key in tensors:
+        if ".experts." in key:
+            assert not torch.equal(tensors[key], saved[key])
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("fused", [False, True])
 @pytest.mark.parametrize("roles", [("down_proj", "down_proj"), ("gate_up_proj", "down_proj", "gate_up_proj")])
