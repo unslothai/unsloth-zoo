@@ -6164,6 +6164,7 @@ def _dequantize_compressed_mxfp4_shards(save_directory, filenames, lora_weights,
 pass
 
 
+# DeepSeek-V4.1 converted by Unsloth: one MXFP4 stack holds every expert of a layer.
 _STACKED_MXFP4 = re.compile(r"^(.*\.experts\.(?:gate_up|down))_(blocks|scales)$")
 
 
@@ -7151,6 +7152,7 @@ def merge_and_overwrite_lora(
     _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
         (save_method == "merged_16bit" or _push_packed_mxfp4)
+        # FP8, NVFP4 and MXFP4 rebuild each output shard from its source.
         and (_fp8_only or _native_mxfp4 or _stacked_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
         and not upcast_to_float32
