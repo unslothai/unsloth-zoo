@@ -27,7 +27,6 @@ GLM = THINK.replace("EMPTY", "{{ '<think></think>\n' }}")
 GEMMA4 = QWEN3.replace("<think>", "<|channel>thought").replace("\n</think>\n\n", "\n<channel|>")
 KEEPS = QWEN3.replace("loop.index0 > ns.last", "true")
 PREFILLS = QWEN3.replace("prompt %}{{ '<|im_start|>assistant\n", "prompt %}{{ '<|im_start|>assistant\n<think>\n")
-QWQ = PREFILLS.replace("{%- if '</think>' in text %}", "{%- if '</think>' in text and not loop.last %}")
 PREFILLS_EMPTY = GLM.replace("prompt %}{{ '<|im_start|>assistant\n", "prompt %}{{ '<|im_start|>assistant\n<think></think>\n")
 
 
@@ -74,15 +73,13 @@ DIRECT = [_user("Q1"), _answer("A1"), _user("Q2"), _answer("A2")]
     (QWEN3, "<think>\nwhy3\n</think>\n\nA3"),
     (GLM, "<think>\nwhy3\n</think>\n\nA3"),
     (GEMMA4, "<|channel>thought\nwhy3\n<channel|>A3"),
-    (PREFILLS, "<think>\nwhy3\n</think>\n\nA3"),
-], ids = ["Qwen3", "GLM", "Gemma 4", "prompt opens it"])
+], ids = ["Qwen3", "GLM", "Gemma 4"])
 def test_an_answer_that_lost_its_reasoning_is_not_trained(template, last):
     assert _trained(template, CHAT) == [last]
 
 
 def test_reasoning_typed_into_the_content():
     assert _trained(QWEN3, INLINE) == ["<think>\nwhy2\n</think>\n\nA2"]
-    assert _trained(QWQ, INLINE) == ["<think>why2</think>A2"]
 
 
 @pytest.mark.parametrize("template, empty", [(QWEN3, ""), (GLM, "<think></think>\n")], ids = ["Qwen3", "GLM"])
@@ -113,26 +110,62 @@ def test_packing_that_hides_where_a_chat_starts_trains_every_answer():
     assert _trained(QWEN3, DIRECT, INLINE, packing = "wrapped") == ["A1", "A2", "A1", "<think>\nwhy2\n</think>\n\nA2"]
 
 
+# Qwen3.5 opens the reasoning in the prompt: an earlier answer without it never follows such a prompt.
 @pytest.mark.parametrize("template, earlier", [
     (KEEPS, "<think>\nwhy{}\n</think>\n\nA{}"),
+    (PREFILLS, "A{}"),
     (PREFILLS_EMPTY, "<think></think>\nA{}"),
-], ids = ["keeps the reasoning", "prompt turns it off"])
+], ids = ["keeps the reasoning", "prompt opens it", "prompt turns it off"])
 def test_templates_that_leave_no_wrong_lesson_train_every_answer(template, earlier):
     assert _trained(template, CHAT)[:2] == [earlier.replace("{}", str(i)) for i in (1, 2)]
 
 
-@pytest.mark.parametrize("others, trained", [
-    ([CHAT, CHAT], False),
-    ([CHAT, CHAT, DIRECT], True),
-    ([CHAT, CHAT, DIRECT[:2]], True),
-    ([DIRECT, DIRECT], True),
-], ids = ["they lost reasoning", "one did not", "one plain answer", "they never had any"])
-def test_a_chat_cut_before_its_reasoning_is_judged_by_the_others(others, trained):
+def _trainer(template, chats, **args):
+    from datasets import Dataset
+
+    tokenizer = _tokenizer(template)
+    texts = [tokenizer.apply_chat_template(chat, tokenize = False) for chat in chats]
+    rows = Dataset.from_dict({"input_ids": tokenizer(texts, add_special_tokens = False).input_ids})
+    return SimpleNamespace(train_dataset = rows, eval_dataset = rows, processing_class = tokenizer, args = SimpleNamespace(**args))
+
+
+def _train(trainer, **own):
+    train_on_responses_only(trainer, "<|im_start|>user\n", "<|im_start|>assistant\n", **own)
+    assert not any(name.startswith("_unsloth") for name in trainer.train_dataset.column_names)
+    return [trainer.processing_class.decode([label for label in row if label != -100]) for row in trainer.train_dataset["labels"]]
+
+
+@pytest.mark.parametrize("num_proc", [1, 2])
+def test_one_line_says_how_many_answers_are_left_out(capfd, num_proc):
+    trained = _train(_trainer(QWEN3, [CHAT, DIRECT, INLINE]), num_proc = num_proc)
+    assert ["A1" in row for row in trained] == [False, True, False]
+    lines = [line for line in capfd.readouterr().out.splitlines() if "will not be trained" in line]
+    # 2 + 1 answers of the train rows and as many of the eval rows.
+    assert len(lines) == 1 and "6 earlier answers in 4 rows" in lines[0] and "UNSLOTH_TRAIN_ALL_ANSWERS=1" in lines[0]
+
+
+@pytest.mark.parametrize("template, chats", [(QWEN3, [DIRECT]), (KEEPS, [CHAT]), (PREFILLS, [CHAT])])
+def test_nothing_is_said_when_nothing_is_left_out(capfd, template, chats):
+    assert all("A1" in row for row in _train(_trainer(template, chats)))
+    assert "will not be trained" not in capfd.readouterr().out
+
+
+def test_the_switch_trains_every_answer(monkeypatch, capfd):
+    monkeypatch.setenv("UNSLOTH_TRAIN_ALL_ANSWERS", "1")
+    assert _trained(QWEN3, CHAT) == ["A1", "A2", "<think>\nwhy3\n</think>\n\nA3"]
+    assert "will not be trained" not in capfd.readouterr().out
+
+
+def test_last_response_only_is_unchanged(capfd):
+    assert _train(_trainer(QWEN3, [CHAT]), last_response_only = True) == ["<think>\nwhy3\n</think>\n\nA3<|im_end|>"]
+    assert "will not be trained" not in capfd.readouterr().out
+
+
+def test_a_pickled_masker_still_leaves_them_out():
+    import pickle
+
     tokenizer = _tokenizer(QWEN3)
-    rows = [tokenizer(tokenizer.apply_chat_template(chat, tokenize = False), add_special_tokens = False).input_ids for chat in (*others, CHAT)]
-    cut = rows[-1].index(tokenizer.convert_tokens_to_ids("<think>"))
-    masker = train_on_responses_only(SimpleNamespace(args = SimpleNamespace(max_length = cut)),
-        "<|im_start|>user\n", "<|im_start|>assistant\n", tokenizer = tokenizer, return_function = True)
-    labels = masker({"input_ids": [*rows[:-1], rows[-1][:cut]]})["labels"]
-    assert any(label != -100 for label in labels[-1]) == trained
-    assert all(any(label != -100 for label in row) for row in labels[:-1])
+    masker = train_on_responses_only(None, "<|im_start|>user\n", "<|im_start|>assistant\n", tokenizer = tokenizer, return_function = True)
+    copy = pickle.loads(pickle.dumps(masker))
+    row = {"input_ids": [tokenizer(tokenizer.apply_chat_template(CHAT, tokenize = False), add_special_tokens = False).input_ids]}
+    assert copy.finds_lost_reasoning and copy(row) == masker(row) and list(copy(row)) == ["labels"]
