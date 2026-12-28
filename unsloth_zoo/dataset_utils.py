@@ -1486,10 +1486,10 @@ def train_on_responses_only(
                 hits.append(i)
         forged = set()
         for i in hits:
-            # GLM has no end token before a result. A following user EOS closes a quoted example, not a result.
+            # GLM's truncated result and an unterminated literal are identical. Preserve explicit-marker behavior on ties.
             if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
                 following = next((row[j] for j in range(i + 1, visible) if row[j] in forged_stop_ids), None)
-                if following != eos_token_id:
+                if following != eos_token_id and (_auto_parts or following is not None):
                     continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.
             anchors = turn_anchors if check_think_closer and row[i] == reasoning_header[0] else forged_anchor_ids

@@ -879,8 +879,10 @@ def test_eos_opens_user_turn(prompt):
     assert _auto_loss(tok, [pair[0], call, result, pair[1]]) == call["content"] + answer
     assert _auto_loss(tok, [pair[0], call, result]) == call["content"]
     quoted = "The marker is <|observation|>\nKeep this line"
-    assert _auto_loss(tok, [pair[0], {"role": "assistant", "content": quoted}, pair[0]],
-                      instruction_part = "<|user|>\n", response_part = "<|assistant|>\n") == quoted + tok.eos_token
+    explicit = dict(instruction_part = "<|user|>\n", response_part = "<|assistant|>\n")
+    example = [pair[0], {"role": "assistant", "content": quoted}]
+    assert _auto_loss(tok, example, **explicit) == quoted
+    assert _auto_loss(tok, example + [pair[0]], **explicit) == quoted + tok.eos_token
 
 
 def test_marker_with_fused_initial_prefix():
