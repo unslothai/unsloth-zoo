@@ -139,9 +139,9 @@ def test_the_format_stays():
     assert list(row) == ["input_ids"] and isinstance(row["input_ids"], torch.Tensor) and len(row["input_ids"]) == CAP
 
 
-def test_streams_that_unsloth_has_cut_are_not_cut_again():
+def test_a_stream_that_unsloth_could_not_cut_is_cut_here():
     stream = _table(_rows()).to_iterable_dataset()
-    assert _prepare(stream, _unsloth_completion_only_loss = False) is stream
+    assert list(_prepare(stream, _unsloth_completion_only_loss = False)) == [_cut(row) for row in _rows()]
 
 
 def test_a_stream_marked_as_cut_is_not_cut_again():

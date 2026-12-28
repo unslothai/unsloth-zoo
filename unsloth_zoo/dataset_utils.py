@@ -3758,8 +3758,6 @@ def _cut_tokenized_rows(dataset, column_names, args, cap, targets):
     fn_kwargs = {"cap": cap, "keep_end": mode == "keep_end"}
     target_kwargs = {"cap": cap, "targets": targets}
     if isinstance(dataset, IterableDataset):
-        # Where unsloth sets this argument, it has already cut the streams that name their columns.
-        if hasattr(args, "_unsloth_completion_only_loss") and dataset.column_names is not None: return dataset
         if dataset.__dict__.get("_unsloth_truncated_to", cap + 1) <= cap: return dataset
         dataset = dataset.map(_cut_token_row, fn_kwargs = fn_kwargs)
         return dataset.filter(_cut_row_has_target, fn_kwargs = target_kwargs) if targets else dataset
