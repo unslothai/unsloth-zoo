@@ -368,6 +368,12 @@ def _tensor_bearing(value, depth = 0):
     return False
 
 
+try:
+    from torch._C._dynamo.guards import dict_version as _dict_version
+except ImportError:
+    _dict_version = None
+
+
 class _CallState:
     """Tensor-bearing attributes set per model call are swapped per micro-batch; plain counters stay shared."""
     def __init__(self, layers):
@@ -379,6 +385,12 @@ class _CallState:
                     self.modules.append(mod)
         self.start = [{k: v for k, v in mod.__dict__.items() if k not in _MODULE_INTERNALS} for mod in self.modules]
         self.views, self.keys = {}, set()
+        # Each handoff visits the whole decoder. Skip only modules unchanged since
+        # window entry. Never refresh a version: a newly assigned empty list can
+        # acquire tensors later without a second write to the module dictionary.
+        self.versions = None
+        if _dict_version is not None and os.environ.get("UNSLOTH_LAYER_MAJOR_DICT_GUARD", "1") != "0":
+            self.versions = [_dict_version(mod.__dict__) for mod in self.modules]
 
     def _value(self, m, k):
         view = self.views.get(m)
@@ -390,6 +402,10 @@ class _CallState:
         """Call while micro-batch m's view is still live."""
         for i, mod in enumerate(self.modules):
             d = mod.__dict__
+            if self.versions is not None and self.versions[i] is not None:
+                if _dict_version(d) == self.versions[i]:
+                    continue
+                self.versions[i] = None
             for key, value in d.items():
                 if key in _MODULE_INTERNALS:
                     continue
