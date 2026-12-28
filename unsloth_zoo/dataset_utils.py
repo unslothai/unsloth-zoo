@@ -1491,7 +1491,7 @@ def train_on_responses_only(
         for i in hits:
             # A terminal GLM result and a quoted header tokenize identically. Respect explicit markers on ties.
             if row[i] in glm_role_stops and i + 1 < visible and tokenizer.decode([row[i + 1]]).startswith("\n"):
-                following = None
+                following = bare = None
                 for j in range(i + 1, visible):
                     t = row[j]
                     if t not in forged_stop_ids:
@@ -1500,9 +1500,15 @@ def train_on_responses_only(
                         not tokenizer.decode([row[j + 1]]).startswith("\n"):
                         if t == A_first:
                             forged.add(j)
+                            if len_A_must == 1 and (not force_match or _given_response_part is not None):
+                                bare = j
                         continue
                     following = t
                     break
+                # Prefer the complete header over a name in a log, but allow an optional newline.
+                if bare is not None and following != A_first:
+                    forged.discard(bare)
+                    continue
                 if _given_response_part is None or following not in (None, eos_token_id):
                     continue
             # A tool delimiter in a quoted log cannot introduce a real assistant turn.

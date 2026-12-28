@@ -888,13 +888,15 @@ def test_eos_opens_user_turn(prompt):
     assert _auto_loss(tok, [pair[0], call, result]) == call["content"]
 
 
-def test_glm_bare_assistant_after_result():
+@pytest.mark.parametrize("suffix", ["", "\n"])
+def test_glm_bare_assistant_after_result(suffix):
     tok = _tokenizer(("<|user|>", "<|assistant|>", "<|observation|>"))
     tok.eos_token = "<|user|>"
     tok.chat_template = "{% for m in messages %}{{ '<|' + m.role + '|>' + m.content }}{% endfor %}"
     messages = [{"role": role, "content": text} for role, text in (
         ("user", "Q"), ("assistant", "CALL"), ("observation", "\nRESULT"), ("assistant", "ANSWER<|user|>"))]
-    assert _auto_loss(tok, messages, instruction_part = "<|user|>", response_part = "<|assistant|>") == "CALLANSWER<|user|>"
+    assert _auto_loss(tok, messages, instruction_part = "<|user|>" + suffix, response_part = "<|assistant|>" + suffix,
+                      force_match = not suffix) == "CALLANSWER<|user|>"
 
 
 def test_marker_with_fused_initial_prefix():
