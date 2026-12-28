@@ -860,7 +860,6 @@ def test_the_end_of_a_cut_chat_says_what_it_lost(finds, kept):
         chat_template=None, eos_token_id=None, pad_token_id=0,
         encode=lambda text, add_special_tokens=True: [int(part) for part in str(text).split()],
     )
-    # 9 only shows in the whole chat.
     mask = lambda batch, count=False: {
         "labels": [[-100, 2, -100 if 9 in row else 3] + row[3:] for row in batch["input_ids"]]}
     masker = _ResponseMasker(mask, {}, finds)

@@ -825,7 +825,7 @@ class _KeepUnlistedRows:
 pass
 
 
-_LEFT_OUT = "_unsloth_left_out"  # per row: answers left out, 1 if a chat has no reasoning, 1 if it is cut before any shows
+_LEFT_OUT = "_unsloth_left_out"  # per row: (answers left out, no reasoning and not cut, cut by max_length before any reasoning)
 _told_lost_reasoning = []
 
 def _tell_lost_reasoning(counts, where = "", cut = 0):
@@ -1031,12 +1031,7 @@ def train_on_responses_only(
     last_response_only = False,
     mask_out_tokens   = None,  # e.g. ["</think>"] - also mask these inside kept responses
 ):
-    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context.
-
-    Qwen3, GLM-4.5 and Gemma 4 templates keep the reasoning only after the last question of a chat. In a chat that reasons,
-    the answers before it are not trained: they would teach the model to answer without reasoning. To train every answer, give
-    each one its own row that ends there. UNSLOTH_TRAIN_ALL_ANSWERS=1 (environment variable) trains them as they are.
-    """
+    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context."""
     # All Unsloth Zoo code licensed under LGPLv3
     _auto_parts = False
     contextual = {}
@@ -1389,7 +1384,7 @@ def train_on_responses_only(
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
             harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
-    # gpt-oss: an answer kept as history ends in <|end|>, which stops nothing. The model has to write <|return|> there.
+    # gpt-oss: a history answer ends in <|end|>, which stops nothing, so <|return|> is trained there.
     harmony_final = None
     if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
         harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
@@ -1644,7 +1639,6 @@ def train_on_responses_only(
 
     _response_loss_masks = ("attention_mask",)
     def _train_on_responses_only(examples, count = False):
-        """count: keep the _LEFT_OUT column."""
         # Leave the original LazyBatch unread so Dataset.map can reuse its Arrow columns.
         if isinstance(examples, LazyBatch):
             examples = examples.copy()
@@ -1735,7 +1729,6 @@ def train_on_responses_only(
 
     lost_reasoning = reasoning_head = max_length = None
     def _find_lost_reasoning():
-        """How reasoning opens and closes, if the template drops it from earlier answers and a new chat is asked the same way."""
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
         for field, as_list in _itertools.product(("reasoning_content", "reasoning", "thinking", None), (False, True)):
             wrap = lambda text: [{"type": "text", "text": text}] if as_list else text
@@ -1755,9 +1748,8 @@ def train_on_responses_only(
             except Exception:
                 continue
             opener, closer = opener.strip(), rest.partition("aZ9")[0].strip()
-            # Untrained reasoning (gpt-oss with only its final channel) is not unlearned; a prompt that closes it asks for none.
             if not reason or not closer or closer in asked[asked.rfind("qZ9"):]: continue
-            # The ids up to the last added token of the opener are the same in every row.
+            # The head up to the opener's last added token is the same in every row.
             head = tokenizer(opener, add_special_tokens = False).input_ids
             while head and head[-1] not in added_tokens: head.pop()
             if head[:1] != ids[start : start + 1]: head = ids[start : start + 1]
@@ -1776,7 +1768,6 @@ def train_on_responses_only(
         return text.startswith(opener) and not text[len(opener):].lstrip().startswith(closer)
 
     def _asks(gap):
-        """Whether the user speaks in `gap`. Qwen writes a tool result as a user turn, which is no question."""
         turns = tokenizer.decode(gap).split(instruction_part.strip())[1:]
         return not all(turn.lstrip().startswith("<tool_response>") for turn in turns)
 
@@ -1980,11 +1971,10 @@ def train_on_responses_only(
                         joined.append((start, end))
                 spans = joined
 
-            # Answers to earlier questions than the first reasoned one lost their reasoning: they would teach the model not to reason.
+            # Answers before the first reasoned one lost their reasoning: training on them teaches the model not to reason.
             if lost_reasoning and whole_chats:
                 first = None
                 for i, (start, _) in enumerate(spans):
-                    # Most answers are decided by their first token.
                     if start < n and input_ids[start] != reasoning_head and not forged_blank.get(input_ids[start], True): continue
                     if _reasons(input_ids, start):
                         first = i
@@ -2005,8 +1995,7 @@ def train_on_responses_only(
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
                 if harmony_final and labels[user_j - 1] == token_ids["<|end|>"] and \
                     input_ids[user_j : user_j + 2] != harmony_final[:2]:
-                    # The header lies just before the span; in joined parts it is the last one inside.
-                    turn = input_ids[max(assistant_k - 16, 0) : user_j][::-1]
+                    turn =input_ids[max(assistant_k - 16, 0) : user_j][::-1]
                     k = turn.index(harmony_final[0]) + 1 if harmony_final[0] in turn else 0
                     if turn[max(k - len(harmony_final), 0) : k] == harmony_final[::-1]:
                         labels[user_j - 1] = token_ids["<|return|>"]
@@ -2945,7 +2934,7 @@ def train_on_responses_only(
                 left_out = list(dataset.with_format(None)[_LEFT_OUT])
                 dataset = dataset.remove_columns(_LEFT_OUT)
                 left_out_counts.extend(row[0] for row in left_out if row and row[0])
-                # A cut chat does not show whether it reasons. It does if every other chat of the data does.
+                # A cut chat cannot show whether it reasons: drop it when some answers were left out and every other chat reasons.
                 cut = [i for i, row in enumerate(left_out) if row and row[2]]
                 if cut and any(row and row[0] for row in left_out) and not any(row and row[1] for row in left_out):
                     cut_counts.append(len(cut))

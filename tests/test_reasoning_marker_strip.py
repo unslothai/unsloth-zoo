@@ -124,7 +124,6 @@ def test_lone_close_think_stripped_to_header():
     assert res == "<|assistant|>", res
     tr = _trained(tok, ins, res, REASON_MSGS, train_on_responses_only)
     assert tr("REASONTWO") and tr("ANSWERTWO")
-    # The model writes </think> itself here, so this answer would teach it to skip the reasoning.
     assert not tr("ANSWERONE")
     assert _trained(tok, ins, res, PLAIN_MSGS, train_on_responses_only)("ANSWERONE")
     assert not tr("Q1 alpha") and not tr("Q2 bravo")

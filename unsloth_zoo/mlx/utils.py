@@ -13455,7 +13455,6 @@ def _iter_lazy_tokenized_text_rows(
                         ids, None, response_mask_fn, state=state,
                     )
                     if len(whole) > len(ids) and getattr(response_mask_fn, "finds_lost_reasoning", False):
-                        # Only the end of a chat tells which of its answers lost their reasoning.
                         kept = _apply_mlx_response_mask_to_text_row(
                             whole, None, response_mask_fn, state=state,
                         )[1]

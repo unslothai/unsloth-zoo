@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Chat templates drop the reasoning of earlier answers. Training on what is left teaches the model not to reason."""
-
 from types import SimpleNamespace
 
 import pytest
 
 from unsloth_zoo.dataset_utils import train_on_responses_only
 
-# Like Qwen3 and GLM-4.5 (<think>, only after the last question) and Gemma 4 (a channel).
 THINK = (
     "{%- set ns = namespace(last = 0) %}"
     "{%- for m in messages %}{%- if m.role == 'user' and '<tool_response>' not in m.content %}{%- set ns.last = loop.index0 %}{%- endif %}{%- endfor %}"
@@ -50,7 +47,6 @@ def _answer(text, why = None, inline = False):
 
 
 def _trained(template, *chats, packing = "bfd"):
-    """The answers that are trained; several chats are packed into one row."""
     from itertools import groupby
 
     tokenizer = _tokenizer(template)
@@ -110,7 +106,6 @@ def test_packing_that_hides_where_a_chat_starts_trains_every_answer():
     assert _trained(QWEN3, DIRECT, INLINE, packing = "wrapped") == ["A1", "A2", "A1", "<think>\nwhy2\n</think>\n\nA2"]
 
 
-# Qwen3.5 opens the reasoning in the prompt: an earlier answer without it never follows such a prompt.
 @pytest.mark.parametrize("template, earlier", [
     (KEEPS, "<think>\nwhy{}\n</think>\n\nA{}"),
     (PREFILLS, "A{}"),
@@ -140,7 +135,6 @@ def test_one_line_says_how_many_answers_are_left_out(capfd, num_proc):
     trained = _train(_trainer(QWEN3, [CHAT, DIRECT, INLINE]), num_proc = num_proc)
     assert ["A1" in row for row in trained] == [False, True, False]
     lines = [line for line in capfd.readouterr().out.splitlines() if "will not be trained" in line]
-    # 2 + 1 answers of the train rows and as many of the eval rows.
     assert len(lines) == 1 and "6 earlier answers in 4 rows" in lines[0] and "UNSLOTH_TRAIN_ALL_ANSWERS=1" in lines[0]
 
 
@@ -181,7 +175,6 @@ def test_a_chat_cut_before_its_reasoning_is_judged_by_the_whole_split(capfd, oth
     trainer = _trainer(QWEN3, [*others, CHAT])
     rows = trainer.train_dataset["input_ids"][:]
     cut = rows[-1].index(trainer.processing_class.convert_tokens_to_ids("<think>"))
-    # The other rows reach max_length as well, but show whether they reason.
     trainer.args.max_length = cut
     trainer.train_dataset = trainer.train_dataset.map(lambda row, i: {"input_ids": row["input_ids"][:cut] if i == len(others) else row["input_ids"]}, with_indices = True)
     if DIRECT in others or DIRECT[:2] in others: assert max(len(row) for row, chat in zip(rows, others) if chat != CHAT) < cut
