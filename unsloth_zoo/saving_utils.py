@@ -11052,7 +11052,8 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
         in_parts = tensor_formatted.is_cuda and isinstance(mm, _SinglePassShardWriter)
         if not in_parts: tensor_formatted = to_ram(tensor_formatted)
 
-        tensor_bytes = tensor_formatted.nbytes if in_parts else tensor_formatted.untyped_storage().nbytes()
+        # Not its storage: a table gathered from uneven FSDP2 shards is a view of a buffer with padding rows.
+        tensor_bytes = tensor_formatted.nbytes
 
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:
