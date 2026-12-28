@@ -7706,8 +7706,8 @@ def load_vllm(
     if expert_parallel:
         _ep_launch_info = _torchrun_launch_info()
         if _ep_launch_info is not None: expert_parallel_size = _ep_launch_info[2]
-    # load_in_fp8 on a 16-bit repo: vLLM quantizes while it loads, so the name does not say FP8.
-    online_fp8 = fp8_mode is not None and not use_bitsandbytes
+    # load_in_fp8 on a 16-bit repo: vLLM >= 0.12 quantizes while it loads, so the name does not say FP8.
+    online_fp8 = fp8_mode is not None and not use_bitsandbytes and Version(vllm_version) >= Version("0.12.0")
     keep_16bit = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_bf16_tail_ignore(config)] if online_fp8 else []
     requested_max_num_batched_tokens = max_num_batched_tokens
     max_num_batched_tokens, approx_max_num_seqs, \

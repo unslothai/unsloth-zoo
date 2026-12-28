@@ -204,13 +204,14 @@ def test_online_fp8_keeps_what_vllm_keeps_in_16_bit(monkeypatch, tail, kept):
     assert vllm_utils.vllm_weights_memory_usage(dense, load_in_8bit = True, keep_16bit = ignore) == _bytes(dense, kept[2:])
 
 
-@pytest.mark.parametrize("name, fp8_mode, bits8", [
-    ("unsloth/Qwen3.5-9B", "row", True),
-    ("unsloth/Qwen3.5-9B", "block", True),
-    ("unsloth/Qwen3.5-9B", None, False),
-    ("unsloth/Qwen3-8B-FP8", None, True),
+@pytest.mark.parametrize("name, fp8_mode, version, bits8", [
+    ("unsloth/Qwen3.5-9B", "row", "0.12.0", True),
+    ("unsloth/Qwen3.5-9B", "block", "0.31.0", True),
+    ("unsloth/Qwen3.5-9B", "row", "0.11.2", False), # vLLM does not convert
+    ("unsloth/Qwen3.5-9B", None, "0.31.0", False),
+    ("unsloth/Qwen3-8B-FP8", None, "0.31.0", True),
 ])
-def test_load_vllm_prices_online_fp8_as_fp8(monkeypatch, name, fp8_mode, bits8):
+def test_load_vllm_prices_online_fp8_as_fp8(monkeypatch, name, fp8_mode, version, bits8):
     class Stop(Exception):
         pass
 
@@ -218,7 +219,7 @@ def test_load_vllm_prices_online_fp8_as_fp8(monkeypatch, name, fp8_mode, bits8):
     def stop(*args, **kwargs):
         seen.update(kwargs)
         raise Stop
-    monkeypatch.setattr(vllm_utils, "vllm_version", "0.31.0", raising = False)
+    monkeypatch.setattr(vllm_utils, "vllm_version", version, raising = False)
     monkeypatch.setattr(vllm_utils, "DEVICE_TYPE", "cuda")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 9))
     monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: 0, raising = False)
