@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""transformers 5.x mamba_ssm kernels (package root or kernels hub) stay out of compiled graphs."""
-
+import importlib.util
 import os
 import sys
 import types
@@ -43,7 +29,7 @@ def _torch_reference(x, dt, A, B, C, chunk_size, **kwargs):
 
 @pytest.fixture
 def fake_mamba_ssm(monkeypatch):
-    """A mamba_ssm whose package root exports the kernel (the kernels-community layout)."""
+    """The package root exports the kernel, as in the kernels-community layout."""
     traced = []
 
     def mamba_chunk_scan_combined(x, dt, A, B, C, chunk_size, **kwargs):
@@ -85,7 +71,6 @@ def test_package_root_kernel_is_not_traced(fake_mamba_ssm):
 
 
 def test_unpatched_kernel_is_traced_control(fake_mamba_ssm):
-    # Control: unpatched, Dynamo traces the kernel.
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     module = _modeling_module(decorated)
     torch._dynamo.reset()
@@ -95,13 +80,120 @@ def test_unpatched_kernel_is_traced_control(fake_mamba_ssm):
 
 
 def test_torch_reference_stays_compiled(monkeypatch):
-    monkeypatch.setitem(sys.modules, "mamba_ssm", None)  # not installed
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
     decorated = _original_decorator()("mamba_chunk_scan_combined", "mamba_ssm")(_torch_reference)
     module = _modeling_module(decorated)
     if isinstance(decorated, torch.nn.Module):
         pytest.skip(reason = "kernels installed: the Func layer is routed at call time instead")
     assert compiler.disable_hub_mamba_ssm_kernels(module) == 0
     assert module.mamba2_chunk_scan is decorated
+
+
+def _selective_scan_module(monkeypatch, version, pointwise_on = ("cpu",)):
+    monkeypatch.setattr(compiler, "_POINTWISE_SCAN_DEVICES", pointwise_on)
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
+    traced = []
+
+    def mamba_selective_scan(x, *args, scale = 1, **kwargs):
+        traced.append(torch.compiler.is_compiling())
+        return x * scale
+
+    module = _modeling_module(_original_decorator()("selective_scan_fn", "mamba_ssm")(mamba_selective_scan))
+    with monkeypatch.context() as m:
+        m.setattr(torch, "__version__", version)
+        compiler.disable_hub_mamba_ssm_kernels(module)
+    torch._dynamo.reset()
+    return module, traced
+
+
+def _compiled_scan(module, **flags):
+    return torch.compile(lambda x: module.mamba2_chunk_scan(x + 1, scale = 2, **flags) + 1, backend = "eager")
+
+
+@pytest.mark.parametrize("version, flags, inside", [
+    ("2.11.0+cpu", dict(use_associative_scan = True), True),
+    ("2.12.0", dict(use_associative_scan = True), False),
+    ("2.14.1+cu130", dict(use_associative_scan = True, use_mambapy = False), False),
+    ("2.14.1", dict(use_associative_scan = False), True),
+    ("2.14.1", dict(), True),
+    ("2.15.0", dict(use_associative_scan = True), False),
+    ("2.16.0", dict(use_associative_scan = True), True),
+])
+def test_selective_scan_leaves_the_graph_only_where_torch_cannot_train_it(monkeypatch, version, flags, inside):
+    module, traced = _selective_scan_module(monkeypatch, version)
+    f = _compiled_scan(module, **flags)
+    for _ in range(2):  # training and evaluation alternate on one compiled function
+        x = torch.randn(4, requires_grad = True)
+        traced.clear()
+        torch.testing.assert_close(f(x), (x + 1) * 2 + 1)
+        assert inside or traced == [False]
+        f(x).sum().backward()
+        torch.testing.assert_close(x.grad, torch.full((4,), 2.0))
+        assert all(t == inside for t in traced)
+        traced.clear()
+        with torch.no_grad():
+            f(x)
+        assert all(traced), "generation keeps the scan in the graph"
+
+
+def test_selective_scan_on_a_cpu_stays_in_the_graph(monkeypatch):
+    module, traced = _selective_scan_module(monkeypatch, "2.14.1", pointwise_on = ("cuda", "xpu"))
+    x = torch.randn(4, requires_grad = True)
+    _compiled_scan(module, use_associative_scan = True)(x).sum().backward()
+    assert traced and all(traced)
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_selective_scan_with_mambapy_stays_in_the_graph(monkeypatch, installed):
+    find_spec = compiler.importlib.util.find_spec
+    monkeypatch.setattr(compiler.importlib.util, "find_spec",
+                        lambda name, *a: (object() if installed else None) if name == "mambapy" else find_spec(name, *a))
+    module, traced = _selective_scan_module(monkeypatch, "2.14.1")
+    x = torch.randn(4, requires_grad = True)
+    _compiled_scan(module, use_associative_scan = True, use_mambapy = True)(x).sum().backward()
+    assert traced and set(traced) == {installed}
+
+
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_selective_scan_trains_under_checkpointing(monkeypatch, use_reentrant):
+    module, _ = _selective_scan_module(monkeypatch, "2.14.1")
+    x = torch.randn(4, requires_grad = True)
+    f = _compiled_scan(module, use_associative_scan = True)
+    torch.utils.checkpoint.checkpoint(f, x, use_reentrant = use_reentrant).sum().backward()
+    torch.testing.assert_close(x.grad, torch.full((4,), 2.0))
+
+
+@pytest.mark.parametrize("model_type", ["jamba", "mamba", "falcon_mamba", "zamba"])
+@pytest.mark.parametrize("dynamic", [None, True])
+def test_scan_gradients_match_the_plain_loop(monkeypatch, model_type, dynamic):
+    """Pointwise is forced on a CPU too: torch 2.12 to 2.15 can return a wrong gradient for A without an error."""
+    modeling = pytest.importorskip(f"transformers.models.{model_type}.modeling_{model_type}")
+    if not hasattr(modeling, "mamba_selective_scan"):
+        pytest.skip(reason = "no hub scan in this transformers")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
+    if device == "cpu":
+        if importlib.util.find_spec("torch._higher_order_ops.associative_scan"):
+            scan_module = importlib.import_module("torch._higher_order_ops.associative_scan")
+            scan = scan_module.associative_scan
+            monkeypatch.setattr(scan_module, "associative_scan",
+                                lambda *a, **k: scan(*a, **{**k, "combine_mode": "pointwise"}))
+        monkeypatch.setattr(compiler, "_POINTWISE_SCAN_DEVICES", ("cpu",))
+    plain = getattr(modeling.mamba_selective_scan, "_unsloth_undisabled", modeling.mamba_selective_scan)
+    module = types.ModuleType(modeling.__name__)
+    module.scan = plain
+    compiler.disable_hub_mamba_ssm_kernels(module)
+    torch._dynamo.reset()
+    step = torch.compile(lambda *a: module.scan(*a, use_associative_scan = True), dynamic = dynamic, backend = "aot_eager")
+    for length in (8, 11):
+        g = torch.Generator().manual_seed(length)
+        draw = lambda *shape: torch.rand(*shape, generator = g).to(device).requires_grad_(True)
+        inputs = (draw(2, 8, length), draw(2, 8, length), draw(8, 4), draw(2, 4, length), draw(2, 4, length), draw(8))
+        h, dt, A, *rest = inputs
+        got, want = step(h, dt, -A, *rest), plain(h, dt, -A, *rest, use_associative_scan = False)
+        torch.testing.assert_close(got, want, rtol = 1e-3, atol = 1e-3)
+        for a, b in zip(*(torch.autograd.grad(y.square().sum(), inputs) for y in (got, want))):
+            torch.testing.assert_close(a, b, rtol = 1e-3, atol = 1e-2)
 
 
 def test_kernels_layer_only_disabled_when_kernelized(monkeypatch):
@@ -132,7 +224,9 @@ import os, sys, types, torch
 os.environ["UNSLOTH_IS_PRESENT"] = "1"
 pkg = types.ModuleType("mamba_ssm")
 for name in ("mamba_chunk_scan_combined", "selective_state_update", "mamba_split_conv1d_scan_combined"):
-    setattr(pkg, name, lambda *args, **kwargs: args[0])
+    kernel = lambda *args, **kwargs: args[0]
+    kernel.__name__ = name
+    setattr(pkg, name, kernel)
 sys.modules["mamba_ssm"] = pkg
 from transformers.integrations import hub_kernels
 devices = getattr(hub_kernels, "_PACKAGE_SUPPORTED_DEVICES", None)
@@ -149,7 +243,7 @@ print("REGEN_DISABLED", bool(found) and all(flag for _, _, flag in found))
 
 
 def test_disable_survives_source_regeneration(tmp_path):
-    # The compiled module re-emits the hub-decorated functions; they must stay disabled.
+    # The compiled module re-emits hub-decorated functions; they must stay disabled.
     pytest.importorskip("transformers.models.bamba.modeling_bamba")
     import subprocess
 

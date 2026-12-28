@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
@@ -53,7 +40,6 @@ def _recorder(root):
 
 
 def test_subfolder_shard_named_by_the_index_is_fetched(tmp_path):
-    # gemma-4-e2b-it-OptiQ-4bit keeps its vision tower in optiq/optiq_vision.safetensors.
     from unsloth_zoo.mlx.loader import _download_missing_index_shards
 
     root = _snapshot(tmp_path, {"language_model.w": "model.safetensors",
@@ -99,7 +85,7 @@ def test_follow_up_download_pins_the_fetched_snapshot_commit(tmp_path):
 
 
 def _offline_hub(monkeypatch, tmp_path):
-    # No trees/ listing: huggingface_hub 1.x would then list the remote tree for a pinned commit.
+    # No trees/ listing, so huggingface_hub 1.x would list a pinned commit remotely.
     from huggingface_hub import constants
     import mlx_lm.utils as lm_utils
 
@@ -121,7 +107,7 @@ def _offline_hub(monkeypatch, tmp_path):
 
 
 def _skip_unless_hub_refuses_pinned_lookup(commit):
-    # Older Hubs resolve a pinned commit from the cache themselves; only newer ones need the fallback.
+    # Older Hubs resolve a pinned commit from cache; only newer need the fallback.
     from huggingface_hub import snapshot_download
     from huggingface_hub.utils import LocalEntryNotFoundError, OfflineModeIsEnabled
 
@@ -143,7 +129,7 @@ def test_offline_load_pinned_to_a_commit_resolves_the_cached_snapshot(monkeypatc
 
 
 def test_offline_load_of_an_uncached_commit_names_the_offline_setting(monkeypatch, tmp_path):
-    # text_only=False routes to mlx-vlm, which would otherwise retry the repo id and raise OfflineModeIsEnabled.
+    # text_only=False routes to mlx-vlm, which would retry the repo id and raise OfflineModeIsEnabled.
     from huggingface_hub.utils import LocalEntryNotFoundError
     from unsloth_zoo.mlx.loader import FastMLXModel
 
@@ -155,7 +141,7 @@ def test_offline_load_of_an_uncached_commit_names_the_offline_setting(monkeypatc
 
 @pytest.mark.parametrize("offline", [False, True])
 def test_a_working_mlx_lm_download_is_returned_unchanged(monkeypatch, tmp_path, offline):
-    # Offline too: with a cached tree listing the Hub's own path can still rebuild snapshot links from blobs.
+    # Offline too: with a cached tree listing the Hub can still rebuild snapshot links from blobs.
     import mlx_lm.utils as lm_utils
     from huggingface_hub import constants
     from unsloth_zoo.mlx.loader import _mlx_download
@@ -174,14 +160,13 @@ def test_offline_named_shard_missing_from_the_cached_snapshot_is_refused(monkeyp
     commit, snap, _ = _offline_hub(monkeypatch, tmp_path)
     _skip_unless_hub_refuses_pinned_lookup(commit)
     (snap / "model-1.safetensors").write_bytes(b"")
-    # Optional named metadata (tokenizer.model) may be absent; a named shard may not.
     assert Path(_mlx_download("org/repo", commit, ["model-1.safetensors", "tokenizer.model", "*.json"])) == snap
     with pytest.raises(LocalEntryNotFoundError, match="cached without model-2.safetensors"):
         _mlx_download("org/repo", commit, ["model-1.safetensors", "model-2.safetensors"])
 
 
 def test_offline_entry_shard_miss_still_reaches_the_backend_load(monkeypatch, tmp_path):
-    # The entry swallows a shard miss as before: a backend may not need it (mlx-lm drops a stitched mtp shard).
+    # A backend may not need the missing shard (mlx-lm drops a stitched mtp shard).
     import mlx_lm.utils as lm_utils
     from unsloth_zoo.mlx.loader import FastMLXModel
 

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Compiled modules are byte-identical under any PYTHONHASHSEED; the import list was set-ordered."""
-
 import os
 import subprocess
 import sys
@@ -10,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-# With set order some pair of these seeds disagrees for each type (CPython 3.13; gemma4 needs transformers 5).
+# With set order, some pair of these seeds disagrees for each type.
 SEEDS = ("1", "2", "3", "6")
 MODEL_TYPES = ("gpt_oss", "qwen3_next", "granitemoehybrid", "gemma4")
 

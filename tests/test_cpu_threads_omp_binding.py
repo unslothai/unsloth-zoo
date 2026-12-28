@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""OMP_PROC_BIND / OMP_PLACES / GOMP_CPU_AFFINITY narrow the main thread to one place when torch loads; the CPU
-thread fit still counts every core the process was given, not one."""
 
 import json
 import os
@@ -102,14 +86,14 @@ def test_real_binding_keeps_core_count(bind):
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason = "the thread fit is Linux-only")
 def test_binding_narrowed_default_is_raised():
-    # aarch64 torch wheels start at 1 thread under OMP_PROC_BIND (sized from the main thread's bound mask)
+    # aarch64 torch wheels start at 1 thread under OMP_PROC_BIND (sized from the bound mask).
     plain = _fit_in_child({})
     if plain[0] is None or plain[0] < 2:
         pytest.skip("needs at least 2 physical cores")
     bound = _fit_in_child({"OMP_PROC_BIND": "close", "OMP_PLACES": "cores"}, start_threads = 1)
     assert bound[1] == [plain[1][0], "OpenMP binding narrowed torch's default"]
     assert bound[2] == plain[2]
-    unbound = _fit_in_child({}, start_threads = 1)  # no binding: torch's smaller pool is kept, as before
+    unbound = _fit_in_child({}, start_threads = 1)  # No binding: torch's smaller pool is kept.
     assert unbound[2] == 1
 
 
@@ -136,7 +120,7 @@ def test_torch_omp_runtime_prefers_torch_own_copy():
     own_arm = tdir + ".libs/libgomp-947d5fa1.so.1.0.0"
     system = "/usr/lib/x86_64-linux-gnu/libgomp.so.1"
     pick = runtime._torch_omp_runtime
-    assert pick([other]) == other  # the only runtime loaded is the one torch runs on
+    assert pick([other]) == other
     assert pick(sorted([other, own_x86])) == own_x86
     assert pick(sorted([other, own_arm])) == own_arm
     assert pick(sorted([other, system])) == system  # conda / distro torch: the system soname

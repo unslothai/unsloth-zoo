@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Forward wrappers that bind the original through a default argument (Jamba/Zamba slow-path patch) must compile; emitted verbatim, _mixer is undefined."""
 
 import ast
 import importlib
@@ -39,7 +24,7 @@ def _load_patch():
     namespace = {}
     for node in ast.parse(source).body:
         if isinstance(node, ast.FunctionDef) and node.name == "_force_slow_path_on_raising_mamba_mixers":
-            # Compile with the real file name and line numbers so inspect.getsource reads the wrapper exactly as production does.
+            # Compile with the real file name and line numbers so inspect.getsource reads the wrapper.
             code = compile(ast.Module(body = [node], type_ignores = []), str(MISC), "exec")
             exec(code, namespace)
     assert "_force_slow_path_on_raising_mamba_mixers" in namespace
@@ -57,7 +42,7 @@ CONFIGS = {
     "transformers.models.zamba.configuration_zamba" : "ZambaConfig",
 }
 
-# Fake mixers: one with a plain forward (transformers 4.x), one behind a bare-closure decorator like @force_accelerate_hooks (transformers 5.x).
+# A plain forward mimics transformers 4.x; a bare-closure decorator mimics 5.x.
 _FAKE_MODELING_SOURCE = """
     import torch
     from torch import nn
@@ -178,7 +163,6 @@ def test_unwrap_leaves_ambiguous_defaults_alone():
 
 
 def test_unwrap_prefers_closure_over_defaults():
-    """A closure cell already resolved the wrapper before defaults were read."""
     class Owner:
         def forward(self, x):
             return x
@@ -193,7 +177,6 @@ def test_unwrap_prefers_closure_over_defaults():
 
 
 def test_self_contained_renamed_patch_is_kept(tmp_path, monkeypatch):
-    """Negative case: a renamed, self-contained forward with no function default is kept as is."""
     modules = _install_fakes(tmp_path, monkeypatch, decorated = False)
     file_name, class_name, module = modules["jamba"]
     cls = getattr(module, class_name)

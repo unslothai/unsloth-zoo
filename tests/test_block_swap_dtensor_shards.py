@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Block swap on tensor parallel weights: a DTensor's local shard is what moves. The card is emulated (CPU)."""
 
@@ -73,6 +60,31 @@ def test_the_local_shard_moves_and_the_dtensor_stays(layer):
     assert b.params[0] is whole._local_tensor and whole._local_tensor.numel() == 0
     assert b.where == [(layer, "weight", 0)] and torch.equal(b.host[0], torch.arange(6.0).view(2, 3))
     sw._rekey(b)  # the same weight is no replacement
+
+
+def test_moving_the_model_keeps_the_swapped_shard(layer):
+    # Trainer.train() calls model.to(device): a DTensor then gets a new local tensor.
+    layer.other = torch.nn.Linear(3, 2, bias = False)
+    model = torch.nn.Sequential(layer)
+    sw, b = _swap(layer)
+    local = layer.weight._local_tensor
+    model.to("cpu")
+    assert layer.weight._local_tensor is local is b.params[0]
+    sw._rekey(b)
+    assert torch.equal(model.state_dict()["0.weight"].full_tensor(), torch.arange(6.0).view(2, 3))
+    model.to(torch.float64)
+    weight = layer.weight
+    assert weight._local_tensor is local and layer.other.weight.dtype == torch.float64
+    assert weight.dtype == weight._spec.tensor_meta.dtype == local.dtype == torch.float32
+    assert model.state_dict()["0.weight"]._spec.tensor_meta.dtype == torch.float32
+    del layer.other
+    model.to("meta")
+    assert layer.weight._local_tensor is local and layer.weight.device == local.device
+    assert torch.equal(model.state_dict()["0.weight"].full_tensor(), torch.arange(6.0).view(2, 3))
+    for handle in sw.handles:
+        handle.remove()
+    model.to("cpu")
+    assert layer.weight._local_tensor is not local and "_apply" not in layer.__dict__
 
 
 def test_state_dict_and_load_go_through_the_host_copy(layer):

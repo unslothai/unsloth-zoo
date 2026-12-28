@@ -1,27 +1,11 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""Old-layout bnb skip entries must match through Qwen2-VL's nested-lookahead conversion mapping; otherwise the 16-bit Linear is quantized and loading fails."""
 
 import pytest
 
 from unsloth_zoo.patching_utils import check_conversion_mappings
 
-# transformers 4.56 Qwen2(.5)-VL.
 QWEN_VL_MAPPING = {
     "^visual": "model.visual",
     r"^model(?!\.(language_model|visual))": "model.language_model",

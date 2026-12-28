@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import pytest
 import torch
 import torch._dynamo.testing
@@ -76,7 +63,6 @@ def test_segment_detection():
     assert detect(padded, 32, 32) is None
     assert detect(mask.float(), 32, 32) is None
     assert detect(mask[:, :, -1:], 1, 32) is None
-    # A stamped verdict does not outlive an explicit invalidation.
     stamped = _packed_mask([[10, 22]])
     assert detect(stamped, 32, 32) == [[10, 22]]
     stamped[0, 0, 15, 3] = True
@@ -113,7 +99,7 @@ def test_same_attention_per_document(mapping, dtype):
         o.backward(go)
         outs.append((o, q.grad, k.grad, v.grad))
     assert calls[0] == (seq, False, False)
-    # Long documents run causal at their length rounded up to 64; short runs share one masked call.
+    # Long documents run causal at length rounded up to 64; short runs share a masked call.
     assert calls[1:] == [(64, False, False), (128, True, True), (32, False, False), (128, True, True), (64, True, True)]
     assert ops.SDPA_PACKED_ENGAGED[0] == 1
     tol = 1e-5 if dtype == torch.float32 else 2e-2
@@ -235,7 +221,6 @@ def test_cpu_training_defaults_install_it(mapping, monkeypatch):
 
 
 def _largest_op_output(fn):
-    """Bytes of the largest new tensor any aten op allocates while fn runs."""
     from torch.utils._python_dispatch import TorchDispatchMode
     largest = [0]
 
@@ -245,7 +230,7 @@ def _largest_op_output(fn):
             inputs = {t.untyped_storage().data_ptr() for t in torch.utils._pytree.tree_leaves((args, kwargs))
                       if isinstance(t, torch.Tensor)}
             for t in torch.utils._pytree.tree_leaves(out):
-                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:  # a new allocation
+                if isinstance(t, torch.Tensor) and t.untyped_storage().data_ptr() not in inputs:
                     largest[0] = max(largest[0], t.untyped_storage().nbytes())
             return out
     with Track():
@@ -254,7 +239,6 @@ def _largest_op_output(fn):
 
 
 def _reference_segments(mask):
-    """Independent oracle: rebuild each row's block-diagonal causal mask from its own document starts."""
     q_len = mask.shape[-1]
     segments = []
     for row in mask[:, 0]:
@@ -269,8 +253,6 @@ def _reference_segments(mask):
 
 
 def test_segment_detection_checks_in_bounded_stripes(monkeypatch):
-    """Masks above the whole-mask limit: every bit is still compared in query-row stripes (flips on and around stripe
-    edges), and no op allocates a length x length temporary."""
     from unsloth_zoo.cpu import ops
     monkeypatch.setattr(ops, "_MASK_FULL_CHECK_ELEMENTS", 0, raising = False)  # every mask counts as large
     monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 3 * 32, raising = False)  # 3-row stripes
@@ -287,12 +269,12 @@ def test_segment_detection_checks_in_bounded_stripes(monkeypatch):
     monkeypatch.setattr(ops, "_MASK_CHECK_ELEMENTS", 1 << 12, raising = False)
     segments, largest = _largest_op_output(lambda: ops._packed_causal_segments(mask, seq, seq))
     assert segments == [[128, 384], [300, 212]]
-    assert largest <= 1 << 13, largest  # index vectors and one stripe; the mask itself is 512 KB
+    assert largest <= 1 << 13, largest  # index vectors and one stripe
 
 
 @pytest.mark.parametrize("rows", [[[64] * 16], [[77, 99, 117, 159] * 2 + [24]], [[40, 7, 81, 1, 31] * 6 + [64]]])
 def test_packed_spans_skip_row_sized_slice_gradients(mapping, monkeypatch, rows):
-    # One slice per document made autograd zero and accumulate a whole-row Q/K/V gradient for every document.
+    # One slice per document makes autograd build a whole-row Q/K/V gradient for each.
     from torch.utils._python_dispatch import TorchDispatchMode
     from unsloth_zoo.cpu import ops
     table, original = mapping

@@ -1,34 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Score centering for training-inference mismatch (arXiv 2609.20807) on GRPO loss_type="reinforce".
-
-Opt-in with UNSLOTH_GRPO_SCORE_CENTERING=k (1 / on = 32). The colocated vLLM engine returns its
-top-k log-probs per generated token (the head H). The per-token term added to the REINFORCE loss is
-A * sum_H sg[q w(p / q) - alpha p] log p, with alpha = rho w(1 / rho) and
-rho = (1 - q(H)) / (1 - p(H)): the sampler tail is modeled as the trainer tail rescaled to the
-sampler's tail mass, so only the k head log-probs of the trainer are needed. Same estimator as verl
-`score_centering_correction` and miles `score_centering_loss`.
-
-Rows are matched to their rollout by content (prompt + completion token ids, pad ids dropped), as
-routing replay does, so any batch reordering still finds its head. Each generate call's head is placed
-at its own generated tokens: a multi-turn tool row (or a carried partial rollout) holds several calls,
-each one keyed by its own prompt (the row up to that turn). A token with no record gets no correction
-(plain IS REINFORCE); a row with none at all is counted in `score_centering_stats()`.
-"""
+"""Score centering for sampler mismatch (arXiv 2609.20807), GRPO loss_type="reinforce" only; same estimator as verl"""
 
 __all__ = [
     "SCORE_CENTERING_ENV",
@@ -60,17 +33,15 @@ import torch
 
 SCORE_CENTERING_ENV = "UNSLOTH_GRPO_SCORE_CENTERING"
 _DEFAULT_TOP_K = 32
-# Rollouts kept for lookup: the current one plus one older (a late consumer of a split rollout).
+# The current rollout plus one older, for a late consumer of a split rollout.
 _MAX_ROLLOUTS = 2
-# Generate calls one rollout takes before a new one starts (tool turns, chunked generation). With no training
-# lookup in between (centering refused, plain inference) the store would otherwise grow without bound.
+# Without training lookups in between, one rollout would otherwise grow without bound.
 _MAX_RECORD_CALLS = 32
 _GET_LOGPROB = operator.attrgetter("logprob")
 _GET_RANK = operator.attrgetter("rank")
 
 
 def score_centering_top_k():
-    """Head size k from UNSLOTH_GRPO_SCORE_CENTERING: 0 = off, 1 / true / on = 32, an integer >= 2 = k."""
     value = os.environ.get(SCORE_CENTERING_ENV, "0").strip().lower()
     if value in ("", "0", "false", "off", "no"):
         return 0
@@ -86,12 +57,7 @@ def score_centering_top_k():
 
 
 def score_centering_weight_fn(mode, clip_min = None, clip_max = None):
-    """Token-level IS rule as a function of a ratio, shared by the head and the sampled token.
-
-    mode is vllm_importance_sampling_mode: "*_truncate" clamps (TIS), "*_mask" zeros ratios outside
-    [clip_min, clip_max] (IcePop), None gives weight 1. verl `score_centering_weight_fn` applies the
-    token rule to the head for sequence-level IS too; so does this.
-    """
+    """Token-level IS rule on a ratio; as in verl, it applies to the head for sequence-level IS too."""
     if mode is None:
         return torch.ones_like
     mode = str(mode)
@@ -107,14 +73,8 @@ def score_centering_weight_fn(mode, clip_min = None, clip_max = None):
 
 
 def score_centering_correction(train_head_logps, sampler_head_logps, weight_fn, head_mask = None, eps = 1e-6):
-    """Per-token centering term sum_H sg[q w - alpha p] log p and the head masses.
-
-    train_head_logps: [..., k] trainer full-vocabulary log-probs at the head ids (with gradient).
-    sampler_head_logps: [..., k] sampler log-probs at the same ids. head_mask: [..., k] bool, False for
-    missing slots (no record, or fewer than k entries). Returns (correction [...], q_mass, p_mass), the
-    masses detached. When the head covers the vocabulary only the gradient is meaningful (as in verl).
-    """
-    # float32 at least (verl casts to float32); float64 inputs stay float64 for oracles.
+    """Term sum_H sg[q w - alpha p] log p over [..., k] heads; returns (correction, q_mass, p_mass)."""
+    # At least float32, as verl; float64 inputs stay float64.
     dtype = torch.promote_types(train_head_logps.dtype, torch.float32)
     train_head_logps = train_head_logps.to(dtype)
     sampler_head_logps = sampler_head_logps.to(dtype)
@@ -129,7 +89,7 @@ def score_centering_correction(train_head_logps, sampler_head_logps, weight_fn, 
         rho = (1 - q_mass).clamp_min(eps) / (1 - p_mass).clamp_min(eps)
         alpha = rho * weight_fn(1.0 / rho)
         log_ratio = torch.where(q_valid, train_head_logps - sampler_head_logps, 0.0)
-        # Bounded like the sampled token's weight: a floor-only rule keeps exp overflow (inf), and q = 0 * inf is NaN.
+        # Bounded: a floor-only rule keeps exp overflow (inf), and q = 0 * inf is NaN.
         head_weights = weight_fn(log_ratio.clamp(min = -20.0, max = 20.0).exp())
         # q = 0 (outside the sampler's support) contributes nothing, even against an unbounded weight.
         residual = torch.where(q_valid, q * head_weights, 0.0) - alpha.unsqueeze(-1) * p
@@ -139,14 +99,11 @@ def score_centering_correction(train_head_logps, sampler_head_logps, weight_fn, 
 
 
 def _head_projection(lm_head, lm_head_bias):
-    """The GRPO scorer's projection precision (chunked_hidden_states_selective_log_softmax): float32-output
-    logits under UNSLOTH_VLLM_FP32_LM_HEAD=1, or by default for a 16-bit CUDA head; otherwise the head's own
-    dtype under the caller's autocast. Returns (mode, lm_head, lm_head_bias)."""
+    """Must match the projection precision of chunked_hidden_states_selective_log_softmax."""
     from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
     from unsloth_zoo.rocm_build import is_rocm_torch
     flag = os.environ.get("UNSLOTH_VLLM_FP32_LM_HEAD", "").strip().lower()
-    # is_rocm_torch, not torch.version.hip: ROCm SDK wheels leave hip unset, and the fp32 default would then copy
-    # the whole head to float32 on every call (fp32_out_linear_ok is off on ROCm).
+    # is_rocm_torch, not torch.version.hip: ROCm SDK wheels leave hip unset.
     fp32_cuda_default = (
         flag == "" and not is_rocm_torch(torch) and torch.cuda.is_available()
         and os.environ.get("UNSLOTH_LOGPROB_FP32_LOGITS", "1") == "1"
@@ -194,14 +151,7 @@ def _head_chunk_logps(x, lm_head, lm_head_bias, ids, logit_scale_multiply, logit
 def grpo_topk_head_logprobs(hidden_states, lm_head, head_ids, chunks = 4, logit_scale_multiply = 0.0,
                             logit_scale_divide = 0.0, logit_softcapping = 0.0, temperature = 1.0,
                             lm_head_bias = None):
-    """Trainer log-probs at the sampler head ids, normalized over the full vocabulary.
-
-    hidden_states: [R, T, H] hidden states (projected by lm_head with the same scale / softcap /
-    temperature as the GRPO scorer) or [R, T, V] logits already scaled by the forward.
-    head_ids: [R, T, k] (negative = missing slot, gathered as id 0 and masked by the caller).
-    Each row chunk is checkpointed: forward keeps no [rows, V] logits, backward recomputes them.
-    Returns [R, T, k] float32 with gradient to hidden_states (and lm_head when it trains).
-    """
+    """Full-vocabulary log-probs [R, T, k] at head_ids; ids < 0 are gathered as id 0, the caller masks them."""
     R, T, k = head_ids.shape
     from_hidden = hidden_states.shape[-1] == lm_head.shape[1] if lm_head is not None else False
     flat_x = hidden_states.reshape(R * T, hidden_states.shape[-1])
@@ -209,8 +159,7 @@ def grpo_topk_head_logprobs(hidden_states, lm_head, head_ids, chunks = 4, logit_
     n_rows = flat_x.shape[0]
     if n_rows == 0:
         return hidden_states.new_zeros((R, T, k), dtype = torch.float32)
-    # Skip headless positions (all slots < 0, masked by the caller); keep rows per chunk so the peak does not grow.
-    # Hidden states only: gathering [rows, V] raw logits would copy the whole input outside the checkpoints.
+    # Hidden states only: gathering raw [rows, V] logits would copy the whole input outside the checkpoints.
     rows = None
     keep = (flat_ids >= 0).any(dim = -1) if from_hidden else None
     n_keep = int(keep.sum()) if from_hidden else n_rows
@@ -249,7 +198,7 @@ SCORE_CENTERING_FUSED_ENV = "UNSLOTH_GRPO_SCORE_CENTERING_FUSED"
 
 
 def _fused_head_route_ok(lm_head):
-    """Mirror chunked_hidden_states_selective_log_softmax's fused-route checks for this lm_head."""
+    """Must mirror the fused-route checks of chunked_hidden_states_selective_log_softmax."""
     if os.environ.get(SCORE_CENTERING_FUSED_ENV, "1").strip().lower() in ("0", "false", "off", "no"):
         return False
     if os.environ.get("UNSLOTH_FUSED_LINEAR", "1") == "0" or os.environ.get("UNSLOTH_GRPO_CHUNKED_LOGPROBS", "1") == "0":
@@ -270,7 +219,7 @@ def _fused_head_route_ok(lm_head):
 def grpo_fused_logps_and_head(hidden_states, lm_head, index, head_ids, logit_scale_multiply = 0.0,
                               logit_scale_divide = 0.0, logit_softcapping = 0.0, temperature = 1.0,
                               lm_head_bias = None):
-    """Sampled-token logps [R, T] and head logps [R, T, k] in one vocab pass; id < 0 gives 0; None: use two-pass path."""
+    """Sampled logps [R, T] and head logps [R, T, k] in one pass; id < 0 gives 0; None means use two passes."""
     if lm_head is None or hidden_states.shape[-1] != lm_head.shape[1] or not _fused_head_route_ok(lm_head):
         return None
     from unsloth_zoo.fused_losses.fused_linear import fused_linear_logprobs
@@ -295,7 +244,7 @@ class _TopKState:
         self.rollout_id = 0
         self.consumed_since_record = True
         self.calls_in_rollout = 0
-        # Set when the loss does not use centering: the generate wrapper then neither asks for k logprobs nor records.
+        # Set when the loss does not center: the generate wrapper then neither asks for logprobs nor records.
         self.paused = False
         self.stats = dict(recorded = 0, rows_matched = 0, rows_unmatched = 0, tokens_short_head = 0, records_ambiguous = 0)
         self.warned_unmatched = False
@@ -314,8 +263,7 @@ def score_centering_stats():
 
 
 def pause_score_centering_record():
-    """The GRPO loss calls this when it does not center (refused, or another loss_type): drop the stored heads and
-    stop recording until a centering lookup runs again. Returns True when it was recording."""
+    """Drops stored heads and stops recording until the next lookup; returns True when it was recording."""
     was = not _STATE.paused
     _STATE.paused = True
     _STATE.rollouts.clear()
@@ -331,8 +279,7 @@ def _make_key(token_ids, pad_token_id):
 
 
 def _position_head(position, k):
-    """(ids, logps) of the k best-ranked entries of one vLLM logprob position (dict token -> Logprob).
-    vLLM puts the sampled token first with its true rank; it belongs to the head only if rank <= k."""
+    """vLLM puts the sampled token first with its true rank; it belongs to the head only if rank <= k."""
     entries = []
     for token_id, logprob in position.items():
         rank = getattr(logprob, "rank", None)
@@ -359,13 +306,13 @@ def _flatten_positions(positions, n):
     selected = [positions[j] or {} for j in range(n)]
     values = list(itertools.chain.from_iterable(position.values() for position in selected))
     token_ids = list(itertools.chain.from_iterable(selected))
-    # A missing rank raises here: record_rollout_topk falls back to the per-position path (getattr default None).
+    # A missing rank raises here: record_rollout_topk then falls back to the per-position path.
     return (token_ids, list(map(_GET_LOGPROB, values)), list(map(_GET_RANK, values)),
             [len(position) for position in selected])
 
 
 def _completion_head(positions, n_tokens, k):
-    """Vectorized _completion_head_reference: (ids [n_tokens, k], -1 = missing; logps; count of positions with < k entries)."""
+    """Vectorized _completion_head_reference: (ids, -1 = missing; logps; count of positions with < k entries)."""
     n = min(n_tokens, len(positions))
     ids = numpy.full((n_tokens, k), -1, dtype = numpy.int32)
     logps = numpy.full((n_tokens, k), -numpy.inf, dtype = numpy.float32)
@@ -373,7 +320,7 @@ def _completion_head(positions, n_tokens, k):
         return torch.from_numpy(ids), torch.from_numpy(logps), 0
     token_ids, logprobs, ranks, lengths = _flatten_positions(positions, n)
     if None in ranks:
-        # rank None never joins the head; k + 1 drops it the same way.
+        # A rank of None never joins the head; k + 1 drops it.
         ranks = [k + 1 if r is None else r for r in ranks]
     tok = numpy.array(token_ids, dtype = numpy.int64)
     if tok.size == 0:
@@ -543,9 +490,9 @@ def record_rollout_topk(request_outputs, k, contexts = None):
 
 
 def _raise_logprobs(params, k):
-    """Raise logprobs to k; returns each params' prior value (False = no logprobs field)."""
+    """Returns each params' prior logprobs (False = no logprobs field)."""
     items = params if isinstance(params, (list, tuple)) else [params]
-    # Read all values before raising: a SamplingParams shared across rows would read back k and never be lowered.
+    # Read all before raising: a SamplingParams shared across rows would read back k and never be lowered.
     asked = [False if p is None or not hasattr(p, "logprobs") else getattr(p, "logprobs", None) for p in items]
     for p, current in zip(items, asked):
         if current is not False and (current is None or current < k):
@@ -561,7 +508,7 @@ def _lower_logprobs(params, asked, k):
 
 
 def _request_flat_logprobs(params, asked, k):
-    """Set flat_logprobs for requests wanting fewer than k logprobs, but never with prompt_logprobs (those would come back flat)."""
+    """Never flat with prompt_logprobs: those would come back flat too."""
     items = params if isinstance(params, (list, tuple)) else [params]
     flipped = []
     for p, before in zip(items, asked):
@@ -578,7 +525,7 @@ def _request_flat_logprobs(params, asked, k):
 
 
 def _cut_flat(positions, token_ids, asked):
-    """_as_requested without building every Logprob: each id keeps its last entry, at the slot of its first."""
+    """Each id keeps its last entry, at the slot of its first."""
     import sys
     Logprob = getattr(sys.modules[type(positions).__module__], "Logprob")
     L = len(positions)
@@ -624,7 +571,7 @@ def _cut_flat(positions, token_ids, asked):
 
 
 def _as_requested(completion, asked):
-    """Keep only the sampled token plus ranks <= asked: TRL >= 1.x reads rank-sorted entry 0 as the sampled logprob."""
+    """TRL >= 1.x reads rank-sorted entry 0 as the sampled logprob, so extra ranks must go."""
     positions = getattr(completion, "logprobs", None)
     if positions is None:
         return
@@ -671,7 +618,7 @@ def _restore_requested(outputs_list, asked, k):
 
 
 def _lift_engine_max_logprobs(llm, k):
-    # Same lift as unsloth's async engine: max_logprobs is checked only at add_request.
+    # vLLM checks max_logprobs only at add_request.
     for path in (("llm_engine", "model_config"), ("llm_engine", "vllm_config", "model_config")):
         obj = llm
         for name in path:
@@ -685,7 +632,6 @@ def _lift_engine_max_logprobs(llm, k):
 
 
 def wrap_vllm_generate_topk(llm, k):
-    """Request the top-k head from every `llm.generate` call and record it. Idempotent."""
     generate = getattr(llm, "generate", None)
     if generate is None or getattr(generate, "_unsloth_score_centering", False):
         return llm
@@ -775,8 +721,7 @@ def _hash_tokens(tokens):
 
 
 def _prompt_index(rollout, pad_token_id):
-    """{(len, hash) of the pad-stripped prompt: [(stripped prompt, full key)]} plus the sorted prompt lengths, built
-    once per pad id."""
+    """({(len, hash) of pad-stripped prompt: [(stripped prompt, full key)]}, sorted prompt lengths)"""
     index = rollout["prompts"].get(pad_token_id, None)
     if index is None:
         by_prompt = {}
@@ -789,10 +734,9 @@ def _prompt_index(rollout, pad_token_id):
 
 
 def _segment_start(row, kept, m, full, n_gen, pad_token_id, prompt_width):
-    """Row column where a record's generated tokens start (its prompt being the row's first m kept tokens), or None
-    when the row does not hold that generation there."""
+    """Row column where a record's generated tokens start, or None when the row does not hold them there."""
     if m == 0:
-        # A prompt of pad ids only (BOS == EOS == pad): no kept token to anchor on, so use the row's prompt boundary.
+        # A prompt of pad ids only has no kept token to anchor on, so use the row's prompt boundary.
         return prompt_width
     prompt = full[:len(full) - n_gen]
     trailing = 0
@@ -806,15 +750,7 @@ def _segment_start(row, kept, m, full, n_gen, pad_token_id, prompt_width):
 
 
 def lookup_rollout_topk(input_ids, logits_to_keep, k, pad_token_id = None):
-    """Sampler heads for a TRL batch laid out as [left-padded prompt | right-padded completion].
-
-    Returns (ids [B, logits_to_keep, k] long, -1 = missing; logps [B, logits_to_keep, k] float32;
-    matched [B] bool), column j holding completion token j's head, on input_ids' device.
-
-    Every recorded generate call whose prompt is a prefix of the row (pad ids dropped) and whose generated
-    tokens follow it in the completion is placed at those columns, so each turn of a multi-turn row gets
-    its own head. A row cut short (max_completion_length) keeps the heads of the tokens it still has.
-    """
+    """Rows are [left-padded prompt | right-padded completion]; returns (ids, -1 = missing; logps; matched)."""
     B = input_ids.shape[0]
     ids = torch.full((B, logits_to_keep, k), -1, dtype = torch.int32)
     logps = torch.full((B, logits_to_keep, k), -math.inf, dtype = torch.float32)
@@ -831,11 +767,10 @@ def lookup_rollout_topk(input_ids, logits_to_keep, k, pad_token_id = None):
         segments = []
         prefix_hash = None
         for rank, (rollout, (by_prompt, lengths)) in enumerate(indexes):
-            # m == len(stripped): a generation of pad-id tokens only (pad == eos, an EOS-only completion).
+            # m == len(stripped) is valid: a generation of pad-id tokens only (pad == eos).
             if not lengths or lengths[0] > len(stripped) or lengths[-1] < p0:
                 continue
             if prefix_hash is None:
-                # Prefix hashes only as far as the longest recorded prompt.
                 prefix_hash, h = [0], 0
                 for t in stripped[:longest]:
                     h = (h * _HASH_BASE + int(t) + 1) % _HASH_MOD
@@ -867,8 +802,7 @@ def lookup_rollout_topk(input_ids, logits_to_keep, k, pad_token_id = None):
                     # A shorter match is a row cut after j tokens: only padding may follow.
                     if j == 0 or (j < n and any(t != pad_token_id for t in row[start + j:])):
                         continue
-                    # Whole matches first (a prefix match may be a sibling that shares the first tokens), then the
-                    # newest rollout, then the longest.
+                    # Whole matches first (a prefix match may be a sibling), then the newest rollout, then the longest.
                     segments.append((j < n, rank, -j, start - prompt_width, len(segments), head_ids, head_logps))
         filled = [False] * logits_to_keep
         for _, _, neg_j, c, _, head_ids, head_logps in sorted(segments, key = lambda x: x[:5]):
@@ -904,7 +838,7 @@ def lookup_rollout_topk(input_ids, logits_to_keep, k, pad_token_id = None):
 
 
 def align_topk_with_mask(tensor, attention_mask, pad_value):
-    """align_logprobs_with_mask for a [B, T, k] tensor: row b starts at its first nonzero mask column."""
+    """Row b of the [B, T, k] tensor starts at its first nonzero mask column."""
     device = tensor.device
     T_src = tensor.shape[1]
     B, T = attention_mask.shape

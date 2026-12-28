@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""ROCm auto routing sends base-sized grouped GEMMs to Triton only on a K-major weight; a backward dX whose operand
-is not K-major takes the loop inside the Triton op; ROCm auto declines the LoRA fold. ROCm is simulated."""
 
 import types
 
@@ -30,7 +14,8 @@ DEV = types.SimpleNamespace(type = "cuda", index = 0)
 
 @pytest.fixture(autouse = True)
 def _env(monkeypatch):
-    for name in ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS"):
+    for name in ("UNSLOTH_MOE_GROUPED_TRITON", "UNSLOTH_DISABLE_MOE_TRITON", "UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS",
+                 "UNSLOTH_ROCM_WIDE_LORA"):
         monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_STANDIN", False)
 
@@ -59,13 +44,14 @@ def test_needs_k_major_only_in_rocm_auto(monkeypatch):
     assert not MU._triton_grouped_mm_needs_k_major(0)
     monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_STANDIN", False)
     _rocm(monkeypatch, False)
-    assert not MU._triton_grouped_mm_needs_k_major(0)      # NVIDIA unchanged
+    assert not MU._triton_grouped_mm_needs_k_major(0)
 
 
 @pytest.mark.parametrize("E, K, N", [(512, 2560, 1280), (512, 1280, 2560), (128, 2048, 1536), (128, 768, 2048),
                                      (64, 2048, 2048), (64, 1024, 2048), (4, 40, 48)])
 def test_rocm_layout_gate(monkeypatch, E, K, N):
     _rocm(monkeypatch, True)
+    monkeypatch.setenv("UNSLOTH_ROCM_WIDE_LORA", "0")     # on an R9700 the smallest size counts as a LoRA product
     assert not MU._triton_grouped_mm_layout_declines(DEV, _k_major(E, K, N))
     assert MU._triton_grouped_mm_layout_declines(DEV, _n_major(E, K, N))
     # The backward dX operand of a K-major forward weight is N-major, and the other way round.
@@ -89,7 +75,6 @@ def test_no_gate_on_nvidia_or_forced(monkeypatch):
 
 @pytest.mark.parametrize("declines", [True, False])
 def test_triton_op_body_follows_layout_gate(monkeypatch, declines):
-    """The backward dX calls the Triton op with the transposed stack; the op body applies the layout gate."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     E, K, N = 4, 40, 48
@@ -112,7 +97,7 @@ def test_triton_op_body_follows_layout_gate(monkeypatch, declines):
 
 
 def test_triton_op_body_keeps_kernel_under_capture(monkeypatch):
-    """A declined layout still takes the kernel inside a graph capture: the loop would read offsets on the host."""
+    """Under graph capture a declined layout takes the kernel: the loop reads offsets on the host."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
@@ -130,7 +115,7 @@ def test_triton_op_body_keeps_kernel_under_capture(monkeypatch):
 
 @pytest.mark.parametrize("available", [True, False])
 def test_loop_fallback_keeps_rows_past_last_offset(monkeypatch, available):
-    """Rows past offsets[-1] come back as zeros, so a loop dX matches the forward's row count."""
+    """Rows past offsets[-1] are zeros, so a loop dX matches the forward's row count."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     offs = torch.tensor([3, 3, 8, 10], dtype = torch.int32)
@@ -164,8 +149,6 @@ def _slice_setup(monkeypatch, rocm, capturing = False):
 
 @pytest.mark.parametrize("rocm, forced", [(True, False), (True, True), (False, False)])
 def test_planned_slice_follows_layout_gate(monkeypatch, rocm, forced):
-    """A bnb 4-bit planned slice (selective / capped / chunked dequant) routes like the full-stack Triton op: on ROCm
-    auto an N-major base operand (the dX of a K-major forward) takes the loop, so both paths agree bit for bit."""
     inputs, plan, k_major, n_major = _slice_setup(monkeypatch, rocm)
     if forced:
         monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
@@ -183,7 +166,7 @@ def test_planned_slice_keeps_kernel_under_capture(monkeypatch):
 
 @pytest.mark.parametrize("ends", [[3, 3, 8, 10], [0, 0, 0, 0]])
 def test_loop_fallback_keeps_dtype_under_autocast(monkeypatch, ends):
-    """The loop fallback returns inputs' dtype, as the op's fake promises, even inside a cross-dtype autocast."""
+    """The loop must return inputs' dtype, as the op's fake promises, even under autocast."""
     monkeypatch.setattr(MU, "_grouped_mm_supported_on", lambda device: False)
     offs = torch.tensor(ends, dtype = torch.int32)
     x = torch.randn(12, 40, dtype = torch.float16)
@@ -217,7 +200,6 @@ def test_rocm_auto_declines_lora_fold(monkeypatch, rocm, forced, expected):
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is None, reason = "needs a ROCm GPU")
 def test_rocm_declined_layout_captures():
-    """Real ROCm: a declined (N-major) operand inside a graph capture runs the kernel, not the host-reading loop."""
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as MG
 
     E, K, N, rows = 64, 256, 512, 8
@@ -254,7 +236,7 @@ def _kernel_mock(monkeypatch, kernel):
         return MU._grouped_mm_eager(i, w, o)
 
     monkeypatch.setattr(MG, "generic_grouped_mm", generic)
-    # CPU tensors have no device policy; the row cutoff is tested in test_moe_grouped_triton_guards.
+    # CPU tensors have no device policy, so stub the row cutoff.
     monkeypatch.setattr(MU, "_triton_grouped_mm_rows_ok_at_run", lambda *args, **kwargs: True)
 
 
@@ -298,3 +280,118 @@ def test_planned_slice_compiles_through_the_opaque_op(monkeypatch):
     torch.testing.assert_close(out, ref.detach())
     assert kernel and all(rows == (10, E) for rows in kernel)
     torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("rocm, arch, switch, limit", [
+    (True, "gfx1201", None, 128), (True, "gfx1201:sramecc-:xnack-", None, 128), (True, "gfx1201", "0", 32), (True, "gfx1200", None, 128),
+    (True, "gfx1151", None, 32), (True, "gfx1100", None, 32), (True, "", None, 32), (False, "gfx1201", None, 32),
+])
+def test_wide_lora_counts_as_lora_only_on_measured_radeon_cards(monkeypatch, rocm, arch, switch, limit):
+    _rocm(monkeypatch, rocm)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index = None: types.SimpleNamespace(gcnArchName = arch))
+    monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda index, kind = "lora": -1 if kind == "lora" else 0)
+    if switch is not None:
+        monkeypatch.setenv("UNSLOTH_ROCM_WIDE_LORA", switch)
+    assert MU._triton_grouped_mm_lora_max_rank(0) == limit
+    for E in (8, 128):
+        for rank in (8, 32, 33, 48, 64, 128, 129, 704):
+            on = rank <= limit
+            for K, N in ((2048, rank), (rank, 2048)):
+                assert (MU._triton_grouped_mm_kind(K, N, E, 0) == "lora") is on
+                assert MU._triton_grouped_mm_rows_ok(DEV, 4096, E, K, N) is on
+                assert MU._triton_grouped_mm_class_on(0, K, N, E) is on
+                assert MU._triton_grouped_mm_layout_declines(DEV, _n_major(E, K, N)) is (rocm and not on)
+
+
+def _radeon_cards(monkeypatch, *archs):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    _rocm(monkeypatch, True)
+    monkeypatch.setattr(mg, "triton", object())
+    monkeypatch.setattr(MU, "_GROUPED_MM_TRITON_OP", object())
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_POLICY", {})
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY",
+                        {i: (int(arch[3:5]), int(arch[5])) for i, arch in enumerate(archs)})
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(gcnArchName = archs[index]))
+
+
+@pytest.mark.parametrize("platform, lora", [("win32", 0), ("linux", -1)])
+def test_wide_lora_leaves_windows_on_its_paths(monkeypatch, platform, lora):
+    _radeon_cards(monkeypatch, "gfx1201")
+    monkeypatch.setattr(MU.sys, "platform", platform)
+    limits = {kind: MU._triton_grouped_mm_max_rows(0, kind) for kind in ("lora", "many", "mid", "few", "dw", "dw_few")}
+    assert limits == {"lora": lora, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0}
+    for rank in (16, 64, 128):
+        assert MU._triton_grouped_mm_rows_ok(DEV, 512, 32, 2048, rank) is (lora != 0)
+
+
+def test_wide_lora_limit_belongs_to_the_card_of_the_tensor(monkeypatch):
+    _radeon_cards(monkeypatch, "gfx1151", "gfx1201")
+    assert [MU._triton_grouped_mm_lora_max_rank(index) for index in (0, 1, None)] == [32, 128, 32]
+    for index, wide in ((0, False), (1, True)):
+        device = types.SimpleNamespace(type = "cuda", index = index)
+        assert MU._triton_grouped_mm_rows_ok(device, 512, 32, 2048, 32)
+        assert MU._triton_grouped_mm_rows_ok(device, 512, 32, 2048, 64) is wide
+
+
+@pytest.mark.parametrize("wide", [True, False])
+def test_wide_lora_gradient_takes_the_same_kernel(monkeypatch, wide):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    monkeypatch.setattr(MU, "_triton_grouped_mm_lora_max_rank", lambda index: 128 if wide else 32)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda index, kind = "lora": -1 if kind == "lora" else 0)
+    monkeypatch.setattr(MU, "_sm75_wgrad", lambda *args: None)
+    monkeypatch.setattr(MU, "_cuda_capturing", lambda device: False)
+    monkeypatch.setattr(mg, "triton_grouped_available", lambda device: True)
+    monkeypatch.setattr(mg, "generic_grouped_wgrad", lambda *args: "kernel")
+    monkeypatch.setattr(MU, "_grouped_mm_fp16_wgrad_eager", lambda *args: torch.zeros(1))
+    offsets = torch.tensor([3, 8], dtype = torch.int32)
+    for K, N in ((256, 64), (64, 256)):
+        out = MU._grouped_mm_triton_wgrad_impl(torch.zeros(8, K), torch.zeros(8, N), offsets)
+        assert (out == "kernel") if wide else torch.is_tensor(out)
+    assert MU._grouped_mm_triton_wgrad_impl(torch.zeros(8, 256), torch.zeros(8, 32), offsets) == "kernel"
+    assert torch.is_tensor(MU._grouped_mm_triton_wgrad_impl(torch.zeros(8, 256), torch.zeros(8, 192), offsets))
+
+
+@pytest.mark.parametrize("on_card", [False, True])
+def test_wide_lora_forward_and_backward_take_the_same_path(monkeypatch, on_card):
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    if on_card and not (torch.cuda.is_available() and mg.triton_grouped_available(torch.device("cuda", 0))):
+        pytest.skip("needs a card with Triton")
+    calls, device, dtype = [], torch.device("cuda" if on_card else "cpu"), torch.bfloat16 if on_card else torch.float32
+
+    def mm(inputs, weight, offsets):
+        calls.append("mm")
+        return kernel(inputs, weight, offsets) if on_card else MU._grouped_matmul_loop(inputs, weight, offsets)
+
+    def wgrad(inputs, grad, offsets, E):
+        calls.append("wgrad")
+        return kernel_wgrad(inputs, grad, offsets, E) if on_card else MU._grouped_mm_fp16_wgrad_eager(inputs, grad, offsets)
+
+    kernel, kernel_wgrad = mg.generic_grouped_mm, mg.generic_grouped_wgrad
+    monkeypatch.setattr(mg, "generic_grouped_mm", mm)
+    monkeypatch.setattr(mg, "generic_grouped_wgrad", wgrad)
+    monkeypatch.setattr(mg, "triton_grouped_available", lambda device: True)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_needs_k_major", lambda index: True)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_lora_max_rank", lambda index: 128)
+    monkeypatch.setattr(MU, "_triton_grouped_mm_max_rows", lambda index, kind = "lora": -1 if kind == "lora" else 0)
+    monkeypatch.setattr(MU, "_sm75_mm", lambda *args: None)
+    monkeypatch.setattr(MU, "_sm75_wgrad", lambda *args: None)
+    if not on_card:
+        monkeypatch.setattr(MU, "_triton_grouped_mm_wanted", lambda x, w: MU._triton_grouped_mm_rows_ok(x.device, x.shape[0], *w.shape))
+    for E in (8, 96):
+        offsets = (torch.arange(E, device = device, dtype = torch.int32) + 1) * 2
+        for rank in (32, 48, 128, 136):
+            for K, N in ((256, rank), (rank, 256)):
+                x = torch.randn(2 * E, K, device = device, dtype = dtype, requires_grad = True)
+                w = torch.randn(E, K, N, device = device, dtype = dtype, requires_grad = True)
+                calls.clear()
+                out = MU._grouped_mm_with_backward_fix(x, w, offsets)
+                assert calls == (["mm"] if rank <= 128 else []), (E, K, N)
+                out.backward(torch.ones_like(out))
+                assert sorted(calls) == (["mm", "mm", "wgrad"] if rank <= 128 else []), (E, K, N)
+                groups = torch.arange(2 * E, device = device) // 2
+                g = torch.ones(2 * E, 1, N, device = device)
+                want = torch.bmm(x[:, None].float(), w[groups].float())[:, 0]
+                want_x = torch.bmm(g, w[groups].float().transpose(1, 2))[:, 0]
+                want_w = torch.zeros(E, K, N, device = device).index_add_(0, groups, torch.bmm(x[:, :, None].float(), g))
+                for got, true in ((out, want), (x.grad, want_x), (w.grad, want_w)):
+                    assert (got.float() - true).norm() <= 0.01 * true.norm(), (E, K, N)

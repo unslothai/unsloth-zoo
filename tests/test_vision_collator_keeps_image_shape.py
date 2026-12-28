@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib
 import pickle
@@ -23,18 +10,27 @@ import pytest
 import torch
 from PIL import Image
 
-from unsloth_zoo.vision_utils import UnslothVisionDataCollator, fetch_image
+from unsloth_zoo.vision_utils import UnslothVisionDataCollator, _processor_image_size, fetch_image
 
 IMAGE_PROCESSORS = {
     "gemma4": ("gemma4.image_processing_gemma4", "Gemma4ImageProcessor", {}),
     "gemma3": ("siglip", "SiglipImageProcessor", dict(size = {"height": 896, "width": 896}, resample = 2)),
     "gemma3n": ("siglip", "SiglipImageProcessor", dict(size = {"height": 768, "width": 768}, resample = 2)),
     "paligemma": ("siglip", "SiglipImageProcessor", dict(size = {"height": 448, "width": 448}, resample = 3)),
+    "idefics3": ("idefics3", "Idefics3ImageProcessorPil", dict(size = {"longest_edge": 2048}, max_image_size = {"longest_edge": 512})),
+    "smolvlm": ("smolvlm", "SmolVLMImageProcessorPil", dict(size = {"longest_edge": 1536}, max_image_size = {"longest_edge": 384})),
+    "mllama": ("mllama", "MllamaImageProcessor", dict(size = {"height": 560, "width": 560}, max_image_tiles = 4)),
+    "llava": ("clip", "CLIPImageProcessor", dict(size = {"shortest_edge": 336}, crop_size = {"height": 336, "width": 336})),
+    "vipllava": ("clip", "CLIPImageProcessor", dict(size = {"shortest_edge": 336}, crop_size = {"height": 336, "width": 336})),
     "qwen2_5_vl": ("qwen2_vl", "Qwen2VLImageProcessor", {}),
     "qwen3_vl": ("qwen2_vl", "Qwen2VLImageProcessor", dict(patch_size = 16, size = {"shortest_edge": 65536, "longest_edge": 16777216})),
 }
-PATCH = {"gemma4": 16, "gemma3": 14, "gemma3n": 16, "paligemma": 14, "qwen2_5_vl": 14, "qwen3_vl": 16}
-SIDE = {"gemma3": 896, "paligemma": 448}
+PATCH = {
+    "gemma4": 16, "gemma3": 14, "gemma3n": 16, "paligemma": 14, "idefics3": 16, "smolvlm": 14, "mllama": 14,
+    "llava": 14, "vipllava": 14,
+    "qwen2_5_vl": 14, "qwen3_vl": 16,
+}
+SIDE = {"gemma3": 896, "paligemma": 448, "idefics3": 512, "smolvlm": 384, "mllama": 560, "llava": 336, "vipllava": 336}
 
 
 class _Processor:
@@ -52,7 +48,8 @@ class _Processor:
 def _collator(family, **kwargs):
     module, name, options = IMAGE_PROCESSORS[family]
     try:
-        cls = getattr(importlib.import_module(f"transformers.models.{module}"), name)
+        module = importlib.import_module(f"transformers.models.{module}")
+        cls = getattr(module, name if hasattr(module, name) else name.removesuffix("Pil"))  # transformers 4 has no suffix
     except (ImportError, AttributeError):
         pytest.skip(f"this transformers has no {name}")
     vision = SimpleNamespace(patch_size = PATCH[family], **({"image_size": SIDE[family]} if family in SIDE else {}))
@@ -89,8 +86,8 @@ def test_small_images_reach_the_processor_unchanged(family, size):
     assert seen.size == size and seen.tobytes() == image.tobytes()
 
 
-@pytest.mark.parametrize("family", ["gemma4", "gemma3", "gemma3n", "paligemma"])
-@pytest.mark.parametrize("size", [(640, 480), (800, 100), (1600, 900), (900, 1600), (4000, 3000), (1482, 894), (3000, 1800), (4000, 300), (150, 6000)])
+@pytest.mark.parametrize("family", ["gemma4", "gemma3", "gemma3n", "paligemma", "idefics3", "smolvlm", "mllama", "llava", "vipllava"])
+@pytest.mark.parametrize("size", [(640, 480), (800, 100), (1600, 900), (900, 1600), (4000, 3000), (3000, 4000), (1600, 801), (1482, 894), (3000, 1800), (4000, 300), (150, 6000)])
 def test_fixed_budget_models_train_on_the_pixels_inference_sees(family, size):
     collator, image = _collator(family), _image(*size)
     seen = _seen(collator, image)
@@ -98,8 +95,38 @@ def test_fixed_budget_models_train_on_the_pixels_inference_sees(family, size):
     got, got_layout = _pixels(collator, seen)
     assert got.shape == want.shape
     assert all(torch.equal(torch.as_tensor(got_layout[k]), torch.as_tensor(want_layout[k])) for k in want_layout)
-    assert float((got - want).norm() / (want - want.mean()).norm()) < 0.05
+    # Idefics3 and SmolVLM resize with PIL, as the collator does, so nothing may differ.
+    limit = 1e-6 if family in ("idefics3", "smolvlm") else 0.05
+    assert float((got - want).norm() / (want - want.mean()).norm()) < limit
     assert seen.size[0] * seen.size[1] <= 5 * 896 * 896
+
+
+def test_the_tile_count_of_the_processor_counts():
+    collator, image = _collator("mllama"), _image(4000, 3000)
+    collator.processor.image_processor.max_image_tiles = 2
+    assert _seen(collator, image).size == _processor_image_size(collator.processor.image_processor, *image.size) == (746, 560)
+
+
+@pytest.mark.parametrize("module, name, options", [
+    ("llava", "LlavaImageProcessor", dict(do_pad = True, size = {"shortest_edge": 336})),
+    ("llava", "LlavaImageProcessor", dict(do_pad = True, size = {"height": 336, "width": 336})),
+    ("pixtral", "PixtralImageProcessor", dict(size = {"longest_edge": 336})),
+    ("pixtral", "PixtralImageProcessor", dict(size = {"height": 336, "width": 336})),
+    ("clip", "CLIPImageProcessor", dict(do_center_crop = False, size = {"shortest_edge": 336})),
+])
+def test_a_llava_whose_processor_keeps_the_aspect_ratio_keeps_its_limit(module, name, options, monkeypatch):
+    monkeypatch.setitem(IMAGE_PROCESSORS, "llava", (module, name, options))
+    assert _seen(_collator("llava"), _image(1600, 900)).size == (336, 189)
+
+
+@pytest.mark.parametrize("name, options", [
+    ("clip.CLIPImageProcessor", dict(size = {"shortest_edge": 384}, crop_size = {"height": 336, "width": 336})),
+    ("clip.CLIPImageProcessor", dict(size = {"shortest_edge": 224}, crop_size = {"height": 336, "width": 336})),
+    ("siglip.SiglipImageProcessor", dict(size = {"height": 384, "width": 384})),
+])
+def test_a_llava_with_another_vision_tower_uses_the_size_of_its_processor(name, options, monkeypatch):
+    monkeypatch.setitem(IMAGE_PROCESSORS, "llava", (*name.split("."), options))
+    test_fixed_budget_models_train_on_the_pixels_inference_sees("llava", (1600, 900))
 
 
 @pytest.mark.parametrize("family", ["qwen2_5_vl", "qwen3_vl"])
@@ -109,6 +136,9 @@ def test_the_512_limit_still_saves_tokens_where_tokens_follow_the_size(family):
 
 
 def test_an_explicit_size_wins():
+    assert _seen(_collator("llava", resize = 512), _image(1600, 900)).size == (512, 288)
+    assert _seen(_collator("llava", resize = (224, 224)), _image(1600, 900)).size == (224, 224)
+    assert _seen(_collator("llava", resize = "max"), _image(1600, 900)).size == (1600, 900)
     assert _seen(_collator("gemma4", resize = 512), _image(1600, 900)).size == (512, 288)
     assert _seen(_collator("gemma4", resize = (224, 224)), _image(1600, 900)).size == (224, 224)
     assert _seen(_collator("gemma4"), _image(640, 480), resized_height = 100, resized_width = 200).size == (200, 100)

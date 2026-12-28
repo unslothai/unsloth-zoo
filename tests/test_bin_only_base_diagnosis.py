@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Diagnosis only: .bin-only repos are not reported missing; the check needs .safetensors."""
 
 import os
 import sys
@@ -28,7 +13,6 @@ import unsloth_zoo.saving_utils as su  # noqa: E402
 
 
 class _FakeFS:
-    """Stands in for HfFileSystem: one listing, or an exception."""
     payload = None
 
     def __init__(self, token = None):
@@ -54,7 +38,6 @@ def test_bin_only_repo_is_named(fs):
 
 
 def test_pt_and_bin_are_both_reported(fs):
-    # bge-m3's actual layout.
     fs(["config.json", "colbert_linear.pt", "pytorch_model.bin", "sparse_linear.pt"])
     assert sorted(su._hub_repo_weights_without_safetensors("org/m")) == [
         "colbert_linear.pt", "pytorch_model.bin", "sparse_linear.pt"]
@@ -71,13 +54,11 @@ def test_sharded_safetensors_say_nothing(fs):
 
 
 def test_repo_with_no_weights_at_all_says_nothing(fs):
-    # Nothing useful to add; the original "could not be read" message stands.
     fs(["README.md", "config.json"])
     assert su._hub_repo_weights_without_safetensors("org/m") is None
 
 
 def test_unreachable_hub_says_nothing(fs):
-    # Already described by the caller; a guess would override a better message.
     fs(ConnectionError("boom"))
     assert su._hub_repo_weights_without_safetensors("org/m") is None
 
@@ -88,13 +69,12 @@ def test_local_directory_is_not_probed(fs):
 
 
 def test_openvino_subdirectory_bins_do_not_count(fs):
-    # all-MiniLM-L6-v2 ships openvino/*.bin beside a root model.safetensors.
     fs(["model.safetensors", "openvino/openvino_model.bin"])
     assert su._hub_repo_weights_without_safetensors("org/m") is None
 
 
 def test_caller_raises_the_specific_message():
-    """The bin-only message must reach the user: assertions run on the rendered string, since implicit concatenation means no phrase is contiguous in the source."""
+    """Assert on the rendered string: implicit concatenation splits phrases in the source."""
     import ast, re
     src = Path(su.__file__).read_text(encoding = "utf-8")
     i = src.index("_bin_only = _hub_repo_weights_without_safetensors")

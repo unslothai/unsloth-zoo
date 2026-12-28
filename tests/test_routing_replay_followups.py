@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE routing replay: checkpoint recompute identity, router normalisation, sparse MoE layers. CPU only."""
 
 from types import SimpleNamespace
 
@@ -78,8 +63,7 @@ def _grads(model):
 
 
 def test_recompute_replays_forwards_with_equal_natural_routes_but_different_replays(replay):
-    # Two sequences whose first layer routes every token identically but replay to different experts: each recompute
-    # must replay its own forward's routes, so grads equal plain.
+    # Layer 0 routes both sequences identically, but their replayed experts differ.
     model = _model()
     batch = torch.randint(1, 64, (1024, 2), generator = torch.Generator().manual_seed(749))
     captured = {}
@@ -128,7 +112,7 @@ def test_recompute_replays_forwards_with_equal_natural_routes_but_different_repl
 
 
 def test_nonreentrant_recompute_of_a_natural_forward_adds_no_ops(replay):
-    # With no rollout match the forward keeps natural routing; the non-reentrant checkpoint recompute must run the same ops or torch raises CheckpointError.
+    # The non-reentrant recompute must run the forward's ops or torch raises CheckpointError.
     model = _model()
     model.train()
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs = {"use_reentrant": False})
@@ -139,7 +123,7 @@ def test_nonreentrant_recompute_of_a_natural_forward_adds_no_ops(replay):
 
 
 def test_unnormalised_router_is_never_read_as_renormalised(replay):
-    # With norm_topk_prob=False the natural top-k mass is ~1, so forced experts' weights must stay plain softmax probabilities, not be renormalised.
+    # With norm_topk_prob=False, natural top-k mass is ~1: forced weights must not be renormalised.
     from transformers import Qwen3MoeConfig
 
     config = Qwen3MoeConfig(hidden_size = 4, num_experts = 4, num_experts_per_tok = 2, norm_topk_prob = False)
@@ -157,7 +141,7 @@ def test_unnormalised_router_is_never_read_as_renormalised(replay):
 
 
 def test_compact_moe_rows_map_to_their_decoder_layers(replay):
-    # vLLM 0.21 numbers routed experts by MoE layer only (moe_layer_id): a dense first layer gives [tokens, 2, k] rows for decoder layers 1 and 2.
+    # vLLM 0.21 numbers routed experts by MoE layer only, skipping dense layers.
     model = _model(num_layers = 3, mlp_only_layers = [0])
     prompt, completion = [5, 6, 7], [9, 10, 11]
     ids = prompt + completion
@@ -195,7 +179,7 @@ def test_compact_moe_rows_map_to_their_decoder_layers(replay):
 
 
 def test_input_signature_tells_apart_inputs_with_equal_token_sums():
-    # Every token gets the same sum, so projections must tell forwards apart and repeat bit for bit.
+    # Every token gets the same sum, so projections must tell forwards apart.
     torch.manual_seed(0)
     a = torch.randn(5, 32)
     a = a - a.mean(-1, keepdim = True)
@@ -220,7 +204,7 @@ def test_input_signature_stays_fp32_under_autocast():
 
 
 def test_softmax_renorm_survives_underflowed_forced_experts():
-    # Gather-then-renormalise gives 0/0 NaN on underflow; softmax over gathered logits matches.
+    # Gather-then-renormalise gives 0/0 NaN on underflow.
     logits = torch.tensor([[200.0, 199.0, 0.0, -1.0], [1.0, 2.0, 0.5, -0.3]], requires_grad = True)
     ids = torch.tensor([[2, 3], [1, 2]])
     got = rr._formulas()["softmax_renorm"](logits, ids)
@@ -296,7 +280,6 @@ def _many_forwards_grad(n, checkpointing):
 
 
 def test_more_than_64_checkpointed_forwards_before_backward_keep_their_replays(replay):
-    # Each chunk's recompute must find its own forward's replay.
     plain = _many_forwards_grad(65, checkpointing = False)
     checkpointed = _many_forwards_grad(65, checkpointing = True)
     torch.testing.assert_close(checkpointed, plain, rtol = 0, atol = 0)
@@ -309,7 +292,6 @@ def test_evicting_a_pending_forward_warns(replay, monkeypatch):
 
 
 def test_host_metadata_stays_on_cpu_under_a_default_device():
-    # The address / identity tensors are read back with tolist(): a default device must not move them.
     a, b = torch.zeros(3), torch.zeros(2)
     with torch.device("meta"):
         addresses = rr._input_addresses([a, b, torch.empty(0, device = "cpu")])
@@ -323,8 +305,7 @@ def test_host_metadata_stays_on_cpu_under_a_default_device():
 
 @pytest.mark.parametrize("use_reentrant", [False, True])
 def test_checkpointed_natural_forward_beside_a_replayed_one(monkeypatch, use_reentrant):
-    # Two same-length forwards before one backward, only the first with rollout routes (GRPO rows
-    # vLLM returned no routes for): the natural one's recompute must save what its forward saved.
+    # The natural forward's recompute must save what its forward saved.
     from test_routing_replay import _model, _natural_ids, _request, PAD, NUM_EXPERTS
 
     monkeypatch.setenv(rr.ROUTING_REPLAY_ENV, "1")

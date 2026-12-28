@@ -2,8 +2,10 @@
 """Fast Verify weight repacking on real MLX: packed tiles and records, their calibration and routes, and restore to stock."""
 
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy, deepcopy
+from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -327,8 +329,7 @@ def test_repack_record_layout_places_split_tails_after_the_codes(bits, group_siz
 
 @nax_only
 def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch):
-    # A refined output reads as a marker; renaming keeps the marked kernels apart from the real ones.
-    # Only the first simdgroup's share reads nonzero, so the threadgroup's shares add to the marker exactly.
+    # Only the first simdgroup's share is nonzero, so the shares add to the marker exactly.
     kernel = mx.fast.metal_kernel
     monkeypatch.setattr(repack, "_REFINE_PART", repack._REFINE_PART.replace(
         "return float2(simd_shuffle(hi, 0), simd_shuffle(lo, 0));", "return float2(t < 32 ? 4096.0f : 0.0f, 0.0f);"))
@@ -353,9 +354,7 @@ def test_inline_guard_refines_cancelling_rows_but_not_all_zero_rows(monkeypatch)
 @pytest.mark.parametrize("route", [(4, "contiguous"), (8, "interleave")])
 @pytest.mark.parametrize("rows,columns", [(16, 32), (12, 32), (8, 16)])
 def test_inline_guard_refines_every_cancelled_output_exactly(bits, route, rows, columns):
-    # The second half repeats the weights against the negated input, except for a tiny last input group, so every
-    # output cancels to a distinct small value that reads all of that group's codes. An odd half of 65 groups keeps
-    # mirrored groups on different simdgroups, and 130 groups give every simdgroup a share of the refinement.
+    # Outputs cancel; the odd 65-group half keeps mirrored groups on different simdgroups.
     half, n = 65 * 64, 64
     w = mx.random.normal((n, half), key=mx.random.key(bits)).astype(mx.bfloat16)
     stock = tuple(mx.concatenate([a, a], 1) for a in mx.quantize(w, group_size=64, bits=bits))
@@ -946,6 +945,106 @@ def test_native_checkpoints_restore_stock_layouts(monkeypatch, tmp_path):
     assert type(fresh_head) is nn.QuantizedLinear
     for name, data in zip(repack.STOCK_FIELDS, original, strict=True):
         assert np.array_equal(np.array(fresh_head[name].view(mx.uint8)), data)
+
+
+def _pack_from_another_thread(model):
+    def warm_up():
+        if repack.conversion_lock.acquire(blocking=False):
+            try:
+                inference.pin_fast_verify(model, True)
+            finally:
+                repack.conversion_lock.release()
+
+    mx.eval(model.parameters())
+    with ThreadPoolExecutor(1) as pool:
+        pool.submit(warm_up).result()
+
+
+@nax_only
+def test_a_projection_packed_on_another_thread_serves_this_one(monkeypatch):
+    x = mx.random.normal((1, 512), key=mx.random.key(3)).astype(mx.bfloat16)
+    for _ in range(2):
+        model, head, _ = _setup_compact_head(monkeypatch, via="none")
+        _pack_from_another_thread(model)
+        assert repack.read_record(head) is not None
+        mx.eval(head(x))
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_tile_published_on_another_thread_is_evaluated(dtype):
+    p = nn.QuantizedLinear(512, 64, bias=False, bits=4)
+    p.set_dtype(dtype)
+    tile = repack.record_pack(tuple(p[name] for name in repack.STOCK_FIELDS), 4)
+    mx.eval(tile)
+    with ThreadPoolExecutor(1) as pool:
+        packed = pool.submit(repack.RepackedLinear, tile, dtype, _evaluated=True).result()
+    mx.eval(packed["repacked"])
+
+
+@nax_only
+@pytest.mark.parametrize("warm_up", ["preparing", "starts_late"])
+def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path, warm_up):
+    original = []
+    model, head, _ = _setup_compact_head(monkeypatch, capture=original, via="none")
+    prepared, publish, saver = Event(), Event(), get_ident()
+    lock, install, restore = repack.conversion_lock, repack._install_one, repack.restore_model
+
+    class Lock:
+        def __enter__(self):
+            if get_ident() == saver:
+                publish.set()
+            return lock.__enter__()
+
+        def __exit__(self, *args):
+            return lock.__exit__(*args)
+
+    def paused_install(*args):
+        prepared.set()
+        assert publish.wait(60)
+        return install(*args)
+
+    with ThreadPoolExecutor(1) as pool:
+        if warm_up == "preparing":
+            monkeypatch.setattr(repack, "conversion_lock", Lock())
+            monkeypatch.setattr(repack, "_install_one", paused_install)
+            packing = pool.submit(inference.pin_fast_verify, model, True)
+            assert prepared.wait(60)
+
+        def restore_then_warm_up(target):   # the save takes its references next; packing declines shared arrays
+            restore(target)
+            if warm_up == "preparing":
+                publish.set()
+                assert packing.result(60)
+            else:
+                _pack_from_another_thread(model)
+
+        monkeypatch.setattr(repack, "restore_model", restore_then_warm_up)
+        utils.save_merged_model(model, SimpleNamespace(save_pretrained=lambda path: None), tmp_path)
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert set(saved) == {f"language_model.lm_head.{name}" for name in repack.STOCK_FIELDS}
+    for name, data in zip(repack.STOCK_FIELDS, original, strict=True):
+        assert np.array_equal(np.array(saved[f"language_model.lm_head.{name}"].view(mx.uint8)), data)
+    monkeypatch.setattr(repack, "conversion_lock", lock)
+    _pack_from_another_thread(model)
+    assert (repack.read_record(head) is not None) == (warm_up == "starts_late")
+
+
+@nax_only
+def test_lora_wraps_stock_layouts_beside_a_warm_up(monkeypatch):
+    from mlx_lm.models import llama
+
+    _setup_compact_head(monkeypatch, via="none")
+    model = llama.Model(llama.ModelArgs(
+        model_type="llama", hidden_size=512, num_hidden_layers=1, intermediate_size=512, num_attention_heads=4,
+        rms_norm_eps=1e-5, vocab_size=1024, tie_word_embeddings=False))
+    model.set_dtype(mx.bfloat16)
+    nn.quantize(model, group_size=64, bits=3, class_predicate=lambda _, m: isinstance(m, nn.Linear))
+    head = model.eval().lm_head
+    monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, None, [model], [head]))
+    ready = loader._fix_missing_no_grad
+    monkeypatch.setattr(loader, "_fix_missing_no_grad", lambda m: _pack_from_another_thread(m) or ready(m))
+    loader.FastMLXModel.get_peft_model(model, r=4, target_modules=["q_proj", "lm_head"], use_gradient_checkpointing=False)
+    assert model.lm_head.linear is head and type(head) is nn.QuantizedLinear
 
 
 @pytest.mark.parametrize("bits", [3, 4])

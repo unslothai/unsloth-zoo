@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""GRPO gradient in forward: sum_i w_i*l(logp_i) + e_i*H_i; no logits recompute (trainable head 4 to
-3 GEMMs; frozen, entropy grad 3 to 2); GSPO/VESPO/off-policy/top-entropy keep log-prob op."""
+"""GRPO loss whose gradient is computed in the forward, without recomputing logits."""
 
 import math
 import os
@@ -36,15 +22,22 @@ _KIND = {"grpo": 0, "bnpo": 0, "dr_grpo": 0, "dapo": 0, "luspo": 0, "cispo": 1, 
 
 
 def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, sapo_pos, sapo_neg, bias_kl):
-    """Per-token loss l and dl/dlogp, as TRL builds them (gradients follow torch.clamp / torch.minimum backward).
-    old None is on-policy: exp(lp - lp.detach()), a ratio of 1 whose derivative is 1."""
-    r = torch.exp(lp - (old if old is not None else lp.detach()))
+    """Per-token loss l and dl/dlogp as TRL builds them; old None is on-policy (ratio 1, derivative 1)."""
+    log_r = lp - (old if old is not None else lp.detach())
+    # Same clamp as grpo_compute_loss; the hand-written dr must vanish beyond it.
+    if old is not None and log_r.dtype == torch.float32:
+        limit = 88.72283172607422
+        overflow = log_r > limit
+        r = torch.exp(torch.where(overflow, limit, log_r))
+        dr = torch.where(overflow, 0.0, r)
+    else:
+        r = dr = torch.exp(log_r)
     if kind == 0:
-        r1, d1 = r, r
+        r1, d1 = r, dr
         if delta < math.inf:  # None (no upper clip) arrives as inf
-            r1, d1 = torch.clamp(r, max = delta), r * (r <= delta)
+            r1, d1 = torch.clamp(r, max = delta), dr * (r <= delta)
         lo, hi = 1.0 - eps_low, 1.0 + eps_high
-        r2, d2 = torch.clamp(r, lo, hi), r * ((r >= lo) & (r <= hi))
+        r2, d2 = torch.clamp(r, lo, hi), dr * ((r >= lo) & (r <= hi))
         t1, t2 = r1 * adv, r2 * adv
         # torch.minimum: ties send half the gradient to each side.
         s1 = (t1 < t2).to(lp.dtype) + 0.5 * (t1 == t2).to(lp.dtype)
@@ -58,19 +51,18 @@ def _token_terms(lp, adv, old, ref, isr, kind, eps_low, eps_high, delta, beta, s
         tau = torch.where(adv > 0, torch.full_like(adv, sapo_pos), torch.full_like(adv, sapo_neg))
         s = torch.sigmoid(tau * (r - 1.0))
         loss = -s * 4.0 / tau * adv
-        grad = -4.0 * adv * s * (1.0 - s) * r
+        grad = -4.0 * adv * s * (1.0 - s) * dr
     if isr is not None:
         loss, grad = loss * isr, grad * isr
     if beta != 0.0:
-        # Unsloth's k3 (grpo_compute_loss): log ratio clamped to [-20, 20] for expm1, the term to [-10, 10] after the
-        # bias correction; a clamped side passes no gradient, as torch.clamp's backward.
+        # Clamps match grpo_compute_loss's k3; a clamped side passes no gradient, as in torch.clamp's backward.
         d = ref - lp
         live = (d >= -20.0) & (d <= 20.0)
         d = torch.clamp(d, -20.0, 20.0)
         kl = torch.expm1(d) - d
         dkl = torch.where(live, -torch.expm1(d), torch.zeros_like(d))
         if bias_kl:
-            kl, dkl = kl * r, dkl * r + kl * r
+            kl, dkl = kl * r, dkl * r + kl * dr
         dkl = torch.where((kl >= -10.0) & (kl <= 10.0), dkl, torch.zeros_like(dkl))
         kl = torch.clamp(kl, -10.0, 10.0)
         loss, grad = loss + beta * kl, grad + beta * dkl
@@ -114,8 +106,6 @@ def grpo_loss_token_weights(mask, loss_kwargs):
 def grpo_token_weights(mask, loss_type, *, num_items_in_batch = None, max_completion_length = None,
                        gradient_accumulation_steps = 1, steps_per_generation = None, num_processes = 1,
                        entropy_coef = 0.0, training = True):
-    """(w, e): per-token weights of the policy loss and the entropy term for a [B, T] completion mask (TRL 1.15;
-    steps_per_generation defaults to gradient_accumulation_steps as in GRPOConfig)."""
     if steps_per_generation is None:
         steps_per_generation = gradient_accumulation_steps
     kw = dict(loss_type = loss_type, num_items_in_batch = num_items_in_batch, num_processes = num_processes,
@@ -293,11 +283,7 @@ def fused_linear_grpo_loss(
     token_weights = None, entropy_weights = None,
     return_entropy = True,
 ):
-    """TRL GRPO loss on hidden [B, T, H]; logps/entropy are metrics, the loss carries the gradient;
-    UNSLOTH_FUSED_LINEAR_GRPO_FWD_GRAD=0 builds it from fused_linear_logprobs plus torch.
-    return_entropy=False with no entropy term (entropy_coef 0, entropy_weights None) and temperature 1 skips the
-    entropy work and returns None for it; loss, logps and gradients are unchanged. Other temperatures keep it: the
-    entropy-free kernel contracts x * inv_t into an FMA differently, moving logps by 1 ulp."""
+    """TRL GRPO loss on hidden [B, T, H]; the loss carries the gradient, logps and entropy are metrics."""
     if loss_type not in _KIND:
         raise ValueError(f"Unsloth: GRPO loss type {loss_type} has no forward gradient.")
     device = weight.device

@@ -1,31 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Upstream flash-linear-attention fixes ported to the vendored 0.5.1 snapshot (CPU):
-
-* tensor_cache keys on each tensor's mutation version and skips inference tensors (fla 39e6195): an in-place
-  edit of cu_seqlens used to return the stale chunk metadata;
-* reverse chunk cumsum loads in reversed order and runs the forward cumsum (fla 6d9a924) instead of
-  sum - cumsum + s, which cancelled next to a large value (the GDN / KDA gate backward);
-* solve_tril indexes with int64 like upstream (int32 wraps at T = 524288 with H = 64), keeping the TMA
-  descriptor coordinates int32 (Triton rejects int64 tensor descriptor offsets);
-* causal_conv1d final-state gradients (fla c89ae76 / #1992 and the upstream kernels it builds on): dht[..., 0]
-  reaches dx, short sequences pass dht through to dh0, and the states kernel uses int64 offsets.
-
-The kernels run under TRITON_INTERPRET=1 in a child process, with the vendored package importable as `fla`."""
+"""Upstream flash-linear-attention fixes ported to the vendored 0.5.1 snapshot."""
 
 import json
 import os
@@ -34,6 +10,7 @@ import re
 import subprocess
 import sys
 import textwrap
+from importlib.machinery import PathFinder
 
 import pytest
 
@@ -57,7 +34,8 @@ _PRELUDE = textwrap.dedent(
 
 
 def _child(body):
-    pytest.importorskip("triton")
+    if PathFinder.find_spec("triton") is None:
+        pytest.skip("The child needs an installed Triton, not the MLX stub")
     env = {k: v for k, v in os.environ.items() if k != "FLA_DISABLE_TENSOR_CACHE"}
     env["CUDA_VISIBLE_DEVICES"] = ""
     out = subprocess.run(
@@ -94,6 +72,57 @@ def test_tensor_cache_sees_in_place_edits_and_skips_inference_tensors():
     assert res["first"] == res["again"] == [0, 64, 128]
     assert res["edited"] == [0, 32, 128], res
     assert res["calls"] == 4, res
+
+
+def test_chunk_o_fp16_score_range():
+    errors = _child(
+        """
+        from fla.ops.common import chunk_o as C
+
+        for kernel in (C.chunk_fwd_kernel_o, C.chunk_bwd_kernel_dqkwg):
+            kernel.fn.configs = kernel.fn.configs[-1:]
+        h = torch.full((1, 1, 1, 64, 64), 1 / 64, dtype=torch.float16)
+        errors = {}
+        for x, scale in ((32, 0.125), (24, 2.0)):
+            big = torch.full((1, 3, 1, 64), x, dtype=torch.float16)
+            small = torch.full_like(big, 0.125)
+            o = C.chunk_fwd_o(big, big, small, h, scale=scale)
+            dq, dk, _, _ = C.chunk_bwd_dqkwg(small, small, big, big, h, h, scale=scale)
+            local = torch.arange(1, 4) * (64 * x * x * scale * 0.125)
+            for name, got, ref in (("o", o, local + x * scale), ("dq", dq, local + x * scale),
+                                   ("dk", dk, local.flip(0) + x)):
+                errors[f"{name}/{scale}"] = (got[0, :, 0] - ref.half()[:, None]).abs().max().item()
+        print("RESULT", json.dumps(errors))
+        """
+    )
+    assert all(error == 0 for error in errors.values()), errors
+
+
+def test_chunk_o_turing_autotune_scope():
+    counts = _child(
+        """
+        from fla.ops.common import chunk_o as C
+
+        C.IS_NVIDIA = C.TRITON_ABOVE_3_8_0 = True
+        torch.cuda.get_device_capability = lambda device: (7, 5) if device == 1 else (8, 0)
+        os.environ["UNSLOTH_FLA_AUTOTUNE_PRUNE"] = "1"
+        os.environ["UNSLOTH_FLA_FULL_AUTOTUNE"] = "0"
+        k = types.SimpleNamespace(dtype=torch.float16, is_cuda=True, device=1, element_size=lambda: 2)
+        args = dict(k=k, q=k, v=k, do=k, h=k, dh=k, g=None, g_gamma=None, dw=None,
+                    K=64, V=64, BT=64, BK=64, BV=32)
+        configs = C.chunk_bwd_kernel_dqkwg.fn.configs
+        def count(**kw):
+            return len(C._prune_bwd_dqkwg_configs(configs, args, **kw))
+        counts = [count(), count(g=k), count(BK=32)]
+        k.device = 0
+        counts.append(count())
+        k.device = 1
+        os.environ["UNSLOTH_FLA_FULL_AUTOTUNE"] = "1"
+        counts.append(count())
+        print("RESULT", json.dumps(counts))
+        """
+    )
+    assert counts[0] == 1 and min(counts[1:]) > 1, counts
 
 
 def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
@@ -161,15 +190,15 @@ def test_reverse_cumsum_has_no_cancellation_next_to_a_spike():
         print("RESULT", json.dumps(out))
         """
     )
-    assert res["local"] < 1e-5 and res["global"] < 1e-5, res   # main: about 58x relative error
+    assert res["local"] < 1e-5 and res["global"] < 1e-5, res
     assert res["forward"] < 1e-5, res
-    assert res["gate"] < 1e-3, res                              # main: about 55x
+    assert res["gate"] < 1e-3, res
     assert res["partial"] < 1e-5, res
     assert res["gate_partial"] < 1e-5, res
 
 
 def test_causal_conv1d_final_state_gradients_match_torch():
-    # fla.modules.conv imports einops, an optional dependency (not installed on Apple Silicon or in lean CI images).
+    # fla.modules.conv imports einops, an optional dependency.
     pytest.importorskip("einops")
     res = _child(
         """
@@ -211,7 +240,7 @@ def test_causal_conv1d_final_state_gradients_match_torch():
     )
     for name, errs in res.items():
         for key, err in errs.items():
-            assert err < 1e-5, (name, key, res)   # main: dx 1.0 (long), dx 2.9 / dh0 1.7 (short)
+            assert err < 1e-5, (name, key, res)
 
 
 def test_causal_conv1d_states_kernel_offsets_are_int64():
@@ -230,8 +259,7 @@ def test_solve_tril_indexes_in_int64():
 
 
 def test_solve_tril_tma_branches_compile_for_sm90():
-    # FLA_USE_TMA=1 on sm90+ takes the tensor descriptor branches, whose load / store coordinates must be
-    # int32 even though i_t is int64. Compile (no launch) every kernel for sm90 with and without TMA.
+    # sm90+ TMA descriptor coordinates must be int32 even though i_t is int64.
     triton = pytest.importorskip("triton")
     try:
         from triton.backends.compiler import GPUTarget
@@ -273,4 +301,4 @@ def test_solve_tril_tma_branches_compile_for_sm90():
         print("RESULT", json.dumps(errors))
         """
     )
-    assert res == {}, res   # main: every tma=True variant fails "Block pointers only support 32 bit offsets"
+    assert res == {}, res

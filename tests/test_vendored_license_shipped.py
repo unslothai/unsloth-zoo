@@ -1,5 +1,4 @@
-"""Vendored MIT license and notice must ship in the wheel: unsloth_zoo/_vendored/_licenses.py mirrors the plain files as
-importable strings, byte-identical, with no package-data entry."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import importlib.util
 import os
 
@@ -7,12 +6,11 @@ _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _VENDORED = os.path.join(_REPO_ROOT, "unsloth_zoo", "_vendored")
 
 
-# The wheel ships _licenses.py, so its embedded copy must follow every edit of the vendored file.
 _SYNC = "unsloth_zoo/_vendored/_licenses.py {} is out of sync with unsloth_zoo/_vendored/{}: copy the file's text into it"
 
 
 def _load_licenses_module():
-    # Load by path to avoid importing unsloth_zoo; packages.find ships all _vendored .py files.
+    # Load by path to avoid importing unsloth_zoo.
     path = os.path.join(_VENDORED, "_licenses.py")
     spec = importlib.util.spec_from_file_location("unsloth_zoo_vendored_licenses", path)
     mod = importlib.util.module_from_spec(spec)
@@ -29,7 +27,6 @@ def test_embedded_license_is_mit_and_present():
     lic = _load_licenses_module()
     assert "MIT License" in lic.FLA_LICENSE
     assert "Songlin Yang, Yu Zhang, Zhiyuan Li" in lic.FLA_LICENSE
-    # The redistribution clause itself must be present, not just a copyright line.
     assert "shall be included in all" in lic.FLA_LICENSE
 
 

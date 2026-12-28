@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Lightweight FastLanguageModel for Apple Silicon / MLX.
 
@@ -33,6 +20,7 @@ import math
 import os
 import traceback
 import re
+import reprlib
 import shutil
 import sys
 import tempfile
@@ -41,25 +29,24 @@ import tokenize
 import types
 import warnings
 import weakref
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
-from functools import wraps
+from functools import lru_cache, wraps
 from pathlib import Path
 
 from .compile import (
-    explain_compile_support,
-    get_compile_qualification,
-    get_compile_trait_report,
-    get_backend_compile_qualifications,
     install_mlx_compile_patches,
     normalize_mlx_patch_mode,
-    trace_compile_application,
 )
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
+from .repack import holds_layouts, restore_model
+from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
+patch_pillow_gray16()
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -120,14 +107,29 @@ def _is_force_float32_arch(model_type: str) -> bool:
     return False
 
 
+_ROUTER_BIAS = re.compile(r"score_correction_bias|expert_bias|router_bias|balancing_biases|\.gate\.bias(_vl)?$")
+
+
+def _cast_dtype(model, target_dtype):
+    """Returns a (name, value) -> dtype rule. Router biases get float32: 16 bits make most of GLM-4.5V's 128 equal."""
+    import mlx.core as mx
+    casts = getattr(model, "cast_predicate", lambda _: True)
+
+    def cast_dtype(name, value):
+        if not mx.issubdtype(value.dtype, mx.floating):
+            return value.dtype
+        if _ROUTER_BIAS.search(name):
+            return mx.float32
+        return target_dtype if casts(name) else value.dtype
+
+    return cast_dtype
+
+
 def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype: bool = False) -> None:
-    """Casts float params to target_dtype, keeping quantized ints and honoring the optional path-based cast_predicate;
-    warns on bf16 to fp16 for FORCE_FLOAT32 archs (Gemma3, gpt_oss, Qwen3.5), as fp16's narrower range gives NaN/Infs
-    in training. default_dtype marks a target picked for dtype=None: a mostly float32 checkpoint cast down is reported
-    (a few float32 tensors in a 16-bit checkpoint are not)."""
+    """Warns on bf16 to fp16 for FORCE_FLOAT32 archs: fp16's narrower range gives NaN/Infs in training."""
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_map_with_path
-    cast_pred = getattr(model, "cast_predicate", lambda _: True)
+    cast_dtype = _cast_dtype(model, target_dtype)
 
     needs_cast = False
     has_bf16 = False
@@ -137,7 +139,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
             continue
         if default_dtype:
             float_elements += v.size
-        if cast_pred(k) and v.dtype != target_dtype:
+        if v.dtype != cast_dtype(k, v):
             needs_cast = True
             if v.dtype == mx.bfloat16:
                 has_bf16 = True
@@ -163,8 +165,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
         )
 
     model.update(tree_map_with_path(
-        lambda k, v: v.astype(target_dtype)
-        if cast_pred(k) and mx.issubdtype(v.dtype, mx.floating) else v,
+        lambda k, v: v if v.dtype == cast_dtype(k, v) else v.astype(cast_dtype(k, v)),
         model.parameters(),
     ))
     _eval_in_chunks(_resident_parameters(model))
@@ -200,8 +201,7 @@ def _cap_cache_while_alive(model) -> None:
 
 
 def _settle_offload(offload, conflict, message):
-    """Refuse an offload set to a fraction that ``conflict`` rules out; ``auto`` or a caller's
-    planner turns off."""
+    """Refuse an explicit offload fraction that conflict rules out; auto or a planner turns off."""
     if not conflict:
         return offload
     if not callable(offload) and any(value not in (None, "auto") for value in offload.values()):
@@ -210,8 +210,6 @@ def _settle_offload(offload, conflict, message):
 
 
 def _auto_offload(model, model_dir, offload, max_seq_length, target_dtype):
-    """Resolves auto parts to the least offload fitting weights and max_seq_length context within the GPU's
-    recommended working set, warning for each part turned on."""
     import mlx.core as mx
     from .offload import PREFILL_STEPS, context_bytes, offload_inventory, offloadable, plan_offload, prefill_step_limit
 
@@ -223,7 +221,7 @@ def _auto_offload(model, model_dir, offload, max_seq_length, target_dtype):
         return {key: None if value == "auto" else value for key, value in offload.items()}
     # The checkpoint's size, and what this model's offload can actually take from it.
     inventory = {**offload_inventory(model_dir, dtype_bytes), **offloadable(model, model_dir, cast_dtype=target_dtype)}
-    budget = mx.device_info()["max_recommended_working_set_size"]
+    budget = mx.device_info(mx.gpu)["max_recommended_working_set_size"]
     plan = plan_offload(
         budget=budget,
         resident=inventory["total_bytes"] - inventory["ple_bytes"] - inventory["expert_bytes"],
@@ -510,15 +508,13 @@ def _unfreeze_dora_magnitudes(model):
 
 
 def _is_lora_wrapper(module):
-    """An adapter wrapper by class name (LoRALinear, DoRALinear, FusedLoRALinear, ...): some base architectures carry
-    lora_a / lora_b layers of their own."""
+    """Matched by class name: some base architectures carry lora_a / lora_b layers of their own."""
     name = type(module).__name__
     return "LoRA" in name or "DoRA" in name
 
 
 def _raise_on_kept_adapter_mismatch(modules, lora_config):
-    """A second get_peft_model keeps the adapters it finds, so a different rank, scale or adapter type would be
-    silently ignored; refuse it like the PEFT path does."""
+    """get_peft_model keeps existing adapters, so a different request would be silently ignored."""
     import mlx.core as mx
     from .utils import _coerce_mlx_lora_scale, _infer_mlx_lora_rank
 
@@ -545,8 +541,7 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
         return ((rank is None or rank == requested[0])
                 and (scale is None or math.isclose(scale, wanted, rel_tol=1e-5)))
 
-    # An imported adapter with rank_pattern / alpha_pattern keeps several (r, scale) pairs, and none need equal the
-    # top-level pair the request names, so only a single-pair adapter is checked for rank and scale.
+    # Adapters with rank_pattern / alpha_pattern keep several (r, scale) pairs; none need equal the request.
     mixed = len({(rank, scale) for rank, scale, _dora, _dropout, _wanted in kept}) > 1
     if any(
         (not mixed and not same_rank_scale(rank, scale, wanted))
@@ -568,8 +563,7 @@ def _raise_on_kept_adapter_mismatch(modules, lora_config):
 
 def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=None, layer_keys=None,
                                 selected_ids=None):
-    """(missing, matched): layer-local paths a fresh wrap would adapt that carry no kept adapter, and how many paths
-    the request selects at all, matched like _resolve_lora_keys (or by each layer's default role paths)."""
+    """Returns (paths a fresh wrap would adapt that carry no kept adapter, count of paths selected)."""
     roots = list(_mlx_language_layers(model))
     if layer_keys is not None and len(layer_keys) != len(roots):
         layer_keys = None
@@ -622,8 +616,7 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
 
 
 def _read_without_kept_wrappers(module, read):
-    """Call ``read(view)`` with every kept wrapper under ``module`` swapped for its base: roles are read from layer names
-    and siblings, and a wrapper hides its projection behind `linear` / `conv`, so a fresh call's view is the bare one."""
+    """Roles are read from layer names and siblings, which a kept wrapper hides."""
     def base_of(child):
         if not _is_lora_wrapper(child):
             return None
@@ -733,9 +726,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
     limit = max(int(num_layers), 0)
     offset = max(len(layers) - limit, 0)
 
-    # One adapter per physical layer: a recurrent stack repeats a layer object at several indices, and adapting it per
-    # entry hands a LoRALinear back to _mlx_lora_from_base, which refuses it; targets of all entries are unioned, so a
-    # layer under two different layer_keys gets both.
+    # A recurrent stack repeats a layer object, and _mlx_lora_from_base refuses a second wrap.
     order, wanted_by_layer = [], {}
     for index, layer in enumerate(layers[offset:], start=offset):
         wanted = (set(layer_keys[index]) | shared) if layer_keys else keys
@@ -745,8 +736,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
         wanted_by_layer[id(layer)] |= wanted
 
     if config.get("use_dora"):
-        # Preflight so a late refusal leaves no layer converted; only the TYPE refusal is all-or-nothing; uses the same
-        # per-layer predicates as conversion, not the `keys` union.
+        # Preflight so that a type refusal leaves no layer converted.
         for layer in order:
             for name, module in layer.named_modules():
                 if name in wanted_by_layer[id(layer)]:
@@ -768,6 +758,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
         validate_mlx_qat_targets(
             [pair for _, modules in [*selected, (root, root_modules)] for pair in modules],
             config["qat_scheme"],
+            config.get("qat_towers", ()),
         )
     if dry_run:
         return sum(len(modules) for _, modules in selected) + len(root_modules)
@@ -788,8 +779,7 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
             layer.update_modules(tree_unflatten(replacements))
             attached += len(replacements)
 
-    # Root-module pass: a head named in `keys` sits beside the layers so the layer walk never reaches it; use `shared`,
-    # not `keys`, since a layer-local `ff_proj` can name a root module too.
+    # Use shared, not keys: a layer-local ff_proj can name a root module too.
     root_replacements = [
         (name, _mlx_lora_from_base(module, config, specs=type_specs, path=name))
         for name, module in root_modules
@@ -953,22 +943,41 @@ def _hf_config_default(model_type, key):
         return None
 
 
-# Transformers re-saves drop keys mlx-lm needs (unsloth issue 8126): v5 moves rope_theta into rope_parameters,
-# to_diff_dict drops class defaults, lfm2's block_ff_dim is intermediate_size; backfills match what transformers itself
-# loads, anything else keeps the incomplete-config error.
+# Transformers re-saves drop keys mlx-lm needs (unsloth issue 8126).
 _MLX_LM_CONFIG_BACKFILLS = {
-    "rope_theta": lambda config: (
-        config["rope_parameters"].get("rope_theta")
-        if isinstance(config.get("rope_parameters"), dict) else None
-    ),
     "block_ff_dim": lambda config: config.get("intermediate_size"),
     "tie_word_embeddings": lambda config: _hf_config_default(config.get("model_type"), "tie_word_embeddings"),
 }
 
 
+def _rope_backfills(config, parameters):
+    """The RoPE keys transformers 5 folds into rope_parameters. Most model classes default them, so a missing one raises nothing."""
+    rope = config.get("rope_parameters")
+    if not isinstance(rope, dict):
+        return {}
+    if "rope_parameters" in parameters:
+        # Such a class reads it, yet mlx-vlm's mistral3 leaves rope_theta unset.
+        if getattr(parameters.get("rope_theta"), "default", 0) not in (None, inspect.Parameter.empty):
+            return {}
+        parameters = {"rope_theta": parameters["rope_theta"]}
+    local = rope.get("sliding_attention") or {}
+    rope = rope.get("full_attention") or rope  # Gemma 3: one dict per layer type
+    values = {key: rope.get(key) for key in ("rope_theta", "partial_rotary_factor", "original_max_position_embeddings")}
+    values["rope_local_base_freq"] = local.get("rope_theta")
+    values["rope_global_base_freq"] = values["rotary_emb_base"] = rope.get("rope_theta")  # mlx-vlm's gemma3, GPT-NeoX
+    values["rotary_pct"] = rope.get("partial_rotary_factor")
+    rope_type = rope.get("rope_type", "default")
+    required = getattr(parameters.get("rope_scaling"), "default", None) is inspect.Parameter.empty
+    # Plain dynamic only scales past max_position_embeddings, and mlx-lm 0.31 refuses it; Hunyuan's alpha always applies.
+    if required or "mrope_section" in rope or rope_type != "default" and (rope_type != "dynamic" or rope.get("alpha")):
+        # mlx-lm's phi3 reads the older `type`.
+        values["rope_scaling"] = {**{k: v for k, v in rope.items() if k != "rope_theta"}, "type": rope_type}
+    return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = {}
+    filled = _rope_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -976,26 +985,61 @@ def _mlx_lm_backfills(config, args_class):
         value = derive(config)
         if value is not None:
             filled[key] = value
+    if isinstance(config.get("text_config"), dict):
+        module = sys.modules.get(args_class.__module__)
+        inner = getattr(module, "TextArgs", None) or getattr(module, "TextConfig", None)
+        if inner is None:  # another mlx-lm model: mistral3 picks it by model_type, qwen3_vl always builds qwen3
+            model = _get_mlx_lm_model_class(config["text_config"].get("model_type"))
+            inner = getattr(sys.modules.get(getattr(model, "__module__", None)), "ModelArgs", None)
+            inner = inner or next((m.ModelArgs for m in vars(module).values() if inspect.ismodule(m) and hasattr(m, "ModelArgs")), None)
+        filled.update(_text_config_backfill(config["text_config"], inner))
     return filled
 
 
+def _text_config_backfill(text_config, args_class):
+    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    return {"text_config": {**text_config, **filled}} if filled else {}
+
+
+def _mlx_vlm_rope_backfill(model_name, config):
+    """config plus the RoPE keys its mlx-vlm classes do not read from rope_parameters."""
+    model = _resolve_mlx_vlm_model_class(config.get("model_type"))
+    package = sys.modules.get(getattr(model, "__module__", "").rpartition(".")[0])
+    if isinstance(config.get("text_config"), dict):
+        filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
+    else:
+        args_class = getattr(package, "ModelConfig", None)
+        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+    return _with_backfills(model_name, config, config, filled)
+
+
+def _with_backfills(model_name, config, target, filled):
+    if not filled:
+        return target
+    text = config.get("text_config") or {}
+    listed = {k: v for k, v in filled.get("text_config", {}).items() if v is not None and text.get(k) is None}
+    listed.update((k, v) for k, v in filled.items() if k != "text_config")
+    listed = ", ".join(f"{key}={reprlib.repr(value)}" for key, value in listed.items())
+    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
+    return {**target, **filled}
+
+
 def _mlx_lm_config_backfill(model_name, model_path, model_config):
-    """model_config plus the required mlx-lm ModelArgs fields config.json lacks but implies."""
+    """model_config plus the mlx-lm ModelArgs fields config.json lacks but implies."""
     try:
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
             config = {**json.load(file), **model_config}
+        if grid := _missing_global_quantization(config):
+            config.update(grid)
+            model_config = {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
         _, args_class = _get_classes(config=config)
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
-    if not filled:
-        return model_config
-    listed = ", ".join(f"{key}={value!r}" for key, value in filled.items())
-    print(f"Unsloth: {model_name}'s config.json is missing {listed}; filled in as transformers reads it.")
-    return {**model_config, **filled}
+    return _with_backfills(model_name, config, model_config, filled)
 
 
 def _raise_if_qk_norm_version_gap(model_type, message, error):
@@ -1004,8 +1048,7 @@ def _raise_if_qk_norm_version_gap(model_type, message, error):
         return
     if not any(marker in message for marker in ("k_norm", "q_norm")):
         return
-    # gemma4/gemma3n KV-sharing tails ship dead k_proj/v_proj/k_norm (never q_norm), so strict=False is safe there
-    # (mlx-lm issue 1242); a q_norm/k_norm gap without paired projections raises.
+    # gemma4/gemma3n KV-sharing tails ship dead k_proj/v_proj/k_norm, never q_norm (mlx-lm issue 1242).
     kv_sharing_dead_tail = (
         "self_attn.k_proj" in message
         and "self_attn.v_proj" in message
@@ -1038,8 +1081,7 @@ _GLM5_NEXT_FUSED = {"gate_up_proj": "gate_proj", "qkv_proj": "q_proj", "fbg_a_pr
 
 
 def _patch_glm5_next_quantization_aliases(model_type):
-    """mlx-vlm fuses glm5_next projections (_GLM5_NEXT_FUSED) without aliasing per-module quantization, so mixed-bit
-    checkpoints (GLM-5.3-Flash-4bit's 6-bit shared experts) build at default bits and fail to load."""
+    """mlx-vlm fuses glm5_next projections without aliasing per-module quantization, so mixed-bit checkpoints fail."""
     if model_type != "glm5_next":
         return
     try:
@@ -1132,9 +1174,7 @@ def _split_rows(out, prefix, tensors, sizes, names):
 
 
 def _omlx_inkling2_weights(weights, model):
-    """omlx's Inkling 2 runtime layout back to source names (inverse of omlx ``patches/inkling2/loader.py``). Routed
-    experts, the quantized embedding and head, and loop message queries take mlx-vlm's final names: its source path
-    renames only unpacked weights."""
+    """Inverse of omlx patches/inkling2/loader.py; mlx-vlm's source path renames only unpacked weights."""
     if not any(key.startswith("model.layers.") for key in weights):
         return weights
     import mlx.core as mx
@@ -1384,8 +1424,6 @@ _OMLX_LAYOUTS = {
 
 
 def _ensure_omlx_layout(model_type):
-    """Wrap mlx-vlm's sanitize for ``model_type`` to read omlx's oQ quants. Their ``language_model.mtp.`` tensors
-    (MTP heads, DSpark stages) stay out of the target."""
     if model_type not in _OMLX_LAYOUTS:
         return
     # GLM-5.3 oQ quants key their fused layers' bits by module path; loads outside FastMLXModel need the aliases too.
@@ -1426,9 +1464,7 @@ def _packed_quantization(path, module, weights):
 
 
 def _ensure_vlm_checkpoint_quantization():
-    """mlx-vlm quantizes every layer its config does not name with the config's default, and takes an NVFP4
-    ``weight_scale_2`` only on linears. Name each layer packed otherwise (mixed mxfp8/nvfp4 checkpoints) and
-    give scaled embeddings (ModelOpt NVFP4 exports) a module of their own."""
+    """mlx-vlm gives unnamed layers the default quantization and takes weight_scale_2 only on linears."""
     try:
         vlm_utils = importlib.import_module("mlx_vlm.utils")
     except Exception:
@@ -1437,8 +1473,7 @@ def _ensure_vlm_checkpoint_quantization():
     import mlx.nn as nn
 
     class ScaledQuantizedEmbedding(nn.Module):
-        """As mlx-vlm's ``ScaledQuantizedLinear``. Not a ``QuantizedEmbedding``, so paths that read the packed
-        weight directly cannot drop the scale."""
+        """Not a QuantizedEmbedding, so paths that read the packed weight directly cannot drop the scale."""
 
         def __init__(self, embedding, weight_scale_2):
             super().__init__()
@@ -1518,8 +1553,7 @@ def _with_packed_quantization(model, config):
 
 
 def _patch_deepseek_ocr_transformers_import_compat(model_type):
-    """Newer Transformers removed the Llama flash-attention symbol that DeepSeek-OCR's config import still reads; the
-    MLX path never instantiates it, so an eager-attention alias is provided for import only."""
+    """DeepSeek-OCR's config import reads symbols newer Transformers removed; the alias is for import only."""
     if model_type not in {"deepseekocr", "deepseekocr_2", "deepseek_vl_v2"}:
         return
     try:
@@ -1544,8 +1578,7 @@ def _patch_deepseek_ocr_transformers_import_compat(model_type):
 
 
 def _patch_torch_free_image_processor_lookup():
-    """Transformers 5.x (< 5.14) tags the Idefics2/3 and SmolVLM PIL image processors as needing torch, so torch-free
-    installs get a placeholder; resolve it from the module that defines the class."""
+    """Transformers 5.x before 5.14 tags the Idefics2/3 and SmolVLM PIL image processors as needing torch."""
     try:
         # Not `from transformers.models.auto import ...`: before anything imports it, that yields a torch-free placeholder.
         image_processing_auto = importlib.import_module("transformers.models.auto.image_processing_auto")
@@ -1664,6 +1697,8 @@ def _normalize_tokenizer_config_extra_special_tokens(
 
 
 def _mlx_vlm_config_override_data(config_data):
+    if grid := _missing_global_quantization(config_data):
+        config_data = {**config_data, **grid}
     quantization = _omlx_deepseek_v41_quantization(config_data)
     if quantization is not None:
         return {**config_data, "quantization": quantization}
@@ -1675,12 +1710,11 @@ def _mlx_vlm_config_override_data(config_data):
         corrected_model_type is None
         or config_data.get("model_type") == corrected_model_type
     ):
-        return None
+        return config_data if grid else None
 
     patched_config = dict(config_data)
     patched_config["model_type"] = corrected_model_type
-    # mlx-vlm supplies the model/processor locally; keeping the Torch remote-code auto_map would make AutoProcessor
-    # import incompatible DeepSeek OCR Torch modules during MLX loads.
+    # Keeping auto_map would make AutoProcessor import incompatible DeepSeek OCR Torch modules.
     patched_config.pop("auto_map", None)
     print(
         "Unsloth: Routing DeepSeek OCR checkpoint through "
@@ -2029,9 +2063,7 @@ def _scoped_mlx_model_file_trust(from_pretrained):
 
 
 def _tokenizer_class_for_model_type(model_path):
-    """gpt2-style repos lack tokenizer_class and special_tokens_map.json, so bos/eos/unk live only in the tokenizer
-    class __init__ defaults and a bare backend drops them; model_type is read as plain JSON, so no config validator
-    runs."""
+    """gpt2-style repos keep bos/eos/unk only in the tokenizer class defaults, which a bare backend drops."""
     from transformers.models.auto.tokenization_auto import (
         TOKENIZER_MAPPING_NAMES, tokenizer_class_from_name,
     )
@@ -2060,8 +2092,7 @@ _MISTRAL_TEKKEN_SPLIT_PATTERN = (
 
 
 def _has_wrong_mistral_split(model_path):
-    """Exact match: transformers' version check also flags SentencePiece Mistral repos,
-    and its own ``fix_mistral_regex`` repair raises on 5.5."""
+    """Transformers' check also flags SentencePiece repos, and its fix_mistral_regex raises on 5.5."""
     model_type = _read_json_file(os.path.join(str(model_path), "config.json")).get("model_type")
     if model_type not in ("mistral", "mistral3", "voxtral", "ministral", "pixtral"):
         return False
@@ -2072,13 +2103,7 @@ def _has_wrong_mistral_split(model_path):
 
 
 def _load_mlx_tokenizer(model_path, *args, _auto_loader=None, **kwargs):
-    """Load a tokenizer without letting AutoTokenizer resolve the model config.
-
-    transformers 5.x resolves the model config before tokenization and only
-    catches ValueError/OSError from it, so published configs that raise
-    AttributeError or KeyError (Phi-4 multimodal, Nemotron NAS/H, DeepSeek
-    V3.2, MiniCPM3) take an otherwise loadable tokenizer down with them.
-    """
+    """AutoTokenizer in transformers 5.x fails on configs that raise AttributeError or KeyError."""
     import transformers
     from packaging.version import Version
     from transformers import AutoTokenizer, PretrainedConfig, PreTrainedTokenizerFast
@@ -2088,8 +2113,7 @@ def _load_mlx_tokenizer(model_path, *args, _auto_loader=None, **kwargs):
     )
 
     auto_loader = _auto_loader or AutoTokenizer.from_pretrained
-    # Default trust_remote_code to False, not None; a missing value makes transformers prompt on stdin, and the blank
-    # config below forces has_local_code False, so remote-code repos block.
+    # A missing trust_remote_code makes transformers prompt on stdin.
     kwargs.setdefault("trust_remote_code", False)
     metadata = get_tokenizer_config(model_path, **kwargs)
     class_name = metadata.get("tokenizer_class")
@@ -2106,8 +2130,7 @@ def _load_mlx_tokenizer(model_path, *args, _auto_loader=None, **kwargs):
         if model_type_class.__name__ in (
             "TokenizersBackend", "PreTrainedTokenizerFast", "PythonBackend", "MistralCommonBackend",
         ):
-            # As AutoTokenizer 5.x. Tekken repos declare LlamaTokenizerFast, which rebuilds
-            # a SentencePiece decoder over their ByteLevel tokenizer.json.
+            # Tekken repos declare LlamaTokenizerFast, which rebuilds a SentencePiece decoder over ByteLevel.
             tokenizer_class = transformers.TokenizersBackend
         elif (
             Version(transformers.__version__) < Version("5.7.0")
@@ -2378,8 +2401,7 @@ def _load_mlx_lm_distributed(
     tensor_group=None,
     hf_token=None,
 ):
-    """Follows mlx-lm's sharded_load order: pipeline placement must precede loading local shards, since post-load
-    sharding defeats pipeline parallelism's memory savings."""
+    """Place before loading shards: later sharding defeats pipeline parallelism's memory savings."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
     from mlx_lm.utils import load_model, load_tokenizer
@@ -2568,8 +2590,6 @@ def _load_mlx_vlm_with_extra_weight_filter(
     vlm_kwargs,
     hf_token=None,
 ):
-    """Loads VLMs, filtering extra checkpoint tensors on retry; load() lacks strict=False, so the retry uses a temporary
-    load_weights shim for registered mismatch signatures and allow-listed keys."""
     _patch_deepseek_ocr_transformers_import_compat(model_type)
     _patch_glm5_next_quantization_aliases(model_type)
     try:
@@ -2731,8 +2751,7 @@ def _read_json_file(path):
 
 
 def _is_processor_like_class(obj):
-    """True only for a class Transformers treats as a processing component; a repo-chosen name plus getattr and a call
-    could reach callables like transformers.pipeline, which takes trust_remote_code."""
+    """Security: a repo-chosen name could otherwise reach callables like transformers.pipeline."""
     if not isinstance(obj, type):
         return False
     try:
@@ -3018,8 +3037,7 @@ def _bind_mlx_vlm_processor_loader(load_callable, *, allow_remote_code=False):
                             raise
                         # A fallback that produced a processor outranks a refusal.
                         return processor
-                    # mlx_vlm.models.base's AutoProcessor shim swallows its native processor's exceptions and chains to
-                    # Transformers, so a refusal returns SUCCESSFULLY with only the image processor.
+                    # mlx-vlm's AutoProcessor shim swallows refusals and returns only the image processor.
                     if refusals and _is_degraded_mlx_vlm_processor(processor):
                         raise refusals[-1]
                     return processor
@@ -3082,8 +3100,7 @@ def _build_vlm_image_processor_from_config(
                 return image_processor_class(**image_kwargs)
         except Exception:
             pass
-        # A class is the whole bar; mlx-vlm image processors do not always inherit a Transformers base, and the resolver
-        # only reaches installed mlx_vlm.models.* plus the namespace `_is_processor_like_class` gates.
+        # mlx-vlm image processors do not always inherit a Transformers base, so any class is accepted.
         try:
             image_processor_class = _resolve_mlx_vlm_processor_class(
                 model_type, image_processor_type,
@@ -3110,8 +3127,6 @@ def _repair_degraded_vlm_processor(
     token=None,
     trust_remote_code=False,
 ):
-    """Rebuilds tokenizer-only VLM processors (mlx-vlm fallback when AutoImageProcessor fails) from source sidecar
-    configs so saves keep multimodal processor metadata."""
     if processor is None or getattr(processor, "image_processor", None) is not None:
         return processor
 
@@ -3260,11 +3275,7 @@ def _build_vlm_model_types():
 
 
 def _fix_missing_no_grad(model):
-    """Ensure every submodule has _no_grad / _training.
-
-    Works around upstream modules using __new__ without __init__ (e.g. gemma4
-    AudioRelativePositionEmbedding).
-    """
+    """Some upstream modules use __new__ without __init__ (gemma4 AudioRelativePositionEmbedding)."""
     import mlx.nn as nn
     # _finish_load runs this for every load, and not every loader hands back an nn.Module.
     named_modules = getattr(model, "named_modules", None)
@@ -3298,8 +3309,7 @@ def _gemma4_has_native_shared_kv(backbone):
 
 
 def _fix_gemma4_kv_sharing(model):
-    """Legacy Gemma4 E2B/E4B KV-shared layers recompute K/V from the wrong hidden state when cache=None in training;
-    mlx-vlm 0.5.0+ threads shared_kv natively, so only older backbones need the _SharedKVSlot shim."""
+    """Before mlx-vlm 0.5.0, KV-shared layers recompute K/V from the wrong hidden state when cache=None."""
     lm = getattr(model, "language_model", None)
     if lm is None:
         return
@@ -3344,12 +3354,7 @@ def _fix_gemma4_kv_sharing(model):
 
 
 def _fix_qwen35_attention_cache(model):
-    """Fix Qwen3.5 attention crash when cache=None during training.
-
-    mlx-vlm's Qwen3.5 attention does `cache.offset + 1` without a None check,
-    but training always passes cache=None. Patch __call__ to compute
-    position_ids from scratch in that case.
-    """
+    """mlx-vlm's Qwen3.5 attention reads cache.offset without a None check."""
     try:
         import importlib
         mod = importlib.import_module("mlx_vlm.models.qwen3_5.language")
@@ -3379,13 +3384,7 @@ def _fix_qwen35_attention_cache(model):
 
 
 def _fix_gemma3_vision_post_layernorm_eps(model):
-    """Match HF Gemma3/SigLIP final vision LayerNorm epsilon.
-
-    mlx-vlm constructs ``post_layernorm`` with MLX's default eps=1e-5, while
-    the checkpoint config and Transformers path use vision_config.layer_norm_eps
-    (1e-6 for Gemma3). The mismatch only appears after the full vision tower,
-    so it is easy to misdiagnose as attention drift.
-    """
+    """mlx-vlm builds post_layernorm with eps=1e-5, not the config's layer_norm_eps."""
 
     vision_tower = getattr(model, "vision_tower", None)
     vision_model = getattr(vision_tower, "vision_model", None)
@@ -3451,8 +3450,7 @@ def _fix_gemma3_text_rmsnorm_fp32(model=None):
 
 
 def _fix_gemma4_vision_pooler_fp32(model=None):
-    """fp16 only: pool and scale by sqrt(hidden_size) in fp32 as HF does, else 26B-A4B / 31B towers
-    overflow to inf and NaN soft tokens (unsloth#15473, torch path #931). bf16 / fp32 untouched."""
+    """In fp16, pooling and scaling overflow to inf on 26B-A4B / 31B towers, so use fp32 as HF does."""
 
     try:
         import mlx.core as mx
@@ -3582,9 +3580,7 @@ def _fix_gemma3_vision_mlp_fp32_activation(model=None):
 
 
 def _fix_gemma3_language_mlp_fp32_activation(model=None):
-    """Computes the language-tower GEGLU activation in fp32 then casts back; gelu_approx intermediates (x^3 in tanh
-    form) overflow in bf16/fp16 for some prompts and give NaN gradients (seen at gemma-3-4b-it layers 0-11 in
-    multimodal LoRA); the vision fix does not cover this site."""
+    """gelu_approx's x^3 can overflow in bf16/fp16 and give NaN gradients, so activate in fp32."""
 
     try:
         import mlx.core as mx
@@ -3743,8 +3739,7 @@ def _fix_gemma3_multimodal_image_feature_scale(model=None):
         del hidden_size
         embed_dim = image_features.shape[-1]
         batch_size, sequence_length = input_ids.shape
-        # Gemma3's language model scales all inputs_embeds by sqrt(text hidden size); compensate image features with the
-        # actual embedding width, not the top-level config hidden_size.
+        # Gemma3 scales all inputs_embeds by sqrt(text hidden size), so divide image features by it.
         scaled_image_features = image_features / (
             embed_dim**0.5 if embedding_scale is None else embedding_scale(embed_dim, image_features.dtype))
         final_embedding = mx.zeros((batch_size, sequence_length, embed_dim))
@@ -3766,8 +3761,7 @@ def _fix_gemma3_multimodal_image_feature_scale(model=None):
             final_embedding, image_mask_expanded, scaled_image_features,
         )
 
-        # Gemma3's layers use this mask verbatim, so it must carry causality (an outer product of the padding mask does
-        # not); same builder as the CCE path, bidirectional inside each image block.
+        # Gemma3's layers use this mask verbatim, so it must carry causality.
         from .utils import _build_gemma_image_attention_mask
         token_type_ids = (input_ids == image_token_index).astype(mx.int32)
         final_attention_mask_4d = _build_gemma_image_attention_mask(
@@ -3786,16 +3780,14 @@ def _fix_gemma3_multimodal_image_feature_scale(model=None):
         model._unsloth_gemma3_image_feature_scale = "text_embed_dim"
     return True
 def _paligemma_prefix_lm_mask(token_type_ids, attention_mask):
-    """PaliGemma's prefix is bidirectional and suffix causal; its processor marks the suffix with 1, the reverse of the
-    builder's convention, so polarity is inverted before grouping."""
+    """PaliGemma marks the suffix with 1, the reverse of the builder's convention."""
     from .utils import _build_gemma_image_attention_mask
     prefix = (token_type_ids == 0).astype(token_type_ids.dtype)
     return _build_gemma_image_attention_mask(prefix, attention_mask=attention_mask)
 
 
 def _paligemma_replace_mask(features, token_type_ids, attention_mask):
-    """Swaps the outer-product mask for the prefix-LM one only when token types give the split; without them there is no
-    prefix boundary, so upstream's mask is kept rather than guessed."""
+    """Without token types there is no prefix boundary, so upstream's mask is kept."""
     if token_type_ids is None:
         return features
     features.attention_mask_4d = _paligemma_prefix_lm_mask(
@@ -3814,8 +3806,7 @@ def _paligemma_pending_token_types():
 
 
 def _paligemma_call_wrapper(original_call):
-    """Threads token types to the embedder: upstream's call embeds with three fixed arguments, so the prefix-boundary
-    token types never reach the mask on the plain loss path."""
+    """Upstream's call embeds with three fixed arguments, dropping token_type_ids."""
 
     def __call__(self, *args, **kwargs):
         stack = getattr(_PALIGEMMA_TOKEN_TYPES, "stack", None)
@@ -3844,6 +3835,46 @@ def _paligemma_causal_mask_wrapper(original):
     return get_input_embeddings
 
 
+class _ForwardStartCache:
+    """The cache a KV-shared layer reads, with the offset it had when the forward started."""
+
+    # mlx-vlm picks its TurboQuant attention with isinstance.
+    __class__ = property(lambda self: type(self._cache))
+
+    def __init__(self, cache, offset):
+        self._cache, self.offset = cache, offset
+
+    def __getattr__(self, name):
+        return getattr(self._cache, name)
+
+
+def _fix_gemma3n_generation(model):
+    """mlx-vlm's cached forwards leave out the sqrt(hidden_size) scale and rotate KV-shared layers one forward too far."""
+    from .utils import _SharedKVSlot, _apply_vlm_embed_scale, _vlm_embed_scale
+    model_cls = type(model)
+    if _vlm_embed_scale(model) is None or getattr(model_cls, "_unsloth_generation_patched", False):
+        return
+    attention_cls = type(model.language_model.model.layers[0].self_attn)
+    attend, embed = attention_cls.__call__, model_cls.get_input_embeddings
+
+    @wraps(attend)
+    def attend_from_forward_start(self, x, mask=None, cache=None):
+        # The training slot never advances.
+        if self.is_kv_shared_layer and cache is not None and not isinstance(cache, _SharedKVSlot):
+            cache = _ForwardStartCache(cache, cache.offset - x.shape[1])
+        return attend(self, x, mask, cache)
+
+    @wraps(embed)
+    def get_scaled_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
+        features = embed(self, input_ids, pixel_values, **kwargs)
+        features.inputs_embeds = _apply_vlm_embed_scale(self, input_ids, features.inputs_embeds)
+        return features
+
+    attention_cls.__call__ = attend_from_forward_start
+    model_cls.get_input_embeddings = get_scaled_input_embeddings
+    model_cls._unsloth_generation_patched = True
+
+
 def _install_paligemma_causal_mask(model_cls):
     """Put both wrappers on a PaliGemma model class, or report why not."""
     original_embed = getattr(model_cls, "get_input_embeddings", None)
@@ -3857,9 +3888,7 @@ def _install_paligemma_causal_mask(model_cls):
 
 
 def _fix_paligemma_multimodal_causal_mask(model=None):
-    """Gives PaliGemma's prefix-LM mask a causal suffix (image plus prompt stays bidirectional): with nothing padded the
-    outer product lets trained suffix tokens read later answers; token_type_ids (suffix marked 1, unlike Gemma3)
-    build it on both loss paths."""
+    """Upstream's outer-product mask lets suffix tokens read later answers when nothing is padded."""
     try:
         import mlx.core as mx
         paligemma_module = importlib.import_module("mlx_vlm.models.paligemma.paligemma")
@@ -3878,6 +3907,53 @@ def _fix_paligemma_multimodal_causal_mask(model=None):
         return False
 
 
+def _fix_fastvlm_embedder(model):
+    """mlx-vlm skips a picture per text-only row, puts a row's second picture a token late and cuts rows at 8192 columns."""
+    model_cls = type(model)
+    if model_cls.__module__ != "mlx_vlm.models.fastvlm.fastvlm":
+        return
+    import mlx.core as mx
+    import numpy as np
+
+    def prepare_inputs_for_multimodal(self, image_features, input_ids, mask):
+        rows, marker = list(np.array(input_ids)), self.config.image_token_index
+        if mask is not None:
+            rows = [ids[keep] for ids, keep in zip(rows, np.array(mask).astype(bool))]
+        # LLaVA's batches hold a dummy picture per text-only row.
+        dummies = image_features.shape[0] != sum((ids == marker).sum() for ids in rows)
+        merged, picture = [], 0
+        for ids in rows:
+            text = self.language_model.model.embed_tokens(mx.array(np.where(ids == marker, 0, ids)))
+            parts, start = [], 0
+            for at in np.flatnonzero(ids == marker).tolist():
+                parts += [text[start:at], image_features[picture]]
+                picture, start = picture + 1, at + 1
+            if not parts and dummies:
+                picture += 1
+            merged.append(mx.concatenate(parts + [text[start:]]))
+        width = max(len(row) for row in merged)
+        left = self.config.tokenizer_padding_side == "left"
+        return mx.stack([
+            mx.pad(row, (((width - len(row), 0) if left else (0, width - len(row))), (0, 0))) for row in merged
+        ])
+
+    model_cls.prepare_inputs_for_multimodal = prepare_inputs_for_multimodal
+
+
+def _fix_frozen_batch_norms(model):
+    """A frozen BatchNorm keeps its running statistics: no adapter would save new ones."""
+    if os.environ.get("UNSLOTH_FREEZE_NORM_RUNNING_STATS", "1") == "0":
+        return
+    import mlx.nn as nn
+
+    class BatchNorm(nn.BatchNorm):
+        training = property(lambda self: self._training and ("weight" not in self or bool(self.trainable_parameters())))
+
+    for _, module in model.named_modules():
+        if type(module) is nn.BatchNorm:
+            module.__class__ = BatchNorm
+
+
 # Upstream corrections applied to every VLM as it loads, in order.
 _VLM_MODEL_FIXUPS = (
     _fix_gemma4_kv_sharing,
@@ -3889,7 +3965,10 @@ _VLM_MODEL_FIXUPS = (
     _fix_gemma3_vision_mlp_fp32_activation,
     _fix_gemma3_language_mlp_fp32_activation,
     _fix_gemma3_multimodal_image_feature_scale,
+    _fix_gemma3n_generation,
     _fix_paligemma_multimodal_causal_mask,
+    _fix_fastvlm_embedder,
+    _fix_frozen_batch_norms,
 )
 
 
@@ -3910,8 +3989,7 @@ def _disable_fused_mrope(model):
 
 
 def _disable_fused_input_projections(model):
-    """GLM-5.x linear attention caches the concatenated raw .weight of six input projections: LoRA wrappers have none,
-    and full fine-tunes would keep pre-training weights."""
+    """GLM-5.x linear attention caches raw .weight: LoRA wrappers have none, full fine-tunes would use old weights."""
     changed = []
     try:
         modules = model.modules()
@@ -3965,16 +4043,13 @@ def _get_mlx_lm_model_class(model_type: str):
     try:
         module = importlib.import_module(f"mlx_lm.models.{module_name}")
     except (Exception, SystemExit):
-        # Catch SystemExit too: mlx_lm modules call exit(1) at import when an optional dependency is missing
-        # (mlx_lm/models/olmo.py without ai2-olmo); that would kill the whole load with no traceback.
+        # mlx_lm modules may call exit(1) at import when an optional dependency is missing.
         return None
     return getattr(module, "Model", None)
 
 
 def _prefer_vlm_loader_for_text(config: dict, model_type: str) -> bool:
-    """Keeps wrappers whose mlx_lm path works only by stripping towers in sanitize() on the VLM path, as that path
-    builds a different object graph than the checkpoint; mlx-vlm-only archs load to train their text tower, checked
-    after load."""
+    """mlx_lm paths that strip towers in sanitize() build a different object graph than the checkpoint."""
 
     if not _is_vlm(config):
         return False
@@ -4070,8 +4145,7 @@ class _NativeVLMWeightSanitizer:
             })
             import mlx.core as mx
 
-            # Snapshot 1-D values since sanitizers shift them with in-place `+=`; restore rather than subtract, as (w +
-            # 1) - 1 != w in bf16; the export's offset probe must see the shift.
+            # Sanitizers shift 1-D values in place; restore, not subtract, as (w + 1) - 1 != w in bf16.
             converted = (
                 bool(weights) and all(key in native for key in weights)
                 and not getattr(model, "_unsloth_measuring_norm_offsets", False)
@@ -4239,6 +4313,11 @@ def _from_qwen4_mlx_lm_layout(model, weights, unfold_norms=True):
             continue
         if key.startswith(_QWEN4_VISION_PREFIXES):
             if hasattr(model, "vision_tower"):
+                if key.endswith("patch_embed.proj.weight") and value.ndim == 2:
+                    # mlx-lm multiplies flattened patches (channels, frames, height, width) by it; mlx-vlm convolves.
+                    vision = model.config.vision_config
+                    value = value.reshape(-1, vision.in_channels, vision.temporal_patch_size, vision.patch_size, vision.patch_size)
+                    value = value.transpose(0, 2, 3, 4, 1)
                 out[key.removeprefix("model.") if key.startswith("model.vision_tower.") else key] = value
             continue
         if unfold_norms and key.endswith(_QWEN4_LM_FOLDED_NORMS):
@@ -4370,8 +4449,7 @@ def _ensure_qwen4_mlx_lm_layout(model_type) -> None:
 
 
 def _ensure_safe_text_wrapper_sanitize(model_type: str) -> None:
-    """Patches mlx_lm wrappers that index weights["model"] after unflatten, which breaks when towers sit at the top
-    level; patched by behavior, not per architecture family."""
+    """Some wrappers index weights["model"], which breaks when towers sit at the top level."""
 
     module_name = _mlx_lm_module_name(model_type)
     if not module_name or module_name in _SAFE_TEXT_SANITIZE_PATCHED:
@@ -4416,8 +4494,7 @@ def _ensure_safe_text_wrapper_sanitize(model_type: str) -> None:
 
 
 def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
-    # mlx-lm < 0.32 adds +1 to norms whenever `mtp.*` keys exist, even on converted
-    # checkpoints (ml-explore/mlx-lm#1623); sanitize drops those keys anyway, so drop them first.
+    # mlx-lm < 0.32 adds +1 to norms whenever mtp.* keys exist (ml-explore/mlx-lm#1623).
     try:
         module = importlib.import_module("mlx_lm.models.qwen3_5")
     except (Exception, SystemExit):
@@ -4439,8 +4516,7 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
 # No installed mlx-vlm wrapper demands more than two.
 _MODALITY_ARGUMENT_LIMIT = 3
 
-# Token pairs differing only in their last position; ids sharing an embedding row answer identically, so the next pair
-# is tried; low ids first, since mlx reads past a short table as zeros and ties the pair instead of raising.
+# Pairs differ only in the last position; ids sharing an embedding row tie, so the next pair is tried.
 _PROBE_TOKEN_PAIRS = (
     ((2, 3, 2), (2, 3, 3)),
     ((0, 1, 0), (0, 1, 1)),
@@ -4492,9 +4568,7 @@ def _bind_text_only_modality_arguments(model, extra: int) -> None:
 
 
 def _verify_text_only_wrapper(model, model_type: str, *, check_causality=True) -> int:
-    """Checks by calling the wrapper that it is a causal LM over token ids and returns how many empty modality args its
-    call needs; the class alone cannot tell, and _install_paligemma_causal_mask makes __call__ (*args, **kwargs), so
-    even signatures depend on what is loaded."""
+    """Returns how many empty modality args the call needs; signatures depend on what is patched."""
 
     import mlx.core as mx
     from .utils import _model_logits
@@ -4597,8 +4671,7 @@ def _freeze_integer_leaves(model) -> None:
 
 
 def _fix_full_finetune_modality_weights(model) -> None:
-    """Phi-4-multimodal sets its decoder weights from frozen copies for each input's modality, over what full
-    fine-tuning changed; it keeps one set with every adapter merged instead, as its quantized load does."""
+    """Phi-4-multimodal rewrites decoder weights from frozen copies, over what full fine-tuning changed."""
     if not getattr(model, "_base_weights", None):
         return
     import mlx.core as mx
@@ -4669,8 +4742,7 @@ def _detached_holder(detached):
 
 
 def _record_detached_quantization(model, detached, spec, user_predicate) -> None:
-    """Record what the runtime quantization just applied to the model would have done to the detached modules,
-    without building layers or reading weights, so adapters saved without them carry the full base's map."""
+    """Records what quantization would do to detached modules, so adapters saved without them keep the full base map."""
     import mlx.nn as nn
 
     if not detached or not spec.enabled:
@@ -4697,8 +4769,7 @@ def _record_detached_quantization(model, detached, spec, user_predicate) -> None
         if requantized:
             shape = (shape[0], shape[1] * 32 // module.bits)
             recorded[path] = None
-        # As the load selects: dense NF4 takes any selected 2-D weight; quantize_model needs to_quantized and a
-        # divisible width, and passes a predicate's dict to to_quantized alone, whose own defaults fill the rest.
+        # quantize_model needs to_quantized and a divisible width; dense NF4 takes any selected 2-D weight.
         eligible = len(shape) == 2 if mode == "nf4_dense" else (
             (requantized or hasattr(module, "to_quantized")) and len(shape) > 0 and shape[-1] % params["group_size"] == 0
         )
@@ -4718,8 +4789,7 @@ def _record_detached_quantization(model, detached, spec, user_predicate) -> None
 
 
 def _settle_detached_vision(model, released, target_dtype=None, model_type="") -> int:
-    """Bytes of the detached modules if text still embeds and runs without them, else reattach (cast to
-    target_dtype, which the load applied while they were out) and return 0."""
+    """Returns the bytes released, or reattaches the modules and returns 0 if text cannot run without them."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
     from .utils import _get_processor_tokenizer
@@ -4763,8 +4833,7 @@ def _settle_detached_vision(model, released, target_dtype=None, model_type="") -
     for path in (path for path, spec in predicted.items() if spec is None):
         released_map.pop(_canonical_mlx_quantization_path(path), None)
     model._unsloth_released_quantization_map = released_map
-    # Saving the rest would silently drop adapter state on them: LoRA, tensors an adapter reload restored (frozen or
-    # not), or, once the model carries adapters (so the base is frozen), anything left trainable.
+    # Saving the rest would silently drop adapter state held on the released modules.
     restored = getattr(model, "_unsloth_reloaded_parameter_keys", None) or ()
     adapted = restored or any(True for _ in iter_mlx_lora_modules(model))
     model._unsloth_released_adapter_state = (
@@ -4780,9 +4849,7 @@ DROP_VISION_WEIGHTS_TRAINS_LORA = True
 
 
 def release_vision_weights(model) -> int:
-    """Free a VLM's vision modules for text-only use and return the bytes freed (0, untouched, if text needs
-    them). The model then reads no images; it still trains and saves LoRA adapters, but refuses whole-model saves,
-    full fine-tuning and vision or projector LoRA."""
+    """Free a VLM's vision modules and return bytes freed; LoRA still trains and saves, whole-model saves refuse."""
     import mlx.core as mx
 
     freed = _settle_detached_vision(model, _detach_vision_modules(model))
@@ -4879,18 +4946,6 @@ def _source_token_sha256(source: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-def _keep_mistral5_router_biases(model_type) -> None:
-    """Load Mistral 5's router biases in the float32 they are stored in: rounded, they can route to other experts."""
-    if model_type != "mistral5":
-        return
-    try:
-        model = _mistral5_model()
-    except ImportError:
-        return
-    if not hasattr(model, "cast_predicate"):
-        model.cast_predicate = property(lambda self: lambda name: not name.endswith(".router_biases"))
-
-
 def _ensure_mistral5_gradients(model_type) -> None:
     if model_type != "mistral5":
         return
@@ -4953,6 +5008,77 @@ def _ensure_mistral5_gradients(model_type) -> None:
     round_fp8._unsloth_gradient = True
     attention.gated_delta_kernel = gated_delta_kernel
     attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts = round_fp8, inverse, reduce_experts
+
+
+def _deepseek_v4_tiny_attention(language):
+    from mlx_vlm.models.deepseek_v4.config import ModelConfig
+
+    return language.SparseCompressedAttention(ModelConfig(
+        num_hidden_layers = 1, hidden_size = 8, num_attention_heads = 1, head_dim = 8, qk_rope_head_dim = 4, q_lora_rank = 8,
+        o_groups = 1, o_lora_rank = 8, index_n_heads = 1, index_head_dim = 8, compress_ratios = [4],
+    ), 0)
+
+
+def _wrap_deepseek_v4_caches(language, wrap):
+    def patch(attention):
+        if hasattr(attention, "_attend"):
+            stock = attention._attend
+
+            def _attend(self, x, q, kv, q_residual, mask, cache, offset):
+                return stock(self, x, q, kv, q_residual, mask, wrap(self, cache), offset)
+
+            attention._attend = _attend
+        else:  # mlx-vlm up to 0.7.0
+            stock_call = attention.__call__
+
+            def __call__(self, x, mask = None, cache = None, position_offset = None):
+                return stock_call(self, x, mask, wrap(self, cache), position_offset)
+
+            attention.__call__ = __call__
+
+    patch(language.CompressedAttention)
+    patch(language.SparseCompressedAttention)
+
+
+def _ensure_deepseek_v4_causal_pools(model_type) -> None:
+    """mlx-vlm masks V4's pools only through a cache, so uncached training leaked future tokens into the logits."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_causal_pools", False):
+        return
+    import mlx.core as mx
+
+    def reads_ahead():
+        attention, mask = _deepseek_v4_tiny_attention(language), mx.tri(4, dtype = mx.bool_)
+        row = mx.arange(1.0, 33).reshape(1, 4, 8)
+        other = mx.concatenate([row[:, :3], -row[:, 3:]], axis = 1)
+        return not mx.array_equal(attention(row, mask)[:, :3], attention(other, mask)[:, :3])
+
+    class RowPools:
+        def __init__(self, ratio):
+            self.ratio = ratio
+
+        def accumulate_windows(self, kv, gate, offset):
+            usable = kv.shape[1] // self.ratio * self.ratio
+            return kv[:, :usable], gate[:, :usable], offset
+
+        def update_and_fetch(self, pooled):
+            return pooled
+
+        def make_mask(self, length, offset = 0):
+            return mx.arange(length // self.ratio) < mx.arange(1, length + 1)[:, None] // self.ratio
+
+    def causal(attention, cache):
+        pools = RowPools(attention.compress_ratio)
+        return (None, pools, pools) if cache is None else cache
+
+    if reads_ahead():
+        _wrap_deepseek_v4_caches(language, causal)
+    language._unsloth_causal_pools = True
 
 
 def _ensure_xing4_0_sliced_hyper_connection_base(model_type) -> None:
@@ -5199,8 +5325,7 @@ def _ensure_minicpmo_mlx_sanitize(model_type: str) -> None:
 
 
 def _minicpmv4_7_text_positions_adapter(cls):
-    """Lays out MiniCPM-V 4.7 positions on device for text-only batches, since the host-side canvas M-RoPE builder
-    cannot be traced by mx.compile; each token's position is its rank."""
+    """The host-side canvas M-RoPE builder cannot be traced by mx.compile, so text-only batches use token rank."""
 
     original = cls.__dict__.get("get_input_embeddings")
     rope = getattr(sys.modules.get(cls.__module__), "CanvasRoPE", None)
@@ -5292,15 +5417,12 @@ def _lookup_module_array(root, dotted_key):
     return obj
 
 
-# Inverse of the unconditional PyTorch->MLX conv transpose that mlx-vlm applies in sanitize(); Conv1d transpose(0, 2, 1)
-# is self-inverse, Conv2d transpose(0, 2, 3, 1) inverts to (0, 3, 1, 2).
+# Inverse of the PyTorch->MLX conv transpose in mlx-vlm sanitize(), keyed by weight ndim.
 _MLX_CONV_TRANSPOSE_INVERSE = {3: (0, 2, 1), 4: (0, 3, 1, 2)}
 
 
 def _ensure_audio_conv_sanitize(model_type: str) -> None:
-    """Pre-converted MLX audio conv weights are already channel-last and mlx-vlm sanitize transposes them again, failing
-    the load; when a weight matches the target shape, pre-apply the inverse, leaving raw PyTorch checkpoints alone;
-    patched by behavior, not per family."""
+    """mlx-vlm sanitize transposes already channel-last MLX audio conv weights again; pre-apply the inverse."""
     if not model_type or model_type in _AUDIO_CONV_SANITIZE_PATCHED:
         return
     cls = _resolve_mlx_vlm_model_class(model_type)
@@ -5426,14 +5548,7 @@ def _protect_muse_glimmer_vision(model, config_data):
 
 
 def _fp16_needs_bf16_modules(model):
-    """Modules that should stay bf16 under fp16 training.
-
-    Some Pixtral/Mistral3 VLMs emit vision features above fp16's range (>65,504)
-    before projection, so `model.set_dtype(mx.float16)` overflows in
-    get_input_embeddings. Text-only loads of multimodal wrappers are also shaky
-    in fp16; detect them by the strip-tower sanitize path and keep the text
-    backbone bf16.
-    """
+    """Some Pixtral/Mistral3 vision features exceed fp16's range (65,504), so these modules stay bf16."""
     model_module = type(model).__module__
     vision_tower = getattr(model, "vision_tower", None)
     vision_module = type(vision_tower).__module__ if vision_tower is not None else ""
@@ -5659,8 +5774,7 @@ def _reject_unsupported_hf_quantization_fields(config_dict):
         "llm_int8_enable_fp32_cpu_offload": (False, None),
         "llm_int8_has_fp16_weight": (False, None),
     }
-    # Nested checkpoints are not rejected: the bnb dequant path rebuilds the nested absmax exactly; the flag is
-    # advisory, so it is type-checked (a malformed 'true' fails loud) and announced; other bnb fields still reject.
+    # Nested checkpoints are not rejected: the bnb dequant path rebuilds the nested absmax exactly.
     double_quant = config_dict.get("bnb_4bit_use_double_quant", None)
     if double_quant is not None and not isinstance(double_quant, bool):
         raise ValueError(
@@ -5729,8 +5843,7 @@ def _quantized_module_map(model):
     for path, module in model.named_modules():
         if not path:
             continue
-        # Use isinstance, not an exact class-name match; a training-time subclass of the quantized layer (e.g. NEFTune's
-        # _NEFTuneEmbed) must still count, else embed_tokens is silently dropped.
+        # isinstance, not a class-name match: NEFTune's _NEFTuneEmbed subclass must still count.
         if not isinstance(module, quantized_types):
             continue
         path = _canonical_mlx_quantization_path(path)
@@ -5780,8 +5893,7 @@ def _quantization_config_to_path_map(config):
 
 
 def _canonical_mlx_quantization_path(path):
-    # mlx-lm LoRA/DoRA wrappers keep the base layer under `.linear` or `.embedding`; adapter metadata must name the
-    # underlying base path so validation runs before load_adapters re-wraps.
+    # mlx-lm LoRA/DoRA wrappers keep the base layer under these names; metadata must name the base path.
     for suffix in (".linear", ".embedding"):
         if path.endswith(suffix):
             return path[:-len(suffix)]
@@ -5917,8 +6029,6 @@ def _quant_config_from_resolved_map(resolved_map):
 
 
 def _normalize_mlx_lora_module_paths(module_paths):
-    """Normalizes stored module paths to a list of non-empty strings, accepting str, list, tuple, set, dict or Path; a
-    bare string is wrapped, not iterated per character."""
     if module_paths is None:
         return []
     if isinstance(module_paths, str):
@@ -5959,9 +6069,7 @@ def _infer_rank_from_saved_adapter(adapter_weights_file, module_path):
         ".lora_A.weight", ".lora_A",
         ".lora_embedding_a.weight", ".lora_embedding_a",
     )
-    # Suffixes whose 2-D shape is (rank, in_dims): mlx-lm's `lora_a.weight` and PEFT `lora_A` / `lora_A.weight`; raw
-    # `lora_a` keeps the older (in_dims, rank) shape via the default shape[-1] branch; `.lora_embedding_a*` is excluded
-    # since LoRAEmbedding saves A as (num_embeddings, rank).
+    # Suffixes whose 2-D shape is (rank, in_dims); raw `.lora_a` is (in_dims, rank).
     _rank_first_2d_suffixes = frozenset({
         ".lora_a.weight",
         ".lora_A",
@@ -5997,9 +6105,7 @@ def _infer_rank_from_saved_adapter(adapter_weights_file, module_path):
 
 
 def _apply_lora_at_paths(model, module_paths, adapter_cfg, adapter_weights_file=None):
-    """Recreates LoRA/DoRA at saved module paths so vision, projector, MoE and embedding LoRA survive reload (mlx-lm's
-    load_adapters rebuilds only the language tower); returns the wrapper count, and adapter_weights_file is a
-    last-resort rank source for legacy adapters."""
+    """mlx-lm's load_adapters rebuilds only the language tower; recreate LoRA/DoRA at the saved paths."""
     import mlx.nn as nn
 
     module_paths = _normalize_mlx_lora_module_paths(module_paths)
@@ -6037,8 +6143,7 @@ def _apply_lora_at_paths(model, module_paths, adapter_cfg, adapter_weights_file=
                 "wrappers with placeholder rank=8. Re-save the adapter "
                 "with rank/scale/dropout populated."
             )
-        # Re-raise conversion errors with the Unsloth MLX: prefix the outer catch preserves; otherwise a plain int()
-        # ValueError on malformed metadata gets swallowed into a silent standard load.
+        # The outer catch preserves only the Unsloth MLX: prefix; a plain ValueError would be swallowed.
         try:
             _metadata["rank"] = int(raw_rank)
             _metadata["scale"] = float(
@@ -6233,8 +6338,7 @@ def _unfreeze_saved_mlx_non_adapter_parameters(model, adapter_weights_file):
 
 
 def _rebuild_cpt_full_module_weight_keys(model, restored_keys):
-    """Re-derives the CPT scoped-LR keys on adapter reload: get_peft_model records them and this path never runs it, so
-    embedding_learning_rate falls back to the literal embed_tokens and lm_head names, missing other layouts."""
+    """Adapter reload never runs get_peft_model, which records the CPT scoped-LR keys, so re-derive them."""
     if not restored_keys:
         return
     from .utils import describe_output_head
@@ -6259,8 +6363,7 @@ def _rebuild_cpt_full_module_weight_keys(model, restored_keys):
 
 
 def _is_partial_mlx_checkpoint(model, adapter_weights_file):
-    """Whether the artifact holds only part of the live parameter tree; a whole-model save is a real full fine-tune and
-    reloads unfrozen, while a strict subset retrains only those tensors."""
+    """A whole-model save is a full fine-tune and reloads unfrozen; a strict subset retrains only those tensors."""
     if not adapter_weights_file or not os.path.exists(adapter_weights_file):
         return False
     from safetensors import safe_open
@@ -6278,8 +6381,7 @@ def _is_partial_mlx_checkpoint(model, adapter_weights_file):
 def _load_pathless_mlx_adapter(
     model, local_path, adapter_weights_file, adapter_cfg, full_finetuning,
 ):
-    """Reloads a path-less adapter (full-module CPT, fine_tune_type full): freezes first and re-enables only checkpoint
-    tensors, since load_adapters never freezes and would lose scoped-LR keys; whole-model saves stay unfrozen."""
+    """load_adapters never freezes, so freeze first and re-enable only the tensors of a partial checkpoint."""
     from mlx_lm.tuner.utils import load_adapters
 
     partial_full_module = (
@@ -6353,12 +6455,7 @@ def _validate_pathless_switch_adapter(model, tensor_shapes, adapter_cfg, weights
                 f"with {path!r}; refusing to load a partial adapter."
             )
 def _warn_missing_adapter_keys(model, adapter_weights_file):
-    """Diff saved adapter LoRA keys against live params and warn.
-
-    Compares presence AND shape so a wrong-rank live wrapper (e.g. default
-    rank=8 over saved rank-4) counts as missing. Returns the sorted missing-key
-    list so callers can fail before loading incompatible tensors.
-    """
+    """Compares shape too, so a wrong-rank live wrapper counts as missing; returns the missing keys."""
     if not adapter_weights_file or not os.path.exists(adapter_weights_file):
         return []
     try:
@@ -6614,6 +6711,34 @@ def _global_quant_params(quantization):
             "mode": quantization.get("mode", "affine"),
         }
     return None
+
+
+def _missing_global_quantization(config):
+    entries = config.get("quantization")
+    keys = {"group_size", "bits", "mode"}
+    if not isinstance(entries, dict) or not keys.isdisjoint(entries):
+        return {}
+    counts = Counter()
+    modules = {}
+    for path, entry in entries.items():
+        if not isinstance(entry, dict):
+            return {}
+        if not entry:  # The predicate left this module dense.
+            continue
+        mode = entry.get("mode", "affine")
+        if keys.isdisjoint(entry) or mode not in ("affine", "mxfp4", "mxfp8", "nvfp4"):
+            return {}
+        group, bits = entry.get("group_size"), entry.get("bits")
+        if any(v is not None and (type(v) is not int or v <= 0) for v in (group, bits)):
+            return {}
+        default_group, default_bits = _MLX_QUANT_MODE_DEFAULTS[mode]
+        counts[group or default_group, bits or default_bits, mode] += 1
+        modules[path] = entry
+    if not counts:
+        return {}
+    group, bits, mode = max(counts, key=counts.get)
+    grid = {"group_size": group, "bits": bits, "mode": mode, **modules}
+    return {"quantization": grid, "quantization_config": grid}
 
 
 def _ensure_quantization_compatible(config_data, spec: _MLXQuantizationSpec, model_name):
@@ -6874,8 +6999,7 @@ def _nf4_dense_dequantize_weight(weight, group_size=64, use_double_quant=False):
     denom = mx.where(absmax > 0, absmax, mx.ones_like(absmax))
     scaled = groups / denom
     indices = mx.argmin(mx.abs(scaled[..., None] - codebook), axis=-1)
-    # Dead diagnostic path: real double-quant checkpoints are reconstructed by bitsandbytes' own .dequantize() on the
-    # bnb load path, not here; plain NF4 keeps un-nested scales, matching CUDA bitsandbytes.
+    # Real double-quant checkpoints are dequantized by bitsandbytes on the bnb load path, not here.
     if use_double_quant:
         absmax = _bnb_nested_absmax(absmax.reshape((-1,))).reshape((-1, 1))
     dequantized = (codebook[indices] * absmax).reshape((-1,))[:original_size]
@@ -7026,8 +7150,7 @@ _DEQUANT_SHARD_BYTES = 2 << 30
 
 
 def _gptq_to_mlx_affine(qweight, qzeros, scales):
-    """AutoGPTQ v1 4-bit to MLX affine (weight, scales, biases) is lossless, w = s*(q - z); qweight [in//8, out] packs
-    input rows low nibble first, MLX's [out, in//8] layout transposed."""
+    """Lossless, w = s*(q - z): qweight [in//8, out] packs rows low nibble first; MLX's [out, in//8] is its transpose."""
     import mlx.core as mx
 
     shifts = mx.arange(0, 32, 4).astype(mx.int64)
@@ -7039,9 +7162,7 @@ def _gptq_to_mlx_affine(qweight, qzeros, scales):
 
 
 def _materialize_dequantized_hf_checkpoint(local_path, config_data, method, quant_config, mlx_affine=False):
-    """Returns (temp_dir, config without HF quant metadata); mlx_affine=True converts contiguous-group 4-bit GPTQ
-    straight to MLX affine, avoiding double rounding; permuted g_idx (act-order) or no MLX kernel for the group size
-    falls back to dense fp16."""
+    """mlx_affine avoids double rounding for 4-bit GPTQ; act-order or unsupported group sizes fall back to fp16."""
     import glob
     import shutil
     import mlx.core as mx
@@ -7257,11 +7378,9 @@ def _apply_dense_nf4_quantization(model, config, spec: _MLXQuantizationSpec, pre
     return model, updated_config
 
 
-# Real (non-stub) bitsandbytes modules, cached: bnb registers torch custom ops at import, which cannot be registered
-# twice, so import once per process; re-importing after a sys.modules purge raises 'Tried to register an operator'.
+# bnb registers torch custom ops at import, which raises if repeated in one process, so cache the real modules.
 _REAL_BITSANDBYTES_MODULES = {}
-# Serialize the stub swap in _dequantize_bnb_to_tempdir: concurrent callers would race the lifted-stub window and each
-# other's sys.modules restore; two multi-GB dequants risk OOM on Apple Silicon.
+# Concurrent callers would race on the lifted stub and sys.modules, and two dequants risk OOM.
 _BNB_IMPORT_LOCK = threading.Lock()
 
 
@@ -7278,15 +7397,13 @@ def _bitsandbytes_is_stubbed():
 
 @contextmanager
 def _lifted_bitsandbytes_stub():
-    """Make the real bitsandbytes importable in the block; no-op without a stub, since evicting the resident wheel would
-    make the next import re-register its torch operators, which raises."""
+    """No-op without a stub: evicting the real wheel would make the next import re-register torch ops and raise."""
     global _REAL_BITSANDBYTES_MODULES
     if not _bitsandbytes_is_stubbed():
         yield
         return
     stub_modules = {name: sys.modules[name] for name in _bnb_module_names()}
-    # Pull out only the stub's own finders and restore just those afterwards; restoring a whole sys.meta_path snapshot
-    # would drop any finder another thread installed during the multi-GB dequant.
+    # Restoring a whole sys.meta_path snapshot would drop finders other threads installed meanwhile.
     lifted_finders = [
         (index, finder) for index, finder in enumerate(sys.meta_path)
         if type(finder).__name__ == "_BnbFinder"
@@ -7310,18 +7427,80 @@ def _lifted_bitsandbytes_stub():
             sys.meta_path.insert(min(index, len(sys.meta_path)), finder)
 
 
-def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code):
-    """Dequantize a bitsandbytes NF4 repo to fp16 in a temp dir and return its path; raises if bitsandbytes or its
-    dequant is unavailable so the caller falls back to the bnb-unsupported error."""
-    with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub():
-        import bitsandbytes  # noqa: F401 — real wheel; ImportError => fall back
+# Kept between loads, so transformers meets the same layer classes again.
+_OWN_BITSANDBYTES_MODULES = {}
+
+
+def _forget_bitsandbytes_availability():
+    """transformers, PEFT and accelerate cache whether the package is there."""
+    for name in ("transformers.utils.import_utils", "peft.import_utils", "accelerate.utils.imports"):
+        for attr, value in list(vars(sys.modules.get(name, object)).items()):
+            if ("bnb" in attr or "bitsandbytes" in attr) and hasattr(value, "cache_clear"):
+                value.cache_clear()
+
+
+@contextmanager
+def _package_or_own_bitsandbytes(load_in_8bit=False):
+    """The package, or inside this block Unsloth's stand-in where it is missing (UNSLOTH_BNB_SHIM=0 turns that off)."""
+    try:
+        import bitsandbytes  # noqa: F401
+    except ImportError:
+        try:
+            from unsloth import bnb_shim
+            refused = bnb_shim._mode() == "off" or (load_in_8bit and not bnb_shim.int8_layers_enabled())
+            finder = None if refused else bnb_shim._ShimFinder()
+        except Exception:  # an older unsloth beside this zoo
+            finder = None
+        if finder is None:
+            raise
+    else:
+        yield
+        return
+    import torch
+    from transformers.pytorch_utils import Conv1D
+    from transformers.utils import import_utils
+
+    flag = getattr(import_utils, "_bitsandbytes_available", None)  # transformers 4.x
+    cache = os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE")
+    sys.modules.update(_OWN_BITSANDBYTES_MODULES)
+    sys.meta_path.append(finder)
+    # transformers 5 decodes each weight twice, for which the stand-in would keep a second copy of the model.
+    os.environ["UNSLOTH_BNB_SHIM_CPU_CACHE"] = "0"
+    try:
+        if flag is not None:
+            import_utils._bitsandbytes_available = True
+        _forget_bitsandbytes_availability()
+        import bitsandbytes
+        import transformers.integrations.bitsandbytes as integration
+        # Imported before this block, it skipped these.
+        for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
+            vars(integration).setdefault(name, value)
+        yield
+    finally:
+        if cache is None:
+            os.environ.pop("UNSLOTH_BNB_SHIM_CPU_CACHE", None)
+        else:
+            os.environ["UNSLOTH_BNB_SHIM_CPU_CACHE"] = cache
+        sys.meta_path.remove(finder)
+        for name in _bnb_module_names():
+            _OWN_BITSANDBYTES_MODULES[name] = sys.modules.pop(name)
+        integration = sys.modules.get("transformers.integrations.bitsandbytes")
+        if integration is not None:
+            vars(integration).pop("bnb", None)
+        if flag is not None:
+            import_utils._bitsandbytes_available = flag
+        _forget_bitsandbytes_availability()
+
+
+def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
+    """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
+    with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
         from transformers import AutoModelForCausalLM
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
 
-        # Only text bnb repos reach here since the caller rejects VLMs (mlx-vlm dequant not wired up); pass torch_dtype,
-        # not dtype: transformers 4.x raises TypeError on dtype, and 5.x still accepts torch_dtype.
+        # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
         model = AutoModelForCausalLM.from_pretrained(
             source,
             torch_dtype=torch.float16,
@@ -7329,8 +7508,7 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code):
             token=token,
             trust_remote_code=trust_remote_code,
         ).dequantize()
-        # The config still carries bnb's quantization_config and _pre_quantization_dtype (a torch.dtype, not
-        # JSON-serializable, which breaks save_pretrained); dequantized weights need neither.
+        # _pre_quantization_dtype is a torch.dtype, which is not JSON-serializable and breaks save_pretrained.
         def _strip_quant_meta(cfg):
             if cfg is None:
                 return
@@ -7349,8 +7527,7 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code):
         _strip_quant_meta(model.config)
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            # transformers 5.x: leftover weight-name conversions can't be reversed for quantized weights, so
-            # save_pretrained's revert_weight_conversion raises; dequantized weights need none; no-op on 4.x.
+            # transformers 5.x save_pretrained raises reverting leftover quantized-weight conversions, so clear them.
             try:
                 model._weight_conversions = []
             except Exception:
@@ -7662,8 +7839,7 @@ def _qwen3_omni_media_counts(content):
             index = 0
         elif kind == "audio" or "audio" in item or "audio_url" in item:
             index = 1
-        # `video_url` has no "video" key. Grouped here to agree with
-        # `_structured_multimodal_counts`; the template renders it either way.
+        # Must agree with `_structured_multimodal_counts`.
         elif kind in ("video", "video_url") or "video" in item or "video_url" in item:
             index = 2
         else:
@@ -7708,8 +7884,7 @@ def _anchor_conversation_media_to_first_user_turn(
     num_audios,
     kwargs,
 ):
-    """Keep conversation-level media on the first user turn; mlx-vlm puts it on the last, shifting image tokens and
-    breaking prompt-cache reuse for models like Qwen3.5 whose rope positions come from the full prompt."""
+    """Keep media on the first user turn; mlx-vlm uses the last, breaking prompt-cache reuse for e.g. Qwen3.5."""
     target_idx = _first_media_user_message_index(messages)
     if target_idx < 0:
         return messages
@@ -7868,9 +8043,6 @@ def _prepare_vlm_template_messages(
     num_audios,
     kwargs,
 ):
-    """Bypass mlx-vlm's helper and render locally when the prompt has structured multimodal content (must survive
-    intact) or the caller passes conversation-level num_images/num_audios; such media is anchored to the first user
-    turn so cache reuse does not shift rope positions."""
     prompt_items = prompt if isinstance(prompt, list) else [prompt]
     normalized_messages = _normalize_prompt_messages(prompt_utils_module, prompt_items)
     has_structured_multimodal = _messages_have_structured_multimodal_content(
@@ -7906,8 +8078,7 @@ def _prepare_vlm_template_messages(
             if kwargs.get("skip_audio_token")
             else max(0, num_audios - sum(item[1] for item in counts)),
         )
-        # Every user-like turn, not just the anchor: a later text, audio turn would otherwise keep that order, and audio
-        # rendered last loses Thinker conditioning; only the anchor takes the deficit.
+        # Every user-like turn, not just the anchor: audio rendered last loses Thinker conditioning.
         rebuilt = list(normalized_messages)
         changed = False
         for index, message in enumerate(normalized_messages):
@@ -8160,9 +8331,7 @@ def _ensure_vlm_prompt_utils_patched():
         if getattr(module, "apply_chat_template", None) is _original_vlm_apply_chat_template:
             module.apply_chat_template = patched_apply_chat_template
 
-    # The list above only force-imports mlx-vlm entry points, so an already-loaded alias keeps the original (mlx_vlm
-    # re-exports this); sweep loaded modules by identity, reading __dict__ rather than getattr so a lazy __getattr__ is
-    # not woken.
+    # Already-loaded aliases keep the original; read __dict__, not getattr, to avoid waking a lazy __getattr__.
     for name, module in list(sys.modules.items()):
         if name != "mlx_vlm" and not name.startswith("mlx_vlm."):
             continue
@@ -8192,8 +8361,7 @@ def _promote_partial_sums(source):
 
 
 def _ensure_exact_verify_sums_promoted():
-    """MLX qmv sums its input in float32, but mlx-vlm <= 0.7.8 verify kernels still sum in the input dtype, so
-    verify drifts from decode; rewrite the old-form sums, gated on source."""
+    """mlx-vlm <= 0.7.8 verify kernels sum in the input dtype, MLX qmv in float32, so verify drifts from decode."""
     global _exact_verify_sums_promoted
 
     if _exact_verify_sums_promoted:
@@ -8344,8 +8512,7 @@ def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, save_directory=None, 
     _refuse_offloaded(self, "saving")
     from .utils import push_to_hub_merged
     tokenizer = tokenizer or self._tokenizer
-    # Default save_directory to repo_id, saved fresh each time: a save left there by an earlier push is an older model.
-    # Callers that already saved locally should pass save_directory= to avoid a re-save.
+    # Without save_directory, save afresh: a save left in repo_id by an earlier push is an older model.
     if not save_directory:
         kwargs["_always_save"] = True
     save_directory = save_directory or repo_id
@@ -8379,8 +8546,7 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx
         collect_mlx_lora_adapter_tensors, iter_mlx_lora_modules,
         _is_base_tensor_inside_lora_module,
     )
-    # CPT trains full modules (embed_tokens / lm_head weight) that the LoRA-only writer would drop, so a trainable
-    # non-LoRA tensor in a selectively frozen tree switches to the trainable-tensor writer.
+    # CPT trains full modules (embed_tokens / lm_head) that the LoRA-only writer would drop.
     _trainable = dict(_mu.tree_flatten(self.trainable_parameters()))
     _all = dict(_mu.tree_flatten(self.parameters()))
     _lora = set(collect_mlx_lora_adapter_tensors(self))
@@ -8399,8 +8565,7 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx
 
     def _is_adapter_full_state(key):
         return _full_state_owner(key.rsplit(".", 1)[0], _fs_paths) is not None
-    # A tree nothing froze reports every parameter trainable, which is not CPT evidence, so keep the LoRA-only writer;
-    # the wrapped-base filter matches MLXTrainer.save_model, so a reload-leaked q_proj.weight does not count.
+    # A tree nothing froze reports every parameter trainable, which is not evidence of CPT.
     _has_full_module = len(_trainable) < len(_all) and any(
         k not in _lora
         and not _is_base_tensor_inside_lora_module(k, _lora_prefixes, _root_lora)
@@ -8482,8 +8647,7 @@ def _mlx_generate_output(prompt_ids, generated_ids):
     """Build a Transformers-friendly batched generate return value."""
     sequences = [list(prompt_ids) + list(generated_ids)]
     try:
-        # Broad except: a broken torch install (bad native libs) raises OSError or RuntimeError, not ImportError; fall
-        # back to numpy so MLX generation keeps working.
+        # Broad except: a broken torch install raises OSError or RuntimeError, not ImportError.
         import torch
         return torch.tensor(sequences, dtype=torch.long)
     except Exception:
@@ -8553,8 +8717,7 @@ def _mlx_token_to_int(token):
 
 @contextmanager
 def _closed_reply(stream):
-    """Share the wired limit with loads. An interrupted stream would restore the raise it found once collected, so
-    close it before the raise is undone."""
+    """An interrupted stream restores the wired limit it found once collected, so close it before ours is undone."""
     from .generate import shared_wired_limit
 
     with shared_wired_limit():
@@ -8565,6 +8728,13 @@ def _closed_reply(stream):
                 stream.close()
 
 
+@contextmanager
+def _reply_scopes(model, call, **scopes):
+    from .generate import dropout_off
+    with dropout_off(model) as modules, inference_scopes(model, call, _modules = modules, **scopes):
+        yield
+
+
 def _mlx_generate_vlm(self, *args, **kwargs):
     """HF-style VLM generate() shim backed by mlx-vlm stream_generate."""
     from mlx_vlm import stream_generate
@@ -8573,8 +8743,7 @@ def _mlx_generate_vlm(self, *args, **kwargs):
 
     _install_nested_kv_quant_guard()
 
-    # A text-only multimodal load publishes an inner tokenizer that cannot drive mlx-vlm preprocessing; checked by
-    # presence, so a falsy processor is not replaced by it.
+    # Check presence, not truthiness: a text-only load's inner tokenizer cannot drive mlx-vlm preprocessing.
     processor = getattr(self, "_processor", None)
     if processor is None:
         processor = getattr(self, "_tokenizer", None)
@@ -8677,7 +8846,7 @@ def _mlx_generate_vlm(self, *args, **kwargs):
 
     generated_ids = []
     last_generation_tokens = None
-    with (inference_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+    with (_reply_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
           _closed_reply(stream_generate(self, processor, "", max_tokens = max_tokens, **batch)) as responses):
         for response in responses:
             token_id = _mlx_token_to_int(getattr(response, "token", None))
@@ -8793,7 +8962,7 @@ def _mlx_generate(self, *args, **kwargs):
             # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
             from .grpo import hf_logits_warper
             logits_processors.append(hf_logits_warper(
-                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, suppressed=()),
                 prompt_ids,
             ))
         logits_processors += make_logits_processors(
@@ -8820,7 +8989,7 @@ def _mlx_generate(self, *args, **kwargs):
     eos_restore_state = _mlx_override_tokenizer_eos_ids(tokenizer, eos_token_id)
     try:
         # mlx-lm 0.32 refuses max_tokens=0; the reply is then just the prompt.
-        with (inference_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+        with (_reply_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
               _closed_reply(() if max_tokens == 0 else stream_generate(
                   self, tokenizer, prompt_ids, max_tokens = max_tokens, sampler = sampler,
                   logits_processors = logits_processors, **stream_kwargs)) as responses):
@@ -9207,8 +9376,6 @@ def _projector_candidates(owner, owner_path, skip, text_hidden_size):
 
 def _resolve_projector_group(model, vision_owner=None, vision_module=None,
                              vision_path=None):
-    """(owner, attr, path, module) entries for the vision-to-text connector: every candidate at the first root that has
-    any; one level deep so per-block projections are excluded."""
     import mlx.nn as nn
     from .utils import _get_text_model
 
@@ -9286,11 +9453,7 @@ def _decides(segment):
 
 
 def _linear_role(path):
-    """``"attention"``, ``"mlp"``, ``"gate"`` or ``None`` for ``path``.
-
-    An enclosing block outranks the names below it — afmoe's attention holds a
-    `gate_proj` — and a gate outranks the block.
-    """
+    """An enclosing block outranks the names below it, and a gate outranks the block."""
     segments = str(path).lower().split(".")
     # A gate outranks its enclosing block and reaches the subtree below it, since ZAYA's router is a small MLP and adapting it trains the routing decision.
     if any(_decides(segment) for segment in segments):
@@ -9316,8 +9479,7 @@ def _under_any(path, prefixes):
 
 
 def _semantic_dims(linear):
-    """Output and input width from the axes `_projects` reads; `_linear_semantic_dims` takes the first two axes, which
-    for a fused expert stack are the expert count and output width, not output and input."""
+    """For fused expert stacks the first two axes are expert count and output width, so read the last two."""
     from .utils import _linear_semantic_dims
     if len(linear.weight.shape) <= 2:
         return _linear_semantic_dims(linear)
@@ -9329,8 +9491,7 @@ def _semantic_dims(linear):
 
 
 def _projects(linear):
-    """Whether linear emits more than one number per token; a single unit is a scale, gate or head that Kimi K3 reads
-    directly; output axis is second from last, also for fused expert stacks (experts along the first axis)."""
+    """A single output unit is a scale, gate or head; Kimi K3 reads its weight directly."""
     return int(linear.weight.shape[-2]) > 1
 
 
@@ -9387,8 +9548,7 @@ def _role_selected_paths(module, attention, mlp, skip_subtrees=()):
              if not _under_any(path, skip_subtrees) and _projects(linear)
              and _adaptable(module, path) and not _in_token_selector(path)]
     roles = {path: _linear_role(path) for path in paths}
-    # A projection naming no role takes the role of the linears beside it, where
-    # those agree; a patch embedding sits alone, so nothing lends it one.
+    # A projection naming no role takes the role of its sibling linears where those agree.
     for path, role in list(roles.items()):
         if role:
             continue
@@ -9470,9 +9630,8 @@ def _warn_text_only_towers(model, vision_flag, train_vision, train_projector, *,
 def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
-                    dry_run):
-    """Adapt the vision tower and connector, returning what each flag selected; the `dry_run` pass is the only source of
-    refusals and warnings, since raising later would leave adapters for the retry to stack on."""
+                    dry_run, found=None):
+    """Refuse in the dry_run pass, before any adapter exists: a later raise would leave adapters for a retry to stack on."""
     if dry_run:
         _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
     (vision_owner, vision_attr, vision_path,
@@ -9491,7 +9650,7 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
         if len(projector_entries) > 1:
             projector_path = projector_path.rpartition(".")[0]
 
-    # Skipping a nested connector avoids stacking on the projector pass's base, so only that pass earns it; with it off, the connector would go unadapted.
+    # Skip a nested connector only if the projector pass adapts it: otherwise it goes unadapted, and if both adapt it, LoRA stacks.
     nested_projectors = [
         attr for owner, attr, _, _ in projector_entries
         if owner is vision_module
@@ -9501,7 +9660,6 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
     if train_vision:
         tower_owner = model if vision_owner is None else vision_owner
         if targets_defaulted:
-            # The canonical names are this code's own vocabulary, not the caller's, and a tower rarely speaks it.
             role_paths = _vision_projection_paths(
                 vision_module, finetune_attention_modules,
                 finetune_mlp_modules, skip_subtrees=nested_projectors,
@@ -9509,29 +9667,26 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
             if role_paths:
                 vision_lora_count = _lora_walk_module(
                     tower_owner, vision_attr, lora_config, None,
-                    match_paths=set(role_paths), dry_run=dry_run,
+                    match_paths=set(role_paths), dry_run=dry_run, found=found,
                 )
         else:
-            # The caller named these, so they decide inside a nested connector too, unless the projector pass adapts it.
             vision_lora_count = _lora_walk_module(
                 tower_owner, vision_attr, lora_config, target_modules,
-                skip_subtrees=nested_projectors, dry_run=dry_run,
+                skip_subtrees=nested_projectors, dry_run=dry_run, found=found,
             )
     projector_lora_count = 0
     if train_projector:
         for p_owner, p_attr, _, _ in projector_entries:
             projector_lora_count += _lora_walk_module(
                 p_owner, p_attr, lora_config,
-                target_modules=(), match_all_linear=True, dry_run=dry_run,
+                target_modules=(), match_all_linear=True, dry_run=dry_run, found=found,
             )
 
-    # Not a no-op: the run looks healthy while the decoder trains alone.
     if train_vision and vision_lora_count == 0:
         if isinstance(target_modules, list) and len(target_modules) == 0:
             _raise_empty_target_modules()
         _raise_group_empty(
             vision_flag, "vision tower", vision_path, vision_module,
-            # Quoting a list they never passed sends them to fix the wrong thing.
             None if targets_defaulted else target_modules,
         )
     if train_projector and projector_lora_count == 0:
@@ -9552,10 +9707,9 @@ def _lora_walk_module(
     skip_subtrees=(),
     match_paths=None,
     dry_run=False,
+    found=None,
 ):
-    """LoRA for encoders and connectors, which lack the flat `.layers` structure mlx-lm's `linear_to_lora_layers` expects."""
     try:
-        # The specs selection reads, so the walk adapts all it is handed.
         specs = _mlx_lora_type_specs(include_convolutions=match_paths is not None)
     except ImportError:
         return 0
@@ -9586,8 +9740,9 @@ def _lora_walk_module(
         if spec is None:
             continue
         if dry_run:
-            # Building it would draw from the executing pass's RNG.
             replacements += 1
+            if found is not None:
+                found.append((f"{attr_name}.{name}" if name else attr_name, child))
             continue
         lora_layer = spec.wrapper_type.from_base(
             child,
@@ -9633,10 +9788,6 @@ def _resolve_lora_keys(model, target_modules):
 
 def _language_lora_keys(model, target_modules, targets_defaulted,
                         attention, mlp):
-    """Layer-local mlx-lm LoRA keys for the decoder.
-
-    Read the way the tower is, where the names are this code's own.
-    """
     if targets_defaulted:
         keys = set()
         for selected in _language_layer_keys(model, attention, mlp):
@@ -9665,8 +9816,6 @@ def _raise_no_lora_targets(target_modules, model=None, requested=None):
 
 
 def _resolve_embedding_module(model):
-    """(module, path) of the token embedding rooted at `model`, found by the output-head live-anchor logic so alt-named
-    embeddings resolve by type; (None, None) when unresolved."""
     import mlx.nn as nn
     from .utils import (
         _get_text_model, _resolve_embedding_anchor, _output_accessor_modules,
@@ -9694,14 +9843,7 @@ def _is_lora_capable_head(module):
 
 
 def _quantized_descendant_path(path, module):
-    """Registered path of ``module`` or of its first quantized descendant.
-
-    A wrapper head keeps its quantization one level down (phixtral's
-    ``OutputHead`` carries the ``scales`` on ``lm_head.linear``), so a leaf-only
-    check would miss it and MLX would raise at the first backward instead.
-    ``named_modules()`` also yields the module itself, covering the direct case.
-    Returns ``None`` when nothing is quantized.
-    """
+    """A wrapper head may keep its quantization one level down (phixtral's lm_head.linear)."""
     for name, child in module.named_modules():
         if hasattr(child, "scales"):
             return f"{path}.{name}" if name else path
@@ -9709,9 +9851,7 @@ def _quantized_descendant_path(path, module):
 
 
 def _partition_cpt_targets(model, target_modules, modules_to_save):
-    """Mirrors the CUDA CPT recipe (unsloth/models/llama.py:3283-3307): embed_tokens trains as a full module; lm_head is
-    a LoRA target unless routed to modules_to_save, which takes precedence over target_modules on overlap; returns
-    (lora_targets, full_specs, lm_head_lora_path, desc)."""
+    """Mirrors the CUDA CPT recipe (unsloth/models/llama.py); modules_to_save wins over target_modules."""
     from .utils import describe_output_head
     desc = describe_output_head(model)
     tied = desc.status == "tied"
@@ -9802,8 +9942,7 @@ def _partition_cpt_targets(model, target_modules, modules_to_save):
 
 
 def _cast_embedding_output(module, dtype):
-    """Return embeddings in `dtype` from a float32 master embedding, as CUDA casts inputs_embeds back to the model dtype;
-    else the whole decoder runs in float32. Wraps the class in place: exact-type checks find the embedding and tied head."""
+    """Cast embeddings from the float32 master to `dtype`, else the whole decoder runs in float32."""
     module._unsloth_full_module_dtype = dtype
     cls = type(module)
     if not hasattr(module, "as_linear") or getattr(cls.__call__, "_unsloth_output_cast", False):
@@ -9859,19 +9998,7 @@ def _unfreeze_full_modules(full_specs):
 
 
 def _full_module_weight_keys(model, full_specs):
-    """Registered ``.weight`` keys of the CPT full modules, matched by module
-    identity in the live tree.
-
-    Uses the registered parameter path (what the trainer sees), NOT the
-    descriptor access path, which diverges for property-backed VLM wrappers
-    (Moondream3 registers at ``text.model.wte`` but reads
-    ``language_model.model.wte``).
-
-    Descends into the module: a wrapper head owns no ``.weight`` of its own
-    (phixtral's ``OutputHead`` registers ``ln.weight`` / ``linear.weight``), so
-    ``<name>.weight`` would name a nonexistent tensor and the scoped LR would
-    never apply. A plain Embedding / Linear still yields ``<name>.weight``.
-    """
+    """Match by identity: registered paths differ from access paths, and wrapper heads nest their `.weight`."""
     import mlx.utils as _mu
     targets = [m for _, m in full_specs]
     keys = set()
@@ -9927,8 +10054,7 @@ def _apply_mlx_lora_initialization(model, init_lora_weights):
         return None
 
     def _assign_lora_tensor(module, attr, value):
-        # mlx-lm wraps lora_a / lora_b in nn.Linear; assigning a raw mx.array replaces the whole wrapper, so update
-        # .weight when the slot is a layer and setattr only when it is a bare array.
+        # mlx-lm may wrap lora_a / lora_b in nn.Linear; setattr would replace the whole wrapper.
         current = getattr(module, attr, None)
         if current is not None and hasattr(current, "weight") \
                 and hasattr(getattr(current, "weight"), "shape"):
@@ -9979,13 +10105,7 @@ def _apply_mlx_lora_initialization(model, init_lora_weights):
 
 
 def _remap_unsloth_bnb_hub_id_for_mlx(model_name, revision):
-    """Map an unsloth/*-bnb-4bit Hub ID to its full-precision base repo.
-
-    mlx-lm cannot read bitsandbytes-packed weights, so load the base repo and
-    let MLX quantize to 4-bit. Returns (name, revision, remapped_from); the
-    bnb-pinned revision is dropped since it does not apply to the base repo.
-    Local paths and third-party repos keep the exact name given.
-    """
+    """mlx-lm cannot read bitsandbytes weights, so map to the base repo and drop the bnb-pinned revision."""
     if (
         not isinstance(model_name, str)
         or not model_name.startswith("unsloth/")
@@ -10027,11 +10147,151 @@ def _coerce_list_extra_special_tokens():
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
 
 
+@contextmanager
+def _default_streams(streams):
+    """Arrays made here run on `streams`, on whichever thread evaluates them."""
+    import mlx.core as mx
+
+    previous = [mx.default_stream(stream.device) for stream in streams]
+    for stream in streams:
+        mx.set_default_stream(stream)
+    try:
+        yield
+    finally:
+        for stream in previous:
+            mx.set_default_stream(stream)
+
+
+def _any_thread_streams() -> list:
+    """MLX refuses a lazy array on any thread but its stream's, and a save may run on another thread than the load."""
+    import mlx.core as mx
+
+    make = getattr(mx, "new_thread_unsafe_stream", None)
+    return [make(device) for device in (mx.cpu, mx.gpu) if mx.is_available(device)] if make is not None else []
+
+
+def _read_modules(modules, files) -> None:
+    """Read weights left in the checkpoint `files`, unless one of those was written over since."""
+    from .utils import _vlm_file_identity
+
+    for path, loaded in files:
+        found = _vlm_file_identity(path)
+        # A deleted or replaced file stays readable through the open one; one written in place would give wrong weights.
+        if found and loaded and found != loaded and found[:2] == loaded[:2]:
+            raise RuntimeError(
+                f"Unsloth: {path} was written to after this model was loaded from it, so its vision and audio weights can no "
+                "longer be read. Save the LoRA adapter, which does not need them, restore the checkpoint and load both again. "
+                "UNSLOTH_MLX_READ_MEDIA_WEIGHTS=1 reads them at load."
+            )
+    for module in modules:
+        _eval_in_chunks(module.parameters())
+
+
+@lru_cache(maxsize=None)
+def _reads_when_called(native):
+    def call(self, *args, **kwargs):
+        if not self.__dict__.get("_unsloth_weights_read"):
+            _read_modules([self], self._unsloth_unread_files)
+            object.__setattr__(self, "_unsloth_weights_read", True)
+        if type(self) is reading:  # a subclass put on it since stays
+            self.__class__ = native
+            return self(*args, **kwargs)
+        return native.__call__(self, *args, **kwargs)
+
+    reading = type(native.__name__, (native,), {
+        "__call__": call, "__module__": native.__module__, "__qualname__": native.__qualname__,
+        "_unsloth_reads_when_called": native,
+    })
+    return reading
+
+
+def _used_as_a_whole(model, name) -> bool:
+    """False if the model's code runs parts of `name` or hands it on: nothing would then read its weights."""
+    child = model[name]
+    for module in {cls.__module__ for cls in type(model).__mro__ if not cls.__module__.startswith(("mlx.", "builtins"))}:
+        try:
+            source = inspect.getsource(sys.modules[module])
+        except (KeyError, OSError, TypeError):
+            return False
+        for use in re.finditer(rf"\bself\.{name}\b((?:\.\w+)*)(\s*\(|\s*=(?!=)|\s+is\b)?", source):
+            path, whole = use.groups()
+            if not path and whole or path == ".sanitize":
+                continue
+            value = child
+            for attribute in path.split(".")[1:]:
+                value = getattr(value, attribute, None)
+            if value is None or callable(value) or isinstance(value, (dict, list, tuple)) or hasattr(value, "astype"):
+                return False
+    return True
+
+
+def _leave_media_weights_unread(model, model_dir=None, text_only=True) -> None:
+    """Keep modules text never runs as lazy arrays; the checkpoint must stay readable until their first call."""
+    from .utils import _vlm_file_identity
+
+    if getattr(model, "language_model", None) is None:
+        return
+    # LoRA, DoRA and exports match the exact class of a plain nn.Linear projector, so it keeps that and is read at load.
+    plain = lambda child: type(child).__module__.startswith("mlx.")
+    shared = {id(module) for module in model.language_model.modules()}
+    model._unsloth_unread_modules = frozenset(  # a tuple would become part of the module's state
+        name for name, child in model.children().items()
+        if name != "language_model" and callable(getattr(child, "modules", None))
+        and not any(id(module) in shared for module in child.modules())
+        and (text_only or not plain(child) and _used_as_a_whole(model, name)))
+    model._unsloth_unread_files = frozenset(
+        (os.path.realpath(path), _vlm_file_identity(path)) for path in (Path(model_dir).glob("*.safetensors") if model_dir else ()))
+    for name in model._unsloth_unread_modules:
+        if callable(getattr(type(model[name]), "__call__", None)) and not plain(model[name]):
+            model[name].__class__ = _reads_when_called(type(model[name]))
+            object.__setattr__(model[name], "_unsloth_unread_files", model._unsloth_unread_files)
+
+
+def _leave_ngram_tables_unread(model, model_dir) -> None:
+    from .batch_rows import leave_ngram_tables
+
+    if model_dir:
+        model._unsloth_unread_tables = leave_ngram_tables(model, model_dir)
+
+
+def read_unread_weights(model) -> None:
+    _read_unread_media(model)
+    if getattr(model, "_unsloth_unread_tables", ()):
+        from .batch_rows import read_ngram_tables
+
+        read_ngram_tables(model)
+
+
+def _read_unread_media(model) -> None:
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    if not unread:
+        return
+    _read_modules([model[name] for name in unread], getattr(model, "_unsloth_unread_files", ()))
+    for name in unread:
+        model[name].__class__ = vars(type(model[name])).get("_unsloth_reads_when_called", type(model[name]))
+        object.__setattr__(model[name], "_unsloth_weights_read", True)  # a subclass put on it since still asks
+    model._unsloth_unread_modules = frozenset()
+
+
+def read_trained_weights(model, batch=None) -> None:
+    """Read the unread modules when one of them trains (LoRA on a vision tower) or `batch` brings images or clips."""
+    from mlx.utils import tree_flatten
+
+    from .utils import _VLM_RAGGED_MEDIA_PAYLOAD_KEYS
+
+    unread = getattr(model, "_unsloth_unread_modules", ())
+    media = isinstance(batch, dict) and any(batch.get(key) is not None for key in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS)
+    if media or any(tree_flatten(model[name].trainable_parameters()) for name in unread):
+        _read_unread_media(model)
+
+
 def _resident_parameters(model):
-    """``model``'s parameters but the tables mlx-vlm reads row by row from disk (DeepSeek V4.1's Engram)."""
+    """Skips tables mlx-vlm reads from disk by row, and modules left unread at load."""
     from mlx.utils import tree_flatten
 
     mapped = tuple(path + "." for path, module in model.named_modules() if type(module).__name__ == "OffloadedEngramEmbedding")
+    mapped += tuple(name + "." for name in getattr(model, "_unsloth_unread_modules", ()))
+    mapped += tuple(path + "." for path in getattr(model, "_unsloth_unread_tables", ()))
     if not mapped:
         return model.parameters()
     return [value for name, value in tree_flatten(model.parameters()) if not name.startswith(mapped)]
@@ -10041,8 +10301,7 @@ _EVAL_CHUNK_BYTES = 256 << 20
 
 
 def _eval_in_chunks(tree):
-    """A GPU op over a weight still on disk spins in a fence kernel until the CPU stream has read everything queued
-    ahead of it, so one eval over a whole cold-cache model outlasts Apple's command-buffer watchdog."""
+    """One eval over a whole cold-cache model can outlast Apple's command-buffer watchdog."""
     import mlx.core as mx
     from mlx.utils import tree_flatten
 
@@ -10073,12 +10332,14 @@ def _materialize_weights(model):
 
 
 def _evaluate_quantized_modules(model, sources):
-    """Evaluate a lazily quantized model module by module, reading each module's source weights first, since a read
-    still pending when its kernel runs keeps the GPU command buffer waiting on disk; one module at a time keeps only
-    one module's unquantized weights live."""
+    """Read each module's source weights first: a pending read keeps the GPU command buffer waiting on disk."""
     import mlx.core as mx
 
+    from .batch_rows import tables_over_the_buffer_limit
+
     quantized = dict(model.named_modules())
+    for path in tables_over_the_buffer_limit(model):  # stay in the checkpoint
+        sources.pop(path, None)
     for path in list(sources):
         _materialize_weights(sources.pop(path))
         target = quantized.get(path)
@@ -10139,8 +10400,7 @@ def _warn_block_swap(kwargs):
 
 
 class FastMLXModel:
-    """MLX loader for Apple Silicon mirroring the unsloth GPU API so notebooks need minimal changes; accepts any HF
-    model name, pre-quantized mlx-community repos included, with mlx-lm handling the load."""
+    """MLX loader for Apple Silicon mirroring the unsloth GPU API."""
 
     @staticmethod
     @_scoped_mlx_model_file_trust
@@ -10269,7 +10529,7 @@ class FastMLXModel:
             load_in_nvfp4 = False
             load_in_16bit = True
         import mlx.core as mx
-        chip = mx.device_info().get("device_name", "") or ""
+        chip = mx.device_info(mx.gpu).get("device_name", "") or ""
         bf16_supported = not chip.startswith(("Apple M1", "Apple M2"))
         target_dtype = None
         # "auto" is not a dtype, so the default below applies.
@@ -10371,8 +10631,7 @@ class FastMLXModel:
         # Seed mlx random state so construction-time randomness (e.g. runtime quant layer init) is reproducible.
         _seed_mlx_random_state(random_state)
 
-        # Separate download from config-read so a missing config.json doesn't clear local_path; adapter dirs have
-        # adapter_config.json but no config.json, and the adapter branch needs local_path.
+        # Adapter dirs may lack config.json, but the adapter branch still needs local_path.
         local_path = None
         original_local_path = None
         vlm_config_override_data = None
@@ -10417,12 +10676,9 @@ class FastMLXModel:
         # Before any routing below: an aliased family resolves to mlx-vlm only once its alias is installed.
         _ensure_mlx_vlm_family_alias(config_data.get("model_type", ""))
 
-        # bitsandbytes-quantized repos store NF4 weights MLX cannot read; if the real bitsandbytes is importable,
-        # dequantize to fp16 and reload a clean copy so MLX re-quantizes it to 4-bit, else fall back to a clear,
-        # actionable error.
+        # MLX cannot read bitsandbytes NF4 weights: dequantize first if bitsandbytes is importable, else raise an error.
         _existing_quant = _get_existing_mlx_quantization(config_data)
-        # A LoRA adapter dir can carry a copied base config.json (bitsandbytes when the base was a bnb repo); it must
-        # take the adapter branch, so skip the bnb path for it.
+        # An adapter dir may carry a bnb base's config.json but must take the adapter branch.
         _is_adapter_dir = bool(local_path) and os.path.exists(
             os.path.join(local_path, "adapter_config.json")
         )
@@ -10446,8 +10702,7 @@ class FastMLXModel:
                 else "  - Try the non-bnb variant of this model (drop the "
                      "'-bnb-4bit' suffix)\n"
             )
-            # VLM bnb repos are rejected on the MLX path (mlx-vlm dequant not wired up); DeepSeek-OCR is a VLM despite
-            # its *ForCausalLM architecture, so its model_type is checked beside _is_vlm's vision_config test.
+            # DeepSeek-OCR is a VLM that _is_vlm can miss, so its model_type is checked too.
             if _is_vlm(config_data) or _deepseek_ocr_config_model_type(config_data):
                 raise ValueError(
                     f"Unsloth: '{model_name}' is a bitsandbytes-quantized VLM, "
@@ -10459,6 +10714,7 @@ class FastMLXModel:
                     local_path or model_name,
                     token=token,
                     trust_remote_code=trust_remote_code,
+                    load_in_8bit=bool(_existing_quant.get("load_in_8bit")),
                 )
             except ImportError:
                 raise ValueError(
@@ -10470,9 +10726,7 @@ class FastMLXModel:
                     "Unsloth can dequantize and re-quantize via MLX"
                 )
             except Exception as _bnb_exc:
-                # bnb-4bit loading in transformers requires `accelerate`, which is excluded from darwin-arm64 deps where
-                # this path runs; detect that failure and point at the real fix instead of misreporting it as a bnb
-                # problem.
+                # transformers needs `accelerate` for bnb-4bit loading, but our darwin-arm64 deps exclude it.
                 if "accelerate" in str(_bnb_exc).lower():
                     raise ValueError(
                         f"Unsloth: loading the bitsandbytes model '{model_name}' "
@@ -10644,8 +10898,6 @@ class FastMLXModel:
                         "unquantized or MLX-quantized checkpoint."
                     )
 
-        # Reject full_finetuning on pre-quantized repos: int4/int8 weights are untrainable (CCE backward zeros their
-        # grad); FT would silently update only norms/biases.
         if full_finetuning and _get_existing_mlx_quantization(config_data):
             raise ValueError(
                 f"Unsloth: full_finetuning=True was requested against "
@@ -10712,8 +10964,7 @@ class FastMLXModel:
                         or adapter_cfg.get("base_quantization_map")
                     )
                     adapter_base_revision = _adapter_base_revision(adapter_cfg)
-                    # Keep the base repo consistent across the recursive load, metadata download and recorded _hf_repo
-                    # when the adapter base is an unsloth/*-bnb-4bit Hub ID.
+                    # Remap here so the recursive load, metadata download and _hf_repo all use one base repo.
                     base_model_id, adapter_base_revision, _adapter_base_bnb = (
                         _remap_unsloth_bnb_hub_id_for_mlx(base_model_id, adapter_base_revision)
                     )
@@ -10799,9 +11050,7 @@ class FastMLXModel:
                                     "Use the saved base quantization policy or retrain "
                                     "the adapter for the requested base quantization."
                                 )
-                    # A bnb-4bit base forces MLX 4-bit quantization when the metadata gives no usable MLX config (no
-                    # metadata, or only a CUDA/bitsandbytes base_quantization_config with no MLX map), so a 4-bit
-                    # adapter never reloads a full-precision base; a usable MLX map in adapter_mlx_quant_config is kept.
+                    # Without a usable MLX config, a bnb-4bit base must not reload in full precision.
                     if _adapter_base_bnb is not None and adapter_mlx_quant_config is None:
                         adapter_mlx_quant_config = {
                             "bits": 4,
@@ -10814,8 +11063,7 @@ class FastMLXModel:
                         adapter_mlx_quant_config=adapter_mlx_quant_config,
                         adapter_base_is_bnb=_adapter_base_bnb is not None,
                     )
-                    # Reload the base via FastMLXModel.from_pretrained for text and VLM; the old mlx_lm.load fallback
-                    # broke VLM adapters since mlx-lm load is text-only.
+                    # Reload the base via FastMLXModel.from_pretrained: mlx_lm.load is text-only and would break VLM adapters.
                     _base_quant_flags = (
                         {
                             "load_in_4bit": load_in_4bit,
@@ -10991,8 +11239,7 @@ class FastMLXModel:
                             for _lora_name, _lora_module in _lora_modules:
                                 if type(_lora_module).__name__.startswith("DoRA"):
                                     _lora_module.unfreeze(keys=["m"], recurse=False)
-                    # Restore non-adapter trainables saved by save_trainable_adapters (embeddings, head, projector,
-                    # biases, norms) only after the freeze above, or it undoes them.
+                    # Restore saved non-adapter trainables only after the freeze above, which would undo them.
                     if os.path.exists(adapter_weights_file):
                         _unfreeze_saved_mlx_non_adapter_parameters(
                             model, adapter_weights_file,
@@ -11037,9 +11284,7 @@ class FastMLXModel:
                     model._src_path = base_local
                     model._unsloth_base_revision = adapter_base_revision
                     model._unsloth_base_commit_hash = (
-                        # A bnb-4bit base was remapped to a full-precision repo, and the adapter's
-                        # base_model_commit_hash may not exist there, so infer the commit from the downloaded base
-                        # snapshot.
+                        # The adapter's base_model_commit_hash may not exist in the remapped repo.
                         _infer_snapshot_commit(base_local)
                         if _adapter_base_bnb is not None
                         else (
@@ -11118,6 +11363,10 @@ class FastMLXModel:
         else:
             is_vlm = _is_vlm(config_data)
         drop_vision = bool(drop_vision_weights and is_vlm)
+        leave_media = (
+            is_vlm and text_only is not False and not drop_vision and not full_finetuning and not distributed_requested
+            and os.environ.get("UNSLOTH_MLX_READ_MEDIA_WEIGHTS", "0") != "1"
+        )
 
         extra_kwargs = {"trust_remote_code": bool(trust_remote_code)}
         if token:
@@ -11133,6 +11382,10 @@ class FastMLXModel:
                     "Install via: pip install mlx-vlm\n"
                     "Or pass text_only=True to load as text-only via mlx-lm."
                 )
+            filled_config_data = _mlx_vlm_rope_backfill(model_name, config_data)
+            if filled_config_data is not config_data:
+                config_data = filled_config_data
+                vlm_config_override_data = dict(config_data)
             vlm_load = _bind_mlx_vlm_processor_loader(
                 vlm_load,
                 allow_remote_code=trust_remote_code,
@@ -11152,8 +11405,8 @@ class FastMLXModel:
             _ensure_exact_verify_sums_promoted()
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
-            _keep_mistral5_router_biases(model_type)
             _ensure_mistral5_gradients(model_type)
+            _ensure_deepseek_v4_causal_pools(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
@@ -11205,10 +11458,13 @@ class FastMLXModel:
                     original_local_path,
                 )
 
+            load_streams = _any_thread_streams() if leave_media else []
+
             def _run_with_vlm_config_view(operation, *args, **kwargs):
-                if vlm_config_view_owner is None:
-                    return operation(*args, **kwargs)
-                return vlm_config_view_owner.call(operation, *args, **kwargs)
+                with _default_streams(load_streams):
+                    if vlm_config_view_owner is None:
+                        return operation(*args, **kwargs)
+                    return vlm_config_view_owner.call(operation, *args, **kwargs)
 
             _patch_torch_free_image_processor_lookup()
             if want_runtime_quant:
@@ -11248,8 +11504,11 @@ class FastMLXModel:
                 )
                 _record_detached_quantization(model, detached_vision, quantization_spec, quant_predicate)
                 model._config = _with_packed_quantization(model, vlm_cfg)
+                if leave_media:
+                    _leave_media_weights_unread(model, local_path, force_vlm_text_path)
+                    _leave_ngram_tables_unread(model, local_path)
                 _run_with_vlm_config_view(
-                    lambda: _eval_in_chunks(model.parameters()),
+                    lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
             elif distributed_requested:
                 if text_only is False and not _is_vlm(config_data):
@@ -11280,7 +11539,7 @@ class FastMLXModel:
                 # Lazy-load when converting dtype so weights materialize once.
                 vlm_kwargs = dict(extra_kwargs)
                 vlm_kwargs["revision"] = revision
-                if target_dtype is not None or drop_vision:
+                if target_dtype is not None or drop_vision or leave_media:
                     vlm_kwargs["lazy"] = True
                 model, processor = _run_with_vlm_config_view(
                     _load_mlx_vlm_with_extra_weight_filter,
@@ -11292,10 +11551,14 @@ class FastMLXModel:
                 )
                 if drop_vision:
                     detached_vision = _detach_vision_modules(model)
+                elif leave_media:
+                    _leave_media_weights_unread(model, local_path, force_vlm_text_path)
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
                 )
-                if drop_vision and target_dtype is None:
+                if leave_media:  # after `offload`, which replaces the tables it takes
+                    _leave_ngram_tables_unread(model, local_path)
+                if (drop_vision or leave_media) and target_dtype is None:
                     _eval_in_chunks(_resident_parameters(model))
 
             processor = _run_with_vlm_config_view(
@@ -11321,7 +11584,7 @@ class FastMLXModel:
                 )
             elif want_runtime_quant:
                 _run_with_vlm_config_view(
-                    lambda: _eval_in_chunks(model.parameters()),
+                    lambda: _eval_in_chunks(_resident_parameters(model)),
                 )
             _run_with_vlm_config_view(_fix_gemma3_text_rmsnorm_fp32, model)
 
@@ -11367,9 +11630,7 @@ class FastMLXModel:
             model._config = _with_packed_quantization(model, getattr(model, "_config", config_data))
             model._hf_repo = model_name
             model._src_path = original_local_path or local_path
-            # _src_path is the original snapshot (for commit inference); _config_src_path is the mlx-vlm patched dir
-            # when one was materialized (e.g. DeepSeek OCR), else saved adapters copy the unpatched model_type/auto_map
-            # the override drops.
+            # The mlx-vlm patched dir, if any: saved adapters must not copy the unpatched config.
             model._config_src_path = local_path or original_local_path
             model._unsloth_base_revision = revision
             model._unsloth_base_commit_hash = _run_with_vlm_config_view(
@@ -11386,23 +11647,6 @@ class FastMLXModel:
                 )
                 model._unsloth_quantization_policy = quantization_spec.to_metadata()
                 model._unsloth_quantized_source = "mlx_config"
-            model._unsloth_compile_trait_report = _run_with_vlm_config_view(
-                get_compile_trait_report, model,
-            )
-            model._unsloth_compile_qualification = _run_with_vlm_config_view(
-                get_compile_qualification, model,
-            )
-            model._unsloth_compile_backend_qualifications = (
-                _run_with_vlm_config_view(
-                    get_backend_compile_qualifications, model,
-                )
-            )
-            model._unsloth_compile_trace = _run_with_vlm_config_view(
-                trace_compile_application, model,
-            )
-            model._unsloth_compile_explain = _run_with_vlm_config_view(
-                explain_compile_support, model,
-            )
             _run_with_vlm_config_view(_patch_mixed_precision_set_dtype, model)
 
             public_target = processor
@@ -11559,6 +11803,7 @@ class FastMLXModel:
 
     @staticmethod
     @seed_default_lora_init(backend="mlx")
+    @holds_layouts
     def get_peft_model(
         model,
         r=16,
@@ -11583,8 +11828,7 @@ class FastMLXModel:
         use_dora=False,
         **kwargs,  # Accept and ignore GPU-only kwargs
     ):
-        """Apply LoRA via mlx-lm; for VLMs the language model plus optionally the vision tower (train_vision=True) and
-        projector (train_projector=True); no-op when loaded with full_finetuning=True."""
+        """Apply LoRA to the language model and optionally vision parts; no-op if loaded with full_finetuning=True."""
         _warn_block_swap(kwargs)
         _refuse_offloaded(model, "LoRA training", needs_vision=False)
         # {} is the GPU default and means no LoftQ.
@@ -11661,9 +11905,7 @@ class FastMLXModel:
                         "without drop_vision_weights."
                     )
 
-        # `all-linear` means every nn.Linear (fused QKV, MoE, vision, projector, untied lm_head), not the canonical 7
-        # that leave fused-attention and MoE models mostly un-LoRA'd; in a mixed list like ['all-linear',
-        # 'embed_tokens'] it must expand too, or every layer adapter is dropped.
+        # Expand `all-linear` inside mixed lists too, or every layer adapter is dropped.
         _requested_target_modules = target_modules
         if isinstance(target_modules, str):
             _expand_all_linear = target_modules == "all-linear"
@@ -11789,8 +12031,7 @@ class FastMLXModel:
                     "Train the language tower only, or use use_dora=False."
                 )
 
-        # A reloaded adapter, or this call run twice: a second wrap saves a tree that cannot be reloaded. Matched by
-        # wrapper class name, since some base architectures carry lora_a / lora_b layers of their own.
+        # Re-wrapping saves an unreloadable tree; match wrapper class, since some bases have their own lora_a / lora_b.
         from .utils import iter_mlx_lora_modules
         kept = [
             (name, module) for name, module in iter_mlx_lora_modules(model)
@@ -11943,22 +12184,19 @@ class FastMLXModel:
                 )
             if qat_scheme not in (None, False):
                 from .qat import validate_mlx_qat_targets
-                # Every kept wrapper must be one QAT can simulate (a LoRALinear over a quantized linear).
                 from mlx_lm.tuner.lora import LoRALinear
-                validate_mlx_qat_targets(
-                    [(name, module.linear if isinstance(module, LoRALinear) else module) for name, module in kept],
-                    qat_scheme,
-                )
+                language_ids = {id(m) for _, m in model.language_model.named_modules()} if is_vlm else set()
+                language_targets, tower_targets = [], []
+                for name, module in kept:
+                    targets = language_targets if not is_vlm or id(module) in language_ids else tower_targets
+                    targets.append((name, module.linear if isinstance(module, LoRALinear) else module))
+                validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
-        repack = sys.modules.get(f"{__package__}.repack")
-        if repack is not None:
-            repack.restore_model(model)
+        restore_model(model)
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
-            # The kept adapters train again, even when the model was frozen after they were added.
-            # Only the adapters (and full modules, requested now or by the call that added them) train, as on the
-            # other branches; a stock mlx-lm adapter load leaves the base trainable.
+            # Refreeze the base: a stock mlx-lm adapter load leaves it trainable.
             kept_full = set(getattr(model, "_unsloth_cpt_full_module_weight_keys", None) or ())
             if _cpt_full_specs:
                 # Merged, not replaced: a kept full module still needs its scoped learning rate.
@@ -11975,8 +12213,7 @@ class FastMLXModel:
                 _unfreeze_dora_magnitudes(model)
             _unfreeze_full_modules(_cpt_full_specs)
             modules = dict(model.named_modules())
-            # Earlier full modules and reloaded auxiliary tensors keep their own trainability: a frozen snapshot
-            # stays frozen. Dict- or list-held tensors unfreeze through their nearest module ancestor.
+            # Earlier full modules and reloaded tensors keep their trainability: a frozen snapshot stays frozen.
             reloaded = set(getattr(model, "_unsloth_reloaded_parameter_keys", None) or ())
             owners = {"": model, **modules}
             for key in (kept_full | reloaded) & trained_before:
@@ -12009,13 +12246,13 @@ class FastMLXModel:
                     _restore_float16_full_module(target, float16_model, trainable=True)
                     target.unfreeze()
         elif is_vlm:
-            # Decide, and refuse, before anything is modified.
+            tower_targets = [] if qat_scheme not in (None, False) else None
             _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
                 train_vision=train_vision, train_projector=train_projector,
                 targets_defaulted=targets_defaulted,
                 finetune_attention_modules=finetune_attention_modules,
-                finetune_mlp_modules=finetune_mlp_modules, dry_run=True,
+                finetune_mlp_modules=finetune_mlp_modules, dry_run=True, found=tower_targets,
             )
 
             # Keys are rooted at `model`, but the LoRA call targets `model.language_model`, so the `language_model.` prefix is dropped.
@@ -12048,11 +12285,11 @@ class FastMLXModel:
                     lm, num_layers,
                     {**lora_config, "keys": language_lora_keys,
                      "layer_keys": language_layer_keys,
-                     "qat_scheme": qat_scheme}, dry_run=True,
+                     "qat_scheme": qat_scheme, "qat_towers": tower_targets}, dry_run=True,
                 )
-            if qat_scheme not in (None, False) and not language_lora_keys:
+            elif tower_targets is not None:
                 from .qat import validate_mlx_qat_targets
-                validate_mlx_qat_targets((), qat_scheme)
+                validate_mlx_qat_targets((), qat_scheme, tower_targets)
 
             # Scopes embedding_learning_rate to exactly these tensors.
             model._unsloth_cpt_full_module_weight_keys = (
@@ -12192,14 +12429,8 @@ class FastMLXModel:
         _disable_fused_input_projections(model)
 
         if qat_scheme not in (None, False):
-            from .qat import _QAT_FLAG, apply_mlx_qat
-            # Kept adapters a previous call already put under QAT need nothing more.
-            qat_done = has_adapters and all(
-                getattr(module, _QAT_FLAG, False) for _name, module in kept if hasattr(module, "linear")
-            )
-            if not qat_done:
-                # Text-only VLMs: only the validated language tower is simulated.
-                apply_mlx_qat(model.language_model if is_vlm else model)
+            from .qat import apply_mlx_qat
+            apply_mlx_qat(model)
 
         # Gradient checkpointing: "mlx"/True -> apply; False/"none" -> skip.
         if isinstance(use_gradient_checkpointing, str):

@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import types
 
@@ -619,3 +606,270 @@ def test_backend_warmup_only_for_experts_interface_classes(monkeypatch):
     assert calls == []
     mei._warm_moe_backend(Moe())
     assert calls == ["grouped_mm", "view"]
+
+
+def test_fused_fp8_experts_are_traced_and_others_are_not(monkeypatch):
+    from unsloth_zoo.packed_experts import Fp8BlockExpertParam
+    from unsloth_zoo.temporary_patches import moe_fp8_grouped as fp8
+
+    mei, m = _interface_experts("unsloth")
+    fp8_stack = lambda *shape: Fp8BlockExpertParam(
+        torch.zeros(shape, dtype = torch.uint8), packed_scales = torch.ones(shape[0], 1, 1), packed_block = (128, 128))
+    m.gate_up_proj, m.down_proj = fp8_stack(2, 8, 4), fp8_stack(2, 4, 4)
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE", raising = False)
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
+    assert mei.interface_route_reads_stash(m) is False
+    monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
+    assert not hasattr(m.gate_up_proj, "_unsloth_fold_in_trace")
+    assert mei.interface_route_reads_stash(m) is True
+    assert m.gate_up_proj._unsloth_fold_in_trace and m.down_proj._unsloth_fold_in_trace
+
+    routes = []
+    monkeypatch.setattr(mei, "_forward_dense_with_expert_lora", lambda *a: routes.append("traced"))
+    monkeypatch.setattr(mei, "_unsloth_experts_dispatch", lambda *a: routes.append("eager"))
+    call = lambda: mei.unsloth_experts_forward(m, torch.zeros(1, 4), torch.zeros(1, 1, dtype = torch.long), torch.ones(1, 1))
+    call()
+    monkeypatch.setenv("UNSLOTH_MOE_FP8_COMPILE", "0")
+    assert mei.interface_route_reads_stash(m) is False
+    call()
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE")
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: False)
+    assert mei.interface_route_reads_stash(m) is False
+    call()
+    assert routes == ["traced", "eager", "eager"]
+
+
+def test_fp8_stacks_get_bf16_activations_under_autocast(monkeypatch):
+    mei, m = _interface_experts("unsloth")
+    m.gate_up_proj = nn.Parameter(torch.zeros(2, 8, 4, dtype = torch.uint8), requires_grad = False)
+    seen = {}
+
+    def backend(self, h, i, w):
+        seen["dtype"] = h.dtype
+        return h
+
+    monkeypatch.setattr(mei, "_moe_utils_module", lambda: types.SimpleNamespace(get_forward_moe_backend = lambda: backend))
+    with torch.autocast("cpu", dtype = torch.bfloat16):
+        out = mei._forward_dense_with_expert_lora(m, torch.randn(3, 4), None, None)
+    assert seen["dtype"] == torch.bfloat16 and out.dtype == torch.float32
+
+
+@pytest.mark.parametrize("fmt", ["mxfp4", "nvfp4", "mxfp8", "fp8_block"])
+def test_packed_custom_gate_experts_route_through_unsloth_backend_with_own_gate(fmt):
+    peft = pytest.importorskip("peft")
+    from transformers.integrations.moe import use_experts_implementation
+    from unsloth_zoo.packed_experts import quantize_experts_mxfp8, quantize_moe_expert_stacks
+    from unsloth_zoo.temporary_patches.moe_utils import patch_param_wrapper_for_moe
+    from unsloth_zoo.temporary_patches.mxfp4 import patch_peft_param_wrapper_mxfp4
+
+    patch_experts_interface()
+    patch_param_wrapper_for_moe()
+    patch_peft_param_wrapper_mxfp4()
+
+    @use_experts_implementation
+    class ClampedExperts(nn.Module):
+        def __init__(self, config, num_experts = 4, hidden_dim = 64, intermediate_dim = 32, swiglu_limit = 0.25):
+            super().__init__()
+            self.config = config
+            self.num_experts = num_experts
+            self.hidden_dim = hidden_dim
+            self.intermediate_dim = intermediate_dim
+            self.swiglu_limit = swiglu_limit
+            self.gate_up_proj = nn.Parameter(torch.empty(num_experts, 2 * intermediate_dim, hidden_dim))
+            self.down_proj = nn.Parameter(torch.empty(num_experts, hidden_dim, intermediate_dim))
+
+        def forward(self, hidden_states, top_k_index, top_k_weights):
+            out = torch.zeros_like(hidden_states)
+            for e in range(self.num_experts):
+                pos, tok = torch.where(top_k_index.t() == e)
+                if not tok.numel():
+                    continue
+                gu = torch.nn.functional.linear(hidden_states[tok], self.gate_up_proj[e])
+                h = self._apply_gate(gu)
+                h = torch.nn.functional.linear(h, self.down_proj[e]) * top_k_weights[tok, pos, None]
+                out.index_add_(0, tok, h.to(out.dtype))
+            return out
+
+        def _apply_gate(self, gate_up):
+            gate, up = gate_up.chunk(2, dim = -1)
+            gate = gate.clamp(min = None, max = self.swiglu_limit)
+            up = up.clamp(min = -self.swiglu_limit, max = self.swiglu_limit)
+            return torch.nn.functional.silu(gate) * up
+
+    cfg = types.SimpleNamespace(_experts_implementation = UNSLOTH_EXPERTS_IMPLEMENTATION)
+
+    class Holder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = ClampedExperts(cfg)
+
+        def forward(self, x, idx, w):
+            return self.experts(x, idx, w)
+
+    torch.manual_seed(0)
+    holder = Holder().to(torch.bfloat16)
+    for p in holder.parameters():
+        torch.nn.init.normal_(p, std = 0.8)
+    assert not expert_forward_is_handled(holder.experts)
+
+    if fmt == "mxfp8":
+        with torch.no_grad():
+            for name in ("gate_up_proj", "down_proj"):
+                holder.experts._parameters[name] = quantize_experts_mxfp8(
+                    holder.experts._parameters[name].data, torch.bfloat16, transposed = False
+                )
+    else:
+        assert quantize_moe_expert_stacks(holder, fmt = fmt, dtype = torch.bfloat16) == 2
+    assert expert_forward_is_handled(holder.experts)
+
+    deq_gu = holder.experts.gate_up_proj.dequantize(torch.bfloat16).detach().clone()
+    deq_dn = holder.experts.down_proj.dequantize(torch.bfloat16).detach().clone()
+
+    lora_cfg = peft.LoraConfig(
+        r = 4, lora_alpha = 8, target_modules = [], target_parameters = ["experts.gate_up_proj", "experts.down_proj"],
+        init_lora_weights = False,
+    )
+    wrapped = peft.get_peft_model(holder, lora_cfg)
+    torch.manual_seed(1)
+    with torch.no_grad():
+        for n, p in wrapped.named_parameters():
+            if "lora_B" in n:
+                p.normal_(0.0, 0.3)
+
+    x = (torch.randn(6, 64, dtype = torch.bfloat16) * 1.5).requires_grad_(True)
+    idx = torch.tensor([[0, 2], [1, 3], [2, 0], [3, 1], [0, 3], [1, 2]], dtype = torch.long)
+    weights = torch.softmax(torch.randn(6, 2), dim = -1).to(torch.bfloat16)
+
+    wrapped.train()
+    got = wrapped(x, idx, weights)
+    got.float().square().sum().backward()
+
+    assert holder.experts.get_base_layer().__dict__.get("_unsloth_own_apply_gate") is True
+    lora_grads = [
+        p.grad.abs().max().item()
+        for n, p in wrapped.named_parameters()
+        if "lora_" in n and p.requires_grad
+    ]
+    assert len(lora_grads) == 4 and all(g > 0 for g in lora_grads), lora_grads
+    assert x.grad is not None and x.grad.abs().max().item() > 0
+
+    ref = ClampedExperts(cfg).to(torch.bfloat16)
+    with torch.no_grad():
+        deltas = {
+            m.parameter_name: m.get_delta_weight("default").to(torch.bfloat16)
+            for m in wrapped.modules()
+            if type(m).__name__ == "ParamWrapper"
+        }
+        ref.gate_up_proj.copy_(deq_gu + deltas["gate_up_proj"])
+        ref.down_proj.copy_(deq_dn + deltas["down_proj"])
+        eager = ClampedExperts.forward.__wrapped__
+        want = eager(ref, x.detach(), idx, weights)
+        ref_unclamped = ClampedExperts(cfg, swiglu_limit = float("inf")).to(torch.bfloat16)
+        ref_unclamped.gate_up_proj.copy_(ref.gate_up_proj)
+        ref_unclamped.down_proj.copy_(ref.down_proj)
+        unclamped = eager(ref_unclamped, x.detach(), idx, weights)
+
+    assert (want.float() - unclamped.float()).abs().max().item() > 0.2
+    torch.testing.assert_close(got.detach().float(), want.float(), atol = 5e-2, rtol = 2e-2)
+
+    wrapped.eval()
+    with torch.no_grad():
+        got_eval = wrapped(x.detach()[:2], idx[:2], weights[:2])
+    torch.testing.assert_close(got_eval.float(), want[:2].float(), atol = 5e-2, rtol = 2e-2)
+
+
+def test_foreign_non_unsloth_packed_custom_gate_keeps_eager_fallback():
+    calls = []
+
+    def eager(self, h, i, w):
+        calls.append("eager")
+        return h
+
+    m = _experts(eager, "transformers.models.x.modeling_x", wrapped = True, implementation = "unsloth")
+    type(m)._apply_gate = lambda self, x: x.clamp(max = 7.0)
+    m.gate_up_proj = nn.Parameter(torch.zeros(2, 8, 4, dtype = torch.uint8), requires_grad = False)
+    assert not expert_forward_is_handled(m)
+    h = torch.zeros(2, 4)
+    assert _unsloth_experts_dispatch(m, h, torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)) is h
+    assert calls == ["eager"]
+
+
+@pytest.mark.parametrize("flag, value", [("has_bias", True), ("is_transposed", True), ("is_concatenated", False)])
+def test_packed_custom_gate_experts_of_another_layout_do_not_reach_our_backend(monkeypatch, flag, value):
+    from unsloth_zoo.packed_experts import quantize_experts_nvfp4
+
+    def eager(self, h, i, w):
+        raise RuntimeError("eager forward")
+
+    m = _experts(eager, "transformers.models.x.modeling_x", wrapped = True, implementation = "unsloth")
+    type(m)._apply_gate = lambda self, x: x.clamp(max = 7.0)
+    m.gate_up_proj, m.down_proj = (
+        quantize_experts_nvfp4(torch.randn(shape), torch.bfloat16, transposed = False) for shape in ((2, 64, 32), (2, 32, 32))
+    )
+    assert expert_forward_is_handled(m)
+    setattr(m, flag, value)
+    assert not expert_forward_is_handled(m)
+    with pytest.raises(RuntimeError, match = "eager forward"):
+        _unsloth_experts_dispatch(m, torch.zeros(2, 32), torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1))
+
+
+def test_packed_custom_gate_experts_with_an_unsloth_forward_keep_it(monkeypatch):
+    from unsloth_zoo.packed_experts import quantize_experts_nvfp4
+    from unsloth_zoo.temporary_patches import moe_experts_interface as mei
+
+    calls = []
+
+    def own(self, h, i, w):
+        calls.append("own")
+        return h
+
+    def experts(module):
+        own.__module__ = module
+        m = _experts(own, module, wrapped = True, implementation = "unsloth")
+        type(m)._apply_gate = lambda self, x: x.clamp(max = 7.0)
+        m.gate_up_proj, m.down_proj = (
+            quantize_experts_nvfp4(torch.randn(shape), torch.bfloat16, transposed = False) for shape in ((2, 64, 32), (2, 32, 32))
+        )
+        return m
+
+    assert expert_forward_is_handled(experts("transformers.models.x.modeling_x"))
+    m = experts("unsloth.models.deepseek_v41.modeling")
+    assert not expert_forward_is_handled(m)
+    h = torch.zeros(2, 32)
+    assert _unsloth_experts_dispatch(m, h, torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)) is h
+    assert calls == ["own"]
+
+    from unsloth_zoo.temporary_patches import moe_fp8_grouped as fp8
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE", raising = False)
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
+    monkeypatch.setattr(fp8, "fp8_fold_traces", lambda: True)
+    monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
+    assert not mei._fp8_experts_run_fused(m)
+    assert mei._fp8_experts_run_fused(experts("transformers.models.x.modeling_x"))
+
+
+def test_fused_fp8_custom_gate_experts_are_traced_and_keep_own_gate(monkeypatch):
+    from unsloth_zoo.packed_experts import Fp8BlockExpertParam
+    from unsloth_zoo.temporary_patches import moe_fp8_grouped as fp8
+
+    mei, m = _interface_experts("unsloth")
+    del m.act_fn
+    type(m)._apply_gate = lambda self, gate_up: gate_up.chunk(2, dim = -1)[0].clamp(max = 1.0)
+    fp8_stack = lambda *shape: Fp8BlockExpertParam(
+        torch.zeros(shape, dtype = torch.uint8), packed_scales = torch.ones(shape[0], 1, 1), packed_block = (128, 128)
+    )
+    m.gate_up_proj, m.down_proj = fp8_stack(2, 8, 4), fp8_stack(2, 4, 4)
+    monkeypatch.delenv("UNSLOTH_MOE_FP8_COMPILE", raising = False)
+    monkeypatch.setattr(fp8, "fp8_fused_enabled", lambda device: True)
+    monkeypatch.setattr(mei, "_holds_fp8_block_stacks", lambda module: True)
+    assert mei._has_custom_gate(m) is True
+    assert mei.interface_route_reads_stash(m) is True
+    assert m.gate_up_proj._unsloth_fold_in_trace and m.down_proj._unsloth_fold_in_trace
+
+    seen = []
+    monkeypatch.setattr(mei, "_moe_utils_module", lambda: types.SimpleNamespace(_CACHED_FORWARD_MOE_BACKEND = lambda mod, *a: seen.append(mod) or a[0]))
+    monkeypatch.setattr(mei, "_unsloth_experts_dispatch", lambda *a: pytest.fail("fused FP8 custom-gate experts fell back to eager dispatch"))
+    h = torch.zeros(2, 4)
+    assert mei.unsloth_experts_forward(m, h, torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)) is h
+    assert seen == [m]
+    assert m.__dict__.get("_unsloth_own_apply_gate") is True

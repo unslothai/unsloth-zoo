@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """A batch holding images and videos embeds each row as that row alone would (HF encodes the two streams apart)."""
 
@@ -24,6 +11,8 @@ mx = pytest.importorskip("mlx.core")
 if "mlx_simulation" in str(getattr(mx, "__file__", "")) or platform.machine() != "arm64":
     pytest.skip("requires Apple Silicon Metal", allow_module_level=True)
 
+from unsloth_zoo.mlx.utils import _vlm_encodes_both_media  # noqa: E402
+
 IMAGE, VIDEO, START, END = 60, 61, 62, 63
 IMAGE_GRID, VIDEO_GRID = [1, 4, 4], [2, 4, 4]   # 4 and 8 merged tokens
 
@@ -33,7 +22,7 @@ def _qwen35():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen3_5" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen3_5")
     return qwen3_5.Model(config.ModelConfig(
         model_type="qwen3_5", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO,
         vision_start_token_id=START, vision_end_token_id=END,
@@ -50,7 +39,7 @@ def _qwen25():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen2_5_vl" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen2_5_vl")
     return qwen2_5_vl.Model(config.ModelConfig(
         model_type="qwen2_5_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO,
         vision_start_token_id=START, vision_end_token_id=END,
@@ -143,7 +132,7 @@ def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
-    assert "qwen3_vl" in mc._MIXED_MEDIA_ARCHES
+    assert _vlm_encodes_both_media("qwen3_vl")
     mx.random.seed(0)
     model = qwen3_vl.Model(config.ModelConfig(
         model_type="qwen3_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO, image_token_index=IMAGE,
@@ -174,6 +163,36 @@ def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
             rows = [image_row if kind == "image" else video_row for kind in order]
             mixed = logits(rows, image, **image_kw, **video_kw)
             assert mx.allclose(mixed, mx.concatenate([alone[k] for k in order]), atol=1e-4).item(), (training, order)
+
+
+def test_qwen3_omni_mixed_eval_reads_both_deepstack_streams():
+    omni = pytest.importorskip("mlx_vlm.models.qwen3_omni_moe")
+    from mlx_vlm.models.qwen3_omni_moe import config
+    from unsloth_zoo.mlx import compile as mc
+    from unsloth_zoo.mlx.utils import _vlm_hidden_states
+
+    mc.install_mlx_compile_patches()
+    mx.random.seed(0)
+    thinker = config.ThinkerConfig(
+        image_token_id=IMAGE, video_token_id=VIDEO, vision_start_token_id=START, vision_end_token_id=END,
+        text_config=config.TextConfig(
+            num_hidden_layers=2, hidden_size=32, intermediate_size=64, num_attention_heads=2, num_experts=2,
+            num_experts_per_tok=1, decoder_sparse_step=1, mlp_only_layers=[], moe_intermediate_size=32,
+            rms_norm_eps=1e-6, vocab_size=64, num_key_value_heads=1, head_dim=16, rope_theta=10000.,
+            max_position_embeddings=128, rope_scaling={"type": "mrope", "mrope_section": [4, 2, 2]}),
+        vision_config=config.VisionConfig(depth=2, hidden_size=32, intermediate_size=64, out_hidden_size=32,
+                                          num_heads=2, num_position_embeddings=64, deepstack_visual_indexes=[0]),
+        audio_config=config.AudioConfig(d_model=32, encoder_layers=1, encoder_attention_heads=2, encoder_ffn_dim=64,
+                                        num_hidden_layers=1, output_dim=32, downsample_hidden_size=8))
+    model = omni.Model(config.ModelConfig(thinker, None, None, enable_audio_output=False))
+    rows = [_row((IMAGE, 4)), _row((VIDEO, 8))]
+    batch = dict(input_ids=mx.array(rows), position_ids=_positions(rows), _unsloth_collated_position_ids=True,
+                 pixel_values=_pixels(IMAGE_GRID, 16), image_grid_thw=mx.array([IMAGE_GRID]),
+                 pixel_values_videos=_pixels(VIDEO_GRID, 16), video_grid_thw=mx.array([VIDEO_GRID]))
+    model.train()
+    trained = _vlm_hidden_states(model, batch)
+    model.eval()
+    assert mx.allclose(_vlm_hidden_states(model, batch), trained, atol=1e-5).item()
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -264,12 +283,13 @@ def test_muse_glimmer_fp16_vision_after_dtype_change(
         patch_mode="patched" if compiled else "unpatched",
     )
     embed, vision_call = glimmer_eager_methods
+    tower_class = type(model.vision_tower)._unsloth_reads_when_called  # its weights are still unread
     if compiled:
         assert type(model).get_input_embeddings.__module__ == mc.__name__
-        assert type(model.vision_tower).__call__.__module__ == mc.__name__
+        assert tower_class.__call__.__module__ == mc.__name__
     else:
         assert type(model).get_input_embeddings is embed
-        assert type(model.vision_tower).__call__ is vision_call
+        assert tower_class.__call__ is vision_call
     model.set_dtype(mx.float16)
     grid = mx.array([[1, 4, 8]])
 
@@ -404,10 +424,8 @@ def test_muse_glimmer_fp16_vision_after_lora_merge(glimmer_checkpoint, tmp_path)
 
     merged = tmp_path / "merged"
     model.save_pretrained_merged(str(merged), save_method="merged_16bit")
-    assert type(mlp.fc2) is nn.Linear and mlp.fc2 is not adapter
-    after = _glimmer_embeddings(model, pixels)
-    assert mx.all(mx.isfinite(after)).item()
-    assert mx.allclose(after, before, atol=2e-3).item()
+    assert mlp.fc2 is adapter  # the live model keeps its adapter
+    assert mx.array_equal(_glimmer_embeddings(model, pixels).view(mx.uint16), before.view(mx.uint16)).item()
 
     saved_config = json.loads((merged / "config.json").read_text())
     assert saved_config["vision_config"]["use_ij_pos_encoding"] is True
@@ -416,4 +434,6 @@ def test_muse_glimmer_fp16_vision_after_lora_merge(glimmer_checkpoint, tmp_path)
     )
     reloaded_features = _glimmer_embeddings(reloaded, pixels)
     assert reloaded_features.dtype == mx.float16
-    assert mx.array_equal(reloaded_features.view(mx.uint16), after.view(mx.uint16)).item()
+    assert type(reloaded.vision_tower.layers[-1].mlp.fc2) is nn.Linear
+    assert mx.all(mx.isfinite(reloaded_features)).item()
+    assert mx.allclose(reloaded_features, before, atol=2e-3).item()

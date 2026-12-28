@@ -84,10 +84,11 @@ def _pack(weight, group, seed = 0):
     return BaseCompressor.get_value_from_registry("pack-quantized").compress(state, scheme)
 
 
-def _decompress(packed, group):
+def _decompress(packed, group, dtype = torch.bfloat16):
     from compressed_tensors.compressors import BaseCompressor
 
-    return BaseCompressor.get_value_from_registry("pack-quantized").decompress(dict(packed), _scheme(group))["weight"]
+    packed = dict(packed, weight_scale = packed["weight_scale"].to(dtype))
+    return BaseCompressor.get_value_from_registry("pack-quantized").decompress(packed, _scheme(group))["weight"]
 
 
 def _tiny_llama():
@@ -99,7 +100,7 @@ def _tiny_llama():
     return config, transformers.LlamaForCausalLM(config).to(torch.bfloat16)
 
 
-def _write_packed_llama(root, pick_group, shards = 1, quant = None):
+def _write_packed_llama(root, pick_group, shards = 1, quant = None, dtype = torch.bfloat16):
     """Packs every Linear but lm_head; returns (packed_dir, config, {module: decoded weight})."""
     config, model = _tiny_llama()
     linears = {n for n, m in model.named_modules() if isinstance(m, torch.nn.Linear) and n != "lm_head"}
@@ -113,7 +114,7 @@ def _write_packed_llama(root, pick_group, shards = 1, quant = None):
         if group not in groups:
             groups.append(group)
         packed = _pack(value, group, seed = len(decoded))
-        decoded[module] = _decompress(packed, group).to(torch.bfloat16)
+        decoded[module] = _decompress(packed, group, dtype).to(dtype)
         tensors.update({module + "." + k: v.contiguous() for k, v in packed.items()})
     os.makedirs(root, exist_ok = True)
     keys = sorted(tensors)
@@ -217,7 +218,7 @@ def test_merged_export_is_decompress_plus_lora_delta(variant, tmp_path, monkeypa
 @pytest.mark.parametrize("variant", ["asym_g64", "actorder_g32", "int8_channel"])
 def test_merged_export_reloads_with_plain_transformers(variant, tmp_path):
     group = _group(VARIANTS[variant])
-    packed_dir, config, decoded = _write_packed_llama(str(tmp_path / "packed"), lambda m: group, shards = 2)
+    packed_dir, config, decoded = _write_packed_llama(str(tmp_path / "packed"), lambda m: group, shards = 2, dtype = torch.float32)
     peft = _peft_on_decoded(config, packed_dir, decoded, torch.float32)
     ids = torch.randint(0, config.vocab_size, (2, 12), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
@@ -226,6 +227,9 @@ def test_merged_export_reloads_with_plain_transformers(variant, tmp_path):
     _merge(peft, packed_dir, out, torch.float32)
     index = json.load(open(os.path.join(out, "model.safetensors.index.json")))["weight_map"]
     assert not any(k.rpartition(".")[2] in PACKED for k in index)
+    written = _read_dir(out)
+    for module in set(decoded) - set(_lora_of(peft)):  # the stored scales are bf16: nothing may round to it
+        assert torch.equal(written[module + ".weight"], decoded[module]), module
     reloaded = transformers.AutoModelForCausalLM.from_pretrained(out, dtype = torch.float32)
     with torch.no_grad():
         got = reloaded(input_ids = ids).logits
@@ -253,6 +257,26 @@ def test_mixed_int4_int8_groups_decode_each_tensor_with_its_own_group(tmp_path):
     got = _read_dir(packed_dir)
     for m, weight in decoded.items():
         assert torch.equal(got[m + ".weight"], weight), m
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_a_decoded_weight_is_freed_before_the_next_one(tmp_path, monkeypatch, dtype):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    group = _group(VARIANTS["int8_channel"])
+    packed_dir, _, decoded = _write_packed_llama(str(tmp_path), lambda m: group)
+    plan = _plan_compressed_int_rewrite(packed_dir, ["model.safetensors"], _compressed_int_pack_schemes(packed_dir))
+    decode, previous = saving_utils._decompress_int_packed, []
+
+    def check_next_decode(state, weights):
+        assert all(ref.expired() for ref in previous)
+        weight = decode(state, weights)
+        previous.append(StorageWeakRef(weight.untyped_storage()))
+        return weight
+
+    monkeypatch.setattr(saving_utils, "_decompress_int_packed", check_next_decode)
+    _rewrite_compressed_int_shard(packed_dir, "model.safetensors", plan, dtype)
+    assert len(previous) == len(decoded) > 1
 
 
 def test_companions_in_another_shard_are_read_before_any_rewrite(tmp_path):

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-only
 # Unsloth Zoo - Utilities for Unsloth
 
 import itertools
@@ -1187,8 +1188,6 @@ def test_only_the_verify_forward_is_built_as_a_verify_block():
 
 
 def _cache_writing_world(monkeypatch):
-    """A 3-layer text model whose layers write distinct keys and values to their caches, a verify of it through the
-    engine and mlx-vlm's verify_forward, and each submit as (thread name, layers the thread had built, arrays)."""
     from mlx_simulation import mlx_is_simulated
 
     if mlx_is_simulated():
@@ -2239,6 +2238,26 @@ def test_tree_calibration_refits_each_depth_from_the_children_of_accepted_rows()
             assert promised < 0.5 and calibration.beta[0] >= 0.4 and (round_ < calibration.REFIT_EVERY or abs(promised - 0.25) < 0.04), (round_, promised)
 
 
+def test_a_temperature_whose_scores_overflow_drafts_without_noise():
+    from unsloth_zoo.mlx.speculative import ContextDrafter
+
+    drafter = SimpleNamespace(_vocab_size = 9, tree_noise_share = 0.25)
+    noise = lambda t: ContextDrafter._tree_noise(drafter, SimpleNamespace(tree_sampling = (1, 1.0 / t), emitted = 2))
+    assert noise(0.5) == (1, 2, 2.0, 0.25, 9) and noise(1e-40) is None
+
+
+def test_sampled_and_greedy_replies_size_their_trees_apart():
+    drafter = object.__new__(S.ContextDrafter)
+    drafter.tree_budget = budget = S._tree_budgets(S.SizedTreeBudget, {3: 1.0, 8: 1.3})
+    greedy, sampled = object.__new__(SpeculativeEngine), object.__new__(SpeculativeEngine)
+    for engine, temperature in ((greedy, 0.0), (sampled, 0.7)):
+        engine.drafter, engine._rows = drafter, [SimpleNamespace(sample = SimpleNamespace(temperature = temperature))]
+    for engine, expected in ((sampled, budget.sampled), (greedy, budget), (sampled, budget.sampled)):
+        assert engine._tree_budget() is expected and drafter.tree_budget is budget
+    drafter.tree_budget = None
+    assert sampled._tree_budget() is greedy._tree_budget() is None
+
+
 def test_a_sized_budget_hands_the_controller_poor_drafts():
     controller = DraftController(max_depth = 7)
     controller.trims = True
@@ -2308,8 +2327,7 @@ def test_sized_tree_sampling_compares_timed_trees_against_plain():
 
 
 def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
-    # One import for every name: if unsloth_zoo.mlx.speculative is re-imported after collection, a name bound at
-    # collection belongs to an older module than the engine code compares classes against.
+    # Import all names at once: after a re-import, collection-time names belong to an older module.
     from unsloth_zoo.mlx.speculative import (
         ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _Ema,
         _initial_tree_rows,
@@ -2391,9 +2409,9 @@ def test_a_sized_budget_yields_while_its_trees_emit_slower_than_plain_steps():
         assert not all([yields(poor) for _ in range(49)])
     assert budget._probe_after == 48
     budget.observe(3, [], 0.016)
-    engine._rows[0].sample.temperature, asked = 0.7, budget.yields
+    engine._rows[0].history_only, asked = False, budget.yields
     assert yields(poor) and budget.yields == asked
-    engine._rows[0].sample.temperature = 0
+    engine._rows[0].history_only = True
     for position in range(7):
         poor.draft[position].value = 0.6
     assert not yields(poor)
@@ -2475,7 +2493,7 @@ def test_only_a_sized_tree_starts_or_continues_a_reply_with_fewer_tokens_left_th
         assert (first(left), later(left)) == (rows, rows), left
 
 
-@pytest.mark.parametrize("mode", ["prime", "long", "no_budget", "sampled", "custom", "short"])
+@pytest.mark.parametrize("mode", ["prime", "long", "sampled", "no_budget", "custom", "short"])
 def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch, mode):
     from unsloth_zoo.mlx import speculative as s
     from unsloth_zoo.mlx.speculative import DraftController, RoundPlan, RowPlan, RowState, SpeculativeEngine, TreeBudget
@@ -2486,6 +2504,9 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
     [budget.observe(16, [1, 2], 2) for _ in range(TreeBudget.MIN_SAMPLES)]
     drafter.__dict__.update(model=SimpleNamespace(make_cache=lambda: []), _draft=SimpleNamespace(), max_lag=4,
                             trained_depth=7, extended_depth=7, _selector=None, tree_budget=None if mode == "no_budget" else budget)
+    if mode == "sampled":
+        drafter.tree_budget = TreeBudget({3: 1.0}, {3: 1.0})
+        drafter.tree_budget.sampled = budget
     def tree(anchor, context, cache, rows, scan, **_):
         assert context.shape[1] <= 1 or drafter.start([1], context[:, :1], anchor)[0].prefetched_tree is None
         return SimpleNamespace(tokens=mx.arange(rows) + context.sum())
@@ -2493,7 +2514,7 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
     monkeypatch.setattr(mx, "eval", lambda x, *xs: (evaluate(x, *xs), evaluated.append(x.tolist())))
     if mode == "custom": controller.plan = controller.plan
     (draft := s.SpeculativeDraft(controller, drafter)).prepare([1, 1], s.SamplingParams(temperature=0.5 if mode == "sampled" else 0))
-    primed = {"prime": [list(range(8, 16))], "long": [list(range(16, 24))]}.get(mode)
+    primed = {"prime": [list(range(8, 16))], "long": [list(range(16, 24))], "sampled": [list(range(8, 16))]}.get(mode)
     if not primed: drafter.features = lambda _: (_ for _ in ()).throw(RuntimeError("late features"))
     rounds = draft.rounds(SimpleNamespace(_unsloth_tree_verify=True), [], mx.array([1, 1]), mx.array(9), None,
                           SimpleNamespace(hidden_states=[mx.ones((1, 4 if mode == "long" else 2, 4))]), max_tokens=2 if mode == "short" else 32)
@@ -2502,8 +2523,8 @@ def test_initial_tree_finishes_before_first_token_only_when_eligible(monkeypatch
     assert next(rounds) == (True, None) if primed else pytest.raises(RuntimeError, next, rounds).match("late features")
     if mode == "prime":
         from unsloth_zoo.mlx import inference as I; evals, pushed, prepped, c_arr = [], [], [], mx.zeros((1,))
-        [monkeypatch.setattr(*p, raising=False) for p in ((s.ContextDrafter, "push", lambda self, d, t, h: pushed.append(h)), (I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32))), (I, "tree_commit", lambda tx, c, r: None), (mx, "async_eval", lambda *a: evals.append(a)), (drafter, "tree_budget", None), (drafter, "tree_calibration", None), (drafter, "tree", lambda d, n: SimpleNamespace(tokens=mx.array([5, 6]), rank=mx.array([0, 1]), block=None)), (drafter, "predraft", lambda *a: None), (drafter, "prefetch", lambda *a: None), (I, "_verify_nax_gpu", lambda: True))]
-        assert [(evals.clear(), pushed.clear(), prepped.clear(), (ctrl := DraftController(max_depth=7)), ov and setattr(ctrl, "plan", ctrl.plan), _bare_engine(SpeculativeEngine, _rows=[SimpleNamespace(pending=5, emitted=0, finished=done, processors=[], draft_n=0, draft_n_accepted=0, draft=SimpleNamespace(predrafted=pre), logprobs=lambda l: l, draw=lambda l, e: (mx.array([6, 7], mx.int32), None), take=lambda t, sc: t)], controller=ctrl, drafter=drafter, _stream=mx.default_stream(mx.default_device()), cache=[SimpleNamespace(state=[c_arr])], draft_cache=[SimpleNamespace(state=[c_arr])] if dc else None, _exact=ex, _verify=lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort=lambda: None)), _prepare_next_plan=lambda: prepped.append(1))._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=2), [RowState(ctrl._reply_stats())]), (None if pushed[0] is None else pushed[0].shape, any(isinstance(a[0], list) and a[0][0][0] is c_arr for a in evals), len(evals), len(prepped)))[-1] for done, ex, dc, pre, ov in ((False, True, False, object(), False), (True, True, False, object(), False), (False, False, False, None, False), (False, True, True, object(), True))] == [(None, False, 2, 0), (None, True, 3, 0), ((2, 4), True, 3, 0), (None, True, 3, 1)]
+        [monkeypatch.setattr(*p, raising=False) for p in ((s.ContextDrafter, "push", lambda self, d, t, h: pushed.append(h)), (I, "draft_tree_accept", lambda tr, tgt: (mx.array([0, 1], mx.int32), mx.array([1, 1], mx.int32))), (I, "tree_commit", lambda tx, c, r: None), (mx, "async_eval", lambda *a: evals.append(a)), (drafter, "tree_budget", None), (drafter, "tree", lambda d, n: SimpleNamespace(tokens=mx.array([5, 6]), rank=mx.array([0, 1]), block=None)), (drafter, "predraft", lambda *a: None), (drafter, "prefetch", lambda *a: None), (I, "_verify_nax_gpu", lambda: True))]
+        assert [(evals.clear(), pushed.clear(), prepped.clear(), (ctrl := DraftController(max_depth=7)), ov and setattr(ctrl, "plan", ctrl.plan), _bare_engine(SpeculativeEngine, _rows=[SimpleNamespace(pending=5, tokens=[5], emitted=0, finished=done, processors=[], draft_n=0, draft_n_accepted=0, draft=SimpleNamespace(predrafted=pre), sample=SimpleNamespace(temperature=0, draw_from_logits=lambda *a: None), logprobs=lambda l: l, draw=lambda l, e: (mx.array([6, 7], mx.int32), None), take=lambda t, sc: t)], controller=ctrl, drafter=drafter, _stream=mx.default_stream(mx.default_device()), cache=[SimpleNamespace(state=[c_arr])], draft_cache=[SimpleNamespace(state=[c_arr])] if dc else None, _exact=ex, _verify=lambda x: (mx.zeros((1, 2, 8)), mx.ones((1, 2, 4)), SimpleNamespace(abort=lambda: None)), _prepare_next_plan=lambda: prepped.append(1))._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=2), [RowState(ctrl._reply_stats())]), (None if pushed[0] is None else pushed[0].shape, any(isinstance(a[0], list) and a[0][0][0] is c_arr for a in evals), len(evals), len(prepped)))[-1] for done, ex, dc, pre, ov in ((False, True, False, object(), False), (True, True, False, object(), False), (False, False, False, None, False), (False, True, True, object(), True))] == [(None, False, 2, 0), (None, True, 3, 0), ((2, 4), True, 3, 0), (None, True, 3, 1)]
 
 
 def test_tree_round_reads_full_rank_and_submits_index_after_predraft(monkeypatch):
@@ -2538,7 +2559,7 @@ def test_tree_round_reads_full_rank_and_submits_index_after_predraft(monkeypatch
     monkeypatch.setattr(mx, "eval", evaluate)
     drafter = object.__new__(s.ContextDrafter)
     drafter.__dict__.update(
-        tree_calibration = None, trained_depth = 7, tree = lambda d, n: tree,
+        trained_depth = 7, tree = lambda d, n: tree,
         predraft = predraft, prefetch = lambda *a: None,
     )
     monkeypatch.setattr(s.ContextDrafter, "push", lambda *a: None)
@@ -2559,7 +2580,7 @@ def test_tree_round_reads_full_rank_and_submits_index_after_predraft(monkeypatch
         ctrl = DraftController(max_depth = 7)
         row = SimpleNamespace(pending = 5, emitted = 0, finished = False, draft_n = 0, draft_n_accepted = 0,
                               processors = (), draft = SimpleNamespace(predrafted = object()),
-                              logprobs = lambda l: l, draw = lambda l, e: (mx.array([6, 7], mx.int32), None),
+                              sample = SimpleNamespace(temperature = 0, draw_from_logits = lambda *a: None), logprobs = lambda l: l, draw = lambda l, e: (mx.array([6, 7], mx.int32), None),
                               take = lambda t, sc: t)
         eng = _bare_engine(SpeculativeEngine, _rows = [row], controller = ctrl, drafter = drafter,
                            _stream = mx.default_stream(mx.default_device()), _exact = exact, _invariant = invariant,
@@ -2589,8 +2610,7 @@ def test_one_row_steps_position_as_mlx_vlms_decode_step():
 
 
 def test_a_lone_text_row_gets_its_own_prefill_positions_back():
-    """An image row's prefill leaves 3D position ids on the model; once it leaves, the text row's step must not
-    keep them (qwen3_5 would position the text row in three planes, unlike mlx-vlm's decode step)."""
+    """qwen3_5 would place a text row in three planes if image position ids stayed on the model."""
     import mlx.core as mx
     from unsloth_zoo.mlx.speculative import DraftController, EngineRow, SpeculativeDraft, SpeculativeEngine, _Row
 
@@ -2792,7 +2812,7 @@ def test_attention_tree_plain_fallback_recovers(monkeypatch, recover):
     budget.pinned = 8
     budget._cost = lambda _: 0.068
     drafter = SimpleNamespace(attention_tree=True, fast_verify=True, trained_depth=7, tree_budget=budget,
-                              tree_calibration=None, _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
+                              _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
     engine = _attention_steps(drafter)
     engine.controller.trims = True
     engine._cache = []
@@ -2997,6 +3017,80 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     assert engine._attention_copy_plan(state, budget, 16).rows == (RowPlan("copy", 7),)
 
 
+@pytest.mark.parametrize("served, price, copied", [(16, 1.4, 15), (16, 3.0, 7), (0, 1.4, 7), (16, None, 7)])
+def test_attention_tree_prices_a_wide_copy_without_wide_trees(monkeypatch, served, price, copied):
+    budget = SizedTreeBudget({8: 0.070}, frontier=True, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget))
+    engine._cache, state = [], engine._rows[0].state
+    monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: tuple(n for n in widths if n <= served))
+    state.remaining, state.stats.copy, budget.wide_price = 64, _Ema(0.99), price
+    for _ in range(budget.RATE_ROUNDS):
+        budget.observe(8, set(range(1, 8)), 0.070)
+        budget.observe_copyable(8, 7)
+    budget._emitted.value = budget._copyable[0].value = 7.0
+    state.copy_available = 15
+    assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", copied),)
+    if copied > 7:
+        engine.controller.verify_cost[1] = {n: _Ema(0.210, 2) for n in range(9, 17)}
+        assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
+
+
+def test_attention_tree_prices_a_wide_copy_over_the_fastest_narrow_round(monkeypatch):
+    budget = SizedTreeBudget({3: 0.040, 5: 0.065, 8: 0.085}, frontier=True, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget))
+    monkeypatch.setattr(engine, "_one_pass", lambda *_: True)
+    state, budget.wide_price = engine._rows[0].state, 2.5
+    state.remaining, state.stats.copy, state.copy_available = 64, _Ema(0.99), 15
+    for _ in range(budget.RATE_ROUNDS):
+        for rows, seconds in budget.prior_work.items():
+            budget.observe(rows, {1}, seconds)
+        budget.observe_copyable(8, 1)
+    assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 15),)
+    budget.wide_price = 5.0
+    assert engine._attention_copy_plan(state, budget, 8).rows == (RowPlan("copy", 7),)
+
+
+@pytest.mark.parametrize("batch, width, ragged, fits, fast, served, runs", [
+    (1, 9, False, True, False, 16, True), (1, 16, False, True, False, 16, True), (1, 8, False, True, False, 16, False),
+    (1, 12, False, False, False, 16, False), (1, 12, False, True, True, 16, False), (1, 12, True, False, False, 16, False),
+    (1, 12, False, True, False, 8, False), (2, 16, True, False, False, 16, True), (2, 16, False, True, False, 16, False), (3, 12, True, True, False, 16, False),
+])
+def test_attention_wide_blocks_run_in_one_pass_where_the_split_kernel_serves_them(monkeypatch, batch, width, ragged, fits, fast, served, runs):
+    engine = _attention_steps(SimpleNamespace(tree_budget=SizedTreeBudget({8: 1.0}, compare_chain=True)))
+    engine._cache, engine._ragged_batch_rounds = [], ragged
+    monkeypatch.setattr(I, "attention_tree_fits", lambda *_: fits)
+    monkeypatch.setattr(I, "_fast_verify_decision", lambda *_: fast)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: tuple(n for n in widths if n <= served))
+    assert engine._one_pass(batch, width) is runs
+
+
+@pytest.mark.parametrize("batch, width, ready, calls", [
+    (2, 9, True, [9]), (2, 16, True, [16]), (3, 11, True, [8, 3]), (2, 16, False, [8, 8]),
+])
+def test_ragged_verify_respects_the_batch_budget(monkeypatch, batch, width, ready, calls):
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip(reason="Requires mlx-vlm's real block verifier")
+    engine = _attention_steps(None)
+    engine._ragged_batch_rounds = True
+    engine._kwargs, engine._hidden = dict, lambda out: None
+    seen = []
+
+    def forward(ids, cache):
+        seen.append(ids.shape[1])
+        return SimpleNamespace(logits=ids[..., None], hidden_states=None, shared_kv_states=None)
+
+    engine.lm, engine._cache = forward, []
+    monkeypatch.setattr(I, "submitting_cache_writes", lambda lm: lm)
+    monkeypatch.setattr(I, "split_tree_widths", lambda lm, cache, widths: widths if ready else ())
+    ids = S.mx.arange(batch * width).reshape(batch, width)
+    logits, _, txn = engine._verify_block(ids)
+    txn.abort()
+    assert seen == calls and logits[..., 0].tolist() == ids.tolist()
+
+
 @pytest.mark.parametrize("widths, shape, compare, calls", [
     ((8, 16), (1, 16), True, [16]), ((8, 16), (1, 9), True, [9]), ((8, 16), (1, 13), True, [13]), ((8, 16), (1, 8), True, [8]), ((8, 16), (1, 17), True, [8, 8, 1]),
     ((8, 16), (2, 12), True, [8, 4]), ((4, 8), (1, 12), True, [8, 4]), ((8, 16), (1, 12), False, [8, 4]),
@@ -3039,12 +3133,12 @@ def test_attention_chain_verifies_an_offered_width_in_one_pass(monkeypatch, widt
 
 
 @pytest.mark.parametrize("trial, offers", [
-    ([9.0, 1.12], True), ([9.0, 5.0, 1.12], True), ([1.0, 1.2, 1.2], False), ([None], False), ([9.0, None], False),
+    ([9.0, 1.12], True), ([9.0, 5.0, 1.12], True), ([1.0, 1.2, 1.3], False), ([None], False), ([9.0, None], False),
     ([I._AttentionTreeUnavailable("mask")], False), ([9.0, RuntimeError("refused")], False),
     ([9.0, RuntimeError("[METAL] Command buffer execution failed: Caused GPU Timeout Error")], False),
 ])
 def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatch, trial, offers):
-    now, rounds = 0.0, []
+    now, rounds, prices = 0.0, [], []
     monkeypatch.setattr(I, "attention_tree_fits", lambda *_: True)
     monkeypatch.setattr(I, "_tree_rows_exact", lambda *_: False)
     monkeypatch.setattr(S, "time", SimpleNamespace(perf_counter=lambda: now))
@@ -3057,8 +3151,8 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         def run(plan, states):
             nonlocal now
             sized = drafter.tree_budget.size([(0.01, 1)] * (plan.tree - 1))
-            rounds.append((plan.tree, sized, engine._rows[0].draft.tree_rows, len(drafter.tree_calibration.alpha)))
-            drafter.tree_calibration.alpha = drafter.tree_calibration.alpha + 1
+            rounds.append((plan.tree, sized, engine._rows[0].draft.tree_rows, len(drafter.tree_budget.calibration.alpha)))
+            drafter.tree_budget.calibration.alpha = drafter.tree_budget.calibration.alpha + 1
             cost = next(outcomes) if plan.tree == 16 else 1.0 if len(rounds) > 1 else 3.0
             if isinstance(cost, Exception):
                 raise cost
@@ -3072,7 +3166,10 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
             S._warm_trees(engine, drafter, lambda rows: rows / 8)
         budget = drafter.tree_budget
         assert engine._rows[0].draft.tree_rows == 0 and next(outcomes, None) is None and budget.compare_chain and not budget.pinned
-        return budget.prior_work, budget._prices, budget._plain_prior, drafter.tree_calibration.alpha.tolist(), list(rounds)
+        prices.append(budget.wide_price)
+        assert budget.sampled.wide_price == budget.wide_price and budget.sampled.prior_work == budget.prior_work and budget.sampled.calibration is not budget.calibration
+        assert budget.sampled.calibration.alpha.tolist() == budget.calibration.alpha.tolist()
+        return budget.prior_work, budget._prices, budget._plain_prior, budget.calibration.alpha.tolist(), list(rounds)
     narrow, tried = warmed((3, 8), []), warmed((3, 8, 16), trial)
     assert narrow[4] == [(8, 3, 8, 7), (8, 8, 8, 7), "plain", "plain"]
     assert tried[4] == narrow[4] + [(16, 16, 16, 15)] * len(trial)
@@ -3080,6 +3177,8 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
         assert tried[:4] == narrow[:4] and narrow[3] == S.TreeCalibration(7).alpha.tolist()
+        timed = [cost for cost in trial[1:] if isinstance(cost, float)]
+        assert prices == [None, pytest.approx(min(timed)) if timed else None]
 
 
 @pytest.mark.parametrize("on_nax, nax_passes", [(False, False), (True, False), (True, True)])
@@ -3139,7 +3238,7 @@ def test_attention_tree_verifies_a_linear_prefix_as_a_chain(monkeypatch, width, 
 def test_attention_tree_switches_routes_on_the_prefetched_lattice(monkeypatch):
     drafter = object.__new__(S.ContextDrafter)
     drafter.trained_depth = drafter.extended_depth = 15
-    drafter.tree_calibration = drafter._selector = drafter.context_rows = None
+    drafter._selector = drafter.context_rows = None
     drafter.tree_budget = SizedTreeBudget({16: 1.0}, compare_chain=True)
     drafter.sized_trees = drafter.attention_tree = True
     row, chain = S.ContextRow([]), S.mx.arange(15, dtype=S.mx.int32)[None]
@@ -3187,7 +3286,6 @@ def test_attention_tree_prefers_the_widest_comparable_price(compare_chain, price
 def test_attention_tree_predraft_uses_the_rows_it_can_verify(width):
     drafter = object.__new__(S.ContextDrafter)
     drafter.trained_depth = drafter.extended_depth = 15
-    drafter.tree_calibration = None
     drafter.sized_trees = drafter.attention_tree = True
     drafter._draft = Mock()
     drafter.tree_budget = SizedTreeBudget({width: 0.070}, compare_chain=True)
@@ -3217,7 +3315,7 @@ def test_attention_tree_round_predrafts_the_offered_width(remaining, short, offe
     tree = I.DraftTree(indices + 1, indices - 1, block, indices, zeros, zeros)
     budget = SizedTreeBudget({5: 0.060, 8: 0.070}, compare_chain=True)
     budget.pinned = 5
-    drafter = SimpleNamespace(attention_tree=True, trained_depth=15, tree_budget=budget, tree_calibration=None,
+    drafter = SimpleNamespace(attention_tree=True, trained_depth=15, tree_budget=budget,
                               tree=Mock(return_value=tree), _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
     engine = _attention_steps(drafter)
     engine._cache = []
@@ -3260,7 +3358,7 @@ def test_attention_tree_round_verifies_no_row_past_the_reply(remaining, branch, 
     depth, parent = (mx.where(indices < 8 - branch, chain, other) for chain, other in ((indices, 1), (indices - 1, 0)))
     tree = I.DraftTree(indices + 1, parent, I.TreeBlock(depth, indices[:, None], indices, indices), indices, indices * 0, indices * 0)
     drafter = SimpleNamespace(attention_tree=True, trained_depth=15, tree_budget=SizedTreeBudget(dict.fromkeys(range(3, 9), 1.0), compare_chain=compare),
-                              tree_calibration=None, tree=lambda *_: tree, _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
+                              tree=lambda *_: tree, _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
     engine = _attention_steps(drafter)
     engine._cache, row = [], engine._rows[0]
     row.draft, row.state.remaining = S.ContextRow([]), remaining
@@ -3365,3 +3463,10 @@ def test_a_copyable_tree_rate_skips_rounds_before_the_first_price():
         budget.observe_copyable(8, 6)
     assert budget._copyable[0].count == 4
     assert budget._rate(copyable=True) == pytest.approx(6 / 0.070)
+
+
+def test_native_head_lookup_ignores_shards_outside_the_folder(tmp_path, monkeypatch):
+    names = {"a": "../outside.safetensors", "b": str(tmp_path / "outside.safetensors"), "c": "part/x.safetensors"}
+    split = SimpleNamespace(_weight_map = lambda path: names, _safetensor_files = lambda path: [])
+    monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_split", split)
+    assert S._checkpoint_keys(tmp_path) == {"c": tmp_path / "part/x.safetensors"}

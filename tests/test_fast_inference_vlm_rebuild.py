@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Checks the fast_inference vLLM to HF rebuild for gemma4_unified and muse_glimmer on CPU; fake vLLM modules mirror
-vLLM's module names and transformers is the reference."""
 
 import copy
 import os
@@ -31,7 +15,7 @@ transformers = pytest.importorskip("transformers")
 
 
 def _needs(name):
-    # Gemma 4 and Muse Glimmer arrive in transformers 5.x; the 4.57.6 floor has neither.
+    # Gemma 4 and Muse Glimmer need transformers 5.x; the 4.57.6 floor has neither.
     return pytest.mark.skipif(not hasattr(transformers, name), reason = f"transformers lacks {name}")
 
 
@@ -92,8 +76,6 @@ def _assert_same_weights(reference, rebuilt):
         assert torch.equal(got[key].float(), value.float()), key
 
 
-# ---------------------------------------------------------------- gemma4_unified
-
 def _gemma4_unified_config():
     from transformers.models.gemma4_unified.configuration_gemma4_unified import Gemma4UnifiedConfig
     layer_types = ["sliding_attention", "sliding_attention", "full_attention"]
@@ -114,7 +96,6 @@ def _gemma4_unified_config():
 
 
 def _vllm_gemma4_unified(hf):
-    """Mirrors Gemma4UnifiedForConditionalGeneration (no .model; language_model.model = gemma4.Gemma4Model)."""
     sd = hf.state_dict()
     text_config = hf.config.text_config
     lm = "model.language_model"
@@ -127,7 +108,7 @@ def _vllm_gemma4_unified(hf):
         layer = torch.nn.Module()
         attn = torch.nn.Module()
         q, k = sd[f"{p}.self_attn.q_proj.weight"], sd[f"{p}.self_attn.k_proj.weight"]
-        # attention_k_eq_v full-attention layers: vLLM loads k_proj into both the K and V slots
+        # attention_k_eq_v layers: vLLM loads k_proj into both the K and V slots
         v = sd.get(f"{p}.self_attn.v_proj.weight", k)
         attn.qkv_proj = _linear(torch.cat([q, k, v]), output_sizes = [q.shape[0], k.shape[0], v.shape[0]])
         attn.o_proj = _linear(sd[f"{p}.self_attn.o_proj.weight"])
@@ -172,7 +153,7 @@ def test_gemma4_unified_vllm_rebuild_matches_hf(monkeypatch, tmp_path):
     from transformers import Gemma4UnifiedForConditionalGeneration
     config = _gemma4_unified_config()
     reference = _randomize(Gemma4UnifiedForConditionalGeneration(copy.deepcopy(config)))
-    # vLLM serves embed_audio, but the HF audio projection is read from the checkpoint (as for dense Gemma-4)
+    # The HF audio projection is read from the checkpoint, though vLLM serves embed_audio.
     audio_key = "model.embed_audio.embedding_projection.weight"
     save_file({audio_key: reference.state_dict()[audio_key].contiguous()}, str(tmp_path / "model.safetensors"))
     config._name_or_path = str(tmp_path)
@@ -195,8 +176,7 @@ def test_gemma4_unified_vllm_rebuild_matches_hf(monkeypatch, tmp_path):
 
 @_needs_gemma4_unified
 def test_gemma4_unified_bnb_patch_dense_is_dequantized(monkeypatch, tmp_path):
-    # load_in_4bit: vLLM builds vision_embedder.patch_dense with quant_config and installs its key as a plain tensor, so
-    # a packed weight must come back dequantized, not uint8.
+    # vLLM's patch_dense key is installed as a plain tensor, so packed weights must dequantize.
     bnb_functional = pytest.importorskip("bitsandbytes.functional")
     from safetensors.torch import save_file
     from transformers import Gemma4UnifiedForConditionalGeneration
@@ -216,10 +196,8 @@ def test_gemma4_unified_bnb_patch_dense_is_dequantized(monkeypatch, tmp_path):
         _, rebuilt = _rebuild(monkeypatch, llm, config)
     got = rebuilt.model.embed_vision.patch_dense.weight
     assert got.dtype == torch.float32 and torch.equal(got, expected)
-    assert not got.is_inference()  # trainable (vision LoRA / full vision fine-tuning)
-    # NF4 rounds to within 0.152 x block absmax (half its widest level gap); bitsandbytes' CPU dequantize_4bit reads the
-    # wrong block's absmax for 2-D shapes whose rows are not a multiple of the block size, so the check dequantizes
-    # flat.
+    assert not got.is_inference()
+    # bitsandbytes CPU dequantize_4bit misreads absmax for some 2-D shapes, so dequantize flat.
     original = reference.model.embed_vision.patch_dense.weight
     flat_state = copy.copy(quant_state)
     flat_state.shape = torch.Size([1, original.numel()])
@@ -228,8 +206,6 @@ def test_gemma4_unified_bnb_patch_dense_is_dequantized(monkeypatch, tmp_path):
     if torch.equal(expected, unpacked):
         torch.testing.assert_close(got, original, atol = 0.16 * original.abs().max().item(), rtol = 0)
 
-
-# ---------------------------------------------------------------- muse_glimmer
 
 def _muse_glimmer_config():
     from transformers import MuseGlimmerConfig
@@ -253,7 +229,6 @@ def _muse_glimmer_config():
 
 
 def _vllm_muse_glimmer(hf):
-    """Mirrors MuseGlimmerForCausalLM: .model (text), vision_encoder, vision_adapter, vision_projection, lm_head."""
     sd = hf.state_dict()
     lm = "model.language_model"
     text = torch.nn.Module()
@@ -334,14 +309,12 @@ def test_muse_glimmer_vllm_rebuild_matches_hf(monkeypatch):
 
 
 def test_text_only_muse_glimmer_config_keeps_model_prefix():
-    # A bare MuseGlimmerTextConfig has no text_config: the HF causal LM is model.layers.*
+    # A bare MuseGlimmerTextConfig has no text_config: HF keys are model.layers.*
     from unsloth_zoo import vllm_utils
     import inspect
     source = inspect.getsource(vllm_utils._get_vllm_state_dict)
     assert 'model_type == "muse_glimmer" and hasattr(config, "text_config")' in source
 
-
-# ---------------------------------------------------------------- dense gemma4 (E2B / E4B layout)
 
 def _gemma4_dense_config():
     from transformers import Gemma4Config
@@ -369,7 +342,6 @@ def _gemma4_dense_config():
 
 
 def _vllm_gemma4_dense(hf):
-    """Mirrors gemma4_mm.Gemma4ForConditionalGeneration: HF vision tower module, vLLM gemma4.Gemma4Model text."""
     sd = hf.state_dict()
     text_config = hf.config.text_config
     first_shared = text_config.num_hidden_layers - text_config.num_kv_shared_layers
@@ -441,8 +413,7 @@ def test_gemma4_dense_vllm_rebuild_matches_hf(monkeypatch, tmp_path):
 
 
 def test_set_module_attribute_keeps_buffers_as_buffers():
-    # gemma-4-26B-A4B: std_bias and std_scale are vision-tower buffers; set as Parameters, the rebuilt-tower census
-    # fails with unexpected parameter or buffer missing.
+    # std_bias and std_scale are vision-tower buffers and must not become Parameters.
     from unsloth_zoo.empty_model import _set_module_attribute
     root = torch.nn.Module()
     root.tower = torch.nn.Module()
