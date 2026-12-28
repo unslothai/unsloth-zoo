@@ -106,6 +106,29 @@ def test_packing_that_hides_where_a_chat_starts_trains_every_answer():
     assert _trained(QWEN3, DIRECT, INLINE, packing = "wrapped") == ["A1", "A2", "A1", "<think>\nwhy2\n</think>\n\nA2"]
 
 
+def test_a_chat_the_collator_cuts_before_its_first_trained_answer_is_dropped():
+    trainer = _trainer(QWEN3, [CHAT, DIRECT])
+    chat, direct = trainer.train_dataset["input_ids"][:]
+    trainer.args.max_length = 40
+    assert max(len(chat) - 40, 0) and chat.index(trainer.processing_class.convert_tokens_to_ids("<think>")) >= 40 < len(direct)
+    trainer.data_collator = type("DataCollatorForLanguageModeling", (), {"max_length": 40})()
+    trained = _train(trainer)
+    assert len(trained) == 1 and "A1" in trained[0] and "A2" in trained[0]
+
+
+def test_an_end_token_that_is_also_the_pad_token_is_no_padding():
+    trainer = _trainer(QWEN3, [CHAT, CHAT, CHAT])
+    tokenizer = trainer.processing_class
+    tokenizer.pad_token = tokenizer.eos_token
+    rows = trainer.train_dataset["input_ids"][:]
+    answer = tokenizer.convert_tokens_to_ids("<|im_start|>")
+    end = [i for i, token in enumerate(rows[0]) if token == answer][2] - 1
+    while rows[0][end - 1] != tokenizer.eos_token_id: end -= 1
+    trainer.args.max_length = end
+    trainer.train_dataset = trainer.eval_dataset = type(trainer.train_dataset).from_dict({"input_ids": [rows[0], rows[1], rows[2][:end]]})
+    assert len(_train(trainer)) == 2
+
+
 @pytest.mark.parametrize("streaming", [False, True])
 def test_evaluation_can_be_packed_when_training_is_not(streaming):
     trainer = _trainer(QWEN3, [CHAT], packing = False, eval_packing = True)

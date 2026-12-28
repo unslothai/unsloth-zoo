@@ -1737,7 +1737,7 @@ def train_on_responses_only(
         return {"labels": labels, _LEFT_OUT: row_left_out} if left_out else {"labels": labels}
     pass
 
-    lost_reasoning = reasoning_head = max_length = None
+    lost_reasoning = reasoning_head = max_length = collator_cut = None
     def _find_lost_reasoning():
         """How reasoning opens and closes, if the template drops it from earlier answers and a new chat is asked the same way."""
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -1787,7 +1787,10 @@ def train_on_responses_only(
     def _padded(examples, r, row):
         masks = examples.get("attention_mask") if hasattr(examples, "get") else None
         if masks is not None and masks[r] is not None: return 0 in masks[r]
-        return tokenizer.pad_token_id is not None and tokenizer.pad_token_id in (row[1], row[-1])
+        pad = tokenizer.pad_token_id
+        # One <eos> that is also the pad token can be the end of an answer.
+        if pad == eos_token_id: return [pad, pad] in (row[:2], row[-2:])
+        return pad is not None and pad in (row[1], row[-1])
 
     def _train_on_rows(examples, whole_chats = True):
         input_ids_ = examples["input_ids"]
@@ -1998,11 +2001,11 @@ def train_on_responses_only(
                         first = i
                         break
                 plain = bool(spans) and first is None
-                cut = plain and bool(max_length) and n >= max_length and not _padded(examples, r, input_ids)
+                cut = plain and n == max_length and not _padded(examples, r, input_ids)
                 first = first or 0
                 while first and not _asks(input_ids, spans[first - 1][1], spans[first][0]): first -= 1
                 left_out.append((first, int(plain and not cut), int(cut)))
-                if first: spans = spans[first:]
+                if first: spans = spans[first:] if not collator_cut or spans[first][0] < collator_cut else []
 
             # spans[-1:] is [] when no assistant turn was found, so such samples stay fully masked.
             apply_spans = spans[-1:] if last_response_only else spans
@@ -2073,6 +2076,10 @@ def train_on_responses_only(
         reasoning_head = lost_reasoning and lost_reasoning[0][0]
         if getattr(_args, "truncation_mode", None) != "keep_end":
             max_length = getattr(_args, "max_length", None) or getattr(_args, "max_seq_length", None)
+        # TRL 1.0 - 1.7 cut the rows only in their collator.
+        collator = getattr(trainer, "data_collator", None)
+        if any(base.__name__ == "DataCollatorForLanguageModeling" for base in type(collator).__mro__):
+            collator_cut = getattr(collator, "max_length", None)
     if return_function:
         # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
         return _ResponseMasker(_train_on_responses_only, dict(
