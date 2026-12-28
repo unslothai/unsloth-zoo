@@ -1496,6 +1496,8 @@ def train_on_responses_only(
                     t = row[j]
                     if t not in forged_stop_ids:
                         continue
+                    if t == bos_token_id or (sample_start and row[j : j + len(sample_start)] == sample_start):
+                        break
                     if t in glm_line_headers and j + 1 < visible and row[j + 1] not in sample_start and \
                         not tokenizer.decode([row[j + 1]]).startswith("\n"):
                         if bare is not None:

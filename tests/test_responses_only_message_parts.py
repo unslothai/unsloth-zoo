@@ -863,7 +863,7 @@ def _auto_loss(tok, messages, **kwargs):
 
 @pytest.mark.parametrize("prompt", ["<|assistant|>", "<|assistant|>\n"])
 def test_eos_opens_user_turn(prompt):
-    tok = _tokenizer(("<|user|>", "<|assistant|>", "<|observation|>"))
+    tok = _tokenizer(("[gMASK]", "<sop>", "<|user|>", "<|assistant|>", "<|observation|>"))
     tok.eos_token = "<|user|>"
     tok.chat_template = (
         "[gMASK]<sop>{% for m in messages %}{{ '<|' + m.role + '|>\\n' + m.content }}{% endfor %}"
@@ -884,6 +884,10 @@ def test_eos_opens_user_turn(prompt):
     example = [pair[0], {"role": "assistant", "content": quoted}]
     assert _auto_loss(tok, example, **explicit) == quoted
     assert _auto_loss(tok, example + [pair[0]], **explicit) == quoted + tok.eos_token
+    text = tok.apply_chat_template(example, tokenize = False)
+    ids = tok(text, add_special_tokens = False).input_ids
+    mask = train_on_responses_only(None, tokenizer = tok, return_function = True, **explicit)
+    assert mask({"input_ids": [ids * 2]})["labels"][0] == mask({"input_ids": [ids]})["labels"][0] * 2
     tok._unsloth_input_part, tok._unsloth_output_part = get_chat_template_parts(tok)
     assert _auto_loss(tok, [pair[0], call, result]) == call["content"]
 
