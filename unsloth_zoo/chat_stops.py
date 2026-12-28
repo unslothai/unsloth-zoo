@@ -60,6 +60,11 @@ def _not_the_users_chats():
         if probing is not None: probing.on = before
 
 
+def _ends_its_own_way(own):
+    # A row's chat_template_kwargs: another template, or an answer left open on purpose.
+    return bool(own) and any(own.get(k) for k in ("chat_template", "continue_final_message", "add_generation_prompt"))
+
+
 class _ChatStops:
     def __init__(self, tokenizer, render = None, model = None):
         self.answer = self.call = self.harmony = None  # answer, call: the (text, id) the template leaves out
@@ -107,13 +112,14 @@ class _ChatStops:
         except Exception: pass
         self.call = self.call or self.answer
 
-    def end(self, messages):
+    def end(self, messages, own = None):
         if self.answer is None or not messages or not isinstance(messages[-1], dict): return None
+        if _ends_its_own_way(own): return None
         if messages[-1].get("role") != "assistant": return None
         return self.call if messages[-1].get("tool_calls") else self.answer
 
-    def end_of_text(self, text):
-        if self.answer is None or not self.header or not isinstance(text, str): return ""
+    def end_of_text(self, text, own = None):
+        if self.answer is None or not self.header or not isinstance(text, str) or _ends_its_own_way(own): return ""
         head = text.rfind(self.header)
         if head <= max(text.rfind(self.answer[0]), text.rfind(self.call[0])) or not text[head + len(self.header):].strip(): return ""
         return (self.call if text.rstrip().endswith("</tool_call>") else self.answer)[0]

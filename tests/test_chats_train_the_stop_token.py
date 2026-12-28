@@ -128,6 +128,26 @@ def test_a_glm_tool_call_ends_in_observation(kind):
     assert tokenizer.decode(data[0]["input_ids"]).endswith("</tool_call><|observation|>")
 
 
+ENDS_ITSELF = "{% for m in messages %}{{ m['role'] }}: {{ m['content'] }}<|endoftext|>{% endfor %}"
+
+
+@pytest.mark.parametrize("rows, own, end", [
+    (MESSAGES, {"continue_final_message": True}, "ANSWERTWO."),
+    (MESSAGES, {"chat_template": ENDS_ITSELF}, "ANSWERTWO.<|endoftext|>"),
+    (COMPLETION, {"chat_template": ENDS_ITSELF}, "ANSWERTWO.<|endoftext|>"),
+])
+def test_a_row_with_its_own_template_arguments_keeps_its_end(rows, own, end, mlx_utils):
+    tokenizer = _tokenizer(GLM[0])
+    rows = [{**row, "chat_template_kwargs": own} for row in rows]
+    data, _ = _prepare(tokenizer, rows)
+    assert tokenizer.decode(data[0]["input_ids"]).endswith(end)
+    if "prompt" in rows[0]:
+        ids, _ = mlx_utils._tokenize_mlx_prompt_completion_row(tokenizer, rows[0], append_eos = False)
+        assert tokenizer.decode(ids).endswith(end)
+    else:
+        assert mlx_utils.collect_mlx_texts(tokenizer, rows[0])[0].endswith(end)
+
+
 def test_plain_text_for_glm_still_ends_in_eos():
     tokenizer = _tokenizer(GLM[0])
     data, _ = _prepare(tokenizer, [{"text": "A page of a book."}] * 2)
@@ -194,6 +214,8 @@ def test_vision_collator_ends_the_last_glm_answer():
     )
     collator = UnslothVisionDataCollator(model, Processor())
     wrap = lambda chat: [{**m, "content": [{"type": "text", "text": m["content"]}]} for m in chat]
+    own = {"messages": wrap(CHAT), "chat_template_kwargs": {"continue_final_message": True}}
+    assert tokenizer.decode(collator([own])["input_ids"][0]).endswith("ANSWERTWO.")
     for row in ({"messages": wrap(CHAT)}, {"prompt": wrap(CHAT[:1]), "completion": wrap(CHAT[1:])}):
         batch = collator([row])
         assert tokenizer.decode(batch["input_ids"][0]).endswith("ANSWERTWO.<|user|>")

@@ -2257,15 +2257,13 @@ class UnslothVisionDataCollator:
             import json
             tools = json.loads(tools) if tools.strip() else None
         tool_kwargs = {"tools": tools} if tools else {}  # never tools = []: some templates render an empty tool block
-        text = self.processor.apply_chat_template(
-            messages,
-            **{**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs},
-        )
+        merged = {**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs}
+        text = self.processor.apply_chat_template(messages, **merged)
         # getattr: subclasses may skip __init__.
         stops = getattr(self, "_chat_stops", None)
-        if stops is not None and isinstance(text, str) and \
-            not kwargs.get("add_generation_prompt") and not kwargs.get("continue_final_message"):
-            end = stops.end(messages)
+        if stops is not None and isinstance(text, str):
+            # The collator's own template is the one the stops were found with.
+            end = stops.end(messages, {**merged, "chat_template": (row_kwargs or {}).get("chat_template")})
             if end is not None: text += end[0]
         return text
 

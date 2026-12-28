@@ -4383,10 +4383,10 @@ def sft_prepare_dataset(
             ), _model)
             # A label can differ from its input only in a "labels" column, which masks still apply to.
             if not (assistant_only_loss or do_prompt_completion) or trl_collator_ignores_labels(): stops.harmony = None
-            _stop_masks ="assistant_masks" if trl_collator_applies_masks() else None
+            _stop_masks = "assistant_masks" if trl_collator_applies_masks() else None
 
-            def _end_answer(messages, input_ids, masks):
-                end = stops.end(messages)
+            def _end_answer(messages, input_ids, masks, own = None):
+                end = stops.end(messages, own)
                 if end is not None:
                     input_ids = list(input_ids) + [end[1]]
                     if masks is not None: masks = list(masks) + [1]
@@ -4454,7 +4454,7 @@ def sft_prepare_dataset(
                     pc_ids = pc_processed["input_ids"]
                     if assistant_only_loss and not marker_masks:
                         pc_masks = pc_processed["assistant_masks"]
-                    pc_ids, pc_masks = _end_answer(completion, pc_ids, pc_masks)
+                    pc_ids, pc_masks = _end_answer(completion, pc_ids, pc_masks, example.get("chat_template_kwargs"))
                 else:
                     _completion = _pc_completion(example)
                     prompt_ids = _tokenize_one_bos(
@@ -4582,7 +4582,7 @@ def sft_prepare_dataset(
                     masks = processed["assistant_masks"]
                     if masks and isinstance(masks[0], list):
                         masks = masks[0]
-                input_ids, masks = _end_answer(messages, input_ids, masks)
+                input_ids, masks = _end_answer(messages, input_ids, masks, example.get("chat_template_kwargs"))
                 if assistant_only_loss and marker_masks:
                     labels = response_labels({"input_ids": [list(input_ids)]})["labels"][0]
                 return _messages_result(input_ids, masks, labels)
