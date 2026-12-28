@@ -113,7 +113,7 @@ def test_an_image_text_model_is_sized_and_an_unknown_size_loads_16bit(tmp_path, 
     assert not _load(monkeypatch, path, 1 << 10)[0]
 
 
-def _cached(cache, repo, sha, weights = True, ref = "main", **extra):
+def _cached(cache, repo, sha, weights = ("model.safetensors",), index = (), ref = "main", **extra):
     """A repo in a Hub cache folder."""
     import torch
     from safetensors.torch import save_file
@@ -122,16 +122,25 @@ def _cached(cache, repo, sha, weights = True, ref = "main", **extra):
     path = _write(folder / "snapshots" / sha, **extra)
     (folder / "refs").mkdir()
     (folder / "refs" / ref).write_text(sha, encoding = "utf-8")
-    if weights:
-        save_file({"x": torch.zeros(1)}, os.path.join(path, "model.safetensors"))
+    for name in weights:
+        save_file({"x": torch.zeros(1)}, os.path.join(path, name))
+    if index:
+        with open(os.path.join(path, "model.safetensors.index.json"), "w", encoding = "utf-8") as f:
+            json.dump({"weight_map": {f"x{i}": name for i, name in enumerate(index)}}, f)
+
+
+_SHARDS = ("model-1-of-2.safetensors", "model-2-of-2.safetensors")
 
 
 @pytest.mark.parametrize("base, revision, loads", [
     (dict(), None, "org/x"),
     (None, None, "org/x-bnb-4bit"),
-    (dict(weights = False), None, "org/x-bnb-4bit"),
+    (dict(weights = ()), None, "org/x-bnb-4bit"),
+    (dict(weights = _SHARDS[:1], index = _SHARDS), None, "org/x-bnb-4bit"),
+    (dict(weights = _SHARDS, index = _SHARDS), None, "org/x"),
     (dict(), "v2", "org/x-bnb-4bit"),
-], ids = ["both cached", "no 16-bit repo", "only its config cached", "a revision only the 4-bit repo has"])
+], ids = ["both cached", "no 16-bit repo", "only its config cached", "an interrupted download", "all its files",
+        "a revision only the 4-bit repo has"])
 def test_offline_loads_what_is_there(tmp_path, monkeypatch, base, revision, loads):
     if base is not None:
         _cached(tmp_path, "org/x", "a" * 40, **base)

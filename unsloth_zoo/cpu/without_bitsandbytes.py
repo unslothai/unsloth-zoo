@@ -17,6 +17,7 @@
 """load_in_4bit = True on a CPU without the bitsandbytes package. unsloth's bnb_shim looks for this file by name: beside
 a zoo without it, the stand-in stays off on a computer without a graphics card."""
 
+import json
 import os
 import sys
 import warnings
@@ -34,14 +35,31 @@ def stand_in_replaces_package():
         bool(getattr(sys.modules.get("bitsandbytes"), "__unsloth_shim__", False)) and not torch.cuda.is_available()
 
 
+def _weights_are_cached(model_name, revision, token, subfolder = None, **hub_kwargs):
+    from transformers.utils import cached_file
+
+    def find(name):
+        return cached_file(model_name, name, subfolder = subfolder or "", token = token, revision = revision,
+                           _raise_exceptions_for_missing_entries = False, **hub_kwargs)
+
+    try:
+        index = find("model.safetensors.index.json")
+        if not index:
+            return bool(find("model.safetensors"))
+        with open(index, encoding = "utf-8") as f:  # an interrupted download leaves the index without its files
+            return all(find(name) for name in set(json.load(f)["weight_map"].values()))
+    except Exception:
+        return False
+
+
 def _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwargs):
     from huggingface_hub import constants
-    from . import loader
 
-    if not (kwargs.pop("local_files_only", False) or constants.HF_HUB_OFFLINE):
+    if not (kwargs.get("local_files_only") or constants.HF_HUB_OFFLINE):
         return False
-    cached = lambda name, at: loader._checkpoint_keys(name, token = token, revision = at, local_files_only = True, **kwargs)  # noqa: E731
-    return not cached(base, base_revision) and bool(cached(model_name, revision))
+    kwargs["local_files_only"] = True
+    return not _weights_are_cached(base, base_revision, token, **kwargs) and \
+        _weights_are_cached(model_name, revision, token, **kwargs)
 
 
 # A 4-bit load takes this much above its weights and its largest layer. Measured: Qwen3-1.7B peaked 0.45 GB above them, and
