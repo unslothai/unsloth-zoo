@@ -3657,6 +3657,136 @@ def _drop_rows_without_target(dataset, mask_columns):
 pass
 
 
+# Rows with these hold placeholder tokens that must match them, so their tokens cannot be cut.
+_MEDIA_INPUTS = ("pixel_values", "input_features", "input_values", "audio_values", "input_audio_embeds")
+
+
+def _same_length(value, length):
+    if value is None or isinstance(value, (str, bytes, dict)): return False
+    try:
+        return len(value) == length
+    except TypeError:
+        return False
+pass
+
+
+def _cut_token_row(row, cap, keep_end):
+    length = len(row["input_ids"])
+    if length <= cap: return {}
+    cut = slice(length - cap, None) if keep_end else slice(cap)
+    return {name: value[cut] for name, value in row.items() if _same_length(value, length)}
+pass
+
+
+def _cut_token_table(table, cap, keep_end):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    lengths = np.asarray(pc.list_value_length(table["input_ids"].combine_chunks()))
+    kept = np.minimum(lengths, cap)
+    ends = np.cumsum(kept)
+    for i, name in enumerate(table.column_names):
+        column = table.column(i).combine_chunks()
+        if isinstance(column, pa.ChunkedArray): column = column.chunk(0)
+        if not pa.types.is_nested(column.type) or pa.types.is_struct(column.type): continue
+        if column.null_count or not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)):
+            rows = [
+                (row[n - cap:] if keep_end else row[:cap]) if n > cap and _same_length(row, n) else row
+                for row, n in zip(column.to_pylist(), lengths.tolist())
+            ]
+            table = table.set_column(i, name, pa.array(rows, type = pa.list_(column.type.value_type)))
+            continue
+        offsets = np.asarray(column.offsets, dtype = np.int64)
+        if not np.array_equal(np.diff(offsets), lengths): continue
+        starts = offsets[1:] - kept if keep_end else offsets[:-1]
+        picked = np.repeat(starts - (ends - kept), kept) + np.arange(kept.sum())
+        table = table.set_column(i, name, type(column).from_arrays(
+            pa.array(np.concatenate([[0], ends]), type = pa.int64()).cast(
+                pa.int64() if pa.types.is_large_list(column.type) else pa.int32()),
+            column.values.take(pa.array(picked)),
+        ))
+    return table
+pass
+
+
+def _cut_row_has_target(row, cap, targets):
+    if len(row["input_ids"]) != cap: return True
+    columns = [
+        [x != -100 for x in row[name]] if name == "labels" else row[name]
+        for name in targets if row.get(name) is not None
+    ]
+    return len(columns) == 0 or any(map(all, zip(*columns)))
+pass
+
+
+def _cut_rows_with_target(input_ids, *columns, cap, targets):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    masks = []
+    for name, column in zip(targets, columns):
+        if name == "labels":
+            column = column.combine_chunks()
+            column = pa.chunked_array([pa.ListArray.from_arrays(
+                column.offsets.cast(pa.int32()), pc.not_equal(column.values, -100).cast(pa.int8()))])
+        masks.append(column)
+    at_cap = pc.equal(pc.list_value_length(input_ids), cap).to_pylist()
+    return [found or not cut for found, cut in zip(_rows_with_target(*masks), at_cap)]
+pass
+
+
+def _longest_token_row(dataset):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    column = dataset.data.column("input_ids")
+    if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type) or
+            pa.types.is_fixed_size_list(column.type)): return None
+    lengths = pc.list_value_length(column)
+    if dataset._indices is not None: lengths = lengths.take(dataset._indices.column(0))
+    return pc.max(lengths).as_py() or 0
+pass
+
+
+def _cut_tokenized_rows(dataset, column_names, args, cap, targets):
+    mode = getattr(args, "truncation_mode", None) or "keep_start"
+    if not isinstance(cap, int) or cap <= 0 or mode not in ("keep_start", "keep_end"): return dataset
+    if "input_ids" not in column_names or "seq_lengths" in column_names: return dataset
+    if any(media in name for name in column_names for media in _MEDIA_INPUTS): return dataset
+    fn_kwargs = {"cap": cap, "keep_end": mode == "keep_end"}
+    target_kwargs = {"cap": cap, "targets": targets}
+    if isinstance(dataset, IterableDataset):
+        if dataset.__dict__.get("_unsloth_truncated_to", cap + 1) <= cap: return dataset
+        dataset = dataset.map(_cut_token_row, fn_kwargs = fn_kwargs)
+        return dataset.filter(_cut_row_has_target, fn_kwargs = target_kwargs) if targets else dataset
+    if not isinstance(dataset, Dataset) or dataset._format_type == "custom": return dataset
+    longest = _longest_token_row(dataset)
+    if longest is None or longest <= cap: return dataset
+    targets = target_kwargs["targets"] = [name for name in targets if name in dataset.features]
+    from dataclasses import replace
+    # A fixed width would refuse the shorter rows.
+    features = dataset.features.copy()
+    for name, feature in dataset.features.items():
+        if getattr(feature, "length", -1) == longest: features[name] = replace(feature, length = -1)
+    cut = dataset.with_format("arrow").map(
+        _cut_token_table, batched = True, fn_kwargs = fn_kwargs, features = features,
+        desc = f"Unsloth: Cutting rows to max_length = {cap}", **_map_to_disk_kwargs(dataset),
+    )
+    if targets:
+        cut = cut.filter(
+            _cut_rows_with_target, batched = True, input_columns = ["input_ids", *targets],
+            fn_kwargs = target_kwargs,
+        )
+        if len(cut) == 0:
+            raise ValueError(
+                f"Unsloth: cutting the rows to `max_length = {cap}` left no token to train on in any of them. "
+                "Raise `max_length`, or set `truncation_mode = \"keep_end\"` if the answers are at the end."
+            )
+    return cut.with_format(
+        dataset._format_type, columns = dataset._format_columns,
+        output_all_columns = dataset._output_all_columns, **dataset._format_kwargs,
+    )
+pass
+
+
 # Prompt ids that must continue pc_ids after a skipped span.
 _PROMPT_COMPLETION_ANCHOR = 4
 
@@ -4703,7 +4833,19 @@ def sft_prepare_dataset(
             if not keep_masks:
                 used_column_names = [x for x in used_column_names if x not in mask_columns]
             if not own_labels: used_column_names = used_column_names + ["labels"]
+            column_names.add("labels")
     pass
+    if not do_tokenize and not packing:
+        from unsloth_zoo.dataset_utils import _cut_tokenized_rows
+        completion_only_loss = getattr(self, "completion_only_loss", None)
+        if completion_only_loss is None: completion_only_loss = getattr(args, "completion_only_loss", None)
+        targets = [
+            x for x in ("labels", "assistant_masks", "completion_mask")
+            if x in column_names and (x != "completion_mask" or completion_only_loss)
+        ]
+        # Such a TRL collator reads no mask beside labels.
+        if "labels" in targets and not trl_collator_applies_masks(): targets = ["labels"]
+        dataset = _cut_tokenized_rows(dataset, column_names, args, max_seq_length, targets)
     if packing:
         try:
             # A presence probe: TRL exports pack_dataset only on some versions.
