@@ -825,15 +825,16 @@ class _KeepUnlistedRows:
 pass
 
 
-_LEFT_OUT = "_unsloth_answers_left_out"
+_LEFT_OUT = "_unsloth_left_out"  # per row: answers left out, 1 if a chat has no reasoning, 1 if it is cut before any shows
 _told_lost_reasoning = []
 
-def _tell_lost_reasoning(counts, where = ""):
+def _tell_lost_reasoning(counts, where = "", cut = 0):
     answers, rows = sum(counts), sum(1 for count in counts if count)
-    if not answers: return
+    if not answers and not cut: return
     _told_lost_reasoning.append(True)
+    cut = f" and {cut:,} row{'s' * (cut != 1)} that max_length cuts before any reasoning" if cut else ""
     print(
-        f"Unsloth: {answers:,} earlier answer{'s' * (answers != 1)} in {rows:,} row{'s' * (rows != 1)}{where} will not be trained: "
+        f"Unsloth: {answers:,} earlier answer{'s' * (answers != 1)} in {rows:,} row{'s' * (rows != 1)}{where}{cut} will not be trained: "
         "the chat template removed their reasoning, so they would teach the model to answer without it. To train every answer, "
         "give each one its own row that ends there, or set the environment variable UNSLOTH_TRAIN_ALL_ANSWERS=1 to train them as they are."
     )
@@ -1643,12 +1644,12 @@ def train_on_responses_only(
 
     _response_loss_masks = ("attention_mask",)
     def _train_on_responses_only(examples, count = False):
-        """count: keep the column with the number of answers left out per row."""
+        """count: keep the _LEFT_OUT column."""
         # Leave the original LazyBatch unread so Dataset.map can reuse its Arrow columns.
         if isinstance(examples, LazyBatch):
             examples = examples.copy()
         result = _mask_documents(examples)
-        if not count and any(left_out := result.pop(_LEFT_OUT, ())) and not _told_lost_reasoning:
+        if not count and any(left_out := [row[0] for row in result.pop(_LEFT_OUT, ())]) and not _told_lost_reasoning:
             worker = torch.utils.data.get_worker_info()
             if worker is None or worker.id == 0: _tell_lost_reasoning(left_out, " of this batch")
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target.
@@ -1726,13 +1727,13 @@ def train_on_responses_only(
         out, row_left_out, i = [], [], 0
         for count in splits:
             out.append([t for doc in masked[i : i + count] for t in doc])
-            if left_out: row_left_out.append(sum(left_out[i : i + count]))
+            if left_out: row_left_out.append(tuple(sum(column) for column in zip(*left_out[i : i + count])))
             i += count
         labels = torch.tensor(out, dtype = torch.int64) if use_tensors else out
         return {"labels": labels, _LEFT_OUT: row_left_out} if left_out else {"labels": labels}
     pass
 
-    lost_reasoning = None
+    lost_reasoning = reasoning_head = max_length = None
     def _find_lost_reasoning():
         """How reasoning opens and closes, if the template drops it from earlier answers and a new chat is asked the same way."""
         render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
@@ -1756,14 +1757,18 @@ def train_on_responses_only(
             opener, closer = opener.strip(), rest.partition("aZ9")[0].strip()
             # Untrained reasoning (gpt-oss with only its final channel) is not unlearned; a prompt that closes it asks for none.
             if not reason or not closer or closer in asked[asked.rfind("qZ9"):]: continue
-            return ids[start], opener, closer, token_ids.get(closer)
+            # The ids up to the last added token of the opener are the same in every row.
+            head = tokenizer(opener, add_special_tokens = False).input_ids
+            while head and head[-1] not in added_tokens: head.pop()
+            if head[:1] != ids[start : start + 1]: head = ids[start : start + 1]
+            return head, opener, closer, token_ids.get(closer)
         return None
 
     def _reasons(row, start):
-        first, opener, closer, closer_id = lost_reasoning
+        head, opener, closer, closer_id = lost_reasoning
         while start < len(row) and _forged_is_blank(row[start]): start += 1
-        if start >= len(row) or row[start] != first: return False
-        if closer_id is not None and token_ids.get(opener) == first:
+        if row[start : start + len(head)] != head: return False
+        if closer_id is not None and [token_ids.get(opener)] == head:
             start += 1
             while start < len(row) and _forged_is_blank(row[start]): start += 1
             return start < len(row) and row[start] != closer_id
@@ -1977,10 +1982,19 @@ def train_on_responses_only(
 
             # Answers to earlier questions than the first reasoned one lost their reasoning: they would teach the model not to reason.
             if lost_reasoning and whole_chats:
-                first = next((i for i, (start, _) in enumerate(spans) if _reasons(input_ids, start)), 0)
+                first = None
+                for i, (start, _) in enumerate(spans):
+                    # Most answers are decided by their first token.
+                    if start < n and input_ids[start] != reasoning_head and not forged_blank.get(input_ids[start], True): continue
+                    if _reasons(input_ids, start):
+                        first = i
+                        break
+                plain = bool(spans) and first is None
+                cut = plain and bool(max_length) and n >= max_length
+                first = first or 0
                 while first and not _asks(input_ids[spans[first - 1][1] : spans[first][0]]): first -= 1
-                left_out.append(first)
-                spans = spans[first:]
+                left_out.append((first, int(plain and not cut), int(cut)))
+                if first: spans = spans[first:]
 
             # spans[-1:] is [] when no assistant turn was found, so such samples stay fully masked.
             apply_spans = spans[-1:] if last_response_only else spans
@@ -2044,10 +2058,14 @@ def train_on_responses_only(
         labels = torch.tensor(all_labels, dtype = torch.int64) if use_tensors else all_labels
         return {"labels": labels, _LEFT_OUT: left_out} if left_out else {"labels": labels}
     pass
-    _packing = getattr(getattr(trainer, "args", None), "packing", False)
+    _args = getattr(trainer, "args", None)
+    _packing = getattr(_args, "packing", False)
     if not last_response_only and not getattr(_validating_parts, "on", False) and \
         os.environ.get("UNSLOTH_TRAIN_ALL_ANSWERS", "0").strip().lower() not in ("1", "true", "yes", "on"):
         lost_reasoning = _find_lost_reasoning()
+        reasoning_head = lost_reasoning and lost_reasoning[0][0]
+        if getattr(_args, "truncation_mode", None) != "keep_end":
+            max_length = getattr(_args, "max_length", None) or getattr(_args, "max_seq_length", None)
     if return_function:
         # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
         return _ResponseMasker(_train_on_responses_only, dict(
@@ -2923,12 +2941,18 @@ def train_on_responses_only(
                 own = {"fn_kwargs": {"count": True}} if lost_reasoning else {}
                 dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset), **own)
             if _LEFT_OUT in (getattr(dataset, "column_names", None) or ()):
-                left_out_counts.extend(count for count in dataset.with_format(None)[_LEFT_OUT] if count)
+                left_out = list(dataset.with_format(None)[_LEFT_OUT])
                 dataset = dataset.remove_columns(_LEFT_OUT)
+                left_out_counts.extend(row[0] for row in left_out if row and row[0])
+                # A cut chat does not show whether it reasons. It does if every other chat of the data does.
+                cut = [i for i, row in enumerate(left_out) if row and row[2]]
+                if cut and any(row and row[0] for row in left_out) and not any(row and row[1] for row in left_out):
+                    cut_counts.append(len(cut))
+                    dataset = dataset.filter(_KeepUnlistedRows(cut), with_indices = True, batched = True)
             return _filter_fully_masked(dataset, dataset_name)
     pass
 
-    left_out_counts = []
+    left_out_counts, cut_counts = [], []
     # Map both splits before assigning: a raise on eval must not leave train half-masked for a retry.
     _new_train = _new_eval = None
     if hasattr(trainer, "train_dataset") and trainer.train_dataset is not None:
@@ -2951,7 +2975,7 @@ def train_on_responses_only(
             _new_eval = _mask_split(trainer.eval_dataset, "eval_dataset")
         pass
     pass
-    _tell_lost_reasoning(left_out_counts)
+    _tell_lost_reasoning(left_out_counts, cut = sum(cut_counts))
     if _new_train is not None:
         trainer.train_dataset = _new_train
     if _new_eval is not None:

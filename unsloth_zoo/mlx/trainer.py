@@ -9707,7 +9707,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         labels = result["labels"]
         if hasattr(labels, "tolist"):
             labels = labels.tolist()
-        return labels[0], sum(result.get(_LEFT_OUT, ()))
+        return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
     # HF fast tokenizers are thread-safe.
     def _process_text(text):

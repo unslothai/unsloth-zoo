@@ -169,3 +169,22 @@ def test_a_pickled_masker_still_leaves_them_out():
     copy = pickle.loads(pickle.dumps(masker))
     row = {"input_ids": [tokenizer(tokenizer.apply_chat_template(CHAT, tokenize = False), add_special_tokens = False).input_ids]}
     assert copy.finds_lost_reasoning and copy(row) == masker(row) and list(copy(row)) == ["labels"]
+
+
+@pytest.mark.parametrize("others, kept", [
+    ([CHAT, CHAT], False),
+    ([CHAT, CHAT, DIRECT], True),
+    ([CHAT, CHAT, DIRECT[:2]], True),
+    ([DIRECT, DIRECT], True),
+], ids = ["all reason", "one does not", "one plain answer", "none reasons"])
+def test_a_chat_cut_before_its_reasoning_is_judged_by_the_whole_split(capfd, others, kept):
+    trainer = _trainer(QWEN3, [*others, CHAT])
+    rows = trainer.train_dataset["input_ids"][:]
+    cut = rows[-1].index(trainer.processing_class.convert_tokens_to_ids("<think>"))
+    # The other rows reach max_length as well, but show whether they reason.
+    trainer.args.max_length = cut
+    trainer.train_dataset = trainer.train_dataset.map(lambda row, i: {"input_ids": row["input_ids"][:cut] if i == len(others) else row["input_ids"]}, with_indices = True)
+    if DIRECT in others or DIRECT[:2] in others: assert max(len(row) for row, chat in zip(rows, others) if chat != CHAT) < cut
+    trained = _train(trainer)
+    assert len(trained) == len(others) + kept
+    assert ("1 row that max_length cuts" in capfd.readouterr().out) != kept
