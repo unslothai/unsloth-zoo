@@ -8,6 +8,7 @@ import os
 import torch
 from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_expert_tile, rocm_tiles_on
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
 
 __all__ = [
@@ -196,9 +197,10 @@ if _HAS_TRITON:
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,  # tile M rows / N cols / K reduction
         SPLIT: tl.constexpr, GROUPED: tl.constexpr, HAS_BIAS: tl.constexpr, ASM: tl.constexpr,  # even/odd nibble split / routed rows / bias / decode mode 0-2
         HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
+        N_FIRST: tl.constexpr = False,  # grid is (columns, rows): x and W[e] stay in the L2 cache
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid_m = tl.program_id(1 if N_FIRST else 0)
+        pid_n = tl.program_id(0 if N_FIRST else 1)
         if GROUPED:
             e_offs = tl.arange(0, E_POW2)
             counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
@@ -452,9 +454,10 @@ if _HAS_TRITON:
         FMT: tl.constexpr, MULTIPLY: tl.constexpr,  # 0 NVFP4, 1 MXFP8 / NVFP4 global multiplies (else divides)
         HALF_DECODE: tl.constexpr,  # NVFP4 codes through fp16 bits
         HAS_ADD: tl.constexpr,  # add_ptr (out's shape) joins the product before it is rounded
+        N_FIRST: tl.constexpr = False,  # grid is (columns, rows): x and W[e] stay in the L2 cache
     ):
-        pid_m = tl.program_id(0)
-        pid_n = tl.program_id(1)
+        pid_m = tl.program_id(1 if N_FIRST else 0)
+        pid_n = tl.program_id(0 if N_FIRST else 1)
         e_offs = tl.arange(0, E_POW2)
         counts = tl.load(counts_ptr + e_offs, mask = e_offs < E, other = 0)
         tiles = (counts + BLOCK_M - 1) // BLOCK_M
@@ -558,7 +561,10 @@ def _pick_dense_config(M, N, K, transpose_b, big_tiles = True):
         return (16, 32, 256, 4, 3, False) if N <= 4096 else (16, 64, 256, 4, 3, False)
     if M <= 32:
         return (32, 32, 128, 4, 4, False) if N <= 4096 else (32, 64, 256, 4, 3, False)
-    return (64, 32, 256, 4, 3, False) if N <= 4096 else (64, 64, 128, 4, 4, False)
+    if N <= 4096:
+        # Radeon cards have 64 KB of shared memory per work group, the wide tile needs 80.
+        return (64, 32, 128 if is_rocm_torch(torch) else 256, 4, 3, False)
+    return (64, 64, 128, 4, 4, False)
 
 
 _BIG_TILES = {}
@@ -660,6 +666,27 @@ def _launch_gemv(x, blocks, scales, counts, out, launcher, addend = None):
     return out
 
 
+def _rocm_config(device, fmt, M, E, transpose_b):
+    """The measured tile of a Radeon RX 9000 as ((BLOCK_M, BLOCK_N, BLOCK_K, warps, stages, split), columns first), else (None, False)."""
+    tile = rocm_expert_tile(device.index or 0, fmt, M / max(E, 1), transpose_b)
+    if tile is None:
+        return None, False
+    rows, packed_rows, values, warps, split, columns_first = tile
+    return (rows, *((packed_rows, values) if transpose_b else (values, packed_rows)), warps, 3, bool(split)), bool(columns_first)
+
+
+def _rocm_adds_after(device, rows_per_expert, transpose_b):
+    """x @ W with the 128-row tile: up to 14% slower with the LoRA in the kernel, so it is added to the product (R9700)."""
+    return not transpose_b and 64 < rows_per_expert <= 192 and is_rocm_torch(torch) and rocm_tiles_on(device.index or 0)
+
+
+def _ordered(grid, columns_first):
+    """(grid, kernel options): with columns first, all columns of one row tile follow each other.
+    RDNA4 counts work groups of the second dimension in 16 bits. torch.compile refuses a kernel call that leaves out an option."""
+    swap = columns_first and grid[0] < 1 << 16
+    return grid[::-1] if swap else grid, {"N_FIRST": bool(swap)}
+
+
 def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias = None, addend = None):
     E, R, G, _ = blocks.shape
     M, K = x.shape
@@ -667,6 +694,9 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     grouped = counts is not None
     if config is None and grouped and bias is None and _gemv_rows(M, E, transpose_b):
         return _launch_gemv(x, blocks, scales, counts, out, launcher, addend)
+    columns_first = False
+    if config is None and grouped:
+        config, columns_first = _rocm_config(x.device, "mxfp4", M, E, transpose_b)
     if config is None:
         asm, big = _asm_ok(x.device), _big_tiles(x.device)
         config = (
@@ -679,7 +709,7 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     if split and transpose_b:
         x = _split_permute(x, BK)
     # Plain ints: triton.cdiv / next_power_of_2 cost microseconds per call on the decode path.
-    grid = (-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN))
+    grid, order = _ordered((-(-M // BM) + (torch.sym_min(E, M) if grouped else 0), -(-N // BN)), columns_first)
     launcher(_mxfp4_grouped_mm_kernel)[grid](
         x, blocks, scales, out, x if counts is None else counts, x if bias is None else bias,
         x if addend is None else addend,
@@ -687,7 +717,7 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
         x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
         TRANS_B = transpose_b, E_POW2 = 1 << (E - 1).bit_length(),
         BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, SPLIT = split,
-        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None,
+        GROUPED = grouped, HAS_BIAS = bias is not None, ASM = asm, HAS_ADD = addend is not None, **order,
         num_warps = warps, num_stages = stages,
         enable_fp_fusion = True,
     )
@@ -727,6 +757,8 @@ def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, 
         out = torch.empty(shape, dtype = x.dtype, device = x.device)
     if x.shape[0] == 0:
         return out
+    if addend is not None and config is None and _rocm_adds_after(x.device, x.shape[0] / max(blocks.shape[0], 1), transpose_b):
+        return mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b, out).add_(addend)
     if addend is not None:
         addend = _addend_for(addend, shape)
     with torch.cuda.device(x.device):
@@ -1080,6 +1112,8 @@ def _available(device, dtype, tiles):
     if name in (None, "cuda") and torch.cuda.is_available():
         device = torch.device("cuda", torch.cuda.current_device())
         name = str(device)
+    if name is not None and is_rocm_torch(torch) and not rocm_tiles_on(torch.device(name).index or 0):
+        return False  # other Radeon cards are not measured
     key = (name, dtype)
     if tiles and mode != "1":
         # Below sm_80 (T4) the tile kernel loses to dequantize + cuBLAS; the grouped GEMV does not.
@@ -1122,7 +1156,6 @@ def _available(device, dtype, tiles):
 
 
 _PACKED_FORMATS = {"nvfp4": 0, "mxfp8": 1}
-_ROCM_MXFP8_AFTER = True  # MXFP8 on Radeon: the LoRA inside the kernel was up to a third slower than adding it afterwards
 
 
 def _pick_packed_config(M, E, transpose_b):
@@ -1171,8 +1204,6 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         out = torch.empty((M, N), dtype = x.dtype, device = x.device)
     if M == 0:
         return out
-    if addend is not None and f == 1 and _ROCM_MXFP8_AFTER and is_rocm_torch(torch):
-        return packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b, multiply, out, config).add_(addend)
     if addend is not None:
         addend = _addend_for(addend, (M, N))
     if f == 0:
@@ -1180,8 +1211,11 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
         parts = g.shape[1]
     else:
         g, parts = x, 1
-    BM, BN, BK, warps, stages = config or _pick_packed_config(M, E, transpose_b)
-    grid = (-(-M // BM) + min(E, M), -(-N // BN))
+    columns_first = False
+    if config is None:
+        config, columns_first = _rocm_config(x.device, fmt, M, E, transpose_b)
+    BM, BN, BK, warps, stages = (config or _pick_packed_config(M, E, transpose_b))[:5]
+    grid, order = _ordered((-(-M // BM) + min(E, M), -(-N // BN)), columns_first)
     half = f == 0 and _half_decode_pays(x.device, transpose_b, BM, NR, KC)
     with torch.cuda.device(x.device):
         _packed_grouped_mm_kernel[grid](
@@ -1191,7 +1225,7 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
             x.stride(0), out.stride(0), 0 if addend is None else addend.stride(0),
             TRANS_B = bool(transpose_b), E_POW2 = 1 << (E - 1).bit_length(),
             BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, FMT = f, MULTIPLY = bool(multiply), HALF_DECODE = half,
-            HAS_ADD = addend is not None,
+            HAS_ADD = addend is not None, **order,
             num_warps = warps, num_stages = stages,
             enable_fp_fusion = True,
         )
@@ -1239,6 +1273,8 @@ def packed_grouped_mm_max_rows(device = None, fmt = None):
         index = torch.device(device).index
     if index is None:
         index = torch.cuda.current_device()
+    if is_rocm_torch(torch):
+        return KERNEL_MAX_ROWS
     key = (index, fmt == "nvfp4")
     rows = _PACKED_MAX_ROWS.get(key)
     if rows is None:
@@ -1263,12 +1299,14 @@ def _packed_arch_supported(capability, triton_version):
 def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
     if fmt not in _PACKED_FORMATS or dtype not in (torch.bfloat16, torch.float16):
         return False
-    if not _HAS_TRITON or _triton_too_old() or is_rocm_torch(torch) or not torch.cuda.is_available():
+    if not _HAS_TRITON or _triton_too_old() or not torch.cuda.is_available():
         return False
     device = torch.device(device)
     if device.type != "cuda":
         return False
     index = device.index if device.index is not None else torch.cuda.current_device()
+    if is_rocm_torch(torch) and not rocm_tiles_on(index):
+        return False
     key = (index, fmt, dtype)
     ok = _PACKED_AVAILABLE.get(key)
     if ok is not None:

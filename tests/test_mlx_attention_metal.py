@@ -1248,7 +1248,7 @@ def test_qsa_block_selection_picks_argpartitions_set(kind, threads, monkeypatch)
                                                    ("applegpu_g15s", 1024), ("applegpu_g17p", 1024), ("", 512)])
 def test_qsa_block_selection_fits_the_gpu_family(architecture, threads, monkeypatch):
     from unsloth_zoo.mlx import attention
-    monkeypatch.setattr(mx, "device_info", lambda: {"architecture": architecture})
+    monkeypatch.setattr(mx, "device_info", lambda *_: {"architecture": architecture})
     attention._select_threads.cache_clear()
     try:
         assert attention._select_threads() == threads
@@ -1632,6 +1632,20 @@ def test_qsa_split_attention_keeps_its_sums_over_a_masked_step():
     _assert_rounding_close(split_attention(*args), _fp32_prefill(*args), "masked step")
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_qsa_split_attention_gates_its_rows_as_the_ops_do(dtype):
+    q, k, v = (mx.random.normal(shape, key = mx.random.key(i)).astype(dtype)
+               for i, shape in enumerate(((1, 16, 16, 256), (1, 2, 64, 256), (1, 2, 64, 256))))
+    args = q, k, v, mx.broadcast_to(mx.arange(16), (1, 16, 16)), mx.full((1, 16), 64, mx.int32), 256 ** -0.5
+    gates = mx.arange(65536).astype(mx.uint16).view(dtype).reshape(1, 16, 16, 256)
+    rows = split_attention(*args).transpose(0, 2, 1, 3)
+    got = split_attention(*args, gate = mx.stack([rows, gates], axis = 3).reshape(1, 16, -1))
+    assert got.shape == (1, 16, 16 * 256)
+    got = got.reshape(gates.shape)
+    same = mx.contiguous(got).view(mx.uint16) == mx.contiguous(rows * mx.sigmoid(gates)).view(mx.uint16)
+    assert mx.all(mx.where(mx.isnan(gates), mx.isnan(got), same)).item()
+
+
 def test_qsa_split_attention_rows_read_their_paths_past_the_prefix():
     past, paths, scale = 4097, [[0], [0, 1], [0, 1, 2], [0, 3]], 256 ** -0.5
     q = mx.random.normal((1, 16, 4, 256), key = mx.random.key(1)).astype(mx.bfloat16)
@@ -1872,6 +1886,7 @@ def banded_case(monkeypatch, request):
     monkeypatch.delenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", raising = False)
     monkeypatch.setenv("UNSLOTH_MLX_INKLING2_ATTN", "0")
     monkeypatch.setattr(inference, "_RELATIVE_VERDICTS", {})
+    monkeypatch.setattr(inference, "_BANDED_MASK_VERDICTS", {})
 
     head_dim = getattr(request, "param", 32)
     hidden_size = 2 * head_dim
@@ -2218,6 +2233,236 @@ def test_banded_inference_leaves_packed_caches_on_stock(banded_case):
     assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
 
 
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+def test_banded_inference_skips_guard_for_clipped_sliding_decode(banded_case, monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    case = banded_case
+    language, inference = case.language, case.inference
+    case.install()
+    orig_call = vars(language.Attention)["__call__"]
+    orig_prepare = vars(language.Attention)["_prepare_heads"]
+
+    def make_layer(layer_idx, *, loop = False, d_rel = 16, sliding = 8, n_floor = None,
+                   head_dim = 128, dtype = mx.bfloat16, proj_val = 0.25):
+        cfg = language.TextConfig.from_dict(dict(
+            hidden_size = 2 * head_dim, num_hidden_layers = 12, n_layers_per_attn_res_block = 6,
+            num_attention_heads = 2, num_key_value_heads = 1, head_dim = head_dim,
+            swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = head_dim,
+            sliding_window_size = sliding, rel_extent = sliding, d_rel = d_rel,
+            log_scaling_n_floor = n_floor, use_value_norm_no_gamma = True,
+            loop_config = dict(core_start = 6, core_end = 12, num_passes = 1, gate_rank = 4) if loop else None,
+        ))
+        layer = language.Attention(cfg, layer_idx)
+        layer.set_dtype(dtype)
+        layer.rel_proj = mx.full((d_rel, sliding), proj_val, dtype)
+        layer.sink_proj = lambda x: mx.full((*x.shape[:2], 2), -mx.inf, x.dtype)
+        layer.eval()
+        mx.eval(layer.parameters())
+        return layer
+
+    def call_inputs(size = 8, dtype = mx.bfloat16, batch = 1, padding = None, head_dim = 128, tokens = 1):
+        x = mx.random.normal((batch, tokens, 2 * head_dim), key = mx.random.key(31)).astype(dtype)
+        history = tuple(mx.random.normal((batch, 1, size - tokens, head_dim), key = mx.random.key(seed)).astype(dtype)
+                        for seed in (32, 33))
+        cache = SimpleNamespace(
+            offset = size - tokens,
+            left_padding = None if padding is None else mx.array(padding),
+            update_and_fetch = lambda k, v: tuple(
+                mx.concatenate([past.astype(cur.dtype), cur], axis = 2) for past, cur in zip(history, (k, v))
+            ),
+        )
+        return x, (cache, None)
+
+    def check(layer, bypass, setup = None, **kw):
+        kw.setdefault("head_dim", layer.head_dim)
+        x, cache = call_inputs(**kw)
+        if setup is not None:
+            setup()
+        case.guards.clear()
+        expected = case.stock(layer, x, cache)
+        assert case.guards
+        if setup is not None:
+            setup()
+        case.guards.clear()
+        case.delegates.clear()
+        actual = layer(x, cache = cache)
+        assert len(case.delegates) == int(bypass)
+        assert len(case.guards) == int(not bypass)
+        assert actual.dtype == expected.dtype
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+        return actual
+
+    sliding_loop = make_layer(0, loop = True)
+    sliding_plain = make_layer(0, loop = False)
+    sliding_f32 = make_layer(0, loop = False, dtype = mx.float32, proj_val = -0.25)
+    sliding_d32 = make_layer(0, loop = False, head_dim = 32)
+    global_scaled = make_layer(5, loop = False, n_floor = 8192)
+    global_unscaled = make_layer(5, loop = False, n_floor = None)
+    training = [False]
+    monkeypatch.setattr(case.utils, "mlx_training_patches_active", lambda: training[0])
+    host_checks = []
+    orig_bounded = inference._bounded_proj_col0
+    monkeypatch.setattr(inference, "_bounded_proj_col0", lambda *a: host_checks.append(1) or orig_bounded(*a))
+    with inference.proven_banded_attention(sliding_loop), inference.proven_banded_attention(sliding_plain), \
+            inference.proven_banded_attention(sliding_f32), inference.proven_banded_attention(sliding_d32), \
+            inference.proven_banded_attention(global_scaled), inference.proven_banded_attention(global_unscaled):
+        check(sliding_loop, True, size = 8, batch = 1, padding = None)
+        check(sliding_loop, True, size = 4, batch = 1, padding = None)
+        check(sliding_loop, False, size = 8, tokens = 4, batch = 1, padding = None)
+        check(sliding_plain, False, size = 8, tokens = 8, batch = 1, padding = None)
+        check(sliding_plain, True, size = 8, batch = 2, padding = (1, 0))
+        check(sliding_plain, True, size = 8, batch = 2, padding = (8, 0))
+        check(global_unscaled, True, size = 8, batch = 1)
+        check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
+        sliding_f32.rel_proj[1, 0] = -mx.inf
+        check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
+        sliding_f32.rel_proj[1, 0] = mx.array(-1e22, mx.float32)
+        check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
+        sliding_f32.rel_proj[1, 0] = mx.array(-0.25, mx.float32)
+        check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
+        f32_buf = np.frombuffer(memoryview(sliding_f32.rel_proj), np.float32)
+        f32_buf[1 * 8] = -math.inf
+        check(sliding_f32, False, size = 8, dtype = mx.float32, batch = 1)
+        f32_buf[1 * 8] = -0.25
+        check(sliding_f32, True, size = 8, dtype = mx.float32, batch = 1)
+        host_checks.clear()
+        x, cache = call_inputs(size = 1, dtype = mx.float32)
+        case.guards.clear()
+        case.delegates.clear()
+        mx.eval(mx.compile(lambda t: sliding_f32(t, cache = cache))(x))
+        assert case.guards and not case.delegates and not host_checks
+        check(sliding_plain, False, size = 8, dtype = mx.float32, batch = 1)
+        assert not host_checks
+        x_q, _ = call_inputs(size = 8, batch = 1)
+        expected_q = case.stock(sliding_loop, x_q, (QuantizedKVCache(group_size = 64, bits = 8), None))
+        case.delegates.clear()
+        actual_q = sliding_loop(x_q, cache = (QuantizedKVCache(group_size = 64, bits = 8), None))
+        assert not case.delegates and not host_checks
+        assert mx.array_equal(actual_q.view(mx.uint8), expected_q.view(mx.uint8)).item()
+        with monkeypatch.context() as patch:
+            for bad in (
+                mx.array([-math.inf, math.inf, math.nan, 1e38] * 8, mx.bfloat16).reshape(1, 1, 32),
+                mx.array([-math.inf, math.inf, 1.0, -1.0] * 8, mx.bfloat16).reshape(1, 1, 32),
+                mx.full((1, 1, 32), 1e20, mx.bfloat16),
+            ):
+                patch.setitem(sliding_loop, "r_proj", lambda x, v = bad: v)
+                check(sliding_loop, True, size = 8, batch = 1)
+                patch.setitem(sliding_plain, "r_proj", lambda x, v = bad: v)
+                check(sliding_plain, True, size = 8, batch = 1)
+        sliding_loop.rel_proj[1, 0] = -mx.inf
+        check(sliding_loop, False, size = 8, batch = 1)
+        sliding_loop.rel_proj[1, 0] = mx.array(1e37, mx.bfloat16)
+        check(sliding_loop, False, size = 8, batch = 1)
+        sliding_loop.rel_proj[1, 0] = mx.array(0.25, mx.bfloat16)
+        check(sliding_loop, True, size = 8, batch = 1)
+        check(sliding_plain, False, size = 8, dtype = mx.float16, batch = 2, padding = (8, 0))
+        for bad_thresh in (-1.0, 0.0, float.fromhex("0x0.0000000000008p-1022"), math.inf):
+            with monkeypatch.context() as patch:
+                patch.setattr(sliding_plain.config, "rel_l2_clip_threshold", bad_thresh)
+                check(sliding_plain, False, size = 8, batch = 1)
+        with monkeypatch.context() as patch:
+            big_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 1e20})
+            small_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
+            patch.setitem(sliding_d32, "rel_proj", mx.full((16, 8), -1e22, mx.bfloat16))
+            mx.eval(sliding_d32.rel_proj)
+            big_r = mx.full((1, 1, 32), 1e18, mx.bfloat16)
+
+            def swap_cfg(x):
+                sliding_d32.config = small_cfg
+                return big_r
+
+            patch.setattr(sliding_d32, "config", big_cfg)
+            patch.setitem(sliding_d32, "r_proj", swap_cfg)
+            assert (check(sliding_d32, False, setup = lambda: setattr(sliding_d32, "config", big_cfg),
+                          size = 8, batch = 1) == 0).all().item()
+
+            def mutate_thresh(x):
+                sliding_d32.config.rel_l2_clip_threshold = 1e20
+                return big_r
+
+            mut_cfg = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
+            patch.setattr(sliding_d32, "config", mut_cfg)
+            patch.setitem(sliding_d32, "r_proj", mutate_thresh)
+            assert (check(sliding_d32, False, setup = lambda: setattr(mut_cfg, "rel_l2_clip_threshold", 8.0),
+                          size = 8, batch = 1) == 0).all().item()
+
+            patch.setitem(sliding_d32, "rel_proj", mx.full((16, 8), 0.25, mx.bfloat16))
+            mx.eval(sliding_d32.rel_proj)
+            same_a = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
+            same_b = language.TextConfig.from_dict({**vars(sliding_d32.config), "rel_l2_clip_threshold": 8.0})
+
+            def swap_same_thresh(x):
+                sliding_d32.config = same_b
+                return mx.ones((1, 1, 32), mx.bfloat16)
+
+            patch.setattr(sliding_d32, "config", same_a)
+            patch.setitem(sliding_d32, "r_proj", swap_same_thresh)
+            check(sliding_d32, False, setup = lambda: setattr(sliding_d32, "config", same_a), size = 8, batch = 1)
+
+        def evil_prepare(x, k, v):
+            q, k_, v_, r = language.Attention._prepare_heads(sliding_d32, x, k, v)
+            r[...] = -mx.inf
+            return q, k_, v_, r
+
+        sliding_d32._prepare_heads = evil_prepare
+        try:
+            assert (check(sliding_d32, False, size = 8, batch = 1) == 0).all().item()
+        finally:
+            delattr(sliding_d32, "_prepare_heads")
+
+        def evil_attn(q, k, v, r, sinks, kv):
+            r[...] = -mx.inf
+            return language.Attention._attention(sliding_d32, q, k, v, r, sinks, kv)
+
+        sliding_d32._attention = evil_attn
+        try:
+            assert (check(sliding_d32, False, size = 8, batch = 1) == 0).all().item()
+        finally:
+            delattr(sliding_d32, "_attention")
+
+        sliding_plain._prepare_heads = lambda x, k, v: (
+            x.reshape(1, 1, 2, 128), k.reshape(1, 1, 1, 128), v.reshape(1, 1, 1, 128),
+            mx.full((1, 1, 2, 16), -mx.inf, x.dtype),
+        )
+        try:
+            assert (check(sliding_plain, False, size = 8, batch = 1) == 0).all().item()
+        finally:
+            delattr(sliding_plain, "_prepare_heads")
+        check(sliding_plain, True, size = 8, batch = 1)
+        with monkeypatch.context() as patch:
+            orig_l2 = language.l2_clip
+            patch.setattr(language, "l2_clip", lambda *a, **kw: orig_l2(*a, **kw))
+            check(sliding_plain, False, size = 8, batch = 1)
+        with monkeypatch.context() as patch:
+            kernels_mod = sys.modules["mlx_vlm.models.inkling2.kernels"]
+            orig_pah = kernels_mod.prepare_attention_heads
+            patch.setattr(kernels_mod, "prepare_attention_heads", lambda *a, **kw: orig_pah(*a, **kw))
+            check(sliding_loop, False, size = 8, batch = 1)
+        check(global_scaled, False, size = 8, batch = 1)
+        x, (cache, _) = call_inputs(size = 8, batch = 1)
+        q, k, v, r = sliding_plain._prepare_heads(x, x[..., :128], x[..., :128])
+        r[...] = -mx.inf
+        q, k, v = (a.transpose(0, 2, 1, 3) for a in (q, k, v))
+        k, v = cache.update_and_fetch(k, v)
+        sinks = mx.full((1, 2, 1, 1), -mx.inf, mx.bfloat16)
+        case.guards.clear()
+        case.delegates.clear()
+        out = sliding_plain._attention(q, k, v, r, sinks, cache)
+        assert case.guards and not case.delegates and (out == 0).all().item()
+        sliding_loop.train()
+        check(sliding_loop, False, size = 8, batch = 1)
+        sliding_loop.eval()
+        training[0] = True
+        check(sliding_loop, False, size = 8, batch = 1)
+        training[0] = False
+    assert vars(language.Attention)["__call__"] is orig_call
+    assert vars(language.Attention)["_prepare_heads"] is orig_prepare
+    assert vars(language.Attention)["_attention"] is case.original
+
+
 def _relative_operands(tokens, history, sliding, extent, *, dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 128,
                        d_rel = 16, padding = None, sink = None, strided = False, cast = {}, seed = 0):
     keys = mx.random.split(mx.random.key(seed), 6)
@@ -2343,6 +2588,10 @@ def test_relative_probe_reaches_every_key_block_and_tail():
     (130, 70, 50, 40, {"head_dim": 96, "d_rel": 5, "before": 9}), (200, 100, 0, 48, {"padding": (150, 3), "before": 64}),
     (150, 90, 64, 48, {"strided": True, "head_dim": 64, "before": 20}), (300, 1023, 1024, 1024, {"before": 500}),
     (130, 70, 512, 512, {}), (150, 90, 0, 1024, {}),
+    (2048, 0, 1024, 1024, {"required": True}), (2048, 0, 0, 1024, {"required": True}),
+    (72, 2902, 1024, 1024, {"required": True}), (1879, 1095, 1024, 1024, {"before": 72, "required": True}),
+    (1398, 2601, 0, 1024, {"before": 553, "required": True}), (553, 3446, 0, 1024, {"required": True}),
+    (64, 40, 16, 12, {"before": -40, "sink": -math.inf}),
 ])
 def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sliding, extent, options):
     pytest.importorskip("mlx_vlm.models.inkling.language")
@@ -2350,6 +2599,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
 
     options = dict(options)
     before = options.pop("before", 0)   # a query tile ending this many rows before the last query
+    required = options.pop("required", False)
     route = None
     for more, extra, earlier in ((0, 0, 0), (64, 32, 0), (0, 0, 7)):
         if earlier > history - before:
@@ -2364,6 +2614,7 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
                 f"the installed mlx {route.family} attention headers no longer match their pin in _RELATIVE_FAMILIES")
             if not attention.relative_attention_probe(route, q.shape[0], proj, q.shape[-1] ** -0.5,
                                                       _relative_reference(sliding, extent)):
+                assert not required, route
                 assert route.family == "nax"
                 return
         assert call == route
@@ -2372,6 +2623,20 @@ def test_relative_attention_matches_the_stock_mask_and_sdpa(tokens, history, sli
         mx.eval(actual, expected)
         assert actual.shape == expected.shape and actual.dtype == expected.dtype
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
+def test_relative_attention_skips_masked_blocks_on_both_sides():
+    q, k, v, rel, proj, sinks, sliding, extent, pad = _relative_operands(64, 192, 64, 64)
+    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, sliding, extent, pad)
+
+    def attend(values):
+        return attention.relative_attention(route, q, k, values, rel, proj, sinks, pad, q.shape[-1] ** -0.5, 128)
+
+    expected = attend(v)
+    col = mx.arange(v.shape[2])[:, None]
+    poisoned = mx.where((col < 32) | (col == 224), mx.array(math.nan, v.dtype), v)
+    actual = attend(poisoned)
+    assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
 
 
 @pytest.mark.parametrize("tokens,options", [
@@ -2728,11 +2993,11 @@ def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
     monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
     q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
     k, v = k[:, :, :S], v[:, :, :S]
-    mask = mx.random.uniform(shape=(T, S), key=mx.random.key(T)) < 0.5
-    mask[3], mask[5] = False, mx.arange(S) >= S - 5
+    mask = mx.random.uniform(shape=(B, T, S), key=mx.random.key(T)) < 0.5
+    mask[:, 3], mask[:, 5] = False, mx.arange(S) >= S - 5
     got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
     with mx.stream(mx.cpu):
-        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask)
+        want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask[:, None])
     kept = mx.array([i for i in range(T) if i != 3])
     assert mx.allclose(got[:, :, kept], want[:, :, kept], atol=0.002, rtol=0.012).item()
     assert mx.all(got[:, :, 3] == 0).item()
@@ -2752,6 +3017,77 @@ def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, ce
     monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
     q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
     assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
+
+
+@pytest.mark.parametrize("batch, rows, keys, on, pays", [
+    (2, 8, 300, True, True), (4, 5, 2063, True, False), (4, 8, 300, True, False), (4, 8, 2063, True, True), (3, 10, 300, True, True), (4, 8, 300, False, True),
+])
+def test_split_batch_pays_where_it_beat_regrouped_heads(monkeypatch, batch, rows, keys, on, pays):
+    from unsloth_zoo.mlx import attention
+
+    monkeypatch.setattr(attention.nax, "nax_available", lambda: on)
+    monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": True})
+    assert attention.split_batch_pays(batch, mx.bfloat16, 128, rows, keys) == pays
+
+
+@pytest.mark.parametrize("nax_kernel", [False, True])
+def test_split_verify_expands_shared_masks_before_launch(monkeypatch, nax_kernel):
+    q = mx.zeros((2, 32, 8, 128), mx.bfloat16)
+    k = mx.zeros((2, 2, 2049, 128), mx.bfloat16)
+    mask = mx.arange(2049)[None] <= mx.arange(8)[:, None] + 2041
+    def capture(**kwargs):
+        return kwargs["inputs"][-1]
+
+    monkeypatch.setattr(attention, "_split_verify_reduce", lambda outputs, *_: outputs)
+    monkeypatch.setattr(attention, "_split_tree_nax_kernel", lambda: capture)
+    monkeypatch.setattr(attention, "_split_verify_kernels", lambda *_: (capture,))
+    for source in (mask, mx.stack([mask, mask[::-1]])[:, None]):
+        got = (attention._split_tree_nax(q, k, k, 1.0, source) if nax_kernel else
+               attention.split_verify_attention(q, k, k, 1.0, mask=source))
+        assert got.shape == (2, 8, 2049) and mx.all(got[:, None] == source).item()
+
+
+@pytest.mark.parametrize("kernel", ["_centered_join", "_prepared_heads"])
+def test_glimmer_remembers_rejected_kernels_but_not_failed_buffers(monkeypatch, kernel):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from unsloth_zoo.mlx import inference
+
+    x = mx.zeros((1, 1, 128))
+    w = mx.zeros((128,))
+    if kernel == "_prepared_heads":
+        norm = pytest.importorskip("mlx_vlm.models.muse_glimmer.language").RMSNormNoScale(1e-5)
+        layer = SimpleNamespace(qk_norm=norm, n_heads=1, n_kv_heads=1, head_dim=128, qk_scale_factor=1.0)
+        probe = functools.partial(inference._heads_prepare, layer, 1, 1, x, x, None, None, None)
+    else:
+        probe = functools.partial(inference._centered_joins, x, x, w, w)
+    monkeypatch.setattr(inference, "_CENTERED_VERDICTS", {})
+    launch = Mock(side_effect=RuntimeError("[METAL] Command buffer execution failed"))
+    monkeypatch.setattr(inference, kernel, launch)
+    with pytest.raises(RuntimeError, match="Command buffer"):
+        probe()
+    launch.side_effect = RuntimeError("[metal::Device] Unable to build metal library")
+    assert not probe() and not probe()
+    assert launch.call_count == 2
+
+
+def test_glimmer_rechecks_rms_norm_after_preparing_heads(monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import inference
+
+    norm = pytest.importorskip("mlx_vlm.models.muse_glimmer.language").RMSNormNoScale(1e-5)
+    layer = SimpleNamespace(qk_norm=norm, n_heads=1, n_kv_heads=1, head_dim=128, qk_scale_factor=1.0)
+    x = mx.ones((1, 1, 128))
+    probe = functools.partial(inference._heads_prepare, layer, 1, 1, x, x, None, None, None)
+    monkeypatch.setattr(inference, "_CENTERED_VERDICTS", {})
+    monkeypatch.setattr(inference, "_prepared_heads", lambda layer, q, k, *args: (norm(q[:, :, None]), norm(k[:, :, None])))
+    monkeypatch.setattr(inference, "_gated_prologue", lambda layer, q, k, *args: (q, k))
+    assert probe()
+    with monkeypatch.context() as patch:
+        patch.setattr(mx.fast, "rms_norm", lambda x, *_: -x)
+        assert mx.array_equal(norm(x), -x).item()
+        assert not probe()
+    assert probe()
 
 
 def test_split_verify_attention_supported_guards(split_verify_env, monkeypatch):
@@ -2944,3 +3280,220 @@ def test_split_verify_transforms_use_stock(split_verify_env, tmp_path, T, S, win
         got, want = [mx.grad(lambda q: call(q, k, v, None).sum())(q) for call in (routed, stock)]
     assert mx.array_equal(got, want).item()
     assert not split_verify_env.calls
+
+
+@pytest.mark.parametrize("size,sliding,extent,opts", [
+    (255, 0, 8, {"heads": 6, "padding": (0, 260)}),
+    (256, 0, 8, {"heads": 6, "padding": (0, 261), "strided": True}),
+    (257, 0, 8, {"heads": 6, "padding": (3, 120)}),
+    (263, 0, 8, {"heads": 6, "padding": (0, 270), "strided": True}),
+    (264, 0, 8, {"heads": 6}),
+    (300, 0, 8, {"heads": 6, "dtype": mx.float32, "padding": (5, 305), "strided": True}),
+    (513, 0, 8, {"heads": 6}),
+    (519, 0, 8, {"heads": 6}),
+    (300, 260, 260, {"heads": 6, "padding": (0, 180)}),
+    (300, 260, 8, {"heads": 6, "padding": (10, 0)}),
+    (263, 8, 16, {"heads": 6}),
+    (260, 0, 8, {"heads": 6, "before": 5}),
+    (300, 0, 8, {"heads": 6, "d_rel": 17}),
+    (300, 0, 8, {"heads": 6, "d_rel": 32, "padding": (4, 150)}),
+    (10, 0, 4, {"heads": 1, "kv_heads": 1, "d_rel": 1, "padding": (2,)}),
+])
+def test_banded_mask_t1_matches_stock_mask_bitwise(size, sliding, extent, opts):
+    producer = pytest.importorskip("mlx_vlm.models.inkling.language")
+    from unsloth_zoo.mlx import attention
+
+    opts = dict(opts)
+    before = opts.pop("before", 0)
+    strided = bool(opts.get("strided", False))
+    _, k, _, rel, proj, sinks, sliding, extent, padding = _relative_operands(
+        1, size - 1, sliding, extent, head_dim = 32, d_rel = opts.pop("d_rel", 4), **opts)
+    if strided:
+        proj = mx.contiguous(proj.T).T
+        sinks = mx.contiguous(mx.concatenate([sinks, sinks + 1], axis = 1))[:, ::2]
+    offset = size - 1 - before
+    expected = mx.concatenate([
+        producer.banded_additive_mask(rel, proj, offset, size, sliding, extent,
+                                      left_padding = padding, shape_ref = k[:, :, :size]),
+        sinks,
+    ], axis = -1)
+    actual = attention.banded_mask_with_sink(rel, proj, sinks, offset, size, sliding, extent, padding)
+    mx.eval(actual, expected)
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+
+
+def test_banded_mask_t1_fuses_sink_and_respects_fallbacks(banded_case, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    case = banded_case
+    language, inference, attention = case.language, case.inference, case.attention
+    case.install()
+    layer = case.layer
+    layer.rel_proj = (0.3 * mx.random.normal((4, 8), key = mx.random.key(31))).astype(mx.bfloat16)
+    layer.sink_proj = lambda x: (0.4 * mx.random.normal((*x.shape[:2], layer.n_heads), key = mx.random.key(32))).astype(x.dtype)
+    base_heads = layer._prepare_heads
+    layer._prepare_heads = lambda x, k, v: (
+        *base_heads(x, k, v)[:3],
+        (0.3 * mx.random.normal((*x.shape[:2], layer.n_heads, 4), key = mx.random.key(41))).astype(x.dtype),
+    )
+
+    fused_calls = []
+    fused_fn = attention.banded_mask_with_sink
+    monkeypatch.setattr(attention, "banded_mask_with_sink", lambda *a: fused_calls.append(1) or fused_fn(*a))
+
+    def run(target, x, cache, *, expect_fused, expect_delegated, expect_guards):
+        expected = case.stock(target, x, cache)
+        fused_calls.clear()
+        case.delegates.clear()
+        case.guards.clear()
+        actual = target(x, cache = cache)
+        assert (len(fused_calls), len(case.delegates), len(case.guards)) == (expect_fused, expect_delegated, expect_guards)
+        assert actual.dtype == expected.dtype
+        assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
+        return actual
+
+    with inference.proven_banded_attention(layer):
+        for size in (257, 263, 300):
+            run(layer, *case.inputs(size = size, tokens = 1), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
+        run(layer, *case.inputs(size = 300, tokens = 1, dtype = mx.float32), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
+        with monkeypatch.context() as patch:
+            patch.setattr(language, "_ATTENTION_TILE_BYTES", 2 * 2 * 15 * 2)
+            run(layer, *case.inputs(size = 14, tokens = 2), expect_fused = 2, expect_delegated = 2, expect_guards = 0)
+        clipped = language.Attention(layer.config, 0)
+        clipped.set_dtype(mx.bfloat16)
+        clipped.rel_proj = mx.contiguous(layer.rel_proj[:, :clipped.rel_extent])
+        clipped.eval()
+        mx.eval(clipped.rel_proj)
+        with inference.proven_banded_attention(clipped):
+            run(clipped, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 1, expect_guards = 0)
+        layer.sliding = 4
+        with monkeypatch.context() as patch:
+            patch.setitem(layer, "rel_proj", mx.ones((4, 8), mx.bfloat16))
+            patch.setattr(layer, "_prepare_heads", base_heads)
+            patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, x.dtype))
+            out = run(layer, *case.inputs(size = 4, tokens = 1, padding = None), expect_fused = 1, expect_delegated = 0, expect_guards = 1)
+            assert (out == 0).all().item()
+            patch.setattr(layer, "sink_proj", lambda x: mx.full((*x.shape[:2], layer.n_heads), -mx.inf, mx.bfloat16))
+            out_fb = run(layer, *case.inputs(size = 4, tokens = 1, dtype = mx.float32, padding = None),
+                         expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+            assert (out_fb == 0).all().item()
+        layer.sliding = 0
+        run(layer, *case.inputs(size = 20, tokens = 2), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
+        x_pack, _ = case.inputs(size = 1, tokens = 1, batch = 1, padding = None)
+        expected_pack = case.stock(layer, x_pack, (QuantizedKVCache(group_size = 32, bits = 8), None))
+        fused_calls.clear()
+        case.delegates.clear()
+        case.guards.clear()
+        actual_pack = layer(x_pack, cache = (QuantizedKVCache(group_size = 32, bits = 8), None))
+        assert (len(fused_calls), len(case.delegates), len(case.guards)) == (0, 0, 0)
+        assert mx.array_equal(actual_pack.view(mx.uint8), expected_pack.view(mx.uint8)).item()
+        x_pad, (c_pad, _) = case.inputs(size = 20, tokens = 1, padding = (1, 2))
+        c_pad.left_padding = c_pad.left_padding.astype(mx.int64)
+        run(layer, x_pad, (c_pad, None), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
+        run(layer, *case.inputs(size = 20, tokens = 1, dtype = mx.float16), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+        with monkeypatch.context() as patch:
+            patch.setattr(layer, "sink_proj", lambda x: mx.ones((*x.shape[:2], layer.n_heads), mx.bfloat16))
+            run(layer, *case.inputs(size = 20, tokens = 1, dtype = mx.float32), expect_fused = 0, expect_delegated = 1, expect_guards = 0)
+        with monkeypatch.context() as patch:
+            cat = mx.concatenate
+            patch.setattr(mx, "concatenate", lambda cols, axis = 0: cat(cols, axis = axis))
+            run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+        for d_rel, fused in ((32, 1), (33, 0)):
+            rel_layer = language.Attention(language.TextConfig.from_dict({**vars(layer.config), "d_rel": d_rel}), 5)
+            rel_layer.set_dtype(mx.bfloat16)
+            rel_layer.eval()
+            with inference.proven_banded_attention(rel_layer):
+                run(rel_layer, *case.inputs(size = 20, tokens = 1), expect_fused = fused, expect_delegated = 1, expect_guards = 0)
+        x1, c1 = case.inputs(size = 20, tokens = 1)
+        s1 = layer.sink_proj(x1)
+        k1 = mx.random.normal((2, 1, 20, 32), key = mx.random.key(81)).astype(mx.bfloat16)
+        v1 = mx.random.normal((2, 1, 20, 32), key = mx.random.key(82)).astype(mx.bfloat16)
+        mx.eval(x1, s1, k1, v1)
+        def through_s(s):
+            with monkeypatch.context() as patch:
+                patch.setattr(layer, "sink_proj", lambda _: s)
+                return layer(x1, cache = c1)
+        def through_k(ka):
+            return layer(x1, cache = (SimpleNamespace(left_padding = None, update_and_fetch = lambda k, v: (ka, v1)), None))
+        def eval_transform(fn):
+            try:
+                out = fn()
+                mx.eval(*out)
+                return None, out
+            except Exception as err:
+                return type(err), None
+        saved_s, saved_k = str(tmp_path / "bm_t1_s.mlxfn"), str(tmp_path / "bm_t1_k.mlxfn")
+        for fn in (
+            lambda: [mx.grad(lambda s: through_s(s).astype(mx.float32).sum())(s1)],
+            lambda: mx.jvp(through_s, [s1], [mx.ones_like(s1)])[1],
+            lambda: [mx.vmap(through_s)(mx.stack([s1, 2 * s1]))],
+            lambda: [mx.compile(through_s)(s1)],
+            lambda: (mx.export_function(saved_s, through_s, s1), mx.import_function(saved_s)(s1))[1],
+            lambda: [mx.grad(lambda ka: through_k(ka).astype(mx.float32).sum())(k1)],
+            lambda: [mx.vmap(through_k)(mx.stack([k1, 2 * k1]))],
+            lambda: [mx.compile(through_k)(k1)],
+            lambda: (mx.export_function(saved_k, through_k, k1), mx.import_function(saved_k)(k1))[1],
+        ):
+            fused_calls.clear()
+            got_err, got = eval_transform(fn)
+            assert not fused_calls
+            with monkeypatch.context() as patch:
+                patch.setenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", "0")
+                ref_err, ref = eval_transform(fn)
+            assert got_err is ref_err
+            if ref_err is None:
+                assert all(mx.array_equal(a.view(mx.uint8), b.view(mx.uint8)).item() for a, b in zip(got, ref))
+        layer.train()
+        run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+        layer.eval()
+        with monkeypatch.context() as patch:
+            patch.setenv("UNSLOTH_MLX_PROVEN_BANDED_MASK", "0")
+            run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+    run(layer, *case.inputs(size = 20, tokens = 1), expect_fused = 0, expect_delegated = 0, expect_guards = 1)
+
+
+@pytest.mark.parametrize("failure", ["mismatch", "build", "disabled"])
+def test_banded_mask_t1_uses_stock_after_failed_probe(banded_case, monkeypatch, failure):
+    case = banded_case
+    case.install()
+    calls = []
+
+    def broken(rel, proj, sink, offset, size, sliding, extent, pad):
+        calls.append(size)
+        if failure == "build":
+            raise RuntimeError("[metal::Device] Unable to build metal library")
+        return mx.zeros((*sink.shape[:3], size + 1), dtype = rel.dtype)
+
+    monkeypatch.setattr(case.attention, "banded_mask_with_sink", broken)
+    if failure == "disabled":
+        monkeypatch.setenv("UNSLOTH_MLX_BANDED_MASK_T1", "0")
+    with case.inference.proven_banded_attention(case.layer):
+        for size in (20, 21):
+            case.exercise(True, size = size, tokens = 1)
+    assert calls == ([] if failure == "disabled" else [20])
+
+
+def test_banded_mask_t1_trace_probe_primes_per_thread():
+    import threading
+    from unsloth_zoo.mlx import inference
+
+    sample = (mx.zeros((1, 1, 1, 1, 1), mx.int16),)
+    mx.eval(*sample)
+    first_done = threading.Event()
+    results = []
+
+    def worker(wait):
+        if wait:
+            first_done.wait()
+        results.append(inference._traced_arrays(*sample))
+        if not wait:
+            first_done.set()
+
+    threads = [threading.Thread(target = worker, args = (wait,)) for wait in (False, True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert results == [False, False]

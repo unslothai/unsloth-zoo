@@ -560,7 +560,33 @@ def dequantize_kernel(
     BLOCK_R: tl.constexpr,  # packed rows per program
     NB: tl.constexpr,  # ggml blocks per tile along the value axis
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
+    PAIR_Q4_K: tl.constexpr = False,  # decode both nibbles of each Q4_K byte
 ):
+    if PAIR_Q4_K and TYPE == _Q4_K:
+        # Consecutive 144-byte blocks. Each half has two groups of 32 bytes, low nibbles before high.
+        pid = tl.program_id(1).to(tl.int64) * tl.num_programs(0) + tl.program_id(0)
+        block = pid * BLOCK_R + tl.arange(0, BLOCK_R)
+        m = (block < tl.cast(ROWS, tl.int64) * (K // QK))[:, None, None]
+        lane = tl.arange(0, 32)[None, None, :]
+        group = tl.arange(0, 2)[None, :, None]
+        b = P + block[:, None, None] * BS
+        d = _f16(b, m)
+        dm = _f16(b + 2, m)
+        q0 = _u8(b + 16 + group * 32 + lane, m)
+        q1 = _u8(b + 80 + group * 32 + lane, m)
+        out = OUT + block[:, None, None] * QK + group * 64 + lane
+        for j in tl.static_range(2):
+            s = 2 * group + j
+            a = _u8(b + 4 + s, m)
+            mm = _u8(b + 8 + s, m)
+            md = _u8(b + 12 + s, m)
+            sc = (md & 15) | ((a >> 2) & 48)
+            mn = (md >> 4) | ((mm >> 2) & 48)
+            y0 = (d * (a & 63)) * ((q0 >> (4 * j)) & 15) - dm * (mm & 63)
+            y1 = (d * sc) * ((q1 >> (4 * j)) & 15) - dm * mn
+            tl.store(out + j * 32, y0.to(OUT.dtype.element_ty), mask = m)
+            tl.store(out + 128 + j * 32, y1.to(OUT.dtype.element_ty), mask = m)
+        return
     rows = tl.program_id(0).to(tl.int64) * BLOCK_R + tl.arange(0, BLOCK_R)
     blk0 = tl.program_id(1) * NB
     nblk = K // QK
@@ -738,11 +764,12 @@ def mm_kernel(
     SPLIT: tl.constexpr,  # decode in 8-value groups (group fields load once per 8 values), else one group per block
     PAIR_Q4_K: tl.constexpr = False,  # Q4_K: read scales and packed bytes once each
     IQ_GROUPS: tl.constexpr = 0,  # IQ types: 1 reads shared fields once, 2 also QUADS
+    N_FIRST: tl.constexpr = False,  # grid is (columns, rows): all columns of one row tile follow each other, so x and W[e] stay in the L2 cache
     ROW_MAP: tl.constexpr = False,  # SCHED holds (expert, first row, end row) per row tile, and the grid is (columns, rows)
 ):
     """W[e] is (R, C): x @ W[e]^T (K = C) if TRANS_B, else x @ W[e] (K = R)."""
-    pid_m = tl.program_id(1) if ROW_MAP else tl.program_id(0)
-    pid_n = tl.program_id(0) if ROW_MAP else tl.program_id(1)
+    pid_m = tl.program_id(1 if N_FIRST or ROW_MAP else 0)
+    pid_n = tl.program_id(0 if N_FIRST or ROW_MAP else 1)
     if ROW_MAP:
         e = tl.load(SCHED + 3 * pid_m)
         if e >= E:

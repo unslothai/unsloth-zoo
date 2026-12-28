@@ -386,6 +386,8 @@ def _interleaved_gate_up(weight):
     stamp = (weight.data_ptr(), weight._version, tuple(weight.shape), weight.dtype)
     # data_ptr is reused after free: weakref ties the entry to the owner.
     owner = weight._base if weight._base is not None else weight
+    if getattr(owner, "_unsloth_routed_rows_only", False):
+        return None   # offloaded experts write other rows to the same address without a new _version
     hit = _INTERLEAVE_CACHE.get(key)
     if (hit is not None and hit[4]() is owner and hit[:3] == stamp[:3]
             and hit[3].dtype == weight.dtype):

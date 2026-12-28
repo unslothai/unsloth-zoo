@@ -641,7 +641,7 @@ jobs:
 
       - name: tests/test_mlx_rng_rewind.py (HARD GATE)
         run: >-
-          .lanes/venv-numerics/bin/python -m pytest tests/test_mlx_rng_rewind.py -v -rs
+          .lanes/venv-suites/bin/python -m pytest tests/test_mlx_rng_rewind.py -v -rs
           --junitxml="$RUNNER_TEMP/mlx-reports/rng_rewind.xml"
 
       - name: Fail if the RNG rewind tests skipped

@@ -29,6 +29,7 @@ import tokenize
 import types
 import warnings
 import weakref
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -43,6 +44,7 @@ from .compile import (
 from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
+from .repack import holds_layouts, restore_model
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -103,11 +105,29 @@ def _is_force_float32_arch(model_type: str) -> bool:
     return False
 
 
+_ROUTER_BIAS = re.compile(r"score_correction_bias|expert_bias|router_bias|balancing_biases|\.gate\.bias(_vl)?$")
+
+
+def _cast_dtype(model, target_dtype):
+    """Returns a (name, value) -> dtype rule. Router biases get float32: 16 bits make most of GLM-4.5V's 128 equal."""
+    import mlx.core as mx
+    casts = getattr(model, "cast_predicate", lambda _: True)
+
+    def cast_dtype(name, value):
+        if not mx.issubdtype(value.dtype, mx.floating):
+            return value.dtype
+        if _ROUTER_BIAS.search(name):
+            return mx.float32
+        return target_dtype if casts(name) else value.dtype
+
+    return cast_dtype
+
+
 def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype: bool = False) -> None:
     """Warns on bf16 to fp16 for FORCE_FLOAT32 archs: fp16's narrower range gives NaN/Infs in training."""
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_map_with_path
-    cast_pred = getattr(model, "cast_predicate", lambda _: True)
+    cast_dtype = _cast_dtype(model, target_dtype)
 
     needs_cast = False
     has_bf16 = False
@@ -117,7 +137,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
             continue
         if default_dtype:
             float_elements += v.size
-        if cast_pred(k) and v.dtype != target_dtype:
+        if v.dtype != cast_dtype(k, v):
             needs_cast = True
             if v.dtype == mx.bfloat16:
                 has_bf16 = True
@@ -143,8 +163,7 @@ def _convert_mlx_dtype(model, target_dtype, model_type: str = "", default_dtype:
         )
 
     model.update(tree_map_with_path(
-        lambda k, v: v.astype(target_dtype)
-        if cast_pred(k) and mx.issubdtype(v.dtype, mx.floating) else v,
+        lambda k, v: v if v.dtype == cast_dtype(k, v) else v.astype(cast_dtype(k, v)),
         model.parameters(),
     ))
     _eval_in_chunks(_resident_parameters(model))
@@ -200,7 +219,7 @@ def _auto_offload(model, model_dir, offload, max_seq_length, target_dtype):
         return {key: None if value == "auto" else value for key, value in offload.items()}
     # The checkpoint's size, and what this model's offload can actually take from it.
     inventory = {**offload_inventory(model_dir, dtype_bytes), **offloadable(model, model_dir, cast_dtype=target_dtype)}
-    budget = mx.device_info()["max_recommended_working_set_size"]
+    budget = mx.device_info(mx.gpu)["max_recommended_working_set_size"]
     plan = plan_offload(
         budget=budget,
         resident=inventory["total_bytes"] - inventory["ple_bytes"] - inventory["expert_bytes"],
@@ -1009,6 +1028,9 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         from mlx_lm.utils import _get_classes
         with open(os.path.join(model_path, "config.json"), encoding="utf-8") as file:
             config = {**json.load(file), **model_config}
+        if grid := _missing_global_quantization(config):
+            config.update(grid)
+            model_config = {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
         _, args_class = _get_classes(config=config)
@@ -1673,6 +1695,8 @@ def _normalize_tokenizer_config_extra_special_tokens(
 
 
 def _mlx_vlm_config_override_data(config_data):
+    if grid := _missing_global_quantization(config_data):
+        config_data = {**config_data, **grid}
     quantization = _omlx_deepseek_v41_quantization(config_data)
     if quantization is not None:
         return {**config_data, "quantization": quantization}
@@ -1684,7 +1708,7 @@ def _mlx_vlm_config_override_data(config_data):
         corrected_model_type is None
         or config_data.get("model_type") == corrected_model_type
     ):
-        return None
+        return config_data if grid else None
 
     patched_config = dict(config_data)
     patched_config["model_type"] = corrected_model_type
@@ -4920,18 +4944,6 @@ def _source_token_sha256(source: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
-def _keep_mistral5_router_biases(model_type) -> None:
-    """Load Mistral 5's router biases in the float32 they are stored in: rounded, they can route to other experts."""
-    if model_type != "mistral5":
-        return
-    try:
-        model = _mistral5_model()
-    except ImportError:
-        return
-    if not hasattr(model, "cast_predicate"):
-        model.cast_predicate = property(lambda self: lambda name: not name.endswith(".router_biases"))
-
-
 def _ensure_mistral5_gradients(model_type) -> None:
     if model_type != "mistral5":
         return
@@ -6626,6 +6638,34 @@ def _global_quant_params(quantization):
             "mode": quantization.get("mode", "affine"),
         }
     return None
+
+
+def _missing_global_quantization(config):
+    entries = config.get("quantization")
+    keys = {"group_size", "bits", "mode"}
+    if not isinstance(entries, dict) or not keys.isdisjoint(entries):
+        return {}
+    counts = Counter()
+    modules = {}
+    for path, entry in entries.items():
+        if not isinstance(entry, dict):
+            return {}
+        if not entry:  # The predicate left this module dense.
+            continue
+        mode = entry.get("mode", "affine")
+        if keys.isdisjoint(entry) or mode not in ("affine", "mxfp4", "mxfp8", "nvfp4"):
+            return {}
+        group, bits = entry.get("group_size"), entry.get("bits")
+        if any(v is not None and (type(v) is not int or v <= 0) for v in (group, bits)):
+            return {}
+        default_group, default_bits = _MLX_QUANT_MODE_DEFAULTS[mode]
+        counts[group or default_group, bits or default_bits, mode] += 1
+        modules[path] = entry
+    if not counts:
+        return {}
+    group, bits, mode = max(counts, key=counts.get)
+    grid = {"group_size": group, "bits": bits, "mode": mode, **modules}
+    return {"quantization": grid, "quantization_config": grid}
 
 
 def _ensure_quantization_compatible(config_data, spec: _MLXQuantizationSpec, model_name):
@@ -8551,6 +8591,13 @@ def _closed_reply(stream):
                 stream.close()
 
 
+@contextmanager
+def _reply_scopes(model, call, **scopes):
+    from .generate import dropout_off
+    with dropout_off(model) as modules, inference_scopes(model, call, _modules = modules, **scopes):
+        yield
+
+
 def _mlx_generate_vlm(self, *args, **kwargs):
     """HF-style VLM generate() shim backed by mlx-vlm stream_generate."""
     from mlx_vlm import stream_generate
@@ -8662,7 +8709,7 @@ def _mlx_generate_vlm(self, *args, **kwargs):
 
     generated_ids = []
     last_generation_tokens = None
-    with (inference_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+    with (_reply_scopes(self, ("vision",), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
           _closed_reply(stream_generate(self, processor, "", max_tokens = max_tokens, **batch)) as responses):
         for response in responses:
             token_id = _mlx_token_to_int(getattr(response, "token", None))
@@ -8778,7 +8825,7 @@ def _mlx_generate(self, *args, **kwargs):
             # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
             from .grpo import hf_logits_warper
             logits_processors.append(hf_logits_warper(
-                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0),
+                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, suppressed=()),
                 prompt_ids,
             ))
         logits_processors += make_logits_processors(
@@ -8805,7 +8852,7 @@ def _mlx_generate(self, *args, **kwargs):
     eos_restore_state = _mlx_override_tokenizer_eos_ids(tokenizer, eos_token_id)
     try:
         # mlx-lm 0.32 refuses max_tokens=0; the reply is then just the prompt.
-        with (inference_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
+        with (_reply_scopes(self, (), int8_prefill = int8_prefill, ane_prefill = ane_prefill, fast_verify = fast_verify),
               _closed_reply(() if max_tokens == 0 else stream_generate(
                   self, tokenizer, prompt_ids, max_tokens = max_tokens, sampler = sampler,
                   logits_processors = logits_processors, **stream_kwargs)) as responses):
@@ -10345,7 +10392,7 @@ class FastMLXModel:
             load_in_nvfp4 = False
             load_in_16bit = True
         import mlx.core as mx
-        chip = mx.device_info().get("device_name", "") or ""
+        chip = mx.device_info(mx.gpu).get("device_name", "") or ""
         bf16_supported = not chip.startswith(("Apple M1", "Apple M2"))
         target_dtype = None
         # "auto" is not a dtype, so the default below applies.
@@ -11220,7 +11267,6 @@ class FastMLXModel:
             _ensure_exact_verify_sums_promoted()
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
-            _keep_mistral5_router_biases(model_type)
             _ensure_mistral5_gradients(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
@@ -11618,6 +11664,7 @@ class FastMLXModel:
 
     @staticmethod
     @seed_default_lora_init(backend="mlx")
+    @holds_layouts
     def get_peft_model(
         model,
         r=16,
@@ -12007,9 +12054,7 @@ class FastMLXModel:
                 validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
         # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
-        repack = sys.modules.get(f"{__package__}.repack")
-        if repack is not None:
-            repack.restore_model(model)
+        restore_model(model)
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
             # Refreeze the base: a stock mlx-lm adapter load leaves it trainable.

@@ -23,6 +23,7 @@ from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
+    _VLM_RAGGED_MEDIA_PAYLOAD_KEYS,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
     _FiniteVisitMixin,
@@ -931,11 +932,22 @@ def _repeated_per_branch(value, branches):
 # Span keys hold positions into the prompt as the processor laid it out; BOS insertion, truncation and padding all move them.
 _VLM_TOKEN_SPAN_KEYS = ("image_bound", "audio_bounds")
 
+_VLM_PATCH_KEYS = frozenset((*_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask"))
+
 # Their pixels are a [crops, whole images] pair, each batched along its own axis.
 _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")
 
 # How many times a vision batch's processor outputs repeat, one copy per branch.
 _IMAGE_COPIES = "_unsloth_image_copies"
+
+
+def _follows_prompt_layout(key, value, text_shape):
+    if key in _VLM_PATCH_KEYS:
+        return False
+    shape = getattr(value, "shape", None)
+    return key in _VLM_TOKEN_SPAN_KEYS or (
+        shape is not None and len(shape) >= 2 and tuple(shape[:2]) == text_shape
+    )
 
 
 def _vision_batch(
@@ -976,11 +988,7 @@ def _vision_batch(
                 or key.startswith("_unsloth_")
             ):
                 continue
-            shape = getattr(value, "shape", None)
-            if key in _VLM_TOKEN_SPAN_KEYS or (
-                shape is not None and len(shape) >= 2
-                and tuple(shape[:2]) == tuple(text_shape)
-            ):
+            if _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "
                     f"{key!r} aligned with the prompt as it laid it out, which "
@@ -1900,7 +1908,6 @@ def create_kto_batch_plan(
     image_size=None,
     images_from=None,
 ):
-    """torch_randperm reorders whole batches, keeping KL pairs together in kl_batch_size chunks."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         image_reader = _dataset_image_reader(
@@ -1982,12 +1989,16 @@ def create_kto_batch_plan(
     order_mode = "sequential" if preserve_dataset_order else dataset_order
     if order_mode not in ("default", "sequential", "torch_randperm"):
         raise ValueError(f"Unsloth MLX KTO: unsupported dataset_order {order_mode!r}.")
+    order = list(range(len(tokenized)))
+    if order_mode != "sequential":
+        # Pairs arrive good-then-bad; mix before cutting KL pairs, as TRL's shuffle(seed) does.
+        order = np.random.default_rng(_normalize_seed(seed)).permutation(len(order)).tolist()
     # TRL's vision collator rolls completions within the batch it collates.
     kl_size = batch_size if vision else kl_batch_size
     row_type = TokenizedKTORow if processor is None else VisionKTORow
     rows = []
-    for start in range(0, len(tokenized), kl_size):
-        chunk = tokenized[start:start + kl_size]
+    for start in range(0, len(order), kl_size):
+        chunk = [tokenized[index] for index in order[start:start + kl_size]]
         for offset, (prompt, answer, _, label, fields) in enumerate(chunk):
             kl_prompt = kl_answer = ()
             if with_kl and vision:
@@ -2004,7 +2015,7 @@ def create_kto_batch_plan(
                 except ValueError as exc:
                     raise ValueError(
                         f"Unsloth MLX KTO: the KL pair of unpaired row "
-                        f"{start + offset} could not be formed. {exc}"
+                        f"{order[start + offset]} could not be formed. {exc}"
                     ) from exc
             rows.append(row_type(prompt, answer, label, kl_prompt, kl_answer, **fields))
     batches = [

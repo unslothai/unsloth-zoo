@@ -3,6 +3,8 @@
 
 """A small LoRA keeps its effect on a bfloat16 base: the base product adds onto the LoRA term."""
 import copy
+import sys
+import types
 
 import pytest
 import torch
@@ -93,6 +95,84 @@ def test_a_small_lora_keeps_its_effect(first, bias, base_bias):
         assert (a.float() - b).norm() < 0.01 * b.norm()
 
 
+@pytest.fixture
+def padded(monkeypatch):
+    from unsloth_zoo import rocm_gemm_ktail as kt
+
+    monkeypatch.setattr(kt, "KTAIL_FORCE", True)
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_ktail_force", True)
+    seen, real = [], kt.tokens_mm
+    monkeypatch.setattr(kt, "tokens_mm", lambda a, b, alpha=1.0: seen.append(a.shape[1]) or real(a, b, alpha))
+    return seen
+
+
+@pytest.mark.parametrize("on", [True, False])
+@pytest.mark.parametrize("base_bias", [False, True])
+@pytest.mark.parametrize("bias", [False, True])
+def test_a_small_lora_keeps_its_effect_with_padded_gradients(first, padded, monkeypatch, bias, base_bias, on):
+    layer, x = _layer(bias=bias, base_bias=base_bias), _x(1039)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", on)
+    got, want = _grads(layer, x), _exact(layer, x)
+    assert first[0] is on and padded[:2] == [2078, 2078]
+    A, B = layer.lora_A["default"].weight, layer.lora_B["default"].weight
+    term = (x.float() @ A.float().t()) @ B.float().t()
+    with torch.no_grad():
+        B.zero_()
+        off = layer(x)
+    kept = ((got[0].float() - off.float()) * term).sum() / term.square().sum()
+    assert 0.9 < kept < 1.1 if on else kept < 0.5
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+
+
+@pytest.mark.parametrize("input_dtype", [torch.float32, BF16])
+def test_padded_gradients_are_those_of_the_other_order(first, padded, monkeypatch, input_dtype):
+    layer, x = _layer(size=0.1), _x(39).to(input_dtype)
+    layer.lora_A.float(), layer.lora_B.float()
+    with torch.autocast("cpu", dtype=BF16):
+        new = _grads(layer, x)
+        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first", False)
+        old = _grads(layer, x)
+    assert first == [True, False] and padded == [78] * 4
+    assert (new[1] - old[1]).norm() <= 0.004 * old[1].norm()
+    for a, b in zip(new[2:], old[2:]):
+        torch.testing.assert_close(a, b)
+
+
+def test_every_layer_of_a_chain_takes_the_padded_path(first, padded):
+    layers = nn.Sequential(*[_layer(size=0.1, bias=bias) for bias in (False, True, False)])
+    back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
+    _grads(nn.Sequential(layers[0], back[0], layers[1], back[1], layers[2]), _x(39))
+    assert first == [True] * 3 and padded == [78] * 6
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_an_input_without_a_token_axis_keeps_its_shape(padded, bias):
+    layer, x = _layer(size=0.1, bias=bias), _x(1)[0, 0]
+    got, want = _grads(layer, x), _exact(layer, x)
+    assert got[0].shape == (N,) and padded[:2] == [1, 1]
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+
+
+@pytest.mark.parametrize("bias", [False, True])
+def test_a_compiled_step_gives_the_padded_gradients(monkeypatch, bias):
+    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    from unsloth_zoo import rocm_gemm_ktail as kt
+
+    layer, x = _layer(bias=bias), _x(39)
+    plain = _grads(layer, x)
+    monkeypatch.setattr(kt, "KTAIL_FORCE", True)
+    monkeypatch.setattr(kt, "KTAIL_OFF", False)
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_ktail_force", True)
+    compiled = torch.compile(layer, backend="aot_eager", fullgraph=True)
+    compiled.parameters = layer.parameters
+    for a, b in zip(_grads(compiled, x), plain):
+        assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
+
+
 def test_dropout_draws_the_same_mask(first, monkeypatch):
     layer, x = _layer(size=0.1, dropout=0.5), _x()
     torch.manual_seed(3)
@@ -133,7 +213,8 @@ def test_what_keeps_pefts_order(first, change):
     assert first == [False]
 
 
-def test_one_token_of_a_reply_and_float32_keep_pefts_order(first):
+def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch):
+    monkeypatch.delitem(sys.modules, "unsloth.kernels.utils", raising=False)
     layer = _layer().eval()
     with torch.no_grad():
         layer(_x(1))
@@ -142,10 +223,44 @@ def test_one_token_of_a_reply_and_float32_keep_pefts_order(first):
     assert first == [False, True, False]
 
 
-def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
-    import sys
-    import types
+@pytest.fixture
+def core(monkeypatch):
+    """What the decode of unsloth.kernels.utils offers."""
+    casts = []
 
+    def fast_lora_weights(A, B, dtype):
+        casts.append(dtype)
+        return A.to(dtype), B.to(dtype)
+
+    utils = types.SimpleNamespace(
+        LORA_FUSED_PASSES=True, _DECODE_LORA_FIRST=True, _fast_lora_weights=fast_lora_weights,
+        _add_product=lambda update, a, b, scale: update(a, b, beta=scale), casts=casts,
+    )
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
+    return utils
+
+
+@pytest.mark.parametrize("base_bias", [False, True])
+@pytest.mark.parametrize("rows", [2, 8])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_one_token_of_a_reply_adds_the_lora_as_the_prompt_does(first, core, compiled, rows, base_bias):
+    if compiled and tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    layer, x = _layer(base_bias=base_bias).eval(), _x(rows // 2).view(rows, 1, K)
+    step = torch.compile(layer, backend="eager", fullgraph=True) if compiled else layer
+    with torch.inference_mode():
+        prompt = layer(x.view(1, rows, K)).view(rows, 1, N)
+        got = step(x)
+        assert compiled or (first == [True, True] and core.casts == [BF16])
+        core._DECODE_LORA_FIRST = False
+        old = step(x)
+        core._DECODE_LORA_FIRST, core.LORA_FUSED_PASSES = True, False
+        assert torch.equal(step(x), old)  # vLLM's order for GRPO with vLLM
+    assert torch.equal(got, prompt)
+    assert not torch.equal(old, prompt)
+
+
+def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
     utils = types.SimpleNamespace(LORA_FUSED_PASSES=False)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
     layer = _layer()
@@ -202,6 +317,32 @@ def test_a_packed_base_is_not_unpacked_to_ask(first, hook):
     assert _Packed.reads == 0
     assert first == [True, hook]
     assert (got.float() - want.float()).norm() < 0.01 * want.float().norm()
+
+
+class _Gguf(_Packed):
+    _unsloth_gguf_packed_linear = True
+
+    def _unsloth_lora_add(self, x):
+        return lambda delta: torch.addmm(delta, x, self.packed.t())
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_one_token_through_a_packed_gguf_layer_adds_the_lora_as_the_prompt_does(first, core, rows):
+    layer = _layer().eval()
+    base = object.__new__(_Gguf)
+    nn.Module.__init__(base)
+    base.in_features, base.out_features = K, N
+    base.register_buffer("packed", layer.base_layer.weight.detach())
+    base.register_parameter("bias", None)
+    layer.base_layer, _Gguf.reads = base, 0
+    x = _x(16).reshape(-1, 1, K)[:rows]
+    with torch.inference_mode():
+        want = layer.train()(x)
+        got = layer.eval()(x)
+        core._DECODE_LORA_FIRST = False
+        old = layer(x)
+    assert torch.equal(got, want) and not torch.equal(old, want)
+    assert _Gguf.reads == 0 and first == [True, True, False]
 
 
 def test_compiled_step_gives_the_same_gradients():

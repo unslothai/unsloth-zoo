@@ -94,6 +94,7 @@ import types
 from pathlib import Path
 from typing import Union, List, Optional
 import tempfile
+import contextvars
 import threading
 from peft import PeftModelForCausalLM, PeftModel
 
@@ -296,6 +297,10 @@ def create_huggingface_repo(
             )
     username = repo_id.split("/")[0]
 
+    from .hub_card import hub_card_exists
+    if hub_card_exists(api, repo_id) is not False:
+        return username, repo_id, api
+
     # A local path in the card fails Hugging Face validation.
     base_model = model.config._name_or_path
     if os.path.exists(base_model) and os.path.isdir(base_model):
@@ -314,9 +319,7 @@ def create_huggingface_repo(
     )
     card = ModelCard(content)
     card.push_to_hub(repo_id, token = token, commit_message = "Unsloth Model Card")
-
-    hf_api = HfApi(token = token)
-    return username, repo_id, hf_api
+    return username, repo_id, api
 pass
 
 
@@ -1118,6 +1121,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
         for name, param in old_state_dict.items():
             # PEFT holds GPTQ / AWQ base layers twice; skip the quant_linear_module copy.
             if ".quant_linear_module." in name: continue
+            source_name = name
 
             if name.endswith(".base_layer.weight"):
                 name = name[:-len(".base_layer.weight")]
@@ -1140,10 +1144,16 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                 stats = lora_weights[name]
                 state_dict[name + ".weight"]   = stats
                 bias = getattr(stats.module, "bias", None)
+                if bias is not None:
+                    # Block swapping empties module.bias; the state dict has the values on CPU.
+                    bias_key = source_name.rpartition(".")[0]
+                    if bias_key.startswith(name + ".modules_to_save."):
+                        bias_key = f"{name}.modules_to_save.{_get_active_adapter(stats.module)}"
+                    bias = old_state_dict.get(bias_key + ".bias", bias)
                 if bias is not None and stats.merged_other_lora_biases:
                     bias_f32 = bias.float()
                     for other_alpha, other_bias in stats.merged_other_lora_biases:
-                        bias_f32 = bias_f32 - other_alpha * other_bias.float()
+                        bias_f32 = bias_f32 - other_alpha * other_bias.to(bias.device).float()
                     bias = bias_f32.to(bias.dtype)
                 if stats.lora_B_bias is not None and stats.lora_A is not None:
                     if bias is None:
@@ -1152,7 +1162,7 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
                             "base layer has no bias. PEFT's own merge refuses this too."
                         )
                     if not stats.bias_already_merged:
-                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.float()).to(bias.dtype)
+                        bias = (bias.float() + stats.alpha * stats.lora_B_bias.to(bias.device).float()).to(bias.dtype)
                 if bias is not None:
                     state_dict[name + ".bias"] = bias
                 continue
@@ -1378,7 +1388,7 @@ def _merge_and_overwrite_lora(
         return _merge_and_overwrite_lora_mxfp4(
             save_directory, filename, lora_weights, output_dtype,
             model_class_name, base_model_is_quantized, quant_type,
-            biases = biases, vocab_modules = vocab_modules,
+            biases = biases, vocab_modules = vocab_modules, source_path = source_path,
         )
     pass
 
@@ -1602,7 +1612,6 @@ def _merge_and_overwrite_lora(
 
                 is_save_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4"
                 if is_save_mxfp4 and (key.endswith("_blocks") or key.endswith("_scales")):
-                    # The file is overwritten in place, so skipped MXFP4 tensors stay untouched.
                     if UNSLOTH_ENABLE_LOGGING:
                         logger.info(f"[DEBUG] Preserving MXFP4 tensor: {key}")
                     continue
@@ -3002,10 +3011,11 @@ pass
 
 @torch.inference_mode
 @_removes_unfinished_shards
-def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None):
+def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, output_dtype, model_class_name, base_model_is_quantized=False, quant_type=None, biases=None, vocab_modules=None, source_path=None):
     # All Unsloth Zoo code licensed under LGPLv3
     filename_original = os.path.join(save_directory, filename)
     _assert_shard_is_inside(filename_original, save_directory)
+    source = source_path if source_path is not None else filename_original
     count = 0
     safetensor_keys_seen = set()
 
@@ -3015,7 +3025,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
         model_class_name = model_class_name,
     )
 
-    with safe_open(filename_original, framework = "pt", device = "cpu") as file:
+    with safe_open(source, framework = "pt", device = "cpu") as file:
         safetensor_keys = list(file.keys())
         safetensor_keys_seen.update(safetensor_keys)
         bias_overrides = _get_bias_overrides(biases, safetensor_keys, model_class_name)
@@ -3037,7 +3047,7 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
                 lora_stats = converted_lora_weights.get(lora_key[: -len(".linear")], None)
             return lora_key, lora_stats
 
-        header_metadata = _read_shard_header(filename_original)[1]
+        header_metadata = _read_shard_header(source)[1]
         expected = {}
         for key in safetensor_keys:
             if key.endswith("_scales"): continue
@@ -3972,6 +3982,83 @@ def get_torch_storage_id_new(x):
 pass
 
 
+def _prepare_shard_merge(*, model, **kwargs):
+    # The base shards supply frozen weights: only trained biases are read from this state dict.
+    scope = nullcontext()
+    configs = getattr(model, "peft_config", None)
+    if isinstance(configs, dict) and configs and os.environ.get("UNSLOTH_DEFER_SWAPPED_MERGE", "1") != "0":
+        from .block_swap import _adapter_save_keeps_no_frozen_weight, deferred_swapped_state_dict, offload_active
+        if offload_active() and all(
+            _adapter_save_keeps_no_frozen_weight(model, None, name)
+            and not getattr(config, "lora_bias", False)
+            and not getattr(config, "modules_to_save", None)
+            and getattr(config, "trainable_token_indices", None) is None
+            for name, config in configs.items()
+        ) and not any(
+            # A meta stand-in misprices a wrapper's inner storage or a local shard.
+            is_traceable_wrapper_subclass(p) or hasattr(p, "_local_tensor") for p in model.parameters()
+        ):
+            scope = deferred_swapped_state_dict()
+    with scope:
+        return prepare_saving(model = model, **kwargs)
+
+
+def _hub_shard_headers(repo_id, filenames, sizes, revision, token):
+    from huggingface_hub import HfApi
+    api, headers = HfApi(token = token), {}
+    for filename in filenames:
+        tensors = api.parse_safetensors_file_metadata(repo_id, filename, revision = revision).tensors
+        headers[filename] = sizes[filename], {
+            key: {"dtype": info.dtype, "shape": list(info.shape), "data_offsets": list(info.data_offsets)}
+            for key, info in tensors.items()
+        }
+    return headers
+
+
+def _write_stand_in(directory, filename, size_and_header):
+    size, header = size_and_header
+    length = size - 8 - max(entry["data_offsets"][1] for entry in header.values())
+    encoded = json.dumps(header, separators = (",", ":")).encode().ljust(length)
+    if len(encoded) != length: raise ValueError(f"the header of {filename} does not fit")
+    path = os.path.join(directory, filename)
+    with open(path, "wb") as file:
+        file.write(length.to_bytes(8, "little") + encoded)
+        file.truncate(size)
+    if getattr(os.stat(path), "st_blocks", size) * 512 > len(encoded) + (1 << 20):
+        os.remove(path)
+        raise OSError("this disk has no sparse files")
+    return path
+
+
+def _upload_room(base_model, paths, shard_size):
+    """Most bytes an upload shard by shard holds at once, with 4 bytes a value: a 32-bit base keeps its dtype."""
+    def table(getter):
+        try: return getattr(base_model, getter)()
+        except Exception: return None
+    heads = [m for m in base_model.modules() if getattr(m, "modules_to_save", None) is not None]
+    if heads:
+        tables = [table("get_input_embeddings")]
+        if not getattr(base_model.config, "tie_word_embeddings", False): tables.append(table("get_output_embeddings"))
+        heads = [m for m in heads if not any(m is t for t in tables)]
+    values = sum(p.numel() for m in heads for p in m.modules_to_save.parameters())
+    # The files tell the old length: some configs (Gemma 3) leave `vocab_size` out.
+    stored = [(key.split(".")[-2:-1], tuple(entry.get("shape", ()))) for path in paths for key, entry in _read_shard_header(path)[1].items()]
+    resized = False
+    for getter in ("get_input_embeddings", "get_per_layer_input_embeddings"):
+        module = table(getter)
+        shape = tuple(getattr(getattr(module, "weight", None), "shape", ()))
+        names = [n.split(".")[-1:] for n, m in base_model.named_modules() if m is module]
+        shapes = {s for name, s in stored if name in names} or {s for _, s in stored}
+        if len(shape) != 2 or shape in shapes: continue
+        resized, (rows, width) = True, shape
+        old_rows = max((s[0] for s in shapes if len(s) == 2 and s[1] == width and s[0] < rows), default = 0)
+        values += 2 * (rows - old_rows) * width # The output table grows as well.
+    # A head that is new to the base waits in one shard; a tensor of another length is written beside its old shard.
+    shards = 1 + bool(heads) + (resized or len(heads) > 1)
+    return shard_size if shards == 1 else shards * shard_size + 4 * values + 64 * 1024 * 1024 # The rewrites keep that much free.
+pass
+
+
 def prepare_saving(
     model,
     save_directory,
@@ -3986,6 +4073,9 @@ def prepare_saving(
     use_temp_file = False,
     safe_serialization = True,
     merges_in_place = False,
+    keeps_one_shard = None,
+    source_size = 0,
+    created_folders = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4029,11 +4119,27 @@ def prepare_saving(
         # The shards are already there: at most one is rewritten beside itself at a time.
         save_size = min(save_size, min_size_in_bytes)
 
-    if not os.path.exists(save_directory):
+    def too_small(free):
+        # A base not on this disk yet is downloaded whole, and can exceed save_size.
+        if free >= max(save_size, source_size): return False
+        # An upload that removes each shard before it writes the next needs room for one, or a few: see _upload_room.
+        if keeps_one_shard is not None and element_size <= 2 and free >= min_size_in_bytes:
+            room = keeps_one_shard()
+            if room and free >= room: return False
+        return free < save_size
+
+    # A push deletes its folder at the end, so it only takes one that it made itself.
+    makes_folder = push_to_hub and temp_file is None
+    if makes_folder or not os.path.exists(save_directory):
         try:
-            os.makedirs(save_directory, exist_ok = True)
+            os.makedirs(save_directory, exist_ok = not makes_folder)
+            if makes_folder and created_folders is not None: created_folders.append(os.path.abspath(save_directory))
         except Exception as error:
-            raise RuntimeError(f"Unsloth: Error creating directory {save_directory} with error = {str(error)}")
+            if not (makes_folder and isinstance(error, FileExistsError)):
+                raise RuntimeError(f"Unsloth: Error creating directory {save_directory} with error = {str(error)}")
+            temp_file = tempfile.TemporaryDirectory(ignore_cleanup_errors = True)
+            save_directory = temp_file.name
+            use_temp_file = True
     pass
 
     total, used, free = shutil.disk_usage(save_directory)
@@ -4046,7 +4152,7 @@ def prepare_saving(
         )
     pass
 
-    if free < save_size:
+    if too_small(free):
         if use_temp_file:
             if merge_into_original:
                 if free > min_size_in_bytes:
@@ -4067,7 +4173,7 @@ def prepare_saving(
         total, used, free = shutil.disk_usage(try_save_directory)
         free = int(free*0.95)
         if not push_to_hub and free > save_size: raise_upload_works()
-        elif push_to_hub and free < save_size:
+        elif push_to_hub and too_small(free):
             raise RuntimeError("Unsloth: Failed uploading - no disk space left.")
         elif push_to_hub:
             print(
@@ -4908,6 +5014,36 @@ pass
 
 
 _REFRESH_DISK_MARGIN = 64 * 1024 * 1024
+
+def _check_disk_for_new_merge(save_directory, filenames, source_bytes, downloads = False):
+    """A fresh dense merge writes the selected checkpoint, even when training used fewer bytes."""
+    if os.environ.get("UNSLOTH_DISK_PREFLIGHT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    # An in-place merge already owns the space. Refreshes have a separate growth check.
+    if any(os.path.lexists(os.path.join(save_directory, name)) for name in filenames):
+        return
+    # prepare_saving reserves 5%. Only reject a definite shortfall against the actual free bytes.
+    try:
+        usage = shutil.disk_usage(save_directory)
+        free = usage.free
+        # Root may also write to the blocks a filesystem reserves for it.
+        if getattr(os, "geteuid", lambda: 1)() == 0: free = max(free, usage.total - usage.used)
+        # An interrupted Hub download may resume. Counting an unrelated partial file only skips a refusal.
+        partial = sum(
+            p.stat().st_size for p in Path(save_directory, ".cache", "huggingface").rglob("*.incomplete")
+        ) if downloads else 0
+    except OSError:
+        return
+    # A drive without usable numbers reports 0.
+    if 0 < free < source_bytes - partial:
+        raise RuntimeError(
+            f"Unsloth: Not enough disk space for the 16-bit merge in {save_directory}. "
+            f"The 16-bit model needs {source_bytes / 2**30:.1f} GiB, and {free / 2**30:.1f} GiB are free. "
+            "Nothing was written. Save the LoRA adapter instead, or save to a larger disk. "
+            "UNSLOTH_DISK_PREFLIGHT=0 skips this check."
+        )
+pass
+
 
 def _check_disk_for_previous_export_refresh(save_directory, new_sizes):
     """Refuse a re-export the disk cannot finish: it needs the set's growth plus the largest shard."""
@@ -6057,19 +6193,23 @@ def _upcast_shard_to_float32(save_directory, filename):
 pass
 
 
-def _shard_tensor_bytes(file_path):
+def _shard_totals(file_path, skip = ()):
+    """(bytes, elements) of a shard's tensors, read from its header."""
     with open(file_path, "rb") as f:
         length_of_header = int.from_bytes(f.read(8), "little")
         header_metadata = json.loads(f.read(length_of_header))
-    return sum(
-        v["data_offsets"][1] - v["data_offsets"][0]
-        for k, v in header_metadata.items()
-        if k != "__metadata__" and isinstance(v, dict) and "data_offsets" in v
+    tensors = [
+        v for k, v in header_metadata.items()
+        if k != "__metadata__" and k not in skip and isinstance(v, dict) and "data_offsets" in v
+    ]
+    return (
+        sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors),
+        sum(torch.Size(v["shape"]).numel() for v in tensors),
     )
 pass
 
 
-def _set_index_total_size(save_directory, total_size):
+def _set_index_total_size(save_directory, total_size, added_parameters = 0):
     index_path = os.path.join(save_directory, "model.safetensors.index.json")
     if not os.path.isfile(index_path): return False
     try:
@@ -6080,19 +6220,27 @@ def _set_index_total_size(save_directory, total_size):
     except Exception:
         return False
     metadata = data.get("metadata") if isinstance(data, dict) else None
-    if not isinstance(metadata, dict) or metadata.get("total_size") == total_size:
-        return False
-    # Rewrite only the number so every other byte stays as copied.
-    pattern = re.compile(rb'("total_size"\s*:\s*)-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?')
-    if len(pattern.findall(raw)) == 1:
-        updated = pattern.sub(lambda m: m.group(1) + str(int(total_size)).encode("ascii"), raw)
-    else:
+    if not isinstance(metadata, dict): return False
+    changes = {} if metadata.get("total_size") == total_size else {"total_size" : int(total_size)}
+    # Transformers counts parameters, not saved buffers, so add to its number instead of counting again.
+    if added_parameters and type(metadata.get("total_parameters")) in (int, float):
+        changes["total_parameters"] = int(metadata["total_parameters"]) + added_parameters
+    if not changes: return False
+    # Rewrite only the numbers so every other byte stays as copied.
+    updated = raw
+    for name, value in changes.items():
+        updated, found = re.subn(
+            rb'("%s"\s*:\s*)-?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?' % name.encode("ascii"),
+            lambda m: m.group(1) + str(value).encode("ascii"), updated,
+        )
+        if found == 1: continue
         try:
             raw.decode("utf-8")
         except UnicodeDecodeError:
             return False
-        metadata["total_size"] = total_size
+        metadata.update(changes)
         updated = json.dumps(data, indent = 4).encode("utf-8")
+        break
     _export_index_atomically(index_path, index_path, updated)
     return True
 pass
@@ -6196,8 +6344,27 @@ def _refuse_packed_quant_base(quant, model_name, save_method):
 pass
 
 
+_UPLOAD_FOLDERS = contextvars.ContextVar("unsloth_upload_folders")
+
+def _removes_a_broken_upload(function):
+    """The next try takes a folder that exists for the user's: the shard left in it would keep its room for good."""
+    @functools.wraps(function)
+    def wrapper(*args, **kwargs):
+        folders = []
+        previous = _UPLOAD_FOLDERS.set(folders)
+        try:
+            return function(*args, **kwargs)
+        except BaseException:
+            for folder in folders: shutil.rmtree(folder, ignore_errors = True)
+            raise
+        finally:
+            _UPLOAD_FOLDERS.reset(previous)
+    return wrapper
+
+
 @torch.inference_mode
 @fast_copies_to_ram()
+@_removes_a_broken_upload
 def merge_and_overwrite_lora(
     get_model_name,
     model,
@@ -6299,6 +6466,7 @@ def merge_and_overwrite_lora(
 
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
+        _absent = []
 
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6330,6 +6498,7 @@ def merge_and_overwrite_lora(
                                 _name for _name in index_data["weight_map"].values()
                                 if _shard_name_stays_inside(_name)
                             }
+                            _absent = _absent_shards(indexed_files, lambda name: os.path.isfile(os.path.join(model_name, name)))
                             if not safetensors_list:
                                 safetensors_list = list(indexed_files)
                                 for file in safetensors_list:
@@ -6424,6 +6593,8 @@ def merge_and_overwrite_lora(
                     if _hub_files is not None: _hub_index_path = _idx_path
                     with open(_idx_path, "r", encoding = "utf-8") as f:
                         _weight_map = json.load(f).get("weight_map", {})
+                    _root_files = {os.path.split(x["name"])[-1] for x in file_list}
+                    _absent = _absent_shards({v for v in _weight_map.values() if "/" not in v}, _root_files.__contains__)
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
                 if _indexed and not set(safetensors_list).issubset(_indexed):
                     _kept = [s for s in safetensors_list if s in _indexed]
@@ -6449,11 +6620,67 @@ def merge_and_overwrite_lora(
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
             _source_config = _source_config_dict(model_name, token, _config_commit)
             _refuse_packed_quant_base(_find_quantization_config(_source_config), model_name, save_method)
+        if _absent and save_method not in _MERGES_FROM_LOADED_WEIGHTS:
+            raise RuntimeError(
+                f"Unsloth: `{model_name}` is incomplete: its index names {', '.join(_absent)}, which it does not have. "
+                "Nothing was written or uploaded. Download the base model again."
+            )
         # Only a base Unsloth wrote for this merge: running out of disk in a user's own folder would damage it.
         _merges_in_place = (
             not push_to_hub and getattr(get_model_name, "is_temporary_copy", False)
             and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
         )
+
+        # Stand-ins hold no weights: keep them out of `save_directory`, which `upload_folder` sends whole.
+        _stand_ins, _stand_in_folder = {}, None
+        _push_packed_mxfp4 = (
+            push_to_hub and low_disk_space_usage and save_method == "mxfp4"
+            and base_model_is_quantized and quant_type == "mxfp4"
+            and (_source_config or {}).get("model_type") == "gpt_oss"
+            and (_find_quantization_config(_source_config) or {}).get("quant_method") == "mxfp4"
+            and not any(".experts" in name and hasattr(module, "lora_A") for name, module in model.named_modules())
+            and os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") != "0"
+        )
+        def _keeps_one_shard():
+            nonlocal _stand_in_folder
+            if not _source_config: return False
+            if (
+                (not _push_packed_mxfp4 and (base_model_is_quantized or _find_quantization_config(_source_config)))
+                or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
+                or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
+                or any(_has_directory_component(f) for f in safetensors_list)
+                or (not _push_packed_mxfp4 and should_split_shards(
+                    DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
+                    config, safetensors_list, max_size_in_bytes,
+                ))
+            ): return False
+            base = find_lora_base_model(model)
+            if _push_packed_mxfp4 and any(getattr(m, "modules_to_save", None) is not None for m in base.modules()): return False
+            def room_for(paths):
+                if has_single_experts(paths, base): return False
+                room = _upload_room(base, paths, max_size_in_bytes)
+                return room if room == max_size_in_bytes or not _push_packed_mxfp4 else False
+            if is_local_path:
+                return _local_snapshot_is_complete(model_name, allow_zero_based = _push_packed_mxfp4) and room_for(
+                    [os.path.join(model_name, f) for f in safetensors_list])
+            if _hub_revision is None: return False
+            paths = {}
+            _stand_in_folder = tempfile.TemporaryDirectory(prefix = "unsloth-headers-", ignore_cleanup_errors = True)
+            if not _try_copy_all_from_cache(
+                model_name, safetensors_list, _stand_in_folder.name, _get_hf_cache_dir(), token,
+                revision = _hub_revision, defer = lambda _: True, deferred = paths,
+            ):
+                # Not downloaded yet: the checks before the merge read only headers, so stand-ins suffice.
+                try:
+                    headers = _hub_shard_headers(model_name, safetensors_list, _hub_shard_sizes, _hub_revision, token)
+                    paths = {f: _write_stand_in(_stand_in_folder.name, f, headers[f]) for f in safetensors_list}
+                except Exception as error:
+                    print(f"Unsloth: the files of `{model_name}` cannot be downloaded and uploaded one by one: {error}")
+                    return False
+                _stand_ins.update(paths)
+            room = room_for(paths.values())
+            if not room: _stand_ins.clear()
+            return room
 
         (
             username, repo_id, hf_api, token,
@@ -6461,7 +6688,7 @@ def merge_and_overwrite_lora(
             lora_weights, state_dict, save_size, free,
             temp_file, save_directory, new_use_temp_file,
             low_disk_space_usage, max_shard_size_in_bytes,
-        ) = prepare_saving(
+        ) = _prepare_shard_merge(
             model = model,
             save_directory = save_directory,
             push_to_hub = push_to_hub,
@@ -6474,8 +6701,12 @@ def merge_and_overwrite_lora(
             min_size_in_bytes = max_size_in_bytes,
             use_temp_file = use_temp_file,
             merges_in_place = _merges_in_place,
+            keeps_one_shard = _keeps_one_shard if push_to_hub and low_disk_space_usage and (save_method == "merged_16bit" or _push_packed_mxfp4) else None,
+            source_size = total_size_in_bytes if push_to_hub and low_disk_space_usage and not is_local_path else 0,
+            created_folders = _UPLOAD_FOLDERS.get() if push_to_hub and low_disk_space_usage else None,
         )
         use_temp_file = use_temp_file or new_use_temp_file
+        if push_to_hub and low_disk_space_usage and temp_file is not None: _UPLOAD_FOLDERS.get().append(save_directory)
         _save_dir_path = Path(save_directory)
 
         # Extra path for gpt-oss-20b-BF16 -> if only attention layers are provided
@@ -6544,8 +6775,11 @@ def merge_and_overwrite_lora(
     n_saved_modules = 0
     def upload_items(filename = None):
         extras = {"repo_id" : repo_id, "repo_type" : "model", "commit_message" : "(Trained with Unsloth)", }
+        empty = _stand_ins.keys() & (os.listdir(save_directory) if filename is None else [filename])
+        if empty:
+            raise RuntimeError(f"Unsloth: the weights of {sorted(empty)} were never downloaded, so they are not uploaded.")
         if filename is None:
-            hf_api.upload_folder(folder_path = save_directory, **extras,)
+            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md"], **extras)
         else:
             hf_api.upload_file(
                 path_or_fileobj = os.path.join(save_directory, filename),
@@ -6579,6 +6813,15 @@ def merge_and_overwrite_lora(
             if not low_disk_space_usage:
                 # Before the tokenizer, config and index writes below, which a rollback undoes too.
                 _previous_metadata = _snapshot_previous_export_metadata(save_directory)
+        elif (
+            save_method == "merged_16bit" and not push_to_hub and not upcast_to_float32
+            and not base_model_is_quantized and _ct_packed_format is None and _gptq_awq is None
+            and total_size_in_bytes > free
+        ):
+            # An FP8 or 4-bit adapter may have resolved to a much larger 16-bit sibling.
+            _check_disk_for_new_merge(
+                save_directory, safetensors_list, total_size_in_bytes, downloads = not is_local_path,
+            )
         pass
 
     if _local_tokenizer_model is not None:
@@ -6795,10 +7038,11 @@ def merge_and_overwrite_lora(
 
     # Write each shard once from its source; nested names, output links or UNSLOTH_MERGE_SINGLE_PASS=0 keep a copy.
     _fp8_only = base_model_is_quantized and quant_type == "fp8" and not _ct_int_schemes and not _ct_mxfp4_dequant
+    _native_mxfp4 = base_model_is_quantized and quant_type == "mxfp4" and not _ct_dequant and _ct_packed_format is None
     _single_pass_merge = (
-        save_method == "merged_16bit"
-        # FP8 and NVFP4 are always rewritten whole, from the base file where it is.
-        and (_fp8_only or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
+        (save_method == "merged_16bit" or _push_packed_mxfp4)
+        # FP8, NVFP4 and native MXFP4 rebuild each output shard from its source.
+        and (_fp8_only or _native_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
         and not needs_splitting
         and not upcast_to_float32
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
@@ -6808,6 +7052,16 @@ def merge_and_overwrite_lora(
         if not _single_pass_merge or _has_directory_component(filename): return False
         output_path = os.path.join(save_directory, filename)
         return not os.path.islink(output_path) and not os.path.isdir(output_path)
+    _moves_base = (
+        push_to_hub and low_disk_space_usage and is_local_path and _single_pass_merge
+        and getattr(get_model_name, "is_temporary_copy", False) and model_name == get_model_name()
+        and os.environ.get("UNSLOTH_GGUF_REUSE_MERGE_BASE", "1") != "0"
+    )
+    def _moved(source, target):
+        if not _moves_base or os.path.islink(source): return False
+        try: os.replace(source, target)
+        except OSError: return False  # another drive, or a file that Windows holds open
+        return True
 
     _replaced_shards = []
     # Outside low disk mode a failed refresh restores the previous export when the disk can hold both.
@@ -6873,7 +7127,15 @@ def merge_and_overwrite_lora(
             )
 
         final_safetensors_list = []
+        def _fetch_shard(filename):
+            if filename not in _stand_ins: return
+            _download_shard_over_previous_export(
+                model_name, filename, save_directory, _hf_cache_dir, token, revision = _hub_revision,
+            )
+            _deferred_sources.pop(filename, None)
+            del _stand_ins[filename]
 
+        if copied_all_from_cache or (base_model_is_quantized and not _push_packed_mxfp4) or not _single_pass_merge: _stand_ins.clear()
         _reset_moe_merge_state()
 
         for filename in ProgressBar(safetensors_list, desc = "Unsloth: Preparing safetensor model files"):
@@ -6893,7 +7155,7 @@ def merge_and_overwrite_lora(
                 # Must run before the copy: `makedirs` and `copy2` would follow a linked output component outside.
                 _assert_shard_is_inside(file_path, save_directory)
             if _replace_from_local and _defers_copy(filename):
-                _deferred_sources[filename] = local_file_path
+                if not _moved(local_file_path, file_path): _deferred_sources[filename] = local_file_path
             elif _replace_from_local:
                 # A nested name has no parent here yet, so the copy would raise FileNotFoundError.
                 os.makedirs(os.path.dirname(file_path), exist_ok = True)
@@ -6908,15 +7170,18 @@ def merge_and_overwrite_lora(
                 _replaced_shards.append(filename)
 
             elif not copied_all_from_cache and low_disk_space_usage and not os.path.exists(file_path) and not is_local_path:
-                hf_hub_download(
-                    repo_id = model_name,
-                    filename = filename,
-                    repo_type = "model",
-                    local_dir = save_directory,
-                    cache_dir = _hf_cache_dir,
-                    token = token,
-                    revision = _hub_revision,
-                )
+                if filename in _stand_ins:
+                    _deferred_sources[filename] = _stand_ins[filename]
+                else:
+                    hf_hub_download(
+                        repo_id = model_name,
+                        filename = filename,
+                        repo_type = "model",
+                        local_dir = save_directory,
+                        cache_dir = _hf_cache_dir,
+                        token = token,
+                        revision = _hub_revision,
+                    )
             pass
             if _replaces_link_entry:
                 _assert_shard_is_inside(file_path, save_directory)
@@ -6986,8 +7251,7 @@ def merge_and_overwrite_lora(
     counted_lora_modules_global = set()
 
     _merge_base_model = find_lora_base_model(model)
-    _merge_model_class_name = _merge_base_model.__class__.__name__
-    _MERGE_MODEL_CLASSES[_merge_model_class_name] = type(_merge_base_model)
+    _merge_model_class_name = _MergeModelName(_merge_base_model)
     _merge_tie_word_embeddings = bool(
         getattr(_merge_base_model.config, "tie_word_embeddings", False)
     )
@@ -7130,7 +7394,7 @@ def merge_and_overwrite_lora(
     _seeded_head_keys = _seed_unbacked_trained_tensors(
         save_directory, final_safetensors_list, lora_weights, _merge_model_class_name,
         output_dtype = output_dtype, tie_word_embeddings = _merge_tie_word_embeddings,
-        sources = _deferred_sources,
+        sources = _deferred_sources, fetch = _fetch_shard,
     ) if save_method == "merged_16bit" else {}
     if _seeded_head_keys:
         print(f"Unsloth: Writing {len(_seeded_head_keys)} trained tensor(s) absent from the "
@@ -7175,9 +7439,13 @@ def merge_and_overwrite_lora(
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
     _uploaded_names = set()
-    _widened_total_size = 0
+    _written_total_size = _added_parameters = 0
     _fp8_header_cache = {}
     for filename in ProgressBar(final_safetensors_list, desc=f'Unsloth: Merging weights into {"mxfp4" if save_method=="mxfp4" else "16bit"}'):
+        _fetch_shard(filename)
+        file_path = os.path.join(save_directory, filename)
+        if not regenerate_index:
+            _added_parameters -= _shard_totals(_deferred_sources.get(filename) or file_path, _seeded_head_keys)[1]
         if _mxfp4_rewrite is not None:
             _rewrite_compressed_mxfp4_shard(save_directory, filename, _mxfp4_rewrite, output_dtype)
         if _int_rewrite is not None:
@@ -7222,9 +7490,10 @@ def merge_and_overwrite_lora(
         safetensor_keys_seen.update(shard_keys)
         device_empty_cache()
 
-        file_path = os.path.join(save_directory, filename)
-        if upcast_to_float32 and not regenerate_index:
-            _widened_total_size += _shard_tensor_bytes(file_path)
+        if not regenerate_index:
+            _shard_size, _shard_elements = _shard_totals(file_path)
+            _written_total_size += _shard_size
+            _added_parameters += _shard_elements
 
         if regenerate_index and not _fp8_post_cleanup:
             with safe_open(file_path, framework = "pt", device = "cpu") as f:
@@ -7260,6 +7529,11 @@ def merge_and_overwrite_lora(
                 with safe_open(file_path, framework = "pt", device = "cpu") as f:
                     for key in f.keys():
                         weight_map[key] = filename
+    # A copied index still carries the base's total_size: float32, a new vocabulary size or an added head change it.
+    if not regenerate_index:
+        if _set_index_total_size(save_directory, _written_total_size, _added_parameters) and _uploads_as_it_goes and not _defer_low_disk:
+            # Low disk mode uploaded the index before the merge; Step 7 does not run.
+            upload_items("model.safetensors.index.json")
     if _defer_low_disk:
         for filename in final_safetensors_list:
             upload_items(filename)
@@ -7274,12 +7548,6 @@ def merge_and_overwrite_lora(
     if save_method == "merged_16bit":
         # ModelOpt's marker makes 16-bit weights load as FP8 / NVFP4. Drop it last: a refused in-place merge needs it.
         (Path(save_directory) / "hf_quant_config.json").unlink(missing_ok = True)
-
-    # A copied index still carries the 16-bit base's total_size.
-    if upcast_to_float32 and not regenerate_index:
-        if _set_index_total_size(save_directory, _widened_total_size) and push_to_hub and low_disk_space_usage:
-            # Low disk mode uploaded the index before the merge; Step 7 does not run.
-            upload_items("model.safetensors.index.json")
 
     if regenerate_index:
         print("Unsloth: Regenerating safetensors index...")
@@ -7309,12 +7577,11 @@ def merge_and_overwrite_lora(
 
 
     # Count only LoRA modules backed by a saved tensor: len(lora_weights) over-counts unbacked targets.
-    _base = find_lora_base_model(model)
     effective_loras = _count_backed_lora_modules(
         lora_weights,
         safetensor_keys_seen,
-        _base.__class__.__name__,
-        bool(getattr(_base.config, "tie_word_embeddings", False)),
+        _merge_model_class_name,
+        _merge_tie_word_embeddings,
         count_packed_mxfp4 = _count_packed_mxfp4,
     )
 
@@ -7354,6 +7621,7 @@ def merge_and_overwrite_lora(
     elif push_to_hub and hf_api is not None:
         _remove_previous_remote_weights(hf_api, repo_id, final_safetensors_list)
 
+    if _stand_in_folder is not None: _stand_in_folder.cleanup()
     if temp_file is not None:
         try: temp_file.cleanup()
         except: pass
@@ -7902,9 +8170,37 @@ pass
 _MERGE_MODEL_CLASSES = {}
 
 
+class _MergeModelName(str):
+    """Keep the checkpoint mapping local to this export, including across shards."""
+    def __new__(cls, model):
+        name = super().__new__(cls, type(model).__name__)
+        name.model_class = type(model)
+        name.mapping = _get_checkpoint_conversion_mapping(name)
+        _add_submodel_renames(name.mapping, model)
+        return name
+
+
+def _add_submodel_renames(mapping, model):
+    """CLIP and SigLIP drop vision_model on load, independently of the composite's renames."""
+    try:
+        from transformers import PreTrainedModel
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+    except ImportError:
+        return
+    for name, module in model.named_modules():
+        if not name or not isinstance(module, PreTrainedModel): continue
+        transforms = get_checkpoint_conversion_mapping(type(module).__name__) or \
+            get_checkpoint_conversion_mapping(getattr(module.config, "model_type", None))
+        for transform in transforms or ():
+            prefix = getattr(transform, "prefix_to_remove", None)
+            if isinstance(prefix, str) and prefix and not getattr(transform, "model_prefix", ""):
+                mapping.setdefault("^" + re.escape(f"{name}.{prefix}"), name)
+pass
+
+
 def _model_classes_named(model_class_name):
     import sys
-    exact = _MERGE_MODEL_CLASSES.get(model_class_name)
+    exact = getattr(model_class_name, "model_class", None) or _MERGE_MODEL_CLASSES.get(model_class_name)
     if isinstance(exact, type):
         return [exact]
     classes = []
@@ -8277,7 +8573,8 @@ def _convert_lora_keys_to_safetensor_format(
 ):
     import re
 
-    forward_mapping = _get_checkpoint_conversion_mapping(model_class_name)
+    forward_mapping = (model_class_name.mapping if isinstance(model_class_name, _MergeModelName)
+                       else _get_checkpoint_conversion_mapping(model_class_name))
 
     if not forward_mapping:
         remapped = _infer_prefix_and_remap(lora_weights, safetensor_keys)
@@ -8552,6 +8849,21 @@ def _prefix_deletion_candidates(key):
 pass
 
 
+def _prefix_insertion_candidates(disk_module_shapes, unbacked):
+    """Disk modules that are an unbacked key plus one nested prefix component, never at the first or last two components."""
+    candidates = defaultdict(list)
+    for module in disk_module_shapes:
+        parts = module.split(".")
+        for i in range(1, len(parts) - 2):
+            key = ".".join(parts[: i] + parts[i + 1 :])
+            if key not in unbacked: continue
+            candidates[key].append(
+                (module, ".".join(parts[: i]) + ".", ".".join(parts[: i + 1]) + "."),
+            )
+    return candidates
+pass
+
+
 def _disk_module_shapes(save_directory, safetensors_list, sources = None):
     """Returns raw keys too (module paths drop biases and mxfp4 pairs); must read every shard."""
     keys, shapes = set(), {}
@@ -8596,13 +8908,14 @@ pass
 
 def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_class_name,
                              tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """LoRA targets whose weight is on disk under another prefix; the count check misses them (#5290)."""
+    """LoRA targets whose weight is on disk under another prefix (one deleted or inserted component); the count check misses them (#5290)."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, disk_keys, model_class_name = model_class_name,
     )
     backed = _backed_lora_keys(converted, disk_keys, tie_word_embeddings,
                                count_packed_mxfp4 = count_packed_mxfp4)
     groups = defaultdict(dict)
+    insertions = None
     for key, lora_stats in converted.items():
         if not isinstance(key, str) or key in backed: continue
         # A `modules_to_save` weight with no adapter is the seeding pass's job.
@@ -8610,14 +8923,16 @@ def _unresolved_lora_targets(lora_weights, disk_keys, disk_module_shapes, model_
         if getattr(lora_stats, "lora_B", None) is None: continue
         shape = _lora_target_logical_shape(lora_stats)
         if shape is None: continue
-        for candidate, lora_prefix, disk_prefix in _prefix_deletion_candidates(key):
+        if insertions is None:
+            insertions = _prefix_insertion_candidates(disk_module_shapes, converted.keys() - backed)
+        for candidate, lora_prefix, disk_prefix in (*_prefix_deletion_candidates(key), *insertions.get(key, ())):
             disk_shape = disk_module_shapes.get(candidate)
             if disk_shape is None or tuple(disk_shape) != shape: continue
             # Already a resolved module's target: a dimension coincidence, not a missed bridge.
             if candidate in backed: continue
             if _lora_adds_nothing(lora_stats): break
             groups[(lora_prefix, disk_prefix)][key] = candidate
-            break       # one vote per module, at its smallest deletion
+            break
     # A rewrite aliasing two modules onto one tensor is a coincidence, not a missed bridge.
     return {
         prefixes : claimed for prefixes, claimed in groups.items()
@@ -8809,7 +9124,7 @@ pass
 
 def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weights,
                                    model_class_name, output_dtype = None,
-                                   tie_word_embeddings = False, sources = None):
+                                   tie_word_embeddings = False, sources = None, fetch = None):
     """Must run before the merge loop, so later stages treat the seeded keys as ordinary shard keys."""
     if not safetensors_list: return {}
     sources = {} if sources is None else sources
@@ -8847,6 +9162,7 @@ def _seed_unbacked_trained_tensors(save_directory, safetensors_list, lora_weight
             f"the save directory at a larger volume."
         )
 
+    if fetch is not None: fetch(target)
     source = sources.get(target) or path
     with open(source, "rb") as f:
         length_of_header = int.from_bytes(f.read(8), "little")
@@ -9551,7 +9867,13 @@ _SHARD_NAME = re.compile(r"^(.+)-(\d+)-of-(\d+)\.safetensors$")
 
 _CONSOLIDATED = "consolidated.safetensors"
 
-def _local_snapshot_is_complete(local_path):
+def _absent_shards(names, is_there):
+    """Files the index names but the checkpoint lacks; with none of them there, the index is from another save."""
+    absent = sorted(name for name in names if not is_there(name))
+    return absent if len(absent) < len(names) else []
+
+
+def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""
     # Every subfolder shard the root index names is on disk (Cosmos3).
     if _local_index_subfolder_shards(local_path): return True
@@ -9575,7 +9897,10 @@ def _local_snapshot_is_complete(local_path):
 
     selected = _safetensors_the_merge_would_read(entries, indexed)
     if not _one_snapshot_on_disk(selected):
-        return False
+        # GPT-OSS 20B numbers shards 0..N and writes N (the last number) after "of".
+        if not allow_zero_based or not indexed or indexed != {
+            f"model-{i:05d}-of-{len(indexed) - 1:05d}.safetensors" for i in range(len(indexed))
+        }: return False
     # The merge's own filters can disagree with the index, so check that it would read exactly the indexed files.
     if indexed is not None and set(selected) != indexed:
         return False

@@ -754,6 +754,9 @@ def _decode_video_pyav(
     frames = []
     with av.open(video_path) as container:
         stream = container.streams.video[0]
+        # PyAV before 19 ends the process when it decodes a track FFmpeg has no decoder for.
+        if getattr(stream, "codec_context", stream) is None:
+            raise ValueError(f"FFmpeg has no decoder for the picture of {video_path}. Save it as H.264 or HEVC.")
         rate = stream.average_rate or stream.guessed_rate
         video_fps = float(rate) if rate else 0.0
         if start and stream.time_base:
@@ -784,6 +787,20 @@ def _decode_video_pyav(
     return video, {"video_fps": video_fps}
 
 
+def _has_track_without_decoder(video_path: str) -> bool:
+    """torchvision's read_video decodes the first picture and sound track; sound without a decoder ends the process."""
+    # Opening a file object here would move its position for read_video.
+    if not isinstance(video_path, (str, os.PathLike)) or "://" in str(video_path):
+        return False
+    try:
+        import av
+        with av.open(video_path) as container:
+            first = (*container.streams.video[:1], *container.streams.audio[:1])
+            return any(getattr(stream, "codec_context", stream) is None for stream in first)
+    except Exception:
+        return False
+
+
 def _read_video_torchvision(
     ele: dict,
 ) -> tuple[torch.Tensor, float]:
@@ -793,7 +810,7 @@ def _read_video_torchvision(
             warnings.warn("torchvision < 0.19.0 does not support http/https video path, please upgrade to 0.19.0.")
     st = time.time()
     info = None
-    if _torchvision_read_video() is not None:
+    if _torchvision_read_video() is not None and not _has_track_without_decoder(video_path):
         try:
             video, audio, info = io.read_video(
                 video_path,

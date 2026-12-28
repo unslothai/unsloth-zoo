@@ -11,6 +11,70 @@ import torch
 from unsloth_zoo.cpu import ops
 
 
+@pytest.mark.parametrize("training", [True, False])
+def test_bf16_head_limits_fp32_scratch_without_shrinking_projection(monkeypatch, training):
+    vocab, width, n = 32768, 8, 145
+    gen = torch.Generator().manual_seed(42)
+    h = torch.randn(n, width, generator = gen).bfloat16().requires_grad_(training)
+    w = torch.randn(vocab, width, generator = gen).bfloat16()
+    bias = torch.randn(vocab, generator = gen).bfloat16()
+    targets = torch.randint(0, vocab, (n,), generator = gen)
+    outputs = ("mean_logits", "is_top1") + (("entropy", "log_sum_sq_probs") if training else ())
+    buffers, projections = [], []
+    allocate, mm = ops._chunk_buffers, torch.mm
+
+    def record_buffers(*args):
+        scratch, low = allocate(*args)
+        buffers.append((scratch.numel(), low.shape[0]))
+        return scratch, low
+
+    def record_mm(a, b, **kwargs):
+        if b.shape == (width, vocab):
+            projections.append(a.shape[0])
+        return mm(a, b, **kwargs)
+
+    def score(enabled):
+        monkeypatch.setenv("UNSLOTH_CPU_TILE_HEAD_STATS", enabled)
+        result = ops.cpu_chunked_log_probs(h, w, bias, targets, 0.7, None, 20.0, 0.196, outputs, rows = 139)
+        grad = torch.autograd.grad(result[0].sum(), h)[0] if training else None
+        return (*result, grad)
+
+    score("0")  # On torch 2.6 the first call of a process can round differently from every later one.
+    monkeypatch.setattr(ops, "_chunk_buffers", record_buffers)
+    monkeypatch.setattr(torch, "mm", record_mm)
+    reference = score("0")
+    tiled = score("1")
+    assert projections == [139, 6, 139, 6]
+    assert buffers == [(139 * vocab, 139), (128 * vocab, 139)]
+    for a, b in zip(tiled, reference):
+        if b is None:
+            assert a is None
+        else:
+            # The CPU's vectorized elementary functions can round the final partial vector differently.
+            tol = 4 * torch.finfo(torch.float32).eps if a.dtype == torch.float32 else 0
+            torch.testing.assert_close(a, b, rtol = tol, atol = tol)
+
+
+@pytest.mark.parametrize("training", [True, False])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_compiled_scoring_of_several_chunks_matches_eager(dtype, training):
+    gen = torch.Generator().manual_seed(0)
+    h, w = (torch.randn(rows, 8, generator = gen).to(dtype) for rows in (100, 5003))
+    targets = torch.randint(0, 5003, (100,), generator = gen)
+    outputs = ("mean_logits", "is_top1") + (("entropy",) if training else ())
+
+    def score(h):
+        return ops.cpu_chunked_log_probs(h, w, None, targets, 0.7, None, 20.0, 0.5, outputs, rows = 32)
+
+    def run(function):
+        x = h.clone().requires_grad_(training)
+        result = [value for value in function(x) if value is not None]
+        return result + ([torch.autograd.grad(result[0].sum(), x)[0]] if training else [])
+
+    for a, b in zip(run(torch.compile(score, backend = "aot_eager")), run(score)):
+        assert torch.equal(a, b)
+
+
 def _reference(hidden, weight, bias, targets, temperature, softcap, scale, dtype):
     # Same rounding of the logits to the head dtype, then float64.
     logits = (hidden.to(dtype) @ weight.to(dtype).t()).double()
