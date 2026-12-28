@@ -1473,6 +1473,7 @@ def _merge_and_overwrite_lora(
             )
             def stats_of(lora_key):
                 lora_stats = converted_lora_weights.get(lora_key, None)
+                # Gemma4ClippableLinear stores .linear.weight on disk.
                 if lora_stats is None and lora_key.endswith(".linear"):
                     lora_stats = converted_lora_weights.get(lora_key[:-len(".linear")], None)
                 # Tied embeddings can omit lm_head.weight, so lm_head LoRA is applied onto embed_tokens.weight.
@@ -10397,6 +10398,7 @@ pass
 def _stream_rewrite_resized_shard(src_path, dst_path, header_metadata, length_of_header, resized, cast_to = None):
     import struct
     src_data_start = 8 + length_of_header
+    # Cast to the header dtype so bytes match the label; an appended key keeps its own dtype.
     res_t = {}
     for k in resized:
         name = header_metadata.get(k, {}).get("dtype")
@@ -10455,6 +10457,7 @@ def _grown_tables(header_metadata, vocab_overrides, bias_overrides, stats_of):
 
 
 def _has_room_for_grown_shard(filename, header_metadata, grown, length_of_header):
+    # Without it, the merge goes on as before and says what is missing.
     if os.path.islink(filename): return False
     try: free = shutil.disk_usage(os.path.dirname(os.path.abspath(filename))).free
     except OSError: return True
