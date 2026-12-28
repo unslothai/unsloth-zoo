@@ -7427,10 +7427,74 @@ def _lifted_bitsandbytes_stub():
             sys.meta_path.insert(min(index, len(sys.meta_path)), finder)
 
 
-def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code):
+# Kept between loads, so transformers meets the same layer classes again.
+_OWN_BITSANDBYTES_MODULES = {}
+
+
+def _forget_bitsandbytes_availability():
+    """transformers, PEFT and accelerate cache whether the package is there."""
+    for name in ("transformers.utils.import_utils", "peft.import_utils", "accelerate.utils.imports"):
+        for attr, value in list(vars(sys.modules.get(name, object)).items()):
+            if ("bnb" in attr or "bitsandbytes" in attr) and hasattr(value, "cache_clear"):
+                value.cache_clear()
+
+
+@contextmanager
+def _package_or_own_bitsandbytes(load_in_8bit=False):
+    """The package, or inside this block Unsloth's stand-in where it is missing (UNSLOTH_BNB_SHIM=0 turns that off)."""
+    try:
+        import bitsandbytes  # noqa: F401
+    except ImportError:
+        try:
+            from unsloth import bnb_shim
+            refused = bnb_shim._mode() == "off" or (load_in_8bit and not bnb_shim.int8_layers_enabled())
+            finder = None if refused else bnb_shim._ShimFinder()
+        except Exception:  # an older unsloth beside this zoo
+            finder = None
+        if finder is None:
+            raise
+    else:
+        yield
+        return
+    import torch
+    from transformers.pytorch_utils import Conv1D
+    from transformers.utils import import_utils
+
+    flag = getattr(import_utils, "_bitsandbytes_available", None)  # transformers 4.x
+    cache = os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE")
+    sys.modules.update(_OWN_BITSANDBYTES_MODULES)
+    sys.meta_path.append(finder)
+    # transformers 5 decodes each weight twice, for which the stand-in would keep a second copy of the model.
+    os.environ["UNSLOTH_BNB_SHIM_CPU_CACHE"] = "0"
+    try:
+        if flag is not None:
+            import_utils._bitsandbytes_available = True
+        _forget_bitsandbytes_availability()
+        import bitsandbytes
+        import transformers.integrations.bitsandbytes as integration
+        # Imported before this block, it skipped these.
+        for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
+            vars(integration).setdefault(name, value)
+        yield
+    finally:
+        if cache is None:
+            os.environ.pop("UNSLOTH_BNB_SHIM_CPU_CACHE", None)
+        else:
+            os.environ["UNSLOTH_BNB_SHIM_CPU_CACHE"] = cache
+        sys.meta_path.remove(finder)
+        for name in _bnb_module_names():
+            _OWN_BITSANDBYTES_MODULES[name] = sys.modules.pop(name)
+        integration = sys.modules.get("transformers.integrations.bitsandbytes")
+        if integration is not None:
+            vars(integration).pop("bnb", None)
+        if flag is not None:
+            import_utils._bitsandbytes_available = flag
+        _forget_bitsandbytes_availability()
+
+
+def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
-    with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub():
-        import bitsandbytes  # noqa: F401 — real wheel; ImportError => fall back
+    with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
         from transformers import AutoModelForCausalLM
 
@@ -10650,6 +10714,7 @@ class FastMLXModel:
                     local_path or model_name,
                     token=token,
                     trust_remote_code=trust_remote_code,
+                    load_in_8bit=bool(_existing_quant.get("load_in_8bit")),
                 )
             except ImportError:
                 raise ValueError(
