@@ -4,12 +4,14 @@
 """Unsloth's NF4 kernels for vLLM's bitsandbytes 4-bit layers, in a custom op that torch.compile keeps opaque."""
 
 import os
+import re
+import sys
 
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
 
-__all__ = ["apply_nf4", "STATS"]
+__all__ = ["apply_nf4", "serves_without_bitsandbytes", "STATS"]
 
 _GEMV, _GEMV_WIDE, _DEQUANT, _ONE_LAUNCH = 1, 2, 3, 4
 
@@ -38,7 +40,6 @@ def _a100_route(N, K, M):
 
 
 def _one_launch_route(N, K, M):
-    """Faster than bitsandbytes at 1 to 32 rows on every card timed, except 2 rows on an RTX 4060 Ti."""
     return _ONE_LAUNCH if M <= 32 and _base_linear() else None
 
 
@@ -47,10 +48,19 @@ def _rtx_40_route(N, K, M):
     return None if M in (2, 3) else _one_launch_route(N, K, M)
 
 
+def _l4_route(N, K, M):
+    # One and two rows are 1% and 3% slower, three are not timed.
+    return _one_launch_route(N, K, M) if M >= 4 else None
+
+
+def _l40s_route(N, K, M):
+    # One row is 5% slower.
+    return _one_launch_route(N, K, M) if M >= 2 else None
+
+
 def _card_route(name, arch):
     if name in _CARD_ROUTES:
         return _CARD_ROUTES[name]
-    # Professional cards of the same chips are not measured.
     if name == "Tesla T4" or name.startswith("NVIDIA GeForce RTX 50"):
         return _one_launch_route
     return _GEFORCE_RTX_ROUTES.get(arch) if name.startswith("NVIDIA GeForce RTX") else None
@@ -59,8 +69,13 @@ def _card_route(name, arch):
 _ARCH_ROUTES = {(8, 0): _a100_route}
 _GEFORCE_RTX_ROUTES = {(8, 6): _one_launch_route, (8, 9): _rtx_40_route}
 _FORCE_ARCH = (8, 0)
-# These two also gain at 2 rows, which _rtx_40_route leaves to bitsandbytes.
-_CARD_ROUTES = {"NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route}
+_CARD_ROUTES = {
+    # These two also gain at 2 rows, which _rtx_40_route leaves to bitsandbytes.
+    "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
+    "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route, "NVIDIA L40S": _l40s_route,
+}
+# Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti; the others ran only with it.
+_WITHOUT_PACKAGE = re.compile(r"Tesla T4$|NVIDIA (GeForce RTX [345]0\d\d\b|A100\b|A10$|L4$)")
 # Calls per kernel, counted in eager Python (CUDA graph captures count once, replays do not).
 STATS = {"gemv": 0, "dequant": 0, "one_launch": 0, "bnb": 0}
 
@@ -117,22 +132,47 @@ def _base_linear():
     return _BASE_LINEAR
 
 
+def _timed_route(device):
+    env = _env()
+    if env == "0" or device.type != "cuda" or not _load_kernels():
+        return None
+    if env == "1":
+        return _ARCH_ROUTES[_FORCE_ARCH]
+    try:
+        arch = torch.cuda.get_device_capability(device)
+        name = torch.cuda.get_device_name(device)
+    except Exception:
+        return None
+    return _card_route(name or "", arch) or _ARCH_ROUTES.get(arch)
+
+
+def serves_without_bitsandbytes():
+    if not torch.cuda.is_available():
+        return False
+    device = torch.device("cuda", torch.cuda.current_device())
+    route = _timed_route(device)
+    if route is None or not _base_linear():
+        return False
+    name = torch.cuda.get_device_name(device)
+    # UNSLOTH_VLLM_NF4_KERNELS=1 forces the A100 route on cards where it was not timed.
+    if route is _a100_route and not name.startswith("NVIDIA A100"):
+        return False
+    return _WITHOUT_PACKAGE.match(name) is not None
+
+
 def _route(device):
     index = device.index
     route = _DEVICE_ROUTES.get(index, 0)
     if route == 0:
-        route = None
-        env = _env()
-        if env != "0" and device.type == "cuda" and _load_kernels():
-            arch = name = None
-            try:
-                arch = torch.cuda.get_device_capability(device)
-                name = torch.cuda.get_device_name(device)
-            except Exception:
-                pass
-            route = _ARCH_ROUTES[_FORCE_ARCH] if env == "1" else _card_route(name or "", arch) or _ARCH_ROUTES.get(arch)
-        _DEVICE_ROUTES[index] = route
+        route = _DEVICE_ROUTES[index] = _timed_route(device)
     return route
+
+
+def _choice(route, N, K, M):
+    kind = route(N, K, M)
+    if kind is None and getattr(sys.modules.get("bitsandbytes"), "__unsloth_shim__", False):
+        return _one_launch_route(N, K, M)  # the package would be faster, but it is not there
+    return kind
 
 
 def _shard_ok(qs, W, x, unpack):
@@ -198,7 +238,7 @@ def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out
             key = (x.device.index, size, x.shape[1], M)
             kind = _SHAPE_ROUTES.get(key, 0)
             if kind == 0:
-                kind = _SHAPE_ROUTES[key] = route(size, x.shape[1], M)
+                kind = _SHAPE_ROUTES[key] = _choice(route, size, x.shape[1], M)
             if kind is not None and not _shard_ok(qs, W, x, unpack):
                 kind = None
         if kind is not None:

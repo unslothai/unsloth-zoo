@@ -7360,7 +7360,7 @@ def _extract_vlm_media(
                             if any(key in part for key in ("resized_height", "resized_width", "min_pixels", "max_pixels")):
                                 from unsloth_zoo.vision_utils import fetch_image
                                 image = _resize_vlm_images([image], None)[0]
-                                image = fetch_image({**part, "image": image})
+                                image = fetch_image({**part, "image": image}, image_processor=False)
                             images.append(image)
                 elif part_type in ("video", "video_url", "input_video"):
                     has_video_parts = True
@@ -7411,7 +7411,9 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
+            extracted = process_vision_info(
+                messages, return_video_kwargs=True, keep_image_size=True, image_processor=False, **factor_kwargs,
+            )  # False: mlx-vlm drops the alpha at inference too
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7443,7 +7445,7 @@ def _extract_vlm_media(
                 element = _video_element_dict(video)
                 try:
                     frames, fps = fetch_video(
-                        element, return_video_sample_fps=True,
+                        element, return_video_sample_fps=True, image_processor=False,
                         **({"image_factor": size_factor} if size_factor is not None else {}),
                         **({"clip_frames": clip_frames} if clip_frames else {}),
                     )
@@ -7512,7 +7514,9 @@ def _extract_vlm_pc_media(
 
             raw_images = item["images"]
             vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
+            extracted = process_vision_info(
+                vision_infos, return_video_kwargs=True, keep_image_size=True, image_processor=False,
+            )
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
@@ -13445,6 +13449,7 @@ def _iter_lazy_tokenized_text_rows(
                 ids = list(encode_mlx_text(tokenizer, text, state=state))
                 if eos_id is not None and (not ids or ids[-1] != eos_id):
                     ids.append(int(eos_id))
+                whole = ids
                 if max_seq_length is not None:
                     ids = ids[:max_seq_length]
                 source_usable = len(ids) >= 2
@@ -13453,6 +13458,11 @@ def _iter_lazy_tokenized_text_rows(
                     ids, labels = _apply_mlx_response_mask_to_text_row(
                         ids, None, response_mask_fn, state=state,
                     )
+                    if len(whole) > len(ids) and getattr(response_mask_fn, "finds_lost_reasoning", False):
+                        kept = _apply_mlx_response_mask_to_text_row(
+                            whole, None, response_mask_fn, state=state,
+                        )[1]
+                        labels = [a if b != -100 else -100 for a, b in zip(labels, kept)]
                 usable = len(ids) >= 2 and _labeled_row_has_supervision(
                     labels, len(ids)
                 )
