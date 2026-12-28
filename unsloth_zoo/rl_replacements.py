@@ -4313,7 +4313,7 @@ def grpo_fused_head_fits(lm_head, budget_fraction = None):
     if budget_fraction is None:
         budget_fraction = float(os.environ.get("UNSLOTH_GRPO_FUSED_HEAD_BUDGET", "0.5"))
     from unsloth_zoo.memory_budget import cuda_reusable_bytes
-    free, _ = cuda_reusable_bytes(device)
+    free, _ = cuda_reusable_bytes(device, windows_limit = True)
     return extra <= budget_fraction * free
 pass
 RL_REPLACEMENTS["grpo_fused_head_fits"] = grpo_fused_head_fits

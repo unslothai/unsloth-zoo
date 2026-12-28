@@ -20,6 +20,7 @@ from typing import Optional, Tuple
 from torch.autograd import Function
 from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.rocm_build import is_rocm_torch
 from unsloth_zoo.rocm_gemm_ktail import ktail_pad, spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
@@ -1524,7 +1525,7 @@ def _momentary_pin_fits(source, dtype = None) -> bool:
         hit = _MOMENTARY_PIN_FITS_CACHE.get(key)
         if hit is not None and now - hit[1] < _MOMENTARY_PIN_FITS_TTL_S:
             return hit[0]
-        free, _ = backend.mem_get_info(device)
+        free, _ = cuda_free_bytes(device) if device.type == "cuda" else backend.mem_get_info(device)
         free += backend.memory_reserved(device) - backend.memory_allocated(device)
         fits = free >= _MOMENTARY_PIN_HEADROOM * need
         _MOMENTARY_PIN_FITS_CACHE[key] = (fits, now)
@@ -1857,7 +1858,7 @@ def _auto_dequant_cap_source(experts_module):
 
 def _device_headroom_bytes(index):
     """(driver free bytes, callable adding the allocator's reserved but unused blocks); neither syncs the device."""
-    free = torch.cuda.mem_get_info(index)[0]
+    free = cuda_free_bytes(index)[0]
     return free, lambda: free + max(torch.cuda.memory_reserved(index) - torch.cuda.memory_allocated(index), 0)
 
 
