@@ -764,3 +764,47 @@ def test_a_layer_offloaded_again_rebuilds_its_dropped_nf4_table(card):
     assert not _swap([layer]).blocks[0].unbuilt
     layer.experts.__dict__["_unsloth_routed_moe"] = None
     assert _swap([Layer(1), layer]).blocks[1].unbuilt
+
+
+@pytest.mark.parametrize("listed", [False, True])
+def test_disk_experts_read_only_misses_in_batches(tmp_path, monkeypatch, listed):
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+
+    disk = oe._disk()
+    count, width, start = 64, 1536, 512
+    data = torch.arange(count * width, dtype = torch.int32).remainder(251).byte().view(count, width)
+    path = tmp_path / "experts.bin"
+    path.write_bytes(data.numpy().tobytes())
+    f = disk._CkptFile(str(path))
+    region = disk.CheckpointRegion(types.SimpleNamespace(directory = str(tmp_path)), start + data.numel())
+    region.map(start, data.numel(), f, 0)
+    def rows(i):
+        return oe._DiskRows(types.SimpleNamespace(store = region, offset = start + width * i), width)
+    src = [rows(i) for i in range(count)] if listed else rows(0)
+    dst = torch.full_like(data, 255)
+    missed = np.arange(1, count, 2)
+    reader = oe.OffloadedExperts.__new__(oe.OffloadedExperts)
+    reader.np = np
+    reader._stage = lambda n: torch.empty(n, dtype = torch.uint8)
+    calls, submitted = [], []
+    read = disk._CkptFile._pread_full
+    def trace(self, fd, off, mv, need):
+        calls.append((off, need))
+        return read(self, fd, off, mv, need)
+    monkeypatch.setattr(disk._CkptFile, "_pread_full", trace)
+    monkeypatch.setattr(oe, "_BATCH_DISK_READS", True, raising = False)
+    try:
+        with ThreadPoolExecutor(max_workers = oe._READERS) as pool:
+            reader.readers = pool
+            submit = pool.submit
+            def track(*args):
+                submitted.append(1)
+                return submit(*args)
+            monkeypatch.setattr(pool, "submit", track)
+            reader._read(types.SimpleNamespace(source = [src], scratch = [dst]), missed)
+    finally:
+        f.close()
+    assert torch.equal(dst[1::2], data[1::2]) and (dst[::2] == 255).all()
+    assert len(submitted) <= oe._READERS
+    assert sorted(calls) == [(i * width, width) for i in missed]
