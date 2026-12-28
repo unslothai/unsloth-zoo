@@ -531,31 +531,35 @@ class OffloadedExperts:
                 batch.append((source, card, x, lo, n, skip))
                 used += n
             buf, at, queued = self._stage(used), 0, []
-            # Amortize submission over several rows, keeping all readers busy.
             cached = _BATCH_DISK_READS and batch[0][0].stays
             chunk = max(1, len(batch) // _READERS) if cached else 1
             view = memoryview(buf.numpy()) if cached else None
             pool = self._pool()
             jobs, copies = [], []
-            for source, card, x, lo, n, skip in batch:
-                part = buf[at:at + n]
-                at += n
-                row = part[skip:skip + source.row]
-                if cached and source.stays:
-                    # The checkpoint reads exact ranges. Only a raw spill needs
-                    # the aligned window, which can touch two unrelated experts.
-                    start = at - n + skip
-                    jobs.append((source, lo + skip, row, view[start:start + source.row]))
-                else:
-                    jobs.append((source, lo, part, None))
-                copies.append((card[x], row))
-                if len(jobs) == chunk or at == used:
-                    queued.append((pool.submit(_read_jobs, jobs), copies))
-                    jobs, copies = [], []
-            for done, copies in queued:
-                done.result()
-                for to, part in copies:
-                    to.copy_(part, non_blocking = True)
+            try:
+                for source, card, x, lo, n, skip in batch:
+                    part = buf[at:at + n]
+                    at += n
+                    row = part[skip:skip + source.row]
+                    if cached and source.stays:
+                        # Only a raw spill needs the aligned window.
+                        start = at - n + skip
+                        jobs.append((source, lo + skip, row, view[start:start + source.row]))
+                    else:
+                        jobs.append((source, lo, part, None))
+                    copies.append((card[x], row))
+                    if len(jobs) == chunk or at == used:
+                        queued.append((pool.submit(_read_jobs, jobs), copies))
+                        jobs, copies = [], []
+                for done, copies in queued:
+                    done.result()
+                    for to, part in copies:
+                        to.copy_(part, non_blocking = True)
+            except BaseException:
+                from concurrent.futures import wait
+                # An interrupt too: the next batch may get the part of the buffer these readers still write.
+                wait([done for done, _ in queued if not done.cancel()])
+                raise
 
     def _pool(self):
         if self.readers is None:

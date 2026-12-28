@@ -1719,8 +1719,7 @@ class CheckpointRegion:
             if lo > covered:
                 dst[covered - offset:lo - offset].zero_()
             if isinstance(src, _CkptFile):
-                # Decode already has a byte view of the staging buffer. Avoid creating
-                # a Tensor and NumPy array on the worker for each expert half.
+                # `view`: dst's bytes, so the worker makes no Tensor and NumPy array per piece.
                 if view is not None and not drop:
                     src.read_buffered(off + lo - v, view[lo - offset:hi - offset])
                 else:
