@@ -23,6 +23,8 @@ from collections import OrderedDict
 
 import torch
 
+from unsloth_zoo.memory_budget import windows_spare_bytes
+
 EXPERT_CACHE_STATS = {"hits": 0, "misses": 0, "admits": 0, "evictions": 0, "declined": 0, "oom_clears": 0, "bytes": 0}
 
 ARM_AFTER_STEPS = 2       # optimizer steps measured before anything is cached
@@ -129,6 +131,7 @@ def _mem(device):
         return None
     try:
         free, total = torch.cuda.mem_get_info(device)
+        free = windows_spare_bytes(free, device)
         free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
         return free, total, torch.cuda.max_memory_reserved(device)
     except Exception:
@@ -141,6 +144,7 @@ def _capacity(device):
         return None
     try:
         free, total = torch.cuda.mem_get_info(device)
+        free = windows_spare_bytes(free, device)
         cap = int(free) + int(torch.cuda.memory_reserved(device))
         get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
         fraction = float(get_fraction(device)) if get_fraction is not None else 1.0
