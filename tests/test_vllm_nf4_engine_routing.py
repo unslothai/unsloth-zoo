@@ -54,6 +54,7 @@ def test_t4_and_rtx_50_take_the_base_in_one_launch(monkeypatch, name, capability
     ("NVIDIA GeForce RTX 4090", (8, 9), ()),
     ("NVIDIA A10", (8, 6), ()),
     ("NVIDIA L4", (8, 9), (1, 2, 3)),
+    ("NVIDIA L40S", (8, 9), (1,)),
 ])
 def test_rtx_30_and_40_chips_take_the_base_in_one_launch(monkeypatch, name, capability, kept):
     monkeypatch.setattr(vllm_nf4, "_BASE_LINEAR", lambda *a: None)
@@ -72,7 +73,7 @@ def test_other_cards_of_these_chips_keep_the_package(monkeypatch):
 
 
 @pytest.mark.parametrize("name,capability", [
-    ("NVIDIA L40S", (8, 9)), ("NVIDIA L40", (8, 9)), ("NVIDIA RTX 6000 Ada Generation", (8, 9)),
+    ("NVIDIA L40", (8, 9)), ("NVIDIA RTX 6000 Ada Generation", (8, 9)),
     ("NVIDIA A10G", (8, 6)), ("NVIDIA A40", (8, 6)), ("NVIDIA RTX A6000", (8, 6)),
 ])
 def test_untimed_professional_cards_keep_the_package(monkeypatch, name, capability):

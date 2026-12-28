@@ -53,6 +53,11 @@ def _l4_route(N, K, M):
     return _one_launch_route(N, K, M) if M >= 4 else None
 
 
+def _l40s_route(N, K, M):
+    # One row is 5% slower.
+    return _one_launch_route(N, K, M) if M >= 2 else None
+
+
 def _card_route(name, arch):
     if name in _CARD_ROUTES:
         return _CARD_ROUTES[name]
@@ -67,7 +72,7 @@ _FORCE_ARCH = (8, 0)
 _CARD_ROUTES = {
     # These two also gain at 2 rows, which _rtx_40_route leaves to bitsandbytes.
     "NVIDIA GeForce RTX 4080": _one_launch_route, "NVIDIA GeForce RTX 4090": _one_launch_route,
-    "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route,
+    "NVIDIA A10": _one_launch_route, "NVIDIA L4": _l4_route, "NVIDIA L40S": _l40s_route,
 }
 # Whole GRPO steps were timed without the package on the T4, A100 40GB and RTX 5060 Ti; the others ran only with it.
 _WITHOUT_PACKAGE = re.compile(r"Tesla T4$|NVIDIA (GeForce RTX [345]0\d\d\b|A100\b|A10$|L4$)")
