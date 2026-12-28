@@ -23,7 +23,7 @@ from collections import OrderedDict
 
 import torch
 
-from ..memory_budget import windows_spare_bytes
+from unsloth_zoo.memory_budget import windows_spare_bytes
 
 EXPERT_CACHE_STATS = {"hits": 0, "misses": 0, "admits": 0, "evictions": 0, "declined": 0, "oom_clears": 0, "bytes": 0}
 
