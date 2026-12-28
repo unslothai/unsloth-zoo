@@ -42,9 +42,14 @@ def test_one_launch_instead_of_a_dense_chunk(fresh, monkeypatch, kind, trans):
     p = torch.zeros(64, 64, GGML_BLOCK[kind][1], dtype = torch.uint8)
     y = ops._grouped_impl(x, p, kind, (64, 64, 256), counts, trans)
     assert seen == [("gguf", GGML_BLOCK[kind][1], trans)]
+    # The experts' own LoRA takes the same launch and is added to the product, as after a decode.
+    lora = torch.randn(y.shape, generator = torch.Generator().manual_seed(0)).half()
+    joined = ops._grouped_impl(x, p, kind, (64, 64, 256), counts, trans, lora)
+    assert len(seen) == 2 and torch.equal(joined, y + lora)
     monkeypatch.setenv("UNSLOTH_GGUF_SM75", "0")
     assert torch.equal(y, ops._grouped_impl(x, p, kind, (64, 64, 256), counts, trans))
-    assert len(seen) == 1
+    assert torch.equal(joined, ops._grouped_impl(x, p, kind, (64, 64, 256), counts, trans, lora))
+    assert len(seen) == 2
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -63,6 +68,10 @@ def test_sm75_packed_forward_and_input_gradient(fresh, kind):
         assert (0, kind, trans) in ops._SM75_CHECKED and not ops._SM75_FAILED
         ref = torch.cat([rows @ we for rows, we in zip(arg.detach().cpu().float().split(counts), weights)])
         assert (result.detach().cpu().float() - ref).abs().max() <= 0.002 * ref.abs().max()
+    lora = torch.randn_like(y).mul_(0.01)
+    with torch.no_grad(), ops.grouped_addend(lora) as box:
+        joined = ops.gguf_grouped_mm(x, p, kind, shape, torch.tensor(counts, device = p.device))
+    assert box.used and torch.equal(joined, y.detach() + lora)
 
 
 @pytest.mark.parametrize("kind, rows", [(T.Q3_K, 2), (T.IQ3_S, 65), (T.IQ1_S, 65)])
