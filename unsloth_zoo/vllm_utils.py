@@ -4659,7 +4659,10 @@ def _routed_expert_share(config, expert_parallel_size):
 pass
 
 
-def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False, expert_parallel_size = 1):
+def vllm_weights_memory_usage(
+    config, load_in_4bit = False, load_in_8bit = False, expert_parallel_size = 1,
+    keep_16bit = (), # vLLM's "re:..." ignore list
+):
     # Meta-device count, so MoE experts and vision towers are included; None = use the formula.
     import fnmatch
     import transformers
@@ -4707,7 +4710,9 @@ def vllm_weights_memory_usage(config, load_in_4bit = False, load_in_8bit = False
     skip_modules = []
     for key in ("llm_int8_skip_modules", "modules_to_not_convert", "ignored_layers"):
         skip_modules += quant_config.get(key, None) or []
+    keep_16bit = [re.compile(pattern[len("re:"):]) for pattern in keep_16bit]
     def _skipped(name):
+        if any(p.match(name[:m.end()]) for p in keep_16bit for m in re.finditer(r"[^.]+", name)): return True
         name = _norm(name)
         names = (name, name[len(".language_model"):]) if name.startswith(".language_model.") else (name,)
         for module in skip_modules:
@@ -7701,13 +7706,16 @@ def load_vllm(
     if expert_parallel:
         _ep_launch_info = _torchrun_launch_info()
         if _ep_launch_info is not None: expert_parallel_size = _ep_launch_info[2]
+    # load_in_fp8 on a 16-bit repo: vLLM >= 0.12 quantizes while it loads, so the name does not say FP8.
+    online_fp8 = fp8_mode is not None and not use_bitsandbytes and Version(vllm_version) >= Version("0.12.0")
+    keep_16bit = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_bf16_tail_ignore(config)] if online_fp8 else []
     requested_max_num_batched_tokens = max_num_batched_tokens
     max_num_batched_tokens, approx_max_num_seqs, \
     actual_gpu_memory_utilization, memory_left_for_kv_cache_gb = \
     approximate_vllm_memory_usage(
         mem_config,
         load_in_4bit = use_bitsandbytes,
-        load_in_8bit = is_fp8,
+        load_in_8bit = is_fp8 or online_fp8,
         max_seq_length = max_seq_length,
         gpu_memory_utilization = gpu_memory_utilization,
         enable_lora = enable_lora,
@@ -7716,8 +7724,8 @@ def load_vllm(
         float8_kv_cache = float8_kv_cache,
         account_for_gradients = training,
         weight_bytes = vllm_weights_memory_usage(
-            config, load_in_4bit = use_bitsandbytes, load_in_8bit = is_fp8,
-            expert_parallel_size = expert_parallel_size,
+            config, load_in_4bit = use_bitsandbytes, load_in_8bit = is_fp8 or online_fp8,
+            expert_parallel_size = expert_parallel_size, keep_16bit = keep_16bit,
         ),
         extra_weight_bytes = int(draft_rank_gb * (1024 ** 3)),
         # Sliding layers hold the prefill budget past their window.
