@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
+"""Turing should not have to expand a complete frozen NF4 expert stack."""
 import os
 
 import torch
@@ -60,6 +61,7 @@ def test_turing_nf4_forward_and_dx(monkeypatch):
 
 
 def _cpu_product(calls, broken = ()):
+    """Stands in for the kernel: the product it computes, on the CPU. broken: the directions that cannot launch."""
     def launch(x, packed, out, ends, trans_b, bf16, scales, table, scale2, offset, code):
         calls.append(trans_b)
         if trans_b in broken:
