@@ -642,7 +642,7 @@ def _use_muse_position_order(embedder, ij):
 def _protect_muse_glimmer_vision(model):
     if getattr(getattr(model, "config", None), "model_type", None) != "muse_glimmer":
         return
-    tower = getattr(getattr(model, "model", None), "vision_tower", None)
+    tower = getattr(getattr(model, "model", model), "vision_tower", None) # AutoModel has no .model
     embedder = getattr(tower, "patch_embedder", None)
     has_ij = getattr(embedder, "use_ij_pos_encoding", None)
     if has_ij is None:

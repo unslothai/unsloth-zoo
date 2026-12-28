@@ -3138,13 +3138,14 @@ def patch_vllm_muse_glimmer_positions(config):
         return False
     if "use_ij_pos_encoding" in source: return False
     if hasattr(positions, "__wrapped__"): return True
+    encoder._unsloth_swap_positions = False # Encoders built before this patch keep their order.
     swaps = "grid_height, grid_width = grid_width, grid_height" in source
 
     @functools.wraps(init)
     def __init__(self, config, *args, **kwargs):
         init(self, config, *args, **kwargs)
         ij = getattr(getattr(config, "vision_config", config), "use_ij_pos_encoding", False)
-        self._unsloth_swap_positions = bool(ij) == swaps
+        self._unsloth_swap_positions = bool(ij) == swaps and os.environ.get("UNSLOTH_MUSE_IJ_POSITIONS", "1") != "0"
 
     @functools.wraps(positions)
     def _get_pos_emb(self, grid_height, grid_width, *args, **kwargs):

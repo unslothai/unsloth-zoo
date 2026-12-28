@@ -9,16 +9,15 @@ import types
 import pytest
 import torch
 
-modeling = pytest.importorskip("transformers.models.muse_glimmer.modeling_muse_glimmer")
-from transformers import MuseGlimmerConfig  # noqa: E402
-
-from unsloth_zoo import patching_utils  # noqa: E402
-from unsloth_zoo.patching_utils import _protect_muse_glimmer_vision  # noqa: E402
+from unsloth_zoo import patching_utils
+from unsloth_zoo.patching_utils import _protect_muse_glimmer_vision
 
 GRID = torch.tensor([[1, 4, 10], [2, 6, 2], [1, 8, 8]])
 
 
 def _model(ij):
+    modeling = pytest.importorskip("transformers.models.muse_glimmer.modeling_muse_glimmer")
+    from transformers import MuseGlimmerConfig
     config = MuseGlimmerConfig(
         text_config = dict(vocab_size = 128, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1,
                            num_attention_heads = 4, num_key_value_heads = 2, head_dim = 8, pad_token_id = 0),
@@ -48,10 +47,12 @@ def _sampled(embedder, swap):
     return torch.cat(out)
 
 
+@pytest.mark.parametrize("bare", [True, False])
 @pytest.mark.parametrize("ij", [True, False, None])
-def test_each_model_gets_its_own_positions(ij, monkeypatch):
+def test_each_model_gets_its_own_positions(ij, bare, monkeypatch):
     model = _model(ij)
-    embedder = model.model.vision_tower.patch_embedder
+    if bare: model = model.model
+    embedder = (model if bare else model.model).vision_tower.patch_embedder
     before = _positions(embedder)
     own = _sampled(embedder, swap = not ij)
     right = torch.allclose(before, own, atol = 1e-5, rtol = 0)
@@ -142,6 +143,8 @@ def test_vllm_generates_with_the_order_the_model_trains_with(encoder, whole, ij,
     monkeypatch.setattr(inspect, "getsource", lambda cls, original = inspect.getsource: original(encoder))
     sys.modules[name].MuseGlimmerVisionEncoder = fresh
     vision = types.SimpleNamespace(**({} if ij is None else {"use_ij_pos_encoding": ij}))
+    other = types.SimpleNamespace(use_ij_pos_encoding = not ij)
+    earlier = fresh(vision)
     config = types.SimpleNamespace(model_type = "muse_glimmer", vision_config = vision)
 
     assert not vllm_utils.patch_vllm_muse_glimmer_positions(types.SimpleNamespace(model_type = "llama"))
@@ -154,6 +157,11 @@ def test_vllm_generates_with_the_order_the_model_trains_with(encoder, whole, ij,
     if encoder is NativeEncoder:
         assert fresh._get_pos_emb is encoder._get_pos_emb
         return
-    got = fresh(config if whole else vision, prefix = "x")._get_pos_emb(2, 6, "cpu")
-    height, width = (2, 6) if ij else (6, 2)
-    assert got == [(h / height, w / width) for h in range(height) for w in range(width)]
+    stock = encoder._get_pos_emb(None, 2, 6, "cpu")
+    both = fresh(config if whole else vision, prefix = "x"), fresh(other)
+    for model, own in zip(both, (ij, not ij)):
+        height, width = (2, 6) if own else (6, 2)
+        assert model._get_pos_emb(2, 6, "cpu") == [(h / height, w / width) for h in range(height) for w in range(width)]
+    assert earlier._get_pos_emb(2, 6, "cpu") == stock
+    monkeypatch.setenv("UNSLOTH_MUSE_IJ_POSITIONS", "0")
+    assert fresh(vision)._get_pos_emb(2, 6, "cpu") == fresh(other)._get_pos_emb(2, 6, "cpu") == stock
