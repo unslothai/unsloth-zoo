@@ -225,7 +225,22 @@ DEV void gguf_load(unit& r, const u16* row, int col) {
 #endif
 }
 #endif
-DEV void load_b(unit* rb, const u16* w, int stride, int n0, int outer, int k, int inner, int tid) {
+#ifdef NF4
+#define NF4_PARAMS , const unsigned char* scales, const float* table, const float* scale2, const float* offset, const float* code
+#define NF4_ARGS , scales, table, scale2, offset, code
+DEV u32 nf4_half(float x) {
+#if NF4_BF16
+    // Preserve the stored weight dtype before the fp16 compute cast.
+    const u32 bits = __float_as_uint(x);
+    x = __uint_as_float((bits + 0x7fff + ((bits >> 16) & 1)) & 0xffff0000u);
+#endif
+    return F2H(x);
+}
+#else
+#define NF4_PARAMS
+#define NF4_ARGS
+#endif
+DEV void load_b(unit* rb, const u16* w, int stride, int n0, int outer, int k, int inner, int tid, int e NF4_PARAMS) {
     #pragma unroll
     for (int i = 0; i < B_PER; i++) {
         const int id = tid + i * NT;
@@ -236,6 +251,18 @@ DEV void load_b(unit* rb, const u16* w, int stride, int n0, int outer, int k, in
 #endif
 #ifdef GGUF_BYTES
         if (row < rows && col < cols) gguf_load(rb[i], w + (long long)row * stride, col); else zero(rb[i]);
+#elif defined(NF4)
+        if (row >= rows || col >= cols) { zero(rb[i]); continue; }
+        // 8 consecutive values per lane. Stride counts values, w_expert counts u16.
+        const int pos = row * stride + col;
+        const u32 word = ((const u32*)w)[pos >> 3];
+        const int block = e * ((inner * outer) >> 6) + (pos >> 6);
+        const float scale = __fmul_rn(table[scales[block]], scale2[block >> 8]) + *offset;
+        #pragma unroll
+        for (int j = 0; j < 4; j++) {
+            const u32 b = word >> (8 * j);
+            rb[i].w[j] = nf4_half(code[(b >> 4) & 15] * scale) | (nf4_half(code[b & 15] * scale) << 16);
+        }
 #else
         if (row < rows) load(rb[i], w + (long long)row * stride + col, cols - col); else zero(rb[i]);
 #endif
@@ -256,7 +283,7 @@ DEV void put(unit* sa, unit* sb, const unit* ra, const unit* rb, int tid) {
 }
 
 extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
-    const u16* x, const u16* weight, u16* out, const int* ends, int M, int E, int inner, int outer, int x_stride, int w_expert, int w_stride, int out_stride) {
+    const u16* x, const u16* weight, u16* out, const int* ends, int M, int E, int inner, int outer, int x_stride, int w_expert, int w_stride, int out_stride NF4_PARAMS) {
     // Row tile t of expert e sits in slot start_e / BM + e + t: those ranges never overlap, so the row ends alone place
     // every tile and no second prefix sum is needed. Slots without rows exit. Expert E stands for the rows past the last
     // end, which are zero as in the per-expert loop.
@@ -300,7 +327,7 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
 
     unit ra[A_PER], rb[B_PER];
     load_a(ra, xa, x_stride, nrows, 0, inner, tid);
-    load_b(rb, w, w_stride, n0, outer, 0, inner, tid);
+    load_b(rb, w, w_stride, n0, outer, 0, inner, tid, e NF4_ARGS);
     put(SA[0], SB[0], ra, rb, tid);
     __syncthreads();
     int cur = 0;
@@ -308,7 +335,7 @@ extern "C" __global__ __launch_bounds__(NT) void sm75_gemm(
         const bool more = k + BK < inner;
         if (more) {
             load_a(ra, xa, x_stride, nrows, k + BK, inner, tid);
-            load_b(rb, w, w_stride, n0, outer, k + BK, inner, tid);
+            load_b(rb, w, w_stride, n0, outer, k + BK, inner, tid, e NF4_ARGS);
         }
         if (wm * WM < nrows) {  // a warp whose rows do not exist only helps with the loads
             const u32 pa = saddr(SA[cur]), pb = saddr(SB[cur]);
@@ -578,6 +605,76 @@ def sm75_grouped_mm(inputs, weight, offsets, config = None):
         return None
     SM75_CALLS["gemm"] += 1
     return out
+
+
+# Routed rows per expert up to which reading the packed blocks beats decoding once.
+NF4_ROWS_PER_EXPERT = 40
+
+
+def sm75_nf4_mm(x, packed, out, ends, trans_b, bf16, scales, table, scale2, offset, code):
+    M, K = x.shape
+    E, N = ends.numel(), out.shape[1]
+    # The custom op is callable separately, so validate raw pointer assumptions here too.
+    size = E * K * N
+    if (
+        x.dtype != torch.float16 or K % 64 or N % 64 or min(K, N) < 64 or max(K, N) > 8192
+        or E > 1024 or M > NF4_ROWS_PER_EXPERT * E or packed.numel() * 2 != size or scales.numel() != size // 64
+        or scale2.numel() != -(-size // 16384) or table.numel() != 256 or code.numel() != 16 or offset.numel() != 1
+        or packed.dtype != torch.uint8 or scales.dtype != torch.uint8
+        or any(t.dtype != torch.float32 for t in (scale2, table, offset, code))
+        or any(t.device != x.device or not t.is_contiguous() for t in (packed, scales, table, scale2, offset, code))
+        or ends.device != x.device or packed.data_ptr() % 4 or x.data_ptr() % 16 or not sm75_on(x.device.index)
+    ):
+        return False
+    key = (x.device.index, trans_b, bf16)
+    if x.is_cuda and key not in _NF4_CHECKED:
+        if _capturing(x.device):
+            return False
+        with torch.no_grad(), torch.autocast("cuda", enabled = False):
+            _check_nf4(x.device, trans_b, bf16)
+        _NF4_CHECKED.add(key)
+    return _nf4_launch(x, packed, out, ends, trans_b, bf16, scales, table, scale2, offset, code)
+
+
+_NF4_CHECKED = set()
+
+
+def _check_nf4(device, trans_b, bf16):
+    # Check both addressing and arithmetic with an empty middle expert, once per variant.
+    from .moe_nf4_grouped import _decode_torch
+    g = torch.Generator("cpu").manual_seed(3407)
+    def rand(n):
+        return torch.randn(n, generator = g, device = "cpu")
+    def u8(n):
+        return torch.randint(256, (n,), generator = g, device = "cpu", dtype = torch.uint8)
+    size = 3 * 128 * 128
+    args = (u8(size // 2), u8(size // 64), rand(256), rand(3), rand(1), rand(16))
+    dtype = torch.bfloat16 if bf16 else torch.float16
+    w = _decode_torch(*args, size, 64, 256, True, dtype).view(3, 128, 128).half().float()
+    if trans_b:
+        w = w.mT
+    x = rand((70, 128)).half()
+    want = torch.cat((x[:5].float() @ w[0], x[5:].float() @ w[2]))
+    ends = torch.tensor([5, 5, 70], device = device, dtype = torch.int32)
+    out = torch.empty_like(x, device = device)
+    p, *meta = [t.to(device) for t in args]
+    if not _nf4_launch(x.to(device), p, out, ends, trans_b, bf16, *meta) or not (
+        (out.cpu().float() - want).abs().max() <= 0.002 * want.abs().max()
+    ):
+        raise RuntimeError("sm75 NF4 grouped GEMM failed its numerical check")
+
+
+def _nf4_launch(x, packed, out, ends, trans_b, bf16, scales, table, scale2, offset, code):
+    M, K = x.shape
+    E, N = ends.numel(), out.shape[1]
+    config = (64, 64, 32, 2, 2)
+    return _launch(
+        x.device.index, ("nf4", trans_b, bf16),
+        lambda: f"#define NF4 1\n#define NF4_BF16 {int(bf16)}\n" + gemm_source(config, trans_b, True), "sm75_gemm",
+        (M // config[0] + E + 1) * (N // config[1]), 32 * config[3] * config[4],
+        [x, packed, out, _int32_ends(ends), M, E, K, N, K, K * N // 4, K if trans_b else N, N,
+         scales, table, scale2, offset, code],
+    )
 
 
 def _gguf_source(config, trans_b, block_bytes):
