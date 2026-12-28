@@ -519,3 +519,25 @@ def test_from_target_without_a_markov_head_keeps_the_confidence_head():
     loss.backward()
     assert torch.isfinite(loss)
     assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in drafter.confidence_head.parameters())
+
+
+def test_no_scored_slots_keep_finite_loss_and_connect_all_trainable_parameters():
+    target = _target()
+    drafter = _drafter(target).freeze_shared()
+    ids, mask = _batch()
+    mask[:, ::2] = 0  # supervised tokens, but no adjacent pair for an anchor
+    cap, _, out = _run(drafter, target, ids, mask)
+    assert not out["eval_mask"].any()
+    # Model a wide FP16 drafter whose finite norm gains together exceed 65504.
+    drafter.half()
+    with torch.no_grad():
+        drafter.fc.weight.fill_(9.0)
+    out["hidden"] = out["hidden"].half()
+    loss, stats = dspark_loss(drafter, out, teacher_hidden = cap["final"], normalizer = torch.tensor(17.0))
+    assert loss.item() == 0.0 and stats == {"n_tokens": 0}
+    loss.backward()
+    for name, p in drafter.named_parameters():
+        if p.requires_grad:
+            assert p.grad is not None and torch.count_nonzero(p.grad) == 0, name
+        else:
+            assert p.grad is None, name

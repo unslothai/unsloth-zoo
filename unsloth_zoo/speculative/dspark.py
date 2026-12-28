@@ -378,8 +378,19 @@ def dspark_loss(drafter, out, teacher_hidden = None, ce_alpha = 0.1, l1_alpha = 
                 confidence_alpha = 1.0, decay_gamma = 4.0, chunk_size = 1024, teacher_lm_head_weight = None,
                 normalizer = None):
     """teacher_hidden is post-norm; normalizer is the slot-weight sum of the accumulation window."""
+    need_teacher = l1_alpha > 0 or (drafter.confidence_head is not None and confidence_alpha > 0)
+    if need_teacher and teacher_hidden is None:
+        raise ValueError("Unsloth: the l1 / confidence terms need the target's final hidden states.")
     eval_mask = out["eval_mask"]
     rows = eval_mask.nonzero(as_tuple = True)
+    if rows[0].numel() == 0:
+        # Keep every trainable parameter in the DDP graph without reading its
+        # values. Even finite FP16 parameter sums can overflow before 0 * sum.
+        zero = out["hidden"].new_zeros((), dtype = torch.float32)
+        for p in drafter.parameters():
+            if p.requires_grad:
+                zero = zero + p.unsqueeze(0)[:0].sum()
+        return zero, {"n_tokens": 0}
     hidden = out["hidden"][rows]
     labels = out["target_ids"][rows]
     prev = out["prev_ids"][rows]
@@ -391,11 +402,8 @@ def dspark_loss(drafter, out, teacher_hidden = None, ce_alpha = 0.1, l1_alpha = 
     chunk_size = max(1, min(chunk_size, losses.LOGITS_BUDGET_BYTES // (lm_w.shape[0] * 4 * 6)))
     mk = drafter.markov_head
     prev_emb = mk.markov_w1(prev).to(hidden.dtype) if mk is not None else None
-    need_teacher = l1_alpha > 0 or (drafter.confidence_head is not None and confidence_alpha > 0)
     teacher_rows = None
     if need_teacher:
-        if teacher_hidden is None:
-            raise ValueError("Unsloth: the l1 / confidence terms need the target's final hidden states.")
         b, n, j = rows
         teacher_rows = teacher_hidden[b, out["label_index"][b, n, j] - 1].to(hidden.dtype)
     ce_all, l1_all, correct_all = [], [], []
@@ -411,9 +419,6 @@ def dspark_loss(drafter, out, teacher_hidden = None, ce_alpha = 0.1, l1_alpha = 
         ce_all.append(ce)
         l1_all.append(l1)
         correct_all.append(correct)
-    zero = hidden.new_zeros((), dtype = torch.float32)
-    if not ce_all:
-        return zero + 0.0 * sum(p.sum() for p in drafter.parameters() if p.requires_grad), {"n_tokens": 0}
     ce, l1, correct = torch.cat(ce_all), torch.cat(l1_all), torch.cat(correct_all)
     den = weight.sum() + 1e-6
     ce_loss = (ce * weight).sum() / den
