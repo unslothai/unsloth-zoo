@@ -36,8 +36,8 @@ def padded(request, monkeypatch):
 
 
 @pytest.mark.parametrize("a_wide, b_wide, tokens, parts", [
-    (20, 128, 100, [64, 64]), (128, 20, 100, [64, 64]), (20, 128, 30, [64]), (20, 128, 64, [64]), (20, 128, 128, [128]), (20, 128, 0, [0]),
-    (128, 64, 100, [100]),
+    (20, 128, 200, [128, 128]), (128, 20, 200, [128, 128]), (20, 128, 30, [128]), (20, 128, 64, [128]), (20, 128, 128, [128]),
+    (20, 128, 0, [0]), (256, 512, 100, [128]), (512, 1024, 100, [100]),
 ])
 def test_token_parts(padded, a_wide, b_wide, tokens, parts):
     g = torch.Generator().manual_seed(0)
@@ -50,8 +50,8 @@ def test_token_parts(padded, a_wide, b_wide, tokens, parts):
 
 
 @pytest.mark.parametrize("product, shapes", [
-    (lambda a, b: sum(x @ y for x, y in kt.token_parts(a, b)), [((20, k), (k, 24)) for k in (100, 128, 150, 192)]),
-    (lambda a, b: kt.spare_rows(a).t() @ kt.spare_rows(b), [((50, w), (50, w + 1)) for w in (24, 64, 63, 128)]),
+    (lambda a, b: sum(x @ y for x, y in kt.token_parts(a, b)), [((20, k), (k, 24)) for k in (200, 256, 300, 384)]),
+    (lambda a, b: kt.spare_rows(a).t() @ kt.spare_rows(b), [((50, w), (50, w + 1)) for w in (24, 512, 63, 1024)]),
 ], ids = ["token_parts", "spare_rows"])
 def test_no_recompile_without_gfx12(monkeypatch, product, shapes):
     monkeypatch.setattr(kt, "KTAIL_FORCE", False)
@@ -103,7 +103,7 @@ def _kept_set(hidden, head, index):
         hidden[None], head, index[None], chunks = 2, max_rows_per_chunk = CHUNK, support_top_k = 0, support_top_p = 1.0)[0]
 
 
-@pytest.mark.parametrize("vocab, hidden_size, affected", [(37, 24, True), (37, 128, True), (128, 64, False)])
+@pytest.mark.parametrize("vocab, hidden_size, affected", [(37, 24, True), (37, 128, True), (256, 512, True), (512, 1024, False)])
 @pytest.mark.parametrize("path", [_logprobs, _fused_accumulate, _recompute, _kept_set], ids = lambda f: f.__name__[1:])
 def test_head_gradient(padded, monkeypatch, path, vocab, hidden_size, affected):
     monkeypatch.setattr(rr.chunked_hidden_states_selective_log_softmax_recompute, "_use_compiled", False, raising = False)
@@ -115,8 +115,71 @@ def test_head_gradient(padded, monkeypatch, path, vocab, hidden_size, affected):
     with _Tokens(vocab, hidden_size) as seen:
         (out.reshape(-1) * weights).sum().backward()
     assert seen.tokens
-    assert all(t == 64 for t in seen.tokens) == (padded and affected), seen.tokens
+    assert all(t == 128 for t in seen.tokens) == (padded and affected), seen.tokens
     dense = head.detach().double().requires_grad_()
     logps = torch.log_softmax(hidden.double() @ dense.t(), -1).gather(1, index[:, None])[:, 0]
     (logps * weights).sum().backward()
     torch.testing.assert_close(head.grad.double(), dense.grad, rtol = 1e-4, atol = 1e-5)
+
+
+def _fp32_out(hidden, head, index):
+    return torch.log_softmax(cl.fp32_out_linear(hidden, head), -1).gather(1, index[:, None])[:, 0]
+
+
+def _preference(hidden, head, index):
+    from unsloth_zoo.fused_losses.preference_loss import fused_linear_token_logps
+    out = fused_linear_token_logps(hidden[None], head, None, index[None], torch.ones(1, ROWS, dtype = torch.bool), chunk_size = CHUNK)
+    return out["per_token_logps"].reshape(-1)
+
+
+def _whole_tile(hidden, head, index):
+    from unsloth_zoo.fused_losses import fused_linear as fl
+
+    class Head(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, weight):
+            return weight.new_zeros(ROWS)
+
+        @staticmethod
+        def backward(ctx, grad):
+            out = torch.empty_like(head)
+            fl._dz_t_h_into(out, (_dz(hidden.float(), head.float(), index) * grad[:, None]).to(head.dtype), hidden.detach())
+            return out
+    return Head.apply(head)
+
+
+@pytest.mark.parametrize("vocab, affected", [(200, True), (512, False)])
+@pytest.mark.parametrize("path", [_fp32_out, _preference, _whole_tile], ids = lambda f: f.__name__[1:])
+def test_half_heads_with_a_float32_gradient(padded, monkeypatch, path, vocab, affected):
+    from unsloth_zoo.fused_losses import fused_linear as fl, preference_loss as pl
+    behind, real = [], torch.mm
+
+    def spy(product, at):
+        def run(*args, **kwargs):
+            a, b = args[at:at + 2]
+            if b.shape[1] == 1024 and b.shape[0] != vocab and a.shape[0] % 128:
+                behind.append(a.untyped_storage().nbytes() - (a.storage_offset() + a.numel()) * a.element_size())
+            return product(*args, **kwargs)
+        return run
+
+    def half(a, b, out_dtype = None, out = None):
+        y = real(a.float(), b.float())
+        return y if out is None else out.copy_(y)
+
+    monkeypatch.setattr(torch, "mm", spy(half, 0))
+    monkeypatch.setattr(pl, "_use_fused_linear", lambda weight: False)
+    monkeypatch.setattr(pl, "_mm_float32", spy(lambda a, b: real(a.float(), b.float()), 0))
+    monkeypatch.setattr(fl, "_mm_into", spy(fl._mm_into, 1))
+    g = torch.Generator().manual_seed(0)
+    hidden = torch.randn(ROWS, 1024, generator = g).to(torch.bfloat16)
+    head = (torch.randn(vocab, 1024, generator = g) * 0.1).to(torch.bfloat16).requires_grad_()
+    index, weights = torch.randint(0, vocab, (ROWS,), generator = g), torch.randn(ROWS, generator = g)
+    out = path(hidden, head, index)
+    (out.float().reshape(-1) * weights).sum().backward()
+    assert bool(behind) is affected
+    if affected:
+        assert (min(behind) >= kt._SPARE) is padded, behind
+    dense = head.detach().double().requires_grad_()
+    logps = torch.log_softmax(hidden.double() @ dense.t(), -1).gather(1, index[:, None])[:, 0]
+    (logps * weights).sum().backward()
+    torch.testing.assert_close(head.grad.double(), dense.grad, rtol = 0.05, atol = 0.05)

@@ -5,7 +5,10 @@ import torch
 import os
 import re
 import ast
+import copy
+import functools
 import importlib
+import math
 
 __all__ = [
     "patch_compiling_bitsandbytes",
@@ -663,6 +666,96 @@ def _protect_muse_glimmer_vision(model):
     tower.ln_post.float().register_forward_hook(lambda module, args, output: output.half())
 
 
+def _muse_video_pool(owner, config = None):
+    """Muse Glimmer 1.5 averages 2 x 2 patches of each video frame: `video_compression_ratio` = 4."""
+    if os.environ.get("UNSLOTH_MUSE_VIDEO_COMPRESSION", "1") == "0" or hasattr(owner, "_unsloth_whole_frames"): return 1
+    return math.isqrt(getattr(owner if config is None else config, "video_compression_ratio", None) or 1)
+
+
+def _restore_muse_video_processor(cls, state):
+    # A data loader worker that starts as a new process has the unchanged classes.
+    _patch_muse_video_processor()
+    video = cls.__new__(cls)
+    video.__dict__.update(state)
+    return video
+
+
+def _patch_muse_video_processor():
+    from transformers.models.muse_glimmer.processing_muse_glimmer import MuseGlimmerProcessor as processor
+    from transformers.models.muse_glimmer.video_processing_muse_glimmer import MuseGlimmerVideoProcessor as video
+    resize, replace = video.resize, processor.replace_video_token
+    if hasattr(video, "video_compression_ratio") or hasattr(resize, "__wrapped__"): return
+
+    @functools.wraps(resize)
+    def resize_video(self, videos, *args, **kwargs):
+        kwargs["merge_size"] *= _muse_video_pool(self)
+        return resize(self, videos, *args, **kwargs)
+
+    @functools.wraps(replace)
+    def replace_video_token(self, video_inputs, video_idx, **kwargs):
+        pool = _muse_video_pool(self.video_processor)
+        if pool > 1:
+            grid = copy.deepcopy(video_inputs["video_grid_thw"])
+            grid[:, 1:] //= pool
+            video_inputs = {**video_inputs, "video_grid_thw": grid}
+        return replace(self, video_inputs, video_idx, **kwargs)
+
+    video.resize, processor.replace_video_token = resize_video, replace_video_token
+    video.__reduce__ = lambda self: (_restore_muse_video_processor, (type(self), self.__dict__))
+
+
+def _pool_muse_video(features, grid_thw, merge, pool):
+    """The vision tower returns merge x merge patches per row: average pool x pool patches, then merge again."""
+    dim, out = features.shape[-1] // merge**2, []
+    sizes = [t * h * w // merge**2 for t, h, w in grid_thw.tolist()]
+    for x, (t, h, w) in zip(features.split(sizes), grid_thw.tolist()):
+        h, h_rest = divmod(h, merge * pool); w, w_rest = divmod(w, merge * pool)
+        if h_rest or w_rest: raise ValueError(f"Unsloth: a video needs a multiple of {merge * pool} patches per side.")
+        x = x.reshape(t, h * pool, w * pool, dim, merge, merge).permute(0, 1, 4, 2, 5, 3)
+        x = x.reshape(t, h, merge, pool, w, merge, pool, dim).contiguous().float().mean((3, 6)).to(features.dtype)
+        out.append(x.permute(0, 1, 3, 5, 2, 4).reshape(-1, features.shape[-1]))
+    return out
+
+
+def _use_muse_video_compression(model, processor):
+    """A Transformers version that ignores `video_compression_ratio` gives the model 4 times its video tokens."""
+    if getattr(getattr(model, "config", None), "model_type", None) != "muse_glimmer": return
+    inner = getattr(model, "model", model)
+    config = getattr(getattr(inner, "config", None), "vision_config", None)
+    get_video_features = getattr(type(inner), "get_video_features", None)
+    if get_video_features is None or _muse_video_pool(config) == 1: return
+    if hasattr(type(inner.vision_tower), "_pool_video_features"): return
+    video = getattr(processor, "video_processor", None)
+    if getattr(model, "vllm_engine", None) is not None:
+        from .vllm_utils import keep_muse_video_like_vllm
+        if keep_muse_video_like_vllm(model.config):
+            for owner in (inner, video):
+                # None is not written to the processor's JSON file.
+                if owner is not None: owner._unsloth_whole_frames = None
+            return
+    _patch_muse_video_processor()
+    if video is not None and not hasattr(video, "video_compression_ratio"):
+        video.video_compression_ratio = config.video_compression_ratio
+    if hasattr(get_video_features, "_unsloth_muse_video"): return
+    from transformers.utils import can_return_tuple
+
+    @can_return_tuple
+    @functools.wraps(get_video_features)
+    def pooled_video_features(self, pixel_values_videos, video_grid_thw = None, **kwargs):
+        config = self.config.vision_config
+        pool = _muse_video_pool(self, config)
+        if pool == 1: return get_video_features(self, pixel_values_videos, video_grid_thw, return_dict = True, **kwargs)
+        output = self.vision_tower(pixel_values = pixel_values_videos, grid_thw = video_grid_thw, **kwargs)
+        pooled = _pool_muse_video(output.last_hidden_state, video_grid_thw, config.merge_size, pool)
+        output.last_hidden_state = torch.cat(pooled)
+        features = self.perception_emb_norm(self.vision_projection(self.vision_adapter(output.last_hidden_state)))
+        output.pooler_output = features.split([len(x) for x in pooled])
+        return output
+
+    pooled_video_features._unsloth_muse_video = True
+    type(inner).get_video_features = pooled_video_features
+
+
 def _grow_untied_embeddings(model, n_rows):
     """New rows get the mean of the old ones: transformers' mean_resizing samples, so loads would differ."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -916,6 +1009,7 @@ def patch_model_and_tokenizer(
     pass
 
     _protect_muse_glimmer_vision(model)
+    _use_muse_video_compression(model, tokenizer)
     if not fix_embeddings: return model, tokenizer
 
     is_torch_embedding = False

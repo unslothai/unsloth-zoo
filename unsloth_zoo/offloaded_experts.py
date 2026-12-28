@@ -24,6 +24,7 @@ _MIN_STACK_BYTES = 1 << 22
 _STAGING_BYTES = 64 << 20
 # Disk reads at once.
 _READERS = 8
+_BATCH_DISK_READS = os.environ.get("UNSLOTH_DECODE_DISK_BATCH", "1") != "0"
 # Rows per card copy: bounds the temporary of a gather.
 _CHUNK = 16
 # A forward with this many routed (token, expert) pairs per expert takes whole stacks.
@@ -200,9 +201,17 @@ class _DiskRows:
         lo = at - at % _disk().ALIGN
         return lo, _disk()._round_up(at - lo + self.row), at - lo
 
-    def read(self, lo, buf):
+    def read(self, lo, buf, view):
         # Rows stay in the page cache where the file system has one: free RAM is a second cache behind the card's.
-        self.store.read(lo, buf, drop = False) if self.stays else self.store.read(lo, buf)
+        if self.stays:
+            self.store.read(lo, buf, drop = False, view = view)
+        else:
+            self.store.read(lo, buf)
+
+
+def _read_jobs(jobs):
+    for source, lo, part, view in jobs:
+        source.read(lo, part, view)
 
 
 def _disk():
@@ -522,13 +531,35 @@ class OffloadedExperts:
                 batch.append((source, card, x, lo, n, skip))
                 used += n
             buf, at, queued = self._stage(used), 0, []
-            for source, card, x, lo, n, skip in batch:
-                part = buf[at:at + n]
-                at += n
-                queued.append((self._pool().submit(source.read, lo, part), card[x], part[skip:skip + source.row]))
-            for done, to, part in queued:
-                done.result()
-                to.copy_(part, non_blocking = True)
+            cached = _BATCH_DISK_READS and batch[0][0].stays
+            chunk = max(1, len(batch) // _READERS) if cached else 1
+            view = memoryview(buf.numpy()) if cached else None
+            pool = self._pool()
+            jobs, copies = [], []
+            try:
+                for source, card, x, lo, n, skip in batch:
+                    part = buf[at:at + n]
+                    at += n
+                    row = part[skip:skip + source.row]
+                    if cached and source.stays:
+                        # Only a raw spill needs the aligned window.
+                        start = at - n + skip
+                        jobs.append((source, lo + skip, row, view[start:start + source.row]))
+                    else:
+                        jobs.append((source, lo, part, None))
+                    copies.append((card[x], row))
+                    if len(jobs) == chunk or at == used:
+                        queued.append((pool.submit(_read_jobs, jobs), copies))
+                        jobs, copies = [], []
+                for done, copies in queued:
+                    done.result()
+                    for to, part in copies:
+                        to.copy_(part, non_blocking = True)
+            except BaseException:
+                from concurrent.futures import wait
+                # An interrupt too: the next batch may get the part of the buffer these readers still write.
+                wait([done for done, _ in queued if not done.cancel()])
+                raise
 
     def _pool(self):
         if self.readers is None:

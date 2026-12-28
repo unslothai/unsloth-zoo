@@ -3155,6 +3155,32 @@ def patch_vllm_muse_glimmer_positions(config):
 pass
 
 
+def keep_muse_video_like_vllm(config):
+    """True if this vLLM cannot compress Muse Glimmer 1.5 videos: its processor and training keep whole frames."""
+    if getattr(config, "model_type", None) != "muse_glimmer": return False
+    if (getattr(getattr(config, "vision_config", None), "video_compression_ratio", None) or 1) == 1: return False
+    try:
+        from vllm.model_executor.models import muse_glimmer
+        if "video_compression_ratio" in inspect.getsource(muse_glimmer): return False
+        info = muse_glimmer.MuseGlimmerProcessingInfo
+        get_hf_processor = info.get_hf_processor
+    except Exception:
+        return False
+    if hasattr(get_hf_processor, "__wrapped__"): return True
+
+    # vLLM's processor runs in this process, where a model without vLLM may turn the compression on.
+    @functools.wraps(get_hf_processor)
+    def whole_frames(self, **kwargs):
+        processor = get_hf_processor(self, **kwargs)
+        video = getattr(processor, "video_processor", None)
+        if video is not None: video._unsloth_whole_frames = None
+        return processor
+
+    info.get_hf_processor = whole_frames
+    return True
+pass
+
+
 def patch_vllm(debug = True):
     # Disable vLLM multiprocessing so we can access model_executor.
     logger.info(f'Unsloth: Patching vLLM')
@@ -7595,6 +7621,7 @@ def load_vllm(
     if enable_lora:
         patch_vllm_stacked_moe_lora(config)
     patch_vllm_muse_glimmer_positions(config)
+    keep_muse_video_like_vllm(config)
     if is_qwen4_exp_config(config):
         patch_vllm_qwen4_exp(config, enable_lora = enable_lora)
 

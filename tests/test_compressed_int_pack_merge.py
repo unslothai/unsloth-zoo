@@ -259,6 +259,26 @@ def test_mixed_int4_int8_groups_decode_each_tensor_with_its_own_group(tmp_path):
         assert torch.equal(got[m + ".weight"], weight), m
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_a_decoded_weight_is_freed_before_the_next_one(tmp_path, monkeypatch, dtype):
+    from torch.multiprocessing.reductions import StorageWeakRef
+
+    group = _group(VARIANTS["int8_channel"])
+    packed_dir, _, decoded = _write_packed_llama(str(tmp_path), lambda m: group)
+    plan = _plan_compressed_int_rewrite(packed_dir, ["model.safetensors"], _compressed_int_pack_schemes(packed_dir))
+    decode, previous = saving_utils._decompress_int_packed, []
+
+    def check_next_decode(state, weights):
+        assert all(ref.expired() for ref in previous)
+        weight = decode(state, weights)
+        previous.append(StorageWeakRef(weight.untyped_storage()))
+        return weight
+
+    monkeypatch.setattr(saving_utils, "_decompress_int_packed", check_next_decode)
+    _rewrite_compressed_int_shard(packed_dir, "model.safetensors", plan, dtype)
+    assert len(previous) == len(decoded) > 1
+
+
 def test_companions_in_another_shard_are_read_before_any_rewrite(tmp_path):
     group = _group(VARIANTS["asym_g64"])
     packed_dir, _, decoded = _write_packed_llama(str(tmp_path), lambda m: group)
