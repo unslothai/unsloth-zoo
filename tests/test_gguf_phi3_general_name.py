@@ -19,7 +19,6 @@ def llama_cpp():
 
 
 def _named(llama_cpp, tmp_path, folder, tokens, **options):
-    """The --model-name that each converter run got."""
     model = tmp_path / folder
     model.mkdir()
     (model / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))

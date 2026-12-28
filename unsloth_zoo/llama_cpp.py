@@ -6015,12 +6015,12 @@ def _verify_run_outputs(files, description, required, quantization_type,
 
 
 def _phi3_general_name(input_folder):
-    """llama.cpp drops the whitespace after Phi-3's special tokens, as the tokenizer does, only if the name has "phi-3" or "phi3"."""
+    """llama.cpp drops whitespace after Phi-3 special tokens only for names with "phi-3" or "phi3"."""
     try:
         with open(os.path.join(input_folder, "tokenizer.json"), encoding = "utf-8") as f:
             drops = {token["content"]: token.get("rstrip", False) for token in json.load(f)["added_tokens"]}
     except (OSError, ValueError, KeyError, TypeError): return None
-    # llama.cpp refuses a "phi-3" that lacks one of these (Phi-4-mini), and there every other token drops its whitespace.
+    # llama.cpp refuses a "phi-3" name lacking these tokens (Phi-4-mini), where every other token drops whitespace.
     keeps = {"<unk>", "<s>", "<|endoftext|>"}
     if not keeps | {"</s>", "<|user|>"} <= drops.keys(): return None
     if not all(drop for token, drop in drops.items() if token not in keeps | {"<|placeholder6|>"}): return None
