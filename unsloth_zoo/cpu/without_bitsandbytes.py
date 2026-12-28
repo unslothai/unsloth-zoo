@@ -26,14 +26,27 @@ __all__ = ["stand_in_replaces_package", "use_16bit_without_package"]
 
 
 def stand_in_replaces_package():
-    """Linux and Mac: unsloth's bnb_shim serves because bitsandbytes is missing; on Windows it always serves."""
+    """Linux and Mac without a card: unsloth's bnb_shim serves because bitsandbytes is missing. On Windows it always
+    serves, and beside a card it already did."""
     asked = os.environ.get("UNSLOTH_BNB_SHIM", "auto").strip().lower() in ("1", "true", "yes", "on", "force", "always")
     return sys.platform != "win32" and not asked and \
-        bool(getattr(sys.modules.get("bitsandbytes"), "__unsloth_shim__", False))
+        bool(getattr(sys.modules.get("bitsandbytes"), "__unsloth_shim__", False)) and not torch.cuda.is_available()
 
 
-def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code, **kwargs):
-    """(use 16-bit, its bytes, free bytes): without the package 16-bit always loaded where it fits."""
+def _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwargs):
+    from huggingface_hub import constants
+    from . import loader
+
+    if not (kwargs.pop("local_files_only", False) or constants.HF_HUB_OFFLINE):
+        return False
+    cached = lambda name, at: loader._checkpoint_keys(name, token = token, revision = at, local_files_only = True, **kwargs)  # noqa: E731
+    return not cached(base, base_revision) and bool(cached(model_name, revision))
+
+
+def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
+                              revision_of, **kwargs):
+    """(use 16-bit, its bytes, free bytes): without the package 16-bit always loaded where it fits. `revision_of(repo)`:
+    what the load asks of the 16-bit repo."""
     from . import loader
 
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
@@ -43,8 +56,11 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
         base = loader._PREQUANTIZED_SUFFIX.sub("", model_name)
         if base == model_name or os.path.isdir(model_name):
             return False, None, None  # no 16-bit weights to load instead
-        model_name, revision = base, None
         kwargs.pop("config", None)
+        base_revision = revision_of(base)
+        if _only_4bit_is_cached(model_name, revision, base, base_revision, token, **kwargs):
+            return False, None, None
+        model_name, revision = base, base_revision
     if dtype == torch.bfloat16 and loader.cpu_bf16_crashes():
         dtype = torch.float32
     frozen_env = os.environ.get("UNSLOTH_CPU_FROZEN_BF16", "").strip().lower()

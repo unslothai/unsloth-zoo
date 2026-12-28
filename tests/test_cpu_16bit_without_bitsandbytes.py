@@ -29,8 +29,9 @@ def _write(path, **extra):
     return str(path)
 
 
-def _load(monkeypatch, path, ram, shim = True, platform = "linux", ranks = 1, **env):
+def _load(monkeypatch, path, ram, shim = True, platform = "linux", ranks = 1, card = False, load = {}, **env):
     """(is a 4-bit config passed, what loads, printed lines)."""
+    import torch
     import transformers
     from unsloth_zoo.cpu import loader, without_bitsandbytes
 
@@ -50,12 +51,13 @@ def _load(monkeypatch, path, ram, shim = True, platform = "linux", ranks = 1, **
         m.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
         m.setitem(sys.modules, "bitsandbytes", bnb)
         m.setattr(without_bitsandbytes, "sys", types.SimpleNamespace(platform = platform, modules = sys.modules))
+        m.setattr(torch.cuda, "is_available", lambda: card)
         m.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
         m.setattr(loader, "available_ram", lambda: ram)
         m.setattr(loader, "_multi_process", lambda: ranks > 1)
         m.setattr(loader, "_print", printed.append)
         with pytest.raises(_Captured):
-            loader.FastCPUModel.from_pretrained(path, load_in_4bit = True)
+            loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, **load)
     return seen["four"], seen["name"], printed
 
 
@@ -75,8 +77,9 @@ def test_16bit_wherever_it_fits_and_4bit_where_loading_stopped(tmp_path, monkeyp
     assert _load(monkeypatch, path, 2 * size, UNSLOTH_CPU_LOAD_IN_4BIT = "1")[0]
 
 
-@pytest.mark.parametrize("other", [dict(shim = False), dict(platform = "win32"), dict(UNSLOTH_BNB_SHIM = "1")])
-def test_the_package_windows_and_a_forced_stand_in_keep_the_quarter_rule(tmp_path, monkeypatch, other):
+@pytest.mark.parametrize("other", [
+    dict(shim = False), dict(platform = "win32"), dict(card = True), dict(UNSLOTH_BNB_SHIM = "1")])
+def test_the_package_windows_a_card_and_a_forced_stand_in_keep_the_quarter_rule(tmp_path, monkeypatch, other):
     path = _write(tmp_path)
     size = _bytes(path)
     assert _load(monkeypatch, path, 2 * size, **other)[0]
@@ -94,6 +97,45 @@ def test_a_4bit_folder_stays_4bit_and_a_4bit_repo_loads_its_16bit_model(tmp_path
         monkeypatch.setattr(loader, "_fallback_weight_bytes", lambda name, *a, **k: (100 if known else None, 200))
         name = _load(monkeypatch, "org/x-unsloth-bnb-4bit", 200)[1]
         assert name == ("org/x" if known else "org/x-unsloth-bnb-4bit")
+
+
+def test_an_image_text_model_is_sized_and_an_unknown_size_loads_16bit(tmp_path, monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    text = {k: v for k, v in _CONFIG.items() if k not in ("architectures", "model_type", "head_dim")}
+    path = str(tmp_path / "vl")
+    transformers.Qwen2_5_VLConfig(text_config = text, architectures = ["Qwen2_5_VLForConditionalGeneration"]).save_pretrained(path)
+    from unsloth_zoo.cpu import loader
+    assert _bytes(path) is None
+    assert _load(monkeypatch, path, 1 << 10)[0] and not _load(monkeypatch, path, 1 << 40)[0]
+    monkeypatch.setattr(loader, "_dense_parameter_count", lambda *a, **k: None)
+    assert not _load(monkeypatch, path, 1 << 10)[0]
+
+
+def _cached(cache, repo, sha, weights = True, ref = "main", **extra):
+    """A repo in a Hub cache folder."""
+    import torch
+    from safetensors.torch import save_file
+
+    folder = cache / ("models--" + repo.replace("/", "--"))
+    path = _write(folder / "snapshots" / sha, **extra)
+    (folder / "refs").mkdir()
+    (folder / "refs" / ref).write_text(sha, encoding = "utf-8")
+    if weights:
+        save_file({"x": torch.zeros(1)}, os.path.join(path, "model.safetensors"))
+
+
+@pytest.mark.parametrize("base, revision, loads", [
+    (dict(), None, "org/x"),
+    (None, None, "org/x-bnb-4bit"),
+    (dict(weights = False), None, "org/x-bnb-4bit"),
+    (dict(), "v2", "org/x-bnb-4bit"),
+], ids = ["both cached", "no 16-bit repo", "only its config cached", "a revision only the 4-bit repo has"])
+def test_offline_loads_what_is_there(tmp_path, monkeypatch, base, revision, loads):
+    if base is not None:
+        _cached(tmp_path, "org/x", "a" * 40, **base)
+    _cached(tmp_path, "org/x-bnb-4bit", "b" * 40, ref = revision or "main", quantization_config = BNB)
+    load = dict(cache_dir = str(tmp_path), local_files_only = True, revision = revision)
+    assert _load(monkeypatch, "org/x-bnb-4bit", 1 << 40, load = load)[1] == loads
 
 
 def test_every_rank_loads_the_same_weights(tmp_path, monkeypatch):
