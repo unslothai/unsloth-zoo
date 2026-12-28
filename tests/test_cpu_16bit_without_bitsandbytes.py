@@ -202,6 +202,21 @@ def test_what_a_4bit_load_needs(tmp_path, monkeypatch):
     assert W._nf4_load_bytes(str(tmp_path / "none"), torch.bfloat16, False, None, None, False) is None
 
 
+def test_gpt2_projections_count_as_4bit(tmp_path):
+    import torch
+    import transformers
+    from unsloth_zoo.cpu import without_bitsandbytes as W
+
+    config = transformers.GPT2Config(vocab_size = 128, n_embd = 64, n_layer = 1, n_head = 4, n_positions = 64)
+    config.save_pretrained(tmp_path)
+    with torch.device("meta"):
+        model = transformers.GPT2LMHeadModel(config)
+    projections = [p.numel() for name, p in model.named_parameters() if ".c_" in name and p.dim() == 2]
+    rest = sum(p.numel() for p in model.parameters()) - sum(projections)
+    need = W._nf4_load_bytes(str(tmp_path), torch.float32, False, None, None, False) - W._LOAD_EXTRA
+    assert len(projections) == 4 and need == sum(projections) * 9 // 16 + rest * 4 + 2 * max(projections)
+
+
 def test_experts_that_the_checkpoint_holds_in_4bit_count_as_4bit(tmp_path, monkeypatch):
     import torch
     import transformers

@@ -73,6 +73,7 @@ def _nf4_load_bytes(model_name, dtype, packed_checkpoint, token, revision, trust
     config = kwargs.pop("config", None)
     try:
         from transformers import AutoConfig, AutoModelForCausalLM, PretrainedConfig
+        from transformers.pytorch_utils import Conv1D
         if not isinstance(config, PretrainedConfig):
             config = AutoConfig.from_pretrained(model_name, token = token, revision = revision,
                                                 trust_remote_code = trust_remote_code, **kwargs)
@@ -83,7 +84,7 @@ def _nf4_load_bytes(model_name, dtype, packed_checkpoint, token, revision, trust
         return None
     head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
     packed = {id(module.weight): module.weight.numel() for module in model.modules()
-              if type(module) is torch.nn.Linear and module is not head}
+              if type(module) in (torch.nn.Linear, Conv1D) and module is not head}
     largest = max(packed.values(), default = 0)
     # Experts that transformers keeps in one stack: 4-bit only where the checkpoint holds them so (load_4bit_experts).
     stacks = {id(p): p.numel() for name, p in model.named_parameters() if ".experts." in name and p.dim() == 3}
