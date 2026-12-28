@@ -423,6 +423,33 @@ def test_one_token_with_two_adapters_needs_no_launch_more_than_pefts_order(first
     assert prompt is None or torch.equal(got, prompt)
 
 
+@pytest.mark.parametrize("bias, base_bias", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("scales", [(1.7, 0.6), (0.0, 0.6), (1.7, 0.6, 0.3), (1.7, 0.0, 0.3), (0.0, 0.0, 0.0)])
+def test_one_token_through_a_chain_with_several_adapters_writes_into_no_weight(first, core, scales, bias, base_bias):
+    layers = [_layer(size=0.1, bias=bias, base_bias=base_bias).eval() for _ in range(3)]
+    for layer in layers:
+        _two_adapters(layer)
+        names = ["default", "second", "third"][:len(scales)]
+        for name in names[1:]:
+            layer.lora_A[name] = copy.deepcopy(layer.lora_A["default"])
+            layer.lora_B[name] = copy.deepcopy(layer.lora_B["default"])
+            layer.lora_dropout[name] = nn.Identity()
+            layer.lora_B[name].weight.data = layer.lora_B[name].weight.data.roll(len(name), 0)
+        layer.scaling.update(zip(names, scales))
+        layer.set_adapter(names)
+    back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
+    chain, x = nn.Sequential(layers[0], back[0], layers[1], back[1], layers[2]), _x(2).view(4, 1, K)
+    # The cached weights of `core` are the weights themselves here.
+    kept = [x, *chain.parameters()]
+    before = [t.detach().clone() for t in kept]
+    with torch.no_grad():
+        got = chain(x)
+        assert first == [True] * 3
+        want = copy.deepcopy(chain).float()(x.float())
+    assert all(torch.equal(a, b) for a, b in zip(kept, before))
+    assert (got.float() - want).norm() < 0.02 * want.norm()
+
+
 def test_grpo_with_vllm_rounds_like_vllm(first, monkeypatch):
     utils = types.SimpleNamespace(LORA_FUSED_PASSES=False)
     monkeypatch.setitem(sys.modules, "unsloth.kernels.utils", utils)
