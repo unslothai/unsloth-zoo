@@ -3,6 +3,7 @@
 
 """Shared by CUDA and MLX: import neither torch nor mlx here."""
 
+import mmap
 import sys
 from collections.abc import Mapping
 
@@ -72,6 +73,75 @@ AUDIO_TOKENS = [
 ]
 
 VLM_PLACEHOLDER_TOKENS = IMAGE_TOKENS + AUDIO_TOKENS
+
+
+def text_turns_as_parts(messages, keep = ()):
+    return [
+        {**message, "content": [{"type": "text", "text": message["content"]}]}
+        if isinstance(message, Mapping) and isinstance(message.get("content"), str) and message.get("role") not in keep
+        else message for message in messages
+    ]
+
+
+# Shared memory: forked dataloader workers would each tell it again.
+_images_placed_told = mmap.mmap(-1, 1)
+
+
+def tell_column_images_placed():
+    if _images_placed_told[0]: return
+    _images_placed_told[0] = 1
+    print("Unsloth: Your rows have an `images` column and plain text turns, so the images go in front of the first "
+          "user turn, as in TRL. To place them yourself, use {'type': 'image'} parts.")
+
+
+def as_image_column(images):
+    bare = hasattr(images, "getbands") or isinstance(images, (str, bytes, bytearray, Mapping)) and len(images) > 0
+    return [images] if bare else images
+
+
+def column_image_count(images):
+    """One array of pixels counts 0: the loaders would go through its rows."""
+    if isinstance(images, (list, tuple)):
+        if any(isinstance(image, (list, tuple)) for image in images): return 0
+    elif getattr(images, "ndim", 0) != 4 and not (getattr(images, "ndim", 0) == 1 and images.dtype == object):
+        return 0
+    return sum(image is not None for image in images)
+
+
+def image_places(messages, markers):
+    """None if the texts number their images (<|image_1|>), else the number of places."""
+    places = 0
+    for message in messages:
+        content = message.get("content") if isinstance(message, Mapping) else None
+        for part in content if isinstance(content, (list, tuple)) else (content,):
+            if isinstance(part, Mapping):
+                places += part.get("type") in ("image", "image_url", "input_image")
+                part = part.get("text")
+            if not isinstance(part, str): continue
+            if "<|image_1|>" in part: return None
+            places += max((part.count(marker) for marker in markers), default = 0)
+    return places
+
+
+def place_column_images(messages, count, markers):
+    """TRL's rule for an `images` column: every image goes in front of the first user turn that is a plain string."""
+    if not count or not isinstance(messages, (list, tuple)): return messages
+    target = None
+    for i, message in enumerate(messages):
+        if not isinstance(message, Mapping): return messages
+        content = message.get("content")
+        parts = content if isinstance(content, (list, tuple)) else (content,)
+        for part in parts:
+            if isinstance(part, Mapping):
+                if part.get("type") in ("image", "image_url", "input_image") or part.get("image") is not None:
+                    return messages
+                part = part.get("text")
+            if isinstance(part, str) and any(marker in part for marker in markers): return messages
+        if target is None and message.get("role") == "user" and isinstance(content, str): target = i
+    if target is None: return messages
+    placed = text_turns_as_parts(messages)
+    placed[target]["content"][:0] = [{"type": "image"} for _ in range(count)]
+    return placed
 
 # Token count is fixed for these models, so a 512 pixel limit would only blur.
 _FIXED_BUDGET_MODEL_TYPES = (

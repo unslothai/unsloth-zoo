@@ -1824,6 +1824,9 @@ class FastCPUModel:
             {k: asked.get(id(source[k]), source[k]) if k == "revision" else source[k] for k in source_keys if k in source}
             for source in (own_kwargs, tokenizer_kwargs))
         model._unsloth_tokenizer_base_source = (model_name, base_source)
+        if getattr(model.config, "_commit_hash", None) is None:
+            # transformers >= 5.18 no longer records it; a merged GPTQ / AWQ export reads this commit again.
+            model.config._commit_hash = getattr(revision, "resolved", None)
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)

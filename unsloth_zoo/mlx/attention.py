@@ -62,7 +62,6 @@ def dequantizing_is_smaller(queries, q_keys, q_values, group_size):
 # Shapes mlx fuses (has_fused_kernel and use_fallback, mlx 0.32.5); elsewhere a copy would add cost.
 _FUSED_FULL_HEAD_DIMS = frozenset((64, 72, 80, 96, 128))
 _FUSED_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 256))
-# mlx's sdpa_split serves 33 to 128 stacked query rows at these head dims (the vector kernels hold 32).
 _SPLIT_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 192, 256))
 _SPLIT_MIN_QUERIES = 1024
 # On NAX, half-precision head_dim 256 also fuses from this many queries once batch x heads fills the machine.
@@ -114,20 +113,44 @@ def _full_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
             or (head_dim, value_dim) == (96, 64))
 
 
+@functools.lru_cache(maxsize=4)
+def _mlx_version(version):
+    return tuple(map(int, version.split(".")[:2]))
+
+
+def _early_split_keys(batch, kv_heads):
+    if _mlx_version(mx.__version__) < (0, 34) or not batch or (kv_heads == 1 and not _stock_runs_nax()):
+        return math.inf
+    return max(128, -(-1024 // (batch * kv_heads)))
+
+
 def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask, sinks=None):
     L, S, HKV = queries.shape[-2], q_keys[0].shape[-2], q_keys[0].shape[-3]
     gqa = queries.shape[-3] // HKV
     if L > S:
         return False
-    if L * gqa > 32:
+    split = L * gqa > 32
+    if not split and head_dim == value_dim == 192 and _mlx_version(mx.__version__) >= (0, 34):
+        split = (L * gqa > 8 and (nax._gpu_generation() or 15) < 15
+                 or L > 1 and L * gqa >= 16 and S >= _early_split_keys(queries.shape[0], HKV))
+    if split:
         return (sinks is None and L * gqa <= 128 and head_dim == value_dim and head_dim in _SPLIT_VECTOR_HEAD_DIMS
                 and S >= 128 and not isinstance(mask, mx.array)
                 and (HKV > 1 or _stock_runs_nax() and (_tf32_enabled() or dtype != mx.float32)))
     if head_dim == value_dim == 512:
-        # 0 also lifts the other defaults.
-        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", 1024)
-        return S >= min_keys and (min_keys == 0
-                                  or (L == 1 and gqa == 8 and not isinstance(mask, mx.array)))
+        modern = _mlx_version(mx.__version__) >= (0, 34)
+        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", -1 if modern else 1024)
+        if min_keys == 0:
+            return True
+        half = dtype in (mx.bfloat16, mx.float16)
+        if modern and min_keys < 0:
+            min_keys = 512 if half else 1024
+        if L != 1 or S < min_keys:
+            return False
+        masked = isinstance(mask, mx.array)
+        if not modern or not half:
+            return gqa == 8 and not masked
+        return 4 <= gqa <= 8 or 9 <= gqa <= 20 and (queries.shape[0] * HKV > 1 or masked and S < 1536)
     return ((head_dim == value_dim and head_dim in _FUSED_VECTOR_HEAD_DIMS)
             or (head_dim, value_dim) in ((192, 128), (96, 64)))
 
@@ -676,6 +699,11 @@ def _divisor(head_dim):
     return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
 
 
+@functools.lru_cache(maxsize = 128)
+def _select_dims(nb, length, extra):
+    return mx.array([nb, length, extra], dtype = mx.int32)
+
+
 _SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H < 32; H >= 32 switches to col_reduce_looped
 
 
@@ -692,7 +720,7 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
     threads = _select_threads()
     out, _ = (_select_kernel() if own is None else _select_kernel(True))(
         inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
+                  _select_dims(nb, L, extra), *([] if own is None else [own])],
         template = [("H", H), ("TOPK", topk), ("TG", threads)],
         grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
