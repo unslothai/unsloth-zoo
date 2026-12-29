@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import inspect
+import io
 from types import SimpleNamespace
 
 import numpy as np
@@ -17,7 +18,7 @@ pytest.importorskip("tokenizers")
 from PIL import Image
 
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator
-from unsloth_zoo.vlm_tokens import place_column_images
+from unsloth_zoo.vlm_tokens import as_image_column, column_image_count, place_column_images
 
 IMAGE_ID = 4
 RED, BLUE = Image.new("RGB", (28, 28), "red"), Image.new("RGB", (28, 28), "blue")
@@ -121,6 +122,78 @@ def test_prompt_completion_rows():
     _same(batch, collator([{"images": [RED, BLUE], "prompt": _trl(prompt, [RED, BLUE]), "completion": _trl(completion)}]))
     assert _images_in(batch) == [8]
     assert prompt[1] == _user(Q)
+
+
+PIXELS = np.zeros((28, 30, 3), np.uint8)
+OBJECTS = np.empty(2, dtype = object)
+OBJECTS[0] = RED
+
+
+@pytest.mark.parametrize("images, count", [
+    ([RED], 1), ((RED, BLUE), 2), ([None, RED], 1), ([PIXELS], 1), ([{"path": "a.png"}], 1), (["a.png"], 1),
+    (PIXELS[None], 1), (torch.zeros(2, 3, 28, 30), 2), (OBJECTS, 1), ([], 0), (np.zeros((0,)), 0),
+    # Its pixel rows are no pictures.
+    (PIXELS, 0), (torch.zeros(3, 28, 30), 0), (PIXELS.tolist(), 0), ("", 0), ({}, 0),
+    (RED, 1), ("a.png", 1), (b"data", 1), ({"path": "a.png"}, 1),
+])
+def test_only_a_column_of_pictures_is_counted(images, count):
+    assert column_image_count(as_image_column(images)) == count
+
+
+def _png(image):
+    data = io.BytesIO()
+    image.save(data, "PNG")
+    return data.getvalue()
+
+
+def _row(images, prompt_completion):
+    turns = [_user(Q), _answer(A)]
+    return {"images": images, **({"prompt": turns[:1], "completion": turns[1:]} if prompt_completion else {"messages": turns})}
+
+
+@pytest.mark.parametrize("kind", ["picture", "path", "dict"])
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_one_bare_picture_is_a_column_of_one(tmp_path, kind, prompt_completion):
+    RED.save(tmp_path / "red.png")
+    bare = {"picture": RED, "path": str(tmp_path / "red.png"), "dict": {"bytes": _png(RED), "path": None}}[kind]
+    collator = _collator()
+    batch = collator([_row(bare, prompt_completion)])
+    assert _images_in(batch) == [4]
+    _same(batch, collator([_row([RED], prompt_completion)]))
+
+
+@pytest.mark.parametrize("images", ["no_such.png", ["no_such.png"], [RED, "no_such.png"], {"bytes": b"no picture", "path": None}])
+def test_a_prompt_completion_row_without_a_readable_picture_trains_on_its_text(images):
+    collator = _collator()
+    batch = collator([_row(images, True)])
+    _same(batch, collator([{key: value for key, value in _row(images, True).items() if key != "images"}]))
+
+
+def test_a_bare_picture_without_a_place_in_the_text_changes_nothing(monkeypatch):
+    collator = _collator()
+    row = {"prompt": Q, "completion": A}
+    _same(collator([{**row, "images": RED}]), collator([row]))
+    assert _images_in(collator([{"prompt": "<image>" + Q, "completion": A, "images": RED}])) == [4]
+    assert collator._takes_one_image("<image>" + Q) and not collator._takes_one_image(Q)
+    monkeypatch.setattr(UnslothVisionDataCollator, "_call_processor", lambda *args: 1 / 0)
+    assert not collator._takes_one_image("<image>" + Q)
+
+
+@pytest.mark.parametrize("pixels", [PIXELS, torch.zeros(3, 28, 30)], ids = ["array", "tensor"])
+@pytest.mark.parametrize("prompt", [[_user(Q)], [_user([IMAGE] + _text(Q))], [_user("<image>" + Q)], "<image>" + Q, Q])
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_one_array_is_never_taken_apart(pixels, prompt, prompt_completion):
+    if isinstance(prompt, str):
+        row = {"prompt": prompt, "completion": A}
+    else:
+        row = {"prompt": prompt, "completion": [_answer(A)]} if prompt_completion else {"messages": prompt + [_answer(A)]}
+    with pytest.raises(ValueError, match = "one array of shape"):
+        _collator()([{**row, "images": pixels}])
+
+
+def test_a_stack_of_grey_pictures_with_a_place_for_each_is_not_refused():
+    turns = [_user([IMAGE, IMAGE] + _text(Q)), _answer(_text(A))]
+    assert _collator()._place_column_images({"images": np.zeros((2, 28, 28), np.uint8)}, turns) is turns
 
 
 def test_rows_with_and_without_an_image_share_a_batch():

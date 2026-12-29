@@ -27,7 +27,7 @@ __all__ = [
 # Re-exported here for backwards compatibility.
 from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, place_column_images, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, as_image_column, column_image_count, image_places, place_column_images, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -2457,12 +2457,43 @@ class UnslothVisionDataCollator:
     def _place_column_images(self, example, messages):
         images = example.get("images") if isinstance(example, Mapping) else None
         if images is None or messages is example: return messages
-        count = sum(image is not None for image in images)
-        placed = place_column_images(messages, count, self._image_markers()) if count else messages
+        images, markers = as_image_column(images), self._image_markers()
+        # A stack of N grey pictures for N places is fine.
+        if getattr(images, "ndim", 0) in (2, 3) and image_places(messages, markers) not in (None, len(images)):
+            raise ValueError(
+                f"Unsloth: the `images` column of this row is one array of shape {tuple(images.shape)}, not a list of "
+                "pictures. Put it into a list: `images = [array]`."
+            )
+        count = column_image_count(images)
+        placed = place_column_images(messages, count, markers) if count else messages
         if placed is not messages:
             worker = torch.utils.data.get_worker_info()
             if worker is None or worker.id == 0: tell_column_images_placed()
         return placed
+
+    def _read_prompt_completion_images(self, example, messages):
+        """The row with its pictures read, if its plain text turns are to get them. A row whose pictures cannot be
+        read trains on its text."""
+        images = example.get("images") if isinstance(example, Mapping) else None
+        if images is None: return example
+        images = as_image_column(images)
+        count = column_image_count(images)
+        if not count or place_column_images(messages, count, self._image_markers()) is messages: return example
+        try:
+            images = self._load_column_images(images)
+        except Exception as e:
+            logger.warning(f"Unsloth: could not read the images of a row, so it trains on its text only: {e}")
+            images = None
+        return {**example, "images": images}
+
+    def _takes_one_image(self, text):
+        """Whether the processor finds a place for exactly one picture in the text."""
+        if not any(marker in text for marker in self._image_markers()): return False
+        try:
+            self._call_processor(dict(text = [text], images = [[Image.new("RGB", (64, 64))]], return_tensors = "pt"), True)
+            return True
+        except Exception:
+            return False
 
     def _render_row(self, messages, **kwargs):
         try:
@@ -2619,7 +2650,7 @@ class UnslothVisionDataCollator:
     def _extract_images_videos_for_example(self, example, messages):
         # images=None means no column value: fall back to images embedded in the messages.
         if example.get("images") is not None:
-            image = self._load_column_images(example["images"])
+            image = self._load_column_images(as_image_column(example["images"]))
             video, video_kwarg = _process_videos_only(
                 messages, self.patch_size*2, self._clip_frames(), self._image_processor(),
             )
@@ -3018,7 +3049,9 @@ class UnslothVisionDataCollator:
             is_c_msgs = isinstance(c, list) and (len(c) == 0 or isinstance(c[0], dict))
 
             if is_p_msgs:
-                turns = self._place_column_images(ex, p + c if is_c_msgs else p)
+                turns = p + c if is_c_msgs else p
+                ex = self._read_prompt_completion_images(ex, turns)
+                turns = self._place_column_images(ex, turns)
                 p, c = turns[:len(p)], turns[len(p):] if is_c_msgs else c
                 self._validate_and_normalize_first_message(p)
                 if self.assistant_single_content:
@@ -3027,6 +3060,7 @@ class UnslothVisionDataCollator:
                 p_txt = self._render_chat(p, add_generation_prompt=True, continue_final_message=False, example=ex)
             else:
                 p_txt = str(p)
+                self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
                 self._validate_and_normalize_first_message(c)
@@ -3052,6 +3086,9 @@ class UnslothVisionDataCollator:
                 # A string prompt or completion has no segments; the whole batch takes the text path.
                 prompt_ids = completion_ids = None
 
+            column = as_image_column(ex.get("images"))
+            if column is not ex.get("images") and self._takes_one_image(p_txt):
+                ex = {**ex, "images": column}
             imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
             imgs = self._resize_images_inplace(imgs)
 

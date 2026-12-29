@@ -90,6 +90,36 @@ def tell_column_images_placed():
           "user turn, as in TRL. To place them yourself, use {'type': 'image'} parts.")
 
 
+def as_image_column(images):
+    """One bare picture, path, URL or {"bytes": ...} dict becomes a list of one; everything else stays as it is."""
+    bare = hasattr(images, "getbands") or isinstance(images, (str, bytes, bytearray, Mapping)) and len(images) > 0
+    return [images] if bare else images
+
+
+def column_image_count(images):
+    """The pictures of an `images` column. One array of pixels counts 0: the loaders would go through its rows."""
+    if isinstance(images, (list, tuple)):
+        if any(isinstance(image, (list, tuple)) for image in images): return 0
+    elif getattr(images, "ndim", 0) != 4 and not (getattr(images, "ndim", 0) == 1 and images.dtype == object):
+        return 0
+    return sum(image is not None for image in images)
+
+
+def image_places(messages, markers):
+    """Image parts and markers in the texts; None where the markers are numbered."""
+    places = 0
+    for message in messages:
+        content = message.get("content") if isinstance(message, Mapping) else None
+        for part in content if isinstance(content, (list, tuple)) else (content,):
+            if isinstance(part, Mapping):
+                places += part.get("type") in ("image", "image_url", "input_image")
+                part = part.get("text")
+            if not isinstance(part, str): continue
+            if "<|image_1|>" in part: return None
+            places += max((part.count(marker) for marker in markers), default = 0)
+    return places
+
+
 def place_column_images(messages, count, markers):
     """TRL's rule for an `images` column: every image goes in front of the first user turn that is a plain string.
 

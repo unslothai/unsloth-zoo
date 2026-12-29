@@ -660,6 +660,61 @@ def test_vlm_rows_keep_the_images_of_their_column(prompt, as_messages):
     assert processor.images_seen[0] == [red]
 
 
+def test_vlm_column_count_takes_one_bare_picture_and_nothing_unreadable():
+    from unsloth_zoo.mlx.utils import _vlm_column_count
+
+    red, pixels = Image.new("RGB", (8, 8), "red"), np.zeros((8, 8, 3), np.uint8)
+    for images in ([red], (red,), [None, red], red, pixels, pixels[None], "a.png", {"path": "a.png"}):
+        assert _vlm_column_count(images) == 1, images
+    for images in ([], "", {}, np.zeros((0,)), np.stack([pixels, pixels]), np.empty(2, dtype = object)):
+        assert _vlm_column_count(images) == 0, images
+
+
+_COLUMN_PROMPTS = {
+    "plain turns": [{"role": "user", "content": "Q"}],
+    "image part": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]}],
+    "plain prompt": "<image>Q",
+}
+
+
+def _pictures_of(prompt, images):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    processor = _ConversationalPromptCompletionProcessor()
+    completion = "A" if isinstance(prompt, str) else [{"role": "assistant", "content": "A"}]
+    _collate_vlm_batch([{"prompt": prompt, "completion": completion, "images": images}], processor, max_seq_length = 64, image_size = 16)
+    return [image for seen in processor.images_seen for image in (seen or ())]
+
+
+@pytest.mark.parametrize("kind", ["picture", "path", "dict"])
+@pytest.mark.parametrize("prompt", _COLUMN_PROMPTS.values(), ids = _COLUMN_PROMPTS)
+def test_vlm_prompt_completion_trains_on_one_bare_picture(tmp_path, prompt, kind):
+    red, path = Image.new("RGB", (8, 8), "red"), tmp_path / "red.png"
+    red.save(path)
+    images = {"picture": red, "path": str(path), "dict": {"bytes": path.read_bytes(), "path": None}}[kind]
+    assert _pictures_of(prompt, images) == [red]
+
+
+@pytest.mark.parametrize("images", ["no_such.png", ["no_such.png"], np.zeros((2, 8, 8, 3), np.uint8)], ids = ["path", "list", "stack"])
+@pytest.mark.parametrize("prompt", _COLUMN_PROMPTS.values(), ids = _COLUMN_PROMPTS)
+def test_vlm_prompt_completion_warns_about_pictures_it_cannot_use(prompt, images):
+    with pytest.warns(UserWarning, match = "trains on its text only"):
+        assert not _pictures_of(prompt, images)
+
+
+def test_vlm_prompt_completion_warns_when_the_text_has_no_place():
+    red = Image.new("RGB", (8, 8), "red")
+    with pytest.warns(UserWarning, match = "1 readable pictures for 0 places"):
+        assert not _pictures_of("Q", [red])
+    with pytest.warns(UserWarning, match = "2 readable pictures for 1 places"):
+        assert not _pictures_of("<image>Q", [red, red])
+
+
+@pytest.mark.parametrize("images", ["", [], np.zeros((0,))], ids = ["path", "list", "array"])
+def test_vlm_prompt_completion_with_an_empty_column(images):
+    assert not _pictures_of(_COLUMN_PROMPTS["plain turns"], images)
+
+
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
