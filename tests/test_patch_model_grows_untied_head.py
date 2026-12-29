@@ -269,8 +269,7 @@ def _set_table(model, table, two_parameters = False):
 
 
 def _mapped(table):
-    # A fixed size, as safetensors gives them on the CPU.
-    mapped = torch.frombuffer(bytearray(table.numpy().tobytes()), dtype = table.dtype).view_as(table)
+    mapped =torch.frombuffer(bytearray(table.numpy().tobytes()), dtype = table.dtype).view_as(table)
     assert not mapped.untyped_storage().resizable()
     return mapped
 
@@ -310,7 +309,6 @@ def test_growing_does_not_write_into_the_tensor_behind_the_table():
 
 
 def test_a_remote_vision_config_keeps_its_language_vocabulary_in_step():
-    # Remote code names the section language_config or llm_config, which get_text_config() does not find.
     model = _llama(tied = True)
     model.config.language_config = transformers.LlamaConfig(**SIZES)
     _patch(model, GROWN)

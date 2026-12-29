@@ -774,11 +774,9 @@ pass
 
 
 def _grow_embedding_in_place(weight, n_rows):
-    """Keeps the parameter, so a tied head follows. New rows get the mean, as above: `resize_` leaves them uninitialized."""
     # All Unsloth Zoo code licensed under LGPLv3
     rows, plain = weight.shape[0], type(weight.data) is torch.Tensor
     mean = weight.detach().mean(0, dtype = torch.float32).to(weight.dtype) if plain and weight.is_floating_point() else 0
-    # Not the storage's owner: a view of the checkpoint file, or other tensors lie behind the table.
     if plain and not (weight.untyped_storage().resizable() and weight.is_contiguous()
                       and weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()):
         weight.data = torch.cat((weight.data, weight.new_empty(n_rows - rows, weight.shape[1])))
@@ -1116,7 +1114,6 @@ def patch_model_and_tokenizer(
         else:
             _grow_embedding_in_place(old_input_embedding, len(tokenizer))
             if is_tied:
-                # Some losses and a later reload read these.
                 from .saving_utils import _text_configs
                 for config in _text_configs(model.config):
                     if getattr(config, "vocab_size", None) is not None: config.vocab_size = len(tokenizer)

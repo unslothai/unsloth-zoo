@@ -62,7 +62,6 @@ def test_offloaded_ends_grow_with_the_tokenizer(names, tied, disk, tmp_path):
     for name in names: assert model.get_submodule(name).weight.device.type == "meta"
     with torch.no_grad():
         for _ in range(2): assert torch.equal(model(IDS).logits[..., :64], expected)
-        # The new rows are the mean of the old ones.
         logits = model(torch.tensor([[1, 2, 68]])).logits
         assert torch.allclose(logits[..., 64:], logits[..., :64].mean(-1, keepdim = True), atol = 1e-5)
 
