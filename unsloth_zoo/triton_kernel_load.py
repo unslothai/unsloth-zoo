@@ -51,6 +51,8 @@ def _loads_again(init_handles):
 
 
 def install_kernel_load_retry():
+    if not torch.backends.cuda.is_built():  # also true for ROCm
+        return False
     try:
         from triton.compiler.compiler import CompiledKernel
     except Exception:

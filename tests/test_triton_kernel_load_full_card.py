@@ -93,6 +93,14 @@ def test_other_errors_are_raised_at_once(card, what):
 def test_install_wraps_once(monkeypatch):
     original = triton_compiler.CompiledKernel._init_handles
     monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", original)
+    monkeypatch.setattr(torch.backends.cuda, "is_built", lambda: True)
     assert mod.install_kernel_load_retry()
     installed = triton_compiler.CompiledKernel._init_handles
     assert mod.install_kernel_load_retry() and triton_compiler.CompiledKernel._init_handles is installed
+
+
+def test_an_intel_card_keeps_tritons_own_load(monkeypatch):
+    plain = getattr(triton_compiler.CompiledKernel._init_handles, "__wrapped__", triton_compiler.CompiledKernel._init_handles)
+    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", plain)
+    monkeypatch.setattr(torch.backends.cuda, "is_built", lambda: False)
+    assert not mod.install_kernel_load_retry() and triton_compiler.CompiledKernel._init_handles is plain
