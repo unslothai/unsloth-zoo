@@ -201,10 +201,8 @@ def _expert_parallel_requested(model) -> bool:
 _TRANSFORMERS_GROUPED_MM = None
 # transformers 5.3+ run grouped_mm anywhere via their own fallback; 5.2 needs torch._grouped_mm itself.
 _TRANSFORMERS_GROUPED_MM_HAS_FALLBACK = False
-# transformers 5.0 to 5.26: generate() swaps grouped_mm for batched_mm while decoding; the depth counter follows it.
 _TRANSFORMERS_BATCHED_MM = None
 _DECODING_DEPTH = 0
-# transformers 5.27+ dropped that hook and choose on every call instead (get_best_experts_implementation).
 _TRANSFORMERS_CHOOSER = None
 _TRANSFORMERS_CAN_USE_GROUPED_MM = None
 
@@ -347,7 +345,6 @@ def _triton_serves_grouped_mm(module, hidden_states, top_k_index) -> bool:
     weight = _grouped_mm_weight(module)
     if weight is None:
         return False
-    # grouped_mm multiplies one row per token and routed expert, and the kernel's limits count those rows.
     rows = hidden_states[:1].expand(hidden_states.shape[0] * top_k_index.shape[-1], -1)
     return moe_utils._triton_grouped_mm_wanted(rows, weight)
 
@@ -392,8 +389,6 @@ def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
 
 
 def _transformers_loop_wastes_backward(module, hidden_states, top_k_index) -> bool:
-    """Cards without grouped_mm (T4): the backward of transformers' per-expert loop fills a gradient for the whole
-    stack even when it is frozen. Ours skips it."""
     if _TRANSFORMERS_CAN_USE_GROUPED_MM is None or not torch.is_grad_enabled() \
             or not _on_a_card_with_slow_grouped_mm(module):
         return False

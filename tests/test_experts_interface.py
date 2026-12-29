@@ -535,7 +535,6 @@ def test_stacks_our_triton_kernel_serves_stay_on_grouped_mm(monkeypatch, transpo
         served[0] = False
         unsloth_experts_forward(m, h, i, w)
     assert calls == ["grouped_mm", "batched_mm"]
-    # What grouped_mm multiplies: a row per token and routed expert, by (experts, input, output).
     assert asked == [((6, 4), (2, 4, 8))] * 2
 
 
@@ -625,7 +624,6 @@ def test_no_experts_class_of_this_transformers_trains_on_its_loop(monkeypatch, f
 
 @pytest.mark.parametrize("same_jitter", [True, False])
 def test_the_checkpoint_replay_on_our_backend_keeps_the_first_pass_routing(monkeypatch, same_jitter):
-    """Router jitter in train mode and the aux loss: same loss and gradients as on transformers' route."""
     transformers = pytest.importorskip("transformers")
     import unsloth_zoo.gradient_checkpointing as gc
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
@@ -740,7 +738,6 @@ def _tiny_moe():
 
 
 def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
-    """Runs the real generate(): red when transformers moves its grouped_mm / batched_mm decision again."""
     import transformers.integrations.moe as transformers_moe
     from transformers.generation.utils import GenerationMixin
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
@@ -751,7 +748,6 @@ def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     model = _tiny_moe()
     if "_optimize_model_for_decode" in GenerationMixin.__dict__:
-        # The hook leaves CPU models alone, so pretend: only its own check reads the device.
         hook = GenerationMixin.__dict__["_optimize_model_for_decode"]
         assert getattr(hook, "_unsloth_patched", False)
         fake = types.SimpleNamespace(
@@ -763,7 +759,6 @@ def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
             assert MEI._DECODING_DEPTH == 1
         monkeypatch.setattr(MEI, "_DECODING_DEPTH", 1)
     else:
-        # A CPU with a GPU's memory bandwidth, so that the real choice runs on small experts.
         strategies = getattr(transformers_moe, "_DEVICE_STRATEGIES", None)
         assert strategies is not None, "transformers has neither the decode hook nor a per-call choice we know"
         monkeypatch.setitem(strategies, "cpu", lambda device: (3e11, False))
