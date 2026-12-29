@@ -9949,7 +9949,7 @@ class MLXCPOTrainer(MLXTrainer):
 def _chatml_rows(dataset, tokenizer, max_length=None):
     """Keep the completion and the most recent prompt tokens, with all masks aligned."""
     from .distill import chatml_row
-    from .utils import _vlm_row_template_options
+    from .utils import _apply_mlx_text_label_masks, _vlm_row_template_options
 
     def encode(row):
         if not isinstance(row, collections.abc.Mapping):
@@ -9971,18 +9971,15 @@ def _chatml_rows(dataset, tokenizer, max_length=None):
                   for k in fields if row.get(k) is not None}
         ids = tokens["input_ids"]
         mask = tokens.pop("completion_mask", None)
-        if tokens.get("labels", [])[:1] != [-100]:
-            if mask is not None:
-                cut = mask.index(1) if 1 in mask else len(ids)
-            elif prompt is not None or messages is not None:
-                if prompt is None:
-                    prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False,
-                                                           **_vlm_row_template_options(row, messages))
-                cut = min(len(tokenizer.encode(prompt, add_special_tokens=False)), len(ids))
-            else:
-                cut = None
-            if cut is not None:
-                tokens["labels"] = [-100] * cut + ids[cut:]
+        labelled = tokens.get("labels", [])[:1] == [-100]
+        if mask is not None:
+            tokens["labels"] = _apply_mlx_text_label_masks(tokens["labels"] if labelled else ids, completion_mask=mask)
+        elif not labelled and (prompt is not None or messages is not None):
+            if prompt is None:
+                prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False,
+                                                       **_vlm_row_template_options(row, messages))
+            cut = min(len(tokenizer.encode(prompt, add_special_tokens=False)), len(ids))
+            tokens["labels"] = [-100] * cut + ids[cut:]
         if max_length is not None and len(ids) > max_length:
             labels = tokens.get("labels", [])
             if labels[:1] == [-100] and -100 not in labels[-max_length:]:

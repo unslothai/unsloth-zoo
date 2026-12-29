@@ -6234,13 +6234,17 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_gene
         if assistant_mask is not None else None
     )
     if after_generation_prompt and labels is not None and messages[-1].get("role") == "assistant":
-        prompt_ids = _apply_mlx_chat_template_ids(
-            tokenizer, messages[:-1], state, tokenize=True,
-            tools=_mlx_row_tools(item), **{**template_kwargs, "add_generation_prompt": True},
-        )
-        # The prompt's last token may merge with the answer's first text, and is then masked, as in TRL.
-        if input_ids[:max(len(prompt_ids) - 1, 0)] == prompt_ids[:-1]:
-            labels = [-100] * len(prompt_ids) + list(labels[len(prompt_ids):])
+        from .distill import chatml_row, supports_byte_offsets
+
+        options = _vlm_row_template_options(item, messages)
+        if supports_byte_offsets(tokenizer):
+            _, cut = chatml_row(tokenizer, messages, template_kwargs=options)
+        else:
+            prompt_ids = _apply_mlx_chat_template_ids(
+                tokenizer, messages[:-1], state, tokenize=True, add_generation_prompt=True, **options,
+            )
+            cut = len(prompt_ids) if input_ids[:max(len(prompt_ids) - 1, 0)] == prompt_ids[:-1] else 0
+        labels[:cut] = [-100] * min(cut, len(labels))
     return input_ids, labels
 
 

@@ -364,6 +364,8 @@ def test_gkd_caps_aligned_tokens_after_unpadding():
         assert list(_chatml_rows(data, None, 2)) == [{k: v[-2:] for k, v in row.items()}]
     padded = {"input_ids": [1, 2, 3, 4, 0], "attention_mask": [1, 1, 1, 1, 0], "completion_mask": [0, 0, 0, 1, 0]}
     assert _chatml_rows([padded], None, 2) == [{"input_ids": [3, 4], "labels": [-100, 4]}]
+    partial = {**padded, "labels": [-100, 2, 3, 4, -100]}
+    assert _chatml_rows([partial], None)[0]["labels"] == [-100, -100, -100, 4]
     with pytest.raises(ValueError, match="no prompt tokens"):
         _chatml_rows([padded], None, 1)
 
@@ -422,12 +424,17 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)
     backend.decoder = decoders.ByteLevel()
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
-    tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+    tokenizer.chat_template = "{{ messages[0].content }}{% if messages|length > 1 %}{% generation %}{{ messages[1].content }}{% endgeneration %}{% endif %}"
     turn = [{"role": "user", "content": "ab"}, {"role": "assistant", "content": "cd"}]
     tokenizer("abcd", truncation=True, max_length=1)  # which the backend remembers
     assert list(_chatml_rows(iter([{"messages": turn}]), tokenizer)) == [{"input_ids": [0, 4, 3], "labels": [-100, -100, 3]}]
     assert _chatml_rows([{"messages": turn, "original_prompt_text": "a"}], tokenizer)[0]["labels"] == [-100, 4, 3]  # TRL's prompt
     assert _chatml_rows([{"messages": turn}], tokenizer, 2) == [{"input_ids": [4, 3], "labels": [-100, 3]}]
+    from unsloth_zoo.mlx.utils import _tokenize_mlx_assistant_messages_row
+
+    assert _tokenize_mlx_assistant_messages_row(tokenizer, {"messages": turn}, after_generation_prompt=True) == (
+        [0, 4, 3], [-100, -100, 3]
+    )
     shouted = MLXGKDConfig(output_dir="/tmp/gkd", chat_template="{% for m in messages %}{{ m['content'] }}a{% endfor %}")
     staged = MLXGKDTrainer(__import__("mlx.nn").nn.Module(), tokenizer, [{"messages": turn}], args=shouted, teacher_model=object()).train_dataset
     assert list(staged) == [{"input_ids": [5, 0, 2, 3, 0], "labels": [-100, -100, 2, 3, 0]}]  # the config's template
