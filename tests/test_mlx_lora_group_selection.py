@@ -891,7 +891,6 @@ def _vlm_with_layers():
      ["language_model.model.layers.0.self_attn.q_proj", "language_model.model.layers.1.self_attn.q_proj"]),
     (["self_attn.q_proj", "mlp.fc1"], {"finetune_language_layers": False, "finetune_attention_modules": False},
      ["vision_tower.encoder.layers.0.mlp.fc1", "vision_tower.encoder.layers.1.mlp.fc1"]),
-    # A string with pattern characters is a regular expression over the whole path, as in PEFT.
     (r".*layers\.1\..*(q_proj|fc1)", {},
      ["language_model.model.layers.1.self_attn.q_proj", "vision_tower.encoder.layers.1.mlp.fc1",
       "vision_tower.encoder.layers.1.self_attn.q_proj"]),

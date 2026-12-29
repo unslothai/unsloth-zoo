@@ -5797,7 +5797,7 @@ def _dotted_targets(target_modules):
 
 
 def _expand_target_regex(model, target_modules):
-    """As in PEFT, a string with pattern characters selects the layers whose whole path it matches."""
+    """As in PEFT, a string with pattern characters selects the modules whose whole path it matches."""
     if not isinstance(target_modules, str) or re.fullmatch(r"[\w.-]+", target_modules):
         return target_modules
     from .utils import describe_output_head
@@ -5805,7 +5805,6 @@ def _expand_target_regex(model, target_modules):
     pattern, specs = re.compile(target_modules), _mlx_lora_type_specs()
 
     def matches(path):
-        # The path in MLX, and as checkpoints spell it.
         spellings = [path, path.replace("language_model.model.", "model.language_model.", 1), path.removeprefix("language_model.")]
         tower = _tower_path(path)
         if tower.startswith("vision_tower."):
@@ -5820,17 +5819,16 @@ def _expand_target_regex(model, target_modules):
 
 
 def _decoder_path(path):
-    """Checkpoints and MLX nest the decoder differently: model.language_model.layers.0, language_model.model.layers.0."""
+    # model.language_model.layers.0 in checkpoints, language_model.model.layers.0 in MLX.
     return ".".join(part for part in str(path).split(".") if part not in ("model", "language_model"))
 
 
 def _tower_path(path):
-    """model.visual.blocks.0 and model.vision_tower.vision_model.encoder.layers.0 in checkpoints, vision_tower.blocks.0 in MLX."""
+    # model.visual.blocks.0 or model.vision_tower.vision_model.encoder.layers.0 in checkpoints, vision_tower.blocks.0 in MLX.
     return re.sub(r"^(?:(?:model|thinker)\.)*(?:visual|vision_tower|vision_model)\.(?:vision_model\.)?", "vision_tower.", str(path))
 
 
 def _lora_name_matches_target(name, target_modules, root_path="", decoder=False):
-    """`name` is relative to the module at `root_path`. As in PEFT, a dotted target is a module's path or its dotted end."""
     if target_modules is None:
         return True
     if not name:
