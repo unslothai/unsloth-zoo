@@ -9581,6 +9581,7 @@ class MLXGRPOTrainer(MLXTrainer):
         return float(args.beta) != 0.0
 
     def _grpo_distillation_teacher(self, args, teacher_model):
+        """Validate the on-policy distillation options; returns the separate teacher, None for the adapter-off base."""
         if not grpo_distillation_coef(args):
             if teacher_model is not None:
                 raise ValueError("Unsloth: GRPOTrainer got a teacher_model but unsloth_distillation_coef is 0.")
@@ -9611,6 +9612,7 @@ class MLXGRPOTrainer(MLXTrainer):
         return teacher_model
 
     def _grpo_teacher_scorer(self, model):
+        """The teacher's log-prob scorer, or None when distillation is off."""
         if not grpo_distillation_coef(self.args):
             return None
         if self._grpo_teacher_model is not None:
@@ -9623,6 +9625,7 @@ class MLXGRPOTrainer(MLXTrainer):
         return grpo_distillation_teacher(teacher_policy=policy)
 
     def _grpo_distillation(self, plan, teacher):
+        """(coef, teacher scorer, terminal ids) for plan.bind, or None when distillation is off."""
         if teacher is None:
             return None
         terminal = self._grpo_terminal_ids
