@@ -797,6 +797,9 @@ def calculate_rewards(
             )
         rewards[:, index] = [np.nan if value is None else value for value in output]
 
+    async def score(index):
+        store(index, await reward_funcs[index](**calls[index]))
+
     pending = []
     for index, func in enumerate(reward_funcs):
         if _is_async_callable(func):
@@ -804,8 +807,7 @@ def calculate_rewards(
         else:  # stored before the next call, which may reuse what this one returned
             store(index, func(**calls[index]))
     if pending:
-        for index, output in zip(pending, _run_reward_coroutines([reward_funcs[i](**calls[i]) for i in pending])):
-            store(index, output)
+        _run_reward_coroutines([score(index) for index in pending])
     for row in np.flatnonzero(np.isnan(rewards).all(axis=1)):
         details = {key: values[row] for key, values in kwargs.items() if key != "trainer_state"}
         warnings.warn(

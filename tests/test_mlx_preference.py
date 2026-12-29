@@ -5006,6 +5006,23 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     funcs[1](prompts=[chat[:1]], completions=[chat[1:]])
 
 
+def test_grpo_async_rewards_can_reuse_a_buffer():
+    from functools import partial
+    from unsloth_zoo.mlx.grpo import calculate_rewards
+
+    buffer = [None, None]
+
+    async def score(value, **kwargs):
+        buffer[:] = [value, -value]
+        return buffer
+
+    rewards = calculate_rewards(
+        [partial(score, 1.0), partial(score, 2.0)], [{"prompt": "q"}] * 2,
+        prompts=["q", "q"], completions=["a", "b"], completion_ids=[[1], [2]], trainer_state=None,
+    )
+    assert rewards.tolist() == [[1.0, 2.0], [-1.0, -2.0]]
+
+
 def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     import asyncio
     import functools
