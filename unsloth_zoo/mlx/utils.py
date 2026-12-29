@@ -2755,7 +2755,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, column_image_count, image_places, place_column_images, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, PictureRows, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -5420,6 +5420,33 @@ def _place_vlm_column_images(processor, item, messages):
     placed = place_column_images(messages, count, _vlm_image_markers(processor)) if count else messages
     if placed is not messages: tell_column_images_placed()
     return placed
+
+
+def _vlm_row_trains_on_a_picture(item, messages, processor, reject_mlx_valued=False):
+    from PIL import Image
+
+    row, key = short_row(item, messages, _vlm_image_markers(processor), Image.new("RGB", (64, 64)))
+    trial = partial(_collate_vlm_batch, [row], processor, None, None, reject_mlx_valued=reject_mlx_valued)
+    return _known_vlm_picture_rows(processor).takes(key, trial, _tell_vlm_image_column)
+
+
+def _known_vlm_picture_rows(processor):
+    known = getattr(processor, "_unsloth_picture_rows", None)
+    if not isinstance(known, PictureRows): processor._unsloth_picture_rows = known = PictureRows()
+    return known
+
+
+def _tell_vlm_image_column(message):
+    warnings.warn(f"Unsloth MLX: {message}", stacklevel=2)
+
+
+def _read_vlm_image_column(item, messages, processor, reject_mlx_valued=False):
+    if not isinstance(item, dict) or item.get("image") is None: return item
+    if _vlm_vision_part_state(messages)[0]: return item  # _extract_vlm_media fills image parts from this column
+    images = single_image_column(item, messages, partial(_vlm_image_markers, processor))
+    if images is None or not _vlm_row_trains_on_a_picture(item, messages, processor, reject_mlx_valued): return item
+    images = _known_vlm_picture_rows(processor).read(images, partial(_resize_vlm_images, image_size=None), _tell_vlm_image_column)
+    return item if images is None else {**item, "images": images}
 
 
 def _read_vlm_prompt_completion_images(item, processor):
@@ -9899,6 +9926,10 @@ def _collate_vlm_prompt_completion_batch(
     all_video_kwargs = []
 
     for item in items:
+        if item.get("image") is not None:
+            turns, completion = item.get("prompt", ""), item.get("completion", "")
+            turns = turns + (completion if isinstance(completion, list) else []) if isinstance(turns, list) else [{"content": str(turns)}]
+            item = _read_vlm_image_column(item, turns, processor, reject_mlx_valued)
         item = _read_vlm_prompt_completion_images(item, processor)
         prompt, completion = _vlm_prompt_completion(item, processor)
         prompt_messages = prompt if isinstance(prompt, list) else None
@@ -10161,6 +10192,19 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
         _validate_mlx_training_row(processor, item)
         formatted_items.append(item)
 
+    collate = partial(
+        _collate_formatted_vlm_rows, processor=processor, max_seq_length=max_seq_length, image_size=image_size,
+        reject_mlx_valued=reject_mlx_valued, ignore_token_ids=ignore_token_ids,
+        completion_only_loss=completion_only_loss, return_prompt_completion=return_prompt_completion,
+        image_context_limit=image_context_limit,
+    )
+    return collate_image_column_rows(
+        collate, formatted_items, partial(_known_vlm_picture_rows, processor), _tell_vlm_image_column,
+    )
+
+
+def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, image_size, reject_mlx_valued,
+                                ignore_token_ids, completion_only_loss, return_prompt_completion, image_context_limit):
     if (
         formatted_items
         and isinstance(formatted_items[0], dict)
@@ -10185,7 +10229,9 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
 
     for item in formatted_items:
         raw = _select_vlm_messages_or_raw(item)
-        if raw is not item: raw = _place_vlm_column_images(processor, item, raw)
+        if raw is not item:
+            read = _read_vlm_image_column(item, raw, processor, reject_mlx_valued)
+            raw, item = _place_vlm_column_images(processor, read, raw), read
         if raw is item:
             text = render_mlx_chat_example(processor, item, is_vlm=True)
             # A bare message list still carries media parts.
