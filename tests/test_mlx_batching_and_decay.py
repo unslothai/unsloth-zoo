@@ -1475,6 +1475,51 @@ def test_vlm_plan_resamples_a_visit_dependent_dataset_per_occurrence():
     assert [int(plan[i]["input_ids"][0, 0].item()) for i in range(len(plan))] == heads
 
 
+def test_vlm_plan_keeps_one_copy_of_a_picture_that_reads_the_same_every_epoch():
+    _skip_if_mlx_core_was_replaced()
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
+
+    class _DecodingDataset:
+        """Like a datasets.Dataset: a new picture object per read; row 1 is a random crop."""
+
+        def __init__(self):
+            self.reads = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, index):
+            self.reads += 1
+            tone = self.reads if index == 1 else index
+            return {"text": str(index), "meta": [{"image": Image.new("RGB", (8, 8), (tone, 0, 0))}],
+                    "array": np.full((2, 2), index)}
+
+    dataset = _DecodingDataset()
+    plan = _create_vlm_batch_plan(
+        dataset=dataset,
+        processor=_ContentProcessor(),
+        config={"image_size": 16, "image_token_id": 200},
+        batch_size=1,
+        max_seq_length=8,
+        num_batches=9,
+        dataset_order="sequential",
+    )
+    assert dataset.reads == len(plan.rows) == 9
+    for index, copies in ((0, 1), (1, 3), (2, 1)):
+        assert len({id(row.item["meta"][0]["image"]) for row in plan.rows[index::3]}) == copies
+    assert [row.item["meta"][0]["image"].getpixel((0, 0))[0] for row in plan.rows] == [0, 2, 2, 0, 5, 2, 0, 8, 2]
+
+    from unsloth_zoo.mlx.utils import _same_vlm_value
+
+    turned = Image.new("RGB", (8, 8))
+    turned.info["exif"] = b"turned"
+    for a, b in ((turned, Image.new("RGB", (8, 8))), (Image.new("L", (8, 8)), Image.new("P", (8, 8))),
+                 (1, True), (np.zeros(2), np.zeros(2, np.float32)), ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+                 (object(), object()), ([1], [1, 2]), ("a", "b")):
+        assert not _same_vlm_value(a, b)
+
+
 def test_vlm_plan_pins_each_visit_against_a_nested_in_place_formatting_func():
     """Pinning must reference row payloads, not copy them."""
     _skip_if_mlx_core_was_replaced()
