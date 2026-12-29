@@ -18,7 +18,6 @@ FULL = RuntimeError("Triton Error [CUDA]: out of memory")
 
 @pytest.fixture
 def card(monkeypatch):
-    """A driver whose load_binary raises what is in `errors` first, and Triton's own CompiledKernel."""
     state = types.SimpleNamespace(errors = [], loads = 0, freed = 0, launched = [], capturing = False)
 
     def load_binary(name, kernel, shared, device):
@@ -59,7 +58,7 @@ def _launch(card):
 
 def test_a_full_card_gives_back_the_cache_and_loads_again(card):
     card.errors = [FULL]
-    for _ in range(4):  # a chain of layers: all of them run the kernel, one load for all
+    for _ in range(4):
         _launch(card)
     assert card.launched == ["function"] * 4 and (card.loads, card.freed) == (2, 1)
 

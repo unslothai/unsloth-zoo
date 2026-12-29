@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""One answer to "did the GPU run out of memory": PyTorch and the driver raise different errors for it."""
-
 import re
 import sys
 
@@ -38,9 +36,6 @@ _FULL_CARD = re.compile(
 
 
 def is_out_of_memory(error):
-    """PyTorch's allocator raises OutOfMemoryError. The driver (a kernel load, a stream, a graph) raises
-    torch.AcceleratorError "CUDA error: out of memory", a plain RuntimeError before torch 2.8, and a library
-    such as cuBLAS "CUBLAS_STATUS_ALLOC_FAILED". Other errors, such as an illegal address, are no reason to try again."""
     if isinstance(error, _OUT_OF_MEMORY):
         return True
     if not isinstance(error, RuntimeError) or torch.compiler.is_dynamo_compiling():

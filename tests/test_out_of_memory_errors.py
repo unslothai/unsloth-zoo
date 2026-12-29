@@ -75,7 +75,7 @@ def test_the_running_exception_decides():
     full, other = driver_error("out of memory"), RuntimeError("shape mismatch")
     assert out_of_memory_errors() == (torch.cuda.OutOfMemoryError,)
 
-    try:  # nested: the inner error decides inside, the outer one again after it
+    try:
         raise full
     except out_of_memory_errors():
         assert _which(other) == "other"
@@ -90,7 +90,7 @@ def test_the_running_exception_decides():
     except RuntimeError:
         assert _which(full) == "full" and _which(other) == "other"
 
-    for error, cause in ((other, full), (full, other)):  # chained: only the raised one counts
+    for error, cause in ((other, full), (full, other)):
         try:
             try:
                 raise cause
@@ -101,7 +101,7 @@ def test_the_running_exception_decides():
         except RuntimeError:
             assert error is other
 
-    with pytest.raises(type(full)) as raised:  # raised again
+    with pytest.raises(type(full)) as raised:
         try:
             raise full
         except out_of_memory_errors():

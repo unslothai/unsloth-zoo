@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A kernel that does not fit on a full card is loaded again once PyTorch has given back its cache."""
-
 import functools
 
 import torch

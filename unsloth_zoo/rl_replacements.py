@@ -5459,7 +5459,7 @@ def grpo_accumulated_loss(
                         _pg_trusted = True
                         _pg_skip_pack = True
             except Exception as _pg_err:
-                from unsloth_zoo.out_of_memory import is_out_of_memory  # body-local, as above
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 _pg_layout = None
                 _pg_trusted = False
                 _pg_skip_pack = False
@@ -5502,7 +5502,7 @@ def grpo_accumulated_loss(
                     if UNSLOTH_ENABLE_LOGGING:
                         print(f"[Unsloth] GRPO PrefixGrouper (grad) first-use kernels compiled early (T={_pg_warm_T})", flush = True)
             except Exception as _pg_err:
-                from unsloth_zoo.out_of_memory import is_out_of_memory  # body-local, as above
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 unwrapped_model._unsloth_prefix_grouper_warmed = True
                 # A compile failure already turned PG off in its kernel module.
                 if is_out_of_memory(_pg_err):
@@ -5839,7 +5839,7 @@ def grpo_accumulated_loss(
                             if UNSLOTH_ENABLE_LOGGING:
                                 print(f"[Unsloth] GRPO seq-packing (grad) fell back at T={_pack_T} (diff={_pack_diff:.3f})", flush = True)
             except Exception as _pack_err:
-                from unsloth_zoo.out_of_memory import is_out_of_memory  # body-local, as above
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 # Drop every finished bin's graph too, before the padded loop runs.
                 _pack_hidden = _pack_h = None
                 _pack_sel = _pack_ent = None
@@ -5997,7 +5997,7 @@ def grpo_accumulated_loss(
                         _pg_second = None
                     _pg_use = True
             except Exception as _pg_err2:
-                from unsloth_zoo.out_of_memory import is_out_of_memory  # body-local, as above
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 _pg_use = False
                 _pg_result = _pg_entropies = None
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"

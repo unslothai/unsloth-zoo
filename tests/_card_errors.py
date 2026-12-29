@@ -1,14 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""What a full card raises, and what a broken one raises."""
-
 import pytest
 import torch
 
 
 def driver_error(what):
-    """The driver's error: torch.AcceleratorError, a RuntimeError before torch 2.8."""
     message = f"CUDA error: {what}"
     try:
         return getattr(torch, "AcceleratorError", RuntimeError)(message)
