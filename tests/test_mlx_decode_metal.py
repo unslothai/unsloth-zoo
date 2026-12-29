@@ -1636,13 +1636,37 @@ def _dilated_conv(dtype = mx.bfloat16, channels = 320, dilation = 3, bias = Fals
 def test_dilated_depthwise_conv_matches_mx_conv1d_bitwise_and_restores(dtype, dilation, bias):
     conv = _dilated_conv(dtype, dilation = dilation, bias = bias)
     inputs = [(mx.random.normal((batch, rows + 3 * dilation, 320), key = mx.random.key(rows)) * 8).astype(dtype)
-              for batch, rows in ((1, 1), (2, 5), (1, 300))]
+              for batch, rows in ((1, 1), (2, 5), (2, 4 * dilation + 1), (1, 300))]
     expected = [conv(x) for x in inputs]
     with decode.exact_dilated_depthwise_conv(conv):
         assert type(conv) is not nn.Conv1d
         for x, reference in zip(inputs, expected):
             _equal(conv(x), reference)
     assert type(conv) is nn.Conv1d
+
+
+def test_dilated_depthwise_tiles_from_one_full_window_on_newer_gpus(monkeypatch):
+    launches = []
+    kernel = decode._depthwise_conv_kernel
+    monkeypatch.setattr(decode, "_depthwise_conv_kernel", lambda tiled: launches.append(tiled) or kernel(tiled))
+    for generation, taps, rows in ((14, 4, 12), (15, 3, 12), (15, 4, 11), (15, 4, 12), (15, 4, 13)):
+        monkeypatch.setattr(decode, "_gpu_generation", lambda: generation)
+        x = mx.random.normal((2, rows + (taps - 1) * 3, 33))
+        w = mx.random.normal((33, taps, 1))
+        _equal(decode._depthwise_conv(x, w, 3), mx.conv1d(x, w, dilation = 3, groups = 33))
+    assert launches == [False, False, False, True, True]
+
+
+def test_dilated_depthwise_checks_both_launches(monkeypatch):
+    monkeypatch.setattr(decode, "_gpu_generation", lambda: 15)
+    kernel = decode._depthwise_conv_kernel
+    for broken in (False, True):
+        def dispatch(tiled):
+            call = kernel(tiled)
+            return (lambda **kw: [mx.zeros_like(call(**kw)[0])]) if tiled == broken else call
+
+        monkeypatch.setattr(decode, "_depthwise_conv_kernel", dispatch)
+        assert not decode._depthwise_conv_verified.__wrapped__(mx.float16, 32, 4, 17)
 
 
 def test_dilated_depthwise_conv_scope_leaves_other_convs_and_a_differing_kernel(monkeypatch, caplog):
