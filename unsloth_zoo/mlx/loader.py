@@ -5796,9 +5796,37 @@ def _dotted_targets(target_modules):
     return [str(target) for target in target_modules or () if "." in str(target)]
 
 
+def _expand_target_regex(model, target_modules):
+    """As in PEFT, a string with pattern characters selects the layers whose whole path it matches."""
+    if not isinstance(target_modules, str) or re.fullmatch(r"[\w.-]+", target_modules):
+        return target_modules
+    from .utils import describe_output_head
+
+    pattern, specs = re.compile(target_modules), _mlx_lora_type_specs()
+
+    def matches(path):
+        # The path in MLX, and as checkpoints spell it.
+        spellings = [path, path.replace("language_model.model.", "model.language_model.", 1), path.removeprefix("language_model.")]
+        tower = _tower_path(path)
+        if tower.startswith("vision_tower."):
+            spellings += [tower.replace("vision_tower", root, 1) for root in ("model.visual", "model.vision_tower", "model.vision_tower.vision_model")]
+        return any(pattern.fullmatch(name.removesuffix(end)) for name in spellings for end in ("", ".linear"))
+
+    paths = _read_without_kept_wrappers(model, lambda view: [
+        name for name, module in view.named_modules() if _is_mlx_lora_base(module, specs) and matches(name)])
+    head = describe_output_head(model)
+    head_path = head.path if head.status != "tied" else None
+    return ["lm_head" if path == head_path else path for path in paths if path == head_path or "." in path]
+
+
 def _decoder_path(path):
     """Checkpoints and MLX nest the decoder differently: model.language_model.layers.0, language_model.model.layers.0."""
     return ".".join(part for part in str(path).split(".") if part not in ("model", "language_model"))
+
+
+def _tower_path(path):
+    """model.visual.blocks.0 and model.vision_tower.vision_model.encoder.layers.0 in checkpoints, vision_tower.blocks.0 in MLX."""
+    return re.sub(r"^(?:(?:model|thinker)\.)*(?:visual|vision_tower|vision_model)\.(?:vision_model\.)?", "vision_tower.", str(path))
 
 
 def _lora_name_matches_target(name, target_modules, root_path="", decoder=False):
@@ -5809,11 +5837,10 @@ def _lora_name_matches_target(name, target_modules, root_path="", decoder=False)
         return False
     dotted = _dotted_targets(target_modules)
     if dotted:
-        path = f"{root_path}.{name}" if root_path else name
-        if decoder:
-            path, dotted = _decoder_path(path), [_decoder_path(target) for target in dotted]
+        spell = _decoder_path if decoder else _tower_path
+        path = spell(f"{root_path}.{name}" if root_path else name)
         paths = (path, path.removesuffix(".linear"))
-        if any("." in target and any(p == target or p.endswith(f".{target}") for p in paths) for target in dotted):
+        if any("." in target and any(p == target or p.endswith(f".{target}") for p in paths) for target in map(spell, dotted)):
             return True
     parts = name.split(".")
     leaf = parts[-1]
@@ -9927,10 +9954,17 @@ def _selected_layer_keys(model, target_modules, targets_defaulted, attention, ml
 def _raise_no_lora_targets(target_modules, model=None, requested=None):
     supported = tuple(cls for spec in _mlx_lora_type_specs() for cls in spec.base_types)
     found = sorted({type(module).__name__ for _, module in model.named_modules()}) if model is not None else []
+    layers = list(_mlx_language_layers(model)) if model is not None else []
+    example = next((
+        f"{path}.{name}".removesuffix(".linear") for path, layer in zip(_decoder_layer_paths(model, layers), layers)
+        for name, module in layer.named_modules() if name and isinstance(module, supported)
+    ), None)
+    hint = (f"Name layers as this model does, for example {example.rpartition('.')[2]!r} for every layer or "
+            f"{example!r} for one. ") if example else ""
     raise ValueError(
         "Unsloth: No MLX LoRA target modules were found for "
         f"target_modules={requested if requested is not None else target_modules!r}. "
-        f"Searched names {target_modules!r} for supported types "
+        f"{hint}Searched names {target_modules!r} for supported types "
         f"{', '.join(cls.__name__ for cls in supported)}. "
         f"Found module types: {', '.join(found) or 'none'}. "
         "SparseLinear is not supported by MLX LoRA."
@@ -11998,7 +12032,8 @@ class FastMLXModel:
             if kwargs.get(name) is not False and kwargs.get(name) not in (None, [], {})
         ]
         if unsupported:
-            hint = (" To train only the last N layers, use finetune_last_n_layers."
+            hint = (" To train only the last N layers, use finetune_last_n_layers. To train chosen layers, "
+                    "name them by path in target_modules, for example 'layers.3.self_attn.q_proj'."
                     if {"layers_to_transform", "layers_pattern"} & set(unsupported) else "")
             raise NotImplementedError(
                 f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet.{hint}"
@@ -12030,6 +12065,9 @@ class FastMLXModel:
 
         # Expand `all-linear` inside mixed lists too, or every layer adapter is dropped.
         _requested_target_modules = target_modules
+        target_modules = _expand_target_regex(model, target_modules)
+        if isinstance(_requested_target_modules, str) and not target_modules:
+            _raise_no_lora_targets(target_modules, model, _requested_target_modules)
         if isinstance(target_modules, str):
             _expand_all_linear = target_modules == "all-linear"
             _kept_targets = []

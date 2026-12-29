@@ -2607,7 +2607,7 @@ def clef_training_network(
 
 
 def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modules, **lora):
-    from .loader import FastMLXModel, _freeze_integer_leaves, _decoder_layer_paths, _lora_name_matches_target, _mlx_language_layers
+    from .loader import FastMLXModel, _decoder_layer_paths, _expand_target_regex, _freeze_integer_leaves, _lora_name_matches_target, _mlx_language_layers
     from .utils import _get_text_model, describe_output_head
 
     if full_finetuning and any(path.endswith(".scales") for path, _ in tree_flatten(pipeline.model.parameters())):
@@ -2639,7 +2639,8 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
             # The head reads the output embedding without training it.
             output.module.freeze()
     else:
-        named = [target_modules] if isinstance(target_modules, str) else list(target_modules or ())
+        named = _expand_target_regex(pipeline.model, target_modules)
+        named = [named] if isinstance(named, str) else list(named or ())
         if target_modules is None or "all-linear" in named:
             # Expanded here as the loader would, without the stacked experts.
             defaults = [name for name in _CLEF_LORA_TARGETS if not reaches({name})]
