@@ -1727,16 +1727,17 @@ def _swapped_blocks_of(params):
 
 
 @contextmanager
-def swapped_weights_resident(module):
+def swapped_weights_resident(module, *, wait_only = False):
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
+            if wait_only and not b.resident:
+                continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
-            was = b.resident
+            held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
-            held.append((sw, b, was))
         yield
     finally:
         for sw, b, was in reversed(held):
@@ -1888,6 +1889,42 @@ def _patch_peft_merge():
             if original is None or getattr(original, "_unsloth_block_swap", False):
                 continue
             setattr(cls, name, _wrap_peft_merge(original, name))
+
+
+def _patch_peft_adapter_init():
+    """DoRA and modules_to_save read the base weight: it can be evicted, or in a slot whose copy has not finished."""
+    try:
+        from peft.tuners.lora.dora import DoraLinearLayer
+        from peft.utils.other import ModulesToSaveWrapper
+    except ImportError:
+        return
+
+    dora = DoraLinearLayer.update_layer
+    if not getattr(dora, "_unsloth_block_swap", False):
+        @functools.wraps(dora)
+        def update_layer(self, *, base_layer, **kwargs):
+            if not _LIVE_SWAPS:
+                return dora(self, base_layer = base_layer, **kwargs)
+            with swapped_weights_resident(base_layer):
+                return dora(self, base_layer = base_layer, **kwargs)
+
+        update_layer._unsloth_block_swap = True
+        DoraLinearLayer.update_layer = update_layer
+
+    save = ModulesToSaveWrapper.update
+    if not getattr(save, "_unsloth_block_swap", False):
+        @functools.wraps(save)
+        def update(self, adapter_name, *args, **kwargs):
+            if not _LIVE_SWAPS or adapter_name in self.modules_to_save:
+                return save(self, adapter_name, *args, **kwargs)
+            # A reload may already have given the module its shape: then only a copy under way is waited for.
+            module = self.original_module
+            missing = any(t.numel() == 0 for p in module.parameters() for t in _tensors(_held(p)))
+            with swapped_weights_resident(module, wait_only = not missing):
+                return save(self, adapter_name, *args, **kwargs)
+
+        update._unsloth_block_swap = True
+        ModulesToSaveWrapper.update = update
 
 
 def _patch_peft_adapter_save():
@@ -2183,6 +2220,7 @@ class BlockSwap:
                 self._optimizer_reserve = self._optimizer_bytes()
                 # Allocator high-water mark at install: only a rise past it is training.
                 self._hwm_base = {_cuda_index(dv): torch.cuda.max_memory_allocated(dv) for dv in self._peak_devs}
+            _patch_peft_adapter_init()
             _patch_peft_adapter_save()
             _patch_peft_merge()
             self._install_hooks(layers)
