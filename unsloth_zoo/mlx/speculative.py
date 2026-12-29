@@ -189,6 +189,13 @@ class ReplyStats:
         self.probe_at = {"copy": 0, "draft": 0}
         self.mtp: _MTPReply | None = None
 
+    def observe_offer(self, offer: Sequence[int], emitted: Sequence[int], alpha: float) -> None:
+        for guess, token in zip(offer, emitted):
+            matched = guess == token
+            self.copy.update(float(matched), alpha)
+            if not matched:
+                break
+
     def draft_rate(self, position: int) -> float:
         # A position nobody has reached is assumed no better than the one before it.
         if position == 0 or self.draft_seen[position]:
@@ -377,6 +384,7 @@ class RowState:
     folded_replay: bool = False
     priming: int = 0
     mtp_backlog: int | None = None
+    copy_offer: Sequence[int] = ()
 
 
 @dataclass
@@ -2594,6 +2602,10 @@ class SpeculativeEngine:
             for taken in [emitted] if emitted is not None else run_plain(max(1, plan.length), states, waiting):
                 plain += emitted is None
                 self._observe_step_commit(taken)
+                if states and (offer := states[0].copy_offer):
+                    if emitted is None or plan.rows[0].source != "copy":
+                        states[0].stats.observe_offer(offer, taken[0], self.controller.acceptance_alpha)
+                    states[0].copy_offer = ()
                 if yielded and plain > 1:   # credited as decoded: a consumer may stop at EOS without resuming the window
                     tree_budget.plain_step()
                 yielded_at = time.perf_counter() if emitted is None else None
@@ -2644,9 +2656,8 @@ class SpeculativeEngine:
         for row in self._rows:
             state = replace(row.state) if snapshot else row.state
             state.remaining = row.remaining
-            state.copy_available = (
-                0 if skip_copy else (len(row.proposer.propose(row.tokens, self.controller.max_copy)) if row.speculates else 0)
-            )
+            offer = row.proposer.propose(row.tokens, self.controller.max_copy) if not skip_copy and row.speculates else ()
+            state.copy_offer, state.copy_available = offer if solo_mtp else (), len(offer)
             state.can_draft = row.draft is not None and row.draft.ready
             state.mtp_backlog = len(row.draft.tokens) if solo_mtp and isinstance(row.draft, HeadRow) else None
             state.catch_up = getattr(row.draft, "pending_pairs", 0)
@@ -3185,10 +3196,7 @@ class SpeculativeEngine:
             calibration.observe(*verified, rows)
         if copy:
             budget.observe_copyable(tree.tokens.size, len(taken))
-        for proposed, actual in zip(copy, taken):
-            states[0].stats.copy.update(float(proposed == actual), self.controller.acceptance_alpha)
-            if proposed != actual:
-                break
+            states[0].stats.observe_offer(copy, taken, self.controller.acceptance_alpha)
         self.controller.record_round(
             replace(plan, tree = plan.tree if attention_only else 0,
                     trim = False, split = False, rows = (RowPlan("draft", min(plan.tree - 1, room)),),
