@@ -4119,12 +4119,16 @@ def test_phi4mm_encodes_a_short_clip_the_same_beside_a_longer_one():
     patches._install_phi4_multimodal_patches()
 
     class Tiny(nn.Module):
-        set_modality, get_input_embeddings = lambda self, **_: None, phi4mm.get_input_embeddings
+        get_input_embeddings = phi4mm.get_input_embeddings
+
+        def set_modality(self, **kwargs):
+            pass
 
     mx.random.seed(0)
     model = Tiny()
     model.config = types.SimpleNamespace(image_token_index=8, audio_token_index=9)
-    model.audio_encoder, model.audio_projection = audio.ConformerEncoder(config), audio.AudioProjection(16, 16)
+    model.audio_encoder = audio.ConformerEncoder(config)
+    model.audio_projection = audio.AudioProjection(16, 16)
     model.language_model = nn.Module()
     model.language_model.model = types.SimpleNamespace(embed_tokens=nn.Embedding(16, 16))
     model.eval()
@@ -4138,8 +4142,9 @@ def test_phi4mm_encodes_a_short_clip_the_same_beside_a_longer_one():
         return [np.array(row[:size]) for row, size in zip(rows, sizes)]
 
     clips = noise[:16000], noise, noise[8000:32000]
-    for got, clip in zip(embed(*clips), clips):
-        np.testing.assert_allclose(got, embed(clip)[0], atol=1e-5)
+    batched = embed(*clips)
+    for i, clip in enumerate(clips):
+        np.testing.assert_allclose(batched[i], embed(clip)[0], atol=1e-5, equal_nan=False)
 
 
 @pytest.mark.parametrize("full_finetuning", [True, False])
