@@ -1817,6 +1817,18 @@ class _TextChatTemplateTokenizer:
         return [int(part) for part in text.split()]
 
 
+@pytest.mark.parametrize("field", ["messages", "conversations", "chat"])
+def test_gkd_normalizes_text_parts_before_rendering(field):
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    turns = [{"role": role, "content": [{"type": "text", "text": value}]}
+             for role, value in (("user", "1"), ("assistant", "2"))]
+    expected = {"input_ids": [9, 10, 1, 20, 2], "labels": [-100] * 4 + [2]}
+    rows = [{field: turns}, {field: turns, "input_ids": expected["input_ids"]}]
+    assert _chatml_rows(rows, _TextChatTemplateTokenizer(), config=types.SimpleNamespace(dataset_text_field="chat")) == [expected] * 2
+    assert isinstance(turns[0]["content"], list)
+
+
 def _trained_text_tokens(row, **kwargs):
     from unsloth_zoo.mlx.utils import create_batches
 

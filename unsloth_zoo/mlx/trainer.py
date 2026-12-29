@@ -9996,8 +9996,12 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
             row = {field: row}
         elif not isinstance(row, collections.abc.Mapping):
             return row
+        if _looks_like_mlx_chat_messages(row.get(field)) and field != "messages":
+            row = {**row, "messages": row[field]}
         _refuse_images(row)
-        messages = row.get("messages")
+        messages = row.get("messages") or row.get("conversations")
+        if messages is not None:
+            messages = _normalize_mlx_messages(messages, is_vlm=False)
         prompt = row.get("prompt", row.get("original_prompt_text"))
         if "input_ids" not in row:
             if messages is None and "completion" in row and "prompt" in row and tokenizer is not None:
