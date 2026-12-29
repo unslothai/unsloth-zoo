@@ -1218,6 +1218,24 @@ def _flat_selector(vocabulary):
     return SimpleNamespace(hidden_projection = lambda x: x, predecessor_codebook = weight, successor_codebook = weight)
 
 
+def test_draft_tree_frontier_tracks_ties_and_entries_past_one_simd_group():
+    from unsloth_zoo.mlx import inference
+    candidates = mx.array([7, 4, 1, *range(10, 23)], mx.uint32)
+    hidden = mx.zeros((1, 15, 32), mx.bfloat16)
+    calibration = mx.array([[0.0], [1.25]])
+    for scores, winner in (([0, 0, 0], None), ([17, 0, 0], 7), ([0, 0, 17], 1), ([17] + [0] * 15, 7)):
+        ids = mx.broadcast_to(candidates[:len(scores)], (1, 15, len(scores)))
+        unary = mx.broadcast_to(mx.array(scores, mx.bfloat16), ids.shape)
+        tree = inference.draft_tree(_flat_selector(64), hidden, mx.array([9], mx.int32), ids, unary, 16, True,
+                                    calibration, attention_only = True)
+        assert tree.parent.tolist() == [-1] + [i if winner else i // 3 for i in range(15)]
+        assert tree.tokens.tolist() == [9] + ([winner] * 15 if winner else [7, 4, 1] * 5)
+        if winner:
+            # At both normalizations the two small terms survive only if added before the winner.
+            assert (tree.logq[1].item() == 0) == (winner == 7)
+            assert (tree.score[1].item() == 0) == (winner == 7)
+
+
 def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     import math
     from unsloth_zoo.mlx import inference

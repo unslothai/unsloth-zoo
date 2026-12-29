@@ -18674,11 +18674,8 @@ _DRAFT_TREE_KERNEL = r"""
     threadgroup uint entries[CAP * TOP];
     threadgroup int parents[CAP], tokens[CAP], depths[CAP];
     threadgroup float totals[CAP], logqs[CAP], frontier_logq[CAP * TOP];
-    threadgroup uint frontier_size, taken, expand;
+    uint size = 0;
     if (thread_index_in_threadgroup == 0) {
-        frontier_size = 0;
-        taken = 1;
-        expand = 0;
         parents[0] = -1;
         tokens[0] = anchor[0];
         depths[0] = 0;
@@ -18686,10 +18683,9 @@ _DRAFT_TREE_KERNEL = r"""
         logqs[0] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 0; step + 1 < CAP; ++step) {
-        const uint node = expand;
+    for (uint node = 0; node + 1 < CAP; ++node) {
         const int position = depths[node];
-        const bool grows = position < int(LENGTH) && node < CAP;
+        const bool grows = position < int(LENGTH);
         if (grows) {
             const uint previous = uint(tokens[node]);
             const uint token = ids[position * TOP + candidate];
@@ -18716,44 +18712,55 @@ _DRAFT_TREE_KERNEL = r"""
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (thread_index_in_threadgroup == 0) {
+        if (candidate == 0) {
             if (grows) {
-                float top = scores[0];
-                for (uint j = 1; j < TOP; ++j) top = max(top, scores[j]);
+                // Keep both sums in candidate order. Rounding can change the next node.
+                const float sc = lane < TOP ? scores[lane] : -INFINITY;
+                float top = simd_shuffle(sc, 0);
+                for (uint j = 1; j < TOP; ++j) top = max(top, simd_shuffle(sc, j));
+                const float weight = exp(sc - top);
                 float denominator = 0.0f;
-                for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - top);
-                const float log_denominator = log(denominator);
+                for (uint j = 0; j < TOP; ++j) denominator += simd_shuffle(weight, j);
+                const float logq = sc - top - log(denominator);
                 const uint depth = min(uint(position), uint(DEPTHS) - 1u);
-                const uint base = frontier_size;
+                const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
+                const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
+                const float neg_logp = log(1.0f + exp(-z));
+                const float prob = exp(-neg_logp);
                 float prob_sum = 0.0f;
-                for (uint j = 0; j < TOP; ++j) {
-                    const float logq = scores[j] - top - log_denominator;
-                    const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
-                    const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
-                    const float neg_logp = log(1.0f + exp(-z));
-                    prob_sum += exp(-neg_logp);
-                    frontier[frontier_size] = totals[node] - neg_logp;
-                    frontier_logq[frontier_size] = logq;
-                    entries[frontier_size] = node | (j << 8) | (uint(position) << 16);
-                    ++frontier_size;
+                for (uint j = 0; j < TOP; ++j) prob_sum += simd_shuffle(prob, j);
+                if (lane < TOP) {
+                    float total = totals[node] - neg_logp;
+                    if (prob_sum > 1.0f) total -= log(prob_sum);
+                    frontier[size + lane] = total;
+                    frontier_logq[size + lane] = logq;
+                    entries[size + lane] = node | (lane << 8) | (uint(position) << 16);
                 }
-                if (prob_sum > 1.0f) {
-                    const float log_norm = log(prob_sum);
-                    for (uint j = 0; j < TOP; ++j) frontier[base + j] -= log_norm;
+                size += TOP;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float local_best = -INFINITY;
+            uint first = 0;
+            for (uint i = lane; i < size; i += 32) {
+                if (frontier[i] > local_best) {
+                    local_best = frontier[i];
+                    first = i;
                 }
             }
-            float best = -INFINITY;
-            uint at = 0;
-            for (uint i = 0; i < frontier_size; ++i) if (frontier[i] > best) { best = frontier[i]; at = i; }
-            const uint entry = entries[at], from = entry & 255u, j = (entry >> 8) & 255u, p = entry >> 16;
-            frontier[at] = -INFINITY;
-            const uint row = taken++;
-            parents[row] = int(from);
-            tokens[row] = int(ids[p * TOP + j]);
-            depths[row] = depths[from] + 1;
-            totals[row] = best;
-            logqs[row] = frontier_logq[at];
-            expand = row;
+            const float peak = simd_max(local_best);
+            const uint at = simd_min(local_best == peak ? first : size);
+            const float best = simd_shuffle(local_best, at & 31u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                const uint entry = entries[at], from = entry & 255u, j = (entry >> 8) & 255u, p = entry >> 16;
+                frontier[at] = -INFINITY;
+                const uint row = node + 1;
+                parents[row] = int(from);
+                tokens[row] = int(ids[p * TOP + j]);
+                depths[row] = depths[from] + 1;
+                totals[row] = best;
+                logqs[row] = frontier_logq[at];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
