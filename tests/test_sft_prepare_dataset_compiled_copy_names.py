@@ -149,12 +149,39 @@ def test_a_one_letter_row_is_still_a_batch():
     assert _prepared_ids(Dataset.from_list(rows), _qa_batch) == _ids(["Q: x A: y", "Q: two A: z"])
 
 
-@pytest.mark.parametrize("per_row", [True, False])
-def test_a_formatter_may_drop_the_first_row(per_row):
+@pytest.mark.parametrize("change", [str.lower, lambda t: t.replace("'", "").replace('"', "")])
+@pytest.mark.parametrize("text", [True, False])
+def test_a_row_list_whose_text_is_changed_is_still_per_row(change, text):
+    rows = [{"q": f"It's {i}?", "a": "YES", **({"text": "old"} if text else {})} for i in range(3)]
+    formatter = lambda row: [change(f"Q: {row['q']} A: {row['a']}")]
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(change(f"Q: {r['q']} A: YES") for r in rows)
+
+
+def test_a_batch_joined_to_one_text_stays_one_text():
+    rows = [{"q": q, "a": a} for q, a in (("one", "[1]"), ("two", "[2]"))]
+    formatter = lambda rows: ["\n".join(f"{q} {a}" for q, a in zip(rows["q"], rows["a"]))]
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["one [1]\ntwo [2]"])
+
+
+@pytest.mark.parametrize("dropped", [1, 120])
+@pytest.mark.parametrize(
+    "formatter",
+    [
+        lambda rows: [f"Q: {q}" for q in rows["q"] if q],
+        lambda row: [f"Q: {row['q'].strip()}"] if row["q"].strip() else [],
+        lambda row: [f"Q: {row['q']}"] if row["q"] else [],
+    ],
+    ids = ["batch", "row", "row_no_error_on_a_batch"],
+)
+def test_a_formatter_may_drop_the_first_rows(formatter, dropped):
+    rows = [{"q": q, "text": "old"} for q in [""] * dropped + ["two", "three"]]
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: two", "Q: three"])
+
+
+def test_a_row_function_that_skips_a_batch_is_still_per_row():
     rows = [{"q": q, "text": "old"} for q in ("", "two", "three")]
-    batch = lambda rows: [f"Q: {q}" for q in rows["q"] if q]
-    row = lambda row: [f"Q: {row['q'].strip()}"] if row["q"].strip() else []
-    assert _prepared_ids(Dataset.from_list(rows), row if per_row else batch) == _ids(["Q: two", "Q: three"])
+    formatter = lambda row: [f"Q: {row['q']}"] if isinstance(row["q"], str) and row["q"] else []
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: two", "Q: three"])
 
 
 def _map_function(rows):

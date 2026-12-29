@@ -4111,26 +4111,35 @@ def _probe_formatter(formatting_func, dataset):
         if error is not None: return f"raised {type(error).__name__}({error})"
         return f"returned a list of {len(out)} texts" if is_texts(out) else f"returned `{type(out).__name__}`"
 
+    def batch_of(row, size):
+        # The function may change its input in place.
+        try: rows = [_copy.deepcopy(row) for _ in range(size)]
+        except Exception: rows = [row] * size
+        return {k: [r[k] for r in rows] for k in row}
+
+    row_text, batch_ran = None, False
     for row in _itertools.islice(dataset, 100):
-        # The function may change its row in place.
-        try: own = _copy.deepcopy(row)
-        except Exception: own = dict(row)
-        batch = {k: [v] for k, v in own.items()}
-        columns = [str(v) for v in batch.values()]
+        one, two = batch_of(row, 1), batch_of(row, 2)
         out, row_error = call(row)
         if isinstance(out, str): return out, True, None, None
-        batch_out, batch_error = call(batch)
+        batch_out, batch_error = call(one)
         batched = is_texts(batch_out)
-        # A list from one row can be the letters of a string, so only the batch call shows a batched function.
-        # A per-row function that returns `[text]` prints whole columns there.
-        if batched and is_texts(out) and len(out) == len(batch_out):
-            batched = not any(c in b and c not in o for c in columns for o, b in zip(out, batch_out))
-        if batched and batch_out: return batch_out[0], False, None, None
-        if not batched and is_texts(out) and len(out) == 1: return out[0], True, None, None
+        if batched and batch_out:
+            # A list from one row can be the letters of a string, so only the batch shows a batched function:
+            # its list grows with the batch. One that joins its rows does not grow, but prints no `[column]`.
+            twice, _ = call(two)
+            if not (is_texts(twice) and len(twice) > len(batch_out)) and is_texts(out):
+                if not out: continue
+                batched = len(out) != len(batch_out) or not any(b.count("[") > o.count("[") for o, b in zip(out, batch_out))
+            if batched: return batch_out[0], False, None, None
+        if is_texts(out) and len(out) == 1:
+            if not batched: return out[0], True, None, None
+            row_text = row_text or out[0]
         # No text for this row fits both kinds: the next row decides.
-        if not batched and (out or not is_texts(out)): break
+        if batched: batch_ran = True
+        elif out or not is_texts(out): break
     else:
-        return None, False, None, None
+        return row_text, row_text is not None or not batch_ran, None, None
 
     reason = f"{told(out, row_error)} for one row and {told(batch_out, batch_error)} for a batch of one row"
     if batch_error is not None and (row_error is not None or is_texts(out)):
