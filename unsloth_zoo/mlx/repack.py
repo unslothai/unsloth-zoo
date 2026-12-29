@@ -4902,6 +4902,8 @@ class _RecordSnapshot(NamedTuple):
                 return mx.zeros((*x.shape[:-1], n), mx.result_type(dtype, x.dtype))
             flat = mx.stop_gradient(x).reshape(m, k)
             if m <= matmul.LANE_QMM_MAX_ROWS or x.dtype != dtype:
+                if prepared is not None:
+                    prepared = tuple(map(mx.stop_gradient, prepared))
                 out, = matmul.simd_record_products(flat, [self.weight], self.bits, prepared, group_size=self.group_size)
             else:
                 out = matmul.simd_record_prefill(flat, self.weight, self.bits, self.group_size)

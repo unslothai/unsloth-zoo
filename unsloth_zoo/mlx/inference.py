@@ -19547,7 +19547,13 @@ def _lane_projections(ps, x, bindings):
         flat = x.reshape(M, K)
         if isinstance(reader, tuple) and reader[0] == "records":
             ops = dense[1] if table == (group_size, _dense_simd_half(group_size, bits)) and M <= 8 else None
-            ys = matmul.simd_record_products(flat, weights, bits, ops, group_size=group_size)
+            if ops is not None:
+                ops = tuple(map(mx.stop_gradient, ops))
+            ys = matmul.simd_record_products(mx.stop_gradient(flat), weights, bits, ops, group_size=group_size)
+            attach = repack.repacked_input_derivative(group_size, bits=bits, simd=True)
+            served.update({i: attach(x, y.reshape(*x.shape[:-1], -1), weight)
+                           for i, y, weight in zip(indices, ys, weights)})
+            continue
         elif isinstance(reader, tuple) and reader[0] == "simd_table":
             ys = matmul._lane_simd_dense(flat, weights, bits = bits, operands = dense[1])
         elif reader == "packed":

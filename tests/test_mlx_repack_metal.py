@@ -1910,9 +1910,37 @@ def test_simd_record_readers(bits, dtype, gs, monkeypatch):
                                rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
 
 
+def test_simd_records_stay_stock_without_lane_support(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setattr(matmul, "lane_qmm_available", lambda: False)
+    root = nn.Module()
+    root.proj = _qlinear(512, 96, bits=5, freeze=True)
+    repack.repack_target(root.eval())
+    assert "_unsloth_repack_done" not in vars(root)
+    assert type(root.proj) is nn.QuantizedLinear
+
+
+def test_grouped_simd_records_preserve_input_gradients(monkeypatch):
+    x = mx.random.normal((1, 8, 512), key=mx.random.key(3)).astype(mx.bfloat16)
+    layers = [_qlinear(512, 96, bits=5, freeze=True) for _ in range(2)]
+    records = [repack._RecordSnapshot(matmul.simd_record_pack((p.weight, p.scales, p.biases), 5),
+                                      (96, 512, x.dtype), 5, repack._SIMD_PROFILE) for p in layers]
+    monkeypatch.setattr(repack, "_live", {0: True})
+    monkeypatch.setattr(repack, "read_record", records.__getitem__)
+
+    def loss(v):
+        pair = inference._lane_projections((0, 1), v, ())
+        return (pair[0] - pair[1]).sum()
+
+    expected = mx.grad(lambda v: (layers[0](v) - layers[1](v)).sum())(x)
+    assert mx.array_equal(mx.grad(loss)(x), expected).item()
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("gs", [32, 64, 128])
 def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     from weakref import ref
     root = nn.Module()
@@ -1931,14 +1959,6 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
     repack.repack_target(root)
     assert all(type(p) is nn.QuantizedLinear for p in covered)
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
-    if not matmul.lane_qmm_available():
-        repack.repack_target(root)
-        assert "_unsloth_repack_done" not in vars(root)
-        assert all(type(p) is nn.QuantizedLinear for p in covered)
-        if not mx.metal.is_available():
-            pytest.skip("SIMD record conversion needs Metal")
-        # The virtual Mac has Metal but no Apple GPU family identifier.
-        monkeypatch.setattr(matmul, "lane_qmm_available", mx.metal.is_available)
     with patch.object(root, "_batch_invariant_decode", create=True):
         repack.repack_target(root)
         assert all(type(p) is nn.QuantizedLinear for p in covered)
