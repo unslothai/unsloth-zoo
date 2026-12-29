@@ -1272,6 +1272,23 @@ def test_qsa_block_selection_of_a_trees_rows_reads_their_own_path_blocks(kind):
         select_blocks(scores, complete, 512, 128, own[:-1])
 
 
+def test_qsa_block_selection_reuses_dimensions_across_layers(monkeypatch):
+    dims = []
+    kernel = attention._select_kernel
+
+    def launch(own = False):
+        def capture(**kw):
+            dims.append(kw["inputs"][3])
+            return kernel(own)(**kw)
+        return capture
+
+    monkeypatch.setattr(attention, "_select_kernel", launch)
+    scores, complete = mx.zeros((1, 4, 2, 64)), mx.full((1, 2), 64, mx.int32)
+    for own in (None, mx.zeros((2, 4, 1, 3)), None):
+        mx.eval(select_blocks(scores, complete, 4, 128, own))
+    assert dims[0] is dims[2] and dims[0].tolist() == [64, 2, 0] and dims[1].tolist() == [64, 2, 3]
+
+
 def test_qsa_block_selection_refuses_a_zero_budget():
     scores, complete = mx.random.normal((1, 4, 2, 64)), mx.full((1, 2), 64, dtype = mx.int32)
     with pytest.raises(ValueError, match = "topk >= 1"):

@@ -676,6 +676,11 @@ def _divisor(head_dim):
     return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
 
 
+@functools.lru_cache(maxsize = 128)
+def _select_dims(nb, length, extra):
+    return mx.array([nb, length, extra], dtype = mx.int32)
+
+
 _SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H < 32; H >= 32 switches to col_reduce_looped
 
 
@@ -692,7 +697,7 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
     threads = _select_threads()
     out, _ = (_select_kernel() if own is None else _select_kernel(True))(
         inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
+                  _select_dims(nb, L, extra), *([] if own is None else [own])],
         template = [("H", H), ("TOPK", topk), ("TG", threads)],
         grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
