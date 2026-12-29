@@ -30,7 +30,12 @@ from .utils import (
     _as_numpy_vlm_field,
     _config_get,
     _encode_mlx_prompt_completion,
+    _AudioClip,
+    _assert_audio_runs_intact,
+    _assert_text_carries_no_audio_delimiters,
+    _extract_vlm_audio,
     _extract_vlm_media,
+    _split_audio_past_the_window,
     _finite_batch_schedule,
     _finite_row_schedule,
     _length_sorted_windows,
@@ -159,9 +164,32 @@ class PromptVideo:
         return np.asarray(self.frames, dtype=dtype)
 
 
+def _prompt_audio(row, processor):
+    prompt = row["prompt"]
+    messages = _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else None
+    clips = _extract_vlm_audio(row, messages or [], processor)
+    if not clips or messages is None:
+        return row, clips
+    messages, clips = _split_audio_past_the_window(messages, clips, processor)
+    return {**row, "prompt": messages}, clips
+
+
+def _prompt_inputs(processor, texts, media_rows):
+    audio = [[item for item in row if isinstance(item, _AudioClip)] for row in media_rows]
+    if any(audio):
+        _assert_text_carries_no_audio_delimiters(texts, audio, processor)
+    inputs = _processor_vlm_inputs(
+        processor, texts, max_seq_length=None, truncation=False, padding_side="right",
+        all_audio=audio, **_media_inputs(media_rows),
+    )
+    if any(audio):
+        _assert_audio_runs_intact(inputs, list(map(len, audio)), processor, None, truncated=False, clips=audio)
+    return inputs
+
+
 def _media_inputs(media_rows):
     """``_processor_vlm_inputs`` media keywords for each row's images and PromptVideo clips."""
-    images = [[item for item in row if not isinstance(item, PromptVideo)] for row in media_rows]
+    images = [[item for item in row if not isinstance(item, (PromptVideo, _AudioClip))] for row in media_rows]
     videos = [[item for item in row if isinstance(item, PromptVideo)] for row in media_rows]
     if not any(videos):
         return {"all_images": images}
@@ -932,7 +960,10 @@ def _repeated_per_branch(value, branches):
 # Span keys hold positions into the prompt as the processor laid it out; BOS insertion, truncation and padding all move them.
 _VLM_TOKEN_SPAN_KEYS = ("image_bound", "audio_bounds")
 
-_VLM_PATCH_KEYS = frozenset((*_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask"))
+_VLM_PATCH_KEYS = frozenset((
+    *_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask",
+    "audio_attention_mask", "feature_attention_mask", "input_features_mask",
+))
 
 # Their pixels are a [crops, whole images] pair, each batched along its own axis.
 _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")

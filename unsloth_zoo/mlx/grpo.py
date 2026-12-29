@@ -28,7 +28,7 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
-    PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _media_inputs, _preference_ids,
+    PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
 from .batch_rows import reads_batch_rows
@@ -54,9 +54,14 @@ from .utils import (
     _prepare_vlm_batch_for_compile,
     _preserved_preprocessing_rng,
     _restore_mlx_rng_key,
-    _processor_vlm_inputs,
+    _AudioClip,
+    _get_vlm_audio_soft_token_ids,
+    _multimodal_config,
+    _raw_row_has_audio,
+    _row_has_images,
     _right_pad_vlm_rows,
     _to_mx_vlm_batch,
+    _vlm_batch_carries_audio,
     _vlm_batch_family,
     _vlm_clip_frames,
     _vlm_family_divergence,
@@ -719,10 +724,12 @@ def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None
 
 def reward_prompts_and_completions(prompts, completion_texts):
     """As in TRL, a prompt's trailing assistant turn becomes the opening of the completion."""
-    if not prompts or not _is_conversational_prompt(prompts[0]):
-        return list(prompts), list(completion_texts)
     reward_prompts, completions = [], []
     for prompt, text in zip(prompts, completion_texts):
+        if not _is_conversational_prompt(prompt):
+            reward_prompts.append(prompt)
+            completions.append(text)
+            continue
         prompt = copy.deepcopy(prompt)
         bootstrap = prompt.pop()["content"] if prompt[-1]["role"] == "assistant" else ""
         if isinstance(bootstrap, list):  # an image prompt's text parts; TRL 0.24 fails concatenating them
@@ -1286,7 +1293,9 @@ _TEMPLATE_RESERVED_COLUMNS = frozenset((
 
 def _grpo_images(row):
     """A row's images as TRL 0.24 reads them; an image cell may hold one image or a list, as Unsloth allows."""
-    cell = row.get("images") if "images" in row else row.get("image")
+    cell = row.get("images")
+    if cell is None or isinstance(cell, (tuple, list)) and not cell:
+        cell = row.get("image")
     if cell is None:
         return ()
     return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
@@ -1301,23 +1310,41 @@ def _grpo_prompt_has_parts(row, part_types=_VIDEO_PART_TYPES):
     )
 
 
-def _grpo_videos(row, processor):
-    """The prompt's clips, decoded: as CUDA Unsloth's video GRPO, they come from the prompt's video parts."""
-    if not _grpo_prompt_has_parts(row):
-        return ()
-    messages = _normalize_mlx_messages(row["prompt"], is_vlm=True)
-    _, videos, video_kwargs = _extract_vlm_media(
-        {}, messages, None, size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+def _grpo_has_media(item):
+    row = {key: item.get(key) for key in ("prompt", "image", "images", "video", "videos", "audio", "audios")}
+    return _row_has_images(row) or _raw_row_has_audio(row)
+
+
+def _grpo_media(row, processor):
+    images = _grpo_images(row)
+    video = _grpo_prompt_has_parts(row)
+    image = _grpo_prompt_has_parts(row, ("image", "image_url", "input_image"))
+    if video and (images or image):
+        raise ValueError("Unsloth MLX GRPO: a prompt cannot hold both images and clips yet, as on CUDA.")
+    clips = row.get("videos")
+    if clips is None or isinstance(clips, (tuple, list)) and not clips:
+        clips = row.get("video")
+    if not video and _row_has_images({"video": clips}):
+        raise ValueError("Unsloth MLX GRPO: include a video part in the prompt for each clip.")
+    if not video and not image:
+        return images, ()
+    messages = _normalize_mlx_messages(row["prompt"], is_vlm=True) if _is_conversational_prompt(row["prompt"]) else []
+    images, videos, video_kwargs = _extract_vlm_media(
+        {"video": clips, "images": list(images)}, messages, None, size_factor=_vlm_size_factor(processor),
+        clip_frames=_vlm_clip_frames(processor),
     )
+    if not (images or videos) or videos and not video:
+        raise ValueError("Unsloth MLX GRPO: place each image or video in the prompt with its matching media part.")
     rates = list(video_kwargs.get("fps") or ())
-    return tuple(
+    return tuple(images), tuple(
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None) for i, frames in enumerate(videos)
     )
 
 
 def _trl_multimodal_messages(messages, num_images):
     """TRL 0.24's ``prepare_multimodal_messages``, on a copy."""
-    structured, placed = [], False
+    structured = []
+    placed = _grpo_prompt_has_parts({"prompt": messages}, ("image", "image_url", "input_image"))
     for message in messages:
         message = dict(message)
         if message["role"] not in ("system", "user", "assistant"):
@@ -1326,10 +1353,10 @@ def _trl_multimodal_messages(messages, num_images):
                 "Expected 'user', 'assistant', or 'system'."
             )
         if isinstance(message["content"], str):
-            parts = [{"type": "text", "text": message["content"]}]
-            if message["role"] == "user" and not placed:
-                parts, placed = [{"type": "image"}] * num_images + parts, True
-            message["content"] = parts
+            message["content"] = [{"type": "text", "text": message["content"]}]
+        if num_images and message["role"] == "user" and not placed:
+            message["content"] = [{"type": "image"}] * num_images + list(message["content"])
+            placed = True
         structured.append(message)
     return structured
 
@@ -1369,24 +1396,19 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_
 
 
 def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_template_kwargs=None):
-    """``(ids, text, media, vision inputs)``: a prompt with images or clips through the processor."""
-    images = _grpo_images(row) if vision else ()
+    if vision:
+        row = dict(row)
+    images, videos = _grpo_media(row, processor) if vision else ((), ())
+    row, audio = _prompt_audio(row, processor) if vision else (row, ())
     text = render_grpo_prompt(
         tokenizer, row, num_images=len(images) if vision else None, processor=processor,
         chat_template_kwargs=chat_template_kwargs,
     )
-    videos = _grpo_videos(row, processor) if vision else ()
-    if videos and (images or _grpo_prompt_has_parts(row, ("image", "image_url", "input_image"))):
-        # Rollouts embed without explicit positions, so the Qwen embedders would encode only the images.
-        raise ValueError("Unsloth MLX GRPO: a prompt cannot hold both images and clips yet, as on CUDA.")
-    images = (*images, *videos)
+    images = (*images, *videos, *audio)
     if not images:
         ids = encode_mlx_text(tokenizer, text, add_special_tokens=False)
         return tuple(int(token) for token in ids), text, images, None
-    inputs = _processor_vlm_inputs(
-        processor, [text], max_seq_length=None, truncation=False, padding_side="right",
-        **_media_inputs([images]),
-    )
+    inputs = _prompt_inputs(processor, [text], [images])
     ids = tuple(int(token) for token in _as_numpy_vlm_field(inputs, "input_ids")[0])
     return ids, text, images, {
         key: value for key, value in inputs.items()
@@ -1399,9 +1421,8 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
     outputs = {"input_ids": batch}
     if media is not None and any(images for _, images in media):
         # Some processors (falcon, deepseek_vl_v2) left-pad whatever side is asked for.
-        outputs = _right_pad_vlm_rows(_processor_vlm_inputs(
-            processor, [text for text, _ in media], max_seq_length=None,
-            truncation=False, padding_side="right", **_media_inputs([images for _, images in media]),
+        outputs = _right_pad_vlm_rows(_prompt_inputs(
+            processor, [text for text, _ in media], [images for _, images in media],
         ), processor)
     ids = _as_numpy_vlm_field(outputs, "input_ids")
     width = batch.shape[1]
@@ -1834,9 +1855,23 @@ class GRPOBatchPlan:
         self.sampler_logps = sampler_logps
         self.sampler_head = sampler_head
         self.untruncated_logps = untruncated_logps
-        if vllm_placeholders:  # whichever engine samples and whatever the split holds: a run has one loss
-            self.sampling = dataclasses.replace(sampling, suppressed=vllm_placeholders)
-            truncated_support = truncated_support and dataclasses.replace(truncated_support, suppressed=vllm_placeholders)
+        # Scoring embeds the whole sequence. A sampled placeholder would steal the next prompt's features.
+        suppressed = set(vllm_placeholders or sampling.suppressed)
+        if processor is not None:
+            config = _multimodal_config(model_config)
+            vocab = _config_get(_config_get(config, "text_config") or config, "vocab_size")
+            for source in (config, processor, tokenizer):
+                suppressed.update(generate_module._media_token_ids(source))
+                for key in ("img_context_token_id", "video_context_token_id", "sound_context_token_id"):
+                    token = _config_get(source, key)
+                    if token is not None:
+                        suppressed.add(int(token))
+            suppressed.update(_get_vlm_audio_soft_token_ids(processor, config))
+            suppressed = {token for token in suppressed if token >= 0 and (not vocab or token < vocab)}
+        if suppressed:
+            blocked = tuple(sorted(suppressed))
+            self.sampling = dataclasses.replace(sampling, suppressed=blocked)
+            truncated_support = truncated_support and dataclasses.replace(truncated_support, suppressed=blocked)
         self.truncated_support = truncated_support
         self.retained_rs = retained_rs
         self._vllm_placeholders = vllm_placeholders  # None: vLLM takes no image prompts
@@ -2180,7 +2215,7 @@ class GRPOBatchPlan:
 
     def _prefix_ids(self, batch, lengths, media=None, features=None):
         """The shared prefix stops short of the last prompt token, which predicts the completion."""
-        if not self._prefix:
+        if not self._prefix or any(isinstance(item, _AudioClip) for _, items in media or () for item in items):
             return None
         size = self.num_generations
         rows, width = batch.shape
@@ -2424,7 +2459,7 @@ class GRPOBatchPlan:
         # TRL's placeholders reach the reward functions: it structures the prompts in place.
         reward_prompts, completions = reward_prompts_and_completions([
             _trl_multimodal_messages(
-                read[prompt]["prompt"], sum(not isinstance(item, PromptVideo) for item in encoded[prompt][2]),
+                read[prompt]["prompt"], sum(not isinstance(item, (PromptVideo, _AudioClip)) for item in encoded[prompt][2]),
             )
             if encoded and _is_conversational_prompt(read[prompt]["prompt"]) else read[prompt]["prompt"]
             for prompt in prompts
@@ -2504,6 +2539,7 @@ class GRPOBatchPlan:
         ]
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
+        eager = eager or any(_vlm_batch_carries_audio(inputs) for *_, inputs in encoded.values())
         self._features = self._shared_image_features(prompts, encoded, order)
         if self._families is not None:
             # A family that left its survey trains eagerly, so its old and reference log-probs are scored eagerly too.
@@ -2811,14 +2847,12 @@ def _encode_grpo_prompts(
     dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor=None, vision=None,
     chat_template_kwargs=None,
 ):
-    """Prompt ids, completion budgets and whether this is a vision dataset: as TRL reads it, an image column in the first row, here also holding an image."""
+    """A later media row also selects structured prompts for the text rows."""
     if getattr(tokenizer, "eos_token_id", None) is None:
         raise ValueError("Unsloth MLX GRPO: the tokenizer needs an eos_token_id to stop on.")
     if vision is None:
-        first = dataset[0] if len(dataset) else None
-        vision = processor is not None and isinstance(first, Mapping) and (
-            bool({"image", "images"} & set(first)) or _grpo_prompt_has_parts(first)
-        )
+        rows = (dataset[index] for index in range(len(dataset)))
+        vision = processor is not None and any(_grpo_has_media(row) for row in rows if isinstance(row, Mapping))
     prompt_ids, max_tokens, signatures = [], [], []
     long_prompts = capped = 0
     holds_images = False
@@ -2827,12 +2861,6 @@ def _encode_grpo_prompts(
         if not isinstance(row, Mapping) or "prompt" not in row:
             raise ValueError(
                 f"Unsloth MLX GRPO: dataset row {index} has no prompt column."
-            )
-        if processor is not None and not vision and (_grpo_images(row) or _grpo_prompt_has_parts(row)):
-            raise ValueError(
-                f"Unsloth MLX GRPO: dataset row {index} carries images or clips, but the first row has "
-                "neither an `image` or `images` field nor a video part, which decides whether a dataset "
-                "is text or vision. Give the first row an `images` field, empty if it has none."
             )
         # TRL tokenizes prompts with add_special_tokens=False: a chat template supplies its own BOS.
         ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision, chat_template_kwargs)
@@ -3371,15 +3399,13 @@ class _RewardModel:
     def __call__(self, prompts, completions, **_):
         import torch
         # The completion, not the prompt: an assistant-only prompt is empty once its turn moves into the completion.
-        if _is_conversational_prompt(completions[0]):
-            texts = [
-                self.tokenizer.apply_chat_template(
-                    prompt + completion, tokenize=False, **{"tools": None, **self.chat_template_kwargs},
-                )
-                for prompt, completion in zip(prompts, completions)
-            ]
-        else:
-            texts = [prompt + completion for prompt, completion in zip(prompts, completions)]
+        texts = [
+            self.tokenizer.apply_chat_template(
+                prompt + completion, tokenize=False, **{"tools": None, **self.chat_template_kwargs},
+            )
+            if _is_conversational_prompt(completion) else prompt + completion
+            for prompt, completion in zip(prompts, completions)
+        ]
         inputs = self.tokenizer(
             text=texts, return_tensors="pt", padding=True, padding_side="right",
             add_special_tokens=False,

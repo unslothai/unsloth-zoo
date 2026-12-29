@@ -3365,7 +3365,7 @@ class VisionProcessor:
             if isinstance(content, str):
                 return content
             return "".join(
-                {"image": "<img>", "video": "<vid>"}.get(part.get("type"), part.get("text", ""))
+                {"image": "<img>", "video": "<vid>", "audio": "<aud>"}.get(part.get("type"), part.get("text", ""))
                 for part in content)
         rendered = "".join(f"<{m['role']}>{text(m['content'])}" for m in messages)
         return rendered + ("<assistant>" if add_generation_prompt else "")
@@ -3376,8 +3376,8 @@ class VisionProcessor:
         rows = []
         for sample in text:
             ids, types = [], []
-            for piece in re.split("(<img>|<vid>)", sample):
-                encoded = {"<img>": [60, 61], "<vid>": [62] * 3}.get(piece) or self.tokenizer.encode(
+            for piece in re.split("(<img>|<vid>|<aud>)", sample):
+                encoded = {"<img>": [60, 61], "<vid>": [62] * 3, "<aud>": [63] * 3}.get(piece) or self.tokenizer.encode(
                     piece, add_special_tokens=False)
                 ids += encoded
                 types += [int(piece == "<img>")] * len(encoded)
@@ -3511,7 +3511,7 @@ def test_a_vision_plan_repeats_the_pixels_for_both_branches():
 @pytest.mark.parametrize("trainer", ["grpo", "dpo", "kto"])
 @pytest.mark.parametrize("key", [
     "pixel_values", "images", "image_position_ids", "pixel_attention_mask",
-    "wider_marks", "token_marks", "image_bound", "audio_bounds",
+    "wider_marks", "token_marks", "image_bound", "audio_bounds", "audio_attention_mask", "feature_attention_mask", "input_features_mask",
 ])
 def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(trainer, key):
     import numpy as np
@@ -5021,6 +5021,8 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
         ([chat, chat], ["user:2+2?|assistant:It is 4", "user:2+2?|assistant:It is seven"]),
         ([chat[1:], chat[1:]], ["assistant:It is 4", "assistant:It is seven"]),
         (["2+2?", "1+1 is"], ["2+2?4", "1+1 isseven"]),
+        (["2+2?", chat], ["2+2?4", "user:2+2?|assistant:It is seven"]),
+        ([chat, "1+1 is"], ["user:2+2?|assistant:It is 4", "1+1 isseven"]),
     ):
         prompts, completions = reward_prompts_and_completions(raw, ["4", "seven"])
         rewards = calculate_rewards(
@@ -5069,7 +5071,7 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     assert prompts[0] == prompt[:1] and len(prompt) == 2 and completions[1][0]["content"] == "It is 5"
     assert reward_prompts_and_completions(["2+2?"], ["4"]) == (["2+2?"], ["4"])
     structured = [prompt[0], {"role": "assistant", "content": [{"type": "text", "text": "It is "}]}]
-    assert reward_prompts_and_completions([structured], ["4"])[1] == [[{"role": "assistant", "content": "It is 4"}]]
+    assert reward_prompts_and_completions(["q", structured], ["a", "4"])[1] == ["a", [{"role": "assistant", "content": "It is 4"}]]
     rows = [{"prompt": prompt, "answer": "4", "level": i} for i in range(4)]
     rows[0]["image"], rows[2]["audio"] = "a", "b"
     with pytest.warns(UserWarning, match="every reward function returned None"):
@@ -5857,8 +5859,11 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
                   trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
     negative.materialize(0)
     assert negative.completions["prompt"][0] == phi3.tokenizer.decode(i for i in negative._prompt_ids[0] if i >= 0)
-    with pytest.raises(ValueError, match="row 1 carries images or clips, but the first row has neither"):
-        build([{"prompt": user("yo")}, {"prompt": user("hi"), "image": image(4)}, {"prompt": user("ok")}])
+    from collections import UserDict
+    late = build([{"prompt": user("yo")}, UserDict(prompt=user("hi"), image=image(4)), {"prompt": user("ok")}])
+    assert late.vision and late._prompt_ids[1] == plan._prompt_ids[0]
+    source = [{"prompt": user("yo"), "messages": [{"role": "user", "content": [{"type": "image"}]}]}] * 3
+    assert not build(source).vision
 
     def left_padded(self, *args, **kwargs):  # falcon / deepseek_vl_v2 left-pad whatever side is asked for
         out = VisionProcessor.__call__(self, *args, **kwargs)
@@ -5883,6 +5888,67 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
         _grpo_vision_batch(processor, {}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
 
 
+class AudioProcessor(VisionProcessor):
+    feature_extractor = types.SimpleNamespace(sampling_rate=16000)
+
+    def __init__(self):
+        super().__init__()
+        self.tokenizer.audio_token_id = 63
+
+    def __call__(self, text, audio=None, **kwargs):
+        import numpy as np
+        out = super().__call__(text, **kwargs)
+        if audio:
+            out["input_features"] = np.stack(audio)
+        return out
+
+
+def audio_row(value):
+    import numpy as np
+    return vision_row(images=None, audio=dict(array=np.full(8, value, dtype="f"), sampling_rate=16000),
+                      prompt=[{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "hi"}]}])
+
+
+def test_grpo_audio_prompt_inputs(monkeypatch):
+    import numpy as np
+    from unsloth_zoo.mlx import grpo, utils
+    monkeypatch.setattr(utils, "_check_audio_family_gate", lambda _: None)
+    processor = AudioProcessor()
+    processor.tokenizer.decode = lambda ids, **_: "x"
+    def generate(model, processor, batch, **kwargs):
+        assert [r.vision_inputs["input_features"][0, 0] for r in batch] == [2, 2, 5, 5]
+        return [types.SimpleNamespace(token_ids=[1], finish_reason="stop") for _ in batch]
+
+    monkeypatch.setattr(grpo.generate_module, "generate_batch", generate)
+    from collections import UserDict
+    config = {"thinker_config": {"img_context_token_id": 18, "video_context_token_id": 100, "vocab_size": 64}}
+    plan = grpo.create_grpo_batch_plan(
+        [UserDict(audio_row(2)), audio_row(5)], None, num_generations=2, batch_size=4, steps_per_generation=1,
+        num_iterations=1, grad_accum=1, sampling=grpo.GRPOSampling(max_tokens=3),
+        max_seq_length=64, shuffle=False, num_batches=1, processor=processor, model_config=config)
+    import mlx.core as mx
+    evaluation = grpo.create_grpo_eval_plan(
+        [{"prompt": "text"}], None, num_generations=2, batch_size=2, sampling=grpo.GRPOSampling(),
+        max_seq_length=64, processor=processor, model_config=config, truncated_support=grpo.GRPOSampling(top_k=2))
+    assert plan.sampling.suppressed == (18, 60, 63)
+    assert evaluation.truncated_support.suppressed == evaluation.sampling.suppressed == plan.sampling.suppressed
+    scores = grpo.hf_logits_filter(plan.sampling, mx.zeros((1, 64)))
+    assert scores[0, 63].item() == -float("inf") and scores[0, 62].item() == 0
+    plan.bind(_VisionLanguageModel(), [lambda **_: [0., 1.] * 2], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
+    plan.materialize(0)
+    assert plan.runs_eager(0)
+    encode = lambda row: grpo._encode_grpo_prompt(processor.tokenizer, row, processor, True)
+    combined = encode({**audio_row(2), "images": vision_row()["images"]})
+    assert 60 in combined[0] and 63 in combined[0]
+    rows = [encode(audio_row(value)) for value in (2, 5)]
+    assert [r[3]["input_features"][0, 0] for r in rows] == [2, 5]
+    batch = np.array([r[0] for r in reversed(rows)])
+    inputs = grpo._grpo_vision_batch(processor, {}, batch, np.full((2, 2), batch.shape[1]), [r[1:3] for r in reversed(rows)])
+    assert inputs["input_features"][:, 0].tolist() == [5, 2]
+    with pytest.raises(ValueError, match="audio"):
+        encode({**audio_row(3), "prompt": "missing placeholder"})
+
+
 def test_grpo_video_prompts_score_with_their_clips(monkeypatch, video_prompt):
     import mlx.core as mx
     from unsloth_zoo.mlx import generate as generate_module
@@ -5892,6 +5958,12 @@ def test_grpo_video_prompts_score_with_their_clips(monkeypatch, video_prompt):
         [{"prompt": video_prompt(f"{n}.mp4", "a" * n) + [{"role": "user", "content": "go"}]} for n in (1, 2)], None, num_generations=2, batch_size=2,
         steps_per_generation=2, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64,
         shuffle=False, num_batches=2, processor=_grpo_vision_processor(), model_config={}, sampler_logprobs=True)
+    for clip in (None, "1.mp4"):
+        prompt = video_prompt("1.mp4")
+        if clip is None:
+            del prompt[0]["content"][0]["video"]
+        encoded = _encode_grpo_prompt(None, {"prompt": prompt, "videos": ["2.mp4"]}, _grpo_vision_processor(), True)
+        assert encoded[2][0].fps == 2.0 and encoded[2][0].frames.max() == (2 if clip is None else 1)
     model, shade = _VisionLanguageModel(), {ids: float(n) for n, ids in enumerate(plan._prompt_ids, 1)}
     seen = []  # A clip is no image, so the later string turn gains no image part.
     plan.bind(model, [lambda prompts, completions, **_: seen.extend(prompts) or [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
