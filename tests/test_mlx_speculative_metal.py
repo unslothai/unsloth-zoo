@@ -686,15 +686,25 @@ def test_fp_verify_rows_match_native_and_keep_groups(monkeypatch, mode, group_si
     assert project(projections, hidden) is fallback
 
 
-def test_nvfp4_verify_rows_do_not_contract():
+@pytest.mark.parametrize("helper", ["dequantize_scale", "dequantize_fp8_scale"])
+def test_nvfp4_verify_rows_do_not_contract(monkeypatch, helper):
     from unsloth_zoo.mlx import inference, matmul
 
+    inline = inference._inline
+
+    def with_helper(path, *args):
+        text = inline(path, *args)
+        if path.endswith("/fp_quantized.h"):
+            return text.replace("dequantize_fp8_scale", helper).replace("dequantize_scale", helper)
+        return text
+
+    monkeypatch.setattr(inference, "_inline", with_helper)
     k, n = 1024, 16
     x = mx.array([1, 2**-23] + [0] * 510 + [-1, -2**-23] + [0] * 510, dtype = mx.bfloat16)
     x = x + (mx.arange(8, dtype = mx.bfloat16)[:, None] * (mx.arange(k) == 16))[None]
     w = mx.full((n, k // 8), 0x22222222, mx.uint32)
     scales = mx.full((n, k // 16), 0x39, mx.uint8)
-    y, = matmul.fp_qmv_rows(x, ((w, scales),), 16, 4, inference._fp_qmv_header(), tiled = True)
+    y, = matmul.fp_qmv_rows(x, ((w, scales),), 16, 4, inference._fp_qmv_header.__wrapped__(), tiled = True)
     ref = mx.concatenate([mx.quantized_matmul(row[None], w, scales, transpose = True, group_size = 16, bits = 4,
                                               mode = "nvfp4") for row in x[0]])[None]
     assert mx.all(ref[:, 0] == 0).item() and mx.all(ref[:, 1:] != 0).item()
@@ -4773,6 +4783,30 @@ def test_causal_chunk_rows_stay_under_the_split_sdpa_threshold(version, generati
     monkeypatch.setattr(inference.mx, "__version__", version); monkeypatch.setattr(inference, "_gpu_generation", lambda: generation)
     assert {gqa: inference._causal_chunk_rows(gqa) for gqa in expected} == expected
     assert (inference._vector_launch(16, 1, 9000, 128)[0] == 3) == (expected[16] == 1)
+
+
+def test_causal_chunk_rows_avoid_split_reductions(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    monkeypatch.setattr(mx, "__version__", "0.34.0.dev")
+    monkeypatch.setattr(inference, "_gpu_generation", lambda: 15)
+    monkeypatch.setattr(inference, "_exact_attention_kernels", lambda: None)
+    for flag in ("serving", "lane"):
+        monkeypatch.setattr(inference._VERIFY_STATE, flag, True, raising = False)
+    monkeypatch.setattr(inference.attention, "_stock_runs_nax", lambda: False)
+    monkeypatch.setattr(inference, "_gpu_class", lambda: "p")
+    calls = []
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda q, *a, **kw: calls.append(q.shape[2]) or q)
+    for batch, heads, gqa, length, expected in (
+        (1, 2, 8, 511, [2]), (1, 2, 8, 512, [1, 1]), (2, 2, 8, 256, [1, 1]),
+        (1, 2, 8, 512, [4, 3, 1]), (1, 1, 8, 1024, [4]), (1, 3, 8, 341, [2]), (1, 3, 8, 342, [1, 1]),
+        (1, 2, 2, 520, [7, 1]), (1, 2, 4, 520, [3, 1]), (1, 2, 16, 520, [1, 1]),
+    ):
+        calls.clear()
+        q = mx.zeros((batch, heads * gqa, sum(expected), 128), mx.bfloat16)
+        k = mx.zeros((batch, heads, length, 128), mx.bfloat16)
+        inference._native_causal_attention(q, k, k, 1.0, None, "causal", None)
+        assert calls == expected
 
 
 @pytest.mark.parametrize("heads", [(24, 4), (16, 2), (8, 2)])

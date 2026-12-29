@@ -179,7 +179,7 @@ def _worker(home):
     # An mxfp4 save of attention LoRAs moves from the -BF16 repo to its sibling, whose commit is unknown here.
     hub.commit("org/moved-BF16", {name: body for name, body in files.items() if name != SPM})
     hub.commit("org/moved", files)
-    S._resolve_hub_commit = lambda name, token: resolve(name, token) if name.endswith("-BF16") else None
+    S._resolve_hub_commit = lambda name, token, *commit: resolve(name, token, *commit) if name.endswith("-BF16") else None
     model = adapted(folder, ["q_proj", "v_proj"])
     save("moved", model, None, save_method = "mxfp4", output_dtype = None, get_model_name = lambda name, **k: (
         "org/moved" if name == "org/moved" else "org/moved-BF16"))
