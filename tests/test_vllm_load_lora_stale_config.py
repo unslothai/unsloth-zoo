@@ -125,7 +125,6 @@ def test_rank_check_fails_open_when_the_engine_is_unreachable(tmp_path, load_lor
 
 
 @pytest.mark.parametrize("live", [True, False])
-# (module the pattern moves, its PEFT scale / vLLM's single scale), or None when nothing needs rescaling.
 @pytest.mark.parametrize("settings, supported, rescaled", [
     ({"alpha_pattern": {"q_proj": 16}}, False, ("layers.0.q_proj", 0.5)),
     ({"rank_pattern": {r"^layers\.0\.q_proj": 8}}, False, ("layers.0.q_proj", 2.0)),
@@ -168,7 +167,6 @@ def test_load_lora_serves_each_module_at_its_scale(tmp_path, load_lora, monkeypa
     if rescaled is None:
         assert request.lora_tensors or request.lora_path == directory
         return
-    # The path route has to send tensors: vLLM would read the unscaled file.
     served = _tensors_vllm_may_scale(request.lora_tensors, None, request.lora_config[vu._LORA_B_FACTORS])
     trained = {k.replace(".default", ""): v for k, v in model.state_dict().items() if ".lora_" in k}
     module, factor = rescaled

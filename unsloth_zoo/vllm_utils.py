@@ -8755,7 +8755,6 @@ pass
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
 _LORA_B_KEY_RE = re.compile(r"\.lora_(?:embedding_)?B(?:\.|$)")
-# LoRARequest.lora_config entry read by our WorkerLoRAManager; PEFTHelper.from_dict drops unknown keys.
 _LORA_B_FACTORS = "unsloth_lora_B_factors"
 _SAVE_LORA_KEY_RE = re.compile(
     r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
@@ -9258,7 +9257,6 @@ pass
 
 
 def _vllm_lora_scales_per_module():
-    """vLLM < 0.32's PEFTHelper drops rank_pattern / alpha_pattern and scales every module by lora_alpha / r."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         from vllm.lora.peft_helper import PEFTHelper
@@ -9269,7 +9267,6 @@ pass
 
 
 def _target_parameter_pattern_name(name, targets, target_modules):
-    """A target_parameters key names its wrapper; PEFT matches patterns against `<module>.<parameter>`."""
     # All Unsloth Zoo code licensed under LGPLv3
     # A bare `gate_up_proj` (what PEFT writes for Transformers 5 MoE) would otherwise fit every module.
     if isinstance(target_modules, str):
@@ -9287,7 +9284,6 @@ pass
 
 
 def _lora_pattern_rescales(peft_config, keys):
-    """{module: its PEFT scale / vLLM's single scale} for the modules a pattern moves off lora_alpha / r."""
     # All Unsloth Zoo code licensed under LGPLv3
     if peft_config is None: return {}
     get = peft_config.get if isinstance(peft_config, dict) else \
@@ -9304,14 +9300,12 @@ def _lora_pattern_rescales(peft_config, keys):
     for key in keys:
         module = _LORA_KEY_RE.split(key)[0]
         if module in factors: continue
-        # PEFT matches patterns against the base model's module names.
         name = module[len("base_model.model."):] if module.startswith("base_model.model.") else module
         if targets: name = _target_parameter_pattern_name(name, targets, get("target_modules", None))
         m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
         m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
         m_scale = scale(m_r, m_alpha)
         if base == 0:
-            # vLLM's one scale is 0, so no lora_B factor can restore a nonzero module scale.
             if m_scale != 0:
                 raise ValueError(
                     f"Unsloth: {name} needs LoRA scaling {m_scale}, but vLLM before 0.32 applies "
@@ -11215,10 +11209,8 @@ pass
 
 
 def _vllm_lora_payload(model, state_dict, peft_config, source):
-    """Tensors and config for vLLM. Tensors stay live views: the loader applies the pattern factors to its own copy."""
     # All Unsloth Zoo code licensed under LGPLv3
     factors = _lora_pattern_rescales(peft_config, state_dict)
-    # By identity: the expert rename and padding below change key names, not tensors.
     factors = {
         id(v): factors[m] for k, v in state_dict.items()
         if _LORA_B_KEY_RE.search(k) and (m := _LORA_KEY_RE.split(k)[0]) in factors

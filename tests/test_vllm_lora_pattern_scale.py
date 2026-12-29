@@ -165,7 +165,6 @@ def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, patt
     )
     torch.manual_seed(0)
     base = Qwen3MoeForCausalLM(config)
-    # Before Transformers 5, Qwen3-MoE experts are one Linear per expert, with no packed parameter to target.
     if not hasattr(base.model.layers[0].mlp.experts, "gate_up_proj"):
         pytest.skip(reason = "Transformers before 5 has no packed MoE expert parameters")
     peft_config = LoraConfig(

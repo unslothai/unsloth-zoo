@@ -239,7 +239,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 load_method = self._lora_model_cls.from_lora_tensors
                 kwargs["tensors"] = _tensors_vllm_may_scale(
                     lora_request.lora_tensors, self.lora_config.lora_dtype,
-                    (lora_request.lora_config or {}).get("unsloth_lora_B_factors"), # vllm_utils._LORA_B_FACTORS
+                    (lora_request.lora_config or {}).get("unsloth_lora_B_factors"),
                 )
                 kwargs["device"] = None # Keep whatever the original device was
             else:
