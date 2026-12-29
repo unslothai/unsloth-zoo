@@ -2,7 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Keeps frozen ops' outputs in host RAM for the checkpoint replay; training_step must call step_begin."""
 
-__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
+__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "nf4_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
 
 import collections
 import functools
@@ -16,7 +16,9 @@ import torch
 
 KEPT_OUTPUT_STATS = collections.Counter()
 # Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
-_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention")
+_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide")
+# The 4-bit experts' products: only beside offloaded layers, and all of one kind or none, with a quarter of the RAM left free.
+_NF4_KINDS = ("nf4_narrow", "nf4_wide")
 LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
@@ -142,6 +144,13 @@ class _Cuda:
         from .block_swap import _host_free, _local_world_size
         from .saved_attention import host_pool_bytes
         return (_host_free()[1] - _RAM_MARGIN) // _local_world_size() + host_pool_bytes()
+
+    def quarter_free_ram(self):
+        """Host RAM to take while a quarter of it stays available."""
+        from .block_swap import _host_memory, _local_world_size
+        from .saved_attention import host_pool_bytes
+        total, available = _host_memory()
+        return (available - total // 4) // _local_world_size() + host_pool_bytes()
 
     def idle_pool(self):
         from .saved_attention import host_pool_bytes
@@ -270,10 +279,14 @@ class _State:
         if swapped > self.swap_low:
             KEPT_OUTPUT_STATS["swapped_most"] = max(KEPT_OUTPUT_STATS["swapped_most"], swapped - self.swap_low)
         room, limits = int(_DEVICE.free_ram()) - (swapped - self.swap_low), {}
+        quarter, taken = int(_DEVICE.quarter_free_ram()) - (swapped - self.swap_low), 0
         for kind in self.kinds:
             # A longer batch may take a quarter more than the last; pooled blocks are at most an eighth larger.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
+            if kind in _NF4_KINDS and limits[kind] * 9 // 8 > quarter - taken:
+                limits[kind] = 0
             room -= limits[kind] * 9 // 8
+            taken += limits[kind] * 9 // 8
         if not any(limits.values()):
             self.kinds = ()   # the next step turns it off
             _free_pool()
@@ -385,6 +398,13 @@ def replaying():
 
 def layers_offloaded():
     LINEARS[0] = _setting() != "off"
+
+
+def nf4_kind(outputs, inputs):
+    """None where no layer is offloaded, unless UNSLOTH_GC_KEEP_OUTPUTS=1 asks for it."""
+    if not LINEARS[0] and _setting() != "on":
+        return None
+    return _NF4_KINDS[outputs > inputs]
 
 
 def linear_kind(outputs, inputs):

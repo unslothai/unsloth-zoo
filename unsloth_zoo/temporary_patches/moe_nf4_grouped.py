@@ -16,6 +16,7 @@ import math
 import os
 
 import torch
+from unsloth_zoo import kept_outputs
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 logger = logging.getLogger(__name__)
@@ -456,9 +457,17 @@ def _register_ops():
         absmax2: torch.Tensor, code2: torch.Tensor, offset: torch.Tensor, offsets: torch.Tensor,
         K: int, N: int, kn_layout: bool, blocksize: int, blocksize2: int, nested: bool, w_dtype: int,
     ) -> torch.Tensor:
+        # A checkpoint's second pass returns the first one's product; backward runs from the saved tensors either way.
+        kind = kept_outputs.nf4_kind(N, K)
+        saved = None if kind is None else kept_outputs.take(kind, [(x.shape[0], N)], x.dtype)
+        if saved is not None:
+            return saved[0].read()
         s_i, s_j = _strides(kn_layout, K, N)
-        return _launch(x.contiguous(), packed, absmax, code2, absmax2, offset, code, offsets,
-                       K, N, s_i, s_j, blocksize, blocksize2, nested, _W_DTYPE_CODE[w_dtype])
+        out = _launch(x.contiguous(), packed, absmax, code2, absmax2, offset, code, offsets,
+                      K, N, s_i, s_j, blocksize, blocksize2, nested, _W_DTYPE_CODE[w_dtype])
+        if kind is not None:
+            kept_outputs.keep(kind, [out])
+        return out
 
     @nf4_grouped_mm_op.register_fake
     def _(x, packed, absmax, code, absmax2, code2, offset, offsets, K, N, kn_layout, blocksize, blocksize2, nested, w_dtype):

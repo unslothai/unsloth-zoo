@@ -69,6 +69,7 @@ class _Layer(torch.nn.Module):
 
 class _Host:
     ram = vram = 1 << 40
+    quarter = None   # a quarter of the RAM as free_ram, unless set
     pool = 0
     taken = given = 0
 
@@ -103,6 +104,9 @@ class _Host:
 
     def free_ram(self):
         return self.ram
+
+    def quarter_free_ram(self):
+        return self.ram if self.quarter is None else self.quarter
 
     def idle_pool(self):
         return self.pool
@@ -519,3 +523,59 @@ def test_freed_blocks_go_back_to_the_system(monkeypatch):
     monkeypatch.setattr(gc, "_empty_host_cache", lambda: calls.append("torch's cache"))
     KO._free_pool()
     assert calls == ["pool", "torch's cache"]
+
+
+# A step's products: 384 bytes narrow, 768 wide; a kind is kept whole, a quarter larger and in blocks an eighth larger.
+@pytest.mark.parametrize("ram, quarter, hits, compiled, setting, offloaded", [
+    (0, 1 << 20, 0, False, "1", True), (1 << 20, 0, 0, False, "1", True), (1 << 20, 500, 0, False, "1", True),
+    (1 << 20, 600, 1, False, "1", True), (1 << 20, 1 << 20, 2, False, "1", True),
+    (1 << 20, 1 << 20, 2, True, "1", True), (1 << 20, 1 << 20, 2, False, "1", False),
+    (1 << 20, 1 << 20, 2, False, "auto", True), (1 << 20, 1 << 20, 0, False, "auto", False),
+    (1 << 20, 1 << 20, 0, False, "0", True),
+])
+def test_offloaded_layers_reuse_the_nf4_products_that_fit(host, monkeypatch, ram, quarter, hits, compiled, setting, offloaded):
+    from unsloth_zoo.temporary_patches import moe_nf4_grouped as nf
+    if nf._OP is None:
+        pytest.skip("needs NF4 ops")
+    host.ram, host.quarter = ram, quarter
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", setting)
+    monkeypatch.setattr(KO, "LINEARS", [offloaded])
+    g = torch.Generator().manual_seed(1)
+    ends = torch.tensor([5, 5, 12], dtype = torch.int32)
+    x = torch.randn(12, 32, generator = g, dtype = torch.bfloat16, requires_grad = True)
+    calls = []
+
+    def stack(k, n):
+        packed = torch.randint(256, (3 * k * n // 2,), dtype = torch.uint8, generator = g)
+        scale = torch.rand(3 * k * n // 64, generator = g) * 0.1
+        code = torch.linspace(-1, 1, 16)
+        return packed, scale, code, scale, code, scale, ends, k, n, False, 64, 1, False, 1
+
+    def launch(*args):
+        calls.append(args[8:10])
+        return nf._launch_eager(*args)
+
+    monkeypatch.setattr(nf, "_launch", launch)
+    first, second = stack(32, 16), stack(16, 32)
+
+    def layer(t):
+        return nf._OP(F.silu(nf._OP(t, *first)), *second).tanh()
+
+    if compiled:
+        layer = torch.compile(layer, backend = "aot_eager", fullgraph = True)
+
+    def step():
+        calls.clear()
+        KO.step_begin(len(x))
+        y = checkpoint(layer, x, use_reentrant = False)
+        return y, torch.autograd.grad(y.sum(), x)[0]
+
+    y, dx = step()
+    assert len(calls) == 6
+    if setting == "auto":
+        KO._STATE.phase = "on"   # past the timing trial
+    got, grad = step()
+    assert torch.equal(got, y) and torch.equal(grad, dx)
+    assert len(calls) == 6 - hits
+    assert KO.KEPT_OUTPUT_STATS["taken_nf4_narrow"] == (hits >= 1)
+    assert KO.KEPT_OUTPUT_STATS["taken_nf4_wide"] == (hits == 2)
