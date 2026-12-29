@@ -1931,6 +1931,14 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
     repack.repack_target(root)
     assert all(type(p) is nn.QuantizedLinear for p in covered)
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    if not matmul.lane_qmm_available():
+        repack.repack_target(root)
+        assert "_unsloth_repack_done" not in vars(root)
+        assert all(type(p) is nn.QuantizedLinear for p in covered)
+        if not mx.metal.is_available():
+            pytest.skip("SIMD record conversion needs Metal")
+        # The virtual Mac has Metal but no Apple GPU family identifier.
+        monkeypatch.setattr(matmul, "lane_qmm_available", mx.metal.is_available)
     with patch.object(root, "_batch_invariant_decode", create=True):
         repack.repack_target(root)
         assert all(type(p) is nn.QuantizedLinear for p in covered)
