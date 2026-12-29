@@ -821,6 +821,16 @@ class _Bank:
                 _BANKS.discard(self)
 
 
+@mx.compile
+def _all_finite(x):
+    return mx.all(mx.isfinite(x))
+
+
+@mx.compile
+def _merge(y, partial):
+    return (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(y.dtype)
+
+
 class _Split:
     def __init__(self, mlp, k, tile, surfaces, bank = None, procedure = 0):
         self.bank = bank or _Bank([(mlp, k)], tile)
@@ -877,7 +887,7 @@ class _Split:
         from .inference import _int8_checks_pass
 
         planes = mx.contiguous(_rotate(x.astype(mx.float16)).T)
-        if not mx.all(mx.isfinite(planes)).item():
+        if not _all_finite(planes).item():
             raise FloatingPointError("non-finite Neural Engine input after rotation")
         self.surfaces.input.write(planes)
         routes = (route or self.route or "").split("/")
@@ -892,9 +902,9 @@ class _Split:
         if checks and not _int8_checks_pass(checks):
             y = self._packed_gpu(x)
         partial = mx.array(self.surfaces.output.array(np.float16, (self.hidden, len(x))))
-        if not mx.all(mx.isfinite(partial)).item():
+        if not _all_finite(partial).item():
             raise AneError("the Neural Engine produced a non-finite partial output")
-        return (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(y.dtype)
+        return _merge(y, partial)
 
 
 def _split_call(base):

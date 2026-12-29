@@ -146,6 +146,29 @@ def test_nonfinite_rotated_input_uses_gpu_for_this_call(prepared):
         run.assert_called_once()
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_split_merge_rounds_once(dtype):
+    y = _rows(TILE)[0].astype(dtype)
+    y[-1, 2] = 1e6 if dtype == mx.bfloat16 else -128
+    partial = mx.contiguous(mx.random.normal((HIDDEN, TILE), key = mx.random.key(2)).astype(mx.float16))
+    expected = (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(dtype)
+    got = ane._merge(y, partial)
+    assert got.dtype == dtype and mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_nonfinite_partial_disables_the_split(prepared, monkeypatch):
+    mlp = prepared.layers[1]
+    split = mlp.__dict__[ane._STATE]
+    partial = split.surfaces.output.array("float16", (HIDDEN, TILE))
+    partial.fill(0)
+    partial[-1, -2] = -float("inf")
+    monkeypatch.setattr(split.request, "run", lambda: None)
+    x = _rows(TILE)
+    with ane.ane_prefill_mlp(prepared):
+        got = mlp(x)
+    assert split.failed and mx.array_equal(got, mlp(x)).item()
+
+
 def test_layers_share_a_program_that_unloads_with_the_last(prepared):
     first, second = (mlp.__dict__.pop(ane._STATE) for mlp in prepared.layers)
     first.close()
