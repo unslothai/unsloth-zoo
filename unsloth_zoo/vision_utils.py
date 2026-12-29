@@ -51,6 +51,7 @@ from .pillow_gray16 import patch_pillow_gray16, scales_gray16
 patch_pillow_gray16()
 import base64
 import contextvars
+import copyreg
 from io import BytesIO
 import math
 import time
@@ -2078,6 +2079,26 @@ def _tell_image_column(message):
     logger.warning(f"Unsloth: {message}")
 
 
+def _collator_settings(collator):
+    return {
+        name: getattr(collator, name) for name in copyreg._slotnames(type(collator))
+        if name != "train_on_responses_only" and name[0] != "_" and hasattr(collator, name)
+    }
+
+
+def _own_collator(collator):
+    """A copy for one trainer: not copy.copy, as a subclass may drop attributes in __copy__ or __getstate__."""
+    own = object.__new__(type(collator))
+    for name in copyreg._slotnames(type(collator)):
+        if hasattr(collator, name):
+            setattr(own, name, getattr(collator, name))
+    if hasattr(collator, "__dict__"):
+        own.__dict__ = collator.__dict__
+    if hasattr(type(own), "_followed") and getattr(own, "_followed", None) is None:
+        own._followed = (collator, _collator_settings(collator))
+    return own
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
@@ -2089,6 +2110,7 @@ class UnslothVisionDataCollator:
         "completion_only_loss", "pad_to_multiple_of", "size_func",
         "_seen_supervised", "_warned_unsupervised", "audio_call_kwarg",
         "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images", "_chat_stops",
+        "_followed",
     )
 
     def __init__(
@@ -2278,7 +2300,18 @@ class UnslothVisionDataCollator:
             if end is not None: text += end[0]
         return text
 
+    def _follow(self):
+        """A trainer's own copy takes over what is changed later on the collator it was made from."""
+        collator, seen = self._followed
+        settings = _collator_settings(collator)
+        for name, value in settings.items():
+            if name not in seen or value is not seen[name]:
+                setattr(self, name, value)
+        self._followed = (collator, settings)
+
     def __call__(self, examples):
+        if getattr(self, "_followed", None) is not None:
+            self._follow()
         batch = self._collate(examples)
         response_masker = getattr(self, "train_on_responses_only", None)
         if response_masker:
