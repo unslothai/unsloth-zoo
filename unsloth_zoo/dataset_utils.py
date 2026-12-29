@@ -2907,7 +2907,7 @@ def train_on_responses_only(
             # Another trainer may use the same collator and train on every token.
             trainer.data_collator = _own_collator(data_collator)
             trainer.data_collator.train_on_responses_only = masker
-            print(f"Unsloth: Enabled response-only masking on your {type(data_collator).__name__} (image handling kept intact).")
+            print(f"Unsloth: Enabled response-only masking on trainer.data_collator, this trainer's own copy of your {type(data_collator).__name__} (image handling kept intact). To check the labels, call trainer.data_collator.")
             return trainer
     pass
 

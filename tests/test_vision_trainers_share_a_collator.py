@@ -62,3 +62,14 @@ def test_settings_changed_after_the_call_still_count(on_the_copy):
     collator.tag = "new"
     assert _labels(trainer) == [-7, -7, -7, -7, 20, 21]
     assert _labels(trainer) == [-7, -7, -7, -7, 20, 21] and trainer.data_collator.tag == "new"
+
+
+def test_a_setting_of_the_trainers_own_copy_reaches_spawn_workers():
+    collator = _Collator(_Model(), _Processor(), max_seq_length = 2048)
+    trainer = _trainer(collator)
+    train_on_responses_only(trainer, USER, ASSISTANT)
+    trainer.data_collator.ignore_index, trainer.data_collator.max_seq_length = -7, 4096
+    collator.pad_to_multiple_of = 512
+    trainer.data_collator = pickle.loads(pickle.dumps(trainer.data_collator))
+    assert _labels(trainer) == [-7, -7, -7, -7, 20, 21]
+    assert trainer.data_collator.max_seq_length == 4096 and trainer.data_collator.pad_to_multiple_of == 512

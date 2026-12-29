@@ -2086,6 +2086,11 @@ def _collator_settings(collator):
     }
 
 
+def _same_setting(value, seen):
+    # Pickle does not keep the identity of numbers, so spawn workers compare them by value.
+    return value is seen or (type(value) is type(seen) and type(value) in (int, float) and value == seen)
+
+
 def _own_collator(collator):
     """A copy for one trainer: not copy.copy, as a subclass may drop attributes in __copy__ or __getstate__."""
     own = object.__new__(type(collator))
@@ -2305,7 +2310,7 @@ class UnslothVisionDataCollator:
         collator, seen = self._followed
         settings = _collator_settings(collator)
         for name, value in settings.items():
-            if name not in seen or value is not seen[name]:
+            if name not in seen or not _same_setting(value, seen[name]):
                 setattr(self, name, value)
         self._followed = (collator, settings)
 
