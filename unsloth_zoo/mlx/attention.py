@@ -8,6 +8,7 @@ import itertools
 import math
 import os
 import re
+from contextvars import ContextVar
 from threading import Lock
 from typing import NamedTuple
 
@@ -16,6 +17,7 @@ from . import nax
 from .nax import _source_probe_key
 
 
+_BATCH_DECODE = ContextVar("batch_decode", default = None)
 _NATIVE_SDPA = mx.fast.scaled_dot_product_attention
 _FUSED_NATIVE_SDPA = None
 _GUARDED_SDPA = None
@@ -232,6 +234,11 @@ def fused_sdpa_over(stock):
     def sdpa(q, k, v, *, scale, mask=None, sinks=None, **kwargs):
         from .utils import mlx_training_patches_active
 
+        decode = _BATCH_DECODE.get() if type(k) is _BatchArray else None
+        if decode is not None and not kwargs and sinks is None and (stock is _NATIVE_SDPA or _unmasked_rows_dispatch(stock) is _NATIVE_SDPA):
+            out = decode(q, k, v, scale, mask)
+            if out is not None:
+                return out
         window = None
         if isinstance(mask, WindowMask):
             original, window = mask
@@ -2404,9 +2411,9 @@ _INVARIANT_SOURCE = """
     const int h = threadgroup_position_in_grid.x;
     const int b = threadgroup_position_in_grid.y;
     const int L = q_shape[2];
-    const int N = k_shape[2];
+    const int pad = pads[b], N = k_shape[2] - pad;
     const int Hkv = k_shape[1];
-    const int splits = (N + S - 1) / S;
+    const int splits = (k_shape[2] + S - 1) / S;
     const int rows = L * G;
     const int frags = (rows + FM - 1) / FM;
     const int split = threadgroup_position_in_grid.z / frags;
@@ -2421,8 +2428,8 @@ _INVARIANT_SOURCE = """
     matmul2d<qk_desc, execution_simdgroup> qk_op;
     matmul2d<pv_desc, execution_simdgroup> pv_op;
     auto qt = tensor((device T*)(q + b * q_strides[0] + h * G * q_strides[1]), dextents<int, 2>{D, rows}, array<int, 2>{1, D});
-    auto kt = tensor((device T*)(k + b * k_strides[0] + h * k_strides[1]), dextents<int, 2>{D, N}, array<int, 2>{1, int(k_strides[2])});
-    auto vt = tensor((device T*)(v + b * v_strides[0] + h * v_strides[1]), dextents<int, 2>{D, N}, array<int, 2>{1, int(v_strides[2])});
+    auto kt = tensor((device T*)(k + b * k_strides[0] + h * k_strides[1] + pad * k_strides[2]), dextents<int, 2>{D, N}, array<int, 2>{1, int(k_strides[2])});
+    auto vt = tensor((device T*)(v + b * v_strides[0] + h * v_strides[1] + pad * v_strides[2]), dextents<int, 2>{D, N}, array<int, 2>{1, int(v_strides[2])});
     auto st = tensor(sp, dextents<int, 2>{S, FM}, array<int, 2>{1, S});
     auto qf = qt.slice(0, f0);
     auto kf = kt.slice(0, k0 + int(s) * 32);
@@ -2466,8 +2473,14 @@ _INVARIANT_SOURCE = """
         o.store(tensor(partials + base * D + s * PD, dextents<int, 2>{PD, min(FM, rows - f0)}, array<int, 2>{1, splits * D}));
     }
 """
+# Each row reads keys starting at first[b] for length k_shape[2] - pads[b].
+_INVARIANT_ENTRY_SOURCE = (_INVARIANT_SOURCE
+    .replace("const int pad = pads[b], N = k_shape[2] - pad;", "const int start = first[b], N = k_shape[2] - pads[b];")
+    .replace("pad * k_strides[2]", "start * k_strides[2]")
+    .replace("pad * v_strides[2]", "start * v_strides[2]"))
+assert "first[b]" in _INVARIANT_ENTRY_SOURCE and "start * k_strides[2]" in _INVARIANT_ENTRY_SOURCE and "start * v_strides[2]" in _INVARIANT_ENTRY_SOURCE
 # Scaling by 2^15 keeps weights down to 2^-29 normal; unscaled partial sums near 2^113 can then overflow FP32.
-_INVARIANT_HALF_SOURCE = (_INVARIANT_SOURCE
+_INVARIANT_HALF_SOURCE = (_INVARIANT_ENTRY_SOURCE
     .replace("threadgroup float sp[FM * S];", "threadgroup float sp[FM * S];\n    threadgroup half weights[FM * S];")
     .replace("tensor(sp,", "tensor(weights,")
     .replace("row[j * 32 + lane] = x[j];", "weights[r * S + j * 32 + lane] = half(x[j] * 0x1p15f);")
@@ -2486,7 +2499,8 @@ _INVARIANT_REDUCE = """
     const int d = thread_position_in_threadgroup.x;
     const int row = threadgroup_position_in_grid.y;
     const int splits = (N + S - 1) / S;
-    const int used = (_invariant_bound(N - L + depth[row % L]) + S - 1) / S;
+    const int b = row / (threadgroups_per_grid.y / pads_shape[0]);
+    const int used = (_invariant_bound(N - pads[b] - L + depth[row % L]) + S - 1) / S;
     const ulong base = ulong(row) * splits;
     float M = tail_stats[row * 2];
     for (int s = 0; s < used; ++s) M = max(M, stats[(base + s) * 2]);
@@ -2510,11 +2524,11 @@ _INVARIANT_TAIL = """
     const int r = threadgroup_position_in_grid.y;
     const int b = threadgroup_position_in_grid.z;
     const ushort lane = thread_index_in_simdgroup;
-    const int L = q_shape[2], N = k_shape[2], H = q_shape[1];
-    const int P = N - L, last = P + depth[r], A = path_shape[1];
+    const int L = q_shape[2], H = q_shape[1], start = first[b];
+    const int P = k_shape[2] - pads[b] - L, last = P + depth[r], A = path_shape[1];
     const device T* qp = q + b * q_strides[0] + h * q_strides[1] + r * q_strides[2] + lane * QK * q_strides[3];
-    const device T* kp = k + b * k_strides[0] + (h / G) * k_strides[1] + lane * QK * k_strides[3];
-    const device T* vp = v + b * v_strides[0] + (h / G) * v_strides[1] + lane * QK * v_strides[3];
+    const device T* kp = k + b * k_strides[0] + (h / G) * k_strides[1] + start * k_strides[2] + lane * QK * k_strides[3];
+    const device T* vp = v + b * v_strides[0] + (h / G) * v_strides[1] + start * v_strides[2] + lane * QK * v_strides[3];
     float qr[QK], o[QK], m = numeric_limits<float>::lowest(), e = 0.0f;
     for (int j = 0; j < QK; ++j) {
         qr[j] = float(scale) * qp[j * q_strides[3]];
@@ -2543,7 +2557,7 @@ _INVARIANT_HEADER = """
 """
 INVARIANT_KEYS = 256
 INVARIANT_PROBE_KEY = "invariant_attention:" + hashlib.sha256(
-    (_INVARIANT_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
+    (_INVARIANT_ENTRY_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
     (_INVARIANT_HALF_SOURCE + _INVARIANT_HALF_WIDE_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER
      + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
@@ -2552,16 +2566,16 @@ INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
 @functools.cache
 def _invariant_kernels(half_weights = False, wide = False):
     from .nax import _QMM_HEADER
-    source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_SOURCE
+    source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_ENTRY_SOURCE
     return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide,
-                                 input_names = ["q", "k", "v", "scale", "depth"],
+                                 input_names = ["q", "k", "v", "scale", "depth", "pads", "first"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _INVARIANT_HEADER,
                                  source = source, ensure_row_contiguous = False),
-            mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail", input_names = ["q", "k", "v", "scale", "depth", "path"],
+            mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail", input_names = ["q", "k", "v", "scale", "depth", "path", "pads", "first"],
                                  output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _INVARIANT_TAIL,
                                  ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce",
-                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "L", "N"],
+                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "pads", "L", "N"],
                                  output_names = ["out"], header = _INVARIANT_HEADER, source = _INVARIANT_REDUCE))
 
 
@@ -2594,13 +2608,29 @@ def _invariant_depths(rows):
     return depths
 
 
+@functools.lru_cache(maxsize = 64)
+def _invariant_pads(pads):
+    pads = mx.array(pads, mx.int32)
+    mx.eval(pads)
+    return pads
+
+
 _INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
 
 
-def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False):
-    """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path."""
+def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, pads = None, lag = None, half_weights = False):
+    """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path.
+
+    With `pads`, each batch entry attends over the keys past its padding. With `lag`, its keys lie that many columns to the left.
+    """
     B, H, L, D = queries.shape
-    kv_heads, N = keys.shape[1], keys.shape[2]
+    pads = pads or (0,) * B
+    starts = [pad - by for pad, by in zip(pads, lag)] if lag else pads
+    shared, start = min(pads), min(starts)
+    kv_heads, N = keys.shape[1], keys.shape[2] - shared
+    if shared:   # as long as the longest entry's: another's keys may end past this view, still inside the buffer
+        keys, values = keys[:, :, start : start + N], values[:, :, start : start + N]
+    pads, starts = (_invariant_pads(tuple(x - by for x in xs)) for xs, by in ((pads, shared), (starts, start)))
     G, frag = H // kv_heads, _invariant_frag()
     tree = depth is not None
     if half_weights and tree and L == 16 and frag == 16:
@@ -2609,17 +2639,17 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
     first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
     depth = depth if tree else _invariant_depths(L)
     partials, stats = first(
-        inputs = [mx.contiguous(queries), keys, values, scale, depth],
+        inputs = [mx.contiguous(queries), keys, values, scale, depth, pads, starts],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
         output_dtypes = [mx.float32, mx.float32])
     tails, tail_stats = tail(
-        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH],   # read flat
+        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH, pads, starts],   # read flat
         template = [("T", queries.dtype), ("D", D), ("G", G), ("TREE", tree)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
-    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+    return second(inputs = [partials, stats, tails, tail_stats, depth, pads, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
@@ -2672,13 +2702,13 @@ DRAFT_PROBE_KEY = "draft_attention:" + hashlib.sha256(
 @functools.cache
 def _draft_kernels():
     from .nax import _QMM_HEADER
-    return (mx.fast.metal_kernel(name = "unsloth_draft_attention", input_names = ["q", "k", "v", "scale", "depth"],
+    return (mx.fast.metal_kernel(name = "unsloth_draft_attention", input_names = ["q", "k", "v", "scale", "depth", "pads"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _DRAFT_HEADER,
                                  source = _INVARIANT_SOURCE, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_draft_attention_tail", input_names = ["q", "k", "v", "scale", "sinks", "valid"],
                                  output_names = ["tail", "tail_stats"], source = _DRAFT_TAIL, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_draft_attention_reduce",
-                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "L", "N"],
+                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "pads", "L", "N"],
                                  output_names = ["out"], header = _DRAFT_HEADER, source = _INVARIANT_REDUCE))
 
 
@@ -2705,7 +2735,7 @@ def draft_attention(queries, keys, values, block_keys, block_values, valid, sink
     depth = _draft_depths(L)
     queries = mx.contiguous(queries)
     partials, stats = first(
-        inputs = [queries, keys, values, scale, depth],
+        inputs = [queries, keys, values, scale, depth, _invariant_pads((0,) * B)],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
@@ -2715,7 +2745,7 @@ def draft_attention(queries, keys, values, block_keys, block_values, valid, sink
         template = [("T", queries.dtype), ("D", D), ("G", G), ("SINK", sinks is not None)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
-    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+    return second(inputs = [partials, stats, tails, tail_stats, depth, _invariant_pads((0,) * B), L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
@@ -2751,7 +2781,7 @@ DRAFT_CAUSAL_PROBE_KEY = "draft_causal_attention:" + hashlib.sha256(
 @functools.cache
 def _draft_causal_kernels():
     from .nax import _QMM_HEADER
-    return (mx.fast.metal_kernel(name = "unsloth_draft_causal_attention", input_names = ["q", "k", "v", "scale", "depth", "lo", "written"],
+    return (mx.fast.metal_kernel(name = "unsloth_draft_causal_attention", input_names = ["q", "k", "v", "scale", "depth", "pads", "lo", "written"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _DRAFT_HEADER,
                                  source = _DRAFT_CAUSAL_SOURCE, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_draft_causal_attention_tail",
@@ -2772,7 +2802,7 @@ def draft_causal_attention(queries, keys, values, written, oldest, block_keys, b
     queries = mx.contiguous(queries)
     qpos = (position + mx.arange(L)).astype(mx.int32)
     partials, stats = first(
-        inputs = [queries, keys, values, scale, depth, qpos - (window - 1 + oldest), written],
+        inputs = [queries, keys, values, scale, depth, _invariant_pads((0,) * B), qpos - (window - 1 + oldest), written],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
@@ -2783,7 +2813,7 @@ def draft_causal_attention(queries, keys, values, written, oldest, block_keys, b
         template = [("T", queries.dtype), ("D", D), ("G", G), ("SINK", sinks is not None), ("W", window)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
-    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+    return second(inputs = [partials, stats, tails, tail_stats, depth, _invariant_pads((0,) * B), L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
@@ -2836,6 +2866,14 @@ def probe_invariant_attention(invariant_attention = invariant_attention, cases =
                 want = mx.softmax(s, axis = -1) @ vf
             error = mx.abs(got[0].astype(mx.float32) - want).max().item()
             assert error <= 0.02 * mx.abs(want).max().item(), (H, KV, D, prefix, L, error)
+        # Batch entries of different lengths, right-aligned or shifted left (including shared pad > 0 with unequal lag).
+        q, k3, v3 = (mx.random.normal((3, heads, n, D), key = mx.random.key(n + heads)).astype(dtype) for heads, n in ((H, 5), (KV, 600), (KV, 601)))
+        for L, pads, lag in ((1, (300, 0, 37), None), (1, (300, 0, 37), (200, 0, 12)), (1, (300, 100, 137), (200, 50, 12)), (5, (1, 38, 595), None)):
+            got = invariant_attention(q[:, :, :L], k3, v3[:, :, 1:], D ** -0.5, pads = pads, lag = lag)
+            for i, pad in enumerate(pads):
+                by = lag[i] if lag else 0
+                one = invariant_attention(q[i:i + 1, :, :L], k3[i:i + 1, :, pad - by : 600 - by], v3[i:i + 1, :, pad - by + 1 : 601 - by], D ** -0.5)
+                assert mx.array_equal(one.view(mx.uint16), got[i:i + 1].view(mx.uint16)).item(), (H, KV, D, L, pads, lag, i)
         # A tree's rows, across a tile and a split boundary: each its own path's chain, whatever its block holds.
         parents = [-1, 0, 1, 1, 3, 0, 5, 6]
         if wide_tree:
@@ -3933,22 +3971,50 @@ class _VerifyWindowMask(mx.array):
         return super().__setitem__(key, value)
 
 
-def _bind_mask_inplace(name):
-    parent = getattr(mx.array, name)
+def _bind_array_inplace(cls, wrap, *, include_setitem = False):
+    for op in dir(mx.array):
+        if (include_setitem and op == "__setitem__") or (
+                op.startswith("__i") and op.endswith("__") and op not in _NON_INPLACE_I_DUNDERS):
+            parent = getattr(mx.array, op, None)
+            if callable(parent):
+                setattr(cls, op, wrap(parent))
 
+
+def _mask_inplace(parent):
     def _inplace(self, other):
         self._unsloth_window = None
         return parent(self, other)
-
-    setattr(_VerifyWindowMask, name, _inplace)
+    return _inplace
 
 
 _NON_INPLACE_I_DUNDERS = frozenset(("__init__", "__init_subclass__", "__index__", "__int__", "__invert__", "__iter__"))
-for _mask_op in dir(mx.array):
-    if (_mask_op.startswith("__i") and _mask_op.endswith("__")
-            and _mask_op not in _NON_INPLACE_I_DUNDERS and callable(getattr(mx.array, _mask_op, None))):
-        _bind_mask_inplace(_mask_op)
-del _mask_op
+_bind_array_inplace(_VerifyWindowMask, _mask_inplace)
+
+
+class _BatchArray(mx.array):
+    # Writes invalidate a tagged cache view, mask, or padding vector even when its Python identity survives.
+    __slots__ = ()
+
+    def __getitem__(self, key):
+        out = super().__getitem__(key)
+        if (isinstance(key, tuple) and len(key) == 2 and key[0] is Ellipsis and type(key[1]) is slice
+                and all(v is None or type(v) is int for v in (key[1].start, key[1].stop, key[1].step))
+                and self.ndim and key[1].indices(self.shape[-1]) == (0, self.shape[-1], 1)
+                and (decode := _BATCH_DECODE.get()) is not None and id(self) in decode.masks):
+            out.__class__ = _BatchArray
+            decode.masks[id(out)] = (out, *decode.masks[id(self)][1:])
+        return out
+
+
+def _array_write(write):
+    def invalidate(self, *args):
+        self.__class__ = mx.array
+        return write(self, *args)
+    return invalidate
+
+
+_bind_array_inplace(_BatchArray, _array_write, include_setitem = True)
+
 
 _SPLIT_VERIFY_HEAD_DIMS = frozenset((64, 128, 256))
 _SPLIT_VERIFY_MAX_ROWS = 16
