@@ -2878,12 +2878,34 @@ class MLXTrainer:
             notices.add(None)
         return None
 
+    def _switches_modality(self):
+        if _config_get(getattr(self.model, "_config", None), "model_type") != "phi4mm":
+            return False
+        reference = None if getattr(self.args, "reference_free", False) else getattr(self, "ref_model", None)
+        return any(getattr(scorer, "_base_weights", None) for scorer in (self.model, reference))
+
+    def _training_compile_decision(self, model, *, policy, **kwargs):
+        switching = self.preference_kind and self._switches_modality()
+        if switching and policy.mode == "eager":
+            policy = replace(policy, arch_overrides=(), backend_overrides=())
+        decision = resolve_training_compile(model, policy=policy, **kwargs)
+        if decision.enabled and switching:
+            # Reusing an image trace after a text batch skips Phi-4's Python decoder weight switch.
+            reason = "Phi-4 switches decoder weights between batches"
+            if decision.strict_requested:
+                raise ValueError(f"Unsloth: strict mx.compile cannot be enabled because {reason}.")
+            return replace(decision, enabled=False, reason=reason, setting_recommendations=())
+        return decision
+
     def _preference_vision_options(self):
         if not self._is_vlm:
             return {}
+        config = getattr(self.model, "_config", {})
+        if self._switches_modality():
+            config = dict(config if isinstance(config, dict) else vars(config), _unsloth_switches_modality=True)
         return dict(
             processor=self._resolve_vlm_processor(),
-            model_config=getattr(self.model, "_config", {}),
+            model_config=config,
             image_size=getattr(self.args, "image_size", None),
         )
 
@@ -5295,12 +5317,12 @@ class MLXTrainer:
                 qual = getattr(model, "_unsloth_compile_qualification", None) or get_compile_qualification(model)
                 if qual is not None:
                     model._unsloth_compile_qualification = qual
-                self._compile_decision = resolve_training_compile(model, policy=compile_policy, args=args)
+                self._compile_decision = self._training_compile_decision(model, policy=compile_policy, args=args)
                 model._unsloth_compile_decision = self._compile_decision
                 if args.compile_trace:
-                    self._compile_trace = trace_compile_application(model, policy=compile_policy, args=args)
+                    self._compile_trace = trace_compile_application(model, decision=self._compile_decision)
                     model._unsloth_compile_trace = self._compile_trace
-                    model._unsloth_compile_explain = explain_compile_support(model, policy=compile_policy, args=args)
+                    model._unsloth_compile_explain = explain_compile_support(model, trace=self._compile_trace)
                 if args.compile_auto_tune:
                     self._compile_auto_tune_applied = self._apply_compile_recommendations(
                         args, self._compile_decision
@@ -6698,22 +6720,14 @@ class MLXTrainer:
             if _compile_decision is None or (
                 _compile_decision.enabled and args.use_cce and not use_cce
             ):
-                _compile_decision = resolve_training_compile(
+                _compile_decision = self._training_compile_decision(
                     model, policy=compile_policy, args=args, use_cce=bool(use_cce),
                 )
             model._unsloth_compile_decision = _compile_decision
             if getattr(args, "compile_trace", True):
-                self._compile_trace = getattr(self, "_compile_trace", None) or trace_compile_application(
-                    model,
-                    policy=compile_policy,
-                    args=args,
-                )
+                self._compile_trace = trace_compile_application(model, decision=_compile_decision)
                 model._unsloth_compile_trace = self._compile_trace
-                model._unsloth_compile_explain = explain_compile_support(
-                    model,
-                    policy=compile_policy,
-                    args=args,
-                )
+                model._unsloth_compile_explain = explain_compile_support(model, trace=self._compile_trace)
             if _compile_decision.should_raise:
                 raise ValueError(
                     f"Unsloth: strict mx.compile requested for VLM arch "

@@ -179,8 +179,27 @@ def _prompt_audio(row, processor):
     return {**row, "prompt": messages}, clips
 
 
-def _prompt_inputs(processor, texts, media_rows):
+def _phi_image_prompt(processor, inputs):
+    if inputs.get("pixel_attention_mask") is None:
+        return None
+    kind = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    if kind in ("phi4mm", "phi4-siglip", "phi4_siglip"):
+        return kind
+    return None
+
+
+def _prompt_inputs(processor, texts, media_rows, model_config=None):
     audio = [[item for item in row if isinstance(item, _AudioClip)] for row in media_rows]
+    if _config_get(model_config, "_unsloth_switches_modality"):
+        modalities = {
+            (len(row) > len(clips), bool(clips))
+            for row, clips in zip(media_rows, audio)
+        }
+        if len(modalities) > 1:
+            raise ValueError(
+                "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
+                "Group rows with the same combination of images and audio."
+            )
     if any(audio):
         _assert_text_carries_no_audio_delimiters(texts, audio, processor)
     inputs = _processor_vlm_inputs(
@@ -189,6 +208,20 @@ def _prompt_inputs(processor, texts, media_rows):
     )
     if any(audio):
         _assert_audio_runs_intact(inputs, list(map(len, audio)), processor, None, truncated=False, clips=audio)
+    kind = _phi_image_prompt(processor, inputs)
+    if kind:
+        from .compile import _PATCHED_ARCHES
+        if kind.replace("-", "_") not in _PATCHED_ARCHES:
+            raise ValueError(
+                "Unsloth MLX: Phi-4 image prompts require patch_mode='patched'. "
+                "The native embedder treats each expanded token as a separate image."
+            )
+        # Fix response boundaries and rollout budgets on the same expanded ids as SFT.
+        expanded = _prepare_vlm_batch_for_compile(
+            dict(inputs), {"model_type": kind}, phase="content",
+        )
+        inputs["input_ids"] = expanded["input_ids"]
+        inputs["attention_mask"] = expanded["attention_mask"]
     timing = inputs.pop("_unsloth_second_per_grid_ts", None)
     if timing:
         # Generation concatenates arrays across prompts but takes scalars from the first.
@@ -196,12 +229,18 @@ def _prompt_inputs(processor, texts, media_rows):
     return inputs
 
 
-def _prepare_scoring_batch(inputs, model_config):
+def _prepare_scoring_batch(inputs, model_config, processor):
     timing = inputs.pop("second_per_grid_ts", None)
     if timing is not None:
         inputs["_unsloth_second_per_grid_ts"] = tuple(timing)
     batch = _to_mx_vlm_batch(inputs)
     batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
+    if _phi_image_prompt(processor, batch):
+        ids = batch.pop("input_ids")
+        # Normalize the vision metadata without expanding already repeated placeholders.
+        batch = _prepare_vlm_batch_for_compile(batch, model_config, phase="content")
+        batch["input_ids"] = ids
+        return _prepare_vlm_batch_for_compile(batch, model_config, phase="positions")
     return _prepare_vlm_batch_for_compile(batch, model_config)
 
 
@@ -1059,7 +1098,7 @@ def _vision_batch(
     if any(row.images for row in rows):
         outputs = _prompt_inputs(
             processor, [row.prompt_text for row in rows],
-            [row.images.load(same_pixels) if row.images else [] for row in rows],
+            [row.images.load(same_pixels) if row.images else [] for row in rows], model_config,
         )
         text_shape = _as_numpy_vlm_field(outputs, "input_ids").shape
         encoded = _prompt_ids(outputs)
@@ -1124,7 +1163,7 @@ def _vision_batch(
                 inputs[key] = [_repeated_per_branch(piece, len(part)) for piece in value]
             else:
                 inputs[key] = _repeated_per_branch(value, len(part))
-        batch = _prepare_scoring_batch(inputs, model_config)
+        batch = _prepare_scoring_batch(inputs, model_config, processor)
         if tuple(batch["input_ids"].shape) != tuple(part_ids.shape):
             raise NotImplementedError(
                 "Unsloth MLX preference: this model expands its image tokens after "

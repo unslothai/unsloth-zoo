@@ -1413,7 +1413,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
     if media is not None and any(images for _, images in media):
         # Some processors (falcon, deepseek_vl_v2) left-pad whatever side is asked for.
         outputs = _right_pad_vlm_rows(_prompt_inputs(
-            processor, [text for text, _ in media], [images for _, images in media],
+            processor, [text for text, _ in media], [images for _, images in media], model_config,
         ), processor)
     ids = _as_numpy_vlm_field(outputs, "input_ids")
     width = batch.shape[1]
@@ -1450,7 +1450,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
                 "model is not supported for GRPO on image prompts."
             )
         inputs[key] = value
-    vision = _prepare_scoring_batch(inputs, model_config)
+    vision = _prepare_scoring_batch(inputs, model_config, processor)
     if tuple(vision["input_ids"].shape) != tuple(batch.shape):
         raise NotImplementedError(
             "Unsloth MLX GRPO: this model expands its image tokens after the "

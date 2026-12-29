@@ -7253,12 +7253,14 @@ def trace_compile_application(
     *,
     policy: MLXVLMCompilePolicy | None = None,
     args=None,
+    decision: ResolvedTrainingCompileDecision | None = None,
 ) -> CompileTraceReport:
     """Return a machine-readable trace of compile support and patch selection."""
 
     qualification = get_compile_qualification(model_or_arch)
     report = get_compile_trait_report(model_or_arch)
-    decision = resolve_training_compile(model_or_arch, policy=policy, args=args)
+    if decision is None:
+        decision = resolve_training_compile(model_or_arch, policy=policy, args=args)
     arch = decision.arch
     patch_mode = decision.patch_mode
     backend_arches = tuple(
@@ -7316,10 +7318,12 @@ def explain_compile_support(
     *,
     policy: MLXVLMCompilePolicy | None = None,
     args=None,
+    trace: CompileTraceReport | None = None,
 ) -> str:
     """Return a human-readable summary of compile support and patch selection."""
 
-    trace = trace_compile_application(model_or_arch, policy=policy, args=args)
+    if trace is None:
+        trace = trace_compile_application(model_or_arch, policy=policy, args=args)
     lines = [
         f"arch={trace.arch}",
         f"patch_mode={trace.patch_mode}",

@@ -3567,6 +3567,37 @@ def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(traine
         np.testing.assert_array_equal(np.asarray(batch["pixel_values" if key == "images" else key]), expected)
 
 
+def test_phi_image_prompt_expands_once(monkeypatch):
+    from unsloth_zoo.mlx import compile as mc
+    from unsloth_zoo.mlx.preference import _prepare_scoring_batch, _prompt_inputs
+    import numpy as np
+    def processor(**_):
+        return dict(input_ids=np.array([[1, -200, 2], [3, -200, 4]]), pixel_attention_mask=np.array([[1, 1], [1, 0]]))
+    processor._unsloth_model_type = "phi4-siglip"
+    from unsloth_zoo.mlx.trainer import MLXDPOTrainer
+    trainer = object.__new__(MLXDPOTrainer)
+    trainer.model = types.SimpleNamespace(_config={"model_type": "phi4mm"})
+    trainer.ref_model = types.SimpleNamespace(_base_weights={"w": 1})
+    trainer.args, trainer._is_vlm, trainer._resolve_vlm_processor = None, True, lambda: processor
+    decision = mc.ResolvedTrainingCompileDecision("phi4mm", True, "strict", False, True, False, "", None)
+    monkeypatch.setattr("unsloth_zoo.mlx.trainer.resolve_training_compile", lambda model, policy: decision)
+    with pytest.raises(ValueError, match="strict mx.compile"):
+        trainer._training_compile_decision(trainer.model, policy=mc.MLXVLMCompilePolicy(mode="strict"))
+    decision = dataclasses.replace(decision, strict_requested=False, policy_mode="best_effort")
+    resolved = trainer._training_compile_decision(trainer.model, policy=mc.MLXVLMCompilePolicy())
+    assert not resolved.enabled and not resolved.should_raise
+    with pytest.raises(ValueError, match="per batch"):
+        _prompt_inputs(processor, ["p", "q"], [[1], []], trainer._preference_vision_options()["model_config"])
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
+    with pytest.raises(ValueError, match="patch_mode"):
+        _prompt_inputs(processor, ["p", "q"], [[1], [2]])
+    monkeypatch.setattr(mc, "_PATCHED_ARCHES", {"phi4_siglip"})
+    inputs = _prompt_inputs(processor, ["p", "q"], [[1], [2]])
+    assert inputs["input_ids"].tolist() == [[1, -200, -200, 2], [3, -200, 4, 0]]
+    scored = _prepare_scoring_batch(inputs, {"model_type": "phi4-siglip"}, processor)
+    assert scored["input_ids"].tolist() == inputs["input_ids"].tolist()
+
+
 def test_media_bounds_move_with_cropped_prompts():
     import numpy as np
     from unsloth_zoo.mlx.preference import _branch_spans
