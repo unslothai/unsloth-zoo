@@ -2962,7 +2962,7 @@ class MLXTrainer:
         if _config_get(getattr(self.model, "_config", None), "model_type") != "phi4mm":
             return False
         reference = None if getattr(self.args, "reference_free", False) else getattr(self, "ref_model", None)
-        return any(getattr(scorer, "_base_weights", None) for scorer in (self.model, reference))
+        return any(getattr(scorer, "_base_weights", None) for scorer in (self.model, reference, getattr(self, "_grpo_teacher_model", None)))
 
     def _training_compile_decision(self, model, *, policy, **kwargs):
         switching = self.preference_kind and self._switches_modality()
@@ -5687,9 +5687,9 @@ class MLXTrainer:
                 with whole_lora_sums():
                     return self._train_inner()
         finally:
-            if getattr(self, "_audio_merge_patched", False):
-                remove_audio_merge_patch(self.model)
-                self._audio_merge_patched = False
+            # The correction belongs to this run only.
+            while getattr(self, "_audio_merge_patched", None):
+                remove_audio_merge_patch(self._audio_merge_patched.pop())
             self._close_active_batch_iterator()
             _handles = getattr(self, "_report_to_handles", (None, None))
             _wb, _tb = _handles
@@ -6115,19 +6115,14 @@ class MLXTrainer:
         if preference_kind:
             self._ensure_lora_frozen(model)
 
-        # Patched for the whole run: audio may first appear in a later row.
-        config = getattr(self.model, "config", None)
-        if self._is_vlm and audio_merge_patch_needed(config):
-            token_id = _config_get(config, "audio_token_id")
-            if token_id is not None and install_audio_merge_patch(
-                self.model, int(token_id),
-            ):
-                self._audio_merge_patched = True
-                print(
-                    "Unsloth: corrected this model's audio merge for training "
-                    "(its own merge misplaces padded rows)."
-                )
-        if self._is_vlm:
+        # Whole run, not just when audio is spotted up front: audio-free
+        # batches pass straight through, and audio may start in a later row.
+        if (self._is_vlm or self._image_prompts is not None) and self._correct_audio_merge(self.model):
+            print(
+                "Unsloth: corrected this model's audio merge for training "
+                "(its own merge misplaces padded rows)."
+            )
+        if _is_vlm_model(self.model):
             frozen_audio = freeze_audio_modules(self.model)
             if frozen_audio:
                 print(
@@ -8891,6 +8886,15 @@ class MLXTrainer:
             **self._distributed_result_fields(),
         })
 
+    def _correct_audio_merge(self, model):
+        """Patch ``model``'s audio merge until this run ends, if its family needs it; returns whether it did."""
+        config = getattr(model, "config", None)
+        token_id = _config_get(config, "audio_token_id") if audio_merge_patch_needed(config) else None
+        if token_id is None or not install_audio_merge_patch(model, int(token_id)):
+            return False
+        self._audio_merge_patched = [*(getattr(self, "_audio_merge_patched", None) or ()), model]
+        return True
+
     def _distillation_spec(self):
         if not getattr(self.args, "teacher_model_name_or_path", None):
             return None
@@ -8912,6 +8916,8 @@ class MLXTrainer:
 
     def _distillation_vllm_params(self, model):
         return None
+
+    _image_prompts = None  # a vision student's ImagePrompts
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
         return sampler
@@ -9806,9 +9812,7 @@ class MLXGRPOTrainer(MLXTrainer):
             if teacher_model is not None:
                 raise ValueError("Unsloth: GRPOTrainer got a teacher_model but unsloth_distillation_coef is 0.")
             return None
-        if self._is_vlm:
-            raise NotImplementedError("Unsloth: GRPO on-policy distillation supports text models only.")
-        from .distill import _model_logits, assert_tokenizers_compatible, is_adapter_off_teacher
+        from .distill import forward_logits, assert_tokenizers_compatible, is_adapter_off_teacher
 
         if teacher_model is None:
             teacher_model = getattr(args, "unsloth_distillation_teacher", None) or "base"
@@ -9821,13 +9825,17 @@ class MLXGRPOTrainer(MLXTrainer):
             )
         if teacher_model is self.model:
             raise ValueError("Unsloth MLX: GRPOTrainer's teacher_model is the model being trained; use 'base'.")
+        if self._is_vlm:
+            from .distill import check_vision_teacher
+
+            check_vision_teacher(self.model, teacher_model, False)
         teacher_model.eval()
         teacher_model.freeze()
         probe = mx.zeros((1, 8), dtype=mx.int32)
         # The loader attaches the tokenizer it loaded; without one the check compares logit widths only.
         assert_tokenizers_compatible(
-            self.tokenizer, getattr(teacher_model, "_tokenizer", None),
-            _model_logits(self.model(probe)).shape[-1], _model_logits(teacher_model(probe)).shape[-1],
+            _get_processor_tokenizer(self.tokenizer), _get_processor_tokenizer(getattr(teacher_model, "_tokenizer", None)),
+            forward_logits(self.model, probe).shape[-1], forward_logits(teacher_model, probe).shape[-1],
         )
         return teacher_model
 
@@ -9836,6 +9844,8 @@ class MLXGRPOTrainer(MLXTrainer):
         if not grpo_distillation_coef(self.args):
             return None
         if self._grpo_teacher_model is not None:
+            if self._is_vlm:
+                self._correct_audio_merge(self._grpo_teacher_model)
             return grpo_distillation_teacher(teacher_model=self._grpo_teacher_model)
         from .distill import adapter_off_teacher
 

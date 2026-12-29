@@ -4,13 +4,51 @@
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
+from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
-from .utils import _model_logits, _normalize_cce_label_dtype, _split_rendered_chat
+from .grpo import (
+    _encode_grpo_text,
+    _grpo_images,
+    _grpo_media,
+    _place_image_column,
+    _rollout_media_ids,
+    _grpo_vision_batch,
+    _is_conversational_prompt,
+    _trl_multimodal_messages,
+)
+from .preference import (
+    PromptVideo,
+    _VIDEO_KEYS,
+    _bind_prompt_media,
+    _chat_template,
+    _prompt_audio,
+    _prompt_has_part,
+    _VIDEO_PART_TYPES,
+)
+from .utils import (
+    _model_logits,
+    _normalize_cce_label_dtype,
+    _split_rendered_chat,
+    _VLM_RELOCATABLE_SIDECAR_KEYS,
+    _config_get,
+    _AudioClip,
+    _vlm_row_template_options,
+    _vlm_image_markers,
+    _multimodal_config,
+    _get_processor_tokenizer,
+    _is_vlm_model,
+    _normalize_mlx_messages,
+    _raw_row_has_audio,
+    _resize_vlm_images,
+    _row_has_images,
+    encode_mlx_text,
+)
 
 __all__ = [
     "generalized_jsd_loss",
@@ -178,6 +216,8 @@ def _gkd_head_spec(model):
     from . import utils
 
     try:
+        if utils._config_get(getattr(model, "_config", None), "model_type") in ("lfm3_audio", "lfm3_omni"):
+            return None
         if utils._get_text_backbone(model) is None and not utils._has_direct_hidden_stack(model):
             return None
         if utils._is_vlm_model(model) and not hasattr(model, "get_input_embeddings"):
@@ -211,10 +251,36 @@ def _gkd_head_spec(model):
         return None
 
 
+def _full_width(values, inputs):
+    if values.shape[1] != inputs["input_ids"].shape[1]:
+        raise NotImplementedError("Unsloth: this vision model expands its image tokens inside its forward, which moves the "
+                                  "completion. It is not supported for distillation on image prompts.")
+    return values
+
+
+def forward_logits(model, inputs):
+    """``model``'s logits for token ids or a collated vision batch."""
+    from . import utils
+
+    if isinstance(inputs, Mapping):
+        logits = _full_width(utils._vlm_forward_logits(model, inputs), inputs)
+    elif utils._is_vlm_model(model):
+        logits = utils._vlm_forward_logits(model, {"input_ids": inputs})
+    else:
+        logits = _model_logits(model(inputs))
+    if isinstance(inputs, Mapping) or utils._is_vlm_model(model):
+        # Some audio models mask speech placeholders with -inf. Zero mass must contribute zero to KL.
+        logits = mx.where(logits == -mx.inf, -1e4, logits)
+    return logits
+
+
 def _head_inputs(model, spec, inputs):
     from . import utils
 
-    hidden = utils._forward_text_hidden_states(model, inputs)
+    if isinstance(inputs, Mapping):
+        hidden = _full_width(utils._vlm_hidden_states(model, inputs), inputs)
+    else:
+        hidden = utils._forward_text_hidden_states(model, inputs)
     head = utils._resolve_module_path(model, spec.path)
     shape = hidden.shape
     hidden = utils._rotate_head_input(head, hidden.reshape((-1, shape[-1]))).reshape(shape)
@@ -700,8 +766,6 @@ def teacher_context(teacher_model, teacher_policy):
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
                                vllm_params = None):
     """TRL GKDTrainer's on-policy branch: with probability lmbda, completions are the student's own (else the teacher's under seq_kd)."""
-    import numpy as np
-
     from . import generate as generate_module
     from .generate import GenerationDefaults, GenerationRequest, SamplingParams
     from .grpo import _derived_seed, _rollout_sampling
@@ -962,3 +1026,196 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
     loss_fn._unsloth_gkd = True
     loss_fn._unsloth_gkd_hidden_route = hidden_route is not None
     return loss_fn
+
+
+class ImagePrompt(NamedTuple):
+    ids: tuple
+    text: str
+    images: tuple
+    inputs: dict | None  # the processor's outputs beside the ids
+
+
+def place_column_images(row, processor = None):
+    from unsloth_zoo.vlm_tokens import image_places
+
+    if not isinstance(row, dict):
+        return row
+    images = _grpo_images(row)
+    if not images and not any(row.get(k) is not None for k in ("videos", "video", "audio", "audios")):
+        return row
+    key = "messages" if row.get("messages") is not None else "conversations"
+    if "prompt" in row and "completion" in row:
+        key = "prompt"
+    turns = row.get(key)
+    if key == "prompt" and isinstance(turns, str) and isinstance(row["completion"], list):
+        turns = [{"role": "user", "content": turns}]
+    if not isinstance(turns, list):
+        return row
+    turns = _normalize_mlx_messages(turns, is_vlm = True)
+    users = [turn for turn in turns if turn.get("role") == "user"]
+    if images and not users:
+        raise ValueError("Unsloth: a distillation row has images but no user turn to place them in.")
+    bound = _trl_multimodal_messages(turns, len(images), processor)
+    slots = [part for turn in bound for part in turn["content"] if part.get("type") == "image"]
+    literal = images and image_places(bound, _vlm_image_markers(processor)) != len(slots)
+    if literal and slots:
+        raise ValueError("Unsloth: use typed image parts to mix literal image markers with inline images.")
+    if images and not literal:
+        row = {**row, "images": list(images)}
+    result = _bind_prompt_media(row, bound, "image", "video", "audio")
+    if images and not literal:
+        _place_image_column(result, bound)
+    elif literal and result.keys() == row.keys():
+        return row
+    return {**result, key: [new if old["role"] == "user" or isinstance(old.get("content"), list) else old for old, new in zip(turns, bound)]}
+
+
+def row_images(row, processor = None):
+    completion = row.get("completion")
+    if _row_has_images(completion) or _raw_row_has_audio(completion):
+        raise NotImplementedError("Unsloth MLX: distillation does not generate media in completions.")
+    unused = ("image_url", "input_image", "pixel_values", "video_url", "input_video", "pixel_values_videos")
+    if _row_has_images({key: row.get(key) for key in unused}):
+        raise ValueError("Unsloth: media is not read there. Use a media part in the prompt.")
+    video = _prompt_has_part(row.get("prompt"), _VIDEO_PART_TYPES) or _row_has_images({name: row.get(name) for name in _VIDEO_KEYS})
+    if video or _raw_row_has_audio(row):
+        prompt = row.get("prompt")
+        if processor is None or not _is_conversational_prompt(prompt):
+            raise ValueError("Unsloth: audio or video is not read there. Use chat messages and a processor.")
+        turns = _normalize_mlx_messages(prompt, is_vlm = True)
+        _, audio = _prompt_audio(row, processor)
+        if not audio and _raw_row_has_audio(row):
+            raise ValueError("Unsloth: audio is not read there. Include it in the prompt.")
+        if not video:
+            return (*_grpo_media(row, processor)[0], *audio)
+        parts = [part for turn in turns if isinstance(turn.get("content"), list) for part in turn["content"]
+                 if part.get("type") in ("video", "video_url", "input_video")]
+        images, clips = _grpo_media(row, processor)
+        if not clips or len(clips) != len(parts):
+            raise ValueError("Unsloth: each video needs a video part in the prompt.")
+        return (*images, *clips, *audio)
+    prompt = row.get("prompt")
+    if not _grpo_images(row) and not _prompt_has_part(prompt, ("image", "image_url", "input_image")):
+        turns = [list(turn.values()) for turn in prompt if isinstance(turn, dict)] if isinstance(prompt, list) else []
+        if _row_has_images(turns):
+            raise ValueError("Unsloth: a row holds an image that is not read there: put it in 'image', 'images' or a chat message.")
+        return ()
+    return _grpo_media(row, processor)[0]
+
+
+class ImagePrompts:
+    """One vision model's processor over staged rows; ``options`` go to its chat template."""
+
+    def __init__(self, processor, config, options = None):
+        self.processor, self.tokenizer = processor, _get_processor_tokenizer(processor)
+        self.config = _multimodal_config(config)
+        self.options = dict(options or {})
+
+    def render(self, row, prompt, completion = None):
+        """The ``row``'s prompt's text with its generation prompt; with a completion, (prompt text, completion text)."""
+        if isinstance(prompt, str):
+            if not isinstance(completion, list):
+                return prompt if completion is None else (prompt, completion)
+            prompt = [{"role": "user", "content": prompt}]
+        # TRL's GOLD collator renders a prompt/completion row with its own options
+        own = _vlm_row_template_options(row, prompt)
+        options = {**self.options, **(own or {})}
+        options.pop("add_generation_prompt", None)
+        options.pop("continue_final_message", None)
+        tools = options.pop("tools", None)
+        messages = _trl_multimodal_messages(prompt, len(_grpo_images(row)), self.processor)
+        if _raw_row_has_audio(row):
+            rendered, _ = _prompt_audio({**row, "prompt": messages}, self.processor)
+            messages = rendered["prompt"]
+
+        def text(turns, **mode):
+            return _chat_template(self.processor, _normalize_mlx_messages(turns, is_vlm = True), tools = tools,
+                                  kwargs = options, is_vlm = True, **mode)
+
+        if messages and messages[-1]["role"] == "assistant":  # TRL goes on with a prefilled answer
+            asked = text(messages, add_generation_prompt = False, continue_final_message = True)
+        else:
+            asked = text(messages, add_generation_prompt = True)
+        if completion is None:
+            return asked
+        if isinstance(completion, str):
+            return asked, completion
+        full = text(messages + _trl_multimodal_messages(completion, 0), add_generation_prompt = False)
+        split = next((i for i, (a, b) in enumerate(zip(asked, full)) if a != b), min(len(asked), len(full)))
+        return full[:split], full[split:]
+
+    def plain(self, text, images):
+        """A prompt without a template, which would write the special tokens: those its tokenizer adds lead it."""
+        bare, ids = (list(encode_mlx_text(self.tokenizer, text, add_special_tokens = add)) for add in (False, None))
+        lead = ids[:len(ids) - len(bare)]
+        if lead and ids == lead + bare:
+            text = self.tokenizer.decode(lead, skip_special_tokens = False) + text
+        prompt = self.encode(text, images)
+        return prompt if images else prompt._replace(ids = tuple(ids))  # Llama's reads the text after a BOS differently
+
+    image_size = None
+
+    def encode(self, text, images):
+        if self.image_size is not None:
+            images = tuple(item if isinstance(item, (PromptVideo, _AudioClip)) else
+                           _resize_vlm_images([item], self.image_size)[0] for item in images)
+        prompt = ImagePrompt(*_encode_grpo_text(self.tokenizer, text, tuple(images), self.processor))
+        # A processor may still return pixels, which a model would then place in another row of the batch.
+        if any(not isinstance(item, (PromptVideo, _AudioClip)) for item in images) and self.image_token is not None and self.image_token not in prompt.ids \
+                and len(prompt.ids) <= len(encode_mlx_text(self.tokenizer, text)):
+            raise ValueError("Unsloth: a row has images, but its prompt has no image token: use chat messages, or write the token.")
+        return prompt
+
+    def extended(self, prompt, ids, text = "", images = ()):
+        """``prompt`` as the head of ``ids``, which may hold ``images`` placed by ``text``."""
+        original = prompt.ids
+        if images:
+            prompt = self.encode(prompt.text + text, (*prompt.images, *images))
+        if prompt.inputs is None:
+            return prompt
+        inputs, row = dict(prompt.inputs), np.array([ids])
+        for name, values in inputs.items():
+            shape = getattr(values, "shape", ())
+            if name in _VLM_RELOCATABLE_SIDECAR_KEYS and len(shape) == 2:
+                kept = min(shape[1], len(original) if images else len(ids))
+                marks = np.zeros(row.shape, dtype = np.array(values).dtype)
+                marks[row == self.image_token] = np.array(values).max()
+                for token in self.unsampled() if images else ():
+                    source = np.asarray(prompt.ids) == token
+                    if source.sum() and source.sum() == (row == token).sum():
+                        marks[row == token] = np.array(values)[0, source]
+                marks[:, :kept] = np.array(values)[:, :kept]
+                inputs[name] = marks
+        return prompt._replace(ids = original, inputs = inputs)
+
+    def batch(self, ids, lengths, prompts):
+        spans = np.array([(len(prompt.ids), end) for prompt, end in zip(prompts, np.array(lengths)[:, 1].tolist())])
+        return _grpo_vision_batch(self.processor, self.config, np.array(ids), spans,
+                                  [(prompt.text, prompt.images) for prompt in prompts], self.image_token)
+
+    @property
+    def image_token(self):
+        for key in ("image_token_id", "image_token_index"):
+            token = _config_get(self.config, key)
+            if isinstance(token, int):
+                return token
+        return None
+
+    def unsampled(self):
+        """The tokens a rollout must not write: an image token without its image."""
+        start = _config_get(self.config, "vision_start_token_id")
+        extra = () if start is None else (start,)
+        return sorted(_rollout_media_ids(self.processor, self.tokenizer, self.config, extra))
+
+
+def check_vision_teacher(student, teacher, crosses):
+    """TRL GOLD's rules for a teacher that reads the student's images."""
+    if teacher is None:
+        return
+    if not _is_vlm_model(teacher):
+        raise ValueError("VLM distillation requires both student and teacher to be vision-language models.")
+    kinds = [_config_get(getattr(model, "config", None), "model_type") for model in (student, teacher)]
+    if len({str(kind).removesuffix("_moe") for kind in kinds}) > 1 and not crosses:  # a family's dense and MoE models read alike
+        raise ValueError(
+            f"Unsloth: a {kinds[1]} teacher cannot read the images of a {kinds[0]} student through its processor. Use a "
+            "teacher of the student's model type, or GOLDTrainer with use_uld_loss or X-Token.")
