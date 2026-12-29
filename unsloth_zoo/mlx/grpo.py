@@ -29,14 +29,13 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
-    _require_text_turns,
+    _prepare_scoring_batch, _prompt_has_part, _require_text_turns, _supports_joint_media,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
 from .batch_rows import reads_batch_rows
 from .utils import (
     compile_step,
     live_state,
-    _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
@@ -52,7 +51,6 @@ from .utils import (
     _length_dependent_ropes,
     _normalize_mlx_messages,
     _normalize_seed,
-    _prepare_vlm_batch_for_compile,
     _preserved_preprocessing_rng,
     _restore_mlx_rng_key,
     _AudioClip,
@@ -61,7 +59,6 @@ from .utils import (
     _raw_row_has_audio,
     _row_has_images,
     _right_pad_vlm_rows,
-    _to_mx_vlm_batch,
     _vlm_batch_carries_audio,
     _vlm_batch_family,
     _vlm_clip_frames,
@@ -1302,15 +1299,6 @@ def _grpo_images(row):
     return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
 
 
-def _grpo_prompt_has_parts(row, part_types=_VIDEO_PART_TYPES):
-    prompt = row.get("prompt")
-    return _is_conversational_prompt(prompt) and any(
-        isinstance(part, dict) and part.get("type") in part_types
-        for message in _normalize_mlx_messages(prompt, is_vlm=True) if isinstance(message.get("content"), list)
-        for part in message["content"]
-    )
-
-
 def _grpo_has_media(item):
     row = {key: item.get(key) for key in ("prompt", "image", "images", "video", "videos", "audio", "audios")}
     return _row_has_images(row) or _raw_row_has_audio(row)
@@ -1318,10 +1306,10 @@ def _grpo_has_media(item):
 
 def _grpo_media(row, processor):
     images = _grpo_images(row)
-    video = _grpo_prompt_has_parts(row)
-    image = _grpo_prompt_has_parts(row, ("image", "image_url", "input_image"))
-    if video and (images or image):
-        raise ValueError("Unsloth MLX GRPO: a prompt cannot hold both images and clips yet, as on CUDA.")
+    video = _prompt_has_part(row["prompt"], _VIDEO_PART_TYPES)
+    image = _prompt_has_part(row["prompt"], ("image", "image_url", "input_image"))
+    if video and (images or image) and not _supports_joint_media(processor):
+        raise ValueError("Unsloth MLX GRPO: this model cannot encode both images and clips in one prompt.")
     clips = row.get("videos")
     if clips is None or isinstance(clips, (tuple, list)) and not clips:
         clips = row.get("video")
@@ -1345,7 +1333,7 @@ def _grpo_media(row, processor):
 def _trl_multimodal_messages(messages, num_images):
     """TRL 0.24's ``prepare_multimodal_messages``, on a copy."""
     structured = []
-    placed = _grpo_prompt_has_parts({"prompt": messages}, ("image", "image_url", "input_image"))
+    placed = _prompt_has_part(messages, ("image", "image_url", "input_image"))
     for message in messages:
         message = dict(message)
         if message["role"] not in ("system", "user", "assistant"):
@@ -1462,9 +1450,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
                 "model is not supported for GRPO on image prompts."
             )
         inputs[key] = value
-    vision = _to_mx_vlm_batch(inputs)
-    vision.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
-    vision = _prepare_vlm_batch_for_compile(vision, model_config)
+    vision = _prepare_scoring_batch(inputs, model_config)
     if tuple(vision["input_ids"].shape) != tuple(batch.shape):
         raise NotImplementedError(
             "Unsloth MLX GRPO: this model expands its image tokens after the "

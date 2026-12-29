@@ -2176,7 +2176,7 @@ def _collated_mixed_media(kwargs):
     return _holds_both_media(kwargs) and kwargs.get("position_ids") is not None
 
 
-def _explicit_position_embedding_adapter(original, replacement):
+def _explicit_position_embedding_adapter(original, replacement, *, mixed_rollout=False):
     """Use Zoo's explicit-position path while training, and for collated mixed-media batches."""
 
     @wraps(original)
@@ -2184,17 +2184,34 @@ def _explicit_position_embedding_adapter(original, replacement):
         use_replacement = (
             getattr(self, "training", False) and kwargs.get("position_ids") is not None
         ) or _collated_mixed_media(kwargs)
-        if not use_replacement:
-            return original(self, input_ids, pixel_values, **kwargs)
-        return replacement(self, input_ids, pixel_values, **kwargs)
+        if use_replacement:
+            return replacement(self, input_ids, pixel_values, **kwargs)
+        if mixed_rollout and _holds_both_media(kwargs):
+            # Native prefill selects just one tower input. Keep its decode offsets.
+            timing = {}
+            if kwargs.get("second_per_grid_ts") is not None and (
+                "second_per_grid_ts" in inspect.signature(self.language_model.get_rope_index).parameters
+            ):
+                timing["second_per_grid_ts"] = kwargs["second_per_grid_ts"]
+            positions, deltas = self.language_model.get_rope_index(
+                input_ids, kwargs["image_grid_thw"], kwargs["video_grid_thw"],
+                kwargs.get("mask"), **timing,
+            )
+            kwargs["position_ids"] = positions
+            features = replacement(self, input_ids, pixel_values, **kwargs)
+            features.rope_deltas = deltas
+            return features
+        return original(self, input_ids, pixel_values, **kwargs)
 
     patched._unsloth_static_vlm_metadata = ("image_grid_thw", "video_grid_thw")
     patched._unsloth_static_metadata_with_positions = True
     return patched
 
 
-def _patch_explicit_position_embeddings(model_cls, replacement, *, mixed_media=False):
-    adapted = _explicit_position_embedding_adapter(model_cls.get_input_embeddings, replacement)
+def _patch_explicit_position_embeddings(model_cls, replacement, *, mixed_media=False, mixed_rollout=False):
+    adapted = _explicit_position_embedding_adapter(
+        model_cls.get_input_embeddings, replacement, mixed_rollout=mixed_rollout,
+    )
     # Inherited methods and the legacy video adapter (@wraps) retain this flag.
     adapted._unsloth_mixed_media = mixed_media
     _patch_method(model_cls, "get_input_embeddings", adapted)
@@ -2813,14 +2830,13 @@ def _qwen3_batch_embedding_adapter(original, replacement=None):
     if getattr(original, "_unsloth_qwen3_batch_visual_state", False):
         return original
 
+    embedding_call = original if replacement is None else _explicit_position_embedding_adapter(
+        original, replacement, mixed_rollout=True,
+    )
+
     @wraps(original)
     def patched(self, input_ids=None, pixel_values=None, **kwargs):
         training = getattr(self, "training", False)
-        use_replacement = replacement is not None and (
-            (training and kwargs.get("position_ids") is not None)
-            or _collated_mixed_media(kwargs)
-        )
-        embedding_call = replacement if use_replacement else original
         features = embedding_call(self, input_ids, pixel_values, **kwargs)
         if training:
             return features
@@ -3174,7 +3190,7 @@ def _install_qwen2_5_compile_patches():
     _patch_method(vision_module.VisionModel, "rot_pos_emb", patched_qwen2_rot_pos_emb)
     _patch_method(vision_module.VisionModel, "get_window_index", patched_qwen2_get_window_index)
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
-    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True)
+    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True, mixed_rollout=True)
     _PATCHED_ARCHES.add("qwen2_5_vl")
 
 
@@ -3248,7 +3264,7 @@ def _install_qwen2_compile_patches():
     _patch_method(vision_module.Attention, "__call__", patched_qwen2_attention)
     _patch_method(vision_module.VisionModel, "rot_pos_emb", patched_qwen2_rot_pos_emb)
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
-    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True)
+    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True, mixed_rollout=True)
     _PATCHED_ARCHES.add("qwen2_vl")
 
 
@@ -3677,7 +3693,7 @@ def _install_qwen3_family_compile_patches():
             patched_qwen3_get_input_embeddings,
         ),
     )
-    _patch_explicit_position_embeddings(qwen35_module.Model, patched_qwen35_get_input_embeddings, mixed_media=True)
+    _patch_explicit_position_embeddings(qwen35_module.Model, patched_qwen35_get_input_embeddings, mixed_media=True, mixed_rollout=True)
     if qwen3moe_module is not None:
         qwen3moe_module.masked_scatter = _masked_scatter_no_numpy
         _patch_staticmethod(qwen3moe_module.Model, "merge_input_ids_with_image_features", merge_qwen3)

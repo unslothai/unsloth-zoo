@@ -101,6 +101,14 @@ def test_mixed_batch_rows_embed_as_they_do_alone(build, training):
     ids = mx.array(both_row)
     expected = mx.where(mx.expand_dims(ids == VIDEO, -1), second, first)
     assert mx.allclose(both, expected, atol=1e-5).item()
+    import inspect
+    timed = "second_per_grid_ts" in inspect.signature(model.language_model.get_rope_index).parameters
+    timing = {"second_per_grid_ts": mx.array([2.0])} if timed else {}
+    rollout = model.get_input_embeddings(ids[None], **image_kw, **video_kw, **timing)
+    assert mx.allclose(rollout.inputs_embeds[0], expected, atol=1e-5).item()
+    positions, deltas = model.language_model.get_rope_index(
+        ids[None], image_kw["image_grid_thw"], video_kw["video_grid_thw"], **timing)
+    assert mx.array_equal(rollout.position_ids, positions) and mx.array_equal(rollout.rope_deltas, deltas)
 
 
 def test_mixed_batch_trains_the_vision_tower_from_both_streams():

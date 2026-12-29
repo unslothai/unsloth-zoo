@@ -3386,7 +3386,8 @@ class VisionProcessor:
         pad = lambda values: values + [0] * (width - len(values))
         flat = [image for group in images or [] for image in (
             group if isinstance(group, list) else [group])]
-        return {**({"pixel_values_videos": np.array([[float(np.asarray(v).flat[0])] for v in videos])} if videos else {}),
+        return {**({"pixel_values_videos": np.array([[float(np.asarray(v).flat[0])] for v in videos]),
+                    "second_per_grid_ts": [0.5] * len(videos)} if videos else {}),
             "input_ids": np.array([pad(ids) for ids, _ in rows]),
             "attention_mask": np.array([pad([1] * len(ids)) for ids, _ in rows]),
             "token_type_ids": np.array([pad(types) for _, types in rows]),
@@ -3744,6 +3745,11 @@ def test_dpo_rows_carry_their_own_clips(video_prompt):
                                        grad_accum=1, processor=VisionProcessor(), model_config={})
     assert dpo._rows[1].chosen_prompt_ids.count(62) == 3 and dpo._rows[1].images.load()[0].fps == 2.0
     assert dpo[0][0]["pixel_values_videos"].tolist() == [[1.0], [2.0]] * 2
+    from unsloth_zoo.mlx.preference import tokenize_vision_preference_row
+    processor = VisionProcessor()
+    processor._unsloth_model_type = "gemma4"
+    both = tokenize_vision_preference_row(processor, dict(pairs[1], image=vision_row()["images"][0]), length_policy=policy())
+    assert both.chosen_prompt_ids.count(60) == 1 and both.chosen_prompt_ids.count(62) == 3
 
 
 def test_dpo_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypatch, tmp_path):
@@ -6018,6 +6024,7 @@ def test_grpo_video_prompts_score_with_their_clips(monkeypatch, video_prompt):
         if clip is None:
             del prompt[0]["content"][0]["video"]
         encoded = _encode_grpo_prompt(None, {"prompt": prompt, "videos": ["2.mp4"]}, _grpo_vision_processor(), True)
+        assert encoded[3]["second_per_grid_ts"].tolist() == [0.5]
         assert encoded[2][0].fps == 2.0 and encoded[2][0].frames.max() == (2 if clip is None else 1)
     model, shade = _VisionLanguageModel(), {ids: float(n) for n, ids in enumerate(plan._prompt_ids, 1)}
     seen = []  # A clip is no image, so the later string turn gains no image part.
@@ -6030,6 +6037,10 @@ def test_grpo_video_prompts_score_with_their_clips(monkeypatch, video_prompt):
     for row in ({"prompt": video_prompt("1.mp4"), "images": ["image"]}, {"prompt": inline}):  # rollouts would embed only the images; an untyped part is an image too
         with pytest.raises(ValueError, match="both images and clips"):
             _encode_grpo_prompt(None, row, _grpo_vision_processor(), vision=True)
+    processor = _grpo_vision_processor()
+    processor._unsloth_model_type = "gemma4"
+    ids, _, media, _ = _encode_grpo_prompt(None, {"prompt": inline}, processor, vision=True)
+    assert len(media) == 2 and ids.count(60) == 1 and ids.count(62) == 3
 
 
 def test_grpo_trains_and_evaluates_image_prompts_on_a_vision_language_model(tmp_path, monkeypatch):

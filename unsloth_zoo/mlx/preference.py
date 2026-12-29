@@ -69,6 +69,8 @@ from .utils import (
     _vlm_pipeline_disposable_keys,
     _vlm_clip_frames,
     _vlm_size_factor,
+    _mlx_vlm_canonical_model_type,
+    _vlm_encodes_both_media,
     _vlm_token_aligned_sidecars,
     _vlm_vision_part_state,
     _vlm_width_survey,
@@ -187,7 +189,20 @@ def _prompt_inputs(processor, texts, media_rows):
     )
     if any(audio):
         _assert_audio_runs_intact(inputs, list(map(len, audio)), processor, None, truncated=False, clips=audio)
+    timing = inputs.pop("_unsloth_second_per_grid_ts", None)
+    if timing:
+        # Generation concatenates arrays across prompts but takes scalars from the first.
+        inputs["second_per_grid_ts"] = np.asarray(timing, dtype=np.float32)
     return inputs
+
+
+def _prepare_scoring_batch(inputs, model_config):
+    timing = inputs.pop("second_per_grid_ts", None)
+    if timing is not None:
+        inputs["_unsloth_second_per_grid_ts"] = tuple(timing)
+    batch = _to_mx_vlm_batch(inputs)
+    batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
+    return _prepare_vlm_batch_for_compile(batch, model_config)
 
 
 def _media_inputs(media_rows):
@@ -821,9 +836,25 @@ _VIDEO_KEYS = ("video", "videos", "video_url", "input_video", "pixel_values_vide
 _IMAGE_KEYS = ("image", "images", "image_url", "input_image", "pixel_values")
 
 
+def _supports_joint_media(processor):
+    model_type = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    return _vlm_encodes_both_media(_mlx_vlm_canonical_model_type(model_type))
+
+
+def _prompt_has_part(prompt, types):
+    return _is_messages(prompt) and any(
+        isinstance(part, dict) and part.get("type") in types
+        for message in _normalize_mlx_messages(prompt, is_vlm=True) if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
 def _vision_prompt_media(row, image_size, processor):
     row = dict(row)
-    if _raw_row_has_audio(row) and ("image" in row or "images" in row):
+    if ("image" in row or "images" in row) and (
+        _raw_row_has_audio(row)
+        or (_prompt_has_part(row["prompt"], _VIDEO_PART_TYPES) and _supports_joint_media(processor))
+    ):
         row = _with_trl_image_parts(row)
     filled = lambda item, *keys: any(
         item.get(key) is not None and (not isinstance(item[key], list) or item[key])
@@ -1100,9 +1131,7 @@ def _vision_batch(
                 inputs[key] = [_repeated_per_branch(piece, len(part)) for piece in value]
             else:
                 inputs[key] = _repeated_per_branch(value, len(part))
-        batch = _to_mx_vlm_batch(inputs)
-        batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
-        batch = _prepare_vlm_batch_for_compile(batch, model_config)
+        batch = _prepare_scoring_batch(inputs, model_config)
         if tuple(batch["input_ids"].shape) != tuple(part_ids.shape):
             raise NotImplementedError(
                 "Unsloth MLX preference: this model expands its image tokens after "
@@ -1878,7 +1907,7 @@ def _with_trl_image_parts(row):
     row = dict(row)
     for key, places in (("prompt", count), ("completion", 0)):
         if _is_messages(row.get(key)):
-            places = 0 if _media_in(row[key], "image") else places
+            places = 0 if _prompt_has_part(row[key], ("image", "image_url", "input_image")) else places
             row[key] = structured(row[key], places)
     return row
 
