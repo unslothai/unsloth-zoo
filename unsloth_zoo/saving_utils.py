@@ -5554,20 +5554,41 @@ def _offline_loaded_snapshot(model_name, model, hub_is_down = False, any_format 
 pass
 
 
+def _safetensors_are_readable(folder):
+    names = [f for f in os.listdir(folder) if f.endswith(".safetensors")] or _local_index_subfolder_shards(folder)
+    try:
+        for name in names:
+            # Refuses a file whose size does not match its header.
+            with safe_open(os.path.join(folder, name), framework = "pt", device = "cpu"): pass
+    except Exception:
+        return False
+    return True
+pass
+
+
 def _cached_base_while_hub_is_down(model_name, model, save_method, error):
     """The snapshot an offline export would merge into; raises `error` if the cache does not have all of it."""
-    if _gated_repo_cause(error) is None:
-        snapshot = _offline_loaded_snapshot(model_name, model, hub_is_down = True)
-        if snapshot is None and save_method in _MERGES_FROM_LOADED_WEIGHTS:
-            loaded_name = getattr(model.config, "_name_or_path", None)
-            snapshot = _offline_loaded_snapshot(loaded_name, model, hub_is_down = True, any_format = True)
-        if snapshot is not None:
-            print(
-                f"Unsloth: Warning: the Hugging Face Hub cannot be reached, so the LoRA is merged into the copy of "
-                f"{model_name} in the local cache (revision {os.path.basename(snapshot)})."
-            )
-            return snapshot
-    raise error
+    if not _is_hub_outage(error): raise error
+    uses_loaded_weights = save_method in _MERGES_FROM_LOADED_WEIGHTS
+    loaded_name = getattr(model.config, "_name_or_path", None)
+    snapshot = _offline_loaded_snapshot(model_name, model, hub_is_down = True)
+    if snapshot is None and uses_loaded_weights and loaded_name:
+        model_name = loaded_name
+        snapshot = _offline_loaded_snapshot(model_name, model, hub_is_down = True, any_format = True)
+    if snapshot is None or not _safetensors_are_readable(snapshot): raise error
+    revision = os.path.basename(snapshot)
+    if uses_loaded_weights:
+        what = f"the LoRA is merged into the loaded weights, with the cached files of {model_name} (revision {revision}) as reference"
+    elif _loaded_hub_commit(model_name, model) == revision:
+        what = f"the LoRA is merged into the cached copy of the revision the model was loaded from: {model_name} (revision {revision})"
+    else:
+        loaded = "an unknown revision of it" if loaded_name == model_name else loaded_name
+        what = (
+            f"the LoRA is merged into the cached `main` of {model_name} (revision {revision}), which can be older than the "
+            f"one on the Hub. The model was loaded from {loaded}"
+        )
+    print(f"Unsloth: Warning: the Hugging Face Hub cannot be reached, so {what}.")
+    return snapshot
 pass
 
 
@@ -6765,9 +6786,10 @@ def merge_and_overwrite_lora(
                 _hub_revision = _resolve_hub_commit(model_name, token)
                 file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
             except Exception as e:
-                model_name = _cached_base_while_hub_is_down(model_name, model, save_method, _hub_unreachable_error(
-                    model_name, e, action = f"listing the shards of `{model_name}`",
-                ))
+                error = _hub_unreachable_error(model_name, e, action = f"listing the shards of `{model_name}`")
+                error.__cause__ = e
+                model_name = _cached_base_while_hub_is_down(model_name, model, save_method, error)
+                _hub_revision = None
                 _, _, _, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
 
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
@@ -9746,6 +9768,22 @@ pass
 
 class HubUnreachableError(RuntimeError):
     pass
+
+
+# By name: huggingface_hub 0.x raises requests errors, 1.x httpx ones and 2.x httpx2 ones.
+_CONNECTION_ERROR_NAMES = frozenset((
+    "ConnectionError", "TimeoutError", "gaierror", "Timeout", "ChunkedEncodingError", "TransportError",
+))
+
+
+def _is_hub_outage(e):
+    """No connection, 5xx or 429; not a refusal (401, 403, 404) or a local fault such as a full disk."""
+    while isinstance(e, (HubUnreachableError,) + _HUB_DOWNLOAD_UNREACHABLE_ERRORS) and e.__cause__ is not None:
+        e = e.__cause__
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status is not None: return status == 429 or status >= 500
+    return any(cls.__name__ in _CONNECTION_ERROR_NAMES for cls in type(e).__mro__)
+pass
 
 
 def _hub_unreachable_error(model_name, e, action = None, mistaken_for = "a missing model"):
