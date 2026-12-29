@@ -1324,7 +1324,6 @@ def _count_this_file_as_library_code(monkeypatch):
 
 
 def _user_function(wrapped=lambda *args, **_kwargs: args[0]):
-    """A pass-through from the user's own module that functools.wraps makes look like `wrapped`."""
     def user(*args, **kwargs):
         return wrapped(*args, **kwargs)
 
@@ -1333,7 +1332,6 @@ def _user_function(wrapped=lambda *args, **_kwargs: args[0]):
 
 
 def _skipped_visits_case(monkeypatch, kind, surveyed=True):
-    """(processor calls of a two-visit replay, random stamps of the next two batches) of a resumed plan."""
     import random
     from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
 
@@ -1413,7 +1411,6 @@ def test_vlm_survey_and_label_filter_skip_the_slow_resize_with_the_same_result(m
         def __call__(self, text, images=None, **_kwargs):
             pictures = [row[0] if isinstance(row, (list, tuple)) else row for row in images]
             seen.append([(p.mode, p.size, p.tobytes()) for p in pictures])
-            # One placeholder per 8 pixels of width: ids and width follow the picture's size.
             rows = [[int(t), *[200] * (p.width // 8), int(t) + 1] for t, p in zip(text, pictures)]
             width = max(map(len, rows))
             return {
@@ -1422,7 +1419,6 @@ def test_vlm_survey_and_label_filter_skip_the_slow_resize_with_the_same_result(m
             }
 
     def mask_fn(batch):
-        # Row 13 has nothing to train on.
         return {"labels": [[-100] * len(r) if r[0] == 13 else list(r) for r in batch["input_ids"]]}
 
     if library:
@@ -3181,7 +3177,6 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
 
 @pytest.mark.parametrize("draws", [False, True])
 def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch, tmp_path, draws):
-    """A tiny Qwen2.5-VL with the library's own processor, compiled, shuffled over two epochs."""
     _skip_if_mlx_core_was_replaced()
     pytest.importorskip("torchvision")
     from mlx.utils import tree_flatten
@@ -3266,5 +3261,4 @@ def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch
     resumed_losses, resumed_weights, built_resumed = train("resumed", str(tmp_path / "full" / "checkpoint-3"))
     assert len(set(losses)) == 6 and resumed_losses == losses
     assert all(mx.array_equal(weights[name], resumed_weights[name]).item() for name in weights)
-    # 12 batches in the shape pass and 12 or 6 in training; only a processor that draws gets the first 6 again.
     assert (built_full, built_resumed) == (24, 24 if draws else 18)

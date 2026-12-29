@@ -7377,8 +7377,7 @@ _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
 
 @contextlib.contextmanager
 def _vlm_sizes_only(library_code):
-    """For batches read only for shapes and token ids: library processors take both from a picture's size,
-    so the slow resize filter is skipped. A custom processor may look at the pixels and gets the real ones."""
+    """Shapes and ids only: the cheap resize filter is for library processors; custom ones get real pixels."""
     token = _VLM_SIZES_ONLY.set(library_code)
     try:
         yield
@@ -7427,7 +7426,6 @@ def _resize_vlm_images(images, image_size):
                     new_height = max(1, (height * image_size + side // 2) // side)
                     image = image.resize((new_width, new_height), resample)
                 if sizes_only:
-                    # After the resize: converting copies the whole picture.
                     image = image.convert("RGB")
             else:
                 image = image.resize(target, resample)
@@ -11198,8 +11196,6 @@ _VLM_DECORATOR_PACKAGES = _VLM_LIBRARY_PACKAGES | {"torch", "functools", "contex
 
 
 def _vlm_pipeline_is_library_code(processor, *hooks):
-    """False if a subclass, a patched class or instance, or a hook brings in user code: it may own a random
-    generator or look at the pixels."""
     def root(module):
         return str(module).partition(".")[0]
 
@@ -11776,7 +11772,6 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         visits = min(operator.index(visits), len(self._schedule))
         if visits <= 0:
             return
-        # The survey built these batches: if no generator moved, building them again changes nothing.
         if self._survey_drew_nothing and self._is_library_code():
             return
         self._mru = None
