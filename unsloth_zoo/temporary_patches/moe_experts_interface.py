@@ -200,9 +200,12 @@ def _expert_parallel_requested(model) -> bool:
 _TRANSFORMERS_GROUPED_MM = None
 # transformers 5.3+ run grouped_mm anywhere via their own fallback; 5.2 needs torch._grouped_mm itself.
 _TRANSFORMERS_GROUPED_MM_HAS_FALLBACK = False
-# generate() swaps grouped_mm for batched_mm while decoding; this depth counter lets the dense route follow.
+# transformers 5.0 to 5.26: generate() swaps grouped_mm for batched_mm while decoding; the depth counter follows it.
 _TRANSFORMERS_BATCHED_MM = None
 _DECODING_DEPTH = 0
+# transformers 5.27+ dropped that hook and choose on every call instead (get_best_experts_implementation).
+_TRANSFORMERS_CHOOSER = None
+_TRANSFORMERS_CAN_USE_GROUPED_MM = None
 
 _DENSE_STACK_DTYPES = (torch.float32, torch.float16, torch.bfloat16)
 
@@ -327,6 +330,48 @@ def _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weig
     return backend(self, hidden_states, top_k_index, top_k_weights)
 
 
+def _grouped_mm_weight(module):
+    weight = module._parameters.get("gate_up_proj")
+    if weight is None:
+        weight = module._parameters.get("up_proj")
+    if weight is None or getattr(module, "is_transposed", False):
+        return weight
+    return weight.transpose(-2, -1)
+
+
+def _triton_serves_grouped_mm(module, hidden_states) -> bool:
+    moe_utils = _moe_utils_module()
+    if getattr(moe_utils, "_GROUPED_MM_TRITON_OP", None) is None:
+        return False
+    weight = _grouped_mm_weight(module)
+    return weight is not None and moe_utils._triton_grouped_mm_wanted(hidden_states, weight)
+
+
+def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
+    if _TRANSFORMERS_BATCHED_MM is None or torch.is_grad_enabled():
+        return False
+    if _DECODING_DEPTH:
+        return True
+    if _TRANSFORMERS_CHOOSER is None or _TRANSFORMERS_CHOOSER(module, hidden_states, top_k_index) != "batched_mm":
+        return False
+    # The choice charges grouped_mm one host sync per expert, which our Triton kernel does not have.
+    return not _triton_serves_grouped_mm(module, hidden_states)
+
+
+def _transformers_loop_wastes_backward(module, hidden_states) -> bool:
+    """Cards without grouped_mm (T4): the backward of transformers' per-expert loop fills a gradient for the whole
+    stack even when it is frozen. Ours skips it."""
+    if _TRANSFORMERS_CAN_USE_GROUPED_MM is None or not torch.is_grad_enabled() or hidden_states.device.type != "cuda":
+        return False
+    params = module._parameters
+    if any(params.get(name) is not None and params[name].requires_grad for name in _EXPERT_STACK_NAMES):
+        return False
+    if not _dense_standard_experts(module):
+        return False
+    return not _TRANSFORMERS_CAN_USE_GROUPED_MM(hidden_states, _grouped_mm_weight(module), None) \
+        and not _triton_serves_grouped_mm(module, hidden_states)
+
+
 def unsloth_experts_forward(
     self: nn.Module,
     hidden_states: torch.Tensor,
@@ -338,9 +383,11 @@ def unsloth_experts_forward(
         and _dense_experts_without_expert_lora(self)
         and (_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK or _grouped_mm_supported())
     ):
+        if _transformers_loop_wastes_backward(self, hidden_states):
+            return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
         # transformers' kernels route as given: the checkpoint replay must use the experts the forward picked.
         top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)
-        if _DECODING_DEPTH and _TRANSFORMERS_BATCHED_MM is not None and not torch.is_grad_enabled():
+        if _batched_mm_is_faster(self, hidden_states, top_k_index):
             return _TRANSFORMERS_BATCHED_MM(self, hidden_states, top_k_index, top_k_weights)
         return _TRANSFORMERS_GROUPED_MM(self, hidden_states, top_k_index, top_k_weights)
     if _packed_ungated_experts(self):
@@ -589,6 +636,7 @@ def patch_experts_interface():
         return logger.warning(f"Unsloth: could not patch the experts interface: {e}")
 
     global _TRANSFORMERS_GROUPED_MM, _TRANSFORMERS_BATCHED_MM, _TRANSFORMERS_GROUPED_MM_HAS_FALLBACK
+    global _TRANSFORMERS_CHOOSER, _TRANSFORMERS_CAN_USE_GROUPED_MM
     if _TRANSFORMERS_GROUPED_MM is None:
         try:
             _TRANSFORMERS_GROUPED_MM = interface["grouped_mm"] if "grouped_mm" in interface else None
@@ -597,7 +645,9 @@ def patch_experts_interface():
             _TRANSFORMERS_GROUPED_MM = _TRANSFORMERS_BATCHED_MM = None
         try:
             import transformers.integrations.moe as transformers_moe
-            _TRANSFORMERS_GROUPED_MM_HAS_FALLBACK = hasattr(transformers_moe, "_can_use_grouped_mm")
+            _TRANSFORMERS_CAN_USE_GROUPED_MM = getattr(transformers_moe, "_can_use_grouped_mm", None)
+            _TRANSFORMERS_GROUPED_MM_HAS_FALLBACK = _TRANSFORMERS_CAN_USE_GROUPED_MM is not None
+            _TRANSFORMERS_CHOOSER = getattr(transformers_moe, "get_best_experts_implementation", None)
         except Exception:
             _TRANSFORMERS_GROUPED_MM_HAS_FALLBACK = False
     _patch_decode_switch()

@@ -472,6 +472,93 @@ def test_dense_stacks_follow_generates_decode_switch_to_batched_mm(monkeypatch):
     assert calls == ["batched_mm", "grouped_mm", "unsloth"]
 
 
+def test_dense_stacks_follow_transformers_choice_per_call(monkeypatch):
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    calls = []
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM", lambda self, h, i, w: calls.append("grouped_mm") or h)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda self, h, i, w: calls.append("batched_mm") or h)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", lambda m, h, i: "batched_mm" if h.shape[0] <= 2 else "grouped_mm")
+    m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
+    i, w = torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)
+    with torch.no_grad():
+        unsloth_experts_forward(m, torch.zeros(2, 4), i, w)
+        unsloth_experts_forward(m, torch.zeros(3, 4), i, w)
+    unsloth_experts_forward(m, torch.zeros(2, 4), i, w)
+    assert calls == ["batched_mm", "grouped_mm", "grouped_mm"]
+
+
+@pytest.mark.parametrize("transposed", [False, True])
+def test_stacks_our_triton_kernel_serves_stay_on_grouped_mm(monkeypatch, transposed):
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    calls, asked = [], []
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM", lambda self, h, i, w: calls.append("grouped_mm") or h)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda self, h, i, w: calls.append("batched_mm") or h)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", lambda m, h, i: "batched_mm")
+    served = [True]
+    monkeypatch.setattr(MEI, "_moe_utils_module", lambda: types.SimpleNamespace(
+        _GROUPED_MM_TRITON_OP = object(),
+        _triton_grouped_mm_wanted = lambda h, w: asked.append(tuple(w.shape)) or served[0],
+    ))
+    m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
+    m.is_transposed = transposed
+    if transposed:
+        m.gate_up_proj = nn.Parameter(torch.zeros(2, 4, 8))
+    h, i, w = torch.zeros(2, 4), torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)
+    with torch.no_grad():
+        unsloth_experts_forward(m, h, i, w)
+        served[0] = False
+        unsloth_experts_forward(m, h, i, w)
+    assert calls == ["grouped_mm", "batched_mm"]
+    # (experts, input, output), the orientation grouped_mm multiplies.
+    assert asked == [(2, 4, 8)] * 2
+
+
+def _route_on_a_fake_card(monkeypatch, can_use_grouped_mm = False, triton = False, trainable = False, grad = True):
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    calls = []
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM", lambda self, h, i, w: calls.append("transformers"))
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", None)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CAN_USE_GROUPED_MM", lambda h, w, offs: can_use_grouped_mm)
+    monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h: triton)
+    monkeypatch.setattr(MEI, "_forward_dense_with_expert_lora", lambda self, h, i, w: calls.append("unsloth"))
+    m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
+    m.act_fn = nn.SiLU()
+    m.requires_grad_(trainable)
+    h = types.SimpleNamespace(device = torch.device("cuda"))
+    with torch.set_grad_enabled(grad):
+        unsloth_experts_forward(m, h, torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1))
+    return calls
+
+
+def test_frozen_experts_train_on_our_backend_where_transformers_would_loop(monkeypatch):
+    assert _route_on_a_fake_card(monkeypatch) == ["unsloth"]
+    assert _route_on_a_fake_card(monkeypatch, can_use_grouped_mm = True) == ["transformers"]
+    assert _route_on_a_fake_card(monkeypatch, triton = True) == ["transformers"]
+    assert _route_on_a_fake_card(monkeypatch, trainable = True) == ["transformers"]
+    assert _route_on_a_fake_card(monkeypatch, grad = False) == ["transformers"]
+
+
+def test_our_backend_gives_transformers_outputs_and_gradients_on_frozen_experts():
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    patch_experts_interface()
+    experts = _tiny_moe().model.layers[-1].mlp.experts.requires_grad_(False)
+    torch.manual_seed(1)
+    index = torch.stack([torch.randperm(8)[:2] for _ in range(33)])
+    results = []
+    for forward in (MEI._TRANSFORMERS_GROUPED_MM, MEI._forward_dense_with_expert_lora):
+        torch.manual_seed(2)
+        h = torch.randn(33, 64, requires_grad = True)
+        w = torch.rand(33, 2, requires_grad = True)
+        out = forward(experts, h, index, w)
+        (out * torch.linspace(-1, 1, 64)).sum().backward()
+        results.append((out.detach(), h.grad, w.grad))
+    for ours, theirs in zip(results[1], results[0]):
+        torch.testing.assert_close(ours, theirs, rtol = 1e-4, atol = 1e-6)
+
+
 def test_decode_switch_wrapper_counts_only_unsloth_models_off_cpu(monkeypatch):
     import contextlib
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
@@ -479,6 +566,8 @@ def test_decode_switch_wrapper_counts_only_unsloth_models_off_cpu(monkeypatch):
         from transformers.generation.utils import GenerationMixin
     except Exception:
         pytest.skip("no GenerationMixin")
+    if "_optimize_model_for_decode" not in GenerationMixin.__dict__:
+        pytest.skip("transformers 5.27+ choose per call: test_generate_still_reaches_batched_mm_on_this_transformers")
     seen = []
 
     @contextlib.contextmanager
@@ -486,7 +575,7 @@ def test_decode_switch_wrapper_counts_only_unsloth_models_off_cpu(monkeypatch):
         seen.append(self.device.type)
         yield
 
-    monkeypatch.setattr(GenerationMixin, "_optimize_model_for_decode", original, raising = False)
+    monkeypatch.setattr(GenerationMixin, "_optimize_model_for_decode", original)
     MEI._patch_decode_switch()
     wrapped = GenerationMixin.__dict__["_optimize_model_for_decode"]
     assert getattr(wrapped, "_unsloth_patched", False)
@@ -508,6 +597,78 @@ def test_decode_switch_wrapper_counts_only_unsloth_models_off_cpu(monkeypatch):
         with wrapped(model("cuda", "unsloth")):
             raise RuntimeError
     assert MEI._DECODING_DEPTH == 0
+
+
+def _tiny_moe():
+    transformers = pytest.importorskip("transformers")
+    for name in ("Olmoe", "Glm4MoeLite"):
+        config_cls = getattr(transformers, f"{name}Config", None)
+        if config_cls is not None:
+            break
+    else:
+        pytest.skip("no tiny MoE of this transformers uses the experts interface")
+    extra = dict(
+        moe_intermediate_size = 32, n_routed_experts = 8, num_experts_per_tok = 2, n_shared_experts = 1, n_group = 1,
+        topk_group = 1, first_k_dense_replace = 1, q_lora_rank = 16, kv_lora_rank = 16, qk_rope_head_dim = 8,
+        qk_nope_head_dim = 8, v_head_dim = 16,
+    ) if name == "Glm4MoeLite" else dict(num_experts = 8, num_experts_per_tok = 2)
+    torch.manual_seed(0)
+    config = config_cls(
+        vocab_size = 64, hidden_size = 64, intermediate_size = 32, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 4, max_position_embeddings = 64, pad_token_id = 0, bos_token_id = 1, eos_token_id = 2, **extra,
+    )
+    model = transformers.AutoModelForCausalLM.from_config(config, dtype = torch.float32).eval()
+    model.generation_config.eos_token_id = None
+    return model
+
+
+def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
+    """Runs the real generate(): red when transformers moves its grouped_mm / batched_mm decision again."""
+    import transformers.integrations.moe as transformers_moe
+    from transformers.generation.utils import GenerationMixin
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+
+    patch_experts_interface()
+    if MEI._TRANSFORMERS_BATCHED_MM is None:
+        pytest.skip("this transformers has no batched_mm")
+    model = _tiny_moe()
+    if "_optimize_model_for_decode" in GenerationMixin.__dict__:
+        # The hook leaves CPU models alone, so pretend: only its own check reads the device.
+        hook = GenerationMixin.__dict__["_optimize_model_for_decode"]
+        assert getattr(hook, "_unsloth_patched", False)
+        fake = types.SimpleNamespace(
+            device = torch.device("cuda"), config = model.config,
+            get_experts_implementation = getattr(model, "get_experts_implementation", None),
+            set_experts_implementation = lambda *a, **k: None,
+        )
+        with hook(fake):
+            assert MEI._DECODING_DEPTH == 1
+        monkeypatch.setattr(MEI, "_DECODING_DEPTH", 1)
+    else:
+        # A CPU with a GPU's memory bandwidth, so that the real choice runs on small experts.
+        strategies = getattr(transformers_moe, "_DEVICE_STRATEGIES", None)
+        assert strategies is not None, "transformers has neither the decode hook nor a per-call choice we know"
+        monkeypatch.setitem(strategies, "cpu", lambda device: (3e11, False))
+
+    calls = []
+    for name in ("_TRANSFORMERS_GROUPED_MM", "_TRANSFORMERS_BATCHED_MM"):
+        fn = getattr(MEI, name)
+        monkeypatch.setattr(MEI, name, lambda *a, _fn = fn, _name = name: calls.append(_name) or _fn(*a))
+    if getattr(type(model.model.layers[-1].mlp.experts).forward, "_unsloth_moe_forward", False):
+        pytest.skip("these experts run unsloth's own forward")
+    ids = torch.arange(3, 9)[None]
+    fast = model.generate(ids, attention_mask = torch.ones_like(ids), max_new_tokens = 6, do_sample = False)
+    assert calls.count("_TRANSFORMERS_BATCHED_MM") >= 5, calls
+
+    calls.clear()
+    model(ids, labels = ids).loss.backward()
+    assert calls and "_TRANSFORMERS_BATCHED_MM" not in calls
+    monkeypatch.setattr(MEI, "_DECODING_DEPTH", 0)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", None)
+    calls.clear()
+    slow = model.generate(ids, attention_mask = torch.ones_like(ids), max_new_tokens = 6, do_sample = False)
+    assert "_TRANSFORMERS_BATCHED_MM" not in calls
+    assert torch.equal(fast, slow)
 
 
 def test_custom_gate_expert_lora_casts_under_non_cuda_autocast(monkeypatch):
