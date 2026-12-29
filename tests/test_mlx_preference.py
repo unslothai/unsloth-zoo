@@ -6038,7 +6038,7 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
     ({"temperature": 10.0}, "between 0 and 10"),
     ({"loss_type": "gspo"}, "loss_type='gspo'"),
     ({"use_liger_loss": True}, "use_liger_loss"),
-    ({"generation_kwargs": {"num_beams": 2}}, r"\['num_beams'\] are not supported"),
+    ({"generation_kwargs": {"num_beams": 2}}, r"^Unsloth MLX: generation_kwargs \['num_beams'\] are not supported"),
     ({"generation_kwargs": {"do_sample": False}}, "do_sample must be True"),
     ({"top_p": 1.5}, "top_p=1.5 is out of range"),
     ({"generation_batch_size": 4, "steps_per_generation": 2}, "not both"),
