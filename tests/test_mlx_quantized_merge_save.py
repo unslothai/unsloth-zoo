@@ -639,8 +639,13 @@ def test_the_gguf_renames_hold_one_tensor_at_a_time_and_a_few_rows_of_a_large_ta
 
     monkeypatch.setattr(utils, "_SAVED_AT_ONCE", table // 2)
     monkeypatch.setattr(utils, "_build_mlx_vlm_sanitize_pipelines", lambda *args, **kwargs: [[("model", sanitize)]])
-    monkeypatch.setattr(utils, "_apply_mlx_vlm_sanitizers", lambda pipeline, weights: {
-        name: mx.array(value) for name, value in sanitize(weights).items()})
+
+    def apply(pipeline, weights):
+        mx.synchronize()  # Metal frees the previous tensor only once its command buffer has completed
+        return {name: mx.array(value) for name, value in sanitize(weights).items()}
+
+    monkeypatch.setattr(utils, "_apply_mlx_vlm_sanitizers", apply)
+    mx.synchronize()
     mx.clear_cache()
     before = mx.get_active_memory()
     mx.reset_peak_memory()
