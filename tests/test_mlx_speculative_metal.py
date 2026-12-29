@@ -3924,10 +3924,10 @@ def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
         offered.append(fits(lm, (2, 3, 8, 9)))
         if len(offered) > 1:
             return fits(lm, widths)
-        with monkeypatch.context() as patch:   # a head it does not cover gets no sampled round
+        with monkeypatch.context() as patch:
             patch.setattr(matmul, "ranked_head_supported", lambda *a: False)
             assert not fits(lm, widths)
-        with monkeypatch.context() as patch:   # nor does a width that a raised cutoff keeps native
+        with monkeypatch.context() as patch:
             patch.setattr(I, "_LANE_LOW_ROWS", 6)
             assert fits(lm, widths) == (7, 8)
         return fits(lm, widths)
@@ -3935,7 +3935,7 @@ def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
     S.warm_speculative_rounds(model)
     assert drawn == [(n, 1.0) for n in range(3, 9)] and offered == [(3, 8)]
     assert "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.SizedTreeBudget)
-    drafter.sized_trees, drafter.tree_widths = False, (8,)   # as on a dense target
+    drafter.sized_trees, drafter.tree_widths = False, (8,)
     del vars(head)["_unsloth_ranked_head_copy"], drawn[:]
     S.warm_speculative_rounds(model)
     assert drawn == [(8, 1.0)] and "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.TreeBudget)
@@ -7797,11 +7797,11 @@ def test_a_ranked_head_takes_the_kept_rows_keys_and_only_widths_the_full_head_se
     monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "0")
     verdicts = {}
     monkeypatch.setattr(I, "_packing_cache", lambda cache: verdicts)
-    serves = False   # a head it cannot serve costs no check
+    serves = False
     monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(0, 0.0, 1.0, 0.0, None, None, []), raising = False)
     assert target.verify_rows(mx.zeros((1, 3, 256), mx.bfloat16)) is None and not checks
     serves = True
-    keys = mx.arange(16, dtype = mx.uint32).reshape(8, 2)   # drafted for 8 rows; a verify keeps the first ones
+    keys = mx.arange(16, dtype = mx.uint32).reshape(8, 2)
     for cutoff, widths in ((4, [3, 5, 8]), (6, [8]), (8, [])):
         monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
         taken.clear()
@@ -7810,13 +7810,12 @@ def test_a_ranked_head_takes_the_kept_rows_keys_and_only_widths_the_full_head_se
             target.verify_rows(mx.zeros((1, rows, 256), mx.bfloat16))
         assert taken == [(rows, keys[:rows].tolist()) for rows in widths], cutoff
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
-    for top_k, top_p, compiles in ((20, 0.95, 0), (20, 1.0, 1), (20, 1.0, 0), (1, 1.0, 1)):   # a round that compiles is no price
+    for top_k, top_p, compiles in ((20, 0.95, 0), (20, 1.0, 1), (20, 1.0, 0), (1, 1.0, 1)):
         monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(top_k, 1.0, top_p, 0.0, keys, None, []), raising = False)
         work = I.first_use_work()
         target.verify_rows(mx.zeros((1, 3, 256), mx.bfloat16))
         assert I.first_use_work() - work == compiles
-    # Where the full head's kernel failed its first-use check, which now covered 3 rows too, nothing may fall back to it.
-    assert 0 < len(checks) == len(verdicts) and all(verdicts.values())   # once a kernel variant
+    assert 0 < len(checks) == len(verdicts) and all(verdicts.values())
     verdicts.update(dict.fromkeys(verdicts, False))
     head.__dict__.pop("_unsloth_lane_qmm_ready")
     taken.clear()
@@ -8330,7 +8329,7 @@ def test_ranked_head_exact_bounds_and_lifecycle():
             I._ranked_head_first_use("draw", x, fb_head, req)   # the round's own kernels came first
             work = I.first_use_work()
             fb = I._ranked_head_fallback(fb_head, x, req, keys)
-            kernels = (x.shape[0], top_k, 0 < top_p < 1, min_p > 0)   # only the round that compiles them is no price
+            kernels = (x.shape[0], top_k, 0 < top_p < 1, min_p > 0)
             assert I.first_use_work() - work == (kernels not in compiled)
             compiled.add(kernels)
             mx.eval(fb)
@@ -8343,7 +8342,7 @@ def test_ranked_head_exact_bounds_and_lifecycle():
     for rows in (3, 5, 8):
         x = mx.random.normal((rows, K), key=mx.random.key(10 + rows)).astype(mx.bfloat16)
         hi_seeds = mx.arange(N - 24, N, dtype=mx.uint32)
-        for seeds in (hi_seeds, None):   # clear winners, settled without the full head
+        for seeds in (hi_seeds, None):
             assert not any(check_case(x, top_k=0, temperature=0.0, seeds=seeds))
         for seed in (1, 17, 99):
             for k, temp, tp, mp in ((20, 1.0, 0.95, 0.0), (20, 0.7, 0.80, 0.0), (64, 0.6, 0.95, 0.0), (20, 1.0, 0.95, 0.05),
@@ -8390,8 +8389,7 @@ def test_ranked_head_exact_bounds_and_lifecycle():
         _, unc = matmul.ranked_head_draw(x_tie, *planes, top_k=20, temperature=1.0, top_p=tp, keys=keys)
         assert unc.tolist() == [want] * 5, tp
 
-    # Heads whose rounding picks the leader: group sums bf16 parts cannot hold (whole 16s of groups, and a tail),
-    # then code and bias terms that cancel, which leave more rounding the more of them there are.
+    # Heads whose rounding picks the leader: group sums bf16 parts cannot hold (whole 16s, a tail), and cancelling code and bias terms.
     def check_rounding(groups, codes, bias, x):
         ws = mx.array(codes.reshape(2048, groups * 16, 4)).view(mx.uint32).reshape(2048, groups * 16)
         ss, bs = mx.full((2048, groups), 2.0 ** -9, mx.bfloat16), mx.array(bias, mx.bfloat16)
@@ -8406,7 +8404,7 @@ def test_ranked_head_exact_bounds_and_lifecycle():
         codes, bias, group = np.zeros((2048, groups, 64), np.uint8), np.full((2048, groups), -0.25, np.float32), np.zeros((groups, 64), np.float32)
         bias[:2] = 0
         codes[0, held], bias[0, held], bias[1, -1] = 128, -0.25, lead
-        group[held], group[held, 0], group[held, 1], group[-1, 0] = 1, 2.125, 2.0 ** -11, 1   # a sum of 64.125 + 2^-11
+        group[held], group[held, 0], group[held, 1], group[-1, 0] = 1, 2.125, 2.0 ** -11, 1
         check_rounding(groups, codes, bias, group)
     codes, bias, group = np.zeros((2048, 64, 64), np.uint8), np.full((2048, 64), -1.0, np.float32), np.zeros((64, 64), np.float32)
     bias[:2] = 0
@@ -8414,7 +8412,6 @@ def test_ranked_head_exact_bounds_and_lifecycle():
     group[:32], group[32:, 0] = 1, 2.0 ** -9
     check_rounding(64, codes, bias, group)
 
-    # Cache builds once and frees its buffers when the head dies.
     head = nn.QuantizedLinear(K, N, bias=False, group_size=64, bits=8)
     head.weight, head.scales, head.biases = w, scales, biases
     first_work = I.first_use_work()

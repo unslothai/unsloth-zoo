@@ -20191,7 +20191,6 @@ def _ranked_head_rows(rows):
 
 
 def ranked_head_widths(lm, widths):
-    """The tree widths whose sampled rounds read this target's head by its leading bits, with their copy built."""
     head, widths = getattr(lm, "lm_head", None), tuple(filter(_ranked_head_rows, widths))
     if not widths or not isinstance(head, _TargetHeadFP32) or not _fast_verify_held(lm):
         return ()
@@ -20200,7 +20199,6 @@ def ranked_head_widths(lm, widths):
 
 
 def refuse_ranked_head(lm):
-    """Free the copy and leave every later round to the full head."""
     held = vars(lm.lm_head.base_head)
     held.pop("_unsloth_ranked_head_copy", None)
     held["_unsloth_ranked_head_refused"] = True
@@ -20271,7 +20269,6 @@ def _ranked_head_cache(head, N, K):
 
 
 def _ranked_head_fallback(head, flat, req, keys):
-    """Exact full-vocab fallback matching lane_qmm fp32 logits when a walked row is uncertain."""
     _ranked_head_first_use("fallback", flat, head, req)
     logits = matmul.lane_qmm(flat, head["weight"], head["scales"], head["biases"],
                              head.group_size, head.bits, output_dtype = mx.float32)

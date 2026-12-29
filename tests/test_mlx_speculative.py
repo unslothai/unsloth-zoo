@@ -2261,7 +2261,7 @@ def test_the_ranked_head_leaves_extreme_sampling_to_the_sampler(monkeypatch):
     for changed in ({"temperature": 1e-40}, {"temperature": 1e38}, {"top_k": 0}, {"top_k": 65}, {"top_p": 1e-46}, {"top_p": 1 - 1e-8}):
         assert not served(**changed), changed
     greedy = SimpleNamespace(processors = None, scores = None, greedy = True, normalizes = True)
-    for shortlist, asked in ((None, False), ("1", False), ("0", True)):   # greedy rounds keep the cheaper shortlist while it is on
+    for shortlist, asked in ((None, False), ("1", False), ("0", True)):
         monkeypatch.delenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", raising = False)
         if shortlist:
             monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", shortlist)
