@@ -7,7 +7,7 @@ from contextvars import copy_context
 from copy import copy, deepcopy
 from threading import Event, get_ident
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -463,6 +463,24 @@ def test_repack_grid_reader_combines_both_input_partitions(bits):
         for y, source in zip(output, stocks, strict=True):
             expect = mx.array(repack._fp64(x[:m], source, bits), dtype=x.dtype)
             assert mx.array_equal(y.view(mx.uint16), expect.view(mx.uint16)).item()
+
+
+@nax_only
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_staged_prefill_linear_grid(bits, dtype):
+    x = mx.random.normal((129, 128), key=mx.random.key(19)).astype(dtype)
+    w = mx.random.normal((320, 128), key=mx.random.key(29)).astype(x.dtype)
+    stock = mx.quantize(w, group_size=64, bits=bits)
+    launch = Mock(wraps=repack._repacked_staged_kernel(False))
+    with patch.object(repack, "_repacked_staged_kernel", return_value=launch) as kernel:
+        y = repack.repacked_staged_qmm(x, repack.record_pack(stock, bits), 64, bits, record=False)
+    kernel.assert_called_once_with(False)
+    assert launch.call_args.kwargs["grid"] == (128 * 5 * 3, 1, 1)
+    native = lambda rows: mx.quantized_matmul(rows, *stock, transpose=True, group_size=64, bits=bits)
+    assert repack._same_bits(y, native(x))
+    batch = repack.repacked_batched_qmm(mx.concatenate((x, -x)), repack.record_pack(stock, bits), len(x), record=False, bits=bits)
+    assert repack._same_bits(batch, mx.concatenate((native(x), native(-x))))
 
 
 @nax_only

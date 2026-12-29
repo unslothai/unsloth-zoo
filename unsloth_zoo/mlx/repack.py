@@ -1146,25 +1146,6 @@ struct CompactBlockLoader {
 # Exact full-K staged prefill over repacked tiles, adapted from MLX bff10220c.
 _STAGED_QMM_HEADERS = ("steel/utils.h", "steel/gemm/nax.h", "quantized_utils.h", "quantized_nax.h")
 _REPACKED_STAGED_HEADER = r"""
-template <typename U, int N, int bits, typename BytePtr, typename OutPtr>
-inline void unsloth_dequantize_staged(BytePtr w, U scale, U bias, OutPtr out) {
-  const float s = float(scale), b = float(bias);
-  if (bits == 4) {
-    for (int i = 0; i < N / 2; i++) {
-      out[2*i] = static_cast<U>(s * (w[i] & 0x0f) + b);
-      out[2*i+1] = static_cast<U>((s / 16.0f) * (w[i] & 0xf0) + b);
-    }
-  } else if (bits == 8) {
-    for (int i = 0; i < N; i++) out[i] = static_cast<U>(s * w[i] + b);
-  } else {
-    for (int i = 0; i < N; i++) {
-      const int byte = i * bits / 8, shift = i * bits % 8;
-      uint q = uint(w[byte]) >> shift;
-      if (shift + bits > 8) q |= uint(w[byte + 1]) << (8 - shift);
-      out[i] = static_cast<U>(s * (q & ((1u << bits) - 1)) + b);
-    }
-  }
-}
 template <
     typename T,
     short BROWS,
@@ -1233,16 +1214,27 @@ struct UnslothQuantizedBlockLoaderStaged {
   void store(threadgroup T* dst) const thread {
     static_assert(n_vals % 8 == 0, "8-value stores");
     T v[n_vals];
-    uint8_t b[n_words * 4];
     STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_words * 4; i++) {
-      b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
-    }
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_reads; i++) {
-      const short j = i * pack_factor / group_size;
-      unsloth_dequantize_staged<T, pack_factor, bits>(
-          b + i * bytes_per_pack, scale[j], bias[j], v + i * pack_factor);
+    for (short i = 0; i < n_vals; i += 8) {
+      const float s = float(scale[i / group_size]), b = float(bias[i / group_size]);
+      if constexpr (bits == 4) {
+        const uint word = raw[i / 8];
+        const float4 lo = float4(as_type<uchar4>(word & 0x0f0f0f0fu)) * s + b;
+        const float4 hi = float4(as_type<uchar4>(word & 0xf0f0f0f0u)) * (s / 16.0f) + b;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) {
+          v[i + j * 2] = T(lo[j]);
+          v[i + j * 2 + 1] = T(hi[j]);
+        }
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 8; j++) {
+          const short bit = (i + j) * bits, index = bit / 32, shift = bit % 32;
+          uint q = raw[index] >> shift;
+          if (shift + bits > 32) q |= raw[index + 1] << (32 - shift);
+          v[i + j] = T(s * (q & ((1u << bits) - 1)) + b);
+        }
+      }
     }
     dst += bi * dst_ld + bj * pack_factor;
     STEEL_PRAGMA_UNROLL
@@ -1428,17 +1420,20 @@ METAL_FUNC void unsloth_qmm_t_nax_staged_impl(
 _REPACKED_STAGED_SOURCE = """
 threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
 unsloth_qmm_t_nax_staged_impl<T, GS, BITS, T, 64, 64, 64, 16>(
-    w, (const device T*)w, (const device T*)w, x, y, Ws, K, N, M, K, threadgroup_position_in_grid,
+    w, (const device T*)w, (const device T*)w, x, y, Ws, K, N, M, K, pos,
     simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
 
 
 def _repacked_staged_source(batched = False):
     if not batched:
-        return _REPACKED_STAGED_SOURCE
+        # Consecutive column tiles reuse the same activation rows.
+        return ("""uint tile = threadgroup_position_in_grid.x, cols = N / 64;
+uint3 pos = uint3(tile % cols, tile / cols, 0);
+""" + _REPACKED_STAGED_SOURCE)
     return ("uint3 pos = threadgroup_position_in_grid;\n" + _REPACKED_STAGED_SOURCE
             .replace("x, y, Ws,", "x + ulong(pos.z) * M * K, y + ulong(pos.z) * M * N, Ws,")
-            .replace("64, 64, 64, 16", "BM, 64, 64, BM / 2").replace("threadgroup_position_in_grid,", "pos,"))
+            .replace("64, 64, 64, 16", "BM, 64, 64, BM / 2"))
 
 
 @functools.cache
@@ -1481,7 +1476,7 @@ def repacked_staged_qmm(x, tile, group_size, bits, *, record = True):
     return _repacked_staged_kernel(False)(
         inputs = [tile, x, mx.array(K, mx.int32), mx.array(N, mx.int32), mx.array(M, mx.int32)],
         template = [("T", x.dtype), ("GS", group_size), ("BITS", bits)],
-        grid = (128 * (N // 64), -(-M // 64), 1), threadgroup = (128, 1, 1),
+        grid = (128 * (N // 64) * -(-M // 64), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
 
 

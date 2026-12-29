@@ -3950,11 +3950,12 @@ def test_cpo_trains_and_evaluates_text_rows_on_a_vision_language_model(monkeypat
 
 @pytest.mark.parametrize("sampler_kl,entropy", [(kl, entropy) for kl in (None, "k1", "k3") for entropy in (None, (0.5, 0.05))])  # noqa: E501
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo", "luspo", "reinforce"])  # noqa: E501
-@pytest.mark.parametrize("level,beta,with_old,delta,trl1", [  # trl1: bias-corrected KL, off-policy mask threshold
-    ("token", 0.0, False, None, None), ("token", 0.04, True, 1.3, None), ("sequence", 0.04, True, None, None),
-    ("token", 0.04, True, None, -0.1), ("sequence", 0.04, True, None, 0.0),
+@pytest.mark.parametrize("level,beta,with_old,delta,trl1,per_token_adv", [
+    ("token", 0.0, False, None, None, False), ("token", 0.04, True, 1.3, None, False), ("sequence", 0.04, True, None, None, False),
+    ("token", 0.04, True, None, -0.1, False), ("sequence", 0.04, True, None, 0.0, False),
+    ("token", 0.04, True, 1.3, -0.1, True), ("sequence", 0.04, True, None, None, True),
 ])
-def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, beta, with_old, delta, trl1, sampler_kl, entropy):  # noqa: E501
+def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, beta, with_old, delta, trl1, per_token_adv, sampler_kl, entropy):  # noqa: E501
     import inspect
     import numpy as np
     import torch
@@ -3983,6 +3984,9 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     mask[1, 1] = mask[1, 3] = 1
     adv = torch.randn(rows, generator=g)
     adv[3] = 0.0
+    if per_token_adv:
+        adv = adv[:, None] + torch.randn(rows, width, generator=g)
+    adv_t = adv if per_token_adv else adv[:, None]
     sampling = None
     if sampler_kl and with_old and (level == "token") == (sampler_kl == "k1"):
         sampling = new + 0.4 * torch.randn(rows, width, generator=g)
@@ -4019,9 +4023,9 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     assert not entropy or np.allclose(np.array(mx.grad(lambda e: bonus(e)[1])(E)), k * ent.grad.numpy(), rtol=1e-5, atol=1e-8)  # noqa: E501
     _, mx_kl, coef_1, _ = grpo_terms(objective, as_mx(new), A, M, old=O, ref=R)
     stats = np.array(grpo_stats(objective, mx_kl, coef_1, A, M, E if entropy else None))
-    mean = lambda x: (x.float().mean() if level == "sequence" else (x * mask).sum() / mask.sum()).item()  # noqa: E731
-    low, high = (cuda_coef < 0.8) & (adv[:, None] < 0), (cuda_coef > 1.28) & (adv[:, None] > 0)
-    expected = {"cispo": [mean((cuda_coef > eps_high) & (adv[:, None] > 0))], "sapo": [], "vespo": [], "reinforce": []}
+    mean = lambda x: (x.float().mean() if x.shape[1] == 1 else (x * mask).sum() / mask.sum()).item()  # noqa: E731
+    low, high = (cuda_coef < 0.8) & (adv_t < 0), (cuda_coef > 1.28) & (adv_t > 0)
+    expected = {"cispo": [mean((cuda_coef > eps_high) & (adv_t > 0))], "sapo": [], "vespo": [], "reinforce": []}
     expected = expected.get(loss_type, [mean(low), mean(high), mean(low | high)]) + ([(ent * mask).sum().item() / mask.sum().item()] if entropy else [])  # noqa: E501
     assert len(stats) == len(grpo_metric_names(objective)) + 1 and stats == pytest.approx([kl.item(), length.item(), *expected, 1.0], rel=1e-5, abs=1e-7)  # noqa: E501
 
@@ -6039,6 +6043,24 @@ def test_vllm_rollout_params_let_vllm_sampling_params_override_all_but_what_grpo
     assert grpo_sampling(config) == GRPOSampling(max_tokens=4, top_k=7) and vllm_rollout_params(sampling, 5, config.vllm_sampling_params)["logprob_token_ids"] == [4]  # noqa: E501
     with pytest.warns(UserWarning, match="ignoring vllm_sampling_params.logprob_token_ids"):
         assert "logprob_token_ids" not in vllm_rollout_params(sampling, 5, config.vllm_sampling_params, captures=True)
+
+
+def test_grpo_distillation_refuses_rollouts_whose_sampler_it_cannot_score(tmp_path):
+    from unsloth_zoo.mlx.grpo import grpo_distillation_sampler_problem, grpo_sampling
+
+    def problem(terminal=None, vllm=False, recorded=False, untruncated=False, **options):
+        config = _grpo_config(tmp_path, unsloth_distillation_coef=1.0, **options)
+        plan = types.SimpleNamespace(sampling=grpo_sampling(config, vllm), rollout_old=False, sampler_logps=recorded, untruncated_logps=untruncated)
+        return grpo_distillation_sampler_problem(config, plan, vllm=vllm, terminal=terminal) or ""
+
+    biased = dict(vllm=True, vllm_sampling_params=VLLMSamplingParams(logit_bias={3: 1.0}))
+    assert problem() == problem(vllm=True, vllm_sampling_params=VLLMSamplingParams(stop=["</s>"])) == ""
+    for name, options in (("top_k", dict(top_k=5)), ("top_p", dict(top_p=0.9)), ("min_p", dict(min_p=0.1)),
+                          ("repetition_penalty", dict(repetition_penalty=1.1)), ("logit_bias", biased),
+                          ("rollout temperature", dict(generation_kwargs={"temperature": 0.3}))):
+        assert name in problem(**options) and problem(recorded=True, **options) == ""
+        assert name in problem(terminal=(1, 2), recorded=True, **options)
+    assert "UNTRUNCATED" in problem(recorded=True, untruncated=True, top_k=5) and problem(recorded=True, untruncated=True) == ""
 
 
 def test_grpo_plan_samples_through_the_vllm_engine_with_the_live_adapter(monkeypatch):
