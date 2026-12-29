@@ -99,7 +99,7 @@ def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path, pinned):
     peft_model, base_dir = _base(tmp_path)
     adapted = H.extract_adapted(peft_model)
     _offline_cache(monkeypatch, tmp_path, base_dir)
-    if pinned:  # Loaded with revision = REVISION, which never writes refs/main.
+    if pinned:
         peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, REVISION
         (tmp_path / "hub" / f"models--{REPO.replace('/', '--')}" / "refs" / "main").unlink()
     out_dir = os.path.join(str(tmp_path), "merged")
@@ -151,7 +151,7 @@ def test_an_offline_quantized_revision_still_finds_its_16bit_weights(monkeypatch
         get_model_name = lambda *a, **k: REPO, model = peft_model, save_directory = str(tmp_path / "merged"),
         save_method = "merged_16bit", output_dtype = torch.float32,
     )
-    assert asked == [REPO]  # the sibling is looked up by repo name, not by snapshot folder
+    assert asked == [REPO]
 
     config_path.write_text(json.dumps({**config, "quantization_config": {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"}}))
     assert saving_utils._offline_loaded_snapshot(REPO, peft_model) is None

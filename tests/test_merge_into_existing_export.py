@@ -370,7 +370,6 @@ def test_hub_fetches_pin_one_commit(tmp_path, monkeypatch, low_disk):
 
 @pytest.mark.parametrize("state", ["there", "gone", "other repo", "4-bit"])
 def test_hub_fetches_use_the_revision_the_base_was_loaded_from(tmp_path, monkeypatch, capsys, state):
-    # The LoRA was trained on the loaded weights; the default branch can hold other ones by now.
     import huggingface_hub
     from huggingface_hub.errors import RevisionNotFoundError
     from unsloth_zoo import saving_utils as S
@@ -398,7 +397,6 @@ def test_hub_fetches_use_the_revision_the_base_was_loaded_from(tmp_path, monkeyp
 
 
 def test_the_loaded_revision_decides_whether_the_base_is_quantized(tmp_path, monkeypatch):
-    # main is 16-bit here, the loaded revision FP8: read as 16-bit weights its codes are refused.
     import huggingface_hub
     from safetensors.torch import load_file, save_file
     from unsloth_zoo import saving_utils as S
@@ -422,7 +420,7 @@ def test_the_loaded_revision_decides_whether_the_base_is_quantized(tmp_path, mon
     _fake_hub(monkeypatch, base, fail = False)
     out = str(tmp_path / "out")
     H.run_merge(peft_model, base, out, save_dtype = torch.bfloat16)
-    assert len(asked) == 2 and set(asked) == {f"fake/repo@{loaded}"}  # the FP8 block size is read there too
+    assert len(asked) == 2 and set(asked) == {f"fake/repo@{loaded}"}
     merged = H.read_safetensors_dir(out)
     assert set(merged) == set(tensors) and torch.float8_e4m3fn not in {t.dtype for t in merged.values()}
     name = next(n for n in tensors if n.endswith("0.mlp.down_proj.weight"))

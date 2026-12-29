@@ -5521,7 +5521,6 @@ pass
 
 
 def _loaded_hub_commit(model_name, model):
-    """The commit the base was loaded from, when the merge reads the same repo: the LoRA fits those weights."""
     config = getattr(model, "config", None)
     # Transformers 4.57's Qwen2-VL configs answer attribute reads from text_config, which has no commit.
     commit = getattr(config, "__dict__", {}).get("_commit_hash") or getattr(config, "_commit_hash", None)
@@ -5531,7 +5530,6 @@ pass
 
 
 def _offline_loaded_snapshot(model_name, model):
-    """Offline: the cached snapshot the base was loaded from. `main` may be absent or hold other weights."""
     from huggingface_hub import constants, try_to_load_from_cache
     commit = _loaded_hub_commit(model_name, model)
     if commit is None or not constants.HF_HUB_OFFLINE or not _is_hub_repo_id(model_name): return None
