@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""model.safetensors beside the shards of another save: transformers loads the single file, so the merge must read it."""
-
 import json
 import os
 import shutil
@@ -20,7 +18,6 @@ FAMILY = "llama"
 
 
 def _both_layouts(folder):
-    """An earlier save in shards, then a later one of the same model in one file."""
     from transformers import AutoModelForCausalLM
 
     H.set_offline_cpu_env()
@@ -68,7 +65,7 @@ def test_the_merge_reads_the_single_file(monkeypatch, tmp_path, where):
     if where == "hub":
         import huggingface_hub
         _fake_hub(monkeypatch, base)
-        monkeypatch.setattr(huggingface_hub, "hf_hub_download", S.hf_hub_download)  # reads the index
+        monkeypatch.setattr(huggingface_hub, "hf_hub_download", S.hf_hub_download)
     name = base if where == "folder" else REPO
     model, out = _with_lora(base, name), str(tmp_path / "out")
     _merge(model, name, out)
@@ -123,7 +120,7 @@ def test_a_quantized_base_is_decoded_from_the_single_file(tmp_path, kind):
     model = H.build_and_save_base(spec, plain, dtype = torch.bfloat16)
     pack, quant = _FORMATS[kind]
     saves = []
-    for scale in (3.0, 1.0):  # the earlier save, then the loaded one
+    for scale in (3.0, 1.0):
         tensors, decoded = {}, {}
         for key, value in H.read_safetensors_dir(plain).items():
             tensors[key], decoded[key] = value, value.float()
@@ -146,7 +143,7 @@ def test_the_cached_revision_is_read_the_same_way(monkeypatch, tmp_path):
     from test_merge_offline_cached_base import REPO as CACHED, REVISION, _offline_cache
 
     base, shards = _both_layouts(str(tmp_path / "base"))
-    os.remove(os.path.join(base, sorted(shards)[0]))  # the load downloaded only the single file
+    os.remove(os.path.join(base, sorted(shards)[0]))
     model, out = _with_lora(base, CACHED), str(tmp_path / "out")
     model.config._commit_hash = REVISION
     _offline_cache(monkeypatch, tmp_path, base)

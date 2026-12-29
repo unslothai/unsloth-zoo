@@ -10273,7 +10273,6 @@ def _absent_shards(names, is_there):
     return absent if len(absent) < len(names) else []
 
 
-# The names `save_pretrained` gives to a whole save or its shards, with or without a variant.
 _ONE_SAVE = re.compile(r"model(\.[^.]+)?(-\d{5}-of-\d{5})?\.safetensors")
 
 def _files_of_one_save(names, indexed, single_file = "model.safetensors"):
