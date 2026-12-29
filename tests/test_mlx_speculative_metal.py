@@ -682,15 +682,25 @@ def test_fp_verify_rows_match_native_and_keep_groups(monkeypatch, mode, group_si
     assert project(projections, hidden) is fallback
 
 
-def test_nvfp4_verify_rows_do_not_contract():
+@pytest.mark.parametrize("helper", ["dequantize_scale", "dequantize_fp8_scale"])
+def test_nvfp4_verify_rows_do_not_contract(monkeypatch, helper):
     from unsloth_zoo.mlx import inference, matmul
 
+    inline = inference._inline
+
+    def with_helper(path, *args):
+        text = inline(path, *args)
+        if path.endswith("/fp_quantized.h"):
+            return text.replace("dequantize_fp8_scale", helper).replace("dequantize_scale", helper)
+        return text
+
+    monkeypatch.setattr(inference, "_inline", with_helper)
     k, n = 1024, 16
     x = mx.array([1, 2**-23] + [0] * 510 + [-1, -2**-23] + [0] * 510, dtype = mx.bfloat16)
     x = x + (mx.arange(8, dtype = mx.bfloat16)[:, None] * (mx.arange(k) == 16))[None]
     w = mx.full((n, k // 8), 0x22222222, mx.uint32)
     scales = mx.full((n, k // 16), 0x39, mx.uint8)
-    y, = matmul.fp_qmv_rows(x, ((w, scales),), 16, 4, inference._fp_qmv_header(), tiled = True)
+    y, = matmul.fp_qmv_rows(x, ((w, scales),), 16, 4, inference._fp_qmv_header.__wrapped__(), tiled = True)
     ref = mx.concatenate([mx.quantized_matmul(row[None], w, scales, transpose = True, group_size = 16, bits = 4,
                                               mode = "nvfp4") for row in x[0]])[None]
     assert mx.all(ref[:, 0] == 0).item() and mx.all(ref[:, 1:] != 0).item()
