@@ -35,6 +35,11 @@ def _wrapper(kind, training = True):
     return types.SimpleNamespace(training = training, parameter_name = "gate_up_proj", get_base_layer = lambda: base)
 
 
+@pytest.fixture(autouse = True)
+def _not_rocm(monkeypatch):
+    monkeypatch.setattr(mu, "is_rocm_torch", lambda *args: False)
+
+
 @pytest.fixture
 def kernels(monkeypatch):
     monkeypatch.setattr(mu, "_triton_grouped_mm_wanted", lambda x, w: True)
@@ -84,6 +89,13 @@ def test_a_packed_gguf_saves_no_second_lora_a(kernels, K, r):
 def test_other_factors_are_copied_as_before(kernels, kind, r, dtype):
     _, own = _train(_wrapper(kind), 256, r, dtype)
     assert not any(own)
+
+
+@pytest.mark.parametrize("r", range(8, 65, 8))
+def test_rocm_keeps_the_copy_at_every_rank(monkeypatch, kernels, r):
+    monkeypatch.setattr(mu, "is_rocm_torch", lambda *args: True)
+    _, own = _train(_wrapper("gguf"), 256, r, torch.bfloat16)
+    assert own == [False]
 
 
 def test_only_a_training_forward_gets_the_view():

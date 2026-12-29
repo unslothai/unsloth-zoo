@@ -3831,7 +3831,7 @@ def _gguf_lora_a_view(wrapper, weight_A, rank):
     # This Unsloth Zoo code section is licensed under AGPL3
 
     if (
-        not torch.is_grad_enabled()
+        not torch.is_grad_enabled() or is_rocm_torch(torch)   # not timed on AMD cards
         or weight_A.dtype != torch.bfloat16 or rank not in _LORA_A_VIEW_RANKS
         or type(weight_A) not in _PLAIN_TENSOR_TYPES or not weight_A.is_contiguous()
         or not getattr(wrapper, "training", False) or not hasattr(wrapper, "get_base_layer")
