@@ -130,7 +130,7 @@ OBJECTS[0] = RED
 @pytest.mark.parametrize("images, count", [
     ([RED], 1), ((RED, BLUE), 2), ([None, RED], 1), ([PIXELS], 1), ([{"path": "a.png"}], 1), (["a.png"], 1),
     (PIXELS[None], 1), (torch.zeros(2, 3, 28, 30), 2), (OBJECTS, 1), ([], 0), (np.zeros((0,)), 0),
-    (PIXELS, 0),(torch.zeros(3, 28, 30), 0), (PIXELS.tolist(), 0), ("", 0), ({}, 0),
+    (PIXELS, 0), (torch.zeros(3, 28, 30), 0), (PIXELS.tolist(), 0), ("", 0), ({}, 0),
     (RED, 1), ("a.png", 1), (b"data", 1), ({"path": "a.png"}, 1),
 ])
 def test_only_a_column_of_pictures_is_counted(images, count):

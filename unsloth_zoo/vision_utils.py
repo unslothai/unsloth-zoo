@@ -2495,7 +2495,7 @@ class UnslothVisionDataCollator:
         try:
             return self._apply_chat_template(messages, **kwargs)
         except Exception:
-            # Pixtral's and Granite's templates only read lists of parts; as in TRL, plain turns become parts, except assistant turns the template wants as strings.
+            # Pixtral's and Granite's templates only read lists of parts; as in TRL, plain turns become parts.
             parts = text_turns_as_parts(messages, keep = ("assistant",) if getattr(self, "assistant_single_content", False) else ())
             if all(new is old for new, old in zip(parts, messages)): raise
             try:
