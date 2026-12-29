@@ -771,6 +771,8 @@ def group_statistics(groups):
 
 def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
     """As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
+    if not rewards_per_func.shape[1]:
+        return np.zeros(len(rewards_per_func), dtype=np.float32), {}
     rewards = weighted_rewards(rewards_per_func, reward_weights)
     mean, std = (np.repeat(value, num_generations) for value in group_statistics(rewards.reshape(-1, num_generations)))
     if scale_rewards == "batch":
@@ -2341,7 +2343,7 @@ class GRPOBatchPlan:
         advantages, reward_stats = group_advantages(
             rewards, self._reward_weights, self.num_generations, self.scale_rewards,
         )
-        self._record_generation(lengths, truncated, rewards, reward_stats if self._reward_funcs else {})
+        self._record_generation(lengths, truncated, rewards, reward_stats)
         if self._npr is not None:
             self._npr_record(prompts, rewards)
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
@@ -3568,12 +3570,15 @@ def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
         chunks = [(_preference_logits(model, batch), targets)]
     else:
         hidden, head = _head_inputs(model, spec, batch[:, :-1])
-        spans = [slice(start, start + DEFAULT_CHUNK_SIZE) for start in range(0, targets.shape[1], DEFAULT_CHUNK_SIZE)]
+        spans = (slice(start, start + DEFAULT_CHUNK_SIZE) for start in range(0, targets.shape[1], DEFAULT_CHUNK_SIZE))
         chunks = ((_project(hidden[:, span], head, spec)[0], targets[:, span]) for span in spans)
+    if terminal is not None:
+        ids = mx.array(terminal, dtype=mx.int32)
+        last_id = max(terminal)
     scored = []
     for logits, chunk in chunks:
-        if terminal is not None and max(terminal) >= logits.shape[-1]:  # the logit width, not a padded vocab_size
-            raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens id {max(terminal)} is past the model's "
+        if terminal is not None and last_id >= logits.shape[-1]:
+            raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens id {last_id} is past the model's "
                              f"{logits.shape[-1]} logits.")
         logits = logits.astype(mx.float32)
         if temperature != 1.0:
@@ -3582,13 +3587,12 @@ def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
         total = mx.logsumexp(logits, axis=-1)
         token = mx.take_along_axis(logits, chunk[..., None], axis=-1)[..., 0] - total
         if terminal is not None:
-            ids = mx.array(terminal, dtype=mx.int32)
             stop = mx.logsumexp(logits[..., ids], axis=-1) - total
             in_set = (chunk[..., None] == ids).any(axis=-1)
             token = mx.where(in_set, stop - token, 0.0) if excess else mx.where(in_set, stop, token)
         scored.append(mx.stop_gradient(token))
         mx.eval(scored[-1])  # frees this chunk's logits
-    return mx.concatenate(scored, axis=1)
+    return scored[0] if len(scored) == 1 else mx.concatenate(scored, axis=1)
 
 
 def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
