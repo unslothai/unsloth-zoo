@@ -2755,7 +2755,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, PictureRows, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -5398,6 +5398,84 @@ def _vlm_image_token(processor):
     return None
 
 
+def _vlm_image_markers(processor):
+    owners = (processor, _get_processor_tokenizer(processor))
+    markers = {_vlm_image_token(processor) or "<image>", *(getattr(owner, "boi_token", None) for owner in owners)}
+    if hasattr(processor, "_unsloth_legacy_image_spec"): markers.add("<image>")
+    markers.add("<|image_1|>")  # Phi's numbered images
+    return [marker for marker in markers if isinstance(marker, str) and marker]
+
+
+def _vlm_column_count(images):
+    if isinstance(images, (list, tuple)): return column_image_count(images)
+    shape = getattr(images, "shape", None)
+    if shape is None: return int(bool(images))
+    return int(len(shape) in (2, 3) or len(shape) == 4 and shape[0] == 1)
+
+
+def _place_vlm_column_images(processor, item, messages):
+    images = item.get("images") if isinstance(item, dict) else None
+    if images is None or not isinstance(messages, list): return messages
+    count = _vlm_column_count(images)
+    placed = place_column_images(messages, count, _vlm_image_markers(processor)) if count else messages
+    if placed is not messages: tell_column_images_placed()
+    return placed
+
+
+def _vlm_row_trains_on_a_picture(item, messages, processor, reject_mlx_valued=False):
+    from PIL import Image
+
+    row, key = short_row(item, messages, _vlm_image_markers(processor), Image.new("RGB", (64, 64)))
+    trial = partial(_collate_vlm_batch, [row], processor, None, None, reject_mlx_valued=reject_mlx_valued)
+    return _known_vlm_picture_rows(processor).takes(key, trial, _tell_vlm_image_column)
+
+
+def _known_vlm_picture_rows(processor):
+    known = getattr(processor, "_unsloth_picture_rows", None)
+    if not isinstance(known, PictureRows): processor._unsloth_picture_rows = known = PictureRows()
+    return known
+
+
+def _tell_vlm_image_column(message):
+    warnings.warn(f"Unsloth MLX: {message}", stacklevel=2)
+
+
+def _read_vlm_image_column(item, messages, processor, reject_mlx_valued=False):
+    if not isinstance(item, dict) or item.get("image") is None: return item
+    if _vlm_vision_part_state(messages)[0]: return item  # _extract_vlm_media fills image parts from this column
+    images = single_image_column(item, messages, partial(_vlm_image_markers, processor))
+    if images is None or not _vlm_row_trains_on_a_picture(item, messages, processor, reject_mlx_valued): return item
+    images = _known_vlm_picture_rows(processor).read(images, partial(_resize_vlm_images, image_size=None), _tell_vlm_image_column)
+    return item if images is None else {**item, "images": images}
+
+
+def _read_vlm_prompt_completion_images(item, processor):
+    images = item.get("images") if isinstance(item, dict) else None
+    if images is None or (isinstance(images, (str, bytes, list, tuple, dict)) and not images): return item
+    if isinstance(images, (list, tuple)) and all(image is None for image in images): return item
+    prompt, completion = item.get("prompt", ""), item.get("completion", "")
+    turns = prompt if isinstance(prompt, list) else [{"content": str(prompt)}]
+    if isinstance(prompt, list) and isinstance(completion, list): turns = turns + completion
+    keys = ("image", "image_url", "input_image")
+    parts = [part for turn in turns if isinstance(turn, dict) and isinstance(turn.get("content"), list) for part in turn["content"]]
+    if any(isinstance(part, dict) and part.get("type") in keys and any(part.get(key) is not None for key in keys) for part in parts):
+        return item
+    count, markers = _vlm_column_count(images), _vlm_image_markers(processor)
+    placed = isinstance(prompt, list) and place_column_images(turns, count, markers) is not turns
+    places = count if placed else image_places(turns, markers)
+    reason = None
+    if not count or places not in (None, count):
+        reason = f"{count} readable pictures for {places} places in the text"
+    else:
+        entries = [image for image in images if image is not None] if isinstance(images, (list, tuple)) else [images]
+        try:
+            return {**item, "images": _resize_vlm_images(entries, None)}
+        except Exception as error:
+            reason = error
+    warnings.warn(f"Unsloth MLX: could not use the images of a row, so it trains on its text only: {reason}", stacklevel=2)
+    return {key: value for key, value in item.items() if key != "images"}
+
+
 def _vlm_render_preserves_content(text, messages):
     if not isinstance(text, str) or not text.strip():
         return False
@@ -5545,6 +5623,7 @@ def _render_vlm_messages(
             yield messages
             yield _mark_vlm_image_parts(messages, image_token)
             yield _collapse_vlm_assistant_content(messages)
+            yield text_turns_as_parts(messages)
 
     error = None
     rendered = None
@@ -5608,9 +5687,15 @@ def _vlm_row_template_options(row, messages):
     return options
 
 
-def _vlm_prompt_completion(row):
-    prompt = _normalize_vlm_messages(row.get("prompt", ""))
-    completion = _normalize_vlm_messages(row.get("completion", ""))
+def _vlm_prompt_completion(row, processor=None):
+    prompt, completion = row.get("prompt", ""), row.get("completion", "")
+    if processor is not None and isinstance(prompt, list):
+        turns = completion if isinstance(completion, list) else []
+        turns = _place_vlm_column_images(processor, row, prompt + turns)
+        prompt, turns = turns[:len(prompt)], turns[len(prompt):]
+        if isinstance(completion, list): completion = turns
+    prompt = _normalize_vlm_messages(prompt)
+    completion = _normalize_vlm_messages(completion)
     if isinstance(completion, list) and isinstance(prompt, str):
         prompt = [{"role": "user", "content": prompt}]
     return prompt, completion
@@ -7498,6 +7583,7 @@ def _extract_vlm_media(
         image = item.get("images")
         if image is not None:
             images = image if isinstance(image, list) else [image]
+            if any(entry is None for entry in images): images = [entry for entry in images if entry is not None]
         elif "image" in item:
             image = item.get("image")
             if image is not None:
@@ -7656,13 +7742,30 @@ def _extract_vlm_images(
     return images
 
 
+def _vlm_turns_wait_for_images(messages, markers):
+    waiting = False
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else (content,):
+            if isinstance(part, dict):
+                if part.get("type") in ("image", "image_url", "input_image"):
+                    if any(part.get(key) is not None for key in ("image", "image_url", "input_image")): return False
+                    waiting = True
+                part = part.get("text")
+            waiting = waiting or isinstance(part, str) and any(marker in part for marker in markers)
+    return waiting
+
+
 def _extract_vlm_pc_media(
     item, prompt_messages, completion_messages, image_size, size_factor=None, clip_frames=None,
+    image_markers=(),
 ):
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
-        # Hide the row's images (embedded-first preference) but not its videos: no branch below recovers those.
-        if isinstance(item, dict) and item.get("images") is not None:
+        # Hide the images, but keep the videos: no branch below recovers them.
+        if isinstance(item, dict) and item.get("images") is not None and not (
+            _vlm_column_count(item["images"]) and _vlm_turns_wait_for_images(messages, image_markers)
+        ):
             item = {
                 key: value for key, value in item.items()
                 if key in ("video", "videos")
@@ -7683,7 +7786,8 @@ def _extract_vlm_pc_media(
             from unsloth_zoo.vision_utils import process_vision_info
 
             raw_images = item["images"]
-            vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
+            parts = [{"type": "image", "image": raw_images[i]} for i in range(len(raw_images)) if raw_images[i] is not None]
+            vision_infos = [{"role": "user", "content": parts}]
             extracted = process_vision_info(
                 vision_infos, return_video_kwargs=True, keep_image_size=True, image_processor=False,
             )
@@ -9822,7 +9926,12 @@ def _collate_vlm_prompt_completion_batch(
     all_video_kwargs = []
 
     for item in items:
-        prompt, completion = _vlm_prompt_completion(item)
+        if item.get("image") is not None:
+            turns, completion = item.get("prompt", ""), item.get("completion", "")
+            turns = turns + (completion if isinstance(completion, list) else []) if isinstance(turns, list) else [{"content": str(turns)}]
+            item = _read_vlm_image_column(item, turns, processor, reject_mlx_valued)
+        item = _read_vlm_prompt_completion_images(item, processor)
+        prompt, completion = _vlm_prompt_completion(item, processor)
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
         template_options = _vlm_row_template_options(item, prompt_messages)
@@ -9866,11 +9975,13 @@ def _collate_vlm_prompt_completion_batch(
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
                 size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+                image_markers=_vlm_image_markers(processor),
             )
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
                 size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+                image_markers=_vlm_image_markers(processor),
             )
             completion_text = str(completion)
 
@@ -10081,6 +10192,19 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
         _validate_mlx_training_row(processor, item)
         formatted_items.append(item)
 
+    collate = partial(
+        _collate_formatted_vlm_rows, processor=processor, max_seq_length=max_seq_length, image_size=image_size,
+        reject_mlx_valued=reject_mlx_valued, ignore_token_ids=ignore_token_ids,
+        completion_only_loss=completion_only_loss, return_prompt_completion=return_prompt_completion,
+        image_context_limit=image_context_limit,
+    )
+    return collate_image_column_rows(
+        collate, formatted_items, partial(_known_vlm_picture_rows, processor), _tell_vlm_image_column,
+    )
+
+
+def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, image_size, reject_mlx_valued,
+                                ignore_token_ids, completion_only_loss, return_prompt_completion, image_context_limit):
     if (
         formatted_items
         and isinstance(formatted_items[0], dict)
@@ -10105,6 +10229,9 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
 
     for item in formatted_items:
         raw = _select_vlm_messages_or_raw(item)
+        if raw is not item:
+            read = _read_vlm_image_column(item, raw, processor, reject_mlx_valued)
+            raw, item = _place_vlm_column_images(processor, read, raw), read
         if raw is item:
             text = render_mlx_chat_example(processor, item, is_vlm=True)
             # A bare message list still carries media parts.
@@ -10536,6 +10663,68 @@ def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=
         checker_good,
         tuple(pins),
     )
+
+
+def _same_decoded_vlm_picture(first, second):
+    """Not Pillow's ==: it leaves out palette alpha and EXIF edits, and copies both pictures whole."""
+    if (first.mode, first.size, first.info) != (second.mode, second.size, second.info):
+        return False
+    if getattr(first, "_exif", None) != getattr(second, "_exif", None):
+        return False
+    if any(first.getpalette(raw) != second.getpalette(raw) for raw in ("RGB", None)):
+        return False
+    width, height = first.size
+    rows = max(1, (1 << 18) // max(1, width))
+    boxes = ((0, top, width, min(height, top + rows)) for top in range(0, height, rows))
+    return all(first.crop(box).tobytes() == second.crop(box).tobytes() for box in boxes)
+
+
+def _same_vlm_value(first, second, _depth=0):
+    """Exact equality of two reads of one row; anything unknown counts as different."""
+    if first is second:
+        return True
+    kind = type(first)
+    if kind is not type(second) or _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
+        return False
+    if kind is dict:
+        return list(first) == list(second) and all(
+            _same_vlm_value(first[key], second[key], _depth + 1) for key in first
+        )
+    if kind in (list, tuple):
+        return len(first) == len(second) and all(
+            _same_vlm_value(a, b, _depth + 1) for a, b in zip(first, second)
+        )
+    if kind is float:
+        return first.hex() == second.hex()
+    if kind in (str, int, bool, bytes, bytearray):
+        return first == second
+    if kind is _LazyVLMImage:
+        return first.path == second.path
+    if kind is np.ndarray:
+        return first.dtype == second.dtype and not first.dtype.hasobject and np.array_equal(first, second)
+    pil_image = sys.modules.get("PIL.Image")
+    if pil_image is not None and isinstance(first, pil_image.Image):
+        return (
+            _vlm_pil_image_is_decoded(first) and _vlm_pil_image_is_decoded(second)
+            and _same_decoded_vlm_picture(first, second)
+        )
+    return False
+
+
+def _shared_finite_vlm_row(kept, item, checker_good, all_pins):
+    """kept (an earlier read of the row) if this read equals it, so epochs do not each hold the pictures."""
+    pins = []
+    row = _pinned_finite_vlm_row(item, checker_good, _all_pins=pins)
+    if kept is not None:
+        try:
+            if [taken for _, taken in kept.pins] == [taken for _, taken in pins] and _same_vlm_value(
+                kept.item, row.item
+            ):
+                return kept
+        except Exception:
+            pass
+    all_pins.extend(pins)
+    return row
 
 
 # Descriptors are captured at import so later mx.array patches cannot forge shape or dtype.
@@ -11873,21 +12062,25 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         )
 
     if formatted_items is None:
-        # Rows are read per scheduled slot so stochastic datasets refresh.
+        # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
-        rows = tuple(
-            # Release before pinning: a pin holds its payload and would keep each file open.
-            _pinned_finite_vlm_row(
-                _release_vlm_row_image_handles(
-                    _format_vlm_row_gating_audio(
-                        dataset[idx], formatting_func, processor,
-                    )
-                ),
-                True if _supervision is None else _supervision[idx],
-                _all_pins=media_pins,
-            )
-            for batch in schedule for idx in batch
-        )
+        first_reads = {}
+        rows = []
+        for batch in schedule:
+            for idx in batch:
+                # Release before pinning: a pin holds its payload and would keep each file open.
+                row = _shared_finite_vlm_row(
+                    first_reads.get(idx),
+                    _release_vlm_row_image_handles(
+                        _format_vlm_row_gating_audio(
+                            dataset[idx], formatting_func, processor,
+                        )
+                    ),
+                    True if _supervision is None else _supervision[idx],
+                    media_pins,
+                )
+                first_reads.setdefault(idx, row)
+                rows.append(row)
         _verify_vlm_media_pins(media_pins)
         remapped = []
         offset = 0

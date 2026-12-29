@@ -137,7 +137,8 @@ def patch_gemma4_flash_sliding():
     except Exception as e:
         raise_error("ALL_ATTENTION_FUNCTIONS['sdpa']", e)
         return
-    if getattr(current, "_unsloth_gemma4_flash", False):
+    # Under someone's own wrapper we are still installed: wrapping it too would call ourselves forever.
+    if getattr(current, "_unsloth_gemma4_flash", False) or _ORIG_SDPA[0] not in (None, current):
         return
     _ORIG_SDPA[0] = current
     _sdpa_maybe_flash_sliding._unsloth_gemma4_flash = True

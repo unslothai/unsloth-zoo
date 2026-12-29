@@ -14,7 +14,7 @@ pytest.importorskip("trl")
 _ROOT = Path(__file__).resolve().parents[1]
 
 _PROBE = r"""
-import json, sys
+import importlib, json, sys
 import torch
 import unsloth
 from unsloth import FastLanguageModel
@@ -24,10 +24,17 @@ from datasets import Dataset
 import trl
 
 path, out, kind = sys.argv[1], sys.argv[2], sys.argv[3]
-try:
-    import trl.experimental.gkd as gkd, trl.experimental.online_dpo as odpo
-except ImportError:
-    gkd = odpo = trl
+def trl_module(name, config):
+    try:
+        found = importlib.import_module(f"trl.experimental.{name}")
+    except ModuleNotFoundError as e:
+        if not str(e.name).startswith("trl.experimental"):
+            raise
+        found = trl
+    if not hasattr(found, config):
+        print("PROBE " + json.dumps({"missing": config}))
+        sys.exit(0)
+    return found
 torch.manual_seed(0)
 cfg = transformers.LlamaConfig(vocab_size = 128, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 1,
                                num_attention_heads = 4, num_key_value_heads = 2, max_position_embeddings = 128,
@@ -53,10 +60,12 @@ common = dict(output_dir = out, use_cpu = True, max_steps = 1, per_device_train_
               gradient_checkpointing = True, disable_tqdm = True,
               gradient_checkpointing_kwargs = {"use_reentrant": False})
 if kind == "gkd":
+    gkd = trl_module("gkd", "GKDConfig")
     args = gkd.GKDConfig(lmbda = 1.0, **common)
     trainer = gkd.GKDTrainer(model = model, teacher_model = teacher, processing_class = tok, args = args,
                              train_dataset = Dataset.from_dict({"messages": rows}))
 else:
+    odpo = trl_module("online_dpo", "OnlineDPOConfig")
     args = odpo.OnlineDPOConfig(**common)
     trainer = odpo.OnlineDPOTrainer(model = model, reward_funcs = lambda completions, **k: [float(len(str(c))) for c in completions],
                                     processing_class = tok, args = args,
@@ -102,6 +111,10 @@ def test_cpu_rollout_reuses_kv_cache_under_checkpointing(tmp_path, kind):
     if not lines:
         pytest.fail(proc.stdout[-2000:] + proc.stderr[-4000:])
     res = json.loads(lines[-1][6:])
+    if "missing" in res:
+        # TRL 1.21 removed Online DPO; GKD is still there.
+        assert kind == "online_dpo", res
+        pytest.skip(reason = f"this TRL has no {res['missing']}")
     if res["device_type"] != "cpu":
         pytest.skip(reason = f"the CPU route is under test; this host selects {res['device_type']}")
     widths = res["widths"]
