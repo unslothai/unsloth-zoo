@@ -5134,6 +5134,8 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     assert reward_prompts_and_completions(["2+2?"], ["4"]) == (["2+2?"], ["4"])
     structured = [prompt[0], {"role": "assistant", "content": [{"type": "text", "text": "It is "}]}]
     assert reward_prompts_and_completions(["q", structured], ["a", "4"])[1] == ["a", [{"role": "assistant", "content": "It is 4"}]]
+    structured[-1]["content"] = ["It", {"type": "text", "text": " is"}, " "]
+    assert reward_prompts_and_completions([structured], ["4"])[1][0][0]["content"] == "It is 4"
     rows = [{"prompt": prompt, "answer": "4", "level": i} for i in range(4)]
     rows[0]["image"], rows[2]["audio"] = "a", "b"
     with pytest.warns(UserWarning, match="every reward function returned None"):

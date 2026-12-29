@@ -732,7 +732,10 @@ def reward_prompts_and_completions(prompts, completion_texts):
         prompt = copy.deepcopy(prompt)
         bootstrap = prompt.pop()["content"] if prompt[-1]["role"] == "assistant" else ""
         if isinstance(bootstrap, list):  # an image prompt's text parts; TRL 0.24 fails concatenating them
-            bootstrap = "".join(part.get("text", "") for part in bootstrap if part.get("type") == "text")
+            bootstrap = "".join(
+                part if isinstance(part, str) else part.get("text", "")
+                for part in bootstrap if isinstance(part, str) or part.get("type") == "text"
+            )
         reward_prompts.append(prompt)
         completions.append([{"role": "assistant", "content": bootstrap + text}])
     return reward_prompts, completions
