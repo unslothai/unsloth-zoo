@@ -1913,6 +1913,8 @@ def test_simd_record_readers(bits, dtype, gs, monkeypatch):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("gs", [32, 64, 128])
 def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     from weakref import ref
     root = nn.Module()
