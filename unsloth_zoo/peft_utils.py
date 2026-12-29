@@ -365,13 +365,17 @@ def get_peft_regex(
     regex_components  = "|".join(regex_components)
 
     match_linear_modules = r"(?:" + "|".join(re.escape(x) for x in only_linear_modules) + r")"
-    suffix_scope = ""
+    suffix_scope = wrapped_scope = ""
+    named_experts = []
     if target_modules is not None and any("." in x for x in only_linear_modules):
-        # PEFT lists match a whole name or a dotted suffix. Check it independently:
-        # self_attn.q_proj already contains the attention tag the family matcher needs.
-        suffix_scope = r"(?=(?:.*\.)?" + match_linear_modules + r"$)"
-        leaves = dict.fromkeys(x.rsplit(".", 1)[-1] for x in only_linear_modules)
-        match_linear_modules = r"(?:" + "|".join(re.escape(x) for x in leaves) + r")"
+        # As in PEFT, a name selects itself or a dotted suffix; the family tag may sit inside it (self_attn.q_proj).
+        suffix_scope  = r"(?=(?:.*\.)?" + match_linear_modules + r"$)"
+        wrapped_scope = r"(?=(?:.*\.)?" + match_linear_modules + r"(?:\.linear)?$)"
+        named_experts = [re.escape(x) for x in only_linear_modules if re.search(r"(?:^|\.)experts\.\d", x)]
+        only_linear_modules = list(dict.fromkeys(
+            x.rsplit(".", 1)[-1] for name in only_linear_modules for x in (name, name.removesuffix(".linear"))
+        ))
+        match_linear_modules = r"(?:" + "|".join(re.escape(x) for x in only_linear_modules) + r")"
     # No trailing .*?: fullmatch would let attn.proj_drop (Dropout) match.
     if regex_model_parts == "":
         # Audio-only: base matcher would hit every attn/mlp leaf, so only audio branches apply.
@@ -420,6 +424,11 @@ def get_peft_regex(
         return out
 
     candidate_branches = []
+    if named_experts and finetune_language_layers:
+        candidate_branches.append(
+            r"(?:(?=(?:.*\.)?(?:" + "|".join(named_experts) + r")$)model\.layers\.\d+\..*?(?:"
+            + regex_components + r").*?\." + match_linear_modules + r")"
+        )
     if finetune_audio_layers and _is_gemma_mm:
         # The dot before each leaf keeps k_proj from matching relative_k_proj.
         audio_leaves = []
@@ -478,10 +487,13 @@ def get_peft_regex(
     # Mirrors PEFT's own re.fullmatch matcher.
     extra_branches = [
         branch for branch in candidate_branches
-        if any(re.fullmatch(branch, name, flags = re.DOTALL) for name in linear_modules)
+        if any(re.fullmatch(wrapped_scope + branch, name, flags = re.DOTALL) for name in linear_modules)
     ]
     if extra_branches:
-        regex_matcher = r"(?:" + regex_matcher + r")|" + "|".join(extra_branches)
+        extra = "|".join(extra_branches)
+        if wrapped_scope:
+            extra = wrapped_scope + r"(?:" + extra + r")"
+        regex_matcher = r"(?:" + regex_matcher + r")|" + extra
     pass
 
     # Fallback, never for audio-only (pulls in the language stack); re.search would hit CSM's depth_decoder.
@@ -525,7 +537,7 @@ def get_peft_regex(
             f"e.g. {router_gates[0]}. Add \"gate\" to target_modules to train them."
         )
     left_out, asked_for = _split_token_selectors(model, target_modules)
-    # The branches above read a target as a leaf name, so a full path to an indexer layer matches none of them.
+    # An indexer named by path may sit in a decoder that no branch above covers.
     by_path = [name for name in asked_for if re.fullmatch(regex_matcher, name, flags = re.DOTALL) is None]
     if by_path and finetune_language_layers and finetune_attention_modules:
         regex_matcher = r"(?:" + regex_matcher + r")|" + "|".join(re.escape(name) for name in by_path)
@@ -587,7 +599,7 @@ def _warn_dropped_target_modules(model, target_modules, regex_matcher, linear_mo
         if _names(leaf, matched):
             continue
         named = [name for name in linear_modules if _names(leaf, [name])]
-        if named and all(".experts." in ("." + name + ".") for name in named):
+        if "." not in leaf and named and all(".experts." in ("." + name + ".") for name in named):
             # Native per-expert Linears (Qwen3-MoE on transformers 4.x, Mixtral): the caller widens to them.
             continue
         if named:

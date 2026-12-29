@@ -447,5 +447,40 @@ def test_full_path_stays_on_one_layer_even_for_an_untagged_decoder():
     assert matched(pattern, linear_names(model)) == {name}
 
 
+@pytest.mark.parametrize("make,audio,targets", [
+    (_gemma3n, True, ["attn.q_proj", "ffw_layer_start.ffw_layer_1", "embed_vision.embedding_projection"]),
+    (_gemma4, True, ["self_attn.q_proj", "feed_forward1.ffw_layer_1", "layers.1.self_attn.post"]),
+])
+def test_qualified_names_reach_the_gemma_towers(make, audio, targets):
+    model = make()
+    names = linear_names(model)
+    kw = dict(finetune_audio_layers = audio, finetune_language_layers = False)
+    bare = get_peft_regex(model, target_modules = sorted({t.rsplit(".", 1)[-1] for t in targets}), **kw)
+    want = {n for n in matched(bare, names)
+            if n.removesuffix(".linear").endswith(tuple("." + t for t in targets))}
+    assert any("audio_tower" in n for n in want)
+    assert matched(get_peft_regex(model, target_modules = targets, **kw), names) == want
+
+
+def test_qualified_name_selects_only_the_routed_experts_it_names():
+    experts = [f"layers.{i}.mlp.experts.{e}.up_proj" for i in range(2) for e in (0, 10)]
+    model = FakeModel(_text_stack("layers") + experts)
+    targets = ["self_attn.q_proj", "up_proj", "experts.0.up_proj"]
+    pattern = get_peft_regex(model, target_modules = targets, finetune_vision_layers = False)
+    assert matched(pattern, linear_names(model)) == {
+        f"model.layers.{i}.{n}" for i in range(2)
+        for n in ("self_attn.q_proj", "mlp.up_proj", "mlp.experts.0.up_proj")
+    }
+
+
+def test_full_path_is_literal_and_never_selects_a_longer_index_or_a_codec():
+    model = FakeModel(_text_stack("layers", n = 12) + ["layersx1.self_attn.q_proj"])
+    pattern = get_peft_regex(model, target_modules = ["layers.1.self_attn.q_proj"], finetune_vision_layers = False)
+    assert matched(pattern, linear_names(model)) == {"model.layers.1.self_attn.q_proj"}
+    codec = FakeModel(["depth_decoder.layers.0.self_attn.q_proj", "codec_model.layers.0.self_attn.q_proj", "lm_head"])
+    pattern = get_peft_regex(codec, target_modules = ["self_attn.q_proj", "model.lm_head"], finetune_vision_layers = False)
+    assert matched(pattern, linear_names(codec)) == {"model.depth_decoder.layers.0.self_attn.q_proj"}
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
