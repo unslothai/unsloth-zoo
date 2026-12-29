@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""In-place weight repacking for Apple Silicon NAX affine projections."""
 
 from __future__ import annotations
 
@@ -1146,25 +1145,6 @@ struct CompactBlockLoader {
 # Exact full-K staged prefill over repacked tiles, adapted from MLX bff10220c.
 _STAGED_QMM_HEADERS = ("steel/utils.h", "steel/gemm/nax.h", "quantized_utils.h", "quantized_nax.h")
 _REPACKED_STAGED_HEADER = r"""
-template <typename U, int N, int bits, typename BytePtr, typename OutPtr>
-inline void unsloth_dequantize_staged(BytePtr w, U scale, U bias, OutPtr out) {
-  const float s = float(scale), b = float(bias);
-  if (bits == 4) {
-    for (int i = 0; i < N / 2; i++) {
-      out[2*i] = static_cast<U>(s * (w[i] & 0x0f) + b);
-      out[2*i+1] = static_cast<U>((s / 16.0f) * (w[i] & 0xf0) + b);
-    }
-  } else if (bits == 8) {
-    for (int i = 0; i < N; i++) out[i] = static_cast<U>(s * w[i] + b);
-  } else {
-    for (int i = 0; i < N; i++) {
-      const int byte = i * bits / 8, shift = i * bits % 8;
-      uint q = uint(w[byte]) >> shift;
-      if (shift + bits > 8) q |= uint(w[byte + 1]) << (8 - shift);
-      out[i] = static_cast<U>(s * (q & ((1u << bits) - 1)) + b);
-    }
-  }
-}
 template <
     typename T,
     short BROWS,
@@ -1215,14 +1195,13 @@ struct UnslothQuantizedBlockLoaderStaged {
         biases(scales + 32) {}
 
   void fetch(const int k) thread {
+    // One address a thread: at 3, 5 and 6 bits an address a word costs a division a word.
+    constexpr int words = group_size * bits / 32;
+    const int at = k + bj * pack_factor, g = at / group_size, first = at % group_size * bits / 32;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_words; i++) {
-      constexpr int words = group_size * bits / 32;
-      const int word = (k + bj * pack_factor) * bits / 32 + i;
-      const auto group = (const device uint32_t*)(src + word / words * (32 * group_size * bits / 8 + 64 * int(sizeof(T))));
-      raw[i] = group[word % words];
+      raw[i] = ((const device uint32_t*)(src + (g + i / words) * (32 * group_size * bits / 8 + 64 * int(sizeof(T)))))[first + i % words];
     }
-    const int g = (k + bj * pack_factor) / group_size;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_groups; i++) {
       scale[i] = scales[(g + i) * (32 * group_size * bits / 8 + 64 * int(sizeof(T))) / int(sizeof(T))];
@@ -1233,16 +1212,27 @@ struct UnslothQuantizedBlockLoaderStaged {
   void store(threadgroup T* dst) const thread {
     static_assert(n_vals % 8 == 0, "8-value stores");
     T v[n_vals];
-    uint8_t b[n_words * 4];
     STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_words * 4; i++) {
-      b[i] = uint8_t(raw[i / 4] >> (8 * (i % 4)));
-    }
-    STEEL_PRAGMA_UNROLL
-    for (short i = 0; i < n_reads; i++) {
-      const short j = i * pack_factor / group_size;
-      unsloth_dequantize_staged<T, pack_factor, bits>(
-          b + i * bytes_per_pack, scale[j], bias[j], v + i * pack_factor);
+    for (short i = 0; i < n_vals; i += 8) {
+      const float s = float(scale[i / group_size]), b = float(bias[i / group_size]);
+      if constexpr (bits == 4) {
+        const uint word = raw[i / 8];
+        const float4 lo = float4(as_type<uchar4>(word & 0x0f0f0f0fu)) * s + b;
+        const float4 hi = float4(as_type<uchar4>(word & 0xf0f0f0f0u)) * (s / 16.0f) + b;
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) {
+          v[i + j * 2] = T(lo[j]);
+          v[i + j * 2 + 1] = T(hi[j]);
+        }
+      } else {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 8; j++) {
+          const short bit = (i + j) * bits, index = bit / 32, shift = bit % 32;
+          uint q = raw[index] >> shift;
+          if (shift + bits > 32) q |= raw[index + 1] << (32 - shift);
+          v[i + j] = T(s * (q & ((1u << bits) - 1)) + b);
+        }
+      }
     }
     dst += bi * dst_ld + bj * pack_factor;
     STEEL_PRAGMA_UNROLL
@@ -1428,17 +1418,20 @@ METAL_FUNC void unsloth_qmm_t_nax_staged_impl(
 _REPACKED_STAGED_SOURCE = """
 threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
 unsloth_qmm_t_nax_staged_impl<T, GS, BITS, T, 64, 64, 64, 16>(
-    w, (const device T*)w, (const device T*)w, x, y, Ws, K, N, M, K, threadgroup_position_in_grid,
+    w, (const device T*)w, (const device T*)w, x, y, Ws, K, N, M, K, pos,
     simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
 
 
 def _repacked_staged_source(batched = False):
     if not batched:
-        return _REPACKED_STAGED_SOURCE
+        # Consecutive column tiles reuse the same activation rows.
+        return ("""uint tile = threadgroup_position_in_grid.x, cols = N / 64;
+uint3 pos = uint3(tile % cols, tile / cols, 0);
+""" + _REPACKED_STAGED_SOURCE)
     return ("uint3 pos = threadgroup_position_in_grid;\n" + _REPACKED_STAGED_SOURCE
             .replace("x, y, Ws,", "x + ulong(pos.z) * M * K, y + ulong(pos.z) * M * N, Ws,")
-            .replace("64, 64, 64, 16", "BM, 64, 64, BM / 2").replace("threadgroup_position_in_grid,", "pos,"))
+            .replace("64, 64, 64, 16", "BM, 64, 64, BM / 2"))
 
 
 @functools.cache
@@ -1481,7 +1474,7 @@ def repacked_staged_qmm(x, tile, group_size, bits, *, record = True):
     return _repacked_staged_kernel(False)(
         inputs = [tile, x, mx.array(K, mx.int32), mx.array(N, mx.int32), mx.array(M, mx.int32)],
         template = [("T", x.dtype), ("GS", group_size), ("BITS", bits)],
-        grid = (128 * (N // 64), -(-M // 64), 1), threadgroup = (128, 1, 1),
+        grid = (128 * (N // 64) * -(-M // 64), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
 
 
@@ -2574,6 +2567,8 @@ def _install_verify(verifier, ops):
     def project(native, many):
         adapted = _adapt_verify(native, variants)
         def project_many(linears, x):
+            if any(simd_record(p) for p in linears):
+                return None
             if any(isinstance(v, RepackedLinear) for v in linears):
                 operands = tuple(_verify_operand(v) for v in linears)
                 if any(a is b for a, b in zip(operands, linears)):
@@ -2581,11 +2576,13 @@ def _install_verify(verifier, ops):
                 return adapted(operands, x)
             return native(linears, x)
         def project_one(linear, x):
+            if simd_record(linear):
+                return linear(x)   # declining here would gather the three stock fields
             return adapted(_verify_operand(linear), x) if isinstance(linear, RepackedLinear) else native(linear, x)
         return project_many if many else project_one
 
     def can_project(linear, x):
-        return eligible(_verify_operand(linear), x)
+        return not simd_record(linear) and eligible(_verify_operand(linear), x)
     _install_verify_route(eligible, can_project, (verifier, "_can_optimized_affine_linear"))
     _install_verify_route(single, project(single, False), (verifier, "optimized_affine_linear"),
                           (ops, "_target_verify_optimized_affine_linear"))
@@ -2707,13 +2704,14 @@ def repacked_dequantize_slice(tile, group_size, bits, encoding, dtype, rows, col
         output_shapes = [(n, k)], output_dtypes = [dtype])[0]
 
 @functools.cache
-def repacked_input_derivative(group_size, split = False, *, vjp_only = False, bits = 4):
+def repacked_input_derivative(group_size, split = False, *, vjp_only = False, bits = 4, simd = False):
     @mx.custom_function
     def attach(x, output, tile):
         return output
 
     def stock(x, tile, encoding):
-        y = mx.quantized_matmul(x, *matmul.lane_unpack(tile, group_size, encoding, bits = bits), transpose = True,
+        arrays = matmul.simd_record_unpack(tile, bits, group_size) if simd else matmul.lane_unpack(tile, group_size, encoding, bits = bits)
+        y = mx.quantized_matmul(x, *arrays, transpose = True,
                                 group_size = group_size, bits = bits)
         if not split:
             return y
@@ -2956,6 +2954,9 @@ def holds_repacked(model, modules = None):
         modules = language.named_modules() if hasattr(language, "named_modules") else ()
     return any(isinstance(module, RepackedProjection) for _, module in modules)
 
+_RECORD_INPUT_OBSERVER = ContextVar("repack_record_input_observer", default = None)
+
+
 def record_input_signatures(native, languages):
     from mlx_vlm.models.cache import make_prompt_cache
 
@@ -2966,22 +2967,30 @@ def record_input_signatures(native, languages):
             if isinstance(module, RepackedRecordLinear):
                 inputs.setdefault(id(module), set()).add((x.shape[-1], x.dtype))
 
-    class InputProbe(native):
-        def _linear(self, projection, x):
-            observe((projection,), x)
-            return super()._linear(projection, x)
-
-        def _linears(self, projections, x):
-            observe(projections, x)
-            return super()._linears(projections, x)
-
     try:
-        # Read projection input metadata on a fresh verifier forward. No generation cache is shared.
+        # Read projection input metadata on a fresh forward. No generation cache is shared.
         with inference.native_lane_projections():
-            probe = InputProbe()
             tokens = mx.zeros((1, matmul._LANE_TENSOR_ROWS), mx.int32)
-            for language in languages:
-                probe(language, tokens, cache = make_prompt_cache(language))
+            if native is not None:
+                class InputProbe(native):
+                    def _linear(self, projection, x):
+                        observe((projection,), x)
+                        return super()._linear(projection, x)
+
+                    def _linears(self, projections, x):
+                        observe(projections, x)
+                        return super()._linears(projections, x)
+
+                probe = InputProbe()
+                for language in languages:
+                    probe(language, tokens, cache = make_prompt_cache(language))
+            else:
+                token = _RECORD_INPUT_OBSERVER.set(observe)
+                try:
+                    for language in languages:
+                        language(tokens, cache = make_prompt_cache(language))
+                finally:
+                    _RECORD_INPUT_OBSERVER.reset(token)
     except (RuntimeError, ValueError, TypeError) as error:
         matmul._unless_failed_buffer(error)
         return {}
@@ -3065,10 +3074,14 @@ class WeightSource(NamedTuple):
     mode: str
     encoding: mx.Dtype | None = None
     dtype: mx.Dtype | None = None
+    simd: bool = False
 
     def borrow(self, fields = _FIELDS):
         if self.encoding is None:
             return tuple(self.arrays[_FIELDS.index(name)] for name in fields)
+        if self.simd:
+            values = matmul.simd_record_unpack(self.arrays[0], self.bits, self.group_size)
+            return tuple(values[_FIELDS.index(name)] for name in fields)
         values = matmul.lane_unpack(self.arrays[0], self.group_size, self.encoding, fields, bits = self.bits)
         if self.dtype == self.encoding:
             return values
@@ -3078,7 +3091,7 @@ class WeightSource(NamedTuple):
 def capture_source(p):
     if isinstance(p, RepackedAffineProjection):
         return WeightSource((dict.__getitem__(p, p._repacked_key),), p.group_size, p.bits, p.mode,
-                            p._encoded_dtype, p.dtype)
+                            p._encoded_dtype, p.dtype, simd_record(p))
     return WeightSource(tuple(p.get(name) for name in _FIELDS), getattr(p, "group_size", 0),
                         getattr(p, "bits", 0), getattr(p, "mode", ""))
 
@@ -3209,7 +3222,7 @@ def _blocks_match(n, k, got, expected):
     return True
 
 
-def _stock_pack_layout(p, arrays, require_prefill):
+def _stock_shape(p, arrays):
     # Only the stock leaves survive conversion; the native one-row cache is not a leaf.
     scope_key = "_unsloth_nax_qmm_rows" if type(p) is not nn.QuantizedLinear else None
     keys = [k for k in p if k not in (ONE_ROW_CACHE, scope_key)]
@@ -3220,10 +3233,17 @@ def _stock_pack_layout(p, arrays, require_prefill):
     w, scales, biases = arrays
     n, groups = scales.shape
     k = groups * p.group_size
-    if (not matmul.lane_packable(n, k, p.group_size, p.bits, p.mode, scales.dtype)
-            or biases.dtype != scales.dtype or biases.shape != scales.shape
+    if (biases.dtype != scales.dtype or biases.shape != scales.shape
             or w.dtype != mx.uint32 or w.shape != (n, k * p.bits // 32)):
         return None
+    return n, k
+
+
+def _stock_pack_layout(p, arrays, require_prefill):
+    shape = _stock_shape(p, arrays)
+    if shape is None or not matmul.lane_packable(*shape, p.group_size, p.bits, p.mode, arrays[1].dtype):
+        return None
+    n, k = shape
     staged_start = _repacked_qmm_staged_start(n, k, p.group_size) if require_prefill else None
     if require_prefill and staged_start is None:
         return None
@@ -3323,7 +3343,7 @@ def _optional_repack():
 
 
 def _target_repackable(model):
-    return (nax.nax_available() and inference._lane_kernel_on()
+    return (inference._lane_kernel_on()
             and inference._fast_verify_decision(model)
             and not getattr(model, "training", True)
             and os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") != "0"
@@ -3918,7 +3938,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
 
     def _cast_arrays(self, codes, metadata, affine_bias, bias_dtype = None):
         changes = {"bias": self["bias"].astype(bias_dtype)} if bias_dtype is not None else {}
-        if codes != mx.uint32 or affine_bias != metadata or metadata not in (*_HALF, mx.float32):
+        if simd_record(self) or codes != mx.uint32 or affine_bias != metadata or metadata not in (*_HALF, mx.float32):
             w, s, b = self.borrow()
             # A multi-output node releases the old tile when any stock field is evaluated.
             stock = mx.depends([w.astype(codes), s.astype(metadata), b.astype(affine_bias)], [])
@@ -4033,11 +4053,16 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 exact = _exact_forward(native, short)
                 if exact is not None and inference._bindings_intact(exact[1]):
                     return exact[0](self, x)
+            if (vars(self).get("_unsloth_repacked_target") and not vars(self).get("_unsloth_singleton_scopes")
+                    and 2 <= (rows := x.size // x.shape[-1]) <= 8):
+                exact = _exact_forward(native, False)
+                if exact is not None and inference._bindings_intact(exact[1]):
+                    return self._small_row_forward(x, rows)
         return native(self, x)
 
     def _direct(self, x):
         _, groups, _, dtype = self._tile_format
-        return (not self.training and x.ndim and x.dtype == dtype and dtype in _HALF
+        return (not simd_record(self) and not self.training and x.ndim and x.dtype == dtype and dtype in _HALF
                 and x.shape[-1] == groups * self.group_size
                 and not getattr(inference._LANE_STATE, "native", False))
 
@@ -4855,19 +4880,45 @@ def _exclusive(source):
     return all(getrefcount(source[i]) == 3 for i in range(len(source)))
 
 
+_SIMD_PROFILE = "simdgroup"
+
+
 class _RecordSnapshot(NamedTuple):
     weight: mx.array
     shape: tuple
     bits: int
-    profile: RepackProfile
+    profile: RepackProfile | str
     bias: mx.array | None = None
     group_size: int = 64
+
+    @property
+    def simd(self):
+        return self.profile == _SIMD_PROFILE
 
     def accepts(self, k, dtype):
         return self.shape[1:] == (k, dtype)
 
     def project(self, x, *, verify=False, prepared=None):
         n, k, dtype = self.shape
+        if self.simd:
+            m = x.size // k
+            if inference._lane_chunked(x) and self.accepts(x.shape[-1], x.dtype):
+                flat = x.reshape(m, k)
+                step = matmul.LANE_QMM_MAX_ROWS
+                return mx.concatenate([self.project(flat[i:i + step]) for i in range(0, m, step)]).reshape(*x.shape[:-1], n)
+            if x.shape[-1] != k:
+                raise ValueError(f"expected {k} input features, got {x.shape[-1]}")
+            if not m:
+                return mx.zeros((*x.shape[:-1], n), mx.result_type(dtype, x.dtype))
+            flat = mx.stop_gradient(x).reshape(m, k)
+            if m <= matmul.LANE_QMM_MAX_ROWS or x.dtype != dtype:
+                if prepared is not None:
+                    prepared = tuple(map(mx.stop_gradient, prepared))
+                out, = matmul.simd_record_products(flat, [self.weight], self.bits, prepared, group_size=self.group_size)
+            else:
+                out = matmul.simd_record_prefill(flat, self.weight, self.bits, self.group_size)
+            y = repacked_input_derivative(self.group_size, bits=self.bits, simd=True)(x, out.reshape(*x.shape[:-1], n), self.weight)
+            return y if self.bias is None else y + self.bias
         if not x.size or not self.accepts(x.shape[-1], x.dtype):
             source = record_unpack(self.weight, n, k, dtype, self.bits, group_size=self.group_size)
             y = mx.quantized_matmul(x, *source, transpose=True, group_size=self.group_size, bits=self.bits)
@@ -4889,6 +4940,10 @@ class _RecordSnapshot(NamedTuple):
         return y if self.bias is None else y + self.bias
 
 
+def simd_record(module):
+    return isinstance(module, RepackedRecordLinear) and vars(module).get("_repack_profile") == _SIMD_PROFILE
+
+
 def read_record(module):
     if not _live or not isinstance(module, RepackedRecordLinear):
         return None
@@ -4900,15 +4955,20 @@ def read_record(module):
 
 
 class RepackedRecordLinear(RepackedLinear):
-    """A lane tile with calibrated code expansion readers."""
 
     def __call__(self, x):
         snapshot = read_record(self)
         if snapshot is None:
             return self(x)
+        if (observer := _RECORD_INPUT_OBSERVER.get()) is not None and type(x) is mx.array and x.ndim:
+            observer((self,), x)
         if _scoped_singletons(self, x):
             return mx.concatenate([snapshot.project(x[i:i + 1]) for i in range(x.shape[0])], axis=0)
-        if x.ndim >= 2 and x.shape[-1] == snapshot.shape[1]:
+        if snapshot.simd and x.ndim >= 2 and x.shape[-2] >= inference._DENSE_QMM_MIN_ROWS and snapshot.accepts(x.shape[-1], x.dtype):
+            with read_repacked(self) as owner:
+                if owner is not None and (out := inference._dense_prefill_in_scope(owner, x)) is not None:
+                    return out if snapshot.bias is None else out + snapshot.bias
+        if not snapshot.simd and x.ndim >= 2 and x.shape[-1] == snapshot.shape[1]:
             rows = x.size // x.shape[-1]
             if (vars(self).get("_unsloth_repacked_nax_call") and x.size >= self._unsloth_nax_qmm_floor
                     or rows > matmul.LANE_QMM_MAX_ROWS and not inference._lane_chunked(x)):
@@ -4937,7 +4997,8 @@ def _plan_batched_member(projection, owners, session, *, grouped, verifier):
     operand = _stock_operand(projection)
     if operand is None or projection.training or projection.trainable_parameters():
         return None
-    source, n, groups, dtype, is_tile = operand
+    source, n, groups, dtype, layout = operand
+    is_tile = layout == "tile"
     gs, bits = projection.group_size, projection.bits
     k = groups * gs
     if (any(owners[id(value)] != 1 for value in source)
@@ -5165,6 +5226,10 @@ def repack_target(model):
         inference.invalidate_inference_scopes(model)
         inference._release_kept_moe_plans(model)   # their references would fail every projection's ownership check
         _, verifier, languages, covered = inference._lane_coverage(model, None)
+        simd = not nax.nax_available()
+        # Records match decode only up to 4 rows; batch-invariant forwards need stock fields.
+        if simd and (inference._LANE_LOW_ROWS > 4 or any(callable(getattr(lm, "_batch_invariant_decode", None)) for lm in languages)):
+            return
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
         # Calibration runs the lane kernels in this process; verify wrappers install lazily on the first _install_one (a rolled-back group leaves them installed).
         if (not covered or bindings is None or not nax.kernel_probe_passed(
@@ -5181,7 +5246,7 @@ def repack_target(model):
                 seen = set()
                 for language in languages:
                     head = getattr(language, "lm_head", None)
-                    for calls in _publication_groups(language, verifier, eligible):
+                    for calls in (() if simd else _publication_groups(language, verifier, eligible)):
                         projections = {id(p): p for call in calls for p in call if id(p) in eligible}
                         if not seen.intersection(projections):
                             group = tuple(projections.values())
@@ -5204,7 +5269,7 @@ def repack_target(model):
                         if key in eligible and key not in seen:
                             seen.add(key)
                             is_head = projection is head
-                            planned = (None if is_head else
+                            planned = (None if simd or is_head else
                                        _plan_batched_member(projection, owners, session, grouped = False, verifier = verifier))
                             if planned is not None:
                                 batch.enqueue((planned,), grouped = False, session = session)
@@ -5213,6 +5278,11 @@ def repack_target(model):
                                 batch.flush()
                                 _repack_one(projection, owners, head = is_head, verifier = verifier)
                 batch.flush()
+        except BaseException:
+            if not nax.nax_available():
+                restore_model(model)
+                state.pop("_unsloth_repack_done", None)
+            raise
         finally:
             served_widths.reset(served)
             # mlx-vlm's one-row decode and zoo's fused decode linears cache their projections' stock arrays concatenated on the first.
@@ -5233,24 +5303,27 @@ def _served_widths(model):
     return tuple(range(below + 1, tile + 1)) if tile in VERIFY_BANDS else ()
 
 
-def _stock_operand(projection):
+def _target_layout(p, source, simd):
+    shape = _stock_shape(p, source)
+    if shape is None:
+        return None
+    dtype, (n, groups) = source[1].dtype, source[1].shape
+    if simd:
+        return _SIMD_PROFILE if matmul.simd_record_supported(n, groups, p.group_size, p.bits, dtype) else None
+    if matmul.lane_packable(*shape, p.group_size, p.bits, p.mode, dtype):
+        return "tile"
+    if dtype == mx.bfloat16 and "bias" not in p and record_supported(n, groups, p.bits, p.group_size):
+        return "record"
+
+
+def _stock_operand(projection, *, simd=False):
     if (not _stock_linear(projection) or projection.group_size not in matmul._LANE_GROUP_SIZES
             or projection.mode != "affine" or "__call__" in projection):
         return
     source = tuple(dict.get(projection, name) for name in _FIELDS)
-    if not all(isinstance(value, mx.array) and value.ndim == 2 for value in source):
-        return
-    w, scales, biases = source
-    n, groups = scales.shape
-    bits, dtype, gs = projection.bits, scales.dtype, projection.group_size
-    tile = _stock_pack_layout(projection, source, False) is not None
-    supported = tile or (dtype == mx.bfloat16 and "bias" not in projection and record_supported(n, groups, bits, gs))
-    scope_key = "_unsloth_nax_qmm_rows" if type(projection) is not nn.QuantizedLinear else None
-    keys = [key for key in projection if key not in (ONE_ROW_CACHE, scope_key)]
-    if (supported and keys in (list(_FIELDS), [*_FIELDS, "bias"])
-            and ("bias" not in projection or isinstance(projection["bias"], mx.array)) and w.dtype == mx.uint32 and biases.dtype == dtype
-            and w.shape == (n, gs * bits * groups // 32) and biases.shape == scales.shape):
-        return source, n, groups, dtype, tile
+    layout = _target_layout(projection, source, simd)
+    if layout:
+        return source, *source[1].shape, source[1].dtype, layout
 
 
 def _repack_one(projection, owners, *, head, grouped=False, verifier=None):
@@ -5259,14 +5332,23 @@ def _repack_one(projection, owners, *, head, grouped=False, verifier=None):
 
 
 def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
-    operand = _stock_operand(projection)
+    simd = not nax.nax_available()
+    operand = _stock_operand(projection, simd=simd)
     if operand is None or projection.training or projection.trainable_parameters():
         return None
-    source, n, groups, dtype, tile = operand
+    source, n, groups, dtype, layout = operand
+    tile = layout == "tile"
     if (any(owners[id(value)] != 1 for value in source)
             or not _exclusive(source) or inference.ane.prepared_source(projection)
-            or not grouped and not _worth_alone(projection.bits, n, groups * projection.group_size, head, tile)):
+            or not grouped and not simd and not _worth_alone(projection.bits, n, groups * projection.group_size, head, tile)):
         return None
+    if layout == _SIMD_PROFILE:
+        if head:
+            return None
+        tile = matmul.simd_record_pack(source, projection.bits, projection.group_size)
+        record = RepackedRecordLinear(tile, dtype, projection.get("bias"), bits=projection.bits, group_size=projection.group_size)
+        vars(record)["_repack_profile"] = _SIMD_PROFILE
+        return source, record
     if tile:
         record = _prepare_tile(projection, source, n, groups, dtype, head, verifier=verifier)
     else:

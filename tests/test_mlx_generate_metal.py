@@ -929,6 +929,31 @@ def test_int8_prefill_can_roll_back_every_kv_cache_mlx_vlm_builds():
         assert mx.array_equal(keys, rows(1, 10)).item() and mx.array_equal(values, keys).item(), name
 
 
+@real_mlx_only
+def test_int8_prefill_replays_with_evicted_rotating_rows(monkeypatch):
+    from mlx_vlm.models.cache import RotatingKVCache
+
+    from unsloth_zoo.mlx import generate, inference
+
+    ring = RotatingKVCache(max_size=4)
+    rows = mx.arange(4, dtype=mx.float32)[None, None, :, None]
+    ring.update_and_fetch(rows, -rows)
+    seen = []
+    checks = ContextVar("checks", default=True)
+    monkeypatch.setattr(inference, "_INT8_PREFILL_CHECKS", checks)
+
+    def forward(*, cache):
+        entry, = cache
+        seen.append((entry.offset, entry._idx, entry.keys.tolist(), entry.values.tolist()))
+        entry.update_and_fetch(rows + 4, rows - 8)
+        if checks.get() is not False:
+            return inference._checked_int8_result((1, (mx.array([True, False]),)))
+        return 2
+
+    assert generate._prefill_chunk(forward, cache=[ring]) == 2
+    assert seen == [(4, 4, rows.tolist(), (-rows).tolist())] * 2 and ring.offset == 8
+
+
 @metal_only
 def test_vlm_stream_rows_resume_from_their_own_quantized_cache_bitwise(monkeypatch):
     from mlx_vlm import load
@@ -2137,6 +2162,7 @@ def test_fast_lane_reader_is_scoped_to_speculative_verify():
         raise RuntimeError("verify stopped")
 
     engine = types.SimpleNamespace(lm = types.SimpleNamespace(training = False), _verify_block = verify_block)
+    engine._verifying = speculative.SpeculativeEngine._verifying.__get__(engine)
     for scopes, shape, expected in ((0, (1, 16), False), (1, (1, 8), False), (1, (3, 3), True), (1, (1, 16), True)):
         engine.lm._unsloth_lane_verify_scopes = scopes
         with pytest.raises(RuntimeError, match = "verify stopped"):

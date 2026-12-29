@@ -481,6 +481,135 @@ def test_vlm_prompt_completion_conversational_uses_cuda_prompt_split():
     assert batch["labels"].tolist() == [[-100, -100, 103]]
 
 
+class _RewritingTemplateProcessor:
+    tokenizer = _FakeTokenizer()
+    image_processor = object()
+    chat_template = "{{ messages }}"
+
+    def __init__(self):
+        self.images_seen = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None):
+        last = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        text = tools[0]["name"] if tools else ""
+        for index, message in enumerate(messages):
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join("<image>" if part["type"] == "image" else part["text"] for part in content)
+            think, _, answer = content.rpartition("</think>")
+            shown = message["role"] == "assistant" and index > last
+            text += f"<|{message['role']}|>" + (f"<think>{think}</think>" if shown else "") + answer + "<|end|>"
+        return text + "<|assistant|><think></think>" if add_generation_prompt else text
+
+    def __call__(self, text, images=None, **_kwargs):
+        self.images_seen.append((text, images))
+        width = max(map(len, text))
+        return {
+            "input_ids": np.array([[ord(c) for c in t] + [0] * (width - len(t)) for t in text], dtype=np.int32),
+            "attention_mask": np.array([[1] * len(t) + [0] * (width - len(t)) for t in text], dtype=np.int32),
+        }
+
+
+@pytest.mark.parametrize("tools", [None, [{"name": "weather"}]])
+def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites(tools):
+    processor = _RewritingTemplateProcessor()
+    image = Image.new("RGB", (8, 8))
+    batch = _finalized_collate([{
+        "tools": tools,
+        "prompt": [
+            {"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris today?"}]},
+            {"role": "assistant", "content": "I should look it up.</think>lookup(city = 'Paris')"},
+            {"role": "tool", "content": [{"type": "image", "image": image}, {"type": "text", "text": "It is 42 degrees."}]},
+        ],
+        "completion": [
+            {"role": "assistant", "content": "It is hot."},
+            {"role": "user", "content": "And in Rome?"},
+            {"role": "assistant", "content": "I do not know."},
+        ],
+    }], processor, 1024, 16)
+
+    full, trained = ("".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels"))
+    assert full.startswith("weather") == bool(tools)
+    assert "I should look it up." not in full and "lookup(city = 'Paris')" in full
+    assert trained == "It is hot.<|end|><|user|>And in Rome?<|end|><|assistant|><think></think>I do not know.<|end|>"
+    (prompts, images), (completions, _) = processor.images_seen
+    assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
+
+
+class _TemplateOptionsProcessor(_RewritingTemplateProcessor):
+    openings = set()
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None, mode="", enable_thinking=True):
+        assert tokenize is False
+        if not enable_thinking:
+            mode = "-"
+        if tools is not None and not all(isinstance(tool, dict) for tool in tools):
+            raise ValueError("Tools should either be a JSON schema, or a callable function")
+        text = "" if tools is None else "T" + "".join(tool["name"] for tool in tools) + ";"
+        for message in messages:
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content)
+            text += message["role"][0].upper() + mode + content + ";"
+        if "Q" in text:
+            self.openings.add(text.partition("Q")[0])
+        return text + "A" + mode if add_generation_prompt else text
+
+
+def _vlm_row_texts(row, **kwargs):
+    batch = _finalized_collate([row], _TemplateOptionsProcessor(), 256, 16, **kwargs)
+    return tuple(
+        "".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels")
+    )
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ({"tools": [{"name": "look"}, {"name": "up"}], "chat_template_kwargs": {"mode": "+"}}, "Tlookup;U+Q;A+R;"),
+    ({"tools": '[{"name": "look"}]'}, "Tlook;UQ;AR;"),
+    ({"tools": []}, "UQ;AR;"),
+    ({"tools": ""}, "UQ;AR;"),
+    ({"tools": None, "chat_template_kwargs": None}, "UQ;AR;"),
+    # As CUDA's collator: row kwargs beat the tools column, and the collator's own flags beat kwargs.
+    ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": [{"name": "y"}]}}, "Ty;UQ;AR;"),
+    ({"chat_template_kwargs": {"tokenize": True, "add_generation_prompt": True, "continue_final_message": True}}, "UQ;AR;"),
+    ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": None, "enable_thinking": None}}, "Tx;UQ;AR;"),
+    ({"chat_template_kwargs": {"enable_thinking": False}}, "U-Q;A-R;"),
+])
+@pytest.mark.parametrize("columns", ["messages", "text", "prompt_completion"])
+def test_vlm_rows_render_with_their_tools_and_chat_template_kwargs(columns, options, expected):
+    from unsloth_zoo.mlx.utils import render_mlx_chat_example
+
+    turns = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "R"}]
+    row = {"prompt": turns[:1], "completion": turns[1:]} if columns == "prompt_completion" else {columns: turns}
+
+    _TemplateOptionsProcessor.openings.clear()
+    text, trained = _vlm_row_texts({**row, **options})
+
+    assert _TemplateOptionsProcessor.openings == {expected.partition("Q")[0]}
+    assert text == expected == render_mlx_chat_example(_TemplateOptionsProcessor(), {**row, **options}, is_vlm=True)
+    assert trained == ("R;" if columns == "prompt_completion" else expected)
+
+
+@pytest.mark.parametrize("raw_prompt", [True, False])
+def test_vlm_mixed_chat_and_text_keep_row_options(raw_prompt):
+    from unsloth_zoo.mlx.utils import render_mlx_chat_example
+
+    row = {
+        "prompt": "Q" if raw_prompt else [{"role": "user", "content": "Q"}],
+        "completion": [{"role": "assistant", "content": "R"}] if raw_prompt else "R",
+        "tools": [{"name": "lookup"}], "chat_template_kwargs": {"mode": "+"},
+    }
+    text = render_mlx_chat_example(_TemplateOptionsProcessor(), row, is_vlm=True)
+    answer = "R;" if raw_prompt else "R"
+    assert text == "Tlookup;U+Q;A+" + answer
+    assert _vlm_row_texts(row) == (text, answer)
+
+
+@pytest.mark.parametrize(("row", "trained"), [({"prompt": "Q", "completion": "R"}, "R"), ({"messages": "QR"}, "QR")])
+def test_vlm_rendered_rows_need_no_readable_tools(row, trained):
+    assert _vlm_row_texts({**row, "tools": "N/A"}) == ("QR", trained)
+
+
 def test_vlm_prompt_completion_prefers_embedded_images_like_cuda():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
@@ -5263,6 +5392,10 @@ def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row)
             seen["audio"] = audio or seen.get("audio")
             return super().__call__(text, audio, max_length, **kwargs)
 
+        def apply_chat_template(self, messages, tools=None, **kwargs):
+            seen["tools"] = tools
+            return super().apply_chat_template(messages, **kwargs)
+
     processor = _Capped()
     _qualify(monkeypatch, processor=processor)
     wave = np.arange(32, dtype=np.float32)
@@ -5271,9 +5404,12 @@ def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row)
         item = {"prompt": item["messages"][:1], "completion": item["messages"][1:]}
     if row == "bare_list":
         item = item["messages"]
+    else:
+        item["tools"] = [{"name": "look"}]
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         batch = _finalized_collate([item], processor, 64, None)
+    assert seen["tools"] == (None if row == "bare_list" else item["tools"])
     batch = batch[0] if isinstance(batch, tuple) else batch
     assert [np.asarray(piece).tolist() for piece in seen["audio"]] == [
         wave[:16].tolist(), wave[16:].tolist()]
