@@ -412,7 +412,7 @@
    "5.15.0..5.27.1"
   ],
   "GraniteSpeechForConditionalGeneration": [
-   "5.10.0..5.27.1"
+   "4.55.0..5.27.1"
   ],
   "GraniteSpeechPlusForConditionalGeneration": [
    "5.10.0..5.27.1"
@@ -535,6 +535,9 @@
    "5.0.0rc3..5.27.1"
   ],
   "Llama4ForCausalLM": [
+   "4.55.0..5.27.1"
+  ],
+  "Llama4ForConditionalGeneration": [
    "4.55.0..5.27.1"
   ],
   "LlamaForCausalLM": [
@@ -692,6 +695,9 @@
   ],
   "NemotronHForCausalLM": [
    "5.3.0..5.27.1"
+  ],
+  "NemotronH_Omni_Reasoning_V3": [
+   "5.18.0..5.27.1"
   ],
   "OPTForCausalLM": [
    "4.55.0..5.27.1"
@@ -1028,9 +1034,6 @@
   "GraniteSpeech5ForCTC": [
    "5.21.0..5.27.1"
   ],
-  "GraniteSpeechForConditionalGeneration": [
-   "4.55.0..5.9.0"
-  ],
   "GraniteSpeechPlusForConditionalGeneration": [
    "5.8.0..5.9.0"
   ],
@@ -1057,9 +1060,6 @@
   ],
   "LasrForCTC": [
    "5.21.0..5.27.1"
-  ],
-  "Llama4ForConditionalGeneration": [
-   "4.55.0..5.27.1"
   ],
   "MegaForCausalLM": [
    "4.55.0..4.57.6"
@@ -1093,9 +1093,6 @@
   ],
   "NemotronAsrStreamingForRNNT": [
    "5.13.0..5.27.1"
-  ],
-  "NemotronH_Omni_Reasoning_V3": [
-   "5.18.0..5.27.1"
   ],
   "NllbMoeForConditionalGeneration": [
    "4.55.0..5.27.1"

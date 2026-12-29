@@ -28,8 +28,9 @@ def _as_dict(quant):
 
 
 def _is_modelopt(quant):
-    """"modelopt_mixed" is how some MIXED_PRECISION exports spell it (Nemotron-3.5-Super-VL)."""
-    return str(quant.get("quant_method", "")).lower() in ("modelopt", "modelopt_mixed")
+    """"modelopt_mixed" is how some MIXED_PRECISION exports spell it (Nemotron-3.5-Super-VL); ModelOpt up to 0.33 wrote none."""
+    method = quant.get("quant_method")
+    return str(method).lower() in ("modelopt", "modelopt_mixed") if method else isinstance(quant.get("quant_algo"), str)
 
 
 def _algo(quant):
@@ -218,7 +219,9 @@ class _DecodedFile:
 
 def _install():
     from transformers import modeling_utils
+    from transformers.quantizers.auto import AutoHfQuantizer
 
+    supports_quant_method = AutoHfQuantizer.supports_quant_method
     original, checkpoints = modeling_utils.safe_open, {}
     original_shards = modeling_utils.get_checkpoint_shard_files
 
@@ -248,10 +251,18 @@ def _install():
             ]
         return files, metadata
 
+    def skip_unnamed_modelopt(quant):
+        # transformers raises on a config without quant_method, but skips one that names ModelOpt.
+        if isinstance(quant, dict) and not quant.get("quant_method") and _is_modelopt(quant):
+            return False
+        return supports_quant_method(quant)
+
     def restore():
+        AutoHfQuantizer.supports_quant_method = staticmethod(supports_quant_method)
         modeling_utils.safe_open = original
         modeling_utils.get_checkpoint_shard_files = original_shards
 
+    AutoHfQuantizer.supports_quant_method = staticmethod(skip_unnamed_modelopt)
     modeling_utils.safe_open = safe_open
     modeling_utils.get_checkpoint_shard_files = get_checkpoint_shard_files
     return restore
