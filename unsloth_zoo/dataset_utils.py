@@ -3602,19 +3602,97 @@ def trl_collator_ignores_labels(collator = None):
     return collator is None or isinstance(collator, _TRLCollator)
 pass
 
-def _chat_template_batches_like_rows(processing_class):
-    # Processors and other backends (mistral-common) may not batch like one call per row.
+def _chat_template_batches_like_rows(processing_class, tokenizer):
+    # Other backends (mistral-common) may not batch like one call per row.
     try:
-        from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast
+        from transformers import PreTrainedTokenizer, PreTrainedTokenizerFast, ProcessorMixin
     except Exception:
         return False
-    return isinstance(processing_class, (PreTrainedTokenizer, PreTrainedTokenizerFast))
+    return isinstance(tokenizer, (PreTrainedTokenizer, PreTrainedTokenizerFast)) and (
+        tokenizer is processing_class or isinstance(processing_class, ProcessorMixin))
 pass
 
 
 def _is_conversation(messages):
     # apply_chat_template reads a list whose first item is a list as a batch.
     return isinstance(messages, list) and len(messages) != 0 and all(isinstance(m, dict) for m in messages)
+pass
+
+
+def _only_text(messages):
+    return all(
+        isinstance(part, dict) and part.get("type") == "text"
+        for m in messages if isinstance(m.get("content"), (list, tuple)) for part in m["content"]
+    )
+pass
+
+
+# Settings of one row that would change its neighbours in a batch, or the call itself.
+_SINGLE_CHAT_KWARGS = {
+    "tools", "tokenize", "padding", "pad_to_multiple_of", "truncation", "max_length", "return_tensors", "return_dict", "documents",
+    "return_assistant_tokens_mask", "sanitize_control_tokens", "tokenizer_kwargs", "processor_kwargs",
+}
+
+
+def _group_chats(rows, *chats):
+    """(tools, chat_template_kwargs, row numbers) of the rows that can share a template call."""
+    groups = {}
+    for i, row in enumerate(rows):
+        own = row.get("chat_template_kwargs") or {}
+        if _SINGLE_CHAT_KWARGS.isdisjoint(own) and all(_is_conversation(chat[i]) for chat in chats):
+            groups.setdefault(repr((row.get("tools"), own)), []).append(i)
+    # Llama renders tool instructions even for an empty list.
+    return [(_row_tools(rows[at[0]]) or None, rows[at[0]].get("chat_template_kwargs") or {}, at) for at in groups.values()]
+pass
+
+
+def _tokenize_chats(processing_class, chats, groups, shared_kwargs, assistant_masks, **kwargs):
+    """Ids and assistant masks of the grouped chats, as one apply_chat_template call per chat gives them."""
+    import inspect
+    tokenizer = getattr(processing_class, "tokenizer", processing_class)
+    is_processor = tokenizer is not processing_class
+    no_padding = {}
+    if is_processor:
+        takes = inspect.signature(processing_class.apply_chat_template).parameters
+        no_padding = {"processor_kwargs": {"padding": False}} if "processor_kwargs" in takes else {"padding": False}
+    direct = assistant_masks or getattr(tokenizer, "sanitize_control_tokens", False) or not is_processor and len(groups) == 1
+    ids, masks, texts = {}, {}, {}
+
+    def keep(at, out):
+        rows = out["input_ids"]
+        row_masks = out["assistant_masks"] if assistant_masks else [None] * len(at)
+        _check_batch_lengths(at, rows, row_masks)
+        if is_processor and any(0 in mask for mask in out.get("attention_mask", ())):
+            raise ValueError("Unsloth: the processor padded the rows")
+        ids.update(zip(at, map(list, rows)))
+        masks.update(zip(at, row_masks))
+
+    for tools, own, at in groups:
+        group = [chats[i] for i in at]
+        settings = {"tools": tools, **own, **shared_kwargs}
+        # A processor also reads its own arguments from the settings of a row.
+        if direct or is_processor and own:
+            keep(at, processing_class.apply_chat_template(
+                group, tokenize = True, return_dict = True, return_assistant_tokens_mask = assistant_masks,
+                **no_padding, **settings, **kwargs))
+            # Its first text decides for all whether a BOS is added.
+            bos = getattr(tokenizer, "bos_token_id", None)
+            if is_processor and bos is not None and len({tuple(x == bos for x in ids[i][:2]) for i in at}) > 1:
+                raise ValueError("Unsloth: only some of the chats start with BOS")
+        else:
+            rendered = processing_class.apply_chat_template(group, tokenize = False, **settings, **kwargs)
+            _check_batch_lengths(at, rendered)
+            texts.update(zip(at, rendered))
+    # One call for all groups, as every row can have its own tools. apply_chat_template adds special tokens only
+    # for a processor, to a text without BOS.
+    bos_token = getattr(tokenizer, "bos_token", None)
+    for bare in (False, True):
+        at = [i for i in texts if (is_processor and not _starts_with_bos(texts[i], bos_token)) is bare]
+        if at:
+            special = {} if bare else {"add_special_tokens": False}
+            keep(at, processing_class(text = [texts[i] for i in at], padding = False, **special))
+    at = sorted(ids)
+    return at, [ids[i] for i in at], [masks[i] for i in at]
 pass
 
 
@@ -3816,14 +3894,29 @@ def _check_batch_lengths(batch_rows, *columns):
 pass
 
 
-def _batched_rows(tokenize_row, tokenize_rows):
+_CHECKED_ROWS = 8
+
+
+def _batched_rows(tokenize_row, tokenize_rows, check = False):
+    """check: also build some rows of the first batch one by one. After a difference or an error all rows are."""
+    together = True
+
     def tokenize_batch(batch):
+        nonlocal together, check
         columns = list(batch.keys())
         n = len(batch[columns[0]]) if columns else 0
         rows = [{column: batch[column][i] for column in columns} for i in range(n)]
-        try:
-            results = tokenize_rows(rows)
-        except Exception:
+        if together:
+            try:
+                results = tokenize_rows(rows)
+                if check:
+                    for i in range(0, n, -(-n // _CHECKED_ROWS) or 1):
+                        if tokenize_row(rows[i]) != results[i]:
+                            raise ValueError("Unsloth: a batch gives other tokens than its rows")
+                    check = False
+            except Exception:
+                together = False
+        if not together:
             results = [tokenize_row(row) for row in rows]
         if not results:
             return {}
@@ -4366,11 +4459,12 @@ def sft_prepare_dataset(
             if assistant_only_loss:
                 used_column_names.append("assistant_masks")
             from unsloth_zoo.dataset_utils import (
-                _chat_template_batches_like_rows, _is_conversation, _batched_rows, _check_batch_lengths,
-                _prompt_completion_boundary,
+                _chat_template_batches_like_rows, _group_chats, _only_text, _tokenize_chats, _batched_rows,
+                _check_batch_lengths, _prompt_completion_boundary,
             )
             _batch_map = _batched_columns(dataset)
-            _batch_chat_template = not is_vlm and _chat_template_batches_like_rows(processing_class)
+            _batch_chat_template = _chat_template_batches_like_rows(processing_class, tokenizer)
+            _check_rows = is_vlm or not column_names.isdisjoint(("tools", "chat_template_kwargs"))
             _shared_template_kwargs = {}
             if training_chat_template is not None:
                 _shared_template_kwargs["chat_template"] = training_chat_template
@@ -4397,6 +4491,12 @@ def sft_prepare_dataset(
             # A label can differ from its input only in a "labels" column, which masks still apply to.
             if not (assistant_only_loss or do_prompt_completion) or trl_collator_ignores_labels(): stops.harmony = None
             _stop_masks = "assistant_masks" if trl_collator_applies_masks() else None
+
+            def _shared_calls(rows, *chats):
+                if not _batch_chat_template: return []
+                # A processor loads pictures and clips: such a row stays alone.
+                if is_vlm: chats = [[c if _only_text(c) else None for c in column] for column in chats]
+                return _group_chats(rows, *chats)
 
             def _end_answer(messages, input_ids, masks, own = None):
                 end = stops.end(messages, own)
@@ -4482,38 +4582,27 @@ def sft_prepare_dataset(
                 return _pc_result(prompt_ids, pc_ids, pc_masks, labels)
 
             def _tokenize_pc_rows(rows):
-                batch_rows, batch_prompts, batch_pcs = [], [], []
+                groups = []
+                batch_rows = list(range(len(rows)))
                 if _is_conv:
-                    if _batch_chat_template:
-                        for i, row in enumerate(rows):
-                            if row.get("tools") is None and not row.get("chat_template_kwargs"):
-                                prompt = _clean_messages(row["prompt"])
-                                pc = prompt + _clean_messages(row["completion"])
-                                if _is_conversation(prompt) and _is_conversation(pc):
-                                    batch_rows.append(i)
-                                    batch_prompts.append(prompt)
-                                    batch_pcs.append(pc)
-                else:
-                    batch_rows = list(range(len(rows)))
+                    prompts = [_clean_messages(row["prompt"]) for row in rows]
+                    pcs = [prompt + _clean_messages(row["completion"]) for prompt, row in zip(prompts, rows)]
+                    groups = _shared_calls(rows, prompts, pcs)
+                    if not groups: batch_rows = []
                 results = [None] * len(rows)
                 if batch_rows:
                     if _is_conv:
-                        prompt_ids = processing_class.apply_chat_template(
-                            batch_prompts, tokenize=True,
-                            add_generation_prompt=True, return_dict=False, tools=None,
-                            **_shared_template_kwargs,
+                        batch_rows, prompt_ids, _ = _tokenize_chats(
+                            processing_class, prompts, groups, _shared_template_kwargs, False, add_generation_prompt=True,
                         )
-                        pc_processed = processing_class.apply_chat_template(
-                            batch_pcs,
-                            return_dict=True, tokenize=True,
-                            return_assistant_tokens_mask=assistant_only_loss and not marker_masks, tools=None,
-                            **_shared_template_kwargs,
+                        _, pc_ids, pc_masks = _tokenize_chats(
+                            processing_class, pcs, groups, _shared_template_kwargs, assistant_only_loss and not marker_masks,
                         )
-                        pc_ids = pc_processed["input_ids"]
-                        pc_masks = pc_processed["assistant_masks"] if assistant_only_loss and not marker_masks \
-                            else [None] * len(batch_rows)
                         if stops.answer is not None:
-                            pc_ids, pc_masks = zip(*map(_end_answer, batch_pcs, pc_ids, pc_masks))
+                            pc_ids, pc_masks = zip(*(
+                                _end_answer(pcs[i], *answer, rows[i].get("chat_template_kwargs"))
+                                for i, *answer in zip(batch_rows, pc_ids, pc_masks)
+                            ))
                     else:
                         prompt_ids = _tokenize_one_bos(
                             tokenizer, [rows[i]["prompt"] for i in batch_rows], bos_token, add_special_tokens,
@@ -4541,7 +4630,7 @@ def sft_prepare_dataset(
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
                 with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
-                        _batched_rows(_tokenize_pc, _tokenize_pc_rows) if _batch_map else _tokenize_pc,
+                        _batched_rows(_tokenize_pc, _tokenize_pc_rows, _check_rows) if _batch_map else _tokenize_pc,
                         batched=_batch_map,
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
@@ -4601,28 +4690,18 @@ def sft_prepare_dataset(
                 return _messages_result(input_ids, masks, labels)
 
             def _tokenize_messages_rows(rows):
-                batch_rows, batch_messages = [], []
-                if _batch_chat_template:
-                    for i, row in enumerate(rows):
-                        if row.get("tools") is None and not row.get("chat_template_kwargs"):
-                            messages = _clean_messages(row["messages"])
-                            if _is_conversation(messages):
-                                batch_rows.append(i)
-                                batch_messages.append(messages)
+                chats = [_clean_messages(row["messages"]) for row in rows]
+                groups = _shared_calls(rows, chats)
                 results = [None] * len(rows)
-                if batch_rows:
-                    processed = processing_class.apply_chat_template(
-                        batch_messages, tools = None,
-                        tokenize = True, return_dict = True,
-                        return_assistant_tokens_mask = assistant_only_loss and not marker_masks,
-                        **_shared_template_kwargs,
+                if groups:
+                    batch_rows, input_ids, masks = _tokenize_chats(
+                        processing_class, chats, groups, _shared_template_kwargs, assistant_only_loss and not marker_masks,
                     )
-                    input_ids = [list(x) for x in processed["input_ids"]]
-                    masks = processed["assistant_masks"] if assistant_only_loss and not marker_masks \
-                        else [None] * len(batch_rows)
-                    _check_batch_lengths(batch_rows, input_ids, masks)
                     if stops.answer is not None:
-                        input_ids, masks = zip(*map(_end_answer, batch_messages, input_ids, masks))
+                        input_ids, masks = zip(*(
+                            _end_answer(chats[i], *answer, rows[i].get("chat_template_kwargs"))
+                            for i, *answer in zip(batch_rows, input_ids, masks)
+                        ))
                         input_ids = list(input_ids)
                     labels = [None] * len(batch_rows)
                     if assistant_only_loss and marker_masks:
@@ -4640,7 +4719,7 @@ def sft_prepare_dataset(
                 _w.filterwarnings("ignore", message = ".*couldn't be hashed properly.*")
                 with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(
-                        _batched_rows(_tokenize_messages, _tokenize_messages_rows) if _batch_map else _tokenize_messages,
+                        _batched_rows(_tokenize_messages, _tokenize_messages_rows, _check_rows) if _batch_map else _tokenize_messages,
                         batched=_batch_map,
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
