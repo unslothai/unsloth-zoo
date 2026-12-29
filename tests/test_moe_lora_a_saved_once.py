@@ -7,6 +7,7 @@ import types
 
 import pytest
 import torch
+from torch.utils.checkpoint import checkpoint
 
 os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 
@@ -41,6 +42,13 @@ def kernels(monkeypatch):
     monkeypatch.setattr(mu, "_grouped_mm_triton_wgrad_impl", _wgrad)
 
 
+def _delta(wrapper, x, a, b):
+    lora = mu.extract_moe_lora_weights_for_grouped_mm(
+        wrapper, a, b, 0.5, E, input_dim = a.shape[1], output_dim = b.shape[0],
+    )
+    return mu._separated_lora_delta(x, lora[:3], torch.tensor(ENDS, dtype = torch.int32))
+
+
 def _train(wrapper, K, r, dtype):
     """The delta, its gradients, and whether the saved first factor is LoRA A's own memory."""
     g = torch.Generator().manual_seed(1)
@@ -57,10 +65,7 @@ def _train(wrapper, K, r, dtype):
         return t
 
     with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
-        first, second, scaling, _ = mu.extract_moe_lora_weights_for_grouped_mm(
-            wrapper, a, b, 0.5, E, input_dim = K, output_dim = N,
-        )
-        out = mu._separated_lora_delta(x, (first, second, scaling), torch.tensor(ENDS, dtype = torch.int32))
+        out = _delta(wrapper, x, a, b)
     return [out.detach(), *torch.autograd.grad(out, [x, a, b], grad)], own
 
 
@@ -96,3 +101,47 @@ def test_a_kernel_that_does_not_run_gets_the_usual_copy(monkeypatch):
     monkeypatch.setattr(mu, "_grouped_mm_with_backward_fix", lambda x, w, o: seen.append(w.is_contiguous()) or _mm(x, w, o))
     _train(_wrapper("gguf"), 256, 16, torch.bfloat16)
     assert seen and all(seen)
+
+
+def test_changing_lora_a_before_the_backward_raises(kernels):
+    x, a, b = (torch.ones(shape, dtype = torch.bfloat16, requires_grad = True) for shape in ((M, 256), (E * 16, 256), (N, 16 * E)))
+    out = _delta(_wrapper("gguf"), x, a, b)
+    with torch.no_grad():
+        a.add_(1)
+    with pytest.raises(RuntimeError, match = "modified by an inplace operation"):
+        out.sum().backward()
+
+
+@pytest.mark.parametrize("checkpointed", [False, True])
+def test_every_layer_of_a_chain_reads_the_view(monkeypatch, kernels, checkpointed):
+    layers, strided = 4, []
+
+    def mm(x, w, offsets):
+        if torch._C._current_graph_task_id() == -1:
+            strided.append(not w.is_contiguous())
+        return _mm(x, w, offsets)
+
+    monkeypatch.setattr(mu, "_grouped_mm_triton_impl", mm)
+    g = torch.Generator().manual_seed(2)
+    widths = [(256, N), (N, 256)] * (layers // 2)
+    start = [
+        [torch.randn(E * 16, K, generator = g).bfloat16(), torch.randn(out, 16 * E, generator = g).bfloat16()] for K, out in widths
+    ]
+    rows = torch.randn(M, 256, generator = g).bfloat16()
+
+    def run(kind):
+        loras = [[t.clone().requires_grad_() for t in pair] for pair in start]
+        x = h = rows.clone().requires_grad_()
+        for a, b in loras:
+            args = (_wrapper(kind), h, a, b)
+            h = (checkpoint(_delta, *args, use_reentrant = False) if checkpointed else _delta(*args)) / 64
+        h.sum().backward()
+        return [x.grad, *(t.grad for pair in loras for t in pair)]
+
+    got = run("gguf")
+    assert strided == [True, False] * layers
+    strided.clear()
+    want = run(None)
+    assert not any(strided)
+    for one, other in zip(got, want):
+        assert torch.isfinite(one).all() and torch.allclose(one, other, rtol = 0.05, atol = 0.05 * other.abs().max().item())
