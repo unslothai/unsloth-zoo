@@ -45,6 +45,8 @@ from .attention import install_fused_attention, install_quantized_attention
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 from .repack import holds_layouts, restore_model
+from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
+patch_pillow_gray16()
 
 _vlm_model_types_cache = None
 _VLM_MODALITY_CONFIG_FIELDS = ("vision_config", "audio_config", "dflash_config")
@@ -5008,6 +5010,77 @@ def _ensure_mistral5_gradients(model_type) -> None:
     attention.round_fp8, gdp._unit_lower_inverse, language.reduce_experts = round_fp8, inverse, reduce_experts
 
 
+def _deepseek_v4_tiny_attention(language):
+    from mlx_vlm.models.deepseek_v4.config import ModelConfig
+
+    return language.SparseCompressedAttention(ModelConfig(
+        num_hidden_layers = 1, hidden_size = 8, num_attention_heads = 1, head_dim = 8, qk_rope_head_dim = 4, q_lora_rank = 8,
+        o_groups = 1, o_lora_rank = 8, index_n_heads = 1, index_head_dim = 8, compress_ratios = [4],
+    ), 0)
+
+
+def _wrap_deepseek_v4_caches(language, wrap):
+    def patch(attention):
+        if hasattr(attention, "_attend"):
+            stock = attention._attend
+
+            def _attend(self, x, q, kv, q_residual, mask, cache, offset):
+                return stock(self, x, q, kv, q_residual, mask, wrap(self, x, cache), offset)
+
+            attention._attend = _attend
+        else:  # mlx-vlm up to 0.7.0
+            stock_call = attention.__call__
+
+            def __call__(self, x, mask = None, cache = None, position_offset = None):
+                return stock_call(self, x, mask, wrap(self, x, cache), position_offset)
+
+            attention.__call__ = __call__
+
+    patch(language.CompressedAttention)
+    patch(language.SparseCompressedAttention)
+
+
+def _ensure_deepseek_v4_causal_pools(model_type) -> None:
+    """mlx-vlm masks V4's pools only through a cache, so uncached training leaked future tokens into the logits."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_causal_pools", False):
+        return
+    import mlx.core as mx
+
+    def reads_ahead():
+        attention, mask = _deepseek_v4_tiny_attention(language), mx.tri(4, dtype = mx.bool_)
+        row = mx.arange(1.0, 33).reshape(1, 4, 8)
+        other = mx.concatenate([row[:, :3], -row[:, 3:]], axis = 1)
+        return not mx.array_equal(attention(row, mask)[:, :3], attention(other, mask)[:, :3])
+
+    class RowPools:
+        def __init__(self, ratio):
+            self.ratio = ratio
+
+        def accumulate_windows(self, kv, gate, offset):
+            usable = kv.shape[1] // self.ratio * self.ratio
+            return kv[:, :usable], gate[:, :usable], offset
+
+        def update_and_fetch(self, pooled):
+            return pooled
+
+        def make_mask(self, length, offset = 0):
+            return mx.arange(length // self.ratio) < mx.arange(1, length + 1)[:, None] // self.ratio
+
+    def causal(attention, x, cache):
+        pools = RowPools(attention.compress_ratio)
+        return (None, pools, pools) if cache is None else cache
+
+    if reads_ahead():
+        _wrap_deepseek_v4_caches(language, causal)
+    language._unsloth_causal_pools = True
+
+
 def _ensure_xing4_0_sliced_hyper_connection_base(model_type) -> None:
     """Slice Xing4.0's hyper-connection base where the installed forward splits it."""
 
@@ -5228,6 +5301,85 @@ def _minicpmo_mlx_sanitize_adapter(original):
 
     patched._unsloth_minicpmo_mlx_weights = True
     return patched
+
+
+def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
+    """V4 blends each pool of 4 tokens with the 4 before; mlx-vlm's cache forgets those between calls, so for every pool of a reply."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.cache import CacheList, PoolingCache, RotatingKVCache
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_pool_overlap", False):
+        return
+    import mlx.core as mx
+    import numpy as np
+
+    def forgets():
+        compressor, cache = _deepseek_v4_tiny_attention(language).compressor, PoolingCache(4)
+        row = mx.arange(64.0).reshape(1, 8, 8) / 64
+        compressor(row[:, :4], cache, 0)
+        return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
+
+    class Overlap:
+        """Pools that only count. ``compressor`` reads the tokens of a finished pool, and the 4 before them, from ``tokens``."""
+
+        def __init__(self, compressor, pools, tokens, end):
+            self.compressor, self.pools, self.tokens, self.end, self.make_mask = compressor, pools, tokens, end, pools.make_mask
+
+        def accumulate_windows(self, kv, gate, offset):
+            pools, tokens, ratio = self.pools, self.tokens, self.pools.ratio
+            behind = kv.shape[1] + ratio + np.array(pools.remainder) - np.array(getattr(pools, "left_padding", 0))
+            made = getattr(pools, "_pool_lengths", [pools.offset])
+            # A slice of ``kv`` would have mlx compute it for every token.
+            nothing = mx.zeros((*kv.shape[:2], 0), dtype = kv.dtype)
+            ready, _, base = pools.accumulate_windows(nothing, nothing, offset)
+            if not ready.shape[1]:
+                return nothing, nothing, base
+            at = self.end - behind.reshape(-1, 1) + np.arange(ratio + ready.shape[1])
+            x = mx.take_along_axis(tokens, mx.array(at % tokens.shape[1])[..., None], axis = 1)
+            kv, gate = self.compressor.wkv(x), self.compressor.wgate(x)
+            if not all(made):
+                alone = mx.array(made)[:, None, None] == 0
+                gate = mx.where(alone & (mx.arange(gate.shape[1])[:, None] < ratio), -mx.inf, gate)
+            return kv, gate, base - ratio
+
+        def update_and_fetch(self, pooled):
+            return self.pools.update_and_fetch(pooled[:, 1:])
+
+    def overlapping(attention, x, cache):
+        if not isinstance(cache, CacheList) or len(cache.caches) != 4:
+            return cache
+        local, pools, index, before = cache.caches
+        if before.keys is None and not pools.empty():
+            return cache  # state from plain mlx-vlm, without the tokens
+        before.update_and_fetch(x[:, None], mx.zeros((x.shape[0], 1, x.shape[1], 0)))
+        tokens, end = before.keys[:, 0], before._idx
+        extra = before.keys.shape[2] - before.max_size - 1
+        if extra > 0 and x.shape[1] > 1 and getattr(before, "_lengths", None) is None:
+            # Else the whole prompt chunk stays until the next token. That token writes in place at ``max_size`` rows, also into a snapshot: keep one more.
+            before.keys, before.values = (mx.contiguous(held[:, :, extra:]) for held in (before.keys, before.values))
+            before._idx = before.max_size + 1
+            if hasattr(before, "left_padding"):
+                before.left_padding -= extra
+        return local, Overlap(attention.compressor, pools, tokens, end), Overlap(attention.indexer.compressor, index, tokens, end)
+
+    if forgets():
+        _wrap_deepseek_v4_caches(language, overlapping)
+        stock_make_cache = language.LanguageModel.make_cache
+
+        def make_cache(self):
+            caches = stock_make_cache(self)
+            for entry in caches:
+                pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
+                if [pool.ratio for pool in pools] == [4, 4]:
+                    entry.caches = (*entry.caches, RotatingKVCache(max_size = 8))
+            return caches
+
+        language.LanguageModel.make_cache = make_cache
+    language._unsloth_pool_overlap = True
 
 
 def _ensure_minicpmo_mlx_sanitize(model_type: str) -> None:
@@ -7354,10 +7506,74 @@ def _lifted_bitsandbytes_stub():
             sys.meta_path.insert(min(index, len(sys.meta_path)), finder)
 
 
-def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code):
+# Kept between loads, so transformers meets the same layer classes again.
+_OWN_BITSANDBYTES_MODULES = {}
+
+
+def _forget_bitsandbytes_availability():
+    """transformers, PEFT and accelerate cache whether the package is there."""
+    for name in ("transformers.utils.import_utils", "peft.import_utils", "accelerate.utils.imports"):
+        for attr, value in list(vars(sys.modules.get(name, object)).items()):
+            if ("bnb" in attr or "bitsandbytes" in attr) and hasattr(value, "cache_clear"):
+                value.cache_clear()
+
+
+@contextmanager
+def _package_or_own_bitsandbytes(load_in_8bit=False):
+    """The package, or inside this block Unsloth's stand-in where it is missing (UNSLOTH_BNB_SHIM=0 turns that off)."""
+    try:
+        import bitsandbytes  # noqa: F401
+    except ImportError:
+        try:
+            from unsloth import bnb_shim
+            refused = bnb_shim._mode() == "off" or (load_in_8bit and not bnb_shim.int8_layers_enabled())
+            finder = None if refused else bnb_shim._ShimFinder()
+        except Exception:  # an older unsloth beside this zoo
+            finder = None
+        if finder is None:
+            raise
+    else:
+        yield
+        return
+    import torch
+    from transformers.pytorch_utils import Conv1D
+    from transformers.utils import import_utils
+
+    flag = getattr(import_utils, "_bitsandbytes_available", None)  # transformers 4.x
+    cache = os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE")
+    sys.modules.update(_OWN_BITSANDBYTES_MODULES)
+    sys.meta_path.append(finder)
+    # transformers 5 decodes each weight twice, for which the stand-in would keep a second copy of the model.
+    os.environ["UNSLOTH_BNB_SHIM_CPU_CACHE"] = "0"
+    try:
+        if flag is not None:
+            import_utils._bitsandbytes_available = True
+        _forget_bitsandbytes_availability()
+        import bitsandbytes
+        import transformers.integrations.bitsandbytes as integration
+        # Imported before this block, it skipped these.
+        for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
+            vars(integration).setdefault(name, value)
+        yield
+    finally:
+        if cache is None:
+            os.environ.pop("UNSLOTH_BNB_SHIM_CPU_CACHE", None)
+        else:
+            os.environ["UNSLOTH_BNB_SHIM_CPU_CACHE"] = cache
+        sys.meta_path.remove(finder)
+        for name in _bnb_module_names():
+            _OWN_BITSANDBYTES_MODULES[name] = sys.modules.pop(name)
+        integration = sys.modules.get("transformers.integrations.bitsandbytes")
+        if integration is not None:
+            vars(integration).pop("bnb", None)
+        if flag is not None:
+            import_utils._bitsandbytes_available = flag
+        _forget_bitsandbytes_availability()
+
+
+def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
-    with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub():
-        import bitsandbytes  # noqa: F401 — real wheel; ImportError => fall back
+    with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
         from transformers import AutoModelForCausalLM
 
@@ -10577,6 +10793,7 @@ class FastMLXModel:
                     local_path or model_name,
                     token=token,
                     trust_remote_code=trust_remote_code,
+                    load_in_8bit=bool(_existing_quant.get("load_in_8bit")),
                 )
             except ImportError:
                 raise ValueError(
@@ -11268,10 +11485,12 @@ class FastMLXModel:
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
             _ensure_mistral5_gradients(model_type)
+            _ensure_deepseek_v4_causal_pools(model_type)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
             _ensure_qwen3_omni_audio_per_clip(model_type)
+            _ensure_deepseek_v4_pool_overlap(model_type)
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
             _ensure_vlm_checkpoint_quantization()

@@ -481,12 +481,62 @@ def test_vlm_prompt_completion_conversational_uses_cuda_prompt_split():
     assert batch["labels"].tolist() == [[-100, -100, 103]]
 
 
-class _TemplateOptionsProcessor:
-    """Rejects tools that are not decoded dicts, as Llama 3.2 does."""
-
+class _RewritingTemplateProcessor:
     tokenizer = _FakeTokenizer()
     image_processor = object()
     chat_template = "{{ messages }}"
+
+    def __init__(self):
+        self.images_seen = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None):
+        last = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        text = tools[0]["name"] if tools else ""
+        for index, message in enumerate(messages):
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join("<image>" if part["type"] == "image" else part["text"] for part in content)
+            think, _, answer = content.rpartition("</think>")
+            shown = message["role"] == "assistant" and index > last
+            text += f"<|{message['role']}|>" + (f"<think>{think}</think>" if shown else "") + answer + "<|end|>"
+        return text + "<|assistant|><think></think>" if add_generation_prompt else text
+
+    def __call__(self, text, images=None, **_kwargs):
+        self.images_seen.append((text, images))
+        width = max(map(len, text))
+        return {
+            "input_ids": np.array([[ord(c) for c in t] + [0] * (width - len(t)) for t in text], dtype=np.int32),
+            "attention_mask": np.array([[1] * len(t) + [0] * (width - len(t)) for t in text], dtype=np.int32),
+        }
+
+
+@pytest.mark.parametrize("tools", [None, [{"name": "weather"}]])
+def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites(tools):
+    processor = _RewritingTemplateProcessor()
+    image = Image.new("RGB", (8, 8))
+    batch = _finalized_collate([{
+        "tools": tools,
+        "prompt": [
+            {"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris today?"}]},
+            {"role": "assistant", "content": "I should look it up.</think>lookup(city = 'Paris')"},
+            {"role": "tool", "content": [{"type": "image", "image": image}, {"type": "text", "text": "It is 42 degrees."}]},
+        ],
+        "completion": [
+            {"role": "assistant", "content": "It is hot."},
+            {"role": "user", "content": "And in Rome?"},
+            {"role": "assistant", "content": "I do not know."},
+        ],
+    }], processor, 1024, 16)
+
+    full, trained = ("".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels"))
+    assert full.startswith("weather") == bool(tools)
+    assert "I should look it up." not in full and "lookup(city = 'Paris')" in full
+    assert trained == "It is hot.<|end|><|user|>And in Rome?<|end|><|assistant|><think></think>I do not know.<|end|>"
+    (prompts, images), (completions, _) = processor.images_seen
+    assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
+
+
+class _TemplateOptionsProcessor(_RewritingTemplateProcessor):
     openings = set()
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None, mode=""):
@@ -502,13 +552,6 @@ class _TemplateOptionsProcessor:
         if "Q" in text:
             self.openings.add(text.partition("Q")[0])
         return text + "A" + mode if add_generation_prompt else text
-
-    def __call__(self, text, **_kwargs):
-        width = max(map(len, text))
-        return {
-            "input_ids": np.array([[ord(c) for c in t] + [0] * (width - len(t)) for t in text], dtype=np.int32),
-            "attention_mask": np.array([[1] * len(t) + [0] * (width - len(t)) for t in text], dtype=np.int32),
-        }
 
 
 def _vlm_row_texts(row, **kwargs):
@@ -708,7 +751,7 @@ def test_vlm_prompt_completion_top_level_images_use_cuda_process_shape(monkeypat
     assert _extract_vlm_pc_images({"images": [Image.new("RGB", (8, 8), "red")]}, [], [], image_size=16) == [Image.new("RGB", (8, 8), "blue")]
     assert seen == {
         "conversations": [{"image": Image.new("RGB", (8, 8), "red")}],
-        "kwargs": {"return_video_kwargs": True, "keep_image_size": True},
+        "kwargs": {"return_video_kwargs": True, "keep_image_size": True, "image_processor": False},
     }
 
 
@@ -869,6 +912,16 @@ def test_vlm_resize_int_downscales_large_images_like_cuda_collator():
     resized = _resize_vlm_images([image], 512)
 
     assert resized[0].size == (512, 256)
+
+
+def test_vlm_16_bit_scans_keep_their_gray_levels():
+    import numpy as np
+    from PIL import Image
+
+    from unsloth_zoo.mlx.utils import _resize_vlm_images
+
+    scan = Image.fromarray(np.linspace(0, 65535, 64 * 64).astype(np.uint16).reshape(64, 64))
+    assert len(np.unique(np.asarray(_resize_vlm_images([scan], 896)[0]))) == 256
 
 
 def test_vlm_phone_photo_files_are_turned_upright(tmp_path, monkeypatch):

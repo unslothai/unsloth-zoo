@@ -16,8 +16,12 @@ import copy as _copy
 import functools as _functools
 import itertools as _itertools
 import json as _json
+import os
 from bisect import bisect_left as _bisect_left
+from types import SimpleNamespace as _SimpleNamespace
 import torch
+from .prompt_completion_boundary import _find_run, _prompt_completion_boundary
+from .chat_stops import _ChatStops, _added_tokens, _response_tokenizer, _tell_chat_stops
 
 def _iterable_batch_size(dataset, default = 1000):
     """A fresh streaming dataset's _ex_iterable has no batch_size; the default matches datasets' own map default."""
@@ -184,30 +188,6 @@ import threading as _threading
 _validating_parts = _threading.local()
 # Shortened response marker -> the full one, per chat template.
 _SHORTENED_MARKERS = {}
-
-
-def _added_tokens(tokenizer):
-    try:
-        return getattr(tokenizer, "added_tokens_decoder", None) or {}
-    except NotImplementedError:
-        return {}
-
-
-def _response_tokenizer(processor):
-    inner = getattr(processor, "tokenizer", processor)
-    # The Mistral wrapper owns apply_chat_template. Its inner engine does not.
-    tok = processor if hasattr(inner, "instruct_tokenizer") else inner
-    instruct = getattr(getattr(tok, "tokenizer", None), "instruct_tokenizer", None)
-    if instruct is None:
-        return tok, {}
-    if hasattr(tok, "all_special_tokens"):
-        return tok, dict(zip(tok.all_special_tokens, tok.all_special_ids))
-    vocab = instruct.tokenizer
-    ids = getattr(vocab, "special_ids", None)
-    if ids is None:
-        ids = getattr(vocab, "_control_tokens", None) or tok._all_special_ids()
-    return tok, {vocab.id_to_piece(i): i for i in ids}
-
 
 def get_chat_template_parts(tokenizer, *, _contextual = None):
     """Auto-detect (instruction_part, response_part) from the tokenizer's chat template."""
@@ -824,23 +804,42 @@ class _KeepUnlistedRows:
 pass
 
 
+_LEFT_OUT = "_unsloth_left_out"  # per row: (answers left out, no reasoning and not cut, cut by max_length before any reasoning)
+_told_lost_reasoning = []
+
+def _tell_lost_reasoning(counts, where = "", cut = 0):
+    answers, rows = sum(counts), sum(1 for count in counts if count)
+    if not answers and not cut: return
+    _told_lost_reasoning.append(True)
+    cut = f" and {cut:,} row{'s' * (cut != 1)} that max_length cuts before any reasoning" if cut else ""
+    print(
+        f"Unsloth: {answers:,} earlier answer{'s' * (answers != 1)} in {rows:,} row{'s' * (rows != 1)}{where}{cut} will not be trained: "
+        "the chat template removed their reasoning, so they would teach the model to answer without it. To train every answer, "
+        "give each one its own row that ends there, or set the environment variable UNSLOTH_TRAIN_ALL_ANSWERS=1 to train them as they are."
+    )
+pass
+
+
 class _ResponseMasker:
     """Pickles as its arguments and rebuilds the masking closure on load, for spawn DataLoader workers."""
 
-    def __init__(self, function, arguments):
+    def __init__(self, function, arguments, finds_lost_reasoning = False, packing = False):
         self.function = function
         self.arguments = arguments
+        self.packing = packing
+        self.finds_lost_reasoning = finds_lost_reasoning
 
     def __call__(self, *args, **kwargs):
         return self.function(*args, **kwargs)
 
     def __reduce__(self):
-        return (_rebuild_response_masker, (self.arguments,))
+        return (_rebuild_response_masker, (self.arguments, self.packing))
 pass
 
 
-def _rebuild_response_masker(arguments):
-    return train_on_responses_only(None, **arguments)
+def _rebuild_response_masker(arguments, packing = False):
+    trainer = _SimpleNamespace(args = _SimpleNamespace(packing = True)) if packing else None
+    return train_on_responses_only(trainer, **arguments)
 pass
 
 
@@ -1013,7 +1012,12 @@ def train_on_responses_only(
     last_response_only = False,
     mask_out_tokens   = None,  # e.g. ["</think>"] - also mask these inside kept responses
 ):
-    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context."""
+    """Mask instruction labels to -100; multi-token mask_out_tokens match only if they tokenize the same in context.
+
+    Qwen3, GLM-4.5 and Gemma 4 templates keep the reasoning only after the last question of a chat. In a chat that reasons,
+    the answers before it are not trained: they would teach the model to answer without reasoning. To train every answer, give
+    each one its own row that ends there. UNSLOTH_TRAIN_ALL_ANSWERS=1 (environment variable) trains them as they are.
+    """
     # All Unsloth Zoo code licensed under LGPLv3
     _auto_parts = False
     contextual = {}
@@ -1366,6 +1370,18 @@ def train_on_responses_only(
         _assistant = tokenizer("<|start|>assistant", add_special_tokens = False).input_ids
         if _assistant and _assistant[0] == token_ids["<|start|>"] and A_must[:len(_assistant)] == _assistant:
             harmony_call = (token_ids["<|call|>"], token_ids["<|start|>"], _assistant)
+    # gpt-oss: an answer kept as history ends in <|end|>, which stops nothing. The model has to write <|return|> there.
+    harmony_final = None
+    if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
+        harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
+
+    # GLM: the start of the next message ends an earlier answer.
+    next_starts = ()
+    if not getattr(_validating_parts, "on", False):
+        _render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        if getattr(_render_tok, "chat_template", None) is not None:
+            _stops = _ChatStops(tokenizer, lambda messages: _render_tok.apply_chat_template(messages, tokenize = False))
+            if _stops.answer is not None: next_starts = {_stops.answer[1], _stops.call[1]} - {eos_token_id}
 
     # Gemma 4 and FunctionGemma put tool results inside the model's turn; a response span must not train on them.
     tool_result_ids = [
@@ -1615,12 +1631,17 @@ def train_on_responses_only(
     mask_out_groups  = tuple(mask_out_lookup.items())
     mask_out_firsts  = frozenset(mask_out_lookup) if len(mask_out_lookup) > 4 else None
 
+    _args = getattr(trainer, "args", None)
+    _packing = getattr(_args, "packing", False)
     _response_loss_masks = ("attention_mask",)
-    def _train_on_responses_only(examples):
+    def _train_on_responses_only(examples, count = False, packed = _packing):
         # Leave the original LazyBatch unread so Dataset.map can reuse its Arrow columns.
         if isinstance(examples, LazyBatch):
             examples = examples.copy()
-        result = _mask_documents(examples)
+        result = _mask_documents(examples, packed)
+        if not count and any(left_out := [row[0] for row in result.pop(_LEFT_OUT, ())]) and not _told_lost_reasoning:
+            worker = torch.utils.data.get_worker_info()
+            if worker is None or worker.id == 0: _tell_lost_reasoning(left_out, " of this batch")
         # Pretokenized rows can be padded inside a response: attention_mask 0 is never a target.
         for key in _response_loss_masks:
             masks = examples.get(key) if hasattr(examples, "get") else None
@@ -1656,11 +1677,12 @@ def train_on_responses_only(
             mask = mask.tolist()
         return mask if isinstance(mask, (list, tuple)) and len(mask) == n else None
 
-    def _mask_documents(examples):
+    def _mask_documents(examples, packed):
         # Packed rows (TRL's seq_lengths): mask each document alone, as if unpacked.
         seq_lengths_ = examples.get("seq_lengths") if hasattr(examples, "get") else None
         if seq_lengths_ is None:
-            return _train_on_rows(examples)
+            # Such a packed row does not say where a chat starts, so another chat's answers could be left out.
+            return _train_on_rows(examples, whole_chats = not packed)
         input_ids_ = examples["input_ids"]
         use_tensors = type(input_ids_) is torch_Tensor
         rows_ = input_ids_.tolist() if hasattr(input_ids_, "tolist") else input_ids_
@@ -1690,15 +1712,73 @@ def train_on_responses_only(
             batch["attention_mask"] = doc_masks
         if old_ is not None:
             batch["labels"] = doc_labels
-        masked = _train_on_rows(batch)["labels"]
-        out, i = [], 0
+        result = _train_on_rows(batch)
+        masked, left_out = result["labels"], result.get(_LEFT_OUT)
+        out, row_left_out, i = [], [], 0
         for count in splits:
             out.append([t for doc in masked[i : i + count] for t in doc])
+            if left_out: row_left_out.append(tuple(sum(column) for column in zip(*left_out[i : i + count])))
             i += count
-        return {"labels": torch.tensor(out, dtype = torch.int64) if use_tensors else out}
+        labels = torch.tensor(out, dtype = torch.int64) if use_tensors else out
+        return {"labels": labels, _LEFT_OUT: row_left_out} if left_out else {"labels": labels}
     pass
 
-    def _train_on_rows(examples):
+    lost_reasoning = reasoning_head = max_length = collator_cut = None
+    def _find_lost_reasoning():
+        """How reasoning opens and closes, if the template drops it from earlier answers and a new chat is asked the same way."""
+        render_tok = processor if getattr(processor, "chat_template", None) is not None else tokenizer
+        for field, as_list in _itertools.product(("reasoning_content", "reasoning", "thinking", None), (False, True)):
+            wrap = lambda text: [{"type": "text", "text": text}] if as_list else text
+            answer = {"role": "assistant", "content": wrap("aZ9"), field: "rZ9"} if field else \
+                {"role": "assistant", "content": wrap("<think>\nrZ9\n</think>\n\naZ9")}
+            chat = [{"role": "user", "content": wrap("qZ9")}, answer] * 2
+            render = lambda messages, **own: render_tok.apply_chat_template(
+                messages, tokenize = False, enable_thinking = True, thinking = True, **own)
+            try:
+                text, asked = render(chat), render(chat[:1], add_generation_prompt = True)
+                if text.count("rZ9") != 1 or text.find("rZ9") < text.find("aZ9") or not text.startswith(asked): continue
+                ids = tokenizer(text, add_special_tokens = False).input_ids
+                labels = [-100] + _train_on_rows({"input_ids": [ids]}, exclude = False)["labels"][0]
+                start = [i for i in range(len(ids)) if labels[i] == -100 != labels[i + 1]][1]
+                while _forged_is_blank(ids[start]): start += 1
+                opener, reason, rest = tokenizer.decode(ids[start:]).partition("rZ9")
+            except Exception:
+                continue
+            opener, closer = opener.strip(), rest.partition("aZ9")[0].strip()
+            if not reason or not closer or closer in asked[asked.rfind("qZ9"):]: continue
+            # The head up to the opener's last added token is the same in every row.
+            head = tokenizer(opener, add_special_tokens = False).input_ids
+            while head and head[-1] not in added_tokens: head.pop()
+            if head[:1] != ids[start : start + 1]: head = ids[start : start + 1]
+            return head, opener, closer, token_ids.get(closer)
+        return None
+
+    def _reasons(row, start):
+        head, opener, closer, closer_id = lost_reasoning
+        while start < len(row) and _forged_is_blank(row[start]): start += 1
+        if row[start : start + len(head)] != head: return False
+        if closer_id is not None and [token_ids.get(opener)] == head:
+            start += 1
+            while start < len(row) and _forged_is_blank(row[start]): start += 1
+            return start < len(row) and row[start] != closer_id
+        text = tokenizer.decode(row[start : start + 64])
+        return text.startswith(opener) and not text[len(opener):].lstrip().startswith(closer)
+
+    def _asks(row, end, start):
+        # Qwen writes a tool result as a user turn, which is no question. A marker can start with the end of the answer.
+        end = max(end - len(tokenizer(instruction_part, add_special_tokens = False).input_ids), 0)
+        turns = tokenizer.decode(row[end : start]).split(instruction_part.strip())[1:]
+        return not all(turn.lstrip().startswith("<tool_response>") for turn in turns)
+
+    def _padded(examples, r, row):
+        masks = examples.get("attention_mask") if hasattr(examples, "get") else None
+        if masks is not None and masks[r] is not None: return 0 in masks[r]
+        pad = tokenizer.pad_token_id
+        # One <eos> that is also the pad token can be the end of an answer.
+        if pad == eos_token_id: return [pad, pad] in (row[:2], row[-2:])
+        return pad is not None and pad in (row[1], row[-1])
+
+    def _train_on_rows(examples, whole_chats = True, exclude = True):
         input_ids_ = examples["input_ids"]
         use_tensors = False
         if type(input_ids_) is torch_Tensor:
@@ -1718,6 +1798,7 @@ def train_on_responses_only(
             labels_ = [None]*len(input_ids_)
 
         all_labels = []
+        left_out = []
         for r, (input_ids, old_labels) in enumerate(zip(input_ids_, labels_)):
             # Ragged torch / numpy rows stay tensors / arrays; marker matching needs lists.
             if hasattr(input_ids, "tolist"): input_ids = input_ids.tolist()
@@ -1897,6 +1978,21 @@ def train_on_responses_only(
                         joined.append((start, end))
                 spans = joined
 
+            # Answers before the first reasoned one lost their reasoning: training on them teaches the model not to reason.
+            if lost_reasoning and whole_chats:
+                first = None
+                for i, (start, _) in enumerate(spans):
+                    if start < n and input_ids[start] != reasoning_head and not forged_blank.get(input_ids[start], True): continue
+                    if _reasons(input_ids, start):
+                        first = i
+                        break
+                plain = bool(spans) and first is None
+                cut = plain and n == max_length and not _padded(examples, r, input_ids)
+                first = first or 0
+                while first and not _asks(input_ids, spans[first - 1][1], spans[first][0]): first -= 1
+                left_out.append((first, int(plain and not cut), int(cut)))
+                if first: spans = spans[first:] if not collator_cut or spans[first][0] < collator_cut else []
+
             # spans[-1:] is [] when no assistant turn was found, so such samples stay fully masked.
             apply_spans = spans[-1:] if last_response_only else spans
             for assistant_k, user_j in apply_spans:
@@ -1904,6 +2000,15 @@ def train_on_responses_only(
                     labels[assistant_k : user_j] = source_ids[assistant_k : user_j]
                 else:
                     labels[assistant_k : user_j] = old_labels[assistant_k : user_j]
+                if harmony_final and labels[user_j - 1] == token_ids["<|end|>"] and \
+                    input_ids[user_j : user_j + 2] != harmony_final[:2]:
+                    # The header lies just before the span; in joined parts it is the last one inside.
+                    turn = input_ids[max(assistant_k - 16, 0) : user_j][::-1]
+                    k = turn.index(harmony_final[0]) + 1 if harmony_final[0] in turn else 0
+                    if turn[max(k - len(harmony_final), 0) : k] == harmony_final[::-1]:
+                        labels[user_j - 1] = token_ids["<|return|>"]
+                elif next_starts and user_j < n and input_ids[user_j] in next_starts:
+                    labels[user_j] = (old_labels if use_old_labels else source_ids)[user_j]
 
             # An opener directly after a result's closer is the tool's next result, so it is masked as well.
             for opener, closer, turn in tool_result_ids:
@@ -1930,7 +2035,7 @@ def train_on_responses_only(
 
             input_ids = source_ids
             # Outside kept spans labels are already -100, so masking everywhere is safe.
-            if mask_out_lookup:
+            if exclude and mask_out_lookup:
                 if mask_out_firsts is None:
                     hits = []
                     for first, group in mask_out_groups:
@@ -1949,8 +2054,19 @@ def train_on_responses_only(
 
             all_labels.append(labels)
         pass
-        return { "labels" : torch.tensor(all_labels, dtype = torch.int64) if use_tensors else all_labels }
+        labels = torch.tensor(all_labels, dtype = torch.int64) if use_tensors else all_labels
+        return {"labels": labels, _LEFT_OUT: left_out} if left_out else {"labels": labels}
     pass
+    if not last_response_only and not getattr(_validating_parts, "on", False) and \
+        os.environ.get("UNSLOTH_TRAIN_ALL_ANSWERS", "0").strip().lower() not in ("1", "true", "yes", "on"):
+        _told_lost_reasoning.clear()
+        lost_reasoning = _find_lost_reasoning()
+        reasoning_head = lost_reasoning and lost_reasoning[0][0]
+        if getattr(_args, "truncation_mode", None) != "keep_end":
+            max_length = getattr(_args, "max_length", None) or getattr(_args, "max_seq_length", None)
+        # TRL 1.0 - 1.7 cut the rows only in their collator, and only the padding-free one is kept below.
+        collator = getattr(trainer, "data_collator", None)
+        if is_trl_padding_free_collator(collator): collator_cut = getattr(collator, "max_length", None)
     if return_function:
         # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
         return _ResponseMasker(_train_on_responses_only, dict(
@@ -1962,7 +2078,7 @@ def train_on_responses_only(
             num_proc           = num_proc,
             last_response_only = last_response_only,
             mask_out_tokens    = mask_out_tokens,
-        ))
+        ), lost_reasoning is not None, bool(_packing))
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
     if _num_proc_was_auto:
@@ -2015,7 +2131,7 @@ def train_on_responses_only(
         fuse = type(dataset) is Dataset and _raw_columns == [text_field] and dataset.format["type"] is None
         def _tokenize_and_mask(examples):
             batch = _tokenize_fn(examples)
-            return {**batch, **_train_on_responses_only(batch)}
+            return {**batch, **_train_on_responses_only(batch, count = lost_reasoning is not None, packed = False)}
         if not isinstance(_raw_columns, dict):
             _keep = _model_forward_parameter_names(getattr(trainer, "model", None))
             # Labels consumed by a custom `compute_loss` are not declared by `forward`, so keep them too.
@@ -2817,18 +2933,33 @@ def train_on_responses_only(
                 columns = getattr(dataset, "_format_columns", fmt.get("columns")),
                 output_all_columns = fmt.get("output_all_columns", False),
             )
+        eval_packing = getattr(_args, "eval_packing", None)
+        packed = {"packed": eval_packing} if dataset_name != "train_dataset" and eval_packing is not None else {}
         # Rank 0 first on a file-backed split: the other ranks then load its cached maps.
         with rank_zero_first(dataset):
+            raw = dataset
             dataset, masked = _maybe_tokenize_dataset(dataset)
-            if masked:
-                return _filter_fully_masked(dataset, dataset_name)
+            if dataset is not raw: packed = {"packed": False}
             if isinstance(dataset, IterableDataset):
-                dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True)
-            else:
-                dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset))
+                dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True,
+                    **({"fn_kwargs": packed} if packed else {}))
+                if collator_cut: dataset = dataset.filter(_has_valid_labels)
+            elif not masked:
+                own = {"fn_kwargs": {"count": True, **packed}} if lost_reasoning else {}
+                dataset = dataset.map(_train_on_responses_only, batched = True, num_proc = _effective_num_proc(dataset), **own)
+            if _LEFT_OUT in (getattr(dataset, "column_names", None) or ()):
+                left_out = list(dataset.with_format(None)[_LEFT_OUT])
+                dataset = dataset.remove_columns(_LEFT_OUT)
+                left_out_counts.extend(row[0] for row in left_out if row and row[0])
+                # A cut chat cannot show whether it reasons: drop it when some answers were left out and every other chat reasons.
+                cut = [i for i, row in enumerate(left_out) if row and row[2]]
+                if cut and any(row and row[0] for row in left_out) and not any(row and row[1] for row in left_out):
+                    cut_counts.append(len(cut))
+                    dataset = dataset.filter(_KeepUnlistedRows(cut), with_indices = True, batched = True)
             return _filter_fully_masked(dataset, dataset_name)
     pass
 
+    left_out_counts, cut_counts = [], []
     # Map both splits before assigning: a raise on eval must not leave train half-masked for a retry.
     _new_train = _new_eval = None
     if hasattr(trainer, "train_dataset") and trainer.train_dataset is not None:
@@ -2851,6 +2982,7 @@ def train_on_responses_only(
             _new_eval = _mask_split(trainer.eval_dataset, "eval_dataset")
         pass
     pass
+    _tell_lost_reasoning(left_out_counts, cut = sum(cut_counts))
     if _new_train is not None:
         trainer.train_dataset = _new_train
     if _new_eval is not None:
@@ -3526,28 +3658,133 @@ def _drop_rows_without_target(dataset, mask_columns):
 pass
 
 
-# Prompt ids that must continue pc_ids after a skipped span.
-_PROMPT_COMPLETION_ANCHOR = 4
+# Rows with these hold placeholder tokens that must match them, so their tokens cannot be cut.
+_MEDIA_INPUTS = ("pixel_values", "input_features", "input_values", "audio_values", "input_audio_embeds")
 
 
-def _match_len(a, i, b, j, step = 64):
-    n, k = min(len(a) - i, len(b) - j), 0
-    while k + step <= n and a[i + k : i + k + step] == b[j + k : j + k + step]: k += step
-    while k < n and a[i + k] == b[j + k]: k += 1
-    return k
+def _same_length(value, length):
+    if value is None or isinstance(value, (str, bytes, dict)): return False
+    try:
+        return len(value) == length
+    except TypeError:
+        return False
 pass
 
 
-def _z_function(s):
-    # z[k] = length of the longest common prefix of s and s[k:] (z[0] = len(s)).
-    n = len(s)
-    z, l, r = [0] * n, 0, 0
-    if n: z[0] = n
-    for k in range(1, n):
-        if k < r: z[k] = min(r - k, z[k - l])
-        while k + z[k] < n and s[z[k]] == s[k + z[k]]: z[k] += 1
-        if k + z[k] > r: l, r = k, k + z[k]
-    return z
+def _cut_token_row(row, cap, keep_end):
+    length = len(row["input_ids"])
+    if length <= cap: return {}
+    cut = slice(length - cap, None) if keep_end else slice(cap)
+    return {name: value[cut] for name, value in row.items() if _same_length(value, length)}
+pass
+
+
+def _cut_token_table(table, cap, keep_end):
+    import numpy as np
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    lengths = np.asarray(pc.list_value_length(table["input_ids"].combine_chunks()))
+    kept = np.minimum(lengths, cap)
+    ends = np.cumsum(kept)
+    for i, name in enumerate(table.column_names):
+        column = table.column(i).combine_chunks()
+        if isinstance(column, pa.ChunkedArray): column = column.chunk(0)
+        if not pa.types.is_nested(column.type) or pa.types.is_struct(column.type): continue
+        if column.null_count or not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type)):
+            rows = [
+                (row[n - cap:] if keep_end else row[:cap]) if n > cap and _same_length(row, n) else row
+                for row, n in zip(column.to_pylist(), lengths.tolist())
+            ]
+            table = table.set_column(i, name, pa.array(rows, type = pa.list_(column.type.value_type)))
+            continue
+        offsets = np.asarray(column.offsets, dtype = np.int64)
+        if not np.array_equal(np.diff(offsets), lengths): continue
+        starts = offsets[1:] - kept if keep_end else offsets[:-1]
+        picked = np.repeat(starts - (ends - kept), kept) + np.arange(kept.sum())
+        table = table.set_column(i, name, type(column).from_arrays(
+            pa.array(np.concatenate([[0], ends]), type = pa.int64()).cast(
+                pa.int64() if pa.types.is_large_list(column.type) else pa.int32()),
+            column.values.take(pa.array(picked)),
+        ))
+    return table
+pass
+
+
+def _cut_row_has_target(row, cap, targets):
+    if len(row["input_ids"]) != cap: return True
+    columns = [
+        [x != -100 for x in row[name]] if name == "labels" else row[name]
+        for name in targets if row.get(name) is not None
+    ]
+    return len(columns) == 0 or any(map(all, zip(*columns)))
+pass
+
+
+def _cut_rows_with_target(input_ids, *columns, cap, targets):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    masks = []
+    for name, column in zip(targets, columns):
+        if name == "labels":
+            column = column.combine_chunks()
+            column = pa.chunked_array([pa.ListArray.from_arrays(
+                column.offsets.cast(pa.int32()), pc.not_equal(column.values, -100).cast(pa.int8()))])
+        masks.append(column)
+    at_cap = pc.equal(pc.list_value_length(input_ids), cap).to_pylist()
+    return [found or not cut for found, cut in zip(_rows_with_target(*masks), at_cap)]
+pass
+
+
+def _longest_token_row(dataset):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    column = dataset.data.column("input_ids")
+    if not (pa.types.is_list(column.type) or pa.types.is_large_list(column.type) or
+            pa.types.is_fixed_size_list(column.type)): return None
+    lengths = pc.list_value_length(column)
+    if dataset._indices is not None: lengths = lengths.take(dataset._indices.column(0))
+    return pc.max(lengths).as_py() or 0
+pass
+
+
+def _cut_tokenized_rows(dataset, column_names, args, cap, targets):
+    mode = getattr(args, "truncation_mode", None) or "keep_start"
+    if not isinstance(cap, int) or cap <= 0 or mode not in ("keep_start", "keep_end"): return dataset
+    if "input_ids" not in column_names or "seq_lengths" in column_names: return dataset
+    if any(media in name for name in column_names for media in _MEDIA_INPUTS): return dataset
+    fn_kwargs = {"cap": cap, "keep_end": mode == "keep_end"}
+    target_kwargs = {"cap": cap, "targets": targets}
+    if isinstance(dataset, IterableDataset):
+        if dataset.__dict__.get("_unsloth_truncated_to", cap + 1) <= cap: return dataset
+        dataset = dataset.map(_cut_token_row, fn_kwargs = fn_kwargs)
+        return dataset.filter(_cut_row_has_target, fn_kwargs = target_kwargs) if targets else dataset
+    if not isinstance(dataset, Dataset) or dataset._format_type == "custom": return dataset
+    longest = _longest_token_row(dataset)
+    if longest is None or longest <= cap: return dataset
+    targets = target_kwargs["targets"] = [name for name in targets if name in dataset.features]
+    from dataclasses import replace
+    # A fixed width would refuse the shorter rows.
+    features = dataset.features.copy()
+    for name, feature in dataset.features.items():
+        if getattr(feature, "length", -1) == longest: features[name] = replace(feature, length = -1)
+    cut = dataset.with_format("arrow").map(
+        _cut_token_table, batched = True, fn_kwargs = fn_kwargs, features = features,
+        desc = f"Unsloth: Cutting rows to max_length = {cap}", **_map_to_disk_kwargs(dataset),
+    )
+    if targets:
+        cut = cut.filter(
+            _cut_rows_with_target, batched = True, input_columns = ["input_ids", *targets],
+            fn_kwargs = target_kwargs,
+        )
+        if len(cut) == 0:
+            raise ValueError(
+                f"Unsloth: cutting the rows to `max_length = {cap}` left no token to train on in any of them. "
+                "Raise `max_length`, or set `truncation_mode = \"keep_end\"` if the answers are at the end."
+            )
+    return cut.with_format(
+        dataset._format_type, columns = dataset._format_columns,
+        output_all_columns = dataset._output_all_columns, **dataset._format_kwargs,
+    )
 pass
 
 
@@ -3570,99 +3807,6 @@ def _after_tool_results(row, start, stop, tail, joins, merged):
         else:
             start = pos + 1
     return answer
-
-
-def _find_run(seq, run, start, stop):
-    if not run or start >= stop:
-        return -1
-    first, width = run[0], len(run)
-    while True:
-        try:
-            start = seq.index(first, start, stop)
-        except ValueError:
-            return -1
-        if seq[start : start + width] == run:
-            return start
-        start += 1
-pass
-
-
-def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_ANCHOR, realign = True):
-    # "Answer: " + "two" tokenizes "Answer:", " two": start where they diverge (huggingface/trl#7463).
-    p = prompt_ids if type(prompt_ids) is list else list(prompt_ids)
-    q = pc_ids if type(pc_ids) is list else list(pc_ids)
-    n = min(len(p), len(q))
-    if q[:n] == p[:n]: return n
-    i = j = _match_len(p, 0, q, 0)
-    deleted = False
-    while realign and i < len(p) and j < len(q):
-        d = _find_run(p, q[j : j + anchor], i + 1, len(p) - anchor + 1) if len(q) - j >= anchor else -1
-        if d < 0:
-            break
-        e = _match_len(p, d, q, j)
-        i, j, deleted = d + e, j + e, True
-    kind = "deleted" if deleted else "diverge"
-    if deleted and i == len(p):
-        # A merged id before a header can match a later turn's end: move only if more of the prompt's tail agrees.
-        ends, r = [], _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
-        while r >= 0:
-            ends.append(r + anchor)
-            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
-        if ends:
-            p_rev, q_rev = p[::-1], q[::-1]
-            if len(ends) <= 16:
-                agree = lambda t: _match_len(p_rev, 0, q_rev, len(q) - t)
-            else:
-                z = _z_function(p_rev + [object()] + q_rev)
-                agree = lambda t: z[len(p) + len(q) - t + 1]
-            best = max(ends, key = agree)
-            if agree(best) > agree(j): j = best
-    # Start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
-    tails = []
-    if realign and len(p) - i >= anchor:
-        r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)
-        while r >= 0:
-            tails.append(r)
-            r = _find_run(q, p[-anchor:], r + 1, len(q) - anchor + 1)
-    if tails:
-        p_rev, q_rev = p[::-1], q[::-1]
-        if len(tails) <= 16:
-            tail_match = lambda r: _match_len(p_rev, anchor, q_rev, len(q) - r)
-        else:
-            z = _z_function(p_rev + [object()] + q_rev)[len(p) + 1 :]
-            tail_match = lambda r: z[len(q) - r - anchor]
-        # A match past the prompt's remaining length must win by over anchor ids, so echoing answers stay trained.
-        best = max(tails, key = tail_match)
-        inside = [r for r in tails if r + anchor <= j + len(p) - i]
-        if inside and best not in inside:
-            near = max(inside, key = tail_match)
-            if best < near + anchor or tail_match(best) <= tail_match(near) + anchor: best = near
-        kind, j = "unaligned", best + anchor
-    if kind not in _PROMPT_COMPLETION_BOUNDARY_WARNED:
-        _PROMPT_COMPLETION_BOUNDARY_WARNED.add(kind)
-        if kind == "deleted":
-            print(
-                "Unsloth: Warning: the chat template renders earlier turns of the prompt differently once the "
-                "completion is appended (for example GPT-OSS drops the analysis text of tool-calling turns when "
-                "a final answer follows). The deleted text is skipped and the completion is trained from the end "
-                "of the prompt's remaining tokens, so the prompt, tool calls and tool results stay masked."
-            )
-        elif kind == "unaligned":
-            print(
-                "Unsloth: Warning: the chat template renders earlier turns into different tokens once the completion "
-                "is appended; the completion is trained from where the prompt's last tokens end. Check these labels."
-            )
-        else:
-            print(
-                "Unsloth: Warning: the tokenized prompt is not a prefix of the tokenized prompt + completion, "
-                "usually because the prompt ends in a space or newline that merges with the completion's first "
-                "token, or because the chat template renders the prompt alone differently. The completion is "
-                "trained from where they diverge, as in TRL. To avoid it, end the prompt on a token boundary "
-                "and start the completion with the whitespace instead (\"Answer:\" + \" two\")."
-            )
-    return j
-pass
-_PROMPT_COMPLETION_BOUNDARY_WARNED = set()
 
 
 def _check_batch_lengths(batch_rows, *columns):
@@ -3972,6 +4116,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
+    from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -4132,9 +4277,14 @@ def sft_prepare_dataset(
             except Exception:
                 pass
 
+        text_stops = _ChatStops(tokenizer, None if do_messages or do_prompt_completion or not chat_template else
+            lambda messages: processing_class.apply_chat_template(messages, tokenize = False), _model)
+        if text_stops.end_of_text(test_text): _tell_chat_stops(text_stops)
+
         def _with_eos(text):
             if not _text_eos or not isinstance(text, str) or text.rstrip().endswith(_text_ends):
                 return text
+            if text_stops.answer is not None and (end := text_stops.end_of_text(text)): return text + end
             if _auto_eos and not _starts_with_bos(text, bos_token):
                 return text
             return text + _text_eos
@@ -4241,6 +4391,20 @@ def sft_prepare_dataset(
                     ]
                 return messages
 
+            stops = _ChatStops(tokenizer, lambda messages: processing_class.apply_chat_template(
+                _clean_messages(messages), tokenize = False, **_shared_template_kwargs,
+            ), _model)
+            # A label can differ from its input only in a "labels" column, which masks still apply to.
+            if not (assistant_only_loss or do_prompt_completion) or trl_collator_ignores_labels(): stops.harmony = None
+            _stop_masks = "assistant_masks" if trl_collator_applies_masks() else None
+
+            def _end_answer(messages, input_ids, masks, own = None):
+                end = stops.end(messages, own)
+                if end is not None:
+                    input_ids = list(input_ids) + [end[1]]
+                    if masks is not None: masks = list(masks) + [1]
+                return input_ids, masks
+
         if do_prompt_completion:
             _eos_token = getattr(tokenizer, 'eos_token', None)
 
@@ -4264,6 +4428,7 @@ def sft_prepare_dataset(
                         result["assistant_masks"] = [int(x != -100) for x in labels]
                     else:
                         result["assistant_masks"] = list(pc_masks)
+                if _is_conv and stops.harmony: result["labels"] = stops.labels(pc_ids, result.get(_stop_masks))
                 # unsloth's sft_trainer_prepare_dataset requires this exact guard line: keep it verbatim.
                 if pc_has_limit:
                     if do_truncation and max_seq_length > 0:
@@ -4302,6 +4467,7 @@ def sft_prepare_dataset(
                     pc_ids = pc_processed["input_ids"]
                     if assistant_only_loss and not marker_masks:
                         pc_masks = pc_processed["assistant_masks"]
+                    pc_ids, pc_masks = _end_answer(completion, pc_ids, pc_masks, example.get("chat_template_kwargs"))
                 else:
                     _completion = _pc_completion(example)
                     prompt_ids = _tokenize_one_bos(
@@ -4346,6 +4512,8 @@ def sft_prepare_dataset(
                         pc_ids = pc_processed["input_ids"]
                         pc_masks = pc_processed["assistant_masks"] if assistant_only_loss and not marker_masks \
                             else [None] * len(batch_rows)
+                        if stops.answer is not None:
+                            pc_ids, pc_masks = zip(*map(_end_answer, batch_pcs, pc_ids, pc_masks))
                     else:
                         prompt_ids = _tokenize_one_bos(
                             tokenizer, [rows[i]["prompt"] for i in batch_rows], bos_token, add_special_tokens,
@@ -4378,6 +4546,7 @@ def sft_prepare_dataset(
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
             # Prompt-history assistant turns are no target while completion_mask applies.
+            if _is_conv: _tell_chat_stops(stops, dataset)
             pc_completion_only = getattr(self, "completion_only_loss", None)
             if pc_completion_only is None:
                 pc_completion_only = getattr(args, "completion_only_loss", None)
@@ -4398,6 +4567,7 @@ def sft_prepare_dataset(
                         result["assistant_masks"] = [int(x != -100) for x in labels]
                     else:
                         result["assistant_masks"] = list(masks)
+                if stops.harmony: result["labels"] = stops.labels(input_ids, result.get(_stop_masks))
                 if truncate_messages:
                     result = {k: v[message_cut] for k, v in result.items()}
                 if _needs_token_type_ids:
@@ -4421,13 +4591,13 @@ def sft_prepare_dataset(
                 if input_ids and isinstance(input_ids[0], list):
                     input_ids = input_ids[0]
                 masks = labels = None
-                if assistant_only_loss:
-                    if marker_masks:
-                        labels = response_labels({"input_ids": [list(input_ids)]})["labels"][0]
-                    else:
-                        masks = processed["assistant_masks"]
-                        if masks and isinstance(masks[0], list):
-                            masks = masks[0]
+                if assistant_only_loss and not marker_masks:
+                    masks = processed["assistant_masks"]
+                    if masks and isinstance(masks[0], list):
+                        masks = masks[0]
+                input_ids, masks = _end_answer(messages, input_ids, masks, example.get("chat_template_kwargs"))
+                if assistant_only_loss and marker_masks:
+                    labels = response_labels({"input_ids": [list(input_ids)]})["labels"][0]
                 return _messages_result(input_ids, masks, labels)
 
             def _tokenize_messages_rows(rows):
@@ -4451,6 +4621,9 @@ def sft_prepare_dataset(
                     masks = processed["assistant_masks"] if assistant_only_loss and not marker_masks \
                         else [None] * len(batch_rows)
                     _check_batch_lengths(batch_rows, input_ids, masks)
+                    if stops.answer is not None:
+                        input_ids, masks = zip(*map(_end_answer, batch_messages, input_ids, masks))
+                        input_ids = list(input_ids)
                     labels = [None] * len(batch_rows)
                     if assistant_only_loss and marker_masks:
                         labels = response_labels({"input_ids": input_ids})["labels"]
@@ -4471,6 +4644,7 @@ def sft_prepare_dataset(
                         batched=_batch_map,
                         remove_columns=source_column_names, **_tokenize_map_kwargs,
                     )
+            _tell_chat_stops(stops, dataset)
             if assistant_only_loss:
                 dataset = _drop_rows_without_target(dataset, ["assistant_masks"])
         else:
@@ -4488,10 +4662,11 @@ def sft_prepare_dataset(
         pass
     pass
 
-    # Imported here: this function's source is copied into the compiled trainer module.
-    from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
     column_names = set(next(iter(dataset), {}).keys())
-    if "labels" not in column_names and not trl_collator_applies_masks():
+    # Labels made above still need the masks; those of the caller do not.
+    own_labels = "labels" in column_names and "labels" not in used_column_names
+    if own_labels: used_column_names.append("labels")
+    if ("labels" not in column_names or own_labels) and not trl_collator_applies_masks():
         completion_only_loss = getattr(self, "completion_only_loss", None)
         if completion_only_loss is None:
             completion_only_loss = getattr(args, "completion_only_loss", None)
@@ -4501,6 +4676,7 @@ def sft_prepare_dataset(
         if not completion_only_loss and "completion_mask" in mask_columns:
             mask_columns.remove("completion_mask")
         if mask_columns:
+            label_source = "labels" if own_labels else "input_ids"
             def _labels_row(input_ids, masks):
                 # Unrolled for one or two masks: all(m) builds a list per token.
                 if len(masks) == 1:
@@ -4509,11 +4685,11 @@ def sft_prepare_dataset(
                     return [t if a and b else -100 for t, a, b in zip(input_ids, masks[0], masks[1])]
                 return [t if all(m) else -100 for t, *m in zip(input_ids, *masks)]
             def _build_labels(example):
-                return {"labels": _labels_row(example["input_ids"], [example[x] for x in mask_columns])}
+                return {"labels": _labels_row(example[label_source], [example[x] for x in mask_columns])}
             def _build_labels_batched(batch):
                 return {"labels": [
                     _labels_row(input_ids, masks)
-                    for input_ids, *masks in zip(batch["input_ids"], *(batch[x] for x in mask_columns))
+                    for input_ids, *masks in zip(batch[label_source], *(batch[x] for x in mask_columns))
                 ]}
             label_kwargs = {}
             if _batched_columns(dataset):
@@ -4539,8 +4715,20 @@ def sft_prepare_dataset(
             )
             if not keep_masks:
                 used_column_names = [x for x in used_column_names if x not in mask_columns]
-            used_column_names = used_column_names + ["labels"]
+            if not own_labels: used_column_names = used_column_names + ["labels"]
+            column_names.add("labels")
     pass
+    if not do_tokenize and not packing:
+        from unsloth_zoo.dataset_utils import _cut_tokenized_rows
+        completion_only_loss = getattr(self, "completion_only_loss", None)
+        if completion_only_loss is None: completion_only_loss = getattr(args, "completion_only_loss", None)
+        targets = [
+            x for x in ("labels", "assistant_masks", "completion_mask")
+            if x in column_names and (x != "completion_mask" or completion_only_loss)
+        ]
+        # Such a TRL collator reads no mask beside labels.
+        if "labels" in targets and not trl_collator_applies_masks(): targets = ["labels"]
+        dataset = _cut_tokenized_rows(dataset, column_names, args, max_seq_length, targets)
     if packing:
         try:
             # A presence probe: TRL exports pack_dataset only on some versions.

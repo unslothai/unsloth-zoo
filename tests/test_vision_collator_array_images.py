@@ -8,6 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
+from unsloth_zoo.image_alpha import picture_to_rgb
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator, _ImageSide, _array_to_pil
 
 W, H = 80, 60
@@ -63,9 +64,9 @@ def test_uint8_fast_path_matches_transformers(shape, as_tensor):
 @pytest.mark.parametrize("chw", [False, True])
 def test_rgba_array_resizes(chw):
     rgba = np.random.RandomState(2).randint(0, 256, (H, W, 4), dtype = np.uint8)
-    want = _resizer(40)._resize_images_inplace([Image.fromarray(rgba)])[0]
+    want = _resizer(40)._resize_images_inplace([picture_to_rgb(Image.fromarray(rgba))])[0]
     got = _resizer(40)._resize_images_inplace([rgba.transpose(2, 0, 1) if chw else rgba])[0]
-    assert got.mode == "RGBA" and got.tobytes() == want.tobytes()
+    assert got.mode == "RGB" and got.tobytes() == want.tobytes()
 
 
 def test_resize_max_passes_arrays_through():

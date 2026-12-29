@@ -1809,6 +1809,43 @@ def _wrap_adapter_state_dict(original):
     return get_peft_model_state_dict
 
 
+def adapter_state_dict(model):
+    """model.state_dict() to pass to PEFT's save: a frozen weight of a swapped layer that it leaves out is not read."""
+    names = list(getattr(model, "peft_config", None) or ())
+    if not names or not all(_adapter_save_keeps_no_frozen_weight(model, None, name) for name in names):
+        return model.state_dict()
+    prev = getattr(_ADAPTER_SAVE, "left", None)
+    left = _ADAPTER_SAVE.left = set()
+    try:
+        state_dict = model.state_dict()
+    finally:
+        _ADAPTER_SAVE.left = prev
+    if left and _peft_saves_a_placeholder(model, state_dict, names, left):
+        return model.state_dict()
+    return state_dict
+
+
+def _peft_saves_a_placeholder(model, state_dict, names, left):
+    # PEFT can gather a DTensor, which hangs when only one rank saves.
+    if any(type(v).__name__ == "DTensor" for v in state_dict.values()):
+        return True
+    from peft.utils.save_and_load import get_peft_model_state_dict
+    # PEFT 0.21 and newer take keys times modules: spare them the LoRA tensors, which are no placeholders.
+    state_dict = {k: v for k, v in state_dict.items()
+                  if "lora_" not in k or not isinstance(v, torch.Tensor) or not v.numel()}
+    try:
+        return any(
+            id(v) in left or (isinstance(v, torch.Tensor) and not v.numel())
+            for name in names
+            # True, not "auto": that one can ask the Hugging Face Hub.
+            for v in get_peft_model_state_dict(
+                model, state_dict = state_dict, adapter_name = name, save_embedding_layers = True).values()
+        )
+    except Exception:
+        # A model without a getter for its tables fails here, but not in a save that leaves them out.
+        return True
+
+
 def _live_swaps_of(model):
     return {id(sw): sw for sw, _ in _swapped_blocks_of(model.parameters())} if _LIVE_SWAPS else {}
 
@@ -5340,6 +5377,17 @@ def _param_kind(layer, name, p):
     return "dense"
 
 
+def _finish_loading(model, layer, before_spill = None):
+    """Run the before-spill hooks and finalize_packed on a layer: after a spill its weights are placeholders."""
+    for finish in (*(getattr(model, "_unsloth_before_spill", None) or {}).values(), before_spill):
+        if finish is not None:
+            finish(layer)
+    for module in tuple(layer.modules()):
+        finish = getattr(type(module), "finalize_packed", None)
+        if callable(finish):
+            finish(module)
+
+
 class _HostLoad:
 
     def __init__(self, n, placement, embeddings = False):
@@ -5357,6 +5405,8 @@ class _HostLoad:
         self.disk, self.disk_sizes = set(), []
         # None: not looked up yet; False: the checkpoint has no index.
         self.model_ref, self.ckpt_index = None, None
+        # Set by unsloth's loader: called with a layer about to go to disk.
+        self.before_spill = None
 
     def bind(self, model):
         if self.layers is not None:
@@ -5553,6 +5603,7 @@ class _HostLoad:
 
     def _spill_layer(self, i, layer):
         mod = _disk()
+        _finish_loading(self.model_ref() if self.model_ref is not None else None, layer, self.before_spill)
         with torch.no_grad():
             for p in layer.parameters():
                 if p.is_floating_point():

@@ -48,6 +48,7 @@ from packaging.version import Version as _Version
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
 
@@ -1144,6 +1145,50 @@ def _lora_launch_works(dtype, rank):
         return False
 
 
+def _is_stock_lora_call(call):
+    return (call.__module__, call.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__")
+
+
+_LORA_CALLS = []
+
+
+@contextlib.contextmanager
+def _lora_call(ours, stock):
+    """Contexts can exit out of order, so each removes only its own call and restores the newest left."""
+    from mlx_lm.tuner.lora import LoRALinear
+    ours._unsloth_stock_lora_call = stock
+    _LORA_CALLS.append(ours)
+    LoRALinear.__call__ = ours
+    try:
+        yield
+    finally:
+        _LORA_CALLS.remove(ours)
+        if hasattr(LoRALinear.__call__, "_unsloth_stock_lora_call"):
+            LoRALinear.__call__ = _LORA_CALLS[-1] if _LORA_CALLS else stock
+
+
+@contextlib.contextmanager
+def whole_lora_sums():
+    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step."""
+    from mlx_lm.tuner.lora import LoRALinear
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    if os.environ.get("UNSLOTH_MLX_WHOLE_LORA", "1") == "0" or not _is_stock_lora_call(stock):
+        yield
+        return
+
+    def whole(self, x):
+        linear = self.linear
+        if type(linear) is not nn.Linear or x.dtype not in (mx.bfloat16, mx.float16) or linear.weight.dtype != x.dtype:
+            return stock(self, x)
+        z = (self.dropout(x) @ self.lora_a) @ self.lora_b
+        y = mx.addmm((self.scale * z).astype(x.dtype), x, linear.weight.T)
+        return y + linear.bias if "bias" in linear else y
+
+    with _lora_call(whole, stock):
+        yield
+
+
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
@@ -1154,16 +1199,19 @@ def lean_lora_calls(call=None):
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
-    stock = LoRALinear.__call__
-    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
-               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0" and _is_stock_lora_call(stock)
+               and getattr(outside, "__name__", None) != "lean")
     add, last = _add_lora() if install else None, [None, None]
     single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
+        if self.training:
+            return (outside if outside in _LORA_CALLS else stock)(self, x)
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
-        if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
+        if self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
         y = self.linear(x)
         if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
@@ -1176,14 +1224,11 @@ def lean_lora_calls(call=None):
         return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
 
     _LORA_DRAFTING[0] += drafts
-    if install:
-        LoRALinear.__call__ = lean
     try:
-        yield
+        with _lora_call(lean, stock) if install else contextlib.nullcontext():
+            yield
     finally:
         _LORA_DRAFTING[0] -= drafts
-        if LoRALinear.__call__ is lean:
-            LoRALinear.__call__ = stock
         last[:] = None, None
 
 
@@ -5684,7 +5729,8 @@ def collect_mlx_texts(target, item, *, dataset_text_field="text", is_vlm=False):
         dataset_text_field=dataset_text_field,
         is_vlm=is_vlm,
     )
-    return [text] if text else []
+    own = item.get("chat_template_kwargs") if isinstance(item, Mapping) else None
+    return [text + _mlx_chat_stops(target).end_of_text(text, own)] if text else []
 
 
 def _render_mlx_prompt_completion_texts(
@@ -5777,8 +5823,29 @@ def _apply_mlx_chat_template_dict(tokenizer, messages, _unsloth_state=None, /, *
     return value
 
 
-def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None):
-    labels = list(input_ids)
+_MLX_CHAT_STOPS = weakref.WeakKeyDictionary()
+
+
+def _mlx_chat_stops(tokenizer):
+    from unsloth_zoo.chat_stops import _ChatStops, _response_tokenizer, _tell_chat_stops, _trains_to_stop
+    key = str(getattr(tokenizer, "chat_template", None)), _trains_to_stop()
+    try:
+        known, stops = _MLX_CHAT_STOPS[tokenizer]
+        if known == key: return stops
+    except (KeyError, TypeError):
+        pass
+    stops = _ChatStops(
+        _response_tokenizer(tokenizer)[0],
+        lambda messages: tokenizer.apply_chat_template(messages, tokenize=False),
+    )
+    if stops.answer is not None: _tell_chat_stops(stops)
+    try: _MLX_CHAT_STOPS[tokenizer] = key, stops
+    except TypeError: pass
+    return stops
+
+
+def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None, stops=None):
+    labels = list(input_ids) if stops is None or not stops.harmony else stops.labels(input_ids)
     if completion_mask is not None:
         labels = [
             int(label) if int(mask) != 0 else -100
@@ -5893,13 +5960,30 @@ def _tokenize_mlx_conversational_prompt_completion(
         _validate_mlx_assistant_mask(
             input_ids, [0] * len(input_ids), source="conversational"
         )
+    prompt_length = len(prompt_ids)
+    if completion_only_loss is not False and input_ids[:prompt_length] != prompt_ids:
+        render = partial(tokenizer.apply_chat_template, tokenize=False, tools=tools, **template_kwargs)
+        prompt_text = render(prompt_messages, add_generation_prompt=True)
+        full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+        try:
+            prompt_length = _mlx_prompt_completion_boundary(
+                encode_mlx_text(tokenizer, full_text[:end], state=state, add_special_tokens=False), input_ids,
+            )
+        except ValueError:  # the text encodes to other ids than the template returned
+            prompt_length = _prompt_completion_boundary(prompt_ids, input_ids)
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(completion_messages, template_kwargs)
+    if end is not None:
+        input_ids = [*input_ids, end[1]]
+        if assistant_mask is not None: assistant_mask = [*assistant_mask, 1]
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        prompt_ids,
+        prompt_length,
         input_ids,
         append_eos=False,
         completion_only_loss=completion_only_loss,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
 
 
@@ -5917,7 +6001,7 @@ def _tokenize_mlx_prompt_completion(
     )
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        list(encoded.input_ids[:encoded.prompt_length]),
+        encoded.prompt_length,
         list(encoded.input_ids),
         append_eos=append_eos,
         completion_only_loss=completion_only_loss,
@@ -5956,6 +6040,56 @@ def _mlx_prompt_completion_boundary(
     return prompt_length
 
 
+def _chats_with_a_changed_text(messages):
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        changes, content, calls = [], message.get("content"), message.get("tool_calls")
+        # Calls go first: Gemma 4 moves content beside a call after its result. Names stay, as results may repeat them.
+        for i in reversed(range(len(calls) if isinstance(calls, list) else 0)):
+            if not isinstance(calls[i], Mapping):
+                continue
+            function = calls[i].get("function") or calls[i]
+            changed = {"\ue000": "\ue000"}
+            changed = {**function, "arguments": json.dumps(changed) if isinstance(function.get("arguments"), str) else changed}
+            changed = {**calls[i], "function": changed} if "function" in calls[i] else changed
+            changes.append({"tool_calls": [*calls[:i], changed, *calls[i + 1:]]})
+        changes.append({"content": [*content, {"type": "text", "text": "\ue000"}] if isinstance(content, list) else "\ue000"})
+        for change in changes:
+            yield [*messages[:index], {**message, **change}, *messages[index + 1:]]
+
+
+def _split_at_changed_text(text, changed):
+    start = len(_common_text_prefix(text, changed))
+    tail = len(_common_text_prefix(text[start:][::-1], changed[start:][::-1]))
+    return text[start:len(text) - tail], text[len(text) - tail:]
+
+
+def _split_rendered_chat(render, prompt_text, prompt, completion):
+    """The full chat's text and where the prompt ends in it; templates may rewrite the prompt once a completion follows."""
+    full_text, start = render(prompt + completion), 0
+    if full_text.startswith(prompt_text):
+        return full_text, len(prompt_text)
+    for changed in _chats_with_a_changed_text(prompt):
+        try:
+            others = render(changed, add_generation_prompt=True), render(changed + completion)
+        except Exception:  # noqa: BLE001
+            continue
+        (prompt_span, prompt_tail), (full_span, full_tail) = map(_split_at_changed_text, (prompt_text, full_text), others)
+        if others[0] != prompt_text and others[1] != full_text and full_span in prompt_span:
+            start = len(full_text) - len(full_tail)
+            end = start + len(_common_text_prefix(prompt_tail, full_tail))
+            break
+    else:
+        warnings.warn(
+            "Unsloth MLX: the chat template rewrites this prompt once its completion follows, and none of its texts shows "
+            "where it ends. The loss mask was matched instead and may be off; check the labels.",
+            stacklevel=2,
+        )
+        end = _prompt_completion_boundary(list(prompt_text), list(full_text))
+    # <think> and <tool_call> differ inside one token.
+    return full_text, start + len(re.sub(r"[<\[][^<>\[\]\s]*$", "", full_text[start:end]))
+
+
 def _encode_mlx_prompt_completion(
     tokenizer, prompt_text, full_text, *, append_eos=True, state=None,
     step_back=False,
@@ -5985,20 +6119,14 @@ def _encode_mlx_prompt_completion(
 
 def _mask_mlx_prompt_completion_labels(
     tokenizer,
-    prompt_ids,
+    prompt_length,
     input_ids,
     *,
     append_eos=True,
     completion_only_loss=None,
     assistant_mask=None,
+    stops=None,
 ):
-    if input_ids[:len(prompt_ids)] != prompt_ids:
-        warnings.warn(
-            "Mismatch between tokenized prompt and tokenized prompt+completion; "
-            "completion_only_loss masking will use the prompt token length.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
     eos_id = getattr(tokenizer, "eos_token_id", None) if append_eos else None
     if eos_id is not None and (not input_ids or input_ids[-1] != eos_id):
         input_ids.append(int(eos_id))
@@ -6006,12 +6134,13 @@ def _mask_mlx_prompt_completion_labels(
             assistant_mask.append(0)
     completion_mask = None
     if completion_only_loss is not False:
-        completion_mask = [0] * min(len(prompt_ids), len(input_ids))
+        completion_mask = [0] * min(prompt_length, len(input_ids))
         completion_mask.extend([1] * (len(input_ids) - len(completion_mask)))
     labels = _apply_mlx_text_label_masks(
         input_ids,
         completion_mask=completion_mask,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
     return input_ids, labels
 
@@ -6090,8 +6219,12 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         _validate_mlx_assistant_mask(input_ids, assistant_mask, source="text")
     else:
         _validate_mlx_assistant_mask(input_ids, [0] * len(input_ids), source="text")
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(messages, template_kwargs)
+    if end is not None:
+        input_ids, assistant_mask = [*input_ids, end[1]], assistant_mask and [*assistant_mask, 1]
     labels = (
-        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask)
+        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask, stops=stops)
         if assistant_mask is not None else None
     )
     return input_ids, labels
@@ -7395,7 +7528,7 @@ def _extract_vlm_media(
                             if any(key in part for key in ("resized_height", "resized_width", "min_pixels", "max_pixels")):
                                 from unsloth_zoo.vision_utils import fetch_image
                                 image = _resize_vlm_images([image], None)[0]
-                                image = fetch_image({**part, "image": image})
+                                image = fetch_image({**part, "image": image}, image_processor=False)
                             images.append(image)
                 elif part_type in ("video", "video_url", "input_video"):
                     has_video_parts = True
@@ -7446,7 +7579,9 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
+            extracted = process_vision_info(
+                messages, return_video_kwargs=True, keep_image_size=True, image_processor=False, **factor_kwargs,
+            )  # False: mlx-vlm drops the alpha at inference too
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7478,7 +7613,7 @@ def _extract_vlm_media(
                 element = _video_element_dict(video)
                 try:
                     frames, fps = fetch_video(
-                        element, return_video_sample_fps=True,
+                        element, return_video_sample_fps=True, image_processor=False,
                         **({"image_factor": size_factor} if size_factor is not None else {}),
                         **({"clip_frames": clip_frames} if clip_frames else {}),
                     )
@@ -7547,7 +7682,9 @@ def _extract_vlm_pc_media(
 
             raw_images = item["images"]
             vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
+            extracted = process_vision_info(
+                vision_infos, return_video_kwargs=True, keep_image_size=True, image_processor=False,
+            )
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
@@ -9721,16 +9858,13 @@ def _collate_vlm_prompt_completion_batch(
             prompt_text = str(prompt)
 
         if completion_messages is not None:
-            combined = prompt_messages + completion_messages
-            prompt_completion_text = _render_vlm_messages(processor, combined, **template_options)
+            render = partial(_render_vlm_messages, processor, **template_options)
+            full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+            prompt_text, completion_text = full_text[:end], full_text[end:]
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
                 size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
             )
-            prompt_text = _common_text_prefix(
-                prompt_text, prompt_completion_text,
-            )
-            completion_text = prompt_completion_text[len(prompt_text):]
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
@@ -13476,6 +13610,7 @@ def _iter_lazy_tokenized_text_rows(
                 ids = list(encode_mlx_text(tokenizer, text, state=state))
                 if eos_id is not None and (not ids or ids[-1] != eos_id):
                     ids.append(int(eos_id))
+                whole = ids
                 if max_seq_length is not None:
                     ids = ids[:max_seq_length]
                 source_usable = len(ids) >= 2
@@ -13484,6 +13619,11 @@ def _iter_lazy_tokenized_text_rows(
                     ids, labels = _apply_mlx_response_mask_to_text_row(
                         ids, None, response_mask_fn, state=state,
                     )
+                    if len(whole) > len(ids) and getattr(response_mask_fn, "finds_lost_reasoning", False):
+                        kept = _apply_mlx_response_mask_to_text_row(
+                            whole, None, response_mask_fn, state=state,
+                        )[1]
+                        labels = [a if b != -100 else -100 for a, b in zip(labels, kept)]
                 usable = len(ids) >= 2 and _labeled_row_has_supervision(
                     labels, len(ids)
                 )

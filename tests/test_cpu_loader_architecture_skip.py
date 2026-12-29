@@ -36,6 +36,7 @@ def _captured_config(monkeypatch, path, **load):
         seen.update(kwargs)
         raise _Captured
 
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # also where bitsandbytes is not installed
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
     monkeypatch.setattr(loader, "available_ram", lambda: 0)
