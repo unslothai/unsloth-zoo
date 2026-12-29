@@ -1349,8 +1349,11 @@ class ImagePrompts:
         inputs, row = dict(prompt.inputs), np.array([ids])
         for name, values in inputs.items():
             shape = getattr(values, "shape", ())
+            kept = min(shape[1], len(original) if images else len(ids)) if len(shape) > 1 else 0
+            if name == "cross_attention_mask":  # Llama 3.2 Vision: later text reads what the prompt's last token does
+                inputs[name] = np.repeat(np.array(values)[:, -1:], len(ids), axis = 1)
+                inputs[name][:, :kept] = np.array(values)[:, :kept]
             if name in _VLM_RELOCATABLE_SIDECAR_KEYS and len(shape) == 2:
-                kept = min(shape[1], len(original) if images else len(ids))
                 marks = np.zeros(row.shape, dtype = np.array(values).dtype)
                 marks[row == self.image_token] = np.array(values).max()
                 for token in self.unsampled() if images else ():

@@ -670,7 +670,12 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args = MLXDistillationConfig(output_dir="/tmp/d", use_vllm=True, generation_kwargs={"n": 2})
     with pytest.raises(ValueError, match="n=1"):
         trainer._distillation_vllm_params("student")
-    # TRL's completions/* metrics: one value per generation (a training window, an eval batch), averaged over the log.
+    monkeypatch.setattr(vllm_utils, "rollout_engine", None)  # a vision student asks for no engine
+    trainer._image_prompts = object()
+    with pytest.warns(UserWarning, match="samples on MLX"):
+        assert trainer._distillation_vllm_params("student") is None
+    # TRL's completions/* metrics: one value per generation (the accumulation window in training, each batch in
+    # evaluation), averaged over the log. Rows: EOS after 2 tokens, clipped at 3; here one row per micro-batch.
     trainer = MLXDistillationTrainer.__new__(MLXDistillationTrainer)
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_completions=True, per_device_train_batch_size=4)
     trainer.tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, decode=lambda ids, **k: str(ids))
@@ -678,7 +683,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     sampled = (mx.array([[1, 5, 7, 0], [1, 5, 6, 6]]), mx.array([[0, 3], [0, 4]]), mx.array([[-100, 5, 7, -100], [-100, 5, 6, 6]]))
     rows, trainer._global_step = [tuple(part[i:i + 1] for part in sampled) for i in (0, 1)], 0
     for mode in ("train", "eval"):
-        hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None, mode)
+        hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), None, mode)
         for visit, row in enumerate(rows):
             hook(row, visit)
     assert trainer._pop_distillation_metrics("train") == {

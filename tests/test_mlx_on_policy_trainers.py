@@ -31,8 +31,9 @@ if mlx_is_simulated():
     pytest.skip("needs real MLX, the torch shim is installed", allow_module_level=True)
 
 from unsloth_zoo.mlx import distill  # noqa: E402
-from unsloth_zoo.mlx.distill import place_column_images, row_images  # noqa: E402
+from unsloth_zoo.mlx.distill import ImagePrompt, ImagePrompts, check_vision_teacher, place_column_images, row_images  # noqa: E402
 from unsloth_zoo.mlx.grpo import _trl_multimodal_messages  # noqa: E402
+from unsloth_zoo.mlx.trainer import MLXDistillationTrainer  # noqa: E402
 
 
 class _Table(nn.Module):
@@ -167,6 +168,50 @@ def test_vision_distillation_labels_follow_drawn_rows():
     assert _vision_distillation_rows(trainer, ["the cat"], SimpleNamespace(streaming=False), 32, plain=str.upper) == ["THE CAT"]
 
 
+def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
+    prompts = ImagePrompts(SimpleNamespace(tokenizer=lambda: None), {"image_token_id": 9, "vision_start_token_id": 8})
+    nested = {"thinker_config": {"image_token_index": -200, "audio_token_id": 7, "video_token_id": 8}}
+    assert set(ImagePrompts(None, nested).unsampled()) == {7, 8}
+    marks, pixels, rendered = np.array([[0, 1, 1]]), np.ones((2, 3)), []
+    tiles = np.array([0, 1, 1]).reshape(1, 3, 1, 1)
+    prompt = ImagePrompt((5, 9, 9), "x", ("image",), {"token_type_ids": marks, "pixel_values": pixels, "cross_attention_mask": tiles})
+    longer = prompts.extended(prompt, [5, 9, 9, 6, 9, 7])  # a tool's image token is marked too
+    assert longer.inputs["cross_attention_mask"].ravel().tolist() == [0, 1, 1, 1, 1, 1]
+    assert longer.inputs["token_type_ids"].tolist() == [[0, 1, 1, 0, 1, 0]] and longer.inputs["pixel_values"] is pixels
+    prompts.tokenizer = SimpleNamespace(encode=lambda text, **_: [int(c) for c in text])
+    monkeypatch.setattr("unsloth_zoo.mlx.distill._encode_grpo_text", lambda _, text, images, __: (tuple(map(int, text)), text, images, {}))
+    assert prompts.encode("59", ("image",)).ids == (5, 9) and prompts.unsampled() == [8, 9]
+    with pytest.raises(ValueError, match="no image token"):
+        prompts.encode("56", ("image",))
+    monkeypatch.setattr(prompts, "encode", lambda text, images: ImagePrompt((), text, images, {"pixel_values": len(images)}))
+    assert prompts.extended(prompt, [5, 9, 9, 6, 9, 7], "y", ("new",)) == ((5, 9, 9), "xy", ("image", "new"), {"pixel_values": 2})
+    old, new, more = (Image.new("RGB", (8, 8), color) for color in ("red", "green", "blue"))
+    seen = [{"role": "tool", "content": [{"type": "image", "image": old}]}, {"role": "user", "content": "now"}]
+    assert row_images({"prompt": seen, "images": [new, more]}) == (old, new, more) and row_images({"prompt": seen}) == (old,)
+    monkeypatch.setattr("unsloth_zoo.mlx.distill._chat_template", lambda _, turns, **options: rendered.append((turns, options["kwargs"])) or "")
+    row = {"prompt": seen, "images": [new, more], "chat_template_kwargs": {"enable_thinking": False}}
+    assert prompts.render(row, seen) == "" and prompts.render(row, seen, [{"role": "assistant", "content": "ok"}]) == ("", "")
+    assert [options for _, options in rendered] == [{"enable_thinking": False}] * 3
+    assert [part["type"] for turn in rendered[0][0] for part in turn["content"]] == ["image", "image", "image", "text"]
+    for images, match in (([new, more], "bare image"), ([], "marks more")):
+        with pytest.raises(ValueError, match=match):
+            row_images({"prompt": [{"role": "user", "content": [{"type": "image"}]}], "images": images})
+    assert row_images({"prompt": "text"}) == () and row_images({"prompt": "text", "image": "one", "images": []}) == ("one",)
+    model = lambda kind, **more: SimpleNamespace(config={"model_type": kind}, **more)  # noqa: E731
+    for teacher, match in ((model("a"), "both student and teacher"), (model("b", _is_vlm_model=True), "cannot read the images")):
+        with pytest.raises(ValueError, match=match):
+            check_vision_teacher(model("a", _is_vlm_model=True), teacher, False)
+    for kind, crosses in (("b", True), ("a_moe", False)):
+        check_vision_teacher(model("a", _is_vlm_model=True), model(kind, _is_vlm_model=True), crosses)
+    (trainer := object.__new__(MLXDistillationTrainer)).__dict__.update(model=model("a", _is_vlm_model=True), _image_prompts=prompts)
+    with pytest.raises(ValueError, match="both student and teacher"):  # an image a tool returned to a text teacher
+        trainer._vision_batch(model("a"), (None, None), [prompt])
+    own, given = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), {"processor": lambda: None}  # a tokenizer
+    student = SimpleNamespace(_processor=own, _config={"model_type": "phi4mm"}, _base_weights={"w": 1})
+    trainer._take_processor(student, None, SimpleNamespace(vlm_chat_template=None, compile_mode="auto", image_size=64), (), given)
+    assert given["processor"] is own and trainer._image_prompts.processor is own and trainer._image_prompts.image_size == 64
+
+
 def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
     from mlx_vlm.models.base import InputEmbeddingsFeatures
     from unsloth_zoo.mlx import compile as mc, utils
@@ -176,6 +221,31 @@ def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
     features = embed(SimpleNamespace(training=False))
     assert utils._unpack_embed_result(features, None)[1]["deepstack_visual_embeds"] is levels
     assert features.to_dict()["deepstack_visual_embeds"] is None  # a generation prompt carries the compact state instead
+
+
+def test_a_vision_students_plain_prompt_keeps_its_bos():
+    # as Llama's, it reads text after a BOS it is given ("^") otherwise than after the BOS it adds
+    tokenizer = SimpleNamespace(bos_token="^", decode=lambda ids, **_: "^" * len(ids), encode=lambda text, add_special_tokens:
+                                [ord("^")] * add_special_tokens + [ord(c) for c in (text.upper() if "^" in text else text)])
+    vars(trainer := object.__new__(MLXDistillationTrainer)).update(_tool_loop=None, _row_notes=distill.RowNotes(), _image_prompts=ImagePrompts(SimpleNamespace(tokenizer=tokenizer), {}))
+    trainer._image_prompts.tokenizer = tokenizer
+    (row,) = trainer._distillation_dataset([{"prompt": "ab"}], None, SimpleNamespace(max_seq_length=9, max_completion_length=2, streaming=False))
+    assert row["input_ids"][:-1] == [ord(c) for c in "^ab"]
+    assert trainer._image_prompts.plain("ab", ()).text == trainer._image_prompts.plain("^ab", ()).text == "^ab"
+
+
+def test_streamed_image_rows_without_room_are_not_held():
+    vars(trainer := object.__new__(MLXDistillationTrainer)).update(_tool_loop=None, _row_notes=distill.RowNotes())
+    trainer._image_prompts = SimpleNamespace(render=lambda row, prompt: prompt, plain=lambda text, images: SimpleNamespace(ids=text, text=text))
+    with pytest.warns(UserWarning, match="streamed prompt"):
+        list(trainer._distillation_dataset(iter([{"prompt": "abcd"}, {"prompt": "abc"}]), None, SimpleNamespace(max_seq_length=4, streaming=True)))
+    assert [note[0] for note, *_ in trainer._row_notes._notes.values()] == ["abc"]
+    trainer._skip_batch(iter([(None, None, mx.array([[-100, 1]]))]))  # nor one whose batch a resume skips
+    trainer._skip_batch(iter([(None, None, None)]))
+    assert not trainer._row_notes._notes
+    (row,) = trainer._distillation_dataset(iter([{"prompt": "abc"}]), None, SimpleNamespace(max_seq_length=4, streaming=False))
+    for _ in range(2):  # read into a list, a stream's rows serve every epoch
+        assert trainer._row_notes.drop([row["labels"]])[0][0] == "abc"
 
 
 def test_distillation_media_stays_with_its_row(monkeypatch):

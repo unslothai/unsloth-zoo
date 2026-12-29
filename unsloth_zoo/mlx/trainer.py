@@ -10549,11 +10549,66 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         super().__init__(*args, **kwargs)
 
     def _distillation_dataset(self, dataset, tokenizer, args, formatting_func=None):
-        return _warn_prompt_room(_distillation_prompt_rows(
-            dataset, tokenizer, getattr(args, "chat_template_kwargs", None), formatting_func), args)
+        loop = self._tool_loop
+        options = getattr(args, "chat_template_kwargs", None) if loop is None else {**loop.template_kwargs, "tools": loop.tools}
+        if self._image_prompts is None or not self._takes_images:
+            return _warn_prompt_room(_distillation_prompt_rows(dataset, tokenizer, options, formatting_func), args)
+        prompts = self._image_prompts
+        prompts.options = dict(options or {})
+        if loop is not None:
+            loop.vision = prompts
+
+        def encode(row, read, once):
+            from .distill import row_images
+
+            images = row_images(row, getattr(prompts, "processor", None))
+            text = prompts.render(row, row["prompt"])
+            encoded = (prompts.plain if isinstance(row["prompt"], str) else prompts.encode)(text, images)
+            ids, text = list(encoded.ids), encoded.text
+            skipped = args.max_seq_length and len(ids) >= args.max_seq_length  # no batch would take its note
+            key = 0 if skipped else self._row_notes.put((text, read), once)
+            return {"input_ids": [*ids, 0], "labels": [-100] * len(ids) + [key]}
+
+        return _warn_prompt_room(_noted_rows(dataset, encode, args.streaming), args)
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
+        recorded = self._recorded_sampler(sampler, mode)
+        prompts = self._image_prompts
+        if recorded is None or prompts is None or not self._takes_images:
+            return recorded
+
+        def hook(batch, visit):
+            notes, batch = self._row_notes.take(batch)
+            images = self._read_images(teacher, [(text, read()) for text, read in notes])
+            batch, _sampled = recorded(batch, visit, images)
+            return (*batch[:3], self._vision_batch(teacher, batch, images)), True
+
+        return hook
+
+    def _read_images(self, teacher, rows):
+        from .distill import check_vision_teacher, row_images
+
+        images = [self._image_prompts.encode(text, row_images(row, self._image_prompts.processor)) for text, row in rows]
+        if any(prompt.images for prompt in images):
+            check_vision_teacher(self.model, teacher, False)
+        return images
+
+    def _vision_batch(self, teacher, batch, images):
+        """The rows as a vision batch, or None for text rows a text teacher reads too."""
+        from .distill import check_vision_teacher
+
+        if any(prompt.images for prompt in images):
+            check_vision_teacher(self.model, teacher, False)  # a tool may have returned the first image
+        elif teacher is not None and not _is_vlm_model(teacher):
+            return None
+        return self._image_prompts.batch(*batch[:2], images)
+
+    def _recorded_sampler(self, sampler, mode):
+        """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""
         from .distill import gkd_stop_ids
+
+        if sampler is None:
+            return None
 
         samples = None
         if self.args.log_completions and self._saves_completion_rows:
@@ -10566,8 +10621,8 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         self._distillation_metrics = getattr(self, "_distillation_metrics", None) or {"train": {}, "eval": {}}
         ends = set(gkd_stop_ids(self.tokenizer, self.model)) | {getattr(self.tokenizer, "pad_token_id", None)}
 
-        def hook(batch, visit):
-            batch, sampled = sampler(batch, visit)
+        def hook(batch, visit, images=None):
+            batch, sampled = sampler(batch, visit) if images is None else sampler(batch, visit, images)
             if sampled:
                 ids, lengths, labels = (np.array(a) for a in batch[:3])
                 spans = [(row, int(np.argmax(labels[row] != -100)), int(end)) for row, end in enumerate(lengths[:, 1])]
@@ -10583,6 +10638,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
         return hook
 
+    _takes_images = True
     _saves_completion_rows = True
     _pools_completion_metrics = False
 
@@ -10625,7 +10681,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         if run is not None:
             import wandb
 
-            if self.args.log_unique_prompts:
+            if getattr(self.args, "log_unique_prompts", None) or getattr(self.args, "wandb_log_unique_prompts", None):
                 frame = frame.drop_duplicates(subset=["prompt"])
             run.log({name: wandb.Table(dataframe=frame)}, step=step)
 
@@ -10658,9 +10714,12 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         from . import vllm_utils
         from .grpo import vllm_rollout_params
 
-        if not vllm_utils.rollout_engine(model, self.args, "DistillationTrainer"):
+        if self.args.use_vllm and self._image_prompts is not None:
+            warnings.warn("Unsloth MLX: a vision student samples on MLX; use_vllm has no effect.", stacklevel=2)
             return None
-        params = vllm_rollout_params(_distillation_sampling(self.args), self.tokenizer.eos_token_id)
+        if not vllm_utils.rollout_engine(model, self.args, type(self).__name__.removeprefix("MLX")):
+            return None
+        params = vllm_rollout_params(self._distillation_spec().sampling, self.tokenizer.eos_token_id)
         params.pop("stop_token_ids")  # the sampler stops on every EOS id
         return {**params, **_vllm_request_options(self.args)}
 
