@@ -494,6 +494,20 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
             distill.teacher_load_kwargs(refused)
 
 
+def test_distillation_continues_assistant_prefill():
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.trainer import _distillation_prompt_rows
+
+    backend = Tokenizer(models.BPE({"u": 0, "a": 1, "|": 2, "{": 3, "!": 4}, []))
+    tok = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="!")
+    tok.chat_template = "{% for m in messages %}{{ m.content }}|{% endfor %}{% if add_generation_prompt %}a{% endif %}"
+    turns = [{"role": "user", "content": "u"}, {"role": "assistant", "content": "{"}]
+    for options in (None, {"continue_final_message": True}):
+        rows = _distillation_prompt_rows([{"prompt": turns}, {"prompt": turns[:1]}], tok, options)
+        assert [row["input_ids"] for row in rows] == [[0, 2, 3, 4], [0, 2, 1, 4]]
+
+
 def test_distillation_rows_with_media_are_refused():
     from unsloth_zoo.mlx.trainer import _chatml_rows, _distillation_prompt_rows
 

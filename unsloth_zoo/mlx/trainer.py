@@ -10143,7 +10143,13 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, for
         if _is_conversational_prompt(prompt):
             messages = _normalize_mlx_messages(prompt, is_vlm=False)
             options = {**(chat_template_kwargs or {}), **_vlm_row_template_options(row, messages)}
-            options.update(tokenize=True, add_generation_prompt=True)
+            options["tokenize"] = True
+            if messages[-1].get("role") == "assistant":
+                options.pop("add_generation_prompt", None)
+                options["continue_final_message"] = options.get("continue_final_message") or True
+            else:
+                options.pop("continue_final_message", None)
+                options["add_generation_prompt"] = True
             ids = _apply_mlx_chat_template_ids(tokenizer, messages, None, **options)
         else:
             ids = encode_mlx_text(tokenizer, prompt)
