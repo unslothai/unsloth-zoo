@@ -62,8 +62,12 @@ def test_the_commit_is_looked_up_once(hub, revision):
 
 
 @pytest.mark.parametrize("revision", [None, "a" * 40])
-def test_the_config_records_the_commit(hub, revision):
+def test_the_config_records_the_commit(hub, monkeypatch, revision):
     # transformers >= 5.18 dropped it; a merged GPTQ / AWQ export reads the base again at this commit.
+    from transformers import PreTrainedConfig
+    if getattr(PreTrainedConfig, "_unsloth_commit_hash_patched", False):  # conftest's GPU-mode unsloth, not a CPU load
+        for name in ("get_config_dict", "from_dict"):
+            monkeypatch.setattr(PreTrainedConfig, name, classmethod(vars(PreTrainedConfig)[name].__func__.__wrapped__))
     assert _load(hub, "org/tiny", revision = revision)[0].config._commit_hash == SHAS["org/tiny"]
 
 
