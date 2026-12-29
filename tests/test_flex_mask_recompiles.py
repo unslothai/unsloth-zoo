@@ -56,6 +56,31 @@ def test_mask_values_unchanged(built, lengths):
         _mask_mod(built, rows)
 
 
+@pytest.mark.parametrize("before", [0, 4])
+@pytest.mark.parametrize("padded", [False, True])
+def test_a_used_static_cache_keeps_the_prompt_causal(built, before, padded):
+    # The first full attention layer moves the cache's length counter before its attention reads the mask.
+    from transformers import LlamaConfig, StaticCache
+
+    config = LlamaConfig(hidden_size = 8, num_attention_heads = 2, num_key_value_heads = 2, num_hidden_layers = 1)
+    cache = StaticCache(config = config, max_cache_len = 16)
+    write = lambda n: cache.update(torch.zeros(2, 2, n, 4), torch.zeros(2, 2, n, 4), 0, {"cache_position": None})
+    write(3)
+    cache.reset()
+    if before:
+        write(before)
+    rows = _rows((before + 6, before + 5), 16) if padded else None
+    masking_utils.flex_attention_mask(
+        batch_size = 2, q_length = 6, kv_length = 16, q_offset = cache.get_seq_length(), attention_mask = rows
+    )
+    mask_mod = built.pop()
+    write(6)
+    q, kv = torch.arange(6)[:, None], torch.arange(16)[None, :]
+    seen = torch.stack([mask_mod(torch.tensor(b), torch.tensor(0), q, kv) for b in range(2)])
+    want = (kv <= q + before).expand(2, -1, -1)
+    assert torch.equal(seen, want & rows[:, None] if padded else want)
+
+
 def test_older_torch_keeps_transformers_block_padding(monkeypatch):
     from unsloth_zoo.temporary_patches import misc
 
