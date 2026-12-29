@@ -39,7 +39,10 @@ def _loads_again(init_handles):
                 if hasattr(self, "_run"):
                     self._run = None  # Triton 3.5+ would take the kernel for loaded and launch None
                 if last or torch.cuda.is_current_stream_capturing():
-                    raise
+                    # PyTorch's own error: an older unsloth retries a step or a decode only after that one.
+                    raise torch.cuda.OutOfMemoryError(
+                        f"CUDA out of memory. Triton could not load the kernel {self.name} ({error})"
+                    ) from error
             # Triton's memory is not PyTorch's: only PyTorch's own allocations give back the cache by themselves.
             torch.cuda.empty_cache()
 

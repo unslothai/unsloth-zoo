@@ -65,7 +65,7 @@ def test_a_full_card_gives_back_the_cache_and_loads_again(card):
 
 def test_a_card_that_stays_full_raises_and_the_kernel_loads_later(card):
     card.errors = [FULL, FULL]
-    with pytest.raises(RuntimeError, match = "out of memory"):
+    with pytest.raises(torch.cuda.OutOfMemoryError, match = "could not load the kernel"):
         _launch(card)
     assert (card.loads, card.freed, card.launched) == (2, 1, [])
     _launch(card)
@@ -74,7 +74,7 @@ def test_a_card_that_stays_full_raises_and_the_kernel_loads_later(card):
 
 def test_the_cache_stays_during_a_capture(card):
     card.errors, card.capturing = [FULL], True
-    with pytest.raises(RuntimeError, match = "out of memory"):
+    with pytest.raises(torch.cuda.OutOfMemoryError, match = "could not load the kernel"):
         _launch(card)
     assert (card.loads, card.freed) == (1, 0)
     card.capturing = False
