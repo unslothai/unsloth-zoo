@@ -539,8 +539,10 @@ def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites(tools):
 class _TemplateOptionsProcessor(_RewritingTemplateProcessor):
     openings = set()
 
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None, mode=""):
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None, mode="", enable_thinking=True):
         assert tokenize is False
+        if not enable_thinking:
+            mode = "-"
         if tools is not None and not all(isinstance(tool, dict) for tool in tools):
             raise ValueError("Tools should either be a JSON schema, or a callable function")
         text = "" if tools is None else "T" + "".join(tool["name"] for tool in tools) + ";"
@@ -570,6 +572,8 @@ def _vlm_row_texts(row, **kwargs):
     # As CUDA's collator: row kwargs beat the tools column, and the collator's own flags beat kwargs.
     ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": [{"name": "y"}]}}, "Ty;UQ;AR;"),
     ({"chat_template_kwargs": {"tokenize": True, "add_generation_prompt": True, "continue_final_message": True}}, "UQ;AR;"),
+    ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": None, "enable_thinking": None}}, "Tx;UQ;AR;"),
+    ({"chat_template_kwargs": {"enable_thinking": False}}, "U-Q;A-R;"),
 ])
 @pytest.mark.parametrize("columns", ["messages", "text", "prompt_completion"])
 def test_vlm_rows_render_with_their_tools_and_chat_template_kwargs(columns, options, expected):

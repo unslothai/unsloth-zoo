@@ -5600,7 +5600,9 @@ def _vlm_row_template_options(row, messages):
         return {}
     tools = _mlx_row_tools(row)
     options = {} if tools is None else {"tools": tools}
-    options.update(row.get("chat_template_kwargs") or {})
+    # Arrow fills absent struct fields with None, not a template override.
+    if kwargs := row.get("chat_template_kwargs"):
+        options.update((key, value) for key, value in kwargs.items() if value is not None)
     for key in ("tokenize", "add_generation_prompt", "continue_final_message"):
         options.pop(key, None)
     return options
