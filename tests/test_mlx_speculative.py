@@ -1880,12 +1880,15 @@ def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
 @pytest.mark.parametrize("prose, draft, native", [(0, 0.018, True), (250, 0.018, True), (250, 0.040, True), (250, 0.018, False)])
 def test_mtp_reply_scores_the_copies_it_did_not_run(prose, draft, native):
     passage = list(range(100, 228))
-    script, at, copied, scored = [*([*passage[:5], 9] * 50)[:prose], *passage], 0, [], []
+    script = ((passage[:5] + [9]) * 50)[:prose] + passage
+    at, copied = 0, []
     c = DraftController(max_depth = 1)
-    c._mtp_costs, c.plain_cost[1], c.copy_acceptance = {1: deque([draft] * 4)} if native else None, _Ema(0.014, 2), _Ema(0.05, 200)
+    if native:
+        c._mtp_costs = {1: deque([draft] * 4)}
+    c.plain_cost[1], c.copy_acceptance = _Ema(0.014, 2), _Ema(0.05, 200)
     row = S._Row(S.EngineRow(None, 1, [7, *passage, 8], max_tokens = 1000), c)
-    row.draft, seed, record_plain, observe = SimpleNamespace(ready = True), row.state.stats.copy.count, c.record_plain, c.observe_offer
-    c.observe_offer = lambda state, emitted: scored.append((at, [*state.copy_offer[:1]] == emitted[:1])) or observe(state, emitted)
+    row.draft = SimpleNamespace(ready = True)
+    seed, record_plain = row.state.stats.copy.count, c.record_plain
     c.observe_interval = lambda _: None
     c.record_plain = lambda rows, steps, *_: record_plain(rows, steps, steps * 0.014, 0.014 if steps > 2 else None)
 
@@ -1910,18 +1913,28 @@ def test_mtp_reply_scores_the_copies_it_did_not_run(prose, draft, native):
                           _stream = S.mx.cpu, drafter = SimpleNamespace(push = lambda *_: None))
     while at < len(script) - 17:
         row.max_tokens = row.emitted + len(script) - at
-        list(engine.step())
+        start, previous = at, row.state.stats.copy.value
+        tokens = [t for out in engine.step() for t in out.tokens]
+        assert tokens == script[start:at]
+        if start >= prose + 8:
+            assert row.state.stats.copy.value >= previous
     late = sum(count for start, count in copied if start >= prose)
-    assert (late > 70) == native and sum(start < prose for start, _ in copied) < 10
-    assert row.state.stats.copy.count - seed <= at and all(right for start, right in scored if start > prose + 8)
+    assert (late > 70) == native, late
+    assert sum(start < prose for start, _ in copied) < 10
+    assert row.state.stats.copy.count - seed <= at
 
 
 @pytest.mark.parametrize("emitted, samples", [([5, 9, 7], [1, 0]), ([5], [1]), ([5, 6, 7, 8], [1, 1, 1])])
 def test_mtp_unused_offer_is_scored_like_a_copy_round(emitted, samples):
-    c, row = _native_mtp([[0.018] * 3], depth = 1)
-    row.stats.copy, row.copy_offer, shared = Mock(), [5, 6, 7], (c.copy_acceptance.value, c.copy_acceptance.count)
-    c.observe_offer(row, emitted)
-    assert [call.args[0] for call in row.stats.copy.update.call_args_list] == samples
+    c = DraftController(max_depth = 3, max_copy = 3)
+    c._mtp_costs = {}
+    row = S._Row(S.EngineRow(None, 4, [1, 2, 3, 4, 5, 6, 7, 1, 2, 3]), c)
+    row.state.stats.copy = Mock()
+    shared = c.copy_acceptance.value, c.copy_acceptance.count
+    c.plan = lambda _: RoundPlan("round", rows = (RowPlan("draft", 3),))
+    engine = _bare_engine(SpeculativeEngine, controller = c, lm = SimpleNamespace(), _rows = [row], _round = lambda *_: [row.take(emitted)])
+    list(engine.step())
+    assert [call.args[0] for call in row.state.stats.copy.update.call_args_list] == samples
     assert (c.copy_acceptance.value, c.copy_acceptance.count) == shared
 
 
