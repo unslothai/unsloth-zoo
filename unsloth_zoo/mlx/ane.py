@@ -624,7 +624,7 @@ def _bank_program(layers, tile, sources, short = False):
         width = k // _down_slabs(k)
         bottom = [weight(_dequantized(down, columns = slice(j, j + width))) for j in range(0, k, width)]
         procedures.append(_slice(i, hidden, k, tile, top, bottom))
-        if short:   # Reuse the same blob offsets so both procedures share resident weights.
+        if short:
             halves.append(_slice(i + len(layers), hidden, k, tile // 2, top, bottom))
     return mil_program(procedures + halves), blob.bytes()
 
@@ -860,8 +860,7 @@ class _Split:
         self.bank.release()
 
     def evaluate(self, request = None):
-        """Run the Neural Engine half on the worker. A timed-out evaluation may still be running, so its native objects
-        are never released, not even at exit, and since it holds the worker every split stops."""
+        """Run the Neural Engine half on the worker. After a timeout its native objects are never released and every split stops."""
         request = request or self.request
         try:
             _worker().run(request.run)
@@ -883,7 +882,6 @@ class _Split:
         return project(2, nn.silu(project(0, x)) * project(1, x))
 
     def __call__(self, x, route = None):
-        """One full or short tile, with the feature axis last."""
         from .inference import _int8_checks_pass
 
         planes = mx.contiguous(_rotate(x.astype(mx.float16)).T)
