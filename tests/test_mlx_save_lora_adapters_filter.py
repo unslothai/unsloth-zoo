@@ -9,11 +9,13 @@ import torch
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_shim():
-    import sys
-    if "mlx" in sys.modules:
-        return
-    from mlx_simulation import simulate_mlx_on_torch
+    from mlx_simulation import mlx_stub, simulate_mlx_on_torch
     simulate_mlx_on_torch()
+    from unsloth_zoo.mlx import utils
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(utils, "mx", mlx_stub)
+        yield
 
 
 class _MockDropoutKeepProb:
