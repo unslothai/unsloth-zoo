@@ -48,6 +48,7 @@ from packaging.version import Version as _Version
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
 
@@ -2226,6 +2227,7 @@ _HEAD_TRANSFORM_KNOBS = {
     "logit_scale": ("args", "config"),          # Cohere: out * logit_scale
     "output_multiplier": ("attr", "args", "config"),  # Muse Glimmer: pre-softcap multiply
     "logits_scaling": ("attr", "args", "config"),  # Granite: out / logits_scaling
+    "logits_mup_width_multiplier": ("args", "config"),  # Inkling: divides the head's input
     "lm_head_multiplier": ("args", "config"),   # Falcon-H1 tied composite
     "dim_model_base": ("args", "config"),       # MiniCPM untied ratio divide
     "mup_width_multiplier": ("attr", "args", "config"),  # Phi3Small masked tail
@@ -2311,6 +2313,8 @@ def _aux_knob(tm, name):
 def _detect_head_transform(model, head_status):
     """Returns (scale, problem): a problem means fall back to eager, scale None is a no-op."""
     tm = _get_output_transform_owner(model)
+    if getattr(tm, "multimax", None) is not None:
+        return None, "MultiMax (ERNIE 5.5) reshapes logits after the output head, which fused CCE cannot reproduce"
     present = {}
     for name, sites in _HEAD_TRANSFORM_KNOBS.items():
         value, conflict = _knob_value(tm, name, sites)
@@ -2343,7 +2347,7 @@ def _detect_head_transform(model, head_status):
                           "supported range)")
         return scale, None
     # The remaining knobs are ratios num/den mirrored from their forwards.
-    if knob == "logits_scaling":
+    if knob in ("logits_scaling", "logits_mup_width_multiplier"):
         num, problem = 1.0, None
         den, p2 = _validated_knob(raw, knob)
     elif knob == "lm_head_multiplier":
@@ -5520,6 +5524,7 @@ def _mark_vlm_image_parts(messages, image_token):
 def _render_vlm_messages(
     processor,
     messages,
+    /,
     *,
     add_generation_prompt=False,
     **template_options,
@@ -5605,13 +5610,42 @@ def _mlx_row_tools(row):
     # As in TRL's SFTTrainer; empty tools are dropped because Llama renders tool boilerplate for [].
     tools = row.get("tools") if isinstance(row, Mapping) else None
     if isinstance(tools, str):
-        tools = json.loads(tools)
+        tools = json.loads(tools) if tools.strip() else None
     return tools or None
+
+
+def _vlm_row_template_options(row, messages):
+    if not isinstance(row, Mapping) or not isinstance(messages, list):
+        return {}
+    tools = _mlx_row_tools(row)
+    options = {} if tools is None else {"tools": tools}
+    # Arrow fills absent struct fields with None, not a template override.
+    if kwargs := row.get("chat_template_kwargs"):
+        options.update((key, value) for key, value in kwargs.items() if value is not None)
+    for key in ("tokenize", "add_generation_prompt", "continue_final_message"):
+        options.pop(key, None)
+    return options
+
+
+def _vlm_prompt_completion(row, processor=None):
+    """With a processor, images of the row's column get their place in plain text turns."""
+    prompt, completion = row.get("prompt", ""), row.get("completion", "")
+    if processor is not None and isinstance(prompt, list):
+        turns = completion if isinstance(completion, list) else []
+        turns = _place_vlm_column_images(processor, row, prompt + turns)
+        prompt, turns = turns[:len(prompt)], turns[len(prompt):]
+        if isinstance(completion, list): completion = turns
+    prompt = _normalize_vlm_messages(prompt)
+    completion = _normalize_vlm_messages(completion)
+    if isinstance(completion, list) and isinstance(prompt, str):
+        prompt = [{"role": "user", "content": prompt}]
+    return prompt, completion
 
 
 def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
-        return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
+        messages = _normalize_mlx_messages(messages, is_vlm=True)
+        return _render_vlm_messages(target, messages, **_vlm_row_template_options(row, messages))
 
     tokenizer = _get_processor_tokenizer(target)
     normalize_mlx_chat_template(tokenizer, is_vlm=False, strict=True)
@@ -5671,6 +5705,17 @@ def render_mlx_chat_example(
         return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if is_vlm and all(
+            (allow_raw_text and isinstance(half, str)) or _looks_like_mlx_chat_value(half)
+            for half in (item["prompt"], item["completion"])
+        ):
+            prompt, completion = _vlm_prompt_completion(item)
+            if isinstance(prompt, str):
+                return prompt + completion
+            options = _vlm_row_template_options(item, prompt)
+            if isinstance(completion, str):
+                return _render_vlm_messages(target, prompt, add_generation_prompt=True, **options) + completion
+            return _render_vlm_messages(target, prompt + completion, **options)
         if (
             not is_vlm
             and _looks_like_mlx_chat_value(item["prompt"])
@@ -5943,6 +5988,17 @@ def _tokenize_mlx_conversational_prompt_completion(
         _validate_mlx_assistant_mask(
             input_ids, [0] * len(input_ids), source="conversational"
         )
+    prompt_length = len(prompt_ids)
+    if completion_only_loss is not False and input_ids[:prompt_length] != prompt_ids:
+        render = partial(tokenizer.apply_chat_template, tokenize=False, tools=tools, **template_kwargs)
+        prompt_text = render(prompt_messages, add_generation_prompt=True)
+        full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+        try:
+            prompt_length = _mlx_prompt_completion_boundary(
+                encode_mlx_text(tokenizer, full_text[:end], state=state, add_special_tokens=False), input_ids,
+            )
+        except ValueError:  # the text encodes to other ids than the template returned
+            prompt_length = _prompt_completion_boundary(prompt_ids, input_ids)
     stops = _mlx_chat_stops(tokenizer)
     end = stops.end(completion_messages, template_kwargs)
     if end is not None:
@@ -5950,7 +6006,7 @@ def _tokenize_mlx_conversational_prompt_completion(
         if assistant_mask is not None: assistant_mask = [*assistant_mask, 1]
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        prompt_ids,
+        prompt_length,
         input_ids,
         append_eos=False,
         completion_only_loss=completion_only_loss,
@@ -5973,7 +6029,7 @@ def _tokenize_mlx_prompt_completion(
     )
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        list(encoded.input_ids[:encoded.prompt_length]),
+        encoded.prompt_length,
         list(encoded.input_ids),
         append_eos=append_eos,
         completion_only_loss=completion_only_loss,
@@ -6012,6 +6068,56 @@ def _mlx_prompt_completion_boundary(
     return prompt_length
 
 
+def _chats_with_a_changed_text(messages):
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        changes, content, calls = [], message.get("content"), message.get("tool_calls")
+        # Calls go first: Gemma 4 moves content beside a call after its result. Names stay, as results may repeat them.
+        for i in reversed(range(len(calls) if isinstance(calls, list) else 0)):
+            if not isinstance(calls[i], Mapping):
+                continue
+            function = calls[i].get("function") or calls[i]
+            changed = {"\ue000": "\ue000"}
+            changed = {**function, "arguments": json.dumps(changed) if isinstance(function.get("arguments"), str) else changed}
+            changed = {**calls[i], "function": changed} if "function" in calls[i] else changed
+            changes.append({"tool_calls": [*calls[:i], changed, *calls[i + 1:]]})
+        changes.append({"content": [*content, {"type": "text", "text": "\ue000"}] if isinstance(content, list) else "\ue000"})
+        for change in changes:
+            yield [*messages[:index], {**message, **change}, *messages[index + 1:]]
+
+
+def _split_at_changed_text(text, changed):
+    start = len(_common_text_prefix(text, changed))
+    tail = len(_common_text_prefix(text[start:][::-1], changed[start:][::-1]))
+    return text[start:len(text) - tail], text[len(text) - tail:]
+
+
+def _split_rendered_chat(render, prompt_text, prompt, completion):
+    """The full chat's text and where the prompt ends in it; templates may rewrite the prompt once a completion follows."""
+    full_text, start = render(prompt + completion), 0
+    if full_text.startswith(prompt_text):
+        return full_text, len(prompt_text)
+    for changed in _chats_with_a_changed_text(prompt):
+        try:
+            others = render(changed, add_generation_prompt=True), render(changed + completion)
+        except Exception:  # noqa: BLE001
+            continue
+        (prompt_span, prompt_tail), (full_span, full_tail) = map(_split_at_changed_text, (prompt_text, full_text), others)
+        if others[0] != prompt_text and others[1] != full_text and full_span in prompt_span:
+            start = len(full_text) - len(full_tail)
+            end = start + len(_common_text_prefix(prompt_tail, full_tail))
+            break
+    else:
+        warnings.warn(
+            "Unsloth MLX: the chat template rewrites this prompt once its completion follows, and none of its texts shows "
+            "where it ends. The loss mask was matched instead and may be off; check the labels.",
+            stacklevel=2,
+        )
+        end = _prompt_completion_boundary(list(prompt_text), list(full_text))
+    # <think> and <tool_call> differ inside one token.
+    return full_text, start + len(re.sub(r"[<\[][^<>\[\]\s]*$", "", full_text[start:end]))
+
+
 def _encode_mlx_prompt_completion(
     tokenizer, prompt_text, full_text, *, append_eos=True, state=None,
     step_back=False,
@@ -6041,7 +6147,7 @@ def _encode_mlx_prompt_completion(
 
 def _mask_mlx_prompt_completion_labels(
     tokenizer,
-    prompt_ids,
+    prompt_length,
     input_ids,
     *,
     append_eos=True,
@@ -6049,13 +6155,6 @@ def _mask_mlx_prompt_completion_labels(
     assistant_mask=None,
     stops=None,
 ):
-    if input_ids[:len(prompt_ids)] != prompt_ids:
-        warnings.warn(
-            "Mismatch between tokenized prompt and tokenized prompt+completion; "
-            "completion_only_loss masking will use the prompt token length.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
     eos_id = getattr(tokenizer, "eos_token_id", None) if append_eos else None
     if eos_id is not None and (not input_ids or input_ids[-1] != eos_id):
         input_ids.append(int(eos_id))
@@ -6063,7 +6162,7 @@ def _mask_mlx_prompt_completion_labels(
             assistant_mask.append(0)
     completion_mask = None
     if completion_only_loss is not False:
-        completion_mask = [0] * min(len(prompt_ids), len(input_ids))
+        completion_mask = [0] * min(prompt_length, len(input_ids))
         completion_mask.extend([1] * (len(input_ids) - len(completion_mask)))
     labels = _apply_mlx_text_label_masks(
         input_ids,
@@ -9769,20 +9868,10 @@ def _collate_vlm_prompt_completion_batch(
     all_video_kwargs = []
 
     for item in items:
-        prompt_raw = item.get("prompt", "")
-        completion_raw = item.get("completion", "")
-        if isinstance(prompt_raw, list):
-            turns = completion_raw if isinstance(completion_raw, list) else []
-            turns = _place_vlm_column_images(processor, item, prompt_raw + turns)
-            prompt_raw, turns = turns[:len(prompt_raw)], turns[len(prompt_raw):]
-            if isinstance(completion_raw, list): completion_raw = turns
-        prompt = _normalize_vlm_messages(prompt_raw)
-        completion = _normalize_vlm_messages(completion_raw)
-        # If the completion is chat-style, wrap a raw prompt as a user message so both render through one template.
-        if isinstance(completion, list) and isinstance(prompt, str):
-            prompt = [{"role": "user", "content": prompt}]
+        prompt, completion = _vlm_prompt_completion(item, processor)
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
+        template_options = _vlm_row_template_options(item, prompt_messages)
         # Scan the completion too, so a misplaced clip cannot pass the gate.
         if any(_vlm_audio_part_state(completion_messages or [])):
             raise ValueError(
@@ -9811,22 +9900,20 @@ def _collate_vlm_prompt_completion_batch(
                 processor,
                 prompt_messages,
                 add_generation_prompt=True,
+                **template_options,
             )
         else:
             prompt_text = str(prompt)
 
         if completion_messages is not None:
-            combined = prompt_messages + completion_messages
-            prompt_completion_text = _render_vlm_messages(processor, combined)
+            render = partial(_render_vlm_messages, processor, **template_options)
+            full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+            prompt_text, completion_text = full_text[:end], full_text[end:]
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
                 size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
                 image_markers=_vlm_image_markers(processor),
             )
-            prompt_text = _common_text_prefix(
-                prompt_text, prompt_completion_text,
-            )
-            completion_text = prompt_completion_text[len(prompt_text):]
         else:
             images, videos, video_kwargs = _extract_vlm_pc_media(
                 item, prompt_messages, completion_messages, image_size,
@@ -10076,7 +10163,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         else:
             messages = _normalize_vlm_messages(raw)
-            text = _render_vlm_messages(processor, messages)
+            text = _render_vlm_messages(processor, messages, **_vlm_row_template_options(item, messages))
         if not text:
             raise ValueError(
                 "Unsloth MLX VLM: no text could be rendered for this dataset row. "
@@ -10092,7 +10179,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             if split is not messages and raw is item:
                 text = render_mlx_chat_example(processor, split, is_vlm=True)
             elif split is not messages:
-                text = _render_vlm_messages(processor, split)
+                text = _render_vlm_messages(processor, split, **_vlm_row_template_options(item, split))
         all_texts.append(text)
         all_images.append(images)
         all_videos.append(videos)
@@ -18478,8 +18565,8 @@ _MODEL_WEIGHT_SUFFIXES = (
     ".pth",
 )
 _MODEL_SIDECAR_SUFFIXES = (".json", ".jinja", ".model", ".txt", ".py")
-# Merged saves emit MLX weights: a copied GPTQ/AWQ descriptor would mis-detect the export as packed.
-_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"})
+# A copied GPTQ/AWQ or ModelOpt descriptor would make this MLX export look packed.
+_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json", "hf_quant_config.json"})
 
 
 def _asset_link_stays_in_the_model(file, source):
@@ -18640,7 +18727,7 @@ def _copy_source_sidecars(src_path, path):
         if not source.is_file():
             continue
         name = source.name
-        if name in _CORE_SAVE_FILENAMES:
+        if name in _CORE_SAVE_FILENAMES or name == "adapter_config.json":
             continue
         if name in _PACKED_QUANT_SIDECARS:
             continue
@@ -19155,6 +19242,51 @@ def _save_model_files(path, model, blocks=None):
         os.replace(tmp_file, target)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
+    return set(weight_map.values())
+
+
+_LORA_ADAPTER_FILES = (
+    "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
+    "unsloth_gguf.json", "mtp_head.safetensors",
+)
+
+
+def _move_aside_lora_adapter(directory):
+    """Move an earlier adapter aside rather than delete it: it may be the only copy."""
+    if not (directory / "adapter_config.json").is_file():
+        return
+    target, suffix = directory / "lora_adapter_before_merge", 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = directory / f"lora_adapter_before_merge_{suffix}"
+    target.mkdir(mode=0o700)
+    moved = [directory / name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
+    # Resolve the entire chain before moving any of its targets.
+    links = {p: p.resolve(strict=True) for p in moved if p.is_symlink()}
+    for source, dest in links.items():
+        if dest.parent == directory.resolve() and directory / dest.name in moved:
+            link = dest.name
+        else:
+            link = dest if source.readlink().is_absolute() else os.path.relpath(dest, target.resolve())
+        (target / source.name).symlink_to(link)
+    for source in moved:
+        if source in links:
+            source.unlink()
+        else:
+            os.replace(source, target / source.name)
+    print(f"Unsloth: Moved the earlier LoRA adapter to {target}.")
+
+
+def _remove_earlier_weights(directory, keep):
+    from .push_files import MLX_WEIGHT
+
+    for name in os.listdir(directory):
+        if name in keep or not (name == "hf_quant_config.json" or MLX_WEIGHT.fullmatch(name)):
+            continue
+        try:
+            (directory / name).unlink()
+        except OSError as error:
+            print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
@@ -19230,7 +19362,7 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    _save_model_files(path, model, blocks)
+    written = _save_model_files(path, model, blocks)
     config = _get_model_config(model)
 
     if config:
@@ -19258,6 +19390,9 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if not readme.exists():
             readme.write_text("---\nlibrary_name: mlx\ntags:\n- mlx\n- unsloth\n---\n")
 
+    if written:
+        _move_aside_lora_adapter(path)
+        _remove_earlier_weights(path, written)
     print(f"Unsloth: Merged model saved to {path}")
 
 
@@ -20088,70 +20223,61 @@ def push_to_hub_merged(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    from unsloth_zoo.mlx.push_files import (
+        files_not_to_push, forget_earlier_upload, merged_weight_files, remove_stale_remote_files,
+    )
     keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
+    weight_files, index = merged_weight_files(save_directory)
     upload_filter = {} if keep_card is False else {"ignore_patterns": ["README.md"]}
     if before_save is not None:
         import glob
         # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
         upload_filter["allow_patterns"] = sorted(
             glob.escape(rel) for rel, stamp in _stamps().items()
-            if before_save.get(rel) != stamp
+            if rel in weight_files or before_save.get(rel) != stamp
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
+    upload_filter["ignore_patterns"] = [
+        *upload_filter.get("ignore_patterns", ()), *files_not_to_push(save_directory, weight_files),
+    ]
+    upload = dict(folder_path=str(save_directory), repo_id=repo_id, repo_type="model", revision=revision, **upload_filter)
     commit = None
-    if _caller_wants_commit_metadata:
+    use_folder = _caller_wants_commit_metadata or not hasattr(api, "upload_large_folder")
+    if not use_folder:
+        try:
+            forget_earlier_upload(save_directory)
+        except OSError:
+            use_folder = True
+        else:
+            try:
+                api.upload_large_folder(**upload)
+            except (AttributeError, TypeError):
+                use_folder = True
+    if use_folder:
         try:
             commit = api.upload_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                commit_message=commit_message,
-                commit_description=commit_description,
-                create_pr=create_pr,
-                revision=revision,
-                **upload_filter,
+                **upload, commit_message=commit_message, commit_description=commit_description, create_pr=create_pr,
             )
         except (AttributeError, TypeError) as exc:
-            if _caller_wants_commit_metadata:
-                raise RuntimeError(
-                    "Unsloth: upload_folder() failed but commit metadata "
-                    "or create_pr=True was requested; upload_large_folder() "
-                    "cannot preserve commit_message, commit_description, or "
-                    "create a PR. Upgrade huggingface_hub or retry without "
-                    "those kwargs."
-                ) from exc
-            api.upload_large_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                revision=revision,
-                **upload_filter,
-            )
-    else:
-        try:
-            api.upload_large_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                revision=revision,
-                **upload_filter,
-            )
-        except (AttributeError, TypeError):
-            api.upload_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                commit_message=commit_message,
-                commit_description=commit_description,
-                create_pr=create_pr,
-                revision=revision,
-                **upload_filter,
-            )
+            if not _caller_wants_commit_metadata:
+                raise
+            raise RuntimeError(
+                "Unsloth: upload_folder() failed but commit metadata or create_pr=True was requested; "
+                "upload_large_folder() cannot preserve commit_message, commit_description, or create a PR. "
+                "Upgrade huggingface_hub or retry without those kwargs."
+            ) from exc
     if keep_card:
         add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
+
+    if weight_files:
+        # upload_folder opens no pull request when nothing changed, so the deletions need their own.
+        pull_request = getattr(commit, "pr_revision", None)
+        remove_stale_remote_files(
+            api, repo_id, weight_files, index, pull_request or revision, create_pr=bool(create_pr and not pull_request),
+        )
 
 
 def push_to_hub_gguf(
