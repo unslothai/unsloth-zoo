@@ -457,7 +457,7 @@ _BANK_BYTES = 2 << 30   # int8 weights per program; 1-4 GB banks load on M3 Max,
 _STATE = "_unsloth_ane_split"
 _PREPARED = "_unsloth_ane_status"   # the model's last prepare
 _DECISION = "_unsloth_ane_prefill_scope"   # (depth, the outermost scope's decision)
-_CACHE_VERSION = 2      # bump when what calibration times changes, so older entries are not reused
+_CACHE_VERSION = 3      # bump when what calibration times changes, so older entries are not reused
 _CACHE_PATH = os.path.join(os.path.expanduser("~"), ".cache", "unsloth", "mlx_ane_prefill.json")
 _LOCK = threading.RLock()
 _CLASSES = {}
@@ -602,6 +602,12 @@ def _down_slabs(k):
     return next(n for n in range(1, k // _ALIGN + 1) if k % n == 0 and k // n <= _DOWN_SLAB)
 
 
+def _rotate(x):
+    # Spread outliers before int8 quantization. Apply the same orthogonal blocks to both operands.
+    n = x.shape[-1]
+    return mx.hadamard_transform(x.reshape(-1, min(1024, n & -n))).reshape(x.shape)
+
+
 def _bank_program(layers, tile, sources, short = False):
     blob = Blob()
 
@@ -612,7 +618,7 @@ def _bank_program(layers, tile, sources, short = False):
     procedures, halves = [], []
     for i, ((_, k), (gate, up, down)) in enumerate(zip(layers, sources)):
         hidden = down[1].arrays[0].shape[0]
-        top = weight(mx.concatenate([_dequantized(part, rows = slice(0, k)) for part in (gate, up)]))
+        top = weight(mx.concatenate([_rotate(_dequantized(part, rows = slice(0, k))) for part in (gate, up)]))
         width = k // _down_slabs(k)
         bottom = [weight(_dequantized(down, columns = slice(j, j + width))) for j in range(0, k, width)]
         procedures.append(_slice(i, hidden, k, tile, top, bottom))
@@ -623,7 +629,18 @@ def _bank_program(layers, tile, sources, short = False):
 
 def _slice(index, hidden, k, tile, top, bottom):
     fn = Function(f"procedure{index:03d}", x = f"tensor<fp16, [1, {hidden}, 1, {tile}]>")
-    gate_up = fn.conv1x1("x", fn.int8_weight(*top), 2 * k, tile)
+    shape, per_token = (1, hidden, 1, tile), (1, 1, 1, tile)
+    peak = fn.op("reduce_max", per_token, x = fn.op("abs", shape, x = "x"),
+                 axes = fn.const("tensor<int32, [1]>", "[1]"), keep_dims = fn.const("bool", "true"))
+    peak = fn.op("maximum", per_token, x = peak, y = fn.const("fp16", "0.0001"))
+    unit = fn.op("real_div", shape, x = "x", y = peak)
+    scale = fn.const("fp16", repr(1 / 127))
+    dtype = fn.const("string", '"int8"')
+    codes = fn.value(f"tensor<int8, [{_shape(*shape)}]>",
+                     f"quantize(input={unit}, scale={scale}, output_dtype={dtype})[{{name}}]")
+    x = fn.op("dequantize", shape, input = codes, scale = scale)
+    gate_up = fn.conv1x1(x, fn.int8_weight(*top), 2 * k, tile)
+    gate_up = fn.op("mul", (1, 2 * k, 1, tile), x = gate_up, y = peak)
     g, u = fn.slice_channels(gate_up, 0, k, tile), fn.slice_channels(gate_up, k, k, tile)
     shape = (1, k, 1, tile)
     # silu(g) = g * (1 + tanh(g / 2)) / 2: the Neural Engine's tanh is more accurate than its sigmoid.
@@ -857,8 +874,9 @@ class _Split:
         """One full or short tile, with the feature axis last."""
         from .inference import _int8_checks_pass
 
-        planes = mx.contiguous(x.T.astype(mx.float16))
-        mx.eval(planes)
+        planes = mx.contiguous(_rotate(x.astype(mx.float16)).T)
+        if not mx.all(mx.isfinite(planes)).item():
+            raise FloatingPointError("non-finite Neural Engine input after rotation")
         self.surfaces.input.write(planes)
         routes = (route or self.route or "").split("/")
         checks = [] if self.packed_rest and "int8" in routes else None
@@ -896,6 +914,9 @@ def _split_call(base):
         if split is None or split.failed or _ABANDONED or self.training:
             return base.__call__(self, x)
         tile, pad_from = split.tile, split.pad_from
+        if rows < tile and split.short_from is not None:
+            # In GPU rows, a short tile saves half a tile minus its own cost.
+            pad_from += tile // 2 - split.short_from
         if rows < pad_from:
             if split.short_from is None or rows < split.short_from:
                 return base.__call__(self, x)
@@ -915,9 +936,13 @@ def _split_call(base):
         padded = tail >= pad_from
         try:
             parts = [split(flat[i * tile:(i + 1) * tile], route) for i in range(tiles)]
+            if rows > split.tile and split.short_from is not None and tail >= split.short_from:
+                return mx.concatenate(parts + [routed(self, flat[-tail:][None])[0]]).reshape(x.shape)
             if padded:   # the MLP is token-local, so zero rows cannot change the tail's own
                 rest = mx.concatenate([flat[tiles * tile:], mx.zeros((tile - tail, x.shape[-1]), x.dtype)])
                 parts.append(split(rest, route)[:tail])
+        except FloatingPointError:
+            return base.__call__(self, x)
         except (AneError, concurrent.futures.TimeoutError) as error:
             split.failed = True
             logger.warning("Neural Engine prefill split failed (%s); this layer uses the GPU from now on", error)
@@ -1183,9 +1208,11 @@ def _prepare(model, tile, share):
         pad_from = min(tile, math.ceil(tile * split_ms / gpu)) if gpu else tile
         k = _aligned(shape[1], share)
         short = None
-        if tile == _TILE and gpu and pad_from > tile // 2 and _route(probe, tile // 2) == route:
+        if tile == _TILE and gpu and _route(probe, tile // 2) == route:
             try:
                 short = _short_tile(model, probe, k, tile, surfaces, key)
+                if short is not None and short >= pad_from:
+                    short = None
             except concurrent.futures.TimeoutError:
                 return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         per_bank, attached = max(1, _BANK_BYTES // (3 * k * shape[0])), []
