@@ -1,0 +1,75 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+
+# Llama-3 style BPE merges ".\n\n" into one token, hiding the leading "\n\n" of a plain-text marker
+# such as the "\n\n### Response:\n" that unsloth's apply_chat_template stores for an Alpaca template.
+
+import pytest
+
+tokenizers = pytest.importorskip("tokenizers")
+from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, trainers  # noqa: E402
+from transformers import PreTrainedTokenizerFast  # noqa: E402
+
+from unsloth_zoo.dataset_utils import train_on_responses_only  # noqa: E402
+
+LLAMA3_SPLIT = (
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*"
+    r"|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+INSTRUCTION_PART = "\n\n### Instruction:\n"
+RESPONSE_PART = "\n\n### Response:\n"
+EOS = "<|end_of_text|>"
+
+
+def _render(turns):
+    text = "Below are some instructions that describe some tasks."
+    for question, answer in turns:
+        text += f"{INSTRUCTION_PART}{question}{RESPONSE_PART}{answer}{EOS}"
+    return text
+
+
+def _tokenizer():
+    tok = Tokenizer(models.BPE())
+    tok.pre_tokenizer = pre_tokenizers.Sequence([
+        pre_tokenizers.Split(Regex(LLAMA3_SPLIT), behavior = "isolated"),
+        pre_tokenizers.ByteLevel(add_prefix_space = False, use_regex = False),
+    ])
+    tok.decoder = decoders.ByteLevel()
+    questions = ["Explain gravity.", "Why is the sky blue?", "Name a color", "List two fruits!"]
+    corpus = [_render([(q, "Mass attracts mass.")]) for q in questions] * 50
+    trainer = trainers.BpeTrainer(
+        vocab_size = 400, special_tokens = [EOS],
+        initial_alphabet = pre_tokenizers.ByteLevel.alphabet(),
+    )
+    tok.train_from_iterator(corpus, trainer = trainer)
+    return PreTrainedTokenizerFast(tokenizer_object = tok, eos_token = EOS, pad_token = EOS)
+
+
+def _trained(tok, turns):
+    masker = train_on_responses_only(
+        None, INSTRUCTION_PART, RESPONSE_PART, tokenizer = tok, return_function = True,
+    )
+    ids = tok(_render(turns), add_special_tokens = False).input_ids
+    labels = masker({"input_ids": [ids]})["labels"][0]
+    return tok.decode([t for t, lab in zip(ids, labels) if lab != -100])
+
+
+def test_premise_marker_newline_merges_with_punctuation():
+    tok = _tokenizer()
+    marker = tok(RESPONSE_PART, add_special_tokens = False).input_ids
+    row = tok(_render([("Explain gravity.", "Mass attracts mass.")]), add_special_tokens = False).input_ids
+    assert not any(row[i : i + len(marker)] == marker for i in range(len(row)))
+
+
+@pytest.mark.parametrize("question", ["Explain gravity.", "Why is the sky blue?", "Explain gravity.\n", "Name a color"])
+def test_answer_trained_whatever_the_question_ends_with(question):
+    text = _trained(_tokenizer(), [(question, "Mass attracts mass.")])
+    assert "Mass attracts mass." + EOS in text
+    assert question.strip().rstrip(".?") not in text and "###" not in text
+
+
+def test_every_turn_of_a_conversation_is_trained():
+    turns = [("Explain gravity.", "Mass attracts mass."), ("Why is the sky blue?", "Light scatters."), ("Name a color", "Red.")]
+    text = _trained(_tokenizer(), turns)
+    assert text == "Mass attracts mass." + EOS + "Light scatters." + EOS + "Red." + EOS
