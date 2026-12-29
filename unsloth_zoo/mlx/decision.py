@@ -2607,7 +2607,7 @@ def clef_training_network(
 
 
 def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modules, **lora):
-    from .loader import FastMLXModel, _freeze_integer_leaves, _lora_name_matches_target, _mlx_language_layers
+    from .loader import FastMLXModel, _freeze_integer_leaves, _decoder_layer_paths, _lora_name_matches_target, _mlx_language_layers
     from .utils import _get_text_model, describe_output_head
 
     if full_finetuning and any(path.endswith(".scales") for path, _ in tree_flatten(pipeline.model.parameters())):
@@ -2616,10 +2616,12 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
         # Phi-4-multimodal sets its decoder weights for each input's modality, over what training changed.
         raise ValueError("Unsloth: this model swaps its decoder weights for each input's modality, so it trains through LoRA adapters only; pass full_finetuning = False.")
     # Layer-local names, as the LoRA resolver matches targets.
-    stacked = {name for layer in _mlx_language_layers(pipeline.model) for name, module in layer.named_modules() if "SwitchLinear" in type(module).__name__}
+    layers = list(_mlx_language_layers(pipeline.model))
+    stacked = [(path, name) for path, layer in zip(_decoder_layer_paths(pipeline.model, layers), layers)
+               for name, module in layer.named_modules() if "SwitchLinear" in type(module).__name__]
 
     def reaches(targets):
-        return sorted(name for name in stacked if _lora_name_matches_target(name, targets))
+        return sorted({name for path, name in stacked if _lora_name_matches_target(name, targets, path, decoder = True)})
 
     if full_finetuning and pipeline._experts_apart:
         raise ValueError("Unsloth: this checkpoint stores each expert of its mixture apart, so it trains through LoRA adapters only; pass full_finetuning = False.")
