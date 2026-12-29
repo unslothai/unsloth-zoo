@@ -3145,6 +3145,7 @@ def _eager_attention_chunk_rows(module, query, key, value, kvlen, bytes_per_scor
         if _EAGER_ATTENTION_FREE[0] != key_id:
             free, _ = cuda_free_bytes(query.device)
             cached = torch.cuda.memory_reserved(query.device) - torch.cuda.memory_allocated(query.device)
+            # Later layers still append this prefill's qlen K/V rows to the cache.
             kv_cache = (key.numel() + value.numel()) // key.shape[-2] * qlen * key.element_size() * getattr(module.config, "num_hidden_layers", 1)
             _EAGER_ATTENTION_FREE[:] = [key_id, max(0, free + cached - kv_cache)]
         budget = _EAGER_ATTENTION_FREE[1] // 2
@@ -3170,6 +3171,7 @@ def _split_stock_eager_attention():
             and not kwargs.get("output_attentions", getattr(module.config, "output_attentions", False))
             and (not isinstance(attention_mask, dict) or getattr(module, "layer_type", None) in attention_mask)
         ):
+            # The stock function holds the scores three times, and once more in float32.
             bytes_per_score = 3 * query.element_size() + 4
             rows = _eager_attention_chunk_rows(module, query, key, value, key.shape[-2], bytes_per_score)
         if rows >= qlen:
