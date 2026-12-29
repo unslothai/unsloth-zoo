@@ -12,7 +12,6 @@ if mlx_is_simulated():
 else:
     from mlx.utils import tree_flatten, tree_unflatten
     from unsloth_zoo.mlx import utils
-    from unsloth_zoo.mlx.hub_names import base_layout, source_shapes, to_base
 
 EXPERTS = {f"model.experts.{e}.up.weight": (6, 4) for e in range(3)}
 BASE = {
@@ -37,7 +36,7 @@ def _sanitize(w):
 
 def _save(folder, weights, **config):
     folder.mkdir()
-    (folder / "config.json").write_text(json.dumps(config))
+    (folder / "config.json").write_text(json.dumps(config), encoding = "utf-8")
     mx.save_safetensors(str(folder / "model.safetensors"), weights)
     return folder
 
@@ -52,11 +51,12 @@ def _weights():
     return {name: mx.random.normal(shape) for name, shape in BASE.items()}
 
 
-def test_every_change_of_a_loader_is_undone(tmp_path):
+def test_every_change_of_a_loader_is_undone():
+    from unsloth_zoo.mlx.hub_names import base_layout, to_base
+
     base = _weights()
-    folder = _save(tmp_path / "base", base)
     loaded = _sanitize({name: mx.array(value) for name, value in base.items()})
-    _same(to_base(loaded, base_layout(source_shapes(folder), _sanitize, loaded), source_shapes(folder)), base)
+    _same(to_base(loaded, base_layout(BASE, _sanitize, loaded), BASE), base)
 
 
 def _double_in_place(value):
@@ -70,16 +70,19 @@ def _double_in_place(value):
     lambda w: w.update({"proj.weight": mx.zeros((4, 4))}),
     lambda w: w.update({"experts.weight": w["experts.weight"][mx.array([0, 0, 1])]}),
 ], ids = ["scaled", "scaled_in_place", "reordered", "invented", "repeated"])
-def test_what_cannot_be_undone_is_refused(tmp_path, change):
+def test_what_cannot_be_undone_is_refused(change):
+    from unsloth_zoo.mlx.hub_names import base_layout
+
     def sanitize(weights):
         loaded = _sanitize(weights)
         change(loaded)
         return loaded
-    folder = _save(tmp_path / "base", _weights())
-    assert base_layout(source_shapes(folder), sanitize, sanitize(_weights())) is None
+    assert base_layout(BASE, sanitize, sanitize(_weights())) is None
 
 
 def test_a_scaled_number_is_not_taken_for_another_one():
+    from unsloth_zoo.mlx.hub_names import base_layout
+
     shapes = {f"gate.{i}": (1,) for i in range(4)}
     given = {name: mx.zeros(shape) for name, shape in shapes.items()}
     assert base_layout(shapes, lambda w: w, given)
@@ -87,17 +90,21 @@ def test_a_scaled_number_is_not_taken_for_another_one():
         assert base_layout(shapes, lambda w: {**w, scaled: w[scaled] * 2}, given) is None
 
 
-def test_half_a_tensor_is_refused(tmp_path):
-    folder, loaded = _save(tmp_path / "base", _weights()), _sanitize(_weights())
+def test_half_a_tensor_is_refused():
+    from unsloth_zoo.mlx.hub_names import base_layout
+
+    loaded = _sanitize(_weights())
     del loaded["gate.weight"]
-    assert base_layout(source_shapes(folder), _sanitize, loaded) is None
+    assert base_layout(BASE, _sanitize, loaded) is None
 
 
-def test_a_head_trained_apart_from_its_embedding_is_refused(tmp_path):
-    folder, loaded = _save(tmp_path / "base", _weights()), _sanitize(_weights())
-    assert base_layout(source_shapes(folder), _sanitize, loaded, {"head.weight"})
+def test_a_head_trained_apart_from_its_embedding_is_refused():
+    from unsloth_zoo.mlx.hub_names import base_layout
+
+    loaded = _sanitize(_weights())
+    assert base_layout(BASE, _sanitize, loaded, {"head.weight"})
     loaded["head.weight"] = loaded["head.weight"] + 1
-    assert base_layout(source_shapes(folder), _sanitize, loaded, {"head.weight"}) is None
+    assert base_layout(BASE, _sanitize, loaded, {"head.weight"}) is None
 
 
 def _lora(folder):
@@ -115,6 +122,8 @@ def _lora(folder):
 
 def test_merged_experts_get_their_own_names_back(tmp_path):
     from mlx_lm.models import qwen3_moe
+    from transformers import AutoModelForCausalLM
+    mx.random.seed(42)
     config = dict(
         model_type = "qwen3_moe", architectures = ["Qwen3MoeForCausalLM"], hidden_size = 32, num_hidden_layers = 2, intermediate_size = 48,
         num_attention_heads = 4, num_key_value_heads = 2, head_dim = 8, num_experts = 4, num_experts_per_tok = 2, decoder_sparse_step = 1,
@@ -130,17 +139,18 @@ def test_merged_experts_get_their_own_names_back(tmp_path):
             base[name] = value
     model, tokenizer, loader = _lora(_save(tmp_path / "base", base, **config))
     tokens = mx.array([[3, 17, 42, 9, 7, 21]])
-    live = model(tokens)
+    mx.save_safetensors(str(tmp_path / "base" / "optimizer.safetensors"), {"model.layers.0.mlp.experts.0.up_proj.weight": mx.zeros((1,))})
     model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer, save_method = "merged_16bit")
+    _, info = AutoModelForCausalLM.from_pretrained(tmp_path / "merged", output_loading_info = True)
+    assert not info["missing_keys"] and not info["unexpected_keys"]
     merged, metadata = mx.load(str(tmp_path / "merged" / "model.safetensors"), return_metadata = True)
     assert {name: value.shape for name, value in merged.items()} == {name: value.shape for name, value in base.items()}
     assert metadata["format"] == "pt"
-    assert set(json.loads((tmp_path / "merged" / "model.safetensors.index.json").read_text())["weight_map"]) == set(base)
+    assert set(json.loads((tmp_path / "merged" / "model.safetensors.index.json").read_bytes())["weight_map"]) == set(base)
     _same({k: v for k, v in merged.items() if "q_proj" not in k and "up_proj" not in k},
           {k: v for k, v in base.items() if "q_proj" not in k and "up_proj" not in k})
     assert not mx.allclose(merged["model.layers.1.mlp.experts.3.up_proj.weight"], base["model.layers.1.mlp.experts.3.up_proj.weight"])
     reloaded, _ = loader.from_pretrained(str(tmp_path / "merged"), max_seq_length = 64, load_in_4bit = False)
-    assert mx.abs(reloaded(tokens) - live).max().item() < 0.05
     from types import SimpleNamespace
     from unsloth_zoo.mlx.trainer import MLXTrainer
     whole, _ = loader.from_pretrained(str(tmp_path / "base"), max_seq_length = 64, load_in_4bit = False, full_finetuning = True)
@@ -149,9 +159,15 @@ def test_merged_experts_get_their_own_names_back(tmp_path):
     # GGUF export renames the tensors itself, from MLX's names.
     utils.save_merged_model(model, tokenizer, tmp_path / "gguf", dequantize = True)
     assert any(".switch_mlp." in name for name in mx.load(str(tmp_path / "gguf" / "model.safetensors")))
+    if mx.default_device() == mx.cpu:
+        model.set_dtype(mx.float32)
+        reloaded.set_dtype(mx.float32)
+    assert mx.abs(reloaded(tokens) - model(tokens)).max().item() < 0.05
 
 
 def test_a_vision_model_gets_its_names_and_picture_kernel_back(tmp_path):
+    from unsloth_zoo.mlx.hub_names import to_base
+
     qwen3_vl = pytest.importorskip("mlx_vlm.models.qwen3_vl")
     text = dict(model_type = "qwen3_vl_text", hidden_size = 32, num_hidden_layers = 1, intermediate_size = 48, num_attention_heads = 4,
                 num_key_value_heads = 2, head_dim = 8, rms_norm_eps = 1e-6, vocab_size = 64, rope_theta = 10000.0, max_position_embeddings = 128,
@@ -168,7 +184,11 @@ def test_a_vision_model_gets_its_names_and_picture_kernel_back(tmp_path):
             value = value.transpose(0, 4, 1, 2, 3)
         base[name.replace("language_model.model.", "model.language_model.").replace("vision_tower.", "model.visual.")] = value
     assert base["model.visual.patch_embed.proj.weight"].shape == (32, 3, 2, 4, 4)
-    model._src_path, model._config = str(_save(tmp_path / "base", base, **config)), config
+    folder = _save(tmp_path / "base", base, **config)
+    model._src_path, model._config = str(folder), config
+    index = {"weight_map": dict.fromkeys(base, "model.safetensors")}
+    (folder / "model.safetensors.index.json").write_text(json.dumps(index), encoding = "utf-8")
+    mx.save_safetensors(str(folder / "old.safetensors"), {"model.visual.patch_embed.proj.weight": mx.zeros((1,))})
     layout = utils._base_layout(model, {"language_model.model.embed_tokens.weight": None}, ())
     assert all(value is loaded[name] for name, value in tree_flatten(model.parameters()))
     _same(to_base(loaded, *layout), base)

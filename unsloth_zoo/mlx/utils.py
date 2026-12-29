@@ -19469,11 +19469,12 @@ def _base_layout(model, blocks, trained):
         if base.get("model_type") != (_get_model_config(model) or {}).get("model_type"):
             return None  # the text half of a multimodal model: its own class reads MLX's names
         owners = [model]
-        if type(model).__module__.startswith("mlx_vlm."):
+        vlm = type(model).__module__.startswith("mlx_vlm.")
+        if vlm:
             towers = ("vision_tower", "vision_model", "vision_encoder", "visual", "language_model", "audio_tower", "audio_model")
             owners += [getattr(model, name, None) for name in towers]
         owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
-        shapes = source_shapes(folder)
+        shapes = source_shapes(folder, vlm=vlm)
         layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
     except Exception as error:
         why = f" ({type(error).__name__}: {error})"
@@ -19607,14 +19608,14 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
     packed_only = _packed_only_modules(model)
-    trained = mlx.utils.tree_flatten(model.trainable_parameters()) if base_names else ()
-    trained = {name.rpartition(".")[0] + ".weight" for name, _ in trained}
     fused_linears = [
         (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]
-    trained |= {f"{name}.weight" for name, _ in fused_linears}
+    if base_names:
+        trained = {name for name, _ in mlx.utils.tree_flatten(model.trainable_parameters())}
+        trained.update(f"{name}.weight" for name, _ in fused_linears)
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 

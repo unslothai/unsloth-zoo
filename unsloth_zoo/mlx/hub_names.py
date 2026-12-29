@@ -18,18 +18,22 @@ import json
 from pathlib import Path
 
 import mlx.core as mx
+from safetensors import safe_open
 
 _STEP = 16  # tags are this far apart, so a constant that a loader adds can be told from a tag
 
 
-def source_shapes(folder):
+def source_shapes(folder, *, vlm=False):
+    folder = Path(folder)
+    files = folder.glob("*.safetensors" if vlm else "model*.safetensors")
+    index = folder / "model.safetensors.index.json"
+    shards = set(json.loads(index.read_bytes())["weight_map"].values()) if vlm and index.is_file() else None
     shapes = {}
-    for file in sorted(Path(folder).glob("*.safetensors")):
-        if file.name.startswith("consolidated"):  # Mistral's second copy, under other names
+    for file in sorted(files):
+        if (shards and file.name not in shards) or (not shards and file.name == "consolidated.safetensors"):
             continue
-        with open(file, "rb") as stream:
-            header = json.loads(stream.read(int.from_bytes(stream.read(8), "little")))
-        shapes.update((name, tuple(entry["shape"])) for name, entry in header.items() if name != "__metadata__")
+        with safe_open(file, framework="numpy") as weights:
+            shapes.update((name, tuple(weights.get_slice(name).get_shape())) for name in weights.keys())
     return shapes
 
 
@@ -41,11 +45,12 @@ def _lines(value):
             line = mx.atleast_1d(value[at]).astype(mx.float32)
             tags = mx.round(line / _STEP)
             added = line - tags * _STEP
-            low, high = mx.min(added).item(), mx.max(added).item()
-            if high - low > 1e-3:
+            low, high, tags = mx.min(added), mx.max(added), tags.astype(mx.int32)
+            mx.eval(low, high, tags)
+            if high.item() - low.item() > 1e-3:
                 return None
-            constants.add(round(low, 3))
-            found.append(tags.astype(mx.int32).tolist())
+            constants.add(round(low.item(), 3))
+            found.append(tags.tolist())
     return (found, constants.pop()) if len(constants) == 1 else None
 
 
@@ -63,15 +68,17 @@ def _trace(value_shape, lines, later, along, sources, shapes):
         return None  # scaled: the second pass does not shift the tags by len(sources)
     ids, added = lines[0][0], lines[1]
     stacked = len(set(ids)) > 1
-    if stacked and len(set(ids)) != len(ids) or len({shapes[sources[i]] for i in ids}) != 1:
+    if (stacked and len(set(ids)) != len(ids)) or len({shapes[sources[i]] for i in ids}) != 1:
         return None
     order, join, span = [], None, (0, 1, 1)
     free = [axis for axis in range(int(stacked), len(value_shape)) if value_shape[axis] > 1]
     for axis, size in enumerate(shapes[sources[ids[0]]]):
-        lines = _lines(along(axis)) if size > 1 else None
         if size == 1:
             continue
-        steps = {at: _step(lines[0], at) for at in free} if lines else {None: None}
+        lines = _lines(along(axis))
+        if not lines:
+            return None
+        steps = {at: _step(lines[0], at) for at in free}
         used = sorted((at for at in free if steps.get(at)), key=lambda at: -steps[at])
         if None in steps.values() or not used:
             return None
