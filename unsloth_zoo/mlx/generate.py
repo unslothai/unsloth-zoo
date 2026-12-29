@@ -1100,6 +1100,26 @@ class _ForwardWidth(_Delegate):
         return value
 
 
+class _CrossAttentionForward(_ForwardWidth):
+    """Mllama's cross-attention keys are not cached by mlx-vlm's batch decoder."""
+
+    def __init__(self, target, prompt):
+        super().__init__(target)
+        self.states = prompt.pop("cross_attention_states")
+        self.masks = {
+            key: prompt.pop(key)
+            for key in ("cross_attention_mask", "full_text_row_masked_out_mask")
+            if key in prompt
+        }
+
+    def __call__(self, *args, **kwargs):
+        prefill = kwargs.get("inputs_embeds") is not None
+        kwargs["cross_attention_states"] = self.states
+        for key, value in self.masks.items():
+            kwargs[key] = value if prefill else value[:, :, -1:]
+        return super().__call__(*args, **kwargs)
+
+
 class _WarpedLogits(_Delegate):
     """The model as a batch generator calls it, its logits mapped by ``warp``."""
 
@@ -4047,7 +4067,9 @@ class _VLMBatchAdapter:
         groups: dict[Any, list[int]] = {}
         for index, request in enumerate(requests):
             if request.audio is None:
-                groups.setdefault(self._group_key(request), []).append(index)
+                # Keep each image state with its request when the decoder retires rows.
+                separate = "cross_attention_mask" in (request.vision_inputs or {})
+                groups.setdefault(index if separate else self._group_key(request), []).append(index)
         for indices in groups.values():
             yield from self._run_chunk(requests, indices)
 
@@ -4243,8 +4265,15 @@ class _VLMBatchAdapter:
                     for key, value in options.items()
                     if key in self.constructor_params
                 }
+                language = self.model.language_model
+                if "cross_attention_mask" in (chunk[0].vision_inputs or {}) and "cross_attention_states" in gen_kwargs:
+                    language = _CrossAttentionForward(language, gen_kwargs)
+                    if "prefill_step_size" in self.constructor_params:
+                        options["prefill_step_size"] = None
+                else:
+                    language = _ForwardWidth(language)
                 generator = self.generator_type(
-                    _ForwardWidth(self.model.language_model),
+                    language,
                     _generation_processor(self),
                     **options,
                 )

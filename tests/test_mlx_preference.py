@@ -3512,7 +3512,7 @@ def test_a_vision_plan_repeats_the_pixels_for_both_branches():
 @pytest.mark.parametrize("trainer", ["grpo", "dpo", "kto"])
 @pytest.mark.parametrize("key", [
     "pixel_values", "images", "image_position_ids", "pixel_attention_mask",
-    "wider_marks", "token_marks", "image_bound", "audio_bounds", "audio_attention_mask", "feature_attention_mask", "input_features_mask",
+    "cross_attention_mask", "wider_marks", "token_marks", "image_bound", "audio_bounds", "audio_attention_mask", "feature_attention_mask", "input_features_mask",
 ])
 def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(trainer, key):
     import numpy as np
@@ -3528,8 +3528,11 @@ def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(traine
             shape = (rows, width + (key == "wider_marks"))
             if key in ("pixel_values", "images", "image_position_ids"):
                 shape += (2,)
+            elif key == "cross_attention_mask":
+                shape += (1, 2)
             elif key in ("image_bound", "audio_bounds"):
                 shape = (rows, 1, 2)
+            self.lengths = outputs["attention_mask"].sum(axis=1)
             self.payload = np.arange(np.prod(shape), dtype=np.int32).reshape(shape)
             return {**outputs, key: self.payload}
 
@@ -3555,6 +3558,11 @@ def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(traine
         ids = np.pad(encoded["input_ids"], ((0, 0), (0, 2)))
         return [_grpo_vision_batch(processor, {}, ids, np.stack([ends, ends + 2], axis=1), media)]
 
+    if key == "cross_attention_mask" and trainer == "dpo":
+        options["model_config"]["model_type"] = "mllama"
+        with pytest.raises(ValueError, match="multiple Mllama"):
+            batches()
+        options["model_config"].clear()
     if key == "token_marks":
         with pytest.raises(NotImplementedError, match=f"{key}' aligned with the prompt"):
             batches()
@@ -3564,6 +3572,11 @@ def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(traine
         assert expected.shape[0] == 2
         if trainer == "dpo":
             expected = np.concatenate([expected, expected])
+        if key == "cross_attention_mask":
+            for i, row in enumerate(np.asarray(batch[key])):
+                last = processor.lengths[i % 2] - 1
+                np.testing.assert_array_equal(row[last + 1], expected[i, last])
+            continue
         np.testing.assert_array_equal(np.asarray(batch["pixel_values" if key == "images" else key]), expected)
 
 

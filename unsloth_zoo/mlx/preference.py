@@ -230,6 +230,16 @@ def _prompt_inputs(processor, texts, media_rows, model_config=None):
 
 
 def _prepare_scoring_batch(inputs, model_config, processor):
+    if (
+        "cross_attention_mask" in inputs and len(inputs["input_ids"]) > 1
+        and _config_get(model_config, "model_type") == "mllama"
+    ):
+        from .compile import _PATCHED_ARCHES
+        if "mllama" not in _PATCHED_ARCHES:
+            raise ValueError(
+                "Unsloth MLX: scoring multiple Mllama image rows requires patch_mode='patched'. "
+                "The native model takes only the first row of the vision output."
+            )
     timing = inputs.pop("second_per_grid_ts", None)
     if timing is not None:
         inputs["_unsloth_second_per_grid_ts"] = tuple(timing)
@@ -975,7 +985,7 @@ def tokenize_vision_preference_row(
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
-        if any(key in inputs for key in _VLM_TOKEN_SPAN_KEYS):
+        if "cross_attention_mask" in inputs or any(key in inputs for key in _VLM_TOKEN_SPAN_KEYS):
             arrays["_unsloth_prompt_positions"] = np.arange(1, ids.shape[1] + 1)[None, :]
         if length_policy.kind == "orpo":
             media = (ids < 0) | np.isin(ids, list(media_token_ids))
@@ -1071,6 +1081,26 @@ def _follows_prompt_layout(key, value, text_shape):
     )
 
 
+def _answer_cross_attention(value, mask, lengths, width, positions=None):
+    # Mllama continues attending to the final prompt token's tiles throughout the answer.
+    value = np.asarray(value)
+    out = np.zeros((len(lengths), width, *value.shape[2:]), dtype=value.dtype)
+    for i, (start, end) in enumerate(lengths):
+        row = i % len(value)
+        prompt = value[row]
+        if mask is not None:
+            prompt = prompt[np.asarray(mask[row]) > 0]
+        if positions is None:
+            out[i, :start] = prompt[:start]
+        else:
+            source = positions[i, :start]
+            placed = np.flatnonzero(source)
+            out[i, placed] = prompt[source[placed] - 1]
+        if start:
+            out[i, start:end] = out[i, start - 1]
+    return out
+
+
 def _branch_spans(value, positions, lengths, mask):
     bounds = []
     for index, limit in enumerate(lengths[:, 0]):
@@ -1125,7 +1155,7 @@ def _vision_batch(
                 or key.startswith("_unsloth_")
             ):
                 continue
-            if _follows_prompt_layout(key, value, text_shape):
+            if key != "cross_attention_mask" and _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "
                     f"{key!r} aligned with the prompt as it laid it out, which "
@@ -1154,7 +1184,11 @@ def _vision_batch(
                     inputs[name][output_row, :len(values)] = values
         positions = inputs.pop("_unsloth_prompt_positions", None)
         for key, value in media.items():
-            if key in _VLM_TOKEN_SPAN_KEYS:
+            if key == "cross_attention_mask":
+                inputs[key] = _answer_cross_attention(
+                    value, outputs.get("attention_mask"), part_lengths, width, positions,
+                )
+            elif key in _VLM_TOKEN_SPAN_KEYS:
                 inputs[key] = _branch_spans(value, positions, part_lengths, outputs.get("attention_mask"))
             elif (
                 key in ("images", "pixel_values") and isinstance(value, (list, tuple))

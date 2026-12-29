@@ -28,7 +28,7 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
-    PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
+    PromptVideo, _answer_cross_attention, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
     _prepare_scoring_batch, _prompt_has_part, _require_text_turns, _supports_joint_media,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
@@ -1412,9 +1412,14 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
     outputs = {"input_ids": batch}
     if media is not None and any(images for _, images in media):
         # Some processors (falcon, deepseek_vl_v2) left-pad whatever side is asked for.
-        outputs = _right_pad_vlm_rows(_prompt_inputs(
+        outputs = _prompt_inputs(
             processor, [text for text, _ in media], [images for _, images in media], model_config,
-        ), processor)
+        )
+        if "cross_attention_mask" in outputs:
+            outputs["cross_attention_mask"] = _answer_cross_attention(
+                outputs["cross_attention_mask"], outputs.get("attention_mask"), lengths, batch.shape[1],
+            )
+        outputs = _right_pad_vlm_rows(outputs, processor)
     ids = _as_numpy_vlm_field(outputs, "input_ids")
     width = batch.shape[1]
     if any(
@@ -1443,7 +1448,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
             or key in rebuilt or key.startswith("_unsloth_")
         ):
             continue
-        if _follows_prompt_layout(key, value, ids.shape):
+        if key != "cross_attention_mask" and _follows_prompt_layout(key, value, ids.shape):
             raise NotImplementedError(
                 f"Unsloth MLX GRPO: {type(processor).__name__} returns {key!r} aligned "
                 "with the prompt as it laid it out, which a rollout re-lays. This "

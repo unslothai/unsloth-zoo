@@ -5328,6 +5328,8 @@ def _install_llama_pixtral_mistral_compile_patches():
             cross_attention_mask = cross_attention_mask * full_text_row_masked_out_mask
             return cross_attention_mask, full_text_row_masked_out_mask
 
+        takes_first_output = "vision_outputs[0]" in _safe_getsource(mllama_module.Model.get_input_embeddings)
+
         def patched_mllama_vision_call(
             self,
             pixel_values,
@@ -5443,7 +5445,9 @@ def _install_llama_pixtral_mistral_compile_patches():
                 batch_size, num_concurrent_media, num_tiles, num_patches, -1
             )
 
-            return mx.concatenate([hidden_state, intermediate_hidden_states], axis=-1)
+            # Both Mllama forwards unpack output zero. Indexing the array directly discards all but row zero.
+            features = mx.concatenate([hidden_state, intermediate_hidden_states], axis=-1)
+            return (features,) if takes_first_output else features
 
         _patch_method(
             mllama_module.Model,
