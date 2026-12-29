@@ -3409,6 +3409,13 @@ def _load_reward_model(name, model_init_kwargs=None, trust_remote_code=False):
 
 def grpo_reward_funcs(reward_funcs, reward_processing_classes=None, *, model_init_kwargs=None, trust_remote_code=False):
     """TRL's reward_funcs: callables, torch reward models, or their ids, each model paired with its entry of reward_processing_classes."""
+    if model_init_kwargs and "use_auth_token" in model_init_kwargs:
+        model_init_kwargs = dict(model_init_kwargs)
+        legacy = model_init_kwargs.pop("use_auth_token")
+        if legacy is not None:
+            if model_init_kwargs.get("token") is not None:
+                raise ValueError("Set only one of token and use_auth_token for the reward model.")
+            model_init_kwargs["token"] = legacy
     funcs = list(reward_funcs) if isinstance(reward_funcs, (list, tuple)) else [reward_funcs]
     if not funcs:
         raise ValueError("Unsloth MLX GRPO: reward_funcs needs at least one reward function.")
@@ -3643,6 +3650,9 @@ def resolve_grpo_config(config):
             "Unsloth MLX GRPO: num_generations must be at least 2, since advantages "
             "compare completions within a group."
         )
+    count = config.num_generations_eval
+    if count is not None and (not isinstance(count, (int, np.integer)) or isinstance(count, bool) or count < 1):
+        raise ValueError("Unsloth MLX GRPO: num_generations_eval must be a positive integer.")
     _resolve_scalerl_options(config)
     _resolve_prefix_grouper(config)
     grpo_distillation_coef(config)

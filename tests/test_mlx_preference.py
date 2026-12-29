@@ -4987,6 +4987,8 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
 
     by_id.model.hf_device_map = {}
     assert _RewardModel(by_id.model, tokenizer, place=True).model is by_id.model and len(placed) == 1
+    grpo_reward_funcs("org/judge", model_init_kwargs={"use_auth_token": False})
+    assert all(kwargs.get("token") is False for _, kwargs in loaded[-2:])
 
     chat = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "It is "}]
     for raw, texts in (
@@ -6005,6 +6007,8 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
 
 @pytest.mark.parametrize("overrides,match", [
     ({"num_generations": 1, "per_device_train_batch_size": 1}, "at least 2"),
+    ({"num_generations_eval": -1}, "num_generations_eval"),
+    ({"num_generations_eval": 0}, "num_generations_eval"),
     ({"temperature": 10.0}, "between 0 and 10"),
     ({"loss_type": "gspo"}, "loss_type='gspo'"),
     ({"use_liger_loss": True}, "use_liger_loss"),
