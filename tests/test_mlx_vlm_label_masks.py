@@ -751,9 +751,13 @@ def test_vlm_rows_read_a_single_image_column(tmp_path, kind, as_messages):
 def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
+    def widths(images):  # MLX passes some processors a flat list
+        rows = [row if isinstance(row, (list, tuple)) else [row] for row in images or () if row is not None]
+        return [np.asarray(image).shape[1] for row in rows for image in row]
+
     class Refuses(_ConversationalPromptCompletionProcessor):
         def __call__(self, text, images=None, **kwargs):
-            if any(np.asarray(image).shape[1] == 300 for pictures in images or () for image in pictures or ()):
+            if 300 in widths(images):
                 raise ValueError("aspect ratio")
             return super().__call__(text, images=images, **kwargs)
 
@@ -763,8 +767,7 @@ def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
     processor = Refuses()
     with pytest.warns(UserWarning, match = "trains on its text only: aspect ratio"):
         _collate_vlm_batch(rows, processor, max_seq_length = 64, image_size = None)
-    pictures = next(images for images in reversed(processor.images_seen) if images)
-    assert [len(row or ()) for row in pictures] == [1, 0]
+    assert next(filter(None, map(widths, reversed(processor.images_seen)))) == [8]
 
 
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
