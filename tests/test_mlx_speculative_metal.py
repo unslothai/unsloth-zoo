@@ -1247,6 +1247,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     tree = inference.draft_tree(_flat_selector(64), mx.zeros((1, L, 32), mx.bfloat16), mx.array([7], mx.int32), ids, unary, 16)
     tokens, depth, parent = tree.tokens.tolist(), tree.block.depth.tolist(), tree.parent.tolist()
     path, fork, back = tree.block.path.tolist(), tree.block.fork.tolist(), tree.block.back.tolist()
+    assert all(not any(row[d + 1:]) for row, d in zip(path, depth))
     assert tokens[0] == 7 and parent[0] == -1 and depth[0] == 0
     lq = (unary[0].astype(mx.float32) - mx.logsumexp(unary[0].astype(mx.float32), axis = -1, keepdims = True)).tolist()
     score = [0.0] * 16
@@ -1284,6 +1285,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     assert parents[1:] == [rank[parent[row]] for row in order[1:8]] and block.depth.tolist() == [depth[row] for row in order[:8]]
     assert mx.array_equal(taken.first(5).tokens, taken.tokens[:5]).item() and taken.first(5).block.path.shape[0] == 5
     slots, path, fork, back = [slot for slot in block.fork.tolist() if slot >= 0], *(x.tolist() for x in block[1:])
+    assert all(not any(row[d + 1:]) for row, d in zip(path, block.depth.tolist()))
     assert sorted(slots) == list(range(len(slots))) and all((fork[row] >= 0) == (row in parents[row + 2:]) for row in range(8))
     for row in range(1, 8):
         up, d = parents[row], block.depth[row].item()

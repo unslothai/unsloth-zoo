@@ -18764,66 +18764,44 @@ _DRAFT_TREE_KERNEL = r"""
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (TAKEN && thread_index_in_threadgroup == 0) {
-        // A row whose children are not all the row after it keeps its state for them, in a slot of its own.
-        int slots[CAP], kept = 0;
-        for (uint at = 0; at < CAP; ++at) {
-            const int up = parents[at];
-            tree_tokens[at] = tokens[at];
-            tree_rank[at] = int(at);
-            tree_score[at] = totals[at];
-            tree_logq[at] = logqs[at];
-            tree_depth[at] = depths[at];
-            tree_parent[at] = up;
-            for (int d = 0; d < int(A); ++d) tree_path[at * A + d] = d < depths[at] ? tree_path[uint(up) * A + d] : 0;
-            tree_path[at * A + depths[at]] = int(at);
-            slots[at] = -1;
-            for (uint child = at + 2; child < CAP; ++child) if (uint(parents[child]) == at) slots[at] = kept;
-            kept += slots[at] >= 0;
-            tree_fork[at] = slots[at];
-            tree_back[at] = at != 0 && up != int(at) - 1 ? slots[up] : -1;
+
+    // The frontier is retired. Each token can hold its fork slot once emitted.
+    threadgroup uint* rank = entries;
+    threadgroup int* slots = tokens;
+    if (candidate == 0) {
+        if (lane == 0) {
+            int kept = 0;
+            uint stack[CAP], top = 1;
+            stack[0] = 0;
+            for (uint out = 0; out < CAP; ++out) {
+                const uint at = TAKEN ? out : stack[--top];
+                rank[at] = out;
+                tree_tokens[out] = tokens[at];
+                if (TAKEN) {
+                    slots[at] = -1;
+                    for (uint child = at + 2; child < CAP; ++child) if (uint(parents[child]) == at) slots[at] = kept;
+                    kept += slots[at] >= 0;
+                } else {
+                    const uint first_child = top;
+                    for (int child = int(CAP) - 1; child > int(at); --child) {
+                        if (uint(parents[child]) == at) stack[top++] = child;
+                    }
+                    slots[at] = top - first_child > 1 ? kept++ : -1;
+                }
+            }
         }
-    } else if (thread_index_in_threadgroup == 0) {
-        // Preorder; a node's children are those with its index as parent, in taking order.
-        const uint n = CAP;
-        int stack[CAP], rank[CAP], slots[CAP];
-        uint top = 0, out = 0;
-        stack[top++] = 0;
-        int open_forks = 0;
-        for (uint i = 0; i < n; ++i) slots[i] = -1;
-        while (top > 0) {
-            const uint at = uint(stack[--top]);
-            rank[at] = int(out);
-            tree_tokens[out] = tokens[at];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint at = lane; at < CAP; at += 32) {
+            const int out = rank[at], p = parents[at], up = p < 0 ? -1 : int(rank[p]);
             tree_rank[out] = int(at);
             tree_score[out] = totals[at];
             tree_logq[out] = logqs[at];
             tree_depth[out] = depths[at];
-            tree_parent[out] = at == 0 ? -1 : rank[parents[at]];
-            for (uint d = 0; d < A; ++d) tree_path[out * A + d] = 0;
-            if (at != 0) {
-                const int up = rank[parents[at]];
-                for (int d = 0; d < depths[at]; ++d) tree_path[out * A + d] = tree_path[up * A + d];
-            }
-            tree_path[out * A + depths[at]] = int(out);
-            uint children = 0;
-            for (int child = int(n) - 1; child > int(at); --child) {
-                if (uint(parents[child]) == at) {
-                    stack[top++] = child;
-                    ++children;
-                }
-            }
-            tree_fork[out] = -1;
-            tree_back[out] = -1;
-            if (children > 1) {
-                // The slot stays this node's while its children run, so nested forks stack up.
-                slots[at] = open_forks++;
-                tree_fork[out] = slots[at];
-            }
-            if (at != 0 && out > 0 && tree_parent[out] != int(out) - 1) {
-                tree_back[out] = slots[parents[at]];
-            }
-            ++out;
+            tree_parent[out] = up;
+            tree_fork[out] = slots[at];
+            tree_back[out] = up < 0 || up + 1 == out ? -1 : slots[p];
+            for (int d = depths[at] + 1; d < int(A); ++d) tree_path[out * A + d] = 0;
+            for (int i = int(at); i >= 0; i = parents[i]) tree_path[out * A + depths[i]] = rank[i];
         }
     }
 """
