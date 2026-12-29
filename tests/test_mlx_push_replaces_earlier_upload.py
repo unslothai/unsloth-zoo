@@ -44,6 +44,7 @@ def _save(folder, weights, text = "new"):
     folder.mkdir(parents = True, exist_ok = True)
     for name in weights:
         (folder / name).write_text(text)
+        os.utime(folder / name, (1000000000, 1000000000))
     (folder / INDEX).write_text(json.dumps({"weight_map": {str(i): name for i, name in enumerate(weights)}}))
     (folder / "config.json").write_text(text)
 

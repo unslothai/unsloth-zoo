@@ -19127,14 +19127,20 @@ def _move_aside_lora_adapter(directory):
         suffix += 1
         target = directory / f"lora_adapter_before_merge_{suffix}"
     target.mkdir(mode=0o700)
-    moved = [name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
-    for name in moved:
-        source = directory / name
-        if source.is_symlink() and not os.path.isabs(link := os.readlink(source)):
-            (target / name).symlink_to(os.path.join("..", link))
+    moved = [directory / name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
+    # Resolve the entire chain before moving any of its targets.
+    links = {p: p.resolve(strict=True) for p in moved if p.is_symlink()}
+    for source, dest in links.items():
+        if dest.parent == directory.resolve() and directory / dest.name in moved:
+            link = dest.name
+        else:
+            link = dest if source.readlink().is_absolute() else os.path.relpath(dest, target.resolve())
+        (target / source.name).symlink_to(link)
+    for source in moved:
+        if source in links:
             source.unlink()
         else:
-            os.replace(source, target / name)
+            os.replace(source, target / source.name)
     print(f"Unsloth: Moved the earlier LoRA adapter to {target}.")
 
 
@@ -20084,22 +20090,22 @@ def push_to_hub_merged(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    from unsloth_zoo.mlx.push_files import (
+        files_not_to_push, forget_earlier_upload, merged_weight_files, remove_stale_remote_files,
+    )
     keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
+    weight_files, index = merged_weight_files(save_directory)
     upload_filter = {} if keep_card is False else {"ignore_patterns": ["README.md"]}
     if before_save is not None:
         import glob
         # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
         upload_filter["allow_patterns"] = sorted(
             glob.escape(rel) for rel, stamp in _stamps().items()
-            if before_save.get(rel) != stamp
+            if rel in weight_files or before_save.get(rel) != stamp
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
-    from unsloth_zoo.mlx.push_files import (
-        files_not_to_push, forget_earlier_upload, merged_weight_files, remove_stale_remote_files,
-    )
-    weight_files, index = merged_weight_files(save_directory)
     upload_filter["ignore_patterns"] = [
         *upload_filter.get("ignore_patterns", ()), *files_not_to_push(save_directory, weight_files),
     ]

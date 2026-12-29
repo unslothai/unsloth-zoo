@@ -54,14 +54,11 @@ def save(monkeypatch):
         monkeypatch.setattr(mutils, "_save_model_files", save_model_files)
         fake = types.ModuleType("mlx_lm.utils")
         fake.dequantize_model = lambda model: model
-        fake.save_config = lambda config, path: Path(path).write_text(json.dumps(config))
         fake.create_model_card = lambda path, repo: None
         monkeypatch.setitem(sys.modules, "mlx_lm.utils", fake)
-        model = types.SimpleNamespace(
-            _config = {"model_type": "llama"}, _src_path = source, eval = lambda: None, named_modules = list,
-        )
+        model = types.SimpleNamespace(_src_path = source, named_modules = list)
         tokenizer = types.SimpleNamespace(save_pretrained = lambda path: None)
-        mutils.save_merged_model(model, tokenizer, folder)
+        mutils._write_merged_model(model, tokenizer, folder, False, False)
 
     return run
 
@@ -92,10 +89,14 @@ def test_backup_preserves_relative_links(save, tmp_path):
     _write(tmp_path / "blobs", ADAPTER)
     folder = tmp_path / "snapshot"
     folder.mkdir()
-    for name in ADAPTER:
+    for name in ADAPTER.keys() - {"adapters.safetensors", "adapter_model.safetensors"}:
         (folder / name).symlink_to(Path("..") / "blobs" / name)
+    (folder / "adapters.safetensors").symlink_to("adapter_model.safetensors")
+    (folder / "adapter_model.safetensors").write_bytes(b"shared")
     save(folder)
-    assert _read(folder / "lora_adapter_before_merge") == ADAPTER
+    assert _read(folder / "lora_adapter_before_merge") == {
+        **ADAPTER, "adapters.safetensors": b"shared", "adapter_model.safetensors": b"shared",
+    }
     assert not ADAPTER.keys() & _read(folder).keys()
 
 
