@@ -3615,6 +3615,7 @@ def _fix_gemma4_vision_pooler_fp32(model=None):
         return True
     original_pool = pooler_cls.__call__
     original_tower = tower_cls.__call__
+    projection_lock = threading.RLock()
 
     @wraps(original_pool)
     def pool(self, hidden_states, *args, **kwargs):
@@ -3624,7 +3625,20 @@ def _fix_gemma4_vision_pooler_fp32(model=None):
 
     @wraps(original_tower)
     def tower(self, *args, **kwargs):
-        out = original_tower(self, *args, **kwargs)
+        # Gemma 4 reads input_proj.weight.dtype before calling the adapted projection.
+        proj = getattr(getattr(self, "patch_embedder", None), "input_proj", None)
+        if not hasattr(proj, "lora_a"):
+            out = original_tower(self, *args, **kwargs)
+        else:
+            with projection_lock:
+                expose = not hasattr(proj, "weight")
+                if expose:
+                    object.__setattr__(proj, "weight", proj.linear.weight)
+                try:
+                    out = original_tower(self, *args, **kwargs)
+                finally:
+                    if expose:
+                        object.__delattr__(proj, "weight")
         table = getattr(self.patch_embedder, "position_embedding_table", None)
         if out.dtype == mx.float32 and getattr(table, "dtype", None) == mx.float16:
             out = out.astype(mx.float16)
@@ -10062,7 +10076,7 @@ def _warn_text_only_towers(model, vision_flag, train_vision, train_projector, *,
 def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
                     train_vision, train_projector, targets_defaulted,
                     finetune_attention_modules, finetune_mlp_modules,
-                    dry_run, found=None):
+                    dry_run, found=None, projector_paths=None):
     """Refuse in the dry_run pass, before any adapter exists: a later raise would leave adapters for a retry to stack on."""
     if dry_run:
         _warn_text_only_towers(model, vision_flag, train_vision, train_projector, stacklevel=4)
@@ -10108,10 +10122,13 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
             )
     projector_lora_count = 0
     if train_projector:
-        for p_owner, p_attr, _, _ in projector_entries:
+        for p_owner, p_attr, path, _ in projector_entries:
+            paths = None if projector_paths is None else {
+                name[len(path) + 1:] for name in projector_paths if name == path or name.startswith(path + ".")
+            }
             projector_lora_count += _lora_walk_module(
                 p_owner, p_attr, lora_config,
-                target_modules=(), match_all_linear=True, dry_run=dry_run, found=found,
+                target_modules=(), match_all_linear=True, match_paths=paths, dry_run=dry_run, found=found,
             )
 
     if train_vision and vision_lora_count == 0:
@@ -12481,13 +12498,13 @@ class FastMLXModel:
                     "Reload the base model before requesting DoRA, or train "
                     "with use_dora=False."
                 )
-            if is_vlm and (train_vision or train_projector):
+            if is_vlm and (train_vision or train_projector or kwargs.get("_extra_language_paths")):
                 raise ValueError(
                     "Unsloth MLX: DoRA is not supported for vision or "
-                    "projector towers; those wrap as plain LoRA, and the "
+                    "projector towers or extra language projections outside decoder layers; those wrap as plain LoRA, and the "
                     "saved adapter records a single adapter type for the "
                     "whole tree, so the mixed result reloads as all-DoRA. "
-                    "Train the language tower only, or use use_dora=False."
+                    "Target only language decoder layers, or use use_dora=False."
                 )
 
         # Re-wrapping saves an unreloadable tree; match wrapper class, since some bases have their own lora_a / lora_b.
@@ -12711,6 +12728,7 @@ class FastMLXModel:
                 targets_defaulted=targets_defaulted,
                 finetune_attention_modules=finetune_attention_modules,
                 finetune_mlp_modules=finetune_mlp_modules, dry_run=True, found=tower_targets,
+                projector_paths=kwargs.get("_projector_paths"),
             )
 
             # Keys are rooted at `model`, but the LoRA call targets `model.language_model`, so the `language_model.` prefix is dropped.
@@ -12718,6 +12736,9 @@ class FastMLXModel:
                 p[len("language_model."):] if p.startswith("language_model.") else p
                 for p in _cpt_lm_head_keys
             }
+            extra_paths = kwargs.get("_extra_language_paths")
+            if extra_paths:
+                _lora_walk_module(model, "language_model", lora_config, (), match_paths=extra_paths, dry_run=True)
             language_lora_count = 0
             language_lora_keys = set()
             if (finetune_language_layers and (
@@ -12768,6 +12789,9 @@ class FastMLXModel:
                             "layer_keys": language_layer_keys},
                 )
 
+            if extra_paths:
+                language_lora_count += _lora_walk_module(model, "language_model", lora_config, (), match_paths=extra_paths)
+
             # LoRA is used instead of unfreezing raw weights because many projectors are QuantizedLinear and MLX cannot backprop into quantized weights.
             (vision_lora_count, projector_lora_count) = _vlm_group_lora(
                 model, lora_config, target_modules, vision_flag=vision_flag,
@@ -12775,6 +12799,7 @@ class FastMLXModel:
                 targets_defaulted=targets_defaulted,
                 finetune_attention_modules=finetune_attention_modules,
                 finetune_mlp_modules=finetune_mlp_modules, dry_run=False,
+                projector_paths=kwargs.get("_projector_paths"),
             )
 
             if (

@@ -31,6 +31,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_unflatten
 
+from . import utils
 from .trainer import MLXTrainingConfig, _MLXStepTrainer
 
 __all__ = [
@@ -49,6 +50,7 @@ _SAVED_MODEL_FILES = {"config.json", "adapters.safetensors", "adapter_config.jso
 
 
 def _hf_tokenizer(tokenizer):
+    tokenizer = utils._get_processor_tokenizer(tokenizer)
     # mlx-lm's TokenizerWrapper holds the transformers tokenizer; a transformers fast tokenizer's _tokenizer is the Rust one.
     inner = getattr(tokenizer, "_tokenizer", None)
     return inner if hasattr(inner, "convert_tokens_to_ids") else tokenizer
@@ -158,10 +160,11 @@ def _save_language_model(model, folder, tokenizer=None):
 
     folder, tokenizer = str(folder), tokenizer or getattr(model, "_tokenizer", None)
     lora = collect_mlx_lora_adapter_tensors(model)
-    if not lora and 0 < len(tree_flatten(model.trainable_parameters())) < len(tree_flatten(model.parameters())):
+    unbound = utils._is_vlm_model(model) and not getattr(model, "_hf_repo", None)
+    if not unbound and not lora and not getattr(model, "_unsloth_full_finetuning", False) and 0 < len(tree_flatten(model.trainable_parameters())) < len(tree_flatten(model.parameters())):
         save = getattr(model, "save_lora_adapters", None)
         save(folder) if save is not None else save_trainable_adapters(model, folder)
-    elif not lora:
+    elif not lora or unbound:
         from .generate import _restore_training_flags, _snapshot_training_flags
 
         if tokenizer is None:
@@ -177,7 +180,13 @@ def _save_language_model(model, folder, tokenizer=None):
     else:
         save = getattr(model, "save_lora_adapters", None)
         save(folder) if save is not None else save_lora_adapters(model, folder)
-    if tokenizer is not None and hasattr(_hf_tokenizer(tokenizer), "save_pretrained"):
+    if utils._is_vlm_model(model) and tokenizer is not None:
+        utils._save_vlm_processor_assets(tokenizer, folder)
+        # Some audio and image processors read their settings from the model config.
+        source = getattr(model, "_src_path", None)
+        if source and (Path(source) / "config.json").is_file() and Path(source).resolve() != Path(folder).resolve():
+            (Path(folder) / "config.json").write_bytes((Path(source) / "config.json").read_bytes())
+    elif tokenizer is not None and hasattr(_hf_tokenizer(tokenizer), "save_pretrained"):
         _hf_tokenizer(tokenizer).save_pretrained(folder)
 
 
@@ -189,7 +198,9 @@ def _resave_tokenizer(folder, tokenizer):
     for name in _CHAT_TEMPLATES:
         target = folder / name
         shutil.rmtree(target) if target.is_dir() else target.unlink(missing_ok=True)
-    if hasattr(_hf_tokenizer(tokenizer), "save_pretrained"):
+    if hasattr(tokenizer, "image_processor"):
+        utils._save_vlm_processor_assets(tokenizer, folder)
+    elif hasattr(_hf_tokenizer(tokenizer), "save_pretrained"):
         _hf_tokenizer(tokenizer).save_pretrained(folder)
 
 
@@ -233,6 +244,192 @@ def _text_hidden_states(model, input_ids):
         return stack(input_ids)
 
 
+def prepare_backbone(model):
+    if utils._is_vlm_model(model) and not getattr(model, "_is_vlm_model", False):
+        from .loader import _fix_gemma4_vision_pooler_fp32, _fix_missing_no_grad
+
+        _fix_missing_no_grad(model)
+        if utils._config_get(model.config, "model_type") == "gemma4":
+            _fix_gemma4_vision_pooler_fp32(model)
+        model._is_vlm_model = True
+
+
+def _filled(value):
+    return value is not None and not (isinstance(value, (list, tuple)) and not value)
+
+
+def _columns(row, kind, side=None):
+    names = [kind, kind + "s"]
+    if side:
+        names = [name for key in names for name in (f"{side}_{key}", f"{key}_{side}")]
+    found = [key for key in names if _filled(row.get(key))]
+    if len(found) > 1:
+        raise ValueError(f"Unsloth MLX: ambiguous {kind} columns, use one source per row.")
+    if not found:
+        return []
+    value = row[found[0]]
+    if not isinstance(value, (tuple, list)):
+        return [value]
+    if kind == "video":
+        if getattr(value[0], "ndim", None) == 3:
+            return [np.stack(value)]
+        if hasattr(value[0], "getpixel"):
+            return [list(value)]
+    return list(value)
+
+
+def check_model_inputs(row):
+    extra = [name for name, value in row.items() if _filled(value) and any(
+        key in name for key in (*utils._AUDIO_FEATURE_PAYLOAD_KEYS, "pixel_values", "image_grid", "video_grid",
+                                 "position_ids", "inputs_embeds", "token_type_ids", "image_features", "video_features",
+                                 "image_embeds", "video_embeds", "audio_embeds", "images_seq_mask")
+    )]
+    if extra:
+        raise ValueError(f"Unsloth MLX: cannot align {extra} with the scored tokens. Pass raw media and the processor.")
+
+
+def has_media(row):
+    check_model_inputs(row)
+    for side in (None, "prompt", "chosen", "rejected"):
+        if any(_columns(row, kind, side) for kind in ("image", "video", "audio")):
+            return True
+        value = row.get(side)
+        if (isinstance(value, list) and any(isinstance(m, dict) for m in value)) or (
+            isinstance(value, dict) and "role" in value and "content" in value
+        ):
+            messages = utils._normalize_vlm_messages(value)
+            if any(utils._vlm_vision_part_state(messages)) or any(utils._vlm_audio_part_state(messages)):
+                return True
+    return False
+
+
+def _messages(value, role):
+    if isinstance(value, str):
+        return [{"role": role, "content": value}]
+    return utils._normalize_vlm_messages(value)
+
+
+def _place(messages, kind, values, role):
+    slots = [(msg, i, part) for msg in messages if isinstance(msg["content"], list)
+             for i, part in enumerate(msg["content"]) if part.get("type") == kind]
+    keys = utils._AUDIO_PART_TYPES if kind == "audio" else (kind,)
+    filled = [any(_filled(part.get(key)) for key in keys) for _, _, part in slots]
+    if not values:
+        if not all(filled):
+            raise ValueError(f"Unsloth MLX: missing {kind} for a media placeholder.")
+        return
+    parts = [utils._video_element_dict(value) if kind == "video" else {kind: value} for value in values]
+    if slots:
+        slots = [slot for slot, taken in zip(slots, filled) if not taken]
+        if len(slots) != len(values):
+            raise ValueError(f"Unsloth MLX: {kind} columns need one empty placeholder per item or none.")
+        for (msg, i, part), payload in zip(slots, parts):
+            msg["content"][i] = {**part, **payload, "type": kind}
+    else:
+        target = next((msg for msg in reversed(messages) if msg["role"] == role), None)
+        if target is None:
+            raise ValueError(f"Unsloth MLX: no {role} message for the {kind} column.")
+        content = target["content"]
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        target["content"] = [{**part, "type": kind} for part in parts] + content
+
+
+def encode_media(row, processor, model, side=None, eos_token=None):
+    if not utils._is_vlm_model(model):
+        raise ValueError("Unsloth MLX: media rows need a multimodal model loaded with its towers and processor.")
+    utils.refuse_released_vision(model, "scoring media")
+    prompt = _messages(row["prompt"], "user") if row.get("prompt") is not None else []
+    completion = _messages(row[side], "assistant") if side else []
+    if not prompt and side:
+        start = max((i + 1 for i, msg in enumerate(completion) if msg["role"] == "user"), default=0)
+        prompt, completion = completion[:start], completion[start:]
+    for kind in ("image", "video", "audio"):
+        shared = _columns(row, kind) + _columns(row, kind, "prompt")
+        if prompt or shared:
+            _place(prompt or completion, kind, shared, "user" if prompt or isinstance(row.get(side), list) else "assistant")
+        if side:
+            _place(completion, kind, _columns(row, kind, side), "assistant")
+    messages = prompt + completion
+    images, videos, video_kwargs = utils._extract_vlm_media(
+        {}, messages, None, size_factor=utils._vlm_size_factor(processor), clip_frames=utils._vlm_clip_frames(processor),
+    )
+    audio = utils._extract_vlm_audio({}, messages, processor)
+    videos = [np.stack([np.asarray(frame.convert("RGB")) for frame in clip]).transpose(0, 3, 1, 2)
+              if isinstance(clip, (tuple, list)) and clip and hasattr(clip[0], "getpixel") else clip for clip in videos]
+    messages, audio = utils._split_audio_past_the_window(messages, audio, processor)
+    tools = row.get("tools")
+    options = {"tools": json.loads(tools) if isinstance(tools, str) else tools} if tools else {}
+    if eos_token:
+        options["eos_token"] = eos_token
+    options.update(row.get("chat_template_kwargs") or {})
+    text = utils._render_vlm_messages(processor, messages, add_generation_prompt=side is None, **options)
+    if audio:
+        utils._assert_text_carries_no_audio_delimiters([text], [audio], processor)
+    inputs = utils._right_pad_vlm_rows(utils._processor_vlm_inputs(
+        processor, [text], [images], None, truncation=False, padding_side="right", all_audio=[audio],
+        all_videos=[videos], all_video_kwargs=[video_kwargs],
+    ), processor)
+    utils._assert_audio_runs_intact(inputs, [len(audio)], processor, None, truncated=False, clips=[audio])
+    if images and inputs.get("pixel_values") is None:
+        raise ValueError("Unsloth MLX: the processor returned no pixels for the images.")
+    batch = utils._to_mx_vlm_batch(inputs)
+    batch.pop(utils._RAW_INPUT_IDS_FOR_LABELS, None)
+    batch = utils._prepare_vlm_batch_for_compile(batch, model.config, phase="content")
+    for kind, items in (("image", images), ("video", videos)):
+        if not items:
+            continue
+        marker = getattr(processor, kind + "_token", None)
+        token = utils._config_get(model.config, kind + "_token_id")
+        if token is None:
+            token = utils._config_get(model.config, kind + "_token_index")
+        ids = batch["input_ids"][0].tolist()
+        # Phi-3 Vision encodes each image as a run of negative IDs.
+        count = sum(t == token or (kind == "image" and t < 0) for t in ids)
+        if (isinstance(marker, str) and marker and marker in text and text.count(marker) < len(items)) or (
+            isinstance(token, int) and count < len(items)
+        ):
+            raise ValueError(f"Unsloth MLX: the processor or chat template dropped a {kind} placeholder.")
+    return batch
+
+
+def with_tokens(batch, ids, config, length=None):
+    # Expansion runs once, positions only after the response and padding are in place.
+    batch = dict(batch or {})
+    prior = batch.get("input_ids")
+    if prior is not None:
+        extra = ids.shape[1] - prior.shape[1]
+        if extra < 0:
+            raise ValueError("Unsloth MLX: truncated a media prompt.")
+        for key in utils._VLM_RELOCATABLE_SIDECAR_KEYS:
+            if key in batch and batch[key].shape == prior.shape:
+                batch[key] = mx.pad(batch[key], ((0, 0), (0, extra)))
+        if extra and "cross_attention_mask" in batch:
+            # Later tokens see the images the prompt's last token sees, as in generation.
+            seen = batch["cross_attention_mask"]
+            batch["cross_attention_mask"] = mx.concatenate([seen, mx.repeat(seen[:, -1:], extra, axis=1)], axis=1)
+        positions = batch.get("position_ids")
+        if extra and isinstance(positions, mx.array) and positions.shape[-1] == prior.shape[1]:
+            # The processor's own positions, which the appended text continues.
+            steps = positions.max() + mx.arange(1, extra + 1, dtype=positions.dtype)
+            batch["position_ids"] = mx.concatenate([positions, mx.broadcast_to(steps, (*positions.shape[:-1], extra))], axis=-1)
+    batch["input_ids"] = ids
+    batch["attention_mask"] = mx.ones_like(ids) if length is None else (mx.arange(ids.shape[1])[None] < length).astype(mx.int32)
+    return utils._prepare_vlm_batch_for_compile(batch, config, phase="positions")
+
+
+@contextlib.contextmanager
+def audio_merge(model, batch):
+    config = getattr(model, "config", None)
+    patched = (utils._vlm_batch_carries_audio(batch) and utils.audio_merge_patch_needed(config)
+               and utils.install_audio_merge_patch(model, int(utils._config_get(config, "audio_token_id"))))
+    try:
+        yield
+    finally:
+        if patched:
+            utils.remove_audio_merge_patch(model)
+
+
 class MLXRewardModel(nn.Module):
     """A language model with a linear score head on a token's final hidden state, as ...ForSequenceClassification."""
 
@@ -240,12 +437,10 @@ class MLXRewardModel(nn.Module):
         super().__init__()
         from .generate import _restore_training_flags, _snapshot_training_flags
         from .loader import _text_hidden_size
-        from .utils import _is_vlm_model
 
-        if _is_vlm_model(model) and not getattr(model, "_unsloth_text_only_vlm", False):
-            raise NotImplementedError(
-                "Unsloth MLX: reward models read text only; load the model with text_only=True."
-            )
+        if utils._is_vlm_model(model):
+            prepare_backbone(model)
+            utils.freeze_audio_modules(model)
         hidden_size = _text_hidden_size(model)
         if not hidden_size:
             # Read the width off a hidden state (GPT-2's is n_embd), unless that path ends at the logits (GPT-NeoX).
@@ -270,15 +465,25 @@ class MLXRewardModel(nn.Module):
         return self.score.weight.shape[1]
 
     def hidden_states(self, input_ids):
+        if utils._is_vlm_model(self.model):
+            batch = input_ids if isinstance(input_ids, dict) else with_tokens(None, input_ids, self.model.config)
+            with audio_merge(self.model, batch):
+                hidden = utils._vlm_hidden_states(self.model, batch)
+            if hidden.shape[:2] != batch["input_ids"].shape:
+                raise ValueError("Unsloth MLX: cannot locate reward tokens after internal media expansion.")
+            return hidden
+        if isinstance(input_ids, dict):
+            raise ValueError("Unsloth MLX: a text reward model cannot score media.")
         return _text_hidden_states(self.model, input_ids)
 
     def __call__(self, input_ids, indices=None):
         """Scores [rows, num_labels] in float32 at `indices`, by default each row's last non-padding token."""
-        if indices is None and self.pad_token_id is None and input_ids.shape[0] > 1:
+        ids = input_ids["input_ids"] if isinstance(input_ids, dict) else input_ids
+        if indices is None and self.pad_token_id is None and ids.shape[0] > 1:
             raise ValueError("Unsloth MLX: cannot score a batch of more than one row without a pad_token_id, as "
                              "transformers; set the reward model's pad_token_id.")
         if indices is None:
-            indices = _sequence_ends(input_ids, self.pad_token_id)
+            indices = _sequence_ends(ids, self.pad_token_id)
         hidden = self.hidden_states(input_ids)
         rows = hidden[mx.arange(hidden.shape[0]), indices]
         return self.score(rows.astype(mx.float32))
@@ -302,6 +507,7 @@ class MLXRewardModel(nn.Module):
             "hidden_size": self.hidden_size,
             "pad_token_id": self.pad_token_id,
             "pooling": "last_non_pad_token",
+            "multimodal": utils._is_vlm_model(self.model),
             "model_type": _config_value(config, "model_type"),
         }
 
@@ -333,8 +539,7 @@ class MLXRewardModel(nn.Module):
             self.save_head(scratch)
 
     def save_pretrained_merged(self, folder, tokenizer=None):
-        """Export as a transformers ``*ForSequenceClassification`` checkpoint (16-bit, adapters merged), which
-        AutoModelForSequenceClassification, TRL and `load_reward_model` read. The live model keeps its adapters."""
+        """Merge adapters into a transformers sequence classifier or a native MLX multimodal reward folder."""
         from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
 
         from .utils import _get_model_config
@@ -342,6 +547,11 @@ class MLXRewardModel(nn.Module):
         tokenizer = tokenizer or getattr(self.model, "_tokenizer", None)
         if tokenizer is None:
             raise ValueError("Unsloth MLX: exporting a reward model needs its tokenizer.")
+        if utils._is_vlm_model(self.model):
+            with _replacing_saved_model(folder, self.model, keep_source=False) as scratch:
+                self._export(scratch, tokenizer, None)
+                self.save_head(scratch)
+            return
         model_type = _get_model_config(self.model).get("model_type")
         architecture = MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES.get(model_type)
         if architecture is None:
@@ -362,6 +572,8 @@ class MLXRewardModel(nn.Module):
             _restore_training_flags(modes)
         for name in _SAVED_MODEL_FILES - {"config.json"}:  # copied from the source folder, they would make it read as native
             (folder / name).unlink(missing_ok=True)
+        if architecture is None:
+            return
         # transformers reads model.safetensors before the index, so a single shard takes the head itself.
         shard = "model.safetensors" if (folder / "model.safetensors").is_file() else "model-score.safetensors"
         weights = dict(mx.load(str(folder / shard))) if shard == "model.safetensors" else {}
@@ -566,10 +778,11 @@ def load_reward_model(path, num_labels=1, **kwargs):
                 f"Unsloth MLX: {path} holds no reward head ({_HEAD_CONFIG}), sequence classifier or SEQ_CLS adapter."
             )
         return _load_sequence_classifier(path, kind, num_labels, kwargs)
-    # Reload as saved: the backbone's dtype, as text (a VLM's text tower, whichever loader trained it), and full
-    # weights unquantized (adapters restore their base's quantization).
-    kwargs.setdefault("dtype", json.loads((folder / _HEAD_CONFIG).read_text(encoding="utf-8")).get("dtype"))
-    kwargs.setdefault("text_only", True)
+    saved = json.loads((folder / _HEAD_CONFIG).read_text(encoding="utf-8"))
+    kwargs.setdefault("dtype", saved.get("dtype"))
+    kwargs.setdefault("text_only", not saved.get("multimodal", False))
+    if saved.get("multimodal") and kwargs["text_only"]:
+        raise ValueError("Unsloth MLX: this reward head was saved with media towers. Load it without text_only=True.")
     adapter = folder / "adapter_config.json"
     config = json.loads(adapter.read_text(encoding="utf-8")) if adapter.is_file() else {}
     if not adapter.is_file():
@@ -597,11 +810,35 @@ def _saved_tokenizer(model, folder, tokenizer, trust_remote_code=False):
         return tokenizer
     from mlx_lm.utils import load_tokenizer
 
-    from .loader import _mlx_tokenizer_loading_scope
+    from .loader import _complete_mlx_vlm_processor_runtime, _mlx_tokenizer_loading_scope
 
     with _mlx_tokenizer_loading_scope(trust_remote_code):
-        model._tokenizer = load_tokenizer(folder, {"trust_remote_code": trust_remote_code},
-                                          eos_token_ids=getattr(tokenizer, "eos_token_ids", None))
+        restored = load_tokenizer(folder, {"trust_remote_code": trust_remote_code},
+                                  eos_token_ids=getattr(tokenizer, "eos_token_ids", None))
+    if utils._is_vlm_model(model):
+        hf = _hf_tokenizer(restored)
+        if hasattr(tokenizer, "tokenizer"):
+            if (folder / "processor_config.json").is_file() or (folder / "preprocessor_config.json").is_file():
+                with _mlx_tokenizer_loading_scope(trust_remote_code):
+                    assets = type(tokenizer).from_pretrained(str(folder), trust_remote_code=trust_remote_code)
+                for old, new in ((tokenizer, assets), (_hf_tokenizer(tokenizer), _hf_tokenizer(assets))):
+                    for name, value in vars(old).items():
+                        if name.startswith("_unsloth_"):
+                            setattr(new, name, value)
+                tokenizer = assets
+            else:
+                tokenizer.tokenizer = hf
+            if hasattr(tokenizer, "chat_template") and not tokenizer.chat_template:
+                tokenizer.chat_template = hf.chat_template
+        else:
+            # Legacy processors are tokenizers with a bound image preprocessor.
+            for name in ("image_processor", utils._LEGACY_IMAGE_SPEC, "_unsloth_model_type"):
+                if hasattr(tokenizer, name):
+                    setattr(hf, name, getattr(tokenizer, name))
+            tokenizer = hf
+        model._processor = model._tokenizer = _complete_mlx_vlm_processor_runtime(tokenizer, folder)
+    else:
+        model._tokenizer = restored
     size = len(_hf_tokenizer(model._tokenizer).get_vocab())
     if size > _config_value(_model_config(model), "vocab_size", size):
         _grow_embeddings(model, size)
@@ -629,7 +866,7 @@ def _load_named_model(name, args, quantization_config=None, peft_config=None):
     kwargs.setdefault("trust_remote_code", bool(getattr(args, "trust_remote_code", False)))
     if _is_reward_folder(name, kwargs.get("revision"), kwargs.get("token")):
         return load_reward_model(name, **kwargs)
-    kwargs = {"load_in_4bit": False, "full_finetuning": peft_config is None, "text_only": True, **kwargs}
+    kwargs = {"load_in_4bit": False, "full_finetuning": peft_config is None, **kwargs}
     model, tokenizer = FastMLXModel.from_pretrained(os.fspath(name), **kwargs)
     return _absolute_base(model), tokenizer
 
@@ -669,6 +906,67 @@ _LORA_OPTIONS = {
 }
 
 
+def _media_targets(model, target):
+    import re
+
+    from .loader import _lora_name_matches_target, _mlx_language_layers, _resolve_projector_group, _resolve_vision_group
+
+    owner, _, path, tower = _resolve_vision_group(model)
+    projectors = _resolve_projector_group(model, owner, tower, path)
+    # Properties such as Phi-3's vision_model can alias a differently named registered subtree.
+    registered = {id(module): name for name, module in model.named_modules()}
+    path = registered.get(id(tower), path)
+    projector = {registered.get(id(module), name): name for _, _, name, module in projectors}
+    language = utils._get_text_model(model)
+    text = registered.get(id(language))
+    local = {id(module): key for layer in _mlx_language_layers(language) for key, module in layer.named_modules()}
+    groups, wrapped = {}, {}
+    for name, module in model.named_modules():
+        if not type(module).__name__.endswith("Linear"):
+            continue
+        if name.endswith(".linear") and name[:-7] in groups:
+            wrapped[name[:-7]] = name
+            continue
+        if any(name == root or name.startswith(root + ".") for root in projector):
+            groups[name] = "train_projector"
+        elif path and name.startswith(path + "."):
+            groups[name] = "train_vision"
+        elif id(module) in local or (text and name.startswith(text + ".")) or name == "lm_head":
+            groups[name] = "finetune_language_layers"
+    explicit = {target} if isinstance(target, str) else set(target)
+    if "all-linear" in explicit:
+        selected = {name for name in groups if "lm_head" in explicit or name.split(".")[-1] != "lm_head"}
+    elif isinstance(target, str):
+        selected = {name for name in groups if re.fullmatch(target, name)}
+    else:
+        selected = {name for name in groups if any(name == key or name.endswith("." + key) for key in target)}
+        selected.update(name for name, group in groups.items()
+                        if group == "finetune_language_layers" and _lora_name_matches_target(name, explicit))
+    if not selected and "embed_tokens" not in explicit:
+        raise ValueError(f"Unsloth MLX: {target!r} matches no language, vision or projector linear layers.")
+    active = {groups[name] for name in selected}
+    flags = {key: key in active for key in ("train_vision", "train_projector", "finetune_language_layers")}
+    if flags["train_projector"]:
+        flags["_projector_paths"] = {
+            alias + wrapped.get(name, name)[len(root):] for root, alias in projector.items()
+            for name in selected if name == root or name.startswith(root + ".")
+        }
+    # Layer-local paths avoid a language q_proj alias matching every fused vision qkv.
+    targets = explicit & {"embed_tokens", "lm_head"}
+    for name, module in model.named_modules():
+        if name in selected:
+            if groups[name] == "train_vision":
+                targets.add(wrapped.get(name, name).removeprefix(path + "."))
+            elif groups[name] == "finetune_language_layers":
+                if id(module) in local or name.split(".")[-1] == "lm_head":
+                    targets.add(local.get(id(module), "lm_head"))
+                else:
+                    flags.setdefault("_extra_language_paths", set()).add(wrapped.get(name, name).removeprefix(text + "."))
+    if flags.get("_extra_language_paths") and not targets - {"embed_tokens", "lm_head"}:
+        flags["finetune_language_layers"] = False
+    return sorted(targets or selected), flags, {wrapped.get(name, name) for name in selected}
+
+
 def _apply_peft_config(model, peft_config, train_embeddings=False):
     """PEFT's LoraConfig as the same LoRA (or DoRA) through `FastMLXModel.get_peft_model`."""
     from .loader import FastMLXModel
@@ -702,7 +1000,11 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
         target = defaults.get(model_type) or defaults.get((config.get("text_config") or {}).get("model_type"))
         if target is None:
             raise ValueError(f"Unsloth MLX: LoraConfig needs target_modules for {model_type}, as PEFT does.")
-    if isinstance(target, str) and target != "all-linear":
+    flags, selected = {}, None
+    if utils._is_vlm_model(model):
+        prepare_backbone(model)
+        target, flags, selected = _media_targets(model, target)
+    elif isinstance(target, str) and target != "all-linear":
         target = _pattern_targets(model, target)
     # A SEQ_CLS task saves the score head with the adapters; the reward head trains and saves on its own here.
     keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in ("score", "classifier")]
@@ -711,13 +1013,16 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
         keep.append("embed_tokens")
     leaves, trainable = model.leaf_modules(), [name for name, _ in tree_flatten(model.trainable_parameters())]
     try:
-        return FastMLXModel.get_peft_model(
+        adapted = FastMLXModel.get_peft_model(
             model, r=peft_config.r, lora_alpha=peft_config.lora_alpha, lora_dropout=peft_config.lora_dropout,
             target_modules=sorted(target) if isinstance(target, (set, frozenset)) else target,
             use_rslora=bool(getattr(peft_config, "use_rslora", False)), use_dora=bool(getattr(peft_config, "use_dora", False)),
             init_lora_weights=getattr(peft_config, "init_lora_weights", True), modules_to_save=keep or None,
-            use_gradient_checkpointing=False,
+            use_gradient_checkpointing=False, **flags,
         )
+        if selected is not None and {name for name, _ in iter_mlx_lora_modules(adapted)} != selected:
+            raise NotImplementedError("Unsloth MLX: these PEFT targets cannot be represented by MLX's layer groups.")
+        return adapted
     except BaseException:
         # Put back the model as it came: every module the attempt replaced, and what was trainable.
         model.update_modules(leaves)
@@ -859,7 +1164,7 @@ def _encode(tokenizer, value, row, eos_token=None):
     return list(hf(text=value)["input_ids"])
 
 
-def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None, keep_columns=False):
+def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None, keep_columns=False, model=None):
     """TRL RewardTrainer's preprocessing: rows of ``chosen_ids``, ``rejected_ids`` and ``margin`` when given, and the
     dataset's other columns under ``columns`` when `keep_columns`."""
     eos = eos_token or _hf_tokenizer(tokenizer).eos_token
@@ -867,7 +1172,13 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
     for row in dataset:
         row = dict(row)
         columns = next(((c, r) for c, r in _TOKENIZED_COLUMNS if c in row and r in row), None)
-        if columns is not None:
+        media = has_media(row)
+        if media and columns is not None:
+            raise ValueError("Unsloth MLX: pass raw chosen and rejected messages with media, not pretokenized IDs.")
+        if media:
+            chosen, rejected = (encode_media(row, tokenizer, model, side, eos_token)["input_ids"][0].tolist()
+                                for side in ("chosen", "rejected"))
+        elif columns is not None:
             chosen, rejected = (list(map(int, row[name])) for name in columns)
         else:
             if "chosen" not in row or "rejected" not in row:
@@ -885,6 +1196,8 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
         if max_length is not None and max(len(chosen), len(rejected)) > max_length:
             continue
         item = {"chosen_ids": chosen, "rejected_ids": rejected}
+        if media:
+            item["media"] = row
         if row.get("margin") is not None:
             item["margin"] = float(row["margin"])
         if keep_columns:
@@ -936,7 +1249,10 @@ def _collated_pairs(collator, items):
         if item.get("margin") is not None:
             feature["margin"] = item["margin"]
         features.append(feature)
-    batch = {key: np.asarray(_host(value)) for key, value in collator(features).items() if key in _COLLATED_FIELDS
+    result = collator(features)
+    if has_media(result):
+        raise ValueError("Unsloth MLX: custom collators cannot supply media alongside tokenized reward pairs.")
+    batch = {key: np.asarray(_host(value)) for key, value in result.items() if key in _COLLATED_FIELDS
              and value is not None and not isinstance(value, bool)}
     if "input_ids_chosen" in batch:
         ids = [batch["input_ids_chosen"], batch["input_ids_rejected"]]
@@ -1039,8 +1355,9 @@ def _trl_softmaxes_predictions():
 class _RewardStep:
 
     def __init__(self, model, pad_token_id, center_rewards_coefficient, metrics=None, rewards=None, collator=None,
-                 pad_to_multiple_of=None):
+                 pad_to_multiple_of=None, processor=None, eos=None):
         self.model = model
+        self.processor, self.eos = processor, eos
         self.pad_token_id = pad_token_id
         self.center = center_rewards_coefficient
         self.metrics = metrics
@@ -1050,7 +1367,10 @@ class _RewardStep:
         self._value_and_grad = nn.value_and_grad(model, self._loss)
 
     def collate(self, items):
+        media = any("media" in item for item in items)
         if self.collator is not None:
+            if media:
+                raise ValueError("Unsloth MLX: media pairs require the built-in reward collator.")
             items = _collated_pairs(self.collator, items)
         sequences = [item["chosen_ids"] for item in items] + [item["rejected_ids"] for item in items]
         width = max(map(len, sequences))
@@ -1062,10 +1382,25 @@ class _RewardStep:
         if any(value is not None for value in margins) and None in margins:
             raise ValueError("Unsloth MLX RewardTrainer: margin must be given for every pair or for none.")
         margin = None if margins[0] is None else mx.array(margins, dtype=mx.float32)
-        return {"input_ids": ids, "margin": margin, "tokens": sum(map(len, sequences))}
+        batch = {"input_ids": ids, "margin": margin, "tokens": sum(map(len, sequences))}
+        if media:
+            inputs = []
+            for side in ("chosen", "rejected"):
+                for item in items:
+                    sequence = item[side + "_ids"]
+                    content = None
+                    if "media" in item:
+                        content = encode_media(item["media"], self.processor, self.model.model, side, self.eos)
+                        if content["input_ids"][0].tolist() != sequence:
+                            raise ValueError("Unsloth MLX: the processor changed a reward row after length filtering.")
+                    index = len(inputs)
+                    inputs.append(with_tokens(content, ids[index:index + 1], self.model.model.config, len(sequence)))
+            batch["media"] = inputs
+        return batch
 
     def _loss(self, model, batch):
-        chosen, rejected = _pair_rewards(model(batch["input_ids"]))
+        scores = mx.concatenate([model(row) for row in batch["media"]]) if "media" in batch else model(batch["input_ids"])
+        chosen, rejected = _pair_rewards(scores)
         return reward_loss(chosen, rejected, batch["margin"], self.center), (chosen, rejected)
 
     def __call__(self, batch):
@@ -1147,6 +1482,11 @@ class MLXRewardTrainer(_MLXStepTrainer):
         if getattr(args, "chat_template_path", None) is not None:
             added = _apply_chat_template_path(backbone, processing_class, args.chat_template_path)
             eos_token, backbone._tokenizer = hf.eos_token, processing_class
+            if utils._is_vlm_model(backbone):
+                processing_class.chat_template = hf.chat_template
+        self._reward_eos = eos_token
+        if utils._is_vlm_model(backbone):
+            backbone._tokenizer = processing_class
         if peft_config is not None:
             backbone = _apply_peft_config(backbone, peft_config, train_embeddings=bool(added))
             if isinstance(model, MLXRewardModel):
@@ -1168,7 +1508,7 @@ class MLXRewardTrainer(_MLXStepTrainer):
             )
         self.args = args
         prepare = lambda rows: rows if rows is None else prepare_reward_dataset(
-            rows, processing_class, max_length=self.args.max_length, eos_token=eos_token,
+            rows, processing_class, max_length=self.args.max_length, eos_token=eos_token, model=backbone,
             # As TRL: with remove_unused_columns=False the collator also sees the dataset's own columns.
             keep_columns=data_collator is not None and not args.remove_unused_columns,
         )
@@ -1199,6 +1539,7 @@ class MLXRewardTrainer(_MLXStepTrainer):
             self.model, self.pad_token_id, getattr(self.args, "center_rewards_coefficient", None),
             metrics=self._train_metrics, rewards=self._eval_rewards, collator=self.data_collator,
             pad_to_multiple_of=getattr(self.args, "pad_to_multiple_of", None),
+            processor=self.processing_class, eos=self._reward_eos,
         )
 
     def _log(self, logs):

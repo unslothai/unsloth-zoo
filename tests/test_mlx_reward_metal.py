@@ -118,6 +118,123 @@ def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs(
     assert prepare_reward_dataset(chat, tokenizer, max_length = 1) == [{"chosen_ids": [5], "rejected_ids": [6]}]
 
 
+
+def test_media_cannot_be_discarded():
+    ids = dict(chosen_ids = [5], rejected_ids = [6])
+    assert prepare_reward_dataset([dict(ids, prompt = [2, 3])], _Tokenizer()) == [ids]
+    with pytest.raises(ValueError, match = "pretokenized"):
+        prepare_reward_dataset([dict(ids, prompt = dict(role = "user", content = [dict(type = "image", image = 1)]))], _Tokenizer())
+    for key in ("image", "videos", "audio"):
+        with pytest.raises(ValueError, match = "pretokenized"):
+            prepare_reward_dataset([dict(_pairs(1, 0)[0], **{key: [1]})], _Tokenizer())
+    with pytest.raises(ValueError, match = "multimodal"):
+        prepare_reward_dataset([dict(prompt = "t2", chosen = "t3", rejected = "t4", images = [1])], _Tokenizer())
+    for key in ("position_ids", "sound_clips", "cached_image_features"):
+        with pytest.raises(ValueError, match = key):
+            reward._collated_pairs(lambda _: {key: [1]}, _pairs(1, 0))
+    assert reward.has_media({"video": np.zeros((4, 3, 64, 64))})
+    frames = np.zeros((4, 3, 64, 64))
+    assert reward._columns({"video": list(frames)}, "video")[0].shape == frames.shape
+    with pytest.raises(ValueError, match = "media"):
+        reward._collated_pairs(lambda _: {"images": [1]}, _pairs(1, 0))
+    clip = [{"content": [{"type": "audio", "input_audio": [1]}]}]
+    reward._place(clip, "audio", [], "user")
+    with pytest.raises(ValueError, match = "placeholder"):
+        reward._place(clip, "audio", [2], "user")
+    descriptor = dict(path = "clip.mp4", video_start = 120, video_end = 121, nframes = 8)
+    messages = [dict(role = "user", content = "t2")]
+    reward._place(messages, "video", [descriptor], "user")
+    assert messages[0]["content"][0] == dict(descriptor, type = "video", video = "clip.mp4")
+    with pytest.raises(ValueError, match = "ambiguous"):
+        reward.has_media({"audio": [1], "audios": [2]})
+
+
+class _MediaProcessor:
+    image_token = "t60"
+    chat_template = "old"
+
+    def __init__(self):
+        self.tokenizer = _Tokenizer()
+        self.tokenizer.chat_template = ("{% for m in messages %}{% if m.content is string %}{{ m.content }} {% else %}"
+                                        "{% for p in m.content %}{{ 't60' if p.type == 'image' else p.text }} {% endfor %}{% endif %}{% endfor %}")
+
+    def __call__(self, text, images, **kwargs):
+        ids = self.tokenizer(text[0].replace("t60", "t62 t60 t60 t60 t60 t63"))["input_ids"]
+        pixels = np.concatenate([np.full((16, 3 * 2 * 14 * 14), im.getpixel((0, 0))[0] / 255) for im in images])
+        return dict(input_ids = np.array([ids]), pixel_values = pixels.astype("float32"), image_grid_thw = np.array([[1, 4, 4]] * len(images)))
+
+
+def test_media_pairs_follow_both_sides_and_their_own_pixels(tmp_path):
+    from PIL import Image
+    from peft import LoraConfig
+    from test_mlx_vlm_mixed_media_metal import _qwen25
+
+    mx.random.seed(5)
+    model, _ = _qwen25()
+    red, blue = (Image.new("RGB", (56, 56), color) for color in ("red", "blue"))
+    assert reward._columns({"video": [red, blue]}, "video") == [[red, blue]]
+    clips = ["first.mp4", "second.mp4"]
+    assert reward._columns({"video": clips}, "video") == clips
+    rows = [dict(prompt = "t2", chosen = "t3", rejected = "t3", chosen_image = a, rejected_image = b)
+            for a, b in ((red, blue), (blue, red))]
+    template = tmp_path / "custom.jinja"
+    template.write_text("t6 " + _MediaProcessor().tokenizer.chat_template)
+    config = MLXRewardConfig(output_dir = str(tmp_path), pad_to_multiple_of = 16, chat_template_path = str(template))
+    trainer = MLXRewardTrainer(model, args = config, processing_class = _MediaProcessor(), train_dataset = rows,
+                               peft_config = LoraConfig(r = 4, target_modules = ["qkv", "q_proj", "merger.mlp.0", "embed_tokens"]))
+    assert any("embed_tokens.weight" in key for key, _ in tree_flatten(model.trainable_parameters()))
+    assert [key for key, _ in reward.utils.iter_mlx_lora_modules(model) if "merger" in key] == ["vision_tower.merger.mlp.0"]
+    step = trainer._step()
+    batch = step.collate(trainer.train_dataset)
+    assert batch["input_ids"].shape == (4, 16)
+    assert trainer.processing_class.chat_template == template.read_text()
+    for content in batch["media"]:
+        assert content["input_ids"][0, 0].item() == 6
+        assert content["attention_mask"].tolist() == [[1] * 9 + [0] * 7]
+    prompt = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "t2"}]}]
+    pair = dict(prompt = prompt, chosen = "t3", rejected = "t4")
+    with pytest.raises(ValueError, match = "missing image"):
+        trainer._prepare([pair])
+    filled = trainer._prepare([dict(pair, image = red), dict(pair, image = blue)])
+    assert filled[0]["chosen_ids"].count(60) == 4 and "image" not in prompt[0]["content"][0]
+    assert not mx.array_equal(*(row["pixel_values"] for row in step.collate(filled)["media"][:2])).item()
+    prompt[0]["content"].insert(0, {"type": "image"})
+    both = trainer._prepare([dict(pair, images = [red, blue])])
+    pixels = step.collate(both)["media"][0]["pixel_values"]
+    assert pixels[0, 0].item() == 1 and pixels[-1, 0].item() == 0
+    conversation = [dict(role = "user", content = "t2"), dict(role = "assistant", content = "t3"),
+                    dict(role = "user", content = [dict(type = "image")]), dict(role = "assistant", content = "t4")]
+    implicit = trainer._prepare([dict(chosen = conversation, rejected = conversation, image = red,
+                                      chosen_image = red, rejected_image = blue)])
+    assert implicit[0]["chosen_ids"].count(60) == implicit[0]["rejected_ids"].count(60) == 8
+    assert implicit[0]["chosen_ids"][:4] == implicit[0]["rejected_ids"][:4] == [6, 2, 3, 62]
+    assert [row["pixel_values"][:, 0].tolist() for row in step.collate(implicit)["media"]] == [
+        [1] * 32, [1] * 16 + [0] * 16]
+    _, (chosen, rejected) = step._loss(trainer.model, batch)
+    assert abs((chosen[0] - chosen[1]).item()) > 1e-6
+    assert mx.allclose(chosen, rejected[::-1]).item()
+    _, grads = step(batch)
+    assert any("vision_tower" in name and mx.abs(value).max().item() for name, value in tree_flatten(grads))
+    trainer.args.max_length = 3
+    with pytest.raises(ValueError, match = "max_length"):
+        trainer.predict(rows)
+    trainer.processing_class.tokenizer.chat_template = "t2 t3"
+    with pytest.raises(ValueError, match = "placeholder"):
+        trainer._prepare(rows)
+
+
+def test_tokens_after_a_media_prompt_see_its_last_tokens_images_and_continue_its_positions():
+    from types import SimpleNamespace
+
+    mask = mx.array([[[[1], [0]], [[1], [1]]]])  # two prompt tokens, two images
+    batch = {"input_ids": mx.array([[2, 3]]), "cross_attention_mask": mask}
+    grown = reward.with_tokens(batch, mx.array([[2, 3, 4, PAD]]), SimpleNamespace(model_type = "mllama"), 3)
+    assert grown["cross_attention_mask"].tolist() == [[[[1], [0]], *[[[1], [1]]] * 3]] and batch["cross_attention_mask"] is mask
+    positions = mx.array([[[0, 1, 2], [0, 0, 2]]])  # as Hunyuan-VL's processor gives them, one row per axis
+    grown = reward.with_tokens({"input_ids": mx.array([[2, 3, 4]]), "position_ids": positions}, mx.array([[2, 3, 4, 5, PAD]]), SimpleNamespace(model_type = "hunyuan_vl"), 4)
+    assert grown["position_ids"].tolist() == [[[0, 1, 2, 3, 4], [0, 0, 2, 3, 4]]]
+
+
 def _pairs(count, seed):
     rng = np.random.default_rng(seed)
     rows = []
