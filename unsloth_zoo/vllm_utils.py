@@ -10699,8 +10699,6 @@ def _next_auto_lora_id():
 pass
 
 def _align_lora_ids(group):
-    """tp ranks must name an adapter alike, but may have loaded different numbers of adapters before."""
-    # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
     import torch.distributed as dist
     if not dist.is_initialized(): return

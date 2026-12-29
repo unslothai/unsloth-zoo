@@ -22,7 +22,6 @@ def adapters(tmp_path, monkeypatch):
     for name in ("vllm", "vllm.lora"):
         if name not in sys.modules: monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
     monkeypatch.setitem(sys.modules, "vllm.lora.request", types.SimpleNamespace(LoRARequest = _Request))
-    # patch_vllm's own patches would outlive the test.
     for name in [n for n in vars(vu) if n.startswith("patch_") and n != "patch_vllm"]:
         monkeypatch.setattr(vu, name, lambda *a, **k: None)
     monkeypatch.setattr(vu, "vllm_lora_add", types.SimpleNamespace(install = lambda: None))
@@ -68,7 +67,6 @@ def test_explicit_reuse_and_large_ids_kept(adapters):
 def test_patch_for_another_model_keeps_live_request_ids(adapters):
     model, dirs = adapters
     first = vu.load_lora(model, dirs[0]).lora_int_id
-    # Another fast_inference load patches vLLM again while the first engine has this id cached.
     vu.patch_vllm()
     second = vu.load_lora(model, dirs[1]).lora_int_id
     assert first != second
