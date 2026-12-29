@@ -686,7 +686,7 @@ def _vlm_text_decoder_prefix(model_type):
     return _VLM_TEXT_DECODER_PEFT_PREFIX.get(str(model_type or "").lower())
 
 
-# transformers' names of a vision model's parts, and mlx-vlm's; the first name that exists is taken.
+# Order matters: the first pair whose renamed name exists in the model wins.
 _PEFT_TO_MLX_VLM_PREFIXES = (
     ("model.language_model.", _MLX_VLM_TEXT_PREFIX),
     ("model.", _MLX_VLM_TEXT_PREFIX),
@@ -699,14 +699,12 @@ _PEFT_TO_MLX_VLM_PREFIXES = (
 
 
 def peft_spellings(path):
-    """An MLX path and the names transformers may give it."""
     return [path] + [
         peft + path[len(mlx):] for peft, mlx in _PEFT_TO_MLX_VLM_PREFIXES if path.startswith(mlx)
     ]
 
 
 def rename_to_mlx_tree(entries, module_names):
-    """entries keyed by the MLX module they belong to, and {MLX path: PEFT path}; unknown names stay as they are."""
     renamed, origins = {}, {}
     for path, value in entries.items():
         target = path

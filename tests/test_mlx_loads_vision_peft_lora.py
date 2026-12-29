@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A LoRA that PEFT saved for a vision model loads in MLX and gives PEFT's logits."""
-
 import pytest
 
 from unsloth_zoo.mlx.peft_interop import rename_to_mlx_tree
@@ -26,11 +24,9 @@ VLM = {
     ("model.layers.0.mlp.up_proj", {"model.layers.0.mlp.up_proj"}, "model.layers.0.mlp.up_proj"),
     ("model.visual.deepstack_merger_list.0.linear_fc1", {"vision_tower.deepstack_merger_list.0.linear_fc1"},
      "vision_tower.deepstack_merger_list.0.linear_fc1"),
-    # A model that has both trees keeps them apart.
     ("model.layers.0.self_attn.q_proj", VLM | {"model.layers.0.self_attn.q_proj"}, "model.layers.0.self_attn.q_proj"),
     ("model.language_model.layers.0.self_attn.q_proj", VLM | {"model.layers.0.self_attn.q_proj"},
      "language_model.model.layers.0.self_attn.q_proj"),
-    # An unknown name is kept, so the loader can refuse it by that name.
     ("model.visual.blocks.9.attn.qkv", VLM, "model.visual.blocks.9.attn.qkv"),
 ])
 def test_transformers_names_find_the_mlx_module(path, names, expected):
@@ -83,7 +79,6 @@ def saved(request, tmp_path_factory):
     scope = r".*language_model" if request.param == "text" else ""
     config = peft.LoraConfig(
         r=4, lora_alpha=8, target_modules=scope + r".*\.(q_proj|v_proj|down_proj|qkv|linear_fc1)",
-        # Written with the names of transformers.
         alpha_pattern={r"^model\.language_model\.layers\.1\.self_attn\.q_proj": 32},
     )
     model = peft.get_peft_model(model, config)
