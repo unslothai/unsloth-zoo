@@ -19111,7 +19111,6 @@ def _save_model_files(path, model, blocks=None):
     return set(weight_map.values())
 
 
-# unsloth's move-aside list, plus MLX's adapters.safetensors and the sidecars an adapter reload reads.
 _LORA_ADAPTER_FILES = (
     "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
     "unsloth_gguf.json", "mtp_head.safetensors",
