@@ -583,6 +583,16 @@ def _dequantized(source, rows = None, columns = None):
         if columns is None:
             k = tile.size * tile.itemsize // (tile.shape[0] * (group * bits // 8 + 4)) * group
             columns = slice(0, k)
+        if weight.simd:
+            from . import matmul
+
+            words = matmul._LaneRecord(bits, group).words
+            start = rows.start // 32
+            first = columns.start // group
+            pages = tile.reshape(tile.shape[0] // 32, -1, 32 * words)[start:-(-rows.stop // 32), first:-(-columns.stop // group)]
+            slab = pages.reshape(pages.shape[0] * 32, -1, *tile.shape[2:])
+            dense, = matmul.simd_record_unpack(slab, bits, group, dense=True)
+            return dense[rows.start % 32:rows.stop - start * 32, columns.start % group:columns.stop - first * group].astype(mx.float32)
         return repacked_dequantize_slice(tile, group, bits, weight.encoding, weight.dtype, rows, columns).astype(mx.float32)
     w, s, b = weight.arrays
     columns = slice(0, s.shape[1] * group) if columns is None else columns
@@ -731,15 +741,18 @@ def _piece(p, weight, scales, biases):
 class _PackedRemainder:
     def __init__(self, weight, rows, columns):
         self.bits, self.group_size = weight.bits, weight.group_size
+        self.simd = weight.simd
         self.encoding, self.dtype = weight.encoding, weight.dtype
         self.rows, self.columns = rows or 0, columns or 0
 
     def __call__(self, x, tile, int8 = False, *, checks = None):
-        from . import inference, nax, repack
+        from . import inference, matmul, nax, repack
 
         if tile is None:
             raise AneError("the packed source of the prepared split changed")
         tile = tile[self.rows:]
+        if self.simd:
+            return matmul.simd_record_prefill(x, tile, self.bits, self.group_size)
         if x.dtype != self.dtype:
             x = x.astype(mx.result_type(x, self.dtype))
         n, k = tile.shape[0], x.shape[1]

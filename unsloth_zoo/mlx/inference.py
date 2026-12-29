@@ -6611,19 +6611,28 @@ def _dense_simd_down(gate, up, residual, weights, *, bits = 4):
     if gate.ndim != 3 or gate.shape != up.shape or residual.ndim != 3:
         return None
     batch, rows, width = gate.shape
-    n, scales = residual.shape[-1], weights[1]
-    group_size = width // scales.shape[-1] if scales.ndim == 2 and scales.shape[-1] else 0
+    record = isinstance(weights, repack._RecordSnapshot)
+    if record:
+        n, group_size = weights.shape[0], weights.group_size
+        if bits != weights.bits or not weights.accepts(width, gate.dtype):
+            return None
+    else:
+        n, scales = weights[0].shape[0], weights[1]
+        group_size = width // scales.shape[-1] if scales.ndim == 2 and scales.shape[-1] else 0
     half = _dense_simd_half(group_size, bits)
     if (batch != 1 or not 1 <= rows <= 8 or residual.shape != (1, rows, n) or half is None
             or not gate.dtype == up.dtype == residual.dtype == mx.bfloat16
             or not matmul._dense_simd_reader(n, width, gate.dtype, bits)
-            or weights[0].shape != (n, width * bits // 32) or group_size not in matmul._LANE_GROUP_SIZES
+            or (not record and weights[0].shape != (n, width * bits // 32)) or group_size not in matmul._LANE_GROUP_SIZES
             or width % group_size or width * 8 >= 1 << 32):
         return None
     table = _qwen4_table(nn.silu, mx.bfloat16)
     if table.dtype != mx.bfloat16:
         return None
     operands = _dense_simd_swiglu_launch(rows, width, half, group_size)(inputs = [gate, up, table])
+    if record:
+        y, = matmul.simd_record_products(gate.reshape(rows, width), [weights.weight], bits, operands, residual, group_size)
+        return y.reshape(1, rows, n)
     result = matmul._lane_simd_dense(gate.reshape(rows, -1), [weights], bits = bits, operands = operands, residual = residual)
     return result[0].reshape(residual.shape) if result is not None else None
 
@@ -13545,10 +13554,15 @@ def _dense_prefill_qmm(module, x, bindings):
     key = (_dense_qmm_rows(M, N, K), *family)
     verdicts = _packing_cache(_DENSE_QMM_VERIFIED)
     verified = verdicts.get(key)
-    if tile is None and (verified is False or family in verdicts):   # one differing row count retires the projection shape
+    simd = tile is not None and repack.simd_record(module)
+    if (tile is None or simd) and (verified is False or family in verdicts):   # one differing row count retires the family
         return (_tiled_prefill_qmm(module, x, w, scales, biases, M, N, K, bindings)
                 if module.__dict__.get("_unsloth_tiled_qmm") else None)
-    if tile is not None:
+    if simd:
+        if matmul.record_prefill_grid(M, N, group_size):
+            return None
+        weight = matmul.simd_record_unpack(tile, bits, group_size, dense=True)[0]
+    elif tile is not None:
         weight = matmul.packed_dequantize(tile, group_size, x.dtype, dense_key = key, bits = bits)
         if weight is None:
             return None
@@ -13556,10 +13570,13 @@ def _dense_prefill_qmm(module, x, bindings):
         weight = mx.dequantize(w, scales, biases, group_size = group_size, bits = bits, mode = mode).astype(x.dtype)
     dense = x @ weight.T
     if verified is None:
-        if tile is not None:
-            w, scales, biases = module.borrow()
-        native = mx.quantized_matmul(x, w, scales = scales, biases = biases, transpose = True,
-                                     group_size = group_size, bits = bits, mode = mode)
+        if simd:
+            native = matmul.simd_record_prefill(x.reshape(M, K), tile, bits, group_size).reshape(*x.shape[:-1], N)
+        else:
+            if tile is not None:
+                w, scales, biases = module.borrow()
+            native = mx.quantized_matmul(x, w, scales = scales, biases = biases, transpose = True,
+                                         group_size = group_size, bits = bits, mode = mode)
         _staged_ready()
         try:
             verified = _settled(native.dtype == dense.dtype and bool(
@@ -13606,7 +13623,6 @@ def _dense_prefill_in_scope(module, x):
 
 
 def prefill_route(module, rows):
-    """The route a `rows`-row call of this quantized linear takes in its scopes; an unchecked route counts as taken."""
     d = vars(module)
     with repack.read_repacked(module) as owner:
         int8_ready = owner is None or repack.repacked_int8_ready(owner)
@@ -13622,7 +13638,8 @@ def prefill_route(module, rows):
             and nax._int8_dtype_ok(dtype)
             and _NAX_INT8_QMM_VERIFIED.get(("dense", N, K, module.group_size, module.bits, dtype)) is not False):
         return "int8"
-    if not d.get("_unsloth_dense_qmm_scopes"):
+    scoped = d.get("_unsloth_dense_qmm_scopes")
+    if not scoped:
         return "compact" if isinstance(module, repack.RepackedRecordLinear) else "stock"
     if (owner is not None and repack.verified_repacked_prefill(module, rows, N, K, dtype)
             and repack._REPACKED_STAGED_VERIFIED.get((rows, N, K, module.group_size, module.bits, dtype)) is not False):
@@ -13630,12 +13647,12 @@ def prefill_route(module, rows):
     if (_dense_prefill_serves() and rows >= _DENSE_QMM_MIN_ROWS and N != 1
             and -(-rows // 16) * -(-N // 16) > _DENSE_QMM_MIN_TILES and N * K <= _DENSE_QMM_MAX_WEIGHTS):
         family = (N, K, module.bits, module.group_size, module.mode, dtype, codes, dtype, bias)
-        if family not in _DENSE_QMM_VERIFIED:
+        if family not in _packing_cache(_DENSE_QMM_VERIFIED):
             return "dense"
     if (_dense_prefill_serves() and d.get("_unsloth_tiled_qmm") and module.mode == "affine" and not N % _TILED_QMM_TILE["BN"]
             and not _tile_shape_loses(rows, N)):
         return "tiled"
-    return "stock"
+    return "compact" if repack.simd_record(module) else "stock"
 
 
 def _dense_linear(module, x, bindings, native):
@@ -13661,7 +13678,6 @@ def _dense_qmm_class(*cache_key):
 
 @contextmanager
 def dense_prefill_linear(model, *, _modules = None):
-    """Run prefill-sized quantized projections as one dequantize and a dense matmul, bit-identical to stock."""
     changed = []
     try:
         with _DENSE_QMM_LOCK:
@@ -13676,7 +13692,7 @@ def dense_prefill_linear(model, *, _modules = None):
                     if id(module) in seen:   # named_modules() yields a shared module once per path
                         continue
                     seen.add(id(module))
-                    if (type(module) not in (fused, nn.QuantizedLinear, repack.RepackedLinear)
+                    if (type(module) not in (fused, nn.QuantizedLinear, repack.RepackedLinear) and not repack.simd_record(module)
                             and getattr(type(module), "_unsloth_nax_qmm_native", None) is not nn.QuantizedLinear):
                         continue
                     if module.__dict__.get("_unsloth_dense_qmm_scopes"):
@@ -13689,7 +13705,7 @@ def dense_prefill_linear(model, *, _modules = None):
                         if type(module) is nn.QuantizedLinear:
                             module.__class__ = fused
                         module._unsloth_dense_qmm_scopes = 1
-                        if tiled:
+                        if tiled and not repack.simd_record(module):
                             module.__dict__["_unsloth_tiled_qmm"] = True
                     changed.append((module, fused))
         yield model
@@ -16373,7 +16389,9 @@ def _qmv_rows_kernel(p, source = None):
     """The verified QMV kernel for the sampled weights, or None."""
     if source is None:
         source = _read_unrepacked(lambda: _stock_source(p), lambda: repack.capture_source(p))
-    arrays, group_size, bits, mode, encoding, dtype = source
+    if getattr(source, "simd", False):
+        return None
+    arrays, group_size, bits, mode, encoding, dtype = source[:6]
     tiled = encoding is not None
     settled = p.__dict__.get("_unsloth_qmv_rows")
     # The kernel bypasses the layer's call, so that call's one-row result must be the stock one.
@@ -17108,6 +17126,10 @@ _DENSE_SIMD_BITS = (2, 3, 4, 5, 6, 8)
 
 
 def _dense_simd_weights(p, shape, dtype, *, bits = (4,)):
+    if repack._live and (record := repack.read_record(p)) is not None and record.simd:
+        if record.bias is None and record.bits in bits and record.accepts(shape[-1], dtype):
+            return record
+        return None
     native = vars(type(p)).get("_unsloth_lane_native")
     if (native is None or type(p) is not _lane_module_class(native)
             or (native is not nn.QuantizedLinear and native.__call__ not in _ONE_ROW_STOCK_CALLS)
@@ -17239,6 +17261,8 @@ def _dense_simd_table(ps, x):
             continue
         md, w = vars(p), dict.get(p, "weight")
         ready, gs, bits = md.get("_unsloth_lane_qmm_ready"), md.get("group_size"), md.get("bits")
+        if repack._live and repack.simd_record(p) and "bias" not in p:
+            w, ready = dict.get(p, "repacked"), (shape,)
         if (ready and shape in ready and md.get("_unsloth_lane_qmm") and bits in _DENSE_SIMD_BITS
                 and gs in matmul._LANE_GROUP_SIZES and type(w) is mx.array and not p.training and "bias" not in p
                 and (half := _dense_simd_half(gs, bits)) is not None):
@@ -17282,6 +17306,9 @@ def _dense_simd_fits(layer, x):
             and _dense_simd_half(down.group_size, bits) is not None
             and _dense_simd_weights(down, (1, x.shape[1], w.shape[1] * 32 // bits), x.dtype, bits = _DENSE_SIMD_BITS) is not None
             and _dense_simd_tables_available(down.group_size))
+    if repack._live and (rec := repack.read_record(down)) is not None and rec.simd:
+        fits = rec.shape[0] == x.shape[-1] and rec.bias is None and _dense_simd_tables_available(rec.group_size)
+        fits = fits and _dense_simd_half(rec.group_size, bits) is not None
     if nax_on:   # projections on the tensor units read no table; the norms follow a 4-bit down projection
         if fits and _dense_simd_norm_width(x.shape[-1], down.group_size):
             layout = (down.group_size, 4)
@@ -19344,6 +19371,11 @@ def _verify_lane(p, x, bindings):
         if not has_repacked and x.shape[-1] and _lane_low(p, x.size // x.shape[-1]):
             return None
         if has_repacked and (record := repack.read_record(p)) is not None:
+            if record.simd:
+                table = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+                ready = (table and table[0] is x and x.shape[0] == 1 and 5 <= x.shape[1] <= 8
+                         and table[2] == (record.group_size, _dense_simd_half(record.group_size, record.bits)))
+                return record.project(x, prepared=table[1] if ready else None)
             prepared = _lane_norm_operands(x, 64) if record.group_size == 64 else None
             return record.project(x, verify = not getattr(_LANE_STATE, "native", False),
                                   prepared = None if prepared is None else prepared[0])
@@ -19422,7 +19454,11 @@ def _lane_projections(ps, x, bindings):
     table = dense[2] if dense is not None and dense[0] is x else None
     for i, p in enumerate(ps):
         if has_repacked and (record := repack.read_record(p)) is not None:
-            if 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
+            if record.simd:
+                if M and record.bias is None and record.accepts(K, x_dtype):
+                    reader = matmul.lane_qmms_reader(record.shape[0], K, record.group_size, record.bits, x_dtype, rows=M, nax_on=False)
+                    groups.setdefault((record.group_size, record.bits, ("records", reader)), []).append((i, record.weight))
+            elif 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
                 route = record.profile.route(M)
                 if len(route) >= 4 or repack.record_exact_rows_route(record.shape[0], K, record.bits, route, M, record.group_size):
                     launch = route
@@ -19511,7 +19547,16 @@ def _lane_projections(ps, x, bindings):
                 continue
         indices, weights = zip(*group)
         flat = x.reshape(M, K)
-        if isinstance(reader, tuple) and reader[0] == "simd_table":
+        if isinstance(reader, tuple) and reader[0] == "records":
+            ops = dense[1] if table == (group_size, _dense_simd_half(group_size, bits)) and M <= 8 else None
+            if ops is not None:
+                ops = tuple(map(mx.stop_gradient, ops))
+            ys = matmul.simd_record_products(mx.stop_gradient(flat), weights, bits, ops, group_size=group_size)
+            attach = repack.repacked_input_derivative(group_size, bits=bits, simd=True)
+            served.update({i: attach(x, y.reshape(*x.shape[:-1], -1), weight)
+                           for i, y, weight in zip(indices, ys, weights)})
+            continue
+        elif isinstance(reader, tuple) and reader[0] == "simd_table":
             ys = matmul._lane_simd_dense(flat, weights, bits = bits, operands = dense[1])
         elif reader == "packed":
             admit = admission(indices)
@@ -19682,6 +19727,17 @@ def _release_fast_verify(model):
         depth, decided = state.pop(_FAST_VERIFY_SCOPE, (1, None))
         if depth > 1:
             state[_FAST_VERIFY_SCOPE] = (depth - 1, decided)
+    if depth == 1 and state.get("_unsloth_trial_packing"):
+        _rollback_trial_packing(model)
+
+
+def _rollback_trial_packing(model):
+    with repack.conversion_lock:
+        state = _fast_verify_state(model)
+        if (_FAST_VERIFY_PIN not in state and not _fast_verify_held(model)
+                and state.pop("_unsloth_trial_packing", False)):
+            repack.restore_model(model)
+            state.pop("_unsloth_repack_done", None)
 
 
 def _fast_verify_held(model):

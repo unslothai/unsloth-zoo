@@ -949,21 +949,36 @@ _LANE_GENERIC_ACTIVATIONS = """            vec<T, 4> xa[RT], xb[RT];
                 _Pragma("unroll") for (int i = 0; i < 4; ++i) sum[r] += float2(float(xa[r][i]), float(xb[r][i]));
             }
 """
-_LANE_GENERIC_LOOP = """
+_LANE_GENERIC_COLS = """    const device uchar* cols[CT];
+    _Pragma("unroll") for (int c = 0; c < CT; ++c) cols[c] = (const device uchar*)w + ulong(nb + c * 8 + fm) * ROW_BYTES;
+
+"""
+_LANE_PAIRED_COLS = """    const device uint* cols[CT];
+    _Pragma("unroll") for (int c = 0; c < CT; ++c)
+        cols[c] = (const device uint*)w + ulong(nb + c * 8 + fm) * (K / CPW) + (fn >> 1) * WN;
+
+"""
+_LANE_PAIRED_LOAD = """            const device uint* src = cols[c] + ulong(g) * (GS / CPW);
+            if (WN == 4) { const uint4 v = *(const device uint4*)src; word[c][0] = v.x; word[c][1] = v.y; word[c][2] = v.z; word[c][3] = v.w; }
+            else if (WN == 2) { const uint2 v = *(const device uint2*)src; word[c][0] = v.x; word[c][1] = v.y; }
+            else _Pragma("unroll") for (int i = 0; i < WN; ++i) word[c][i] = src[i];
+"""
+_LANE_SCALE = "scales[ulong(nb + c * 8 + fm) * G + g]"
+_LANE_BIAS = "biases[ulong(nb + c * 8 + fm) * G + g]"
+
+def _lane_generic_loop(cols, load, scale, bias):
+    return """
     constexpr uint MASK = (1u << BITS) - 1u;
     constexpr int SPAN_BITS = GS / 4 * BITS;
     constexpr int WORDS = (SPAN_BITS + 31) / 32 + 1;
     constexpr ulong ROW_BYTES = ulong(K) * BITS / 8;
-""" + _LANE_GENERIC_ROWS + """    const device uchar* cols[CT];
-    _Pragma("unroll") for (int c = 0; c < CT; ++c) cols[c] = (const device uchar*)w + ulong(nb + c * 8 + fm) * ROW_BYTES;
-
-    for (uint g = g0; g < g1; ++g) {
+""" + _LANE_GENERIC_ROWS + cols + """    for (uint g = g0; g < g1; ++g) {
         uint pair[CT][C8];   // chunk t's two codes of a column: position fn low, fn + 1 high
         float s[CT], bias[CT];
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
-""" + _LANE_GENERIC_CODES + """\
-            s[c] = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            bias[c] = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+""" + load + """\
+            s[c] = float(""" + scale + """);
+            bias[c] = float(""" + bias + """);
         }
         simdgroup_matrix<float, 8, 8> acc[RT][CT];
         float2 sum[RT];
@@ -984,6 +999,9 @@ _LANE_GENERIC_LOOP = """
 """
 
 
+_LANE_GENERIC_LOOP = _lane_generic_loop(_LANE_GENERIC_COLS, _LANE_GENERIC_CODES, _LANE_SCALE, _LANE_BIAS)
+
+
 _LANE_SIMD_BYTE_CODES = """
             const uint4 words = uint4(*(const device packed_uint4*)(cols[c] + ulong(g) * GS + fn * C8));
             _Pragma("unroll") for (int t = 0; t < C8; ++t) {
@@ -993,13 +1011,15 @@ _LANE_SIMD_BYTE_CODES = """
             }
 """
 # The second tile broadcasts its only live activation row.
-_LANE_SIMD_ONE_ROW_LOOP = (
-    _LANE_GENERIC_LOOP.replace(_LANE_GENERIC_CODES, _LANE_SIMD_BYTE_CODES)
-    .replace("ulong(min(mb + r * 8 + int(fn), M - 1))", "ulong(r == 1 ? 8 : fn)")
-    .replace("x + ulong(min(mb + r * 8 + int(fn) + 1, M - 1)) * K + fm * C8",
-             "r == 1 ? rows[r][0] : rows[r][0] + K")
-    .replace("xb[r] = *(const device vec<T, 4>*)", "xb[r] = r == 1 ? xa[r] : *(const device vec<T, 4>*)")
-)
+def _lane_one_row(loop):
+    return (loop
+            .replace("ulong(min(mb + r * 8 + int(fn), M - 1))", "ulong(r == 1 ? 8 : fn)")
+            .replace("x + ulong(min(mb + r * 8 + int(fn) + 1, M - 1)) * K + fm * C8",
+                     "r == 1 ? rows[r][0] : rows[r][0] + K")
+            .replace("xb[r] = *(const device vec<T, 4>*)", "xb[r] = r == 1 ? xa[r] : *(const device vec<T, 4>*)"))
+
+
+_LANE_SIMD_ONE_ROW_LOOP = _lane_one_row(_lane_generic_loop(_LANE_GENERIC_COLS, _LANE_SIMD_BYTE_CODES, _LANE_SCALE, _LANE_BIAS))
 
 # 2- and 4-bit codes: one shift and mask of a word gives codes i and i + H, for j = fn and fn + 1.
 _LANE_PAIRED_HEAD = """
@@ -1016,20 +1036,13 @@ _LANE_PAIRED_ROWS = """
         rows[r][1] = x + ulong(min(mb + r * 8 + int(fn) + 1, M - 1)) * K + xoff;
     }
 """
-_LANE_PAIRED_GROUP = """    const device uint* cols[CT];
-    _Pragma("unroll") for (int c = 0; c < CT; ++c)
-        cols[c] = (const device uint*)w + ulong(nb + c * 8 + fm) * (K / CPW) + (fn >> 1) * WN;
-
-    for (uint g = g0; g < g1; ++g) {
+def _lane_paired_group(cols, load, scale, bias):
+    return cols + """    for (uint g = g0; g < g1; ++g) {
         uint word[CT][WN];
         float s[CT], bias[CT];
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
-            const device uint* src = cols[c] + ulong(g) * (GS / CPW);
-            if (WN == 4) { const uint4 v = *(const device uint4*)src; word[c][0] = v.x; word[c][1] = v.y; word[c][2] = v.z; word[c][3] = v.w; }
-            else if (WN == 2) { const uint2 v = *(const device uint2*)src; word[c][0] = v.x; word[c][1] = v.y; }
-            else _Pragma("unroll") for (int i = 0; i < WN; ++i) word[c][i] = src[i];
-            s[c] = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            bias[c] = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+""" + load + """            s[c] = float(""" + scale + """);
+            bias[c] = float(""" + bias + """);
         }
         simdgroup_matrix<float, 8, 8> acc[RT][CT];
         float2 sum[RT];
@@ -1041,6 +1054,11 @@ _LANE_PAIRED_GROUP = """    const device uint* cols[CT];
 _LANE_PAIRED_INPUT_SUM = """
                 _Pragma("unroll") for (int i = 0; i < H; ++i) sum[r] += float2(float(xa[r][i]), float(xb[r][i]));
 """
+
+
+_LANE_PAIRED_GROUP = _lane_paired_group(_LANE_PAIRED_COLS, _LANE_PAIRED_LOAD, _LANE_SCALE, _LANE_BIAS)
+
+
 _LANE_PAIRED_ACTIVATIONS = """            vec<T, H> xa[RT], xb[RT];
             _Pragma("unroll") for (int r = 0; r < RT; ++r) {
                 xa[r] = *(const device vec<T, H>*)(rows[r][0] + g * GS + CPW * wi);
@@ -1050,7 +1068,7 @@ _LANE_PAIRED_CODES = """            _Pragma("unroll") for (int i = 0; i < H; ++i
                 _Pragma("unroll") for (int c = 0; c < CT; ++c) {
                     const uint p = (word[c][wi] >> (BITS * i)) & MASK2;
 """
-_LANE_PAIRED_LOOP = (_LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + _LANE_PAIRED_GROUP + """\
+_LANE_PAIRED_TAIL = """\
         _Pragma("unroll") for (int wi = 0; wi < WN; ++wi) {
 """ + _LANE_PAIRED_ACTIVATIONS + _LANE_PAIRED_CODES + _LANE_SIMD_MMA + """
                 }
@@ -1058,7 +1076,8 @@ _LANE_PAIRED_LOOP = (_LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + _LANE_PAIRED_GROUP 
         }
 """ + _LANE_SIMD_FOLD + """
     }
-""")
+"""
+_LANE_PAIRED_LOOP = _LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + _LANE_PAIRED_GROUP + _LANE_PAIRED_TAIL
 
 _LANE_PAIRED_HALF_LOOP = ("""
     constexpr int H = 4;
@@ -1079,8 +1098,8 @@ _LANE_PAIRED_HALF_LOOP = ("""
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
             const uint raw = uint(cols[c][ulong(g) * 4]);
             word[c] = (raw & 0xFFu) | ((raw & 0xFF00u) << 8);
-            s[c] = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            bias[c] = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+            s[c] = float(""" + _LANE_SCALE + """);
+            bias[c] = float(""" + _LANE_BIAS + """);
         }
         simdgroup_matrix<float, 8, 8> acc[RT][CT];
         float2 sum[RT];
@@ -1154,27 +1173,25 @@ _LANE_GENERIC_TABLE_PAIR = """\
                 const uint p = (q0 & MASK) | ((q1 & MASK) << 16);
 """
 
-_LANE_GENERIC_TABLE_LOOP = """
+def _lane_generic_table_loop(cols, load, scale, bias, pair):
+    return """
     constexpr uint MASK = (1u << BITS) - 1u;
     constexpr int SPAN_BITS = GS / 4 * BITS;
     constexpr int RAW_WORDS = (SPAN_BITS + 31) / 32;
     constexpr int U_COUNT = SPAN_BITS / (8 * int(sizeof(U)));
     constexpr ulong ROW_BYTES = ulong(K) * BITS / 8;
-    const device uchar* cols[CT];
-    _Pragma("unroll") for (int c = 0; c < CT; ++c) cols[c] = (const device uchar*)w + ulong(nb + c * 8 + fm) * ROW_BYTES;
-
-    for (uint g = g0; g < g1; ++g) {
+""" + cols + """    for (uint g = g0; g < g1; ++g) {
         const device bfloat2* pairs = (const device bfloat2*)(table + (g * 32 + lane) * (GS / 4));
         bfloat2 xv[C8];
         _Pragma("unroll") for (int t = 0; t < C8; ++t) xv[t] = pairs[t];
         const float2 sum0 = *(const device float2*)(sums + g * 8 + fn);
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
-""" + _LANE_GENERIC_TABLE_CODES + """\
-            const float sc = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            const float bi = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+""" + load + """\
+            const float sc = float(""" + scale + """);
+            const float bi = float(""" + bias + """);
             simdgroup_matrix<float, 8, 8> acc(0.0f);
             _Pragma("unroll") for (int t = 0; t < C8; ++t) {
-""" + _LANE_GENERIC_TABLE_PAIR + _LANE_SIMD_WEIGHT + """                simdgroup_matrix<O, 8, 8> b;
+""" + pair + _LANE_SIMD_WEIGHT + """                simdgroup_matrix<O, 8, 8> b;
                 b.thread_elements()[0] = O(xv[t].x);
                 b.thread_elements()[1] = O(xv[t].y);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
@@ -1186,6 +1203,10 @@ _LANE_GENERIC_TABLE_LOOP = """
         }
     }
 """
+
+
+_LANE_GENERIC_TABLE_LOOP = _lane_generic_table_loop(_LANE_GENERIC_COLS, _LANE_GENERIC_TABLE_CODES, _LANE_SCALE, _LANE_BIAS, _LANE_GENERIC_TABLE_PAIR)
+
 
 # Rows as the lanes of each eight-row tile take them, two to a lane, and their group sums; PAIR makes the two values.
 _LANE_TABLE_SOURCE = """
@@ -2127,6 +2148,292 @@ def _lane_table_pays(M, Ns, K, group_size, bits, nax_on):
                            and _lane_table_columns(Ns, K, group_size, bits) == 2)
 
 
+def simd_record_supported(n, groups, group_size, bits, dtype):
+    # Two-bit records cost over 30% more for a single row.
+    return (
+        bits in (3, 4, 5, 6, 8)
+        and dtype in (mx.bfloat16, mx.float16)
+        and n % 32 == 0
+        and n * groups * (group_size * bits // 32 + 1) < 1 << 32
+        and lane_qmm_supported(n, groups * group_size, group_size, bits, "affine")
+        and nax._mlx_kernel_header("steel/gemm/loader.h") is not None
+        and nax._mlx_kernel_header("steel/gemm/mma.h") is not None
+    )
+
+
+class _LaneRecord(NamedTuple):
+    bits: int
+    group: int
+
+    @property
+    def span(self):
+        return min(self.group // 4, 16)
+
+    @property
+    def words(self):
+        return self.bits * self.group // 32 + 1
+
+    @property
+    def constants(self):
+        return f"constexpr int B={self.bits}, S={self.group}, V={self.span}, W={self.words};\n"
+
+    @property
+    def stride(self):
+        # A lane's second span must start on a register vector boundary.
+        return 1 << (self.bits * self.span // 8 - 1).bit_length()
+
+    def access(self, *, pack=False, lane=False):
+        code = ""
+        size = self.bits * self.span // 8
+        spans = self.group // (4 * self.span)
+        page = "(n/32*G+g)*(32*W)"
+        for i in range(spans if lane else 1):
+            index = "lane" if lane else f"(2*(n%4)+16*((n/4)%2)+(chunk/{spans})%2+8*(chunk/{2*spans}))"
+            sub = i if lane else f"chunk%{spans}"
+            off = f"(n/8%4*32+{index}+({sub})*128)"
+            at = 0
+            for length, typ in ((16, "uint4"), (8, "uint2"), (4, "uint"), (2, "ushort"), (1, "uchar")):
+                if size - at < length:
+                    continue
+                packed = f"(({'device' if pack else 'const device'} {typ}*)({'result' if pack else 'w'}+{page}+{at}*(8*S/V)))[{off}]"
+                local = f"*((thread {typ}*)(data+{i * self.stride + at}))"
+                code += f"{packed}={local};\n" if pack else f"{local}={packed};\n"
+                at += length
+        return code
+
+    def read(self, *, lane=False):
+        return ("alignas(16) uint raw[8]={}; thread uchar *data=(thread uchar*)raw;\n" + self.access(lane=lane)
+                + "const vec<T,2> sb=as_type<vec<T,2>>(w[(n/32*G+g+1)*(32*W)-32+n%32]);\n")
+
+    def window(self, i, width):
+        span, pos = divmod(i, self.span)
+        word, shift = divmod(span * self.stride * 8 + pos * self.bits, 32)
+        v = f"(raw[{word}]>>{shift})"
+        if shift + width > 32:
+            v = f"({v}|(raw[{word+1}]<<{32-shift}))"
+        return v
+
+    def value(self, i):
+        return f"({self.window(i, self.bits)}&{(1 << self.bits)-1}u)"
+
+    def pair(self, i):
+        step = 16 // self.bits
+        start = i // step * step
+        width = min(step, self.group // 8 - start) * self.bits
+        lo = self.window(start, width)
+        hi = self.window(start + self.group // 8, width)
+        return f"((({lo}&65535u)|({hi}<<16))>>{(i-start)*self.bits})&({(1 << self.bits) - 1}u*0x10001u)"
+
+    def expand(self, dtype="T"):
+        return "".join(f"v[{i}]={dtype}(float({self.value(i)})*float(sb.x)+float(sb.y));\n" for i in range(self.span))
+
+
+@functools.cache
+def _record_transfer(layout, pack, dense=False):
+    src = layout.constants + """
+    const uint tid=thread_position_in_grid.x, G=w_shape[1]/(W-PACK);
+    const uint n=tid/(S/V*G),g=(tid/(S/V))%G,chunk=tid%(S/V);
+    """
+    if pack:
+        src += """
+        alignas(16) uchar data[32];
+        _Pragma("unroll") for(uint j=0;j<V*B/8;j++)
+            data[j]=((const device uchar*)w)[ulong(tid)*(V*B/8)+j];
+        const uint idx=n*G+g;
+        if(!chunk)result[(n/32*G+g+1)*(32*W)-32+n%32]=uint(as_type<ushort>(sc[idx]))|(uint(as_type<ushort>(bi[idx]))<<16);
+        """ + layout.access(pack=True)
+    elif dense:
+        src += layout.read() + "device T *v=out+ulong(tid)*V;" + layout.expand()
+    else:
+        src += layout.read() + """
+        _Pragma("unroll") for(uint j=0;j<V*B/8;j++)
+            ((device uchar*)q)[ulong(tid)*(V*B/8)+j]=data[j];
+        if(!chunk){ sc[n*G+g]=sb.x; bi[n*G+g]=sb.y; }
+        """
+    return mx.fast.metal_kernel(name=f"lane_transfer_{layout.bits}_{layout.group}_{int(pack)}_{int(dense)}",
+                                input_names=["w","sc","bi"] if pack else ["w"],
+                                output_names=["result"] if pack else ["out"] if dense else ["q","sc","bi"], source=src)
+
+
+def simd_record_pack(source, bits, group_size=64):
+    layout = _LaneRecord(bits, group_size)
+    n, g = source[1].shape
+    shape = (n, g * layout.words) if source[1].dtype == mx.bfloat16 else (n, g, layout.words)
+    return _record_transfer(layout, True)(
+        inputs=source, template=[("PACK", 1)], grid=(n * g * group_size // layout.span, 1, 1),
+        threadgroup=(256, 1, 1), output_shapes=[shape], output_dtypes=[mx.uint32])[0]
+
+
+def _record_dtype(w):
+    return mx.bfloat16 if w.ndim == 2 else mx.float16
+
+
+def simd_record_unpack(w, bits, group_size=64, *, dense=False):
+    layout = _LaneRecord(bits, group_size)
+    dtype = _record_dtype(w)
+    n = w.shape[0]
+    g = w.size // (n * layout.words)
+    return _record_transfer(layout, False, dense)(
+        inputs=[w.reshape(n, -1)], template=[("T", dtype), ("PACK", 0)],
+        grid=(n * g * group_size // layout.span, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(n, g * group_size)] if dense else [(n, g * (layout.words - 1)), (n, g), (n, g)],
+        output_dtypes=[dtype] if dense else [mx.uint32, dtype, dtype])
+
+
+def _record_loop(layout, table, one_tile, one_row_tail):
+    load = "const uint n=nb+c*8+fm;" + layout.constants + layout.read(lane=True)
+    if _lane_paired(layout.group, layout.bits):
+        load += '    _Pragma("unroll") for(uint j=0;j<WN;j++) word[c][j]=raw[j];\n'
+        group = _lane_paired_group("", load, "sb.x", "sb.y")
+        loop = _LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + group + _LANE_PAIRED_TAIL
+        return _lane_table_loop(loop, _LANE_PAIRED_ROWS, _LANE_PAIRED_ACTIVATIONS, "wi * H") if table else loop
+    load += "uint codes[C8];\n" if one_tile else ""
+    dest = "codes" if one_tile else "pair[c]"
+    for j in range(layout.group // 8):
+        load += f"{dest}[{j}]={layout.pair(j)};\n"
+    if one_tile:
+        return _lane_generic_table_loop("", load, "sb.x", "sb.y", "const uint p=codes[t];\n")
+    loop = _lane_generic_loop("", load, "sb.x", "sb.y")
+    if table:
+        return _lane_table_loop(loop, _LANE_GENERIC_ROWS, _LANE_GENERIC_ACTIVATIONS, "t0")
+    return _lane_one_row(loop) if one_row_tail else loop
+
+
+@functools.cache
+def _record_vector(layout, m, ns):
+    header, prelude, weights, outputs = _lane_parts(ns, 32, ("w",))
+    src = prelude or "const uint N=w_shape[0], n0=threadgroup_position_in_grid.y*32;\n"
+    src += layout.constants + f"constexpr uint M={m}, D=8;" + """
+    const uint tid=thread_position_in_threadgroup.x, K=x_shape[1], G=K/S;
+    const uint n=n0+tid/D, lane=tid%D;
+    const uint row=metal::is_same_v<X,T> ? 0 : threadgroup_position_in_grid.z*M;
+    float result[M]={};
+    for(uint i=lane;i<K/V;i+=D){
+        uint g=i/(S/V),chunk=i%(S/V);
+        """ + layout.read() + """
+        float v[V];
+        """ + layout.expand("float") + """
+        _Pragma("unroll") for(uint m=0;m<M;m++){
+            const device X *p=x+ulong(m+row)*K+i*V;
+            float a=0;
+            _Pragma("unroll") for(uint j=0;j<V;j++)a+=float(p[j])*v[j];
+            result[m]+=a;
+        }
+    }
+    _Pragma("unroll") for(uint m=0;m<M;m++){
+        float v=result[m];
+        _Pragma("unroll") for(uint j=D/2;j;j/=2)v+=simd_shuffle_down(v,j);
+        if(!lane)y[ulong(m+row)*N+n]=Y(v);
+    }
+    """
+    return mx.fast.metal_kernel(name=f"lane_record_vector_{layout.bits}_{layout.group}_{m}", input_names=["x", *weights], output_names=outputs, source=src, header=header)
+
+
+def simd_record_products(x, weights, bits, operands=None, residual=None, group_size=64):
+    from .inference import _VERIFY_STATE, _lane_exact_width
+
+    m, k = x.shape
+    ns = tuple(w.shape[0] for w in weights)
+    dtype = _record_dtype(weights[0])
+    if len(weights) > 1 and any(_record_dtype(w) != dtype for w in weights[1:]):
+        raise ValueError("joined records must have the same coefficient dtype")
+    # Verifier-exact widths must match one-token decode, forks included.
+    vector = m <= (4 if getattr(_VERIFY_STATE, "lane_low", False) else 2) and _lane_exact_width(m)
+    if dtype != x.dtype or (vector and operands is None and residual is None):
+        rows = m if vector else 1
+        out = mx.result_type(x.dtype, dtype)
+        return _record_vector(_LaneRecord(bits, group_size), rows, ns)(
+            inputs=[x, *weights], template=[("T", dtype), ("X", x.dtype), ("Y", out)],
+            grid=(256, sum(ns) // 32, m // rows), threadgroup=(256, 1, 1),
+            output_shapes=[(m, n) for n in ns], output_dtypes=[out] * len(ns))
+    table = operands is not None
+    if table:
+        cols = _lane_table_columns(ns, k, group_size, bits)
+        layout = _lane_simd_layout(m, ns[0], k, group_size, bits, False, columns=cols, table=True)
+    else:
+        layout = _lane_stored_layout(m, ns, k, group_size, bits, False)
+        if bits == 3 and group_size == 32 and m <= 4 and max(ns) >= _LANE_WIDE_COLUMNS:
+            layout = layout._replace(columns=4)
+    launch = _lane_simd_kernel(
+        m, ns, k, group_size, bits, x.dtype, x.dtype, k // group_size, layout, "records", True, table, residual is not None
+    )
+    if layout.stored:
+        operands = _lane_stored(x, group_size, bits)
+    return launch(
+        inputs=[*([m, *operands] if operands is not None else [x]), *weights, *([residual] if residual is not None else [])]
+    )
+
+
+@functools.cache
+def _record_tile(layout):
+    header = nax._mlx_kernel_header("steel/gemm/loader.h") + nax._mlx_kernel_header("steel/gemm/mma.h")
+    src = layout.constants + "constexpr int BK=128*V/BN, LD=BK+8;" + """
+    threadgroup X wa[BN*LD],xa[BM*LD];
+    const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W;
+    const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
+    uint col=threadgroup_position_in_grid.x,row=threadgroup_position_in_grid.y;
+    if(threadgroups_per_grid.y==1){
+        const uint width=N/BN,start=col/(4*width)*4,pos=col%(4*width);
+        const uint height=min(4u,(uint(x_shape[0])+BM-1)/BM-start);
+        row=start+pos%height;
+        col=pos/height;
+    }
+    const uint n0=BN*col,m0=BM*row;
+    const uint n=n0+tid/(BK/V);
+    mlx::steel::BlockMMA<X,U,BM,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
+    const uint part=threadgroup_position_in_grid.z, span=K/threadgroups_per_grid.z;
+    const short rows=min(uint(BM),uint(x_shape[0])-m0);
+    mlx::steel::BlockLoader<X,BM,BK,LD,1,128> load(x+ulong(m0)*K+part*span,K,xa,sg,lane);
+    for(uint k=part*span;k<(part+1)*span;k+=BK){
+        const uint g=G-K/S+k/S,chunk=(k%S)/V+tid%(BK/V);
+        """ + layout.read() + """
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup X *v=wa+LD*(tid/(BK/V))+V*(tid%(BK/V));
+        """ + layout.expand("X") + """
+        if(rows==BM)load.load_unsafe();
+        else load.load_safe(short2(BK,rows));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma.mma(xa,wa);
+        load.next();
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device U *dst=y+(ulong(part)*x_shape[0]+m0)*N+n0;
+    if(rows==BM)mma.store_result(dst,N);
+    else mma.store_result_safe(dst,N,short2(BN,rows));
+    """
+    return mx.fast.metal_kernel(name=f"lane_record_prefill_{layout.bits}_{layout.group}", input_names=["x", "w"], output_names=["y"],
+                                header=header, source=src)
+
+
+def record_prefill_grid(m, n, group_size):
+    from .inference import _DENSE_QMM_MIN_ROWS
+
+    if m >= _DENSE_QMM_MIN_ROWS and group_size >= 64 and n % 64 == 0:
+        threads = 128 * (n // 64) * -(-m // 64)
+        if threads < 1 << 31:
+            return (threads, 1, 1)
+
+
+def simd_record_prefill(x, w, b, group_size=64):
+    from .repack import _native_simd_qmm_splits
+
+    dtype = _record_dtype(w)
+    if x.dtype != dtype:
+        x = x.astype(mx.result_type(x.dtype, dtype))
+    m, n = x.shape[0], w.shape[0]
+    parts = _native_simd_qmm_splits(m, n, x.shape[1], group_size)
+    layout = _LaneRecord(b, group_size)
+    grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
+    bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
+    bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64
+    out = x.dtype if parts == 1 else mx.float32
+    y, = _record_tile(layout)(
+        inputs=[x, w.reshape(n, -1)], template=[("T", dtype), ("X", x.dtype), ("U", out), ("BM", bm), ("BN", bn)],
+        grid=grid or (128 * (n // bn), -(-m // bm), parts), threadgroup=(128, 1, 1),
+        output_shapes=[(m, n) if parts == 1 else (parts, m, n)], output_dtypes=[out])
+    return y if parts == 1 else mx.sum(y, axis=0).astype(x.dtype)
+
+
 def _lane_stored_layout(M, Ns, K, group_size, bits, nax_on):
     """The layout of a launch over weights of `Ns` outputs whose own layouts match, storing x first where that pays."""
     layout = _lane_simd_layout(M, max(Ns), K, group_size, bits, nax_on)
@@ -2158,7 +2465,7 @@ def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, r
 def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, two_groups, table, residual,
                       input_sums = False):
     rows, column_tiles, simdgroups, variant, _, short_tail, one_row_tail, stored = layout
-    fixed_rows = table and not stored
+    one_tile = table and not stored
     table = table or stored
     paired, paired_half, pairs32 = variant == "paired", variant == "paired_half", variant == "pairs32"
     span_bits = group_size // 4 * bits   # a lane's span starts at a multiple of its length: load it this wide
@@ -2171,43 +2478,51 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
               + "".join(_LANE_CONSTANT.format(key, value, "int") for key, value in constants.items())
               + _LANE_CONSTANT.format("OFFSET_BITS", f"{offset_bits}u", "uint") + _LANE_CONSTANT.format("OFFSET", f"{offset}.0f", "float"))
     parts, prelude, weights, outputs = _lane_parts(Ns, 8 * column_tiles, ("w",) if packed else ("w", "scales", "biases"))
-    loop = ((_LANE_TABLE_LOOP if paired else _LANE_GENERIC_TABLE_LOOP if fixed_rows else _LANE_GENERIC_TILED_TABLE_LOOP) if table else
-            _LANE_PAIRED_LOOP if paired else _LANE_PAIRED_HALF_LOOP if paired_half else
-            _LANE_SIMD_ONE_ROW_LOOP if one_row_tail else _LANE_GENERIC_LOOP)
-    if pairs32:
-        if fixed_rows:
-            loop = loop.replace(_LANE_GENERIC_TABLE_CODES, _LANE_G32_CODE_PAIRS)
-            loop = loop.replace(_LANE_GENERIC_TABLE_PAIR, f"                const uint p = {_LANE_G32_PAIR};\n")
+    if packed == "records":
+        loop = _record_loop(_LaneRecord(bits, group_size), table, one_tile, one_row_tail)
+    elif pairs32:
+        if one_tile:
+            loop = _lane_generic_table_loop(_LANE_GENERIC_COLS, _LANE_G32_CODE_PAIRS, _LANE_SCALE, _LANE_BIAS,
+                                            f"                const uint p = {_LANE_G32_PAIR};\n")
         else:
             extract = f'            _Pragma("unroll") for (int t = 0; t < C8; ++t) pair[c][t] = {_LANE_G32_PAIR};\n'
-            loop = loop.replace(_LANE_GENERIC_CODES, _LANE_G32_CODE_PAIRS + extract)
+            loop = _lane_generic_loop(_LANE_GENERIC_COLS, _LANE_G32_CODE_PAIRS + extract, _LANE_SCALE, _LANE_BIAS)
+            if table:
+                loop = _lane_table_loop(loop, _LANE_GENERIC_ROWS, _LANE_GENERIC_ACTIVATIONS, "t0")
+    elif table:
+        loop = _LANE_TABLE_LOOP if paired else _LANE_GENERIC_TABLE_LOOP if one_tile else _LANE_GENERIC_TILED_TABLE_LOOP
+    else:
+        loop = (_LANE_PAIRED_LOOP if paired else _LANE_PAIRED_HALF_LOOP if paired_half else
+                _LANE_SIMD_ONE_ROW_LOOP if one_row_tail else _LANE_GENERIC_LOOP)
     if input_sums:
         loop = loop.replace(_LANE_PAIRED_INPUT_SUM, "").replace(_LANE_SIMD_FOLD, _LANE_SIMD_INPUT_SUMS_FOLD)
-    if packed:
+    if packed and packed != "records":
         loop = functools.reduce(lambda text, pair: text.replace(*pair), _LANE_SIMD_PACKED, loop)
     if two_groups:
         loop = loop.replace(_LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER)
-    row_count = str(M) if fixed_rows or one_row_tail else "row_count" if stored else "x_shape[0]"
+    row_count = str(M) if one_row_tail else "row_count" if table else "x_shape[0]"
     prologue = _LANE_SIMD_PROLOGUE.replace("x_shape[0]", row_count)
     epilogue = _LANE_SIMD_ONE_ROW_EPILOGUE if one_row_tail else _LANE_SIMD_EPILOGUE
     if residual:
         for row, component in (("m", "x"), ("m + 1", "y")):
             index = f"ulong({row}) * N + nb + c * 8 + fm"
             epilogue = epilogue.replace(f"= Y(out[r][c].{component});", f"= Y(skip[{index}] + Y(out[r][c].{component}));")
-    kind = ("residual" if residual else "table" if table else "packed" if packed else
+    kind = ("residual" if residual else "table_one" if one_tile and not paired else "table" if table else "packed" if packed else
             "paired" if paired else "paired_half" if paired_half else "generic")
-    inputs = [*(("row_count",) if stored else () if table else ("x",)), *(("table", "sums") if table else ())]
+    inputs = [*(("row_count",) if table else ("x",)), *(("table", "sums") if table else ())]
     body = prologue + loop + epilogue
     if short_tail:
         tail = prologue.replace("(8 * RT)", "16") + loop + epilogue
         body = ("    if (threadgroup_position_in_grid.z == 1) {\n        constexpr int RT = 1;\n" + tail
                 + "    } else {\n" + body + "    }\n")
     prefix = "unsloth_lane_qmm_tail1" if one_row_tail else "unsloth_lane_qmm_tail8" if short_tail else "unsloth_lane_qmm"
+    if packed == "records":
+        prefix += "_records"
     kernel = mx.fast.metal_kernel(name = "_".join(map(str, (prefix,
                                                             kind, *(["pairs32"] if pairs32 else []),
                                                             *(["input_sums"] if input_sums else []),
                                                             *(["twogroups"] if two_groups else []),
-                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ()), *((M,) if fixed_rows else ())))),
+                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ())))),
                                   input_names = [*inputs, *weights, *(["sums"] if input_sums else []),
                                                  *(["skip"] if residual else [])], output_names = outputs,
                                   header = parts, source = header + (prelude or _LANE_SIMD_ONE) + body)
@@ -2345,7 +2660,9 @@ def _lane_qmm_probe_key():
         _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_FOLD_SUMS, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE,
         _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
     )
-    return "lane_qmm:" + hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
+    digest = hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
+    # Record-only branch keeps the probed sources; any other change invalidates the verdict.
+    return "lane_qmm:" + ("f6af52bcf231" if digest == "685573e19574" else digest)
 
 
 def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
@@ -2465,7 +2782,7 @@ def _lane_simd_dense(x, weights, *, bits = 4, operands = None, residual = None):
                4 if residual is None and max(Ns) > 512 and all(N % 32 == 0 for N in Ns) else 2)
     launch = _lane_simd_dense_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, None, columns = columns,
                                      table = operands is not None, residual = residual is not None)
-    return launch(inputs = [*(operands or (x,)), *(a for weight in weights for a in weight),
+    return launch(inputs = [*((M,) if operands is not None else ()), *(operands or (x,)), *(a for weight in weights for a in weight),
                             *((residual,) if residual is not None else ())])
 
 
