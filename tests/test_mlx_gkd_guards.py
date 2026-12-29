@@ -390,6 +390,24 @@ def test_gkd_formats_before_staging():
     assert calls == [row, row]
 
 
+def test_gkd_expands_formatted_rows_without_splitting_chats():
+    from datasets import Dataset
+    from unsloth_zoo.mlx.trainer import _chatml_rows, _distillation_prompt_rows
+
+    tokenizer = types.SimpleNamespace(
+        encode=lambda text, **kw: list(map(ord, text)), eos_token_id=9,
+        apply_chat_template=lambda turns, **kw: "".join(m["content"] for m in turns),
+    )
+    data = Dataset.from_list([{"text": "ab"}, {"text": "cd"}])
+    for source in (data, list(data), data.to_iterable_dataset(), iter(data)):
+        rows = _chatml_rows(source, tokenizer, formatting_func=lambda row: [row["text"], "ef"])
+        assert [row["input_ids"] for row in rows] == [[97, 98, 9], [101, 102, 9], [99, 100, 9], [101, 102, 9]]
+    chat = [{"role": "user", "content": "p"}, {"role": "assistant", "content": "a"}]
+    assert len(_chatml_rows(data, tokenizer, formatting_func=lambda _: chat)) == 2
+    prompts = _distillation_prompt_rows(data, tokenizer, formatting_func=lambda row: [row["text"]])
+    assert list(prompts["input_ids"]) == [[97, 98, 9], [99, 100, 9]]
+
+
 def test_gkd_truncates_prompt_completion_pairs():
     from datasets import Dataset
     from unsloth_zoo.mlx.trainer import MLXGKDConfig, MLXGKDTrainer

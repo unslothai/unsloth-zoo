@@ -10161,19 +10161,31 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, for
 
 def _encoded_rows(dataset, encode, formatting_func=None):
     """Format raw rows once, preserving one-shot iterators and restartable streams."""
-    def convert(row):
-        if formatting_func is not None and not (isinstance(row, collections.abc.Mapping) and "input_ids" in row):
-            row = formatting_func(row)
-        return encode(row)
+    from .utils import _looks_like_mlx_chat_messages
+
+    def convert(rows):
+        for row in rows:
+            if formatting_func is not None and not (isinstance(row, collections.abc.Mapping) and "input_ids" in row):
+                row = formatting_func(row)
+                if isinstance(row, list) and not _looks_like_mlx_chat_messages(row):
+                    yield from map(encode, row)
+                    continue
+            yield encode(row)
 
     names = getattr(dataset, "column_names", None)
-    if names is not None and callable(getattr(dataset, "map", None)):
-        return dataset.map(convert, remove_columns=list(names))
+    if names is not None and callable(getattr(dataset, "map", None)) and formatting_func is None:
+        return dataset.map(encode, remove_columns=list(names))
     if not _is_mlx_lazy_text_source(dataset):
-        return [convert(row) for row in dataset]
+        if names is not None and callable(getattr(dataset, "map", None)):
+            def batch_encode(batch):
+                rows = list(convert(dict(zip(batch, values)) for values in zip(*batch.values())))
+                return {key: [row[key] for row in rows] for key in rows[0]} if rows else {}
+
+            return dataset.map(batch_encode, batched=True, remove_columns=list(names))
+        return list(convert(dataset))
     if isinstance(dataset, collections.abc.Iterator):
-        return map(convert, dataset)
-    sized = any("__len__" in cls.__dict__ for cls in type(dataset).__mro__)
+        return convert(dataset)
+    sized = formatting_func is None and any("__len__" in cls.__dict__ for cls in type(dataset).__mro__)
     return (_SizedLazyRows if sized else _LazyRows)(dataset, convert)
 
 
@@ -10187,7 +10199,7 @@ class _LazyRows:
         self._ex_iterable = getattr(source, "_ex_iterable", None)
 
     def __iter__(self):
-        return map(self.encode, self.source)
+        return self.encode(self.source)
 
     def set_epoch(self, epoch):  # a datasets stream reshuffles per epoch
         getattr(self.source, "set_epoch", lambda epoch: None)(epoch)
