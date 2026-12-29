@@ -4716,7 +4716,7 @@ def test_causal_chunk_rows_stay_under_the_split_sdpa_threshold(version, generati
     assert (inference._vector_launch(16, 1, 9000, 128)[0] == 3) == (expected[16] == 1)
 
 
-def test_main_causal_chunks_avoid_split_reductions(monkeypatch):
+def test_causal_chunk_rows_avoid_split_reductions(monkeypatch):
     from unsloth_zoo.mlx import inference
 
     monkeypatch.setattr(mx, "__version__", "0.34.0.dev")
@@ -4725,18 +4725,17 @@ def test_main_causal_chunks_avoid_split_reductions(monkeypatch):
     for flag in ("serving", "lane"):
         monkeypatch.setattr(inference._VERIFY_STATE, flag, True, raising = False)
     monkeypatch.setattr(inference.attention, "_stock_runs_nax", lambda: False)
-    assert inference._causal_chunk_rows(8, mx.zeros((1, 1, 1024, 128))) == 4
-    keys = mx.zeros((1, 2, 512, 128))
-    assert [inference._causal_chunk_rows(gqa, keys) for gqa in (2, 4, 16)] == [7, 3, 1]
-    monkeypatch.setattr(inference, "_gpu_generation", lambda: 14)
-    assert inference._causal_chunk_rows(4, keys) == 2
-    monkeypatch.setattr(inference, "_gpu_generation", lambda: 15)
+    monkeypatch.setattr(inference, "_gpu_class", lambda: "p")
     calls = []
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda q, *a, **kw: calls.append(q.shape[2]) or q)
-    for batch, length, expected in ((1, 511, [2]), (1, 512, [1, 1]), (2, 256, [1, 1])):
+    for batch, heads, gqa, length, expected in (
+        (1, 2, 8, 511, [2]), (1, 2, 8, 512, [1, 1]), (2, 2, 8, 256, [1, 1]),
+        (1, 2, 8, 512, [4, 3, 1]), (1, 1, 8, 1024, [4]), (1, 3, 8, 341, [2]), (1, 3, 8, 342, [1, 1]),
+        (1, 2, 2, 520, [7, 1]), (1, 2, 4, 520, [3, 1]), (1, 2, 16, 520, [1, 1]),
+    ):
         calls.clear()
-        q = mx.zeros((batch, 16, 2, 128), mx.bfloat16)
-        k = mx.zeros((batch, 2, length, 128), mx.bfloat16)
+        q = mx.zeros((batch, heads * gqa, sum(expected), 128), mx.bfloat16)
+        k = mx.zeros((batch, heads, length, 128), mx.bfloat16)
         inference._native_causal_attention(q, k, k, 1.0, None, "causal", None)
         assert calls == expected
 

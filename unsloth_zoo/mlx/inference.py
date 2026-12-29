@@ -16630,25 +16630,23 @@ def _vector_launch(gqa, rows, keys, dim):
 
 def _vector_rows_limit():
     """MLX's vector SDPA limit: 8 before GPU generation 15 from mlx 0.33.0 (ml-explore/mlx#4973), else 32."""
-    return 8 if tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33) and _gpu_generation() < 15 else 32
+    return 8 if attention._mlx_version(mx.__version__) >= (0, 33) and _gpu_generation() < 15 else 32
 
 
-def _causal_chunk_rows(gqa, keys = None):
-    limit = _vector_rows_limit()
-    # MLX can split unmasked multi-token calls starting at 16 stacked rows.
-    if keys is not None and limit > 15 and attention._early_split_sdpa(*keys.shape[:3]):
-        limit = 15
-    return max(1, min(8, limit // gqa))
+def _causal_chunk_rows(gqa):
+    return max(1, min(8, _vector_rows_limit() // gqa))
 
 
 @functools.lru_cache(maxsize = 64)
-def _causal_chunks(gqa, dim, prefix, length, size, forced):
+def _causal_chunks(gqa, dim, prefix, length, size, forced, split_at = math.inf):
     """(start, rows) chunks of at most `size` rows launching their rows' one-row kernel; `forced` only keys the cache."""
     chunks, start = [], 0
     while start < length:
         rows = min(size, length - start)
         launch = lambda rows, keys: _vector_launch(gqa, rows, prefix + start + keys, dim)
-        while rows > 1 and any(launch(1, row + 1) != launch(rows, rows) for row in range(rows)):
+        # MLX #5241 splits unmasked calls at 16 stacked rows, using each chunk's own key count.
+        while rows > 1 and ((rows * gqa >= 16 and prefix + start + rows >= split_at)
+                            or any(launch(1, row + 1) != launch(rows, rows) for row in range(rows))):
             rows -= 1
         chunks.append((start, rows))
         start += rows
@@ -16701,7 +16699,8 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     length, gqa, dim = queries.shape[2], queries.shape[1] // keys.shape[1], queries.shape[-1]
     prefix, forced = keys.shape[2] - length, attention.mlx_setting("MLX_SDPA_BLOCKS", 0)
     # Each chunk's keys end at its last row, where MLX's lower-right causal mask aligns.
-    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa, keys), forced)
+    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa), forced,
+                            attention._early_split_keys(keys.shape[0], keys.shape[1]))
     chunked = lambda: mx.concatenate([mx.fast.scaled_dot_product_attention(
         queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
         scale = scale, mask = "causal") for start, rows in chunks], axis = 2)
