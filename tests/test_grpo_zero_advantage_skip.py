@@ -993,7 +993,6 @@ def test_a_run_counts_its_own_steps(monkeypatch):
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("tied", [False, True])
 def test_the_head_gets_zeros_without_a_float32_copy(dtype, tied):
-    """AdamW still decays the head, hooks fire, and an earlier micro-batch keeps its gradient."""
     from torch.utils._python_dispatch import TorchDispatchMode
 
     class Net(torch.nn.Module):
