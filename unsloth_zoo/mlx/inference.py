@@ -8833,10 +8833,12 @@ def _mlx_headers(affine):
     # utils.h and what it includes are already in metal_kernel's preamble.
     seen = set()
     _inline("mlx/backend/metal/kernels/utils.h", seen)
-    return "".join(
+    header = "".join(
         _inline(f"mlx/backend/metal/kernels/{name}", seen, first, stop)
         for name, first, stop in _FAMILIES[affine]
     )
+    # MLX renamed the byte-scale helper when it added blockwise FP8.
+    return header if affine else header.replace("dequantize_fp8_scale", "dequantize_scale")
 
 
 _EXPERT_DIMENSIONS = ("k", "n", "top_k")
