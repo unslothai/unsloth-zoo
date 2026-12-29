@@ -8,10 +8,9 @@ import builtins
 import inspect
 import textwrap
 from types import SimpleNamespace
-
-import pytest
 from typing import Any, Callable, Optional, Union
 
+import pytest
 from datasets import Dataset, IterableDataset
 
 import unsloth_zoo.dataset_utils as dataset_utils
@@ -83,13 +82,17 @@ def _chat_rows():
     ]
 
 
-def _prepared_ids(dataset, formatting_func):
+def _prepared_ids(dataset, formatting_func, num_proc = 1, **config):
     trainer = SimpleNamespace(model = None, completion_only_loss = None, data_collator = None)
-    args = SimpleNamespace(max_length = 64, dataset_text_field = "text", dataset_num_proc = 1)
+    args = SimpleNamespace(**{"max_length": 64, "dataset_text_field": "text", "dataset_num_proc": num_proc, **config})
     out = dataset_utils.sft_prepare_dataset(
         trainer, dataset, _Tokenizer(), args, False, formatting_func, "train"
     )
     return [row["input_ids"] for row in out]
+
+
+def _ids(texts):
+    return [_Tokenizer()(t + _Tokenizer.eos_token)["input_ids"] for t in texts]
 
 
 def _render(conversation):
@@ -97,14 +100,25 @@ def _render(conversation):
     return f"User: {user['content']} Assistant: [{answer['content']}]"
 
 
+def _pop_row(row):
+    answer = row["conversations"].pop()
+    return [_render(row["conversations"] + [answer])]
+
+
+def _qa_batch(rows):
+    # The CodeForces notebook: on one row it walks the letters of the question.
+    return [f"Q: {rows['q'][i]} A: {rows['a'][i]}" for i in range(len(rows["q"]))]
+
+
 @pytest.mark.parametrize(
     "formatter",
     [
         lambda row: _render(row["conversations"]),
-        # One call per batch, as in the Unsloth notebooks.
-        lambda rows: [_render(c) for c in rows["conversations"] if isinstance(c, list)] or [""],
+        lambda row: [_render(row["conversations"])],
+        _pop_row,
+        lambda rows: [_render(c) for c in rows["conversations"]],
     ],
-    ids = ["row", "batch"],
+    ids = ["row", "row_list", "row_in_place", "batch"],
 )
 @pytest.mark.parametrize("kind", ["text", "no_text", "stream"])
 def test_the_formatter_wins_over_a_text_column(formatter, kind):
@@ -113,17 +127,58 @@ def test_the_formatter_wins_over_a_text_column(formatter, kind):
         dataset = dataset.remove_columns("text")
     elif kind == "stream":
         dataset = dataset.to_iterable_dataset()
-    tok = _Tokenizer()
-    want = [tok(_render(r["conversations"]) + tok.eos_token)["input_ids"] for r in _chat_rows()]
-    assert _prepared_ids(dataset, formatter) == want
+    assert _prepared_ids(dataset, formatter) == _ids(_render(r["conversations"]) for r in _chat_rows())
 
 
-def _fails_on_a_row(rows):
+@pytest.mark.parametrize("num_proc", [1, 2])
+@pytest.mark.parametrize("text", [True, False])
+@pytest.mark.parametrize("short", ["a", "longer than the question"])
+@pytest.mark.parametrize(
+    "formatter",
+    [_qa_batch, lambda row: f"Q: {row['q']} A: {row['a']}", lambda row: [f"Q: {row['q']} A: {row['a']}"]],
+    ids = ["batch", "row", "row_list"],
+)
+def test_letters_and_lists_of_one_are_not_taken_for_rows(formatter, short, text, num_proc):
+    rows = [{"n": 1, "q": f"see [1] {i}", "a": short, **({"text": "old"} if text else {})} for i in range(5)]
+    want = _ids(f"Q: {r['q']} A: {r['a']}" for r in rows)
+    assert _prepared_ids(Dataset.from_list(rows), formatter, num_proc) == want
+
+
+def test_a_one_letter_row_is_still_a_batch():
+    rows = [{"n": 1, "q": "x", "a": "y", "text": "old"}, {"n": 2, "q": "two", "a": "z", "text": "old"}]
+    assert _prepared_ids(Dataset.from_list(rows), _qa_batch) == _ids(["Q: x A: y", "Q: two A: z"])
+
+
+@pytest.mark.parametrize("per_row", [True, False])
+def test_a_formatter_may_drop_the_first_row(per_row):
+    rows = [{"q": q, "text": "old"} for q in ("", "two", "three")]
+    batch = lambda rows: [f"Q: {q}" for q in rows["q"] if q]
+    row = lambda row: [f"Q: {row['q'].strip()}"] if row["q"].strip() else []
+    assert _prepared_ids(Dataset.from_list(rows), row if per_row else batch) == _ids(["Q: two", "Q: three"])
+
+
+def _map_function(rows):
     return {"text": [_render(c) for c in rows["conversations"]]}
 
 
-@pytest.mark.parametrize("formatter", [_fails_on_a_row, lambda rows: {"text": rows["text"]}])
-def test_a_map_function_as_formatter_keeps_the_text_column(formatter):
-    tok = _Tokenizer()
-    want = [tok(r["text"] + tok.eos_token)["input_ids"] for r in _chat_rows()]
-    assert _prepared_ids(Dataset.from_list(_chat_rows()), formatter) == want
+@pytest.mark.parametrize(
+    "formatter, reason",
+    [
+        (_map_function, "returned `dict` for a batch"),
+        (lambda rows: {"text": rows["text"]}, "returned `dict` for one row"),
+        (lambda row: row["no_such_column"], "raised KeyError('no_such_column') for one row"),
+        (lambda rows: [t + 1 for t in rows["text"]], "raised TypeError("),
+    ],
+)
+def test_without_text_from_the_formatter_the_text_column_is_used(formatter, reason, capsys):
+    assert _prepared_ids(Dataset.from_list(_chat_rows()), formatter) == _ids(r["text"] for r in _chat_rows())
+    told = capsys.readouterr().out
+    assert "`formatting_func` is ignored for the train dataset" in told and reason in told
+    with pytest.raises((KeyError, TypeError, ValueError)):
+        _prepared_ids(Dataset.from_list(_chat_rows()).remove_columns("text"), formatter)
+
+
+def test_an_ignored_formatter_is_named(capsys):
+    dataset = Dataset.from_list([{"story": "once"}])
+    assert _prepared_ids(dataset, lambda row: "new", dataset_text_field = "story") == _ids(["once"])
+    assert "`formatting_func` is ignored for the train dataset, because its `story` is used" in capsys.readouterr().out

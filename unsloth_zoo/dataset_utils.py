@@ -4096,6 +4096,52 @@ def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs)
     return merged
 
 
+def _probe_formatter(formatting_func, dataset):
+    """(first text, called per row?, error, reason): a formatting_func takes one row, as in TRL, or a batch."""
+    def is_texts(out):
+        return isinstance(out, (list, tuple)) and all(isinstance(x, str) for x in out)
+
+    def call(example):
+        try:
+            return formatting_func(example), None
+        except Exception as error:
+            return None, error
+
+    def told(out, error):
+        if error is not None: return f"raised {type(error).__name__}({error})"
+        return f"returned a list of {len(out)} texts" if is_texts(out) else f"returned `{type(out).__name__}`"
+
+    for row in _itertools.islice(dataset, 100):
+        # The function may change its row in place.
+        try: own = _copy.deepcopy(row)
+        except Exception: own = dict(row)
+        batch = {k: [v] for k, v in own.items()}
+        columns = [str(v) for v in batch.values()]
+        out, row_error = call(row)
+        if isinstance(out, str): return out, True, None, None
+        batch_out, batch_error = call(batch)
+        batched = is_texts(batch_out)
+        # A list from one row can be the letters of a string, so only the batch call shows a batched function.
+        # A per-row function that returns `[text]` prints whole columns there.
+        if batched and is_texts(out) and len(out) == len(batch_out):
+            batched = not any(c in b and c not in o for c in columns for o, b in zip(out, batch_out))
+        if batched and batch_out: return batch_out[0], False, None, None
+        if not batched and is_texts(out) and len(out) == 1: return out[0], True, None, None
+        # No text for this row fits both kinds: the next row decides.
+        if not batched and (out or not is_texts(out)): break
+    else:
+        return None, False, None, None
+
+    reason = f"{told(out, row_error)} for one row and {told(batch_out, batch_error)} for a batch of one row"
+    if batch_error is not None and (row_error is not None or is_texts(out)):
+        error = row_error or batch_error
+    else:
+        error = ValueError(
+            f"Unsloth: The `formatting_func` should return a string per row or a list of processed strings, but it {reason}."
+        )
+    return None, False, error, reason
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4115,7 +4161,7 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
-    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
@@ -4199,6 +4245,10 @@ def sft_prepare_dataset(
         do_formatting_func = True
         if formatting_func is None:
             raise RuntimeError("Unsloth: You must specify a `formatting_func`")
+    if formatting_func is not None and not do_formatting_func:
+        _used = "prompt` and `completion" if do_prompt_completion else dataset_text_field if do_tokenize else \
+            "labels" if "labels" in column_names else "input_ids"
+        print(f"Unsloth: `formatting_func` is ignored for the {dataset_name} dataset, because its `{_used}` is used.")
     pass
     if do_tokenize and not do_messages and not do_prompt_completion and getattr(args, "assistant_only_loss", False):
         raise ValueError(
@@ -4209,27 +4259,18 @@ def sft_prepare_dataset(
     if do_tokenize:
         format_per_row = False
         if do_formatting_func:
-            _first_row = next(iter(dataset))
-            try:
-                test_text = formatting_func(_first_row)
-            except Exception:
-                if dataset_text_field not in column_names: raise
-                test_text = None
-            if isinstance(test_text, str):
-                format_per_row = True
-            elif isinstance(test_text, list) and test_text:
-                test_text = test_text[0]
-            elif dataset_text_field in column_names:
-                # A function made for `dataset.map`, which already wrote the column.
-                print("Unsloth: `formatting_func` returns no text for a row, so the `text` column is used.")
+            test_text, format_per_row, _formatter_error, _reason = _probe_formatter(formatting_func, dataset)
+            if _formatter_error is not None:
+                if dataset_text_field not in column_names: raise _formatter_error
+                # Such as a function made for `dataset.map`, which already wrote the column.
+                print(
+                    f"Unsloth: `formatting_func` is ignored for the {dataset_name} dataset and its "
+                    f"`{dataset_text_field}` column is used, because the function {_reason}."
+                )
                 do_formatting_func = False
-                test_text = _first_row[dataset_text_field]
+                test_text = next(iter(dataset))[dataset_text_field]
                 if isinstance(test_text, (list, tuple)):
                     test_text = test_text[0] if len(test_text) != 0 else None
-            else:
-                raise ValueError(
-                    "Unsloth: The `formatting_func` should return a string per row or a list of processed strings."
-                )
         elif do_prompt_completion:
             _first_ex = next(iter(dataset))
             try:
@@ -4315,7 +4356,11 @@ def sft_prepare_dataset(
         def _tokenize(example):
             if format_per_row:
                 keys = list(example.keys())
-                texts = [formatting_func(dict(zip(keys, row))) for row in zip(*(example[k] for k in keys))]
+                texts = []
+                for row in zip(*(example[k] for k in keys)):
+                    text = formatting_func(dict(zip(keys, row)))
+                    if isinstance(text, (list, tuple)): texts.extend(text)
+                    else: texts.append(text)
             else:
                 texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
