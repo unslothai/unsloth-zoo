@@ -16,7 +16,6 @@
 
 """Where a completion starts in prompt + completion ids. Imports no torch, so MLX can use it too."""
 
-# Prompt ids that must continue pc_ids after a skipped span.
 _PROMPT_COMPLETION_ANCHOR = 4
 
 
@@ -29,7 +28,6 @@ pass
 
 
 def _z_function(s):
-    # z[k] = length of the longest common prefix of s and s[k:] (z[0] = len(s)).
     n = len(s)
     z, l, r = [0] * n, 0, 0
     if n: z[0] = n
@@ -86,7 +84,6 @@ def _prompt_completion_boundary(prompt_ids, pc_ids, anchor = _PROMPT_COMPLETION_
                 agree = lambda t: z[len(p) + len(q) - t + 1]
             best = max(ends, key = agree)
             if agree(best) > agree(j): j = best
-    # Start after the pc_ids match agreeing with most of the prompt's tail, not an earlier turn or an echo.
     tails = []
     if realign and len(p) - i >= anchor:
         r = _find_run(q, p[-anchor:], j, len(q) - anchor + 1)

@@ -482,9 +482,6 @@ def test_vlm_prompt_completion_conversational_uses_cuda_prompt_split():
 
 
 class _RewritingTemplateProcessor:
-    """One token per character. As Qwen3.5's template, reasoning is rendered only after the last user message, and a
-    generation prompt with thinking off holds an empty one."""
-
     tokenizer = _FakeTokenizer()
     image_processor = object()
     chat_template = "{{ messages }}"
@@ -532,7 +529,6 @@ def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites():
     full, trained = ("".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels"))
     assert "I should look it up." not in full and "lookup(city = 'Paris')" in full
     assert trained == "It is hot.<|end|><|user|>And in Rome?<|end|><|assistant|><think></think>I do not know.<|end|>"
-    # The prompt's image stays beside its placeholder, in the half that is encoded with images.
     (prompts, images), (completions, _) = processor.images_seen
     assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
 

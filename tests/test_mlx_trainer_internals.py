@@ -1623,9 +1623,6 @@ def test_text_conversational_prompt_completion_uses_generation_boundary():
 
 
 class _RewritingTemplateTokenizer:
-    """One token per character, and a BOS the template lacks. As Qwen3.5's template, reasoning is rendered only after
-    the last user message, and a generation prompt with thinking off opens with an empty one."""
-
     chat_template = "{{ messages }}"
     eos_token_id, pad_token_id = 1, 0
 
@@ -1704,24 +1701,17 @@ _ANSWER, _RESULT = {"role": "assistant", "content": "Yes."}, {"role": "tool", "c
 
 
 @pytest.mark.parametrize(("template", "turns", "completion", "trained"), [
-    # Reasoning where the prompt opens an empty one, and a call whose tag starts as the opening's does.
     ("", [], [{**_ANSWER, "thinking": "Hm."}], "Hm.</think>Yes.<|end|>"),
     ("", [_tool_call(), _RESULT], [_tool_call()], "<tool_call>lookupRome<|end|>"),
-    # Qwen3.5 takes a wrapped user turn for a tool result, and the turns before it stay as they are.
     ("", [_tool_call()], [{"role": "user", "content": "<result>42</result>"}], "<|user|><result>42</result><|end|>"),
-    # The text beside a call is dropped once an answer follows, or moved after the result.
     ("gpt-oss", [_tool_call("Let me see.")], [_RESULT, _ANSWER], "<|tool|>42<|end|><|assistant|>Yes.<|end|>"),
-    # The result repeats the call's argument.
     ("echo", [_tool_call()], [_RESULT], "<|tool|>Rome:42<|end|>"),
-    # Only the first of two calls is shown.
     ("gpt-oss", [{**_tool_call("Let me see."), "tool_calls": 2 * _tool_call()["tool_calls"]}], [_RESULT, _ANSWER],
      "<|tool|>42<|end|><|assistant|>Yes.<|end|>"),
     ("gemma", [_tool_call("Let me see.", 5)], [_RESULT], "<|tool|>lookup:42Let me see.<|end|>"),
-    # A template may show only a message's first part.
     ("gpt-oss", [_tool_call("Let me see."), {**_RESULT, "content": [{"type": "text", "text": "42"},
                                                                     {"type": "image", "image": "a.png"}]}], [_ANSWER], "Yes.<|end|>"),
     ("refuses", [_tool_call("Let me see."), _RESULT], [_ANSWER], "Yes.<|end|>"),
-    # The prompt has no text, as one with only an image, and a later turn opens as it ends.
     ("", [{"role": "user", "content": ""}],
      [{**_ANSWER, "thinking": "Hm."}, _ANSWER, {**_ANSWER, "thinking": ""}],
      "Hm.</think>Yes.<|end|><|assistant|>Yes.<|end|><|assistant|><think></think>Yes.<|end|>"),
@@ -1774,7 +1764,6 @@ def test_prompt_completion_keeps_a_bracket_of_the_prompts_own_text():
 def test_prompt_completion_matches_ids_when_the_text_encodes_to_others():
     from unsloth_zoo.mlx.utils import _tokenize_mlx_conversational_prompt_completion as tokenize
 
-    # The empty reasoning of the prompt's opening is gone once a user turn follows, so the prompt alone is longer.
     _, labels = tokenize(
         _RewritingTemplateTokenizer(round_trips=False), [{"role": "user", "content": "Is it hot in Paris?"}],
         [{"role": "assistant", "content": "It is hot."}, {"role": "user", "content": "And in Rome?"}],

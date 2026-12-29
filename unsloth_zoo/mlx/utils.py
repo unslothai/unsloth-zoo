@@ -6006,12 +6006,10 @@ def _mlx_prompt_completion_boundary(
 
 
 def _chats_with_a_changed_text(messages):
-    """Copies of a chat with one text changed, the last one first; an image or an empty message gets one."""
     for index in reversed(range(len(messages))):
         message = messages[index]
         changes, content, calls = [], message.get("content"), message.get("tool_calls")
-        # Gemma 4 moves the content beside a call to after its result, so calls go first. Their names stay, since a
-        # result in the completion may repeat them. GPT-OSS shows only the first call.
+        # Calls go first: Gemma 4 moves content beside a call after its result. Names stay, as results may repeat them.
         for i in reversed(range(len(calls) if isinstance(calls, list) else 0)):
             if not isinstance(calls[i], Mapping):
                 continue
@@ -6026,25 +6024,22 @@ def _chats_with_a_changed_text(messages):
 
 
 def _split_at_changed_text(text, changed):
-    """The part of text that differs from changed, and what follows it."""
     start = len(_common_text_prefix(text, changed))
     tail = len(_common_text_prefix(text[start:][::-1], changed[start:][::-1]))
     return text[start:len(text) - tail], text[len(text) - tail:]
 
 
 def _split_rendered_chat(render, prompt_text, prompt, completion):
-    """The full chat's text and where the prompt ends in it. A template may drop or rewrite earlier turns once the
-    completion follows, so only what comes after the prompt's last text is compared, found by changing that text."""
+    """The full chat's text and where the prompt ends in it; templates may rewrite the prompt once a completion follows."""
     full_text, start = render(prompt + completion), 0
     if full_text.startswith(prompt_text):
         return full_text, len(prompt_text)
     for changed in _chats_with_a_changed_text(prompt):
         try:
             others = render(changed, add_generation_prompt=True), render(changed + completion)
-        except Exception:  # noqa: BLE001 - a template may refuse the changed text
+        except Exception:  # noqa: BLE001
             continue
         (prompt_span, prompt_tail), (full_span, full_tail) = map(_split_at_changed_text, (prompt_text, full_text), others)
-        # GPT-OSS drops some texts from the full chat, and a template may repeat one in the completion.
         if others[0] != prompt_text and others[1] != full_text and full_span in prompt_span:
             start = len(full_text) - len(full_tail)
             end = start + len(_common_text_prefix(prompt_tail, full_tail))
