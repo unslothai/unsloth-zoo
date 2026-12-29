@@ -356,7 +356,7 @@ def _withhold_kda_on_rocm():
 def _blackwell_import_device(torch_mod):
     """Device to make current during import, or None; fla.utils freezes IS_NVIDIA_BLACKWELL from it."""
     try:
-        if not torch_mod.cuda.is_available():
+        if not torch_mod.cuda.is_available() or is_rocm_torch(torch_mod):  # gfx10 / gfx12 read as (10, x) / (12, x)
             return None
         current = torch_mod.cuda.current_device()
         if torch_mod.cuda.get_device_capability(current)[0] in (10, 12):
