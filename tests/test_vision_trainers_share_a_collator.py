@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""train_on_responses_only on one vision trainer leaves the collator of another trainer alone."""
 
 import os
 import pickle
@@ -18,8 +17,6 @@ from unsloth_zoo.vision_utils import UnslothVisionDataCollator
 
 
 class _Collator(UnslothVisionDataCollator):
-    """Everything after the tokenizer is the real collator."""
-
     __slots__ = ("tag",)
 
     def _collate(self, examples):
@@ -47,7 +44,6 @@ def test_only_the_trainer_that_was_asked_masks_its_prompts():
     masked = [-100, -100, -100, -100, 20, 21]
     assert _labels(replies) == masked and _labels(full) == ROW
     assert full.data_collator is collator and collator.train_on_responses_only is None
-    # Asking twice keeps the first answer, also after a trip to a worker process.
     train_on_responses_only(replies, USER, ASSISTANT)
     replies.data_collator = pickle.loads(pickle.dumps(replies.data_collator))
     assert _labels(replies) == masked

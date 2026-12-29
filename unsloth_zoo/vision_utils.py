@@ -2092,7 +2092,7 @@ def _same_setting(value, seen):
 
 
 def _own_collator(collator):
-    """A copy for one trainer: not copy.copy, as a subclass may drop attributes in __copy__ or __getstate__."""
+    """Not copy.copy: a subclass may drop attributes in __copy__ or __getstate__."""
     own = object.__new__(type(collator))
     for name in copyreg._slotnames(type(collator)):
         if hasattr(collator, name):
