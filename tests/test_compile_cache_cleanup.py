@@ -138,7 +138,7 @@ def test_many_large_recent_folders_all_stay(cache, root):
 
 
 def test_an_old_key_that_is_about_to_be_loaded_stays(cache, root, monkeypatch):
-    both =_seed(root, "a" * 32, 400)
+    both = _seed(root, "a" * 32, 400)
     cache._STATE.update(model_keys = [], loaded_model_keys = [])
     monkeypatch.setattr(cache, "_recorded_identities", lambda: {"graph"})
     monkeypatch.setattr(cache, "_bundle_key", lambda: "a" * 32)
@@ -346,7 +346,7 @@ def test_processes_saving_and_cleaning_at_once(root, tmp_path):
     for index in range(40):
         _seed(root, f"{index:032x}", 40 + index)
     go = tmp_path / "go"
-    keys =("e" * 32, "f" * 32, f"{39:032x}")
+    keys = ("e" * 32, "f" * 32, f"{39:032x}")
     writers = [
         subprocess.Popen([sys.executable, "-I", "-c", _WRITER, str(_COMPILE_CACHE_PATH), str(root), key, str(go)],
                          stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
