@@ -923,11 +923,15 @@ def _split_call(base):
         with _LOCK:   # held from the lookup on, so a release cannot unload the split under this call
             return routed(self, x)
 
+    def fallback(self, x):
+        lane = self.__dict__.get("_unsloth_lane_block")
+        return (base if lane is None else lane).__call__(self, x)
+
     def routed(self, x):
         from .inference import _INT8_PREFILL_CHECKS
 
         if _INT8_PREFILL_CHECKS.get() is False:
-            return base.__call__(self, x)
+            return fallback(self, x)
         split = self.__dict__.get(_STATE)
         if split is not None and not split.serves(self):   # e.g. an adapter replaced a projection
             self.__dict__.pop(_STATE, None)
@@ -935,25 +939,25 @@ def _split_call(base):
             split = None
         rows = x.size // x.shape[-1]
         if split is None or split.failed or _ABANDONED or self.training:
-            return base.__call__(self, x)
+            return fallback(self, x)
         tile, pad_from = split.tile, split.pad_from
         if rows < tile and split.short_from is not None:
             # In GPU rows, a short tile saves half a tile minus its own cost.
             pad_from += tile // 2 - split.short_from
         if rows < pad_from:
             if split.short_from is None or rows < split.short_from:
-                return base.__call__(self, x)
+                return fallback(self, x)
             tile, pad_from = tile // 2, split.short_from
         if _rerouted(route := _route(self, tile), split.route):
             if not split.group.rerouted:
                 split.group.rerouted = True
                 logger.warning("Neural Engine prefill: the GPU route is %s and the split was tuned on %s; the native "
                                "MLP runs until release_ane_prefill and prepare_ane_prefill", route, split.route)
-            return base.__call__(self, x)
+            return fallback(self, x)
         if split.group is not None:
             _relieve(split.group)
             if self.__dict__.get(_STATE) is not split:
-                return base.__call__(self, x)
+                return fallback(self, x)
         flat, tiles = x.reshape(rows, x.shape[-1]), rows // tile
         tail = rows - tiles * tile
         padded = tail >= pad_from
@@ -965,13 +969,13 @@ def _split_call(base):
                 rest = mx.concatenate([flat[tiles * tile:], mx.zeros((tile - tail, x.shape[-1]), x.dtype)])
                 parts.append(split(rest, route)[:tail])
         except FloatingPointError:
-            return base.__call__(self, x)
+            return fallback(self, x)
         except (AneError, concurrent.futures.TimeoutError) as error:
             split.failed = True
             logger.warning("Neural Engine prefill split failed (%s); this layer uses the GPU from now on", error)
-            return base.__call__(self, x)
+            return fallback(self, x)
         if tail and not padded:
-            parts.append(base.__call__(self, flat[tiles * tile:][None]).reshape(-1, x.shape[-1]))
+            parts.append(fallback(self, flat[tiles * tile:][None]).reshape(-1, x.shape[-1]))
         return mx.concatenate(parts).reshape(x.shape)
     return call
 
@@ -1389,7 +1393,7 @@ def ane_prefill_mlp(model, ane_prefill = None, *, _modules = None):
                 if module.__dict__.get("_unsloth_ane_scopes"):
                     module._unsloth_ane_scopes += 1
                 else:
-                    module.__class__ = _split_class(type(module))
+                    module.__class__ = _split_class(vars(type(module)).get("_unsloth_lane_native") or type(module))
                     module._unsloth_ane_scopes = 1
                 changed.append(module)
             splits = [m.__dict__[_STATE] for m in changed]
@@ -1400,7 +1404,7 @@ def ane_prefill_mlp(model, ane_prefill = None, *, _modules = None):
             for module in changed:
                 module._unsloth_ane_scopes -= 1
                 if not module._unsloth_ane_scopes:
-                    module.__class__ = module._unsloth_ane_native
+                    module.__class__ = module.__dict__.get("_unsloth_lane_block") or type(module)._unsloth_ane_native
                     module.__dict__.pop("_unsloth_ane_scopes")
             if tracked:
                 depth, decision = model.__dict__.pop(_DECISION)

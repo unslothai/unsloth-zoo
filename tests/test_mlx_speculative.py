@@ -3167,7 +3167,7 @@ def test_attention_tree_prices_a_wide_copy_over_the_fastest_narrow_round(monkeyp
 
 @pytest.mark.parametrize("batch, width, ragged, fits, fast, served, runs", [
     (1, 9, False, True, False, 16, True), (1, 16, False, True, False, 16, True), (1, 8, False, True, False, 16, False),
-    (1, 12, False, False, False, 16, False), (1, 12, False, True, True, 16, False), (1, 12, True, False, False, 16, False),
+    (1, 12, False, False, False, 16, False), (1, 12, False, True, True, 16, True), (1, 12, True, False, False, 16, False),
     (1, 12, False, True, False, 8, False), (2, 16, True, False, False, 16, True), (2, 16, False, True, False, 16, False), (3, 12, True, True, False, 16, False),
 ])
 def test_attention_wide_blocks_run_in_one_pass_where_the_split_kernel_serves_them(monkeypatch, batch, width, ragged, fits, fast, served, runs):
@@ -3324,6 +3324,18 @@ def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, na
     assert launched() == [served, None]
     attention._SPLIT_TREE_PROBES[":tree16"] = True
     assert launched() == [served, served]
+
+
+@pytest.mark.parametrize("width, lanes, fast", [(16, 1, True), (8, 1, False), (16, 0, False)])
+def test_attention_tree_verifies_on_the_faster_lanes(monkeypatch, width, lanes, fast):
+    from unsloth_zoo.mlx.matmul import fast_lane_verify
+
+    engine, seen, depth = _attention_steps(SimpleNamespace(attention_tree=True, fast_verify=True)), [], S.mx.arange(width)
+    engine.lm._unsloth_lane_verify_scopes, engine.lm.training = lanes, False
+    engine._cache, engine._kwargs, engine._hidden = [], dict, lambda out: None
+    monkeypatch.setattr(I, "verify_attention_tree", lambda *_, **__: seen.append(fast_lane_verify.get()) or (SimpleNamespace(logits=1), None))
+    engine._verify_tree(SimpleNamespace(size=width, shape=(1, width)), I.TreeBlock(depth, depth[:, None], depth, depth), None)
+    assert seen == [fast] and not fast_lane_verify.get()
 
 
 @pytest.mark.parametrize("width, last_depth, compare, causal", [
@@ -3584,3 +3596,19 @@ def test_native_head_lookup_ignores_shards_outside_the_folder(tmp_path, monkeypa
     split = SimpleNamespace(_weight_map = lambda path: names, _safetensor_files = lambda path: [])
     monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.drafters.mtp_split", split)
     assert S._checkpoint_keys(tmp_path) == {"c": tmp_path / "part/x.safetensors"}
+
+
+def test_warm_draft_context_and_linear_verify_cover_copy_bands(monkeypatch):
+    monkeypatch.setattr(S.mx, "stream", nullcontext)
+    drafter = Mock(context_rows=30)
+    drafter.start.side_effect = lambda *_: (S.ContextRow([]), [])
+    drafter._block.return_value = S.mx.zeros((1, 1))
+    S._warm_draft_context(drafter, [1, 2], S.mx.zeros((1, 4, 8)), 3)
+    assert [row.features[0].shape[0] for (row, _), _ in drafter._block.call_args_list] == [9, 9, 17, 17, 25, 25]
+    for wide, expected in ((False, [2, 8]), (True, [2, 8, 9])):
+        engine, txn = Mock(_stream=None), Mock()
+        engine._one_pass.return_value = wide
+        engine._verify.return_value = S.mx.zeros((1, 1)), None, txn
+        S._warm_linear_verify(engine, 5)
+        assert [call.args[0].shape[1] for call in engine._verify.call_args_list] == expected
+        assert txn.abort.call_count == len(expected)

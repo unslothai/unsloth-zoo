@@ -1195,14 +1195,13 @@ struct UnslothQuantizedBlockLoaderStaged {
         biases(scales + 32) {}
 
   void fetch(const int k) thread {
+    // One address a thread: at 3, 5 and 6 bits an address a word costs a division a word.
+    constexpr int words = group_size * bits / 32;
+    const int at = k + bj * pack_factor, g = at / group_size, first = at % group_size * bits / 32;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_words; i++) {
-      constexpr int words = group_size * bits / 32;
-      const int word = (k + bj * pack_factor) * bits / 32 + i;
-      const auto group = (const device uint32_t*)(src + word / words * (32 * group_size * bits / 8 + 64 * int(sizeof(T))));
-      raw[i] = group[word % words];
+      raw[i] = ((const device uint32_t*)(src + (g + i / words) * (32 * group_size * bits / 8 + 64 * int(sizeof(T)))))[first + i % words];
     }
-    const int g = (k + bj * pack_factor) / group_size;
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < n_groups; i++) {
       scale[i] = scales[(g + i) * (32 * group_size * bits / 8 + 64 * int(sizeof(T))) / int(sizeof(T))];
@@ -2955,6 +2954,9 @@ def holds_repacked(model, modules = None):
         modules = language.named_modules() if hasattr(language, "named_modules") else ()
     return any(isinstance(module, RepackedProjection) for _, module in modules)
 
+_RECORD_INPUT_OBSERVER = ContextVar("repack_record_input_observer", default = None)
+
+
 def record_input_signatures(native, languages):
     from mlx_vlm.models.cache import make_prompt_cache
 
@@ -2965,22 +2967,30 @@ def record_input_signatures(native, languages):
             if isinstance(module, RepackedRecordLinear):
                 inputs.setdefault(id(module), set()).add((x.shape[-1], x.dtype))
 
-    class InputProbe(native):
-        def _linear(self, projection, x):
-            observe((projection,), x)
-            return super()._linear(projection, x)
-
-        def _linears(self, projections, x):
-            observe(projections, x)
-            return super()._linears(projections, x)
-
     try:
-        # Read projection input metadata on a fresh verifier forward. No generation cache is shared.
+        # Read projection input metadata on a fresh forward. No generation cache is shared.
         with inference.native_lane_projections():
-            probe = InputProbe()
             tokens = mx.zeros((1, matmul._LANE_TENSOR_ROWS), mx.int32)
-            for language in languages:
-                probe(language, tokens, cache = make_prompt_cache(language))
+            if native is not None:
+                class InputProbe(native):
+                    def _linear(self, projection, x):
+                        observe((projection,), x)
+                        return super()._linear(projection, x)
+
+                    def _linears(self, projections, x):
+                        observe(projections, x)
+                        return super()._linears(projections, x)
+
+                probe = InputProbe()
+                for language in languages:
+                    probe(language, tokens, cache = make_prompt_cache(language))
+            else:
+                token = _RECORD_INPUT_OBSERVER.set(observe)
+                try:
+                    for language in languages:
+                        language(tokens, cache = make_prompt_cache(language))
+                finally:
+                    _RECORD_INPUT_OBSERVER.reset(token)
     except (RuntimeError, ValueError, TypeError) as error:
         matmul._unless_failed_buffer(error)
         return {}
@@ -4043,6 +4053,11 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 exact = _exact_forward(native, short)
                 if exact is not None and inference._bindings_intact(exact[1]):
                     return exact[0](self, x)
+            if (vars(self).get("_unsloth_repacked_target") and not vars(self).get("_unsloth_singleton_scopes")
+                    and 2 <= (rows := x.size // x.shape[-1]) <= 8):
+                exact = _exact_forward(native, False)
+                if exact is not None and inference._bindings_intact(exact[1]):
+                    return self._small_row_forward(x, rows)
         return native(self, x)
 
     def _direct(self, x):
@@ -4945,6 +4960,8 @@ class RepackedRecordLinear(RepackedLinear):
         snapshot = read_record(self)
         if snapshot is None:
             return self(x)
+        if (observer := _RECORD_INPUT_OBSERVER.get()) is not None and type(x) is mx.array and x.ndim:
+            observer((self,), x)
         if _scoped_singletons(self, x):
             return mx.concatenate([snapshot.project(x[i:i + 1]) for i in range(x.shape[0])], axis=0)
         if snapshot.simd and x.ndim >= 2 and x.shape[-2] >= inference._DENSE_QMM_MIN_ROWS and snapshot.accepts(x.shape[-1], x.dtype):
