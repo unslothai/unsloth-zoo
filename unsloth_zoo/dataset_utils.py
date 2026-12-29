@@ -2897,13 +2897,17 @@ def train_on_responses_only(
             _nested = dict(force_match = force_match, tokenizer = coll_proc, return_function = True,
                            last_response_only = last_response_only, mask_out_tokens = mask_out_tokens)
             try:
-                data_collator.train_on_responses_only = train_on_responses_only(None, **_nested, **parts)
+                masker = train_on_responses_only(None, **_nested, **parts)
             except ValueError:
                 # The collator's processor may not render text-only probes: keep the parts already resolved.
                 if not _auto_parts or hasattr(coll_tok, "_unsloth_input_part"): raise
-                data_collator.train_on_responses_only = train_on_responses_only(
+                masker = train_on_responses_only(
                     None, **_nested, instruction_part = instruction_part, response_part = response_part)
-            print(f"Unsloth: Enabled response-only masking on your {type(data_collator).__name__} (image handling kept intact).")
+            from .vision_utils import _own_collator
+            # Another trainer may use the same collator and train on every token.
+            trainer.data_collator = _own_collator(data_collator)
+            trainer.data_collator.train_on_responses_only = masker
+            print(f"Unsloth: Enabled response-only masking on trainer.data_collator, this trainer's own copy of your {type(data_collator).__name__} (image handling kept intact). To check the labels, call trainer.data_collator.")
             return trainer
     pass
 

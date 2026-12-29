@@ -2993,7 +2993,7 @@ def grpo_sampling(config, vllm=False):
     unsupported = sorted(set(kwargs) - set(_GENERATION_KWARGS))
     if unsupported:
         raise ValueError(
-            f"Unsloth MLX GRPO: generation_kwargs {unsupported} are not supported; "
+            f"Unsloth MLX: generation_kwargs {unsupported} are not supported; "
             f"MLX rollouts take {', '.join(_GENERATION_KWARGS)}."
         )
     if kwargs.pop("do_sample", True) is not True:

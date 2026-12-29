@@ -2421,6 +2421,19 @@ def test_grad_norm_reporting_matrix(tmp_path, mode, report, compiled, accum, opt
 
 
 @metal_only
+def test_report_to_sends_every_logged_metric(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    logged = []
+    run = types.SimpleNamespace(log=lambda data, step: logged.append(data), finish=lambda: None)
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=lambda **kwargs: run))
+    _norm_train(tmp_path, "none", overrides={"report_to": "wandb"})
+    assert any("train/loss" in entry for entry in logged) and any("train/epoch" in entry for entry in logged)
+    assert not any("train/loss" in entry and "train/epoch" in entry for entry in logged)
+
+
+@metal_only
 def test_reporting_flag_never_changes_update_numerics(tmp_path):
     import numpy as np
 
@@ -5188,7 +5201,8 @@ def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_si
     trainer._distributed_initialized, trainer._distributed_world = True, None
     trainer._distributed_rank, trainer._distributed_world_size = (0 if main else 1), world_size
     trainer._distributed_is_main_process = main
-    args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.args = args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.model = model
     return trainer._configure_padding_free(args=args, model=model, batches=batches, loss_fn=loss, is_vlm=vlm,
                                            world_size=world_size, main_print=print if main else lambda *args: None)
 
