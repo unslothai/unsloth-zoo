@@ -8755,7 +8755,7 @@ pass
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
 _LORA_B_KEY_RE = re.compile(r"\.lora_(?:embedding_)?B(?:\.|$)")
-_LORA_B_FACTORS = "unsloth_lora_B_factors" # read by our WorkerLoRAManager
+_LORA_B_FACTORS = "unsloth_lora_B_factors"
 _SAVE_LORA_KEY_RE = re.compile(
     r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
 )
@@ -9269,7 +9269,7 @@ pass
 
 def _target_parameter_pattern_name(name, targets, target_modules):
     # All Unsloth Zoo code licensed under LGPLv3
-    # A bare `gate_up_proj` (what PEFT writes for Transformers 5 MoE) would otherwise fit every module.
+    # A bare `gate_up_proj` (PEFT's Transformers 5 MoE form) would otherwise fit every module.
     if isinstance(target_modules, str):
         if re.fullmatch(target_modules, name): return name
     elif any(f".{name}".endswith(f".{m}") for m in target_modules or ()): return name
@@ -11211,7 +11211,7 @@ pass
 
 def _vllm_lora_payload(model, state_dict, peft_config, source, live_config = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    # Older PEFT sorts the pattern keys in adapter_config.json, and the first matching pattern wins.
+    # Older PEFT sorts pattern keys in adapter_config.json; the first match wins, so use the live order.
     factors = _lora_pattern_rescales(live_config or peft_config, state_dict)
     # By identity: the expert rename and padding below change key names, not tensors.
     factors = {
@@ -11257,7 +11257,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
-        # Path loading skips the expert rename, lone-pair padding and pattern rescale: pass tensors when any applies.
+        # Path loading skips the expert rename, lone-pair padding and rescale: send tensors when any applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0
         _pattern_rescale = len(_lora_pattern_rescales(_saved_peft_config, _saved_keys)) != 0

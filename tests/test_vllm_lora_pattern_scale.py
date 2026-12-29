@@ -163,7 +163,7 @@ def test_vllm_with_per_module_scaling_gets_tensors_unchanged(monkeypatch, tmp_pa
     {"rank_pattern": {"experts.gate_up_proj": 2}},
     {"alpha_pattern": {"down_proj": 4, "q_proj": 32}},
 ])
-# Bare names are what PEFT itself writes when it converts an expert target_modules list on Transformers 5.
+# Bare names: what PEFT writes for expert targets on Transformers 5.
 @pytest.mark.parametrize("prefix", ["mlp.experts.", ""])
 def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, pattern, prefix):
     from peft import LoraConfig, get_peft_model
