@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Tokens that share one output row get equal logits, so a LoRA cannot learn them: fix_untrained_tokens says so."""
+import logging
+
+import pytest
+import torch
+from datasets import Dataset
+from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
+from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+
+from unsloth_zoo import tokenizer_utils
+
+START, END, THINK, PAD, FIRST_ADDED, VOCAB = 40, 41, 42, 6, 40, 64
+CHAT = "{% for m in messages %}{{ '<|im_start|>' + m['role'] + ' ' + m['content'] + '<|im_end|>\\n' }}{% endfor %}"
+TEXT = "<|im_start|>user hi<|im_end|>\n<|im_start|>assistant yes<|im_end|>\n"
+TURNS = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "yes"}]
+
+
+@pytest.fixture
+def tokenizer():
+    words = {word: i for i, word in enumerate(["<unk>", "user", "assistant", "hi", "yes", *(f"w{i}" for i in range(FIRST_ADDED - 5))])}
+    inner = Tokenizer(models.WordLevel(words, unk_token = "<unk>"))
+    inner.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object = inner, unk_token = "<unk>", eos_token = "w0", pad_token = "w1")
+    tokenizer.add_tokens([AddedToken(token, special = True) for token in ("<|im_start|>", "<|im_end|>", "<think>")])
+    tokenizer.chat_template = CHAT
+    assert tokenizer.convert_tokens_to_ids(["<|im_start|>", "<|im_end|>", "<think>"]) == [START, END, THINK]
+    return tokenizer
+
+
+def _model(tied = True, shared = range(FIRST_ADDED, VOCAB), like = END):
+    torch.manual_seed(0)
+    model = Qwen3ForCausalLM(Qwen3Config(
+        vocab_size = VOCAB, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
+        num_key_value_heads = 2, head_dim = 16, tie_word_embeddings = tied, _name_or_path = "test/base",
+    ))
+    with torch.no_grad(): model.lm_head.weight[list(shared)] = model.lm_head.weight[like].clone()
+    return model
+
+
+def _lora(model, **kwargs):
+    from peft import LoraConfig, get_peft_model
+    return get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"], task_type = "CAUSAL_LM", **kwargs))
+
+
+def _said(model, tokenizer, rows, caplog):
+    caplog.clear()
+    logger = tokenizer_utils.logger
+    logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.WARNING): tokenizer_utils.fix_untrained_tokens(model, tokenizer, Dataset.from_list(rows))
+    finally:
+        logger.removeHandler(caplog.handler)
+    return "".join(record.getMessage() for record in caplog.records if "never trained" in record.getMessage())
+
+
+ROW = [START, 1, 3, END, START, 2, THINK, 4, END]
+TEXT_WITH_THINK = TEXT.replace("yes", "<think> yes")
+PAIR = {"prompt": TURNS[:1], "completion": [{"role": "assistant", "content": "<think> yes"}]}
+
+
+@pytest.mark.parametrize("tied, advice", [(True, "[41, 42]"), (False, "{'lm_head': [41, 42]}")])
+@pytest.mark.parametrize("row", [
+    {"text": TEXT_WITH_THINK, "source": "wiki"}, {"messages": PAIR["prompt"] + PAIR["completion"], "tools": [{"name": "f"}]}, PAIR,
+    {"completion": PAIR["completion"], "prompt": PAIR["prompt"]}, {"input_ids": ROW}, {"input_ids": [PAD] * 3 + ROW + [PAD] * 3},
+], ids = ["text", "messages", "prompt_completion", "completion_first", "input_ids", "padded"])
+def test_a_stop_token_without_its_own_row_is_named(tokenizer, caplog, tied, advice, row):
+    said = _said(_lora(_model(tied)), tokenizer, [row] * 3, caplog)
+    assert "<|im_end|> (its output row is the same as 23 others)" in said and f"trainable_token_indices = {advice}`" in said
+
+
+@pytest.mark.parametrize("tied, advice", [(True, [END]), (False, {"lm_head": [END]})])
+def test_the_advice_lets_a_lora_learn_to_stop(tokenizer, caplog, tied, advice):
+    ids = tokenizer(TEXT, return_tensors = "pt")["input_ids"]
+    chance = {}
+    for name, kwargs in {"as before": {}, "advised": {"trainable_token_indices": advice}}.items():
+        model = _lora(_model(tied), **kwargs)
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = 3e-2)
+        for _ in range(60):
+            model(input_ids = ids, labels = ids).loss.backward()
+            optimizer.step()
+            optimizer.zero_grad()
+        chance[name] = model(input_ids = ids).logits.softmax(-1)[0, -2, END].item()
+    assert chance["as before"] <= 1 / 24 + 1e-6 and chance["advised"] > 0.5
+    assert _said(model, tokenizer, [{"text": TEXT}], caplog) == ""
+
+
+def test_lora_gives_every_token_of_the_row_the_same_chance(tokenizer):
+    model = _lora(_model())
+    ids = tokenizer(TEXT, return_tensors = "pt")["input_ids"]
+    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = 1e-2)
+    for _ in range(5):
+        model(input_ids = ids, labels = ids).loss.backward()
+        optimizer.step()
+        optimizer.zero_grad()
+    chances = model(input_ids = ids).logits.softmax(-1)[0, :, FIRST_ADDED:]
+    assert torch.equal(chances, chances[:, :1].expand_as(chances))
+
+
+@pytest.mark.parametrize("model", [
+    lambda: _lora(_model(), trainable_token_indices = [END]),
+    lambda: _lora(_model(), modules_to_save = ["lm_head"]),
+    lambda: _model(),
+    lambda: _lora(_model(shared = [END])),
+    lambda: _lora(_model(shared = [START, THINK], like = START)),  # [INST] and [/INST] of Mistral 7B Instruct v0.3
+], ids = ["trained_row", "trained_head", "full_finetuning", "own_row", "tokens_that_end_no_row"])
+def test_nothing_is_said_when_the_token_can_be_learned(tokenizer, caplog, model):
+    assert _said(model(), tokenizer, [{"text": TEXT_WITH_THINK}], caplog) == ""
+
+
+def test_nothing_is_said_about_plain_text(tokenizer, caplog):
+    assert _said(_lora(_model()), tokenizer, [{"text": "hi yes"}], caplog) == ""
+
+
+def test_pictures_are_not_decoded_to_look_for_tokens(tokenizer, monkeypatch):
+    from datasets import Features, Image, Value
+    row = {"text": TEXT, "image": {"bytes": b"no picture", "path": None}}
+    rows = Dataset.from_list([row], features = Features({"text": Value("string"), "image": Image()}))
+    monkeypatch.setattr(Image, "decode_example", lambda *a, **k: pytest.fail("decoded"))
+    assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer, CHAT)[0] == {END}
+
+
+@pytest.mark.parametrize("rows", [
+    [("a", "b")], ["text"], [{"input_ids": [ROW]}], [{"input_ids": None}], {"train": []}, iter([{"text": TEXT}]), None,
+    Dataset.from_list([{"input_ids": [ROW]}]),
+], ids = ["tuples", "strings", "nested", "none_ids", "dict", "stream", "none", "nested_dataset"])
+def test_rows_of_another_kind_do_not_stop_the_training(tokenizer, rows):
+    tokenizer_utils.warn_shared_output_rows(_lora(_model()), tokenizer, rows)
+
+
+def test_the_cpu_trainer_says_it_too(tokenizer, monkeypatch):
+    from types import SimpleNamespace
+    from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
+    said = []
+    monkeypatch.setattr(tokenizer_utils, "warn_shared_output_rows", lambda *given: said.append(given))
+
+    class SFT:
+        def __init__(self, model = None, args = None, **kwargs):
+            self.model, self.processing_class, self.train_dataset = model, tokenizer, ["rows"]
+    _make_cpu_sft_trainer(SFT)(model = None, args = SimpleNamespace(dataset_num_proc = None))
+    assert said == [(None, tokenizer, ["rows"])]

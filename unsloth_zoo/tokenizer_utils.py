@@ -605,6 +605,76 @@ def _loaded_offloaded_weights(modules):
                 hook.execution_device = device
 
 
+def _added_tokens_of_rows(train_dataset, tokenizer, chat_template, rows = 8):
+    """Added tokens of the first rows: (those that end a row, the others but the first, which only opens a turn).
+    The trainer asks before it tokenizes, so a row can also be text or a chat."""
+    added, pad = set(tokenizer.added_tokens_decoder), tokenizer.pad_token_id
+    if pad == tokenizer.eos_token_id: pad = None
+    if isinstance(train_dataset, datasets.Dataset):  # as stored: reading a row would decode its pictures
+        first = train_dataset.with_format("arrow")[:rows].to_pylist()
+    else:
+        first = [train_dataset[i] for i in range(min(len(train_dataset), rows))]
+    ends, others = set(), set()
+    for row in first:
+        if "input_ids" in row:
+            found = [list(row["input_ids"])]
+        else:
+            if row.get("completion"):
+                row = {"messages" if isinstance(row["completion"], list) else "text": row["prompt"] + row["completion"]}
+            chat = row.get("messages")
+            texts = [tokenizer.apply_chat_template(chat, tokenize = False, chat_template = chat_template)] if chat else \
+                [value for value in row.values() if isinstance(value, str)]
+            found = [tokenizer(text[-20_000:], add_special_tokens = False)["input_ids"] for text in texts]
+        for ids in found:
+            ids = [i for i in ids if i != pad]
+            used = [i for i in ids if i in added]
+            others.update(set(used) - set(used[:1]))
+            for i in reversed(ids):
+                if i in added: ends.add(i)
+                elif tokenizer.decode([i]).strip(): break
+    return ends, others - ends
+pass
+
+
+def _shared_output_rows(model, tokenizer, train_dataset):
+    """({token that ends the rows: how many output rows equal its own}, `trainable_token_indices` that lets a LoRA learn it)"""
+    from unsloth_zoo.fused_losses.packed_head import packed_lm_head
+    embeddings, lm_head = _get_embedding_modules(model)
+    if packed_lm_head(lm_head) is not None: return {}, None
+    rows, inputs = lm_head.weight, embeddings.weight
+    if any(w.is_meta or w.dim() != 2 or not w.is_floating_point() or _storage_free(w) for w in (rows, inputs)): return {}, None
+    tied = rows.data_ptr() == inputs.data_ptr()
+    if any(p.requires_grad for head in ((lm_head, embeddings) if tied else (lm_head,)) for p in head.parameters()): return {}, None
+
+    def equals(token):
+        if token >= rows.shape[0] or not rows[token].any(): return 0  # fix_untrained_tokens handles rows of zeros
+        near = rows[(rows[:, :16] == rows[token, :16]).all(1)]
+        return int((near == rows[token]).all(1).sum()) - 1
+    inner = getattr(tokenizer, "tokenizer", tokenizer)
+    ends, others = _added_tokens_of_rows(train_dataset, inner, getattr(tokenizer, "chat_template", None))
+    shared = {token: count for token in sorted(ends) if (count := equals(token))}
+    if not shared: return {}, None
+    learn = sorted({*shared, *filter(equals, others)})
+    return {inner.convert_ids_to_tokens(token): count for token, count in shared.items()}, learn if tied else {"lm_head": learn}
+pass
+
+
+def warn_shared_output_rows(model, tokenizer, train_dataset):
+    """A base model can have one output row for all the tokens it never trained (`<|im_end|>` in Qwen3-0.6B-Base: 291 rows).
+    Equal rows give equal logits, so a LoRA with a frozen head never learns to write `<|im_end|>`, and does not stop."""
+    if train_dataset is None or isinstance(train_dataset, datasets.IterableDataset): return
+    try: shared, learn = _shared_output_rows(model, tokenizer, train_dataset)
+    except Exception: return  # rows or a tokenizer of another kind: a warning must not stop the training
+    if not shared: return
+    names = ", ".join(f"{name} (its output row is the same as {count} others)" for name, count in shared.items())
+    logger.warning(
+        f"Unsloth: Your rows end in a token that your base model never trained: {names}. LoRA cannot tell equal rows apart, so "
+        f"the model cannot learn to write it, and its answers may never end. To fix this, add "
+        f"`trainable_token_indices = {learn}` to `FastLanguageModel.get_peft_model`."
+    )
+pass
+
+
 @_maybe_inference_mode
 def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES = [], eps = 1e-16):
     """Resets untrained embedding and lm_head rows to the mean of the trained ones, to avoid NaNs."""
@@ -669,6 +739,7 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             int(lm_head.out_features), int(lm_head.in_features))
     else:
         lm_head_matrix = lm_head.weight
+    warn_shared_output_rows(model, tokenizer, train_dataset)
     chat_template = getattr(tokenizer, "chat_template", None)
     tokenizer = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
 

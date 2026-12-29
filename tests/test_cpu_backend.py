@@ -2564,6 +2564,7 @@ def test_serial_dataset_num_proc_maps_in_process(requested, seen):
     class FakeSFT:
         def __init__(self, model = None, args = None, **kwargs):
             self.seen = args.dataset_num_proc
+            self.model = self.processing_class = self.train_dataset = None
 
     args = SimpleNamespace(dataset_num_proc = requested)
     trainer = _make_cpu_sft_trainer(FakeSFT)(model = None, args = args)
