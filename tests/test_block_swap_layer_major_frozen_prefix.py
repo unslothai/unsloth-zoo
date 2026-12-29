@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""LoRA on the last layers only, with offloaded layers: the backward stops at the lowest layer with a LoRA."""
-
 import pytest
 import torch
 from test_block_swap import _scheduler

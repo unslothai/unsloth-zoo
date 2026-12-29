@@ -1919,7 +1919,7 @@ class BlockSwap:
     _tot = None
     _auto_codec = False
     _layer_major_seen = False
-    _backward_cut = 0   # position of the first swapped block the backward still needs
+    _backward_cut = 0
     _codec_seen = None
     _codec_from = 0
     _codec_share = None
@@ -3773,7 +3773,6 @@ class BlockSwap:
         self._step_queued = False
 
     def cut_for(self, layer):
-        """How many swapped blocks lie below `layer`, or None if a backward that ends there cannot be scheduled."""
         if self.lifted or self._experts is not None or getattr(self, "spans_devices", False):
             return None
         cut = sum(i < layer for i in self.indices)

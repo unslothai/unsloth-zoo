@@ -1736,7 +1736,7 @@ class _Window:
 
     def backward(self, orig_calls, first = 0):
         self.in_backward = True
-        if first:   # layers below hold nothing trainable: free their records before the first gradient
+        if first:
             for table in (self.saved, self.outs, self.aux, self.graphs, self.attention, self.routing, self.states):
                 table[:first] = [None] * first
         self.carried = self.consumed = None
@@ -2291,8 +2291,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
     _provider_call(provider, "begin")
     try:
         if first:
-            # Gradient checkpointing makes the frozen embedding's output require grad. Only that leaf may lose its
-            # gradient, never a caller's inputs_embeds. Weak references: the window must not keep it alive.
+            # Only the checkpointed embedding output leaf may lose its grad, never inputs_embeds; weakly referenced.
             leaves = []
 
             def record(module, args, out):
