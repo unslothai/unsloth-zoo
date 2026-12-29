@@ -23733,7 +23733,6 @@ def _depthwise_conv(x, weight, dilation):
     batch, rows, channels = x.shape
     taps = weight.shape[1]
     rows -= (taps - 1) * dilation
-    # Four outputs a dilation apart share seven inputs, in the same tap order per output.
     tiled = taps == 4 and rows >= 4 * dilation and _gpu_generation() >= 15
     groups = -(-rows // (4 * dilation)) * dilation if tiled else rows
     return _depthwise_conv_kernel(tiled)(
