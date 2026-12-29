@@ -6044,6 +6044,11 @@ def test_prompt_clips_keep_their_own_hints(monkeypatch):
     row["video"] = [{"type": None, "video": "d.mp4", "nframes": 4, "fps": None}, {"type": None, "video": None, "path": "e.mp4"}]
     _grpo_media(row, VisionProcessor())
     assert seen == [{"video": "d.mp4", "nframes": 4}, {"video": "e.mp4", "nframes": 6}]
+    seen.clear()
+    row["prompt"][0]["content"] = [{"type": "video"}, {"type": "video", "nframes": 6}]
+    _grpo_media(row, VisionProcessor())
+    assert seen == [{"video": "d.mp4", "nframes": 4}, {"video": "e.mp4", "nframes": 6}]
+    assert row["video"][0]["fps"] is None
 
 
 def test_preference_audio_rows(monkeypatch):

@@ -188,6 +188,11 @@ def _bind_prompt_media(row, messages, *kinds):
             if value is not None:
                 column = value if isinstance(value, list) else [value]
                 column = [item for item in column if item is not None]
+                if kind == "video" and column:  # Arrow fills the keys a cell lacks with None
+                    row[key] = column = [
+                        {k: v for k, v in item.items() if v is not None} if isinstance(item, dict) else item
+                        for item in column
+                    ]
                 if column:
                     break
         aliases = _AUDIO_PART_TYPES if kind == "audio" else (kind,)
@@ -205,8 +210,6 @@ def _bind_prompt_media(row, messages, *kinds):
         for part, item in zip(bare, column):
             media = {kind: item}
             if kind == "video":
-                if isinstance(item, dict):  # Arrow fills the keys a cell lacks with None
-                    item = {k: v for k, v in item.items() if v is not None}
                 media = _video_element_dict(list(item) if isinstance(item, tuple) else item)
             if part.get(kind) is not None:
                 part.clear()  # its hints describe the inline item being replaced
