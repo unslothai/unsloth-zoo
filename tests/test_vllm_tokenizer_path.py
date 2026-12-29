@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Runs load_vllm against a stub vLLM, so that every kind of engine is checked without a GPU."""
-
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -26,7 +24,6 @@ ROUTES = {
 
 
 class EngineArgs:
-    # The fields that vLLM 0.11.2 and later share.
     def __init__(
         self, model = None, tokenizer = None, dtype = "auto", seed = 0, max_model_len = None, max_num_seqs = None,
         max_num_batched_tokens = None, gpu_memory_utilization = 0.9, quantization = None, load_format = "auto",

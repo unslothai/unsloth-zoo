@@ -7509,7 +7509,7 @@ def load_vllm(
     speculative_config     : Optional[dict] = None,
     expert_parallel        : bool = False,
     tensor_parallel_size   : int = 1, # > 1: one engine sharded over tp torchrun ranks (16-bit only)
-    tokenizer_path         : Optional[str] = None, # folder of the tokenizer to use, e.g. a LoRA's own. None = the model's
+    tokenizer_path         : Optional[str] = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     assert(config is not None)
