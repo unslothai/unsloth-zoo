@@ -9,9 +9,14 @@ import torch
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_shim():
-    from mlx_simulation import simulate_mlx_on_torch
+    from mlx_simulation import mlx_stub, simulate_mlx_on_torch
     simulate_mlx_on_torch()
+    from unsloth_zoo.mlx.cce import runtime_cce
 
+    # The runtime may have bound native MLX before this fixture installed the torch shim.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runtime_cce, "mx", mlx_stub)
+        yield
 
 
 def _ce_reference(hidden, weight, targets, ignore_index=-100, softcap=0.0):
