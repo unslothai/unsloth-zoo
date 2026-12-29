@@ -8754,6 +8754,7 @@ pass
 
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
+_LORA_B_KEY_RE = re.compile(r"\.lora_(?:embedding_)?B(?:\.|$)")
 _SAVE_LORA_KEY_RE = re.compile(
     r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
 )
@@ -9251,6 +9252,57 @@ def _peft_max_rank(peft_config):
     if isinstance(rank_pattern, dict):
         r = max([r] + [v for v in rank_pattern.values() if isinstance(v, int)])
     return r
+pass
+
+
+def _vllm_lora_scales_per_module():
+    """vLLM < 0.32's PEFTHelper drops rank_pattern / alpha_pattern and scales every module by lora_alpha / r."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        from vllm.lora.peft_helper import PEFTHelper
+    except Exception:
+        return True
+    return hasattr(PEFTHelper, "get_rank_and_scaling")
+pass
+
+
+def _lora_pattern_rescales(peft_config, keys):
+    """{module: its PEFT scale / vLLM's single scale} for the modules a pattern moves off lora_alpha / r."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if peft_config is None: return {}
+    get = peft_config.get if isinstance(peft_config, dict) else \
+          (lambda k, d = None: getattr(peft_config, k, d))
+    rank_pattern, alpha_pattern = get("rank_pattern", None) or {}, get("alpha_pattern", None) or {}
+    if not rank_pattern and not alpha_pattern: return {}
+    if _vllm_lora_scales_per_module(): return {}
+    from peft.utils.other import get_pattern_key
+    r, alpha, rslora = get("r", None), get("lora_alpha", None), bool(get("use_rslora", False))
+    scale = lambda r, a: a / math.sqrt(r) if rslora else a / r
+    base = scale(r, alpha)
+    factors = {}
+    for key in keys:
+        module = _LORA_KEY_RE.split(key)[0]
+        if module in factors: continue
+        # PEFT matches patterns against the base model's module names.
+        name = module[len("base_model.model."):] if module.startswith("base_model.model.") else module
+        m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
+        m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
+        factors[module] = scale(m_r, m_alpha) / base
+    return {m: f for m, f in factors.items() if not math.isclose(f, 1.0, rel_tol = 1e-9)}
+pass
+
+
+def _rescale_lora_patterns_for_vllm(state_dict, peft_config):
+    """Fold each patterned module's true scale into a copy of its lora_B, so vLLM's one scale serves it right."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    factors = _lora_pattern_rescales(peft_config, state_dict)
+    if not factors: return state_dict
+    out = {}
+    with torch.no_grad():
+        for key, value in state_dict.items():
+            factor = factors.get(_LORA_KEY_RE.split(key)[0])
+            out[key] = value * factor if factor is not None and _LORA_B_KEY_RE.search(key) else value
+    return out
 pass
 
 
@@ -11144,51 +11196,6 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
 pass
 
 
-def _check_lora_pattern_scaling(keys, config):
-    """Older vLLM applies one scale to every module, even for patterned adapters."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    if not config: return
-    ranks = config.get("rank_pattern") or {}
-    alphas = config.get("alpha_pattern") or {}
-    if not ranks and not alphas: return
-
-    from vllm.lora.peft_helper import PEFTHelper
-    if hasattr(PEFTHelper, "get_rank_and_scaling"): return
-
-    from peft.utils.other import get_pattern_key
-    def scale(alpha, rank):
-        return alpha / (math.sqrt(rank) if config.get("use_rslora") else rank)
-
-    default = scale(config["lora_alpha"], config["r"])
-    targets = tuple("." + name for name in config.get("target_parameters") or ())
-    seen = set()
-    for key in keys:
-        match = _LORA_KEY_RE.search(key)
-        if match is None: continue
-        module = key[:match.start()].removeprefix("base_model.model.")
-        if module in seen: continue
-        seen.add(module)
-        # With both fused expert projections, gate_up is the inner wrapper.
-        # A single projection always lives on the outer wrapper, even gate_up.
-        if module.endswith(".experts.base_layer"):
-            module = module.removesuffix(".base_layer") + ".gate_up_proj"
-        elif module.endswith(".experts"):
-            for suffix in (".down_proj", ".gate_up_proj"):
-                if ("." + module + suffix).endswith(targets):
-                    module += suffix
-                    break
-        rank = ranks.get(get_pattern_key(ranks.keys(), module), config["r"])
-        alpha = alphas.get(get_pattern_key(alphas.keys(), module), config["lora_alpha"])
-        expected = scale(alpha, rank)
-        if not math.isclose(expected, default):
-            raise ValueError(
-                f"Unsloth: {module} needs LoRA scaling {expected}, but vLLM before 0.32 "
-                f"applies {default} to every module and ignores rank_pattern and alpha_pattern. "
-                "Upgrade vLLM to 0.32 or newer or use fast_inference=False."
-            )
-pass
-
-
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11206,7 +11213,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)
 
-        _check_lora_pattern_scaling(state_dict, peft_config)
+        state_dict = _rescale_lora_patterns_for_vllm(state_dict, peft_config)
         state_dict = _remap_moe_expert_lora_keys(model, state_dict)
         _check_lora_is_servable(model, list(state_dict), "the training model", peft_config)
         state_dict = _pad_lone_moe_expert_lora(model, state_dict)
@@ -11221,12 +11228,13 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
-        _check_lora_pattern_scaling(_saved_keys, _saved_peft_config)
-        # Path loading skips the expert rename and lone-pair padding: pass tensors when either applies.
+        # Path loading skips the expert rename, lone-pair padding and pattern rescale: pass tensors when any applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0
-        if _saved_peft_config is not None and (_remapped_keys != _saved_keys or _lone_expert_pairs):
-            state_dict = _remap_moe_expert_lora_keys(model, _saved_adapter_lora_tensors(save_directory))
+        _pattern_rescale = len(_lora_pattern_rescales(_saved_peft_config, _saved_keys)) != 0
+        if _saved_peft_config is not None and (_remapped_keys != _saved_keys or _lone_expert_pairs or _pattern_rescale):
+            state_dict = _rescale_lora_patterns_for_vllm(_saved_adapter_lora_tensors(save_directory), _saved_peft_config)
+            state_dict = _remap_moe_expert_lora_keys(model, state_dict)
             _check_lora_is_servable(model, list(state_dict), save_directory, _saved_peft_config)
             state_dict = _pad_lone_moe_expert_lora(model, state_dict)
             lora_request = LoRARequest(
