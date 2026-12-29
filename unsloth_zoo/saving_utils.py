@@ -7139,17 +7139,18 @@ def merge_and_overwrite_lora(
         except Exception as e:
             raise RuntimeError(f"Failed to merge LoRA weights for 4-bit save: {e}")
 
+        loaded_config = merged_model.config.quantization_config
         skipped_modules, _ = find_skipped_quantized_modules(merged_model)
         if len(skipped_modules) > 0:
             print(f"Unsloth: Found skipped modules: {skipped_modules}. Updating config.")
-            if not hasattr(merged_model.config, "quantization_config"):
-                merged_model.config.quantization_config = {}
+            # A load without load_in_4bit keeps the config object.
+            quantization_config = dict(loaded_config if isinstance(loaded_config, dict) else loaded_config.to_dict())
             # vLLM only sees the fused modules, so without their aliases it fails with a shape mismatch on load.
-            merged_model.config.quantization_config["llm_int8_skip_modules"] = \
-                vllm_compatible_skip_modules(
-                    skipped_modules,
-                    module_names = [name for name, _ in merged_model.named_modules()],
-                )
+            quantization_config["llm_int8_skip_modules"] = vllm_compatible_skip_modules(
+                skipped_modules,
+                module_names = [name for name, _ in merged_model.named_modules()],
+            )
+            merged_model.config.quantization_config = quantization_config
 
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
         try:
@@ -7157,6 +7158,7 @@ def merge_and_overwrite_lora(
             add_transformers_4_config_keys(Path(save_directory) / "config.json")
             print(f"Unsloth: Merged 4bit model saved.")
         except Exception as e:
+             merged_model.config.quantization_config = loaded_config
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
         fix_tokenizer_config_json(tokenizer, save_directory)
 

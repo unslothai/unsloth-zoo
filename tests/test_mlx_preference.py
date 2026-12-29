@@ -4357,6 +4357,18 @@ def test_grpo_scores_old_logps_apart_under_either_env_name(monkeypatch):
         monkeypatch.delenv("UNSLOTH_GRPO_SCORE_OLD_LOGPS", raising=False), monkeypatch.delenv("UNSLOTH_GRPO_OLD_LOGPS_FROM_POLICY", raising=False)  # noqa: E501
         assert not grpo_scores_old_apart() and not monkeypatch.setenv(name, value) and grpo_scores_old_apart()
 
+def test_grpo_kl_is_a_mean_over_completion_tokens():
+    import mlx.core as mx
+    from unsloth_zoo.mlx.grpo import grpo_objective, grpo_stats
+    from unsloth_zoo.mlx.trainer import MLXGRPOConfig
+
+    objective = grpo_objective(MLXGRPOConfig(loss_type="grpo", beta=0.1))
+    kl, mask = mx.array([[4.0, 9.0, 9.0], [1.0, 1.0, 1.0], [9.0, 9.0, 9.0]]), mx.array([[1.0, 0, 0], [1, 1, 1], [0, 0, 0]])
+    stats = lambda kl, mask: grpo_stats(objective, kl, mx.ones(mask.shape), mx.ones((3,)), mask)[0].item()  # noqa: E731
+    assert stats(kl, mask) == 7 / 4
+    assert stats(kl, mx.zeros(mask.shape)) == stats(mx.zeros((3, 1)), mask) == 0
+
+
 def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
     import numpy as np
     import mlx.core as mx
