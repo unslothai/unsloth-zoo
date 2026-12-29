@@ -5213,7 +5213,7 @@ def repack_target(model):
         inference._release_kept_moe_plans(model)   # their references would fail every projection's ownership check
         _, verifier, languages, covered = inference._lane_coverage(model, None)
         simd = not nax.nax_available()
-        # Records match decode up to 4 rows; batch-invariant forwards read stock fields for singleton gathers, routers, hyper-connections.
+        # Records match decode only up to 4 rows; batch-invariant forwards need stock fields.
         if simd and (inference._LANE_LOW_ROWS > 4 or any(callable(getattr(lm, "_batch_invariant_decode", None)) for lm in languages)):
             return
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)

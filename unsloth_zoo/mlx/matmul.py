@@ -2179,7 +2179,7 @@ class _LaneRecord(NamedTuple):
 
     @property
     def stride(self):
-        # The second span of a lane must start on a vector boundary in registers.
+        # A lane's second span must start on a register vector boundary.
         return 1 << (self.bits * self.span // 8 - 1).bit_length()
 
     def access(self, *, pack=False, lane=False):
@@ -2337,7 +2337,7 @@ def simd_record_products(x, weights, bits, operands=None, residual=None, group_s
     dtype = _record_dtype(weights[0])
     if len(weights) > 1 and any(_record_dtype(w) != dtype for w in weights[1:]):
         raise ValueError("joined records must have the same coefficient dtype")
-    # At the verifier's exact widths even a fork must reproduce one-token decode.
+    # Verifier-exact widths must match one-token decode, forks included.
     vector = m <= (4 if getattr(_VERIFY_STATE, "lane_low", False) else 2) and _lane_exact_width(m)
     if dtype != x.dtype or (vector and operands is None and residual is None):
         rows = m if vector else 1
@@ -2661,7 +2661,7 @@ def _lane_qmm_probe_key():
         _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
     )
     digest = hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
-    # The record-only branch leaves the probed sources unchanged. Any further change invalidates the verdict.
+    # Record-only branch keeps the probed sources; any other change invalidates the verdict.
     return "lane_qmm:" + ("f6af52bcf231" if digest == "685573e19574" else digest)
 
 

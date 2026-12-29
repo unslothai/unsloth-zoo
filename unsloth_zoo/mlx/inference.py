@@ -13555,7 +13555,7 @@ def _dense_prefill_qmm(module, x, bindings):
     verdicts = _packing_cache(_DENSE_QMM_VERIFIED)
     verified = verdicts.get(key)
     simd = tile is not None and repack.simd_record(module)
-    if (tile is None or simd) and (verified is False or family in verdicts):   # one differing row count retires the projection shape
+    if (tile is None or simd) and (verified is False or family in verdicts):   # one differing row count retires the family
         return (_tiled_prefill_qmm(module, x, w, scales, biases, M, N, K, bindings)
                 if module.__dict__.get("_unsloth_tiled_qmm") else None)
     if simd:
