@@ -22,6 +22,7 @@ import operator
 import textwrap
 import numpy as np
 import os
+import pickle
 import random
 import re
 import sys
@@ -7375,10 +7376,10 @@ _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
 
 
 @contextlib.contextmanager
-def _vlm_sizes_only(processor, response_mask_fn=None):
+def _vlm_sizes_only(library_code):
     """For batches read only for shapes and token ids: library processors take both from a picture's size,
     so the slow resize filter is skipped. A custom processor may look at the pixels and gets the real ones."""
-    token = _VLM_SIZES_ONLY.set(_vlm_pipeline_is_library_code(processor, response_mask_fn))
+    token = _VLM_SIZES_ONLY.set(library_code)
     try:
         yield
     finally:
@@ -10468,11 +10469,12 @@ def _filter_trainable_vlm_indices(
     removed = 0
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
     media_pins = []
+    library_code = _vlm_pipeline_is_library_code(processor, response_mask_fn, image_size)
     for idx in indices:
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
         )
-        with _vlm_sizes_only(processor, response_mask_fn):
+        with _vlm_sizes_only(library_code):
             batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
                 [item],
                 processor,
@@ -11180,7 +11182,7 @@ def _preprocessing_rng_states():
     torch_module = sys.modules.get("torch")
     for read in (
         random.getstate,
-        lambda: tuple(x.tobytes() if isinstance(x, np.ndarray) else x for x in np.random.get_state()),
+        lambda: pickle.dumps(np.random.get_state(legacy=False)),
         lambda: None if torch_module is None else torch_module.random.get_rng_state().numpy().tobytes(),
         lambda: _mlx_rng_key() or object(),
     ):
@@ -11192,27 +11194,46 @@ def _preprocessing_rng_states():
 
 
 _VLM_LIBRARY_PACKAGES = frozenset({"transformers", "mlx_vlm", "unsloth", "unsloth_zoo"})
+_VLM_DECORATOR_PACKAGES = _VLM_LIBRARY_PACKAGES | {"torch", "functools", "contextlib", "dataclasses"}
 
 
-def _vlm_pipeline_is_library_code(processor, response_mask_fn=None):
-    """False for a custom processor, part or patched method: it may own a random generator we cannot see."""
-    def known(module):
-        return str(module).partition(".")[0] in _VLM_LIBRARY_PACKAGES
+def _vlm_pipeline_is_library_code(processor, *hooks):
+    """False if a subclass, a patched class or instance, or a hook brings in user code: it may own a random
+    generator or look at the pixels."""
+    def root(module):
+        return str(module).partition(".")[0]
 
-    parts = [processor] + [
+    pending = [processor, *hooks] + [
         getattr(processor, name, None)
         for name in ("tokenizer", "image_processor", "video_processor", "feature_extractor")
     ]
-    for part in parts:
-        if part is None:
+    seen = {}
+    while pending:
+        value = pending.pop()
+        if value is None or isinstance(value, (type, int, str, tuple, list)) or id(value) in seen:
             continue
-        if not known(type(part).__module__):
-            return False
-        for value in getattr(part, "__dict__", {}).values():
-            value = value.func if isinstance(value, partial) else value
-            if isinstance(value, (types.FunctionType, types.MethodType)) and not known(value.__module__):
+        seen[id(value)] = value
+        if isinstance(value, partial):
+            pending += [value.func, *filter(callable, (*value.args, *value.keywords.values()))]
+        elif isinstance(value, types.MethodType):
+            pending += [value.__func__, value.__self__]
+        elif isinstance(value, (types.FunctionType, functools._lru_cache_wrapper)):
+            # functools.wraps copies __module__, so ask where the function was really defined.
+            if isinstance(value, types.FunctionType) and (
+                root(value.__globals__.get("__name__")) not in _VLM_DECORATOR_PACKAGES
+            ):
                 return False
-    return response_mask_fn is None or known(getattr(response_mask_fn, "__module__", None))
+            pending.append(getattr(value, "__wrapped__", None))
+        elif root(type(value).__module__) not in _VLM_LIBRARY_PACKAGES:
+            return False
+        else:
+            pending += filter(callable, getattr(value, "__dict__", {}).values())
+            for klass in type(value).__mro__[:-1]:
+                for member in vars(klass).values():
+                    member = member.fget if isinstance(member, property) else getattr(member, "__func__", member)
+                    if callable(member):
+                        pending.append(member)
+    return True
 
 
 @contextlib.contextmanager
@@ -11747,13 +11768,16 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                     return seen_bad, seen_good
         return seen_bad, seen_good
 
+    def _is_library_code(self):
+        return _vlm_pipeline_is_library_code(self._processor, self._response_mask_fn, self._image_size)
+
     def advance_preprocessing(self, visits):
         """Replays the processor over the first visits so a resumed run's RNG draws match the killed run."""
         visits = min(operator.index(visits), len(self._schedule))
         if visits <= 0:
             return
         # The survey built these batches: if no generator moved, building them again changes nothing.
-        if self._survey_drew_nothing and _vlm_pipeline_is_library_code(self._processor, self._response_mask_fn):
+        if self._survey_drew_nothing and self._is_library_code():
             return
         self._mru = None
         for visit in range(visits):
@@ -11772,7 +11796,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         forbidden_sets = []
         audio_flags = []
         real_tokens = []
-        with _preserved_preprocessing_rng(), _vlm_sizes_only(self._processor, self._response_mask_fn):
+        with _preserved_preprocessing_rng(), _vlm_sizes_only(self._is_library_code()):
             rng_before = _preprocessing_rng_states()
             drew_nothing = True
             for index in range(len(self._schedule)):
