@@ -5164,6 +5164,7 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
     TurnProcessor.apply_chat_template = lambda self, messages, **kwargs: "".join(m["content"] + "~" for m in messages) + "^" * kwargs["add_generation_prompt"]  # noqa: E501
     assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
+    assert plan([{"prompt": "a"}, *chat], processor=TurnProcessor(), model_config={}) == (2, 43)
     TurnProcessor.apply_chat_template = None
     assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 41)
     for opens, stops in ((lambda self, last, asked: 1 + asked, (2,)),  # noqa: E501

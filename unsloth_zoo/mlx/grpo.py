@@ -1801,7 +1801,7 @@ class GRPOBatchPlan:
         self, dataset, tokenizer, prompt_ids, max_tokens, schedule, *, cycle_length,
         num_generations, batch_size, steps_per_generation, num_iterations,
         sampling, score_temperature, scale_rewards, mask_truncated_completions,
-        with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
+        with_old_logps, with_reference, max_seq_length, seed, has_chat, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
         prefix_grouping=False,
@@ -1880,8 +1880,7 @@ class GRPOBatchPlan:
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
         self._end_of_turn = None
-        if (os.environ.get("UNSLOTH_RL_END_OF_TURN_STOP", "1") != "0" and len(dataset)
-                and _is_conversational_prompt(dataset[0]["prompt"])):
+        if has_chat and os.environ.get("UNSLOTH_RL_END_OF_TURN_STOP", "1") != "0":
             self._end_of_turn = chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         self.pad_id = self.eos_id if pad_id is None else int(pad_id)
@@ -2844,7 +2843,7 @@ def _encode_grpo_prompts(
         vision = processor is not None and any(_grpo_has_media(row) for row in rows if isinstance(row, Mapping))
     prompt_ids, max_tokens, signatures = [], [], []
     long_prompts = capped = 0
-    holds_images = False
+    has_chat = holds_images = False
     for index in range(len(dataset)):
         row = dataset[index]
         if not isinstance(row, Mapping) or "prompt" not in row:
@@ -2854,6 +2853,7 @@ def _encode_grpo_prompts(
         # TRL tokenizes prompts with add_special_tokens=False: a chat template supplies its own BOS.
         ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision, chat_template_kwargs)
         signatures.append(None if inputs is None else _media_signature(inputs, len(ids)))
+        has_chat = has_chat or _is_conversational_prompt(row["prompt"])
         holds_images = holds_images or bool(images)
         if not ids or len(ids) >= max_seq_length:
             raise ValueError(
@@ -2884,7 +2884,7 @@ def _encode_grpo_prompts(
             "their completions are capped to the room left.",
             stacklevel=3,
         )
-    return prompt_ids, max_tokens, vision, signatures
+    return prompt_ids, max_tokens, vision, signatures, has_chat
 
 
 def create_grpo_batch_plan(
@@ -2902,7 +2902,7 @@ def create_grpo_batch_plan(
     """batch_size counts completions, not prompts."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
-    prompt_ids, max_tokens, vision, signatures = _encode_grpo_prompts(
+    prompt_ids, max_tokens, vision, signatures, has_chat = _encode_grpo_prompts(
         dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
         chat_template_kwargs=chat_template_kwargs,
     )
@@ -2949,7 +2949,7 @@ def create_grpo_batch_plan(
         mask_truncated_completions=mask_truncated_completions,
         with_old_logps=with_old_logps, with_reference=with_reference,
         max_seq_length=max_seq_length, seed=_normalize_seed(seed),
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat,
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, forward_zero_advantage=forward_zero_advantage,
         sample_weighting=sample_weighting, media_signatures=signatures,
@@ -2973,7 +2973,7 @@ def create_grpo_eval_plan(
     """Uses its own seed stream and does not advance num_input_tokens_seen."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
-    prompt_ids, max_tokens, vision, _ = _encode_grpo_prompts(
+    prompt_ids, max_tokens, vision, _, has_chat = _encode_grpo_prompts(
         dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
         chat_template_kwargs=chat_template_kwargs,
     )
@@ -2991,7 +2991,7 @@ def create_grpo_eval_plan(
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
         with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat,
         sampler_logps=bool(sampler_logprobs) and not rollout_old, sampler_head=sampler_head,
         untruncated_logps=untruncated_logprobs,
         truncated_support=truncated_support, vllm_placeholders=vllm_placeholders, token_advantages=token_advantages,
