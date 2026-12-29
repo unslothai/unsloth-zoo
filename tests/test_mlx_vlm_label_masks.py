@@ -751,7 +751,7 @@ def test_vlm_rows_read_a_single_image_column(tmp_path, kind, as_messages):
 def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
-    def widths(images):  # MLX passes some processors a flat list
+    def widths(images):
         rows = [row if isinstance(row, (list, tuple)) else [row] for row in images or () if row is not None]
         return [np.asarray(image).shape[1] for row in rows for image in row]
 
