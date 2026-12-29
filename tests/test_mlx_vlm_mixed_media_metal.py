@@ -157,13 +157,12 @@ def test_qwen3_vl_losses_read_deepstack_in_eval_too():
         want = model(ids, pixels, position_ids=positions, image_grid_thw=grid).logits
         got = model.language_model.lm_head(_vlm_hidden_states(model, batch))
         assert mx.allclose(got, want, atol=1e-5).item(), training
-    # The compiled forward gets them packed instead, never twice.
     features = model.get_input_embeddings(ids, pixels, image_grid_thw=grid)
     assert features.deepstack_visual_embeds and features.to_dict()["deepstack_visual_embeds"] is None
 
 
 def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
-    # Logits, not embeddings: Qwen3-VL also adds each stream's deepstack rows at the decoder's visual positions.
+    # Logits, not embeddings: Qwen3-VL adds deepstack rows inside the decoder.
     model = _qwen3_vl()
     image, video = _pixels(IMAGE_GRID, 16), _pixels(VIDEO_GRID, 16)
     image_row, video_row = _row((IMAGE, 4)), _row((VIDEO, 8))
