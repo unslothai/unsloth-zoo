@@ -4974,8 +4974,12 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     judge, tokenizer = Judge().train(), JudgeTokenizer()
     funcs = grpo_reward_funcs([lambda completions, **_: [1.0] * len(completions), judge], [None, tokenizer])
     assert reward_function_name(funcs[1]) == "judge" and judge.config.get_text_config().pad_token_id == tokenizer.pad_token_id == ord("~") and not judge.training and placed == []  # noqa: E501
-    by_id = grpo_reward_funcs("org/judge", model_init_kwargs={"revision": "policy-ref", "dtype": "bfloat16"}, trust_remote_code=True)[0]  # noqa: E501
-    assert loaded == [("org/judge", {"num_labels": 1, "dtype": "bfloat16", "trust_remote_code": True}), ("org/judge", {"trust_remote_code": True})] and by_id.model.config.pad_token_id == ord("~") and placed == [(by_id.model, torch.device("cpu"))]  # noqa: E501
+    shared = dict(token=False, local_files_only=True, trust_remote_code=False, subfolder="judge")
+    options = dict(shared, revision="policy-ref", dtype="bfloat16", num_labels=1)
+    by_id = grpo_reward_funcs("org/judge", model_init_kwargs=options, trust_remote_code=True)[0]
+    assert loaded == [("org/judge", dict(shared, num_labels=1, dtype="bfloat16")), ("org/judge", shared)]
+    assert options["revision"] == "policy-ref"
+    assert by_id.model.config.pad_token_id == ord("~") and placed == [(by_id.model, torch.device("cpu"))]
 
     by_id.model.hf_device_map = {}
     assert _RewardModel(by_id.model, tokenizer, place=True).model is by_id.model and len(placed) == 1

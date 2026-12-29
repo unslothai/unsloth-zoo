@@ -758,12 +758,16 @@ def _is_async_callable(func):
     return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(getattr(func, "__call__", None))
 
 
-def _accepts(func, name):
+def _reward_callbacks(func, callbacks):
+    if not callbacks:
+        return {}
     try:
-        parameters = inspect.signature(func).parameters.values()
+        parameters = inspect.signature(func).parameters
     except (TypeError, ValueError):
-        return True
-    return any(p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+        return callbacks
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return callbacks
+    return {key: value for key, value in callbacks.items() if key in parameters}
 
 
 def calculate_rewards(
@@ -778,9 +782,7 @@ def calculate_rewards(
     logging = {name: value for name, value in (("log_extra", log_extra), ("log_metric", log_metric)) if value}
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
     call = dict(prompts=prompts, completions=completions, completion_ids=completion_ids, **kwargs)
-    calls = [
-        {**call, **{name: value for name, value in logging.items() if _accepts(func, name)}} for func in reward_funcs
-    ]
+    calls = [{**call, **_reward_callbacks(func, logging)} for func in reward_funcs]
 
     def store(index, output):
         output = list(output)
@@ -3294,14 +3296,17 @@ def _torch_accelerator():
 
 
 class _RewardModel:
-    def __init__(self, model, tokenizer, trust_remote_code=False, place=False):
+    def __init__(self, model, tokenizer, trust_remote_code=False, place=False, model_init_kwargs=None):
         model.eval()
         device = _torch_accelerator() if place else None
         if device is not None and getattr(model, "hf_device_map", None) is None:  # Accelerate places a dispatched one
             model.to(device)
         if tokenizer is None:
             from transformers import AutoTokenizer
-            tokenizer = AutoTokenizer.from_pretrained(model.config._name_or_path, trust_remote_code=trust_remote_code)
+            keys = ("token", "cache_dir", "local_files_only", "force_download", "subfolder", "trust_remote_code")
+            options = {k: v for k, v in (model_init_kwargs or {}).items() if k in keys}
+            options.setdefault("trust_remote_code", trust_remote_code)
+            tokenizer = AutoTokenizer.from_pretrained(model.config._name_or_path, **options)
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = tokenizer.pad_token_id
@@ -3337,9 +3342,10 @@ def _load_reward_model(name, model_init_kwargs=None, trust_remote_code=False):
     # The policy's revision names a commit of its own repo, not the reward model's, so TRL drops it.
     kwargs = {key: value for key, value in (model_init_kwargs or {}).items() if key != "revision"}
     kwargs.setdefault("trust_remote_code", trust_remote_code)
+    kwargs["num_labels"] = 1
     try:
         from transformers import AutoModelForSequenceClassification
-        return AutoModelForSequenceClassification.from_pretrained(name, num_labels=1, **kwargs)
+        return AutoModelForSequenceClassification.from_pretrained(name, **kwargs)
     except ImportError as error:
         raise ImportError(
             f"Unsloth MLX GRPO: reward function {name!r} names a Hugging Face "
@@ -3368,7 +3374,8 @@ def grpo_reward_funcs(reward_funcs, reward_processing_classes=None, *, model_ini
         if by_id:
             func = _load_reward_model(func, model_init_kwargs, trust_remote_code)
         if _is_torch_module(func):
-            funcs[index] = _RewardModel(func, tokenizers[index], trust_remote_code, place=by_id)
+            funcs[index] = _RewardModel(func, tokenizers[index], trust_remote_code, place=by_id,
+                                        model_init_kwargs=model_init_kwargs if by_id else None)
         elif not callable(func) or hasattr(func, "parameters"):
             raise ValueError(
                 f"Unsloth MLX GRPO: reward function {func!r} is neither a callable nor a "
@@ -3460,8 +3467,9 @@ def grpo_scores_old_apart():
 def resolve_grpo_config(config):
     """CUDA Unsloth's GRPOConfig rewrites, then TRL 0.24's ``__post_init__``."""
     for name in ("chat_template_kwargs", "model_init_kwargs"):
-        if isinstance(getattr(config, name), str) and getattr(config, name).startswith("{"):
-            setattr(config, name, json.loads(getattr(config, name)))
+        value = getattr(config, name)
+        if isinstance(value, str):
+            setattr(config, name, json.loads(value))
     if config.use_liger_loss:
         raise ValueError("Unsloth MLX GRPO: use_liger_loss selects a CUDA kernel.")
     default_loss_type = config.loss_type is None
