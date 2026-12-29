@@ -7790,6 +7790,27 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
 
 
+def test_row_sampler_expands_tree_positions_in_one_kernel(monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    seed = 2 ** 64 - 1
+    sampler = S._RowSampler(SamplingParams(temperature = 0.7, seed = seed))
+    kernel = Mock(wraps = S._ranked_position_keys_kernel())
+    monkeypatch.setattr(S, "_ranked_position_keys_kernel", lambda: kernel)
+    positions = mx.array([4, 0, -1, 1, 4, 2, 2 ** 31 - 1], mx.int32)[::2]
+    expected = mx.stack([mx.random.key(S._position_seed(seed, p)) for p in positions.tolist()])
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+    for other in (positions[None], positions.astype(mx.int64), positions[:0]):
+        assert mx.array_equal(sampler._keys(other.size, other), S._position_keys(seed, other)).item()
+    with mx.stream(mx.cpu):
+        assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+
+
 def test_sampled_top_k_orders_ties_across_partial_simd_groups():
     from unsloth_zoo.mlx.inference import _sampled_topk_kernels
 
