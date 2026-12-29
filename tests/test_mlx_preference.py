@@ -4944,7 +4944,7 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
         def __init__(self, nested=True):
             super().__init__()
             self.embed = torch.nn.Embedding(128, 2, _weight=torch.linspace(-1, 1, 256).reshape(128, 2))
-            text = types.SimpleNamespace(pad_token_id=None)  # a nested text config (Gemma 3's classifiers pool by it)
+            text = types.SimpleNamespace(pad_token_id=None)
             self.config = types.SimpleNamespace(_name_or_path="org/judge", pad_token_id=None, **({"get_text_config": lambda: text} if nested else {}))  # noqa: E501
 
         def forward(self, input_ids, attention_mask):
@@ -4968,7 +4968,7 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     loaded = []
     monkeypatch.setattr(transformers.AutoModelForSequenceClassification, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or Judge(nested=False))
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or JudgeTokenizer())
-    placed = []  # eval mode; one loaded by id goes on the accelerator (MPS on a Mac, as TRL's), one passed in stays put
+    placed = []
     monkeypatch.setattr("unsloth_zoo.mlx.grpo._torch_accelerator", lambda: torch.device("cpu"))
     monkeypatch.setattr(Judge, "to", lambda self, device: placed.append((self, device)) or self, raising=False)
     judge, tokenizer = Judge().train(), JudgeTokenizer()
@@ -4978,7 +4978,7 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     assert loaded == [("org/judge", {"num_labels": 1, "dtype": "bfloat16", "trust_remote_code": True}), ("org/judge", {"trust_remote_code": True})] and by_id.model.config.pad_token_id == ord("~") and placed == [(by_id.model, torch.device("cpu"))]  # noqa: E501
 
     by_id.model.hf_device_map = {}
-    assert _RewardModel(by_id.model, tokenizer, place=True).model is by_id.model and len(placed) == 1  # Accelerate placed it
+    assert _RewardModel(by_id.model, tokenizer, place=True).model is by_id.model and len(placed) == 1
 
     chat = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "It is "}]
     for raw, texts in (
@@ -4994,7 +4994,7 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             expected = judge(**tokenizer(texts)).logits[:, 0]
         assert np.allclose(rewards, np.stack([np.ones(2), expected.numpy()], axis=1)) and expected[0] != expected[1]
     assert set(map(repr, tokenizer.calls[:-1:2])) == {repr(dict(return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False))}
-    funcs[1].chat_template_kwargs = tokenizer.template_kwargs = {"enable_thinking": False, "tools": [len]}  # rendered with them too
+    funcs[1].chat_template_kwargs = tokenizer.template_kwargs = {"enable_thinking": False, "tools": [len]}
     funcs[1](prompts=[chat[:1]], completions=[chat[1:]])
 
 
@@ -5038,7 +5038,7 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     async def meet(completions, score, **_):
         met.append(score)
         await asyncio.sleep(0)
-        return [score * len(met)] * len(completions)  # 2 met only if awaited together
+        return [score * len(met)] * len(completions)
 
     class Meets:
         async def __call__(self, completions, score, **_):
@@ -5048,12 +5048,12 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
         return calculate_rewards([functools.partial(meet, score=3.0), lambda completions, **_: [1.0] * len(completions), functools.partial(Meets(), score=5.0)], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None)  # noqa: E501
     assert asyncio.run(notebook()).tolist() == [[6.0, 1.0, 10.0]] * 4
     cache = []
-    yields = lambda completions, **_: (cache.append(1) or 1.0 for _ in completions)  # a later function reads what it left  # noqa: E731
+    yields = lambda completions, **_: (cache.append(1) or 1.0 for _ in completions)  # noqa: E731
     assert calculate_rewards([yields, lambda completions, **_: [float(len(cache))] * 4], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None)[:, 1].tolist() == [4.0] * 4  # noqa: E501
     shared = torch.zeros(4)  # iterating it yields views, which the second function overwrites
     reuse = lambda value: lambda completions, **_: shared.fill_(value)  # noqa: E731
     assert calculate_rewards([reuse(1.0), reuse(2.0)], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None).tolist() == [[1.0, 2.0]] * 4  # noqa: E501
-    def legacy(prompts, completions, completion_ids, trainer_state, answer, level):  # written before the callbacks
+    def legacy(prompts, completions, completion_ids, trainer_state, answer, level):
         return [1.0] * len(completions)
     assert calculate_rewards([legacy], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None, log_extra=extra.__setitem__, log_metric=print).tolist() == [[1.0]] * 4  # noqa: E501
     advantages, stats = group_advantages(rewards, [1.0, 2.0], 2, "group")
@@ -5073,27 +5073,27 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     assert cut_completion([9, 5], None, eos_id=(9, 7), pad_id=0, whole=True) == ([9, 5], True)
     class TurnTokenizer(DecodingTokenizer):  # turns end in added "~" (43), the run's kwarg "|" (41), then a blank (13); "^" (11) opens one
         apply_chat_template = lambda self, messages, **kwargs: "".join(f"<{m['role']}>{m['content']}~{kwargs.get('end', '')}\n" for m in messages) + "^\n" * self.opens(messages[-1]["role"], kwargs["add_generation_prompt"])  # noqa: E501, E731
-        opens = lambda self, last, asked: asked  # whether a render opens the next turn  # noqa: E731
+        opens = lambda self, last, asked: asked  # noqa: E731
         decode = lambda self, ids, **kwargs: "".join(" " if token == 13 else "x" for token in ids)  # noqa: E731
         get_added_vocab = lambda self: {"~": 43, "|": 41, "^": 11}  # noqa: E731
-    class TurnProcessor:  # ends a turn with "~", and like some takes only structured content
+    class TurnProcessor:
         tokenizer = TurnTokenizer()
         apply_chat_template = lambda self, messages, **kwargs: "".join(part["text"] for m in messages for part in m["content"]) + "~" + "^" * kwargs.get("add_generation_prompt", True)  # noqa: E501, E731
     plan = lambda dataset, **options: create_grpo_batch_plan(dataset, TurnTokenizer(), **options, num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=1, chat_template_kwargs={"end": "|"}).stop_ids_for(None)  # noqa: E501, E731
     chat = [{"prompt": [{"role": "user", "content": "a"}]}] * 2
     with pytest.warns(UserWarning, match="end-of-turn token 'x' .id 41."):
-        assert (plan(chat), plan([{"prompt": "a"}] * 2)) == ((2, 41), (2,))  # only conversational datasets add the end-of-turn stop  # noqa: E501
+        assert (plan(chat), plan([{"prompt": "a"}] * 2)) == ((2, 41), (2,))  # noqa: E501
     assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
-    TurnProcessor.apply_chat_template = lambda self, messages, **kwargs: "".join(m["content"] + "~" for m in messages) + "^" * kwargs["add_generation_prompt"]  # only strings  # noqa: E501
+    TurnProcessor.apply_chat_template = lambda self, messages, **kwargs: "".join(m["content"] + "~" for m in messages) + "^" * kwargs["add_generation_prompt"]  # noqa: E501
     assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
-    TurnProcessor.apply_chat_template = None  # Moondream 3's: prompts render with the tokenizer
+    TurnProcessor.apply_chat_template = None
     assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 41)
-    for opens, stops in ((lambda self, last, asked: 1 + asked, (2,)),  # Llama 3: the last token opens a turn, so stopping there would cut the reply at its start  # noqa: E501
+    for opens, stops in ((lambda self, last, asked: 1 + asked, (2,)),  # noqa: E501
                          (lambda self, last, asked: last == "user", (2, 41)), (lambda self, last, asked: asked and last == "user", (2, 41))):
         TurnTokenizer.opens = opens
         assert plan(chat) == stops
     TurnTokenizer.get_added_vocab = lambda self: {"~": 43, "^": 11}
-    assert plan(chat) == (2,)  # "|" is ordinary text now
+    assert plan(chat) == (2,)
     TurnTokenizer.get_added_vocab = lambda self: {"|": 41}
     monkeypatch.setenv("UNSLOTH_RL_END_OF_TURN_STOP", "0")
     assert plan(chat) == (2,)
@@ -5342,11 +5342,11 @@ def test_grpo_chat_template_kwargs_reach_prompts_and_reward_models(tmp_path, mon
 
     tokenizer = CapturingTokenizer()
     reward_model, own = _RewardModel.__new__(_RewardModel), type("Own", (), {"chat_template_kwargs": {"x": 1}, "__call__": len})()  # noqa: E501
-    args = _grpo_config(tmp_path, chat_template_kwargs='{"enable_thinking": false}', model_init_kwargs='{"dtype": "x"}', trust_remote_code=True)  # a CLI's JSON strings  # noqa: E501
+    args = _grpo_config(tmp_path, chat_template_kwargs='{"enable_thinking": false}', model_init_kwargs='{"dtype": "x"}', trust_remote_code=True)  # noqa: E501
     wrap, wrapped = mlx_trainer.grpo_reward_funcs, []
     monkeypatch.setattr(mlx_trainer, "grpo_reward_funcs", lambda *a, **kw: wrapped.append(kw) or wrap(*a, **kw))
     trainer = mlx_trainer.MLXGRPOTrainer(_tiny_model(), tokenizer, [{"prompt": [{"role": "user", "content": "q"}]}] * 4, args=args, reward_funcs=[own, reward_model])  # noqa: E501
-    assert own.chat_template_kwargs == {"x": 1}  # a user's callable keeps its own attribute
+    assert own.chat_template_kwargs == {"x": 1}
     assert wrapped == [{"model_init_kwargs": {"dtype": "x"}, "trust_remote_code": True}]
     tokenizer.calls.clear()
     create_grpo_eval_plan(trainer.train_dataset, tokenizer, num_generations=1, batch_size=1, sampling=GRPOSampling(max_tokens=2), max_seq_length=64, chat_template_kwargs=args.chat_template_kwargs)  # noqa: E501
@@ -5356,7 +5356,7 @@ def test_grpo_chat_template_kwargs_reach_prompts_and_reward_models(tmp_path, mon
     processor, trainer._is_vlm, trainer._resolve_vlm_processor = CapturingTokenizer(), True, lambda: processor
     processor.tokenizer, processor.additional_eos_token_ids = tokenizer, [5]
     model = types.SimpleNamespace(_config={"text_config": {"eos_token_id": [4, None]}}, config=types.SimpleNamespace(text_config=types.SimpleNamespace(eos_token_id=9)))  # noqa: E501
-    assert trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None).stop_ids_for(model) == (2, 4, 5)  # not 9, a class default  # noqa: E501
+    assert trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None).stop_ids_for(model) == (2, 4, 5)  # noqa: E501
 
 
 def test_grpo_evaluates_with_num_generations_eval(tmp_path, monkeypatch):
@@ -5364,11 +5364,11 @@ def test_grpo_evaluates_with_num_generations_eval(tmp_path, monkeypatch):
     from unsloth_zoo.mlx import trainer as mlx_trainer
     from unsloth_zoo.mlx.grpo import group_advantages, scalerl_sample_weights
 
-    rewards = np.array([[1.0], [3.0]], np.float32)  # one completion per prompt: no spread, so TRL's advantages are 0
+    rewards = np.array([[1.0], [3.0]], np.float32)
     advantages, stats = group_advantages(rewards, [1.0], 1, "group")
     assert not advantages.any() and stats["frac_reward_zero_std"] == 1.0
     assert group_advantages(rewards[:1], [1.0], 1, "batch")[0].tolist() == [0.0]
-    weights, excluded = scalerl_sample_weights(rewards[:, 0], 1, np.array([4, 4]), True, False)  # zero variance to ScaleRL too
+    weights, excluded = scalerl_sample_weights(rewards[:, 0], 1, np.array([4, 4]), True, False)
     assert (weights.tolist(), excluded) == ([0.0, 0.0], 1.0)
     plans, create = [], mlx_trainer.create_grpo_eval_plan
     monkeypatch.setattr(mlx_trainer, "create_grpo_eval_plan", lambda *a, **kw: plans.append(create(*a, **kw)) or plans[-1])
@@ -5470,7 +5470,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     assert metrics["completions/clipped_ratio"] == 0.5 and metrics["completions/mean_terminated_length"] == 2.0
     assert metrics["completions/mean_length"] == 2.5 and metrics["rewards/stopped/std"] == pytest.approx(3 ** -0.5)
     assert metrics["rewards/stopped/mean"] == 0.5 and metrics["num_tokens"] == 16 and plan.pop_metrics() == {}
-    assert metrics["stopped/length"] == 2.5  # a reward function's log_metric, averaged over the generation
+    assert metrics["stopped/length"] == 2.5
     plan.materialize(4)
     assert len(calls) == 2 and calls[1][0][0].prompt_token_ids == (14, 14, 14)
     assert [r.max_tokens for r in calls[1][0]] == [3, 3, 2, 2]
@@ -5688,7 +5688,7 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
                  {"prompt": user("ok"), "image": [image(6), image(8)]}])
     processor, encode = _grpo_vision_processor(), Tokenizer().encode
     template = processor.apply_chat_template
-    processor.apply_chat_template = lambda messages, *, thinking, **kwargs: template(messages, **kwargs)  # every render has it
+    processor.apply_chat_template = lambda messages, *, thinking, **kwargs: template(messages, **kwargs)
     build = lambda rows, **options: create_grpo_batch_plan(
         rows, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1,
         sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=9, processor=processor, model_config={},

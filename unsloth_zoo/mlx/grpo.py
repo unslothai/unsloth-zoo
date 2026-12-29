@@ -695,8 +695,7 @@ def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, wh
 
 
 def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None):
-    """The added token a chat template ends an assistant turn with, else None (CUDA Unsloth's and TRL 1.20's rule)."""
-    renders = callable(getattr(processor, "apply_chat_template", None))  # Moondream 3's processor does not
+    renders = callable(getattr(processor, "apply_chat_template", None))
     plain = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
     parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in plain]
     render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(  # noqa: E731
@@ -710,7 +709,7 @@ def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None
         try:
             text = render(messages, False)
             token = last_token(text[text.rindex("dummy reply") + len("dummy reply"):])
-            # Llama 3's and ERNIE 4.5 Thinking's templates open the next turn after every reply; what opens one ends none.
+            # Llama 3 and ERNIE 4.5 Thinking open a turn after every reply; a token that opens one ends none.
             opener = last_token(render(messages[:1], True))
             return token if token != opener and token in set(tokenizer.get_added_vocab().values()) else None
         except Exception:
@@ -760,7 +759,6 @@ def _is_async_callable(func):
 
 
 def _accepts(func, name):
-    """Whether func takes keyword name, so reward functions written before TRL 1.19's callbacks keep working."""
     try:
         parameters = inspect.signature(func).parameters.values()
     except (TypeError, ValueError):
@@ -772,7 +770,6 @@ def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
     log_extra=None, log_metric=None,
 ):
-    """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None, called as TRL 1.19 does."""
     columns = [
         key for key in rows[0] if key not in ("prompt", "completion", "completion_ids")
     ]
@@ -830,7 +827,7 @@ def scored_mean(values):
 
 def group_statistics(groups):
     """Constant rows take their exact value, not a mean with rounding residue: residue over 1e-4 would become a real advantage."""
-    if groups.shape[1] == 1:  # num_generations_eval=1: TRL takes std 0
+    if groups.shape[1] == 1:
         return groups[:, 0], np.zeros(len(groups), np.float32)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
@@ -1327,7 +1324,6 @@ def _trl_multimodal_messages(messages, num_images):
 
 
 def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_template_kwargs=None):
-    """TRL's prompt text: template-named string columns, then chat_template_kwargs, reach the chat template."""
     prompt = row["prompt"]
     if not _is_conversational_prompt(prompt):
         if not isinstance(prompt, str):
@@ -1883,10 +1879,10 @@ class GRPOBatchPlan:
         ids = {token for token, in generate_module._eos_stop_tokens(self._tokenizer)}
         for config in (getattr(model, "config", None), getattr(model, "_config", None)):
             ids.update(_eos_ids(_config_get(config, "eos_token_id")))
-        # Only the checkpoint's own config: a model class's text config can hold a default EOS id it never declared.
+        # Only the checkpoint's own config: a class's text config can hold a default EOS it never declared.
         text = _config_get(getattr(model, "_config", None), "text_config")
         ids.update(_eos_ids(_config_get(text, "eos_token_id")))
-        ids.update(_eos_ids(getattr(self._processor, "additional_eos_token_ids", None)))  # LFM3-Omni, Kimi-VL
+        ids.update(_eos_ids(getattr(self._processor, "additional_eos_token_ids", None)))
         if self._end_of_turn not in ids | {None}:
             ids.add(self._end_of_turn)
             warnings.warn(
@@ -3298,9 +3294,6 @@ def _torch_accelerator():
 
 
 class _RewardModel:
-    """A sequence-classification reward model scored as TRL scores one: logit 0, in eval mode; one loaded by id goes on
-    MPS where there is one, one passed in stays where it was put."""
-
     def __init__(self, model, tokenizer, trust_remote_code=False, place=False):
         model.eval()
         device = _torch_accelerator() if place else None
@@ -3312,7 +3305,7 @@ class _RewardModel:
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = tokenizer.pad_token_id
-        if hasattr(model.config, "get_text_config"):  # Gemma 3's classifiers pool by the nested text config's
+        if hasattr(model.config, "get_text_config"):  # Gemma 3's classifiers pool by the nested text config's pad_token_id
             model.config.get_text_config().pad_token_id = tokenizer.pad_token_id
         self.model, self.tokenizer = model, tokenizer
         self.chat_template_kwargs = {}
