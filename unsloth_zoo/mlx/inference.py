@@ -16711,7 +16711,7 @@ def _vector_launch(gqa, rows, keys, dim):
 
 def _vector_rows_limit():
     """MLX's vector SDPA limit: 8 before GPU generation 15 from mlx 0.33.0 (ml-explore/mlx#4973), else 32."""
-    return 8 if tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33) and _gpu_generation() < 15 else 32
+    return 8 if attention._mlx_version(mx.__version__) >= (0, 33) and _gpu_generation() < 15 else 32
 
 
 def _causal_chunk_rows(gqa):
@@ -16719,13 +16719,15 @@ def _causal_chunk_rows(gqa):
 
 
 @functools.lru_cache(maxsize = 64)
-def _causal_chunks(gqa, dim, prefix, length, size, forced):
+def _causal_chunks(gqa, dim, prefix, length, size, forced, split_at = math.inf):
     """(start, rows) chunks of at most `size` rows launching their rows' one-row kernel; `forced` only keys the cache."""
     chunks, start = [], 0
     while start < length:
         rows = min(size, length - start)
         launch = lambda rows, keys: _vector_launch(gqa, rows, prefix + start + keys, dim)
-        while rows > 1 and any(launch(1, row + 1) != launch(rows, rows) for row in range(rows)):
+        # MLX #5241 splits unmasked calls at 16 stacked rows, using each chunk's own key count.
+        while rows > 1 and ((rows * gqa >= 16 and prefix + start + rows >= split_at)
+                            or any(launch(1, row + 1) != launch(rows, rows) for row in range(rows))):
             rows -= 1
         chunks.append((start, rows))
         start += rows
@@ -16778,7 +16780,8 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     length, gqa, dim = queries.shape[2], queries.shape[1] // keys.shape[1], queries.shape[-1]
     prefix, forced = keys.shape[2] - length, attention.mlx_setting("MLX_SDPA_BLOCKS", 0)
     # Each chunk's keys end at its last row, where MLX's lower-right causal mask aligns.
-    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa), forced)
+    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa), forced,
+                            attention._early_split_keys(keys.shape[0], keys.shape[1]))
     chunked = lambda: mx.concatenate([mx.fast.scaled_dot_product_attention(
         queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
         scale = scale, mask = "causal") for start, rows in chunks], axis = 2)
@@ -28186,6 +28189,15 @@ _BANDED_HOOK_NAMES = ("__call__", "_prepare_heads", "_attention")
 _L2_CLIP_OPS = (mx.sqrt, mx.sum, mx.square, mx.minimum)
 
 
+def _kernel_export_signature(arguments):
+    _, source, _, *abi = arguments
+    # MLX added a trailing list of struct payloads. Neither kernel takes any.
+    if abi[-1:] == [[]]:
+        abi.pop()
+    source = re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source)
+    return hashlib.sha256(source.encode()).hexdigest(), abi
+
+
 @functools.lru_cache(maxsize = 2)
 def _known_banded_kernel(kernel):
     # Inspect the bound native kernel's source and ABI. This trace never executes a GPU probe.
@@ -28205,9 +28217,7 @@ def _known_banded_kernel(kernel):
         kernel_node, = primitives
         if kernel_node["name"] != "CustomKernel":
             return False
-        _, source, _, *abi = kernel_node["arguments"]
-        # mlx 0.33.0 spells template parameters into MLX's generated kernel name.
-        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
+        source_hash, abi = _kernel_export_signature(kernel_node["arguments"])
     except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
         return False
     return (source_hash == "b2ebf395af40bd33230bbbc263d96a8035c44b4ba47ecf5154978a61a620b580"
@@ -28411,8 +28421,7 @@ def _known_head_kernel_export(kernel):
             mx.zeros((2, 128), mx.bfloat16), mx.zeros((2, 16), mx.bfloat16),
         )
         kernel_node, = [node for node in primitives if node["name"] == "CustomKernel"]
-        _, source, _, *abi = kernel_node["arguments"]
-        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
+        source_hash, abi = _kernel_export_signature(kernel_node["arguments"])
     except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
         return False
     return (source_hash == "c20c508ec3799ab506bd0fd4929d590c63f74a9cbefc98c3ae472b69ba1b7554"
