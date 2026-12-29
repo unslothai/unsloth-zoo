@@ -3693,7 +3693,6 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
 
 
 @pytest.mark.parametrize("kind,row,message", [
-    ("orpo", vision_row(), "ORPOTrainer has no vision path"),
     ("cpo", vision_row(), "CPO: .* CPOTrainer has no vision path"),
     ("dpo", vision_row(chosen=[{"role": "assistant", "content": [
         {"type": "image"}, {"type": "text", "text": "yes"}]}]), "belong to the prompt"),
@@ -5923,6 +5922,19 @@ def test_text_models_do_not_drop_media_parts():
     for row in (vision_row(chosen="yes", rejected="no"), vision_row(prompt=vision_row()["chosen"], rejected=audio_row(3)["prompt"])):
         with pytest.raises(ValueError, match="processor"):
             preference.prepare_preference_row(Tokenizer(), row)
+
+
+def test_orpo_media_preserves_prompt_and_truncation():
+    from unsloth_zoo.mlx.preference import tokenize_vision_preference_row
+    def encode(**kwargs):
+        return tokenize_vision_preference_row(VisionProcessor(), vision_row(), media_token_ids=(60, 61),
+                                              length_policy=policy("orpo", max_prompt_length=10, **kwargs))
+    assert len(encode().chosen_prompt_ids) > 10
+    first = encode(max_length=13, truncation_mode="keep_start")
+    assert first.chosen_prompt_ids == first.rejected_prompt_ids == encode().chosen_prompt_ids[:10]
+    assert len(first.chosen_ids) == 3
+    with pytest.raises(ValueError, match="cuts into"):
+        encode(max_length=13, truncation_mode="keep_end")
 
 
 def test_preference_audio_rows(monkeypatch):

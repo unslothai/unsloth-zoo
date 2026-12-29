@@ -894,7 +894,7 @@ def tokenize_vision_preference_row(
             encoded.rejected_prompt_ids, encoded.rejected_ids,
             prompt_text=prompt_text,
         )
-    if length_policy.kind != "dpo":
+    if length_policy.kind == "cpo":
         name = length_policy.kind.upper()
         raise ValueError(
             f"Unsloth MLX {name}: rows with images or videos are not supported. TRL's "
@@ -908,20 +908,37 @@ def tokenize_vision_preference_row(
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
+        if length_policy.kind == "orpo":
+            media = (ids < 0) | np.isin(ids, list(media_token_ids))
+            for key in _VLM_TOKEN_SPAN_KEYS:
+                for start, end in inputs.get(key, [[]])[0]:
+                    media[0, int(start):int(end)] = True
+            arrays["_unsloth_media_mask"] = media
         return (
             [int(token) for token in ids[0]],
             {name: [int(value) for value in values[0]] for name, values in arrays.items()},
         )
 
-    prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
-        tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
-    )
-    truncated = _truncate_preference_row(
-        list(prompt_ids), chosen, list(prompt_ids), rejected, length_policy,
+    if length_policy.kind == "orpo":
+        prompt_ids, arrays = encode_prompt(prompt_text)
+        def branch(text):
+            ids, _ = encode_prompt(text)
+            if append_eos and tokenizer.eos_token_id is not None and ids[-1:] != [tokenizer.eos_token_id]:
+                ids.append(tokenizer.eos_token_id)
+            boundary = _mlx_prompt_completion_boundary(prompt_ids, ids, strict=True)
+            return range(boundary), ids[boundary:]
+        left, chosen = branch(rendered[1])
+        right, rejected = branch(rendered[2])
+    else:
+        prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
+            tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
+        )
+        left = right = range(len(prompt_ids))
+    chosen_positions, chosen, rejected_positions, rejected = _truncate_preference_row(
+        left, chosen, right, rejected, length_policy,
     )
     kept_arrays = []
-    for response in (chosen, rejected):
-        kept, _ = _truncate_dpo_branch(range(len(prompt_ids)), response, length_policy)
+    for kept in (chosen_positions, rejected_positions):
         if any(
             # Negative ids are image placeholders (Phi-3 Vision).
             token in media_token_ids or token < 0
@@ -929,7 +946,7 @@ def tokenize_vision_preference_row(
         ):
             # A cut image run leaves features without positions; CUDA fails in the forward.
             raise ValueError(
-                "Unsloth MLX DPO: the length budget cuts into this row's image "
+                f"Unsloth MLX {length_policy.kind.upper()}: the length budget cuts into this row's audio, video or image "
                 "tokens. Raise max_length, max_prompt_length and max_seq_length, "
                 "or pass a smaller image_size."
             )
@@ -938,7 +955,8 @@ def tokenize_vision_preference_row(
             for name, values in arrays.items()
         ))
     return VisionPreferenceRow(
-        *(tuple(ids) for ids in truncated),
+        tuple(prompt_ids[i] for i in chosen_positions), tuple(chosen),
+        tuple(prompt_ids[i] for i in rejected_positions), tuple(rejected),
         prompt_text=prompt_text,
         images=PromptImages(
             image_reader or partial(tuple, images),
@@ -1387,7 +1405,7 @@ class VisionPreferenceBatches:
         if any(
             token < 0 or token in tokens for row in rows for values in (row.chosen, row.rejected)
             for token in values[shared:]
-        ):
+        ) or any(any(dict(row.chosen_prompt_arrays).get("_unsloth_media_mask", ())[shared:]) for row in rows):
             return "an image's tokens reach past the shared prompt"
         if not all(
             tuple(values[:shared]) == tuple(other[:shared])
@@ -1519,7 +1537,8 @@ def _window_normalizers(rows, schedule, cycle_length, grad_accum, kind):
     def nll_tokens(row):
         # CPO's NLL masks the prompt; ORPO's spans the whole chosen sequence.
         start = max(1, len(row.chosen_prompt_ids)) if kind == "cpo" else 1
-        return max(0, len(row.chosen) - start)
+        media = dict(getattr(row, "chosen_prompt_arrays", ())).get("_unsloth_media_mask", ())
+        return max(0, len(row.chosen) - start - sum(media[start:]))
 
     for position in range(len(schedule)):
         epoch_start = (position // cycle_length) * cycle_length
@@ -3334,7 +3353,10 @@ def _orpo_scores(model, batch, lengths, beta, *, scorer=None, cce_indices=None, 
     ).astype(mx.float32)
     logits = logit_totals = None
     mask = _response_mask(ids[:, 1:], lengths)
-    # The chosen NLL spans the whole sequence, not only the response.
+    source = prefix if prefix is not None else batch
+    if isinstance(source, Mapping) and "_unsloth_media_mask" in source:
+        media = source["_unsloth_media_mask"][:pairs, 1:]
+        nll_mask = nll_mask * (mx.pad(media, [(0, 0), (0, nll_mask.shape[1] - media.shape[1])]) == 0)
     supervised = mx.concatenate([nll_mask, mask[pairs:]]) > 0
     if scorer is None:
         logits, ce = _preference_forward(model, batch, supervised)
