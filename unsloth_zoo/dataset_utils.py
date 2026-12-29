@@ -4111,30 +4111,39 @@ def _probe_formatter(formatting_func, dataset):
         if error is not None: return f"raised {type(error).__name__}({error})"
         return f"returned a list of {len(out)} texts" if is_texts(out) else f"returned `{type(out).__name__}`"
 
+    printed = []
+    class Column(list):
+        def __repr__(self):
+            printed.append(True)
+            return super().__repr__()
+
     def batch_of(row, size):
         # The function may change its input in place.
         try: rows = [_copy.deepcopy(row) for _ in range(size)]
         except Exception: rows = [row] * size
-        return {k: [r[k] for r in rows] for k in row}
+        return {k: Column(r[k] for r in rows) for k in row}
 
-    row_text, batch_ran = None, False
-    for row in _itertools.islice(dataset, 100):
+    row_text, row_texts, batch_ran = None, 0, False
+    for row in dataset:
         one, two = batch_of(row, 1), batch_of(row, 2)
         out, row_error = call(row)
         if isinstance(out, str): return out, True, None, None
+        printed.clear()
         batch_out, batch_error = call(one)
         batched = is_texts(batch_out)
         if batched and batch_out:
             # A list from one row can be the letters of a string, so only the batch shows a batched function:
-            # its list grows with the batch. One that joins its rows does not grow, but prints no `[column]`.
+            # its list grows with the batch. One that joins its rows does not grow, but never prints a column.
+            printed_column = bool(printed)
             twice, _ = call(two)
             if not (is_texts(twice) and len(twice) > len(batch_out)) and is_texts(out):
                 if not out: continue
-                batched = len(out) != len(batch_out) or not any(b.count("[") > o.count("[") for o, b in zip(out, batch_out))
+                batched = len(out) != len(batch_out) or not printed_column
             if batched: return batch_out[0], False, None, None
         if is_texts(out) and len(out) == 1:
             if not batched: return out[0], True, None, None
-            row_text = row_text or out[0]
+            row_text, row_texts = out[0], row_texts + 1
+            if row_texts == 100: return row_text, True, None, None
         # No text for this row fits both kinds: the next row decides.
         if batched: batch_ran = True
         elif out or not is_texts(out): break

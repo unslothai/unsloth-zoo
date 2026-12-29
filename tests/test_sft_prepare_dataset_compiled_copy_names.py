@@ -6,6 +6,7 @@
 import ast
 import builtins
 import inspect
+import re
 import textwrap
 from types import SimpleNamespace
 from typing import Any, Callable, Optional, Union
@@ -151,7 +152,7 @@ def test_a_one_letter_row_is_still_a_batch():
     assert _prepared_ids(Dataset.from_list(rows), _qa_batch) == _ids(["Q: x A: y", "Q: two A: z"])
 
 
-@pytest.mark.parametrize("change", [str.lower, lambda t: t.replace("'", "").replace('"', "")])
+@pytest.mark.parametrize("change", [str.lower, lambda t: re.sub(r"[^\w\s]", "", t)])
 @pytest.mark.parametrize("text", [True, False])
 def test_a_row_list_whose_text_is_changed_is_still_per_row(change, text):
     rows = [{"q": f"It's {i}?", "a": "YES", **({"text": "old"} if text else {})} for i in range(3)]
@@ -180,10 +181,12 @@ def test_a_formatter_may_drop_the_first_rows(formatter, dropped):
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: two", "Q: three"])
 
 
-def test_a_row_function_that_skips_a_batch_is_still_per_row():
-    rows = [{"q": q, "text": "old"} for q in ("", "two", "three")]
+@pytest.mark.parametrize("kept", [2, 300])
+@pytest.mark.parametrize("dropped", [1, 120])
+def test_a_row_function_that_skips_a_batch_is_still_per_row(dropped, kept):
+    rows = [{"q": q, "text": "old"} for q in [""] * dropped + [f"two {i}" for i in range(kept)]]
     formatter = lambda row: [f"Q: {row['q']}"] if isinstance(row["q"], str) and row["q"] else []
-    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: two", "Q: three"])
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(f"Q: two {i}" for i in range(kept))
 
 
 def _map_function(rows):
