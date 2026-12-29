@@ -4870,8 +4870,10 @@ class MLXTrainer:
         finally:
             self.model.train()
         avg_loss = _record("eval_", all_losses, ntokens, all_stats, eval_batches)
-        if getattr(self, "_distillation_completions", None) and self.is_main_process:  # TRL logs them at eval too
-            self._save_distillation_completions(self._global_step, list(self._distillation_completions))
+        samples = getattr(self, "_distillation_eval_completions", None)
+        if samples and self.is_main_process:
+            self._save_distillation_completions(self._global_step, list(samples), mode="eval")
+            samples.clear()
         self._last_eval_metrics = metrics
         return avg_loss, metrics.get("eval_perplexity")
 
@@ -10288,13 +10290,16 @@ class MLXDistillationTrainer(MLXGKDTrainer):
             dataset, tokenizer, getattr(args, "chat_template_kwargs", None), formatting_func), args)
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
-        """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""
         from .distill import gkd_stop_ids
 
-        keep_rows = self.args.log_completions and self._saves_completion_rows
-        if keep_rows and getattr(self, "_distillation_completions", None) is None:
+        samples = None
+        if self.args.log_completions and self._saves_completion_rows:
             window = self.args.per_device_train_batch_size * self.args.gradient_accumulation_steps
-            self._distillation_completions = collections.deque(maxlen=window)  # printed at each log, as TRL does
+            samples = collections.deque(maxlen=window)
+        if mode == "eval":
+            self._distillation_eval_completions = samples
+        else:
+            self._distillation_completions = samples
         self._distillation_metrics = getattr(self, "_distillation_metrics", None) or {"train": {}, "eval": {}}
         ends = set(gkd_stop_ids(self.tokenizer, self.model)) | {getattr(self.tokenizer, "pad_token_id", None)}
 
@@ -10307,8 +10312,8 @@ class MLXDistillationTrainer(MLXGKDTrainer):
                 if spans:  # TRL generates once per accumulation window in training, once per batch in evaluation
                     unit = self._global_step if mode == "train" else len(self._distillation_metrics[mode])
                     self._record_completion_metrics(mode, ids, spans, ends, unit)
-                for row, start, end in spans if keep_rows else ():
-                    self._distillation_completions.append(tuple(
+                for row, start, end in spans if samples is not None else ():
+                    samples.append(tuple(
                         self.tokenizer.decode(part.tolist(), skip_special_tokens=True)
                         for part in (ids[row, :start], ids[row, start:end])))
             return batch, sampled
@@ -10346,22 +10351,22 @@ class MLXDistillationTrainer(MLXGKDTrainer):
                 series.setdefault(f"completions/{name}", []).append(float(value))
         return {name: sum(values) / len(values) for name, values in series.items()}
 
-    def _save_distillation_completions(self, step, completions):
-        """TRL's completion log: a parquet per logging step, and a wandb table while a run is live."""
+    def _save_distillation_completions(self, step, completions, mode="train"):
         import pandas as pd
 
         frame = pd.DataFrame(completions, columns=["prompt", "completion"])
         frame.insert(0, "step", step)
         folder = os.path.join(self.args.output_dir, "completions")
         os.makedirs(folder, exist_ok=True)
-        frame.to_parquet(os.path.join(folder, f"completions_{step:05d}.parquet"), index=False)
+        name = "eval_completions" if mode == "eval" else "completions"
+        frame.to_parquet(os.path.join(folder, f"{name}_{step:05d}.parquet"), index=False)
         run = getattr(self, "_report_to_handles", (None, None))[0]
         if run is not None:
             import wandb
 
             if self.args.log_unique_prompts:
                 frame = frame.drop_duplicates(subset=["prompt"])
-            run.log({"completions": wandb.Table(dataframe=frame)}, step=step)
+            run.log({name: wandb.Table(dataframe=frame)}, step=step)
 
     def _distillation_spec(self):
         from .distill import GKDSpec

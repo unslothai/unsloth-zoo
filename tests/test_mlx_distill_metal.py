@@ -150,14 +150,23 @@ def test_sampled_distillation_trains_on_its_own_completions(tmp_path, monkeypatc
             gkd_lmbda=1.0, gkd_max_new_tokens=6, teacher_model_name_or_path="base", **common))
     elif kind == "distillation":
         prompts = [{"prompt": "abc"}, {"prompt": "hello"}]
-        trainer = MLXDistillationTrainer(student, _TOKENIZER, prompts * 2, prompts, teacher_model=teacher, args=MLXDistillationConfig(
-            max_completion_length=6, eval_steps=1, **common))
+        trainer = MLXDistillationTrainer(student, _TOKENIZER, prompts * 2, [{"prompt": "eval"}] * 2, teacher_model=teacher,
+                                         args=MLXDistillationConfig(max_completion_length=6, eval_steps=1, log_completions=True, **common))
     else:
         trainer = MLXGKDTrainer(student, _TOKENIZER, rows, teacher_model=teacher, args=MLXGKDConfig(
             max_new_tokens=6, lmbda=float(kind == "gkd"), seq_kd=kind == "seq_kd", **common))
     before = {name: mx.array(value) for name, value in tree_flatten(student.trainable_parameters())}
     trainer.train()
     assert len(writers) == (6 if kind == "distillation" else 4) and all(model is (teacher if kind == "seq_kd" else student) for model in writers)
+    if kind == "distillation":
+        import pandas as pd
+
+        folder = tmp_path / "completions"
+        for step in (1, 2):
+            train = pd.read_parquet(folder / f"completions_{step:05d}.parquet")
+            held = pd.read_parquet(folder / f"eval_completions_{step:05d}.parquet")
+            assert len(train) == 4 and len(held) == 2
+            assert set(train.prompt).isdisjoint(held.prompt)
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(student.trainable_parameters()))
     logs = {name for entry in trainer.state.log_history for name in entry}
     assert (kind == "distillation") == ({"entropy", "eval_entropy", "completions/mean_length", "eval_completions/mean_length"} <= logs)

@@ -676,20 +676,23 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
         "completions/min_terminated_length": 1.0, "completions/max_terminated_length": 1.0}
     assert MLXDistillationTrainer._distillation_spec(types.SimpleNamespace(args=MLXDistillationConfig(
         output_dir=str(tmp_path), gkd_chunk_size=0))).chunk_size == 0
-    trainer.args.log_completions = False  # recorded without log_completions too, as TRL does
+    assert len(trainer._distillation_completions) == len(trainer._distillation_eval_completions) == 2
+    trainer.args.log_completions = False
     hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None)
     hook(rows[0], 2)
     trainer._global_step = 1  # the next window
     hook(rows[1], 3)
     assert trainer._pop_distillation_metrics("train")["completions/min_length"] == 2.5
-    assert trainer._pop_distillation_metrics("train") == {} and len(trainer._distillation_completions) == 4
+    assert trainer._pop_distillation_metrics("train") == {} and trainer._distillation_completions is None
     # log_completions: TRL's per-step parquet, and a wandb table deduplicated by prompt under log_unique_prompts.
     trainer, logged = MLXDistillationTrainer.__new__(MLXDistillationTrainer), []
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_unique_prompts=True)
     trainer._report_to_handles = (types.SimpleNamespace(log=lambda data, step: logged.append((data, step))), None)
     monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(Table=lambda dataframe: dataframe))
     trainer._save_distillation_completions(7, [("p", "a"), ("p", "b"), ("q", "c")])
+    trainer._save_distillation_completions(7, [("eval", "d")], mode="eval")
     import pandas as pd
     saved = pd.read_parquet(tmp_path / "completions" / "completions_00007.parquet").values.tolist()
     assert saved == [[7, "p", "a"], [7, "p", "b"], [7, "q", "c"]]
     assert logged[0][1] == 7 and logged[0][0]["completions"]["completion"].tolist() == ["a", "c"]
+    assert logged[1][0]["eval_completions"]["completion"].tolist() == ["d"]
