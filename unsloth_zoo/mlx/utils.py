@@ -7313,10 +7313,26 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
     )
 
 
+_VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
+
+
+@contextlib.contextmanager
+def _vlm_sizes_only(processor, response_mask_fn=None):
+    """For batches read only for shapes and token ids: library processors take both from a picture's size,
+    so the slow resize filter is skipped. A custom processor may look at the pixels and gets the real ones."""
+    token = _VLM_SIZES_ONLY.set(_vlm_pipeline_is_library_code(processor, response_mask_fn))
+    try:
+        yield
+    finally:
+        _VLM_SIZES_ONLY.reset(token)
+
+
 def _resize_vlm_images(images, image_size):
     from PIL import Image
 
     target = (image_size, image_size) if isinstance(image_size, int) else image_size
+    sizes_only = _VLM_SIZES_ONLY.get()
+    resample = Image.Resampling.NEAREST if sizes_only else Image.Resampling.LANCZOS
     resized = []
     for image in images:
         if isinstance(image, (bytes, dict, str, os.PathLike)):
@@ -7337,7 +7353,8 @@ def _resize_vlm_images(images, image_size):
             from unsloth_zoo.image_orientation import turn_upright
             image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
-            image = image.convert("RGB")
+            if not (sizes_only and isinstance(image_size, int)):
+                image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
                 pass
             elif callable(image_size):
@@ -7349,9 +7366,12 @@ def _resize_vlm_images(images, image_size):
                 if side > image_size:
                     new_width = max(1, (width * image_size + side // 2) // side)
                     new_height = max(1, (height * image_size + side // 2) // side)
-                    image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                    image = image.resize((new_width, new_height), resample)
+                if sizes_only:
+                    # After the resize: converting copies the whole picture.
+                    image = image.convert("RGB")
             else:
-                image = image.resize(target, Image.Resampling.LANCZOS)
+                image = image.resize(target, resample)
             resized.append(image)
         else:
             resized.append(image)
@@ -10371,18 +10391,19 @@ def _filter_trainable_vlm_indices(
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
         )
-        batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
-            [item],
-            processor,
-            config,
-            max_seq_length,
-            image_size,
-            response_mask_fn=response_mask_fn,
-            formatting_func=None,
-            ignore_token_ids=ignore_token_ids,
-            completion_only_loss=completion_only_loss,
-            return_prompt_completion=True,
-        )
+        with _vlm_sizes_only(processor, response_mask_fn):
+            batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
+                [item],
+                processor,
+                config,
+                max_seq_length,
+                image_size,
+                response_mask_fn=response_mask_fn,
+                formatting_func=None,
+                ignore_token_ids=ignore_token_ids,
+                completion_only_loss=completion_only_loss,
+                return_prompt_completion=True,
+            )
         valid_rows = _vlm_trainable_label_rows(batch_dict)
         # Removal uses the causal-shift predicate, the checker flag the full row; a 1-token row can pass only one.
         labels = batch_dict.get("labels")
@@ -11670,7 +11691,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         forbidden_sets = []
         audio_flags = []
         real_tokens = []
-        with _preserved_preprocessing_rng():
+        with _preserved_preprocessing_rng(), _vlm_sizes_only(self._processor, self._response_mask_fn):
             rng_before = _preprocessing_rng_states()
             drew_nothing = True
             for index in range(len(self._schedule)):

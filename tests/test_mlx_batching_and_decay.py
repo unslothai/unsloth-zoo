@@ -1371,6 +1371,66 @@ def test_vlm_resume_still_replays_what_may_have_drawn(kind, surveyed):
         assert _skipped_visits_case(kind, True)[1] == _skipped_visits_case(kind, False)[1]
 
 
+@pytest.mark.parametrize("library", [True, False])
+@pytest.mark.parametrize("masked", [True, False])
+def test_vlm_survey_and_label_filter_skip_the_slow_resize_with_the_same_result(monkeypatch, library, masked):
+    _skip_if_mlx_core_was_replaced()
+    from PIL import Image
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    seen = []
+
+    class Processor(_ContentProcessor):
+        def __call__(self, text, images=None, **_kwargs):
+            pictures = [row[0] if isinstance(row, (list, tuple)) else row for row in images]
+            seen.append([(p.mode, p.size, p.tobytes()) for p in pictures])
+            # One placeholder per 8 pixels of width: ids and width follow the picture's size.
+            rows = [[int(t), *[200] * (p.width // 8), int(t) + 1] for t, p in zip(text, pictures)]
+            width = max(map(len, rows))
+            return {
+                "input_ids": np.array([r + [2] * (width - len(r)) for r in rows], dtype=np.int32),
+                "attention_mask": np.array([[1] * len(r) + [0] * (width - len(r)) for r in rows], dtype=np.int32),
+            }
+
+    def mask_fn(batch):
+        # Row 13 has nothing to train on.
+        return {"labels": [[-100] * len(r) if r[0] == 13 else list(r) for r in batch["input_ids"]]}
+
+    if library:
+        Processor.__module__ = mask_fn.__module__ = "unsloth_zoo.tiny"
+        Processor.tokenizer = type("Tok", (_TinyTokenizer,), {"__module__": "transformers.tok"})()
+        Processor.image_processor = None
+    noise = np.random.RandomState(0)
+    pictures = [Image.fromarray(noise.randint(0, 255, (h, w, 3), dtype=np.uint8))
+                for w, h in ((64, 32), (32, 64), (100, 7), (9, 16))]
+    pictures.append(pictures[0].convert("P"))
+    pictures.append(pictures[0].convert("RGBA"))
+    dataset = [{"text": str(10 + i), "images": [p]} for i, p in enumerate(pictures)]
+
+    def run(real_pixels):
+        if real_pixels:
+            monkeypatch.setattr(utils_mod, "_vlm_sizes_only", lambda *a: contextlib.nullcontext(), raising=False)
+        del seen[:]
+        plan = utils_mod._create_vlm_batch_plan(
+            dataset, Processor(), {"image_token_id": 200}, 2, 64, image_size=16,
+            response_mask_fn=mask_fn if masked else None, dataset_order="sequential",
+        )
+        plan.ensure_descriptors()
+        before_training = list(seen)
+        del seen[:]
+        batches = [{k: v.tolist() for k, v in plan.materialize(i).items()} for i in range(len(plan))]
+        facts = (plan.schedule, plan._descriptors, plan._widths, plan._real_tokens, plan._padable, plan._forbidden,
+                 [row.checker_good for row in plan.rows])
+        return before_training, list(seen), batches, facts
+
+    fast, slow = run(False), run(True)
+    assert fast[1:] == slow[1:]
+    assert len(fast[2]) == 3
+    sizes = [[[(mode, size) for mode, size, _ in call] for call in arm[0]] for arm in (fast, slow)]
+    assert sizes[0] == sizes[1]
+    assert (fast[0] == slow[0]) is (not library)
+
+
 def test_vlm_eval_batches_leave_the_training_preprocessing_stream_alone(
     monkeypatch, tmp_path,
 ):
