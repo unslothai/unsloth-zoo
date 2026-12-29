@@ -3803,10 +3803,20 @@ _SPLIT_TREE_NAX_SOURCE = r"""
 
   const device T* q_head = q + batch * q_strides[0] + kv_head * gqa * q_strides[1];
   STEEL_PRAGMA_UNROLL
-  for (ushort e = 0; e < Q.get_capacity(); e++) {
+  for (ushort e = 0; e < Q.get_capacity(); e += 4) {
     const auto at = Q.get_multidimensional_index(e);
     const int row = row0 + at[1];
-    Q[e] = row < n_rows ? q_head[(row / qL) * q_strides[1] + (row % qL) * q_strides[2] + at[0] * q_strides[3]] : T(0);
+    vec<T, 4> x(0);
+    if (FULL_ROWS || row < n_rows) {
+      const device T* loc = q_head + (row / qL) * q_strides[1] + (row % qL) * q_strides[2] + at[0] * q_strides[3];
+      if (q_strides[3] == 1) x = *(const device packed_vec<T, 4>*)loc;
+      else {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) x[j] = loc[j * q_strides[3]];
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 4; j++) Q[e + j] = x[j];
   }
   STEEL_PRAGMA_UNROLL
   for (ushort e = 0; e < O.get_capacity(); e++) O[e] = 0;
@@ -3873,10 +3883,14 @@ _SPLIT_TREE_NAX_SOURCE = r"""
     }
   }
   STEEL_PRAGMA_UNROLL
-  for (ushort e = 0; e < O.get_capacity(); e++) {
+  for (ushort e = 0; e < O.get_capacity(); e += 4) {
     const auto at = O.get_multidimensional_index(e);
-    if (row0 + int(at[1]) < n_rows)
-      partials[((first + row0 + at[1]) * blocks + split) * D + at[0]] = max_score[int(at[1]) != coord.y] == NONE ? 0 : O[e];
+    if (!FULL_ROWS && row0 + int(at[1]) >= n_rows) continue;
+    float4 out;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 4; j++) out[j] = O[e + j];
+    const int64_t offset = ((first + row0 + at[1]) * blocks + split) * D + at[0];
+    *(device float4*)(partials + offset) = max_score[int(at[1]) != coord.y] == NONE ? float4(0) : out;
   }
 """
 

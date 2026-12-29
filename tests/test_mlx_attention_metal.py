@@ -2996,6 +2996,10 @@ def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
     monkeypatch.setitem(attention._SPLIT_TREE_PROBES, ":nax", True)
     monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
     q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
+    if B == 2:
+        q = mx.stack([mx.zeros_like(q), q], axis=-1)[..., 1]
+    else:
+        q = mx.pad(q, [(0, 0)] * 3 + [(1, 0)])[..., 1:]
     k, v = k[:, :, :S], v[:, :, :S]
     mask = mx.random.uniform(shape=(B, T, S), key=mx.random.key(T)) < 0.5
     mask[:, 3], mask[:, 5] = False, mx.arange(S) >= S - 5
