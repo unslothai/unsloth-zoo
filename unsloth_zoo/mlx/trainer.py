@@ -9946,18 +9946,49 @@ class MLXCPOTrainer(MLXTrainer):
     preference_kind = "cpo"
 
 
-def _chatml_rows(dataset, tokenizer, max_length=None):
+def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_func=None):
     """Keep the completion and the most recent prompt tokens, with all masks aligned."""
     from .distill import chatml_row
-    from .utils import _apply_mlx_text_label_masks, _vlm_row_template_options
+    from .utils import (
+        _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages,
+        _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
+    )
+
+    field = getattr(config, "dataset_text_field", "text")
+    append_eos = getattr(config, "append_eos", True)
+
+    def truncate(tokens):
+        if max_length is None or len(tokens["input_ids"]) <= max_length:
+            return tokens
+        labels = tokens.get("labels", [])
+        if labels[:1] == [-100] and -100 not in labels[-max_length:]:
+            raise ValueError(f"Unsloth: a GKD example has no prompt tokens left after truncation to max_length={max_length}.")
+        return {k: v[-max_length:] for k, v in tokens.items()}
 
     def encode(row):
-        if not isinstance(row, collections.abc.Mapping):
+        if _looks_like_mlx_chat_messages(row):
+            row = {"messages": row}
+        elif isinstance(row, str):
+            row = {field: row}
+        elif not isinstance(row, collections.abc.Mapping):
             return row
         _refuse_images(row)
         messages = row.get("messages")
         prompt = row.get("prompt", row.get("original_prompt_text"))
         if "input_ids" not in row:
+            if messages is None and "completion" in row and "prompt" in row and tokenizer is not None:
+                ids, labels = _tokenize_mlx_prompt_completion_row(
+                    tokenizer, dict(row), dataset_text_field=field, append_eos=append_eos,
+                    completion_only_loss=_text_completion_only_loss_arg(config),
+                    assistant_only_loss=getattr(config, "assistant_only_loss", False),
+                )
+                return truncate({"input_ids": ids, "labels": labels})
+            if messages is None and isinstance(row.get(field), str):
+                ids = list(encode_mlx_text(tokenizer, row[field]))
+                eos = getattr(tokenizer, "eos_token_id", None) if append_eos else None
+                if eos is not None and ids[-1:] != [eos]:
+                    ids.append(eos)
+                return truncate({"input_ids": ids})
             if messages is None:
                 return dict(row)
             ids, cut = chatml_row(tokenizer, messages, max_length, prompt, _vlm_row_template_options(row, messages))
@@ -9980,15 +10011,9 @@ def _chatml_rows(dataset, tokenizer, max_length=None):
                                                        **_vlm_row_template_options(row, messages))
             cut = min(len(tokenizer.encode(prompt, add_special_tokens=False)), len(ids))
             tokens["labels"] = [-100] * cut + ids[cut:]
-        if max_length is not None and len(ids) > max_length:
-            labels = tokens.get("labels", [])
-            if labels[:1] == [-100] and -100 not in labels[-max_length:]:
-                raise ValueError(f"Unsloth: a GKD example has no prompt tokens left after truncation to max_length={max_length}.")
-            tokens = {k: v[-max_length:] for k, v in tokens.items()}
-        return tokens
+        return truncate(tokens)
 
-    names = getattr(dataset, "column_names", None)
-    return _encoded_rows(dataset, encode, names is None or not set(names) <= {"labels", "assistant_masks", "text"})
+    return _encoded_rows(dataset, encode, formatting_func)
 
 
 class MLXGKDTrainer(MLXTrainer):
@@ -9997,25 +10022,22 @@ class MLXGKDTrainer(MLXTrainer):
 
     config_class = MLXGKDConfig
 
-    def __init__(self, model, tokenizer, train_dataset=None, eval_dataset=None, *args, teacher_model=None, **kwargs):
-        args = list(args)
-        given = args[4] if len(args) > 4 else kwargs.get("args")
-        config = self.config_class() if given is None else copy.copy(given)
-        seq = kwargs.get("max_seq_length") or (args[1] if len(args) > 1 else None)
-        if seq is not None:
-            config.max_seq_length = seq  # rows are cut to the length MLXTrainer trains at
-        if len(args) > 4:
-            args[4] = config
-        else:
-            kwargs["args"] = config
+    def __init__(self, model, tokenizer, train_dataset=None, eval_dataset=None, dataset_text_field=None,
+                 max_seq_length=None, packing=None, data_collator=None, args=None, formatting_func=None,
+                 processor=None, callbacks=None, *, teacher_model=None):
+        config = self.config_class() if args is None else copy.copy(args)
+        if max_seq_length is not None:
+            config.max_seq_length = max_seq_length
+        if dataset_text_field is not None:
+            config.dataset_text_field = dataset_text_field
         if config.chat_template is not None:  # rows are staged before MLXTrainer applies it
             tokenizer = normalize_mlx_chat_template(tokenizer, chat_template=config.chat_template)
             config.chat_template = tokenizer.chat_template
 
         def prepare(dataset):  # one dataset, or named evaluation splits
             if isinstance(dataset, dict):
-                return {name: self._distillation_dataset(split, tokenizer, config) for name, split in dataset.items()}
-            return None if dataset is None else self._distillation_dataset(dataset, tokenizer, config)
+                return {name: prepare(split) for name, split in dataset.items()}
+            return None if dataset is None else self._distillation_dataset(dataset, tokenizer, config, formatting_func)
 
         if config.streaming and hasattr(config, "shuffle_dataset"):  # as in TRL: datasets streams only, evaluation always
             from datasets import IterableDataset
@@ -10028,7 +10050,8 @@ class MLXGKDTrainer(MLXTrainer):
             eval_dataset = shuffled(eval_dataset)
             if _resolve_text_dataset_order(config) != "sequential":
                 train_dataset = shuffled(train_dataset)
-        super().__init__(model, tokenizer, prepare(train_dataset), prepare(eval_dataset), *args, **kwargs)
+        super().__init__(model, tokenizer, prepare(train_dataset), prepare(eval_dataset), args=config,
+                         packing=packing, data_collator=data_collator, processor=processor, callbacks=callbacks)
         if not isinstance(self.args, self.config_class):
             raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
         teacher = teacher_model if teacher_model is not None else self.args.teacher_model_name_or_path
@@ -10077,14 +10100,14 @@ class MLXGKDTrainer(MLXTrainer):
     def _distillation_disables_dropout(self):
         return bool(self.args.disable_dropout)
 
-    def _distillation_dataset(self, dataset, tokenizer, args):
+    def _distillation_dataset(self, dataset, tokenizer, args, formatting_func=None):
         # TRL's collator cut; max_length=None is its min(model_max_length, 1024)
         asked, seq = getattr(args, "max_length", None), args.max_seq_length
         max_length = asked or min(getattr(tokenizer, "model_max_length", None) or 1024, 1024)
         if seq and (asked or 0) > seq and asked != type(args).max_length:  # an argument parser passes the default too
             warnings.warn(f"Unsloth: max_length={asked} is above max_seq_length={seq}, which bounds each row; "
                           f"using {seq}. Raise max_seq_length to train on longer rows.", stacklevel=2)
-        return _chatml_rows(dataset, tokenizer, min(max_length, seq or max_length))
+        return _chatml_rows(dataset, tokenizer, min(max_length, seq or max_length), args, formatting_func)
 
 
 def _gkd_chunk_size(args):
@@ -10101,7 +10124,7 @@ def _refuse_images(row):
         raise ValueError("Unsloth: this row holds images, video or audio, which the distillation trainers cannot read.")
 
 
-def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None):
+def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, formatting_func=None):
     """TRL's DistillationTrainer prompt column, rendered as it does (chat template with the generation prompt, or the
     text with special tokens) and staged as a row whose one supervised token, an EOS after the prompt, marks where the
     sampler cuts: every step replaces it with a sampled completion."""
@@ -10111,7 +10134,9 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None):
     eos = int(tokenizer.eos_token_id)
 
     def encode(row):
-        prompt = row["prompt"] if isinstance(row, collections.abc.Mapping) else None
+        if formatting_func is not None and not isinstance(row, collections.abc.Mapping):
+            row = {"prompt": row}
+        prompt = row.get("prompt") if isinstance(row, collections.abc.Mapping) else None
         if prompt is None:
             raise ValueError("Unsloth: DistillationTrainer needs a prompt column.")
         _refuse_images(row)
@@ -10125,22 +10150,25 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None):
         ids = [int(token) for token in ids]
         return {"input_ids": ids + [eos], "labels": [-100] * len(ids) + [eos]}
 
-    return _encoded_rows(dataset, encode)
+    return _encoded_rows(dataset, encode, formatting_func)
 
 
-def _encoded_rows(dataset, encode, convert_columns=True):
-    """``dataset`` with every row encoded, classified as the streaming text path classifies it: a datasets Dataset
-    maps its columns (when ``convert_columns``), a map-style source becomes a list, a one-shot iterator stays
-    one-shot, and any other stream is encoded on every pass with its declared length and epochs kept."""
+def _encoded_rows(dataset, encode, formatting_func=None):
+    """Format raw rows once, preserving one-shot iterators and restartable streams."""
+    def convert(row):
+        if formatting_func is not None and not (isinstance(row, collections.abc.Mapping) and "input_ids" in row):
+            row = formatting_func(row)
+        return encode(row)
+
     names = getattr(dataset, "column_names", None)
     if names is not None and callable(getattr(dataset, "map", None)):
-        return dataset.map(encode, remove_columns=list(names)) if convert_columns else dataset
+        return dataset.map(convert, remove_columns=list(names))
     if not _is_mlx_lazy_text_source(dataset):
-        return [encode(row) for row in dataset]
+        return [convert(row) for row in dataset]
     if isinstance(dataset, collections.abc.Iterator):
-        return map(encode, dataset)
+        return map(convert, dataset)
     sized = any("__len__" in cls.__dict__ for cls in type(dataset).__mro__)
-    return (_SizedLazyRows if sized else _LazyRows)(dataset, encode)
+    return (_SizedLazyRows if sized else _LazyRows)(dataset, convert)
 
 
 class _LazyRows:
@@ -10237,9 +10265,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
             raise NotImplementedError("Unsloth MLX: DistillationTrainer tools are not supported yet.")
         super().__init__(*args, **kwargs)
 
-    def _distillation_dataset(self, dataset, tokenizer, args):
+    def _distillation_dataset(self, dataset, tokenizer, args, formatting_func=None):
         return _warn_prompt_room(_distillation_prompt_rows(
-            dataset, tokenizer, getattr(args, "chat_template_kwargs", None)), args)
+            dataset, tokenizer, getattr(args, "chat_template_kwargs", None), formatting_func), args)
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
         """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""

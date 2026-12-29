@@ -370,6 +370,38 @@ def test_gkd_caps_aligned_tokens_after_unpadding():
         _chatml_rows([padded], None, 1)
 
 
+def test_gkd_formats_before_staging():
+    from unsloth_zoo.mlx.trainer import MLXGKDTrainer
+
+    calls = []
+    def format_row(row):
+        calls.append(row)
+        return {"messages": [{"role": "system", "content": "s"}, *row["messages"]]}
+
+    tokenizer = types.SimpleNamespace(
+        chat_template="template", encode=lambda text, **kw: list(map(ord, text)),
+        apply_chat_template=lambda turns, **kw: "".join(m["content"] for m in turns),
+    )
+    row = {"messages": [{"role": "user", "content": "p"}, {"role": "assistant", "content": "a"}]}
+    trainer = MLXGKDTrainer(__import__("mlx.nn").nn.Module(), tokenizer, [row], {"dev": [row]},
+                            formatting_func=format_row, teacher_model="base")
+    expected = [{"input_ids": [115, 112, 97], "labels": [-100, -100, 97]}]
+    assert list(trainer.train_dataset) == trainer.eval_dataset["dev"] == expected
+    assert calls == [row, row]
+
+
+def test_gkd_truncates_prompt_completion_pairs():
+    from datasets import Dataset
+    from unsloth_zoo.mlx.trainer import MLXGKDConfig, MLXGKDTrainer
+
+    tokenizer = types.SimpleNamespace(encode=lambda text, **kw: list(map(ord, text)), eos_token_id=9)
+    pair = {"prompt": "abc", "completion": "d"}
+    config = MLXGKDConfig(max_length=3, max_seq_length=16)
+    for source in ([pair], Dataset.from_list([pair]), iter([pair])):
+        rows = MLXGKDTrainer._distillation_dataset(None, source, tokenizer, config)
+        assert list(rows) == [{"input_ids": [99, 100, 9], "labels": [-100, 100, 9]}]
+
+
 def test_gkd_renders_both_sides_with_row_options():
     from unsloth_zoo.mlx.trainer import _chatml_rows
 
