@@ -24,6 +24,12 @@ VLM = {
     ("model.vision_tower.encoder.layers.0.mlp.fc1", {"vision_tower.vision_model.encoder.layers.0.mlp.fc1"},
      "vision_tower.vision_model.encoder.layers.0.mlp.fc1"),
     ("model.layers.0.mlp.up_proj", {"model.layers.0.mlp.up_proj"}, "model.layers.0.mlp.up_proj"),
+    ("model.visual.deepstack_merger_list.0.linear_fc1", {"vision_tower.deepstack_merger_list.0.linear_fc1"},
+     "vision_tower.deepstack_merger_list.0.linear_fc1"),
+    # A model that has both trees keeps them apart.
+    ("model.layers.0.self_attn.q_proj", VLM | {"model.layers.0.self_attn.q_proj"}, "model.layers.0.self_attn.q_proj"),
+    ("model.language_model.layers.0.self_attn.q_proj", VLM | {"model.layers.0.self_attn.q_proj"},
+     "language_model.model.layers.0.self_attn.q_proj"),
     # An unknown name is kept, so the loader can refuse it by that name.
     ("model.visual.blocks.9.attn.qkv", VLM, "model.visual.blocks.9.attn.qkv"),
 ])
@@ -38,24 +44,42 @@ def test_one_module_named_twice_is_refused():
             rename_to_mlx_tree(order, VLM)
 
 
-@pytest.fixture(scope="module", params=["text", "text_and_vision"])
-def saved(request, tmp_path_factory):
-    torch = pytest.importorskip("torch")
-    peft = pytest.importorskip("peft")
+def _tiny(architecture):
+    for name in ("torch", "peft", "mlx_vlm"):
+        pytest.importorskip(name)
     transformers = pytest.importorskip("transformers")
-    pytest.importorskip("mlx_vlm")
+    huggingface_hub = pytest.importorskip("huggingface_hub")
     try:
         import mlx.core  # noqa: F401
     except ImportError as error:
         pytest.skip(reason=f"MLX does not run here: {error}")
-    huggingface_hub = pytest.importorskip("huggingface_hub")
-    if not hasattr(transformers, "Qwen3VLForConditionalGeneration"):
-        pytest.skip(reason="this transformers has no Qwen3-VL")
+    if not hasattr(transformers, architecture):
+        pytest.skip(reason=f"this transformers has no {architecture}")
     try:
-        base = huggingface_hub.snapshot_download("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration")
+        base = huggingface_hub.snapshot_download(f"trl-internal-testing/tiny-{architecture}")
     except Exception as error:
         pytest.skip(reason=f"the tiny model cannot be downloaded: {error}")
-    model = transformers.Qwen3VLForConditionalGeneration.from_pretrained(base).float().eval()
+    return base, getattr(transformers, architecture).from_pretrained(base).float().eval()
+
+
+def _mlx_logits(model, ids):
+    import mlx.core as mx
+    import numpy as np
+    from mlx.utils import tree_map
+
+    model.update(tree_map(
+        lambda x: x.astype(mx.float32) if mx.issubdtype(x.dtype, mx.floating) else x, model.parameters()
+    ))
+    model.eval()
+    out = getattr(model, "language_model", model)(mx.array(ids))
+    return np.array(getattr(out, "logits", out).astype(mx.float32))
+
+
+@pytest.fixture(scope="module", params=["text", "text_and_vision"])
+def saved(request, tmp_path_factory):
+    base, model = _tiny("Qwen3VLForConditionalGeneration")
+    import peft
+    import torch
     scope = r".*language_model" if request.param == "text" else ""
     config = peft.LoraConfig(
         r=4, lora_alpha=8, target_modules=scope + r".*\.(q_proj|v_proj|down_proj|qkv|linear_fc1)",
@@ -80,19 +104,68 @@ def saved(request, tmp_path_factory):
 
 
 def test_the_lora_gives_the_same_logits_as_in_peft(saved):
-    import mlx.core as mx
     import numpy as np
-    from mlx.utils import tree_map
     from mlx_lm.tuner.lora import LoRALinear
     from unsloth_zoo.mlx.loader import FastMLXModel
 
     folder, ids, expected, count = saved
     model, _ = FastMLXModel.from_pretrained(folder, load_in_4bit=False)
     assert sum(isinstance(m, LoRALinear) for _, m in model.named_modules()) == count
-    model.update(tree_map(
-        lambda x: x.astype(mx.float32) if mx.issubdtype(x.dtype, mx.floating) else x, model.parameters()
-    ))
-    model.eval()
-    out = getattr(model, "language_model", model)(mx.array(ids))
-    got = np.array(getattr(out, "logits", out).astype(mx.float32))
-    assert np.abs(got - expected).max() < 1e-3
+    assert np.abs(_mlx_logits(model, ids) - expected).max() < 1e-3
+
+
+@pytest.mark.parametrize("target", ["short", "path", "regex"])
+@pytest.mark.parametrize("architecture", ["Gemma3ForConditionalGeneration", "Qwen3VLForConditionalGeneration"])
+def test_a_lora_saved_on_mlx_in_the_peft_format_loads_in_both(tmp_path, architecture, target):
+    base, reference = _tiny(architecture)
+    import mlx.core as mx
+    import numpy as np
+    import peft
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    targets = {"short": ["q_proj", "down_proj"], "path": ["model.language_model.layers.1.self_attn.q_proj", "mlp.up_proj"],
+               "regex": r".*layers\.1\..*(q|v)_proj"}[target]
+    model, _ = FastMLXModel.from_pretrained(base, load_in_4bit=False)
+    model = FastMLXModel.get_peft_model(
+        model, r=4, lora_alpha=12, target_modules=targets, finetune_vision_layers=False, use_rslora=True)
+    trained = {name: m for name, m in model.named_modules() if hasattr(m, "lora_a")}
+    mx.random.seed(0)
+    for module in trained.values():
+        module.lora_b = 0.3 * mx.random.normal(module.lora_b.shape)
+    model.save_lora_adapters(str(tmp_path / "lora"), adapter_format="peft")
+
+    loaded, _ = FastMLXModel.from_pretrained(str(tmp_path / "lora"), load_in_4bit=False)
+    again = {name: m for name, m in loaded.named_modules() if hasattr(m, "lora_a")}
+    assert trained and again.keys() == trained.keys()
+    for name, module in trained.items():
+        assert mx.array_equal(again[name].lora_a, module.lora_a) and mx.array_equal(again[name].lora_b, module.lora_b)
+        assert again[name].scale == pytest.approx(module.scale)
+
+    in_peft = peft.PeftModel.from_pretrained(reference, str(tmp_path / "lora")).base_model.model
+    in_peft = {name: m for name, m in in_peft.named_modules() if hasattr(m, "get_delta_weight")}
+    prefix = "language_model.model."
+    assert {name.replace("model.language_model.", prefix, 1) for name in in_peft} == again.keys()
+    for name, module in again.items():
+        delta = in_peft[name.replace(prefix, "model.language_model.", 1)].get_delta_weight("default")
+        ours = np.array(module.scale * (module.lora_a @ module.lora_b).T)
+        assert np.abs(ours).max() > 0.01 and np.allclose(ours, delta.detach().numpy(), atol=1e-5)
+
+
+@pytest.mark.parametrize("name", ["merger", "visual.merger", "model.visual.merger"])
+def test_an_incomplete_projector_snapshot_is_refused(tmp_path, name):
+    base, model = _tiny("Qwen3VLForConditionalGeneration")
+    import peft
+    from safetensors.torch import load_file, save_file
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    config = peft.LoraConfig(r=4, target_modules=r".*language_model.*q_proj", modules_to_save=[name])
+    config.base_model_name_or_path = base
+    peft.get_peft_model(model, config).save_pretrained(str(tmp_path))
+    model, _ = FastMLXModel.from_pretrained(str(tmp_path), load_in_4bit=False)
+    assert "vision_tower.merger.linear_fc1" in model._unsloth_full_state_modules
+
+    weights = load_file(str(tmp_path / "adapter_model.safetensors"))
+    del weights["base_model.model.model.visual.merger.linear_fc1.bias"]
+    save_file(weights, str(tmp_path / "adapter_model.safetensors"))
+    with pytest.raises(ValueError, match="lacks this tensor"):
+        FastMLXModel.from_pretrained(str(tmp_path), load_in_4bit=False)

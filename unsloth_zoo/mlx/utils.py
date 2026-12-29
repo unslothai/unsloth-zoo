@@ -20616,6 +20616,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         _raise_rejected,
         _reject_dora_dropout,
         group_peft_lora_pairs,
+        peft_spellings,
         rename_to_mlx_tree,
     )
     import mlx.core as mx
@@ -20640,7 +20641,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         )
     by_name = dict(model.named_modules())
     pairs, peft_paths = rename_to_mlx_tree(pairs, by_name)
-    full_state, _ = rename_to_mlx_tree(full_state, by_name)
+    full_state, full_state_paths = rename_to_mlx_tree(full_state, by_name)
+    renamed = any(mlx != name for mlx, name in (peft_paths | full_state_paths).items())
     linear_types = (nn.Linear, nn.QuantizedLinear)
     dropout = float(cfg.get("lora_dropout") or 0.0)
     unmatched = []
@@ -20806,7 +20808,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     for _name in sorted(set(cfg.get("modules_to_save") or [])):
         for _parent_path, _parent in by_name.items():
             # Raw endswith, matching peft's selection (["head"] wraps lm_head).
-            if not _parent_path.endswith(_name):
+            if not any(p.endswith(_name) for p in (peft_spellings(_parent_path) if renamed else (_parent_path,))):
                 continue
             for _k, _v in _tree_flatten(_parent.parameters()):
                 _tname = _k.rsplit(".", 1)[-1]

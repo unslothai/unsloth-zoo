@@ -698,6 +698,13 @@ _PEFT_TO_MLX_VLM_PREFIXES = (
 )
 
 
+def peft_spellings(path):
+    """An MLX path and the names transformers may give it."""
+    return [path] + [
+        peft + path[len(mlx):] for peft, mlx in _PEFT_TO_MLX_VLM_PREFIXES if path.startswith(mlx)
+    ]
+
+
 def rename_to_mlx_tree(entries, module_names):
     """entries keyed by the MLX module they belong to, and {MLX path: PEFT path}; unknown names stay as they are."""
     renamed, origins = {}, {}
