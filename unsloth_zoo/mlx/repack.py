@@ -5215,8 +5215,9 @@ def repack_target(model):
         inference._release_kept_moe_plans(model)   # their references would fail every projection's ownership check
         _, verifier, languages, covered = inference._lane_coverage(model, None)
         simd = not nax.nax_available()
-        # The batch-invariant forward reads stock fields for singleton gathers, routers and hyper-connections.
-        if simd and any(callable(getattr(lm, "_batch_invariant_decode", None)) for lm in languages):
+        # Records match one-token decode for up to 4 rows. The batch-invariant forward reads stock fields for singleton
+        # gathers, routers and hyper-connections.
+        if simd and (inference._LANE_LOW_ROWS > 4 or any(callable(getattr(lm, "_batch_invariant_decode", None)) for lm in languages)):
             return
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
         # Calibration runs the lane kernels in this process; verify wrappers install lazily on the first _install_one (a rolled-back group leaves them installed).

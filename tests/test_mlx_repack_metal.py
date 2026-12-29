@@ -1935,6 +1935,10 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
         repack.repack_target(root)
         assert all(type(p) is nn.QuantizedLinear for p in covered)
     vars(root).pop("_unsloth_repack_done")
+    with patch.object(inference, "_LANE_LOW_ROWS", 5):
+        repack.repack_target(root)
+        assert all(type(p) is nn.QuantizedLinear for p in covered)
+    vars(root).pop("_unsloth_repack_done")
     root.lora_a = root.lora_b = mx.zeros(1)
     assert not repack._target_repackable(root)
     del root["lora_a"], root["lora_b"]
