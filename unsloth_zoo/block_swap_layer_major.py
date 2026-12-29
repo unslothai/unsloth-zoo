@@ -2221,7 +2221,8 @@ def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, ag
     # transformers 4.x capture wrappers on module.forward would stay installed when a micro-batch is unwound.
     owners = ([model] if model is not None else []) + list(layers)
     forwards_before = {id(m): (m, m.__dict__.get("forward", _MISSING)) for o in owners for m in o.modules()}
-    if first and any(getattr(m, "_unsloth_pipeline_stand_in", False) for m, _ in forwards_before.values()):
+    if first and any(getattr(m, "_unsloth_pipeline_stand_in", False) or m._backward_hooks or m._backward_pre_hooks
+                     for m, _ in forwards_before.values()):
         first = 0
     try:
         swapped = [m for o in owners for m in o.modules() if type(m) in classes]

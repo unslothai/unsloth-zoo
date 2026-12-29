@@ -64,7 +64,8 @@ def test_frozen_blocks_are_neither_fetched_nor_replayed_in_the_backward(reentran
 
 @pytest.mark.parametrize("reentrant", [True, False])
 @pytest.mark.parametrize("case", ["all layers", "one layer", "embedding", "head", "no embedding", "stand-in",
-                                  "input gradient", "embedding gradient"])
+                                  "input gradient", "embedding gradient", "backward hook",
+                                  "backward pre hook", "embedding backward hook"])
 def test_a_needed_gradient_keeps_the_whole_backward(case, reentrant):
     model = _model(reentrant = reentrant, layers = LAYERS, arch = "qwen3", train_embed = case == "embedding",
                    train_head = case == "head")
@@ -84,10 +85,16 @@ def test_a_needed_gradient_keeps_the_whole_backward(case, reentrant):
     elif case == "embedding gradient":
         embedding.register_forward_hook(
             lambda module, args, out: out.register_hook(lambda grad: seen.append(grad.clone())) and None)
+    elif case == "backward hook":
+        layers[2].mlp.register_full_backward_hook(lambda module, grads, out: seen.append(out[0].clone()))
+    elif case == "backward pre hook":
+        layers[2].mlp.register_full_backward_pre_hook(lambda module, out: seen.append(out[0].clone()))
+    elif case == "embedding backward hook":
+        embedding.register_full_backward_hook(lambda module, grads, out: seen.append(out[0].clone()))
     _check(model, swapper, batches, items, replays = MICRO * LAYERS)
     if case == "input gradient":
         assert all(batch["inputs_embeds"].grad is not None for batch in batches)
-    if case == "embedding gradient":
+    if case.startswith(("embedding gradient", "backward", "embedding backward")):
         assert len(seen) == 2 * MICRO and all(torch.equal(a, b) for a, b in zip(seen, seen[MICRO:]))
 
 
