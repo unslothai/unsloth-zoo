@@ -4,12 +4,30 @@
 """The Neural Engine split's host-side fallbacks, without the Neural Engine."""
 
 import os
+from types import SimpleNamespace
 
 import pytest
+from mlx_simulation import mlx_is_simulated
 
 pytest.importorskip("mlx.core")
 
 from unsloth_zoo.mlx import ane  # noqa: E402
+
+
+@pytest.mark.skipif(mlx_is_simulated(), reason = "Requires MLX quantization and Hadamard transforms")
+def test_short_program_reuses_the_full_tiles_quantized_weights():
+    mlp = SimpleNamespace(**{
+        name: ane.nn.QuantizedLinear(256, 256, bias = False, bits = 4)
+        for name in ("gate_proj", "up_proj", "down_proj")
+    })
+    layers, sources = [(mlp, 128)], [ane._sources(mlp)]
+    full, weights = ane._bank_program(layers, 64, sources)
+    assert full.count(" = quantize(") == 1
+    both, shared = ane._bank_program(layers, 64, sources, short = True)
+    assert shared == weights
+    assert full.count("func procedure") == 1 and both.count("func procedure") == 2
+    assert "procedure001<ios18>(tensor<fp16, [1, 256, 1, 32]>" in both
+    assert both.count(" = quantize(") == 2
 
 
 def test_an_unwritable_calibration_cache_is_skipped(tmp_path, monkeypatch):

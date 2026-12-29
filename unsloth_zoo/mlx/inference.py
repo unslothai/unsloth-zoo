@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from threading import RLock, local
 from types import CodeType, FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
@@ -174,6 +175,8 @@ def _bindings_intact(bindings):
 
 
 def _verify_bindings_intact(bindings):
+    if bindings is None:
+        return False
     checks = getattr(_VERIFY_STATE, "verify_checks", None)
     if checks is None:
         return _bindings_intact(bindings)
@@ -6359,6 +6362,28 @@ _LANE_NORM_SPLIT = """
     sums_lo[offset] = T(total - float(T(total)));
 """
 
+# The lane table of `values`, a row of K held in threadgroup memory (1024 threads; other sizes substitute the stride).
+_DENSE_SIMD_TABLE = """\
+    const uint inner = lid & 7;
+    // A lane's run of GS / 8 values: words of 2 * H codes, the low or high H of each, as a paired reader holds them.
+    for (uint group = lid >> 3; group < K / GS; group += 128) {
+        const uint offset = group * GS + GS / 4 * (inner >> 1) + H * (inner & 1);
+        float sum = 0;
+        for (uint j = 0; j < GS / 8; ++j) sum += float(values[offset + 2 * H * (j / H) + j % H]);
+        // Contiguous lane bits 0, 1, 2 are paired reader bits 1, 2, 4.
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        sum += simd_shuffle_xor(sum, 4);
+        // The last real row fills the padding of the eight-row tile.
+        for (uint r = row; r < 8; r += (row + 1 == M ? 1 : 8)) {
+            const uint l = ((inner & 4) << 2) | ((inner & 3) << 1) | ((r & 4) << 1) | ((r & 2) >> 1);
+            for (uint j = 0; j < GS / 8; ++j)
+                table[(group * 32 + l) * (GS / 4) + 2 * j + (r & 1)] = values[offset + 2 * H * (j / H) + j % H];
+            if (inner == 0) sums[group * 8 + r] = sum;
+        }
+    }
+"""
+
 _DENSE_SIMD_NORM = """
     #pragma clang fp contract(off) reassociate(off)
     const uint row = threadgroup_position_in_grid.x, lid = thread_position_in_threadgroup.x;
@@ -6385,25 +6410,7 @@ _DENSE_SIMD_NORM = """
         out[row * K + col] = value;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint inner = lid & 7;
-    // A lane's run of GS / 8 values: words of 2 * H codes, the low or high H of each, as a paired reader holds them.
-    for (uint group = lid >> 3; group < K / GS; group += 128) {
-        const uint offset = group * GS + GS / 4 * (inner >> 1) + H * (inner & 1);
-        float sum = 0;
-        for (uint j = 0; j < GS / 8; ++j) sum += float(values[offset + 2 * H * (j / H) + j % H]);
-        // Contiguous lane bits 0, 1, 2 are paired reader bits 1, 2, 4.
-        sum += simd_shuffle_xor(sum, 1);
-        sum += simd_shuffle_xor(sum, 2);
-        sum += simd_shuffle_xor(sum, 4);
-        // The last real row fills the padding of the eight-row tile.
-        for (uint r = row; r < 8; r += (row + 1 == M ? 1 : 8)) {
-            const uint l = ((inner & 4) << 2) | ((inner & 3) << 1) | ((r & 4) << 1) | ((r & 2) >> 1);
-            for (uint j = 0; j < GS / 8; ++j)
-                table[(group * 32 + l) * (GS / 4) + 2 * j + (r & 1)] = values[offset + 2 * H * (j / H) + j % H];
-            if (inner == 0) sums[group * 8 + r] = sum;
-        }
-    }
-"""
+""" + _DENSE_SIMD_TABLE
 
 _DENSE_SIMD_SWIGLU = ("vec<T, 2>(silu[as_type<ushort>(gate[index.x])] * up[index.x], "
                       "silu[as_type<ushort>(gate[index.y])] * up[index.y])")
@@ -6543,7 +6550,8 @@ def _lane_norm_operands(x, group_size = None):
 def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
     shape = (1, rows, width)
     source = _DENSE_SIMD_NORM.replace("MERGE", "bfloat(x[index] + residual[index])" if residual else "x[index]")
-    source = matmul._lane_table_layout(source.replace("STORE", "merged[index] = value;" if residual else ""), half)
+    source = matmul._lane_table_layout(source.replace("STORE", "merged[index] = value;" if residual else "")
+                                       .replace("== M", "== threadgroups_per_grid.x"), half)
     call = mx.fast.metal_kernel(
         name = "unsloth_dense_simd_norm" + "_residual" * residual + ("" if half else "_generic"),
         input_names = ["x", "w", "eps", *(["residual"] if residual else [])],
@@ -6551,7 +6559,7 @@ def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
         source = source, compile_options = {"math_mode": "safe"},
     )
     return functools.partial(
-        call, template = [("M", rows), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
+        call, template = [("K", width), ("GS", group_size), *([("H", half)] if half else [])],
         grid = (1024 * rows, 1, 1), threadgroup = (1024, 1, 1),
         output_shapes = [shape, (width // group_size, 32, group_size // 4), (width // group_size, 8), *([shape] if residual else [])],
         output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, *([mx.bfloat16] if residual else [])],
@@ -6559,14 +6567,15 @@ def _dense_simd_norm_launch(rows, width, residual, group_size = 64, half = 4):
 
 
 @functools.cache
-def _dense_simd_swiglu_launch(rows, width, half = 4, group_size = 64):
+def _dense_simd_swiglu_launch(width, half = 4, group_size = 64):
     call = mx.fast.metal_kernel(name = "unsloth_dense_simd_swiglu" + ("" if half else "_generic"),
                                 input_names = ["gate", "up", "silu"], output_names = ["table", "sums"],
                                 source = matmul._lane_table_layout(
-                                    matmul._LANE_TABLE_SOURCE.replace("PAIR", _DENSE_SIMD_SWIGLU), half))
+                                    matmul._LANE_TABLE_SOURCE.replace("PAIR", _DENSE_SIMD_SWIGLU), half)
+                                .replace("(M - 1)", "(gate_shape[1] - 1)"))
     groups = width // group_size
     return functools.partial(
-        call, template = [("T", mx.bfloat16), ("M", rows), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
+        call, template = [("T", mx.bfloat16), ("K", width), ("GS", group_size), *([("H", half)] if half else [])],
         grid = (128 * (-(-groups // 4)), 1, 1),
         threadgroup = (128, 1, 1), output_shapes = [(groups, 32, group_size // 4), (groups, 8)],
         output_dtypes = [mx.bfloat16, mx.float32],
@@ -6607,25 +6616,35 @@ def _dense_simd_normalized(norm, x, residual = None, layout = (64, 4)):
         _VERIFY_STATE.dense_simd_norm = outer
 
 
-def _dense_simd_down(gate, up, residual, weights, *, bits = 4):
-    if gate.ndim != 3 or gate.shape != up.shape or residual.ndim != 3:
+def _dense_simd_down(gate, up, residual, weights, *, bits = 4, activation = nn.silu):
+    """The projection by `weights` of `activation(gate) * up`, plus `residual` where one is given, or None."""
+    if gate.ndim != 3 or gate.shape != up.shape:
         return None
     batch, rows, width = gate.shape
-    n, scales = residual.shape[-1], weights[1]
-    group_size = width // scales.shape[-1] if scales.ndim == 2 and scales.shape[-1] else 0
+    record = isinstance(weights, repack._RecordSnapshot)
+    if record:
+        n, group_size = weights.shape[0], weights.group_size
+        if bits != weights.bits or not weights.accepts(width, gate.dtype):
+            return None
+    else:
+        n, scales = weights[0].shape[0], weights[1]
+        group_size = width // scales.shape[-1] if scales.ndim == 2 and scales.shape[-1] else 0
     half = _dense_simd_half(group_size, bits)
-    if (batch != 1 or not 1 <= rows <= 8 or residual.shape != (1, rows, n) or half is None
-            or not gate.dtype == up.dtype == residual.dtype == mx.bfloat16
+    if (batch != 1 or not 1 <= rows <= 8 or half is None or not gate.dtype == up.dtype == mx.bfloat16
+            or residual is not None and (residual.shape != (1, rows, n) or residual.dtype != mx.bfloat16)
             or not matmul._dense_simd_reader(n, width, gate.dtype, bits)
-            or weights[0].shape != (n, width * bits // 32) or group_size not in matmul._LANE_GROUP_SIZES
+            or (not record and weights[0].shape != (n, width * bits // 32)) or group_size not in matmul._LANE_GROUP_SIZES
             or width % group_size or width * 8 >= 1 << 32):
         return None
-    table = _qwen4_table(nn.silu, mx.bfloat16)
+    table = _qwen4_table(activation, mx.bfloat16)
     if table.dtype != mx.bfloat16:
         return None
-    operands = _dense_simd_swiglu_launch(rows, width, half, group_size)(inputs = [gate, up, table])
+    operands = _dense_simd_swiglu_launch(width, half, group_size)(inputs = [gate, up, table])
+    if record:
+        y, = matmul.simd_record_products(gate.reshape(rows, width), [weights.weight], bits, operands, residual, group_size)
+        return y.reshape(1, rows, n)
     result = matmul._lane_simd_dense(gate.reshape(rows, -1), [weights], bits = bits, operands = operands, residual = residual)
-    return result[0].reshape(residual.shape) if result is not None else None
+    return result[0].reshape(1, rows, n) if result is not None else None
 
 
 _DENSE_SIMD_PROBE = (5, 8192, 16)   # rows, width, outputs
@@ -7135,25 +7154,41 @@ def _transformable(fused, separate):
 
 
 @functools.cache
-def _centered_join_kernel():
-    return mx.fast.metal_kernel(name = "unsloth_centered_join", input_names = ["residual", "x", "post", "next", "eps"],
-                                output_names = ["h", "normed"], header = _CENTERED_JOIN_HEADER, source = _CENTERED_JOIN)
+def _centered_join_kernel(half = None):
+    name, source, outputs = "unsloth_centered_join", _CENTERED_JOIN, ["h", "normed"]
+    if half is not None:
+        name, outputs = name + "_table" + ("" if half else "_generic"), [*outputs, "table", "sums"]
+        source = "  threadgroup T values[W];\n" + source.replace("normed[row + at] =", "normed[row + at] = values[at] =") + (
+            "  threadgroup_barrier(mem_flags::mem_threadgroup);\n  {\n    #pragma clang fp contract(off) reassociate(off)\n"
+            "    const uint row = threadgroup_position_in_grid.y;\n"
+            + matmul._lane_table_layout(_DENSE_SIMD_TABLE.replace("group += 128", "group += GROUP / 8")
+                                        .replace("== M", "== threadgroups_per_grid.y"), half) + "  }\n")
+    return mx.fast.metal_kernel(name = name, input_names = ["residual", "x", "post", "next", "eps"], output_names = outputs,
+                                header = _CENTERED_JOIN_HEADER, source = source)
 
 
 @functools.lru_cache(maxsize = 64)
-def _centered_join_plan(shape, dtype, post_eps, next_eps):
+def _centered_join_plan(shape, dtype, post_eps, next_eps, layout = None):
     width = shape[-1]
     # row_reduce's threadgroup for a row this wide.
     group = 32 if width <= 512 else 128 if width <= 1024 else min(1024, 32 * -(-width // 128))
     args = dict(template = [("T", dtype), ("W", width), ("GROUP", group)], grid = (group, math.prod(shape) // width, 1),
                 threadgroup = (group, 1, 1), output_shapes = [shape, shape], output_dtypes = [dtype, dtype])
-    kernel, eps = _centered_join_kernel(), mx.array([post_eps, next_eps], mx.float32)
+    kernel, eps = _centered_join_kernel(layout and layout[1]), mx.array([post_eps, next_eps], mx.float32)
+    if layout is not None:
+        group_size, half = layout
+        args["template"] += [("K", width), ("GS", group_size), *([("H", half)] if half else [])]
+        args["output_shapes"] += [(width // group_size, 32, group_size // 4), (width // group_size, 8)]
+        args["output_dtypes"] += [dtype, mx.float32]
+        return mx.compile(lambda *inputs: tuple(kernel(inputs = [*inputs, eps], **args)))
     return mx.compile(_transformable(lambda *inputs: tuple(kernel(inputs = [*inputs, eps], **args)),
                                      lambda *inputs: _centered_mlp_input(*inputs, post_eps, next_eps)))
 
 
-def _centered_join(residual, x, post_weight, next_weight, post_eps, next_eps):
-    return _centered_join_plan(x.shape, x.dtype, post_eps, next_eps)(residual, x, post_weight, next_weight)
+def _centered_join(residual, x, post_weight, next_weight, post_eps, next_eps, layout = None):
+    """`h = residual + centered norm(x)` and `h`'s own centered norm, in one launch; the native chain's bits. With a
+    `layout`, `(group_size, half)`, also the lane table and group sums of that norm, for a block of up to 8 rows."""
+    return _centered_join_plan(x.shape, x.dtype, post_eps, next_eps, layout)(residual, x, post_weight, next_weight)
 
 
 def _check_centered_kernel(key, compare):
@@ -7173,27 +7208,31 @@ def _check_centered_kernel(key, compare):
         return verdict
 
 
-def _centered_joins(residual, x, *weights):
+def _centered_joins(residual, x, *weights, layout = None):
     width = x.shape[-1]
     if (width <= 64 or not x.size or residual.shape != x.shape   # row_reduce sums narrower rows in another order
             or any(a.dtype != x.dtype for a in (residual, *weights)) or any(w.shape != (width,) for w in weights)):
         return False
-    key = ("join", x.dtype, width)
+    key = ("join", x.dtype, width, *(layout or ()))
     verdict = _CENTERED_VERDICTS.get(key)
     if verdict is None:
         def compare():
             keys = mx.random.split(mx.random.key(width), 4)
             w1, w2 = ((mx.random.normal((width,), key = k) * 0.5).astype(x.dtype) for k in keys[2:])
             pairs = []
-            for shape in ((1, 1, width), (2, 17, width)):   # MLX sums 32 rows or more in another kernel
+            # MLX sums 32 rows or more in another kernel; a table pads its rows to 8.
+            for shape in ((1, 1, width), (2, 17, width)) if layout is None else ((1, 5, width), (1, 8, width)):
                 r, m = ((mx.random.normal(shape, key = k) * 4).astype(x.dtype) for k in keys[:2])
-                pairs += zip(_centered_join(r, m, w1, w2, 1e-8, 1e-5), _centered_mlp_input(r, m, w1, w2, 1e-8, 1e-5))
+                native = _centered_mlp_input(r, m, w1, w2, 1e-8, 1e-5)
+                if layout is not None:
+                    native += tuple(matmul._lane_table_launch(*shape[1:], layout[0], x.dtype, layout[1])(inputs = [native[1][0]]))
+                pairs += zip(_centered_join(r, m, w1, w2, 1e-8, 1e-5, layout), native)
             return pairs
 
         verdict = _check_centered_kernel(key, compare)
         if not verdict and key in _CENTERED_VERDICTS:
             logger.warning("the joined centered RMS norms differ from the separate ones, failed to build or need more threads than this GPU "
-                           "allows, for %s rows of %d; the separate ones stay in use", x.dtype, width)
+                           "allows, for %s rows of %d%s; the separate ones stay in use", x.dtype, width, " and their lane table" * bool(layout))
     return verdict
 
 
@@ -7205,8 +7244,16 @@ def _routed_norm(x, weight, eps):
 
 
 def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
-    joined = _centered_joins(residual, attention, post_weight, pre_weight)
-    return (_centered_join if joined else _centered_mlp_input)(residual, attention, post_weight, pre_weight, post_eps, pre_eps)
+    block = getattr(_CENTERED_NATIVE, "block", None)
+    args = residual, attention, post_weight, pre_weight
+    if not _centered_joins(*args):
+        return _centered_mlp_input(*args, post_eps, pre_eps)
+    layout = None if block is None else _lane_block_table(block, attention)
+    if layout is None or not _centered_joins(*args, layout = layout):
+        return _centered_join(*args, post_eps, pre_eps)
+    h, normed, *operands = _centered_join(*args, post_eps, pre_eps, layout)
+    _VERIFY_STATE.dense_simd_norm = normed, operands, layout   # until `block` has read it
+    return h, normed
 
 
 def _routed_finish(residual, output, weight, eps):
@@ -7290,7 +7337,17 @@ def _centered_routed_class(base):
             return _run_native(base, self, args, kwargs)
         if "_finish_mlp" in routes:
             _CENTERED_NATIVE.after = self.__dict__.get("_unsloth_next_norm")
-        return routed(self, *args, **kwargs)
+        if "_prepare_mlp_input" not in routes:
+            return routed(self, *args, **kwargs)
+        outer_block = getattr(_CENTERED_NATIVE, "block", None)
+        outer_norm = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+        block = self.get("mlp")
+        _CENTERED_NATIVE.block = block if block is not None and "_unsloth_lane_block" in vars(block) else None
+        try:
+            return routed(self, *args, **kwargs)
+        finally:
+            _CENTERED_NATIVE.block = outer_block
+            _VERIFY_STATE.dense_simd_norm = outer_norm
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
 
@@ -7456,7 +7513,7 @@ def _prepared_heads_kernel():
 def _prepared_heads_plan(batch, rows, heads, kv_heads, dim, dtype, eps, factor, rope, placed, offsets):
     args = dict(
         template = [("T", dtype), ("D", dim), ("HEADS", heads), ("KV_HEADS", kv_heads), ("ROPE", rope), ("PLACED", placed),
-                    ("OFFSETS", offsets)],
+                    ("OFFSETS", 1 if placed else offsets)],
         grid = (32 * (heads + kv_heads), rows, batch), threadgroup = (32, 1, 1),
         output_shapes = [(batch, heads, rows, dim), (batch, kv_heads, rows, dim)], output_dtypes = [dtype, dtype])
     kernel, constants = _prepared_heads_kernel(), [mx.array([eps], mx.float32), mx.array([factor], mx.float32)]
@@ -7548,10 +7605,24 @@ def _join_projections(layer):
     return joined
 
 
+_LANE_BINDINGS = None
+
+
+def _lane_bindings():
+    global _LANE_BINDINGS
+    if _LANE_BINDINGS is None:
+        _LANE_BINDINGS = _resolved_bindings(_NAX_QMM_CONTRACT)
+    return _LANE_BINDINGS
+
+
 def _joined_products(layer, x):
-    calls = [type(getattr(layer, name)).__call__ for name in _GATED_PROJECTIONS]
+    projections = [getattr(layer, name) for name in _GATED_PROJECTIONS]
+    if any(vars(p).get("_unsloth_lane_qmm") for p in projections) and (products := _lane_projections(projections, x, _lane_bindings())):
+        return {name: products[i] for i, name in enumerate(_GATED_PROJECTIONS) if i in products}
+    calls = [_stock_call(p, x.size // x.shape[-1]) for p in projections]
     # The small-row routes among these calls leave such a block to stock.
-    if not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls):
+    if (not all(call is nn.QuantizedLinear.__call__ or call in _ONE_ROW_STOCK_CALLS for call in calls)
+            or any(isinstance(p, repack.RepackedLinear) for p in projections)):
         return {}
     with _CENTERED_LOCK:
         owners, joined = vars(layer).get(_JOINED_PROJECTIONS, (None, None))
@@ -7653,7 +7724,8 @@ def _gated_attention_class(base):
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
         gate = project("gate_proj")
         if output.dtype == gate.dtype == dtype:
-            return self.o_proj(_attention_gate(output, gate))
+            y = _lane_product(self.o_proj, gate, output, mx.sigmoid)
+            return self.o_proj(_attention_gate(output, gate)) if y is None else y
         return self.o_proj(output * mx.sigmoid(gate))
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
@@ -9028,10 +9100,10 @@ def _fold_plan(x, inds, scores, shared, routed, common, group_size, bits):
 
 
 @functools.cache
-def _shared_expert_bindings(cls):
-    """What a stock `down(swiglu(gate(x), up(x)))` shared expert class resolves to, or None."""
+def _shared_expert_bindings(cls, body = "ec6fbfefb1f0b4c0"):
+    """What a stock `down(swiglu(gate(x), up(x)))` class, whose call has `body`'s fingerprint, resolves to, or None."""
     name = f"{cls.__name__}.__call__"
-    return _resolved_bindings({cls.__module__: {name: "ec6fbfefb1f0b4c0", "swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]}, **_CONV_SILU_CONTRACT})
+    return _resolved_bindings({cls.__module__: {name: body, "swiglu": _MOE_ROUTED_FUNCTIONS["swiglu"]}, **_CONV_SILU_CONTRACT})
 
 
 def _rows_packed(tensor):
@@ -13545,10 +13617,15 @@ def _dense_prefill_qmm(module, x, bindings):
     key = (_dense_qmm_rows(M, N, K), *family)
     verdicts = _packing_cache(_DENSE_QMM_VERIFIED)
     verified = verdicts.get(key)
-    if tile is None and (verified is False or family in verdicts):   # one differing row count retires the projection shape
+    simd = tile is not None and repack.simd_record(module)
+    if (tile is None or simd) and (verified is False or family in verdicts):   # one differing row count retires the family
         return (_tiled_prefill_qmm(module, x, w, scales, biases, M, N, K, bindings)
                 if module.__dict__.get("_unsloth_tiled_qmm") else None)
-    if tile is not None:
+    if simd:
+        if matmul.record_prefill_grid(M, N, group_size):
+            return None
+        weight = matmul.simd_record_unpack(tile, bits, group_size, dense=True)[0]
+    elif tile is not None:
         weight = matmul.packed_dequantize(tile, group_size, x.dtype, dense_key = key, bits = bits)
         if weight is None:
             return None
@@ -13556,10 +13633,13 @@ def _dense_prefill_qmm(module, x, bindings):
         weight = mx.dequantize(w, scales, biases, group_size = group_size, bits = bits, mode = mode).astype(x.dtype)
     dense = x @ weight.T
     if verified is None:
-        if tile is not None:
-            w, scales, biases = module.borrow()
-        native = mx.quantized_matmul(x, w, scales = scales, biases = biases, transpose = True,
-                                     group_size = group_size, bits = bits, mode = mode)
+        if simd:
+            native = matmul.simd_record_prefill(x.reshape(M, K), tile, bits, group_size).reshape(*x.shape[:-1], N)
+        else:
+            if tile is not None:
+                w, scales, biases = module.borrow()
+            native = mx.quantized_matmul(x, w, scales = scales, biases = biases, transpose = True,
+                                         group_size = group_size, bits = bits, mode = mode)
         _staged_ready()
         try:
             verified = _settled(native.dtype == dense.dtype and bool(
@@ -13606,7 +13686,6 @@ def _dense_prefill_in_scope(module, x):
 
 
 def prefill_route(module, rows):
-    """The route a `rows`-row call of this quantized linear takes in its scopes; an unchecked route counts as taken."""
     d = vars(module)
     with repack.read_repacked(module) as owner:
         int8_ready = owner is None or repack.repacked_int8_ready(owner)
@@ -13622,7 +13701,8 @@ def prefill_route(module, rows):
             and nax._int8_dtype_ok(dtype)
             and _NAX_INT8_QMM_VERIFIED.get(("dense", N, K, module.group_size, module.bits, dtype)) is not False):
         return "int8"
-    if not d.get("_unsloth_dense_qmm_scopes"):
+    scoped = d.get("_unsloth_dense_qmm_scopes")
+    if not scoped:
         return "compact" if isinstance(module, repack.RepackedRecordLinear) else "stock"
     if (owner is not None and repack.verified_repacked_prefill(module, rows, N, K, dtype)
             and repack._REPACKED_STAGED_VERIFIED.get((rows, N, K, module.group_size, module.bits, dtype)) is not False):
@@ -13630,12 +13710,12 @@ def prefill_route(module, rows):
     if (_dense_prefill_serves() and rows >= _DENSE_QMM_MIN_ROWS and N != 1
             and -(-rows // 16) * -(-N // 16) > _DENSE_QMM_MIN_TILES and N * K <= _DENSE_QMM_MAX_WEIGHTS):
         family = (N, K, module.bits, module.group_size, module.mode, dtype, codes, dtype, bias)
-        if family not in _DENSE_QMM_VERIFIED:
+        if family not in _packing_cache(_DENSE_QMM_VERIFIED):
             return "dense"
     if (_dense_prefill_serves() and d.get("_unsloth_tiled_qmm") and module.mode == "affine" and not N % _TILED_QMM_TILE["BN"]
             and not _tile_shape_loses(rows, N)):
         return "tiled"
-    return "stock"
+    return "compact" if repack.simd_record(module) else "stock"
 
 
 def _dense_linear(module, x, bindings, native):
@@ -13661,7 +13741,6 @@ def _dense_qmm_class(*cache_key):
 
 @contextmanager
 def dense_prefill_linear(model, *, _modules = None):
-    """Run prefill-sized quantized projections as one dequantize and a dense matmul, bit-identical to stock."""
     changed = []
     try:
         with _DENSE_QMM_LOCK:
@@ -13676,7 +13755,7 @@ def dense_prefill_linear(model, *, _modules = None):
                     if id(module) in seen:   # named_modules() yields a shared module once per path
                         continue
                     seen.add(id(module))
-                    if (type(module) not in (fused, nn.QuantizedLinear, repack.RepackedLinear)
+                    if (type(module) not in (fused, nn.QuantizedLinear, repack.RepackedLinear) and not repack.simd_record(module)
                             and getattr(type(module), "_unsloth_nax_qmm_native", None) is not nn.QuantizedLinear):
                         continue
                     if module.__dict__.get("_unsloth_dense_qmm_scopes"):
@@ -13689,7 +13768,7 @@ def dense_prefill_linear(model, *, _modules = None):
                         if type(module) is nn.QuantizedLinear:
                             module.__class__ = fused
                         module._unsloth_dense_qmm_scopes = 1
-                        if tiled:
+                        if tiled and not repack.simd_record(module):
                             module.__dict__["_unsloth_tiled_qmm"] = True
                     changed.append((module, fused))
         yield model
@@ -16373,7 +16452,9 @@ def _qmv_rows_kernel(p, source = None):
     """The verified QMV kernel for the sampled weights, or None."""
     if source is None:
         source = _read_unrepacked(lambda: _stock_source(p), lambda: repack.capture_source(p))
-    arrays, group_size, bits, mode, encoding, dtype = source
+    if getattr(source, "simd", False):
+        return None
+    arrays, group_size, bits, mode, encoding, dtype = source[:6]
     tiled = encoding is not None
     settled = p.__dict__.get("_unsloth_qmv_rows")
     # The kernel bypasses the layer's call, so that call's one-row result must be the stock one.
@@ -17108,6 +17189,10 @@ _DENSE_SIMD_BITS = (2, 3, 4, 5, 6, 8)
 
 
 def _dense_simd_weights(p, shape, dtype, *, bits = (4,)):
+    if repack._live and (record := repack.read_record(p)) is not None and record.simd:
+        if record.bias is None and record.bits in bits and record.accepts(shape[-1], dtype):
+            return record
+        return None
     native = vars(type(p)).get("_unsloth_lane_native")
     if (native is None or type(p) is not _lane_module_class(native)
             or (native is not nn.QuantizedLinear and native.__call__ not in _ONE_ROW_STOCK_CALLS)
@@ -17239,6 +17324,8 @@ def _dense_simd_table(ps, x):
             continue
         md, w = vars(p), dict.get(p, "weight")
         ready, gs, bits = md.get("_unsloth_lane_qmm_ready"), md.get("group_size"), md.get("bits")
+        if repack._live and repack.simd_record(p) and "bias" not in p:
+            w, ready = dict.get(p, "repacked"), (shape,)
         if (ready and shape in ready and md.get("_unsloth_lane_qmm") and bits in _DENSE_SIMD_BITS
                 and gs in matmul._LANE_GROUP_SIZES and type(w) is mx.array and not p.training and "bias" not in p
                 and (half := _dense_simd_half(gs, bits)) is not None):
@@ -17262,6 +17349,30 @@ class _DenseSIMDLayer(NamedTuple):
         return _dense_simd_down(gate, up, residual, weights, bits = down.bits)
 
 
+def _lane_product(p, gate, x, activation):
+    """`p(activation(gate) * x)` from a lane table of the product, with the bits of p's own lane call, or None."""
+    if (not vars(p).get("_unsloth_lane_qmm") or x.ndim != 3 or x.shape[0] != 1
+            or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or getattr(_LANE_STATE, "native", False)
+            or not _verify_bindings_intact(_lane_bindings())):
+        return None
+    weights = _dense_simd_weights(p, x.shape, x.dtype, bits = _DENSE_SIMD_BITS)
+    if weights is None or not _dense_simd_tables_available(p.group_size):
+        return None
+    return _dense_simd_down(gate, x, None, weights, bits = p.bits, activation = activation)
+
+
+def _lane_block_table(block, x):
+    gate, up = block.get("gate_proj"), block.get("up_proj")
+    if (block.training or x.ndim != 3 or x.shape[0] != 1 or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8
+            or x.dtype != mx.bfloat16 or getattr(_LANE_STATE, "native", False)
+            or nax.nax_available()   # projections on the tensor units read no table
+            or any(getattr(gate, name, None) != getattr(up, name, None) for name in ("group_size", "bits"))
+            or not _verify_bindings_intact(_lane_bindings())):
+        return None
+    layout = _dense_simd_table((gate,), x)
+    return layout if layout is not None and _dense_simd_table((up,), x) == layout else None
+
+
 def _dense_simd_fits(layer, x):
     if (x.ndim != 3 or x.shape[0] != 1 or x.dtype != mx.bfloat16
             or not max(4, _LANE_LOW_ROWS) < x.shape[1] <= 8 or not getattr(_VERIFY_STATE, "serving", False)
@@ -17282,6 +17393,9 @@ def _dense_simd_fits(layer, x):
             and _dense_simd_half(down.group_size, bits) is not None
             and _dense_simd_weights(down, (1, x.shape[1], w.shape[1] * 32 // bits), x.dtype, bits = _DENSE_SIMD_BITS) is not None
             and _dense_simd_tables_available(down.group_size))
+    if repack._live and (rec := repack.read_record(down)) is not None and rec.simd:
+        fits = rec.shape[0] == x.shape[-1] and rec.bias is None and _dense_simd_tables_available(rec.group_size)
+        fits = fits and _dense_simd_half(rec.group_size, bits) is not None
     if nax_on:   # projections on the tensor units read no table; the norms follow a 4-bit down projection
         if fits and _dense_simd_norm_width(x.shape[-1], down.group_size):
             layout = (down.group_size, 4)
@@ -18729,10 +18843,11 @@ class DraftTree(NamedTuple):
     rank: mx.array
     score: mx.array = None
     logq: mx.array = None
+    seed_tokens: mx.array = None
 
     def first(self, rows):
         return DraftTree(self.tokens[:rows], self.parent[:rows], self.block.first(rows), self.rank[:rows], self.score[:rows],
-                         self.logq[:rows])
+                         self.logq[:rows], self.seed_tokens)
 
 
 _TAKEN_TREE_ROWS = 10  # a gated delta layer keeps eight forked states, and the last two rows fork none
@@ -18771,7 +18886,8 @@ def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken 
         output_shapes = [(rows,), (rows,), (rows,), (rows, depth + 1), (rows,), (rows,), (rows,), (rows,), (rows,)],
         output_dtypes = [mx.int32] * 7 + [mx.float32] * 2)
     tokens, depths, parents, path, fork, back, rank, score, logq = outputs
-    return DraftTree(tokens, parents, TreeBlock(depths, path, fork, back), rank, score, logq)
+    seeds = candidates.transpose(0, 2, 1).reshape(-1)
+    return DraftTree(tokens, parents, TreeBlock(depths, path, fork, back), rank, score, logq, seeds)
 
 
 @functools.cache
@@ -19342,6 +19458,11 @@ def _verify_lane(p, x, bindings):
         if not has_repacked and x.shape[-1] and _lane_low(p, x.size // x.shape[-1]):
             return None
         if has_repacked and (record := repack.read_record(p)) is not None:
+            if record.simd:
+                table = getattr(_VERIFY_STATE, "dense_simd_norm", None)
+                ready = (table and table[0] is x and x.shape[0] == 1 and 5 <= x.shape[1] <= 8
+                         and table[2] == (record.group_size, _dense_simd_half(record.group_size, record.bits)))
+                return record.project(x, prepared=table[1] if ready else None)
             prepared = _lane_norm_operands(x, 64) if record.group_size == 64 else None
             return record.project(x, verify = not getattr(_LANE_STATE, "native", False),
                                   prepared = None if prepared is None else prepared[0])
@@ -19420,7 +19541,11 @@ def _lane_projections(ps, x, bindings):
     table = dense[2] if dense is not None and dense[0] is x else None
     for i, p in enumerate(ps):
         if has_repacked and (record := repack.read_record(p)) is not None:
-            if 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
+            if record.simd:
+                if M and record.bias is None and record.accepts(K, x_dtype):
+                    reader = matmul.lane_qmms_reader(record.shape[0], K, record.group_size, record.bits, x_dtype, rows=M, nax_on=False)
+                    groups.setdefault((record.group_size, record.bits, ("records", reader)), []).append((i, record.weight))
+            elif 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
                 route = record.profile.route(M)
                 if len(route) >= 4 or repack.record_exact_rows_route(record.shape[0], K, record.bits, route, M, record.group_size):
                     launch = route
@@ -19509,7 +19634,16 @@ def _lane_projections(ps, x, bindings):
                 continue
         indices, weights = zip(*group)
         flat = x.reshape(M, K)
-        if isinstance(reader, tuple) and reader[0] == "simd_table":
+        if isinstance(reader, tuple) and reader[0] == "records":
+            ops = dense[1] if table == (group_size, _dense_simd_half(group_size, bits)) and M <= 8 else None
+            if ops is not None:
+                ops = tuple(map(mx.stop_gradient, ops))
+            ys = matmul.simd_record_products(mx.stop_gradient(flat), weights, bits, ops, group_size=group_size)
+            attach = repack.repacked_input_derivative(group_size, bits=bits, simd=True)
+            served.update({i: attach(x, y.reshape(*x.shape[:-1], -1), weight)
+                           for i, y, weight in zip(indices, ys, weights)})
+            continue
+        elif isinstance(reader, tuple) and reader[0] == "simd_table":
             ys = matmul._lane_simd_dense(flat, weights, bits = bits, operands = dense[1])
         elif reader == "packed":
             admit = admission(indices)
@@ -19538,6 +19672,29 @@ def _lane_module_class(base):
             return _lane_linear(self, x, bindings, base.__call__)
         methods = {"__call__": call}
     return type(f"_Lane{base.__name__}", (base,), {**methods, "_unsloth_lane_native": base})
+
+
+_LANE_BLOCK_CALL = "b54b0b214973cff3"   # the stock SwiGLU block's, with its types written out
+
+
+@functools.cache
+def _lane_block_class(base):
+    """`base`, a SwiGLU block, with its gate and up projections in one lane launch, or None if its call is not pinned."""
+    call = vars(base).get("__call__")
+    if not isinstance(call, FunctionType) or not _pinned_body(call, _LANE_BLOCK_CALL):
+        return None
+    pins, swiglu = _shared_expert_bindings(base, _LANE_BLOCK_CALL), call.__globals__["swiglu"]
+    if pins is None:
+        return None
+
+    def invoke(self, x):
+        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings()) if _bindings_intact(pins) else {}
+        if len(pair) != 2:
+            return base.__call__(self, x)
+        y = _lane_product(self.down_proj, pair[0], pair[1], nn.silu)
+        return self.down_proj(swiglu(pair[0], pair[1])) if y is None else y
+
+    return type(f"_Lane{base.__name__}", (base,), {"__call__": invoke, "_unsloth_lane_native": base})
 
 
 @functools.cache
@@ -19680,6 +19837,17 @@ def _release_fast_verify(model):
         depth, decided = state.pop(_FAST_VERIFY_SCOPE, (1, None))
         if depth > 1:
             state[_FAST_VERIFY_SCOPE] = (depth - 1, decided)
+    if depth == 1 and state.get("_unsloth_trial_packing"):
+        _rollback_trial_packing(model)
+
+
+def _rollback_trial_packing(model):
+    with repack.conversion_lock:
+        state = _fast_verify_state(model)
+        if (_FAST_VERIFY_PIN not in state and not _fast_verify_held(model)
+                and state.pop("_unsloth_trial_packing", False)):
+            repack.restore_model(model)
+            state.pop("_unsloth_repack_done", None)
 
 
 def _fast_verify_held(model):
@@ -19785,7 +19953,7 @@ def lane_tile_rows(model) -> int:
     try:
         _, native, languages, covered = _lane_coverage(model, None)
         inputs = {}
-        if wide_records and native is not None and any(isinstance(module, repack.RepackedRecordLinear) for module in covered):
+        if wide_records and any(isinstance(module, repack.RepackedRecordLinear) for module in covered):
             inputs = repack.record_input_signatures(native, languages)
         for module in covered:
             if isinstance(module, nn.QuantizedEmbedding):
@@ -19805,6 +19973,12 @@ def lane_tile_rows(model) -> int:
     finally:
         matmul.fast_lane_verify.reset(scope)
     return 0 if not any(weight_bits.values()) else 16 if weight_bits[16] > weight_bits[8] else 8
+
+
+def verify_tile_rows(model, lanes = True) -> int:
+    if lanes and fast_verify_covers(model):
+        return lane_tile_rows(model)
+    return 16 if nax.nax_available() else 8
 
 
 def _lane_coverage(model, modules):
@@ -19830,21 +20004,29 @@ def _lane_coverage(model, modules):
     return None, None, [], []
 
 
+def _lane_block_native(module):
+    cls = type(module)
+    return vars(cls).get("_unsloth_lane_native") or vars(cls).get("_unsloth_ane_native") or cls
+
+
 @contextmanager
 def row_invariant_lane_projections(model, *, _modules = None):
     """In speculative calls, affine projections over `_LANE_LOW_ROWS` and up to 32 rows run on `matmul.lane_qmm`."""
     owners, verifier = [], None
     try:
-        with _VERIFY_LOCK, repack.publication_lock:
+        with ane._LOCK, _VERIFY_LOCK, repack.publication_lock:
             target, native, found, covered = _lane_coverage(model, _modules)
             if covered:
                 bindings = _resolved_bindings(_NAX_QMM_CONTRACT)
                 if bindings is not None and nax.kernel_probe_passed(
                         matmul.LANE_QMM_PROBE_KEY, matmul.__name__, "probe_lane_qmm", matmul.lane_qmm_available):
                     verifiers = [] if target is None else [target]
+                    # A verifier joins its layers' projections itself.
+                    blocks = [] if verifiers else [module for module in {id(m): m for _, m in _fusion_modules(model, _modules)}.values()
+                                                   if not module.training and _lane_block_class(_lane_block_native(module)) is not None]
                     for owner in verifiers:
                         owner.__dict__.setdefault("_unsloth_lane_bindings", bindings)
-                    for owner in [*verifiers, *found, *covered]:
+                    for owner in [*verifiers, *found, *covered, *blocks]:
                         owner._unsloth_lane_verify_scopes = getattr(owner, "_unsloth_lane_verify_scopes", 0) + 1
                         owners.append(owner)
                     for owner in verifiers:
@@ -19857,14 +20039,19 @@ def row_invariant_lane_projections(model, *, _modules = None):
                         swapped = _lane_module_class(type(module))
                         if "_unsloth_lane_native" not in vars(type(module)) and swapped is not None:
                             module.__class__ = swapped
+                    for block in blocks:
+                        swapped = _lane_block_class(_lane_block_native(block))
+                        block._unsloth_lane_block = swapped
+                        if "_unsloth_ane_native" not in vars(type(block)):
+                            block.__class__ = swapped
         yield model
     finally:
-        with _VERIFY_LOCK, repack.publication_lock:
+        with ane._LOCK, _VERIFY_LOCK, repack.publication_lock:
             for owner in owners:
                 owner._unsloth_lane_verify_scopes -= 1
                 if not owner._unsloth_lane_verify_scopes:
                     for name in ("_unsloth_lane_verify_scopes", "_unsloth_lane_qmm", "_unsloth_lane_qmm_ready",
-                                 "_unsloth_lane_bindings"):
+                                 "_unsloth_lane_bindings", "_unsloth_lane_block"):
                         owner.__dict__.pop(name, None)
                     if "_unsloth_lane_native" in vars(type(owner)):
                         owner.__class__ = type(owner)._unsloth_lane_native
@@ -20047,8 +20234,29 @@ class _TargetHeadFP32(nn.Module):
                 or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm"))
 
     def verify_rows(self, x):
-        p, greedy = self.base_head, getattr(_VERIFY_STATE, "greedy_rows", ())
-        if (os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") == "0" or not getattr(_VERIFY_STATE, "lane", False)
+        p = self.base_head
+        if (req := getattr(_VERIFY_STATE, "ranked_head", None)) is not None:
+            if (getattr(_VERIFY_STATE, "lane", False) and not self._declined(p, x)
+                    and x.ndim == 3 and x.shape[0] == 1
+                    and _ranked_head_rows(x.shape[1])):
+                shape = _stock_sparse_head_shape(p)
+                if (shape is not None and shape[2] == x.dtype
+                        and (req.temperature == 0 or req.top_k < shape[0])
+                        and matmul.ranked_head_supported(*shape[:2], p.group_size, p.bits, p.mode, x.dtype)
+                        and _full_head_admitted(p, x, *shape[:2], self._bindings)
+                        and (planes := _ranked_head_cache(p, *shape[:2])) is not None):
+                    flat = x.reshape(-1, shape[1])
+                    _ranked_head_first_use("draw", flat, p, req)
+                    keys = None if req.keys is None else req.keys[: flat.shape[0]]
+                    tok, unc = matmul.ranked_head_draw(
+                        flat, *planes, top_k = req.top_k, temperature = req.temperature, top_p = req.top_p,
+                        min_p = req.min_p, keys = keys, seed_tokens = req.seed_tokens,
+                        group_size = p.group_size, force_fallback = req.force_fallback,
+                    )
+                    req.out.append((tok, unc, flat, p, keys))
+                    return mx.zeros((1, flat.shape[0], 1), mx.float32)
+        greedy = getattr(_VERIFY_STATE, "greedy_rows", ())
+        if (not _verify_shortlist_on() or not getattr(_VERIFY_STATE, "lane", False)
                 or self._declined(p, x) or p.bits != 8 or x.ndim != 3 or len(greedy) != x.shape[0] or not all(greedy)
                 or x.size // x.shape[-1] > matmul.LANE_QMM_MAX_ROWS):
             return None
@@ -20153,6 +20361,108 @@ def _verify_head_scan(head, N, K):
     # Pin the storage against address reuse, but release the copy when a source array dies.
     head.__dict__[key] = storage, packed, tuple(map(copy.copy, source)), tuple(ref(a, discard) for a in source)
     return packed
+
+
+def _verify_shortlist_on():
+    return os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") != "0"
+
+
+_RANKED_HEAD_SEEN = set()
+
+
+def _ranked_head_rows(rows):
+    # A raised cutoff keeps its widths native.
+    return matmul._RANKED_HEAD_MIN_ROWS <= rows <= matmul._RANKED_HEAD_MAX_ROWS and (_LANE_LOW_ROWS <= 4 or rows > _LANE_LOW_ROWS)
+
+
+def ranked_head_widths(lm, widths):
+    head, widths = getattr(lm, "lm_head", None), tuple(filter(_ranked_head_rows, widths))
+    if not widths or not isinstance(head, _TargetHeadFP32) or not _fast_verify_held(lm):
+        return ()
+    shape = _stock_sparse_head_shape(head.base_head)
+    return () if shape is None or _ranked_head_cache(head.base_head, *shape[:2]) is None else widths
+
+
+def refuse_ranked_head(lm):
+    held = vars(lm.lm_head.base_head)
+    held.pop("_unsloth_ranked_head_copy", None)
+    held["_unsloth_ranked_head_refused"] = True
+
+
+def _ranked_head_first_use(stage, flat, head, req):
+    """Count the round that compiles this stage's kernels, so it sets no price."""
+    rank = 0 if req.temperature == 0 else req.top_k
+    kernels = (stage, *flat.shape, head["weight"].shape[0], head.group_size, rank, rank and 0 < req.top_p < 1,
+               rank and stage == "fallback" and req.min_p > 0)
+    if kernels not in _RANKED_HEAD_SEEN:
+        _RANKED_HEAD_SEEN.add(kernels)
+        _FIRST_USE_WORK[0] += 1
+
+
+class _RankedHeadRequest(NamedTuple):
+    top_k: int
+    temperature: float
+    top_p: float
+    min_p: float
+    keys: mx.array | None
+    seed_tokens: mx.array | None
+    out: list
+    force_fallback: bool = False
+
+
+@contextmanager
+def _ranked_head_verify(request):
+    outer = getattr(_VERIFY_STATE, "ranked_head", None)
+    _VERIFY_STATE.ranked_head = request
+    try:
+        yield
+    finally:
+        _VERIFY_STATE.ranked_head = outer
+
+
+def _full_head_admitted(head, x, N, K, bindings):
+    """Whether the kernel that settles uncertain rows has passed its first-use check at x's rows, run here if due."""
+    verdicts = _packing_cache(_NAX_QMM_VERIFIED)
+    key = _small_m_runtime_key(_LANE_QMM_ROUTE, x.shape[1], N, K, head.group_size, head.bits, x.dtype, False)
+    if verdicts.get(key) is None:
+        _nax_small_m_qmm(head, x, bindings, _LANE_QMM_ROUTE, (1, matmul.LANE_QMM_MAX_ROWS))
+    return verdicts.get(key) is True
+
+
+def _ranked_head_cache(head, N, K):
+    """Packed screen and original storage for exact rereads, released with the head or source weights."""
+    if ("_unsloth_ranked_head_refused" in vars(head)
+            or not matmul.ranked_head_supported(N, K, head.group_size, head.bits, head.mode, head.scales.dtype)):
+        return None
+    source = head.weight, head.scales, head.biases
+    key = "_unsloth_ranked_head_copy"
+    storage = tuple((a.dtype, view) for a, view in zip(source, _verify_head_storage(source)))
+    held = head.__dict__.get(key)
+    if held is not None and held[0] == storage:
+        return held[1]
+    handles = tuple(map(copy.copy, source))
+    packed = matmul.ranked_head_build(*handles, head.group_size)
+    _FIRST_USE_WORK[0] += 1
+
+    def discard(dead, owner = ref(head)):
+        module = owner()
+        if module is not None and (cache := module.__dict__.get(key)) and any(dead is link for link in cache[-1]):
+            module.__dict__.pop(key, None)
+
+    head.__dict__[key] = storage, packed, handles, tuple(ref(a, discard) for a in source)
+    return packed
+
+
+def _ranked_head_fallback(head, flat, req, keys):
+    _ranked_head_first_use("fallback", flat, head, req)
+    logits = matmul.lane_qmm(flat, head["weight"], head["scales"], head["biases"],
+                             head.group_size, head.bits, output_dtype = mx.float32)
+    if req.temperature == 0:
+        fast = _normalized_tree_argmax(logits)
+        return mx.argmax(logits - mx.logsumexp(logits, axis = -1, keepdims = True), axis = -1).astype(mx.uint32) if fast is None else fast
+    return _sampled_top_k_logits(
+        logits, keys, req.top_k, req.temperature, req.top_p, req.min_p, norm = mx.logsumexp(logits, axis = -1),
+    )[0]
 
 
 def _fp32_target_head(head, bindings):
@@ -20390,13 +20700,18 @@ _HEAD_SCAN_BLOCK, _HEAD_SCAN_BASE = 2048, 98304
 class _HeadScan:
     """Ids a reply's coarse shortlist reads: below `_HEAD_SCAN_BASE`, the last block and blocks of seen tokens."""
 
-    def __init__(self, N, tokens = (), *, miss_budget = None):
+    REPLY_TOKENS = 64
+
+    def __init__(self, N, tokens = (), *, miss_budget = None, past = None):
         self.N, self.blocks, self._runs, self._packed_spans = N, {(N - 1) // _HEAD_SCAN_BLOCK}, None, None
         self._tokens, self._counts, self.miss_budget = 0, {}, miss_budget
+        self._typical = median((missed - 0.5) / served for missed, served in past) if past else 0.0
+        self._past, self._reply = past, None
         self.note(tokens)
+        self._reply = [0, 0]
 
     def note(self, tokens):
-        tail = (self.N - 1) // _HEAD_SCAN_BLOCK
+        tail, before = (self.N - 1) // _HEAD_SCAN_BLOCK, self._tokens
         seen = set()
         for token in tokens:
             t = int(token)
@@ -20412,6 +20727,14 @@ class _HeadScan:
         if seen:
             self.blocks |= seen
             self._runs = self._packed_spans = None
+        if self._past is None or self._reply is None:
+            return
+        short = self._reply[1] < self.REPLY_TOKENS
+        self._reply[0] += len(seen)
+        self._reply[1] += self._tokens - before
+        # Recorded as it runs: a stopped caller leaves no sign of a reply's end.
+        if short and self._reply[1] >= self.REPLY_TOKENS:
+            self._past.append(self._reply)
 
     def below_coverage_cap(self):
         return 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) < 3 * self.N
@@ -20424,7 +20747,7 @@ class _HeadScan:
         if self.miss_budget is None or self._tokens <= 0:
             return True
         singletons = sum(1 for count in self._counts.values() if count == 1)
-        return singletons / self._tokens < self.miss_budget * ((self.N - scanned) / self.N)
+        return max(singletons / self._tokens, self._typical) < self.miss_budget * ((self.N - scanned) / self.N)
 
     def runs(self, head, source = None):
         """Each scanned position's id and each span's (weight, scales, biases); None to read the whole head."""
@@ -20526,13 +20849,15 @@ def _shortlist_widths():
 class _SparseDrafter:
     """A proposal owns its shortlist until the selector consumes it; the head keeps only its weights."""
 
+    HEAD_TIMINGS = 4
+
     def __init__(self, model, target, original, bindings):
         self.model, self.target, self.original, self.bindings = model, target, original, bindings
         self.head, self.selector = model.lm_head, model.candidate_selector
         self.hidden, self.logits, self.select = model._hidden, model._logits, self.selector.select
         self.window_context = model._window_context if any(name == "_window_context" for _, name, _ in bindings) else None
         self.sparse_calls = 0
-        self._head_seconds = None
+        self._head_seconds = []
 
     def _eligible(self, batch, length, sampler, hidden):
         model, head, selector = self.model, self.head, self.selector
@@ -20557,14 +20882,14 @@ class _SparseDrafter:
             return None
         return shape
 
-    def head_scan(self, tokens):
+    def head_scan(self, tokens, past = None):
         """A reply's `_HeadScan`, started from its prompt; None when the head is not the sparse one."""
         shape = _sparse_head_shape(self.head)
-        return None if shape is None else _HeadScan(shape[0], tokens)
+        return None if shape is None else _HeadScan(shape[0], tokens, past = past)
 
-    def head_seconds(self):
-        if self._head_seconds is not None:
-            return self._head_seconds
+    def head_seconds(self, retime = False):
+        if self._head_seconds and not (retime and len(self._head_seconds) < self.HEAD_TIMINGS):
+            return min(self._head_seconds)
         shape = _sparse_head_shape(self.head)
         if shape is None or mx.default_device() != mx.gpu:
             return None
@@ -20577,8 +20902,8 @@ class _SparseDrafter:
         started = time.perf_counter()
         for _ in range(2):
             mx.eval(_sparse_head_candidates(self.head, probe, shape, None)[0])
-        self._head_seconds = (time.perf_counter() - started) / 2
-        return self._head_seconds
+        self._head_seconds.append((time.perf_counter() - started) / 2)
+        return min(self._head_seconds)
 
     def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None, *, retain = None):
         model, selector, original = self.model, self.selector, self.model.draft_block
@@ -20628,8 +20953,8 @@ class _SparseDrafter:
             else:
                 self.sparse_calls += 1
                 lattice = _sparse_proposal_lattice(selector, proposed, anchor, *shortlist, model.config.output_multiplier)
-                if retain is not None:
-                    retain(lattice)
+            if retain is not None:
+                retain(lattice)
             return lattice.tree(selector, rows, taken, calibration, attention_only,
                                 **({} if noise is None else {"noise": noise}))
         finally:
@@ -20708,7 +21033,7 @@ class _MarkovTreeDrafter:
         slots = mx.arange(length * top, dtype = mx.int32).reshape(1, length, top)
         tree = _lattice_tree(pred, mx.ones((1, length, pred.shape[-1]), mx.float32), succ, mx.array([length * top], mx.int32),
                              slots, mx.zeros((1, length, top), mx.float32), rows, taken, calibration)
-        return tree._replace(tokens = tokens[tree.tokens])
+        return tree._replace(tokens = tokens[tree.tokens], seed_tokens = tokens[tree.seed_tokens])
 
 
 def markov_tree_drafter(model, original):
@@ -28425,7 +28750,8 @@ SPECULATIVE_FAMILIES = {
         causal_mask = _qwen4_causal_mask),
 }
 # Model type -> language module whose speculative calls take lane projections with no exact verifier (Gemma 4 measured slower).
-LANE_FAMILIES = {"inkling2": "mlx_vlm.models.inkling2.language", "inkling2_loop": "mlx_vlm.models.inkling2.language"}
+LANE_FAMILIES = {"inkling2": "mlx_vlm.models.inkling2.language", "inkling2_loop": "mlx_vlm.models.inkling2.language",
+                 "muse_glimmer": "mlx_vlm.models.muse_glimmer.language"}
 
 
 # Outermost first. A scope neither bitwise nor measured as accurate as stock needs `opt_in` or a default-off flag.

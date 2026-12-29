@@ -68,3 +68,20 @@ def test_defaults_are_unchanged(fake_loggers, tmp_path):
     _setup(str(tmp_path))
     assert fake_loggers["wandb"]["name"] is None
     assert fake_loggers["tensorboard"] == str(tmp_path / "runs")
+
+
+def test_grpo_reports_only_public_reward_settings(fake_loggers, tmp_path):
+    from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXTrainer
+
+    trainer = MLXTrainer.__new__(MLXTrainer)
+    options = dict(token="private-option", use_auth_token="private-option", dtype="float32")
+    args = trainer.args = MLXGRPOConfig(
+        output_dir=str(tmp_path), report_to="wandb", model_init_kwargs=options,
+    )
+    trainer.add_step_callback = trainer.add_eval_callback = lambda callback: None
+    trainer._setup_report_to_callbacks()
+    for config in (fake_loggers["wandb"]["config"], args.to_dict()):
+        assert config["model_init_kwargs"] == {"dtype": "float32"}
+    for text in (repr(args), args.to_json_string(), str(args.to_sanitized_dict())):
+        assert "private-option" not in text
+    assert args.model_init_kwargs["token"] == args.model_init_kwargs["use_auth_token"] == "private-option"

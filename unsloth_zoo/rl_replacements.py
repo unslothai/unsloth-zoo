@@ -4239,7 +4239,8 @@ def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = 
     zero = (torch.nan_to_num(out.float()) * 0.0).sum()
     for p in (lm_head, lm_head_bias):
         if p is not None and p.requires_grad:
-            zero = zero + (p.float() * 0.0).sum().to(zero.device)
+            # Empty slice: dense zero grads with no float32 copy of the vocab-sized weight.
+            zero = zero + p[:0].sum(dtype = torch.float32).to(zero.device)
     return zero
 pass
 
