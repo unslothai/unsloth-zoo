@@ -139,6 +139,9 @@ _GPU_LOADER_KWARGS_REFUSED = {
 }
 
 
+_ROUTER_OPTIONS = ("output_router_logits", "router_aux_loss_coef")
+
+
 def _pop_gpu_loader_kwargs(kwargs):
     for key, reason in _GPU_LOADER_KWARGS_REFUSED.items():
         value = kwargs.pop(key, None)
@@ -149,6 +152,11 @@ def _pop_gpu_loader_kwargs(kwargs):
     # GPU loaders take rope_scaling = None as "unchanged"; transformers would apply it to the config.
     if "rope_scaling" in kwargs and kwargs["rope_scaling"] is None:
         kwargs.pop("rope_scaling")
+    for name in _ROUTER_OPTIONS:
+        if name in kwargs and kwargs[name] is None:
+            kwargs.pop(name)
+    if "router_aux_loss_coef" in kwargs:
+        kwargs["router_aux_loss_coef"] = float(kwargs["router_aux_loss_coef"])  # transformers 5 refuses an int 0
 
 
 # fp32 weights + fp32 grads + AdamW's two fp32 states, per parameter.
@@ -1710,6 +1718,7 @@ class FastCPUModel:
         if callable(rope_scaling_resolver):
             _apply_rope_overrides(rope_scaling_resolver, model_name, max_seq_length, kwargs, token, revision,
                                   trust_remote_code, probe_kwargs)
+        _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs)
         if head_config_built and "rope_scaling" in kwargs:
             # Beside config=, transformers would pass rope_scaling to the model, so set it on the config.
             with warnings.catch_warnings():
@@ -2866,6 +2875,49 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
         for key, value in overrides.items():
             setattr(target, key, value)
     kwargs.pop("rope_scaling", None)
+    kwargs["config"] = config
+
+
+def _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
+    """transformers sets them on the top config only. With a nested text config, or beside config=, they would
+    reach the model's __init__, which refuses them."""
+    options = {name: kwargs[name] for name in _ROUTER_OPTIONS if name in kwargs}
+    if not options:
+        return
+    import copy
+    from transformers import AutoConfig, PretrainedConfig
+    given = kwargs.get("config")
+    others = {}
+    if isinstance(given, PretrainedConfig):
+        config = copy.deepcopy(given)
+    else:
+        # Beside config= the other config fields would reach __init__ too, so transformers applies them here.
+        held = {"config", "dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation",
+                "gguf_file", "code_revision", *_ROUTER_OPTIONS, *probe_kwargs}
+        if kwargs.get("num_labels") is not None:
+            held |= {"num_labels", "id2label", "label2id", "problem_type"}  # set by _causal_lm_from_pretrained
+        others = {k: v for k, v in kwargs.items() if k not in held}
+        files = {k: kwargs[k] for k in ("gguf_file", "code_revision") if kwargs.get(k)}
+        try:
+            config, unused = AutoConfig.from_pretrained(
+                given or model_name, token = token, revision = revision, trust_remote_code = trust_remote_code,
+                return_unused_kwargs = True, **probe_kwargs, **files, **others)
+        except Exception:
+            return
+        others = [k for k in others if k not in unused]
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    for name, value in options.items():
+        owners = [c for c in (config, text) if hasattr(c, name)]
+        if not owners:
+            raise TypeError(f"Unsloth: `{name}` cannot be set for {getattr(config, 'model_type', None) or 'this'} "
+                            f"models: their config has no such setting in this transformers version. "
+                            f"Load without `{name}`.")
+        for owner in owners:
+            setattr(owner, name, value)
+    if text is config and not isinstance(given, PretrainedConfig):
+        return
+    for key in (*options, *others):
+        kwargs.pop(key)
     kwargs["config"] = config
 
 
