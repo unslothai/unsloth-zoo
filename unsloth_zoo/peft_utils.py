@@ -365,6 +365,13 @@ def get_peft_regex(
     regex_components  = "|".join(regex_components)
 
     match_linear_modules = r"(?:" + "|".join(re.escape(x) for x in only_linear_modules) + r")"
+    suffix_scope = ""
+    if target_modules is not None and any("." in x for x in only_linear_modules):
+        # PEFT lists match a whole name or a dotted suffix. Check it independently:
+        # self_attn.q_proj already contains the attention tag the family matcher needs.
+        suffix_scope = r"(?=(?:.*\.)?" + match_linear_modules + r"$)"
+        leaves = dict.fromkeys(x.rsplit(".", 1)[-1] for x in only_linear_modules)
+        match_linear_modules = r"(?:" + "|".join(re.escape(x) for x in leaves) + r")"
     # No trailing .*?: fullmatch would let attn.proj_drop (Dropout) match.
     if regex_model_parts == "":
         # Audio-only: base matcher would hit every attn/mlp leaf, so only audio branches apply.
@@ -382,6 +389,9 @@ def get_peft_regex(
             r").*?\.(?:" + match_linear_modules + r"))"
         pass
     pass
+
+    if suffix_scope:
+        regex_matcher = suffix_scope + r"(?:" + regex_matcher + r")"
 
     # Gemma 3N/4 audio/vision Linears lack attn/mlp tags; gated on model type as Mistral3 shares some leaf names.
     def _scoped(leaves):
@@ -485,7 +495,7 @@ def get_peft_regex(
             disabled_parts = r"(?!.*(?:" + "|".join(disabled_tags) + r"))" if disabled_tags else ""
             # Frozen audio codecs (CSM / Kyutai Mimi) run under no_grad, so LoRA there never trains.
             regex_matcher = \
-                disabled_parts + \
+                suffix_scope + disabled_parts + \
                 r"(?!(?:.*\.)?(?:codec_model|audio_tokenizer|acoustic_tokenizer|semantic_tokenizer)\.)" + \
                 r".*?(?:" + regex_components + \
                 r").*?\." + match_linear_modules

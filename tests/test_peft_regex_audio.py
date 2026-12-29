@@ -427,5 +427,25 @@ def test_guard_allows_audio_only_and_blocks_nothing_selected():
                    finetune_language_layers=False, finetune_audio_layers=True)
 
 
+@pytest.mark.parametrize("vision", [True, False])
+def test_qualified_suffix_and_leaf_keep_the_family_filters(vision):
+    model = FakeModel(GEMMA3_VL + ["language_model.layers.0.cross_attn.q_proj"])
+    names = linear_names(model)
+    targets = ["self_attn.q_proj", "layers.1.self_attn.v_proj", "o_proj", "mlp.up_proj"]
+    pattern = get_peft_regex(model, target_modules = targets, finetune_vision_layers = vision,
+                             finetune_mlp_modules = False)
+    assert matched(pattern, names) == {
+        n for n in names if (vision or "vision_tower" not in n)
+        and ".self_attn." in n and n.endswith(tuple("." + t for t in targets))
+    }
+
+
+def test_full_path_stays_on_one_layer_even_for_an_untagged_decoder():
+    name = "model.decoder.layers.1.self_attn.q_proj"
+    model = FakeModel(_text_stack("decoder.layers"))
+    pattern = get_peft_regex(model, target_modules = [name], finetune_vision_layers = False)
+    assert matched(pattern, linear_names(model)) == {name}
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))
