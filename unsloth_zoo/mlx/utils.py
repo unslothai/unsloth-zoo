@@ -7415,6 +7415,8 @@ def _resize_vlm_images(images, image_size):
                 image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
                 pass
+            elif sizes_only and getattr(image_size, "func", None) is _shrink_to_processor_size:
+                image = image_size(image, resample=resample)
             elif callable(image_size):
                 image = image_size(image)
             elif isinstance(image_size, int):

@@ -3175,6 +3175,20 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
 
 
+def test_vlm_sizes_only_shrinks_to_the_processor_size_without_the_slow_filter():
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _get_vlm_image_size, _resize_vlm_images, _vlm_sizes_only
+
+    image_processor = types.SimpleNamespace(
+        do_resize=True, size={"height": 16, "width": 16}, resample=Image.Resampling.BICUBIC)
+    shrink = _get_vlm_image_size({"model_type": "gemma3"}, types.SimpleNamespace(image_processor=image_processor))
+    picture = Image.fromarray(np.random.RandomState(0).randint(0, 255, (90, 70, 3), dtype=np.uint8))
+    for sizes_only, filter_ in ((True, Image.Resampling.NEAREST), (False, Image.Resampling.BICUBIC)):
+        with _vlm_sizes_only(sizes_only):
+            (shrunk,) = _resize_vlm_images([picture], shrink)
+        assert shrunk.tobytes() == picture.resize((16, 16), filter_).tobytes()
+
+
 @pytest.mark.parametrize("draws", [False, True])
 def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch, tmp_path, draws):
     _skip_if_mlx_core_was_replaced()
