@@ -10008,10 +10008,14 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         if mask is not None:
             tokens["labels"] = _apply_mlx_text_label_masks(tokens["labels"] if labelled else ids, completion_mask=mask)
         elif not labelled and (prompt is not None or messages is not None):
-            if prompt is None:
-                prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False,
-                                                       **_vlm_row_template_options(row, messages))
-            cut = min(len(tokenizer.encode(prompt, add_special_tokens=False)), len(ids))
+            if messages is not None:
+                options = _vlm_row_template_options(row, messages)
+                rendered, cut = chatml_row(tokenizer, messages, len(ids), prompt, options)
+            if messages is None or rendered != ids:
+                if prompt is None:
+                    prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False, **options)
+                cut = len(tokenizer.encode(prompt, add_special_tokens=False))
+            cut = min(cut, len(ids))
             tokens["labels"] = [-100] * cut + ids[cut:]
         return truncate(tokens)
 

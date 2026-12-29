@@ -6237,7 +6237,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_gene
         from .distill import chatml_row, supports_byte_offsets
 
         options = _vlm_row_template_options(item, messages)
-        if supports_byte_offsets(tokenizer):
+        if supports_byte_offsets(tokenizer) or callable(getattr(tokenizer, "encode", None)):
             _, cut = chatml_row(tokenizer, messages, template_kwargs=options)
         else:
             prompt_ids = _apply_mlx_chat_template_ids(

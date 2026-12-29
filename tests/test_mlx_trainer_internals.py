@@ -1686,6 +1686,17 @@ def test_prompt_completion_masks_a_prompt_the_template_rewrites(streaming, tool_
                        + f"<|assistant|>{opening}I do not know.<|end|>")
 
 
+def test_gkd_does_not_sample_from_reference_reasoning():
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    tok = _RewritingTemplateTokenizer()
+    turns = [{"role": "user", "content": "Why?"}, {"role": "assistant", "thinking": "a short proof", "content": "Yes."}]
+    ids = tok.apply_chat_template(turns)
+    for extra in ({}, {"input_ids": ids}):
+        row = _chatml_rows([{"messages": turns, **extra}], tok)[0]
+        assert "".join(chr(t) for t in row["labels"] if t != -100) == "a short proof</think>Yes.<|end|>"
+
+
 def test_rewritten_prompt_needs_no_boundary_for_full_loss(monkeypatch):
     from unsloth_zoo.mlx import utils
 

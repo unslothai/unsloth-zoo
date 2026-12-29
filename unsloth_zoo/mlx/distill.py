@@ -13,7 +13,7 @@ from typing import NamedTuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from .utils import _model_logits, _normalize_cce_label_dtype
+from .utils import _model_logits, _normalize_cce_label_dtype, _split_rendered_chat
 
 __all__ = [
     "generalized_jsd_loss",
@@ -517,13 +517,13 @@ def encode_with_byte_offsets(tokenizer, text):
 
 
 def chatml_row(tokenizer, messages, max_length = None, prompt_text = None, template_kwargs = None):
-    """TRL's DataCollatorForChatML on one messages row: ``(ids, prompt length)``. The prompt ends at the first token
-    starting at or past ``messages[:-1]`` rendered with the generation prompt (its token count without byte offsets);
-    rows over ``max_length`` keep their last tokens."""
-    options = template_kwargs or {}
+    """Find the prompt in the completed chat before converting its end to a token offset."""
+    render = functools.partial(tokenizer.apply_chat_template, add_generation_prompt = False,
+                               tokenize = False, **(template_kwargs or {}))
     if prompt_text is None:
-        prompt_text = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt = True, tokenize = False, **options)
-    text = tokenizer.apply_chat_template(messages, add_generation_prompt = False, tokenize = False, **options)
+        prompt_text = render(messages[:-1], add_generation_prompt = True)
+    text, end = _split_rendered_chat(render, prompt_text, messages[:-1], messages[-1:])
+    prompt_text = text[:end]
     if supports_byte_offsets(tokenizer):
         ids, offsets = encode_with_byte_offsets(tokenizer, text)
         bound = len(prompt_text.encode("utf-8"))
