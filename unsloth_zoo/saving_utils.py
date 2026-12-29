@@ -7099,8 +7099,10 @@ def merge_and_overwrite_lora(
         skipped_modules, _ = find_skipped_quantized_modules(merged_model)
         if len(skipped_modules) > 0:
             print(f"Unsloth: Found skipped modules: {skipped_modules}. Updating config.")
-            if not hasattr(merged_model.config, "quantization_config"):
-                merged_model.config.quantization_config = {}
+            loaded_config = getattr(merged_model.config, "quantization_config", None)
+            if not isinstance(loaded_config, dict):  # a load without load_in_4bit keeps the config object
+                merged_model.config.quantization_config = \
+                    loaded_config.to_dict() if hasattr(loaded_config, "to_dict") else {}
             # vLLM only sees the fused modules, so without their aliases it fails with a shape mismatch on load.
             merged_model.config.quantization_config["llm_int8_skip_modules"] = \
                 vllm_compatible_skip_modules(
