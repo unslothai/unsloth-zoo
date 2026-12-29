@@ -2087,7 +2087,7 @@ def _collator_settings(collator):
 
 
 def _same_setting(value, seen):
-    # Pickle does not keep the identity of numbers, so spawn workers compare them by value.
+    # Pickling breaks number identity: compare ints and floats by value.
     return value is seen or (type(value) is type(seen) and type(value) in (int, float) and value == seen)
 
 
@@ -2306,7 +2306,6 @@ class UnslothVisionDataCollator:
         return text
 
     def _follow(self):
-        """A trainer's own copy takes over what is changed later on the collator it was made from."""
         collator, seen = self._followed
         settings = _collator_settings(collator)
         for name, value in settings.items():
