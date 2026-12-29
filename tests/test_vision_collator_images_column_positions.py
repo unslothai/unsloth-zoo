@@ -250,3 +250,76 @@ def test_tool_calls_without_content_do_not_get_in_the_way():
     messages = [_user(Q), call, {"role": "tool", "content": "3"}, _answer(A)]
     placed = place_column_images(messages, 2, ["<image>"])
     assert placed[0]["content"] == [IMAGE, IMAGE] + _text(Q) and placed[1] is call and messages[0] == _user(Q)
+
+
+def _single(value, prompt_completion, turns = (_user(Q), _answer(A))):
+    turns = copy.deepcopy(list(turns))
+    return {"image": value, **({"prompt": turns[:-1], "completion": turns[-1:]} if prompt_completion else {"messages": turns})}
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+@pytest.mark.parametrize("kind", ["picture", "path", "dict", "array", "list"])
+def test_a_single_image_column_is_read_as_trl_reads_it(tmp_path, kind, prompt_completion):
+    RED.save(tmp_path / "red.png")
+    value = {
+        "picture": RED, "path": str(tmp_path / "red.png"), "dict": {"bytes": _png(RED), "path": None},
+        "array": np.asarray(RED), "list": [RED],
+    }[kind]
+    collator, row = _collator(), _single(value, prompt_completion)
+    batch = collator([row])
+    assert _images_in(batch) == [4]
+    _same(batch, collator([_row([RED], prompt_completion)]))
+    assert "images" not in row, "the row of the dataset must stay as it is"
+    for content in ("<image>" + Q, [IMAGE] + _text(Q)):
+        batch = collator([_single(value, prompt_completion, [_user(content), _answer(A)])])
+        assert _images_in(batch) == [4] and len(batch["pixel_values"]) == 1
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+@pytest.mark.parametrize("value, turns", [
+    (RED, [_user([{**IMAGE, "image": BLUE}] + _text(Q)), _answer(A)]),
+    (RED, [_user([{**IMAGE, "path": "blue.png"}] + _text(Q)), _answer(A)]),
+    (RED, [_user(_text(Q)), _answer(A)]),
+    (RED, [_user("<|image_1|>" + Q), _answer(A)]),
+    (RED, [_user("<image><image>" + Q), _answer(A)]),
+    ("a red cat", [_user(Q), _answer(A)]),
+    ("no_such.png", [_user(Q), _answer(A)]),
+    (7, [_user(Q), _answer(A)]),
+    (None, [_user(Q), _answer(A)]),
+], ids = ["own picture", "own path", "text parts", "marker of another model", "two markers", "words", "missing file", "number", "none"])
+def test_a_single_image_column_changes_no_other_row(value, turns, prompt_completion):
+    def result(row):
+        try: return _collator()([row])
+        except Exception as error: return {"error": str(error)}
+
+    row = _single(value, prompt_completion, turns)
+    left, right = result(row), result({key: value for key, value in row.items() if key != "image"})
+    if "error" in left: assert left == right
+    else: _same(left, right)
+
+
+def test_the_images_column_wins_over_the_single_one():
+    collator = _collator()
+    _same(collator([{**_row([RED], False), "image": BLUE}]), collator([_row([RED], False)]))
+
+
+NO_PICTURE_WITH_SYSTEM = "{% if messages[0]['role'] == 'system' %}{{ raise_exception('no') if '<image>' in (messages | string) or 'image' in (messages | string) }}{% endif %}" + READS_BOTH
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_a_row_the_template_refuses_with_a_picture_still_trains_on_its_text(prompt_completion):
+    collator = _collator(NO_PICTURE_WITH_SYSTEM)
+    row = lambda: _single(RED, prompt_completion, [_system("Be short."), _user(Q), _answer(A)])
+    text = {key: value for key, value in row().items() if key != "image"}
+    for _ in range(2): _same(collator([row()]), collator([text]))
+    assert _images_in(collator([row(), _single(RED, prompt_completion)])) == [0, 4]
+    assert len(collator._picture_rows) == 2
+
+
+def test_the_model_is_asked_once_per_kind_of_row(monkeypatch):
+    collator, tried = _collator(), []
+    collate = UnslothVisionDataCollator._collate_rows
+    monkeypatch.setattr(UnslothVisionDataCollator, "_collate_rows", lambda self, rows: tried.append(len(rows)) or collate(self, rows))
+    rows = [_single(RED, False, [_user(f"{Q} {i}"), _answer(A * (i + 1))]) for i in range(8)]
+    for row in rows: collator([row])
+    assert len(tried) == len(rows) + 1

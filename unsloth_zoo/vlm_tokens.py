@@ -6,6 +6,7 @@
 import mmap
 import sys
 from collections.abc import Mapping
+from contextlib import contextmanager
 
 __all__ = [
     "IMAGE_TOKENS",
@@ -90,8 +91,15 @@ _images_placed_told = mmap.mmap(-1, 1)
 def tell_column_images_placed():
     if _images_placed_told[0]: return
     _images_placed_told[0] = 1
-    print("Unsloth: Your rows have an `images` column and plain text turns, so the images go in front of the first "
+    print("Unsloth: Your rows have an `images` or `image` column and plain text turns, so the images go in front of the first "
           "user turn, as in TRL. To place them yourself, use {'type': 'image'} parts.")
+
+
+@contextmanager
+def column_images_not_told():
+    told, _images_placed_told[0] = _images_placed_told[0], 1
+    try: yield
+    finally: _images_placed_told[0] = told
 
 
 def as_image_column(images):
@@ -106,6 +114,50 @@ def column_image_count(images):
     elif getattr(images, "ndim", 0) != 4 and not (getattr(images, "ndim", 0) == 1 and images.dtype == object):
         return 0
     return sum(image is not None for image in images)
+
+
+def single_image_column(row, messages, markers):
+    """TRL reads an `image` column as `images = [image]`. None if the turns have no place for exactly one picture."""
+    if not isinstance(row, Mapping) or row.get("image") is None or row.get("images") is not None: return None
+    images = row["image"]
+    images = [images] if getattr(images, "ndim", 0) in (2, 3) else as_image_column(images)
+    if column_image_count(images) != 1 or not isinstance(messages, (list, tuple)): return None
+    turns = [message for message in messages if isinstance(message, Mapping)]
+    for message in turns:
+        content = message.get("content")
+        for part in content if isinstance(content, (list, tuple)) else ():
+            if not isinstance(part, Mapping): continue
+            keys = ("image", "image_url", "input_image") + (("url", "path", "base64") if part.get("type") == "image" else ())
+            if any(part.get(key) is not None for key in keys): return None
+    markers = list(markers() if callable(markers) else markers)
+    placed = place_column_images(messages, 1, markers) is not messages
+    return images if placed or image_places(turns, markers) in (None, 1) else None
+
+
+def short_row(row, messages, markers, picture):
+    """The row with `picture` and each text cut to its image markers, and a key for rows a chat template treats alike."""
+    def short(text): return "".join(marker for marker in markers if marker in text) + "a"
+    turns, key = [], []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str): kind = content = short(content)
+        elif isinstance(content, (list, tuple)):
+            content = [
+                {**part, "text": short(part["text"])} if isinstance(part, Mapping) and isinstance(part.get("text"), str) else part
+                for part in content
+            ]
+            kind = tuple((part.get("type"), part.get("text")) if isinstance(part, Mapping) else None for part in content)
+        else: kind = None
+        turns.append({**message, "content": content}); key.append((message.get("role"), kind))
+    row = {**row, "images": [picture]}
+    if "prompt" not in row or "completion" not in row: row["messages"] = turns
+    elif isinstance(row["prompt"], list):
+        split = len(row["prompt"])
+        row["prompt"] = turns[:split]
+        if isinstance(row["completion"], list): row["completion"] = turns[split:]
+    else: row["prompt"] = turns[0]["content"]
+    if isinstance(row.get("completion"), str): row["completion"] = "a"
+    return row, tuple(key)
 
 
 def image_places(messages, markers):
