@@ -9947,53 +9947,51 @@ class MLXCPOTrainer(MLXTrainer):
 
 
 def _chatml_rows(dataset, tokenizer, max_length=None):
-    """TRL's GKD collator on messages rows: the joint render, supervised after the prompt cut; pre-tokenized rows
-    without labels are supervised after their completion_mask's first 1, else after their tokenized prompt."""
+    """Keep the completion and the most recent prompt tokens, with all masks aligned."""
     from .distill import chatml_row
+    from .utils import _vlm_row_template_options
 
     def encode(row):
-        if "input_ids" in row:
-            seen = row.get("attention_mask")
-            if seen is not None:
-                columns = {name: row[name] for name in ("input_ids", "labels", "completion_mask", "assistant_masks") if row.get(name) is not None}
-                row = {**row, **{name: [v for v, on in zip(values, seen) if on] for name, values in columns.items()}}
-            ids = list(row["input_ids"])
-            if not cuts(row):
-                return {name: list(row[name]) for name in ("input_ids", "labels", "assistant_masks") if row.get(name) is not None}
-            if row.get("completion_mask") is not None:
-                mask = list(row["completion_mask"])
-                cut = mask.index(1) if 1 in mask else len(ids)
-            else:
-                prompt = row.get("prompt", row.get("original_prompt_text"))
-                if prompt is None:
-                    prompt = tokenizer.apply_chat_template(row["messages"][:-1], add_generation_prompt=True, tokenize=False)
-                cut = min(len(tokenizer.encode(prompt, add_special_tokens=False)), len(ids))
-            return {"input_ids": ids, "labels": [-100] * cut + ids[cut:]}
-        ids, cut = chatml_row(tokenizer, row["messages"], max_length, row.get("prompt", row.get("original_prompt_text")))
-        if not cut:
-            raise ValueError(
-                f"Unsloth: a GKD example has no prompt tokens left after truncation to max_length={max_length}."
-            )
-        return {"input_ids": ids, "labels": [-100] * cut + ids[cut:]}
-
-    def convert(row):
         if not isinstance(row, collections.abc.Mapping):
             return row
         _refuse_images(row)
-        return encode(row) if needs(row) else dict(row)  # Dataset.map drops the columns of a row returned as is
+        messages = row.get("messages")
+        prompt = row.get("prompt", row.get("original_prompt_text"))
+        if "input_ids" not in row:
+            if messages is None:
+                return dict(row)
+            ids, cut = chatml_row(tokenizer, messages, max_length, prompt, _vlm_row_template_options(row, messages))
+            if not cut:
+                raise ValueError(f"Unsloth: a GKD example has no prompt tokens left after truncation to max_length={max_length}.")
+            return {"input_ids": ids, "labels": [-100] * cut + ids[cut:]}
 
-    def needs(keys):  # beside these, an input_ids row is staged
-        return cuts(keys) or "input_ids" in keys and not set(keys) <= {"input_ids", "labels", "assistant_masks"}
-
-    def cuts(keys):
-        held = keys if isinstance(keys, collections.abc.Mapping) else {}  # a column may hold None
-        # Labels that do not start masked copy input_ids, less any padding id (often EOS): replaced, as by TRL's collator.
-        labelled = held.get("labels") is not None and list(held["labels"])[:1] == [-100]
-        return not labelled and ("messages" in keys or "input_ids" in keys and bool(
-            {"completion_mask", "prompt", "original_prompt_text"} & set(keys)))
+        seen = row.get("attention_mask")
+        fields = ("input_ids", "labels", "completion_mask", "assistant_masks")
+        tokens = {k: list(row[k]) if seen is None else [v for v, on in zip(row[k], seen) if on]
+                  for k in fields if row.get(k) is not None}
+        ids = tokens["input_ids"]
+        mask = tokens.pop("completion_mask", None)
+        if tokens.get("labels", [])[:1] != [-100]:
+            if mask is not None:
+                cut = mask.index(1) if 1 in mask else len(ids)
+            elif prompt is not None or messages is not None:
+                if prompt is None:
+                    prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False,
+                                                           **_vlm_row_template_options(row, messages))
+                cut = min(len(tokenizer.encode(prompt, add_special_tokens=False)), len(ids))
+            else:
+                cut = None
+            if cut is not None:
+                tokens["labels"] = [-100] * cut + ids[cut:]
+        if max_length is not None and len(ids) > max_length:
+            labels = tokens.get("labels", [])
+            if labels[:1] == [-100] and -100 not in labels[-max_length:]:
+                raise ValueError(f"Unsloth: a GKD example has no prompt tokens left after truncation to max_length={max_length}.")
+            tokens = {k: v[-max_length:] for k, v in tokens.items()}
+        return tokens
 
     names = getattr(dataset, "column_names", None)
-    return _encoded_rows(dataset, convert, names is None or not set(names) <= {"input_ids", "labels", "assistant_masks", "text"})
+    return _encoded_rows(dataset, encode, names is None or not set(names) <= {"labels", "assistant_masks", "text"})
 
 
 class MLXGKDTrainer(MLXTrainer):
@@ -10111,7 +10109,7 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None):
     text with special tokens) and staged as a row whose one supervised token, an EOS after the prompt, marks where the
     sampler cuts: every step replaces it with a sampled completion."""
     from .grpo import _is_conversational_prompt
-    from .utils import _apply_mlx_chat_template_ids, _normalize_mlx_messages
+    from .utils import _apply_mlx_chat_template_ids, _normalize_mlx_messages, _vlm_row_template_options
 
     eos = int(tokenizer.eos_token_id)
 
@@ -10121,10 +10119,10 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None):
             raise ValueError("Unsloth: DistillationTrainer needs a prompt column.")
         _refuse_images(row)
         if _is_conversational_prompt(prompt):
-            ids = _apply_mlx_chat_template_ids(
-                tokenizer, _normalize_mlx_messages(prompt, is_vlm=False), None, tokenize=True,
-                add_generation_prompt=True, **dict(chat_template_kwargs or {}),
-            )
+            messages = _normalize_mlx_messages(prompt, is_vlm=False)
+            options = {**(chat_template_kwargs or {}), **_vlm_row_template_options(row, messages)}
+            options.update(tokenize=True, add_generation_prompt=True)
+            ids = _apply_mlx_chat_template_ids(tokenizer, messages, None, **options)
         else:
             ids = encode_mlx_text(tokenizer, prompt)
         ids = [int(token) for token in ids]

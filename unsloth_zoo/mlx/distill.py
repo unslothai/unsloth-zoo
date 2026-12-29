@@ -516,13 +516,14 @@ def encode_with_byte_offsets(tokenizer, text):
     return enc.ids, _normalize_byte_offsets(offsets, enc.tokens, text.encode("utf-8"), _byte_level(_backend(tokenizer)))
 
 
-def chatml_row(tokenizer, messages, max_length = None, prompt_text = None):
+def chatml_row(tokenizer, messages, max_length = None, prompt_text = None, template_kwargs = None):
     """TRL's DataCollatorForChatML on one messages row: ``(ids, prompt length)``. The prompt ends at the first token
     starting at or past ``messages[:-1]`` rendered with the generation prompt (its token count without byte offsets);
     rows over ``max_length`` keep their last tokens."""
+    options = template_kwargs or {}
     if prompt_text is None:
-        prompt_text = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt = True, tokenize = False)
-    text = tokenizer.apply_chat_template(messages, add_generation_prompt = False, tokenize = False)
+        prompt_text = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt = True, tokenize = False, **options)
+    text = tokenizer.apply_chat_template(messages, add_generation_prompt = False, tokenize = False, **options)
     if supports_byte_offsets(tokenizer):
         ids, offsets = encode_with_byte_offsets(tokenizer, text)
         bound = len(prompt_text.encode("utf-8"))

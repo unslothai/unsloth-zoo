@@ -355,6 +355,36 @@ def test_evaluate_reports_gkd_loss_without_perplexity():
         "eval_a_completions/mean_length": 2.0, "eval_b_completions/mean_length": 5.0}
 
 
+def test_gkd_caps_aligned_tokens_after_unpadding():
+    from datasets import Dataset
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    row = {"input_ids": [1, 2, 3, 4], "labels": [-100, -100, -100, 4], "assistant_masks": [0, 0, 0, 1]}
+    for data in ([row], Dataset.from_list([row]), iter([row])):
+        assert list(_chatml_rows(data, None, 2)) == [{k: v[-2:] for k, v in row.items()}]
+    padded = {"input_ids": [1, 2, 3, 4, 0], "attention_mask": [1, 1, 1, 1, 0], "completion_mask": [0, 0, 0, 1, 0]}
+    assert _chatml_rows([padded], None, 2) == [{"input_ids": [3, 4], "labels": [-100, 4]}]
+    with pytest.raises(ValueError, match="no prompt tokens"):
+        _chatml_rows([padded], None, 1)
+
+
+def test_gkd_renders_both_sides_with_row_options():
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, *, add_generation_prompt, tokenize, enable_thinking=True):
+            assert not tokenize
+            return ("t" if enable_thinking else "") + ("p" if add_generation_prompt else "pa")
+
+        def encode(self, text, **kwargs):
+            return list(map(ord, text))
+
+    row = {"messages": [{"role": "user", "content": "p"}, {"role": "assistant", "content": "a"}],
+           "chat_template_kwargs": {"enable_thinking": False, "add_generation_prompt": False}}
+    expected = {"input_ids": [112, 97], "labels": [-100, 97]}
+    assert _chatml_rows([row, {**row, "input_ids": [112, 97]}], Tokenizer()) == [expected] * 2
+
+
 def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
     from unsloth_zoo.mlx.trainer import MLXGKDConfig, MLXGKDTrainer, _chatml_rows
 
@@ -485,7 +515,9 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     )
     assert rows == [{"input_ids": [1, 1, 5, 9], "labels": [-100] * 3 + [9]},
                     {"input_ids": [2, 2, 2, 9], "labels": [-100] * 3 + [9]}]
-    with warnings.catch_warnings():  # a stream is encoded as it is read, never scanned ahead
+    override = {"prompt": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"enable_thinking": False}}
+    assert _distillation_prompt_rows([override], Tok(), {"enable_thinking": True}) == rows[:1]
+    with warnings.catch_warnings():
         warnings.simplefilter("error")
         read = []
         stream = _warn_prompt_room(_distillation_prompt_rows((read.append(r) or r for r in [{"prompt": "abc"}]), Tok()), config)
