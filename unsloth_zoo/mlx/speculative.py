@@ -2289,7 +2289,7 @@ class SpeculativeEngine:
     _round_budget: ExitStack | None = None
     _round_started: float | None = None
     _step_started: float | None = None
-    _head_due = True   # timed once each time rows fill from empty, never mid-reply
+    _head_due = True
     _step_resumed: float | None = None
     _step_work: int = 0
     _plain_pipelined: bool = False
@@ -5101,7 +5101,6 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         drafter.tree_budget.wide_price = drafter.tree_budget.sampled.wide_price = ratio
 
     install(widths, work)
-    # Finish the narrow setup first: the wide one's check and trial only add to it.
     if not wide:
         return
     drafter.extended_depth = drafter.trained_depth
