@@ -3134,11 +3134,69 @@ def _gpt_oss_attention_input(attention, hidden_states):
     return hidden_states
 
 
+def _eager_attention_chunk_rows(module, query, key, value, kvlen, bytes_per_score):
+    """Query rows to attend at once: all of them unless one shot would not fit in the free memory."""
+    bsz, n_heads, qlen, _ = query.shape
+    per_row = bsz * n_heads * (kvlen + 1) * bytes_per_score
+    budget = _EAGER_ATTENTION_CHUNK_BYTES
+    if getattr(module, "layer_idx", 0) == 0:
+        _EAGER_ATTENTION_FREE[0] = None  # a new forward; sliding layer 0 may skip the query below
+    if budget is None and query.is_cuda and per_row * qlen > _EAGER_ATTENTION_CHECK_BYTES:
+        # Chunking costs prefill speed, so split only when one shot would not fit; query memory once per forward.
+        key_id = (query.device, bsz, qlen)
+        if _EAGER_ATTENTION_FREE[0] != key_id:
+            free, _ = cuda_free_bytes(query.device)
+            cached = torch.cuda.memory_reserved(query.device) - torch.cuda.memory_allocated(query.device)
+            # Later layers still append this prefill's qlen K/V rows to the cache.
+            kv_cache = (key.numel() + value.numel()) // key.shape[-2] * qlen * key.element_size() * getattr(module.config, "num_hidden_layers", 1)
+            _EAGER_ATTENTION_FREE[:] = [key_id, max(0, free + cached - kv_cache)]
+        budget = _EAGER_ATTENTION_FREE[1] // 2
+    return qlen if budget is None else max(1, min(qlen, budget // per_row))
+
+
+def _split_stock_eager_attention():
+    """Without torch.compile, Transformers' own attention runs: let it split a long prompt as ours does."""
+    try:
+        import transformers.models.gpt_oss.modeling_gpt_oss as modeling
+        # Unsloth's rewritten model file has its own copy, so patch the one that forward calls.
+        names = inspect.unwrap(modeling.GptOssAttention.forward).__globals__
+        stock = names["eager_attention_forward"]
+    except Exception as e:
+        return raise_error("transformers.models.gpt_oss.modeling_gpt_oss.eager_attention_forward", e)
+    if getattr(stock, "_unsloth_splits", False): return
+
+    @functools.wraps(stock)
+    def eager_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        qlen = rows = query.shape[-2]
+        if (
+            qlen > 1 and not module.training and not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and query.requires_grad)
+        ):
+            # It holds the scores three times, and once more in float32.
+            bytes_per_score = 3 * query.element_size() + 4
+            rows = _eager_attention_chunk_rows(module, query, key, value, key.shape[-2], bytes_per_score)
+        if rows >= qlen:
+            return stock(module, query, key, value, attention_mask, *args, **kwargs)
+        mask = attention_mask
+        if isinstance(mask, dict):
+            mask = mask.get(getattr(module, "layer_type", None), None)
+        by_row = mask is not None and mask.shape[-2] != 1
+        # Softmax is per row, so chunking the query rows is exact.
+        out = []
+        for start in range(0, qlen, rows):
+            part = mask[:, :, start:start + rows] if by_row else mask
+            out.append(stock(module, query[:, :, start:start + rows], key, value, part, *args, **kwargs)[0])
+        return torch.cat(out, dim = 1), None
+
+    eager_attention_forward._unsloth_splits = True
+    names["eager_attention_forward"] = eager_attention_forward
+
+
 def patch_GptOssAttention():
-    if os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0": return
-    # Uncompiled flex_attention backward has a dtype bug in PyTorch (expected Float got BFloat16).
-    if UNSLOTH_COMPILE_DISABLE: return
     if "gpt_oss" not in _normalized_unsloth_model_name(): return
+    # Uncompiled flex_attention backward has a dtype bug in PyTorch (expected Float got BFloat16).
+    if UNSLOTH_COMPILE_DISABLE or os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0":
+        return _split_stock_eager_attention()
     try:
         from unsloth_zoo.flex_attention import (
             flex_attention_with_sink,
@@ -3241,22 +3299,7 @@ def patch_GptOssAttention():
         if qlen > 1 and not module.training and not torch.compiler.is_compiling():
             # Softmax holds a float32 result, and a float32 copy of scores in another dtype.
             softmax_bytes = 4 if query.dtype == torch.float32 else 8
-            per_row = bsz * n_heads * (kvlen + 1) * (query.element_size() + softmax_bytes)
-            budget = _EAGER_ATTENTION_CHUNK_BYTES
-            if getattr(module, "layer_idx", 0) == 0:
-                _EAGER_ATTENTION_FREE[0] = None  # a new forward; sliding layer 0 may skip the query below
-            if budget is None and query.is_cuda and per_row * qlen > _EAGER_ATTENTION_CHECK_BYTES:
-                # Chunking costs prefill speed, so split only when one shot would not fit; query memory once per forward.
-                key_id = (query.device, bsz, qlen)
-                if _EAGER_ATTENTION_FREE[0] != key_id:
-                    free, _ = cuda_free_bytes(query.device)
-                    cached = torch.cuda.memory_reserved(query.device) - torch.cuda.memory_allocated(query.device)
-                    # Later layers still append this prefill's qlen K/V rows to the cache.
-                    kv_cache = (key.numel() + value.numel()) // key.shape[-2] * qlen * key.element_size() * getattr(module.config, "num_hidden_layers", 1)
-                    _EAGER_ATTENTION_FREE[:] = [key_id, max(0, free + cached - kv_cache)]
-                budget = _EAGER_ATTENTION_FREE[1] // 2
-            if budget is not None:
-                rows = max(1, min(qlen, budget // per_row))
+            rows = _eager_attention_chunk_rows(module, query, key, value, kvlen, query.element_size() + softmax_bytes)
         if rows >= qlen:
             attn_output = _eager_attention_rows(module, query, key_states, value_states, attention_mask, scaling, dropout)
         else:

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 _SUBPROCESS = textwrap.dedent(r"""
 import os, sys
 os.environ['UNSLOTH_ALLOW_CPU'] = '1'
@@ -129,6 +131,63 @@ if torch.cuda.is_available():
     assert torch.allclose(roomy, tight, rtol = 1e-4, atol = 1e-5)
 print('CHUNK_OK', n_full, n_chunked, diff)
 """)
+
+
+_STOCK = textwrap.dedent(r"""
+import os
+os.environ['UNSLOTH_ALLOW_CPU'] = '1'
+os.environ['UNSLOTH_MODEL_NAME'] = 'unsloth/gpt-oss-test'
+import torch, unsloth_zoo
+import unsloth_zoo.temporary_patches.gpt_oss as G
+import transformers.models.gpt_oss.modeling_gpt_oss as M
+G.patch_GptOssAttention(); G.patch_GptOssAttention()
+if os.environ['REWRITE'] == '1':
+    from unsloth_zoo.compiler import unsloth_compile_transformers
+    unsloth_compile_transformers('gpt_oss')
+    assert 'unsloth_compiled' in M.GptOssAttention.forward.__module__
+    G.patch_GptOssAttention()
+assert M.GptOssAttention.forward.__module__ != G.__name__, "this is the attention of Transformers"
+config = M.GptOssConfig(
+    hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2, num_attention_heads = 4,
+    num_key_value_heads = 2, head_dim = 16, num_local_experts = 2, num_experts_per_tok = 1, vocab_size = 100,
+    max_position_embeddings = 128, sliding_window = 8, layer_types = ['full_attention', 'sliding_attention'],
+)
+config._attn_implementation = 'eager'
+torch.manual_seed(0)
+model = M.GptOssForCausalLM(config).eval()
+torch.nn.init.normal_(model.model.layers[0].self_attn.sinks)
+ids = torch.randint(3, 100, (2, 24)); mask = torch.ones_like(ids); mask[1, :5] = 0
+rows = []
+matmul = torch.matmul
+def counted(a, b, **k):
+    rows.append(a.shape[-2]); return matmul(a, b, **k)
+torch.matmul = counted
+def run(grad = False, **k):
+    rows.clear()
+    with torch.set_grad_enabled(grad):
+        out = model(input_ids = ids, attention_mask = mask, **k)
+    return out.logits, max(rows)
+G._EAGER_ATTENTION_CHUNK_BYTES = 1 << 40
+full, one = run()
+G._EAGER_ATTENTION_CHUNK_BYTES = 7 * 2 * 4 * 25 * 16
+split, few = run()
+assert (one, few) == (24, 7), (one, few)
+assert torch.allclose(full, split, rtol = 1e-5, atol = 1e-5), (full - split).abs().max()
+model.train()
+assert run(grad = True)[1] == 24, "training is never split"
+print('STOCK_OK')
+""")
+
+
+@pytest.mark.parametrize("rewrite", ["0", "1"], ids = ["transformers", "rewritten"])
+@pytest.mark.parametrize("off", [{"UNSLOTH_COMPILE_DISABLE": "1"}, {"UNSLOTH_ENABLE_FLEX_ATTENTION": "0"}], ids = ["compile", "flex"])
+def test_the_attention_of_transformers_splits_too(off, rewrite, tmp_path):
+    if rewrite == "1" and "UNSLOTH_COMPILE_DISABLE" not in off:
+        off = {**off, "TORCH_COMPILE_DISABLE": "1"}
+    env = {k: v for k, v in os.environ.items() if k != "PYTORCH_NVML_BASED_CUDA_CHECK"}
+    env.update(UNSLOTH_COMPILE_DISABLE = "0", CUDA_VISIBLE_DEVICES = "", REWRITE = rewrite, UNSLOTH_COMPILE_LOCATION = str(tmp_path))
+    r = subprocess.run([sys.executable, "-c", _STOCK], capture_output = True, text = True, timeout = 600, env = {**env, **off})
+    assert r.returncode == 0 and "STOCK_OK" in r.stdout, (r.stdout[-3000:], r.stderr[-3000:])
 
 
 def test_eval_attention_chunks_match_single_shot():
