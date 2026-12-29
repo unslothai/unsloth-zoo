@@ -698,7 +698,7 @@ def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None
     renders = callable(getattr(processor, "apply_chat_template", None))
     plain = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
     parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in plain]
-    render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(  # noqa: E731
+    render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(
         turns, tokenize=False, **{**(chat_template_kwargs or {}), "add_generation_prompt": opened})
 
     def last_token(text):
@@ -709,7 +709,7 @@ def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None
         try:
             text = render(messages, False)
             token = last_token(text[text.rindex("dummy reply") + len("dummy reply"):])
-            # Llama 3 and ERNIE 4.5 Thinking open a turn after every reply; a token that opens one ends none.
+            # A token that also opens a turn (Llama 3, ERNIE 4.5 Thinking) ends no turn.
             opener = last_token(render(messages[:1], True))
             return token if token != opener and token in set(tokenizer.get_added_vocab().values()) else None
         except Exception:
@@ -740,7 +740,7 @@ _REWARD_LOOP, _REWARD_LOOP_LOCK = None, threading.Lock()
 
 
 def _run_reward_coroutines(coroutines):
-    """Await coroutines together on a daemon event loop, since the caller may be inside one (a notebook)."""
+    """Await on a daemon loop thread: the caller may already be inside a running loop (a notebook)."""
     global _REWARD_LOOP
     with _REWARD_LOOP_LOCK:
         if _REWARD_LOOP is None:
@@ -753,7 +753,7 @@ def _run_reward_coroutines(coroutines):
 
 
 def _is_async_callable(func):
-    while isinstance(func, functools.partial):  # iscoroutinefunction sees through one, but not to an async __call__
+    while isinstance(func, functools.partial):  # iscoroutinefunction unwraps partial, not an async __call__
         func = func.func
     return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(getattr(func, "__call__", None))
 
@@ -804,7 +804,7 @@ def calculate_rewards(
     for index, func in enumerate(reward_funcs):
         if _is_async_callable(func):
             pending.append(index)
-        else:  # stored before the next call, which may reuse what this one returned
+        else:  # store now: a later sync call may overwrite the buffer returned here
             store(index, func(**calls[index]))
     if pending:
         _run_reward_coroutines([score(index) for index in pending])
@@ -1466,7 +1466,7 @@ class GRPOSampling:
     suppressed: tuple = ()
 
     def __post_init__(self):
-        if self.top_k == -1:  # vLLM's "off", which CUDA Unsloth's rollouts accept
+        if self.top_k == -1:  # vLLM's "off"; CUDA Unsloth accepts it too
             object.__setattr__(self, "top_k", None)
         valid = {
             "max_tokens": self.max_tokens >= 1,
@@ -1895,7 +1895,7 @@ class GRPOBatchPlan:
         ids = {token for token, in generate_module._eos_stop_tokens(self._tokenizer)}
         for config in (getattr(model, "config", None), getattr(model, "_config", None)):
             ids.update(_eos_ids(_config_get(config, "eos_token_id")))
-        # Only the checkpoint's own config: a class's text config can hold a default EOS it never declared.
+        # Checkpoint's own config only: class defaults add EOS ids it never declared.
         text = _config_get(getattr(model, "_config", None), "text_config")
         ids.update(_eos_ids(_config_get(text, "eos_token_id")))
         ids.update(_eos_ids(getattr(self._processor, "additional_eos_token_ids", None)))
@@ -3353,7 +3353,7 @@ class _RewardModel:
     def __init__(self, model, tokenizer, trust_remote_code=False, place=False, model_init_kwargs=None):
         model.eval()
         device = _torch_accelerator() if place else None
-        if device is not None and getattr(model, "hf_device_map", None) is None:  # Accelerate places a dispatched one
+        if device is not None and getattr(model, "hf_device_map", None) is None:  # skip models Accelerate already placed
             model.to(device)
         if tokenizer is None:
             from transformers import AutoTokenizer
@@ -3364,7 +3364,7 @@ class _RewardModel:
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = tokenizer.pad_token_id
-        if hasattr(model.config, "get_text_config"):  # Gemma 3's classifiers pool by the nested text config's pad_token_id
+        if hasattr(model.config, "get_text_config"):  # Gemma 3 pools by the nested text config's pad_token_id
             model.config.get_text_config().pad_token_id = tokenizer.pad_token_id
         self.model, self.tokenizer = model, tokenizer
         self.chat_template_kwargs = {}
@@ -3393,7 +3393,7 @@ class _RewardModel:
 
 
 def _load_reward_model(name, model_init_kwargs=None, trust_remote_code=False):
-    # The policy's revision names a commit of its own repo, not the reward model's, so TRL drops it.
+    # TRL drops the policy's revision: it names a commit in the policy's own repo.
     kwargs = {key: value for key, value in (model_init_kwargs or {}).items() if key != "revision"}
     kwargs.setdefault("trust_remote_code", trust_remote_code)
     kwargs["num_labels"] = 1
