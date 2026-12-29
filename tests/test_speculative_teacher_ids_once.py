@@ -142,6 +142,42 @@ def test_one_teacher_projection_per_batch(tmp_path, steps):
     assert counter.count == 1, counter.count
 
 
+@pytest.mark.parametrize("loss_type", ["ce", "kl_div", "tv", "lk_hybrid"])
+@pytest.mark.parametrize("source", ["teacher", "data"])
+def test_eval_only_computes_argmax_for_ce_teacher_labels(loss_type, source):
+    from types import SimpleNamespace
+    from unsloth_zoo.speculative.trainer import UnslothMTPTrainer
+
+    target = _target()
+    parts = resolve_text_parts(target)
+    head = build_mtp_head(parts["config"], device = DEVICE).eval()
+    args = SimpleNamespace(mtp_num_steps = 2, mtp_step_beta = 0.6, mtp_chunk_size = 4,
+                           mtp_loss_type = loss_type, mtp_label_source = source)
+    trainer = SimpleNamespace(target_model = target, target_parts = parts, args = args, _mtp_log = [])
+    ids = torch.arange(1, 13, device = DEVICE).unsqueeze(0)
+    mask = torch.ones_like(ids)
+    labels = ids.clone()
+    labels[:, :4] = -100
+    batch = dict(input_ids = ids, attention_mask = mask, labels = labels)
+
+    class ArgmaxRows(TorchDispatchMode):
+        rows = 0
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            if func == torch.ops.aten.argmax.default and args[0].shape[-1] == VOCAB:
+                self.rows += args[0].shape[0]
+            return func(*args, **(kwargs or {}))
+
+    with torch.no_grad():
+        final = run_frozen_target(target, ids, attention_mask = mask)["final"]
+        expected, stats = mtp_step_losses(head, parts, final, ids, mask, labels, args)
+        with ArgmaxRows() as seen:
+            actual = UnslothMTPTrainer.compute_loss(trainer, head, batch)
+    assert len(stats) == 2 and trainer._mtp_log == []
+    torch.testing.assert_close(actual, expected, rtol = 0, atol = 0)
+    assert seen.rows == (12 if source == "teacher" and loss_type == "ce" else 0)
+
+
 class _TargetProjectionRows(TorchDispatchMode):
     def __init__(self, weight):
         super().__init__()

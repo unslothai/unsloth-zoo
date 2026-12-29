@@ -52,9 +52,9 @@ def _logits(hidden, weight, logit_softcap):
     return logits
 
 
-def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_type, lk_eta, logit_softcap):
+def _chunk_loss(hidden, labels, teacher_hidden, weight, teacher_weight, loss_type, lk_eta, logit_softcap, count_correct = True):
     logits = _logits(hidden, weight, logit_softcap)
-    n_correct = (logits.detach().argmax(-1) == labels).sum()
+    n_correct = (logits.detach().argmax(-1) == labels).sum() if count_correct else None
     if loss_type == "ce":
         return F.cross_entropy(logits, labels, reduction = "sum"), n_correct
     with torch.no_grad():
@@ -128,7 +128,9 @@ def chunked_lm_loss(
     chunk_size = 1024,
     lk_eta = 3.0,
     logit_softcap = None,
+    count_correct = True,
 ):
+    """Return summed loss, token count and correct predictions (None when not requested)."""
     if loss_type not in LOSS_TYPES:
         raise ValueError(f"Unsloth: loss_type must be one of {LOSS_TYPES}, got {loss_type!r}.")
     if loss_type != "ce" and teacher_hidden is None:
@@ -165,7 +167,7 @@ def chunked_lm_loss(
     n_correct = None
     if n_tokens == 0:
         # Keep the graph connected so backward on an all-ignored batch is a no-op, not an error.
-        return loss_sum + hidden.sum() * 0.0, 0, 0
+        return loss_sum + hidden.sum() * 0.0, 0, 0 if count_correct else None
     needs_grad = torch.is_grad_enabled() and (hidden.requires_grad or lm_head_weight.requires_grad)
     # Neither _FrozenChunkCE nor torch 2.10's non-reentrant checkpoint defines a jvp.
     forward_ad = _fwd_ad.unpack_dual(hidden).tangent is not None or _fwd_ad.unpack_dual(lm_head_weight).tangent is not None
@@ -188,6 +190,7 @@ def chunked_lm_loss(
             loss_type,
             lk_eta,
             logit_softcap,
+            count_correct,
         )
         if precompute:
             chunk_sum, chunk_correct = _FrozenChunkCE.apply(hidden[start:end], lm_head_weight, labels[start:end])
@@ -196,5 +199,6 @@ def chunked_lm_loss(
         else:
             chunk_sum, chunk_correct = _chunk_loss(*args)
         loss_sum = loss_sum + chunk_sum.to(loss_sum.dtype)
-        n_correct = chunk_correct if n_correct is None else n_correct + chunk_correct
-    return loss_sum, n_tokens, int(n_correct)
+        if count_correct:
+            n_correct = chunk_correct if n_correct is None else n_correct + chunk_correct
+    return loss_sum, n_tokens, int(n_correct) if count_correct else None
