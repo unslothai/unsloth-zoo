@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Rows in TRL's format, an `images` column and plain text turns, train as if the image parts were written out."""
-
 from __future__ import annotations
 
 import copy
@@ -70,7 +68,6 @@ IMAGE = {"type": "image"}
 
 
 def _trl(messages, images = ()):
-    """What TRL's own function makes of the row; the pictures stay in the column."""
     prepare = pytest.importorskip("trl.data_utils").prepare_multimodal_messages
     messages = copy.deepcopy(messages)
     if "images" in inspect.signature(prepare).parameters:
@@ -133,8 +130,7 @@ OBJECTS[0] = RED
 @pytest.mark.parametrize("images, count", [
     ([RED], 1), ((RED, BLUE), 2), ([None, RED], 1), ([PIXELS], 1), ([{"path": "a.png"}], 1), (["a.png"], 1),
     (PIXELS[None], 1), (torch.zeros(2, 3, 28, 30), 2), (OBJECTS, 1), ([], 0), (np.zeros((0,)), 0),
-    # Its pixel rows are no pictures.
-    (PIXELS, 0), (torch.zeros(3, 28, 30), 0), (PIXELS.tolist(), 0), ("", 0), ({}, 0),
+    (PIXELS, 0),(torch.zeros(3, 28, 30), 0), (PIXELS.tolist(), 0), ("", 0), ({}, 0),
     (RED, 1), ("a.png", 1), (b"data", 1), ({"path": "a.png"}, 1),
 ])
 def test_only_a_column_of_pictures_is_counted(images, count):

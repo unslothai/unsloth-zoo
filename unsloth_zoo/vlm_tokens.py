@@ -76,7 +76,6 @@ VLM_PLACEHOLDER_TOKENS = IMAGE_TOKENS + AUDIO_TOKENS
 
 
 def text_turns_as_parts(messages, keep = ()):
-    """Copies the turns whose content is a string into [{"type": "text", ...}]; the caller's rows stay as they are."""
     return [
         {**message, "content": [{"type": "text", "text": message["content"]}]}
         if isinstance(message, Mapping) and isinstance(message.get("content"), str) and message.get("role") not in keep
@@ -84,7 +83,7 @@ def text_turns_as_parts(messages, keep = ()):
     ]
 
 
-# Shared memory: dataloader workers are forked again every epoch and would each tell it again.
+# Shared memory: forked dataloader workers would each tell it again.
 _images_placed_told = mmap.mmap(-1, 1)
 
 
@@ -96,13 +95,12 @@ def tell_column_images_placed():
 
 
 def as_image_column(images):
-    """One bare picture, path, URL or {"bytes": ...} dict becomes a list of one; everything else stays as it is."""
     bare = hasattr(images, "getbands") or isinstance(images, (str, bytes, bytearray, Mapping)) and len(images) > 0
     return [images] if bare else images
 
 
 def column_image_count(images):
-    """The pictures of an `images` column. One array of pixels counts 0: the loaders would go through its rows."""
+    """One array of pixels counts 0: the loaders would go through its rows."""
     if isinstance(images, (list, tuple)):
         if any(isinstance(image, (list, tuple)) for image in images): return 0
     elif getattr(images, "ndim", 0) != 4 and not (getattr(images, "ndim", 0) == 1 and images.dtype == object):
@@ -111,7 +109,7 @@ def column_image_count(images):
 
 
 def image_places(messages, markers):
-    """Image parts and markers in the texts; None where the markers are numbered."""
+    """None if the texts number their images (<|image_1|>), else the number of places."""
     places = 0
     for message in messages:
         content = message.get("content") if isinstance(message, Mapping) else None
@@ -126,10 +124,7 @@ def image_places(messages, markers):
 
 
 def place_column_images(messages, count, markers):
-    """TRL's rule for an `images` column: every image goes in front of the first user turn that is a plain string.
-
-    Rows that say themselves where the images go, with an image part or one of `markers` in a text, stay as they are.
-    """
+    """TRL's rule for an `images` column: every image goes in front of the first user turn that is a plain string."""
     if not count or not isinstance(messages, (list, tuple)): return messages
     target = None
     for i, message in enumerate(messages):

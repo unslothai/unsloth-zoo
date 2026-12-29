@@ -5399,7 +5399,6 @@ def _vlm_image_token(processor):
 
 
 def _vlm_image_markers(processor):
-    """The texts that already stand for an image here."""
     owners = (processor, _get_processor_tokenizer(processor))
     markers = {_vlm_image_token(processor) or "<image>", *(getattr(owner, "boi_token", None) for owner in owners)}
     if hasattr(processor, "_unsloth_legacy_image_spec"): markers.add("<image>")
@@ -5408,7 +5407,6 @@ def _vlm_image_markers(processor):
 
 
 def _vlm_column_count(images):
-    """The loader here takes anything but a list as one picture; 0 for what it cannot read, as an empty path."""
     if isinstance(images, (list, tuple)): return column_image_count(images)
     shape = getattr(images, "shape", None)
     if shape is None: return int(bool(images))
@@ -5425,7 +5423,6 @@ def _place_vlm_column_images(processor, item, messages):
 
 
 def _read_vlm_prompt_completion_images(item, processor):
-    """The row with its pictures read. One whose pictures cannot be used trains on its text, with a warning."""
     images = item.get("images") if isinstance(item, dict) else None
     if images is None or (isinstance(images, (str, bytes, list, tuple, dict)) and not images): return item
     if isinstance(images, (list, tuple)) and all(image is None for image in images): return item
@@ -5435,7 +5432,7 @@ def _read_vlm_prompt_completion_images(item, processor):
     keys = ("image", "image_url", "input_image")
     parts = [part for turn in turns if isinstance(turn, dict) and isinstance(turn.get("content"), list) for part in turn["content"]]
     if any(isinstance(part, dict) and part.get("type") in keys and any(part.get(key) is not None for key in keys) for part in parts):
-        return item  # the turns bring their own pictures
+        return item
     count, markers = _vlm_column_count(images), _vlm_image_markers(processor)
     placed = isinstance(prompt, list) and place_column_images(turns, count, markers) is not turns
     places = count if placed else image_places(turns, markers)
@@ -5664,7 +5661,6 @@ def _vlm_row_template_options(row, messages):
 
 
 def _vlm_prompt_completion(row, processor=None):
-    """With a processor, images of the row's column get their place in plain text turns."""
     prompt, completion = row.get("prompt", ""), row.get("completion", "")
     if processor is not None and isinstance(prompt, list):
         turns = completion if isinstance(completion, list) else []
@@ -7739,8 +7735,7 @@ def _extract_vlm_pc_media(
 ):
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
-        # Hide the row's images when the turns bring their own or have no place for them, but not its videos:
-        # no branch below recovers those.
+        # Hide the images, but keep the videos: no branch below recovers them.
         if isinstance(item, dict) and item.get("images") is not None and not (
             _vlm_column_count(item["images"]) and _vlm_turns_wait_for_images(messages, image_markers)
         ):

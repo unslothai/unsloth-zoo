@@ -2444,7 +2444,7 @@ class UnslothVisionDataCollator:
             return example
 
     def _image_markers(self):
-        """The texts that already stand for an image here. Not all of IMAGE_TOKENS: "<img>" is plain text to Gemma."""
+        """Not all of IMAGE_TOKENS: "<img>" is plain text to Gemma."""
         tokenizer = getattr(self.processor, "tokenizer", None)
         markers = {_media_placeholder(self.processor, "image")}
         markers.update(getattr(owner, "boi_token", None) for owner in (self.processor, tokenizer))
@@ -2458,7 +2458,6 @@ class UnslothVisionDataCollator:
         images = example.get("images") if isinstance(example, Mapping) else None
         if images is None or messages is example: return messages
         images, markers = as_image_column(images), self._image_markers()
-        # A stack of N grey pictures for N places is fine.
         if getattr(images, "ndim", 0) in (2, 3) and image_places(messages, markers) not in (None, len(images)):
             raise ValueError(
                 f"Unsloth: the `images` column of this row is one array of shape {tuple(images.shape)}, not a list of "
@@ -2472,8 +2471,6 @@ class UnslothVisionDataCollator:
         return placed
 
     def _read_prompt_completion_images(self, example, messages):
-        """The row with its pictures read, if its plain text turns are to get them. A row whose pictures cannot be
-        read trains on its text."""
         images = example.get("images") if isinstance(example, Mapping) else None
         if images is None: return example
         images = as_image_column(images)
@@ -2487,7 +2484,6 @@ class UnslothVisionDataCollator:
         return {**example, "images": images}
 
     def _takes_one_image(self, text):
-        """Whether the processor finds a place for exactly one picture in the text."""
         if not any(marker in text for marker in self._image_markers()): return False
         try:
             self._call_processor(dict(text = [text], images = [[Image.new("RGB", (64, 64))]], return_tensors = "pt"), True)
@@ -2499,7 +2495,7 @@ class UnslothVisionDataCollator:
         try:
             return self._apply_chat_template(messages, **kwargs)
         except Exception:
-            # Pixtral's and Granite's templates only read lists of parts; as in TRL, every plain turn becomes one.
+            # Pixtral's and Granite's templates only read lists of parts; as in TRL, plain turns become parts, except assistant turns the template wants as strings.
             parts = text_turns_as_parts(messages, keep = ("assistant",) if getattr(self, "assistant_single_content", False) else ())
             if all(new is old for new, old in zip(parts, messages)): raise
             try:
