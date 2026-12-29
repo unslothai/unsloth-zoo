@@ -66,14 +66,15 @@ def _mixtral():
     return transformers.MixtralForCausalLM(config).eval()
 
 
-def _llava():
+def _llava(tied = False):
     # Its loss reshapes by config.text_config.vocab_size.
     vision = transformers.CLIPVisionConfig(
         hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
         image_size = 28, patch_size = 14,
     )
     config = transformers.LlavaConfig(
-        text_config = transformers.LlamaConfig(**SIZES), vision_config = vision, tie_word_embeddings = False,
+        text_config = transformers.LlamaConfig(tie_word_embeddings = tied, **SIZES), vision_config = vision,
+        tie_word_embeddings = tied,
     )
     return transformers.LlavaForConditionalGeneration(config).eval()
 
@@ -233,12 +234,42 @@ def test_a_ranks_chunk_of_a_sharded_load_is_not_grown(tied, monkeypatch):
     assert embed._unsloth_fsdp2_preload["world"] == 2 and model.config.vocab_size == ROWS
 
 
-def test_two_loads_grow_the_same_fp16_rows():
+@pytest.mark.parametrize("tied", [False, True])
+def test_two_loads_grow_the_same_fp16_rows(tied):
     tables = []
     for _ in range(2):
-        model = _llama(dtype = torch.float16)
+        model = _llama(tied, dtype = torch.float16)
         torch.manual_seed(len(tables))
         _patch(model, GROWN)
         tables.append(_tables(model))
     for one, two in zip(*tables):
         assert one.dtype == torch.float16 and one.isfinite().all() and torch.equal(one, two)
+
+
+@pytest.mark.parametrize("build", [_llama, _llava], ids = ["llama", "llava"])
+def test_a_tied_model_grows_and_reloads(build, tmp_path):
+    model = build(tied = True)
+    old = model.get_input_embeddings().weight.detach().clone()
+    _patch(model, GROWN)
+    embed, head = _tables(model)
+    assert embed is head and model.config.get_text_config().vocab_size == GROWN
+    assert torch.equal(embed[ROWS:], old.mean(0).expand(GROWN - ROWS, -1))
+    embed.requires_grad_(True)
+    labels = IDS.clone()
+    labels[0, -1] = GROWN - 1
+    model(input_ids = labels, labels = labels).loss.backward()
+    assert embed.grad.isfinite().all()
+    _assert_reloads_equal(model, tmp_path)
+
+
+def test_weights_mapped_from_the_checkpoint_file_can_grow():
+    model = _llama(tied = True)
+    old = model.get_input_embeddings().weight.detach().clone()
+    # A fixed size, as safetensors gives them on the CPU.
+    mapped = torch.frombuffer(bytearray(old.numpy().tobytes()), dtype = old.dtype).view_as(old)
+    assert not mapped.untyped_storage().resizable()
+    model.model.embed_tokens.weight = nn.Parameter(mapped)
+    model.tie_weights()
+    _patch(model, GROWN)
+    embed, head = _tables(model)
+    assert embed is head and embed.shape[0] == GROWN and torch.equal(embed[:ROWS], old)
