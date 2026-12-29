@@ -160,9 +160,17 @@ def test_a_row_list_whose_text_is_changed_is_still_per_row(change, text):
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(change(f"Q: {r['q']} A: YES") for r in rows)
 
 
-def test_a_batch_joined_to_one_text_stays_one_text():
+def test_a_row_list_with_cut_text_is_still_per_row():
+    rows = [{"q": "HELLO there", "text": "old"}, {"q": "WORLD", "text": "old"}]
+    formatter = lambda row: [f"Q: {row['q'][:5]}"]
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: HELLO", "Q: WORLD"])
+
+
+@pytest.mark.parametrize("checked", [True, False])
+def test_a_batch_joined_to_one_text_stays_one_text(checked):
     rows = [{"q": q, "a": a} for q, a in (("one", "[1]"), ("two", "[2]"))]
-    formatter = lambda rows: ["\n".join(f"{q} {a}" for q, a in zip(rows["q"], rows["a"]))]
+    join = lambda rows: ["\n".join(f"{q} {a}" for q, a in zip(rows["q"], rows["a"]))]
+    formatter = (lambda rows: join(rows) if isinstance(rows["q"], list) else []) if checked else join
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["one [1]\ntwo [2]"])
 
 

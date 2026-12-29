@@ -4116,6 +4116,9 @@ def _probe_formatter(formatting_func, dataset):
         def __repr__(self):
             printed.append(True)
             return super().__repr__()
+        def __getitem__(self, index):
+            item = super().__getitem__(index)
+            return Column(item) if isinstance(index, slice) else item
 
     def batch_of(row, size):
         # The function may change its input in place.
@@ -4136,9 +4139,9 @@ def _probe_formatter(formatting_func, dataset):
             # its list grows with the batch. One that joins its rows does not grow, but never prints a column.
             printed_column = bool(printed)
             twice, _ = call(two)
-            if not (is_texts(twice) and len(twice) > len(batch_out)) and is_texts(out):
+            if printed_column and is_texts(out) and not (is_texts(twice) and len(twice) > len(batch_out)):
                 if not out: continue
-                batched = len(out) != len(batch_out) or not printed_column
+                batched = len(out) != len(batch_out)
             if batched: return batch_out[0], False, None, None
         if is_texts(out) and len(out) == 1:
             if not batched: return out[0], True, None, None
