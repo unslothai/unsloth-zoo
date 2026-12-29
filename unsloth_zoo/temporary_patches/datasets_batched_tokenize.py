@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import collections
 import copy
 import functools
 
@@ -8,8 +9,7 @@ __all__ = ["patch_datasets_map_batched_tokenize"]
 
 from .common import TEMPORARY_PATCHES
 
-_ROW_FUNCTIONS = {"tokenize_fn", "tokenize_row"}
-_CHECKED_ROWS = 8
+_ROW_FUNCTIONS = {"tokenize_fn", "tokenize_row", "dpo_trainer_vision_process_row"}
 
 
 class _Unsupported(Exception):
@@ -17,62 +17,83 @@ class _Unsupported(Exception):
 
 
 class _BatchTokenizer:
-    """Stands in for the tokenizer: pass one notes the texts asked for; pass two gets their ids in batches."""
 
-    def __init__(self, tokenizer):
-        self._tokenizer, self._calls, self._ids, self._at = tokenizer, [], None, 0
+    def __init__(self, tokenizer, calls = None):
+        from transformers import ProcessorMixin
+        self._tokenizer, self._is_processor = tokenizer, isinstance(tokenizer, ProcessorMixin)
+        self._calls = collections.deque() if calls is None else calls
+
+    # TRL asks whether it has a ProcessorMixin.
+    __class__ = property(lambda self: type(self._tokenizer))
 
     def __getattr__(self, name):
-        return getattr(self._tokenizer, name)
+        value = getattr(self._tokenizer, name)
+        return _BatchTokenizer(value, self._calls) if self._is_processor and name == "tokenizer" else value
 
     def __len__(self):
         return len(self._tokenizer)
 
-    def __call__(self, text = None, add_special_tokens = True, **kwargs):
-        if kwargs or not isinstance(text, str):
+    def __call__(self, text = None, add_special_tokens = None, **kwargs):
+        if not isinstance(text, str) or any(value is not None for value in kwargs.values()):
             raise _Unsupported
-        return self._answer(text, lambda: text, add_special_tokens)
+        return self._answer((text, add_special_tokens), lambda: (text, add_special_tokens))
 
     def apply_chat_template(self, conversation, tokenize = True, return_dict = None, **kwargs):
+        from unsloth_zoo.dataset_utils import _only_text, _starts_with_bos
+        tokenizer = self._tokenizer.tokenizer if self._is_processor else self._tokenizer
         if not tokenize or return_dict is not True or any(
-            kwargs.get(k) for k in ("return_assistant_tokens_mask", "tokenizer_kwargs", "padding", "truncation",
-                                    "max_length", "return_tensors", "documents")
-        ):
+            kwargs.get(k) for k in ("return_assistant_tokens_mask", "tokenizer_kwargs", "processor_kwargs", "padding",
+                                    "truncation", "max_length", "return_tensors", "documents", "sanitize_control_tokens")
+        ) or getattr(tokenizer, "sanitize_control_tokens", False) or self._is_processor and not _only_text(conversation):
             raise _Unsupported
-        render = lambda: self._tokenizer.apply_chat_template(conversation, tokenize = False, **kwargs)
-        return self._answer((conversation, kwargs), render, False)
 
-    def _answer(self, asked, render, add_special_tokens):
-        if self._ids is None:
-            text = render()
-            if not isinstance(text, str):
+        def render():
+            text = self._tokenizer.apply_chat_template(conversation, tokenize = False, **kwargs)
+            bare = self._is_processor and not _starts_with_bos(text, tokenizer.bos_token)
+            return text, None if bare else False
+
+        return self._answer((conversation, kwargs), render)
+
+    def _answer(self, asked, render):
+        if self._calls and self._calls[0][-1] is not None:
+            tokenizer, before, _, _, answer = self._calls.popleft()
+            if tokenizer is not self._tokenizer or before != asked:
                 raise _Unsupported
-            self._calls.append((asked, text, add_special_tokens))
-            return {"input_ids": [], "attention_mask": []}
-        before, _, special = self._calls[self._at]
-        if before != asked or special != add_special_tokens:
+            return answer
+        text, special = render()
+        if not isinstance(text, str):
             raise _Unsupported
-        self._at += 1
-        return self._ids[self._at - 1]
+        self._calls.append([self._tokenizer, asked, text, special, None])
+        return {key: [[]] if self._is_processor else [] for key in ("input_ids", "attention_mask")}
 
     def _tokenize_calls(self):
-        self._ids = [None] * len(self._calls)
-        for special in {special for _, _, special in self._calls}:
-            at = [i for i, call in enumerate(self._calls) if call[2] == special]
-            out = self._tokenizer([self._calls[i][1] for i in at], add_special_tokens = special)
-            for i, *values in zip(at, *out.values()):
-                self._ids[i] = dict(zip(out.keys(), values))
+        batches = {}
+        for call in self._calls:
+            batches.setdefault((call[0] is self._tokenizer, call[3]), []).append(call)
+        if not batches:
+            raise _Unsupported
+        for (own, special), calls in batches.items():
+            processor = own and self._is_processor
+            kwargs = {"padding": False} if processor else {}
+            if special is not None:
+                kwargs["add_special_tokens"] = special
+            out = calls[0][0](text = [call[2] for call in calls], **kwargs)
+            if any(len(values) != len(calls) for values in out.values()) or processor and any(
+                    0 in mask for mask in out.get("attention_mask", ())):
+                raise _Unsupported
+            for call, *values in zip(calls, *out.values()):
+                call[-1] = dict(zip(out.keys(), [[value] for value in values] if processor else values))
 
 
 class _TokenizeBatch:
     """checked: False until the first rows equal the function's own, None once they differ (then always row by row)."""
 
     def __init__(self, function, tokenizer_key):
-        self.function, self.tokenizer_key, self.checked = function, tokenizer_key, False
+        self.function, self.tokenizer_key, self.checked, self.seen = function, tokenizer_key, False, set()
 
     def __getstate__(self):
-        # Hashed for the cache file name: only what decides the rows.
-        return {"function": self.function, "tokenizer_key": self.tokenizer_key, "checked": False}
+        # Hashed for the cache file name: raise "version" when a batch's rows change.
+        return {"function": self.function, "tokenizer_key": self.tokenizer_key, "checked": False, "seen": set(), "version": 2}
 
     def _one_by_one(self, rows, tokenizer, kwargs):
         if self.tokenizer_key is not None:
@@ -95,20 +116,22 @@ class _TokenizeBatch:
         self._one_by_one(rows, batch, kwargs)
         batch._tokenize_calls()
         out = self._one_by_one(rows, batch, kwargs)
-        if batch._at != len(batch._calls):
+        if batch._calls:
             raise _Unsupported
         return out
 
     def rows(self, rows, tokenizer, kwargs):
         if self.checked is None:
             return self._one_by_one(rows, tokenizer, kwargs)
-        untouched = rows if self.checked else copy.deepcopy(rows)
+        from unsloth_zoo.dataset_utils import _row_parts, _rows_to_check
+        untouched = rows
         try:
-            out = self._together(rows, tokenizer, kwargs)
-            if not self.checked:
-                if self._one_by_one(copy.deepcopy(untouched[:_CHECKED_ROWS]), tokenizer, kwargs) != out[:_CHECKED_ROWS]:
-                    raise _Unsupported
-                self.checked = True
+            at = _rows_to_check(rows, self.seen, not self.checked)
+            if at: untouched = copy.deepcopy(rows)
+            out = [row for part in _row_parts(rows) for row in self._together(part, tokenizer, kwargs)]
+            if self._one_by_one([copy.deepcopy(untouched[i]) for i in at], tokenizer, kwargs) != [out[i] for i in at]:
+                raise _Unsupported
+            self.checked = True
             return out
         except Exception:
             # An error of the function itself is raised again here, at its own row.
@@ -151,7 +174,9 @@ def _batched_form(function, kwargs):
         tokenizer = fn_kwargs[key]
     else:
         tokenizer = getattr(getattr(function, "__self__", None), "processing_class", None)
-    from transformers import PreTrainedTokenizerFast
+    from transformers import PreTrainedTokenizerFast, ProcessorMixin
+    if isinstance(tokenizer, ProcessorMixin):
+        tokenizer = getattr(tokenizer, "tokenizer", None)
     return form(function, key) if isinstance(tokenizer, PreTrainedTokenizerFast) else None
 
 
