@@ -14,19 +14,19 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""push_to_hub_merged is read with ast: importing mlx/utils.py pulls in mlx."""
-
 import ast
+import hashlib
 import json
 import os
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-pytest.importorskip("huggingface_hub")
-from huggingface_hub import CommitOperationAdd, CommitOperationDelete, HfApi, constants, hf_api
+from huggingface_hub import CommitInfo, CommitOperationAdd, CommitOperationDelete, HfApi, constants, hf_api
 from huggingface_hub.utils import filter_repo_objects
+from huggingface_hub.utils.sha import git_hash
 
 UTILS = Path(__file__).resolve().parents[1] / "unsloth_zoo" / "mlx" / "utils.py"
 INDEX = "model.safetensors.index.json"
@@ -51,45 +51,68 @@ def _save(folder, weights, text = "new"):
 @pytest.fixture
 def hub(monkeypatch):
     monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
-    monkeypatch.setattr(hf_api, "is_xet_available", lambda: False, raising = False)  # upload_folder commits through create_commit
-    state = SimpleNamespace(refs = {}, commits = [], refuse_deletes = False, ignored = ())
+    monkeypatch.setattr(hf_api, "is_xet_available", lambda: False, raising = False)
+    state = SimpleNamespace(refs = {}, commits = [], refuse_deletes = False, ignored = (), replaced = False)
+    oid = "1" * 40
+
+    def repo_info(self, repo_id, *, revision, files_metadata, **kwargs):
+        assert repo_id == "me/model" and files_metadata
+        files = state.refs[revision or "main"]
+        if state.replaced:
+            files[INDEX] = json.dumps({"weight_map": {"new": SHARDS[0]}})
+        siblings = [SimpleNamespace(rfilename = name, blob_id = git_hash(data.encode()), lfs = None)
+                    for name, data in files.items()]
+        if revision == "dev" and INDEX in files:
+            index = next(f for f in siblings if f.rfilename == INDEX)
+            index.lfs = SimpleNamespace(sha256 = hashlib.sha256(files[INDEX].encode()).hexdigest())
+        return SimpleNamespace(sha = oid, siblings = siblings)
 
     def commit(ref, added, deleted):
         state.commits.append(ref)
         files = state.refs[ref]
-        for name in deleted: del files[name]
+        for name in deleted:
+            del files[name]
         files.update(added)
 
     def create_commit(self, repo_id, operations, *, revision = None, create_pr = None, **kwargs):
         deleted = [op.path_in_repo for op in operations if isinstance(op, CommitOperationDelete)]
-        if deleted and state.refuse_deletes: raise PermissionError("403")
+        if deleted:
+            assert kwargs["parent_commit"] == oid
+            if state.refuse_deletes:
+                raise PermissionError("403")
         ref = revision or "main"
         added = {op.path_in_repo: Path(op.path_or_fileobj).read_text() for op in operations if isinstance(op, CommitOperationAdd)}
         added = {name: text for name, text in added.items() if state.refs[ref].get(name) != text}
-        if not added and not deleted: return SimpleNamespace(pr_revision = None)
+        create_pr = create_pr and bool(added or deleted)
         if create_pr:
             ref, state.refs["refs/pr/1"] = "refs/pr/1", dict(state.refs["main"])
-        commit(ref, added, deleted)
-        return SimpleNamespace(pr_revision = ref if create_pr else None)
+        if added or deleted:
+            commit(ref, added, deleted)
+        return CommitInfo(commit_url = f"https://huggingface.co/me/model/commit/{oid}", oid = oid,
+                          commit_message = "test", commit_description = "",
+                          pr_url = "https://huggingface.co/me/model/discussions/1" if create_pr else None)
 
     def upload_large_folder(self, repo_id, folder_path, *, repo_type, revision = None, allow_patterns = None,
                             ignore_patterns = None):
         names = [p.relative_to(folder_path).as_posix() for p in Path(folder_path).rglob("*") if p.is_file()]
         names = list(filter_repo_objects(names, allow_patterns = allow_patterns, ignore_patterns = ignore_patterns))
         sent = Path(folder_path) / ".cache" / "huggingface" / "upload"
-        new = [n for n in names if not n.startswith(".cache") and n not in state.ignored and not (sent / n).exists()]
+        new = [n for n in names if not n.startswith(".cache") and n not in state.ignored and not (sent / (n + ".metadata")).exists()]
         sent.mkdir(parents = True, exist_ok = True)
-        for name in new: (sent / name).touch()
+        for name in new:
+            (sent / (name + ".metadata")).touch()
         commit(revision or "main", {n: (Path(folder_path) / n).read_text() for n in new}, [])
 
     monkeypatch.setattr(HfApi, "create_commit", create_commit)
-    monkeypatch.setattr(HfApi, "upload_large_folder", upload_large_folder, raising = False)  # gone in huggingface_hub 2.x
+    monkeypatch.setattr(HfApi, "upload_large_folder", upload_large_folder, raising = False)
     monkeypatch.setattr(HfApi, "whoami", lambda self: {"name": "me"})
-    monkeypatch.setattr(HfApi, "list_repo_files", lambda self, repo_id, *, revision = None, **k: list({"me/model": state.refs}[repo_id][revision or "main"]))
+    monkeypatch.setattr(HfApi, "repo_info", repo_info)
+    monkeypatch.setattr(HfApi, "file_exists", lambda *a, **k: False)
     return state
 
 
-def _push(folder, **kwargs):
+@lru_cache(maxsize = 1)
+def _push_function():
     nodes = [
         node for node in ast.parse(UTILS.read_text(encoding = "utf-8")).body
         if getattr(node, "name", None) == "push_to_hub_merged"
@@ -101,7 +124,11 @@ def _push(folder, **kwargs):
         "save_merged_model": lambda model, tokenizer, path: _save(path, model),
     }
     exec(compile(ast.Module(body = nodes, type_ignores = []), str(UTILS), "exec"), namespace)
-    namespace["push_to_hub_merged"](kwargs.pop("model", None), None, folder, **{"repo_id": "me/model", **kwargs})
+    return namespace["push_to_hub_merged"]
+
+
+def _push(folder, **kwargs):
+    _push_function()(kwargs.pop("model", None), None, folder, **{"repo_id": "me/model", **kwargs})
 
 
 @pytest.mark.parametrize("before, after", [(SINGLE, SHARDS), (SHARDS, SINGLE)], ids = ["to_shards", "to_single"])
@@ -167,6 +194,14 @@ def test_weights_missing_after_the_push_keep_the_earlier_ones(hub, tmp_path, cap
     _save(tmp_path / "out", SINGLE)
     _push(tmp_path / "out")
     assert set(SHARDS) < set(hub.refs["main"]) and "lacks model.safetensors" in capsys.readouterr().out
+
+
+def test_a_newer_index_keeps_its_shards(hub, tmp_path, capsys):
+    hub.refs, hub.replaced = {"main": dict.fromkeys(SHARDS, "other")}, True
+    _save(tmp_path / "out", SINGLE)
+    _push(tmp_path / "out")
+    assert set(SHARDS) <= hub.refs["main"].keys() and hub.commits == ["main"]
+    assert "could not verify" in capsys.readouterr().out
 
 
 def test_a_refused_delete_names_the_files_and_keeps_the_push(hub, tmp_path, capsys):

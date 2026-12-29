@@ -18,16 +18,14 @@ import json
 
 import pytest
 
-pytest.importorskip("mlx.core")
 from mlx_simulation import mlx_is_simulated
 
+mx = pytest.importorskip("mlx.core")
 if mlx_is_simulated():
-    pytest.skip("Requires native MLX", allow_module_level = True)
-
-import mlx.core as mx
-from mlx.utils import tree_flatten, tree_unflatten
-
-from unsloth_zoo.mlx.loader import FastMLXModel
+    pytest.skip(reason = "Reload tests need native MLX, not the torch shim", allow_module_level = True)
+else:
+    from mlx.utils import tree_flatten, tree_unflatten
+    from unsloth_zoo.mlx.loader import FastMLXModel
 
 CONFIG = {
     "model_type": "qwen2", "architectures": ["Qwen2ForCausalLM"], "hidden_size": 64, "intermediate_size": 128,
@@ -78,6 +76,7 @@ def _tensors(model):
 
 def _assert_loads_like(folder, clean, **kwargs):
     got, want = _tensors(_load(folder, **kwargs)[0]), _tensors(_load(clean, **kwargs)[0])
+    assert {p.name for p in folder.glob("model*.safetensors")} == {p.name for p in clean.glob("model*.safetensors")}
     assert got.keys() == want.keys()
     assert all(mx.array_equal(got[name], want[name]).item() for name in want)
 

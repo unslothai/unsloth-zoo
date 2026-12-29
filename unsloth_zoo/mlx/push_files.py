@@ -14,19 +14,15 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Files a merged MLX push replaces on the Hub: uploads only add, so an earlier weight or adapter would still load."""
-
+import hashlib
 import json
 import os
 import re
-import shutil
 
 _INDEX = "model.safetensors.index.json"
 _MODELOPT = "hf_quant_config.json"
-# Mirrors saving_utils._remove_previous_remote_weights (needs torch), plus mlx-lm's shard names; other model-*.safetensors stay.
-_WEIGHT_FILE = re.compile(
-    r"model(\.safetensors)?(-\d{5}(-of-\d{5})?)?(\.tmp)?\.safetensors|pytorch_model(-\d{5}-of-\d{5})?\.bin"
-)
+MLX_WEIGHT = re.compile(r"model(\.safetensors)?(-\d{5}(-of-\d{5})?)?(\.tmp)?\.safetensors")
+_TORCH_WEIGHT = re.compile(r"pytorch_model(-\d{5}-of-\d{5})?\.bin")
 _STALE_FILES = frozenset({
     _INDEX, "pytorch_model.bin.index.json", _MODELOPT,
     "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
@@ -35,38 +31,51 @@ _STALE_FILES = frozenset({
 
 def merged_weight_files(folder):
     try:
-        with open(os.path.join(folder, _INDEX), encoding="utf-8") as file:
-            shards = set(json.load(file)["weight_map"].values())
+        index = (folder / _INDEX).read_bytes()
+        shards = set(json.loads(index)["weight_map"].values())
+        if not shards or not all(
+            isinstance(name, str) and MLX_WEIGHT.fullmatch(name) and (folder / name).is_file()
+            for name in shards
+        ):
+            return set(), None
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return set()
-    if not shards or not all(os.path.isfile(os.path.join(folder, name)) for name in shards):
-        return set()
-    return shards | {_INDEX} | {_MODELOPT}.intersection(os.listdir(folder))
+        return set(), None
+    if (folder / _MODELOPT).is_file():
+        shards.add(_MODELOPT)
+    return shards | {_INDEX}, index
 
 
 def _stale(names, weight_files):
     return sorted(
         name for name in names
-        if name not in weight_files and (name in _STALE_FILES or _WEIGHT_FILE.fullmatch(name))
+        if name not in weight_files and (
+            name in _STALE_FILES or MLX_WEIGHT.fullmatch(name) or _TORCH_WEIGHT.fullmatch(name)
+        )
     )
 
 
 def forget_earlier_upload(folder):
-    """upload_large_folder skips files it already sent from `folder`, even to another repo or after they changed."""
-    shutil.rmtree(os.path.join(folder, ".cache", "huggingface", "upload"), ignore_errors=True)
+    # upload_large_folder's metadata is not scoped to the repo or revision.
+    for part in (".cache", "huggingface", "upload"):
+        folder = folder / part
+        if folder.is_symlink():
+            raise OSError(f"Not clearing a linked upload cache: {folder}")
+    for path in folder.rglob("*.metadata"):
+        path.unlink(missing_ok=True)
 
 
 def files_not_to_push(folder, weight_files):
     return ["lora_adapter_before_merge*", *(_stale(os.listdir(folder), weight_files) if weight_files else ())]
 
 
-def remove_stale_remote_files(api, repo_id, weight_files, revision=None, create_pr=False):
+def remove_stale_remote_files(api, repo_id, weight_files, index, revision=None, create_pr=False):
     try:
-        if "/" not in repo_id:   # the uploads accept a bare name, listing and committing do not
+        if "/" not in repo_id:
             repo_id = f"{api.whoami()['name']}/{repo_id}"
-        remote = api.list_repo_files(repo_id=repo_id, repo_type="model", revision=revision)
+        info = api.repo_info(repo_id, repo_type="model", revision=revision, files_metadata=True)
+        remote = {f.rfilename: f for f in info.siblings}
     except Exception as error:
-        print(f"Unsloth: Warning: could not list {repo_id} to remove an earlier upload's weights: {error}")
+        print(f"Unsloth: Warning: could not check {repo_id} for earlier weights: {error}")
         return
     missing = sorted(weight_files.difference(remote))
     if missing:
@@ -76,20 +85,24 @@ def remove_stale_remote_files(api, repo_id, weight_files, revision=None, create_
     if not stale:
         return
     from huggingface_hub import CommitOperationDelete
+    from huggingface_hub.utils.sha import git_hash
+
+    # Another push can replace the index while our shards are still present.
+    manifest = remote[_INDEX]
+    matches = (manifest.lfs.sha256 == hashlib.sha256(index).hexdigest() if manifest.lfs
+               else manifest.blob_id == git_hash(index))
+    if not info.sha or not matches:
+        print(f"Unsloth: Warning: could not verify the uploaded index on {repo_id}; kept its earlier weights.")
+        return
     try:
         api.create_commit(
             repo_id=repo_id,
             repo_type="model",
             revision=revision,
+            parent_commit=info.sha,
             create_pr=create_pr,
             operations=[CommitOperationDelete(path_in_repo=name) for name in stale],
             commit_message="Remove weights of an earlier upload (Trained with Unsloth)",
         )
     except Exception as error:
-        print(
-            f"Unsloth: Warning: {repo_id} still holds {', '.join(stale)} from an earlier upload, which may be "
-            f"loaded instead of the new weights; delete them on the Hub. ({error})"
-        )
-        return
-    where = f"a pull request on {repo_id}" if create_pr else repo_id
-    print(f"Unsloth: Removed {len(stale)} file(s) an earlier upload left in {where}: {', '.join(stale)}")
+        print(f"Unsloth: Warning: could not remove earlier files from {repo_id}: {', '.join(stale)} ({error})")

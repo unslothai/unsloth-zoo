@@ -43,11 +43,13 @@ def save(monkeypatch):
 
     def run(folder, weights = ("model.safetensors",), source = None, error = None):
         def save_model_files(path, model, blocks):
-            if error: raise error
+            if error:
+                raise error
             for name in weights:
                 (path / name).write_text("new")
             index = {"weight_map": {str(i): name for i, name in enumerate(weights)}}
             (path / "model.safetensors.index.json").write_text(json.dumps(index))
+            return set(weights)
 
         monkeypatch.setattr(mutils, "_save_model_files", save_model_files)
         fake = types.ModuleType("mlx_lm.utils")
@@ -83,6 +85,18 @@ def test_an_earlier_adapter_is_moved_aside_each_time(save, tmp_path):
     assert _read(tmp_path)["notes.txt"] == b"mine"
     save(tmp_path)
     assert not (tmp_path / "lora_adapter_before_merge_3").exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason = "Windows symlinks require developer mode")
+def test_backup_preserves_relative_links(save, tmp_path):
+    _write(tmp_path / "blobs", ADAPTER)
+    folder = tmp_path / "snapshot"
+    folder.mkdir()
+    for name in ADAPTER:
+        (folder / name).symlink_to(Path("..") / "blobs" / name)
+    save(folder)
+    assert _read(folder / "lora_adapter_before_merge") == ADAPTER
+    assert not ADAPTER.keys() & _read(folder).keys()
 
 
 def test_a_failed_save_leaves_the_folder_as_it_was(save, tmp_path):
