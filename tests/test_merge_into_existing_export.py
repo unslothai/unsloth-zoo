@@ -368,6 +368,32 @@ def test_hub_fetches_pin_one_commit(tmp_path, monkeypatch, low_disk):
     assert _fake_hub.revisions and set(_fake_hub.revisions) == {_ModelInfo.sha}
 
 
+@pytest.mark.parametrize("state", ["there", "gone", "other repo"])
+def test_hub_fetches_use_the_revision_the_base_was_loaded_from(tmp_path, monkeypatch, capsys, state):
+    # The LoRA was trained on the loaded weights; the default branch can hold other ones by now.
+    import huggingface_hub
+    from huggingface_hub.errors import RevisionNotFoundError
+
+    loaded = "f" * 40
+
+    def _model_info(self, repo_id, revision = None, **k):
+        if revision is None:
+            return _ModelInfo()
+        assert revision == loaded and state != "other repo"
+        if state == "gone":
+            raise RevisionNotFoundError.__new__(RevisionNotFoundError)
+        return type("Info", (), {"sha": revision})()
+
+    base, peft_model = _build(tmp_path, "20KB")
+    peft_model.config._name_or_path = "fake/repo-bnb-4bit" if state == "other repo" else "fake/repo"
+    peft_model.config._commit_hash = loaded
+    monkeypatch.setattr(huggingface_hub.HfApi, "model_info", _model_info)
+    _fake_hub(monkeypatch, base, fail = False)
+    H.run_merge(peft_model, base, str(tmp_path / "out"), save_dtype = torch.float32, low_disk_space_usage = True)
+    assert set(_fake_hub.revisions) == {loaded if state == "there" else _ModelInfo.sha}
+    assert ("merged into the latest weights" in capsys.readouterr().out) is (state == "gone")
+
+
 def test_hub_fetches_unpinned_when_commit_unknown(tmp_path, monkeypatch):
     import huggingface_hub
 

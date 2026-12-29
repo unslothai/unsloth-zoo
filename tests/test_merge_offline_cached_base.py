@@ -93,10 +93,14 @@ def test_a_cached_snapshot_without_safetensors_is_not_a_local_base(monkeypatch, 
     assert saving_utils.check_local_model_exists(REPO) is None
 
 
-def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path, pinned):
     peft_model, base_dir = _base(tmp_path)
     adapted = H.extract_adapted(peft_model)
     _offline_cache(monkeypatch, tmp_path, base_dir)
+    if pinned:  # Loaded with revision = REVISION, which never writes refs/main.
+        peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, REVISION
+        (tmp_path / "hub" / f"models--{REPO.replace('/', '--')}" / "refs" / "main").unlink()
     out_dir = os.path.join(str(tmp_path), "merged")
     merge_and_overwrite_lora(
         get_model_name = lambda *a, **k: REPO,
@@ -112,6 +116,24 @@ def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path):
         family = FAMILY, base_tensors = H.read_safetensors_dir(base_dir), out_dir = out_dir,
         save_dtype = torch.float32, adapted = adapted,
     )
+
+
+def test_offline_merge_does_not_take_the_weights_of_another_revision(monkeypatch, tmp_path):
+    peft_model, base_dir = _base(tmp_path)
+    _offline_cache(monkeypatch, tmp_path, base_dir)
+    peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, "1" * 40
+    out_dir = tmp_path / "merged"
+    with pytest.raises(RuntimeError, match = "1" * 40):
+        merge_and_overwrite_lora(
+            get_model_name = lambda *a, **k: REPO,
+            model = peft_model,
+            tokenizer = None,
+            save_directory = str(out_dir),
+            save_method = "merged_16bit",
+            output_dtype = torch.float32,
+            push_to_hub = False,
+        )
+    assert not list(out_dir.glob("*.safetensors"))
 
 
 def test_offline_mode_holds_after_an_online_session_was_opened(monkeypatch, tmp_path):

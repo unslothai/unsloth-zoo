@@ -5499,13 +5499,54 @@ def _remove_previous_remote_weights(hf_api, repo_id, filenames):
 pass
 
 
-def _resolve_hub_commit(repo_id, token):
+def _resolve_hub_commit(repo_id, token, commit = None):
     # One commit for every file, so a mid-export push cannot mix shards; None means unpinned.
+    from huggingface_hub import HfApi
+    if commit is not None:
+        from huggingface_hub.errors import RevisionNotFoundError
+        try:
+            return HfApi(token = token).model_info(repo_id, revision = commit).sha
+        except RevisionNotFoundError:
+            print(
+                f"Unsloth: Warning: {repo_id} no longer has the revision {commit} this model was loaded from, "
+                f"so the LoRA is merged into the latest weights."
+            )
+        except Exception:
+            return commit
     try:
-        from huggingface_hub import HfApi
         return HfApi(token = token).model_info(repo_id).sha
     except Exception:
         return None
+pass
+
+
+def _loaded_hub_commit(model_name, model):
+    """The commit the base was loaded from, when the merge reads the same repo: the LoRA fits those weights."""
+    config = getattr(model, "config", None)
+    commit = getattr(config, "_commit_hash", None)
+    if model_name != getattr(config, "_name_or_path", None) or getattr(model, "_unsloth_modelscope_snapshot", None): return None
+    return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
+pass
+
+
+def _offline_loaded_snapshot(model_name, model):
+    """Offline: the cached snapshot the base was loaded from. `main` may be absent or hold other weights."""
+    from huggingface_hub import constants, try_to_load_from_cache
+    commit = _loaded_hub_commit(model_name, model)
+    if commit is None or not constants.HF_HUB_OFFLINE or not _is_hub_repo_id(model_name): return None
+    folder = getattr(model, "_unsloth_hub_cache_dir", None)
+    for cache_dir in dict.fromkeys((folder, None)):
+        config_path = try_to_load_from_cache(model_name, "config.json", cache_dir = cache_dir, revision = commit)
+        if isinstance(config_path, str) and _local_snapshot_is_complete(os.path.dirname(config_path)):
+            return os.path.dirname(config_path)
+    other = _offline_cached_snapshot(model_name)
+    if other and os.path.basename(other) != commit and _local_snapshot_is_complete(other):
+        raise RuntimeError(
+            f"Unsloth: this model was loaded from {model_name} at revision {commit}, but the offline cache has "
+            f"safetensors weights only for revision {os.path.basename(other)}. Nothing was written, because the LoRA "
+            f"was not trained on those. Download the revision you loaded and save again."
+        )
+    return None
 pass
 
 
@@ -6623,6 +6664,8 @@ def merge_and_overwrite_lora(
                 model_name = model.config._name_or_path
             pass
             model_name = _merge_source_name(model_name, save_method)
+            if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
+                model_name = _offline_loaded_snapshot(model_name, model) or model_name
         pass
 
         # `save_method` goes in so an unreachable Hub cannot veto a 4bit merge, which never needs it.
@@ -6731,7 +6774,7 @@ def merge_and_overwrite_lora(
         else:
             # Pin the listing to the commit of the fetches below, so shard names and sizes match the files.
             try:
-                _hub_revision = _resolve_hub_commit(model_name, token)
+                _hub_revision = _resolve_hub_commit(model_name, token, _loaded_hub_commit(model_name, model))
                 file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
             except _HUB_ABSENT_ERRORS:
                 original_model_id = get_original_model_id(model_name)
