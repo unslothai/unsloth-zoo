@@ -2183,7 +2183,6 @@ class _LaneRecord(NamedTuple):
         return 1 << (self.bits * self.span // 8 - 1).bit_length()
 
     def access(self, *, pack=False, lane=False):
-        # Each plane stores one aligned load per lane, in simdgroup order.
         code = ""
         size = self.bits * self.span // 8
         spans = self.group // (4 * self.span)
@@ -2353,7 +2352,6 @@ def simd_record_products(x, weights, bits, operands=None, residual=None, group_s
         layout = _lane_simd_layout(m, ns[0], k, group_size, bits, False, columns=cols, table=True)
     else:
         layout = _lane_stored_layout(m, ns, k, group_size, bits, False)
-        # Four tiles still save 10% below five rows with aligned three-bit codes.
         if bits == 3 and group_size == 32 and m <= 4 and max(ns) >= _LANE_WIDE_COLUMNS:
             layout = layout._replace(columns=4)
     launch = _lane_simd_kernel(
@@ -2425,8 +2423,6 @@ def simd_record_prefill(x, w, b, group_size=64):
     m, n = x.shape[0], w.shape[0]
     parts = _native_simd_qmm_splits(m, n, x.shape[1], group_size)
     layout = _LaneRecord(b, group_size)
-    # One span per thread. Group 32 loads half as many codes.
-    # A single strip walks four row tiles per weight tile, sharing its reads through cache.
     grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
     bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
     bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64

@@ -1866,7 +1866,7 @@ def test_simd_record_readers(bits, dtype, gs, monkeypatch):
     assert matmul.simd_record_supported(96, 13, gs, bits, dtype) == (bits >= 3)
     assert not matmul.simd_record_supported(96, 0, gs, bits, dtype)
     assert not matmul.simd_record_supported(65536, 30000, gs, bits, dtype)
-    assert not matmul.simd_record_supported(65536, 16384, 32, 3, dtype)  # exactly 2**32 words with coefficients
+    assert not matmul.simd_record_supported(65536, 16384, 32, 3, dtype)
     source = mx.quantize(mx.random.normal((96, k), key=mx.random.key(bits)).astype(dtype), group_size=gs, bits=bits)
     tile = matmul.simd_record_pack(source, bits, gs)
     assert tile.nbytes == sum(a.nbytes for a in source)
@@ -1901,7 +1901,7 @@ def test_simd_record_readers(bits, dtype, gs, monkeypatch):
         actual = matmul.simd_record_prefill(x[:m], tile[:n], bits, gs)
         if matmul.simd_qmm_available():
             assert mx.array_equal(actual, stock).item()
-        else:   # MLX can still use its NAX reductions with our NAX kernels off.
+        else:
             w = mx.dequantize(*source, group_size=gs, bits=bits).astype(mx.float32)
             ref = x[:m].astype(mx.float32) @ w[:n].T
             errors = [mx.mean(mx.abs(y.astype(mx.float32) - ref)) for y in (actual, stock)]

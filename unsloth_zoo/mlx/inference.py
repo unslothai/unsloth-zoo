@@ -13560,7 +13560,7 @@ def _dense_prefill_qmm(module, x, bindings):
                 if module.__dict__.get("_unsloth_tiled_qmm") else None)
     if simd:
         if matmul.record_prefill_grid(M, N, group_size):
-            return None  # The record reader expands these tiles in place.
+            return None
         weight = matmul.simd_record_unpack(tile, bits, group_size, dense=True)[0]
     elif tile is not None:
         weight = matmul.packed_dequantize(tile, group_size, x.dtype, dense_key = key, bits = bits)
@@ -13623,8 +13623,6 @@ def _dense_prefill_in_scope(module, x):
 
 
 def prefill_route(module, rows):
-    """The route a `rows`-row call takes under the scopes it holds now: "int8", "dense" (including in-tile record expansion),
-    "staged" (repacked tiles only), "tiled", "compact" (repacked records) or "stock". An unchecked route counts as taken."""
     d = vars(module)
     with repack.read_repacked(module) as owner:
         int8_ready = owner is None or repack.repacked_int8_ready(owner)
@@ -13680,7 +13678,6 @@ def _dense_qmm_class(*cache_key):
 
 @contextmanager
 def dense_prefill_linear(model, *, _modules = None):
-    """Run dense prefill products, expanding eligible lane records one tile at a time inside the kernel."""
     changed = []
     try:
         with _DENSE_QMM_LOCK:

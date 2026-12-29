@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""In-place weight repacking for Apple Silicon affine projections."""
 
 from __future__ import annotations
 
@@ -4944,7 +4943,6 @@ def read_record(module):
 
 
 class RepackedRecordLinear(RepackedLinear):
-    """Target weights stored in the order consumed by the selected projection kernels."""
 
     def __call__(self, x):
         snapshot = read_record(self)
@@ -5215,8 +5213,7 @@ def repack_target(model):
         inference._release_kept_moe_plans(model)   # their references would fail every projection's ownership check
         _, verifier, languages, covered = inference._lane_coverage(model, None)
         simd = not nax.nax_available()
-        # Records match one-token decode for up to 4 rows. The batch-invariant forward reads stock fields for singleton
-        # gathers, routers and hyper-connections.
+        # Records match decode up to 4 rows; batch-invariant forwards read stock fields for singleton gathers, routers, hyper-connections.
         if simd and (inference._LANE_LOW_ROWS > 4 or any(callable(getattr(lm, "_batch_invariant_decode", None)) for lm in languages)):
             return
         bindings = inference._resolved_bindings(inference._NAX_QMM_CONTRACT)
@@ -5235,7 +5232,6 @@ def repack_target(model):
                 seen = set()
                 for language in languages:
                     head = getattr(language, "lm_head", None)
-                    # Simdgroup records have no joint calibration. Publish one matrix at a time.
                     for calls in (() if simd else _publication_groups(language, verifier, eligible)):
                         projections = {id(p): p for call in calls for p in call if id(p) in eligible}
                         if not seen.intersection(projections):
