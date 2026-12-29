@@ -160,9 +160,12 @@ def test_a_row_list_whose_text_is_changed_is_still_per_row(change, text):
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(change(f"Q: {r['q']} A: YES") for r in rows)
 
 
-def test_a_row_list_with_cut_text_is_still_per_row():
-    rows = [{"q": "HELLO there", "text": "old"}, {"q": "WORLD", "text": "old"}]
-    formatter = lambda row: [f"Q: {row['q'][:5]}"]
+@pytest.mark.parametrize("formatter", [lambda row: [f"Q: {row['q'][:5]}"], lambda row: [f"Q: {row['answers'][0]}"]])
+def test_a_row_list_with_a_part_of_a_field_is_still_per_row(formatter):
+    rows = [
+        {"q": "HELLO there", "answers": ["HELLO", "no"], "text": "old"},
+        {"q": "WORLD", "answers": ["WORLD", "never"], "text": "old"},
+    ]
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: HELLO", "Q: WORLD"])
 
 

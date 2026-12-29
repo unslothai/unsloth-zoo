@@ -4118,7 +4118,7 @@ def _probe_formatter(formatting_func, dataset):
             return super().__repr__()
         def __getitem__(self, index):
             item = super().__getitem__(index)
-            return Column(item) if isinstance(index, slice) else item
+            return Column(item) if isinstance(item, list) else item
 
     def batch_of(row, size):
         # The function may change its input in place.
