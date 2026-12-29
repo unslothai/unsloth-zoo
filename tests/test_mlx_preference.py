@@ -5997,6 +5997,53 @@ def test_orpo_media_preserves_prompt_and_truncation():
         encode(max_length=13, truncation_mode="keep_end")
 
 
+@pytest.mark.parametrize("kind", ["image", "video", "audio"])
+def test_prompt_media_slots(kind, monkeypatch):
+    import numpy as np
+    from PIL import Image
+    from unsloth_zoo.mlx import grpo, preference, utils
+    monkeypatch.setattr(utils, "_check_audio_family_gate", lambda _: None)
+    processor = AudioProcessor()
+    make = {"image": lambda n: Image.new("RGB", (n, 4)), "video": lambda n: np.full((4, 3, 8, 8), n, np.uint8),
+            "audio": lambda n: audio_row(n)["audio"]}[kind]
+    key = {"image": "pixel_values", "video": "pixel_values_videos", "audio": "input_features"}[kind]
+    bare, inline = {"type": kind}, {"type": kind, kind: make(7)}
+    for parts, expected in (([inline, bare, bare], [7, 3, 5]), ([bare, bare, inline], [3, 5, 7])):
+        content = [parts[0], "a", parts[1], "b", parts[2]]
+        row = {"prompt": [{"role": "user", "content": content}], kind + "s": [make(3), make(5)]}
+        assert grpo._encode_grpo_prompt(None, row, processor, True)[3][key][:, 0].tolist() == expected
+        media = preference._vision_prompt_media(row, None, processor)[1]
+        assert [x.width if kind == "image" else np.asarray(x).flat[0] for x in media] == expected
+        assert bare == {"type": kind}
+        row[kind + "s"] = [make(n) for n in (9, 10, 11)]  # one per part, so it replaces the inline one too
+        assert grpo._encode_grpo_prompt(None, row, processor, True)[3][key][:, 0].tolist() == [9, 10, 11]
+        for count in (1, 4):
+            row[kind + "s"] = [make(3)] * count
+            with pytest.raises(ValueError, match=kind):
+                preference._vision_prompt_media(row, None, processor)
+
+
+def test_prompt_clips_keep_their_own_hints(monkeypatch):
+    from unsloth_zoo.mlx.grpo import _grpo_media
+    seen = []
+    keys = ("video", "fps", "nframes")
+    monkeypatch.setattr("unsloth_zoo.vision_utils.fetch_video",
+                        lambda info, **_: (seen.append({k: info[k] for k in keys if k in info}), 2.0))
+    frames, inline = ("a.jpg", "b.jpg"), {"type": "video", "video": "c.mp4", "fps": 5}
+    row = {"prompt": [{"role": "user", "content": [{"type": "video"}]}], "video": frames}
+    _grpo_media(row, VisionProcessor())
+    assert seen == [{"video": list(frames)}]
+    seen.clear()
+    row["prompt"][0]["content"] = [inline, {"type": "video", "nframes": 6}]
+    _grpo_media(row, VisionProcessor())
+    assert seen == [{"video": "c.mp4", "fps": 5}, {"video": list(frames), "nframes": 6}]
+    seen.clear()
+    # Arrow fills the keys a cell lacks with None.
+    row["video"] = [{"type": None, "video": "d.mp4", "nframes": 4, "fps": None}, {"type": None, "video": None, "path": "e.mp4"}]
+    _grpo_media(row, VisionProcessor())
+    assert seen == [{"video": "d.mp4", "nframes": 4}, {"video": "e.mp4", "nframes": 6}]
+
+
 def test_preference_audio_rows(monkeypatch):
     from unsloth_zoo.mlx import preference, utils
     monkeypatch.setattr(utils, "_check_audio_family_gate", lambda _: None)

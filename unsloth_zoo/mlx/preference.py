@@ -21,7 +21,9 @@ from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _reso
 from .utils import (
     live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
+    _AUDIO_PART_TYPES,
     _VIDEO_PART_TYPES,
+    _video_element_dict,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
     _VLM_RAGGED_MEDIA_PAYLOAD_KEYS,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
@@ -169,10 +171,56 @@ class PromptVideo:
         return np.asarray(self.frames, dtype=dtype)
 
 
+def _bind_prompt_media(row, messages, *kinds):
+    """Fill bare parts on the normalized message copy before the extractor chooses a source."""
+    row = dict(row)
+    for kind in kinds:
+        parts = [
+            part for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"] if part.get("type") == kind
+        ]
+        if not parts:
+            continue
+        keys = (kind + "s", kind) if kind != "audio" else ("audio", "audios")
+        column = []
+        for key in keys:
+            value = row.get(key)
+            if value is not None:
+                column = value if isinstance(value, list) else [value]
+                column = [item for item in column if item is not None]
+                if column:
+                    break
+        aliases = _AUDIO_PART_TYPES if kind == "audio" else (kind,)
+        inline = [next((part[k] for k in aliases if k in part), None) for part in parts]
+        bare = [part for part, value in zip(parts, inline) if value is None]
+        if len(bare) in (0, len(parts)) and len(column) in (0, len(parts)):
+            continue
+        if len(column) == len(parts):  # an item for every part replaces the inline ones too
+            bare = parts
+        if len(column) != len(bare):
+            raise ValueError(
+                f"Unsloth MLX: {len(bare)} bare {kind} placeholders but {len(column)} column items. "
+                "Supply one item per bare placeholder in prompt order."
+            )
+        for part, item in zip(bare, column):
+            media = {kind: item}
+            if kind == "video":
+                if isinstance(item, dict):  # Arrow fills the keys a cell lacks with None
+                    item = {k: v for k, v in item.items() if v is not None}
+                media = _video_element_dict(list(item) if isinstance(item, tuple) else item)
+            if part.get(kind) is not None:
+                part.clear()  # its hints describe the inline item being replaced
+            part.update(media, type=kind)
+        for key in keys:
+            row.pop(key, None)
+    return row
+
+
 def _prompt_audio(row, processor):
     prompt = row["prompt"]
     messages = _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else None
-    clips = _extract_vlm_audio(row, messages or [], processor)
+    source = _bind_prompt_media(row, messages, "audio") if messages else row
+    clips = _extract_vlm_audio(source, messages or [], processor)
     if not clips or messages is None:
         return row, clips
     messages, clips = _split_audio_past_the_window(messages, clips, processor)
@@ -922,7 +970,8 @@ def _vision_prompt_media(row, image_size, processor):
         _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else []
     )
     images, videos, video_kwargs = _extract_vlm_media(
-        row, messages, image_size, size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+        _bind_prompt_media(row, messages, "image", "video"), messages, image_size,
+        size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
     )
     rates = list(video_kwargs.get("fps") or ())
     media = (*images, *(

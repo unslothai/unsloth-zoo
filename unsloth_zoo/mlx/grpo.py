@@ -28,7 +28,8 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
-    PromptVideo, _answer_cross_attention, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
+    PromptVideo, _answer_cross_attention, _bind_prompt_media, _chat_template, _follows_prompt_layout,
+    _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
     _prepare_scoring_batch, _prompt_has_part, _require_text_turns, _supports_joint_media,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
@@ -1318,9 +1319,10 @@ def _grpo_media(row, processor):
     if not video and not image:
         return images, ()
     messages = _normalize_mlx_messages(row["prompt"], is_vlm=True) if _is_conversational_prompt(row["prompt"]) else []
+    item = {"video": clips, "images": list(images)}
     images, videos, video_kwargs = _extract_vlm_media(
-        {"video": clips, "images": list(images)}, messages, None, size_factor=_vlm_size_factor(processor),
-        clip_frames=_vlm_clip_frames(processor),
+        _bind_prompt_media(item, messages, "image", "video"), messages, None,
+        size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
     )
     if not (images or videos) or videos and not video:
         raise ValueError("Unsloth MLX GRPO: place each image or video in the prompt with its matching media part.")
