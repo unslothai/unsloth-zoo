@@ -6840,6 +6840,15 @@ def merge_and_overwrite_lora(
                     print(f"Warning: Could not process index file: {e}")
             _kept = _files_of_one_save(safetensors_list, _indexed, _single_file)
             if len(_kept) != len(safetensors_list):
+                if (
+                    _single_file in _kept and _single_file not in _indexed and not push_to_hub and save_method not in _MERGES_FROM_LOADED_WEIGHTS
+                    and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
+                ):
+                    raise RuntimeError(
+                        f"Unsloth: `{model_name}` holds two saves of the model: `{_single_file}`, which was loaded, and "
+                        f"{', '.join(sorted(set(safetensors_list) - set(_kept))[:3])}. A merge into the same folder would leave those "
+                        "unmerged, and vLLM and llama.cpp read them. Nothing was written. Save to another folder."
+                    )
                 safetensors_list = _kept
                 _sizes = [os.path.getsize(os.path.join(model_name, _s)) for _s in _kept]
                 max_size_in_bytes, total_size_in_bytes = max(_sizes), sum(_sizes)
@@ -6913,17 +6922,7 @@ def merge_and_overwrite_lora(
                 f"read {', '.join(sorted(safetensors_list)[:3])}. Nothing was written. Keep only `{_named_file}` in a local copy, "
                 "named `model.safetensors`, remove `transformers_weights` from its config and load that copy."
             )
-        if _indexed and safetensors_list == [_single_file] and _single_file not in _indexed:
-            _absent = []
-            if (
-                is_local_path and not push_to_hub and save_method not in _MERGES_FROM_LOADED_WEIGHTS
-                and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
-            ):
-                raise RuntimeError(
-                    f"Unsloth: `{model_name}` holds two saves of the model: `{_single_file}`, which was loaded, and the shards "
-                    "that `model.safetensors.index.json` names. A merge into the same folder would leave those unmerged, and "
-                    "vLLM and llama.cpp read them. Nothing was written. Save to another folder."
-                )
+        if _single_file in safetensors_list and _single_file not in _indexed: _absent = []
 
         if not safetensors_list:
              raise RuntimeError(f"No '.safetensors' files found for the base model: {model_name}")

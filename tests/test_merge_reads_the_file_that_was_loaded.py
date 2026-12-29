@@ -165,8 +165,10 @@ def test_a_second_export_leaves_no_file_of_the_first(tmp_path, sharded_first):
     if sharded_first: _assert_same(out, _expected(model))
 
 
-def test_a_merge_into_a_folder_with_two_saves_is_refused(tmp_path):
+@pytest.mark.parametrize("indexed", [True, False])
+def test_a_merge_into_a_folder_with_two_saves_is_refused(tmp_path, indexed):
     base, _ = _both_layouts(str(tmp_path / "base"))
+    if not indexed: os.remove(os.path.join(base, "model.safetensors.index.json"))
     model, before = _with_lora(base), {f: open(os.path.join(base, f), "rb").read() for f in os.listdir(base)}
     with pytest.raises(RuntimeError, match = "two saves"):
         _merge(model, base, base)
