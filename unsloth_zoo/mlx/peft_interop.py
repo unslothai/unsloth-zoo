@@ -699,8 +699,10 @@ _PEFT_TO_MLX_VLM_PREFIXES = (
 
 
 def peft_spellings(path):
+    # The trailing dot also matches a prefix's own module, such as vision_tower.
+    dotted = path + "."
     return [path] + [
-        peft + path[len(mlx):] for peft, mlx in _PEFT_TO_MLX_VLM_PREFIXES if path.startswith(mlx)
+        (peft + dotted[len(mlx):])[:-1] for peft, mlx in _PEFT_TO_MLX_VLM_PREFIXES if dotted.startswith(mlx)
     ]
 
 

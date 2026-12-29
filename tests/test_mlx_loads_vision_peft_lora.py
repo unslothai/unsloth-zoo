@@ -3,7 +3,7 @@
 
 import pytest
 
-from unsloth_zoo.mlx.peft_interop import rename_to_mlx_tree
+from unsloth_zoo.mlx.peft_interop import peft_spellings, rename_to_mlx_tree
 
 VLM = {
     "language_model.model.layers.0.self_attn.q_proj", "language_model.model.embed_tokens",
@@ -31,6 +31,15 @@ VLM = {
 ])
 def test_transformers_names_find_the_mlx_module(path, names, expected):
     assert rename_to_mlx_tree({path: 1}, names) == ({expected: 1}, {expected: path})
+
+
+@pytest.mark.parametrize("path, name", [
+    ("vision_tower", "model.visual"), ("vision_tower.vision_model", "model.vision_tower"),
+    ("vision_tower.merger", "model.visual.merger"), ("multi_modal_projector", "model.multi_modal_projector"),
+    ("language_model.model", "model.language_model"), ("language_model.lm_head", "lm_head"),
+])
+def test_an_mlx_module_knows_its_transformers_name(path, name):
+    assert name in peft_spellings(path)
 
 
 def test_one_module_named_twice_is_refused():
