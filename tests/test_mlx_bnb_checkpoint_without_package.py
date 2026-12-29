@@ -121,9 +121,10 @@ print("OUT " + json.dumps(got))
 
 
 @pytest.mark.skipif(not (sys.platform == "darwin" and platform.machine() == "arm64"), reason = "needs MLX on a Mac")
-def test_mlx_loads_the_folder(tmp_path):
+@pytest.mark.parametrize("eight", [False, True])
+def test_mlx_loads_the_folder(tmp_path, eight):
     pytest.importorskip("mlx_lm")
-    make = BODY.replace("NESTED", "True").split("out = loader._deq")[0] + """
+    make = BODY.replace("NESTED", "True").replace("EIGHT = False", f"EIGHT = {eight}").split("out = loader._deq")[0] + """
 import numpy as np
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast
