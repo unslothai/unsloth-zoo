@@ -4372,6 +4372,11 @@ def sft_prepare_dataset(
                     else: texts.append(text)
             else:
                 texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
+            if do_formatting_func and isinstance(texts, (list, tuple)) and not texts:
+                # Fast tokenizers refuse an empty batch.
+                return {k: [] for k in _tokenize_one_bos(
+                    tokenizer, ["a"], bos_token, add_special_tokens, return_token_type_ids = _needs_token_type_ids,
+                )}
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
             if text_keep_end:
                 full = _tokenize_one_bos(

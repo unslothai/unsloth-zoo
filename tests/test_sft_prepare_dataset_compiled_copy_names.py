@@ -49,6 +49,8 @@ class _Tokenizer:
 
     def __call__(self, text, **kwargs):
         if isinstance(text, list):
+            # As Hugging Face's fast tokenizers.
+            if not text: raise IndexError("list index out of range")
             return {"input_ids": [[ord(c) % 50 + 1 for c in t] for t in text]}
         return {"input_ids": [ord(c) % 50 + 1 for c in text]}
 
@@ -163,7 +165,7 @@ def test_a_batch_joined_to_one_text_stays_one_text():
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["one [1]\ntwo [2]"])
 
 
-@pytest.mark.parametrize("dropped", [1, 120])
+@pytest.mark.parametrize("dropped", [1, 120, 1500])
 @pytest.mark.parametrize(
     "formatter",
     [
