@@ -29,6 +29,7 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
+    _require_text_turns,
     _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
 )
 from .batch_rows import reads_batch_rows
@@ -1369,6 +1370,8 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_
                 "Unsloth MLX GRPO: a prompt must be a string or a list of chat messages."
             )
         return prompt
+    if processor is None:
+        _require_text_turns(prompt)
     renderer = tokenizer if processor is None else processor
     template = getattr(renderer, "chat_template", None)
     kwargs = {

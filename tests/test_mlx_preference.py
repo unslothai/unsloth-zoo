@@ -5909,6 +5909,18 @@ def audio_row(value):
                       prompt=[{"role": "user", "content": [{"type": "audio"}, {"type": "text", "text": "hi"}]}])
 
 
+def test_text_models_do_not_drop_media_parts():
+    from unsloth_zoo.mlx import grpo, preference
+    for value in (vision_row(), audio_row(3)):
+        with pytest.raises(ValueError, match="processor"):
+            grpo.render_grpo_prompt(Tokenizer(), value)
+        with pytest.raises(ValueError, match="processor"):
+            preference.prepare_preference_row(Tokenizer(), value)
+    for row in (vision_row(chosen="yes", rejected="no"), vision_row(prompt=vision_row()["chosen"], rejected=audio_row(3)["prompt"])):
+        with pytest.raises(ValueError, match="processor"):
+            preference.prepare_preference_row(Tokenizer(), row)
+
+
 def test_grpo_audio_prompt_inputs(monkeypatch):
     import numpy as np
     from unsloth_zoo.mlx import grpo, utils

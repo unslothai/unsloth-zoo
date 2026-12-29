@@ -456,6 +456,7 @@ def _maybe_extract_prompt(row):
         )
     if "prompt" in row and _is_messages(row["prompt"]) == _is_messages(row["chosen"]):
         return row, False
+    _require_text_turns(row.get("prompt"))
     prompt, chosen, rejected = _extract_prompt(row["chosen"], row["rejected"])
     return {**row, "prompt": prompt, "chosen": chosen, "rejected": rejected}, True
 
@@ -496,6 +497,11 @@ def _append_to_assistant(prompt, completion):
     return merged
 
 
+def _require_text_turns(*turns):
+    if any(_media_in(messages, kind) for messages in turns for kind in ("image", "audio")):
+        raise ValueError("Unsloth MLX: media requires a processor and matching chat formats.")
+
+
 def _render_completions(
     tokenizer, row, names, *, extracted=False, is_vlm=False, trl_vision=False,
 ):
@@ -523,6 +529,8 @@ def _render_completions(
             )
         return prompt, [prompt + completion for completion in completions]
 
+    if not is_vlm:
+        _require_text_turns(prompt, *completions)
     completions = [
         _normalize_mlx_messages(completion, is_vlm=is_vlm)
         for completion in completions
