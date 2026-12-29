@@ -2421,6 +2421,20 @@ def test_grad_norm_reporting_matrix(tmp_path, mode, report, compiled, accum, opt
 
 
 @metal_only
+def test_report_to_sends_every_logged_metric(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    logged = []
+    run = types.SimpleNamespace(log=lambda data, step: logged.append(data), finish=lambda: None)
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=lambda **kwargs: run))
+    _norm_train(tmp_path, "none", overrides={"report_to": "wandb"})
+    # the trainer's own metrics (here epoch) reach the tracker beside the step callback's fixed set
+    assert any("train/loss" in entry for entry in logged) and any("train/epoch" in entry for entry in logged)
+    assert not any("train/loss" in entry and "train/epoch" in entry for entry in logged)  # the fixed set sent once
+
+
+@metal_only
 def test_reporting_flag_never_changes_update_numerics(tmp_path):
     import numpy as np
 

@@ -73,7 +73,7 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
 
 
 @functools.lru_cache(maxsize = None)
-def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
+def _jsd_chunk_kernel(beta, temperature, candidate_k = None, entropy = False):
     @mx.compile
     def chunk_value_and_grad(student_logits, teacher_logits, weights):
         full = student_logits
@@ -105,13 +105,18 @@ def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
             r = student_log_probs - mixture_log_probs
             grad = (1 - beta) * p * (r - (p * r).sum(axis=-1, keepdims=True))
         value = (per_token.sum(axis=-1) * weights).sum()
+        # The tempered student's entropy over the full vocabulary, summed over weighted positions (TRL's metric).
+        entropy_sum = mx.zeros(())
+        if entropy:
+            full_log_probs = nn.log_softmax(full.astype(mx.float32) / temperature, axis=-1) if candidate_k else student_log_probs
+            entropy_sum = (-(mx.exp(full_log_probs) * full_log_probs).sum(axis=-1) * (weights > 0)).sum()
         # In float16 this product can underflow, so _scale_grad applies it with the loss scale.
         if full.dtype != mx.float16:
             grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
         grad = grad.astype(full.dtype)
         if candidate_k:
             grad = mx.put_along_axis(mx.zeros_like(full), ids, grad, axis = -1)
-        return value, grad
+        return value, grad, entropy_sum
 
     return chunk_value_and_grad
 
@@ -128,23 +133,24 @@ def _spans(chunk_size, sequence_length):
 
 
 @functools.lru_cache(maxsize = None)
-def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None):
+def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None, entropy = False):
     """Analytic gradient: autodiff would keep every chunk's log-probs alive."""
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k, entropy)
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
-        # (loss, d loss / d student_logits as _scale_grad takes it); the gradient stays lazy unless backward asks.
-        total, grads = mx.zeros((), dtype=mx.float32), []
+        # (loss, d loss / d student_logits as _scale_grad takes it, the student's entropy sum); the gradient stays lazy
+        # unless backward asks.
+        total, spread, grads = mx.zeros((), dtype=mx.float32), mx.zeros((), dtype=mx.float32), []
         for start, end in _spans(chunk_size, student_logits.shape[1]):
             chunk = student_logits[:, start:end]
             if grads:
                 # Serialise: independent chunks would otherwise all be live at once.
                 chunk = mx.depends(chunk, [total, grads[-1]])
-            value, grad = chunk_value_and_grad(chunk, teacher_logits[:, start:end], weights[:, start:end])
-            total = total + value
+            value, grad, part = chunk_value_and_grad(chunk, teacher_logits[:, start:end], weights[:, start:end])
+            total, spread = total + value, spread + part
             grads.append(grad)
-        return total, (grads[0] if len(grads) == 1 else mx.concatenate(grads, axis=1))
+        return total, (grads[0] if len(grads) == 1 else mx.concatenate(grads, axis=1)), spread
 
     @forward.vjp
     def backward(primals, cotangents, outputs):
@@ -250,12 +256,12 @@ def _project_back(grad, head, spec):
 
 
 @functools.lru_cache(maxsize = None)
-def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, candidate_k = None):
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
+def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, candidate_k = None, entropy = False):
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k, entropy)
 
     @mx.custom_function
     def forward(student_hidden, teacher_hidden, weights, student_head, teacher_head):
-        total, grads, weight_grad = mx.zeros((), dtype = mx.float32), [], None
+        total, spread, grads, weight_grad = mx.zeros((), dtype = mx.float32), mx.zeros((), dtype = mx.float32), [], None
         for start, end in _spans(chunk_size, student_hidden.shape[1]):
             rows = student_hidden[:, start:end]
             if grads:
@@ -263,7 +269,8 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, can
                 rows = mx.depends(rows, [total, grads[-1]] + ([weight_grad] if weight_grad is not None else []))
             student_logits, cap = _project(rows, student_head, student)
             teacher_logits, _ = _project(teacher_hidden[:, start:end], teacher_head, teacher)
-            value, grad = chunk_value_and_grad(student_logits, teacher_logits, weights[:, start:end])
+            value, grad, part = chunk_value_and_grad(student_logits, teacher_logits, weights[:, start:end])
+            spread = spread + part
             if cap is not None:
                 grad = (grad.astype(mx.float32) * (1 - mx.square(cap.astype(mx.float32)))).astype(grad.dtype)
             grads.append(_project_back(grad, student_head, student))
@@ -275,7 +282,7 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, can
                 weight_grad = part if weight_grad is None else weight_grad + part
             total = total + value
         hidden_grad = grads[0] if len(grads) == 1 else mx.concatenate(grads, axis = 1)
-        return total, hidden_grad, (mx.zeros((), dtype = mx.float32) if weight_grad is None else weight_grad)
+        return total, hidden_grad, (mx.zeros((), dtype = mx.float32) if weight_grad is None else weight_grad), spread
 
     @forward.vjp
     def backward(primals, cotangents, outputs):
@@ -644,6 +651,7 @@ class GKDSpec(NamedTuple):
     max_seq_length: int = 512
     seed: int = 0
     seq_kd: bool = False  # on steps the student does not sample, the teacher writes the completions
+    report_entropy: bool = False
 
 
 def gkd_spec(args):
@@ -701,11 +709,12 @@ def teacher_context(teacher_model, teacher_policy):
     return teacher_of
 
 
-def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None):
+def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
+                               vllm_params = None):
     """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
     student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
     supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
-    micro-step. Returns (batch, sampled)."""
+    micro-step. ``vllm_params`` samples the student's through its vLLM engine. Returns (batch, sampled)."""
     import numpy as np
 
     from . import generate as generate_module
@@ -721,7 +730,8 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
     fill_id = eos_id if pad_id is None else int(pad_id)
 
     def sample(batch, visit):
-        if np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda:
+        student = np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda
+        if student:
             writer = nullcontext(model)
         elif spec.seq_kd and teacher_of is not None:
             writer = teacher_of(model)
@@ -759,7 +769,21 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
             for row in live
         ]
         completions = {}
-        if requests:
+        if requests and student and vllm_params is not None:
+            from vllm import SamplingParams as VLLMSamplingParams
+
+            from .vllm_utils import generate_with_live_adapter
+
+            extra = dict(vllm_params)  # the caller's keys win, as TRL updates SamplingParams with them
+            eos = () if extra.get("ignore_eos") else stop_ids
+            stops = list(dict.fromkeys([*eos, *(extra.pop("stop_token_ids", None) or ())]))
+            cap = extra.pop("max_tokens", None)
+            params = [VLLMSamplingParams(**{"seed": request.sampling.seed, **extra}, stop_token_ids=stops, max_tokens=(
+                request.max_tokens if cap is None else min(cap, max_seq_length - len(request.prompt_token_ids))))
+                for request in requests]
+            with rollout_context():  # an in-process engine runs its MLX layers on this thread
+                completions = dict(zip(live, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
+        elif requests:
             with rollout_context(), writer as writing_model:
                 results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
                     stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
@@ -924,19 +948,30 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
             teacher_hidden = mx.stop_gradient(teacher_hidden)
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
-            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k)
-            loss = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)[0]
-            return loss, mask.sum()
-        shifted_labels = mx.where(mask, mx.zeros_like(inputs), mx.full(inputs.shape, -100))
+            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k, entropy)
+            loss, *_, spread = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)
+            return finish(loss, mask.sum(), spread)
         with teacher_of(model) as teacher:
             teacher_logits = mx.stop_gradient(_model_logits(teacher(inputs)))
         student_logits = _model_logits(model(inputs))
-        loss = generalized_jsd_loss(
-            student_logits, teacher_logits, shifted_labels,
-            beta = beta, temperature = temperature, chunk_size = chunk_size, candidate_k = candidate_k,
-        )
-        return loss, mask.sum()
+        weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
+        loss, _, spread = _chunked_jsd_sum(beta, temperature, int(chunk_size or 0), candidate_k, entropy)(
+            student_logits, teacher_logits, weights)
+        return finish(loss, mask.sum(), spread)
 
+    def finish(loss, count, spread):
+        if not entropy:
+            return loss, count
+        return loss, count, mx.stack([mx.stop_gradient(spread), count.astype(mx.float32)])
+
+    entropy = spec.report_entropy
+    if entropy:
+        loss_fn._unsloth_preference_metrics = ("entropy",)
+        loss_fn._unsloth_preference_denominators = (1,)
+        loss_fn._unsloth_preference_stats_width = 2
+        # TRL logs the mean of each micro-batch's token mean (evaluation pools the tokens, as for every MLX metric)
+        loss_fn._unsloth_micro_batch_stats = lambda toks, stats: mx.stack(
+            [mx.where(stats[1] > 0, stats[0] / mx.maximum(stats[1], 1), 0.0), (stats[1] > 0).astype(mx.float32)])
     loss_fn._unsloth_gkd = True
     loss_fn._unsloth_gkd_hidden_route = hidden_route is not None
     return loss_fn

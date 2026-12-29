@@ -133,10 +133,12 @@ def test_grpo_terminal_set_and_separate_teacher():
     assert np.abs(separate - np.array(grpo_terminal_logps(model, tokens, 1.0))).max() > 1e-4
 
 
-@pytest.mark.parametrize("kind", ["sft", "gkd", "seq_kd"])
+@pytest.mark.parametrize("kind", ["sft", "gkd", "seq_kd", "distillation"])
 def test_sampled_distillation_trains_on_its_own_completions(tmp_path, monkeypatch, kind):
     from unsloth_zoo.mlx import generate
-    from unsloth_zoo.mlx.trainer import MLXGKDConfig, MLXGKDTrainer, MLXTrainer, MLXTrainingConfig
+    from unsloth_zoo.mlx.trainer import (
+        MLXDistillationConfig, MLXDistillationTrainer, MLXGKDConfig, MLXGKDTrainer, MLXTrainer, MLXTrainingConfig,
+    )
     student, teacher, writers = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2), []
     sample = generate.generate_batch
     monkeypatch.setattr(generate, "generate_batch", lambda model, *args, **kwargs: writers.append(model) or sample(model, *args, **kwargs))
@@ -146,10 +148,16 @@ def test_sampled_distillation_trains_on_its_own_completions(tmp_path, monkeypatc
     if kind == "sft":
         trainer = MLXTrainer(student, _TOKENIZER, rows, args=MLXTrainingConfig(
             gkd_lmbda=1.0, gkd_max_new_tokens=6, teacher_model_name_or_path="base", **common))
+    elif kind == "distillation":
+        prompts = [{"prompt": "abc"}, {"prompt": "hello"}]
+        trainer = MLXDistillationTrainer(student, _TOKENIZER, prompts * 2, prompts, teacher_model=teacher, args=MLXDistillationConfig(
+            max_completion_length=6, eval_steps=1, **common))
     else:
         trainer = MLXGKDTrainer(student, _TOKENIZER, rows, teacher_model=teacher, args=MLXGKDConfig(
             max_new_tokens=6, lmbda=float(kind == "gkd"), seq_kd=kind == "seq_kd", **common))
     before = {name: mx.array(value) for name, value in tree_flatten(student.trainable_parameters())}
     trainer.train()
-    assert len(writers) == 4 and all(model is (teacher if kind == "seq_kd" else student) for model in writers)
+    assert len(writers) == (6 if kind == "distillation" else 4) and all(model is (teacher if kind == "seq_kd" else student) for model in writers)
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(student.trainable_parameters()))
+    logs = {name for entry in trainer.state.log_history for name in entry}
+    assert (kind == "distillation") == ({"entropy", "eval_entropy", "completions/mean_length", "eval_completions/mean_length"} <= logs)
