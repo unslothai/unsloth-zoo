@@ -773,6 +773,20 @@ def _grow_untied_embeddings(model, n_rows):
 pass
 
 
+def _grow_embedding_in_place(weight, n_rows):
+    # All Unsloth Zoo code licensed under LGPLv3
+    rows, plain = weight.shape[0], type(weight.data) is torch.Tensor
+    mean = weight.detach().mean(0, dtype = torch.float32).to(weight.dtype) if plain and weight.is_floating_point() else 0
+    # A view of the checkpoint file cannot grow, and other tensors may lie behind the table.
+    if plain and not (weight.untyped_storage().resizable() and weight.is_contiguous()
+                      and weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()):
+        weight.data = torch.cat((weight.data, weight.new_empty(n_rows - rows, weight.shape[1])))
+    else:
+        weight.resize_(n_rows, weight.shape[1])
+    if plain: weight.data[rows:] = mean
+pass
+
+
 def _load_offloaded_module(module):
     """Returns the detached hook, ready to offload the next module's weights; None if nothing was offloaded."""
     if type(module) not in (torch.nn.Embedding, torch.nn.Linear) or module.weight.device.type != "meta": return None
@@ -1086,7 +1100,8 @@ def patch_model_and_tokenizer(
         or (old_input_embedding.data_ptr() == old_output_embedding.data_ptr() != 0) \
         or getattr(model.config, "tie_word_embeddings", False)
 
-    if is_torch_embedding and not partitioned and (tokenizer is not None) and (len(tokenizer) > old_input_embedding.shape[0]):
+    grown = is_torch_embedding and not partitioned and (tokenizer is not None) and (len(tokenizer) > old_input_embedding.shape[0])
+    if grown:
         # Workaround randomnly fixes it for torch versions < 2.
         requires_grad = old_input_embedding.requires_grad
         old_input_embedding.requires_grad_(False)
@@ -1098,7 +1113,12 @@ def patch_model_and_tokenizer(
             # config.vocab_size covers the untied lm_head too: left short, a full save cannot be reloaded.
             old_input_embedding, old_output_embedding = _grow_untied_embeddings(model, len(tokenizer))
         else:
-            old_input_embedding.resize_(len(tokenizer), old_input_embedding.shape[1])
+            _grow_embedding_in_place(old_input_embedding, len(tokenizer))
+            if is_tied:
+                from .saving_utils import _text_configs
+                for config in _text_configs(model.config):
+                    if getattr(config, "vocab_size", None) is not None: config.vocab_size = len(tokenizer)
+                if "vocab_size" in model.__dict__: model.vocab_size = len(tokenizer)
         old_input_embedding.requires_grad_(requires_grad)
 
         current_model = model
@@ -1142,7 +1162,12 @@ def patch_model_and_tokenizer(
     pass
 
     # Tied weights must be tied again here, or saving the model fails.
-    if is_tied and not partitioned and not input_offloaded and not output_offloaded: model.tie_weights()
+    if is_tied and not partitioned and not input_offloaded and not output_offloaded:
+        model.tie_weights()
+        table, head = model.get_input_embeddings().weight, model.get_output_embeddings()
+        # The config may call a shared table untied: a second parameter over it would train it twice.
+        if grown and old_output_embedding.numel() != 0 and head.weight is not table:
+            head.weight = table.requires_grad_(head.weight.requires_grad)
 
     if offload_again:
         from accelerate.hooks import add_hook_to_module
