@@ -102,3 +102,33 @@ def test_vllm_with_per_module_scaling_gets_tensors_unchanged(monkeypatch, tmp_pa
         request = vu._build_lora_request(model, str(tmp_path), True, 1)
     q = model.base_model.model.model.layers[0].self_attn.q_proj
     assert torch.equal(request.lora_tensors[f"{PREFIX}self_attn.q_proj.lora_B.weight"], q.lora_B["default"].weight)
+
+
+@pytest.mark.parametrize("pattern", [
+    {"alpha_pattern": {"experts.gate_up_proj": 32}},
+    {"alpha_pattern": {"experts.down_proj": 32}},
+    {"rank_pattern": {"experts.gate_up_proj": 2}},
+])
+def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, pattern):
+    from peft import LoraConfig, get_peft_model
+    from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    monkeypatch.setattr(vu, "_vllm_lora_scales_per_module", lambda: False)
+    config = Qwen3MoeConfig(
+        vocab_size = 64, hidden_size = 16, intermediate_size = 32, moe_intermediate_size = 8, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 2, num_experts = 4, num_experts_per_tok = 2, head_dim = 8,
+    )
+    torch.manual_seed(0)
+    peft_config = LoraConfig(
+        r = 4, lora_alpha = 8, target_modules = [], init_lora_weights = False,
+        target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"], **pattern,
+    )
+    model = get_peft_model(Qwen3MoeForCausalLM(config), peft_config)
+    keys = [k.replace(".default", "") for k in model.state_dict() if ".lora_" in k]
+    factors = vu._lora_pattern_rescales(model.peft_config["default"], keys)
+    expected = {}
+    for name, module in model.named_modules():
+        if type(module).__name__ == "ParamWrapper":
+            factor = module.scaling["default"] / 2.0
+            if factor != 1.0: expected[name] = factor
+    assert expected and factors == pytest.approx(expected)

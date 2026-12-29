@@ -9266,6 +9266,20 @@ def _vllm_lora_scales_per_module():
 pass
 
 
+def _target_parameter_pattern_name(name, targets):
+    """A target_parameters key names its wrapper; PEFT matches patterns against `<module>.<parameter>`."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    stem = name[:-len(".base_layer")] if name.endswith(".base_layer") else name
+    params = sorted({t.rpartition(".")[2] for t in targets if f"{stem}.{t.rpartition('.')[2]}".endswith(t)})
+    if not params: return name
+    if len(params) == 1: return f"{stem}.{params[0]}"
+    # A gate_up / down_proj pair nests gate_up_proj under `<experts>.base_layer`.
+    if params == ["down_proj", "gate_up_proj"]:
+        return f"{stem}.{'gate_up_proj' if name.endswith('.base_layer') else 'down_proj'}"
+    return name
+pass
+
+
 def _lora_pattern_rescales(peft_config, keys):
     """{module: its PEFT scale / vLLM's single scale} for the modules a pattern moves off lora_alpha / r."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -9279,12 +9293,14 @@ def _lora_pattern_rescales(peft_config, keys):
     r, alpha, rslora = get("r", None), get("lora_alpha", None), bool(get("use_rslora", False))
     scale = lambda r, a: a / math.sqrt(r) if rslora else a / r
     base = scale(r, alpha)
+    targets = tuple(get("target_parameters", None) or ())
     factors = {}
     for key in keys:
         module = _LORA_KEY_RE.split(key)[0]
         if module in factors: continue
         # PEFT matches patterns against the base model's module names.
         name = module[len("base_model.model."):] if module.startswith("base_model.model.") else module
+        name = _target_parameter_pattern_name(name, targets)
         m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
         m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
         factors[module] = scale(m_r, m_alpha) / base
