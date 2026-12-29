@@ -747,6 +747,26 @@ def test_vlm_rows_read_a_single_image_column(tmp_path, kind, as_messages):
     assert len(seen) == len(expected) and all(np.array_equal(a, np.asarray(b)) for a, b in zip(seen, expected))
 
 
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    class Refuses(_ConversationalPromptCompletionProcessor):
+        def __call__(self, text, images=None, **kwargs):
+            if any(np.asarray(image).shape[1] == 300 for pictures in images or () for image in pictures or ()):
+                raise ValueError("aspect ratio")
+            return super().__call__(text, images=images, **kwargs)
+
+    prompt, answer = [{"role": "user", "content": "Q"}], [{"role": "assistant", "content": "A"}]
+    turns = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    rows = [{**turns, "image": Image.new("RGB", (width, 8))} for width in (8, 300)]
+    processor = Refuses()
+    with pytest.warns(UserWarning, match = "trains on its text only: aspect ratio"):
+        _collate_vlm_batch(rows, processor, max_seq_length = 64, image_size = None)
+    pictures = next(images for images in reversed(processor.images_seen) if images)
+    assert [len(row or ()) for row in pictures] == [1, 0]
+
+
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 

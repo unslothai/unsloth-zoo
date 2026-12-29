@@ -27,7 +27,7 @@ __all__ = [
 # Re-exported here for backwards compatibility.
 from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, as_image_column, column_image_count, image_places, column_images_not_told, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, PictureRows, as_image_column, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -2074,6 +2074,10 @@ def _renders_segment_ids(processor):
         return False
 
 
+def _tell_image_column(message):
+    logger.warning(f"Unsloth: {message}")
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
@@ -2289,7 +2293,7 @@ class UnslothVisionDataCollator:
     def _collate(self, examples):
         if self.formatting_func is not None:
             examples = [self.formatting_func(example) for example in examples]
-        return self._collate_rows(examples)
+        return collate_image_column_rows(self._collate_rows, examples, self._known_picture_rows, _tell_image_column)
 
     def _collate_rows(self, examples):
         if "prompt" in examples[0] and "completion" in examples[0]:
@@ -2477,31 +2481,28 @@ class UnslothVisionDataCollator:
     def _read_image_column(self, example, messages):
         images = single_image_column(example, messages, self._image_markers)
         if images is None or not self._trains_on_a_picture(example, messages): return example
-        try:
-            return {**example, "images": self._load_column_images(images)}
-        except Exception as e:
-            logger.warning(f"Unsloth: could not read the `image` column of a row, so it is left out: {e}")
-            return example
+        images = self._known_picture_rows().read(images, self._load_column_images, _tell_image_column)
+        return example if images is None else {**example, "images": images}
+
+    def _known_picture_rows(self):
+        known = getattr(self, "_picture_rows", None)  # subclasses may skip __init__
+        if known is None: self._picture_rows = known = PictureRows()
+        return known
 
     def _trains_on_a_picture(self, example, messages):
         """Tried once per kind of row: Llama 3.2's template stops at a picture with a system turn, for example."""
         row, key = short_row(example, messages, self._image_markers(), Image.new("RGB", (64, 64)))
-        known = getattr(self, "_picture_rows", {})  # subclasses may skip __init__
-        if key not in known:
+        def trial():
             ids = getattr(self, "_feature_token_ids", None)
             tokenizer = getattr(self.processor, "tokenizer", None)
             if ids and hasattr(tokenizer, "convert_tokens_to_ids"):
                 token = tokenizer.convert_tokens_to_ids(_media_placeholder(self.processor, "image"))
                 if token != getattr(tokenizer, "unk_token_id", None): ids = [*ids, token]
-            try:
-                with column_images_not_told(): batch = self._collate_rows([row])["input_ids"]
-                takes = not ids or any(token < 0 or token in ids for token in batch.flatten().tolist())
-                if not takes: raise ValueError("its processor leaves no token for the image in the text")
-            except Exception as e:
-                takes = False
-                logger.warning(f"Unsloth: this model cannot use the `image` column of a row, so the row trains on its text only: {e}")
-            self._picture_rows = known = {**known, key: takes}
-        return known[key]
+            batch = self._collate_rows([row])["input_ids"]
+            if ids and not any(token < 0 or token in ids for token in batch.flatten().tolist()):
+                raise ValueError("its processor leaves no token for the image in the text")
+
+        return self._known_picture_rows().takes(key, trial, _tell_image_column)
 
     def _read_prompt_completion_images(self, example, messages):
         images = example.get("images") if isinstance(example, Mapping) else None

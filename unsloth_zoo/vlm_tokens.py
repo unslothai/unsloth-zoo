@@ -5,6 +5,7 @@
 
 import mmap
 import sys
+import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 
@@ -134,6 +135,77 @@ def single_image_column(row, messages, markers):
     return images if placed or image_places(turns, markers) in (None, 1) else None
 
 
+class PictureRows(dict):
+    """What a run learned about its `image` column: which kinds of rows take a picture."""
+    told = dead_links = 0
+    dead_seconds = 0.0
+
+    def tell(self, say, message):
+        self.told += 1
+        if self.told <= 8: say(message + (" Further rows are not named." if self.told == 8 else ""))
+
+    def takes(self, key, trial, say):
+        if key not in self:
+            if len(self) >= 64: return any(self.values())
+            try:
+                with column_images_not_told(): trial()
+                self[key] = True
+            except Exception as error:
+                self[key] = False
+                self.tell(say, f"this model cannot use the `image` column of a row, so the row trains on its text only: {error}")
+        return self[key]
+
+    def read(self, images, load, say):
+        """None if they cannot be read. Links that only time out must not stall every row."""
+        image = next(image for image in images if image is not None)
+        if isinstance(image, Mapping): image = image.get("path") or image.get("url")
+        link = isinstance(image, str) and image.startswith(("http://", "https://"))
+        if link and self.dead_links >= 8 and self.dead_seconds > 60: return None
+        start = time.monotonic()
+        try:
+            loaded = load(images)
+        except Exception as error:
+            if link:
+                self.dead_links += 1
+                self.dead_seconds += time.monotonic() - start
+            self.tell(say, f"could not read the `image` column of a row, so it is left out: {error}")
+            return None
+        if link: self.dead_links = float("-inf")
+        return loaded
+
+
+def collate_image_column_rows(collate, rows, known, say):
+    """Rows whose picture stops the batch (cut by max_seq_length, for example) train on their text, as without the column."""
+    try:
+        return collate(rows)
+    except Exception as error:
+        text = [{**row, "image": None} if _only_the_column_has_an_image(row) else row for row in rows]
+        if all(new is old for new, old in zip(text, rows)): raise
+
+        def collates(row):
+            try: collate([row])
+            except Exception: return False
+            return True
+
+        for kept in ([row if new is row or collates(row) else new for new, row in zip(text, rows)], text):
+            try: batch = collate(kept)
+            except Exception: continue
+            known().tell(say, f"the picture in the `image` column of a row cannot be used, so the row trains on its text only: {error}")
+            return batch
+        raise
+
+
+def _only_the_column_has_an_image(row):
+    if not isinstance(row, Mapping) or row.get("image") is None or row.get("images") is not None: return False
+    for name in ("messages", "conversations", "prompt", "completion"):
+        turns = row.get(name)
+        for turn in turns if isinstance(turns, (list, tuple)) else ():
+            content = turn.get("content") if isinstance(turn, Mapping) else None
+            for part in content if isinstance(content, (list, tuple)) else ():
+                if isinstance(part, Mapping) and part.get("type") in ("image", "image_url", "input_image"): return False
+    return True
+
+
 def short_row(row, messages, markers, picture):
     """The row with `picture` and each text cut to its image markers, and a key for rows a chat template treats alike."""
     def short(text): return "".join(marker for marker in markers if marker in text) + "a"
@@ -146,9 +218,10 @@ def short_row(row, messages, markers, picture):
                 {**part, "text": short(part["text"])} if isinstance(part, Mapping) and isinstance(part.get("text"), str) else part
                 for part in content
             ]
-            kind = tuple((part.get("type"), part.get("text")) if isinstance(part, Mapping) else None for part in content)
+            kind = frozenset((part.get("type"), part.get("text")) if isinstance(part, Mapping) else None for part in content)
         else: kind = None
-        turns.append({**message, "content": content}); key.append((message.get("role"), kind))
+        filled = frozenset(name for name, value in message.items() if value is not None)
+        turns.append({**message, "content": content}); key.append((message.get("role"), kind, filled))
     row = {**row, "images": [picture]}
     if "prompt" not in row or "completion" not in row: row["messages"] = turns
     elif isinstance(row["prompt"], list):
@@ -157,7 +230,8 @@ def short_row(row, messages, markers, picture):
         if isinstance(row["completion"], list): row["completion"] = turns[split:]
     else: row["prompt"] = turns[0]["content"]
     if isinstance(row.get("completion"), str): row["completion"] = "a"
-    return row, tuple(key)
+    # Not the order of the turns: every length of chat would be a kind of its own.
+    return row, (key[0] if key else None, frozenset(key), bool(row.get("tools")), bool(row.get("chat_template_kwargs")))
 
 
 def image_places(messages, markers):

@@ -2755,7 +2755,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, column_image_count, column_images_not_told, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, PictureRows, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -5427,16 +5427,18 @@ def _vlm_row_trains_on_a_picture(item, messages, processor):
     from PIL import Image
 
     row, key = short_row(item, messages, _vlm_image_markers(processor), Image.new("RGB", (64, 64)))
-    known = getattr(processor, "_unsloth_picture_rows", {})
-    if key not in known:
-        try:
-            with column_images_not_told(): _collate_vlm_batch([row], processor, None, None)
-            takes = True
-        except Exception as error:
-            takes = False
-            warnings.warn(f"Unsloth MLX: this model cannot use the `image` column of a row, so the row trains on its text only: {error}", stacklevel=2)
-        processor._unsloth_picture_rows = known = {**known, key: takes}
-    return known[key]
+    trial = partial(_collate_vlm_batch, [row], processor, None, None)
+    return _known_vlm_picture_rows(processor).takes(key, trial, _tell_vlm_image_column)
+
+
+def _known_vlm_picture_rows(processor):
+    known = getattr(processor, "_unsloth_picture_rows", None)
+    if not isinstance(known, PictureRows): processor._unsloth_picture_rows = known = PictureRows()
+    return known
+
+
+def _tell_vlm_image_column(message):
+    warnings.warn(f"Unsloth MLX: {message}", stacklevel=2)
 
 
 def _read_vlm_image_column(item, messages, processor):
@@ -5444,11 +5446,8 @@ def _read_vlm_image_column(item, messages, processor):
     if _vlm_vision_part_state(messages)[0]: return item  # _extract_vlm_media fills image parts from this column
     images = single_image_column(item, messages, partial(_vlm_image_markers, processor))
     if images is None or not _vlm_row_trains_on_a_picture(item, messages, processor): return item
-    try:
-        return {**item, "images": _resize_vlm_images(images, None)}
-    except Exception as error:
-        warnings.warn(f"Unsloth MLX: could not read the `image` column of a row, so it is left out: {error}", stacklevel=2)
-        return item
+    images = _known_vlm_picture_rows(processor).read(images, partial(_resize_vlm_images, image_size=None), _tell_vlm_image_column)
+    return item if images is None else {**item, "images": images}
 
 
 def _read_vlm_prompt_completion_images(item, processor):
@@ -10194,6 +10193,19 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
         _validate_mlx_training_row(processor, item)
         formatted_items.append(item)
 
+    collate = partial(
+        _collate_formatted_vlm_rows, processor=processor, max_seq_length=max_seq_length, image_size=image_size,
+        reject_mlx_valued=reject_mlx_valued, ignore_token_ids=ignore_token_ids,
+        completion_only_loss=completion_only_loss, return_prompt_completion=return_prompt_completion,
+        image_context_limit=image_context_limit,
+    )
+    return collate_image_column_rows(
+        collate, formatted_items, partial(_known_vlm_picture_rows, processor), _tell_vlm_image_column,
+    )
+
+
+def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, image_size, reject_mlx_valued,
+                                ignore_token_ids, completion_only_loss, return_prompt_completion, image_context_limit):
     if (
         formatted_items
         and isinstance(formatted_items[0], dict)
