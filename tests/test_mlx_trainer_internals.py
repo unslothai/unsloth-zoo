@@ -1692,9 +1692,9 @@ def test_gkd_does_not_sample_from_reference_reasoning():
     tok = _RewritingTemplateTokenizer()
     turns = [{"role": "user", "content": "Why?"}, {"role": "assistant", "thinking": "a short proof", "content": "Yes."}]
     ids = tok.apply_chat_template(turns)
-    for extra in ({}, {"input_ids": ids}):
+    for extra in ({}, {"input_ids": ids}, {"input_ids": [*ids, tok.eos_token_id]}):
         row = _chatml_rows([{"messages": turns, **extra}], tok)[0]
-        assert "".join(chr(t) for t in row["labels"] if t != -100) == "a short proof</think>Yes.<|end|>"
+        assert "".join(chr(t) for t in row["labels"] if t > 1) == "a short proof</think>Yes.<|end|>"
 
 
 def test_rewritten_prompt_needs_no_boundary_for_full_loss(monkeypatch):

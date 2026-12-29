@@ -9952,12 +9952,34 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
     """Keep the completion and the most recent prompt tokens, with all masks aligned."""
     from .distill import chatml_row
     from .utils import (
-        _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages,
+        _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _normalize_mlx_messages,
         _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
     )
 
     field = getattr(config, "dataset_text_field", "text")
     append_eos = getattr(config, "append_eos", True)
+
+    def prompt_text(row, prompt):
+        if not _looks_like_mlx_chat_value(prompt):
+            return prompt
+        turns = _normalize_mlx_messages(prompt, is_vlm=False)
+        return tokenizer.apply_chat_template(turns, add_generation_prompt=True, tokenize=False,
+                                             **_vlm_row_template_options(row, turns))
+
+    def prompt_length(row, ids, prompt, messages):
+        prompt = prompt_text(row, prompt)
+        bos = getattr(tokenizer, "bos_token_id", None)
+        if messages is not None:
+            options = _vlm_row_template_options(row, messages)
+            rendered, cut = chatml_row(tokenizer, messages, len(ids), prompt, options)
+            offset = int(ids[:1] == [bos] and rendered[:1] != [bos])
+            if ids[offset:offset + len(rendered)] == rendered:
+                return cut + offset
+            if prompt is None:
+                prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False, **options)
+        prefix = list(encode_mlx_text(tokenizer, prompt, add_special_tokens=False))
+        offset = int(ids[:1] == [bos] and prefix[:1] != [bos])
+        return min(len(prefix) + offset, len(ids))
 
     def truncate(tokens):
         if max_length is None or len(tokens["input_ids"]) <= max_length:
@@ -9993,7 +10015,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
                 return truncate({"input_ids": ids})
             if messages is None:
                 return dict(row)
-            ids, cut = chatml_row(tokenizer, messages, max_length, prompt, _vlm_row_template_options(row, messages))
+            ids, cut = chatml_row(tokenizer, messages, max_length, prompt_text(row, prompt), _vlm_row_template_options(row, messages))
             if not cut:
                 raise ValueError(f"Unsloth: a GKD example has no prompt tokens left after truncation to max_length={max_length}.")
             return {"input_ids": ids, "labels": [-100] * cut + ids[cut:]}
@@ -10008,14 +10030,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         if mask is not None:
             tokens["labels"] = _apply_mlx_text_label_masks(tokens["labels"] if labelled else ids, completion_mask=mask)
         elif not labelled and (prompt is not None or messages is not None):
-            if messages is not None:
-                options = _vlm_row_template_options(row, messages)
-                rendered, cut = chatml_row(tokenizer, messages, len(ids), prompt, options)
-            if messages is None or rendered != ids:
-                if prompt is None:
-                    prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, tokenize=False, **options)
-                cut = len(tokenizer.encode(prompt, add_special_tokens=False))
-            cut = min(cut, len(ids))
+            cut = prompt_length(row, ids, prompt, messages)
             tokens["labels"] = [-100] * cut + ids[cut:]
         return truncate(tokens)
 

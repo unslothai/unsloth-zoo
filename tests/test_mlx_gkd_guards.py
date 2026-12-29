@@ -370,6 +370,27 @@ def test_gkd_caps_aligned_tokens_after_unpadding():
         _chatml_rows([padded], None, 1)
 
 
+@pytest.mark.parametrize("chat", [True, False])
+def test_gkd_aligns_retained_prompts_with_token_ids(chat):
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    class Tok:
+        bos_token_id = 1
+
+        def apply_chat_template(self, messages, add_generation_prompt, tokenize, suffix):
+            assert add_generation_prompt and not tokenize
+            return messages[0]["content"] + suffix
+
+        def encode(self, text, add_special_tokens):
+            return [1] * add_special_tokens + list(map(ord, text))
+
+    prompt = [{"role": "user", "content": "a"}] if chat else "a"
+    for prefix in ([], [1]):
+        ids = prefix + [97] + [58] * chat + [98, 2]
+        row = {"input_ids": ids, "prompt": prompt, "chat_template_kwargs": {"suffix": ":"}}
+        assert _chatml_rows([row], Tok())[0]["labels"] == [-100] * (len(ids) - 2) + [98, 2]
+
+
 def test_gkd_formats_before_staging():
     from unsloth_zoo.mlx.trainer import MLXGKDTrainer
 
