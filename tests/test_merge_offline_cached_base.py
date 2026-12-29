@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 
@@ -134,6 +135,26 @@ def test_offline_merge_does_not_take_the_weights_of_another_revision(monkeypatch
             push_to_hub = False,
         )
     assert not list(out_dir.glob("*.safetensors"))
+
+
+def test_an_offline_quantized_revision_still_finds_its_16bit_weights(monkeypatch, tmp_path):
+    peft_model, base_dir = _base(tmp_path)
+    _offline_cache(monkeypatch, tmp_path, base_dir)
+    peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, REVISION
+    asked = []
+    monkeypatch.setattr(saving_utils, "_resolve_fp8_16bit_sibling", lambda name, token = None: asked.append(name) or base_dir)
+    config_path = tmp_path / "hub" / f"models--{REPO.replace('/', '--')}" / "snapshots" / REVISION / "config.json"
+    config = json.loads(config_path.read_text())
+
+    config_path.write_text(json.dumps({**config, "quantization_config": {"quant_method": "fp8"}}))
+    merge_and_overwrite_lora(
+        get_model_name = lambda *a, **k: REPO, model = peft_model, save_directory = str(tmp_path / "merged"),
+        save_method = "merged_16bit", output_dtype = torch.float32,
+    )
+    assert asked == [REPO]  # the sibling is looked up by repo name, not by snapshot folder
+
+    config_path.write_text(json.dumps({**config, "quantization_config": {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"}}))
+    assert saving_utils._offline_loaded_snapshot(REPO, peft_model) is None
 
 
 def test_offline_mode_holds_after_an_online_session_was_opened(monkeypatch, tmp_path):

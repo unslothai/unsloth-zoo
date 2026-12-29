@@ -61,6 +61,12 @@ def test_the_commit_is_looked_up_once(hub, revision):
     assert model._unsloth_tokenizer_base_source[1]["revision"] == revision
 
 
+@pytest.mark.parametrize("revision", [None, "a" * 40])
+def test_the_config_records_the_commit(hub, revision):
+    # transformers >= 5.18 dropped it; a merged GPTQ / AWQ export reads the base again at this commit.
+    assert _load(hub, "org/tiny", revision = revision)[0].config._commit_hash == SHAS["org/tiny"]
+
+
 def test_every_repo_gets_its_own_commit(hub):
     _, tokenizer = _load(hub, "org/tiny-bnb-4bit", tokenizer_name = "org/words")
     assert tokenizer("a b c")["input_ids"][:3] == [8, 7, 6]

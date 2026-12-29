@@ -5523,7 +5523,8 @@ pass
 def _loaded_hub_commit(model_name, model):
     """The commit the base was loaded from, when the merge reads the same repo: the LoRA fits those weights."""
     config = getattr(model, "config", None)
-    commit = getattr(config, "_commit_hash", None)
+    # Transformers 4.57's Qwen2-VL configs answer attribute reads from text_config, which has no commit.
+    commit = getattr(config, "__dict__", {}).get("_commit_hash") or getattr(config, "_commit_hash", None)
     if model_name != getattr(config, "_name_or_path", None) or getattr(model, "_unsloth_modelscope_snapshot", None): return None
     return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
 pass
@@ -5538,13 +5539,14 @@ def _offline_loaded_snapshot(model_name, model):
     for cache_dir in dict.fromkeys((folder, None)):
         config_path = try_to_load_from_cache(model_name, "config.json", cache_dir = cache_dir, revision = commit)
         if isinstance(config_path, str) and _local_snapshot_is_complete(os.path.dirname(config_path)):
-            return os.path.dirname(config_path)
+            snapshot = os.path.dirname(config_path)
+            return snapshot if check_model_quantization_status(snapshot)[1] in (None, "fp8", "mxfp4") else None
     other = _offline_cached_snapshot(model_name)
     if other and os.path.basename(other) != commit and _local_snapshot_is_complete(other):
         raise RuntimeError(
             f"Unsloth: this model was loaded from {model_name} at revision {commit}, but the offline cache has "
             f"safetensors weights only for revision {os.path.basename(other)}. Nothing was written, because the LoRA "
-            f"was not trained on those. Download the revision you loaded and save again."
+            f"was not trained on those. Run `hf download {model_name} --revision {commit}` online, then save again."
         )
     return None
 pass
@@ -6664,6 +6666,7 @@ def merge_and_overwrite_lora(
                 model_name = model.config._name_or_path
             pass
             model_name = _merge_source_name(model_name, save_method)
+            _repo_name = model_name
             if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
                 model_name = _offline_loaded_snapshot(model_name, model) or model_name
         pass
@@ -6674,7 +6677,7 @@ def merge_and_overwrite_lora(
         # unsloth/GLM-5.2-FP8 -> unsloth/GLM-5.2) and merge LoRA onto full-precision
         # weights, mirroring the 4bit flow. Only dequantize the FP8 if no sibling exists.
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" and not without_adapter:
-            _sibling = _resolve_fp8_16bit_sibling(model_name, token)
+            _sibling = _resolve_fp8_16bit_sibling(_repo_name, token)
             if _sibling is not None:
                 if UNSLOTH_ENABLE_LOGGING:
                     logger.info(f"Unsloth: FP8 base detected; merging onto 16bit sibling `{_sibling}`.")
@@ -6774,7 +6777,14 @@ def merge_and_overwrite_lora(
         else:
             # Pin the listing to the commit of the fetches below, so shard names and sizes match the files.
             try:
-                _hub_revision = _resolve_hub_commit(model_name, token, _loaded_hub_commit(model_name, model))
+                _loaded = _loaded_hub_commit(model_name, model)
+                if _loaded is not None:
+                    _loaded_status = check_model_quantization_status(f"{model_name}@{_loaded}", token)
+                    # A 4-bit revision merges into the 16-bit weights on main, as a `-bnb-4bit` repo does into its base.
+                    if _loaded_status[1] not in (None, "fp8", "mxfp4"): _loaded = None
+                _hub_revision = _resolve_hub_commit(model_name, token, _loaded)
+                if _loaded is not None and _hub_revision == _loaded:
+                    base_model_is_quantized, quant_type = _loaded_status
                 file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
             except _HUB_ABSENT_ERRORS:
                 original_model_id = get_original_model_id(model_name)
