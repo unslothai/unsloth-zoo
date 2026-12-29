@@ -1718,7 +1718,8 @@ class FastCPUModel:
         if callable(rope_scaling_resolver):
             _apply_rope_overrides(rope_scaling_resolver, model_name, max_seq_length, kwargs, token, revision,
                                   trust_remote_code, probe_kwargs)
-        _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs)
+        router_model_type = _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code,
+                                                             probe_kwargs)
         if head_config_built and "rope_scaling" in kwargs:
             # Beside config=, transformers would pass rope_scaling to the model, so set it on the config.
             with warnings.catch_warnings():
@@ -1755,6 +1756,11 @@ class FastCPUModel:
                 load_kwargs["key_mapping"] = {**packed_experts.key_mapping, **(kwargs.pop("key_mapping", None) or {})}
             try:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+            except TypeError as error:
+                explained = _explain_router_option_error(error, router_model_type)
+                if explained is None:
+                    raise
+                raise explained from error
             except RuntimeError as error:
                 # bitsandbytes' CPU packing rejects very narrow layers (hidden size < 64).
                 if quantization_config is None or not use_4bit:
@@ -2904,21 +2910,31 @@ def _move_router_options_onto_config(model_name, kwargs, token, revision, trust_
                 return_unused_kwargs = True, **probe_kwargs, **files, **others)
         except Exception:
             return
-        others = [k for k in others if k not in unused]
-    text = config.get_text_config() if hasattr(config, "get_text_config") else config
-    for name, value in options.items():
-        owners = [c for c in (config, text) if hasattr(c, name)]
-        if not owners:
-            raise TypeError(f"Unsloth: `{name}` cannot be set for {getattr(config, 'model_type', None) or 'this'} "
-                            f"models: their config has no such setting in this transformers version. "
-                            f"Load without `{name}`.")
-        for owner in owners:
-            setattr(owner, name, value)
-    if text is config and not isinstance(given, PretrainedConfig):
-        return
-    for key in (*options, *others):
-        kwargs.pop(key)
-    kwargs["config"] = config
+        # Hub options such as force_download are consumed too, but the weights still need them.
+        others = [k for k in others if k not in unused and hasattr(config, k)]
+    try:
+        text = config.get_text_config()
+    except Exception:
+        text = getattr(config, "text_config", None)
+    # As in the GPU loader, an option no config has goes on to the model: its own code may accept it.
+    owners = {name: [c for c in (config, text) if hasattr(c, name)] for name in options}
+    moved = [name for name in options if owners[name]]
+    if moved and (text is not config or isinstance(given, PretrainedConfig)):
+        for name in moved:
+            for owner in owners[name]:
+                setattr(owner, name, options[name])
+        for key in (*moved, *others):
+            kwargs.pop(key)
+        kwargs["config"] = config
+    return getattr(config, "model_type", None)
+
+
+def _explain_router_option_error(error, model_type):
+    name = next((n for n in _ROUTER_OPTIONS if f"unexpected keyword argument '{n}'" in str(error)), None)
+    if name is None:
+        return None
+    return TypeError(f"Unsloth: `{name}` cannot be set for {model_type or 'this'} models: "
+                     f"their config has no such setting in this transformers version. Load without `{name}`.")
 
 
 def _is_sequence_classifier(model):
