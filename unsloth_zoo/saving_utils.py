@@ -5558,7 +5558,6 @@ def _safetensors_are_readable(folder):
     names = [f for f in os.listdir(folder) if f.endswith(".safetensors")] or _local_index_subfolder_shards(folder)
     try:
         for name in names:
-            # Refuses a file whose size does not match its header.
             with safe_open(os.path.join(folder, name), framework = "pt", device = "cpu"): pass
     except Exception:
         return False
@@ -5567,7 +5566,6 @@ pass
 
 
 def _cached_base_while_hub_is_down(model_name, model, save_method, error):
-    """The snapshot an offline export would merge into; raises `error` if the cache does not have all of it."""
     if not _is_hub_outage(error): raise error
     uses_loaded_weights = save_method in _MERGES_FROM_LOADED_WEIGHTS
     loaded_name = getattr(model.config, "_name_or_path", None)
@@ -6765,12 +6763,12 @@ def merge_and_overwrite_lora(
         _absent = []
 
         if not os.path.isdir(model_name):
-            # Pin the listing to the commit of the fetches below, so shard names and sizes match the files.
+            # Pin the listing to the fetch commit so shard names and sizes match the files.
             try:
                 _loaded = _loaded_hub_commit(model_name, model)
                 if _loaded is not None:
                     _loaded_status = check_model_quantization_status(f"{model_name}@{_loaded}", token)
-                    # A 4-bit revision merges into the 16-bit weights on main, as a `-bnb-4bit` repo does into its base.
+                    # A 4-bit revision merges into main's 16-bit weights, like a `-bnb-4bit` repo into its base.
                     if _loaded_status[1] not in (None, "fp8", "mxfp4"): _loaded = None
                 _hub_revision = _resolve_hub_commit(model_name, token, _loaded)
                 if _loaded is not None and _hub_revision == _loaded:
@@ -6781,7 +6779,6 @@ def merge_and_overwrite_lora(
                 if original_model_id is None:
                     raise ValueError(f"Could not determine original model ID from {model_name}. "
                                     "If using a local model, ensure the path exists and contains safetensors files.")
-                # Assigned after the check so the error above names the failing input.
                 model_name = original_model_id
                 _hub_revision = _resolve_hub_commit(model_name, token)
                 file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
@@ -9770,14 +9767,13 @@ class HubUnreachableError(RuntimeError):
     pass
 
 
-# By name: huggingface_hub 0.x raises requests errors, 1.x httpx ones and 2.x httpx2 ones.
+# By name: huggingface_hub 0.x, 1.x and 2.x raise requests, httpx and httpx2 errors.
 _CONNECTION_ERROR_NAMES = frozenset((
     "ConnectionError", "TimeoutError", "gaierror", "Timeout", "ChunkedEncodingError", "TransportError",
 ))
 
 
 def _is_hub_outage(e):
-    """No connection, 5xx or 429; not a refusal (401, 403, 404) or a local fault such as a full disk."""
     while isinstance(e, (HubUnreachableError,) + _HUB_DOWNLOAD_UNREACHABLE_ERRORS) and e.__cause__ is not None:
         e = e.__cause__
     status = getattr(getattr(e, "response", None), "status_code", None)

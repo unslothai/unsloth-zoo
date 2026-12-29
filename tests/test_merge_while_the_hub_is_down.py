@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""An export after a long training must not fail because the Hub is down, if the base is in the cache."""
-
 from __future__ import annotations
 
 import errno
@@ -96,7 +94,7 @@ def _assert_exported(trained):
 
 @pytest.mark.parametrize("outage", OUTAGES)
 def test_the_loaded_revision_is_merged_from_the_cache(monkeypatch, trained, capsys, outage):
-    trained.main.write_text("1" * 40)  # `main` moved since the load
+    trained.main.write_text("1" * 40)
     _hub_goes_down(monkeypatch, outage)
     _export(trained)
     _assert_exported(trained)
@@ -136,7 +134,6 @@ def test_an_outage_that_starts_during_the_export(monkeypatch, trained):
 
 
 def test_a_base_other_than_the_loaded_repo_uses_its_cached_main(monkeypatch, trained, capsys):
-    # A 4-bit load merges into the 16-bit repo, whose commit the model does not know.
     trained.model.config._name_or_path = REPO + "-bnb-4bit"
     _hub_goes_down(monkeypatch, "connection")
     _export(trained)
