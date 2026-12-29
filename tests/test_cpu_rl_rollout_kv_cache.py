@@ -27,7 +27,9 @@ path, out, kind = sys.argv[1], sys.argv[2], sys.argv[3]
 def trl_module(name, config):
     try:
         found = importlib.import_module(f"trl.experimental.{name}")
-    except ImportError:
+    except ModuleNotFoundError as e:
+        if not str(e.name).startswith("trl.experimental"):
+            raise
         found = trl
     if not hasattr(found, config):
         print("PROBE " + json.dumps({"missing": config}))
@@ -112,7 +114,7 @@ def test_cpu_rollout_reuses_kv_cache_under_checkpointing(tmp_path, kind):
     if "missing" in res:
         # TRL 1.21 removed Online DPO; GKD is still there.
         assert kind == "online_dpo", res
-        pytest.skip(f"this TRL has no {res['missing']}")
+        pytest.skip(reason = f"this TRL has no {res['missing']}")
     if res["device_type"] != "cpu":
         pytest.skip(reason = f"the CPU route is under test; this host selects {res['device_type']}")
     widths = res["widths"]
