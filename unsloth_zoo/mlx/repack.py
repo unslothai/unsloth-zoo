@@ -1428,17 +1428,20 @@ METAL_FUNC void unsloth_qmm_t_nax_staged_impl(
 _REPACKED_STAGED_SOURCE = """
 threadgroup T Ws[2 * 64 * (64 + 16 / sizeof(T))];
 unsloth_qmm_t_nax_staged_impl<T, GS, BITS, T, 64, 64, 64, 16>(
-    w, (const device T*)w, (const device T*)w, x, y, Ws, K, N, M, K, threadgroup_position_in_grid,
+    w, (const device T*)w, (const device T*)w, x, y, Ws, K, N, M, K, pos,
     simdgroup_index_in_threadgroup, thread_index_in_simdgroup);
 """
 
 
 def _repacked_staged_source(batched = False):
     if not batched:
-        return _REPACKED_STAGED_SOURCE
+        # Consecutive column tiles reuse the same activation rows.
+        return ("""uint tile = threadgroup_position_in_grid.x, cols = N / 64;
+uint3 pos = uint3(tile % cols, tile / cols, 0);
+""" + _REPACKED_STAGED_SOURCE)
     return ("uint3 pos = threadgroup_position_in_grid;\n" + _REPACKED_STAGED_SOURCE
             .replace("x, y, Ws,", "x + ulong(pos.z) * M * K, y + ulong(pos.z) * M * N, Ws,")
-            .replace("64, 64, 64, 16", "BM, 64, 64, BM / 2").replace("threadgroup_position_in_grid,", "pos,"))
+            .replace("64, 64, 64, 16", "BM, 64, 64, BM / 2"))
 
 
 @functools.cache
@@ -1481,7 +1484,7 @@ def repacked_staged_qmm(x, tile, group_size, bits, *, record = True):
     return _repacked_staged_kernel(False)(
         inputs = [tile, x, mx.array(K, mx.int32), mx.array(N, mx.int32), mx.array(M, mx.int32)],
         template = [("T", x.dtype), ("GS", group_size), ("BITS", bits)],
-        grid = (128 * (N // 64), -(-M // 64), 1), threadgroup = (128, 1, 1),
+        grid = (128 * (N // 64) * -(-M // 64), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
 
 
