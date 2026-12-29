@@ -9474,6 +9474,14 @@ def _validate_mlx_training_row(target, item):
         raise ValueError(error)
 
 
+def _check_one_modality(images, audio):
+    if len({(bool(row), bool(clips)) for row, clips in zip(images, audio)}) > 1:
+        raise ValueError(
+            "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
+            "Group rows with the same combination of images and audio."
+        )
+
+
 def _processor_vlm_inputs(
     processor,
     texts,
@@ -9488,6 +9496,8 @@ def _processor_vlm_inputs(
     all_video_kwargs=None,
 ):
     _validate_mlx_image_input(processor, any(all_images) or any(all_videos or ()))
+    if getattr(processor, "_unsloth_one_modality", False):
+        _check_one_modality(all_images, all_audio or [()] * len(texts))
     model_type = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
     marker = getattr(processor, "image_token", None)
     if any(all_images) and marker and model_type in ("gemma4", "gemma4_unified"):
@@ -10537,7 +10547,8 @@ def _filter_trainable_vlm_indices(
 ):
     """Filter VLM rows before batching, matching CUDA dataset.filter order."""
     kept_indices = []
-    formatted_items = {} if formatting_func is not None else None
+    cache_rows = formatting_func is not None and not getattr(formatting_func, "_unsloth_read_per_slot", False)
+    formatted_items = {} if cache_rows else None
     supervision = {}
     removed = 0
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
@@ -14036,7 +14047,8 @@ class _LazyTextPrefetcher:
     _QUIESCE_TIMEOUT = 30.0
 
     def __init__(self, make_iterator, depth, skip_batches=0,
-                 finalize=None, include_epoch=False):
+                 finalize=None, include_epoch=False, on_skipped=None):
+        self._on_skipped = on_skipped
         self._make_iterator = make_iterator
         self._depth = int(depth)
         self._skip_batches = int(skip_batches)
@@ -14063,7 +14075,9 @@ class _LazyTextPrefetcher:
                 if self._stop.is_set():
                     return
                 try:
-                    next(iterator)
+                    skipped = next(iterator)  # resume fast-forward on the producer thread
+                    if self._on_skipped is not None and skipped.labels is not None:
+                        self._on_skipped(skipped.labels)
                 except StopIteration:
                     if self._stop.is_set():
                         return  # cooperative stop during skip, not exhaustion
@@ -14247,6 +14261,8 @@ def _iterate_lazy_text_training_batches(
     reject_mlx_valued=False,
     should_stop=None,
     width_policy=None,
+    whole_windows=0,
+    on_dropped=None,
 ):
     """Length-groups each window unless sequential or window 1; replay needs a fresh iter(source) per pass."""
     if dataset_order == "torch_randperm":
@@ -14927,8 +14943,8 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_batches=0,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
-                             width_policy=None):
-    """Yields (batch, lengths, labels); labels is None unless prompt/completion masking applies."""
+                             width_policy=None, on_dropped=None):
+    """Yield (batch, lengths, labels). on_dropped receives the labels of skipped or dropped streaming rows."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):
@@ -14954,6 +14970,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
             length_window_batches=length_window_batches,
             window_seed=seed,
             width_policy=width_policy,
+            on_dropped=on_dropped,
         )
         prefetch_depth = _validate_streaming_prefetch(prefetch_batches)
         if prefetch_depth and _distributed_rank_size(comm_group)[1] == 1:
@@ -14961,6 +14978,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                 None,
                 prefetch_depth,
                 skip_batches=prefetch_skip_batches,
+                on_skipped=on_dropped,
             )
             prefetcher._make_iterator = (
                 lambda pf=prefetcher: _iterate_lazy_text_training_batches(

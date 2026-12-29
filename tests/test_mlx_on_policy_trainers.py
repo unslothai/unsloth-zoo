@@ -30,8 +30,141 @@ from mlx_simulation import mlx_is_simulated  # noqa: E402
 if mlx_is_simulated():
     pytest.skip("needs real MLX, the torch shim is installed", allow_module_level=True)
 
+from unsloth_zoo.mlx import distill  # noqa: E402
 from unsloth_zoo.mlx.distill import place_column_images, row_images  # noqa: E402
 from unsloth_zoo.mlx.grpo import _trl_multimodal_messages  # noqa: E402
+
+
+class _Table(nn.Module):
+    """Logits from the token and its position, so a misaligned score shows."""
+
+    def __init__(self, vocab, seed):
+        super().__init__()
+        self.table = 2.0 * mx.random.normal((vocab, vocab), key=mx.random.key(seed))
+        self.places = mx.random.normal((32, vocab), key=mx.random.key(seed + 50))
+
+    def __call__(self, ids):
+        return self.table[ids] + self.places[:ids.shape[1]]
+
+
+def _agree(loss_fn, reference, model, *batch):
+    """Value and gradient of a loss against a reference taking the student's logits."""
+    got, grads = nn.value_and_grad(model, lambda m: loss_fn(m, *batch)[0])(model)
+    want, expected = nn.value_and_grad(model, lambda m: reference(m(batch[0])))(model)
+    assert abs(got.item() - want.item()) < 1e-5 * max(1, abs(want.item())), (got, want)
+    assert mx.abs(expected["table"]).max().item() > 1e-4
+    for name in grads:
+        assert mx.abs(grads[name] - expected[name]).max().item() < 1e-5
+
+
+def _batch(*rows):
+    """(ids, lengths, labels) of (ids, completion start) rows, right-padded with 0."""
+    ids, labels = np.zeros((len(rows), max(len(r) for r, _ in rows)), np.int32), None
+    labels = np.full_like(ids, -100)
+    for i, (row, cut) in enumerate(rows):
+        ids[i, :len(row)], labels[i, cut:len(row)] = row, row[cut:]
+    return mx.array(ids), mx.array([[0, len(r)] for r, _ in rows]), mx.array(labels)
+
+
+def _tokenizer(corpus, size):
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+    from transformers import PreTrainedTokenizerFast
+
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer, backend.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+    backend.train_from_iterator([corpus], trainers.BpeTrainer(
+        vocab_size=size, initial_alphabet=pre_tokenizers.ByteLevel.alphabet(), special_tokens=["<eos>"], show_progress=False))
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, eos_token="<eos>", pad_token="<eos>")
+    tokenizer.chat_template = (
+        "{% for m in messages %}{{ m['role'][0] + ':' + m['content'] + eos_token }}{% endfor %}"
+        "{% if add_generation_prompt %}a:{% endif %}")
+    return tokenizer
+
+
+def _spec(**options):
+    return distill.GKDSpec(**{**dict(beta=0.5, loss_temperature=1.0, lmbda=0.0, sampling=None,
+                                     skip_memory_preflight=True, max_seq_length=16), **options})
+
+
+def _gkd_loss(teacher, spec, vocab):
+    return distill.build_gkd_loss_fn(teacher, spec, vocab_size=vocab, batch_size=2, resident_bytes=0, system_bytes=1 << 50)
+
+
+def test_sft_distillation_stages_eval_like_train(monkeypatch):
+    from unsloth_zoo.mlx import trainer
+
+    data, held = [object()], [object()]
+    instance = object.__new__(trainer.MLXTrainer)
+    instance.args = trainer.MLXTrainingConfig(output_dir="o", teacher_model_name_or_path="base", gkd_lmbda=1.)
+    instance.train_dataset, instance.eval_dataset = data, {"held": held}
+    instance.model = instance.tokenizer = instance.processor = instance.formatting_func = None
+    monkeypatch.setattr(trainer.MLXGKDTrainer, "_take_processor", lambda *a: None)
+    monkeypatch.setattr(trainer, "_vision_distillation_rows", lambda _, rows, *a: tuple(rows))
+    instance._stage_sampled_vision_rows(None)
+    assert instance.train_dataset == instance._mlx_train_dataset_for_batches == tuple(data)
+    assert instance.eval_dataset == {"held": tuple(held)} and not instance._is_vlm
+
+
+def test_phi4_distillation_takes_one_kind_of_media_per_batch():
+    from unsloth_zoo.mlx import trainer, utils
+
+    processor, staged = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), SimpleNamespace()
+    sft = object.__new__(trainer.MLXTrainer)
+    sft.args, sft.processor, sft._image_prompts = SimpleNamespace(), processor, SimpleNamespace(processor=staged)
+    for own, other in (({}, {}), ({"w": 1}, {}), ({}, {"w": 1})):  # full finetuning empties the student's
+        sft.model = SimpleNamespace(_config={"model_type": "phi4mm"}, _base_weights=own)
+        planned = sft._resolve_vlm_processor()
+        sft._keep_one_modality(SimpleNamespace(_base_weights=other))
+        assert planned._unsloth_one_modality == staged._unsloth_one_modality == bool(own or other)
+        assert sft._resolve_vlm_processor()._unsloth_one_modality == bool(own or other)
+    sft._grpo_teacher_model, sft.model._base_weights = SimpleNamespace(_base_weights={"w": 1}), {}
+    assert sft._switches_modality()
+    with pytest.raises(ValueError, match="one set of decoder weights"):
+        utils._processor_vlm_inputs(processor, ["a", "b"], [[], [object()]], None)
+
+
+def _image(color):
+    return Image.new("RGB", (8, 8), color)
+
+
+def test_vision_distillation_labels_follow_drawn_rows():
+    from unsloth_zoo.mlx.trainer import _vision_distillation_batch, _vision_distillation_rows
+
+    tokenizer = _tokenizer("the cat sat", 280)
+    prompts = SimpleNamespace(
+        tokenizer=tokenizer, processor=None, render=lambda row, prompt, *answer: ("abc", "the cat sat") if answer else "xyz",
+        encode=lambda text, media: SimpleNamespace(ids=(1, 2, 3), images=(), text=text),
+        batch=lambda ids, lengths, rows: [r.text for r in rows])
+    trainer = SimpleNamespace(_image_prompts=prompts, _row_notes=distill.RowNotes())
+    turns = [{"role": "user", "content": "the"}, {"role": "assistant", "content": "cat"}]
+    data = [{"messages": turns}, {"messages": turns[:1]}]
+    rows = _vision_distillation_rows(trainer, data, SimpleNamespace(streaming=False), 32)
+    assert len(rows[0]["input_ids"]) > len(rows[1]["input_ids"]) == 4
+    for order in ((0, 1), (1, 0)):
+        lengths = [len(rows[i]["input_ids"]) for i in order]
+        def pad(key, fill):
+            return mx.array([rows[i][key] + [fill] * (max(lengths) - len(rows[i][key])) for i in order])
+        batch = pad("input_ids", 0), mx.array([[0, n] for n in lengths]), pad("labels", -100)
+        restored, _, inputs = _vision_distillation_batch(trainer, batch, 0, None, None)
+        assert inputs == [("abc", "xyz")[i] for i in order]
+        assert restored[2][order.index(0), 3:].tolist() == rows[0]["input_ids"][3:]
+        assert set(restored[2][order.index(1)].tolist()) == {-100}
+        assert _vision_distillation_batch(trainer, batch, 0, None, _Table(8, 2))[2] is None
+        plain = _vision_distillation_batch(trainer, restored, 0, None, None)
+        assert plain[0] is restored and plain[2] is None
+        trainer._one_modality = True  # text after an image must not keep the image's weights
+        assert _vision_distillation_batch(trainer, restored, 0, None, None)[2] == ["", ""]
+        del trainer._one_modality
+        trainer._vlm_response_mask_fn = lambda rows: {"labels": [[-100] * 4 + ids[4:] for ids in rows["input_ids"]]}
+        for source in (batch, restored):  # with and without media rows
+            kept = np.array(_vision_distillation_batch(trainer, source, 0, None, None)[0][2])
+            assert (kept[:, :4] == -100).all() and kept[order.index(0), 4:].tolist() == rows[0]["input_ids"][4:]
+        whole = _vision_distillation_batch(trainer, (*batch[:2], None), 0, None, None)[0][2]  # a plain text column
+        assert [[i for i in row if i != -100] for row in whole.tolist()] == [rows[i]["input_ids"][4:] for i in order]
+        del trainer._vlm_response_mask_fn
+    chat = {"conversations": [{"from": "user", "value": [{"type": "image", "image": _image("red")}]}, {"from": "assistant", "value": "cat"}]}
+    assert _vision_distillation_rows(trainer, [chat], SimpleNamespace(streaming=False), 32, plain=lambda row: None)[0]
+    assert _vision_distillation_rows(trainer, ["the cat"], SimpleNamespace(streaming=False), 32, plain=str.upper) == ["THE CAT"]
 
 
 def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
@@ -143,3 +276,30 @@ def test_image_prompts_carry_earlier_tool_turns():
     turns = _trl_multimodal_messages([{"role": "user", "content": "see"}, call, {"role": "tool", "content": "a cat"}], 1)
     assert turns[0]["content"] == [{"type": "image"}, {"type": "text", "text": "see"}]
     assert turns[1] == call and turns[2] == {"role": "tool", "content": [{"type": "text", "text": "a cat"}]}
+
+
+def test_collated_distillation_places_column_images():
+    turns = [{"role": "system", "content": "ask"}, {"role": "user", "content": "describe"}]
+    for key in ("messages", "prompt", "conversations"):
+        extra = {"completion": "answer"} if key == "prompt" else {"prompt": turns[:1]}
+        for order in (["left", "right"], ["right", "left"]):
+            row = place_column_images({**extra, key: turns, "images": order})
+            assert row[key][0] == turns[0] and "images" not in row
+            assert [p["image"] for p in row[key][1]["content"][:-1]] == order
+            assert turns[1]["content"] == "describe"
+    literal = {"messages": [{"role": "user", "content": "<|image_pad|> describe"}], "image": "x"}
+    assert place_column_images(literal, SimpleNamespace(image_token="<|image_pad|>")) is literal
+    bare = {"messages": [{"role": "user", "content": [{"image": None, "text": "describe"}]}], "images": [None]}
+    assert place_column_images(bare) is bare
+    single = {"messages": turns, "image": ["red", None]}
+    assert place_column_images(single)["messages"][1]["content"][:-1] == [{"type": "image", "image": "red"}]
+    tool = {"role": "tool", "content": [{"type": "image", "image": "previous"}]}
+    mixed = place_column_images({"prompt": [tool, turns[1]], "completion": "ok", "images": ["new", None]})
+    assert [turn["content"][0]["image"] for turn in mixed["prompt"]] == ["previous", "new"]
+    slots = [{"role": role, "content": [{"type": "image"}]} for role in ("user", "tool")]
+    bound = place_column_images({"messages": slots, "images": ["a", "b"]})
+    assert [turn["content"][0]["image"] for turn in bound["messages"]] == ["a", "b"]
+    held = place_column_images({"messages": [turns[1], slots[1]], "image": "tool"})
+    assert held["messages"][1]["content"][0]["image"] == "tool"
+    empty = place_column_images({"messages": [{"role": "user", "content": None}], "image": "x"})
+    assert empty["messages"][0]["content"][0]["image"] == "x"

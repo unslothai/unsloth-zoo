@@ -550,6 +550,7 @@ def test_distillation_rows_with_media_are_refused():
     clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
     table = __import__("datasets").Dataset.from_list
     for row in ({"messages": asked}, {"messages": clip}, {"prompt": asked, "completion": "b"}, {"prompt": "a", "video": "a"},
+                {"input_ids": [1, 2], "conversations": [{"from": "user", "value": asked[0]["content"]}]},
                 {"input_ids": [1, 2], "labels": [-100, 2], "images": ["a"]}, {"input_ids": [1, 2], "pixel_values": 0}):
         for data in ([row], table([row])):
             with pytest.raises(ValueError, match="holds images"):
