@@ -4212,6 +4212,80 @@ def _tokenize_one_bos(tokenizer, texts, bos_token, add_special_tokens, **kwargs)
     return merged
 
 
+def _probe_formatter(formatting_func, dataset):
+    """(first text, called per row?, error, reason): a formatting_func takes one row, as in TRL, or a batch."""
+    def is_texts(out):
+        return isinstance(out, (list, tuple)) and all(isinstance(x, str) for x in out)
+
+    def call(example):
+        try:
+            return formatting_func(example), None
+        except Exception as error:
+            return None, error
+
+    def told(out, error):
+        if error is not None: return f"raised {type(error).__name__}({error})"
+        return f"returned a list of {len(out)} texts" if is_texts(out) else f"returned `{type(out).__name__}`"
+
+    def adds_brackets(row_text, batch_text):
+        # JSON writes a column as a list without printing it.
+        bare = lambda text: "".join(text.replace("[", "").replace("]", "").split())
+        return batch_text.count("[") > row_text.count("[") and bare(batch_text) == bare(row_text)
+
+    printed = []
+    class Column(list):
+        def __repr__(self):
+            printed.append(True)
+            return super().__repr__()
+        def __getitem__(self, index):
+            item = super().__getitem__(index)
+            return Column(item) if isinstance(item, list) else item
+
+    def batch_of(row, size):
+        # The function may change its input in place.
+        try: rows = [_copy.deepcopy(row) for _ in range(size)]
+        except Exception: rows = [row] * size
+        return {k: Column(r[k] for r in rows) for k in row}
+
+    row_text, row_texts, batch_ran = None, 0, False
+    for row in dataset:
+        one, two = batch_of(row, 1), batch_of(row, 2)
+        out, row_error = call(row)
+        if isinstance(out, str): return out, True, None, None
+        printed.clear()
+        batch_out, batch_error = call(one)
+        batched = is_texts(batch_out)
+        if batched and batch_out:
+            # A list from one row can be the letters of a string, so only the batch shows a batched function:
+            # its list grows with the batch. One that joins its rows does not grow, but never prints a column.
+            printed_column = bool(printed)
+            twice, _ = call(two)
+            if is_texts(out) and not (is_texts(twice) and len(twice) > len(batch_out)):
+                if not out:
+                    batch_ran = batch_ran or not printed_column
+                    continue
+                batched = len(out) != len(batch_out) or not (printed_column or adds_brackets(out[0], batch_out[0]))
+            if batched: return batch_out[0], False, None, None
+        if is_texts(out) and len(out) == 1:
+            if not batched: return out[0], True, None, None
+            row_text, row_texts = out[0], row_texts + 1
+            if row_texts == 100: return row_text, True, None, None
+        # No text for this row fits both kinds: the next row decides.
+        if batched: batch_ran = True
+        elif out or not is_texts(out): break
+    else:
+        return row_text, row_text is not None or not batch_ran, None, None
+
+    reason = f"{told(out, row_error)} for one row and {told(batch_out, batch_error)} for a batch of one row"
+    if batch_error is not None and (row_error is not None or is_texts(out)):
+        error = row_error or batch_error
+    else:
+        error = ValueError(
+            f"Unsloth: The `formatting_func` should return a string per row or a list of processed strings, but it {reason}."
+        )
+    return None, False, error, reason
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4231,7 +4305,7 @@ def sft_prepare_dataset(
     use_desc = isinstance(dataset, Dataset)
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
-    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target
+    from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
@@ -4310,10 +4384,15 @@ def sft_prepare_dataset(
         "role" in _first_messages[0]:
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
-    elif dataset_text_field not in column_names:
+    elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
+        # As in TRL, the formatter wins over a text column that is already there.
         do_formatting_func = True
         if formatting_func is None:
             raise RuntimeError("Unsloth: You must specify a `formatting_func`")
+    if formatting_func is not None and not do_formatting_func:
+        _used = "prompt` and `completion" if do_prompt_completion else dataset_text_field if do_tokenize else \
+            "labels" if "labels" in column_names else "input_ids"
+        print(f"Unsloth: `formatting_func` is ignored for the {dataset_name} dataset, because its `{_used}` is used.")
     pass
     if do_tokenize and not do_messages and not do_prompt_completion and getattr(args, "assistant_only_loss", False):
         raise ValueError(
@@ -4322,13 +4401,20 @@ def sft_prepare_dataset(
         )
 
     if do_tokenize:
+        format_per_row = False
         if do_formatting_func:
-            test_text = formatting_func(next(iter(dataset)))
-            if not isinstance(test_text, list):
-                raise ValueError(
-                    "Unsloth: The `formatting_func` should return a list of processed strings."
+            test_text, format_per_row, _formatter_error, _reason = _probe_formatter(formatting_func, dataset)
+            if _formatter_error is not None:
+                if dataset_text_field not in column_names: raise _formatter_error
+                # Such as a function made for `dataset.map`, which already wrote the column.
+                print(
+                    f"Unsloth: `formatting_func` is ignored for the {dataset_name} dataset and its "
+                    f"`{dataset_text_field}` column is used, because the function {_reason}."
                 )
-            test_text = test_text[0]
+                do_formatting_func = False
+                test_text = next(iter(dataset))[dataset_text_field]
+                if isinstance(test_text, (list, tuple)):
+                    test_text = test_text[0] if len(test_text) != 0 else None
         elif do_prompt_completion:
             _first_ex = next(iter(dataset))
             try:
@@ -4412,7 +4498,20 @@ def sft_prepare_dataset(
         text_cut = slice(-max_seq_length, None) if text_keep_end else None
 
         def _tokenize(example):
-            texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
+            if format_per_row:
+                keys = list(example.keys())
+                texts = []
+                for row in zip(*(example[k] for k in keys)):
+                    text = formatting_func(dict(zip(keys, row)))
+                    if isinstance(text, (list, tuple)): texts.extend(text)
+                    else: texts.append(text)
+            else:
+                texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
+            if do_formatting_func and isinstance(texts, (list, tuple)) and not texts:
+                # Fast tokenizers refuse an empty batch.
+                return {k: [] for k in _tokenize_one_bos(
+                    tokenizer, ["a"], bos_token, add_special_tokens, return_token_type_ids = _needs_token_type_ids,
+                )}
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
             if text_keep_end:
                 full = _tokenize_one_bos(

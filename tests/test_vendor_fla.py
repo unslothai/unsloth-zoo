@@ -634,19 +634,23 @@ def test_blackwell_import_device_scans_visible_devices():
 
     from unsloth_zoo.temporary_patches.fla_vendor import _blackwell_import_device
 
-    def fake_torch(caps, current):
+    def fake_torch(caps, current, hip=None, version="2.9.1"):
         cuda = types.SimpleNamespace(
             is_available=lambda: True,
             device_count=lambda: len(caps),
             current_device=lambda: current,
             get_device_capability=lambda i: caps[i],
         )
-        return types.SimpleNamespace(cuda=cuda)
+        return types.SimpleNamespace(cuda=cuda, version=types.SimpleNamespace(hip=hip), __version__=version)
 
     assert _blackwell_import_device(fake_torch({0: (8, 9), 1: (10, 0)}, 0)) == 1
     assert _blackwell_import_device(fake_torch({0: (8, 9), 1: (12, 0)}, 0)) == 1
     assert _blackwell_import_device(fake_torch({0: (10, 0), 1: (8, 9)}, 0)) is None
     assert _blackwell_import_device(fake_torch({0: (8, 9), 1: (9, 0)}, 0)) is None
+    # An RX 7900 XTX beside a Ryzen's built-in graphics (gfx1036), and beside an RX 9070.
+    for other in ((10, 3), (12, 0)):
+        for build in (dict(hip="7.2.1"), dict(version="2.9.1+rocm7.2.0")):
+            assert _blackwell_import_device(fake_torch({0: (11, 0), 1: other}, 0, **build)) is None
 
 
 _TILELANG_NEUTRALIZED_SUBPROCESS = textwrap.dedent(
