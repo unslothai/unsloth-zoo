@@ -821,6 +821,83 @@ def test_fp32_head_chunks_stay_within_the_budget(monkeypatch, kind):
     assert sizes and max(sizes) <= budget, (sizes, budget)
 
 
+def _small_tiles(monkeypatch):
+    monkeypatch.setattr(fl, "_SINGLE_MIN_COLS", 128)
+    monkeypatch.setattr(fl, "_budget_bytes", lambda device = None: 24576)
+
+
+@pytest.mark.parametrize("rows", [None, 17])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_logprobs_cast_a_trained_float_head_one_tile_at_a_time(monkeypatch, rows, dtype):
+    h, w, b, t = _make("cpu", torch.float32, 70, 24, 523, train_head = True, with_bias = True)
+    _small_tiles(monkeypatch)
+    with torch.autocast("cpu", dtype = dtype):
+        lp = fused_linear_logprobs(h, w, t, bias = b, rows_per_chunk = rows)
+    seen = []
+    project = fl._logits_into
+
+    def check(x, wt, *args):
+        assert wt.dtype == dtype
+        seen.append((len(wt), wt.untyped_storage().nbytes()))
+        return project(x, wt, *args)
+
+    monkeypatch.setattr(fl, "_logits_into", check)
+    grads = torch.autograd.grad(lp.sum(), (h, w, b))
+    assert all(torch.isfinite(g).all() and g.abs().max() > 0 for g in grads)
+    assert seen and max(n for n, _ in seen) < len(w)
+    assert all(size == n * w.shape[1] * dtype.itemsize for n, size in seen)
+
+
+@pytest.mark.parametrize("rows", [None, 17])
+@pytest.mark.parametrize("n", [70, 600])
+@pytest.mark.parametrize("head,compute", [
+    (torch.float32, torch.float16), (torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16),
+    (torch.float32, torch.float32)])
+def test_logprobs_add_a_trained_head_gradient_into_grad(monkeypatch, rows, n, head, compute):
+    _small_tiles(monkeypatch)
+    monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
+
+    def run(inplace):
+        monkeypatch.setattr(fl, "_HEAD_INPLACE", inplace)
+        h, w, b, t = _make("cpu", head, n, 24, 523, train_head = True, with_bias = True)
+        w = torch.nn.Parameter(w.detach().clone())
+        before, kept = fl.CALLS["lp_head_inplace"], []
+        for step in range(3):
+            with torch.autocast("cpu", dtype = compute, enabled = compute != torch.float32):
+                lp = fused_linear_logprobs(h * (1 + step), w, t, bias = b, rows_per_chunk = rows)
+            lp.sum().backward()
+            kept.append(w.grad)
+        assert kept[0] is kept[1] is kept[2]
+        return h.grad, w.grad, b.grad, fl.CALLS["lp_head_inplace"] - before
+
+    off, on = run(False), run(True)
+    assert (off[3], on[3]) == (0, 2)
+    for x, y in zip(off[:3], on[:3]):
+        assert torch.isfinite(x).all() and x.abs().max() > 0
+        assert torch.equal(x, y)
+
+
+def test_logprobs_leave_grad_alone_when_a_gradient_must_be_returned(monkeypatch):
+    monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
+    h, w, _, t = _make("cpu", torch.float32, 40, 24, 523, train_head = True)
+    w = torch.nn.Parameter(w.detach().clone())
+    score = lambda: fused_linear_logprobs(h, w, t).sum()  # noqa: E731
+    score().backward()
+    first, before = w.grad.clone(), fl.CALLS["lp_head_inplace"]
+    got, = torch.autograd.grad(score(), (w,))
+    assert torch.equal(got, first) and torch.equal(w.grad, first)
+    score().backward(inputs = [h])
+    assert torch.equal(w.grad, first)
+    seen = []
+    hook = w.register_hook(lambda g: seen.append(g.shape))
+    score().backward()
+    hook.remove()
+    assert seen == [w.shape] and fl.CALLS["lp_head_inplace"] == before
+    score().backward()
+    assert fl.CALLS["lp_head_inplace"] == before + 1
+    torch.testing.assert_close(w.grad, 3 * first)
+
+
 def test_recompute_backward_tiles_follow_the_budget(monkeypatch):
     N, H, V = 37, 32, 136
     budget = 20 * 16 * H
