@@ -11209,9 +11209,10 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
 pass
 
 
-def _vllm_lora_payload(model, state_dict, peft_config, source):
+def _vllm_lora_payload(model, state_dict, peft_config, source, live_config = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    factors = _lora_pattern_rescales(peft_config, state_dict)
+    # Older PEFT sorts the pattern keys in adapter_config.json, and the first matching pattern wins.
+    factors = _lora_pattern_rescales(live_config or peft_config, state_dict)
     # By identity: the expert rename and padding below change key names, not tensors.
     factors = {
         id(v): factors[m] for k, v in state_dict.items()
@@ -11243,7 +11244,9 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)
 
-        state_dict, peft_config = _vllm_lora_payload(model, state_dict, peft_config, "the training model")
+        state_dict, peft_config = _vllm_lora_payload(
+            model, state_dict, peft_config, "the training model", model.peft_config[_lora_adapter_name(model)],
+        )
         lora_request = LoRARequest(str(lora_request_id), lora_request_id, lora_tensors = state_dict, lora_config = peft_config)
     else:
         _check_lora_rank_fits(model, save_directory)

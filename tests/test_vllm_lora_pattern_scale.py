@@ -70,6 +70,7 @@ CONFIGS = {
     "alpha_pattern": dict(r = 16, lora_alpha = 32, alpha_pattern = {"q_proj": 16}),
     "rank_pattern": dict(r = 16, lora_alpha = 16, rank_pattern = {"down_proj": 8}),
 }
+OVERLAP = dict(r = 16, lora_alpha = 32, alpha_pattern = {"self_attn.q_proj": 8, "q_proj": 16})
 
 
 @pytest.mark.parametrize("load_tensors", [True, False], ids = ["tensors", "path"])
@@ -84,6 +85,16 @@ def test_old_vllm_serves_each_module_at_its_peft_scale(monkeypatch, tmp_path, co
     trained = _trained_deltas(model)
     for name, served in _served_deltas(request).items():
         torch.testing.assert_close(served, trained[name], msg = lambda m: f"{name}: {m}")
+
+
+def test_overlapping_patterns_keep_their_live_order(monkeypatch, tmp_path):
+    _install_vllm(monkeypatch, per_module_scaling = False)
+    model = _peft_model(**OVERLAP)
+    reordered = dict(reversed(OVERLAP["alpha_pattern"].items()))
+    monkeypatch.setattr(vu, "_live_lora_config", lambda m, d: {**OVERLAP, "alpha_pattern": reordered})
+    with torch.inference_mode():
+        request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    torch.testing.assert_close(_served_deltas(request)["q_proj"], _trained_deltas(model)["q_proj"])
 
 
 def test_rescale_leaves_training_tensors_alone(monkeypatch, tmp_path):
