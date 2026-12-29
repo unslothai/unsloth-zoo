@@ -26,7 +26,7 @@ from time import monotonic, sleep
 try:
     import fcntl
 except ModuleNotFoundError:
-    fcntl = None  # Windows has no fcntl; only the Darwin disk offload uses it
+    fcntl = None
 
 import mlx.core as mx
 import mlx.nn as nn

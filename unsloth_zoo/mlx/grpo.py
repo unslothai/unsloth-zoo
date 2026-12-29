@@ -698,7 +698,7 @@ def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None
     renders = callable(getattr(processor, "apply_chat_template", None))
     plain = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
     parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in plain]
-    render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(
+    render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(  # noqa: E731
         turns, tokenize=False, **{**(chat_template_kwargs or {}), "add_generation_prompt": opened})
 
     def last_token(text):
@@ -740,7 +740,7 @@ _REWARD_LOOP, _REWARD_LOOP_LOCK = None, threading.Lock()
 
 
 def _run_reward_coroutines(coroutines):
-    """Await on a daemon loop thread: the caller may already be inside a running loop (a notebook)."""
+    """Await coroutines together on a daemon event loop, since the caller may be inside one (a notebook)."""
     global _REWARD_LOOP
     with _REWARD_LOOP_LOCK:
         if _REWARD_LOOP is None:
@@ -1466,7 +1466,7 @@ class GRPOSampling:
     suppressed: tuple = ()
 
     def __post_init__(self):
-        if self.top_k == -1:  # vLLM's "off"; CUDA Unsloth accepts it too
+        if self.top_k == -1:
             object.__setattr__(self, "top_k", None)
         valid = {
             "max_tokens": self.max_tokens >= 1,
@@ -3353,7 +3353,7 @@ class _RewardModel:
     def __init__(self, model, tokenizer, trust_remote_code=False, place=False, model_init_kwargs=None):
         model.eval()
         device = _torch_accelerator() if place else None
-        if device is not None and getattr(model, "hf_device_map", None) is None:  # skip models Accelerate already placed
+        if device is not None and getattr(model, "hf_device_map", None) is None:
             model.to(device)
         if tokenizer is None:
             from transformers import AutoTokenizer
