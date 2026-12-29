@@ -20,9 +20,6 @@ try:
 except Exception:
     _METAL = False
 
-if not _METAL:
-    print("NOTICE: Metal unavailable; all MLX e2e training tests will be skipped.")
-
 metal_only = pytest.mark.skipif(not _METAL, reason="requires Apple Silicon Metal")
 
 if _METAL:
@@ -1910,6 +1907,58 @@ def test_cce_reads_the_logit_softcap_from_the_text_config(monkeypatch, vlm, own_
     calls.clear()
     assert run().item() == pytest.approx(dense, rel=1e-4)
     assert "model" not in calls
+
+
+def _tiny_language_model(family):
+    if family == "inkling":
+        config = dict(
+            num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=32, swa_num_attention_heads=2,
+            swa_num_key_value_heads=1, swa_head_dim=32, dense_mlp_idx=1, dense_intermediate_size=64, intermediate_size=32,
+            n_routed_experts=4, num_experts_per_tok=2, unpadded_vocab_size=500, logits_mup_width_multiplier=16.0,
+        )
+    else:
+        config = dict(
+            num_hidden_layers=2, compress_ratios=[128, -2], intermediate_size=64, num_attention_heads=2, head_dim=64,
+            q_lora_rank=16, kv_lora_rank=16, qk_rope_head_dim=32, o_groups=2, o_lora_rank=16, index_n_heads=2,
+            hybrid_mla_num_attention_heads=2, hybrid_mla_q_lora_rank=16, hybrid_mla_kv_lora_rank=16,
+            hybrid_mla_qk_nope_head_dim=16, hybrid_mla_qk_rope_head_dim=16, hybrid_mla_v_head_dim=16, index_head_dim=16,
+            moe_intermediate_size=32, moe_latent_size=32, n_routed_experts=4, num_experts_per_tok=2,
+        )
+    module = pytest.importorskip(f"mlx_vlm.models.{family}.language")
+    model = module.LanguageModel(module.ModelConfig(hidden_size=64, vocab_size=512, **config))
+    if family != "inkling":
+        model.multimax.multimax_ranges = mx.array([15.625, 15.9375, 8.75, 0.3671875])
+        model.multimax.multimax_ts = mx.array([-0.1337890625, 0.279296875, -0.09765625, -0.0301513671875])
+    return model
+
+
+@pytest.mark.parametrize("family", ["inkling", "ernie5_5_moe"])
+def test_the_fast_losses_apply_what_the_model_does_after_its_head(family):
+    nn = pytest.importorskip("mlx.nn")
+    from unsloth_zoo.mlx import distill, preference, utils as mlx_utils
+
+    mx.random.seed(0)
+    model = _tiny_language_model(family)
+    ids = mx.random.randint(0, 500, (1, 33))
+    model.lm_head.weight *= 3 / mx.sqrt(mx.var(model(ids).logits))  # logits spread as a trained model's
+    logits = model(ids[:, :-1]).logits.astype(mx.float32)
+    dense = nn.losses.cross_entropy(logits, ids[:, 1:], reduction="none")
+    text_loss = mlx_utils.make_cce_loss_fn(model)
+    loss = text_loss(model, ids, mx.array([[0, 33]], dtype=mx.int32))[0]
+    assert loss.item() == pytest.approx(dense.mean().item(), rel=1e-4)
+    assert (text_loss._unsloth_cce_backend == "baseline-fallback") is (family != "inkling")
+    model.get_input_embeddings = lambda input_ids, *args, **kwargs: model.model.embed(input_ids)
+    vlm_loss = mlx_utils.make_vlm_cce_loss_fn(model)
+    score, spec = preference._make_preference_cce_scorer(model), distill._gkd_head_spec(model)
+    if family != "inkling":
+        assert vlm_loss._unsloth_cce_backend == "baseline-fallback" and score is None and spec is None
+        return
+    loss = vlm_loss(model, {"input_ids": ids, "attention_mask": mx.ones_like(ids)})[0]
+    assert vlm_loss._unsloth_cce_backend != "baseline-fallback" and loss.item() == pytest.approx(dense.mean().item(), rel=1e-4)
+    scored = score(model, ids, mx.ones(dense.shape, dtype=mx.bool_), differentiated=False)[0]
+    assert mx.allclose(scored, dense, rtol=1e-4, atol=1e-4).item()
+    rows, head = distill._head_inputs(model, spec, ids[:, :-1])
+    assert mx.allclose(distill._project(rows, head, spec)[0], logits, rtol=1e-4, atol=1e-4).item()
 
 
 @metal_only

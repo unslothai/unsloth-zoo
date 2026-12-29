@@ -2227,6 +2227,7 @@ _HEAD_TRANSFORM_KNOBS = {
     "logit_scale": ("args", "config"),          # Cohere: out * logit_scale
     "output_multiplier": ("attr", "args", "config"),  # Muse Glimmer: pre-softcap multiply
     "logits_scaling": ("attr", "args", "config"),  # Granite: out / logits_scaling
+    "logits_mup_width_multiplier": ("args", "config"),  # Inkling: divides the head's input
     "lm_head_multiplier": ("args", "config"),   # Falcon-H1 tied composite
     "dim_model_base": ("args", "config"),       # MiniCPM untied ratio divide
     "mup_width_multiplier": ("attr", "args", "config"),  # Phi3Small masked tail
@@ -2312,6 +2313,8 @@ def _aux_knob(tm, name):
 def _detect_head_transform(model, head_status):
     """Returns (scale, problem): a problem means fall back to eager, scale None is a no-op."""
     tm = _get_output_transform_owner(model)
+    if getattr(tm, "multimax", None) is not None:
+        return None, "MultiMax (ERNIE 5.5) reshapes logits after the output head, which fused CCE cannot reproduce"
     present = {}
     for name, sites in _HEAD_TRANSFORM_KNOBS.items():
         value, conflict = _knob_value(tm, name, sites)
@@ -2344,7 +2347,7 @@ def _detect_head_transform(model, head_status):
                           "supported range)")
         return scale, None
     # The remaining knobs are ratios num/den mirrored from their forwards.
-    if knob == "logits_scaling":
+    if knob in ("logits_scaling", "logits_mup_width_multiplier"):
         num, problem = 1.0, None
         den, p2 = _validated_knob(raw, knob)
     elif knob == "lm_head_multiplier":
@@ -5503,6 +5506,7 @@ def _mark_vlm_image_parts(messages, image_token):
 def _render_vlm_messages(
     processor,
     messages,
+    /,
     *,
     add_generation_prompt=False,
     **template_options,
@@ -5587,13 +5591,35 @@ def _mlx_row_tools(row):
     # As in TRL's SFTTrainer; empty tools are dropped because Llama renders tool boilerplate for [].
     tools = row.get("tools") if isinstance(row, Mapping) else None
     if isinstance(tools, str):
-        tools = json.loads(tools)
+        tools = json.loads(tools) if tools.strip() else None
     return tools or None
+
+
+def _vlm_row_template_options(row, messages):
+    if not isinstance(row, Mapping) or not isinstance(messages, list):
+        return {}
+    tools = _mlx_row_tools(row)
+    options = {} if tools is None else {"tools": tools}
+    # Arrow fills absent struct fields with None, not a template override.
+    if kwargs := row.get("chat_template_kwargs"):
+        options.update((key, value) for key, value in kwargs.items() if value is not None)
+    for key in ("tokenize", "add_generation_prompt", "continue_final_message"):
+        options.pop(key, None)
+    return options
+
+
+def _vlm_prompt_completion(row):
+    prompt = _normalize_vlm_messages(row.get("prompt", ""))
+    completion = _normalize_vlm_messages(row.get("completion", ""))
+    if isinstance(completion, list) and isinstance(prompt, str):
+        prompt = [{"role": "user", "content": prompt}]
+    return prompt, completion
 
 
 def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
-        return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
+        messages = _normalize_mlx_messages(messages, is_vlm=True)
+        return _render_vlm_messages(target, messages, **_vlm_row_template_options(row, messages))
 
     tokenizer = _get_processor_tokenizer(target)
     normalize_mlx_chat_template(tokenizer, is_vlm=False, strict=True)
@@ -5653,6 +5679,17 @@ def render_mlx_chat_example(
         return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if is_vlm and all(
+            (allow_raw_text and isinstance(half, str)) or _looks_like_mlx_chat_value(half)
+            for half in (item["prompt"], item["completion"])
+        ):
+            prompt, completion = _vlm_prompt_completion(item)
+            if isinstance(prompt, str):
+                return prompt + completion
+            options = _vlm_row_template_options(item, prompt)
+            if isinstance(completion, str):
+                return _render_vlm_messages(target, prompt, add_generation_prompt=True, **options) + completion
+            return _render_vlm_messages(target, prompt + completion, **options)
         if (
             not is_vlm
             and _looks_like_mlx_chat_value(item["prompt"])
@@ -9785,15 +9822,10 @@ def _collate_vlm_prompt_completion_batch(
     all_video_kwargs = []
 
     for item in items:
-        prompt_raw = item.get("prompt", "")
-        completion_raw = item.get("completion", "")
-        prompt = _normalize_vlm_messages(prompt_raw)
-        completion = _normalize_vlm_messages(completion_raw)
-        # If the completion is chat-style, wrap a raw prompt as a user message so both render through one template.
-        if isinstance(completion, list) and isinstance(prompt, str):
-            prompt = [{"role": "user", "content": prompt}]
+        prompt, completion = _vlm_prompt_completion(item)
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
+        template_options = _vlm_row_template_options(item, prompt_messages)
         # Scan the completion too, so a misplaced clip cannot pass the gate.
         if any(_vlm_audio_part_state(completion_messages or [])):
             raise ValueError(
@@ -9822,12 +9854,13 @@ def _collate_vlm_prompt_completion_batch(
                 processor,
                 prompt_messages,
                 add_generation_prompt=True,
+                **template_options,
             )
         else:
             prompt_text = str(prompt)
 
         if completion_messages is not None:
-            render = partial(_render_vlm_messages, processor)
+            render = partial(_render_vlm_messages, processor, **template_options)
             full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
             prompt_text, completion_text = full_text[:end], full_text[end:]
             images, videos, video_kwargs = _extract_vlm_pc_media(
@@ -10081,7 +10114,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         else:
             messages = _normalize_vlm_messages(raw)
-            text = _render_vlm_messages(processor, messages)
+            text = _render_vlm_messages(processor, messages, **_vlm_row_template_options(item, messages))
         if not text:
             raise ValueError(
                 "Unsloth MLX VLM: no text could be rendered for this dataset row. "
@@ -10097,7 +10130,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             if split is not messages and raw is item:
                 text = render_mlx_chat_example(processor, split, is_vlm=True)
             elif split is not messages:
-                text = _render_vlm_messages(processor, split)
+                text = _render_vlm_messages(processor, split, **_vlm_row_template_options(item, split))
         all_texts.append(text)
         all_images.append(images)
         all_videos.append(videos)

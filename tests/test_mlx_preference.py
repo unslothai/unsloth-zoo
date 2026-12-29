@@ -4592,6 +4592,20 @@ def test_grpo_old_log_probs_not_yet_known_are_the_steps_own():
     assert np.array_equal(stats, loss_fn(model, *batch)[2]) and np.allclose(logps, completion_logps(model, batch[0], 0.7), atol=1e-6)  # noqa: E501
 
 
+@pytest.mark.parametrize(("rewards", "lengths", "exclude", "expected", "excluded"), [
+    ([0, 1, 1, 0, 0, 2], [3, 5, 0, 0, 2, 4], False, [1 / 16, 1 / 16, 0, 0, 1 / 12, 1 / 12], 0.0),
+    ([0, 1, 1, 0, 0, 2], [0, 0, 3, 0, 2, 4], False, [0, 0, 1 / 6, 1 / 6, 1 / 12, 1 / 12], 0.0),
+    ([1, 1, 1, 0, 0, 2], [3, 5, 0, 0, 2, 4], True, [0, 0, 0, 0, 1 / 6, 1 / 6], 1 / 3),
+    ([0, 1, 1, 0, 0, 2], [0] * 6, False, [0] * 6, 0.0),
+])
+def test_grpo_prompt_mean_counts_only_prompts_with_loss_tokens(rewards, lengths, exclude, expected, excluded):
+    import numpy as np
+    from unsloth_zoo.mlx.grpo import scalerl_sample_weights
+
+    weights, share = scalerl_sample_weights(np.array(rewards, np.float32), 2, np.array(lengths), exclude, True)
+    assert np.allclose(weights, expected, rtol=1e-6) and share == pytest.approx(excluded)
+
+
 def test_grpo_scalerl_weights_follow_unsloth_cuda(monkeypatch):
     import numpy as np
     from unsloth_zoo.mlx.grpo import GRPOObjective
