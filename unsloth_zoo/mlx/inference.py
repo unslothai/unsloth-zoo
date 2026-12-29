@@ -16633,8 +16633,12 @@ def _vector_rows_limit():
     return 8 if tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 33) and _gpu_generation() < 15 else 32
 
 
-def _causal_chunk_rows(gqa):
-    return max(1, min(8, _vector_rows_limit() // gqa))
+def _causal_chunk_rows(gqa, keys = None):
+    limit = _vector_rows_limit()
+    # MLX can split unmasked multi-token calls starting at 16 stacked rows.
+    if keys is not None and limit > 15 and attention._early_split_sdpa(*keys.shape[:3]):
+        limit = 15
+    return max(1, min(8, limit // gqa))
 
 
 @functools.lru_cache(maxsize = 64)
@@ -16697,7 +16701,7 @@ def _native_causal_attention(queries, keys, values, scale, cache, mask, per_row)
     length, gqa, dim = queries.shape[2], queries.shape[1] // keys.shape[1], queries.shape[-1]
     prefix, forced = keys.shape[2] - length, attention.mlx_setting("MLX_SDPA_BLOCKS", 0)
     # Each chunk's keys end at its last row, where MLX's lower-right causal mask aligns.
-    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa), forced)
+    chunks = _causal_chunks(gqa, dim, prefix, length, _causal_chunk_rows(gqa, keys), forced)
     chunked = lambda: mx.concatenate([mx.fast.scaled_dot_product_attention(
         queries[:, :, start : start + rows], keys[:, :, : prefix + start + rows], values[:, :, : prefix + start + rows],
         scale = scale, mask = "causal") for start, rows in chunks], axis = 2)
@@ -27861,6 +27865,15 @@ _BANDED_HOOK_NAMES = ("__call__", "_prepare_heads", "_attention")
 _L2_CLIP_OPS = (mx.sqrt, mx.sum, mx.square, mx.minimum)
 
 
+def _kernel_export_signature(arguments):
+    _, source, _, *abi = arguments
+    # MLX added a trailing list of struct payloads. Neither kernel takes any.
+    if abi[-1:] == [[]]:
+        abi.pop()
+    source = re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source)
+    return hashlib.sha256(source.encode()).hexdigest(), abi
+
+
 @functools.lru_cache(maxsize = 2)
 def _known_banded_kernel(kernel):
     # Inspect the bound native kernel's source and ABI. This trace never executes a GPU probe.
@@ -27880,9 +27893,7 @@ def _known_banded_kernel(kernel):
         kernel_node, = primitives
         if kernel_node["name"] != "CustomKernel":
             return False
-        _, source, _, *abi = kernel_node["arguments"]
-        # mlx 0.33.0 spells template parameters into MLX's generated kernel name.
-        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
+        source_hash, abi = _kernel_export_signature(kernel_node["arguments"])
     except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
         return False
     return (source_hash == "b2ebf395af40bd33230bbbc263d96a8035c44b4ba47ecf5154978a61a620b580"
@@ -28086,8 +28097,7 @@ def _known_head_kernel_export(kernel):
             mx.zeros((2, 128), mx.bfloat16), mx.zeros((2, 16), mx.bfloat16),
         )
         kernel_node, = [node for node in primitives if node["name"] == "CustomKernel"]
-        _, source, _, *abi = kernel_node["arguments"]
-        source_hash = hashlib.sha256(re.sub(r"\bcustom_kernel_\w+", "custom_kernel", source).encode()).hexdigest()
+        source_hash, abi = _kernel_export_signature(kernel_node["arguments"])
     except (TypeError, ValueError, RuntimeError, AttributeError, KeyError):
         return False
     return (source_hash == "c20c508ec3799ab506bd0fd4929d590c63f74a9cbefc98c3ae472b69ba1b7554"

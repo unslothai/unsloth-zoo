@@ -62,7 +62,7 @@ def dequantizing_is_smaller(queries, q_keys, q_values, group_size):
 # Shapes mlx fuses (has_fused_kernel and use_fallback, mlx 0.32.5); elsewhere a copy would add cost.
 _FUSED_FULL_HEAD_DIMS = frozenset((64, 72, 80, 96, 128))
 _FUSED_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 256))
-# mlx's sdpa_split serves 33 to 128 stacked query rows at these head dims (the vector kernels hold 32).
+# Split SDPA can serve up to 128 stacked query rows at these head dims.
 _SPLIT_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 192, 256))
 _SPLIT_MIN_QUERIES = 1024
 # On NAX, half-precision head_dim 256 also fuses from this many queries once batch x heads fills the machine.
@@ -114,20 +114,44 @@ def _full_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
             or (head_dim, value_dim) == (96, 64))
 
 
+def _mlx_034_or_later():
+    return tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 34)
+
+
+def _early_split_sdpa(batch, kv_heads, keys):
+    return (_mlx_034_or_later() and keys >= 128
+            and batch * kv_heads * keys >= 1024 and (kv_heads > 1 or _stock_runs_nax()))
+
+
 def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask, sinks=None):
     L, S, HKV = queries.shape[-2], q_keys[0].shape[-2], q_keys[0].shape[-3]
     gqa = queries.shape[-3] // HKV
     if L > S:
         return False
-    if L * gqa > 32:
+    split = L * gqa > 32
+    if not split and head_dim == value_dim == 192 and _mlx_034_or_later():
+        from . import nax
+
+        split = (L * gqa > 8 and (nax._gpu_generation() or 15) < 15
+                 or L > 1 and L * gqa >= 16 and _early_split_sdpa(queries.shape[0], HKV, S))
+    if split:
         return (sinks is None and L * gqa <= 128 and head_dim == value_dim and head_dim in _SPLIT_VECTOR_HEAD_DIMS
                 and S >= 128 and not isinstance(mask, mx.array)
                 and (HKV > 1 or _stock_runs_nax() and (_tf32_enabled() or dtype != mx.float32)))
     if head_dim == value_dim == 512:
-        # 0 also lifts the other defaults.
-        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", 1024)
-        return S >= min_keys and (min_keys == 0
-                                  or (L == 1 and gqa == 8 and not isinstance(mask, mx.array)))
+        modern = _mlx_034_or_later()
+        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", -1 if modern else 1024)
+        if min_keys == 0:
+            return True
+        half = dtype in (mx.bfloat16, mx.float16)
+        if modern and min_keys < 0:
+            min_keys = 512 if half else 1024
+        if L != 1 or S < min_keys:
+            return False
+        masked = isinstance(mask, mx.array)
+        if not modern or not half:
+            return gqa == 8 and not masked
+        return 4 <= gqa <= 8 or 9 <= gqa <= 20 and (queries.shape[0] * HKV > 1 or masked and S < 1536)
     return ((head_dim == value_dim and head_dim in _FUSED_VECTOR_HEAD_DIMS)
             or (head_dim, value_dim) in ((192, 128), (96, 64)))
 
