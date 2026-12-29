@@ -4370,9 +4370,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     if quantization_config != {} or bnb_config is not None:
         if quantization_config != {}:
             if quant_method == 'bitsandbytes':
-                kwargs["compress_statistics"] = quantization_config["bnb_4bit_use_double_quant"]
-                kwargs["quant_type"] = quantization_config["bnb_4bit_quant_type"]
-                kwargs["quant_storage"] = _get_dtype(quantization_config["bnb_4bit_quant_storage"])
+                # Older merged_4bit saves have no storage field: use BitsAndBytesConfig's defaults.
+                kwargs["compress_statistics"] = quantization_config.get("bnb_4bit_use_double_quant", False)
+                kwargs["quant_type"] = quantization_config.get("bnb_4bit_quant_type", "fp4")
+                kwargs["quant_storage"] = _get_dtype(quantization_config.get("bnb_4bit_quant_storage") or "uint8")
             elif quant_method == 'fp8':
                 kwargs['activation_scheme'] = quantization_config.get('activation_scheme', 'dynamic')
                 kwargs['block_size'] = quantization_config.get('weight_block_size')

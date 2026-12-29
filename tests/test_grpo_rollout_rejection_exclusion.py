@@ -296,9 +296,7 @@ def test_reported_kl_leaves_out_rejected_tokens(options, thresholds, bypass):
     m = mask.double()
     d = torch.where(m > 0, ref - new.detach(), torch.zeros_like(ref)).clamp(-20, 20)
     k3 = (d.exp() - d - 1).clamp(-10, 10) * keep
-    n = m.sum(-1)
-    rows = n > 0
-    want = (k3.sum(-1)[rows] / n[rows]).mean()
+    want = k3.sum() / m.sum().clamp(min = 1)
     torch.testing.assert_close(out[2].double(), want, rtol = 1e-6, atol = 1e-9)
 
 
