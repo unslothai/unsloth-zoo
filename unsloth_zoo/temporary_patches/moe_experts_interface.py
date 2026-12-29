@@ -3,6 +3,7 @@
 
 """Routes transformers experts through Unsloth's MoE forward and tells the 4-bit quantizer what it may pack."""
 import os
+import re
 import contextlib
 import sys
 import functools
@@ -339,12 +340,42 @@ def _grouped_mm_weight(module):
     return weight.transpose(-2, -1)
 
 
-def _triton_serves_grouped_mm(module, hidden_states) -> bool:
+def _triton_serves_grouped_mm(module, hidden_states, top_k_index) -> bool:
     moe_utils = _moe_utils_module()
     if getattr(moe_utils, "_GROUPED_MM_TRITON_OP", None) is None:
         return False
     weight = _grouped_mm_weight(module)
-    return weight is not None and moe_utils._triton_grouped_mm_wanted(hidden_states, weight)
+    if weight is None:
+        return False
+    # grouped_mm multiplies one row per token and routed expert, and the kernel's limits count those rows.
+    rows = hidden_states[:1].expand(hidden_states.shape[0] * top_k_index.shape[-1], -1)
+    return moe_utils._triton_grouped_mm_wanted(rows, weight)
+
+
+_SLOW_GROUPED_MM_DTYPE = {}
+
+
+@getattr(torch.compiler, "assume_constant_result", lambda fn: fn)
+def _grouped_mm_measured_slow(index, dtype) -> bool:
+    """Only where the other routes were timed: T4 in float16, Strix Halo (gfx1151) in bfloat16."""
+    if index not in _SLOW_GROUPED_MM_DTYPE:
+        slow = None
+        try:
+            if torch.version.cuda is not None:
+                if re.search(r"\bT4G?\b", torch.cuda.get_device_name(index)):
+                    slow = torch.float16
+            elif str(getattr(torch.cuda.get_device_properties(index), "gcnArchName", "")).split(":")[0] == "gfx1151":
+                slow = torch.bfloat16
+        except Exception:
+            pass
+        _SLOW_GROUPED_MM_DTYPE[index] = slow
+    return _SLOW_GROUPED_MM_DTYPE[index] == dtype
+
+
+def _on_a_card_with_slow_grouped_mm(module) -> bool:
+    weight = module._parameters.get("down_proj")
+    return weight is not None and weight.device.type == "cuda" and _grouped_mm_measured_slow(
+        weight.device.index, weight.dtype)
 
 
 def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
@@ -352,16 +383,19 @@ def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
         return False
     if _DECODING_DEPTH:
         return True
-    if _TRANSFORMERS_CHOOSER is None or _TRANSFORMERS_CHOOSER(module, hidden_states, top_k_index) != "batched_mm":
+    if _TRANSFORMERS_CHOOSER is None or not _on_a_card_with_slow_grouped_mm(module):
+        return False
+    if _TRANSFORMERS_CHOOSER(module, hidden_states, top_k_index) != "batched_mm":
         return False
     # The choice charges grouped_mm one host sync per expert, which our Triton kernel does not have.
-    return not _triton_serves_grouped_mm(module, hidden_states)
+    return not _triton_serves_grouped_mm(module, hidden_states, top_k_index)
 
 
-def _transformers_loop_wastes_backward(module, hidden_states) -> bool:
+def _transformers_loop_wastes_backward(module, hidden_states, top_k_index) -> bool:
     """Cards without grouped_mm (T4): the backward of transformers' per-expert loop fills a gradient for the whole
     stack even when it is frozen. Ours skips it."""
-    if _TRANSFORMERS_CAN_USE_GROUPED_MM is None or not torch.is_grad_enabled() or hidden_states.device.type != "cuda":
+    if _TRANSFORMERS_CAN_USE_GROUPED_MM is None or not torch.is_grad_enabled() \
+            or not _on_a_card_with_slow_grouped_mm(module):
         return False
     params = module._parameters
     if any(params.get(name) is not None and params[name].requires_grad for name in _EXPERT_STACK_NAMES):
@@ -369,7 +403,7 @@ def _transformers_loop_wastes_backward(module, hidden_states) -> bool:
     if not _dense_standard_experts(module):
         return False
     return not _TRANSFORMERS_CAN_USE_GROUPED_MM(hidden_states, _grouped_mm_weight(module), None) \
-        and not _triton_serves_grouped_mm(module, hidden_states)
+        and not _triton_serves_grouped_mm(module, hidden_states, top_k_index)
 
 
 def unsloth_experts_forward(
@@ -383,7 +417,7 @@ def unsloth_experts_forward(
         and _dense_experts_without_expert_lora(self)
         and (_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK or _grouped_mm_supported())
     ):
-        if _transformers_loop_wastes_backward(self, hidden_states):
+        if _transformers_loop_wastes_backward(self, hidden_states, top_k_index):
             return _forward_dense_with_expert_lora(self, hidden_states, top_k_index, top_k_weights)
         # transformers' kernels route as given: the checkpoint replay must use the experts the forward picked.
         top_k_index, top_k_weights = _checkpoint_routing(self, top_k_index, top_k_weights)

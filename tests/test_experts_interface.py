@@ -479,6 +479,8 @@ def test_dense_stacks_follow_transformers_choice_per_call(monkeypatch):
     monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda self, h, i, w: calls.append("batched_mm") or h)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", lambda m, h, i: "batched_mm" if h.shape[0] <= 2 else "grouped_mm")
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: slow[0])
+    slow = [True]
     m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
     i, w = torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)
     with torch.no_grad():
@@ -486,6 +488,27 @@ def test_dense_stacks_follow_transformers_choice_per_call(monkeypatch):
         unsloth_experts_forward(m, torch.zeros(3, 4), i, w)
     unsloth_experts_forward(m, torch.zeros(2, 4), i, w)
     assert calls == ["batched_mm", "grouped_mm", "grouped_mm"]
+    slow[0] = False
+    with torch.no_grad():
+        unsloth_experts_forward(m, torch.zeros(2, 4), i, w)
+    assert calls[3:] == ["grouped_mm"]
+
+
+@pytest.mark.parametrize("name, arch, slow", [
+    ("Tesla T4", None, torch.float16), ("Tesla V100-SXM2-16GB", None, None), ("NVIDIA GeForce GTX 1080 Ti", None, None),
+    ("NVIDIA GeForce GTX 1660", None, None), ("NVIDIA T400 4GB", None, None), ("NVIDIA GeForce RTX 2080 Ti", None, None),
+    ("NVIDIA A100-SXM4-40GB", None, None), ("NVIDIA L4", None, None), ("NVIDIA B200", None, None),
+    ("AMD Radeon Graphics", "gfx1151", torch.bfloat16), ("AMD Radeon RX 9070 XT", "gfx1201", None),
+    ("AMD Radeon RX 7900 XTX", "gfx1100", None), ("AMD Instinct MI300X", "gfx942:sramecc+:xnack-", None),
+])
+def test_only_the_measured_cards_leave_grouped_mm(monkeypatch, name, arch, slow):
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    monkeypatch.setattr(MEI, "_SLOW_GROUPED_MM_DTYPE", {})
+    monkeypatch.setattr(torch.version, "cuda", None if arch else "13.0")
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: name)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(gcnArchName = arch))
+    for dtype in (torch.float16, torch.bfloat16, torch.float32):
+        assert MEI._grouped_mm_measured_slow(0, dtype) == (dtype == slow)
 
 
 @pytest.mark.parametrize("transposed", [False, True])
@@ -496,33 +519,37 @@ def test_stacks_our_triton_kernel_serves_stay_on_grouped_mm(monkeypatch, transpo
     monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda self, h, i, w: calls.append("batched_mm") or h)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", lambda m, h, i: "batched_mm")
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: True)
     served = [True]
     monkeypatch.setattr(MEI, "_moe_utils_module", lambda: types.SimpleNamespace(
         _GROUPED_MM_TRITON_OP = object(),
-        _triton_grouped_mm_wanted = lambda h, w: asked.append(tuple(w.shape)) or served[0],
+        _triton_grouped_mm_wanted = lambda h, w: asked.append((tuple(h.shape), tuple(w.shape))) or served[0],
     ))
     m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
     m.is_transposed = transposed
     if transposed:
         m.gate_up_proj = nn.Parameter(torch.zeros(2, 4, 8))
-    h, i, w = torch.zeros(2, 4), torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)
+    h, i, w = torch.zeros(2, 4), torch.zeros(2, 3, dtype = torch.long), torch.ones(2, 3)
     with torch.no_grad():
         unsloth_experts_forward(m, h, i, w)
         served[0] = False
         unsloth_experts_forward(m, h, i, w)
     assert calls == ["grouped_mm", "batched_mm"]
-    # (experts, input, output), the orientation grouped_mm multiplies.
-    assert asked == [(2, 4, 8)] * 2
+    # What grouped_mm multiplies: a row per token and routed expert, by (experts, input, output).
+    assert asked == [((6, 4), (2, 4, 8))] * 2
 
 
-def _route_on_a_fake_card(monkeypatch, can_use_grouped_mm = False, triton = False, trainable = False, grad = True):
+def _route_on_a_fake_card(
+    monkeypatch, slow = True, can_use_grouped_mm = False, triton = False, trainable = False, grad = True,
+):
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
     calls = []
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM", lambda self, h, i, w: calls.append("transformers"))
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", None)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CAN_USE_GROUPED_MM", lambda h, w, offs: can_use_grouped_mm)
-    monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h: triton)
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: slow)
+    monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h, i: triton)
     monkeypatch.setattr(MEI, "_forward_dense_with_expert_lora", lambda self, h, i, w: calls.append("unsloth"))
     m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
     m.act_fn = nn.SiLU()
@@ -535,6 +562,7 @@ def _route_on_a_fake_card(monkeypatch, can_use_grouped_mm = False, triton = Fals
 
 def test_frozen_experts_train_on_our_backend_where_transformers_would_loop(monkeypatch):
     assert _route_on_a_fake_card(monkeypatch) == ["unsloth"]
+    assert _route_on_a_fake_card(monkeypatch, slow = False) == ["transformers"]
     assert _route_on_a_fake_card(monkeypatch, can_use_grouped_mm = True) == ["transformers"]
     assert _route_on_a_fake_card(monkeypatch, triton = True) == ["transformers"]
     assert _route_on_a_fake_card(monkeypatch, trainable = True) == ["transformers"]
@@ -557,6 +585,95 @@ def test_our_backend_gives_transformers_outputs_and_gradients_on_frozen_experts(
         results.append((out.detach(), h.grad, w.grad))
     for ours, theirs in zip(results[1], results[0]):
         torch.testing.assert_close(ours, theirs, rtol = 1e-4, atol = 1e-6)
+
+
+def _pretend_transformers_loops(monkeypatch, MEI):
+    if MEI._TRANSFORMERS_CAN_USE_GROUPED_MM is None:
+        pytest.skip("transformers before 5.3 never loops: these cards already run our backend")
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: True)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CAN_USE_GROUPED_MM", lambda h, w, offs: False)
+
+
+@pytest.mark.parametrize("family", ["glm4_moe_lite", "glm4_moe", "deepseek_v3", "deepseek_v2", "olmoe", "granitemoe"])
+def test_no_experts_class_of_this_transformers_trains_on_its_loop(monkeypatch, family):
+    """By module, not by class name: transformers 5.13 renamed three of these classes and lost our forward."""
+    import importlib
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    from transformers import AutoConfig
+    patch_experts_interface()
+    _pretend_transformers_loops(monkeypatch, MEI)
+    modeling = importlib.import_module(f"transformers.models.{family}.modeling_{family}")
+    classes = [c for c in vars(modeling).values()
+               if isinstance(c, type) and c.__module__ == modeling.__name__ and hasattr(c, "_apply_gate")]
+    if not classes and family == "granitemoe":
+        pytest.skip("granitemoe joined the experts interface in transformers 5.13")
+    assert classes, f"{family} no longer uses the experts interface: check which forward its experts run"
+    config = AutoConfig.for_model(
+        family, hidden_size = 16, intermediate_size = 8, moe_intermediate_size = 8, n_routed_experts = 4,
+        num_local_experts = 4, num_experts = 4, num_experts_per_tok = 2, num_attention_heads = 4,
+    )
+    config._experts_implementation = UNSLOTH_EXPERTS_IMPLEMENTATION
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM", lambda *a: pytest.fail(f"{family} trains on the slow loop"))
+    for cls in classes:
+        experts = cls(config).requires_grad_(False)
+        for p in experts.parameters():
+            nn.init.normal_(p, std = 0.1)
+        h = torch.randn(6, 16, requires_grad = True)
+        experts(h, torch.arange(12).view(6, 2) % 4, torch.ones(6, 2)).sum().backward()
+        assert h.grad.abs().sum() > 0
+
+
+@pytest.mark.parametrize("same_jitter", [True, False])
+def test_the_checkpoint_replay_on_our_backend_keeps_the_first_pass_routing(monkeypatch, same_jitter):
+    """Router jitter in train mode and the aux loss: same loss and gradients as on transformers' route."""
+    transformers = pytest.importorskip("transformers")
+    import unsloth_zoo.gradient_checkpointing as gc
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    import unsloth_zoo.temporary_patches.moe_utils as moe_utils
+    patch_experts_interface()
+    _pretend_transformers_loops(monkeypatch, MEI)
+    torch.manual_seed(0)
+    model = transformers.PhimoeForCausalLM(transformers.PhimoeConfig(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 16, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 4, num_local_experts = 8, num_experts_per_tok = 2, router_jitter_noise = 0.9,
+        router_aux_loss_coef = 0.5, max_position_embeddings = 64,
+    )).train()
+    for name, p in model.named_parameters():
+        p.requires_grad_("experts" not in name)
+    model.gradient_checkpointing_enable()
+    checkpointer = gc.Unsloth_Gradient_Checkpointer if same_jitter else gc._Unsloth_Gradient_Checkpointer_No_RNG
+    for module in model.modules():
+        if hasattr(module, "_gradient_checkpointing_func"):
+            module._gradient_checkpointing_func = checkpointer.apply
+
+    first, routed, offered = [], [], []
+    grouped, rows, ours = MEI._TRANSFORMERS_GROUPED_MM, moe_utils.forward_moe_backend_rows, MEI._forward_dense_with_expert_lora
+    monkeypatch.setattr(moe_utils, "_CACHED_FORWARD_MOE_BACKEND", moe_utils.forward_moe_backend)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM", lambda m, h, i, w: first.append(i.clone()) or grouped(m, h, i, w))
+    monkeypatch.setattr(moe_utils, "forward_moe_backend_rows", lambda m, h, i, w: routed.append(i.clone()) or rows(m, h, i, w))
+    monkeypatch.setattr(
+        MEI, "_forward_dense_with_expert_lora", lambda m, h, i, w: offered.append(i.clone()) or ours(m, h, i, w))
+
+    ids = torch.arange(24).view(2, 12)
+    def step():
+        model.zero_grad(set_to_none = True)
+        torch.manual_seed(1)
+        out = model(ids, labels = ids, output_router_logits = True, use_cache = False)
+        out.loss.backward()
+        assert out.aux_loss > 0
+        return [out.loss.detach(), out.aux_loss.detach()] + [p.grad for p in model.parameters() if p.grad is not None]
+
+    got = step()
+    assert (len(first), len(offered), len(routed)) == (2, 2, 2)
+    for a, b in zip(first, reversed(routed)):
+        assert torch.equal(a, b)
+    assert same_jitter == all(torch.equal(a, b) for a, b in zip(first, reversed(offered)))
+    routed.clear()
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: False)
+    want = step()
+    assert not routed and len(got) == len(want)
+    for a, b in zip(got, want):
+        torch.testing.assert_close(a, b, rtol = 1e-4, atol = 1e-6)
 
 
 def test_decode_switch_wrapper_counts_only_unsloth_models_off_cpu(monkeypatch):
@@ -631,6 +748,7 @@ def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
     patch_experts_interface()
     if MEI._TRANSFORMERS_BATCHED_MM is None:
         pytest.skip("this transformers has no batched_mm")
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     model = _tiny_moe()
     if "_optimize_model_for_decode" in GenerationMixin.__dict__:
         # The hook leaves CPU models alone, so pretend: only its own check reads the device.
@@ -649,6 +767,7 @@ def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
         strategies = getattr(transformers_moe, "_DEVICE_STRATEGIES", None)
         assert strategies is not None, "transformers has neither the decode hook nor a per-call choice we know"
         monkeypatch.setitem(strategies, "cpu", lambda device: (3e11, False))
+        monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: True)
 
     calls = []
     for name in ("_TRANSFORMERS_GROUPED_MM", "_TRANSFORMERS_BATCHED_MM"):
