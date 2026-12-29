@@ -258,7 +258,7 @@ def _knobbed(_where="args", **attrs):
          "tied", "outside the range"),  # Falcon-H1 defaults ~x0.0069 -> fallback
         (dict(dim_model_base=16, hidden_size=32), "untied", (0.5, None)),  # minicpm, untied only
         (dict(mup_width_multiplier=2.0), "untied", "cannot reproduce"),  # phi3small masked tail
-        (dict(_where="config", logits_mup_width_multiplier=16.0), "untied", (0.0625, None)),  # inkling
+        (dict(_where="config", logits_mup_width_multiplier=16.0), "untied", (0.0625, None)),
         (dict(logits_mup_width_multiplier=24.0), "tied", (1 / 24, None)),
         (dict(logits_mup_width_multiplier=1.0), "untied", (None, None)),
         (dict(logit_scale=None), "tied", "present but None"),  # malformed -> fail closed
@@ -289,7 +289,7 @@ def test_a_multimax_head_is_refused():
     from unsloth_zoo.mlx.utils import _detect_head_transform
 
     model = _knobbed()
-    model.multimax = object()  # ERNIE 5.5 reshapes its logits with it
+    model.multimax = object()
     scale, problem = _detect_head_transform(model, "untied")
     assert scale is None and "cannot reproduce" in problem
 

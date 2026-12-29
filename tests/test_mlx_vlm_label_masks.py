@@ -482,7 +482,7 @@ def test_vlm_prompt_completion_conversational_uses_cuda_prompt_split():
 
 
 class _TemplateOptionsProcessor:
-    """One token per character. Tools are rejected unless decoded and rendered whenever passed, as Llama 3.2 does."""
+    """Rejects tools that are not decoded dicts, as Llama 3.2 does."""
 
     tokenizer = _FakeTokenizer()
     image_processor = object()
@@ -499,7 +499,7 @@ class _TemplateOptionsProcessor:
             if isinstance(content, list):
                 content = "".join(part.get("text", "") for part in content)
             text += message["role"][0].upper() + mode + content + ";"
-        if "Q" in text:  # not a render that only probes the template
+        if "Q" in text:
             self.openings.add(text.partition("Q")[0])
         return text + "A" + mode if add_generation_prompt else text
 
@@ -512,7 +512,6 @@ class _TemplateOptionsProcessor:
 
 
 def _vlm_row_texts(row, **kwargs):
-    """The row's input text and the text its labels train."""
     batch = _finalized_collate([row], _TemplateOptionsProcessor(), 256, 16, **kwargs)
     return tuple(
         "".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels")
@@ -525,7 +524,7 @@ def _vlm_row_texts(row, **kwargs):
     ({"tools": []}, "UQ;AR;"),
     ({"tools": ""}, "UQ;AR;"),
     ({"tools": None, "chat_template_kwargs": None}, "UQ;AR;"),
-    # As CUDA's collator: a row's kwargs win over its tools column, and the collator's own arguments win over both.
+    # As CUDA's collator: row kwargs beat the tools column, and the collator's own flags beat kwargs.
     ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": [{"name": "y"}]}}, "Ty;UQ;AR;"),
     ({"chat_template_kwargs": {"tokenize": True, "add_generation_prompt": True, "continue_final_message": True}}, "UQ;AR;"),
 ])
@@ -539,7 +538,7 @@ def test_vlm_rows_render_with_their_tools_and_chat_template_kwargs(columns, opti
     _TemplateOptionsProcessor.openings.clear()
     text, trained = _vlm_row_texts({**row, **options})
 
-    assert _TemplateOptionsProcessor.openings == {expected.partition("Q")[0]}  # the prompt's own render too
+    assert _TemplateOptionsProcessor.openings == {expected.partition("Q")[0]}
     assert text == expected == render_mlx_chat_example(_TemplateOptionsProcessor(), {**row, **options}, is_vlm=True)
     assert trained == ("R;" if columns == "prompt_completion" else expected)
 
@@ -5353,7 +5352,7 @@ def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         batch = _finalized_collate([item], processor, 64, None)
-    assert seen["tools"] == (None if row == "bare_list" else item["tools"])  # the last render, with the clip split
+    assert seen["tools"] == (None if row == "bare_list" else item["tools"])
     batch = batch[0] if isinstance(batch, tuple) else batch
     assert [np.asarray(piece).tolist() for piece in seen["audio"]] == [
         wave[:16].tolist(), wave[16:].tolist()]

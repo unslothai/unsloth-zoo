@@ -4589,10 +4589,8 @@ def test_grpo_old_log_probs_not_yet_known_are_the_steps_own():
 
 
 @pytest.mark.parametrize(("rewards", "lengths", "exclude", "expected", "excluded"), [
-    # Two rows a prompt. A prompt whose completions are all masked has no tokens, so it is no term of the mean.
     ([0, 1, 1, 0, 0, 2], [3, 5, 0, 0, 2, 4], False, [1 / 16, 1 / 16, 0, 0, 1 / 12, 1 / 12], 0.0),
     ([0, 1, 1, 0, 0, 2], [0, 0, 3, 0, 2, 4], False, [0, 0, 1 / 6, 1 / 6, 1 / 12, 1 / 12], 0.0),
-    # Zero-variance prompts are counted as excluded; masked ones are not.
     ([1, 1, 1, 0, 0, 2], [3, 5, 0, 0, 2, 4], True, [0, 0, 0, 0, 1 / 6, 1 / 6], 1 / 3),
     ([0, 1, 1, 0, 0, 2], [0] * 6, False, [0] * 6, 0.0),
 ])

@@ -796,7 +796,7 @@ def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_le
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:
-        # As CUDA: a group whose completions are all masked has no loss, so it is not averaged in.
+        # As CUDA: groups with no loss tokens are not averaged in.
         scored = tokens > 0
         weights = np.repeat(scored / np.maximum(tokens, 1.0), num_generations) / max(int(scored.sum()), 1)
     else:

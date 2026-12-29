@@ -5551,7 +5551,6 @@ def _mlx_row_tools(row):
 
 
 def _vlm_row_template_options(row, messages):
-    """A row's own chat template options; the renderer decides the rest. Strings are already rendered."""
     if not isinstance(row, Mapping) or not isinstance(messages, list):
         return {}
     tools = _mlx_row_tools(row)

@@ -1926,7 +1926,7 @@ def _tiny_language_model(family):
         )
     module = pytest.importorskip(f"mlx_vlm.models.{family}.language")
     model = module.LanguageModel(module.ModelConfig(hidden_size=64, vocab_size=512, **config))
-    if family != "inkling":  # the published values
+    if family != "inkling":
         model.multimax.multimax_ranges = mx.array([15.625, 15.9375, 8.75, 0.3671875])
         model.multimax.multimax_ts = mx.array([-0.1337890625, 0.279296875, -0.09765625, -0.0301513671875])
     return model
