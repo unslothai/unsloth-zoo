@@ -2971,7 +2971,8 @@ def train_on_responses_only(
     if hasattr(trainer, "eval_dataset") and trainer.eval_dataset is not None:
         # DatasetDict subclasses dict, so use isinstance: `type(...) is dict` would miss it.
         if isinstance(trainer.eval_dataset, dict):
-            _new_eval = {}
+            # The caller keeps its own splits: a second trainer may train on all tokens.
+            _new_eval = _copy.copy(trainer.eval_dataset)
             for key, value in trainer.eval_dataset.items():
                 if not hasattr(value, "map"):
                     raise TypeError("Unsloth: train_on_responses_only does not work on lists!")
@@ -2986,11 +2987,7 @@ def train_on_responses_only(
     if _new_train is not None:
         trainer.train_dataset = _new_train
     if _new_eval is not None:
-        if isinstance(_new_eval, dict) and isinstance(trainer.eval_dataset, dict):
-            for key, value in _new_eval.items():
-                trainer.eval_dataset[key] = value
-        else:
-            trainer.eval_dataset = _new_eval
+        trainer.eval_dataset = _new_eval
     pass
 
     # Collators that rebuild labels from a processor already returned above, so what is left here only pads.

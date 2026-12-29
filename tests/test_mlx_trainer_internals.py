@@ -2226,6 +2226,27 @@ def test_train_on_responses_only_masks_unsized_text_lazily():
     assert trainer.eval_dataset["sized"][0]["labels"] == [-100, -100, -100, 7]
     assert lazy_eval.pulls == 0
 
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_response_masks_stay_out_of_the_callers_eval_splits(lazy):
+    from unsloth_zoo.mlx.trainer import (
+        MLXTrainer, MLXTrainingConfig, train_on_responses_only,
+    )
+
+    rows = [{"text": "10 1 20 2"}]
+    splits = {"a": rows, "b": _CountingTextRows(rows) if lazy else [{"text": "10 6 20 7"}]}
+    original = dict(splits)
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _StreamingTextTokenizer(), rows, eval_dataset=splits,
+        args=MLXTrainingConfig(
+            streaming=lazy, max_steps=1, per_device_train_batch_size=1, completion_only_loss=False,
+        ),
+    )
+    train_on_responses_only(trainer, instruction_part="10", response_part="20")
+    assert trainer.eval_dataset["a"][0]["labels"] == [-100, -100, -100, 2]
+    assert all(splits[name] is split for name, split in original.items())
+
+
 def test_sized_response_training_defers_lazy_eval_with_override_tokenizer():
     from unsloth_zoo.mlx.trainer import (
         MLXTrainer, MLXTrainingConfig, train_on_responses_only,
