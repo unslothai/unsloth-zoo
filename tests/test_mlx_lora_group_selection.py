@@ -869,18 +869,15 @@ def _vlm_with_layers():
 
 
 @pytest.mark.parametrize("targets, options, expected", [
-    # A dotted name reaches the tower and the decoder, as its last part alone does.
     (["self_attn.q_proj"], {},
      ["language_model.model.layers.0.self_attn.q_proj", "language_model.model.layers.1.self_attn.q_proj",
       "vision_tower.encoder.layers.0.self_attn.q_proj", "vision_tower.encoder.layers.1.self_attn.q_proj"]),
-    # The path of one layer selects that layer, written as in MLX or as in the checkpoint.
     (["language_model.model.layers.1.self_attn.q_proj"], {"train_vision": False},
      ["language_model.model.layers.1.self_attn.q_proj"]),
     (["model.language_model.layers.1.self_attn.q_proj"], {"train_vision": False},
      ["language_model.model.layers.1.self_attn.q_proj"]),
     (["vision_tower.encoder.layers.0.mlp.fc1", "language_model.model.layers.1.mlp.gate_proj"], {},
      ["language_model.model.layers.1.mlp.gate_proj", "vision_tower.encoder.layers.0.mlp.fc1"]),
-    # One layer by path beside a name for every layer.
     (["o_proj", "language_model.model.layers.1.self_attn.q_proj"], {"train_vision": False},
      ["language_model.model.layers.0.self_attn.o_proj", "language_model.model.layers.1.self_attn.o_proj",
       "language_model.model.layers.1.self_attn.q_proj"]),
@@ -894,7 +891,6 @@ def test_dotted_targets_select_by_path_as_in_peft(targets, options, expected):
     options = {"train_vision": True, **options}
     model = _peft(_vlm_with_layers(), target_modules=targets, **options)
     assert _adapters(model) == expected
-    # The same request is recognised on the adapted model.
     assert _adapters(_peft(model, target_modules=targets, **options)) == expected
 
 
@@ -907,6 +903,5 @@ def test_a_text_model_takes_the_path_of_one_layer(target):
 def test_a_dotted_target_never_matches_inside_a_name():
     with pytest.raises(ValueError, match="No MLX LoRA target modules"):
         _peft(_text_model(), target_modules=["attn.q_proj"])
-    # A layer that finetune_last_n_layers leaves out.
     with pytest.raises(ValueError, match="No MLX LoRA target modules"):
         _peft(_text_model(), target_modules=["model.layers.0.self_attn.q_proj"], finetune_last_n_layers=1)

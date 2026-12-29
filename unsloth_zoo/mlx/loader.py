@@ -9868,7 +9868,6 @@ def _lora_walk_module(
 
 
 def _named_layer_keys(model, target_modules):
-    """The layer-local names that target_modules selects in each decoder layer, in layer order."""
     target_modules = set(target_modules or ())
     specs = _mlx_lora_type_specs()
     layers = list(_mlx_language_layers(model))
@@ -9893,7 +9892,6 @@ def _named_layer_keys(model, target_modules):
 
 
 def _resolve_lora_keys(model, target_modules):
-    """Resolve user-facing target module names to mlx-lm layer-local keys."""
     if not target_modules:
         return None
     keys = set().union(*_named_layer_keys(model, target_modules))
@@ -9921,7 +9919,6 @@ def _language_layer_keys(model, attention, mlp):
 
 
 def _selected_layer_keys(model, target_modules, targets_defaulted, attention, mlp):
-    """Per-layer keys where layers can differ: the default roles, and a dotted target that names one layer."""
     if targets_defaulted:
         return _language_layer_keys(model, attention, mlp)
     return _named_layer_keys(model, target_modules) if _dotted_targets(target_modules) else None
@@ -12086,7 +12083,6 @@ class FastMLXModel:
             }
             filtered = []
             for m in target_modules:
-                # A dotted name says its role by its block (mlp.up_proj).
                 role = _linear_role(m) if "." in str(m) else None
                 if (m in _ATTN or role == "attention") and not finetune_attention_modules:
                     continue
