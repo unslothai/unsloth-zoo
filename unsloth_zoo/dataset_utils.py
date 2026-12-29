@@ -144,12 +144,17 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         return [], [], []
     optional_left  = original[:where]
     optional_right = original[where+len(substring):]
-    # Edges may BPE-merge (aya-vision-32b): optional only if an added token anchors the core.
+    # Edges may BPE-merge (aya-vision-32b): optional if an added token anchors the core, or if they are whitespace.
     start, end = _stable_marker_edges(component, original, tokenizer)
     new_start, new_end = max(where, start), min(where + len(substring), end)
     if new_end > new_start and (new_start, new_end) != (where, where + len(substring)):
         added = _added_tokens(tokenizer)
-        if any(str(added.get(i, "")).strip() for i in original[new_start:new_end]):
+        if not any(str(added.get(i, "")).strip() for i in original[new_start:new_end]):
+            # Plain text sheds only whitespace edges (Llama-3 ".\n\n" hides "\n\n###"), never down to one token: "Q:" -> "Q" hits user text.
+            if tokenizer.decode(original[where:new_start]).strip(): new_start = where
+            if tokenizer.decode(original[new_end:where + len(substring)]).strip(): new_end = where + len(substring)
+            if new_end - new_start < 2: new_start, new_end = where, where + len(substring)
+        if (new_start, new_end) != (where, where + len(substring)):
             substring      = original[new_start:new_end]
             optional_left  = original[:new_start]
             optional_right = original[new_end:]
