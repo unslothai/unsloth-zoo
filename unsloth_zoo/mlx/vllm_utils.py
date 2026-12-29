@@ -360,7 +360,6 @@ _TRL_ENGINE_KNOBS = {
 
 
 def rollout_engine(model, args, who):
-    """Whether ``args.use_vllm`` samples through the model's in-process engine; refuses what it cannot honour."""
     if not getattr(args, "use_vllm", False):
         return False
     if getattr(args, "vllm_mode", "colocate") != "colocate":
@@ -397,8 +396,7 @@ def rollout_engine(model, args, who):
 
 
 def generate_with_live_adapter(model, prompts, params):
-    """Token ids the model's vLLM engine samples for each prompt under a snapshot of the live adapter; vLLM keeps the
-    stopping id in them."""
+    """Token ids the model's vLLM engine samples for each prompt under a snapshot of the live adapter, stop id included."""
     request = load_lora(model, load_tensors=True)
     try:
         outputs = model.vllm_engine.generate(

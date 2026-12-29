@@ -1,9 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Knowledge distillation (GKD) for the MLX trainer: a frozen teacher scores the student's batch, or with gkd_lmbda the
-student's own completions, and the student trains on TRL's generalized JSD."""
-
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
 import functools
 import os
@@ -139,8 +136,7 @@ def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None, entropy 
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
-        # (loss, d loss / d student_logits as _scale_grad takes it, the student's entropy sum); the gradient stays lazy
-        # unless backward asks.
+        # (loss, d loss / d student_logits as _scale_grad takes it, entropy sum); the gradient stays lazy unless backward asks.
         total, spread, grads = mx.zeros((), dtype=mx.float32), mx.zeros((), dtype=mx.float32), []
         for start, end in _spans(chunk_size, student_logits.shape[1]):
             chunk = student_logits[:, start:end]
@@ -422,7 +418,7 @@ def _backend(tokenizer):
 
 
 def backend_encoded(tokenizer, text):
-    """The fast tokenizer's whole encoding: it keeps the truncation and padding of its last ``tokenizer(...)`` call."""
+    """The whole encoding: the fast tokenizer keeps its last call's truncation and padding, so both are cleared."""
     backend = _backend(tokenizer)
     backend.no_truncation()
     backend.no_padding()
@@ -434,7 +430,6 @@ def _byte_level(backend):
 
 
 def supports_byte_offsets(tokenizer):
-    """TRL's rule: ByteLevel BPE, or byte-fallback BPE whose decoder keeps the leading space (not ``Strip``)."""
     backend = _backend(tokenizer)
     if backend is None:
         return False
@@ -446,7 +441,7 @@ def supports_byte_offsets(tokenizer):
 
 
 def _piece_bytes(piece, byte_level):
-    if piece is None:  # an id the model has beyond its tokenizer, which decodes to nothing
+    if piece is None:
         return 0
     if byte_level:
         return len(piece)
@@ -507,7 +502,6 @@ def _normalize_byte_offsets(offsets, tokens, text_bytes, byte_level):
 
 
 def encode_with_byte_offsets(tokenizer, text):
-    """``(ids, byte offsets)`` of ``text`` without special tokens, as TRL derives them from the fast tokenizer."""
     enc = backend_encoded(tokenizer, text)
     table = [0]
     for ch in text:
@@ -517,7 +511,6 @@ def encode_with_byte_offsets(tokenizer, text):
 
 
 def chatml_row(tokenizer, messages, max_length = None, prompt_text = None, template_kwargs = None):
-    """Find the prompt in the completed chat before converting its end to a token offset."""
     render = functools.partial(tokenizer.apply_chat_template, add_generation_prompt = False,
                                tokenize = False, **(template_kwargs or {}))
     if prompt_text is None:
@@ -604,7 +597,6 @@ def preflight_memory(batch_size, sequence_length, vocab_size, resident_bytes,
 
 
 def gkd_stop_ids(tokenizer, model = None):
-    """Every end id the tokenizer, processor or model declares, the tokenizer's default first."""
     from .generate import _eos_stop_tokens
     from .grpo import _eos_ids
     from .utils import _config_get
@@ -615,7 +607,6 @@ def gkd_stop_ids(tokenizer, model = None):
         ids.update(_eos_ids(_config_get(config, "eos_token_id")))
     # Only as the checkpoint declares it: class defaults add EOS ids of their own.
     ids.update(_eos_ids(_config_get(_config_get(getattr(model, "_config", None), "text_config"), "eos_token_id")))
-    # Some vision processors add their end-of-turn id only here.
     criteria = getattr(getattr(tokenizer, "tokenizer", tokenizer), "stopping_criteria", None)
     ids.update(_eos_ids(getattr(criteria, "eos_token_ids", None)))
     primary = () if eos_id is None else (int(eos_id),)
@@ -641,8 +632,6 @@ def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
 
 
 class GKDSpec(NamedTuple):
-    """What a GKD-family run samples and minimizes, whichever config named it. ``sampling`` is a ``GRPOSampling``."""
-
     beta: float
     loss_temperature: float
     lmbda: float
@@ -652,12 +641,11 @@ class GKDSpec(NamedTuple):
     skip_memory_preflight: bool = False
     max_seq_length: int = 512
     seed: int = 0
-    seq_kd: bool = False  # on steps the student does not sample, the teacher writes the completions
+    seq_kd: bool = False
     report_entropy: bool = False
 
 
 def gkd_spec(args):
-    """The spec an SFT config's gkd_* fields describe; gkd_temperature both samples and tempers the loss."""
     if isinstance(args, GKDSpec):
         return args
     from .grpo import GRPOSampling
@@ -665,7 +653,7 @@ def gkd_spec(args):
     temperature = float(getattr(args, "gkd_temperature", 1.0))
     max_new_tokens = getattr(args, "gkd_max_new_tokens", 128)
     valid = not isinstance(max_new_tokens, bool) and isinstance(max_new_tokens, int) and max_new_tokens >= 1
-    if not valid and float(getattr(args, "gkd_lmbda", 0.0)) > 0:  # off-policy runs never sample
+    if not valid and float(getattr(args, "gkd_lmbda", 0.0)) > 0:
         raise ValueError(f"Unsloth: gkd_max_new_tokens must be a positive integer, got {max_new_tokens}.")
     validate_gkd_config(float(getattr(args, "gkd_beta", 0.5)), temperature, float(getattr(args, "gkd_lmbda", 0.0)))
     return GKDSpec(
@@ -680,7 +668,6 @@ def gkd_spec(args):
 
 
 def _last_supervised_start(labels, start, end):
-    """Start of the last run of supervised positions in [start, end): the completion TRL's GKD regenerates."""
     position = end
     while position > start and labels[position - 1] == -100:
         position -= 1
@@ -692,7 +679,6 @@ def _last_supervised_start(labels, start, end):
 
 
 def teacher_context(teacher_model, teacher_policy):
-    """model -> context manager yielding the teacher: the adapter-off student under ``teacher_policy``, else the model."""
     @contextmanager
     def teacher_of(model):
         if teacher_policy is None:
@@ -713,10 +699,7 @@ def teacher_context(teacher_model, teacher_policy):
 
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
                                vllm_params = None):
-    """TRL GKDTrainer's on-policy branch: with probability lmbda, a micro-batch's completions are replaced by the
-    student's own (else, with seq_kd, by the teacher's), sampled from each row's prompt (the tokens before its last
-    supervised span) as the spec says, through the first of the tokenizer's EOS ids; the draw is seeded per
-    micro-step. ``vllm_params`` samples the student's through its vLLM engine. Returns (batch, sampled)."""
+    """TRL GKDTrainer's on-policy branch: with probability lmbda, completions are the student's own (else the teacher's under seq_kd)."""
     import numpy as np
 
     from . import generate as generate_module
@@ -776,14 +759,14 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
 
             from .vllm_utils import generate_with_live_adapter
 
-            extra = dict(vllm_params)  # the caller's keys win, as TRL updates SamplingParams with them
+            extra = dict(vllm_params)
             eos = () if extra.get("ignore_eos") else stop_ids
             stops = list(dict.fromkeys([*eos, *(extra.pop("stop_token_ids", None) or ())]))
             cap = extra.pop("max_tokens", None)
             params = [VLLMSamplingParams(**{"seed": request.sampling.seed, **extra}, stop_token_ids=stops, max_tokens=(
                 request.max_tokens if cap is None else min(cap, max_seq_length - len(request.prompt_token_ids))))
                 for request in requests]
-            with rollout_context():  # an in-process engine runs its MLX layers on this thread
+            with rollout_context():
                 completions = dict(zip(live, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
         elif requests:
             with rollout_context(), writer as writing_model:
@@ -794,7 +777,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                 results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
                     stop_token_ids=stops, token_ids_only=True, completion_batch_size=len(requests),
                     logits_warp=_rollout_sampling(sampling, ())[1],
-                    prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
+                    prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs prefill <= completion batch size
                 ))
             for row, result in zip(live, results):
                 stop = [] if result.finish_reason != "stop" else [eos_id if result.stop_token_id is None else result.stop_token_id]
@@ -812,7 +795,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
             new_lengths[row, 1] = len(tokens)
             if prompt is not None:  # TRL supervises the completion through its first EOS
                 new_labels[row, len(prompt):len(tokens)] = tokens[len(prompt):]
-        if not (new_labels != -100).any():  # no row had room to sample: keep the dataset rows
+        if not (new_labels != -100).any():
             return batch, False
         return (mx.array(new_ids), mx.array(new_lengths), mx.array(new_labels)), True
 
@@ -852,8 +835,6 @@ _TEACHER_INIT_IGNORED = ("attn_implementation", "device_map", "low_cpu_mem_usage
 
 
 def teacher_load_kwargs(init_kwargs = None, revision = None):
-    """mlx_lm.load options for TRL's teacher_model_init_kwargs / teacher_model_revision: revision and dtype map;
-    torch placement options are ignored with a warning; anything else (quantization_config, remote code) refuses."""
     import warnings
 
     init_kwargs = dict(init_kwargs or {})

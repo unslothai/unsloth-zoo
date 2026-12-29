@@ -6190,7 +6190,6 @@ def _tokenize_mlx_prompt_completion_row(
     )
 
 
-# assistant_only_loss for on-policy GKD: labels also start after the final turn's generation prompt, as in TRL's GKD collator.
 ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
 
 

@@ -138,7 +138,7 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     prompts, generated, seen, finish, distill = [], [40, 0], {}, types.SimpleNamespace(reason="stop"), _distill()
     def fake(model, tokenizer, requests, defaults):
         seen.update(defaults=defaults, requests=requests, model=model)
-        assert defaults.prefill_batch_size <= defaults.completion_batch_size  # as mlx-vlm
+        assert defaults.prefill_batch_size <= defaults.completion_batch_size
         return [prompts.append(r.prompt_token_ids) or types.SimpleNamespace(
             token_ids=list(generated), finish_reason=finish.reason, stop_token_id=7 if finish.reason == "stop" else None)
             for r in requests]
@@ -147,13 +147,12 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, eos_token_ids=7)
     sampler = lambda lmbda: distill.make_gkd_on_policy_sampler(  # noqa: E731
         None, tokenizer, types.SimpleNamespace(gkd_lmbda=lmbda, gkd_temperature=1.0, seed=0))
-    # Row 0's earlier turn stays in its prompt; row 1 is supervised from its offset; row 2 is padding.
     ids = mx.array([[1, 5, 6, 7, 8, 9, 10, 11], [1, 12, 13, 14, 15, 16, 0, 0], [0] * 8])
     labels = mx.array([[-100, -100, 6, -100, -100, 9, 10, 11], [-100, -100, -100, 14, 15, 16, -100, -100], [-100] * 8])
     batch, sampled = sampler(1.0)((ids, mx.array([[0, 8], [3, 6], [0, 0]]), labels), 7)
     new_ids, new_lengths, new_labels = (np.array(x).tolist() for x in batch)
     assert sampled and prompts == [[1, 5, 6, 7, 8], [1, 12, 13]] and new_lengths == [[0, 8], [0, 6], [0, 0]]
-    # Stopped on the secondary EOS 7, which is kept and supervised; a generated pad id is supervised (TRL masks by EOS).
+    # TRL masks by EOS, so a generated pad id (0) is still supervised.
     assert seen["defaults"].stop_token_ids == (2, 7) and new_ids[1] == [1, 12, 13, 40, 0, 7, 0, 0]
     assert new_labels[:2] == [[-100] * 5 + [40, 0, 7], [-100] * 3 + [40, 0, 7, -100, -100]]
     assert seen["defaults"].logits_warp is None and seen["requests"][0].logits_processors is None
@@ -165,16 +164,16 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     assert distill.gkd_stop_ids(tokenizer, nested) == (2, 7, 9)
     processor = types.SimpleNamespace(**vars(tokenizer), stopping_criteria=types.SimpleNamespace(eos_token_ids=[2, 49]))
     assert distill.gkd_stop_ids(processor) == distill.gkd_stop_ids(types.SimpleNamespace(tokenizer=processor, **vars(tokenizer))) == (2, 7, 49)
-    finish.reason = "length"  # a length cut keeps no stop token
+    finish.reason = "length"
     assert np.array(sampler(1.0)(row, 0)[0][2]).tolist() == [[-100] * 3 + [40, 0]]
     generated.clear()
-    assert sampler(1.0)(row, 0)[0] is row  # nothing sampled: the dataset row stays
+    assert sampler(1.0)(row, 0)[0] is row
     spec = distill.GKDSpec(0.5, 1.0, 1.0, GRPOSampling(max_tokens=4, top_p=0.9, repetition_penalty=1.2))
     distill.make_gkd_on_policy_sampler(None, tokenizer, spec)(row, 0)
     assert seen["defaults"].max_tokens and len(seen["requests"][0].logits_processors) == 1
     distill.make_gkd_on_policy_sampler(None, tokenizer, spec._replace(sampling=GRPOSampling(max_tokens=4, top_p=0.9)))(row, 0)
     assert seen["requests"][0].logits_processors is None and seen["defaults"].logits_warp is not None and seen["requests"][0].max_tokens == 4
-    assert distill.gkd_spec(types.SimpleNamespace(gkd_lmbda=0.0, gkd_max_new_tokens=0)).lmbda == 0  # never samples
+    assert distill.gkd_spec(types.SimpleNamespace(gkd_lmbda=0.0, gkd_max_new_tokens=0)).lmbda == 0
     teacher = types.SimpleNamespace(_tokenizer=types.SimpleNamespace(eos_token_id=8))
     teacher_of = lambda model: __import__("contextlib").nullcontext(teacher)  # noqa: E731
     for lmbda, writer, stops in ((0.0, teacher, (2, 7, 8)), (1.0, "student", (2, 7))):
@@ -184,10 +183,10 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=0, seq_kd=True), teacher_of=teacher_of)(row, 0)
     assert seen["defaults"].stop_token_ids == (2, 7, 9)
     assert distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=0.0))(row, 0)[0] is row
-    for no_prompt in (None, ids[:1, :4]):  # trained on whole rows, by offset or by labels
+    for no_prompt in (None, ids[:1, :4]):
         with pytest.raises(ValueError, match="no prompt"):
             sampler(1.0)((ids[:1, :4], mx.array([[0, 4]]), no_prompt), 0)
-    for offset, one_token_prompt in ((1, None), (0, mx.array([[-100, 5, 6, 7]]))):  # by offset or by labels
+    for offset, one_token_prompt in ((1, None), (0, mx.array([[-100, 5, 6, 7]]))):
         prompts.clear()
         sampler(1.0)((ids[:1, :4], mx.array([[offset, 4]]), one_token_prompt), 0)
         assert prompts == [[1]]
@@ -341,12 +340,10 @@ def test_evaluate_reports_gkd_loss_without_perplexity():
     assert loss == pytest.approx(0.2)
     assert ppl is None
     assert "eval_perplexity" not in trainer._last_eval_metrics
-    # DistillationTrainer scores its eval rows on sampled completions.
     trainer._global_step, trainer._distillation_eval_sampler = 0, lambda batch, visit: ((mx.array(9), None, None), True)
     loss_fn = lambda _model, ids, *_: (ids * 0.1, mx.array(4))  # noqa: E731
     loss_fn._unsloth_gkd = True
     assert trainer._evaluate([(None, None, None)], loss_fn, is_vlm=False)[0] == pytest.approx(0.9)
-    # Each named split reports its own completions.
     sizes = []
     trainer._distillation_eval_sampler = lambda batch, visit: sizes.append(batch[0]) or ((mx.array(9), None, None), True)
     trainer._pop_distillation_metrics = lambda mode: {"completions/mean_length": sizes.pop() / (len(sizes) + 1)} if sizes else {}
@@ -466,28 +463,27 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
     assert (config.temperature, config.lmbda, config.beta, config.max_new_tokens, config.disable_dropout) == (0.9, 0.5, 0.5, 128, True)
     assert (config.max_length, config.learning_rate) == (1024, 2e-5)
     assert MLXGKDConfig(teacher_model_init_kwargs='\n{"dtype": "bfloat16"}').teacher_model_init_kwargs == {"dtype": "bfloat16"}
-    parse = __import__("transformers").HfArgumentParser(MLXGKDConfig).parse_args_into_dataclasses  # a CLI passes JSON
+    parse = __import__("transformers").HfArgumentParser(MLXGKDConfig).parse_args_into_dataclasses
     assert parse(["--output_dir", "o", "--teacher_model_init_kwargs", '{"dtype": "bfloat16"}'])[0].teacher_model_init_kwargs == {"dtype": "bfloat16"}
     padded = {"input_ids": [0, 7, 8, 9], "attention_mask": [0, 1, 1, 1]}
-    one = types.SimpleNamespace(encode=lambda *_, **__: [7])  # the prompt's length counts from the first token seen
+    one = types.SimpleNamespace(encode=lambda *_, **__: [7])
     marked = [{**padded, "completion_mask": [0, 0, 1, 1]}, {**padded, "labels": [-100, -100, 8, 9]}, {**padded, "prompt": "a"}]
     assert _chatml_rows(marked, one) == [{"input_ids": [7, 8, 9], "labels": [-100, 8, 9]}] * 3 and _chatml_rows([padded], None) == [{"input_ids": [7, 8, 9]}]
     assert _chatml_rows([{**padded, "assistant_masks": [0, 0, 1, 1]}], None) == [{"input_ids": [7, 8, 9], "assistant_masks": [0, 1, 1]}]
     masked = [{"input_ids": [7, 8, 9], "completion_mask": [0, 1, 1], "labels": held} for held in (None, [7, 8, -100], [-100, 8, 9], [-100, -100, 9])]
     for rows in (masked, __import__("datasets").Dataset.from_list(masked)):
         assert [row["labels"] for row in _chatml_rows(rows, None)] == [[-100, 8, 9]] * 3 + [[-100, -100, 9]]
-    plain = types.SimpleNamespace(encode=lambda text, add_special_tokens: [1] * len(text))  # as mlx-lm's (not callable)
+    plain = types.SimpleNamespace(encode=lambda text, add_special_tokens: [1] * len(text))
     assert _chatml_rows([{"input_ids": [7, 8, 9], "prompt": "ab", **held} for held in ({}, {"completion_mask": None}, {"labels": None}, {"labels": [7, 8, -100]})], plain) == [
         {"input_ids": [7, 8, 9], "labels": [-100, -100, 9]}] * 4  # the boundary from the tokenized prompt, as TRL's collator
     spec = MLXGKDTrainer._distillation_spec(types.SimpleNamespace(args=config))
     assert (spec.loss_temperature, spec.sampling.temperature, spec.lmbda, spec.beta, spec.seq_kd) == (1.0, 0.9, 0.5, 0.5, True)
-    for size in (0, -1):  # unchunked, as on the SFT config path
+    for size in (0, -1):
         unchunked = MLXGKDConfig(output_dir="/tmp/gkd", gkd_chunk_size=size)
         assert MLXGKDTrainer._distillation_spec(types.SimpleNamespace(args=unchunked)).chunk_size == distill.gkd_spec(unchunked).chunk_size == 0
     with pytest.raises(ValueError, match="lmbda and beta in"):
         MLXGKDTrainer._distillation_spec(types.SimpleNamespace(args=MLXGKDConfig(output_dir="/tmp/gkd", lmbda=2.0)))
-    # "ab" alone is one token, but "abcd" encodes as a|bc|d: TRL cuts at the first token starting past the prompt's
-    # bytes (2), where the prompt's token count (1) would supervise "bc".
+    # "abcd" is a|bc|d: TRL cuts past the prompt's bytes (2); its token count (1) would supervise "bc".
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast
     vocab = {ch: i for i, ch in enumerate(["a", "b", "c", "d", "bc", "ab"])}
@@ -497,9 +493,9 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend)
     tokenizer.chat_template = "{{ messages[0].content }}{% if messages|length > 1 %}{% generation %}{{ messages[1].content }}{% endgeneration %}{% endif %}"
     turn = [{"role": "user", "content": "ab"}, {"role": "assistant", "content": "cd"}]
-    tokenizer("abcd", truncation=True, max_length=1)  # which the backend remembers
+    tokenizer("abcd", truncation=True, max_length=1)  # the backend keeps this truncation, which backend_encoded must clear
     assert list(_chatml_rows(iter([{"messages": turn}]), tokenizer)) == [{"input_ids": [0, 4, 3], "labels": [-100, -100, 3]}]
-    assert _chatml_rows([{"messages": turn, "original_prompt_text": "a"}], tokenizer)[0]["labels"] == [-100, 4, 3]  # TRL's prompt
+    assert _chatml_rows([{"messages": turn, "original_prompt_text": "a"}], tokenizer)[0]["labels"] == [-100, 4, 3]
     assert _chatml_rows([{"messages": turn}], tokenizer, 2) == [{"input_ids": [4, 3], "labels": [-100, 3]}]
     from unsloth_zoo.mlx.utils import _tokenize_mlx_assistant_messages_row
 
@@ -508,21 +504,21 @@ def test_gkd_trainer_takes_trl_names_and_defaults(monkeypatch):
     )
     shouted = MLXGKDConfig(output_dir="/tmp/gkd", chat_template="{% for m in messages %}{{ m['content'] }}a{% endfor %}")
     staged = MLXGKDTrainer(__import__("mlx.nn").nn.Module(), tokenizer, [{"messages": turn}], args=shouted, teacher_model=object()).train_dataset
-    assert list(staged) == [{"input_ids": [5, 0, 2, 3, 0], "labels": [-100, -100, 2, 3, 0]}]  # the config's template
-    with pytest.raises(ValueError, match="no MLX meaning"):  # at construction, before a tracker records it
+    assert list(staged) == [{"input_ids": [5, 0, 2, 3, 0], "labels": [-100, -100, 2, 3, 0]}]
+    with pytest.raises(ValueError, match="no MLX meaning"):
         MLXGKDTrainer(__import__("mlx.nn").nn.Module(), tokenizer, [{"messages": turn}], args=MLXGKDConfig(teacher_model_init_kwargs={"token": "x"}), teacher_model="t")
     tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
     defaulted = MLXGKDConfig(max_seq_length=2048)
     defaulted.max_length, defaulted._unsloth_mlx_max_length_explicit = 2, False  # TRL's default cuts as if passed
     for config in (MLXGKDConfig(max_seq_length=2), MLXGKDConfig(max_length=2), defaulted, MLXGKDConfig(max_length=None)):
-        tokenizer.model_max_length = 2 if config.max_length is None else 4  # None is TRL's min(model_max_length, 1024)
+        tokenizer.model_max_length = 2 if config.max_length is None else 4
         assert MLXGKDTrainer._distillation_dataset(None, [{"messages": turn}], tokenizer, config)[0]["input_ids"] == [4, 3]
     with pytest.warns(UserWarning, match="max_length=8 is above max_seq_length=2"):
         assert MLXGKDTrainer._distillation_dataset(None, [{"messages": turn}], tokenizer, MLXGKDConfig(max_length=8, max_seq_length=2))[0]["input_ids"] == [4, 3]
     with __import__("warnings").catch_warnings():
         __import__("warnings").simplefilter("error")
         tokenizer.model_max_length = 8
-        for length in (1024, None, 0):  # the default, as an argument parser passes it, and unset
+        for length in (1024, None, 0):
             config = MLXGKDConfig(max_length=length, max_seq_length=2)
             assert MLXGKDTrainer._distillation_dataset(None, [{"messages": turn}], tokenizer, config)[0]["input_ids"] == [4, 3]
     assert distill.teacher_load_kwargs({"torch_dtype": "bfloat16", "revision": "r"}) == {"revision": "r", "dtype": "bfloat16"}
@@ -601,7 +597,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
         def encode(self, text, add_special_tokens=True):
             return [2] * len(text) if add_special_tokens else []
 
-    assert _distillation_prompt_rows([{"prompt": "^a"}], Tok())[0]["input_ids"] == [9]  # a rendered prompt keeps one BOS
+    assert _distillation_prompt_rows([{"prompt": "^a"}], Tok())[0]["input_ids"] == [9]  # text that starts with BOS gets no second BOS
     rows = _distillation_prompt_rows(
         [{"prompt": [{"role": "user", "content": "hi"}]}, {"prompt": "abc"}], Tok(), {"enable_thinking": False},
     )
@@ -613,15 +609,15 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
         warnings.simplefilter("error")
         read = []
         stream = _warn_prompt_room(_distillation_prompt_rows((read.append(r) or r for r in [{"prompt": "abc"}]), Tok()), config)
-    assert not read and iter(stream) is stream and list(stream) == rows[1:] and read  # a one-shot source stays one-shot
+    assert not read and iter(stream) is stream and list(stream) == rows[1:] and read
     epochs, source = [], type("S", (), {"__iter__": lambda self: iter(()), "set_epoch": lambda self, e: epochs.append(e)})
     _distillation_prompt_rows(source(), Tok()).set_epoch(3)
-    assert epochs == [3]  # a datasets stream's per-epoch shuffle still advances
+    assert epochs == [3]
     mapped = type("M", (), {"__len__": lambda self: 1, "__getitem__": lambda self, i: [{"prompt": "abc"}][i]})
-    assert _distillation_prompt_rows(mapped(), Tok()) == rows[1:]  # a map-style dataset keeps its length
+    assert _distillation_prompt_rows(mapped(), Tok()) == rows[1:]
     sized = type("Z", (), {"__iter__": lambda self: iter([{"prompt": "abc"}]), "__len__": lambda self: 1,
                            "__getitem__": lambda self, i: pytest.fail("advisory __getitem__ read")})
-    streamed = _distillation_prompt_rows(sized(), Tok())  # still a stream, read as it trains, with its declared length
+    streamed = _distillation_prompt_rows(sized(), Tok())
     assert _is_mlx_lazy_text_source(streamed) and _mlx_declared_iterable_length(streamed) == 1
     with pytest.warns(UserWarning, match="streamed prompt"):
         list(_warn_prompt_room(_distillation_prompt_rows(iter([{"prompt": "abcdef"}] * 2), Tok()), MLXDistillationConfig(max_seq_length=3)))
@@ -637,15 +633,13 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     kept, mixed = [*range(1, 33)], [len(row["prompt"]) for row in stream.shuffle(seed=7)]
     assert trained == [mixed, mixed, kept, mixed, kept, kept] and mixed != kept  # TRL shuffles every evaluation stream
     assert {_distillation_sampling(MLXDistillationConfig(generation_kwargs=g)).top_p for g in ({"do_sample": False}, {"temperature": 0})} == {0}
-    vllm = MLXDistillationConfig(use_vllm=True, generation_kwargs={"max_tokens": 64, "top_p": 0.5})  # vLLM-only keys go to SamplingParams
+    vllm = MLXDistillationConfig(use_vllm=True, generation_kwargs={"max_tokens": 64, "top_p": 0.5})
     assert (_vllm_generation_kwargs(vllm), _distillation_sampling(vllm).top_p) == ({"max_tokens": 64}, 0.5)
     assert vllm_utils.rollout_engine(object(), config, "DistillationTrainer") is False
     for refused, match in (({"vllm_mode": "server"}, "server"), ({"vllm_tensor_parallel_size": 2}, "tensor_parallel"),
                            ({}, "from_pretrained")):
         with pytest.raises((NotImplementedError, ValueError), match=match):
             vllm_utils.rollout_engine(types.SimpleNamespace(), types.SimpleNamespace(use_vllm=True, **refused), "x")
-    # use_vllm: SamplingParams as TRL builds them (its defaults updated with generation_kwargs), with every EOS id as a
-    # stop unless ignore_eos and max_tokens within the row's room under max_seq_length; the stop token is kept.
     calls = {}
     monkeypatch.setitem(sys.modules, "vllm", types.SimpleNamespace(SamplingParams=lambda **kwargs: kwargs))
     monkeypatch.setitem(sys.modules, "vllm.sampling_params", types.SimpleNamespace(StructuredOutputsParams=lambda regex: [regex]))
@@ -664,7 +658,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
         if "structured_outputs" in kwargs:
             trl["structured_outputs"] = ["a|b"]
         trl["max_tokens"], trl["top_k"] = min(trl["max_tokens"], 40 - 3), trl["top_k"] if trl["top_k"] > 0 else -1
-        trl["top_k"] = trl["top_k"] if trl["temperature"] else 1  # which vLLM's greedy decoding ignores
+        trl["top_k"] = trl["top_k"] if trl["temperature"] else 1
         trl["stop_token_ids"] = ([] if kwargs.get("ignore_eos") else [2, 7]) + kwargs.get("stop_token_ids", [])
         sampler = _distill().make_gkd_on_policy_sampler(
             "student", trainer.tokenizer, MLXDistillationTrainer._distillation_spec(trainer),
@@ -675,19 +669,18 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args = MLXDistillationConfig(output_dir="/tmp/d", use_vllm=True, generation_kwargs={"n": 2})
     with pytest.raises(ValueError, match="n=1"):
         trainer._distillation_vllm_params("student")
-    # TRL's completions/* metrics: one value per generation (the accumulation window in training, each batch in
-    # evaluation), averaged over the log. Rows: EOS after 2 tokens, clipped at 3; here one row per micro-batch.
+    # TRL's completions/* metrics: one value per generation (a training window, an eval batch), averaged over the log.
     trainer = MLXDistillationTrainer.__new__(MLXDistillationTrainer)
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_completions=True, per_device_train_batch_size=4)
     trainer.tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, decode=lambda ids, **k: str(ids))
-    trainer.model = types.SimpleNamespace(config=types.SimpleNamespace(eos_token_id=7))  # the EOS its rows end on
+    trainer.model = types.SimpleNamespace(config=types.SimpleNamespace(eos_token_id=7))
     sampled = (mx.array([[1, 5, 7, 0], [1, 5, 6, 6]]), mx.array([[0, 3], [0, 4]]), mx.array([[-100, 5, 7, -100], [-100, 5, 6, 6]]))
     rows, trainer._global_step = [tuple(part[i:i + 1] for part in sampled) for i in (0, 1)], 0
     for mode in ("train", "eval"):
         hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None, mode)
         for visit, row in enumerate(rows):
             hook(row, visit)
-    assert trainer._pop_distillation_metrics("train") == {  # one window generated both rows
+    assert trainer._pop_distillation_metrics("train") == {
         "completions/mean_length": 2.5, "completions/min_length": 2.0, "completions/max_length": 3.0,
         "completions/clipped_ratio": 0.5, "completions/mean_terminated_length": 2.0,
         "completions/min_terminated_length": 2.0, "completions/max_terminated_length": 2.0}
@@ -701,11 +694,10 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args.log_completions = False
     hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None)
     hook(rows[0], 2)
-    trainer._global_step = 1  # the next window
+    trainer._global_step = 1
     hook(rows[1], 3)
     assert trainer._pop_distillation_metrics("train")["completions/min_length"] == 2.5
     assert trainer._pop_distillation_metrics("train") == {} and trainer._distillation_completions is None
-    # log_completions: TRL's per-step parquet, and a wandb table deduplicated by prompt under log_unique_prompts.
     trainer, logged = MLXDistillationTrainer.__new__(MLXDistillationTrainer), []
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_unique_prompts=True)
     trainer._report_to_handles = (types.SimpleNamespace(log=lambda data, step: logged.append((data, step))), None)

@@ -264,7 +264,7 @@ def test_reported_entropy_is_the_tempered_students(monkeypatch, route):
     candidate = distill.build_gkd_loss_fn(teacher, spec._replace(candidate_k = 16), 256, 1, 0, 1 << 50, student_model = student)
     assert candidate(student, batch, lengths)[2][0].item() == pytest.approx(want.item(), rel = 1e-5)  # still full-vocab
     # TRL logs the mean of micro-batch means: one token at 0.1 and nine at 0.9 log 0.5, not 0.82
-    from unsloth_zoo.mlx.trainer import _micro_batch_weighted  # the training loop's per-micro-batch reduction
+    from unsloth_zoo.mlx.trainer import _micro_batch_weighted
     reduced = [_micro_batch_weighted(fn, None, None, mx.array(s), None)[2] for s in ([0.1, 1.0], [8.1, 9.0], [0.0, 0.0])]
     assert sum(reduced).tolist() == pytest.approx([1.0, 2.0])
 
