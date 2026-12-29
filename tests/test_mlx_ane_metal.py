@@ -99,6 +99,19 @@ def test_split_tiles_match_the_native_mlp_and_the_rest_stays_native(prepared):
     assert mx.array_equal(decode, mlp(x[:, :3])).item()
 
 
+def test_bank_weight_rows_match_eager_quantization():
+    w = mx.random.normal((32, HIDDEN), key = mx.random.key(7))
+    w[0] = 0
+    w[1, 0] = -20
+    w[-1] *= 0.003
+    scales = mx.maximum(mx.abs(w).max(axis = 1), 1e-8) / 127
+    codes = mx.clip(mx.round(w / scales[:, None]), -127, 127).astype(mx.int8)
+    got, stored = ane._int8_rows(w)
+    assert got.dtype == mx.int8 and stored.dtype == mx.float16
+    assert mx.array_equal(got, codes).item()
+    assert mx.array_equal(stored.view(mx.uint16), scales.astype(mx.float16).view(mx.uint16)).item()
+
+
 def test_split_rotates_outliers_and_scales_each_token(prepared):
     mlp = prepared.layers[1]
     x = _rows(TILE)

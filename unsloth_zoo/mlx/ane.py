@@ -592,10 +592,11 @@ def _dequantized(source, rows = None, columns = None):
     return dequantized[:, columns.start - first * group:columns.stop - first * group].astype(mx.float32)
 
 
+@mx.compile
 def _int8_rows(w):
     scales = mx.maximum(mx.abs(w).max(axis = 1), 1e-8) / 127
     codes = mx.clip(mx.round(w / scales[:, None]), -127, 127).astype(mx.int8)
-    return np.array(codes), np.array(scales.astype(mx.float16))
+    return codes, scales.astype(mx.float16)
 
 
 def _down_slabs(k):
@@ -613,6 +614,7 @@ def _bank_program(layers, tile, sources, short = False):
 
     def weight(w):
         codes, scales = _int8_rows(w)
+        mx.eval(codes, scales)
         return (*codes.shape, blob.add(codes), blob.add(scales))
 
     procedures, halves = [], []
