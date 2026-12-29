@@ -4942,24 +4942,25 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
     import numpy as np
     import torch
     import transformers
-    from unsloth_zoo.mlx.grpo import calculate_rewards, grpo_reward_funcs, reward_function_name, reward_prompts_and_completions
+    from unsloth_zoo.mlx.grpo import _RewardModel, calculate_rewards, grpo_reward_funcs, reward_function_name, reward_prompts_and_completions
 
     class Judge(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, nested=True):
             super().__init__()
             self.embed = torch.nn.Embedding(128, 2, _weight=torch.linspace(-1, 1, 256).reshape(128, 2))
-            self.config = types.SimpleNamespace(_name_or_path="org/judge", pad_token_id=None)
+            text = types.SimpleNamespace(pad_token_id=None)
+            self.config = types.SimpleNamespace(_name_or_path="org/judge", pad_token_id=None, **({"get_text_config": lambda: text} if nested else {}))  # noqa: E501
 
         def forward(self, input_ids, attention_mask):
             assert torch.is_inference_mode_enabled()
             return types.SimpleNamespace(logits=(self.embed(input_ids) * attention_mask[..., None]).sum(1))
 
     class JudgeTokenizer:
-        pad_token_id, eos_token, calls = None, "~", []
+        pad_token_id, eos_token, calls, template_kwargs = None, "~", [], {}
         pad_token = property(lambda self: None, lambda self, token: setattr(self, "pad_token_id", ord(token)))
 
-        def apply_chat_template(self, messages, tools, tokenize):
-            assert tools is None and tokenize is False
+        def apply_chat_template(self, messages, tools, tokenize, **kwargs):
+            assert tokenize is False and {"tools": tools, **kwargs} == {"tools": None, **self.template_kwargs}
             return "|".join(f"{message['role']}:{message['content']}" for message in messages)
 
         def __call__(self, text, **kwargs):
@@ -4969,13 +4970,25 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             return {"input_ids": ids, "attention_mask": torch.tensor([[1] * len(row) + [0] * (width - len(row)) for row in text])}
 
     loaded = []
-    monkeypatch.setattr(transformers.AutoModelForSequenceClassification, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or Judge())
-    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name: loaded.append(name) or JudgeTokenizer())
-    judge, tokenizer = Judge(), JudgeTokenizer()
+    monkeypatch.setattr(transformers.AutoModelForSequenceClassification, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or Judge(nested=False))
+    monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda name, **kw: loaded.append((name, kw)) or JudgeTokenizer())
+    placed = []
+    monkeypatch.setattr("unsloth_zoo.mlx.grpo._torch_accelerator", lambda: torch.device("cpu"))
+    monkeypatch.setattr(Judge, "to", lambda self, device: placed.append((self, device)) or self, raising=False)
+    judge, tokenizer = Judge().train(), JudgeTokenizer()
     funcs = grpo_reward_funcs([lambda completions, **_: [1.0] * len(completions), judge], [None, tokenizer])
-    assert reward_function_name(funcs[1]) == "judge" and judge.config.pad_token_id == tokenizer.pad_token_id == ord("~")
-    by_id = grpo_reward_funcs("org/judge")[0]
-    assert loaded == [("org/judge", {"num_labels": 1}), "org/judge"] and by_id.model.config.pad_token_id == ord("~")
+    assert reward_function_name(funcs[1]) == "judge" and judge.config.get_text_config().pad_token_id == tokenizer.pad_token_id == ord("~") and not judge.training and placed == []  # noqa: E501
+    shared = dict(token=False, local_files_only=True, trust_remote_code=False, subfolder="judge")
+    options = dict(shared, revision="policy-ref", dtype="bfloat16", num_labels=1)
+    by_id = grpo_reward_funcs("org/judge", model_init_kwargs=options, trust_remote_code=True)[0]
+    assert loaded == [("org/judge", dict(shared, num_labels=1, dtype="bfloat16")), ("org/judge", shared)]
+    assert options["revision"] == "policy-ref"
+    assert by_id.model.config.pad_token_id == ord("~") and placed == [(by_id.model, torch.device("cpu"))]
+
+    by_id.model.hf_device_map = {}
+    assert _RewardModel(by_id.model, tokenizer, place=True).model is by_id.model and len(placed) == 1
+    grpo_reward_funcs("org/judge", model_init_kwargs={"use_auth_token": False})
+    assert all(kwargs.get("token") is False for _, kwargs in loaded[-2:])
 
     chat = [{"role": "user", "content": "2+2?"}, {"role": "assistant", "content": "It is "}]
     for raw, texts in (
@@ -4991,11 +5004,33 @@ def test_grpo_reward_models_are_scored_as_trl_scores_them(monkeypatch):
             expected = judge(**tokenizer(texts)).logits[:, 0]
         assert np.allclose(rewards, np.stack([np.ones(2), expected.numpy()], axis=1)) and expected[0] != expected[1]
     assert set(map(repr, tokenizer.calls[:-1:2])) == {repr(dict(return_tensors="pt", padding=True, padding_side="right", add_special_tokens=False))}
+    funcs[1].chat_template_kwargs = tokenizer.template_kwargs = {"enable_thinking": False, "tools": [len]}
+    funcs[1](prompts=[chat[:1]], completions=[chat[1:]])
 
 
-def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
+def test_grpo_async_rewards_can_reuse_a_buffer():
+    from functools import partial
+    from unsloth_zoo.mlx.grpo import calculate_rewards
+
+    buffer = [None, None]
+
+    async def score(value, **kwargs):
+        buffer[:] = [value, -value]
+        return buffer
+
+    rewards = calculate_rewards(
+        [partial(score, 1.0), partial(score, 2.0)], [{"prompt": "q"}] * 2,
+        prompts=["q", "q"], completions=["a", "b"], completion_ids=[[1], [2]], trainer_state=None,
+    )
+    assert rewards.tolist() == [[1.0, 2.0], [-1.0, -2.0]]
+
+
+def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
+    import asyncio
+    import functools
     import numpy as np
-    from unsloth_zoo.mlx.grpo import GRPOObjective, calculate_rewards, cut_completion, group_advantages, reward_prompts_and_completions  # noqa: E501
+    import torch
+    from unsloth_zoo.mlx.grpo import GRPOObjective, GRPOSampling, calculate_rewards, create_grpo_batch_plan, cut_completion, group_advantages, reward_prompts_and_completions  # noqa: E501
 
     seen = {}
 
@@ -5016,6 +5051,38 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
             completion_ids=[[1]] * 4, trainer_state="state",
         )
     assert seen["answer"] == ["4"] * 4 and seen["state"] == "state" and seen["extra"] == {"level": [0, 1, 2, 3]}
+    logged, extra = [], {}
+
+    async def graded(completions, log_metric, log_extra, **_):
+        log_metric("graded/calls", 1.0)
+        log_extra("why", ["ok"] * len(completions))
+        return [2.0] * len(completions)
+    both = calculate_rewards([graded, correct], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None, log_extra=extra.__setitem__, log_metric=lambda *a: logged.append(a))  # noqa: E501
+    assert both[:, 0].tolist() == [2.0] * 4 and np.array_equal(both[:, 1], rewards[:, 0], equal_nan=True)
+    assert logged == [("graded/calls", 1.0)] and extra == {"why": ["ok"] * 4}
+    met = []
+
+    async def meet(completions, score, **_):
+        met.append(score)
+        await asyncio.sleep(0)
+        return [score * len(met)] * len(completions)
+
+    class Meets:
+        async def __call__(self, completions, score, **_):
+            return await meet(completions, score)
+
+    async def notebook():
+        return calculate_rewards([functools.partial(meet, score=3.0), lambda completions, **_: [1.0] * len(completions), functools.partial(Meets(), score=5.0)], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None)  # noqa: E501
+    assert asyncio.run(notebook()).tolist() == [[6.0, 1.0, 10.0]] * 4
+    cache = []
+    yields = lambda completions, **_: (cache.append(1) or 1.0 for _ in completions)  # noqa: E731
+    assert calculate_rewards([yields, lambda completions, **_: [float(len(cache))] * 4], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None)[:, 1].tolist() == [4.0] * 4  # noqa: E501
+    shared = torch.zeros(4)
+    reuse = lambda value: lambda completions, **_: shared.fill_(value)  # noqa: E731
+    assert calculate_rewards([reuse(1.0), reuse(2.0)], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None).tolist() == [[1.0, 2.0]] * 4  # noqa: E501
+    def legacy(prompts, completions, completion_ids, trainer_state, answer, level):
+        return [1.0] * len(completions)
+    assert calculate_rewards([legacy], rows, prompts=prompts, completions=completions, completion_ids=[[1]] * 4, trainer_state=None, log_extra=extra.__setitem__, log_metric=print).tolist() == [[1.0]] * 4  # noqa: E501
     advantages, stats = group_advantages(rewards, [1.0, 2.0], 2, "group")
     assert np.allclose(advantages, np.array([0.0, 0.0, 0.5, -0.5]) / (np.sqrt(0.5) + 1e-4), rtol=1e-6)
     assert stats == pytest.approx({"reward": 4 / 3, "reward_std": 0.7071, "frac_reward_zero_std": 0.0}, rel=1e-3)
@@ -5031,6 +5098,32 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl():
     assert cut_completion([5, 7, 9], "length", eos_id=(9, 7), pad_id=0) == ([5, 7], False)
     assert cut_completion([5, 6], "stop", eos_id=(9, 7), pad_id=0, stop_id=7) == ([5, 6, 7], False)
     assert cut_completion([9, 5], None, eos_id=(9, 7), pad_id=0, whole=True) == ([9, 5], True)
+    class TurnTokenizer(DecodingTokenizer):
+        apply_chat_template = lambda self, messages, **kwargs: "".join(f"<{m['role']}>{m['content']}~{kwargs.get('end', '')}\n" for m in messages) + "^\n" * self.opens(messages[-1]["role"], kwargs["add_generation_prompt"])  # noqa: E501, E731
+        opens = lambda self, last, asked: asked  # noqa: E731
+        decode = lambda self, ids, **kwargs: "".join(" " if token == 13 else "x" for token in ids)  # noqa: E731
+        get_added_vocab = lambda self: {"~": 43, "|": 41, "^": 11}  # noqa: E731
+    class TurnProcessor:
+        tokenizer = TurnTokenizer()
+        apply_chat_template = lambda self, messages, **kwargs: "".join(part["text"] for m in messages for part in m["content"]) + "~" + "^" * kwargs.get("add_generation_prompt", True)  # noqa: E501, E731
+    plan = lambda dataset, **options: create_grpo_batch_plan(dataset, TurnTokenizer(), **options, num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1, sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=1, chat_template_kwargs={"end": "|"}).stop_ids_for(None)  # noqa: E501, E731
+    chat = [{"prompt": [{"role": "user", "content": "a"}]}] * 2
+    with pytest.warns(UserWarning, match="end-of-turn token 'x' .id 41."):
+        assert (plan(chat), plan([{"prompt": "a"}] * 2)) == ((2, 41), (2,))  # noqa: E501
+    assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
+    TurnProcessor.apply_chat_template = lambda self, messages, **kwargs: "".join(m["content"] + "~" for m in messages) + "^" * kwargs["add_generation_prompt"]  # noqa: E501
+    assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 43)
+    TurnProcessor.apply_chat_template = None
+    assert plan(chat, processor=TurnProcessor(), model_config={}) == (2, 41)
+    for opens, stops in ((lambda self, last, asked: 1 + asked, (2,)),  # noqa: E501
+                         (lambda self, last, asked: last == "user", (2, 41)), (lambda self, last, asked: asked and last == "user", (2, 41))):
+        TurnTokenizer.opens = opens
+        assert plan(chat) == stops
+    TurnTokenizer.get_added_vocab = lambda self: {"~": 43, "^": 11}
+    assert plan(chat) == (2,)
+    TurnTokenizer.get_added_vocab = lambda self: {"|": 41}
+    monkeypatch.setenv("UNSLOTH_RL_END_OF_TURN_STOP", "0")
+    assert plan(chat) == (2,)
     assert GRPOObjective(epsilon=0.3).epsilon_high == 0.3
     with pytest.raises(ValueError, match="CUDA Unsloth supports"):
         GRPOObjective(loss_type="gspo")
@@ -5246,6 +5339,8 @@ def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
         {"tokenize": False, "add_generation_prompt": True, "reasoning_effort": "low"},
         {"tokenize": False, "continue_final_message": True},
     ]
+    render_grpo_prompt(tokenizer, {"prompt": [user], "reasoning_effort": "low"}, chat_template_kwargs={"reasoning_effort": "high"})
+    assert tokenizer.calls[-1][1]["reasoning_effort"] == "high"
     with pytest.raises(ValueError, match="user or assistant"):
         render_grpo_prompt(tokenizer, {"prompt": [{"role": "system", "content": "s"}]})
     options = dict(num_generations=2, batch_size=2, steps_per_generation=1, num_iterations=1, grad_accum=1,
@@ -5266,6 +5361,48 @@ def test_grpo_prompts_render_as_trl_and_unsloth_pass_them(monkeypatch):
     with pytest.warns(UserWarning, match="numpy instead of TRL's torch.randperm"):
         orders = [create_grpo_batch_plan([{"prompt": "a"}] * 4, Tokenizer(), **{**options, "seed": 5}).schedule for _ in "ab"]
     assert orders[0] == orders[1] == ((3,), (1,), (2,), (0,))
+
+
+def test_grpo_chat_template_kwargs_reach_prompts_and_reward_models(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import trainer as mlx_trainer
+    from unsloth_zoo.mlx.grpo import GRPOSampling, _RewardModel, create_grpo_eval_plan
+
+    tokenizer = CapturingTokenizer()
+    reward_model, own = _RewardModel.__new__(_RewardModel), type("Own", (), {"chat_template_kwargs": {"x": 1}, "__call__": len})()  # noqa: E501
+    args = _grpo_config(tmp_path, chat_template_kwargs='{"enable_thinking": false}', model_init_kwargs='{"dtype": "x"}', trust_remote_code=True)  # noqa: E501
+    wrap, wrapped = mlx_trainer.grpo_reward_funcs, []
+    monkeypatch.setattr(mlx_trainer, "grpo_reward_funcs", lambda *a, **kw: wrapped.append(kw) or wrap(*a, **kw))
+    trainer = mlx_trainer.MLXGRPOTrainer(_tiny_model(), tokenizer, [{"prompt": [{"role": "user", "content": "q"}]}] * 4, args=args, reward_funcs=[own, reward_model])  # noqa: E501
+    assert own.chat_template_kwargs == {"x": 1}
+    assert wrapped == [{"model_init_kwargs": {"dtype": "x"}, "trust_remote_code": True}]
+    tokenizer.calls.clear()
+    create_grpo_eval_plan(trainer.train_dataset, tokenizer, num_generations=1, batch_size=1, sampling=GRPOSampling(max_tokens=2), max_seq_length=64, chat_template_kwargs=args.chat_template_kwargs)  # noqa: E501
+    plan = trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None)
+    assert args.chat_template_kwargs == reward_model.chat_template_kwargs == plan.chat_template_kwargs == {"enable_thinking": False}  # noqa: E501
+    assert tokenizer.calls and all(kwargs["enable_thinking"] is False for _, kwargs in tokenizer.calls)
+    processor, trainer._is_vlm, trainer._resolve_vlm_processor = CapturingTokenizer(), True, lambda: processor
+    processor.tokenizer, processor.additional_eos_token_ids = tokenizer, [5]
+    model = types.SimpleNamespace(_config={"text_config": {"eos_token_id": [4, None]}}, config=types.SimpleNamespace(text_config=types.SimpleNamespace(eos_token_id=9)))  # noqa: E501
+    assert trainer._create_grpo_plan(trainer.train_dataset, num_batches=2, num_epochs=None).stop_ids_for(model) == (2, 4, 5)  # noqa: E501
+
+
+def test_grpo_evaluates_with_num_generations_eval(tmp_path, monkeypatch):
+    import numpy as np
+    from unsloth_zoo.mlx import trainer as mlx_trainer
+    from unsloth_zoo.mlx.grpo import group_advantages, scalerl_sample_weights
+
+    rewards = np.array([[1.0], [3.0]], np.float32)
+    advantages, stats = group_advantages(rewards, [1.0], 1, "group")
+    assert not advantages.any() and stats["frac_reward_zero_std"] == 1.0
+    assert group_advantages(rewards[:1], [1.0], 1, "batch")[0].tolist() == [0.0]
+    weights, excluded = scalerl_sample_weights(rewards[:, 0], 1, np.array([4, 4]), True, False)
+    assert (weights.tolist(), excluded) == ([0.0, 0.0], 1.0)
+    plans, create = [], mlx_trainer.create_grpo_eval_plan
+    monkeypatch.setattr(mlx_trainer, "create_grpo_eval_plan", lambda *a, **kw: plans.append(create(*a, **kw)) or plans[-1])
+    args = _grpo_config(tmp_path, max_steps=2, eval_steps=2, per_device_eval_batch_size=1, num_generations_eval=1, chat_template_kwargs={"x": 1})  # noqa: E501
+    trainer = mlx_trainer.MLXGRPOTrainer(_tiny_model(), DecodingTokenizer(), _grpo_rows(), eval_dataset=_grpo_rows(2), args=args, reward_funcs=lambda completions, **_: [1.0] * len(completions))  # noqa: E501
+    _run_generation_trainer(trainer, monkeypatch, [])
+    assert [(plan.num_generations, plan.chat_template_kwargs) for plan in plans] == [(1, {"x": 1})]
 
 
 def test_grpo_prompts_are_tokenized_without_special_tokens_as_trl():
@@ -5294,7 +5431,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     import numpy as np
     import mlx.core as mx
     from unsloth_zoo.mlx import generate as generate_module
-    from unsloth_zoo.mlx.grpo import GRPOSampling, completion_logps, create_grpo_batch_plan
+    from unsloth_zoo.mlx.grpo import GRPOSampling, completion_logps, create_grpo_batch_plan, format_completions
 
     class Model:
         _config = {"eos_token_id": [9, 2]}
@@ -5317,8 +5454,10 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
             for row, r in enumerate(requests)
         ]
 
-    def stopped(completions, completion_ids, answer, **kwargs):
+    def stopped(completions, completion_ids, answer, log_metric, log_extra, **kwargs):
+        log_extra("tokens", [len(ids) for ids in completion_ids])
         seen.update(completions=completions, ids=completion_ids, answer=answer)
+        [log_metric("stopped/length", len(ids)) for ids in completion_ids]
         return [float(ids[-1] in (2, 9)) for ids in completion_ids]
 
     monkeypatch.setattr(generate_module, "generate_batch", fake_generate_batch)
@@ -5331,8 +5470,9 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
             max_seq_length=6, mask_truncated_completions=True, with_reference=True,
             shuffle=False, num_batches=8,
         )
-    plan.bind(Model(), [stopped], reference_policy=Reference(), trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
+    plan.bind(Model(), [stopped], reference_policy=Reference(), trainer_state=types.SimpleNamespace(num_input_tokens_seen=0), keep_completions=True)
     first = plan.materialize(0)
+    assert [line.split(" | ")[2] for line in format_completions(plan.completions, 1).split("\n")[1:]] == ["tokens", "2", "3", "2", "3"]
     replayed = [plan[index][0].tolist() for index in (1, 2, 3)]
     assert replayed[1:] == [first[0].tolist(), replayed[0]] != [replayed[0]] * 2 and len(calls) == 1
     requests, defaults = calls[0]
@@ -5357,6 +5497,7 @@ def test_grpo_plan_generates_scores_and_replays_each_generation(monkeypatch):
     assert metrics["completions/clipped_ratio"] == 0.5 and metrics["completions/mean_terminated_length"] == 2.0
     assert metrics["completions/mean_length"] == 2.5 and metrics["rewards/stopped/std"] == pytest.approx(3 ** -0.5)
     assert metrics["rewards/stopped/mean"] == 0.5 and metrics["num_tokens"] == 16 and plan.pop_metrics() == {}
+    assert metrics["stopped/length"] == 2.5
     plan.materialize(4)
     assert len(calls) == 2 and calls[1][0][0].prompt_token_ids == (14, 14, 14)
     assert [r.max_tokens for r in calls[1][0]] == [3, 3, 2, 2]
@@ -5573,10 +5714,12 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     data = Rows([{"prompt": user("hi"), "image": image(4)}, {"prompt": user("yo"), "image": None},
                  {"prompt": user("ok"), "image": [image(6), image(8)]}])
     processor, encode = _grpo_vision_processor(), Tokenizer().encode
+    template = processor.apply_chat_template
+    processor.apply_chat_template = lambda messages, *, thinking, **kwargs: template(messages, **kwargs)
     build = lambda rows, **options: create_grpo_batch_plan(
         rows, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1,
         sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=9, processor=processor, model_config={},
-        **options)
+        chat_template_kwargs={"thinking": False}, **options)
     plan, model = build(data), _VisionLanguageModel()
     model.language_model, model.config = types.SimpleNamespace(named_modules=lambda: []), {"model_type": "gemma4"}
     assert plan._prompt_ids[:2] == [tuple(encode("<user>") + [60, 61] + encode("hi<assistant>")), tuple(encode("<user>yo<assistant>"))]
@@ -5607,7 +5750,7 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     media = plan._current.media
     filtered = GRPOSampling(max_tokens=3, temperature=0.5, top_k=2)
     for untruncated, options in ((True, {"sampler_logprobs": True}), (False, {"sampler_logprobs": True}), (False, {"truncated_support": filtered})):  # noqa: E501
-        capture = create_grpo_batch_plan(data, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1, sampling=filtered, max_seq_length=64, shuffle=False, num_batches=3, processor=processor, model_config={}, untruncated_logprobs=untruncated, **options)  # noqa: E501
+        capture = create_grpo_batch_plan(data, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1, sampling=filtered, chat_template_kwargs={"thinking": False}, max_seq_length=64, shuffle=False, num_batches=3, processor=processor, model_config={}, untruncated_logprobs=untruncated, **options)  # noqa: E501
         capture.bind(model, [lambda completions, **_: [0.0] * len(completions)], trainer_state=types.SimpleNamespace(num_input_tokens_seen=0))
         slots = [(ids[:start], row[start - 1:end - 1]) for index in range(3) for micro in [capture.materialize(index)] if "sampler_logprobs" in options for ids, row, (start, end) in zip(micro[0]["input_ids"].tolist(), micro[-1].tolist(), micro[1].tolist())]  # noqa: E501
         kept, defaults, shaped = [[-np.inf, -np.inf, 4.0, 6.0]], calls[-1][3], calls[-1][1][1].logits_processors[0](mx.array([1]), mx.array([[0.0, 1.0, 2.0, 3.0]]))  # noqa: E501
@@ -5856,6 +5999,7 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
     assert [str(w.message) for w in caught if warns and warns in str(w.message)] or not warns
     assert not caught or warns and not [w for w in caught for name in overrides if f"sets {name}=" in str(w.message)]
     assert {name: getattr(config, name) for name in expected} == expected
+    assert grpo_sampling(MLXGRPOConfig(top_k=-1)).top_k is None and not grpo_sampling(MLXGRPOConfig(top_k=-1)).warps
     config = MLXGRPOConfig(temperature=0.7, generation_kwargs={"max_new_tokens": 5, "top_k": 3})
     assert (grpo_sampling(config).max_tokens, grpo_sampling(config).top_k,
             grpo_sampling(config).temperature) == (5, 3, 0.7)
@@ -5863,6 +6007,8 @@ def test_grpo_config_resolves_as_cuda_unsloth(overrides, expected, warns):
 
 @pytest.mark.parametrize("overrides,match", [
     ({"num_generations": 1, "per_device_train_batch_size": 1}, "at least 2"),
+    ({"num_generations_eval": -1}, "num_generations_eval"),
+    ({"num_generations_eval": 0}, "num_generations_eval"),
     ({"temperature": 10.0}, "between 0 and 10"),
     ({"loss_type": "gspo"}, "loss_type='gspo'"),
     ({"use_liger_loss": True}, "use_liger_loss"),

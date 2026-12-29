@@ -4,7 +4,6 @@
 import contextlib
 import copy
 import ctypes
-import fcntl
 import glob
 import inspect
 import json
@@ -23,6 +22,11 @@ import types
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic, sleep
+
+try:
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 
 import mlx.core as mx
 import mlx.nn as nn
