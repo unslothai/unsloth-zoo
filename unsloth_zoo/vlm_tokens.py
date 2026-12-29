@@ -172,6 +172,7 @@ class PictureRows(dict):
 
 
 def collate_image_column_rows(collate, rows, known, say):
+    """A picture that stops the batch, cut by max_seq_length for example, is left out: such rows trained before."""
     try:
         return collate(rows)
     except Exception as error:
