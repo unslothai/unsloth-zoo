@@ -24031,19 +24031,43 @@ _DEPTHWISE_CONV_SOURCE = """
 """
 
 
+_DEPTHWISE_CONV_TILED_SOURCE = """
+    constexpr uint TILE = 4;
+    uint c = thread_position_in_grid.x;
+    uint i = thread_position_in_grid.y;
+    size_t b = thread_position_in_grid.z;
+    size_t t = size_t(i / DIL) * TILE * DIL + i % DIL;
+    size_t rows = x_shape[1] - (K - 1) * DIL;
+    const device T* src = x + (b * x_shape[1] + t) * C + c;
+    float acc[TILE] = {};
+    #pragma unroll
+    for (int j = 0; j < K + TILE - 1; ++j) {
+        float v = t + j * DIL < x_shape[1] ? float(src[(size_t)j * DIL * C]) : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r)
+            if (j >= r && j < r + K) acc[r] += v * float(w[c * K + j - r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE; ++r)
+        if (t + r * DIL < rows) y[(b * rows + t + r * DIL) * C + c] = T(acc[r]);
+"""
+
+
 @functools.cache
-def _depthwise_conv_kernel():
+def _depthwise_conv_kernel(tiled):
     return mx.fast.metal_kernel(name = "unsloth_depthwise_conv1d", input_names = ["x", "w"],
-                                output_names = ["y"], source = _DEPTHWISE_CONV_SOURCE)
+                                output_names = ["y"], source = _DEPTHWISE_CONV_TILED_SOURCE if tiled else _DEPTHWISE_CONV_SOURCE)
 
 
 def _depthwise_conv(x, weight, dilation):
     batch, rows, channels = x.shape
     taps = weight.shape[1]
     rows -= (taps - 1) * dilation
-    return _depthwise_conv_kernel()(
+    tiled = taps == 4 and rows >= 4 * dilation and _gpu_generation() >= 15
+    groups = -(-rows // (4 * dilation)) * dilation if tiled else rows
+    return _depthwise_conv_kernel(tiled)(
         inputs = [x, weight], template = [("T", x.dtype), ("C", channels), ("K", taps), ("DIL", dilation)],
-        grid = (channels, rows, batch), threadgroup = (min(channels, 256), 1, 1),
+        grid = (channels, groups, batch), threadgroup = (min(channels, 256), 1, 1),
         output_shapes = [(batch, rows, channels)], output_dtypes = [x.dtype],
     )[0]
 
@@ -24053,7 +24077,7 @@ def _depthwise_conv_verified(dtype, channels, taps, dilation):
     _staged_ready()
     keys = mx.random.split(mx.random.key(channels), 3)
     weight = mx.random.normal((channels, taps, 1), key = keys[0]).astype(dtype)
-    for rows, scale, key in ((1, 1, keys[1]), (67, 64, keys[2])):
+    for rows, scale, key in ((1, 1, keys[1]), (max(67, 4 * dilation + 3), 64, keys[2])):
         x = (mx.random.normal((2, rows + (taps - 1) * dilation, channels), key = key) * scale).astype(dtype)
         native, fused = mx.conv1d(x, weight, dilation = dilation, groups = channels), _depthwise_conv(x, weight, dilation)
         if not _settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()):
