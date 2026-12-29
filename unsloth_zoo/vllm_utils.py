@@ -96,7 +96,6 @@ from .log import logger
 from unsloth_zoo_downloads import vllm_lora_add
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
-global LORA_REQUEST_ID
 
 # Must be absolute: FlashInfer symlinks trtllm-gen MoE headers here; a relative one breaks sm100 builds.
 def _maybe_set_flashinfer_workspace_base():
@@ -3218,9 +3217,6 @@ def patch_vllm(debug = True):
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
-    global LORA_REQUEST_ID
-    LORA_REQUEST_ID = 1
-    _RESERVED_LORA_IDS.clear()
 pass
 
 
@@ -10681,6 +10677,8 @@ pass
 
 
 # vLLM caches LoRA by id: an automatic request reusing an explicit id would get that adapter's weights.
+# Never restarted: patch_vllm runs for each load, and an earlier engine still holds its adapters.
+LORA_REQUEST_ID = 1
 _RESERVED_LORA_IDS = set()
 
 def _reserve_lora_id(lora_request_id):

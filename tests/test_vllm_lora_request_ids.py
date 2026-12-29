@@ -46,3 +46,16 @@ def test_explicit_reuse_and_large_ids_kept(adapters):
     assert vu.load_lora(model, dirs[1], lora_request_id = 1_000_000).lora_int_id == 1_000_000
     auto = [vu.load_lora(model, dirs[2]).lora_int_id for _ in range(8)]
     assert len(set(auto)) == 8 and 7 not in auto and max(auto) < 1_000_000
+
+
+def test_patch_for_another_model_keeps_live_request_ids(adapters, monkeypatch):
+    model, dirs = adapters
+    monkeypatch.setattr(vu, "_RESERVED_LORA_IDS", set())
+    first = vu.load_lora(model, dirs[0]).lora_int_id
+    # Another fast_inference load patches vLLM again while the first engine has this id cached.
+    vu.patch_vllm()
+    second = vu.load_lora(model, dirs[1]).lora_int_id
+    assert first != second
+    reserved = vu.load_lora(model, dirs[2], lora_request_id = second + 2).lora_int_id
+    vu.patch_vllm()
+    assert vu.load_lora(model, dirs[3]).lora_int_id not in {first, second, reserved}
