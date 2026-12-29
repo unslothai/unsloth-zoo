@@ -15,6 +15,7 @@ from test_block_swap_layer_major import (
     _step,
     lm,
 )
+from torch.nn.modules import module as nn_module
 
 LAYERS, DEPTH, MICRO = 8, 2, 2
 
@@ -63,14 +64,15 @@ def test_frozen_blocks_are_neither_fetched_nor_replayed_in_the_backward(reentran
 @pytest.mark.parametrize("reentrant", [True, False])
 @pytest.mark.parametrize("case", ["all layers", "one layer", "embedding", "head", "no embedding", "stand-in",
                                   "input gradient", "embedding gradient", "backward hook",
-                                  "backward pre hook", "embedding backward hook"])
+                                  "backward pre hook", "embedding backward hook",
+                                  "global backward hook", "global backward pre hook"])
 def test_a_needed_gradient_keeps_the_whole_backward(case, reentrant):
     model = _model(reentrant = reentrant, layers = LAYERS, arch = "qwen3", train_embed = case == "embedding",
                    train_head = case == "head")
     layers, embedding = _layers(model), model.get_input_embeddings()
     swapper = _swapped(model, layers, frozen = {"all layers": 0, "one layer": 7}.get(case, 6))
     batches, items = _batches(n = MICRO)
-    seen = []
+    seen, handle = [], None
     if case == "no embedding":
         def missing():
             raise NotImplementedError
@@ -89,10 +91,20 @@ def test_a_needed_gradient_keeps_the_whole_backward(case, reentrant):
         layers[2].mlp.register_full_backward_pre_hook(lambda module, out: seen.append(out[0].clone()))
     elif case == "embedding backward hook":
         embedding.register_full_backward_hook(lambda module, grads, out: seen.append(out[0].clone()))
-    _check(model, swapper, batches, items, replays = MICRO * LAYERS)
+    elif case == "global backward hook":
+        handle = nn_module.register_module_full_backward_hook(
+            lambda module, grads, out: seen.append(out[0].clone()) if module is layers[2].mlp else None)
+    elif case == "global backward pre hook":
+        handle = nn_module.register_module_full_backward_pre_hook(
+            lambda module, out: seen.append(out[0].clone()) if module is layers[2].mlp else None)
+    try:
+        _check(model, swapper, batches, items, replays = MICRO * LAYERS)
+    finally:
+        if handle is not None:
+            handle.remove()
     if case == "input gradient":
         assert all(batch["inputs_embeds"].grad is not None for batch in batches)
-    if case.startswith(("embedding gradient", "backward", "embedding backward")):
+    if case.startswith(("embedding gradient", "backward", "embedding backward", "global")):
         assert len(seen) == 2 * MICRO and all(torch.equal(a, b) for a, b in zip(seen, seen[MICRO:]))
 
 
