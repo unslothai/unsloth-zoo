@@ -368,6 +368,78 @@ def test_hub_fetches_pin_one_commit(tmp_path, monkeypatch, low_disk):
     assert _fake_hub.revisions and set(_fake_hub.revisions) == {_ModelInfo.sha}
 
 
+@pytest.mark.parametrize("state", ["there", "gone", "other repo", "4-bit"])
+def test_hub_fetches_use_the_revision_the_base_was_loaded_from(tmp_path, monkeypatch, capsys, state):
+    import huggingface_hub
+    from huggingface_hub.errors import RevisionNotFoundError
+    from unsloth_zoo import saving_utils as S
+
+    loaded = "f" * 40
+
+    def _model_info(self, repo_id, revision = None, **k):
+        if revision is None:
+            return _ModelInfo()
+        assert revision == loaded and state not in ("other repo", "4-bit")
+        if state == "gone":
+            raise RevisionNotFoundError.__new__(RevisionNotFoundError)
+        return type("Info", (), {"sha": revision})()
+
+    base, peft_model = _build(tmp_path, "20KB")
+    peft_model.config._name_or_path = "fake/repo-bnb-4bit" if state == "other repo" else "fake/repo"
+    peft_model.config._commit_hash = loaded
+    monkeypatch.setattr(huggingface_hub.HfApi, "model_info", _model_info)
+    monkeypatch.setattr(S, "check_model_quantization_status",
+                        lambda name, token = None: (True, "nf4") if state == "4-bit" else (False, None))
+    _fake_hub(monkeypatch, base, fail = False)
+    H.run_merge(peft_model, base, str(tmp_path / "out"), save_dtype = torch.float32, low_disk_space_usage = True)
+    assert set(_fake_hub.revisions) == {loaded if state == "there" else _ModelInfo.sha}
+    assert ("merged into the latest weights" in capsys.readouterr().out) is (state == "gone")
+
+
+def test_the_loaded_revision_decides_whether_the_base_is_quantized(tmp_path, monkeypatch):
+    import huggingface_hub
+    from safetensors.torch import load_file, save_file
+    from unsloth_zoo import saving_utils as S
+
+    base, peft_model = _build(tmp_path)
+    path = os.path.join(base, "model.safetensors")
+    tensors, stored = load_file(path), {}
+    for name, weight in tensors.items():
+        if "_proj" in name:
+            scale = weight.abs().amax(1, keepdim = True) / 448
+            stored[name.replace(".weight", ".weight_scale")] = scale
+            weight = (weight / scale).to(torch.float8_e4m3fn)
+        stored[name] = weight.contiguous()
+    save_file(stored, path, {"format": "pt"})
+    loaded = "f" * 40
+    peft_model.config._name_or_path, peft_model.config._commit_hash = "fake/repo", loaded
+    monkeypatch.setattr(
+        huggingface_hub.HfApi, "model_info", lambda self, repo_id, revision = None, **k: type("Info", (), {"sha": revision})())
+    asked = []
+    monkeypatch.setattr(S, "check_model_quantization_status", lambda name, token = None: asked.append(name) or (True, "fp8"))
+    _fake_hub(monkeypatch, base, fail = False)
+    out = str(tmp_path / "out")
+    H.run_merge(peft_model, base, out, save_dtype = torch.bfloat16)
+    assert len(asked) == 2 and set(asked) == {f"fake/repo@{loaded}"}
+    merged = H.read_safetensors_dir(out)
+    assert set(merged) == set(tensors) and torch.float8_e4m3fn not in {t.dtype for t in merged.values()}
+    name = next(n for n in tensors if n.endswith("0.mlp.down_proj.weight"))
+    torch.testing.assert_close(
+        merged[name].float(), H._ref_dense(tensors[name], H.extract_adapted(peft_model)[name]).float(), atol = 2e-2, rtol = 7e-2)
+
+
+@pytest.mark.parametrize("config_class", ["LlamaConfig", "Qwen2VLConfig", "Qwen2_5_VLConfig"])
+def test_the_loaded_commit_is_found_on_configs_that_answer_from_their_text_config(config_class):
+    import transformers
+    from types import SimpleNamespace
+    from unsloth_zoo.saving_utils import _loaded_hub_commit
+
+    config = getattr(transformers, config_class)()
+    config._name_or_path, vars(config)["_commit_hash"] = "org/base", "f" * 40
+    assert _loaded_hub_commit("org/base", SimpleNamespace(config = config)) == "f" * 40
+    assert _loaded_hub_commit("org/other", SimpleNamespace(config = config)) is None
+
+
 def test_hub_fetches_unpinned_when_commit_unknown(tmp_path, monkeypatch):
     import huggingface_hub
 
