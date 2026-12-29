@@ -777,6 +777,7 @@ def _grow_embedding_in_place(weight, n_rows):
     # All Unsloth Zoo code licensed under LGPLv3
     rows, plain = weight.shape[0], type(weight.data) is torch.Tensor
     mean = weight.detach().mean(0, dtype = torch.float32).to(weight.dtype) if plain and weight.is_floating_point() else 0
+    # A view of the checkpoint file cannot grow, and other tensors may lie behind the table.
     if plain and not (weight.untyped_storage().resizable() and weight.is_contiguous()
                       and weight.untyped_storage().nbytes() == weight.numel() * weight.element_size()):
         weight.data = torch.cat((weight.data, weight.new_empty(n_rows - rows, weight.shape[1])))

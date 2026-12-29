@@ -269,7 +269,7 @@ def _set_table(model, table, two_parameters = False):
 
 
 def _mapped(table):
-    mapped =torch.frombuffer(bytearray(table.numpy().tobytes()), dtype = table.dtype).view_as(table)
+    mapped = torch.frombuffer(bytearray(table.numpy().tobytes()), dtype = table.dtype).view_as(table)
     assert not mapped.untyped_storage().resizable()
     return mapped
 
