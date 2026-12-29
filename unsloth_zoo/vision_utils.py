@@ -1405,6 +1405,19 @@ def video_processor_kwargs(processor, videos, fps):
     return new_videos, kwargs
 
 
+# Where transformers' apply_chat_template also looks for the file of an image or video part.
+_MEDIA_SOURCE_KEYS = {"image": ("url", "path", "base64"), "video": ("url", "path")}
+
+
+def _name_media_source(part):
+    """`{"type": "image", "url": x}` as `{"type": "image", "image": x}`; parts already named are returned as is."""
+    kind = part.get("type")
+    if kind not in _MEDIA_SOURCE_KEYS or any(part.get(k) is not None for k in ("image", "image_url", "video")):
+        return part
+    source = next((part[k] for k in _MEDIA_SOURCE_KEYS[kind] if part.get(k)), None)
+    return part if source is None else {**part, kind: source}
+
+
 def extract_vision_info(conversations: Union[List[Dict], List[List[Dict]]]) -> List[Dict]:
     vision_infos = []
     if len(conversations) == 0:
@@ -1416,7 +1429,7 @@ def extract_vision_info(conversations: Union[List[Dict], List[List[Dict]]]) -> L
             if isinstance(message["content"], list):
                 for ele in message["content"]:
                     if ele["type"] in ("image", "image_url", "video"):
-                        vision_infos.append(ele)
+                        vision_infos.append(_name_media_source(ele))
     return vision_infos
 
 
@@ -1572,7 +1585,8 @@ def _process_videos_only(messages, size_factor, clip_frames=None, image_processo
     parts = [
         part for message in messages if isinstance(message.get("content"), list)
         for part in message["content"]
-        if isinstance(part, dict) and part.get("type") == "video" and part.get("video") is not None
+        if isinstance(part, dict) and part.get("type") == "video"
+        and _name_media_source(part).get("video") is not None
     ]
     if not parts:
         return [], None
