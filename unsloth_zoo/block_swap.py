@@ -1735,10 +1735,9 @@ def swapped_weights_resident(module, *, wait_only = False):
                 continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
-            was = b.resident
+            held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
-            held.append((sw, b, was))
         yield
     finally:
         for sw, b, was in reversed(held):
@@ -1920,7 +1919,7 @@ def _patch_peft_adapter_init():
                 return save(self, adapter_name, *args, **kwargs)
             # A reload may already have given the module its shape: then only a copy under way is waited for.
             module = self.original_module
-            missing = any(p.numel() == 0 for p in module.parameters())
+            missing = any(t.numel() == 0 for p in module.parameters() for t in _tensors(_held(p)))
             with swapped_weights_resident(module, wait_only = not missing):
                 return save(self, adapter_name, *args, **kwargs)
 

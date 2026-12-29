@@ -103,3 +103,46 @@ def test_a_plain_lora_reads_no_offloaded_weight(net, monkeypatch):
     monkeypatch.setattr(sw, "_fetch", functools.partial(pytest.fail, "read a layer"), raising = False)
     model = peft.get_peft_model(model, _config())
     model.add_adapter("next", _config())
+
+
+def test_a_wrapped_saved_module_copies_the_real_weights(monkeypatch):
+    # The wrapper of an evicted weight still reports the full shape.
+    torchao = pytest.importorskip("torchao.quantization")
+    if not hasattr(torchao, "Float8Tensor"):
+        pytest.skip("this torchao has no Float8Tensor")
+    monkeypatch.setattr(ModulesToSaveWrapper, "update", ModulesToSaveWrapper.update)
+    layers = nn.ModuleList([_Layer() for _ in range(5)]).requires_grad_(False)
+    for layer in layers:
+        layer.w.weight = nn.Parameter(
+            torchao.Float8Tensor.from_hp(layer.w.weight.data, granularity = torchao.PerRow()), requires_grad = False)
+    real = [layer.w.weight.dequantize().clone() for layer in layers]
+    sw = swapped._swap(layers)
+    monkeypatch.setattr(swapped._mod, "_LIVE_SWAPS", {sw})
+    getattr(swapped._mod, "_patch_peft_adapter_init", lambda: None)()
+    for layer, value in zip(layers, real):
+        copy = ModulesToSaveWrapper(layer.w, "default").modules_to_save["default"].weight
+        assert torch.equal(copy.dequantize(), value)
+
+
+@pytest.mark.parametrize("where", ["read", "init"])
+def test_an_error_leaves_the_layer_where_it_was(net, monkeypatch, where):
+    model, _, sw = net
+    resident = [block.resident for block in sw.blocks]
+    free = sum(map(len, sw.free.values()))
+    late = next(block for block in sw.blocks if not block.resident)
+    wait = swapped._mod._Block.wait
+
+    def broken(self, *args, **kwargs):
+        if where == "read" and self is not late:
+            return wait(self)
+        if where == "init" and not late.resident:
+            return norm(self, *args, **kwargs)
+        raise RuntimeError("broken")
+
+    norm = dora.DoraLinearLayer.get_weight_norm
+    owner, name = (swapped._mod._Block, "wait") if where == "read" else (dora.DoraLinearLayer, "get_weight_norm")
+    monkeypatch.setattr(owner, name, broken)
+    with pytest.raises(RuntimeError, match = "broken"):
+        peft.get_peft_model(model, _config(use_dora = True))
+    assert [block.resident for block in sw.blocks] == resident
+    assert sum(map(len, sw.free.values())) == free
