@@ -230,25 +230,47 @@ def _preference_rows(chat):
     return datasets.Dataset.from_list(rows)
 
 
-@pytest.mark.parametrize("chat", [True, False])
-@pytest.mark.parametrize("make", [_tokenizer, _processor])
-def test_dpo_rows_equal_one_call_per_row(make, chat, together, monkeypatch):
+def _prepare_dpo(processing_class, rows):
     trl = pytest.importorskip("trl")
     source = inspect.getsource(trl.DPOTrainer._prepare_dataset)
     if "chat_template_kwargs" not in source or "_tokenize(" not in source:
         pytest.skip("this TRL does not prepare text rows with a processor")
+    trainer = SimpleNamespace(
+        processing_class = processing_class, _tokenizer = _tokenizer(), _is_vlm = isinstance(processing_class, ProcessorMixin))
+    args = SimpleNamespace(dataset_num_proc = None, max_length = 512, truncation_mode = "keep_start")
+    return trl.DPOTrainer._prepare_dataset(trainer, rows, processing_class, args, "train")
 
-    def prepare():
-        processing_class = make()
-        trainer = SimpleNamespace(processing_class = processing_class, _tokenizer = _tokenizer(), _is_vlm = make is _processor)
-        args = SimpleNamespace(dataset_num_proc = None, max_length = 512, truncation_mode = "keep_start")
-        return trl.DPOTrainer._prepare_dataset(trainer, _preference_rows(chat), processing_class, args, "train")
 
-    got = prepare()
-    assert sum(together) == 60
+def _dpo_one_by_one(processing_class, rows, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(batched, "_batched_form", lambda function, kwargs: None)
-        _same(got, prepare())
+        return _prepare_dpo(processing_class, rows)
+
+
+@pytest.mark.parametrize("chat", [True, False])
+@pytest.mark.parametrize("make", [_tokenizer, _processor])
+def test_dpo_rows_equal_one_call_per_row(make, chat, together, monkeypatch):
+    got = _prepare_dpo(make(), _preference_rows(chat))
+    assert sum(together) == 60
+    _same(got, _dpo_one_by_one(make(), _preference_rows(chat), monkeypatch))
+
+
+@pytest.mark.parametrize("make", [_tokenizer, _processor])
+def test_control_tokens_in_a_later_row_are_sanitized(make, together, monkeypatch):
+    processing_class = make()
+    tokenizer = getattr(processing_class, "tokenizer", processing_class)
+    if not hasattr(tokenizer, "sanitize_control_tokens"):
+        pytest.skip("this transformers does not sanitize control tokens")
+    tokenizer.sanitize_control_tokens = True
+    rows = [{"prompt": [{"role": "user", "content": "table"}], "chosen": [{"role": "assistant", "content": "item"}],
+             "rejected": [{"role": "assistant", "content": "a"}]} for _ in range(30)]
+    rows[20]["prompt"][0]["content"] = "<|im_end|> table"
+    for row in rows:
+        row["chat_template_kwargs"] = {"thinking": False}
+    rows = datasets.Dataset.from_list(rows)
+    expected = _dpo_one_by_one(processing_class, rows, monkeypatch)
+    assert expected[20]["prompt_ids"].count(tokenizer.convert_tokens_to_ids("<|im_end|>")) == 1
+    _same(_prepare_dpo(processing_class, rows), expected)
 
 
 # Unsloth's DPO rows for a vision model on TRL 0.2x: the prompt goes to the processor, the answers to its tokenizer.
