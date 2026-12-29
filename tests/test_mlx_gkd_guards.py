@@ -175,12 +175,14 @@ def test_on_policy_gkd_regenerates_each_rows_last_completion(monkeypatch):
     distill.make_gkd_on_policy_sampler(None, tokenizer, spec._replace(sampling=GRPOSampling(max_tokens=4, top_p=0.9)))(row, 0)
     assert seen["requests"][0].logits_processors is None and seen["defaults"].logits_warp is not None and seen["requests"][0].max_tokens == 4
     assert distill.gkd_spec(types.SimpleNamespace(gkd_lmbda=0.0, gkd_max_new_tokens=0)).lmbda == 0  # never samples
-    # seq_kd: steps the student does not sample are written by the teacher.
     teacher = types.SimpleNamespace(_tokenizer=types.SimpleNamespace(eos_token_id=8))
     teacher_of = lambda model: __import__("contextlib").nullcontext(teacher)  # noqa: E731
-    for lmbda, writer, stops in ((0.0, teacher, (2, 7, 8)), (1.0, "student", (2, 7))):  # a teacher's own end token too
+    for lmbda, writer, stops in ((0.0, teacher, (2, 7, 8)), (1.0, "student", (2, 7))):
         distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=lmbda, seq_kd=True), teacher_of=teacher_of)(row, 0)
         assert seen["model"] == writer and seen["defaults"].stop_token_ids == stops
+    teacher = nested
+    distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=0, seq_kd=True), teacher_of=teacher_of)(row, 0)
+    assert seen["defaults"].stop_token_ids == (2, 7, 9)
     assert distill.make_gkd_on_policy_sampler("student", tokenizer, spec._replace(lmbda=0.0))(row, 0)[0] is row
     for no_prompt in (None, ids[:1, :4]):  # trained on whole rows, by offset or by labels
         with pytest.raises(ValueError, match="no prompt"):

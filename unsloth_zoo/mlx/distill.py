@@ -608,7 +608,7 @@ def gkd_stop_ids(tokenizer, model = None):
     from .grpo import _eos_ids
     from .utils import _config_get
 
-    eos_id = int(tokenizer.eos_token_id)
+    eos_id = getattr(tokenizer, "eos_token_id", None)
     ids = {token for token, in _eos_stop_tokens(tokenizer)}
     for config in (getattr(model, "config", None), getattr(model, "_config", None)):
         ids.update(_eos_ids(_config_get(config, "eos_token_id")))
@@ -617,7 +617,8 @@ def gkd_stop_ids(tokenizer, model = None):
     # Some vision processors add their end-of-turn id only here.
     criteria = getattr(getattr(tokenizer, "tokenizer", tokenizer), "stopping_criteria", None)
     ids.update(_eos_ids(getattr(criteria, "eos_token_ids", None)))
-    return (eos_id, *sorted(ids - {eos_id, None}))
+    primary = () if eos_id is None else (int(eos_id),)
+    return (*primary, *sorted(ids - {None, *primary}))
 
 
 def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
@@ -785,10 +786,10 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                 completions = dict(zip(live, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
         elif requests:
             with rollout_context(), writer as writing_model:
-                own = None if student else getattr(writing_model, "_tokenizer", None)
-                stops = stop_ids  # a teacher also ends on its own end tokens
-                if getattr(own, "eos_token_id", None) is not None:
-                    stops = tuple(dict.fromkeys((*stop_ids, *gkd_stop_ids(own, writing_model))))
+                stops = stop_ids
+                if not student:
+                    own = gkd_stop_ids(getattr(writing_model, "_tokenizer", None), writing_model)
+                    stops = tuple(dict.fromkeys((*stop_ids, *own)))
                 results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
                     stop_token_ids=stops, token_ids_only=True, completion_batch_size=len(requests),
                     logits_warp=_rollout_sampling(sampling, ())[1],
