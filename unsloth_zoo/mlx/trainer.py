@@ -2890,7 +2890,6 @@ class MLXTrainer:
             policy = replace(policy, arch_overrides=(), backend_overrides=())
         decision = resolve_training_compile(model, policy=policy, **kwargs)
         if decision.enabled and switching:
-            # Reusing an image trace after a text batch skips Phi-4's Python decoder weight switch.
             reason = "Phi-4 switches decoder weights between batches"
             if decision.strict_requested:
                 raise ValueError(f"Unsloth: strict mx.compile cannot be enabled because {reason}.")

@@ -6017,7 +6017,7 @@ def test_prompt_media_slots(kind, monkeypatch):
         media = preference._vision_prompt_media(row, None, processor)[1]
         assert [x.width if kind == "image" else np.asarray(x).flat[0] for x in media] == expected
         assert bare == {"type": kind}
-        row[kind + "s"] = [make(n) for n in (9, 10, 11)]  # one per part, so it replaces the inline one too
+        row[kind + "s"] = [make(n) for n in (9, 10, 11)]
         assert grpo._encode_grpo_prompt(None, row, processor, True)[3][key][:, 0].tolist() == [9, 10, 11]
         for count in (1, 4):
             row[kind + "s"] = [make(3)] * count
@@ -6040,7 +6040,6 @@ def test_prompt_clips_keep_their_own_hints(monkeypatch):
     _grpo_media(row, VisionProcessor())
     assert seen == [{"video": "c.mp4", "fps": 5}, {"video": list(frames), "nframes": 6}]
     seen.clear()
-    # Arrow fills the keys a cell lacks with None.
     row["video"] = [{"type": None, "video": "d.mp4", "nframes": 4, "fps": None}, {"type": None, "video": None, "path": "e.mp4"}]
     _grpo_media(row, VisionProcessor())
     assert seen == [{"video": "d.mp4", "nframes": 4}, {"video": "e.mp4", "nframes": 6}]

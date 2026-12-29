@@ -172,7 +172,6 @@ class PromptVideo:
 
 
 def _bind_prompt_media(row, messages, *kinds):
-    """Fill bare parts on the normalized message copy before the extractor chooses a source."""
     row = dict(row)
     for kind in kinds:
         parts = [
@@ -188,7 +187,7 @@ def _bind_prompt_media(row, messages, *kinds):
             if value is not None:
                 column = value if isinstance(value, list) else [value]
                 column = [item for item in column if item is not None]
-                if kind == "video" and column:  # Arrow fills the keys a cell lacks with None
+                if kind == "video" and column:
                     row[key] = column = [
                         {k: v for k, v in item.items() if v is not None} if isinstance(item, dict) else item
                         for item in column
@@ -212,7 +211,7 @@ def _bind_prompt_media(row, messages, *kinds):
             if kind == "video":
                 media = _video_element_dict(list(item) if isinstance(item, tuple) else item)
             if part.get(kind) is not None:
-                part.clear()  # its hints describe the inline item being replaced
+                part.clear()
             part.update(media, type=kind)
         for key in keys:
             row.pop(key, None)
@@ -267,7 +266,6 @@ def _prompt_inputs(processor, texts, media_rows, model_config=None):
                 "Unsloth MLX: Phi-4 image prompts require patch_mode='patched'. "
                 "The native embedder treats each expanded token as a separate image."
             )
-        # Fix response boundaries and rollout budgets on the same expanded ids as SFT.
         expanded = _prepare_vlm_batch_for_compile(
             dict(inputs), {"model_type": kind}, phase="content",
         )
@@ -275,7 +273,6 @@ def _prompt_inputs(processor, texts, media_rows, model_config=None):
         inputs["attention_mask"] = expanded["attention_mask"]
     timing = inputs.pop("_unsloth_second_per_grid_ts", None)
     if timing:
-        # Generation concatenates arrays across prompts but takes scalars from the first.
         inputs["second_per_grid_ts"] = np.asarray(timing, dtype=np.float32)
     return inputs
 
@@ -1134,7 +1131,6 @@ def _follows_prompt_layout(key, value, text_shape):
 
 
 def _answer_cross_attention(value, mask, lengths, width, positions=None):
-    # Mllama continues attending to the final prompt token's tiles throughout the answer.
     value = np.asarray(value)
     out = np.zeros((len(lengths), width, *value.shape[2:]), dtype=value.dtype)
     for i, (start, end) in enumerate(lengths):

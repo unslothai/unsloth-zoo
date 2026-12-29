@@ -1101,8 +1101,6 @@ class _ForwardWidth(_Delegate):
 
 
 class _CrossAttentionForward(_ForwardWidth):
-    """Mllama's cross-attention keys are not cached by mlx-vlm's batch decoder."""
-
     def __init__(self, target, prompt):
         super().__init__(target)
         self.states = prompt.pop("cross_attention_states")
@@ -4067,7 +4065,6 @@ class _VLMBatchAdapter:
         groups: dict[Any, list[int]] = {}
         for index, request in enumerate(requests):
             if request.audio is None:
-                # Keep each image state with its request when the decoder retires rows.
                 separate = "cross_attention_mask" in (request.vision_inputs or {})
                 groups.setdefault(index if separate else self._group_key(request), []).append(index)
         for indices in groups.values():
