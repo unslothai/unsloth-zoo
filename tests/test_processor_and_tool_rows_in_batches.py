@@ -55,7 +55,9 @@ class ToyProcessor(ProcessorMixin):
         self.texts += len(texts)
         if any("<image>" in t for t in texts):
             raise ValueError("Found <image> in the text but no images were passed.")
-        kwargs.pop("return_text_replacement_offsets", None)
+        # Transformers 4 also sends the settings of the template here, and processors drop them.
+        known = ("add_special_tokens", "return_offsets_mapping", "sanitize_control_tokens", "return_tensors")
+        kwargs = {key: value for key, value in kwargs.items() if key in known}
         out = self.tokenizer(texts, padding = padding if self.ragged else True, **kwargs)
         if self.changes and len(texts) > 1:
             out["input_ids"] = [self.changes(ids) for ids in out["input_ids"]]
@@ -232,6 +234,9 @@ def _preference_rows(chat):
 
 def _prepare_dpo(processing_class, rows):
     trl = pytest.importorskip("trl")
+    # On a Mac the name is the MLX trainer.
+    if not hasattr(trl.DPOTrainer, "_prepare_dataset"):
+        pytest.skip("not TRL's DPOTrainer")
     source = inspect.getsource(trl.DPOTrainer._prepare_dataset)
     if "chat_template_kwargs" not in source or "_tokenize(" not in source:
         pytest.skip("this TRL does not prepare text rows with a processor")
