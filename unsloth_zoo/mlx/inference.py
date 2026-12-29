@@ -18729,10 +18729,11 @@ class DraftTree(NamedTuple):
     rank: mx.array
     score: mx.array = None
     logq: mx.array = None
+    seed_tokens: mx.array = None
 
     def first(self, rows):
         return DraftTree(self.tokens[:rows], self.parent[:rows], self.block.first(rows), self.rank[:rows], self.score[:rows],
-                         self.logq[:rows])
+                         self.logq[:rows], self.seed_tokens)
 
 
 _TAKEN_TREE_ROWS = 10  # a gated delta layer keeps eight forked states, and the last two rows fork none
@@ -18771,7 +18772,8 @@ def _lattice_tree(pred, projected, succ, anchor, candidates, unary, rows, taken 
         output_shapes = [(rows,), (rows,), (rows,), (rows, depth + 1), (rows,), (rows,), (rows,), (rows,), (rows,)],
         output_dtypes = [mx.int32] * 7 + [mx.float32] * 2)
     tokens, depths, parents, path, fork, back, rank, score, logq = outputs
-    return DraftTree(tokens, parents, TreeBlock(depths, path, fork, back), rank, score, logq)
+    seeds = candidates.transpose(0, 2, 1).reshape(-1)
+    return DraftTree(tokens, parents, TreeBlock(depths, path, fork, back), rank, score, logq, seeds)
 
 
 @functools.cache
@@ -20047,8 +20049,29 @@ class _TargetHeadFP32(nn.Module):
                 or self._layout != (p.group_size, p.bits, p.mode) or not p.__dict__.get("_unsloth_lane_qmm"))
 
     def verify_rows(self, x):
-        p, greedy = self.base_head, getattr(_VERIFY_STATE, "greedy_rows", ())
-        if (os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") == "0" or not getattr(_VERIFY_STATE, "lane", False)
+        p = self.base_head
+        if (req := getattr(_VERIFY_STATE, "ranked_head", None)) is not None:
+            if (getattr(_VERIFY_STATE, "lane", False) and not self._declined(p, x)
+                    and x.ndim == 3 and x.shape[0] == 1
+                    and _ranked_head_rows(x.shape[1])):
+                shape = _stock_sparse_head_shape(p)
+                if (shape is not None and shape[2] == x.dtype
+                        and (req.temperature == 0 or req.top_k < shape[0])
+                        and matmul.ranked_head_supported(*shape[:2], p.group_size, p.bits, p.mode, x.dtype)
+                        and _full_head_admitted(p, x, *shape[:2], self._bindings)
+                        and (planes := _ranked_head_cache(p, *shape[:2])) is not None):
+                    flat = x.reshape(-1, shape[1])
+                    _ranked_head_first_use("draw", flat, p, req)
+                    keys = None if req.keys is None else req.keys[: flat.shape[0]]
+                    tok, unc = matmul.ranked_head_draw(
+                        flat, *planes, top_k = req.top_k, temperature = req.temperature, top_p = req.top_p,
+                        min_p = req.min_p, keys = keys, seed_tokens = req.seed_tokens,
+                        group_size = p.group_size, force_fallback = req.force_fallback,
+                    )
+                    req.out.append((tok, unc, flat, p, keys))
+                    return mx.zeros((1, flat.shape[0], 1), mx.float32)
+        greedy = getattr(_VERIFY_STATE, "greedy_rows", ())
+        if (not _verify_shortlist_on() or not getattr(_VERIFY_STATE, "lane", False)
                 or self._declined(p, x) or p.bits != 8 or x.ndim != 3 or len(greedy) != x.shape[0] or not all(greedy)
                 or x.size // x.shape[-1] > matmul.LANE_QMM_MAX_ROWS):
             return None
@@ -20153,6 +20176,108 @@ def _verify_head_scan(head, N, K):
     # Pin the storage against address reuse, but release the copy when a source array dies.
     head.__dict__[key] = storage, packed, tuple(map(copy.copy, source)), tuple(ref(a, discard) for a in source)
     return packed
+
+
+def _verify_shortlist_on():
+    return os.environ.get("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "1") != "0"
+
+
+_RANKED_HEAD_SEEN = set()
+
+
+def _ranked_head_rows(rows):
+    # A raised cutoff keeps its widths native.
+    return matmul._RANKED_HEAD_MIN_ROWS <= rows <= matmul._RANKED_HEAD_MAX_ROWS and (_LANE_LOW_ROWS <= 4 or rows > _LANE_LOW_ROWS)
+
+
+def ranked_head_widths(lm, widths):
+    head, widths = getattr(lm, "lm_head", None), tuple(filter(_ranked_head_rows, widths))
+    if not widths or not isinstance(head, _TargetHeadFP32) or not _fast_verify_held(lm):
+        return ()
+    shape = _stock_sparse_head_shape(head.base_head)
+    return () if shape is None or _ranked_head_cache(head.base_head, *shape[:2]) is None else widths
+
+
+def refuse_ranked_head(lm):
+    held = vars(lm.lm_head.base_head)
+    held.pop("_unsloth_ranked_head_copy", None)
+    held["_unsloth_ranked_head_refused"] = True
+
+
+def _ranked_head_first_use(stage, flat, head, req):
+    """Count the round that compiles this stage's kernels, so it sets no price."""
+    rank = 0 if req.temperature == 0 else req.top_k
+    kernels = (stage, *flat.shape, head["weight"].shape[0], head.group_size, rank, rank and 0 < req.top_p < 1,
+               rank and stage == "fallback" and req.min_p > 0)
+    if kernels not in _RANKED_HEAD_SEEN:
+        _RANKED_HEAD_SEEN.add(kernels)
+        _FIRST_USE_WORK[0] += 1
+
+
+class _RankedHeadRequest(NamedTuple):
+    top_k: int
+    temperature: float
+    top_p: float
+    min_p: float
+    keys: mx.array | None
+    seed_tokens: mx.array | None
+    out: list
+    force_fallback: bool = False
+
+
+@contextmanager
+def _ranked_head_verify(request):
+    outer = getattr(_VERIFY_STATE, "ranked_head", None)
+    _VERIFY_STATE.ranked_head = request
+    try:
+        yield
+    finally:
+        _VERIFY_STATE.ranked_head = outer
+
+
+def _full_head_admitted(head, x, N, K, bindings):
+    """Whether the kernel that settles uncertain rows has passed its first-use check at x's rows, run here if due."""
+    verdicts = _packing_cache(_NAX_QMM_VERIFIED)
+    key = _small_m_runtime_key(_LANE_QMM_ROUTE, x.shape[1], N, K, head.group_size, head.bits, x.dtype, False)
+    if verdicts.get(key) is None:
+        _nax_small_m_qmm(head, x, bindings, _LANE_QMM_ROUTE, (1, matmul.LANE_QMM_MAX_ROWS))
+    return verdicts.get(key) is True
+
+
+def _ranked_head_cache(head, N, K):
+    """Packed screen and original storage for exact rereads, released with the head or source weights."""
+    if ("_unsloth_ranked_head_refused" in vars(head)
+            or not matmul.ranked_head_supported(N, K, head.group_size, head.bits, head.mode, head.scales.dtype)):
+        return None
+    source = head.weight, head.scales, head.biases
+    key = "_unsloth_ranked_head_copy"
+    storage = tuple((a.dtype, view) for a, view in zip(source, _verify_head_storage(source)))
+    held = head.__dict__.get(key)
+    if held is not None and held[0] == storage:
+        return held[1]
+    handles = tuple(map(copy.copy, source))
+    packed = matmul.ranked_head_build(*handles, head.group_size)
+    _FIRST_USE_WORK[0] += 1
+
+    def discard(dead, owner = ref(head)):
+        module = owner()
+        if module is not None and (cache := module.__dict__.get(key)) and any(dead is link for link in cache[-1]):
+            module.__dict__.pop(key, None)
+
+    head.__dict__[key] = storage, packed, handles, tuple(ref(a, discard) for a in source)
+    return packed
+
+
+def _ranked_head_fallback(head, flat, req, keys):
+    _ranked_head_first_use("fallback", flat, head, req)
+    logits = matmul.lane_qmm(flat, head["weight"], head["scales"], head["biases"],
+                             head.group_size, head.bits, output_dtype = mx.float32)
+    if req.temperature == 0:
+        fast = _normalized_tree_argmax(logits)
+        return mx.argmax(logits - mx.logsumexp(logits, axis = -1, keepdims = True), axis = -1).astype(mx.uint32) if fast is None else fast
+    return _sampled_top_k_logits(
+        logits, keys, req.top_k, req.temperature, req.top_p, req.min_p, norm = mx.logsumexp(logits, axis = -1),
+    )[0]
 
 
 def _fp32_target_head(head, bindings):
@@ -20708,7 +20833,7 @@ class _MarkovTreeDrafter:
         slots = mx.arange(length * top, dtype = mx.int32).reshape(1, length, top)
         tree = _lattice_tree(pred, mx.ones((1, length, pred.shape[-1]), mx.float32), succ, mx.array([length * top], mx.int32),
                              slots, mx.zeros((1, length, top), mx.float32), rows, taken, calibration)
-        return tree._replace(tokens = tokens[tree.tokens])
+        return tree._replace(tokens = tokens[tree.tokens], seed_tokens = tokens[tree.seed_tokens])
 
 
 def markov_tree_drafter(model, original):
