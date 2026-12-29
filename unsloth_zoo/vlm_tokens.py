@@ -227,7 +227,7 @@ def short_row(row, messages, markers, picture):
     else: row["prompt"] = turns[0]["content"]
     if isinstance(row.get("completion"), str): row["completion"] = "a"
     # A set, not a tuple: a tuple would make every length of chat a kind of its own.
-    return row, (key[0] if key else None, frozenset(key), bool(row.get("tools")), bool(row.get("chat_template_kwargs")))
+    return row, (key[0] if key else None, frozenset(key), bool(row.get("tools")), repr(row.get("chat_template_kwargs")))
 
 
 def image_places(messages, markers):

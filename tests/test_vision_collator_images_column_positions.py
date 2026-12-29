@@ -368,6 +368,14 @@ def test_long_chats_are_no_new_kind_and_kinds_are_limited():
     assert all(known.takes(kind, lambda: tried.append(1), print) for kind in range(200)) and len(tried) == 64
 
 
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_template_options_of_a_row_are_a_kind_of_their_own(prompt_completion):
+    refuses = "{% if text_only and '<image>' in (messages | string) or text_only and 'image' in (messages | string) %}{{ raise_exception('no') }}{% endif %}"
+    collator = _collator(refuses + READS_BOTH)
+    row = lambda text_only: {**_single(RED, prompt_completion), "chat_template_kwargs": {"text_only": text_only}}
+    assert [_images_in(collator([row(text_only)])) for text_only in (True, False)] == [[0], [4]]
+
+
 def test_warnings_and_dead_links_do_not_repeat_for_every_row(monkeypatch):
     clock, told, asked = [0.0], [], []
     monkeypatch.setattr("unsloth_zoo.vlm_tokens.time.monotonic", lambda: clock[0])
