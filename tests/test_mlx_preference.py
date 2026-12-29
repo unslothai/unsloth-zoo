@@ -3752,10 +3752,10 @@ def test_dpo_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypa
     split = Dataset.from_list([vision_row()])  # read back by eval; the train list is held
     run = MLXDPOTrainer(Model(), Tokenizer(), data, eval_dataset=split, processor=VisionProcessor(),
                         args=MLXDPOConfig(**_generation_common(tmp_path, reference_free=True)))
-    with pytest.raises(ValueError, match="lose their images"):
-        run._prepare_data(True)
-    run.args.generate_during_eval, run.args.include_num_input_tokens_seen = False, "non_padding"
-    assert _run_generation_trainer(run, monkeypatch, [])["train_steps"] == 1 and sum(Model.pixels) == 2
+    run.args.include_num_input_tokens_seen = "non_padding"
+    calls = []
+    assert _run_generation_trainer(run, monkeypatch, calls)["train_steps"] == 1 and sum(Model.pixels) == 2
+    assert calls[0]["requests"][-1].vision_inputs["pixel_values"].tolist() == [[4.0]]
     assert [reader is not None for reader in readers] == [False, True]
     guard, tokens = run._compile_shape_guard_report, run.state.num_input_tokens_seen
     assert (guard.action, guard.reason) == ("not_applicable", "vlm_compile_unqualified")

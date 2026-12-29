@@ -872,7 +872,7 @@ def _vision_prompt_media(row, image_size, processor):
 
 def tokenize_vision_preference_row(
     processor, row, *, length_policy, append_eos=True, image_size=None,
-    media_token_ids=(), rendered=None, image_reader=None,
+    media_token_ids=(), rendered=None, image_reader=None, prompt_sink=None,
 ):
     """media_token_ids are tokens truncation may not cut from an image prompt."""
     tokenizer = _get_processor_tokenizer(processor)
@@ -885,6 +885,8 @@ def tokenize_vision_preference_row(
         )
     prompt_text = _shared_prefix(*rendered)
     if not images:
+        if prompt_sink is not None:
+            prompt_sink(prompt_text)
         encoded = tokenize_preference_row(
             tokenizer, row, length_policy=length_policy, append_eos=append_eos,
             rendered=rendered,
@@ -905,6 +907,8 @@ def tokenize_vision_preference_row(
 
     def encode_prompt(text):
         inputs = _prompt_inputs(processor, [text], [images])
+        if prompt_sink is not None and not processed_ids:
+            prompt_sink(text, inputs)
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
@@ -1620,7 +1624,7 @@ def create_preference_batch_plan(
                 "Unsloth MLX preference: formatting_func must return a mapping."
             )
         rendered = None
-        if prompt_sink is not None:
+        if prompt_sink is not None and processor is None:
             # One rendering for sampler and tokenizer: a stateful template may differ.
             rendered = prepare_preference_row(
                 processor or tokenizer, row, is_vlm=processor is not None,
@@ -1634,7 +1638,7 @@ def create_preference_batch_plan(
                 ) if processor is None else tokenize_vision_preference_row(
                     processor, row, length_policy=length_policy,
                     append_eos=append_eos, image_size=image_size,
-                    media_token_ids=media_token_ids, rendered=rendered,
+                    media_token_ids=media_token_ids, rendered=rendered, prompt_sink=prompt_sink,
                     image_reader=image_reader and partial(image_reader, index),
                 )
             )
@@ -1886,7 +1890,7 @@ def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reade
 
     completion_ids = encode(full_text[len(prompt_text):])
     if not images:
-        return prompt_text, encode(prompt_text), completion_ids, (), ()
+        return prompt_text, encode(prompt_text), completion_ids, (), (), None
     inputs = _prompt_inputs(processor, [prompt_text], [images])
     ids = _as_numpy_vlm_field(inputs, "input_ids")
     arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
@@ -1899,7 +1903,7 @@ def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reade
         tuple(
             (name, tuple(int(value) for value in values[0]))
             for name, values in arrays.items()
-        ),
+        ), inputs,
     )
 
 
@@ -2006,7 +2010,7 @@ def create_kto_batch_plan(
         try:
             label = _kto_label(row)
             if vision:
-                prompt_text, prompt, answer_ids, images, arrays = _encode_vision_kto_row(
+                prompt_text, prompt, answer_ids, images, arrays, inputs = _encode_vision_kto_row(
                     processor, row, extracted=extracted, image_size=image_size,
                     image_reader=image_reader and partial(image_reader, index),
                 )
@@ -2033,7 +2037,7 @@ def create_kto_batch_plan(
                 f"{exc}"
             ) from exc
         if prompt_sink is not None and not label:
-            prompt_sink(prompt_text)
+            prompt_sink(prompt_text, inputs) if vision and inputs is not None else prompt_sink(prompt_text)
         tokenized.append((prompt, answer, answer_ids, label, fields))
     if not tokenized:
         raise ValueError("Unsloth MLX KTO: the dataset is empty.")

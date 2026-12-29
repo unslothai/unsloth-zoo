@@ -6950,15 +6950,24 @@ class MLXTrainer:
                     f"rows but declares {expected}."
                 )
 
-        def _capture_generation_prompt(split_name, prompt_text):
+        def _capture_generation_prompt(split_name, prompt_text, media=None):
             """Keep the scorer's rendered prompt, not the row: templates may carry state and iterables may reuse rows."""
             budget = _generation_budget.get(split_name)
             if budget is None or budget[0] >= budget[1]:
                 return
             budget[0] += 1
+            if media is not None:
+                ids = tuple(int(i) for i in media["input_ids"][0])
+                if len(ids) >= args.max_seq_length:
+                    budget[0] -= 1
+                    return
+                inputs = {k: v for k, v in media.items()
+                          if k not in ("input_ids", "attention_mask", "labels") and not k.startswith("_unsloth_")}
+                _generation_source.append((split_name, prompt_text, ids, inputs))
+                return
             try:
                 encoded = encode_generation_prompt_text(
-                    self.tokenizer, prompt_text,
+                    _get_processor_tokenizer(self._resolve_vlm_processor()) if is_vlm else self.tokenizer, prompt_text,
                     max_seq_length=args.max_seq_length,
                     max_new_tokens=args.generation_max_tokens,
                 )
@@ -6966,7 +6975,7 @@ class MLXTrainer:
                 # An empty recovery still trains, so free the slot, do not fail.
                 budget[0] -= 1
                 return
-            _generation_source.append((split_name,) + encoded)
+            _generation_source.append((split_name, *encoded, None))
         text_completion_only_loss = _text_completion_only_loss_arg(args)
         text_assistant_only_loss = _text_assistant_only_loss_arg(args)
 
@@ -7037,7 +7046,7 @@ class MLXTrainer:
                         )
                         return plan
                     prompt_sink = (
-                        (lambda text, _n=_split_name: _capture_generation_prompt(_n, text))
+                        (lambda text, media=None, _n=_split_name: _capture_generation_prompt(_n, text, media))
                         if _samples_prompts else None
                     )
                     if self.preference_kind == "kto":
@@ -7452,11 +7461,13 @@ class MLXTrainer:
             # the next steps draw. Rendering is not in here: the prompts were
             # built during the plan's pass, under the preservation that takes.
             with _preserved_preprocessing_rng():
-                labels = [name for name, _text, _ids in _generation_source]
-                prompts = [text for _name, text, _ids in _generation_source]
+                processor = self._resolve_vlm_processor() if is_vlm else self.tokenizer
+                labels = [row[0] for row in _generation_source]
+                prompts = [row[1] for row in _generation_source]
                 requests = [
-                    GenerationRequest(prompt_token_ids=ids)
-                    for _name, _text, ids in _generation_source
+                    GenerationRequest(prompt_token_ids=ids, vision_inputs=inputs,
+                                      max_tokens=None if inputs is None else min(args.generation_max_tokens, args.max_seq_length - len(ids)))
+                    for _, _, ids, inputs in _generation_source
                 ]
                 if not requests:
                     _main_print(
@@ -7473,7 +7484,7 @@ class MLXTrainer:
                     local_error = None
                     try:
                         result = generate_batch(
-                            decode_model, self.tokenizer, requests,
+                            decode_model, processor, requests,
                             defaults=defaults,
                         )
                     except BaseException as error:
@@ -8867,13 +8878,6 @@ class MLXTrainer:
                     "eval_dataset instead."
                 )
             if _sampling_eval:
-                if is_vlm:
-                    raise ValueError(
-                        "Unsloth MLX preference: generate_during_eval samples "
-                        "from token ids alone, so a vision-language model's "
-                        "prompts would lose their images. Turn it off for this "
-                        "model."
-                    )
                 if self.eval_dataset is None:
                     raise ValueError(
                         "Unsloth MLX preference: generate_during_eval needs an "
