@@ -44,6 +44,10 @@ def saved(request, tmp_path_factory):
     peft = pytest.importorskip("peft")
     transformers = pytest.importorskip("transformers")
     pytest.importorskip("mlx_vlm")
+    try:
+        import mlx.core  # noqa: F401
+    except ImportError as error:
+        pytest.skip(reason=f"MLX does not run here: {error}")
     huggingface_hub = pytest.importorskip("huggingface_hub")
     if not hasattr(transformers, "Qwen3VLForConditionalGeneration"):
         pytest.skip(reason="this transformers has no Qwen3-VL")
