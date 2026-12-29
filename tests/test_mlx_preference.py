@@ -3705,7 +3705,6 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
 
 
 @pytest.mark.parametrize("kind,row,message", [
-    ("cpo", vision_row(), "CPO: .* CPOTrainer has no vision path"),
     ("dpo", vision_row(chosen=[{"role": "assistant", "content": [
         {"type": "image"}, {"type": "text", "text": "yes"}]}]), "belong to the prompt"),
     ("dpo", vision_row(chosen=[{"role": "assistant", "content": [{"type": "audio"}]}]), "belong to the prompt"),
@@ -3964,8 +3963,7 @@ def test_cpo_trains_and_evaluates_text_rows_on_a_vision_language_model(monkeypat
     trainer, result = run(rows(2))
     assert result["train_steps"] == 1
     assert any("eval_loss" in entry for entry in trainer.state.log_history)
-    with pytest.raises(ValueError, match="CPOTrainer has no vision path"):
-        run([vision_row(), rows(1)[0]])
+    assert run([vision_row(), rows(1)[0]])[1]["train_steps"] == 1
 
 
 @pytest.mark.parametrize("sampler_kl,entropy", [(kl, entropy) for kl in (None, "k1", "k3") for entropy in (None, (0.5, 0.05))])  # noqa: E501

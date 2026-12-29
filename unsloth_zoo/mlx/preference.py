@@ -927,13 +927,6 @@ def tokenize_vision_preference_row(
             encoded.rejected_prompt_ids, encoded.rejected_ids,
             prompt_text=prompt_text,
         )
-    if length_policy.kind == "cpo":
-        name = length_policy.kind.upper()
-        raise ValueError(
-            f"Unsloth MLX {name}: rows with images or videos are not supported. TRL's "
-            f"{name}Trainer has no vision path; train text-only rows, or use DPO."
-        )
-
     processed_ids = []
 
     def encode_prompt(text):
@@ -956,7 +949,12 @@ def tokenize_vision_preference_row(
             {name: [int(value) for value in values[0]] for name, values in arrays.items()},
         )
 
-    if length_policy.kind == "orpo":
+    if length_policy.kind == "dpo":
+        prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
+            tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
+        )
+        left = right = range(len(prompt_ids))
+    else:
         prompt_ids, arrays = encode_prompt(prompt_text)
         def branch(text):
             ids, _ = encode_prompt(text)
@@ -966,11 +964,6 @@ def tokenize_vision_preference_row(
             return range(boundary), ids[boundary:]
         left, chosen = branch(rendered[1])
         right, rejected = branch(rendered[2])
-    else:
-        prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
-            tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
-        )
-        left = right = range(len(prompt_ids))
     chosen_positions, chosen, rejected_positions, rejected = _truncate_preference_row(
         left, chosen, right, rejected, length_policy,
     )
