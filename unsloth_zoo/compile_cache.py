@@ -32,7 +32,9 @@ _LOCK_TIMEOUT = 60
 
 # Every upgrade or source edit starts a new key folder, so folders nobody loads any more would pile up.
 # Only age decides: other environments share this cache, and each of their load hits renews the folder.
+# The root may be any folder of the user, so a folder is ours only if every name in it matches.
 _KEY_FOLDER = re.compile(r"[0-9a-f]{32}")
+_OWN_FILE = re.compile(r"(manifest\.json|megacache(-[0-9a-f]{16})?\.bin)(\.tmp\.[0-9]+)?")
 _UNUSED_SECONDS = 30 * 24 * 60 * 60
 
 # The key is the set of models loaded in this process, not the call order.
@@ -60,6 +62,12 @@ def megacache_is_enabled():
     if value in ("1", "on", "true", "yes"):
         return True
     return os.name == "posix"
+pass
+
+
+def _clean_up_is_enabled():
+    value = os.environ.get("UNSLOTH_MEGA_CACHE_CLEANUP", "").strip().lower()
+    return value not in ("0", "off", "false", "no")
 pass
 
 
@@ -572,6 +580,10 @@ def _key_lock(directory, timeout = None):
             lock = _platform_lock(path)
             # The clean-up passes 0: it never waits for another process.
             lock.acquire() if timeout is None else lock.acquire(timeout = timeout)
+            # If a clean-up just removed the folder, filelock makes it anew with the umask's mode, which no load trusts.
+            with contextlib.suppress(OSError):
+                if os.name == "posix" and os.lstat(directory).st_mode & 0o022:
+                    os.chmod(directory, 0o700)
         else:
             _log("lock file is not a private regular file; skipping")
             may_save = False
@@ -661,7 +673,11 @@ def megacache_save():
     key = _STATE["loaded_key"]
     if key is None:
         return False
-    return _save_key(key, _STATE["model_keys"])
+    saved = _save_key(key, _STATE["model_keys"])
+    # Not in _save_key: megacache_load calls that just before it looks up another key, maybe an old one.
+    if saved and _clean_up_is_enabled():
+        _remove_unused_keys(key)
+    return saved
 pass
 
 
@@ -688,56 +704,65 @@ def _save_key(key, model_keys):
         with _key_lock(directory) as may_save:
             if not may_save:
                 return False
-            saved = _save_locked(torch, key, directory, manifest_path, model_keys)
-        # After the lock is released, so two processes cleaning up never hold one lock and want the other.
-        if saved:
-            _remove_unused_keys(directory)
-        return saved
+            return _save_locked(torch, key, directory, manifest_path, model_keys)
     except Exception as error:
         _log(f"save failed ({error})")
         return False
 pass
 
 
-def _remove_key_folder(folder, unused_since):
-    """Unlinks only files this module writes and never recurses, so a folder holding anything else stays."""
-    manifest_path = os.path.join(folder, _MANIFEST_NAME)
+def _last_use(info):
+    # A load hit moves mtime, or in an older unsloth_zoo only atime. A restored backup has an old mtime but a new ctime.
+    return max(info.st_mtime, info.st_atime, info.st_ctime)
+pass
 
-    def last_use():
-        # A save or a load hit stamps the manifest.
-        try:
-            return os.lstat(manifest_path).st_mtime
-        except FileNotFoundError:
+
+def _unused_files(folder, unused_since):
+    """The files in a key folder except its lock, or None if one is not ours or was used since."""
+    names = [name for name in os.listdir(folder) if name != _LOCK_NAME]
+    for name in names:
+        if not _OWN_FILE.fullmatch(name):
             return None
+        info = os.lstat(os.path.join(folder, name))
+        if not stat.S_ISREG(info.st_mode) or _last_use(info) > unused_since:
+            return None
+    return names
+pass
 
-    # Without a manifest the folder's own time counts, read before the lock file can change it.
-    if (last_use() or os.lstat(folder).st_mtime) > unused_since:
+
+def _remove_key_folder(folder, unused_since):
+    names = _unused_files(folder, unused_since)
+    # Other programs write a manifest.json too, so only a bundle proves that the folder is ours.
+    if not names or not any(name.startswith("megacache") for name in names):
         return False
+    lock_path = os.path.join(folder, _LOCK_NAME)
     with _key_lock(folder, timeout = 0) as may_remove:
         # Again under the lock: it may have been loaded or saved meanwhile.
-        if not may_remove or (last_use() or 0) > unused_since:
+        names = _unused_files(folder, unused_since) if may_remove else None
+        if names is None:
             return False
-        # The manifest first, so that none is left naming a removed bundle.
-        for name in sorted(os.listdir(folder), key = lambda name: name != _MANIFEST_NAME):
-            if name == _LOCK_NAME or name.startswith((_MANIFEST_NAME, "megacache")):
-                with contextlib.suppress(OSError):
-                    os.unlink(os.path.join(folder, name))
+        # The manifest first, and stop at the first error, so that none is left naming a removed bundle.
+        for name in sorted(names, key = lambda name: name != _MANIFEST_NAME):
+            os.unlink(os.path.join(folder, name))
+        if os.name != "nt":
+            os.unlink(lock_path)
     if os.name == "nt":  # which cannot unlink the lock file while it is held
         with contextlib.suppress(OSError):
-            os.unlink(os.path.join(folder, _LOCK_NAME))
+            os.unlink(lock_path)
     os.rmdir(folder)
     return True
 pass
 
 
-def _remove_unused_keys(directory):
+def _remove_unused_keys(current):
     """Best-effort: a removed folder only ever costs its next user one local compile."""
     try:
-        root, current = os.path.split(directory)
+        directory, manifest_path = _bundle_paths(current)
+        root = os.path.dirname(directory)
         # Counted from the time the save just stamped: a file server's clock may differ from ours.
-        unused_since = os.lstat(os.path.join(directory, _MANIFEST_NAME)).st_mtime - _UNUSED_SECONDS
+        unused_since = os.lstat(manifest_path).st_mtime - _UNUSED_SECONDS
         for name in os.listdir(root):
-            if not _KEY_FOLDER.fullmatch(name) or name in (current, _STATE["loaded_key"]):
+            if name == current or not _KEY_FOLDER.fullmatch(name):
                 continue
             folder = os.path.join(root, name)
             with contextlib.suppress(OSError):
