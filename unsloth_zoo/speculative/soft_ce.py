@@ -48,7 +48,7 @@ if triton is not None:
 
     @triton.jit
     def _soft_kl_fwd_kernel(
-        X, T, LOSS, LSE_X, LSE_T, HIT,
+        X, T, LOSS, STATS_X, STATS_T, HIT,
         stride_x, stride_t, V,
         BLOCK: tl.constexpr,  # vocab columns per loop step (power of two)
     ):
@@ -96,25 +96,29 @@ if triton is not None:
             m_t = n_t
         log_s_x = tl.log(s_x)
         log_s_t = tl.log(s_t)
-        lse_x = z_x + log_s_x
-        lse_t = z_t + log_s_t
         # KL = E_p[(t - m_t) - (x - m_x)] - log s_t + log s_x
         tl.store(LOSS + row, d / s_t - log_s_t + log_s_x)
-        tl.store(LSE_X + row, lse_x)
-        tl.store(LSE_T + row, lse_t)
+        # Adding log_s to a large maximum rounds away normalization in backward.
+        # Save the two parts separately so independent logit offsets still cancel.
+        tl.store(STATS_X + 2 * row, z_x)
+        tl.store(STATS_X + 2 * row + 1, log_s_x)
+        tl.store(STATS_T + 2 * row, z_t)
+        tl.store(STATS_T + 2 * row + 1, log_s_t)
         tl.store(HIT + row, (a_x == a_t).to(tl.int8))
 
     @triton.jit
     def _soft_kl_bwd_kernel(
-        X, T, LSE_X, LSE_T, GRAD,
+        X, T, STATS_X, STATS_T, GRAD,
         stride_x, stride_t, V,
         BLOCK: tl.constexpr,  # vocab columns per loop step (power of two)
     ):
         row = tl.program_id(0).to(tl.int64)
         x_ptr = X + row * stride_x
         t_ptr = T + row * stride_t
-        lse_x = tl.load(LSE_X + row)
-        lse_t = tl.load(LSE_T + row)
+        z_x = tl.load(STATS_X + 2 * row)
+        log_s_x = tl.load(STATS_X + 2 * row + 1)
+        z_t = tl.load(STATS_T + 2 * row)
+        log_s_t = tl.load(STATS_T + 2 * row + 1)
         g = tl.load(GRAD).to(tl.float32)
         offs = tl.arange(0, BLOCK)
         for start in range(0, V, BLOCK):
@@ -122,7 +126,7 @@ if triton is not None:
             mask = cols < V
             x = tl.load(x_ptr + cols, mask = mask, other = 0.0).to(tl.float32)
             t = tl.load(t_ptr + cols, mask = mask, other = 0.0).to(tl.float32)
-            dx = (tl.exp(x - lse_x) - tl.exp(t - lse_t)) * g
+            dx = (tl.exp((x - z_x) - log_s_x) - tl.exp((t - z_t) - log_s_t)) * g
             tl.store(x_ptr + cols, dx.to(X.dtype.element_ty), mask = mask)
 
 
@@ -138,30 +142,30 @@ class _SoftKLSum(torch.autograd.Function):
     def forward(ctx, student, teacher):
         N, V = student.shape
         loss = torch.empty(N, dtype = torch.float32, device = student.device)
-        lse_x = torch.empty_like(loss)
-        lse_t = torch.empty_like(loss)
+        stats_x = loss.new_empty((N, 2))
+        stats_t = torch.empty_like(stats_x)
         hit = torch.empty(N, dtype = torch.int8, device = student.device)
         block, warps = _launch_cfg(V)
         with torch.cuda.device(student.device):
             _soft_kl_fwd_kernel[(N,)](
-                student, teacher, loss, lse_x, lse_t, hit,
+                student, teacher, loss, stats_x, stats_t, hit,
                 student.stride(0), teacher.stride(0), V,
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
-        ctx.save_for_backward(student, teacher, lse_x, lse_t)
+        ctx.save_for_backward(student, teacher, stats_x, stats_t)
         ctx.mark_non_differentiable(hit)
         return loss.sum(), hit
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_loss, grad_hit):
-        student, teacher, lse_x, lse_t = ctx.saved_tensors
+        student, teacher, stats_x, stats_t = ctx.saved_tensors
         N, V = student.shape
         grad_loss = grad_loss.to(torch.float32).reshape(1).contiguous()
         block, warps = _launch_cfg(V)
         with torch.cuda.device(student.device):
             _soft_kl_bwd_kernel[(N,)](
-                student, teacher, lse_x, lse_t, grad_loss,
+                student, teacher, stats_x, stats_t, grad_loss,
                 student.stride(0), teacher.stride(0), V,
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )

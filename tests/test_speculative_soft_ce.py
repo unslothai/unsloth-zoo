@@ -287,6 +287,27 @@ def _ref64(student, teacher):
 
 
 @kernel
+@pytest.mark.parametrize("vocab", [8, 5003])
+def test_backward_preserves_independent_student_and_teacher_shifts(monkeypatch, vocab):
+    # Powers of two and integer logits keep every input difference exactly representable.
+    cols = torch.arange(vocab, device = _DEV)
+    x = ((cols % 5).float() + 65536).expand(2, -1).clone()
+    t = x - 65536
+    t[1, -1] += 3
+    if vocab > 4096:
+        x[:, :4096] = float("-inf")
+        t[:, :4096] = float("-inf")
+    ref, ref_grad = _ref64(x, t)
+    xs = x.clone().requires_grad_()
+    loss, _ = _apply(monkeypatch, xs, t)
+    loss.backward()
+    torch.testing.assert_close(loss.double(), ref, rtol = 1e-4, atol = 2e-6)
+    # Row zero has exactly equal distributions. A common shift cannot create a gradient.
+    assert torch.count_nonzero(xs.grad[0]) == 0
+    torch.testing.assert_close(xs.grad.double(), ref_grad, rtol = 5e-5, atol = 2e-7)
+
+
+@kernel
 @pytest.mark.parametrize("case", ["teacher_block0_masked", "two_blocks_masked", "both_block0_masked",
                                   "student_block0_masked_off_support", "bf16_spread"])
 def test_masked_or_extreme_first_block_stays_finite(monkeypatch, case):
