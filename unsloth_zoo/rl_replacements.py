@@ -4239,7 +4239,8 @@ def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = 
     zero = (torch.nan_to_num(out.float()) * 0.0).sum()
     for p in (lm_head, lm_head_bias):
         if p is not None and p.requires_grad:
-            zero = zero + (p.float() * 0.0).sum().to(zero.device)
+            # Empty slice: dense zero grads with no float32 copy of the vocab-sized weight.
+            zero = zero + p[:0].sum(dtype = torch.float32).to(zero.device)
     return zero
 pass
 
@@ -4313,7 +4314,7 @@ def grpo_fused_head_fits(lm_head, budget_fraction = None):
     if budget_fraction is None:
         budget_fraction = float(os.environ.get("UNSLOTH_GRPO_FUSED_HEAD_BUDGET", "0.5"))
     from unsloth_zoo.memory_budget import cuda_reusable_bytes
-    free, _ = cuda_reusable_bytes(device)
+    free, _ = cuda_reusable_bytes(device, windows_limit = True)
     return extra <= budget_fraction * free
 pass
 RL_REPLACEMENTS["grpo_fused_head_fits"] = grpo_fused_head_fits

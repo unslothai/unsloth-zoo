@@ -55,6 +55,8 @@ UNTOUCHED = {"embed.weight": (32, H), "layers.0.attn_norm.weight": (H,), "layers
 @dataclass
 class _Experts:
     num_experts: int
+    # 2 * I == H fits both layouts, so say that _lora() below packs the PEFT 0.19+ one.
+    _did_swap_in_out_features: bool = True
 
 
 def _shard(path):

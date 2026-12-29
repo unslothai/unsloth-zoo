@@ -1391,6 +1391,33 @@ def test_int8_prefill_keeps_engine_admission_and_one_token_steps_stock(monkeypat
     assert run(True, verify = 1) == 0
 
 
+def test_resident_warmup_restores_both_tree_budgets_and_fits(qwen_4bit, monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    model, ids, _ = qwen_4bit
+    with _tree_mode(model, monkeypatch):
+        _warm_tree_widths(model.language_model, _prefill(model.language_model, ids[0], SamplingParams())[0], ids[1][:6])
+        engine, _, commits = _tree_engine(model, monkeypatch, cycle = (("draft", 4),))
+        drafter = engine.drafter
+        drafter.sized_trees = True
+        drafter.tree_budget = saved = S._tree_budgets(S.SizedTreeBudget, {6: 1.0})
+        monkeypatch.setattr(S.SizedTreeBudget, "yields_to_controller", lambda *_: False)
+        original = [drafter.budget_for(sampled) for sampled in (False, True)]
+        drafter.tree_budget = warm = copy.deepcopy(saved)
+        for temperature in (0.0, 0.0, 0.7):
+            commits.clear()
+            params = SamplingParams(temperature = temperature, seed = 5)
+            active = warm.sampled if temperature else warm
+            before = active._rounds
+            _scored_reply(model, ids, engine, 16, sampling = params)
+            assert commits and active._rounds == active.calibration._rounds == before + len(commits)
+        drafter.tree_budget = saved
+        for sampled, budget in enumerate(original):
+            assert drafter.budget_for(sampled) is budget and budget._rounds == budget.calibration._rounds == 0
+            assert not any(budget.samples.values()) and not any(budget.calibration._seen)
+
+
 def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(qwen_4bit, monkeypatch):
     from unsloth_zoo.mlx import speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
@@ -1409,12 +1436,22 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
     assert any(len(rows) == 2 for rows in drafts) and not any(sum(rows) for rows in drafts if len(rows) == 2)
     assert replies[0][0] == expected == replies[1][0] and mx.allclose(mx.array(replies[0][1]), mx.array(replies[1][1])).item()
     assert len(commits) >= 4 and any(len(path) >= 3 and path != list(range(len(path))) for path in commits)
-    # A sampled row keeps its chain rounds.
-    with _tree_mode(model, monkeypatch):
-        sampled, reference, commits = _tree_engine(model, monkeypatch)
-        reference += expected
-        _scored_reply(model, ids, sampled, 16, sampling = SamplingParams(temperature = 0.5, seed = 3))
-    assert not commits
+    # A sampled row verifies draft trees too, keeping its seeded tokens and scores, and sizes them apart from greedy ones.
+    for shown in ([_presence()], []):
+        with _tree_mode(model, monkeypatch):
+            sample_params = SamplingParams(temperature = 0.5, top_p = 0.95, top_k = 20, seed = 3)
+            sampled_expected = _solo(model, ids[0], 32, sample_params, shown)
+            sampled, reference, commits = _tree_engine(model, monkeypatch)
+            reference += sampled_expected
+            sampled.drafter.tree_budget = greedy = S._tree_budgets(S.TreeBudget, {6: 1.0}, chain_work = {5: 1.0})
+            greedy.sampled.yields_to_controller = lambda *_: False
+            sampled_chain, _, _ = _tree_engine(model, monkeypatch)
+            sampled_chain.drafter.tree_budget = None
+            sampled_replies = [_scored_reply(model, ids, run, 32, sampling = sample_params, processors = shown)
+                               for run in (sampled_chain, sampled)]
+        assert commits and sampled_replies[0][0] == sampled_expected == sampled_replies[1][0]
+        assert mx.allclose(mx.array(sampled_replies[0][1]), mx.array(sampled_replies[1][1])).item()
+        assert greedy.sampled.trees[6].count == len(commits) and not greedy.trees[6].count
     with _tree_mode(model, monkeypatch):   # so does one with a processor that is not history-only
         mixed, _, commits = _tree_engine(model, monkeypatch)
         _scored_reply(model, ids, mixed, 16, processors = [_presence(), _parity()])
@@ -1623,7 +1660,7 @@ def test_a_tree_round_verifies_the_width_its_budget_sizes_from_its_lattice_and_k
         engine.controller.record_round = lambda plan, *args, **kwargs: drafted.append(plan.rows[0].length) or record(plan, *args, **kwargs)
         budget.yields_to_controller = lambda *args: False   # the script's stats stop short of the raised depth
         engine.drafter.tree_budget, engine.drafter.sized_trees, fits = budget, True, []
-        engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args))
+        budget.calibration = SimpleNamespace(observe = lambda *args: fits.append(args))
         reply, _ = _scored_reply(model, ids, engine, 72, processors = processors)
     assert reply == expected and len(commits) >= 4 and {3, 4, 5, 6} <= set(chosen)
     assert len(replies) == len(observed) and all(reply is replies[0] for reply in replies)
@@ -1674,7 +1711,7 @@ def test_sized_trees_verify_a_replys_last_tokens_and_stop_at_its_limit(qwen_4bit
         engine._verify = verifying
         engine.controller.record_round = lambda plan, states, counts, **kwargs: planned.append((plan.rows[0].length, counts[0])) or record(plan, states, counts, **kwargs)
         engine.drafter.tree_budget, engine.drafter.sized_trees = budget, True
-        engine.drafter.tree_calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
+        budget.calibration = SimpleNamespace(observe = lambda *args: fits.append(args[-1]))
         reply, scores = _scored_reply(model, ids, engine, n)
     assert reply == expected[:n]
     left, scored = n - 1, []
@@ -1746,7 +1783,7 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     # A chain round after a block drafted ahead as a tree, as these are, still proposes.
     assert budget and drafts and all(mx.any(block != 0).item() for block in drafts)
     assert list(budget.tree_work) == list(budget.chain_work) == [8] and min(budget.tree_work[8], budget.chain_work[8]) > 0
-    fit = drafter.tree_calibration
+    fit = budget.calibration
     assert fit.parameters.shape == (2, 7) and fit._rounds == 0 and not any(fit._seen)
     drafter.tree_budget, drafter.sized_trees, drafter.tree_widths = None, True, (4, 8)
     warmed, observe = [], S.SizedTreeBudget.observe
@@ -2197,6 +2234,7 @@ def pathsum_engine(monkeypatch):
     import mlx.nn as nn
     from mlx_vlm.models import qwen3_5, qwen3_5_moe
     from unsloth_zoo.mlx import inference as I, nax, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
     from unsloth_zoo.mlx.loader import _ensure_exact_verify_sums_promoted, _ensure_verify_qk_norm_matches_decode
     _ensure_exact_verify_sums_promoted()
     _ensure_verify_qk_norm_matches_decode()
@@ -2217,7 +2255,7 @@ def pathsum_engine(monkeypatch):
         assert lm._unsloth_pathsum_verify
         engine = S.SpeculativeEngine(lm, S.DraftController(max_depth = 7))
         prompt = list(range(96))
-        cache, _, _ = _prefill(lm, prompt, SimpleNamespace(temperature = 0, seed = 0))
+        cache, _, _ = _prefill(lm, prompt, SamplingParams(temperature = 0, seed = 0))
         engine.add(S.EngineRow(cache, 0, prompt, max_tokens = 9))
         yield engine
 
@@ -2280,7 +2318,7 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
         assert I._VERIFY_STATE.tree.depth.tolist() == rows
         return S.SpeculativeEngine._verify(pathsum_engine, inputs)
     pathsum_engine._verify, row.draw = verified, lambda *_: (mx.arange(1, 9), None)
-    observe = drafter.tree_calibration.observe = Mock(wraps = drafter.tree_calibration.observe)
+    observe = drafter.tree_budget.calibration.observe = Mock(wraps = drafter.tree_budget.calibration.observe)
     monkeypatch.setattr(I, "tree_commit", commit := Mock(wraps = I.tree_commit))
     assert draft.prefetched_tree.tokens.size == 16 and (admitted := scheduled()).tree == 8
     pathsum_engine._round(admitted, pathsum_engine._states())
@@ -6369,7 +6407,7 @@ def test_sparse_draft_head_shortlists_from_the_blocks_a_reply_has_seen(monkeypat
 
 def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
     import mlx.nn as nn
-    from unsloth_zoo.mlx.speculative import ContextDrafter
+    from unsloth_zoo.mlx.speculative import ContextDrafter, SizedTreeBudget
     seen, scans, taken = [], [], []
     class Scan:
         def __init__(self, tokens):
@@ -6411,14 +6449,18 @@ def test_context_rows_pass_their_reply_tokens_to_the_head_scan():
     row.tree_rows = 8
     drafter.push(row, [7], hidden[0, :1])
     drafter.sized_trees = True
-    drafter.tree_calibration = SimpleNamespace(parameters = "fit")
+    drafter.tree_budget = SizedTreeBudget({8: 1.0})
+    drafter.tree_budget.sampled = SizedTreeBudget({8: 1.0})
+    drafter.tree_budget.calibration = SimpleNamespace(parameters = "fit")
+    drafter.tree_budget.sampled.calibration = SimpleNamespace(parameters = "sampled")
     drafter.prefetch([row])
+    row.tree_sampling = (1, 2.0)
     drafter.predraft_rows = 8
     for row.tree_rows in (8, 0):
         row.prefetched_tree = None
         assert drafter.predraft(row, hidden[0], mx.array(1), mx.array(5))
     assert seen[1:] == [row.scan] * 5 and row.scan.tokens == [1, 2, 3, 4, 5, 6, 7]
-    assert taken == [(False, None), (True, "fit"), (True, "fit")]
+    assert taken == [(False, None), (True, "fit"), (True, "sampled")]
 
 
 def test_sparse_draft_selection_preserves_canonical_ties_and_call_ownership():
@@ -7644,6 +7686,176 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         monkeypatch.setattr(inference, "_fast_verify_held", lambda _, f = fast: f)
         row = SimpleNamespace(greedy = greedy, normalizes = normalizes)
         assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
+
+
+def test_sampled_top_k_logits_matches_stock_sampler():
+    from mlx_lm import sample_utils
+    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    mx.random.seed(11)
+    for dtype in (mx.bfloat16, mx.float32):
+        logits = (mx.random.normal((16, 4101)) * 3.0).astype(dtype)   # odd, and past one tile
+        logits = logits.at[:, :6].add(mx.array([6.0, 5.2, 4.7, 4.7, 4.0, 3.5], dtype))
+        logits = logits.at[0].multiply(0)  # all tied
+        logits[1, 3:], logits[2, 4100] = -mx.inf, 60.0   # three tokens left; one holds all the mass
+        logits[3] = -mx.inf   # none left
+        positions = mx.array([0, 1, 1, 2, 5, 5, 6, 7, 10, 11, 11, 12, 13, 14, 15, 16], mx.int32)
+        for params in (
+            SamplingParams(temperature = 1.0, top_p = 0.95, top_k = 20, seed = 42),
+            SamplingParams(temperature = 0.7, top_p = 0.8, min_p = 0.05, top_k = 12, seed = 7),
+            SamplingParams(temperature = 0.6, top_p = 1.0, top_k = 32, seed = 99),
+            SamplingParams(temperature = 1.3, top_p = 0.9, top_k = 64, seed = 5),
+            SamplingParams(temperature = 1.0, top_p = 1.0, min_p = 0.2, top_k = 20, seed = 8),   # min_p cuts first
+            SamplingParams(temperature = 0.6, top_p = 1.0, min_p = 0.5, top_k = 10, seed = 9),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 1, seed = 6),
+        ):
+            keys = S._position_keys(params.seed, positions)
+            ref_keys = mx.stack([mx.random.key(S._position_seed(params.seed, int(p))) for p in positions.tolist()])
+            assert mx.array_equal(keys, ref_keys).item()
+            lp = logits - mx.logsumexp(logits, axis = -1, keepdims = True)
+            filtered = lp
+            if 0 < params.top_p < 1:
+                filtered = sample_utils.apply_top_p(filtered, params.top_p)
+            if params.min_p:
+                filtered = sample_utils.apply_min_p(filtered, params.min_p, 1)
+            filtered = sample_utils.apply_top_k(filtered, params.top_k)
+            ref_tok = mx.vmap(lambda r, k: mx.random.categorical(r * (1 / params.temperature), key = k))(filtered, ref_keys)
+            ref_sc = mx.take_along_axis(lp, ref_tok[:, None], axis = -1)[:, 0]
+            got_tok, got_sc = inference._sampled_top_k_logits(
+                logits, keys, params.top_k, params.temperature, params.top_p, params.min_p,
+                norm = mx.logsumexp(logits, axis = -1),
+            )
+            got_lp_tok, _ = inference._sampled_top_k_logits(
+                lp, keys, params.top_k, params.temperature, params.top_p, params.min_p, norm = None,
+            )
+            assert mx.array_equal(got_tok, ref_tok).item() and mx.array_equal(got_lp_tok, ref_tok).item()
+            assert mx.array_equal(got_sc[4:], ref_sc[4:]).item() and mx.array_equal(got_sc[:3], ref_sc[:3]).item()
+        for extreme in ((1e-40, 1.0), (1e38, 1.0), (1.0, 1 - 1e-8)):
+            assert inference._sampled_top_k_logits(logits, keys, 1, *extreme) is None
+
+
+def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch):
+    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    # Forked tree: root 0 (depth 0), siblings 1 & 2 (depth 1, parent 0), child 3 of row 2 (depth 2, parent 2).
+    tokens = mx.array([5, 1, 2, 3], mx.int32)
+    parent = mx.array([-1, 0, 0, 2], mx.int32)
+    depth = mx.array([0, 1, 1, 2], mx.int32)
+    path = mx.array([[0, 0, 0], [0, 1, 0], [0, 2, 0], [0, 2, 3]], mx.int32)
+    neg = mx.full((4,), -1, mx.int32)
+    tree = inference.DraftTree(tokens, parent, inference.TreeBlock(depth, path, neg, neg), mx.arange(4, dtype = mx.int32))
+    # Row 0 picks 2 (enters row 2); row 2 picks 3 (enters row 3); row 3 picks among {0, 1, 2, 3} with distinct logits.
+    row_logits = mx.array([
+        [-20.0, -20.0, 10.0, -20.0, -20.0, -20.0],
+        [-20.0, -20.0, -20.0, -20.0, -20.0, -20.0],
+        [-20.0, -20.0, -20.0, 10.0, -20.0, -20.0],
+        [0.4, 0.9, 1.3, 0.1, -0.5, -0.2],
+    ], mx.float32)
+
+    def run_round(seed, *, stop = frozenset(), max_tokens = None, logits = row_logits, check_sync = False):
+        ctrl = S.DraftController(max_depth = 7)
+        params = SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = seed)
+        row = S._Row(S.EngineRow([], 5, [9], sampling = params, max_tokens = max_tokens, emitted = 3, stop_tokens = stop), ctrl, scored = True)
+        row.draft = S.ContextRow([])
+        eval_before_predraft, predrafted = [], []
+        real_eval = mx.eval
+        drafter = SimpleNamespace(
+            trained_depth = 7, tree_budget = None,
+            tree = lambda d, n: tree, push = lambda *a: None, prefetch = lambda *a: None,
+            predraft = lambda *a, **kw: predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
+        )
+        engine = S.SpeculativeEngine.__new__(S.SpeculativeEngine)
+        engine.__dict__.update(
+            lm = SimpleNamespace(), controller = ctrl, drafter = drafter, _rows = [row],
+            _stream = mx.default_stream(mx.default_device()), _cache = [], draft_cache = None,
+            _exact = True, _invariant = False, _mrope = False, _taps = None, logprobs = True,
+            _verify = lambda x: (logits[None], mx.zeros((1, 4, 2)), SimpleNamespace(abort = lambda: None)),
+            _prepare_next_plan = lambda: None, _materialize_deferred = lambda: None,
+        )
+        monkeypatch.setattr(inference, "tree_commit", lambda *a: None)
+        if check_sync:
+            monkeypatch.setattr(mx, "eval", lambda *a: (eval_before_predraft.append(a), real_eval(*a))[1])
+        taken = engine._tree_round(S.RoundPlan("round", rows = (S.RowPlan("draft", 7),), tree = 4), [row.state])[0]
+        if check_sync:
+            assert predrafted == [(0, 3 + 2 + 1)]   # emitted, two accepted, the target's own
+        return taken, row
+
+    # Exact depth-key check: row 3 (depth 2) must use position emitted+2 = 5, NOT row index emitted+3 = 6.
+    lp3 = row_logits[3:4] - mx.logsumexp(row_logits[3:4], axis = -1, keepdims = True)
+    diff_seed = next(
+        s for s in range(1, 200)
+        if S._RowSampler(SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = s))(lp3, 5).item()
+        != S._RowSampler(SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = s))(lp3, 6).item()
+    )
+    taken, row = run_round(diff_seed, check_sync = True)
+    want_tok = S._RowSampler(SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = diff_seed))(lp3, 5).item()
+    assert taken == [2, 3, want_tok]
+    assert row.scores[-1] == pytest.approx(lp3[0, want_tok].item(), abs = 1e-5)
+
+    # Stop token, reply end (max_tokens), and seed=None.
+    stop_taken, stop_row = run_round(diff_seed, stop = frozenset({3}))
+    assert stop_taken == [2, 3] and stop_row.finished
+    cap_taken, cap_row = run_round(diff_seed, max_tokens = 5)
+    assert cap_taken == [2, 3] and cap_row.finished
+    none_taken, none_row = run_round(None)
+    assert len(none_taken) == 3 and isinstance(none_row.sample.seed, int)
+
+    # Distribution check over 600 seeds: tree draws match direct categorical draws (exact) and theoretical probs (chi-square).
+    from mlx_lm import sample_utils
+    filtered = sample_utils.apply_top_k(sample_utils.apply_top_p(lp3, 0.9), 4)
+    probs = mx.softmax(filtered / 0.8, axis = -1)[0].tolist()
+    counts = [0] * 6
+    n_seeds = 600
+    for s in range(n_seeds):
+        t, _ = run_round(s)
+        ref = mx.random.categorical(filtered[0] * (1 / 0.8), key = mx.random.key(S._position_seed(s, 5))).item()
+        assert t[2] == ref
+        counts[t[2]] += 1
+    active = [i for i, p in enumerate(probs) if p > 0]
+    chi2 = sum((counts[i] - n_seeds * probs[i]) ** 2 / (n_seeds * probs[i]) for i in active)
+    assert all(counts[i] == 0 for i, p in enumerate(probs) if p == 0) and chi2 < 25.0
+
+
+@pytest.mark.parametrize("vocab", [248320, 248321])
+def test_draft_tree_noise_matches_target_gumbel_and_lifts_winning_candidates(vocab):
+    from unsloth_zoo.mlx import inference, speculative as S
+
+    mx.random.seed(5)
+    top, length, rank = 8, 4, 32
+    pred = mx.zeros((vocab, rank), mx.float32)
+    succ = mx.zeros((vocab, rank), mx.float32)
+    proj = mx.zeros((1, length, rank), mx.float32)
+    candidates = mx.array([[[10, 500, 124159, 124160, 124161, 200000, 240000, 248319]] * length], mx.int32)
+    unary = mx.array([[[2.0, 1.9, 1.8, 1.7, 1.6, 1.5, 1.4, 1.3]] * length], mx.float32)
+    anchor = mx.array([7], mx.int32)
+    seed, base_pos, temp, share = 12345, 9, 0.7, 0.5
+    tree_int = inference._lattice_tree(pred, proj, succ, anchor, candidates, unary, 8, taken = True,
+                                       noise = (seed, base_pos, 1.0 / temp, share, vocab))
+    tree_dev = inference._lattice_tree(pred, proj, succ, anchor, candidates, unary, 8, taken = True,
+                                       noise = (seed, mx.array(base_pos, mx.int32), 1.0 / temp, share, vocab))
+    assert mx.array_equal(tree_int.tokens, tree_dev.tokens).item()
+    assert mx.array_equal(tree_int.logq, tree_dev.logq).item()
+    # Compare every verified node's logq against independent mx.random.gumbel at (seed, base_pos + parent_depth).
+    cands = candidates[0, 0].tolist()
+    g_by_depth = {}
+    for d in range(length):
+        g = mx.random.gumbel((vocab,), key = mx.random.key(S._position_seed(seed, base_pos + d)))
+        sc = unary[0, d] / temp + share * g[candidates[0, d]]
+        g_by_depth[d] = (sc - mx.logsumexp(sc)).tolist()
+    toks, depths, logqs = tree_int.tokens.tolist(), tree_int.block.depth.tolist(), tree_int.logq.tolist()
+    for row in range(1, 8):
+        j = cands.index(toks[row])
+        assert logqs[row] == pytest.approx(g_by_depth[depths[row] - 1][j], abs = 1e-5)
+    # Without noise, candidate 0 (token 10) is always first; with noise, some seed lifts a lower candidate to row 1.
+    plain = inference._lattice_tree(pred, proj, succ, anchor, candidates, unary, 8, taken = True)
+    assert plain.tokens[1].item() == 10
+    assert any(
+        inference._lattice_tree(pred, proj, succ, anchor, candidates, unary, 8, taken = True,
+                                noise = (s, base_pos, 1.0 / temp, share, vocab)).tokens[1].item() != 10
+        for s in range(1, 30)
+    )
 
 
 def test_fused_gdn_reads_split_windows():

@@ -850,6 +850,29 @@ def test_response_masked_text_batches_can_remain_a_lazy_plan():
     assert eager[2].dtype == mx.int32
 
 
+@pytest.mark.parametrize("finds, kept", [(True, [-100, 2, -100]), (False, [-100, 2, 3])])
+def test_the_end_of_a_cut_chat_says_what_it_lost(finds, kept):
+    from unsloth_zoo.dataset_utils import _ResponseMasker
+    from unsloth_zoo.mlx.trainer import _create_labeled_batches
+    from unsloth_zoo.mlx.utils import _iter_lazy_tokenized_text_rows
+
+    tokenizer = types.SimpleNamespace(
+        chat_template=None, eos_token_id=None, pad_token_id=0,
+        encode=lambda text, add_special_tokens=True: [int(part) for part in str(text).split()],
+    )
+    mask = lambda batch, count=False: {
+        "labels": [[-100, 2, -100 if 9 in row else 3] + row[3:] for row in batch["input_ids"]]}
+    masker = _ResponseMasker(mask, {}, finds)
+    batch = _create_labeled_batches(
+        dataset=[{"text": "1 2 3 4 9"}], tokenizer=tokenizer, max_seq_length=3, batch_size=1, mask_fn=masker,
+    )[0]
+    assert batch[0][:, :3].tolist() == [[1, 2, 3]] and batch[2][:, :3].tolist() == [kept]
+    assert batch[1].tolist() == [[1, 3]]
+    rows = _iter_lazy_tokenized_text_rows(
+        [{"text": "1 2 3 4 9"}], tokenizer, max_seq_length=3, response_mask_fn=masker)
+    assert [(list(ids), list(labels)) for ids, labels in rows] == [([1, 2, 3], kept)]
+
+
 def test_mlx_training_config_is_dataclass_with_all_fields():
     from unsloth_zoo.mlx.trainer import MLXTrainingConfig
     assert dataclasses.is_dataclass(MLXTrainingConfig)

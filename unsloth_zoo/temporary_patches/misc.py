@@ -1150,6 +1150,38 @@ def _patch_block_mask_to():
     BlockMask.to = block_mask_to
 
 
+class _OffsetMask:
+    __name__ = "inner_mask"  # vmap otherwise calls repr() during tracing.
+
+    def __init__(self, fn):
+        self.fn = fn
+
+    @property
+    def __closure__(self):
+        return self.fn.__closure__
+
+    def __call__(self, b, h, q, k):
+        return self.fn(b, h, q, k)
+
+
+def _patch_flex_mask_type():
+    import torch.nn.attention.flex_attention as flex
+    original = getattr(flex, "_get_mod_type", None)
+    mask_type = getattr(getattr(flex, "_ModificationType", None), "MASK_MOD", None)
+    if not callable(original) or mask_type is None or getattr(original, "_unsloth_mask_type", False):
+        return
+
+    @functools.wraps(original)
+    def get_mod_type(fn):
+        # Older Dynamo cannot trace inspect.signature's id() on a nested function.
+        if torch.compiler.is_compiling() and isinstance(fn, _OffsetMask):
+            return mask_type
+        return original(fn)
+
+    get_mod_type._unsloth_mask_type = True
+    flex._get_mod_type = get_mod_type
+
+
 def patch_transformers_masks():
     # No UNSLOTH_COMPILE_DISABLE early return: the kwarg fixes still apply there.
     try:
@@ -1318,6 +1350,9 @@ def patch_transformers_masks():
     generation_utils.create_masks_for_generate = masking_utils.create_masks_for_generate
     # Offsets may be on another device under device_map; .item() would graph-break under torch.compile.
     if hasattr(masking_utils, "add_offsets_to_mask_function"):
+        mark_mask = torch.__version__.startswith(("2.6.", "2.7.", "2.8.", "2.9.")) and torch_create_block_mask is not None
+        if mark_mask:
+            _patch_flex_mask_type()
         _original_add_offsets = getattr(
             masking_utils,
             "_unsloth_original_add_offsets_to_mask_function",
@@ -1335,7 +1370,7 @@ def patch_transformers_masks():
                 if _kv_per_key:
                     _kv_off = _kv_off[kv_idx]
                 return mask_function(batch_idx, head_idx, q_idx + _q_off, kv_idx + _kv_off)
-            return inner_mask
+            return _OffsetMask(inner_mask) if mark_mask and torch.compiler.is_compiling() else inner_mask
         masking_utils.add_offsets_to_mask_function = add_offsets_wrapper
 
     # Captured masks may be on a different device than the flex_attention vmap indices.

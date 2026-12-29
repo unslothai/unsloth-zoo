@@ -12,6 +12,7 @@ import os
 import torch
 import torch.nn.functional as F
 
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING, publish_to_modeling_module
 from .utils import logger
 
@@ -141,7 +142,7 @@ def _unchunked_fits(indexer, hidden_states, past_key_values, kv_len = None, free
     if not free_memory:
         return False
     try:
-        free = torch.cuda.mem_get_info(hidden_states.device)[0]
+        free = cuda_free_bytes(hidden_states.device)[0]
     except Exception:
         return False
     return need <= fraction * free
