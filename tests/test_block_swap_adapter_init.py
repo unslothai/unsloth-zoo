@@ -38,10 +38,18 @@ class _Net(nn.Module):
         self.layers = nn.ModuleList([_Layer() for _ in range(5)])
 
 
+def _unpatched(monkeypatch, cls, name):
+    """PEFT's own method: an earlier test may have left the patch of another copy of block_swap on it."""
+    method = getattr(cls, name)
+    while getattr(method, "_unsloth_block_swap", False):
+        method = method.__wrapped__
+    monkeypatch.setattr(cls, name, method)
+
+
 @pytest.fixture
 def net(monkeypatch):
-    monkeypatch.setattr(dora.DoraLinearLayer, "update_layer", dora.DoraLinearLayer.update_layer)
-    monkeypatch.setattr(ModulesToSaveWrapper, "update", ModulesToSaveWrapper.update)
+    _unpatched(monkeypatch, dora.DoraLinearLayer, "update_layer")
+    _unpatched(monkeypatch, ModulesToSaveWrapper, "update")
     torch.manual_seed(3407)
     model = _Net().requires_grad_(False)
     real = {name: p.clone() for name, p in model.named_parameters()}
@@ -110,7 +118,7 @@ def test_a_wrapped_saved_module_copies_the_real_weights(monkeypatch):
     torchao = pytest.importorskip("torchao.quantization")
     if not hasattr(torchao, "Float8Tensor"):
         pytest.skip("this torchao has no Float8Tensor")
-    monkeypatch.setattr(ModulesToSaveWrapper, "update", ModulesToSaveWrapper.update)
+    _unpatched(monkeypatch, ModulesToSaveWrapper, "update")
     layers = nn.ModuleList([_Layer() for _ in range(5)]).requires_grad_(False)
     for layer in layers:
         layer.w.weight = nn.Parameter(

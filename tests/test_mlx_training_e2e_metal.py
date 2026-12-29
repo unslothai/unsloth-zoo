@@ -1932,9 +1932,13 @@ def _tiny_language_model(family):
     return model
 
 
-@metal_only
 @pytest.mark.parametrize("family", ["inkling", "ernie5_5_moe"])
 def test_the_fast_losses_apply_what_the_model_does_after_its_head(family):
+    nn = pytest.importorskip("mlx.nn")
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real MLX")
     from unsloth_zoo.mlx import distill, preference, utils as mlx_utils
 
     mx.random.seed(0)
