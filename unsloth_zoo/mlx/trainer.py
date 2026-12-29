@@ -10543,10 +10543,24 @@ def _warn_prompt_room(rows, args):
 class MLXDistillationTrainer(MLXGKDTrainer):
     config_class = MLXDistillationConfig
 
-    def __init__(self, *args, tools=None, **kwargs):
+    def __init__(self, model, tokenizer, train_dataset=None, *args, tools=None, **kwargs):
+        config = kwargs.get("args", args[5] if len(args) > 5 else None)
+        if config is not None and not isinstance(config, self.config_class):
+            raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
         if tools:
-            raise NotImplementedError("Unsloth MLX: DistillationTrainer tools are not supported yet.")
-        super().__init__(*args, **kwargs)
+            from .distill import ToolLoop
+
+            if not self._accepts_tools:
+                raise TypeError(f"Unsloth: {type(self).__name__.removeprefix('MLX')} takes no tools, as in TRL.")
+            settings = config or self.config_class()
+            reader = _adopt_chat_template(_resolve_response_mask_tokenizer(tokenizer), kwargs.get("processor"), tokenizer,
+                                          getattr(model, "_processor", None))
+            template = settings.vlm_chat_template if _is_vlm_model(model) else settings.chat_template
+            if template is not None:
+                reader = normalize_mlx_chat_template(reader, chat_template=template)
+            self._tool_loop = ToolLoop(reader, tools, settings.max_completion_length,
+                                       settings.max_tool_calling_iterations, settings.chat_template_kwargs)
+        super().__init__(model, tokenizer, train_dataset, *args, **kwargs)
 
     def _distillation_dataset(self, dataset, tokenizer, args, formatting_func=None):
         loop = self._tool_loop
@@ -10629,7 +10643,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
                 spans = [(row, start, end) for row, start, end in spans if labels[row, start] != -100]
                 if spans:
                     unit = self._global_step if mode == "train" else len(self._distillation_metrics[mode])
-                    self._record_completion_metrics(mode, ids, spans, ends, unit)
+                    self._record_completion_metrics(mode, ids, labels, spans, ends, unit)
                 for row, start, end in spans if samples is not None else ():
                     samples.append(tuple(
                         self.tokenizer.decode(part.tolist(), skip_special_tokens=True)
@@ -10638,13 +10652,17 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
         return hook
 
+    _accepts_tools = True
     _takes_images = True
-    _saves_completion_rows = True
-    _pools_completion_metrics = False
+    _saves_completion_rows = True  # TRL's printed / wandb completion rows
+    _pools_completion_metrics = False  # True: one pool per log, as TRL's Async reduces per-rollout metrics
 
-    def _record_completion_metrics(self, mode, ids, spans, ends, unit):
-        sizes, clipped = self._distillation_metrics[mode].setdefault(unit, ([], []))
-        sizes.extend(end - start for _row, start, end in spans)
+    def _record_completion_metrics(self, mode, ids, labels, spans, ends, unit):
+        sizes, clipped, used = self._distillation_metrics[mode].setdefault(unit, ([], [], collections.Counter()))
+        sizes.extend(int((labels[row, start:end] != -100).sum()) for row, start, end in spans)
+        if self._tool_loop is not None:
+            used.update(calls=self._tool_loop.calls, failures=self._tool_loop.failures)
+            self._tool_loop.calls = self._tool_loop.failures = 0
         clipped.extend(int(ids[row, end - 1]) not in ends for row, _start, end in spans)
 
     def _pop_distillation_metrics(self, mode):
@@ -10652,9 +10670,9 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         units = list(recorded.values())
         recorded.clear()
         if self._pools_completion_metrics and units:
-            units = [(sum((u[0] for u in units), []), sum((u[1] for u in units), []))]
+            units = [(sum((u[0] for u in units), []), sum((u[1] for u in units), []), {})]
         series = {}
-        for sizes, clipped in units:
+        for sizes, clipped, used in units:
             sizes, clipped = np.array(sizes, dtype=np.float64), np.array(clipped, dtype=bool)
             finished = sizes[~clipped]
             if not finished.size and not self._pools_completion_metrics:
@@ -10664,8 +10682,12 @@ class MLXDistillationTrainer(MLXGKDTrainer):
             if finished.size:
                 values.update(mean_terminated_length=finished.mean(), min_terminated_length=finished.min(),
                               max_terminated_length=finished.max())
+            values = {f"completions/{name}": value for name, value in values.items()}
+            if self._tool_loop is not None:
+                values["tools/call_frequency"] = used["calls"] / len(sizes)
+                values["tools/failure_frequency"] = used["failures"] / max(used["calls"], 1)
             for name, value in values.items():
-                series.setdefault(f"completions/{name}", []).append(float(value))
+                series.setdefault(name, []).append(float(value))
         return {name: sum(values) / len(values) for name, values in series.items()}
 
     def _save_distillation_completions(self, step, completions, mode="train"):

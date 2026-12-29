@@ -31,7 +31,7 @@ if mlx_is_simulated():
     pytest.skip("needs real MLX, the torch shim is installed", allow_module_level=True)
 
 from unsloth_zoo.mlx import distill  # noqa: E402
-from unsloth_zoo.mlx.distill import ImagePrompt, ImagePrompts, check_vision_teacher, place_column_images, row_images  # noqa: E402
+from unsloth_zoo.mlx.distill import ImagePrompt, ImagePrompts, ToolLoop, check_vision_teacher, place_column_images, row_images  # noqa: E402
 from unsloth_zoo.mlx.grpo import _trl_multimodal_messages  # noqa: E402
 from unsloth_zoo.mlx.trainer import MLXDistillationTrainer  # noqa: E402
 
@@ -168,6 +168,139 @@ def test_vision_distillation_labels_follow_drawn_rows():
     assert _vision_distillation_rows(trainer, ["the cat"], SimpleNamespace(streaming=False), 32, plain=str.upper) == ["THE CAT"]
 
 
+def _tool_loop(monkeypatch, tools, closes=True, **options):
+    import sys
+
+    def parse(_tokenizer, ids, prefix, tools):
+        text = "".join(map(chr, ids))
+        call = {"type": "function", "function": {"name": text[1:-1], "arguments": {}}}
+        return {"tool_calls": [call]} if text[0] == "!" else {}
+
+    monkeypatch.setitem(sys.modules, "trl.chat_template_utils", SimpleNamespace(
+        add_response_schema=lambda t: t, get_training_chat_template=None, parse_response=parse,
+        is_chat_template_prefix_preserving=lambda t: True, supports_tool_calling=lambda t: True))
+
+    def render(messages, add_generation_prompt, tokenize, **_):
+        text = "".join(f"{m['role'][0]}{m['content']}" + "$\n" * (closes or "tool_calls" not in m) for m in messages)
+        text += "a" * add_generation_prompt
+        return [ord(c) for c in text] if tokenize else text
+
+    tokenizer = SimpleNamespace(eos_token_id=ord("$"), response_template="", apply_chat_template=render,
+                                encode=lambda text, **_: [ord(c) for c in text],
+                                decode=lambda ids: "".join(map(chr, ids)))
+    return ToolLoop(tokenizer, tools, **{"max_completion_length": 40, **options})
+
+
+def test_tool_results_extend_a_completion_and_are_not_trained_on(monkeypatch):
+    def add():
+        return 3
+
+    loop, asked = _tool_loop(monkeypatch, [add]), []
+    answers = iter(["!gone$", "yes$"])
+
+    def generate(rows, budgets, turn):
+        asked.append((dict(budgets), turn))
+        return {row: [ord(c) for c in next(answers)] for row in rows}
+
+    text = lambda s: [ord(c) for c in s]  # noqa: E731
+    completions, masks = loop.run({0: text("P"), 1: text("Q")}, {0: text("!add$"), 1: text("ok$")}, generate, 99)
+    result, missing = "\nt3$\na", "\nt{'error': 'Tool gone not found.'}$\na"
+    room = 40 - len("!add$" + result)
+    assert "".join(map(chr, completions[1])) == "ok$" and masks[1] == [1] * 3
+    assert "".join(map(chr, completions[0])) == "!add$" + result + "!gone$"  # the second result does not fit
+    assert masks[0] == [1] * 5 + [0] * len(result) + [1] * 6 and asked == [({0: room}, 1)]
+    assert (loop.calls, loop.failures) == (2, 1)
+    loop, answers = _tool_loop(monkeypatch, [add], max_completion_length=99), iter(["!gone$", "yes$"])
+    completions, _ = loop.run({0: text("P")}, {0: text("!add$")}, generate, 99)
+    assert "".join(map(chr, completions[0])) == "!add$" + result + "!gone$" + missing + "yes$"
+    capped = _tool_loop(monkeypatch, [add], max_iterations=0).run({0: text("P")}, {0: text("!add$")}, None, 99)
+    assert capped[0] == {0: text("!add$")}
+
+
+@pytest.mark.parametrize("closes, suffix", [(True, "\nt3$\na"), (False, "t3$\na")])
+def test_a_tool_result_follows_the_call_itself(monkeypatch, closes, suffix):
+    def add():
+        return 3
+
+    loop = _tool_loop(monkeypatch, [add], closes=closes)  # Gemma 4 writes no EOS after a call
+    ids, _ = loop._suffix([{"role": "tool", "name": "add", "content": "3"}], [])
+    assert "".join(map(chr, ids)) == suffix
+    ran, _ = loop.run({0: [1]}, {0: list(map(ord, "!add" + suffix[0]))}, lambda *_: {0: []}, 99)
+    assert "".join(map(chr, ran[0])) == "!add" + suffix  # GLM stops on the token that opens the result
+    loop._named["cities"] = lambda: ["Rome", "Oslo"]
+    reply = loop._message({"id": "cities001", "type": "function", "function": {"name": "cities", "arguments": {}}})
+    assert isinstance(reply["content"], str)
+    render = loop.tokenizer.apply_chat_template
+    def checked(turns, **options):
+        names = {call["id"]: call["function"]["name"] for call in turns[1]["tool_calls"]}
+        assert names["cities001"] == "cities"
+        assert [names[m["tool_call_id"]] for m in turns[2:]] == [m["name"] for m in turns[2:]]
+        return render(turns, **options)
+    loop.tokenizer.apply_chat_template = checked
+    loop._suffix([reply, {"role": "tool", "name": "add", "content": "3"}], [])
+
+
+def test_a_tools_image_joins_its_row_before_the_next_sample(monkeypatch):
+    import base64, io
+
+    _image("red").save(data := io.BytesIO(), "PNG")
+    link = {"url": "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()}
+    loop, text = _tool_loop(monkeypatch, [lambda: [{"type": "image", "image": _image("blue")}, {"type": "image_url", "image_url": link}]], max_completion_length=999), "!<lambda>$"
+    loop.vision = SimpleNamespace(processor=None, encode=lambda text, images: SimpleNamespace(ids=[ord(c) for c in text]),
+                                  extended=lambda prompt, ids, text, shown: (*prompt, *shown))
+    images, seen, rows = {0: ("old",)}, [], ({0: [ord("P")]}, {0: [ord(c) for c in text]})
+    loop.run(*rows, lambda *_: seen.append(images[0]) or {0: [ord("$")]}, 9999, images)
+    assert [seen[0][0], *(item.convert("RGB").getpixel((0, 0)) for item in seen[0][1:])] == ["old", (0, 0, 255), (255, 0, 0)]
+    names, _ = _tool_loop(monkeypatch, [lambda: ["Rome", "Oslo"]], max_completion_length=200).run(*rows, lambda *_: {0: []}, 999)
+    assert "t['Rome', 'Oslo']" in "".join(map(chr, names[0]))
+    for kind, match in (("image", "takes a vision student"), ("image_url", "takes a vision student"), ("input_audio", "audio or video")):
+        loop._named["<lambda>"] = lambda kind=kind: [{"type": kind, "image": "new"}]
+        with pytest.raises(ValueError, match=match):
+            loop.run(*rows, None, 999)
+
+
+def test_tool_clip_reaches_the_next_turn(monkeypatch):
+    frames = np.ones((4, 32, 32, 3), dtype=np.uint8)
+    clip = distill._AudioClip(np.ones(16), 16000)
+    from unsloth_zoo.mlx import preference
+    monkeypatch.setattr(preference, "_extract_vlm_audio", lambda row, *a:
+                        [clip] if row["prompt"][0]["content"][0]["type"] == "audio" else [])
+    for kind, data in (("audio", clip), ("video", frames)):
+        loop = _tool_loop(monkeypatch, [lambda: [{"type": kind, kind: data}]], max_completion_length=200)
+        seen = []
+        loop.vision = SimpleNamespace(processor=SimpleNamespace(), extended=lambda p, ids, text, shown: shown)
+        loop._suffix = lambda messages, shown: ([9], "suffix")
+        images = {0: ()}
+        loop.run({0: [1]}, {0: list(map(ord, "!<lambda>$"))}, lambda *_: seen.append(images[0]) or {0: []}, 999, images)
+        assert len(seen[0]) == 1 and np.array_equal(np.asarray(seen[0][0]), data)
+    prompts = distill.ImagePrompts(None, {"audio_token_id": 7})
+    first = distill.ImagePrompt((1,), "p", (clip,), {"token_type_ids": np.array([[0, 0, 2]])})
+    later = prompts.extended(first, [1, 3, 7, 5])
+    assert later.inputs["token_type_ids"].tolist() == [[0, 0, 2, 0]]
+
+
+def test_tools_read_the_chat_template_of_a_processor(monkeypatch):
+    from unsloth_zoo.mlx.trainer import MLXDistillationConfig, MLXDistillationTrainer
+
+    seen = []
+    monkeypatch.setattr("unsloth_zoo.mlx.distill.ToolLoop", lambda tokenizer, *_: seen.append(tokenizer.chat_template) or 1 / 0)
+    own = {"args": MLXDistillationConfig(output_dir="o", chat_template="{{ 'own' }}")}
+    for given, options in (("T", {}), (None, {"processor": SimpleNamespace(chat_template="T")}), ("T", own)):
+        tokenizer = _tokenizer("ab", 260)
+        tokenizer.chat_template = None
+        with pytest.raises(ZeroDivisionError):
+            MLXDistillationTrainer(None, SimpleNamespace(tokenizer=tokenizer, chat_template=given), tools=[print], **options)
+    assert seen == ["T", "T", "{{ 'own' }}"]
+
+
+def test_async_tools_are_refused(monkeypatch):
+    async def look():
+        pass
+
+    with pytest.raises(ValueError, match="Async tools"):
+        _tool_loop(monkeypatch, [look])
+
+
 def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
     prompts = ImagePrompts(SimpleNamespace(tokenizer=lambda: None), {"image_token_id": 9, "vision_start_token_id": 8})
     nested = {"thinker_config": {"image_token_index": -200, "audio_token_id": 7, "video_token_id": 8}}
@@ -185,6 +318,10 @@ def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
         prompts.encode("56", ("image",))
     monkeypatch.setattr(prompts, "encode", lambda text, images: ImagePrompt((), text, images, {"pixel_values": len(images)}))
     assert prompts.extended(prompt, [5, 9, 9, 6, 9, 7], "y", ("new",)) == ((5, 9, 9), "xy", ("image", "new"), {"pixel_values": 2})
+    for placed in ("cross_attention_mask", "audio_bounds"):
+        monkeypatch.setattr(prompts, "encode", lambda text, images: ImagePrompt((), text, images, {placed: tiles}))
+        with pytest.raises(NotImplementedError, match="only return text"):
+            prompts.extended(prompt, [5, 9, 9, 6, 9, 7], "y", ("new",))
     old, new, more = (Image.new("RGB", (8, 8), color) for color in ("red", "green", "blue"))
     seen = [{"role": "tool", "content": [{"type": "image", "image": old}]}, {"role": "user", "content": "now"}]
     assert row_images({"prompt": seen, "images": [new, more]}) == (old, new, more) and row_images({"prompt": seen}) == (old,)
