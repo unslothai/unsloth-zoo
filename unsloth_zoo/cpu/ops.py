@@ -2078,7 +2078,8 @@ def _plain_head_weight(head):
         if getattr(head, "disable_adapters", False):
             return _plain_head_weight(original)  # PEFT's disable_adapter(): the wrapper runs the base head
         adapter = getattr(head, "active_adapter", None)
-        adapter = adapter[0] if isinstance(adapter, (list, tuple)) else adapter
+        if isinstance(adapter, (list, tuple)):
+            adapter = adapter[0] if adapter else None  # PEFT keeps [] when the active adapter saves no head
         copies = getattr(head, "modules_to_save", None)
         active = copies[adapter] if copies is not None and adapter in copies else None
         return _plain_head_weight(active if active is not None else original)
