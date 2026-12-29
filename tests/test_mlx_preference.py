@@ -3697,7 +3697,7 @@ def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     ("cpo", vision_row(), "CPO: .* CPOTrainer has no vision path"),
     ("dpo", vision_row(chosen=[{"role": "assistant", "content": [
         {"type": "image"}, {"type": "text", "text": "yes"}]}]), "belong to the prompt"),
-    ("dpo", vision_row(audio=__import__("numpy").zeros(4)), "audio rows"),
+    ("dpo", vision_row(chosen=[{"role": "assistant", "content": [{"type": "audio"}]}]), "belong to the prompt"),
     ("dpo", vision_row(video_url="clip.mp4"), "does not place"),
     ("dpo", vision_row(images=None, image=__import__("PIL.Image").Image.new("RGB", (4, 4)), prompt=[{"role": "user", "content": [{"type": "video", "video": __import__("numpy").zeros((2, 3, 8, 8), "uint8")}]}]), "does not place"),  # noqa: E501
     ("dpo", vision_row(videos=[__import__("numpy").zeros((2, 3, 8, 8), "uint8")]), "does not place"),  # no video part
@@ -3810,8 +3810,12 @@ def test_a_vision_kto_plan_follows_trls_vision_collator():
     assert precompute_reference_logps(made, None, scorer, batch_size=3).tolist() == [[1, 1]] * 3
     with pytest.raises(ValueError, match="row 0 .* no completion token"):
         plan([kto_vision_row("yes")], max_length=len(prompt))
-    with pytest.raises(ValueError, match="row 1 .* decides from the first row"):
-        plan([{key: value for key, value in text.items() if key != "images"}, kto_vision_row("yes")])
+    shared = {}
+    late = plan([dict(prompt="q", completion="plain", label=False), kto_vision_row("yes"), kto_vision_row("no", False)],
+                formatting_func=lambda row: shared.update(row) or shared)
+    assert late.rows[0].completion_ids == answers[1]
+    assert late.rows[1].kl == prompt + answers[1][:3]
+    assert late[0][-1]["pixel_values"].tolist() == [[4.0]] * 2
 
 
 def test_a_surveyed_vision_kto_plan_compacts_like_its_text_layout():
@@ -5919,6 +5923,22 @@ def test_text_models_do_not_drop_media_parts():
     for row in (vision_row(chosen="yes", rejected="no"), vision_row(prompt=vision_row()["chosen"], rejected=audio_row(3)["prompt"])):
         with pytest.raises(ValueError, match="processor"):
             preference.prepare_preference_row(Tokenizer(), row)
+
+
+def test_preference_audio_rows(monkeypatch):
+    from unsloth_zoo.mlx import preference, utils
+    monkeypatch.setattr(utils, "_check_audio_family_gate", lambda _: None)
+    kwargs = dict(batch_size=2, dataset_order="sequential", grad_accum=1,
+                  processor=AudioProcessor(), model_config={}, num_epochs=1)
+    data = [audio_row(value) for value in (2, 5)]
+    data[1]["image"] = vision_row()["images"][0]
+    assert len(preference._preference_row_images(data[1], None, kwargs["processor"])) == 2
+    pair = preference.create_preference_batch_plan(data, None, length_policy=policy(), **kwargs)
+    assert 60 in pair._rows[1].chosen_prompt_ids
+    assert pair[0][0]["input_features"][:, 0].tolist() == [2, 5, 2, 5]
+    kto = preference.create_kto_batch_plan(data[::-1], None, kl_batch_size=2, length_policy=policy("kto"), **kwargs)
+    assert 60 in kto.rows[0].prompt_ids
+    assert kto[0][0]["input_features"][:, 0].tolist() == kto[0][-1]["input_features"][:, 0].tolist() == [5, 2]
 
 
 def test_grpo_audio_prompt_inputs(monkeypatch):
