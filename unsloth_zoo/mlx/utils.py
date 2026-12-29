@@ -19387,11 +19387,11 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
 _SAVED_AT_ONCE = 128 << 20  # bytes
 
 
-def _write_safetensors(path, tensors, blocks=None):
+def _write_safetensors(path, tensors, blocks=None, form="mlx"):
     """Empties `tensors`, evaluating a few at a time. `blocks`: name to a function that yields its rows or bytes in pieces."""
     names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
              mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64", mx.complex64: "C64"}
-    header, end, batch, blocks = {"__metadata__": {"format": "mlx"}}, 0, [], blocks or {}
+    header, end, batch, blocks = {"__metadata__": {"format": form}}, 0, [], blocks or {}
     for name, value in tensors.items():
         header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
     text = json.dumps(header).encode()
@@ -19459,11 +19459,44 @@ def _copied_tensors(path, names):
     return {name: copy(header[name]) for name in names}
 
 
-def _save_model_files(path, model, blocks=None):
+def _base_layout(model, blocks, trained):
+    """(where each tensor of the base model is in the merged one, the base's shapes), or None to save as MLX names them."""
+    from .hub_names import base_layout, source_shapes
+
+    parameters, shapes, layout, why = dict(mlx.utils.tree_flatten(model.parameters())), {}, None, ""
+    try:
+        folder = Path(_get_src_path(model))
+        base = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        if base.get("model_type") != (_get_model_config(model) or {}).get("model_type"):
+            return None  # the text half of a multimodal model: its own class reads MLX's names
+        owners = [model]
+        if type(model).__module__.startswith("mlx_vlm."):
+            towers = ("vision_tower", "vision_model", "vision_encoder", "visual", "language_model", "audio_tower", "audio_model")
+            owners += [getattr(model, name, None) for name in towers]
+        owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
+        shapes = source_shapes(folder)
+        layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
+    except Exception as error:
+        why = f" ({type(error).__name__}: {error})"
+    moved = {piece[0] for pieces in (layout or {}).values() for piece in pieces if piece[1:4] != (None, None, None)}
+    if layout and not moved and all(source == pieces[0][0] for source, pieces in layout.items()):
+        return None
+    if not layout or not moved.isdisjoint(blocks):
+        if any(shapes.get(name) != tuple(value.shape) for name, value in parameters.items()):
+            print(f"Unsloth: The merged model keeps MLX's tensor names: MLX can load it, but transformers and vLLM may not{why}.")
+        return None
+    return layout, shapes
+
+
+def _save_model_files(path, model, blocks=None, layout=None):
     """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
     path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
+    if layout:
+        from .hub_names import to_base
+        weights = to_base(weights, *layout)
+        blocks = {name: blocks[pieces[0][0]] for name, pieces in layout[0].items() if pieces[0][0] in (blocks or {})}
     size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
     model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
@@ -19490,7 +19523,7 @@ def _save_model_files(path, model, blocks=None):
             _inherit_target_permissions(target, earlier[0])
             keep_mode(target, earlier[0], add=stat.S_IWUSR)
         try:
-            _write_safetensors(target, shard, blocks)
+            _write_safetensors(target, shard, blocks, **({"form": "pt"} if layout else {}))
         except BaseException:
             for tmp_file in replaced.values():
                 tmp_file.unlink(missing_ok=True)
@@ -19548,8 +19581,9 @@ def _remove_earlier_weights(directory, keep):
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
-                      quantize_unquantized=False):
-    """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
+                      quantize_unquantized=False, base_names=False):
+    """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False.
+    base_names: a 16-bit save gets the base model's tensor names, which transformers and vLLM read."""
     from . import repack
 
     refuse_released_vision(model, "saving")
@@ -19558,7 +19592,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         model.eval()
         try:
             with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
-                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized, base_names)
         finally:
             if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
                 from .batch_rows import forget_ngram_tables
@@ -19566,7 +19600,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             mx.clear_cache()
 
 
-def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
+def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized, base_names=False):
     from mlx_lm.utils import create_model_card, dequantize_model
     from mlx.utils import tree_unflatten
 
@@ -19575,11 +19609,14 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
 
     # Fuse LoRA weights into base model (mlx-lm pattern)
     packed_only = _packed_only_modules(model)
+    trained = mlx.utils.tree_flatten(model.trainable_parameters()) if base_names else ()
+    trained = {name.rpartition(".")[0] + ".weight" for name, _ in trained}
     fused_linears = [
         (n, _fuse_mlx_module(m, dequantize and id(m) not in packed_only, key=n))
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]
+    trained |= {f"{name}.weight" for name, _ in fused_linears}
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
@@ -19620,7 +19657,8 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    written = _save_model_files(path, model, blocks)
+    layout = _base_layout(model, blocks, trained) if base_names and not _model_has_quantized_module(model) else None
+    written = _save_model_files(path, model, blocks, **({"layout": layout} if layout else {}))
     config = _get_model_config(model)
 
     if config:
@@ -19855,6 +19893,7 @@ def save_pretrained_merged(
             model, tokenizer, save_directory,
             dequantize=(method == "merged_16bit"),
             quantize_unquantized=(method == "merged_4bit"),
+            base_names=(method == "merged_16bit"),
         )
 
     if push_to_hub:
@@ -20455,7 +20494,7 @@ def push_to_hub_merged(
 
     before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
-        save_merged_model(model, tokenizer, save_directory)
+        save_merged_model(model, tokenizer, save_directory, base_names=True)
 
     if repo_id is None:
         repo_id = save_directory.name

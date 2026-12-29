@@ -538,7 +538,7 @@ def test_save_pretrained_merged_merged_methods_skip_lora_collection(tmp_path, mo
         return {}
 
     def _stub_save_merged(model, tokenizer, path, dequantize=False,
-                          quantize_unquantized=False):
+                          quantize_unquantized=False, base_names=False):
         merged_calls.append((path, dequantize, quantize_unquantized))
 
     monkeypatch.setattr(mlx_utils, "collect_mlx_lora_adapter_tensors", _spy_collect)
