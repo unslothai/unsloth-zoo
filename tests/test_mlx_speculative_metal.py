@@ -1313,6 +1313,13 @@ def _tree_drafter(model):
     return drafter
 
 
+def _one_width(rows):
+    from unsloth_zoo.mlx import speculative as S
+    budget = S.SizedTreeBudget({rows: 1.0})
+    budget.yields_to_controller = lambda *_: False
+    return budget
+
+
 def _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("plain", 3), ("draft", 4), ("copy", 4))):
     """A scored engine whose trees hold the target's continuation on a later branch, and the paths it commits."""
     from unsloth_zoo.mlx import inference, speculative as S
@@ -1323,7 +1330,7 @@ def _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("plain", 
     drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(
         drafter, anchor, reference[engine._rows[0].emitted:], width, context, cache)
     monkeypatch.setattr(inference, "tree_commit", lambda transaction, cache, path: commits.append(path) or commit(transaction, cache, path))
-    drafter.tree_budget = SimpleNamespace(choose = lambda: rows, observe = lambda *args: None)
+    drafter.tree_budget = _one_width(rows)
     return engine, reference, commits
 
 
@@ -1447,7 +1454,7 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
             sampled_expected = _solo(model, ids[0], 32, sample_params, shown)
             sampled, reference, commits = _tree_engine(model, monkeypatch)
             reference += sampled_expected
-            sampled.drafter.tree_budget = greedy = S._tree_budgets(S.TreeBudget, {6: 1.0}, chain_work = {5: 1.0})
+            sampled.drafter.tree_budget = greedy = S._tree_budgets(S.SizedTreeBudget, {6: 1.0})
             greedy.sampled.yields_to_controller = lambda *_: False
             sampled_chain, _, _ = _tree_engine(model, monkeypatch)
             sampled_chain.drafter.tree_budget = None
@@ -1455,7 +1462,7 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
                                for run in (sampled_chain, sampled)]
         assert commits and sampled_replies[0][0] == sampled_expected == sampled_replies[1][0]
         assert mx.allclose(mx.array(sampled_replies[0][1]), mx.array(sampled_replies[1][1])).item()
-        assert greedy.sampled.trees[6].count == len(commits) and not greedy.trees[6].count
+        assert greedy.sampled.calibration._rounds == len(commits) and not greedy.calibration._rounds
     with _tree_mode(model, monkeypatch):   # so does one with a processor that is not history-only
         mixed, _, commits = _tree_engine(model, monkeypatch)
         _scored_reply(model, ids, mixed, 16, processors = [_presence(), _parity()])
@@ -1505,7 +1512,7 @@ def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_
         drafter.predraft_rows, rounds = 0, []
         engine = S.SpeculativeEngine(model, _script(("draft", 4), ("plain", 2)), drafter)
         engine.controller.max_depth = drafter.trained_depth
-        drafter.tree_budget = SimpleNamespace(choose = lambda: block, observe = lambda *args: None)
+        drafter.tree_budget = _one_width(block)
         tree_round = engine._tree_round
         monkeypatch.setattr(engine, "_tree_round", lambda *args: rounds.append(1) or tree_round(*args))
         assert _scored_reply(model, ids, engine, 48)[0] == _solo(model, ids[0], 48, SamplingParams()) and rounds
@@ -1757,7 +1764,8 @@ def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, mo
     assert seen[3:] == ([(n, pending) for n in range(1, 4) for pending in (True, False)] if context_rows else [])
 
 
-def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch):
+@pytest.mark.parametrize("limit, offered", [(0, [8]), (float("inf"), [8, 16])])
+def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch, limit, offered):
     from unsloth_zoo.mlx import inference, speculative as S
     model, _, _ = qwen_4bit
     gdn_qkv = [layer.linear_attn.in_proj_qkv for layer in model.language_model.layers if getattr(layer, "is_linear", False)]
@@ -1767,6 +1775,8 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
     _tree_mode(model, monkeypatch)
     drafter = _tree_drafter(model)
+    monkeypatch.setattr(S, "_WIDE_ROUND_LIMIT", limit)
+    monkeypatch.setattr(S, "_round_trip", lambda: 1.0)
     drafter.tree_widths, drafts, draft = (8,), [], drafter.draft
     drafter.draft = lambda *args: drafts.append(draft(*args)) or drafts[-1]
     fresh_depths, block = [], drafter._block
@@ -1782,15 +1792,16 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     widths.clear()
     S.warm_speculative_rounds(model)
     assert fresh_depths[:7] == list(range(1, 8))
+    assert drafter.extended_depth == offered[-1] - 1
     assert 1 not in widths and set(range(2, drafter.extended_depth + 2)) <= set(widths)
     assert not any("_fused_decode_linears" in vars(qkv) for qkv in gdn_qkv)
     budget = drafter.tree_budget
     # A chain round after a block drafted ahead as a tree, as these are, still proposes.
     assert budget and drafts and all(mx.any(block != 0).item() for block in drafts)
-    assert list(budget.tree_work) == list(budget.chain_work) == [8] and min(budget.tree_work[8], budget.chain_work[8]) > 0
+    assert list(budget.prior_work) == offered and budget.compare_chain and budget._reply_widths is None and budget.prior_work[8] > 0 and budget._plain_prior > 0
     fit = budget.calibration
-    assert fit.parameters.shape == (2, 7) and fit._rounds == 0 and not any(fit._seen)
-    drafter.tree_budget, drafter.sized_trees, drafter.tree_widths = None, True, (4, 8)
+    assert fit.parameters.shape == (2, offered[-1] - 1) and fit._rounds == 0 and not any(fit._seen)
+    drafter.tree_budget, drafter.sized_trees, drafter.tree_widths, drafter.wide_rows = None, True, (4, 8), 0
     warmed, observe = [], S.SizedTreeBudget.observe
     monkeypatch.setattr(S.SizedTreeBudget, "observe", lambda self, rows, *args: warmed.append((self.pinned, rows)) or observe(self, rows, *args))
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
@@ -2277,7 +2288,7 @@ def test_off_the_invariant_hold_warm_up_checks_each_tree_width(monkeypatch, held
     monkeypatch.setattr(I, "tree_verify_matches", lambda engine, width = 4: checked.append(width) or width != 16)
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
-    warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu))
+    warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu), _plain = lambda *_: [])
     S._warm_trees(warm, drafter, lambda _: 1.0)
     assert checked == ([4] if held else [3, 8, 16])
     transitions.assert_called_once_with(warm, (3, 8, 16) if held else (3, 8), False)
@@ -2294,14 +2305,13 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
         rows, scores = mx.arange(width), mx.full((width,), -float(width))
         return I.DraftTree(rows, mx.array(parents), _tree_block(parents)[0], rows, scores, scores)
     drafter._tree = Mock(side_effect = build)
-    drafter.tree_budget = S.SizedTreeBudget({8: 1, 16: 1}) if sized else S.TreeBudget({8: 1, 16: 1}, {8: 1})
+    drafter.tree_budget = S.SizedTreeBudget({8: 1, 16: 1}, compare_chain = not sized)
     pathsum_engine.drafter, row = drafter, pathsum_engine._rows[0]
     row.draft = draft = S.ContextRow([])
     draft.tree_rows, draft.features = drafter.tree_budget.choose(), [mx.ones((3, 8))]
     drafter.prefetch([draft])
     plan = S.RoundPlan("round", rows = (S.RowPlan("draft", 7),))
     scheduled = lambda: pathsum_engine._tree_plan(plan, pathsum_engine._states())
-    drafter.tree_budget.choose = lambda: 16 if sized else 8
     with monkeypatch.context() as patch:
         patch.setattr(row, "max_tokens", 32)
         assert scheduled().tree == 16 and drafter.tree(copy.copy(draft), 16) is draft.prefetched_tree
@@ -2310,12 +2320,12 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
     transitions = Mock()
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
-    warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream)
+    warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream, _plain = lambda *_: [])
     S._warm_trees(warm, drafter, lambda _: 1.0)
     transitions.assert_called_once_with(warm, (8,), sized)
     assert checked == ([4, 8, 16] if cutoff == 4 else [4, 16])
     assert {call.args[0].tree for call in warm._round.call_args_list} == {8}
-    assert list(drafter.tree_budget.prior_work if sized else drafter.tree_budget.tree_work) == [8]
+    assert list(drafter.tree_budget.prior_work) == [8] and drafter.tree_budget.compare_chain == (not sized)
     rows = list(range(8))
     _chain_verified(pathsum_engine.lm, pathsum_engine.cache, rows)
     def verified(inputs):
@@ -3896,7 +3906,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         S.warm_speculative_rounds(model)
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
-        assert (budget._plain_prior is not None) == drafter.fast_verify
+        assert (budget._plain_prior is not None) == drafter.fast_verify and not budget.compare_chain and budget._reply_widths is not None
     assert served and all(served) and selects
 
     def fail_plain(*args):
@@ -3942,7 +3952,7 @@ def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
     drafter.sized_trees, drafter.tree_widths = False, (8,)
     del vars(head)["_unsloth_ranked_head_copy"], drawn[:]
     S.warm_speculative_rounds(model)
-    assert drawn == [(8, 1.0)] and "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.TreeBudget)
+    assert drawn == [(8, 1.0)] and "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.SizedTreeBudget)
     drafter.sized_trees, drafter.tree_widths = True, tuple(range(3, 9))
     monkeypatch.setattr(matmul, "ranked_head_draw", Mock(side_effect = RuntimeError("no such kernel")))
     for _ in range(2):   # greedy replies keep their trees, and no later round asks for the failed kernel
@@ -4004,7 +4014,7 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
         plan = RoundPlan("round", rows = (RowPlan("draft", 7),))
         assert inference.tree_verify_fits(lm, cache, 7) and not inference.tree_verify_fits(lm, cache, 8)
         assert not engine._tree_plan(plan, engine._states()).tree
-        engine.drafter.tree_budget.choose = lambda: 7
+        engine.drafter.tree_budget.choose = lambda room: 7
         assert engine._tree_plan(plan, engine._states()).tree == 7
         kept = _clone(cache)
         with pytest.raises(RuntimeError, match = "dense regime"):
@@ -6706,12 +6716,14 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
     draft = inference._SparseDrafter.__new__(inference._SparseDrafter)
     draft.head = head
     draft.model = SimpleNamespace(config = SimpleNamespace(block_size = 5))
-    draft._head_seconds = None
+    draft._head_seconds = []
     first = draft.head_seconds()
     assert isinstance(first, float) and first > 0
     with monkeypatch.context() as patch:
         patch.setattr(inference, "_sparse_head_candidates", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("retimed")))
         assert draft.head_seconds() == first
+    record = S.DraftController(max_depth = 3).head_misses
+    assert draft.head_scan([1], record)._past is record
     def expected_budget(eng, head_s):
         lost, prob = 0.0, 1.0
         for k, ema in enumerate(eng.controller.draft_acceptance, 1):
@@ -6719,7 +6731,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
             lost += k * prob
         return head_s / (lost * eng.token_wall_cost.value)
     calibrations = []
-    fake_draft = SimpleNamespace(head_seconds = lambda: calibrations.append(1) or first)
+    fake_draft = SimpleNamespace(head_seconds = lambda retime: calibrations.append(1) or first)
     controller = S.DraftController(max_depth = 3)
     for ema, p in zip(controller.draft_acceptance, (0.5, 0.5, 0.5)):
         ema.value, ema.count = p, 5
@@ -6745,8 +6757,8 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         if hasattr(orig_draft, "tree"):
             wrapped.tree = orig_draft.tree
         base_tokens = [1, 2, 3, 8200] if seed is None else list(seed)
-        wrapped.head_scan = lambda tokens: inference._HeadScan(N, base_tokens)
-        wrapped.head_seconds = lambda: (on_head() if on_head is not None else first)
+        wrapped.head_scan = lambda tokens, past = None: inference._HeadScan(N, base_tokens, past = past)
+        wrapped.head_seconds = lambda retime: (on_head() if on_head is not None else first)
         drafter._draft = wrapped
         return drafter
     def add_row(eng, drafter, prompt_idx = 0, uid = 0, **kw):
@@ -6778,7 +6790,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
                 break
         assert eng1.token_wall_cost.value is not None and eng1.token_wall_cost.value > 0
         assert math.isclose(eng1._rows[0].draft.scan.miss_budget, expected_budget(eng1, first), rel_tol = 1e-9)
-        assert eng1._rows[0].draft.scan.runs(head) is not None
+        assert eng1._rows[0].draft.scan.runs(head) is not None and eng1._rows[0].draft.scan._past is shared_ctrl.head_misses
         eng1_before = eng1.token_wall_cost.value
         eng_fresh = S.SpeculativeEngine(model, shared_ctrl, drafter1)
         assert eng_fresh.token_wall_cost.value is None and eng_fresh._scan_miss_budget(cold) == 0.0
@@ -6790,7 +6802,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         assert_close_collects(h1)
     finish_cals = []
     with monkeypatch.context() as patch:
-        patch.setattr(drafter1._draft, "head_seconds", lambda: finish_cals.append(1) or first)
+        patch.setattr(drafter1._draft, "head_seconds", lambda retime: finish_cals.append(1) or first)
         eng_fin = S.SpeculativeEngine(model, _script(("draft", 3), ("draft", 3)), drafter1)
         add_row(eng_fin, drafter1, stop_tokens = frozenset(first_step_tokens))
         gen_fin = eng_fin.step()
@@ -7864,7 +7876,7 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
         eval_before_predraft, predrafted = [], []
         real_eval = mx.eval
         drafter = SimpleNamespace(
-            trained_depth = 7, tree_budget = None,
+            trained_depth = 7, tree_budget = None, sized_trees = False,
             tree = lambda d, n: tree, push = lambda *a: None, prefetch = lambda *a: None,
             predraft = lambda draft, *a, **kw: (predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
                                                 vars(draft).update(dict.fromkeys(ahead, "drafted from the round's picks"))),
@@ -8287,11 +8299,15 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             follow = mx.array([[53, 23]])
             assert mx.allclose(lm(follow, cache=engine._cache).logits,
                                lm(follow, cache=reference).logits, atol=tol, rtol=tol).item()
-            for size, offered in ((5, (3, 4, 5)), (16, (3, 4, 5, 6, 7, 8, 16))):
-                companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
-                with patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())):
-                    loaded = S._built(S.ContextDrafter, companion, lm)
-                assert loaded.attention_tree and loaded.trained_depth == size - 1 and loaded.tree_widths == offered
+            for tensor, fast, covers, tile, wide in ((False, False, True, 16, False), (True, False, True, 8, True), (False, True, True, 16, True),
+                                                     (True, True, True, 8, False), (True, True, False, 0, True), (False, True, False, 0, False)):
+                for size, offered, tried in ((5, (3, 4, 5), 0), (16, (3, 4, 5, 6, 7, 8, *([16] if wide else [])), 16)):
+                    companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
+                    with (patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())),
+                          patch.object(I.nax, "nax_available", lambda: tensor), patch.object(I, "fast_verify_requested", lambda _: fast),
+                          patch.object(I, "fast_verify_covers", lambda _: covers), patch.object(I, "lane_tile_rows", lambda _: tile)):
+                        loaded = S._built(S.ContextDrafter, companion, lm, lazy=True)
+                    assert loaded.attention_tree and loaded.trained_depth == size - 1 and (loaded.tree_widths, loaded.wide_rows) == (offered, tried)
 
 
 def test_ranked_head_exact_bounds_and_lifecycle():

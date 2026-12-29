@@ -29,6 +29,7 @@ from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 from threading import RLock, local
 from types import CodeType, FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
@@ -19974,6 +19975,12 @@ def lane_tile_rows(model) -> int:
     return 0 if not any(weight_bits.values()) else 16 if weight_bits[16] > weight_bits[8] else 8
 
 
+def verify_tile_rows(model, lanes = True) -> int:
+    if lanes and fast_verify_covers(model):
+        return lane_tile_rows(model)
+    return 16 if nax.nax_available() else 8
+
+
 def _lane_coverage(model, modules):
     if not _lane_kernel_on() or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None):
         return None, None, [], []
@@ -20693,13 +20700,18 @@ _HEAD_SCAN_BLOCK, _HEAD_SCAN_BASE = 2048, 98304
 class _HeadScan:
     """Ids a reply's coarse shortlist reads: below `_HEAD_SCAN_BASE`, the last block and blocks of seen tokens."""
 
-    def __init__(self, N, tokens = (), *, miss_budget = None):
+    REPLY_TOKENS = 64
+
+    def __init__(self, N, tokens = (), *, miss_budget = None, past = None):
         self.N, self.blocks, self._runs, self._packed_spans = N, {(N - 1) // _HEAD_SCAN_BLOCK}, None, None
         self._tokens, self._counts, self.miss_budget = 0, {}, miss_budget
+        self._typical = median((missed - 0.5) / served for missed, served in past) if past else 0.0
+        self._past, self._reply = past, None
         self.note(tokens)
+        self._reply = [0, 0]
 
     def note(self, tokens):
-        tail = (self.N - 1) // _HEAD_SCAN_BLOCK
+        tail, before = (self.N - 1) // _HEAD_SCAN_BLOCK, self._tokens
         seen = set()
         for token in tokens:
             t = int(token)
@@ -20715,6 +20727,14 @@ class _HeadScan:
         if seen:
             self.blocks |= seen
             self._runs = self._packed_spans = None
+        if self._past is None or self._reply is None:
+            return
+        short = self._reply[1] < self.REPLY_TOKENS
+        self._reply[0] += len(seen)
+        self._reply[1] += self._tokens - before
+        # Recorded as it runs: a stopped caller leaves no sign of a reply's end.
+        if short and self._reply[1] >= self.REPLY_TOKENS:
+            self._past.append(self._reply)
 
     def below_coverage_cap(self):
         return 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) < 3 * self.N
@@ -20727,7 +20747,7 @@ class _HeadScan:
         if self.miss_budget is None or self._tokens <= 0:
             return True
         singletons = sum(1 for count in self._counts.values() if count == 1)
-        return singletons / self._tokens < self.miss_budget * ((self.N - scanned) / self.N)
+        return max(singletons / self._tokens, self._typical) < self.miss_budget * ((self.N - scanned) / self.N)
 
     def runs(self, head, source = None):
         """Each scanned position's id and each span's (weight, scales, biases); None to read the whole head."""
@@ -20829,13 +20849,15 @@ def _shortlist_widths():
 class _SparseDrafter:
     """A proposal owns its shortlist until the selector consumes it; the head keeps only its weights."""
 
+    HEAD_TIMINGS = 4
+
     def __init__(self, model, target, original, bindings):
         self.model, self.target, self.original, self.bindings = model, target, original, bindings
         self.head, self.selector = model.lm_head, model.candidate_selector
         self.hidden, self.logits, self.select = model._hidden, model._logits, self.selector.select
         self.window_context = model._window_context if any(name == "_window_context" for _, name, _ in bindings) else None
         self.sparse_calls = 0
-        self._head_seconds = None
+        self._head_seconds = []
 
     def _eligible(self, batch, length, sampler, hidden):
         model, head, selector = self.model, self.head, self.selector
@@ -20860,14 +20882,14 @@ class _SparseDrafter:
             return None
         return shape
 
-    def head_scan(self, tokens):
+    def head_scan(self, tokens, past = None):
         """A reply's `_HeadScan`, started from its prompt; None when the head is not the sparse one."""
         shape = _sparse_head_shape(self.head)
-        return None if shape is None else _HeadScan(shape[0], tokens)
+        return None if shape is None else _HeadScan(shape[0], tokens, past = past)
 
-    def head_seconds(self):
-        if self._head_seconds is not None:
-            return self._head_seconds
+    def head_seconds(self, retime = False):
+        if self._head_seconds and not (retime and len(self._head_seconds) < self.HEAD_TIMINGS):
+            return min(self._head_seconds)
         shape = _sparse_head_shape(self.head)
         if shape is None or mx.default_device() != mx.gpu:
             return None
@@ -20880,8 +20902,8 @@ class _SparseDrafter:
         started = time.perf_counter()
         for _ in range(2):
             mx.eval(_sparse_head_candidates(self.head, probe, shape, None)[0])
-        self._head_seconds = (time.perf_counter() - started) / 2
-        return self._head_seconds
+        self._head_seconds.append((time.perf_counter() - started) / 2)
+        return min(self._head_seconds)
 
     def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None, *, retain = None):
         model, selector, original = self.model, self.selector, self.model.draft_block
@@ -20931,8 +20953,8 @@ class _SparseDrafter:
             else:
                 self.sparse_calls += 1
                 lattice = _sparse_proposal_lattice(selector, proposed, anchor, *shortlist, model.config.output_multiplier)
-                if retain is not None:
-                    retain(lattice)
+            if retain is not None:
+                retain(lattice)
             return lattice.tree(selector, rows, taken, calibration, attention_only,
                                 **({} if noise is None else {"noise": noise}))
         finally:
