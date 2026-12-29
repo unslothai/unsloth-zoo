@@ -136,3 +136,13 @@ def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, patt
             factor = module.scaling["default"] / 2.0
             if factor != 1.0: expected[name] = factor
     assert expected and factors == pytest.approx(expected)
+
+
+def test_zero_lora_alpha_needs_no_division(monkeypatch):
+    monkeypatch.setattr(vu, "_vllm_lora_scales_per_module", lambda: False)
+    keys = [f"{PREFIX}self_attn.q_proj.lora_A.weight", f"{PREFIX}self_attn.q_proj.lora_B.weight"]
+    config = {"r": 8, "lora_alpha": 0, "alpha_pattern": {"v_proj": 0}}
+    assert vu._lora_pattern_rescales(config, keys) == {}
+    config["alpha_pattern"] = {"q_proj": 16}
+    with pytest.raises(ValueError, match = r"q_proj.*0\.32"):
+        vu._lora_pattern_rescales(config, keys)

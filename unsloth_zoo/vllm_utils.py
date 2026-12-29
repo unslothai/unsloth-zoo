@@ -9303,7 +9303,17 @@ def _lora_pattern_rescales(peft_config, keys):
         name = _target_parameter_pattern_name(name, targets)
         m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
         m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
-        factors[module] = scale(m_r, m_alpha) / base
+        m_scale = scale(m_r, m_alpha)
+        if base == 0:
+            # vLLM's one scale is 0, so no lora_B factor can restore a nonzero module scale.
+            if m_scale != 0:
+                raise ValueError(
+                    f"Unsloth: {name} needs LoRA scaling {m_scale}, but vLLM before 0.32 applies "
+                    "lora_alpha / r = 0 to every module. Upgrade vLLM to 0.32 or newer or use fast_inference=False."
+                )
+            factors[module] = 1.0
+            continue
+        factors[module] = m_scale / base
     return {m: f for m, f in factors.items() if not math.isclose(f, 1.0, rel_tol = 1e-9)}
 pass
 
