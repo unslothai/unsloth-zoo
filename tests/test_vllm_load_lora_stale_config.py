@@ -125,19 +125,21 @@ def test_rank_check_fails_open_when_the_engine_is_unreachable(tmp_path, load_lor
 
 
 @pytest.mark.parametrize("live", [True, False])
-@pytest.mark.parametrize("settings, supported, refuse", [
-    ({"alpha_pattern": {"q_proj": 16}}, False, True),
-    ({"rank_pattern": {r"^layers\.0\.q_proj": 8}}, False, True),
-    ({"rank_pattern": {"q_proj": 8}, "alpha_pattern": {"q_proj": 16}}, False, False),
-    ({"alpha_pattern": {"removed_module": 16}}, False, False),
-    ({"use_rslora": True, "rank_pattern": {"q_proj": 4}, "alpha_pattern": {"q_proj": 16}}, False, False),
-    ({"alpha_pattern": {"q_proj": 16}}, True, False),
-    ({"target_parameters": ["mlp.experts.gate_up_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False, True),
-    ({"target_parameters": ["mlp.experts.down_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False, False),
+# (module the pattern moves, its PEFT scale / vLLM's single scale), or None when nothing needs rescaling.
+@pytest.mark.parametrize("settings, supported, rescaled", [
+    ({"alpha_pattern": {"q_proj": 16}}, False, ("layers.0.q_proj", 0.5)),
+    ({"rank_pattern": {r"^layers\.0\.q_proj": 8}}, False, ("layers.0.q_proj", 2.0)),
+    ({"rank_pattern": {"q_proj": 8}, "alpha_pattern": {"q_proj": 16}}, False, None),
+    ({"alpha_pattern": {"removed_module": 16}}, False, None),
+    ({"use_rslora": True, "rank_pattern": {"q_proj": 4}, "alpha_pattern": {"q_proj": 16}}, False, None),
+    ({"alpha_pattern": {"q_proj": 16}}, True, None),
+    ({"target_parameters": ["mlp.experts.gate_up_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False,
+     ("mlp.experts", 0.5)),
+    ({"target_parameters": ["mlp.experts.down_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False, None),
     ({"target_parameters": ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
-      "alpha_pattern": {"gate_up_proj": 16}}, False, True),
+      "alpha_pattern": {"gate_up_proj": 16}}, False, ("mlp.experts.base_layer", 0.5)),
 ])
-def test_load_lora_checks_per_module_scaling(tmp_path, load_lora, monkeypatch, live, settings, supported, refuse):
+def test_load_lora_serves_each_module_at_its_scale(tmp_path, load_lora, monkeypatch, live, settings, supported, rescaled):
     import torch
     from peft import get_peft_model
 
@@ -161,9 +163,16 @@ def test_load_lora_checks_per_module_scaling(tmp_path, load_lora, monkeypatch, l
     directory = str(tmp_path / "adapter")
     if not live:
         model.save_pretrained(directory)
-    if refuse:
-        with pytest.raises(ValueError, match = r"proj.*0\.32"):
-            load_lora(model, directory, load_tensors = live)
-    else:
-        request = load_lora(model, directory, load_tensors = live)
+    request = load_lora(model, directory, load_tensors = live)
+    if rescaled is None:
         assert request.lora_tensors or request.lora_path == directory
+        return
+    # The path route has to send tensors: vLLM would read the unscaled file.
+    served = request.lora_tensors
+    trained = {k.replace(".default", ""): v for k, v in model.state_dict().items() if ".lora_" in k}
+    module, factor = rescaled
+    moved = f"base_model.model.{module}.lora_B.weight"
+    for key, value in served.items():
+        expected = trained[key] * factor if key == moved else trained[key]
+        assert torch.allclose(value, expected), key
+    assert moved in served
