@@ -1524,17 +1524,23 @@ def quantize_experts_fp8_block(rows, dtype = torch.bfloat16, transposed = False,
     P, Q = -(-N // bn), -(-K // bk)
     codes = torch.empty((E, N, K), dtype = torch.uint8, device = rows.device)
     scales = torch.empty((E, P, Q), dtype = torch.float32, device = rows.device)
+    # Native half reductions are costly on some CPUs. Keep the original fp32
+    # path for autograd as well, including the division of tied amax gradients.
+    native = rows.is_cuda and not rows.requires_grad and rows.dtype in (torch.float16, torch.bfloat16)
     for e0 in range(0, E, chunk_experts):
         e1 = min(E, e0 + chunk_experts)
-        w = rows[e0:e1].to(torch.float32)
+        w = rows[e0:e1] if native else rows[e0:e1].float()
         if P * bn != N or Q * bk != K:  # ragged edge tiles: zero padding never raises a tile's amax
             w = torch.nn.functional.pad(w, (0, Q * bk - K, 0, P * bn - N))
         tiles = w.view(e1 - e0, P, bn, Q, bk)
-        amax = tiles.abs().amax(dim = (2, 4))
+        # The maximum is an input magnitude. Widen only the maxima, then let
+        # the fp32 scale promote the division without a full fp32 input copy.
+        amax = tiles.abs().amax(dim = (2, 4)).float()
         scale = torch.where(amax > 0, amax / _E4M3_MAX, torch.ones_like(amax))
-        q = (tiles / scale[:, :, None, :, None]).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
+        q = (tiles / scale[:, :, None, :, None]).clamp_(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
         codes[e0:e1] = q.view(torch.uint8).view(e1 - e0, P * bn, Q * bk)[:, :N, :K]
         scales[e0:e1] = scale
+        del w, tiles, q
     return Fp8BlockExpertParam(
         codes, packed_scales = scales, packed_block = (bn, bk), packed_transposed = transposed, packed_dtype = dtype,
     )
