@@ -5,6 +5,7 @@
 
 import sys
 from collections.abc import Mapping
+from functools import lru_cache
 
 __all__ = [
     "IMAGE_TOKENS",
@@ -72,6 +73,45 @@ AUDIO_TOKENS = [
 ]
 
 VLM_PLACEHOLDER_TOKENS = IMAGE_TOKENS + AUDIO_TOKENS
+
+
+def text_turns_as_parts(messages, keep = ()):
+    """Copies the turns whose content is a string into [{"type": "text", ...}]; the caller's rows stay as they are."""
+    return [
+        {**message, "content": [{"type": "text", "text": message["content"]}]}
+        if isinstance(message, Mapping) and isinstance(message.get("content"), str) and message.get("role") not in keep
+        else message for message in messages
+    ]
+
+
+@lru_cache(maxsize = None)
+def tell_column_images_placed():
+    print("Unsloth: Your rows have an `images` column and plain text turns, so the images go in front of the first "
+          "user turn, as in TRL. To place them yourself, use {'type': 'image'} parts.")
+
+
+def place_column_images(messages, count, markers):
+    """TRL's rule for an `images` column: every image goes in front of the first user turn that is a plain string.
+
+    Rows that say themselves where the images go, with an image part or one of `markers` in a text, stay as they are.
+    """
+    if not count or not isinstance(messages, (list, tuple)): return messages
+    target = None
+    for i, message in enumerate(messages):
+        if not isinstance(message, Mapping): return messages
+        content = message.get("content")
+        parts = content if isinstance(content, (list, tuple)) else (content,)
+        for part in parts:
+            if isinstance(part, Mapping):
+                if part.get("type") in ("image", "image_url", "input_image") or part.get("image") is not None:
+                    return messages
+                part = part.get("text")
+            if isinstance(part, str) and any(marker in part for marker in markers): return messages
+        if target is None and message.get("role") == "user" and isinstance(content, str): target = i
+    if target is None: return messages
+    placed = text_turns_as_parts(messages)
+    placed[target]["content"][:0] = [{"type": "image"} for _ in range(count)]
+    return placed
 
 # Token count is fixed for these models, so a 512 pixel limit would only blur.
 _FIXED_BUDGET_MODEL_TYPES = (

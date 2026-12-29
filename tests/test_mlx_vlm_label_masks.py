@@ -514,6 +514,23 @@ def test_vlm_prompt_completion_uses_top_level_image_for_bare_placeholder():
     ) == [Image.new("RGB", (8, 8), "red")]
 
 
+@pytest.mark.parametrize("prompt", [
+    [{"role": "user", "content": "Q"}],
+    [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]}],
+    "<image>Q",
+], ids = ["plain turns", "image part", "plain prompt"])
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_rows_keep_the_images_of_their_column(prompt, as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    if as_messages and isinstance(prompt, str): prompt = [{"role": "user", "content": prompt}]
+    red, answer = Image.new("RGB", (8, 8), "red"), [{"role": "assistant", "content": "A"}]
+    row = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer if isinstance(prompt, list) else "A"}
+    processor = _ConversationalPromptCompletionProcessor()
+    _collate_vlm_batch([{**row, "images": [red, None]}], processor, max_seq_length = 64, image_size = 16)
+    assert processor.images_seen[0] == [red]
+
+
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
@@ -625,7 +642,7 @@ def test_vlm_prompt_completion_top_level_images_use_cuda_process_shape(monkeypat
 
     assert _extract_vlm_pc_images({"images": [Image.new("RGB", (8, 8), "red")]}, [], [], image_size=16) == [Image.new("RGB", (8, 8), "blue")]
     assert seen == {
-        "conversations": [{"image": Image.new("RGB", (8, 8), "red")}],
+        "conversations": [{"role": "user", "content": [{"type": "image", "image": Image.new("RGB", (8, 8), "red")}]}],
         "kwargs": {"return_video_kwargs": True, "keep_image_size": True, "image_processor": False},
     }
 

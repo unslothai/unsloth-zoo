@@ -27,7 +27,7 @@ __all__ = [
 # Re-exported here for backwards compatibility.
 from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, place_column_images, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -2306,7 +2306,7 @@ class UnslothVisionDataCollator:
         video_kwargs = {'fps': []}
         segment_ids = [] if _renders_segment_ids(self.processor) else None
         for example in examples:
-            messages = self._select_messages_or_raw(example)
+            messages = self._place_column_images(example, self._select_messages_or_raw(example))
 
             if len(messages) != 0:
                 messages = self._validate_and_normalize_first_message(messages)
@@ -2315,7 +2315,7 @@ class UnslothVisionDataCollator:
                     messages = self._collapse_assistant_content(messages)
                 messages = self._clean_none_keys(messages)
 
-            message = self._apply_chat_template(
+            message = self._render_row(
                 messages,
                 example = example,
                 tokenize = False,
@@ -2443,6 +2443,43 @@ class UnslothVisionDataCollator:
         else:
             return example
 
+    def _image_markers(self):
+        """The texts that already stand for an image here. Not all of IMAGE_TOKENS: "<img>" is plain text to Gemma."""
+        tokenizer = getattr(self.processor, "tokenizer", None)
+        markers = {_media_placeholder(self.processor, "image")}
+        markers.update(getattr(owner, "boi_token", None) for owner in (self.processor, tokenizer))
+        ids = getattr(self, "_feature_token_ids", None)
+        if ids and hasattr(tokenizer, "convert_ids_to_tokens"):
+            markers.update(token for token in tokenizer.convert_ids_to_tokens(ids) if token in IMAGE_TOKENS)
+        markers.add("<|image_1|>")  # Phi's numbered images
+        return [marker for marker in markers if isinstance(marker, str) and marker]
+
+    def _place_column_images(self, example, messages):
+        images = example.get("images") if isinstance(example, Mapping) else None
+        if images is None or messages is example: return messages
+        count = sum(image is not None for image in images)
+        placed = place_column_images(messages, count, self._image_markers()) if count else messages
+        if placed is not messages:
+            worker = torch.utils.data.get_worker_info()
+            if worker is None or worker.id == 0: tell_column_images_placed()
+        return placed
+
+    def _render_row(self, messages, **kwargs):
+        try:
+            return self._apply_chat_template(messages, **kwargs)
+        except Exception:
+            # Pixtral's and Granite's templates only read lists of parts; as in TRL, every plain turn becomes one.
+            parts = text_turns_as_parts(messages, keep = ("assistant",) if getattr(self, "assistant_single_content", False) else ())
+            if all(new is old for new, old in zip(parts, messages)): raise
+            try:
+                rendered = self._apply_chat_template(parts, **kwargs)
+            except Exception:
+                rendered = ""
+            # Pixtral's skips a system turn that is a list: better the error than a lost image marker.
+            texts = str([part.get("content") for part in parts])
+            if not rendered or any(rendered.count(marker) < texts.count(marker) for marker in self._image_markers()): raise
+            return rendered
+
     def _validate_and_normalize_first_message(self, messages):
         if len(messages) == 0:
             return messages
@@ -2556,7 +2593,7 @@ class UnslothVisionDataCollator:
         return list(ids)
 
     def _render_chat(self, prompt_messages, completion_messages=None, add_generation_prompt=False, continue_final_message=False, example=None):
-        return self._apply_chat_template(
+        return self._render_row(
             prompt_messages + (completion_messages or []), example=example, tokenize=False, add_generation_prompt=add_generation_prompt, continue_final_message=continue_final_message
         )
 
@@ -2981,6 +3018,8 @@ class UnslothVisionDataCollator:
             is_c_msgs = isinstance(c, list) and (len(c) == 0 or isinstance(c[0], dict))
 
             if is_p_msgs:
+                turns = self._place_column_images(ex, p + c if is_c_msgs else p)
+                p, c = turns[:len(p)], turns[len(p):] if is_c_msgs else c
                 self._validate_and_normalize_first_message(p)
                 if self.assistant_single_content:
                     self._collapse_assistant_content(p)
