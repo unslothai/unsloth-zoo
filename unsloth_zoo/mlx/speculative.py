@@ -466,7 +466,6 @@ class DraftController:
         self._reference: float | None = None
         self.draft_acceptance = [_Ema(self._PRIOR_ACCEPTANCE) for _ in range(self.max_depth)]
         self.copy_acceptance = _Ema(self._PRIOR_ACCEPTANCE)
-        # Each of the last replies' [tokens in a head block it had not seen before, tokens] (`_HeadScan`).
         self.head_misses: deque[list[int]] = deque(maxlen = 15)
         self.verify_cost: dict[int, dict[int, _Ema]] = {}
         self.plain_cost: dict[int, _Ema] = {}
@@ -1564,7 +1563,6 @@ class TreeCalibration:
 
 
 _NARROW_TREE_ROWS = 8   # mlx-vlm's DECODE_BLOCK_SIZE
-# A 16-row tree yields about this many times the tokens of an 8-row one, so its round may take no longer than that.
 _WIDE_ROUND_LIMIT = 1.25
 
 
@@ -1611,7 +1609,6 @@ class SizedTreeBudget:
         return max(self.prior_work)
 
     def choose(self, room: int | None = None) -> int:
-        """The rows to draft: the widest tree's, or a narrow one's for a reply without room for it."""
         if room is None or room >= self.widest or not self.compare_chain:
             return self.widest
         return max((rows for rows in self.prior_work if rows <= _NARROW_TREE_ROWS), default = min(self.prior_work))
@@ -1620,13 +1617,12 @@ class SizedTreeBudget:
         return self.compare_chain and _NARROW_TREE_ROWS < rows <= self.widest
 
     def narrows(self) -> bool:
-        """Whether `size` could take fewer rows than the widest, which wins within `PRICE_CHANGE` of the cheapest."""
         return self._cost(self.widest) > (1 + self.PRICE_CHANGE) * min(map(self._cost, self.prior_work))
 
     def yields_to_controller(self, state: RowState, trained: int, plain_seconds: float | None = None) -> bool:
         if state.stats.expected(RowPlan("draft", trained)) >= self.MIN_ROUND_TOKENS:
             return False
-        if self.compare_chain:   # the controller's own chains find out when drafts get better
+        if self.compare_chain:
             return True
         if plain_seconds is None and self._plain_prior is not None:
             # Bound startup sampling even if the initial trees cannot be priced.
@@ -1694,7 +1690,7 @@ class SizedTreeBudget:
             return min(self.pinned, offered)
         widths = [rows for rows in self.prior_work if rows <= offered]
         if self.compare_chain:
-            # 8 rows cost a dense target little more than 3: it runs fewer only where fewer are offered.
+            # 8 rows cost a dense target little more than 3: fewer run only where fewer are offered.
             least = max((rows for rows in widths if rows <= _NARROW_TREE_ROWS), default = 0)
             widths = [rows for rows in widths if rows >= least]
         rate = self._rate()
@@ -2155,7 +2151,6 @@ class _TreeCut(Exception):
 
 
 def _tree_outgrows(budget: SizedTreeBudget, remaining: int | None) -> bool:
-    """Whether a reply is too near its limit for a tree: a sparse target's is cut to the nodes it has room for."""
     return remaining is not None and remaining < (min(budget.prior_work) if budget.compare_chain else 2)
 
 
@@ -2256,7 +2251,7 @@ class SpeculativeEngine:
     _round_budget: ExitStack | None = None
     _round_started: float | None = None
     _step_started: float | None = None
-    _head_due = True   # its drafter's head is timed once each time it fills from empty: never in the middle of a reply
+    _head_due = True   # timed once each time rows fill from empty, never mid-reply
     _step_resumed: float | None = None
     _step_work: int = 0
     _plain_pipelined: bool = False
@@ -2988,8 +2983,7 @@ class SpeculativeEngine:
         with mx.stream(self._stream):
             tree = drafted = self.drafter.tree(draft, plan.tree)
             budget = self._tree_budget()
-            prefixes = self.drafter.sized_trees   # the tree's first rows are a narrower tree
-            # A tree drafted narrow for a reply's end, from the shallower block, tells `size` neither a cut's price nor a wide tree's odds.
+            prefixes = self.drafter.sized_trees
             wide = budget is not None and (prefixes or plan.tree == budget.widest)
             sizes, sized = wide and (prefixes or budget.narrows()), []
             # The drafted tokens the reply has room for.
@@ -2999,7 +2993,7 @@ class SpeculativeEngine:
                 budget.reply_round(states[0].stats)
                 # The verify asks with its first layers submitted, which run while this waits for the lattice.
                 mx.eval(tree.score, tree.block.depth)
-                nodes = sorted(zip(tree.score.tolist(), tree.block.depth.tolist()), key = lambda node: -node[0])[1:]   # as they were taken
+                nodes = sorted(zip(tree.score.tolist(), tree.block.depth.tolist()), key = lambda node: -node[0])[1:]
                 if compare_chain:   # its verify takes no more rows than the reply has left
                     nodes = nodes[:room]
                 sized.append(budget.size([(math.exp(score) if depth <= room else 0.0, depth) for score, depth in nodes]))
@@ -3026,7 +3020,7 @@ class SpeculativeEngine:
             try:
                 logits, hidden = verify()
             except _TreeCut:
-                # Preorder keeps more accepted paths a prefix, but its first rows are no tree: the lattice's narrower one starts over.
+                # Preorder's first rows are no tree: a cut redrafts at the lattice's narrower width.
                 plan = replace(plan, tree = sized[-1])
                 with mx.stream(self._stream):
                     tree = drafted = self.drafter.tree(draft, plan.tree)
@@ -3097,7 +3091,7 @@ class SpeculativeEngine:
             if transaction is not None:
                 transaction.abort()
             self._materialize_deferred()
-            if getattr(draft, "predrafted", None) is not None:   # drafted from rows that were never committed, perhaps not to its end
+            if getattr(draft, "predrafted", None) is not None:
                 draft.prefetched_tree = None
                 self.drafter.discard(draft)
             raise
@@ -4393,7 +4387,7 @@ class ContextDrafter:
     kind = "dflash"
     context_rows = tree_budget = None
     fast_verify = attention_tree = False
-    sized_trees = False   # whether trees go out in taking order, their first rows a narrower tree
+    sized_trees = False
     _stepwise = False
     # How much of the target's own noise a sampled reply's draft scores take on.
     tree_noise_share = 0.25
@@ -4444,7 +4438,7 @@ class ContextDrafter:
         # Set by `warm_speculative_rounds` where this load's rounds may verify draft trees.
         self.tree_budget: SizedTreeBudget | None = None
         self.tree_widths: tuple[int, ...] = ()
-        self.wide_rows = 0   # a tree width that a trial at load offers or drops; without a verdict `tree_widths` decides
+        self.wide_rows = 0
 
     def budget_for(self, sampled: bool) -> SizedTreeBudget | None:
         budget = self.tree_budget
@@ -4912,15 +4906,13 @@ def _tree_budgets(kind, work, **options):
 
 
 def _round_trip() -> float:
-    """Seconds of a one-element kernel: steady on an idle GPU, now and then held up on one that other work shares."""
     started = time.perf_counter()
     mx.eval(mx.zeros(1) + 1)
     return time.perf_counter() - started
 
 
 def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, widths: tuple[int, ...], wide: int) -> tuple[bool, float | None]:
-    """Whether trees of `wide` rows join the warmed `widths`, and how many times a round of the widest of those theirs takes,
-    None if unknown. On a shared GPU both rounds mostly wait, which hides the difference: such a trial has no verdict."""
+    """Whether `wide`-row trees join the warmed `widths`, and their round time over the widest's (None where a shared GPU hides it)."""
     from .inference import _unless_failed_buffer
 
     row, narrow, attention_only = engine._rows[0].draft, max(widths), getattr(drafter, "attention_tree", False)
@@ -4933,13 +4925,13 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, widths:
         for turn, rows in enumerate((wide, narrow) * 4):
             trips += [_round_trip() for _ in range(8)]
             budget.pinned = rows
-            # From the same draft; a recurrent target's 8-row round, unlike a cut to 8, starts no wide verify.
+            # A recurrent target's 8-row round, unlike a wide one cut to 8, starts no wide verify.
             plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = wide if attention_only else rows)
             started = time.perf_counter()
             if engine._round(plan, engine._states()) is None:
                 return False, None
             mx.synchronize(engine._stream)
-            if turn > 1:   # the first of each width builds its kernels
+            if turn > 1:
                 seconds[rows].append(time.perf_counter() - started)
         trips.sort()
         ratio = None if trips[len(trips) * 3 // 4] > 1.7 * trips[0] else min(seconds[wide]) / min(seconds[narrow])
@@ -4973,7 +4965,6 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
             return widths if drafter.fast_verify else split_tree_widths(engine.lm, engine._cache, widths)
         if exact and not vars(engine.lm).get("_unsloth_pathsum_verify"):
             return widths
-        # Off the invariant hold, each width's attention launches differ, so each is checked.
         return tuple(n for n in widths if exact and (n == 4 or n <= _LANE_LOW_ROWS) or tree_verify_matches(engine, n))
 
     widths = verified(tuple(n for n in drafter.tree_widths if n != wide))
@@ -5016,7 +5007,7 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         drafter.tree_budget.wide_price = drafter.tree_budget.sampled.wide_price = ratio
 
     install(widths, work)
-    # The narrow setup is complete before anything touches the wide one, whose check and trial only add to it.
+    # Finish the narrow setup first: the wide one's check and trial only add to it.
     if not wide:
         return
     drafter.extended_depth = drafter.trained_depth
@@ -5024,7 +5015,7 @@ def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callab
         return
     offered, ratio = _offer_wide_tree(engine, drafter, widths, wide)
     priced = work
-    if ratio is not None:   # the trial's price replaces the one its rows suggest, for trees and copies alike
+    if ratio is not None:
         timed = ratio * work(narrow) / work(wide)
         priced = lambda width: work(width) * (timed if width > narrow else 1.0)
         if drafter.copy_work is not None:
@@ -5084,7 +5075,7 @@ def warm_speculative_rounds(model) -> None:
             return
 
         def warm_drafts(depths):
-            # The normal warm rounds can slice a prefetched trained block and skip building the tail's shorter drafts.
+            # Normal warm rounds would slice a prefetched block, skipping the tail's shorter drafts.
             with mx.stream(engine._stream):
                 _warm_draft_depths(drafter, prompt, hidden, pending, depths)
             plans = (RoundPlan("round", rows = (RowPlan("draft", depth),), controller_depth = trained if depth > trained else 0) for depth in depths)
@@ -5097,7 +5088,7 @@ def warm_speculative_rounds(model) -> None:
                 return
         drafter.copy_work = {width: work(width) for width in widths}
         _warm_trees(engine, drafter, work)
-        widest = drafter.extended_depth   # as its trial left it
+        widest = drafter.extended_depth
         if (widest == trained or not drafter.extension_serves(SimpleNamespace(empty_context = hidden[:, :0]), widest)
                 or not warm_drafts(range(trained + 1, widest + 1)) or not drafter.confidences):
             return

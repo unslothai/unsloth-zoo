@@ -19809,7 +19809,6 @@ def lane_tile_rows(model) -> int:
 
 
 def verify_tile_rows(model, lanes = True) -> int:
-    """The row tile of the kernels that verify `model`'s draft rounds: with `lanes` the lane kernels', where they cover it, else MLX's."""
     if lanes and fast_verify_covers(model):
         return lane_tile_rows(model)
     return 16 if nax.nax_available() else 8
@@ -20398,7 +20397,7 @@ _HEAD_SCAN_BLOCK, _HEAD_SCAN_BASE = 2048, 98304
 class _HeadScan:
     """Ids a reply's coarse shortlist reads: below `_HEAD_SCAN_BASE`, the last block and blocks of seen tokens."""
 
-    REPLY_TOKENS = 64   # a shorter reply often misses nothing, whatever its text
+    REPLY_TOKENS = 64
 
     def __init__(self, N, tokens = (), *, miss_budget = None, past = None):
         self.N, self.blocks, self._runs, self._packed_spans = N, {(N - 1) // _HEAD_SCAN_BLOCK}, None, None
@@ -20430,7 +20429,7 @@ class _HeadScan:
         short = self._reply[1] < self.REPLY_TOKENS
         self._reply[0] += len(seen)
         self._reply[1] += self._tokens - before
-        # Joined while it runs: a caller that stops reading leaves no sign of a reply's end.
+        # Recorded as it runs: a stopped caller leaves no sign of a reply's end.
         if short and self._reply[1] >= self.REPLY_TOKENS:
             self._past.append(self._reply)
 
@@ -20586,7 +20585,6 @@ class _SparseDrafter:
         return None if shape is None else _HeadScan(shape[0], tokens, past = past)
 
     def head_seconds(self, retime = False):
-        """The fastest timing of the whole head, as other work on the GPU only slows one; `retime` adds one, up to `HEAD_TIMINGS`."""
         if self._head_seconds and not (retime and len(self._head_seconds) < self.HEAD_TIMINGS):
             return min(self._head_seconds)
         shape = _sparse_head_shape(self.head)

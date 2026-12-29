@@ -2998,7 +2998,7 @@ def test_attention_tree_prices_a_wide_copy_without_wide_trees(monkeypatch, serve
     budget._emitted.value = budget._copyable[0].value = 7.0
     state.copy_available = 15
     assert engine._attention_copy_plan(state, budget).rows == (RowPlan("copy", copied),)
-    if copied > 7:   # what these widths took replaces the warm-up's price
+    if copied > 7:
         engine.controller.verify_cost[1] = {n: _Ema(0.210, 2) for n in range(9, 17)}
         assert engine._attention_copy_plan(state, budget).rows == (RowPlan("copy", 7),)
 
