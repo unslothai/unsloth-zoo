@@ -369,10 +369,11 @@ def _grouped_mm_measured_slow(index, dtype) -> bool:
     return _SLOW_GROUPED_MM_DTYPE[index] == dtype
 
 
-def _on_a_card_with_slow_grouped_mm(module) -> bool:
+def _on_a_card_with_slow_grouped_mm(module, backward = False) -> bool:
     weight = module._parameters.get("down_proj")
-    return weight is not None and weight.device.type == "cuda" and _grouped_mm_measured_slow(
-        weight.device.index, weight.dtype)
+    if weight is None or weight.device.type != "cuda" or (backward and weight.dtype != torch.float16):
+        return False   # training was only faster on the T4
+    return _grouped_mm_measured_slow(weight.device.index, weight.dtype)
 
 
 def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
@@ -390,7 +391,7 @@ def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
 
 def _transformers_loop_wastes_backward(module, hidden_states, top_k_index) -> bool:
     if _TRANSFORMERS_CAN_USE_GROUPED_MM is None or not torch.is_grad_enabled() \
-            or not _on_a_card_with_slow_grouped_mm(module):
+            or not _on_a_card_with_slow_grouped_mm(module, backward = True):
         return False
     params = module._parameters
     if any(params.get(name) is not None and params[name].requires_grad for name in _EXPERT_STACK_NAMES):

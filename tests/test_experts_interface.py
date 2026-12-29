@@ -479,7 +479,7 @@ def test_dense_stacks_follow_transformers_choice_per_call(monkeypatch):
     monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda self, h, i, w: calls.append("batched_mm") or h)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", lambda m, h, i: "batched_mm" if h.shape[0] <= 2 else "grouped_mm")
-    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: slow[0])
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m, backward = False: slow[0])
     slow = [True]
     m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
     i, w = torch.zeros(2, 1, dtype = torch.long), torch.ones(2, 1)
@@ -508,7 +508,10 @@ def test_only_the_measured_cards_leave_grouped_mm(monkeypatch, name, arch, slow)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda index: name)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(gcnArchName = arch))
     for dtype in (torch.float16, torch.bfloat16, torch.float32):
-        assert MEI._grouped_mm_measured_slow(0, dtype) == (dtype == slow)
+        weight = types.SimpleNamespace(device = torch.device("cuda", 0), dtype = dtype)
+        m = types.SimpleNamespace(_parameters = {"down_proj": weight})
+        assert MEI._on_a_card_with_slow_grouped_mm(m) == (dtype == slow)
+        assert MEI._on_a_card_with_slow_grouped_mm(m, backward = True) == (dtype == slow == torch.float16)
 
 
 @pytest.mark.parametrize("transposed", [False, True])
@@ -519,7 +522,7 @@ def test_stacks_our_triton_kernel_serves_stay_on_grouped_mm(monkeypatch, transpo
     monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda self, h, i, w: calls.append("batched_mm") or h)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", lambda m, h, i: "batched_mm")
-    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: True)
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m, backward = False: True)
     served = [True]
     monkeypatch.setattr(MEI, "_moe_utils_module", lambda: types.SimpleNamespace(
         _GROUPED_MM_TRITON_OP = object(),
@@ -547,7 +550,7 @@ def _route_on_a_fake_card(
     monkeypatch.setattr(MEI, "_TRANSFORMERS_GROUPED_MM_HAS_FALLBACK", True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", None)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CAN_USE_GROUPED_MM", lambda h, w, offs: can_use_grouped_mm)
-    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: slow)
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m, backward = False: slow)
     monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h, i: triton)
     monkeypatch.setattr(MEI, "_forward_dense_with_expert_lora", lambda self, h, i, w: calls.append("unsloth"))
     m = _experts(None, "transformers.models.x.modeling_x", implementation = "unsloth")
@@ -589,7 +592,7 @@ def test_our_backend_gives_transformers_outputs_and_gradients_on_frozen_experts(
 def _pretend_transformers_loops(monkeypatch, MEI):
     if MEI._TRANSFORMERS_CAN_USE_GROUPED_MM is None:
         pytest.skip("transformers before 5.3 never loops: these cards already run our backend")
-    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: True)
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m, backward = False: True)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CAN_USE_GROUPED_MM", lambda h, w, offs: False)
 
 
@@ -667,7 +670,7 @@ def test_the_checkpoint_replay_on_our_backend_keeps_the_first_pass_routing(monke
         assert torch.equal(a, b)
     assert same_jitter == all(torch.equal(a, b) for a, b in zip(first, reversed(offered)))
     routed.clear()
-    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: False)
+    monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m, backward = False: False)
     want = step()
     assert not routed and len(got) == len(want)
     for a, b in zip(got, want):
@@ -762,7 +765,7 @@ def test_generate_still_reaches_batched_mm_on_this_transformers(monkeypatch):
         strategies = getattr(transformers_moe, "_DEVICE_STRATEGIES", None)
         assert strategies is not None, "transformers has neither the decode hook nor a per-call choice we know"
         monkeypatch.setitem(strategies, "cpu", lambda device: (3e11, False))
-        monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m: True)
+        monkeypatch.setattr(MEI, "_on_a_card_with_slow_grouped_mm", lambda m, backward = False: True)
 
     calls = []
     for name in ("_TRANSFORMERS_GROUPED_MM", "_TRANSFORMERS_BATCHED_MM"):
