@@ -1029,9 +1029,8 @@ def test_the_head_gets_zeros_without_a_float32_copy(dtype, tied):
     for p in (head, bias, net.embed.weight):
         assert p.grad.shape == p.shape and p.grad.dtype == dtype and not p.grad.any()
     before = head.detach().clone()
-    torch.optim.AdamW([head], lr = 0.1, weight_decay = 0.5).step()
-    assert torch.equal(head, before * 0.95) or dtype != torch.float32
-    assert not torch.equal(head, before)
+    torch.optim.AdamW([head], lr = 0.1, weight_decay = 0.5, eps = 1e-4).step()   # 1e-8 is 0 in fp16: 0 / 0
+    assert torch.equal(head, before * 0.95) and not torch.equal(head, before)
     head.grad.fill_(3.0)
     rr.grpo_zero_gradient_loss(net, head, bias, ids).backward()
     assert head.grad.eq(3.0).all()
