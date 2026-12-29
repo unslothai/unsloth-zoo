@@ -250,7 +250,7 @@ def test_hidden_route_head_transforms(monkeypatch, kind):
 def test_grpo_distillation_scoring_from_hidden_states_matches_logits(monkeypatch):
     from unsloth_zoo.mlx import grpo
     model, cases = _model(256, False, 3), ((None, False), ((0, 9), False), ((0, 9), True))
-    batch = mx.random.randint(0, 256, (2, 21), key = mx.random.key(1)).at[:, 6].multiply(0).at[:, 15].multiply(0)  # terminal 0
+    batch = mx.random.randint(0, 256, (2, 21), key = mx.random.key(1)).at[:, 6].multiply(0).at[:, 15].multiply(0)
     monkeypatch.setattr(distill, "DEFAULT_CHUNK_SIZE", 8)
     monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "0")
     want = [grpo.grpo_terminal_logps(model, batch, 0.7, *case) for case in cases]

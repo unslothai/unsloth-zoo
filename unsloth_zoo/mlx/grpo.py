@@ -715,7 +715,7 @@ def calculate_rewards(
 ):
     """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
-    if not reward_funcs:  # on-policy distillation may have none
+    if not reward_funcs:
         return rewards
     columns = [
         key for key in rows[0] if key not in ("prompt", "completion", "completion_ids")
@@ -1703,7 +1703,7 @@ class _Generation:
     vision_inputs: dict | None = None  # (first row, width) -> that micro-batch's vision inputs
     sampling: list | None = None  # the rollout's own log-probs, laid out as old ones
     heads: list | None = None  # the rollout's top-k (ids, log-probs) per row, laid out as old log-probs
-    token_advantages: list | None = None  # on-policy distillation's term, laid out as old log-probs
+    token_advantages: list | None = None
 
 
 class GRPOBatchPlan:
@@ -2456,7 +2456,7 @@ class GRPOBatchPlan:
         )
 
     def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None):
-        """-coef * (log q - log p_teacher) per completion token, zero where either is not finite; q is sampler, else the policy rescored."""
+        """-coef * (log q - log p_teacher) per completion token, zero where either is not finite; q is the sampler's (plus any terminal excess), else the policy rescored."""
         coef, teacher_logps, terminal = self._distillation
         score = lambda scorer: self._score(  # noqa: E731
             lambda batch, *_: scorer(batch), visit, sequences, prompt_lengths, None,
@@ -3530,7 +3530,6 @@ def format_completions(sample, step, limit=None):
 
 
 def grpo_distillation_coef(config):
-    """unsloth_distillation_coef, validated as on CUDA Unsloth; 0 switches on-policy distillation off."""
     coef = float(getattr(config, "unsloth_distillation_coef", 0.0) or 0.0)
     if not (0.0 <= coef < float("inf")):
         raise ValueError(f"Unsloth: unsloth_distillation_coef must be a finite float >= 0, not {coef!r}.")
@@ -3538,7 +3537,6 @@ def grpo_distillation_coef(config):
 
 
 def grpo_distillation_sampler_problem(config, plan, *, vllm=False, terminal=None):
-    """Why the run cannot recover its sampler's log q, or None. A terminal set always rescores the policy."""
     sampling, recorded = plan.sampling, plan.rollout_old or plan.sampler_logps
     if recorded and plan.untruncated_logps and _filtered(sampling):
         return (
@@ -3560,9 +3558,7 @@ def grpo_distillation_sampler_problem(config, plan, *, vllm=False, terminal=None
 
 
 def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
-    """Text next-token log-probs, except that a target in terminal (token ids) scores the log of the set's summed
-    probability; with excess, only what that adds over the target's own log-prob (zero off the set). A head GKD's hidden
-    route supports is projected a chunk of positions at a time, never as [rows, T, V] logits."""
+    """Next-token log-probs; a terminal target scores the set's summed probability (excess: only its gain over the target's own). Hidden-route heads are chunked, never as [rows, T, V] logits."""
     from .distill import DEFAULT_CHUNK_SIZE, _gkd_head_spec, _head_inputs, _project
 
     targets, spec = batch[:, 1:], _gkd_head_spec(model)
@@ -3596,9 +3592,6 @@ def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
 
 
 def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
-    """(model, batch, terminal) -> the teacher's untempered log-prob of each next token: teacher_model's, or the
-    policy's own under teacher_policy (the adapter-off base)."""
-
     def logps(model, batch, terminal=None):
         if teacher_policy is None:
             return grpo_terminal_logps(teacher_model, batch, 1.0, terminal)
@@ -3609,7 +3602,6 @@ def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
 
 
 def grpo_distillation_terminal_ids(config, tokenizer):
-    """unsloth_distillation_terminal_tokens (comma separated tokens, or a list of tokens or ids) as a tuple of ids."""
     terminal = getattr(config, "unsloth_distillation_terminal_tokens", None)
     if not terminal:
         return None

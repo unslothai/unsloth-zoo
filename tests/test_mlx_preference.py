@@ -3950,7 +3950,7 @@ def test_cpo_trains_and_evaluates_text_rows_on_a_vision_language_model(monkeypat
 
 @pytest.mark.parametrize("sampler_kl,entropy", [(kl, entropy) for kl in (None, "k1", "k3") for entropy in (None, (0.5, 0.05))])  # noqa: E501
 @pytest.mark.parametrize("loss_type", ["grpo", "bnpo", "dr_grpo", "dapo", "cispo", "sapo", "vespo", "luspo", "reinforce"])  # noqa: E501
-@pytest.mark.parametrize("level,beta,with_old,delta,trl1,per_token_adv", [  # trl1: bias-corrected KL, off-policy mask threshold
+@pytest.mark.parametrize("level,beta,with_old,delta,trl1,per_token_adv", [
     ("token", 0.0, False, None, None, False), ("token", 0.04, True, 1.3, None, False), ("sequence", 0.04, True, None, None, False),
     ("token", 0.04, True, None, -0.1, False), ("sequence", 0.04, True, None, 0.0, False),
     ("token", 0.04, True, 1.3, -0.1, True), ("sequence", 0.04, True, None, None, True),
@@ -3984,7 +3984,7 @@ def test_grpo_loss_gradient_and_metrics_match_unsloth_cuda(loss_type, level, bet
     mask[1, 1] = mask[1, 3] = 1
     adv = torch.randn(rows, generator=g)
     adv[3] = 0.0
-    if per_token_adv:  # on-policy distillation's teacher term
+    if per_token_adv:
         adv = adv[:, None] + torch.randn(rows, width, generator=g)
     adv_t = adv if per_token_adv else adv[:, None]
     sampling = None

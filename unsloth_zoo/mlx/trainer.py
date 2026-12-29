@@ -1988,10 +1988,8 @@ class MLXGRPOConfig(MLXTrainingConfig):
     entropy_coef_max: float = field(default=1.0, kw_only=True)
     entropy_coef_delta: float = field(default=0.005, kw_only=True)
     entropy_target: float = field(default=0.2, kw_only=True)
-    # Adds -coef * (log q - log p_teacher) to each sampled token's advantage, as CUDA Unsloth.
     unsloth_distillation_coef: float = field(default=0.0, kw_only=True)
     unsloth_distillation_teacher: str | None = field(default="base", kw_only=True)
-    # Stop tokens scored as one action, e.g. "<|im_end|>,<|endoftext|>"; a list of tokens or ids also works.
     unsloth_distillation_terminal_tokens: str | None = field(default=None, kw_only=True)
 
     def __init__(self, *args, **kwargs):
@@ -9521,7 +9519,7 @@ class MLXGRPOTrainer(MLXTrainer):
         self.reward_funcs = grpo_reward_funcs(reward_funcs, reward_processing_classes) if reward_funcs not in (None, [], ()) else []
         super().__init__(*args, **kwargs)
         args = self.args
-        if not self.reward_funcs and not grpo_distillation_coef(args):  # a teacher alone trains, as in TRL
+        if not self.reward_funcs and not grpo_distillation_coef(args):
             raise ValueError("Unsloth MLX GRPO: reward_funcs needs at least one reward function.")
         self._grpo_teacher_model = self._grpo_distillation_teacher(args, teacher_model)
         self._grpo_terminal_ids = grpo_distillation_terminal_ids(args, self.tokenizer)
@@ -9583,7 +9581,6 @@ class MLXGRPOTrainer(MLXTrainer):
         return float(args.beta) != 0.0
 
     def _grpo_distillation_teacher(self, args, teacher_model):
-        """Validate the on-policy distillation options; returns the separate teacher, None for the adapter-off base."""
         if not grpo_distillation_coef(args):
             if teacher_model is not None:
                 raise ValueError("Unsloth: GRPOTrainer got a teacher_model but unsloth_distillation_coef is 0.")
@@ -9592,7 +9589,7 @@ class MLXGRPOTrainer(MLXTrainer):
             raise NotImplementedError("Unsloth: GRPO on-policy distillation supports text models only.")
         from .distill import _model_logits, assert_tokenizers_compatible, is_adapter_off_teacher
 
-        if teacher_model is None:  # the config field is read only without an explicit teacher, as on CUDA
+        if teacher_model is None:
             teacher_model = getattr(args, "unsloth_distillation_teacher", None) or "base"
         if isinstance(teacher_model, str):
             if is_adapter_off_teacher(teacher_model):
@@ -9614,7 +9611,6 @@ class MLXGRPOTrainer(MLXTrainer):
         return teacher_model
 
     def _grpo_teacher_scorer(self, model):
-        """The teacher's log-prob scorer, or None when distillation is off."""
         if not grpo_distillation_coef(self.args):
             return None
         if self._grpo_teacher_model is not None:
@@ -9627,7 +9623,6 @@ class MLXGRPOTrainer(MLXTrainer):
         return grpo_distillation_teacher(teacher_policy=policy)
 
     def _grpo_distillation(self, plan, teacher):
-        """(coef, teacher scorer, terminal ids) for plan.bind, or None when distillation is off."""
         if teacher is None:
             return None
         terminal = self._grpo_terminal_ids

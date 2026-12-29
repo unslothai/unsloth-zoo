@@ -51,17 +51,16 @@ def _grpo_plan(model, distillation, temperature=1.0, rewards=(), **options):
 
 
 def test_grpo_distillation_advantages_are_the_teacher_gap():
-    model = _lora_llama(dropout=0.5)  # q is rescored as the sampler ran: in eval mode
+    model = _lora_llama(dropout=0.5)
     distillation = (0.5, grpo_distillation_teacher(teacher_policy=(policy := adapter_off_teacher(model, who="GRPO"))), None)
     # A fresh adapter samples from the teacher itself: every term is zero, whatever the plan's own scorer (CCE).
     plan = _grpo_plan(model, distillation, sample_weighting=(True, False))
     plan._logps = lambda *args, own=plan._logps: own(*args) + 1.0
     batch, _, _, advantages, *_, weights = plan.materialize(0)
-    assert (weights > 0).all().item()  # a teacher alone has no zero-variance groups
+    assert (weights > 0).all().item()
     plan = _grpo_plan(model, distillation, sample_weighting=(True, False), rewards=[lambda completions, **_: [0, None] * (len(completions) // 2)])
-    assert not plan.materialize(0)[-1].any().item()  # one score has no variance, so the exclusion drops the group
+    assert not plan.materialize(0)[-1].any().item()
     assert advantages.shape == (2, batch.shape[1] - 1) and mx.all(advantages == 0).item() and model.training
-    # q at the sampling temperature, the teacher untempered; no rewards leave only the teacher term, no row skipped.
     plan = _grpo_plan(_perturb(model), distillation, temperature=0.7, skip_zero_advantage=True)
     for index in (0, 1):
         batch, lengths, _, advantages, *_ = plan.materialize(index)
@@ -101,12 +100,11 @@ def test_grpo_trains_and_evaluates_on_a_teacher_alone(tmp_path, teacher):
     logs = {name for entry in trainer.state.log_history for name in entry}
     assert "distillation/teacher_kl" in logs and any(name.startswith("eval") and name.endswith("teacher_kl") for name in logs)
     assert not any("reward" in name for name in logs)
-    # Without rewards, KL, entropy or weight decay, only the teacher's advantages move the weights.
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(trainer.model.trainable_parameters()))
 
 
 def test_grpo_terminal_set_and_separate_teacher():
-    model, teacher = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2)  # a teacher unlike student and base
+    model, teacher = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2)
     tokens = mx.array([[1, 5, 2, 7, 9, 2], [1, 9, 9, 3, 2, 4]])
     probs = np.array(mx.softmax(model(tokens[:, :-1]) / 0.7, axis=-1))
     got = np.array(grpo_terminal_logps(model, tokens, 0.7, (2, 9)))
@@ -114,7 +112,7 @@ def test_grpo_terminal_set_and_separate_teacher():
         assert abs(got[row, step] - np.log(probs[row, step, [2, 9] if target in (2, 9) else [target]].sum())) < 1e-5
     with pytest.raises(ValueError, match="past the model's 64 logits"):
         grpo_terminal_logps(model, tokens, 0.7, (2, 64))
-    stops = tuple(range(2, 34))  # half the vocabulary, so sampled rows surely contain its tokens
+    stops = tuple(range(2, 34))
     plan = _grpo_plan(model, (1.0, grpo_distillation_teacher(teacher_policy=adapter_off_teacher(model)), stops))
     plan.materialize(0)
     rows = (plan._current.visit, plan._current.sequences, plan._current.prompt_lengths)
