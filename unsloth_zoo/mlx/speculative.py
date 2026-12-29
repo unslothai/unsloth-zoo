@@ -4836,7 +4836,6 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
         drafter._draft = markov_tree_drafter(model, sparse_drafter(model, target, drafter._draft))
         from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, attention_tree_target, fast_verify_covers, lane_tile_rows
 
-        # Lanes serve an attention-only target under Fast Verify alone: without it, its rounds keep MLX's widths.
         covered = fast_verify_covers(target) and (drafter.fast_verify or not attention_tree_target(language))
         if (isinstance(drafter._draft, _SparseDrafter) and covered
                 and drafter.predraft_rows >= _VERIFY_GDN_MAX_ROWS

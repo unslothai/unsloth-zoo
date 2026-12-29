@@ -5193,7 +5193,7 @@ def test_fast_verify_joins_a_glimmers_projections_on_the_lane_kernel(rows, monke
     if not matmul.lane_qmm_available():
         pytest.skip("the lane kernel needs an Apple GPU")
     model, layer = _joinable_attention(second = ("k_proj", "v_proj"))
-    model.eval()   # the quantized projections too
+    model.eval()
     mlp, training_mlp, joined = model.model.layers[1].mlp, model.model.layers[0].mlp, []
     training_mlp.train()
     native, x = type(mlp), mx.random.normal((1, rows, 320), key = mx.random.key(3)).astype(mx.bfloat16)
@@ -5204,7 +5204,7 @@ def test_fast_verify_joins_a_glimmers_projections_on_the_lane_kernel(rows, monke
         assert type(mlp) is native and "_unsloth_lane_qmm" not in vars(mlp.gate_proj)
     with decode.inference_scopes(model, ("speculative",), fast_verify = True):
         assert type(training_mlp) is native and "_unsloth_lane_block" not in vars(training_mlp)
-        if rows > 4:   # the lanes' own calls; fewer rows keep what they run without them
+        if rows > 4:
             products = {name: layer[name](x) for name in products}
             y = mlp.down_proj(swiglu(mlp.gate_proj(x), mlp.up_proj(x)))
         assert not joined
@@ -5244,7 +5244,7 @@ def test_fast_verify_hands_a_glimmer_layer_its_lane_tables(group_size, bits, pro
         with decode.inference_scopes(model, ("speculative",), fast_verify = True):
             with monkeypatch.context() as patch:
                 patch.setattr(decode, "_dense_simd_tables_available", lambda _: False)
-                for _ in range(2):   # the first settles each projection's check of this shape
+                for _ in range(2):   # the first call settles each projection's check
                     expected = layer(x)
                     mx.eval(expected)
             assert not reads
