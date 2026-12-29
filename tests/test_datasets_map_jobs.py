@@ -110,23 +110,83 @@ def test_an_error_inside_the_function_arrives(patched):
         Dataset.from_dict({"x": [1, 2]}).map(bad, num_proc = 2)
 
 
+def _share(pool, jobs):
+    return list(datasets_map_jobs._share_common_arguments(pool, jobs))
+
+
+def _unchanged(pool, jobs):
+    return all(a is b for a, b in zip(_share(pool, jobs), jobs, strict = True))
+
+
 def test_other_pools_and_jobs_pass_unchanged():
-    with multiprocess.Pool(1) as pool:
-        saves = [{"shard": 1, "fpath": "a"}, {"shard": 2, "fpath": "b"}]
-        assert datasets_map_jobs._share_common_arguments(pool, saves) is saves
-        single = [{"function": len, "rank": 0}]
-        assert datasets_map_jobs._share_common_arguments(pool, single) is single
-        differing = [{"function": len}, {"function": max}]
-        assert datasets_map_jobs._share_common_arguments(pool, differing) is differing
     jobs = [{"function": len, "rank": i} for i in range(2)]
-    assert datasets_map_jobs._share_common_arguments(object(), jobs) is jobs
+    with multiprocess.Pool(1) as pool:
+        assert _unchanged(pool, [{"shard": 1, "fpath": "a"}, {"shard": 2, "fpath": "b"}])
+        assert _unchanged(pool, jobs[:1])
+        assert _unchanged(pool, [{"function": len}, {"function": max}])
+        assert not _unchanged(pool, jobs)
+    assert _unchanged(object(), jobs)
+
+
+def test_large_closures_are_not_shared(monkeypatch):
+    data = os.urandom(1 << 20)
+    function = lambda row: data
+    jobs = [{"function": function, "rank": i} for i in range(2)]
+    with multiprocess.Pool(1) as pool:
+        assert not _unchanged(pool, jobs)
+        monkeypatch.setattr(datasets_map_jobs, "_MAX_SHARED_BYTES", 1 << 19)
+        assert _unchanged(pool, jobs)
+
+
+def test_a_pipe_reaches_every_worker(patched):
+    patched(True)
+    reader, writer = multiprocess.Pipe(duplex = False)
+
+    def send(row):
+        writer.send(row["x"])
+        return row
+
+    Dataset.from_dict({"x": list(range(ROWS))}).map(send, num_proc = 3, new_fingerprint = "f")
+    writer.close()
+    received = []
+    with pytest.raises(EOFError):
+        while reader.poll(10):
+            received.append(reader.recv())
+    assert sorted(received) == list(range(ROWS))
+
+
+def test_state_shared_with_a_transform(patched):
+    results = []
+    for on in (False, True):
+        patched(on)
+        seen = []
+
+        def transform(batch):
+            seen.append(1)
+            return batch
+
+        data = Dataset.from_dict({"x": list(range(ROWS))}).with_transform(transform)
+        out = data.map(lambda row: {"seen": len(seen)}, num_proc = 2, new_fingerprint = "f")
+        results.append(out.with_format(None)["seen"][:])
+    assert results[0] == results[1] and max(results[0]) == ROWS // 2
+
+
+def test_another_signature_is_left_alone(patched, monkeypatch):
+    patched(False)
+
+    def changed(pool, func, *, kwargs_iterable, timeout = None):
+        pass
+
+    monkeypatch.setattr(arrow_dataset, "iflatmap_unordered", changed)
+    assert datasets_map_jobs.patch_datasets_map_jobs() is None
+    assert arrow_dataset.iflatmap_unordered is changed
 
 
 def test_workers_started_by_spawn_need_no_unsloth():
     jobs = [{"function": len, "rank": i} for i in range(2)]
     with multiprocess.get_context("spawn").Pool(1) as pool:
-        shared = datasets_map_jobs._share_common_arguments(pool, jobs)
-    assert shared is not jobs
+        shared = _share(pool, jobs)
+    assert not any(a is b for a, b in zip(shared, jobs))
     from multiprocess.reduction import ForkingPickler
     data = [bytes(ForkingPickler.dumps(job)) for job in shared]
     assert not any(b"unsloth" in d for d in data)
