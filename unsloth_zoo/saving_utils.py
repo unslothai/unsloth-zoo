@@ -1779,7 +1779,7 @@ def _merge_and_overwrite_lora(
     return count, safetensor_keys_seen
 pass
 
-# PEFT 0.18 is swapped, 0.19+ standard (huggingface/peft 3165); the layout is matched by shape.
+# PEFT below 0.19.1 is swapped, later ones standard; the layout is matched by shape.
 
 _MOE_MERGE_STATE = {
     "attempted":   0,
@@ -1970,11 +1970,11 @@ def _merge_moe_expert_quant_aware(
 
 
 def _peft_paramwrapper_swaps_in_out():
-    """True if PEFT's ParamWrapper.update_layer swaps in/out features for 3D non-transposed MoE params (0.19+)."""
+    """True if PEFT's ParamWrapper.update_layer swaps in/out features for 3D non-transposed MoE params (0.19.1+)."""
     try:
         from peft import __version__ as _peft_version
-        major, minor = _peft_version.split(".")[:2]
-        return (int(major), int(minor)) >= (0, 19)
+        # 0.19.0 swaps only the transposed ones.
+        return tuple(int(x) for x in re.findall(r"\d+", _peft_version)[:3]) >= (0, 19, 1)
     except Exception:
         pass
     try:
