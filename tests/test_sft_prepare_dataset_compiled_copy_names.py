@@ -8,6 +8,8 @@ import builtins
 import inspect
 import textwrap
 from types import SimpleNamespace
+
+import pytest
 from typing import Any, Callable, Optional, Union
 
 from datasets import Dataset, IterableDataset
@@ -69,3 +71,59 @@ def test_streaming_text_dataset_tokenizes_from_the_compiled_copy():
     out = namespace["sft_prepare_dataset"](trainer, dataset, _Tokenizer(), args, False, None, "train")
     got = [row["input_ids"] for row in out]
     assert got == [_Tokenizer()(r["text"] + _Tokenizer.eos_token)["input_ids"] for r in rows]
+
+
+def _chat_rows():
+    return [
+        {
+            "conversations": [{"role": "user", "content": q}, {"role": "assistant", "content": a}],
+            "text": f"User: {q} Assistant: {a}",
+        }
+        for q, a in (("2+2?", "4"), ("3+3?", "6"))
+    ]
+
+
+def _prepared_ids(dataset, formatting_func):
+    trainer = SimpleNamespace(model = None, completion_only_loss = None, data_collator = None)
+    args = SimpleNamespace(max_length = 64, dataset_text_field = "text", dataset_num_proc = 1)
+    out = dataset_utils.sft_prepare_dataset(
+        trainer, dataset, _Tokenizer(), args, False, formatting_func, "train"
+    )
+    return [row["input_ids"] for row in out]
+
+
+def _render(conversation):
+    user, answer = conversation
+    return f"User: {user['content']} Assistant: [{answer['content']}]"
+
+
+@pytest.mark.parametrize(
+    "formatter",
+    [
+        lambda row: _render(row["conversations"]),
+        # One call per batch, as in the Unsloth notebooks.
+        lambda rows: [_render(c) for c in rows["conversations"] if isinstance(c, list)] or [""],
+    ],
+    ids = ["row", "batch"],
+)
+@pytest.mark.parametrize("kind", ["text", "no_text", "stream"])
+def test_the_formatter_wins_over_a_text_column(formatter, kind):
+    dataset = Dataset.from_list(_chat_rows())
+    if kind == "no_text":
+        dataset = dataset.remove_columns("text")
+    elif kind == "stream":
+        dataset = dataset.to_iterable_dataset()
+    tok = _Tokenizer()
+    want = [tok(_render(r["conversations"]) + tok.eos_token)["input_ids"] for r in _chat_rows()]
+    assert _prepared_ids(dataset, formatter) == want
+
+
+def _fails_on_a_row(rows):
+    return {"text": [_render(c) for c in rows["conversations"]]}
+
+
+@pytest.mark.parametrize("formatter", [_fails_on_a_row, lambda rows: {"text": rows["text"]}])
+def test_a_map_function_as_formatter_keeps_the_text_column(formatter):
+    tok = _Tokenizer()
+    want = [tok(r["text"] + tok.eos_token)["input_ids"] for r in _chat_rows()]
+    assert _prepared_ids(Dataset.from_list(_chat_rows()), formatter) == want

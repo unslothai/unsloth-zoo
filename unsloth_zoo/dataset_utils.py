@@ -4194,7 +4194,8 @@ def sft_prepare_dataset(
         "role" in _first_messages[0]:
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
-    elif dataset_text_field not in column_names:
+    elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
+        # As in TRL, the formatter wins over a text column that is already there.
         do_formatting_func = True
         if formatting_func is None:
             raise RuntimeError("Unsloth: You must specify a `formatting_func`")
@@ -4206,13 +4207,29 @@ def sft_prepare_dataset(
         )
 
     if do_tokenize:
+        format_per_row = False
         if do_formatting_func:
-            test_text = formatting_func(next(iter(dataset)))
-            if not isinstance(test_text, list):
+            _first_row = next(iter(dataset))
+            try:
+                test_text = formatting_func(_first_row)
+            except Exception:
+                if dataset_text_field not in column_names: raise
+                test_text = None
+            if isinstance(test_text, str):
+                format_per_row = True
+            elif isinstance(test_text, list) and test_text:
+                test_text = test_text[0]
+            elif dataset_text_field in column_names:
+                # A function made for `dataset.map`, which already wrote the column.
+                print("Unsloth: `formatting_func` returns no text for a row, so the `text` column is used.")
+                do_formatting_func = False
+                test_text = _first_row[dataset_text_field]
+                if isinstance(test_text, (list, tuple)):
+                    test_text = test_text[0] if len(test_text) != 0 else None
+            else:
                 raise ValueError(
-                    "Unsloth: The `formatting_func` should return a list of processed strings."
+                    "Unsloth: The `formatting_func` should return a string per row or a list of processed strings."
                 )
-            test_text = test_text[0]
         elif do_prompt_completion:
             _first_ex = next(iter(dataset))
             try:
@@ -4296,7 +4313,11 @@ def sft_prepare_dataset(
         text_cut = slice(-max_seq_length, None) if text_keep_end else None
 
         def _tokenize(example):
-            texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
+            if format_per_row:
+                keys = list(example.keys())
+                texts = [formatting_func(dict(zip(keys, row))) for row in zip(*(example[k] for k in keys))]
+            else:
+                texts = example[dataset_text_field] if not do_formatting_func else formatting_func(example)
             texts = [_with_eos(t) for t in texts] if isinstance(texts, (list, tuple)) else _with_eos(texts)
             if text_keep_end:
                 full = _tokenize_one_bos(
