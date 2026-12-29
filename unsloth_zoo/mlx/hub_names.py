@@ -65,7 +65,7 @@ def _trace(value_shape, lines, later, along, sources, shapes):
     if lines is None or lines[0][0] != lines[0][1] or not all(0 <= i < len(sources) for i in lines[0][0]):
         return None
     if later is None or later[1] != lines[1] or later[0][0] != [i + len(sources) for i in lines[0][0]]:
-        return None  # scaled: the second pass does not shift the tags by len(sources)
+        return None
     ids, added = lines[0][0], lines[1]
     stacked = len(set(ids)) > 1
     if (stacked and len(set(ids)) != len(ids)) or len({shapes[sources[i]] for i in ids}) != 1:

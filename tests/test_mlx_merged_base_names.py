@@ -156,7 +156,7 @@ def test_merged_experts_get_their_own_names_back(tmp_path):
     whole, _ = loader.from_pretrained(str(tmp_path / "base"), max_seq_length = 64, load_in_4bit = False, full_finetuning = True)
     MLXTrainer._save_model_impl(SimpleNamespace(model = whole, tokenizer = tokenizer), str(tmp_path / "whole"))
     assert set(mx.load(str(tmp_path / "whole" / "model.safetensors"))) == set(base)
-    # GGUF export renames the tensors itself, from MLX's names.
+    # Without base_names, the tensors keep MLX's names.
     utils.save_merged_model(model, tokenizer, tmp_path / "gguf", dequantize = True)
     assert any(".switch_mlp." in name for name in mx.load(str(tmp_path / "gguf" / "model.safetensors")))
     if mx.default_device() == mx.cpu:
