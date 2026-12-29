@@ -912,6 +912,8 @@ def tokenize_vision_preference_row(
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
+        if any(key in inputs for key in _VLM_TOKEN_SPAN_KEYS):
+            arrays["_unsloth_prompt_positions"] = np.arange(1, ids.shape[1] + 1)[None, :]
         if length_policy.kind == "orpo":
             media = (ids < 0) | np.isin(ids, list(media_token_ids))
             for key in _VLM_TOKEN_SPAN_KEYS:
@@ -998,12 +1000,29 @@ _IMAGE_COPIES = "_unsloth_image_copies"
 
 
 def _follows_prompt_layout(key, value, text_shape):
-    if key in _VLM_PATCH_KEYS:
+    if key in _VLM_PATCH_KEYS or key in _VLM_TOKEN_SPAN_KEYS:
         return False
     shape = getattr(value, "shape", None)
-    return key in _VLM_TOKEN_SPAN_KEYS or (
+    return (
         shape is not None and len(shape) >= 2 and tuple(shape[:2]) == text_shape
     )
+
+
+def _branch_spans(value, positions, lengths, mask):
+    bounds = []
+    for index, limit in enumerate(lengths[:, 0]):
+        row = index % len(value)
+        spans = np.asarray(value[row], dtype=np.int32).reshape(-1, 2)
+        if spans.size:
+            offset = int(np.argmax(mask[row])) if mask is not None else 0
+            if positions is not None:
+                first = int(positions[index, 0] == 0)
+                offset += int(positions[index, first]) - first - 1 if limit > first else limit
+            spans = spans - offset
+            if np.any(spans[:, 0] < 0) or np.any(spans[:, 1] > limit):
+                raise ValueError("Unsloth MLX preference: truncation would cut a media span.")
+        bounds.append(spans)
+    return bounds
 
 
 def _vision_batch(
@@ -1070,8 +1089,11 @@ def _vision_batch(
                         inputs[name] = np.zeros(part_ids.shape, dtype=np.int32)
                     values = values[:width]
                     inputs[name][output_row, :len(values)] = values
+        positions = inputs.pop("_unsloth_prompt_positions", None)
         for key, value in media.items():
-            if (
+            if key in _VLM_TOKEN_SPAN_KEYS:
+                inputs[key] = _branch_spans(value, positions, part_lengths, outputs.get("attention_mask"))
+            elif (
                 key in ("images", "pixel_values") and isinstance(value, (list, tuple))
                 and model_type in _PIXEL_COMPONENT_MODEL_TYPES
             ):

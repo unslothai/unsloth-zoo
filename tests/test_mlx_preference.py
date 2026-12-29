@@ -3554,7 +3554,7 @@ def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(traine
         ids = np.pad(encoded["input_ids"], ((0, 0), (0, 2)))
         return [_grpo_vision_batch(processor, {}, ids, np.stack([ends, ends + 2], axis=1), media)]
 
-    if key in ("token_marks", "image_bound", "audio_bounds"):
+    if key == "token_marks":
         with pytest.raises(NotImplementedError, match=f"{key}' aligned with the prompt"):
             batches()
         return
@@ -3564,6 +3564,17 @@ def test_an_image_with_as_many_patches_as_prompt_tokens_is_not_token_data(traine
         if trainer == "dpo":
             expected = np.concatenate([expected, expected])
         np.testing.assert_array_equal(np.asarray(batch["pixel_values" if key == "images" else key]), expected)
+
+
+def test_media_bounds_move_with_cropped_prompts():
+    import numpy as np
+    from unsloth_zoo.mlx.preference import _branch_spans
+    def bounds(limit):
+        return _branch_spans([[[2, 4]], [[4, 6]]], np.array([[0, 1, 2, 3, 4], [3, 4, 5, 6, 7]]),
+                             np.array([[limit], [5]]), np.array([[1] * 7, [0] + [1] * 6]))
+    assert [r.tolist() for r in bounds(5)] == [[[3, 5]], [[1, 3]]]
+    with pytest.raises(ValueError, match="cut"):
+        bounds(4)
 
 
 def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
