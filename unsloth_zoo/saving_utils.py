@@ -6789,6 +6789,12 @@ def merge_and_overwrite_lora(
                 _hub_revision = None
                 _, _, _, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
 
+        # The files the base was loaded from; a dequantizing merge, a variant or a named index picks others.
+        _single_file_first = (
+            not base_model_is_quantized and getattr(config, "transformers_weights", None) is None
+            and not getattr(model, "_unsloth_hub_variant", None) and not getattr(model, "_unsloth_hub_subfolder", None)
+        )
+
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
         _local_tokenizer_model = None
@@ -6833,6 +6839,8 @@ def merge_and_overwrite_lora(
                                 _indexed = {os.path.split(v)[-1] for v in index_data["weight_map"].values()}
                                 if _indexed and not set(safetensors_list).issubset(_indexed):
                                     _kept = [s for s in safetensors_list if s in _indexed]
+                                    if _single_file_first and _single_file_wins(safetensors_list, _indexed):
+                                        _kept, _absent = [_SINGLE_FILE], []
                                     if _kept and len(_kept) != len(safetensors_list):
                                         safetensors_list    = _kept
                                         max_size_in_bytes   = 0
@@ -6900,6 +6908,8 @@ def merge_and_overwrite_lora(
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
                 if _indexed and not set(safetensors_list).issubset(_indexed):
                     _kept = [s for s in safetensors_list if s in _indexed]
+                    if _single_file_first and _single_file_wins(safetensors_list, _indexed):
+                        _kept, _absent = [_SINGLE_FILE], []
                     if _kept and len(_kept) != len(safetensors_list):
                         _sizes = {os.path.split(x["name"])[-1] : x["size"] for x in _hf_entries}
                         safetensors_list      = _kept
@@ -10261,6 +10271,14 @@ def _absent_shards(names, is_there):
     return absent if len(absent) < len(names) else []
 
 
+_SINGLE_FILE = "model.safetensors"
+
+
+def _single_file_wins(names, indexed):
+    """transformers loads `model.safetensors` before it looks for an index, which can be of an earlier save."""
+    return _SINGLE_FILE in names and _SINGLE_FILE not in indexed
+
+
 def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""
     # Every subfolder shard the root index names is on disk (Cosmos3).
@@ -10275,6 +10293,8 @@ def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
         except Exception:
             return False
         if not indexed: return False
+        if os.path.isfile(os.path.join(local_path, _SINGLE_FILE)) and _single_file_wins([_SINGLE_FILE], indexed):
+            return True
         if not all(os.path.isfile(os.path.join(local_path, name)) for name in indexed):
             return False
 
