@@ -592,6 +592,12 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
         del _install_autotune_lock
     except Exception:
         pass
+    try:
+        from .triton_kernel_load import install_kernel_load_retry as _install_kernel_load_retry
+        _install_kernel_load_retry()
+        del _install_kernel_load_retry
+    except Exception:
+        pass
 
     from unsloth_zoo.temporary_patches import (
         encode_conversations_with_harmony,

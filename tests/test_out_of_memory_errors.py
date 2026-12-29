@@ -3,6 +3,7 @@
 
 import ast
 import pathlib
+import threading
 
 import pytest
 import torch
@@ -31,12 +32,122 @@ def test_a_full_card_is_recognized(full_card):
     assert is_out_of_memory(error) and _which(error) == "full"
 
 
+@pytest.mark.parametrize("text", [
+    "HIP error: out of memory",
+    "CUDA driver error: out of memory",
+    "CUDA error: out of memory\nCUDA kernel errors might be asynchronously reported at some other API call",
+    "XPU out of memory. Tried to allocate 2.00 GiB",
+    "MPS backend out of memory (MPS allocated: 1.00 GB)",
+    "Triton Error [CUDA]: out of memory",
+    "Triton Error [HIP]:  Code: 2, Messsage: out of memory",
+    "backend='inductor' raised:\nAcceleratorError: CUDA error: out of memory",
+    "backend='inductor' raised:\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 MiB",
+    "radix_sort: failed on 1st step: cudaErrorMemoryAllocation: out of memory",
+    "cuDNN error: CUDNN_STATUS_ALLOC_FAILED",
+    "cuFFT error: CUFFT_ALLOC_FAILED",
+    "HIPBLAS_STATUS_ALLOC_FAILED when calling `hipblasCreate(handle)`",
+    "out of memory",
+])
+def test_texts_of_a_full_card(text):
+    error = RuntimeError(text)
+    assert is_out_of_memory(error) and _which(error) == "full"
+
+
 def test_other_errors_are_not():
-    errors = [driver_error(what) for what in BROKEN_CARD]
-    errors += [RuntimeError("shape mismatch"), ValueError("out of memory"), KeyError("x")]
+    errors = [driver_error(what) for what in BROKEN_CARD + ["unknown error", "uncorrectable ECC error encountered"]]
+    errors += [RuntimeError(text) for text in (
+        "shape mismatch",
+        "My reward function stopped: the tool printed 'CUDA out of memory'",
+        "the sandbox ran out of memory",
+        "DataLoader worker (pid 7) is killed by signal: Bus error. It is possible that dataloader's workers are "
+        "out of shared memory. Please try to raise your shared memory limit.",
+        "out of resource: shared memory, Required: 172032, Hardware limit: 101376",
+        "DefaultCPUAllocator: can't allocate memory: you tried to allocate 8 bytes. Error code 12 (Cannot allocate memory)",
+        "custom ALLOC_FAILED",
+    )]
+    errors += [ValueError("CUDA error: out of memory"), KeyError("x"), MemoryError("CUDA error: out of memory")]
     for error in errors:
         assert not is_out_of_memory(error) and _which(error) == "other", error
     assert is_out_of_memory(None) is False
+
+
+def test_the_running_exception_decides():
+    full, other = driver_error("out of memory"), RuntimeError("shape mismatch")
+    assert out_of_memory_errors() == (torch.cuda.OutOfMemoryError,)
+
+    try:  # nested: the inner error decides inside, the outer one again after it
+        raise full
+    except out_of_memory_errors():
+        assert _which(other) == "other"
+        assert RuntimeError in out_of_memory_errors() or type(full) in out_of_memory_errors()
+        seen = []
+        thread = threading.Thread(target = lambda: seen.extend((out_of_memory_errors(), _which(other), _which(full))))
+        thread.start()
+        thread.join()
+        assert seen == [(torch.cuda.OutOfMemoryError,), "other", "full"]
+    try:
+        raise other
+    except RuntimeError:
+        assert _which(full) == "full" and _which(other) == "other"
+
+    for error, cause in ((other, full), (full, other)):  # chained: only the raised one counts
+        try:
+            try:
+                raise cause
+            except RuntimeError as inner:
+                raise error from inner
+        except out_of_memory_errors():
+            assert error is full
+        except RuntimeError:
+            assert error is other
+
+    with pytest.raises(type(full)) as raised:  # raised again
+        try:
+            raise full
+        except out_of_memory_errors():
+            raise
+    assert raised.value is full and _which(raised.value) == "full"
+
+
+def test_the_running_exception_decides_in_a_generator():
+    def guarded():
+        for _ in range(2):
+            try:
+                yield
+            except out_of_memory_errors():
+                yield "full"
+            except RuntimeError:
+                yield "other"
+
+    full, other = driver_error("out of memory"), RuntimeError("shape mismatch")
+    for outer in (full, other):
+        try:
+            raise outer
+        except RuntimeError:
+            steps = guarded()
+            next(steps)
+            assert steps.throw(full) == "full"
+            next(steps)
+            assert steps.throw(other) == "other"
+
+
+def test_compiled_code_traces_the_handlers():
+    def step(x, fail):
+        try:
+            y = x * 2
+            if fail:
+                raise ValueError("shape mismatch")
+        except out_of_memory_errors():
+            raise
+        except Exception as error:
+            y = x if is_out_of_memory(error) else x + 1
+        return y
+
+    # torch 2.6 breaks the graph at any handler that names OutOfMemoryError.
+    compiled = torch.compile(step, backend = "eager", fullgraph = hasattr(torch, "AcceleratorError"))
+    x = torch.ones(3)
+    assert compiled(x, False).tolist() == [2.0] * 3 and compiled(x, True).tolist() == [2.0] * 3
+    assert compiled(x * 2, True).tolist() == [3.0] * 3
 
 
 @FULL_CARD
