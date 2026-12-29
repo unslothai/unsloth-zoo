@@ -785,8 +785,12 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                 completions = dict(zip(live, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
         elif requests:
             with rollout_context(), writer as writing_model:
+                own = None if student else getattr(writing_model, "_tokenizer", None)
+                stops = stop_ids  # a teacher also ends on its own end tokens
+                if getattr(own, "eos_token_id", None) is not None:
+                    stops = tuple(dict.fromkeys((*stop_ids, *gkd_stop_ids(own, writing_model))))
                 results = generate_module.generate_batch(writing_model, tokenizer, requests, defaults=GenerationDefaults(
-                    stop_token_ids=stop_ids, token_ids_only=True, completion_batch_size=len(requests),
+                    stop_token_ids=stops, token_ids_only=True, completion_batch_size=len(requests),
                     logits_warp=_rollout_sampling(sampling, ())[1],
                     prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
                 ))

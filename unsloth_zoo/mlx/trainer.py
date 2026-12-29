@@ -8917,6 +8917,7 @@ class MLXTrainer:
             return None, policy, student_vocab, "the base model (adapters off)"
         if isinstance(teacher, str):
             teacher_model, teacher_tokenizer = load_teacher(teacher, **self._distillation_teacher_load_kwargs())
+            teacher_model._tokenizer = teacher_tokenizer
             label = teacher
         elif teacher is None or teacher is model:
             raise ValueError(
