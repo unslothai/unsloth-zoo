@@ -417,10 +417,12 @@ def test_the_loaded_revision_decides_whether_the_base_is_quantized(tmp_path, mon
     peft_model.config._name_or_path, peft_model.config._commit_hash = "fake/repo", loaded
     monkeypatch.setattr(
         huggingface_hub.HfApi, "model_info", lambda self, repo_id, revision = None, **k: type("Info", (), {"sha": revision})())
-    monkeypatch.setattr(S, "check_model_quantization_status", lambda name, token = None: (True, "fp8"))
+    asked = []
+    monkeypatch.setattr(S, "check_model_quantization_status", lambda name, token = None: asked.append(name) or (True, "fp8"))
     _fake_hub(monkeypatch, base, fail = False)
     out = str(tmp_path / "out")
     H.run_merge(peft_model, base, out, save_dtype = torch.bfloat16)
+    assert len(asked) == 2 and set(asked) == {f"fake/repo@{loaded}"}  # the FP8 block size is read there too
     merged = H.read_safetensors_dir(out)
     assert set(merged) == set(tensors) and torch.float8_e4m3fn not in {t.dtype for t in merged.values()}
     name = next(n for n in tensors if n.endswith("0.mlp.down_proj.weight"))

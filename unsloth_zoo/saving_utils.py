@@ -7057,7 +7057,7 @@ def merge_and_overwrite_lora(
 
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
     _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
-        _fp8_quant_config_on_disk(model_name, token)
+        _fp8_quant_config_on_disk(f"{model_name}@{_config_commit}" if _config_commit else model_name, token)
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else {}
     )
     _fp8_disk_block_size = _fp8_block_size_of(_fp8_disk_quant)
