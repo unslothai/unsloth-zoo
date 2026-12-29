@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -274,6 +275,17 @@ def test_a_folder_in_use_is_skipped_without_waiting(cache, root):
     assert (busy / _BUNDLE).exists() and _emptied(free)
 
 
+def test_without_file_locks_a_save_works_and_nothing_is_removed(cache, root, monkeypatch):
+    old = _seed(root, "a" * 32, 400)
+
+    def unsupported(path):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(cache, "_probe_os_lock", unsupported)
+    assert cache.megacache_save() is True
+    assert (old / _BUNDLE).exists() and (old / "manifest.json").exists()
+
+
 def test_a_waiting_saver_keeps_the_only_lock(cache, root):
     folder = _seed(root, "a" * 32, 400)
     unlink, seen = os.unlink, []
@@ -291,10 +303,10 @@ def test_a_folder_loaded_after_the_listing_stays(cache, root):
     folder = _seed(root, "a" * 32, 400)
     real_lock = cache._key_lock
 
-    def loaded_meanwhile(directory, timeout = None):
+    def loaded_meanwhile(directory, *args, **kwargs):
         if directory == str(folder):
             os.utime(folder / "manifest.json")
-        return real_lock(directory, timeout)
+        return real_lock(directory, *args, **kwargs)
 
     cache._key_lock = loaded_meanwhile
     assert cache.megacache_save() is True

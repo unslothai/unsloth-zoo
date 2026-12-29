@@ -565,8 +565,9 @@ pass
 
 
 @contextlib.contextmanager
-def _key_lock(directory, timeout = None):
-    """Concurrent savers of one key would drop artifacts; yields True unlocked where locking is unsupported."""
+def _key_lock(directory, clean_up = False):
+    """Concurrent savers of one key would drop artifacts; yields True unlocked where locking is unsupported.
+    A clean-up never waits and never runs unlocked."""
     lock = None
     may_save = True
     try:
@@ -576,13 +577,13 @@ def _key_lock(directory, timeout = None):
         if _prepare_lock_file(path):
             _probe_os_lock(path)
             lock = _platform_lock(path)
-            lock.acquire() if timeout is None else lock.acquire(timeout = timeout)
+            lock.acquire(timeout = 0) if clean_up else lock.acquire()
         else:
             _log("lock file is not a private regular file; skipping")
             may_save = False
     except Exception as error:
         lock = None
-        may_save = _locking_unsupported(error)
+        may_save = not clean_up and _locking_unsupported(error)
         if may_save:
             _log(f"lock unsupported ({error!r}); continuing unlocked")
         else:
@@ -728,7 +729,7 @@ def _remove_bundle(folder, unused_since):
     # Other programs write manifest.json too; only a bundle proves the folder is ours.
     if not names or not any(name.startswith("megacache") for name in names):
         return False
-    with _key_lock(folder, timeout = 0) as may_remove:
+    with _key_lock(folder, clean_up = True) as may_remove:
         names = _unused_files(folder, unused_since) if may_remove else None
         # Manifest first, and stop at the first error: no manifest may name a removed bundle.
         for name in sorted(names or (), key = lambda name: name != _MANIFEST_NAME):
