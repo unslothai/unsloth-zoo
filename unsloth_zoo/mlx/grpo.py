@@ -778,10 +778,10 @@ def calculate_rewards(
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
     if not reward_funcs:
         return rewards
-    columns = [
-        key for key in rows[0] if key not in ("prompt", "completion", "completion_ids")
-    ]
-    kwargs = {key: [row[key] for row in rows] for key in columns}
+    columns = dict.fromkeys(
+        key for row in rows for key in row if key not in ("prompt", "completion", "completion_ids")
+    )
+    kwargs = {key: [row.get(key) for row in rows] for key in columns}
     kwargs["trainer_state"] = trainer_state
     logging = {name: value for name, value in (("log_extra", log_extra), ("log_metric", log_metric)) if value}
     call = dict(prompts=prompts, completions=completions, completion_ids=completion_ids, **kwargs)

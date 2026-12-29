@@ -5071,12 +5071,15 @@ def test_grpo_rewards_advantages_and_reward_inputs_follow_trl(monkeypatch):
     structured = [prompt[0], {"role": "assistant", "content": [{"type": "text", "text": "It is "}]}]
     assert reward_prompts_and_completions([structured], ["4"])[1] == [[{"role": "assistant", "content": "It is 4"}]]
     rows = [{"prompt": prompt, "answer": "4", "level": i} for i in range(4)]
+    rows[0]["image"], rows[2]["audio"] = "a", "b"
     with pytest.warns(UserWarning, match="every reward function returned None"):
         rewards = calculate_rewards(
             [correct, lambda completions, **_: [None, None, 0.5, None]], rows, prompts=prompts, completions=completions,
             completion_ids=[[1]] * 4, trainer_state="state",
         )
-    assert seen["answer"] == ["4"] * 4 and seen["state"] == "state" and seen["extra"] == {"level": [0, 1, 2, 3]}
+    assert seen["answer"] == ["4"] * 4 and seen["state"] == "state"
+    assert seen["extra"] == dict(level=[0, 1, 2, 3], image=["a", None, None, None], audio=[None, None, "b", None])
+    rows = [{"prompt": prompt, "answer": "4", "level": i} for i in range(4)]
     logged, extra = [], {}
 
     async def graded(completions, log_metric, log_extra, **_):
