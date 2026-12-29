@@ -795,6 +795,36 @@ def _move_weight(module, device):
         module.weight = torch.nn.Parameter(weight.to(device), requires_grad = weight.requires_grad)
 
 
+def _head_of_language_model(self):
+    return self.language_model.get_output_embeddings()
+
+
+def _set_head_of_language_model(self, new_embeddings):
+    self.language_model.set_output_embeddings(new_embeddings)
+
+
+def _expose_nested_lm_head(model):
+    """Nemotron 3 Omni has its head in self.language_model and says it has none, so GRPO, DPO and KTO stop."""
+    from transformers import PreTrainedModel
+    if not isinstance(model, PreTrainedModel) or type(model).get_output_embeddings is not PreTrainedModel.get_output_embeddings:
+        return False
+    inner = model._modules.get("language_model")
+    if not isinstance(inner, PreTrainedModel) or inner.get_output_embeddings() is None or model.get_output_embeddings() is not None:
+        return False
+    try:
+        table = model.get_input_embeddings()
+    except (AttributeError, NotImplementedError):
+        return False
+    # Remote configs (Nemotron Nano VL) say tied by default: with a head, tie_weights would stop or tie an untied one.
+    if table is not inner.get_input_embeddings() or (
+        getattr(model.config, "tie_word_embeddings", False) and table.weight is not inner.get_output_embeddings().weight
+    ):
+        return False
+    type(model).get_output_embeddings = _head_of_language_model
+    type(model).set_output_embeddings = _set_head_of_language_model
+    return True
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -807,6 +837,7 @@ def patch_model_and_tokenizer(
     assert(type(downcast_rope) is bool)
     import gc
     _attach_tower_input_hooks(model)
+    _expose_nested_lm_head(model)
 
     m = model
     while hasattr(m, "model"):

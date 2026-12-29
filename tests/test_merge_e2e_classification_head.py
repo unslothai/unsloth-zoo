@@ -97,6 +97,83 @@ def test_label_maps_and_architecture_follow_the_head(tmp_path):
     assert data["problem_type"] == "single_label_classification"
 
 
+@pytest.mark.parametrize("base_pad", [None, 7], ids=["base-has-none", "base-has-another"])
+@pytest.mark.parametrize("base_class", ["AutoModelForCausalLM", "AutoModelForSequenceClassification"])
+def test_a_padded_batch_scores_the_same_after_the_merge(tmp_path, base_class, base_pad):
+    """The head reads the last token that is not config.pad_token_id."""
+    import transformers
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    if not H.family_available("llama"):
+        pytest.skip("llama unavailable")
+    base, out = str(tmp_path / "base"), str(tmp_path / "out")
+    config = H.make_spec("llama").config
+    config.pad_token_id = base_pad
+    torch.manual_seed(H.SEED)
+    getattr(transformers, base_class).from_config(config).save_pretrained(base)
+    model = transformers.AutoModelForSequenceClassification.from_pretrained(base)
+    model.config._name_or_path = base
+    model.config.pad_token_id = 9
+    peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj"], task_type="SEQ_CLS")).eval()
+    H.seed_lora(peft_model)
+    ids = torch.tensor([[5, 3, 11, 12], [5, 3, 9, 9]])
+    mask = (ids != 9).long()
+    with torch.no_grad():
+        want = peft_model(ids, attention_mask=mask).logits
+
+    H.run_merge(peft_model, base, out, save_dtype=torch.float32)
+
+    reloaded = transformers.AutoModelForSequenceClassification.from_pretrained(out, local_files_only=True).eval()
+    with torch.no_grad():
+        assert torch.allclose(reloaded(ids, attention_mask=mask).logits, want, atol=1e-5)
+
+
+class _LiveModel(torch.nn.Module):
+    def __init__(self, config, head):
+        super().__init__()
+        self.config = config
+        module = torch.nn.Linear(2, 2)
+        module.modules_to_save = torch.nn.ModuleDict()
+        setattr(self, head, module)
+
+
+def _config_after_the_merge(tmp_path, config, head="score"):
+    from unsloth_zoo.saving_utils import _carry_over_trained_head_config
+
+    base = {"model_type": "x", "pad_token_id": 1, "text_config": {"model_type": "x_text", "pad_token_id": 2}}
+    (tmp_path / "config.json").write_text(json.dumps(base), encoding="utf-8")
+    _carry_over_trained_head_config(str(tmp_path), _LiveModel(config, head))
+    data = _exported_config(str(tmp_path))
+    return data["pad_token_id"], data["text_config"]["pad_token_id"]
+
+
+@pytest.mark.parametrize("root, text, want", [
+    (9, None, (9, 9)), (None, 9, (9, 9)), (8, 9, (8, 9)), (None, None, (1, 2)),
+])
+def test_the_padding_id_reaches_a_nested_text_config(tmp_path, root, text, want):
+    """Qwen3.5 and Gemma 3 read it from text_config."""
+    from types import SimpleNamespace
+
+    nested = SimpleNamespace(pad_token_id=text)
+    config = SimpleNamespace(pad_token_id=root, text_config=nested, get_text_config=lambda: nested)
+    assert _config_after_the_merge(tmp_path, config) == want
+
+
+def test_a_text_only_load_writes_the_padding_id_to_both_places(tmp_path):
+    from types import SimpleNamespace
+
+    flat = SimpleNamespace(pad_token_id=9)
+    flat.get_text_config = lambda: flat
+    assert _config_after_the_merge(tmp_path, flat) == (9, 9)
+
+
+def test_a_trained_projection_that_is_no_classifier_keeps_the_padding_id(tmp_path):
+    from types import SimpleNamespace
+
+    assert _config_after_the_merge(tmp_path, SimpleNamespace(pad_token_id=9), "embedding_proj_layer") == (1, 2)
+
+
 def test_the_head_bias_travels_with_its_weight():
     """Unit level because Llama builds score with bias=False."""
     import collections

@@ -652,9 +652,9 @@ def test_compile_never_recompiles_across_threshold(monkeypatch, request):
         pytest.skip("torch._grouped_mm unsupported here")
     from torch._dynamo.testing import CompileCounterWithBackend
     _force_on(monkeypatch, max_rows = 16)     # E = 4: Triton up to 64 rows
-    # No FX graph cache: an older checkout's identical graph would reload its M guards.
+    # No caches: an older checkout's identical graph would reload its M guards.
     import torch._inductor.config as inductor_config
-    no_cache = inductor_config.patch(fx_graph_cache = False)   # the config's own patch: setattr / delattr breaks it
+    no_cache = inductor_config.patch(force_disable_caches = True)   # the config's own patch: setattr / delattr breaks it
     no_cache.__enter__()
     request.addfinalizer(lambda: no_cache.__exit__(None, None, None))
     # Run eager first so one-time grouped_mm probes never flip a global under the trace.

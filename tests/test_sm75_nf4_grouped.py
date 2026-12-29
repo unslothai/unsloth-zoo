@@ -32,7 +32,8 @@ def test_turing_nf4_dispatch(monkeypatch):
         x = torch.zeros(1, 2048, dtype = torch.float16).expand(m, -1)
         return nf.maybe_nf4_grouped_mm(x, torch.zeros(256, dtype = torch.int32), None, None, add)
     assert call(256 * sm.NF4_ROWS_PER_EXPERT) is not None
-    assert call(256 * sm.NF4_ROWS_PER_EXPERT + 1) is None and call(256) is None and call(768, lambda: 0) is None
+    assert call(256 * sm.NF4_ROWS_PER_EXPERT + 1) is None and call(256) is None
+    assert (call(768, lambda: torch.tensor(2.0)) == 2).all()   # an expert LoRA is added to the product
     spec["nested"] = False
     assert call(768) is None
 
@@ -137,7 +138,8 @@ def chain(monkeypatch):
 def test_every_layer_of_a_chain_takes_the_packed_products(chain):
     assert chain(5) == (4 * 5, 0)
     assert chain(5, checkpoint = True) == (4 * 5, 0)
-    assert chain(5, lora = True) == (2 * 5, 0)   # an expert LoRA is added before rounding, so gate_up skips the packed path
+    assert chain(5, lora = True) == (4 * 5, 0)
+    assert chain(5, lora = True, checkpoint = True) == (4 * 5, 0)
 
 
 def test_a_failed_launch_is_not_tried_again(chain, caplog):

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import functools
 import importlib.util
 import os
 import sys
@@ -179,6 +180,8 @@ def test_scan_gradients_match_the_plain_loop(monkeypatch, model_type, dynamic):
             monkeypatch.setattr(scan_module, "associative_scan",
                                 lambda *a, **k: scan(*a, **{**k, "combine_mode": "pointwise"}))
         monkeypatch.setattr(compiler, "_POINTWISE_SCAN_DEVICES", ("cpu",))
+        # Inductor has no pointwise scan on a CPU from torch 2.14.
+        monkeypatch.setattr(torch, "compile", functools.partial(torch.compile, backend = "aot_eager"))
     plain = getattr(modeling.mamba_selective_scan, "_unsloth_undisabled", modeling.mamba_selective_scan)
     module = types.ModuleType(modeling.__name__)
     module.scan = plain
@@ -194,6 +197,76 @@ def test_scan_gradients_match_the_plain_loop(monkeypatch, model_type, dynamic):
         torch.testing.assert_close(got, want, rtol = 1e-3, atol = 1e-3)
         for a, b in zip(*(torch.autograd.grad(y.square().sum(), inputs) for y in (got, want))):
             torch.testing.assert_close(a, b, rtol = 1e-3, atol = 1e-2)
+
+
+class _CountOps(torch.utils._python_dispatch.TorchDispatchMode):
+    count = 0
+
+    def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+        self.count += 1
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize("model_type", ["jamba", "mamba", "falcon_mamba", "zamba"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("length", [2, 3, 64, 257])
+@pytest.mark.parametrize("version", ["2.11.0", "2.15.0", "2.16.0"])
+@pytest.mark.parametrize("channels", [8, 3], ids = ["whole", "chunks"])
+def test_scan_does_not_loop_over_the_tokens(monkeypatch, model_type, dtype, length, version, channels):
+    modeling = pytest.importorskip(f"transformers.models.{model_type}.modeling_{model_type}")
+    if not hasattr(modeling, "mamba_selective_scan"):
+        pytest.skip(reason = "no hub scan in this transformers")
+    monkeypatch.setattr(compiler, "_SCAN_CHUNK_ELEMENTS", channels * 2 * length * 4)
+    monkeypatch.setitem(sys.modules, "mamba_ssm", None)
+    plain = getattr(modeling.mamba_selective_scan, "_unsloth_undisabled", modeling.mamba_selective_scan)
+    module = types.ModuleType(modeling.__name__)
+    module.scan = plain
+    with monkeypatch.context() as m:
+        m.setattr(torch, "__version__", version)
+        compiler.disable_hub_mamba_ssm_kernels(module)
+    g = torch.Generator().manual_seed(length)
+    draw = lambda *shape: torch.randn(*shape, generator = g).to(dtype).requires_grad_(True)
+    inputs = (draw(2, 8, length), draw(2, 8, length), draw(8, 4), draw(2, 4, length), draw(2, 4, length), draw(8),
+              draw(2, 8, length), draw(8))
+    flags = dict(delta_softplus = True, return_last_state = True)
+    run = lambda scan, **k: scan(inputs[0], inputs[1], -inputs[2].float().exp(), *inputs[3:], **flags, **k)
+    want = run(plain)
+    with _CountOps() as ops:
+        got = run(module.scan, use_associative_scan = True)
+        grads = torch.autograd.grad(sum(y.float().square().sum() for y in got), inputs)
+    assert ops.count < 4000
+    tolerance = dict(rtol = 1e-4, atol = 1e-4) if dtype == torch.float32 else dict(rtol = 0.05, atol = 0.05)
+    assert [y.dtype for y in got] == [y.dtype for y in want]
+    torch.testing.assert_close(got, want, **tolerance)
+    if dtype == torch.float32:
+        torch.testing.assert_close(grads, torch.autograd.grad(sum(y.float().square().sum() for y in want), inputs), rtol = 1e-3, atol = 1e-3)
+
+
+@pytest.mark.skipif(not compiler._pointwise_scan_cannot_train(), reason = "this torch traces every length into one graph")
+def test_scan_lengths_share_a_graph():
+    graphs = []
+
+    def count(graph, _inputs):
+        graphs.append(graph)
+        return graph
+
+    scan = torch.compile(compiler._selective_scan, dynamic = True, backend = count)
+
+    def run(function, length):
+        g = torch.Generator().manual_seed(length)
+        x = torch.randn(2, 4, length, generator = g).requires_grad_()
+        dt, A = torch.rand(2, 4, length, generator = g), -torch.rand(4, 3, generator = g)
+        B, C = torch.randn(2, 2, 3, length, generator = g)
+        output, last = function(x, dt, A, B, C, torch.ones(4), return_last_state = True)
+        output.square().sum().backward()
+        return output.detach(), last.detach(), x.grad
+
+    seen = {}
+    for length in (300, 383, 257, 310, 700, 513, 640):
+        for got, want in zip(run(scan, length), run(compiler._selective_scan, length)):
+            torch.testing.assert_close(got, want, rtol = 1e-4, atol = 1e-4)
+        seen[length] = len(graphs)
+    assert seen[310] == seen[300] and seen[640] == seen[700], seen
 
 
 def test_kernels_layer_only_disabled_when_kernelized(monkeypatch):

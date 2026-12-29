@@ -14,6 +14,7 @@ import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten
 
+from .memory_budget import windows_spare_bytes
 from .rocm_build import is_rocm_torch
 
 __all__ = [
@@ -227,6 +228,7 @@ def _device_capacity(device):
         return None
     try:
         free, total = torch.cuda.mem_get_info(device)
+        free = windows_spare_bytes(free, device)
         capacity = free + torch.cuda.memory_reserved(device)
     except Exception:
         return None
