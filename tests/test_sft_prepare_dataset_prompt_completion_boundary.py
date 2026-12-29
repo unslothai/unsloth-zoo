@@ -194,7 +194,7 @@ def test_boundary_masks_every_prompt_id_when_earlier_turns_are_rerendered():
 
 
 def test_boundary_warns_once_per_cause(monkeypatch, capsys):
-    monkeypatch.setattr(dataset_utils, "_PROMPT_COMPLETION_BOUNDARY_WARNED", set())
+    monkeypatch.setattr(f"{_prompt_completion_boundary.__module__}._PROMPT_COMPLETION_BOUNDARY_WARNED", set())
     for _ in range(2):
         _prompt_completion_boundary([1, 2, 8, 9, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8])
         _prompt_completion_boundary([1, 2, 7], [1, 2, 9, 5])
