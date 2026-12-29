@@ -8755,7 +8755,7 @@ pass
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
 _LORA_B_KEY_RE = re.compile(r"\.lora_(?:embedding_)?B(?:\.|$)")
-_LORA_B_FACTORS = "unsloth_lora_B_factors"
+_LORA_B_FACTORS = "unsloth_lora_B_factors" # read by our WorkerLoRAManager
 _SAVE_LORA_KEY_RE = re.compile(
     r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
 )
@@ -9257,6 +9257,7 @@ pass
 
 
 def _vllm_lora_scales_per_module():
+    """vLLM < 0.32 ignores rank_pattern / alpha_pattern and scales every module by lora_alpha / r."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         from vllm.lora.peft_helper import PEFTHelper
@@ -11211,6 +11212,7 @@ pass
 def _vllm_lora_payload(model, state_dict, peft_config, source):
     # All Unsloth Zoo code licensed under LGPLv3
     factors = _lora_pattern_rescales(peft_config, state_dict)
+    # By identity: the expert rename and padding below change key names, not tensors.
     factors = {
         id(v): factors[m] for k, v in state_dict.items()
         if _LORA_B_KEY_RE.search(k) and (m := _LORA_KEY_RE.split(k)[0]) in factors
