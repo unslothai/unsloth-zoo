@@ -216,14 +216,15 @@ def test_teacher_load_does_not_inherit_student_trust(fake_loaders, tmp_path, mon
     fake_mlx_lm = types.ModuleType("mlx_lm")
     fake_mlx_lm.load = lambda path, model_config: lm_utils.load(path)
     monkeypatch.setitem(sys.modules, "mlx_lm", fake_mlx_lm)
-    monkeypatch.setattr(loader, "_mlx_download", lambda path: path)
+    revisions = []
+    monkeypatch.setattr(loader, "_mlx_download", lambda path, revision=None: revisions.append(revision) or path)
     token = _MLX_MODEL_FILE_TRUST.set(True)
     try:
         with pytest.raises(ValueError, match="trust_remote_code=True"):
-            distill.load_teacher(str(model_path))
+            distill.load_teacher(str(model_path), revision="pinned")
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
-    assert not marker.exists()
+    assert not marker.exists() and revisions == ["pinned"]
 
 
 @pytest.mark.parametrize("model_file", ["../outside.py", "/tmp/elsewhere.py", "sub/../../up.py", "custom_arch.txt"])
