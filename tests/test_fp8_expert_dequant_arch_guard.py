@@ -135,3 +135,57 @@ def test_block_dequant_accepts_scales_that_require_grad():
     out = F._dequantize_full_expert_weights_vectorized(w, torch.nn.Parameter(s), torch.bfloat16)
     ref = w.to(torch.bfloat16) * s.to(torch.bfloat16).repeat_interleave(128, 1).repeat_interleave(128, 2)
     torch.testing.assert_close(out.detach(), ref, rtol = 0, atol = 0)
+
+
+def test_frozen_tiled_fp8_does_not_expand_the_scales():
+    from unittest.mock import patch
+
+    w, s = _block_scaled(5, 256, 384, DEV)
+    w, s = w.transpose(1, 2), s.transpose(1, 2)
+    ref = w.float() * s.repeat_interleave(128, 1).repeat_interleave(128, 2)
+    with patch.object(F, "_VECTORIZED_DEQUANT_CHUNK_BYTES", 2 * 256 * 384 * 14), \
+         patch.object(torch.Tensor, "repeat_interleave", side_effect = AssertionError("expanded scales")):
+        for dtype in (torch.bfloat16, torch.float16):
+            out = F._dequantize_full_expert_weights_vectorized(w, s, dtype)
+            torch.testing.assert_close(out, ref.to(dtype), rtol = 0, atol = 0)
+
+
+def test_partial_tiles_and_trainable_scales_match_expansion():
+    w, s = _block_scaled(3, 256, 384, DEV)
+    for matrix in (w, w[:, :251, :291]):
+        matrix.block_size = (128, 128)
+        scale = s.detach().requires_grad_()
+        out = F._dequantize_full_expert_weights_vectorized(matrix, scale, torch.bfloat16)
+        tiled = scale.bfloat16().repeat_interleave(128, 1).repeat_interleave(128, 2)
+        ref = matrix.bfloat16() * tiled[:, :matrix.shape[1], :matrix.shape[2]]
+        torch.testing.assert_close(out, ref, rtol = 0, atol = 0)
+        grad = torch.randn_like(out)
+        got = torch.autograd.grad(out, scale, grad)[0]
+        expected = torch.autograd.grad(ref, scale, grad)[0]
+        torch.testing.assert_close(got, expected, rtol = 0, atol = 0)
+
+
+def test_per_expert_fallback_does_not_cast_the_full_bank():
+    from unittest.mock import patch
+
+    w = torch.randn(5, 16, 32, device = DEV).to(torch.float8_e4m3fn)
+    scales = torch.rand(5, device = DEV)
+    with patch.object(w, "to", side_effect = AssertionError("converted a discarded bank")):
+        assert F._dequantize_full_expert_weights(w, scales, torch.bfloat16) is None
+    for i in range(len(w)):
+        s = F._slice_fp8_quant_state(w, scales, i)
+        out = F._dequantize_expert_slice(w[i], s, torch.bfloat16)
+        torch.testing.assert_close(out, w[i].bfloat16() * scales[i].bfloat16(), rtol = 0, atol = 0)
+
+
+@pytest.mark.parametrize("shape", [(5, 1), (5, 16), (5, 32), (16,), (32,)])
+def test_supported_fp8_row_scales_still_apply_to_the_bank(shape):
+    w = torch.randn(5, 16, 32, device = DEV).to(torch.float8_e4m3fn)
+    s = torch.rand(shape, device = DEV, requires_grad = True)
+    out = F._dequantize_full_expert_weights(w, s, torch.bfloat16)
+    view = (5 if len(shape) == 2 else 1, 16 if shape[-1] == 16 else 1, 32 if shape[-1] == 32 else 1)
+    ref = w.bfloat16() * s.bfloat16().view(view)
+    torch.testing.assert_close(out, ref, rtol = 0, atol = 0)
+    grad = torch.randn_like(out)
+    expected = torch.autograd.grad(ref, s, grad)[0]
+    torch.testing.assert_close(torch.autograd.grad(out, s, grad)[0], expected, rtol = 0, atol = 0)

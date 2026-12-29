@@ -291,6 +291,15 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
         # Slicing a trainable FP8 bank per chunk yields FP8 slice grads, which autograd cannot add.
         cast_weight = torch.is_grad_enabled() and step < E and weight.requires_grad
         out = weight.to(target_dtype) if cast_weight else torch.empty((E, M, N), dtype=target_dtype, device=weight.device)
+        if not tracked and M == p * bm and N == q * bn:
+            # Broadcast over complete tiles without expanding the scale grid.
+            # Keep the original gradient reduction order for trainable inputs.
+            for e0 in range(0, E, step):
+                e1 = min(E, e0 + step)
+                chunk = out[e0:e1].copy_(weight[e0:e1])
+                scales = s[e0:e1].to(block_scale_dtype)
+                chunk.view(e1 - e0, p, bm, q, bn).mul_(scales[:, :, None, :, None])
+            return out
         for e0 in range(0, E, step):
             e1 = min(E, e0 + step)
             s_expanded = (
@@ -305,23 +314,23 @@ def _dequantize_full_expert_weights_vectorized(weight: torch.Tensor, quant_state
                 out[e0:e1].copy_(weight[e0:e1]).mul_(s_expanded)
         return out
 
-    w = weight.to(target_dtype)
-
+    # Only materialize a bank for a layout this path handles. A scale per
+    # expert (E,) can fall through to the per-expert loop.
     # 2D per-row scales: (E, M) or (E, 1)
     if s.ndim == 2 and s.shape[0] == E:
         if s.shape[1] == 1:
-            return w.mul_(s.to(scale_dtype).unsqueeze(-1))
+            return weight.to(target_dtype).mul_(s.to(scale_dtype).unsqueeze(-1))
         if s.shape[1] == M:
-            return w.mul_(s.to(scale_dtype).unsqueeze(-1))
+            return weight.to(target_dtype).mul_(s.to(scale_dtype).unsqueeze(-1))
         if s.shape[1] == N:
-            return w.mul_(s.to(scale_dtype).unsqueeze(1))
+            return weight.to(target_dtype).mul_(s.to(scale_dtype).unsqueeze(1))
 
     # 1D scale shared across experts: (M,) or (N,)
     if s.ndim == 1:
         if s.shape[0] == M:
-            return w.mul_(s.to(scale_dtype).view(1, -1, 1))
+            return weight.to(target_dtype).mul_(s.to(scale_dtype).view(1, -1, 1))
         if s.shape[0] == N:
-            return w.mul_(s.to(scale_dtype).view(1, 1, -1))
+            return weight.to(target_dtype).mul_(s.to(scale_dtype).view(1, 1, -1))
 
     return None
 
@@ -478,8 +487,12 @@ def _dequantize_full_expert_weights_fp4(weight: torch.Tensor, scale, target_dtyp
         stop = min(start + _FP4_EXPERT_CHUNK, E)
         codes = weight[start:stop].contiguous().view(torch.uint8).to(torch.int32)
         values = F.embedding(codes.view(-1), table).view(stop - start, M, K)
-        values.mul_(scale_f[start:stop].repeat_interleave(group, dim = -1))
+        if scale_f.requires_grad:
+            values.mul_(scale_f[start:stop].repeat_interleave(group, dim = -1))
+        else:
+            values.view(stop - start, M, scale.shape[2], group).mul_(scale_f[start:stop].unsqueeze(-1))
         out[start:stop] = values
+        del values, codes
     return out
 
 
@@ -1198,6 +1211,8 @@ def forward_moe_backend_fp8(self, hidden_states, top_k_index, top_k_weights):
         self,
         "Unsloth: MoE FP8 is using per-expert fp8_linear loop.",
     )
+    # A mixed layout can leave one unused decoded bank alive through the loop.
+    del gate_up_weight, down_weight
     return _forward_native_fp8_expert_loop(self, hidden_states, top_k_index, top_k_weights)
 
 

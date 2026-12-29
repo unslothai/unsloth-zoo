@@ -212,3 +212,26 @@ def test_each_device_compiles_its_own_copy_of_the_fp4_kernel():
     finally:
         fp8._FP4_COMPILED.pop(torch.device("cuda", 90), None)
         fp8._FP4_COMPILED.pop(torch.device("cuda", 91), None)
+
+
+def test_eager_fp4_broadcasts_scales_across_groups():
+    from unittest.mock import patch
+    from unsloth_zoo.temporary_patches import moe_utils_fp8 as fp4
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    packed, _ = _fixture(E = 5, M = 16, K = 128)
+    packed = packed.to(device)[:, ::2]
+    scale = torch.rand(5, 16, 4, device = device)[:, ::2].requires_grad_()
+    values = torch.tensor(fp4._FP4_E2M1_VALUES, device = device)
+    ref = fp4._fp4_dequant_whole_stack(packed.view(torch.uint8), scale, values, torch.bfloat16)
+    with patch.object(fp4, "_dequantize_fp4_compiled", return_value = None), \
+         patch.object(fp4, "_FP4_EXPERT_CHUNK", 2):
+        with patch.object(torch.Tensor, "repeat_interleave", side_effect = AssertionError("expanded scales")):
+            frozen = fp4._dequantize_full_expert_weights_fp4(packed, scale.detach(), torch.bfloat16)
+        out = fp4._dequantize_full_expert_weights_fp4(packed, scale, torch.bfloat16)
+    torch.testing.assert_close(frozen, ref, rtol = 0, atol = 0)
+    torch.testing.assert_close(out, ref, rtol = 0, atol = 0)
+    grad = torch.randn_like(ref)
+    got = torch.autograd.grad(out, scale, grad)[0]
+    expected = torch.autograd.grad(ref, scale, grad)[0]
+    torch.testing.assert_close(got, expected)
