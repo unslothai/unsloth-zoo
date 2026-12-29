@@ -187,6 +187,23 @@ def resolve_text_parts(model):
     }
 
 
+def _init_draft_weight_on_cuda(layer, source, device, dtype, *, selected = False):
+    """Initialize a new CPU module directly from rows on the destination GPU when the fp32 staging cast is exact."""
+    initial = layer.weight
+    supported = (torch.float32, torch.float16, torch.bfloat16)
+    dtype = dtype or initial.dtype
+    if not (type(source) in (torch.Tensor, torch.nn.Parameter) and source.is_cuda and source.layout == torch.strided
+            and type(layer) in (torch.nn.Linear, torch.nn.Embedding) and source.device == torch.device(device)
+            and initial.device.type == "cpu" and initial.dtype == torch.float32 and source.shape == initial.shape
+            and source.dtype in supported and dtype in supported):
+        return False
+    # A boolean vocabulary selection already owns its storage. Otherwise take
+    # a private copy even when the target uses the requested dtype.
+    data = source.detach().to(dtype = dtype, copy = not selected, memory_format = torch.contiguous_format)
+    layer.weight = torch.nn.Parameter(data, requires_grad = initial.requires_grad)
+    return True
+
+
 def _first_tensor(output):
     if isinstance(output, torch.Tensor):
         return output

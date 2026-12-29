@@ -21,7 +21,7 @@ from torch import nn
 from transformers import Trainer, TrainingArguments
 
 from . import losses
-from .capture import effective_lm_head_weight, resolve_text_parts, run_frozen_target
+from .capture import _init_draft_weight_on_cuda, effective_lm_head_weight, resolve_text_parts, run_frozen_target
 from .trainer import token_average_scale
 
 _CONFIG_EXTRAS = (
@@ -243,9 +243,14 @@ class Qwen3DSparkDrafter(nn.Module):
         drafter = cls(cls._config_from_dict(d))
         drafter.apply(drafter._init_weights)
         with torch.no_grad():
-            drafter.embed_tokens.weight.copy_(parts["embed_tokens"].weight.detach().float())
-            drafter.lm_head.weight.copy_(effective_lm_head_weight(parts["lm_head"]).detach().float())
-        return drafter.to(device = device or parts["embed_tokens"].weight.device, dtype = dtype)
+            embed = parts["embed_tokens"].weight
+            device = device or embed.device
+            lm_weight = effective_lm_head_weight(parts["lm_head"])
+            if not _init_draft_weight_on_cuda(drafter.embed_tokens, embed, device, dtype):
+                drafter.embed_tokens.weight.copy_(embed.detach().float())
+            if not _init_draft_weight_on_cuda(drafter.lm_head, lm_weight, device, dtype):
+                drafter.lm_head.weight.copy_(lm_weight.detach().float())
+        return drafter.to(device = device, dtype = dtype)
 
     def _init_weights(self, module):
         std = float(getattr(self.config, "initializer_range", 0.02))
