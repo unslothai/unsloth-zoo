@@ -46,7 +46,7 @@ def is_out_of_memory(error):
 def out_of_memory_errors():
     """`except out_of_memory_errors():` catches both. Python evaluates it only once something was raised."""
     if torch.compiler.is_dynamo_compiling():
-        return (_OUT_OF_MEMORY,)  # nothing runs while tracing, and torch 2.6 cannot trace sys.exc_info
+        return (_OUT_OF_MEMORY,)  # torch 2.6 cannot trace sys.exc_info, so skip the inspection while tracing
     error = sys.exc_info()[1]
     if is_out_of_memory(error):
         return (_OUT_OF_MEMORY, type(error))
