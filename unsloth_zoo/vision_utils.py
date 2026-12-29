@@ -2604,6 +2604,13 @@ class UnslothVisionDataCollator:
         return messages
 
     def _call_processor(self, proc_kwargs, has_images):
+        # Newer transformers no longer refuse Mllama's mixed rows, but return too few aspect ratios for them.
+        if (
+            has_images and "text" in proc_kwargs and "videos" not in proc_kwargs and "audio" not in proc_kwargs
+            and any(len(row) == 0 for row in proc_kwargs["images"])
+            and any(cls.__name__ == "MllamaProcessor" for cls in type(self.processor).__mro__)
+        ):
+            return self._call_processor_mixed_rows(proc_kwargs)
         try:
             return self.processor(**proc_kwargs)
         except ValueError as e:
