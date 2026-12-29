@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""A 16-bit save on MLX has the base model's tensor names and shapes: transformers gives any other tensor random values."""
 
 import json
 
@@ -23,7 +22,6 @@ BASE = {
 
 
 def _sanitize(w):
-    """What mlx-lm's and mlx-vlm's loaders do: rename, permute, stack, split, reshape, copy, and add 1 in place."""
     kv = w["model.kv.weight"].reshape(2, 8, 4)
     norm = w["model.norm.weight"]
     norm += 1
@@ -66,11 +64,11 @@ def _double_in_place(value):
 
 
 @pytest.mark.parametrize("change", [
-    lambda w: w.update({"proj.weight": w["proj.weight"] * 2}),                       # scaled
-    lambda w: _double_in_place(w["embed.weight"]),                                   # the same array, scaled
-    lambda w: w.update({"proj.weight": w["proj.weight"][::-1]}),                     # reordered
-    lambda w: w.update({"proj.weight": mx.zeros((4, 4))}),                           # from no tensor of the base
-    lambda w: w.update({"experts.weight": w["experts.weight"][mx.array([0, 0, 1])]}),  # one expert twice
+    lambda w: w.update({"proj.weight": w["proj.weight"] * 2}),
+    lambda w: _double_in_place(w["embed.weight"]),
+    lambda w: w.update({"proj.weight": w["proj.weight"][::-1]}),
+    lambda w: w.update({"proj.weight": mx.zeros((4, 4))}),
+    lambda w: w.update({"experts.weight": w["experts.weight"][mx.array([0, 0, 1])]}),
 ], ids = ["scaled", "scaled_in_place", "reordered", "invented", "repeated"])
 def test_what_cannot_be_undone_is_refused(tmp_path, change):
     def sanitize(weights):
@@ -143,7 +141,6 @@ def test_merged_experts_get_their_own_names_back(tmp_path):
     assert not mx.allclose(merged["model.layers.1.mlp.experts.3.up_proj.weight"], base["model.layers.1.mlp.experts.3.up_proj.weight"])
     reloaded, _ = loader.from_pretrained(str(tmp_path / "merged"), max_seq_length = 64, load_in_4bit = False)
     assert mx.abs(reloaded(tokens) - live).max().item() < 0.05
-    # Full fine-tuning saves through the trainer.
     from types import SimpleNamespace
     from unsloth_zoo.mlx.trainer import MLXTrainer
     whole, _ = loader.from_pretrained(str(tmp_path / "base"), max_seq_length = 64, load_in_4bit = False, full_finetuning = True)
@@ -172,7 +169,7 @@ def test_a_vision_model_gets_its_names_and_picture_kernel_back(tmp_path):
         base[name.replace("language_model.model.", "model.language_model.").replace("vision_tower.", "model.visual.")] = value
     assert base["model.visual.patch_embed.proj.weight"].shape == (32, 3, 2, 4, 4)
     model._src_path, model._config = str(_save(tmp_path / "base", base, **config)), config
-    layout = utils._base_layout(model, {"language_model.model.embed_tokens.weight": None}, ())  # one written in pieces
+    layout = utils._base_layout(model, {"language_model.model.embed_tokens.weight": None}, ())
     assert all(value is loaded[name] for name, value in tree_flatten(model.parameters()))
     _same(to_base(loaded, *layout), base)
 
@@ -184,7 +181,7 @@ def test_a_model_with_its_base_names_is_saved_as_before(tmp_path, capsys):
     model = qwen2.Model(qwen2.ModelArgs.from_dict(config))
     model._src_path, model._config = str(_save(tmp_path / "base", dict(tree_flatten(model.parameters())), **config)), config
     assert utils._base_layout(model, {}, ()) is None and not capsys.readouterr().out
-    model.sanitize = lambda weights: {}["lm_head"]  # Gemma 3's fails on a loaded model
+    model.sanitize = lambda weights: {}["lm_head"]
     assert utils._base_layout(model, {}, ()) is None and not capsys.readouterr().out
     model._src_path = str(tmp_path / "gone")
     assert utils._base_layout(model, {}, ()) is None and "keeps MLX's tensor names" in capsys.readouterr().out

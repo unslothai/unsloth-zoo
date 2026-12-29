@@ -19460,7 +19460,6 @@ def _copied_tensors(path, names):
 
 
 def _base_layout(model, blocks, trained):
-    """(where each tensor of the base model is in the merged one, the base's shapes), or None to save as MLX names them."""
     from .hub_names import base_layout, source_shapes
 
     parameters, shapes, layout, why = dict(mlx.utils.tree_flatten(model.parameters())), {}, None, ""
@@ -19582,8 +19581,7 @@ def _remove_earlier_weights(directory, keep):
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
                       quantize_unquantized=False, base_names=False):
-    """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False.
-    base_names: a 16-bit save gets the base model's tensor names, which transformers and vLLM read."""
+    """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
     from . import repack
 
     refuse_released_vision(model, "saving")

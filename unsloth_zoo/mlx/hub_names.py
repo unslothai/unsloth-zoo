@@ -1,6 +1,18 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Give a merged model the tensor names and shapes of its base model again, so transformers and vLLM can read it."""
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import json
 from pathlib import Path
@@ -22,7 +34,6 @@ def source_shapes(folder):
 
 
 def _lines(value):
-    """The tags along each axis, read at the start and at the end of the others, and the constant added to them."""
     found, constants = [], set()
     for axis in range(max(value.ndim, 1)):
         for end in (0, -1):
@@ -39,7 +50,6 @@ def _lines(value):
 
 
 def _step(lines, axis):
-    """How far the tags move per index of one axis: 0 for not at all, None if it is not one constant step."""
     steps = set()
     for tags in lines[2 * axis:2 * axis + 2]:
         steps.update([b - a for a, b in zip(tags, tags[1:])] or [0])
@@ -47,11 +57,10 @@ def _step(lines, axis):
 
 
 def _trace(value_shape, lines, later, along, sources, shapes):
-    """Where a loaded tensor came from: [(source, expert or None, axis order, axis to join on, start, end, whole, constant)]."""
     if lines is None or lines[0][0] != lines[0][1] or not all(0 <= i < len(sources) for i in lines[0][0]):
         return None
     if later is None or later[1] != lines[1] or later[0][0] != [i + len(sources) for i in lines[0][0]]:
-        return None  # scaled: the second numbering did not move by as much as it was moved
+        return None  # scaled: the second pass does not shift the tags by len(sources)
     ids, added = lines[0][0], lines[1]
     stacked = len(set(ids)) > 1
     if stacked and len(set(ids)) != len(ids) or len({shapes[sources[i]] for i in ids}) != 1:
@@ -67,7 +76,7 @@ def _trace(value_shape, lines, later, along, sources, shapes):
         if None in steps.values() or not used:
             return None
         whole = size
-        for at in used:  # from the slowest axis to the fastest
+        for at in used:
             length, step = value_shape[at], steps[at]
             if at != used[-1]:
                 if step * length != whole:
@@ -90,8 +99,6 @@ def _trace(value_shape, lines, later, along, sources, shapes):
 
 
 def base_layout(shapes, sanitize, parameters, trained=()):
-    """{base name: [(parameter, expert or None, axis order or None, axis to join on or None, start, end, whole, constant)]},
-    or None if a parameter cannot be traced. The loader's own `sanitize` runs on tags in place of the weights in `shapes`."""
     sources = list(shapes)
 
     def tagged(tags):
@@ -119,7 +126,6 @@ def base_layout(shapes, sanitize, parameters, trained=()):
         if name in same:
             pieces = [(same[name], None, None, None, 0, 1, 1, 0.0)]
         else:
-            # pop: one stack of experts at a time is in memory.
             shape, lines, later = loaded[name].shape, _lines(loaded.pop(name)), _lines(again.pop(name))
             pieces = _trace(shape, lines, later, lambda axis: along[axis].pop(name), sources, shapes)
         if pieces is None:
@@ -143,7 +149,6 @@ def base_layout(shapes, sanitize, parameters, trained=()):
 
 
 def to_base(weights, layout, shapes):
-    """Empties `weights`, so an expert stack is freed once its last expert is written."""
     restored = {}
     for source, pieces in layout.items():
         parts = []
