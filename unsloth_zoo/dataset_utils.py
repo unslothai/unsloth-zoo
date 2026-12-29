@@ -3907,6 +3907,7 @@ pass
 
 
 def _row_parts(rows, most = 8_000_000):
+    # Characters per tokenizer call: its output takes about 100 bytes a token until it is read.
     def size(x):
         if isinstance(x, str): return len(x)
         return sum(map(size, x.values() if isinstance(x, dict) else x)) if isinstance(x, (dict, list)) else 0
