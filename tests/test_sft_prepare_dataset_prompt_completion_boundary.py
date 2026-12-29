@@ -9,7 +9,6 @@ from tokenizers import Regex, Tokenizer, decoders, models, pre_tokenizers, train
 from transformers import PreTrainedTokenizerFast  # noqa: E402
 
 import unsloth_zoo.dataset_utils as dataset_utils  # noqa: E402
-import unsloth_zoo.prompt_completion_boundary as prompt_completion_boundary  # noqa: E402
 from unsloth_zoo.dataset_utils import _prompt_completion_boundary, sft_prepare_dataset  # noqa: E402
 
 
@@ -195,7 +194,7 @@ def test_boundary_masks_every_prompt_id_when_earlier_turns_are_rerendered():
 
 
 def test_boundary_warns_once_per_cause(monkeypatch, capsys):
-    monkeypatch.setattr(prompt_completion_boundary, "_PROMPT_COMPLETION_BOUNDARY_WARNED", set())
+    monkeypatch.setattr(f"{_prompt_completion_boundary.__module__}._PROMPT_COMPLETION_BOUNDARY_WARNED", set())
     for _ in range(2):
         _prompt_completion_boundary([1, 2, 8, 9, 3, 4, 5, 6], [1, 2, 3, 4, 5, 6, 7, 8])
         _prompt_completion_boundary([1, 2, 7], [1, 2, 9, 5])

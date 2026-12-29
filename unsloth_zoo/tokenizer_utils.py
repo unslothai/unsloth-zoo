@@ -609,6 +609,11 @@ def _loaded_offloaded_weights(modules):
 def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES = [], eps = 1e-16):
     """Resets untrained embedding and lm_head rows to the mean of the trained ones, to avoid NaNs."""
     # All Unsloth Zoo code licensed under LGPLv3
+    # Nothing is repaired for a stream, so do not read both tables. Several ranks still gather in step below.
+    if isinstance(train_dataset, datasets.IterableDataset) and not (
+        torch.distributed.is_available() and torch.distributed.is_initialized()
+    ):
+        return
     # hasattr is not enough: composite models (Qwen3-Omni) raise NotImplementedError from the accessor.
     embeddings, lm_head = _get_embedding_modules(model)
     from unsloth_zoo.fused_losses.packed_head import lm_head_weight_meta, packed_lm_head

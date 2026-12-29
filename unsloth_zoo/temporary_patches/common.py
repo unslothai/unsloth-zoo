@@ -212,8 +212,73 @@ def patch_backward_strides_stay_symbolic():
 pass
 
 
+def _adds_onto_a_product(node):
+    """The first argument is a matrix product of the output's shape and dtype, and not an operand as well."""
+    import torch._inductor.config as inductor_config
+    # Autotuning and native matmul have their own Triton kernels for addmm.
+    if inductor_config.max_autotune or inductor_config.max_autotune_gemm or inductor_config.triton.native_matmul:
+        return False
+    aten, first = torch.ops.aten, node.args[0]
+    if getattr(first, "target", None) not in (aten.addmm.default, aten.addmm_.default, aten.mm.default):
+        return False
+    from torch._inductor.fx_utils import get_node_storage
+    storage = get_node_storage(first)
+    # Inductor looks only for reads after this node, not in it.
+    if storage is None or any(get_node_storage(operand) in (None, storage) for operand in node.args[1:3]):
+        return False
+    new, old = node.meta.get("val"), first.meta.get("val")
+    if new is None or old is None or new.dtype != old.dtype or new.dim() != old.dim():
+        return False
+    from torch.fx.experimental.symbolic_shapes import statically_known_true
+    return all(statically_known_true(a == b) for a, b in zip(new.shape, old.shape))
+
+
+def _lower_addmm_in_place():
+    from torch._inductor import ir, lowering
+    from torch._inductor.kernel import mm  # noqa: F401 registers extern_kernels.addmm
+    from torch._inductor.virtualized import V
+    aten = torch.ops.aten
+
+    class AddmmInPlace(ir.ExternKernelOut):
+        """Inductor's own addmm(..., out = ) call with the first argument as `out`."""
+        def should_allocate(self): return False
+        def get_mutation_names(self): return [self.input_name(0)]
+        def codegen_reference(self, writer = None): return self.inputs[0].codegen_reference(writer)
+
+    @lowering.register_lowering(aten.addmm_.default, type_promotion_kind = None)
+    def addmm_(out, mat1, mat2, *, beta = 1, alpha = 1):
+        inputs = [ir.ExternKernel.realize_input(x) for x in (out, mat1, mat2)]
+        V.graph.mark_buffer_mutated(inputs[0].get_name())
+        AddmmInPlace(
+            ir.NoneLayout(device = out.get_device()), inputs, kwargs = {"alpha": alpha, "beta": beta},
+            python_kernel_name = "extern_kernels.addmm", cpp_kernel_name = "at::addmm_out",
+            ordered_kwargs_for_cpp_kernel = ("beta", "alpha"), op_overload = aten.addmm.out,
+        )
+        # Not a new buffer: memory planning would reuse `out` while the result still lives in it (torch 2.10 - 2.13).
+        return out
+    lowering.add_needs_realized_inputs(aten.addmm_.default)
+pass
+
+
+def patch_addmm_in_place():
+    """Compiled out + X @ W writes into `out` when nothing reads `out` later (Inductor checks that). With a second
+    buffer cuBLAS copies first, and picks a slower kernel on some GPUs (RTX 30)."""
+    if _torch_major_minor() < (2, 10): return False
+    from torch._inductor import lowering
+    from torch._inductor.fx_passes import reinplace
+    aten, table = torch.ops.aten, reinplace.inplaceable_ops
+    if aten.addmm.default in table: return True
+    entry = reinplace.InplaceableOp(aten.addmm_.default, 0, _adds_onto_a_product)
+    if aten.addmm_.default not in lowering.lowerings: _lower_addmm_in_place()
+    tag_inductor_cache(ADDMM_IN_PLACE_CACHE_TAG)
+    table[aten.addmm.default] = entry
+    return True
+pass
+
+
 INDUCTOR_CORRECTNESS_CACHE_TAG = "unsloth/inductor-rand4x-off"
 INDUCTOR_STRIDES_CACHE_TAG = "unsloth/inductor-symbolic-strides"
+ADDMM_IN_PLACE_CACHE_TAG = "unsloth/addmm-out-is-self"
 def apply_inductor_correctness_workarounds():
     active = []
     if _mix_order_reduction_is_buggy():
@@ -249,6 +314,12 @@ def apply_inductor_correctness_workarounds():
         except Exception as error:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: Could not guard combo-kernel benchmarking under determinism: {error}")
+    try:
+        if patch_addmm_in_place():
+            active.append("addmm_in_place")
+    except Exception as error:
+        if UNSLOTH_ENABLE_LOGGING:
+            logger.warning(f"Unsloth: Compiled addmm keeps a second buffer: {error}")
     if active and UNSLOTH_ENABLE_LOGGING:
         logger.info(f"Unsloth: torch {torch.__version__} Inductor correctness workarounds: {', '.join(active)}")
     return active

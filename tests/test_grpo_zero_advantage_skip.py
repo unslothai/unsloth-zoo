@@ -988,3 +988,49 @@ def test_a_run_counts_its_own_steps(monkeypatch):
         out = _equal_rewards(monkeypatch, True, use_vllm = False, correction = False, trainer_attrs = {"state": state})
         sizes.append(out[2])
     assert sizes[:3] == [sizes[0]] * 3 and sizes[0] != [(2, 3)] and sizes[3] == [(2, 3)]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("tied", [False, True])
+def test_the_head_gets_zeros_without_a_float32_copy(dtype, tied):
+    """AdamW still decays the head, hooks fire, and an earlier micro-batch keeps its gradient."""
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Net(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = torch.nn.Embedding(64, 8, dtype = dtype)
+
+        def forward(self, input_ids, attention_mask = None):
+            return types.SimpleNamespace(logits = self.embed(input_ids))
+
+    class Copies(TorchDispatchMode):
+        seen = []
+
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if torch.is_tensor(out) and out.dtype == torch.float32 and out.numel() == 64 * 8:
+                self.seen.append(str(func))
+            return out
+
+    Copies.seen = []
+    net = Net()
+    head = net.embed.weight if tied else torch.nn.Parameter(torch.randn(64, 8, dtype = dtype))
+    bias = torch.nn.Parameter(torch.randn(64, dtype = dtype))
+    fired = []
+    for p in (head, bias):
+        p.register_post_accumulate_grad_hook(lambda p: fired.append(p))
+    ids = torch.tensor([[1, 2, 3, 4]])
+    with Copies():
+        loss = rr.grpo_zero_gradient_loss(net, head, bias, ids)
+        loss.backward()
+    assert loss.dtype == torch.float32 and loss.item() == 0.0 and len(fired) == 2
+    assert dtype == torch.float32 or not Copies.seen
+    for p in (head, bias, net.embed.weight):
+        assert p.grad.shape == p.shape and p.grad.dtype == dtype and not p.grad.any()
+    before = head.detach().clone()
+    torch.optim.AdamW([head], lr = 0.1, weight_decay = 0.5, eps = 1e-4).step()   # 1e-8 is 0 in fp16: 0 / 0
+    assert torch.equal(head, before * 0.95) and not torch.equal(head, before)
+    head.grad.fill_(3.0)
+    rr.grpo_zero_gradient_loss(net, head, bias, ids).backward()
+    assert head.grad.eq(3.0).all()

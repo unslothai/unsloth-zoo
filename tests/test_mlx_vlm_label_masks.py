@@ -682,7 +682,7 @@ def test_vlm_prompt_completion_top_level_images_use_cuda_process_shape(monkeypat
     assert _extract_vlm_pc_images({"images": [Image.new("RGB", (8, 8), "red")]}, [], [], image_size=16) == [Image.new("RGB", (8, 8), "blue")]
     assert seen == {
         "conversations": [{"image": Image.new("RGB", (8, 8), "red")}],
-        "kwargs": {"return_video_kwargs": True, "keep_image_size": True},
+        "kwargs": {"return_video_kwargs": True, "keep_image_size": True, "image_processor": False},
     }
 
 
@@ -843,6 +843,16 @@ def test_vlm_resize_int_downscales_large_images_like_cuda_collator():
     resized = _resize_vlm_images([image], 512)
 
     assert resized[0].size == (512, 256)
+
+
+def test_vlm_16_bit_scans_keep_their_gray_levels():
+    import numpy as np
+    from PIL import Image
+
+    from unsloth_zoo.mlx.utils import _resize_vlm_images
+
+    scan = Image.fromarray(np.linspace(0, 65535, 64 * 64).astype(np.uint16).reshape(64, 64))
+    assert len(np.unique(np.asarray(_resize_vlm_images([scan], 896)[0]))) == 256
 
 
 def test_vlm_phone_photo_files_are_turned_upright(tmp_path, monkeypatch):

@@ -49,6 +49,7 @@ def _load_kwargs(monkeypatch, path, bnb_cpu = True, **load):
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: bnb_cpu)
     # The quantization decision is under test, not whether this host's RAM fits the 16-bit weights.
     monkeypatch.setattr(loader, "available_ram", lambda: 0)
+    monkeypatch.setattr(loader, "stand_in_replaces_package", lambda: False)
     monkeypatch.setattr(loader, "_print", printed.append)
     with pytest.raises(_Captured):
         loader.FastCPUModel.from_pretrained(path, load_in_4bit = True, **load)
@@ -558,6 +559,8 @@ def test_several_training_processes_keep_4bit_whatever_their_free_ram(tmp_path, 
 
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", capture)
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
+    # Without the package every rank loads 16-bit: test_cpu_16bit_without_bitsandbytes.py.
+    monkeypatch.setattr(loader, "stand_in_replaces_package", lambda: False)
     monkeypatch.setattr(loader, "_print", printed.append)
     picked = []
     for ram in (1 << 40, 1 << 10):

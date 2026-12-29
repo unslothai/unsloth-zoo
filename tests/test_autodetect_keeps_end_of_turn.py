@@ -23,7 +23,7 @@ INKLING_LIKE = (
 INKLING_LIKE_GENPROMPT = INKLING_LIKE + "{%- if add_generation_prompt -%}{{- '<|message_model|>' -}}{%- endif -%}"
 INKLING_SPECIALS = ["<|message_system|>", "<|message_user|>", "<|message_model|>", "<|content_text|>",
                     "<|end_message|>", "<|content_model_end_sampling|>"]
-# GLM-4.x-like: no bos and no assistant end token.
+# GLM-4.x-like: no bos and no assistant end token. The next <|user|> is trained as the end, the last answer has none.
 GLM_LIKE = (
     "[gMASK]<sop>{%- for m in messages -%}{{- '<|' + m.role + '|>' + m.content -}}{%- endfor -%}"
     "{%- if add_generation_prompt -%}{{- '<|assistant|>' -}}{%- endif -%}"
@@ -55,11 +55,11 @@ FAMILIES = {
                       ("<|end_message|><|content_model_end_sampling|>",)),
     "chatml":        ("hf-internal-testing/llama-tokenizer", CHATML, ["<|im_start|>", "<|im_end|>"], ("<|im_end|>",)),
     "glm_like":      ("hf-internal-testing/llama-tokenizer", GLM_LIKE,
-                      ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>"], ("",)),
+                      ["[gMASK]", "<sop>", "<|system|>", "<|user|>", "<|assistant|>"], ("<|user|>", "")),
     "hunyuan_like":  ("hf-internal-testing/llama-tokenizer", HUNYUAN_LIKE, ["<|extra_0|>"], ("</s>",)),
     "apriel_like":   ("hf-internal-testing/llama-tokenizer", APRIEL_LIKE, ["<|system|>", "<|user|>", "<|assistant|>"],
                       ("<|end|>\n</s>",)),
-    "glm47":         ("unsloth/GLM-4.7-Flash", None, None, ("",)),
+    "glm47":         ("unsloth/GLM-4.7-Flash", None, None, ("<|user|>", "")),
     "qwen3":         ("unsloth/Qwen3-0.6B", None, None, ("<|im_end|>",)),
     "llama3":        ("unsloth/Llama-3.2-1B-Instruct", None, None, ("<|eot_id|>",)),
     "gemma3":        ("unsloth/gemma-3-270m-it", None, None, ("<end_of_turn>",)),
@@ -119,8 +119,10 @@ def test_autodetect_keeps_assistant_end_of_turn(family):
     fn = train_on_responses_only(None, tokenizer = tok, return_function = True)
     segments, kept = _kept_segments(tok, fn)
 
+    rest = functools.reduce(lambda text, end: text.replace(end, ""), ends, kept)
     for t in USER_TEXTS + ("Thinking effort", "user", "system"):
-        assert t not in kept, f"{family}: kept text leaks {t!r}: {kept!r}"
+        assert t not in rest, f"{family}: kept text leaks {t!r}: {kept!r}"
+    if "<|user|>" in ends: assert kept.count("<|user|>") == len(ANSWERS) - 1, f"{family}: {kept!r}"
     for a in ANSWERS:
         assert kept.count(a) == 1, f"{family}: {a!r} not kept once: {kept!r}"
     for a in ANSWERS:

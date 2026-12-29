@@ -160,11 +160,15 @@ def test_weights_are_decoded_with_their_scales(algo, scheme, moe, standalone, lo
         torch.testing.assert_close(got[key], weight, rtol = 1e-6, atol = 0)
 
 
-def test_the_second_spelling_of_the_method_is_read_too(load, tmp_path):
-    decoded = _checkpoint(tmp_path / "in", standalone = False)
+@pytest.mark.parametrize("algo", ["FP8", "NVFP4"])
+@pytest.mark.parametrize("method", ["modelopt_mixed", None])
+def test_other_spellings_of_the_method_are_read_too(method, algo, load, tmp_path):
+    decoded = _checkpoint(tmp_path / "in", algo, standalone = False)
     path = tmp_path / "in" / "config.json"
     config = json.loads(path.read_text())
-    config["quantization_config"]["quant_method"] = "modelopt_mixed"
+    config["quantization_config"].pop("quant_method")
+    if method:
+        config["quantization_config"]["quant_method"] = method
     path.write_text(json.dumps(config))
     model = load(tmp_path / "in", load_in_4bit = False, dtype = torch.float32)
     assert getattr(model.config, "quantization_config", None) is None
