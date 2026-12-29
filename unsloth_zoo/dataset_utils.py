@@ -4111,6 +4111,11 @@ def _probe_formatter(formatting_func, dataset):
         if error is not None: return f"raised {type(error).__name__}({error})"
         return f"returned a list of {len(out)} texts" if is_texts(out) else f"returned `{type(out).__name__}`"
 
+    def adds_brackets(row_text, batch_text):
+        # JSON writes a column as a list without printing it.
+        bare = lambda text: "".join(text.replace("[", "").replace("]", "").split())
+        return batch_text.count("[") > row_text.count("[") and bare(batch_text) == bare(row_text)
+
     printed = []
     class Column(list):
         def __repr__(self):
@@ -4139,9 +4144,11 @@ def _probe_formatter(formatting_func, dataset):
             # its list grows with the batch. One that joins its rows does not grow, but never prints a column.
             printed_column = bool(printed)
             twice, _ = call(two)
-            if printed_column and is_texts(out) and not (is_texts(twice) and len(twice) > len(batch_out)):
-                if not out: continue
-                batched = len(out) != len(batch_out)
+            if is_texts(out) and not (is_texts(twice) and len(twice) > len(batch_out)):
+                if not out:
+                    batch_ran = batch_ran or not printed_column
+                    continue
+                batched = len(out) != len(batch_out) or not (printed_column or adds_brackets(out[0], batch_out[0]))
             if batched: return batch_out[0], False, None, None
         if is_texts(out) and len(out) == 1:
             if not batched: return out[0], True, None, None

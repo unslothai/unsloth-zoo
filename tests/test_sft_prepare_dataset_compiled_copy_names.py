@@ -6,6 +6,7 @@
 import ast
 import builtins
 import inspect
+import json
 import re
 import textwrap
 from types import SimpleNamespace
@@ -167,6 +168,21 @@ def test_a_row_list_with_a_part_of_a_field_is_still_per_row(formatter):
         {"q": "WORLD", "answers": ["WORLD", "never"], "text": "old"},
     ]
     assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(["Q: HELLO", "Q: WORLD"])
+
+
+@pytest.mark.parametrize("indent", [None, 2])
+@pytest.mark.parametrize("first", ["one", ""])
+def test_a_row_list_of_json_is_still_per_row(first, indent):
+    rows = [{"n": i, "q": q, "tags": ["a", "[b]"]} for i, q in enumerate((first, "two", "three"))]
+    dump = lambda row: json.dumps(row, indent = indent)
+    formatter = lambda row: [dump(row)] if row["q"] else []
+    assert _prepared_ids(Dataset.from_list(rows), formatter) == _ids(dump(r) for r in rows if r["q"])
+
+
+@pytest.mark.parametrize("sep", ["", " ", "\n"])
+def test_a_batch_of_one_column_joined_to_one_text(sep):
+    rows = [{"q": q} for q in ("a [1]", "two")]
+    assert _prepared_ids(Dataset.from_list(rows), lambda rows: [sep.join(rows["q"])]) == _ids([f"a [1]{sep}two"])
 
 
 @pytest.mark.parametrize("checked", [True, False])
