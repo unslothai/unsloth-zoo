@@ -5445,7 +5445,7 @@ def _install_llama_pixtral_mistral_compile_patches():
                 batch_size, num_concurrent_media, num_tiles, num_patches, -1
             )
 
-            # Both Mllama forwards unpack output zero. Indexing the array directly discards all but row zero.
+            # Callers that take output[0] need the tuple; a bare array would drop all but row zero.
             features = mx.concatenate([hidden_state, intermediate_hidden_states], axis=-1)
             return (features,) if takes_first_output else features
 

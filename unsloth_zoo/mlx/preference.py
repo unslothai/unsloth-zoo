@@ -199,7 +199,7 @@ def _bind_prompt_media(row, messages, *kinds):
         bare = [part for part, value in zip(parts, inline) if value is None]
         if len(bare) in (0, len(parts)) and len(column) in (0, len(parts)):
             continue
-        if len(column) == len(parts):  # an item for every part replaces the inline ones too
+        if len(column) == len(parts):
             bare = parts
         if len(column) != len(bare):
             raise ValueError(
