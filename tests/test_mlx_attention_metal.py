@@ -2985,17 +2985,26 @@ def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_ker
 
 
 @pytest.mark.skipif(not nax.nax_available(), reason="needs NAX")
-@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (1, 8, 13, 2077), (2, 4, 9, 2049)])
+@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (2, 2, 16, 4301), (1, 8, 13, 2077), (2, 4, 9, 2049)])
 def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
+    from unittest.mock import Mock
+
     from unsloth_zoo.mlx import attention
 
+    kernel = Mock(wraps=attention._split_tree_nax_kernel())
+    monkeypatch.setattr(attention, "_split_tree_nax_kernel", lambda: kernel)
     monkeypatch.setitem(attention._SPLIT_TREE_PROBES, ":nax", True)
     monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
     q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
+    if B == 2:
+        q = mx.stack([mx.zeros_like(q), q], axis=-1)[..., 1]
+    else:
+        q = mx.pad(q, [(0, 0)] * 3 + [(1, 0)])[..., 1:]
     k, v = k[:, :, :S], v[:, :, :S]
     mask = mx.random.uniform(shape=(B, T, S), key=mx.random.key(T)) < 0.5
     mask[:, 3], mask[:, 5] = False, mx.arange(S) >= S - 5
     got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+    assert dict(kernel.call_args.kwargs["template"])["FULL_ROWS"] == (T == 16)
     with mx.stream(mx.cpu):
         want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask[:, None])
     kept = mx.array([i for i in range(T) if i != 3])

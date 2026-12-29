@@ -1877,6 +1877,67 @@ def test_mtp_copy_probes_back_off_without_mutating_shared_backoff():
     assert row.stats.mtp.copy_retry_at == 2 * c._base_backoff and row.stats.backoff["copy"] == c._base_backoff
 
 
+@pytest.mark.parametrize("prose, draft, native", [(0, 0.018, True), (250, 0.018, True), (250, 0.040, True), (250, 0.018, False)])
+def test_mtp_reply_scores_the_copies_it_did_not_run(prose, draft, native):
+    passage = list(range(100, 228))
+    script = ((passage[:5] + [9]) * 50)[:prose] + passage
+    at, copied = 0, []
+    c = DraftController(max_depth = 1)
+    if native:
+        c._mtp_costs = {1: deque([draft] * 4)}
+    c.plain_cost[1], c.copy_acceptance = _Ema(0.014, 2), _Ema(0.05, 200)
+    row = S._Row(S.EngineRow(None, 1, [7, *passage, 8], max_tokens = 1000), c)
+    row.draft = SimpleNamespace(ready = True)
+    seed, record_plain = row.state.stats.copy.count, c.record_plain
+    c.observe_interval = lambda _: None
+    c.record_plain = lambda rows, steps, *_: record_plain(rows, steps, steps * 0.014, 0.014 if steps > 2 else None)
+
+    def step(*_, ahead = 0):
+        nonlocal at
+        at += 1
+        return S.mx.array([script[at - 1]]), None, S.mx.zeros((1, 1, 1))
+
+    def verify(plan, states):
+        nonlocal at
+        spec, count = plan.rows[0], int(draft < 0.020)
+        if spec.source == "copy":
+            offer = row.proposer.propose(row.tokens, spec.length)
+            count = next((i for i, token in enumerate(offer) if token != script[at + i]), len(offer))
+            copied.append((at, count))
+        seconds = draft if spec.source == "draft" else 0.018 + 0.0025 * spec.length
+        c.record_round(plan, states, [count], seconds = seconds)
+        at += count + 1
+        return [row.take(script[at - count - 1 : at])]
+
+    engine = _bare_engine(S.SpeculativeEngine, controller = c, cache = [], _rows = [row], _step = step, _round = verify,
+                          _stream = S.mx.cpu, drafter = SimpleNamespace(push = lambda *_: None))
+    while at < len(script) - 17:
+        row.max_tokens = row.emitted + len(script) - at
+        start, previous = at, row.state.stats.copy.value
+        tokens = [t for out in engine.step() for t in out.tokens]
+        assert tokens == script[start:at]
+        if start >= prose + 8:
+            assert row.state.stats.copy.value >= previous
+    late = sum(count for start, count in copied if start >= prose)
+    assert (late > 70) == native, late
+    assert sum(start < prose for start, _ in copied) < 10
+    assert row.state.stats.copy.count - seed <= at
+
+
+@pytest.mark.parametrize("emitted, samples", [([5, 9, 7], [1, 0]), ([5], [1]), ([5, 6, 7, 8], [1, 1, 1])])
+def test_mtp_unused_offer_is_scored_like_a_copy_round(emitted, samples):
+    c = DraftController(max_depth = 3, max_copy = 3)
+    c._mtp_costs = {}
+    row = S._Row(S.EngineRow(None, 4, [1, 2, 3, 4, 5, 6, 7, 1, 2, 3]), c)
+    row.state.stats.copy = Mock()
+    shared = c.copy_acceptance.value, c.copy_acceptance.count
+    c.plan = lambda _: RoundPlan("round", rows = (RowPlan("draft", 3),))
+    engine = _bare_engine(SpeculativeEngine, controller = c, lm = SimpleNamespace(), _rows = [row], _round = lambda *_: [row.take(emitted)])
+    list(engine.step())
+    assert [call.args[0] for call in row.state.stats.copy.update.call_args_list] == samples
+    assert (c.copy_acceptance.value, c.copy_acceptance.count) == shared
+
+
 def test_mtp_short_tail_without_an_eligible_price_uses_plain():
     c, row = _native_mtp([[], [], [0.010] * 2])
     c.plain_cost.clear()
@@ -2244,6 +2305,59 @@ def test_a_temperature_whose_scores_overflow_drafts_without_noise():
     drafter = SimpleNamespace(_vocab_size = 9, tree_noise_share = 0.25)
     noise = lambda t: ContextDrafter._tree_noise(drafter, SimpleNamespace(tree_sampling = (1, 1.0 / t), emitted = 2))
     assert noise(0.5) == (1, 2, 2.0, 0.25, 9) and noise(1e-40) is None
+
+
+def test_the_ranked_head_leaves_extreme_sampling_to_the_sampler(monkeypatch):
+    monkeypatch.setattr(I, "_fast_verify_held", lambda model: True)
+    monkeypatch.setattr(S.mx.metal, "is_available", lambda: True)
+    engine = SimpleNamespace(_invariant = True, lm = None)
+    drafted = SimpleNamespace(seed_tokens = None, tokens = S.mx.array([1, 2]), block = SimpleNamespace(depth = S.mx.array([0, 1])))
+
+    def served(**changed):
+        sample = SimpleNamespace(**{"temperature": 1.0, "top_k": 20, "top_p": 0.95, "min_p": 0.0, "seed": 3, **changed})
+        row = SimpleNamespace(processors = None, scores = None, greedy = False, normalizes = True, sample = sample, emitted = 0)
+        return S.SpeculativeEngine._ranked_head_request(engine, row, drafted) is not None
+
+    assert served() and served(top_p = 0) and served(top_p = 1.0)
+    for changed in ({"temperature": 1e-40}, {"temperature": 1e38}, {"top_k": 0}, {"top_k": 65}, {"top_p": 1e-46}, {"top_p": 1 - 1e-8}):
+        assert not served(**changed), changed
+    greedy = SimpleNamespace(processors = None, scores = None, greedy = True, normalizes = True)
+    for shortlist, asked in ((None, False), ("1", False), ("0", True)):
+        monkeypatch.delenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", raising = False)
+        if shortlist:
+            monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", shortlist)
+        assert (S.SpeculativeEngine._ranked_head_request(engine, greedy, drafted) is not None) == asked, shortlist
+
+
+@pytest.mark.parametrize("widths, outcome, pinned", [
+    ((4, 6), [[1]], [4, 6]), ((4, 6), None, [4]), ((4, 6), RuntimeError("no such kernel"), [4]),
+    ((4, 6), ValueError("no such kernel in this threadgroup size"), [4]),
+    ((4, 6), RuntimeError("[METAL] Command buffer execution failed: GPU Timeout"), [4]), ((), [[1]], [])])
+@pytest.mark.parametrize("sized", [True, False])
+def test_warming_the_ranked_head_leaves_the_greedy_setup_alone(monkeypatch, widths, outcome, pinned, sized):
+    work = {4: 1.0, 6: 1.1, 8: 1.2}
+    drafter = SimpleNamespace(tree_budget = S._tree_budgets(SizedTreeBudget, work) if sized else S._tree_budgets(S.TreeBudget, work, chain_work = {2: 1.0}))
+    engine, budget, rounds, added = _attention_steps(drafter), drafter.tree_budget, [], []
+    engine._invariant, engine._rows[0].draft, engine.add = True, SimpleNamespace(ready = True, tree_rows = 0), added.append
+    refused = []
+    monkeypatch.setattr(I, "ranked_head_widths", lambda lm, offered: widths)
+    monkeypatch.setattr(I, "refuse_ranked_head", refused.append)
+    monkeypatch.setattr(S.mx, "synchronize", lambda *_: None)
+
+    def run(plan, states):
+        trial = drafter.tree_budget
+        rounds.append(trial.pinned)
+        assert plan.tree == engine._rows[0].draft.tree_rows == (8 if sized else trial.pinned) and trial not in (budget, budget.sampled)
+        trial.observe(trial.pinned, (), *(() if sized else (0,)), 9.0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+    engine._round = run
+    with pytest.raises(RuntimeError, match = "GPU Timeout") if "Command buffer" in str(outcome) else nullcontext():
+        S._warm_ranked_head(engine, drafter, lambda: "its own row")
+    assert rounds == pinned and added == ["its own row"] * bool(widths) and drafter.tree_budget is budget
+    assert refused == [engine.lm] * ("no such kernel" in str(outcome))
+    assert not any(n for kind in (budget, budget.sampled) for n in (kind.samples.values() if sized else (e.count for e in kind._tree_cycles.values())))
 
 
 def test_sampled_and_greedy_replies_size_their_trees_apart():

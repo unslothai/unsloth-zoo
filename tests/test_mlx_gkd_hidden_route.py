@@ -245,3 +245,18 @@ def test_hidden_route_head_transforms(monkeypatch, kind):
     for name, grad in base[2].items():
         scale = float(mx.abs(grad).max().item()) + 1e-12
         assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name
+
+
+def test_grpo_distillation_scoring_from_hidden_states_matches_logits(monkeypatch):
+    from unsloth_zoo.mlx import grpo
+    model, cases = _model(256, False, 3), ((None, False), ((0, 9), False), ((0, 9), True))
+    batch = mx.random.randint(0, 256, (2, 21), key = mx.random.key(1)).at[:, 6].multiply(0).at[:, 15].multiply(0)
+    monkeypatch.setattr(distill, "DEFAULT_CHUNK_SIZE", 8)
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "0")
+    want = [grpo.grpo_terminal_logps(model, batch, 0.7, *case) for case in cases]
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1")
+    monkeypatch.setattr(grpo, "_preference_logits", lambda *_: pytest.fail("built the full logits"))
+    widths, project = [], distill._project
+    monkeypatch.setattr(distill, "_project", lambda rows, *args: widths.append(rows.shape[1]) or project(rows, *args))
+    assert all(mx.allclose(grpo.grpo_terminal_logps(model, batch, 0.7, *case), logits, atol = 1e-4).item() for case, logits in zip(cases, want))  # noqa: E501
+    assert widths == [8, 8, 4] * len(cases)
