@@ -27,7 +27,7 @@ __all__ = [
 # Re-exported here for backwards compatibility.
 from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, as_image_column, column_image_count, image_places, place_column_images, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, PictureRows, as_image_column, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -2074,10 +2074,14 @@ def _renders_segment_ids(processor):
         return False
 
 
+def _tell_image_column(message):
+    logger.warning(f"Unsloth: {message}")
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
-        "padding_token_ids", "_feature_token_ids", "dtype", "ignore_index",
+        "padding_token_ids", "_feature_token_ids", "_picture_rows", "dtype", "ignore_index",
         "processor", "formatting_func", "image_size",
         "max_seq_length", "truncation", "train_on_responses_only",
         "num_proc", "assistant_single_content", "patch_size",
@@ -2289,7 +2293,9 @@ class UnslothVisionDataCollator:
     def _collate(self, examples):
         if self.formatting_func is not None:
             examples = [self.formatting_func(example) for example in examples]
-        
+        return collate_image_column_rows(self._collate_rows, examples, self._known_picture_rows, _tell_image_column)
+
+    def _collate_rows(self, examples):
         if "prompt" in examples[0] and "completion" in examples[0]:
             return self._collate_prompt_completion(examples)
 
@@ -2306,7 +2312,9 @@ class UnslothVisionDataCollator:
         video_kwargs = {'fps': []}
         segment_ids = [] if _renders_segment_ids(self.processor) else None
         for example in examples:
-            messages = self._place_column_images(example, self._select_messages_or_raw(example))
+            messages = self._select_messages_or_raw(example)
+            if messages is not example: example = self._read_image_column(example, messages)
+            messages = self._place_column_images(example, messages)
 
             if len(messages) != 0:
                 messages = self._validate_and_normalize_first_message(messages)
@@ -2469,6 +2477,32 @@ class UnslothVisionDataCollator:
             worker = torch.utils.data.get_worker_info()
             if worker is None or worker.id == 0: tell_column_images_placed()
         return placed
+
+    def _read_image_column(self, example, messages):
+        images = single_image_column(example, messages, self._image_markers)
+        if images is None or not self._trains_on_a_picture(example, messages): return example
+        images = self._known_picture_rows().read(images, self._load_column_images, _tell_image_column)
+        return example if images is None else {**example, "images": images}
+
+    def _known_picture_rows(self):
+        known = getattr(self, "_picture_rows", None)
+        if known is None: self._picture_rows = known = PictureRows()
+        return known
+
+    def _trains_on_a_picture(self, example, messages):
+        """Tried once per kind of row: Llama 3.2's template stops at a picture with a system turn, for example."""
+        row, key = short_row(example, messages, self._image_markers(), Image.new("RGB", (64, 64)))
+        def trial():
+            ids = getattr(self, "_feature_token_ids", None)
+            tokenizer = getattr(self.processor, "tokenizer", None)
+            if ids and hasattr(tokenizer, "convert_tokens_to_ids"):
+                token = tokenizer.convert_tokens_to_ids(_media_placeholder(self.processor, "image"))
+                if token != getattr(tokenizer, "unk_token_id", None): ids = [*ids, token]
+            batch = self._collate_rows([row])["input_ids"]
+            if ids and not any(token < 0 or token in ids for token in batch.flatten().tolist()):
+                raise ValueError("its processor leaves no token for the image in the text")
+
+        return self._known_picture_rows().takes(key, trial, _tell_image_column)
 
     def _read_prompt_completion_images(self, example, messages):
         images = example.get("images") if isinstance(example, Mapping) else None
@@ -3046,6 +3080,7 @@ class UnslothVisionDataCollator:
 
             if is_p_msgs:
                 turns = p + c if is_c_msgs else p
+                ex = self._read_image_column(ex, turns)
                 ex = self._read_prompt_completion_images(ex, turns)
                 turns = self._place_column_images(ex, turns)
                 p, c = turns[:len(p)], turns[len(p):] if is_c_msgs else c
@@ -3056,6 +3091,7 @@ class UnslothVisionDataCollator:
                 p_txt = self._render_chat(p, add_generation_prompt=True, continue_final_message=False, example=ex)
             else:
                 p_txt = str(p)
+                ex = self._read_image_column(ex, ({"content": p_txt},))
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:

@@ -721,6 +721,70 @@ def test_vlm_prompt_completion_with_only_none_entries_does_not_warn():
         assert not _pictures_of(_COLUMN_PROMPTS["plain turns"], [None])
 
 
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+@pytest.mark.parametrize("kind", ["picture", "path", "dict", "array", "missing file", "words", "none", "own picture"])
+def test_vlm_rows_read_a_single_image_column(tmp_path, kind, as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    red, blue, path = Image.new("RGB", (8, 8), "red"), Image.new("RGB", (8, 8), "blue"), tmp_path / "red.png"
+    red.save(path)
+    value = {
+        "path": str(path), "dict": {"bytes": path.read_bytes(), "path": None}, "array": np.asarray(red),
+        "missing file": "no_such.png", "words": "a red cat", "none": None,
+    }.get(kind, red)
+    content = [{"type": "image", "image": blue}, {"type": "text", "text": "Q"}] if kind == "own picture" else "Q"
+    prompt, answer = [{"role": "user", "content": content}], [{"role": "assistant", "content": "A"}]
+    row = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    processor = _ConversationalPromptCompletionProcessor()
+    with warnings.catch_warnings(record = True) as told:
+        warnings.simplefilter("always")
+        _collate_vlm_batch([{**row, "image": value}], processor, max_seq_length = 64, image_size = 16)
+    assert any("is left out" in str(warning.message) for warning in told) == (kind in ("missing file", "words"))
+    tried, *seen = [np.asarray(image) for pictures in processor.images_seen for image in (pictures or ())] or [None]
+    if kind == "own picture": seen = [tried]
+    else: assert (tried is None) == (kind == "none") and (tried is None or tried.shape[0] == 64), "the model is asked once with a small picture"
+    expected = {"missing file": [], "words": [], "none": [], "own picture": [blue]}.get(kind, [red])
+    assert len(seen) == len(expected) and all(np.array_equal(a, np.asarray(b)) for a, b in zip(seen, expected))
+
+
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    def widths(images):
+        rows = [row if isinstance(row, (list, tuple)) else [row] for row in images or () if row is not None]
+        return [np.asarray(image).shape[1] for row in rows for image in row]
+
+    class Refuses(_ConversationalPromptCompletionProcessor):
+        def __call__(self, text, images=None, **kwargs):
+            if 300 in widths(images):
+                raise ValueError("aspect ratio")
+            return super().__call__(text, images=images, **kwargs)
+
+    prompt, answer = [{"role": "user", "content": "Q"}], [{"role": "assistant", "content": "A"}]
+    turns = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    rows = [{**turns, "image": Image.new("RGB", (width, 8))} for width in (8, 300)]
+    processor = Refuses()
+    with pytest.warns(UserWarning, match = "trains on its text only: aspect ratio"):
+        _collate_vlm_batch(rows, processor, max_seq_length = 64, image_size = None)
+    assert next(filter(None, map(widths, reversed(processor.images_seen)))) == [8]
+
+
+@pytest.mark.parametrize("off_thread", [False, True])
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_picture_trial_stages_as_its_batch_does(monkeypatch, as_messages, off_thread):
+    from unsloth_zoo.mlx import utils
+
+    seen, collate = [], utils._collate_formatted_vlm_rows
+    monkeypatch.setattr(utils, "_collate_formatted_vlm_rows", lambda rows, **kwargs: seen.append(kwargs["reject_mlx_valued"]) or collate(rows, **kwargs))
+    prompt, answer = [{"role": "user", "content": "Q"}], [{"role": "assistant", "content": "A"}]
+    turns = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    utils._collate_vlm_batch(
+        [{**turns, "image": Image.new("RGB", (8, 8))}], _ConversationalPromptCompletionProcessor(), 64, None, reject_mlx_valued = off_thread,
+    )
+    assert seen == [off_thread] * 2
+
+
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 

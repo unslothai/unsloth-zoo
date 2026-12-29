@@ -15,9 +15,10 @@ import torch
 
 pytest.importorskip("tokenizers")
 from PIL import Image
+from transformers import LlavaProcessor
 
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator
-from unsloth_zoo.vlm_tokens import as_image_column, column_image_count, place_column_images
+from unsloth_zoo.vlm_tokens import PictureRows, as_image_column, column_image_count, place_column_images
 
 IMAGE_ID = 4
 RED, BLUE = Image.new("RGB", (28, 28), "red"), Image.new("RGB", (28, 28), "blue")
@@ -36,7 +37,7 @@ SKIPS_SYSTEM = ONLY_PARTS.replace("in messages %}", "in messages if m['role'] !=
 
 def _collator(template = READS_BOTH, **kwargs):
     from tokenizers import Tokenizer, models, pre_tokenizers
-    from transformers import CLIPImageProcessor, LlavaProcessor, PreTrainedTokenizerFast
+    from transformers import CLIPImageProcessor, PreTrainedTokenizerFast
 
     alphabet = sorted(pre_tokenizers.ByteLevel.alphabet())
     names = ["<unk>", "<pad>", "<|end|>", "<s>", "<image>", "<|user|>", "<|assistant|>", "<|system|>"]
@@ -250,3 +251,145 @@ def test_tool_calls_without_content_do_not_get_in_the_way():
     messages = [_user(Q), call, {"role": "tool", "content": "3"}, _answer(A)]
     placed = place_column_images(messages, 2, ["<image>"])
     assert placed[0]["content"] == [IMAGE, IMAGE] + _text(Q) and placed[1] is call and messages[0] == _user(Q)
+
+
+def _single(value, prompt_completion, turns = (_user(Q), _answer(A))):
+    turns = copy.deepcopy(list(turns))
+    return {"image": value, **({"prompt": turns[:-1], "completion": turns[-1:]} if prompt_completion else {"messages": turns})}
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+@pytest.mark.parametrize("kind", ["picture", "path", "dict", "array", "list"])
+def test_a_single_image_column_is_read_as_trl_reads_it(tmp_path, kind, prompt_completion):
+    RED.save(tmp_path / "red.png")
+    value = {
+        "picture": RED, "path": str(tmp_path / "red.png"), "dict": {"bytes": _png(RED), "path": None},
+        "array": np.asarray(RED), "list": [RED],
+    }[kind]
+    collator, row = _collator(), _single(value, prompt_completion)
+    batch = collator([row])
+    assert _images_in(batch) == [4]
+    _same(batch, collator([_row([RED], prompt_completion)]))
+    assert "images" not in row, "the row of the dataset must stay as it is"
+    for content in ("<image>" + Q, [IMAGE] + _text(Q)):
+        batch = collator([_single(value, prompt_completion, [_user(content), _answer(A)])])
+        assert _images_in(batch) == [4] and len(batch["pixel_values"]) == 1
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+@pytest.mark.parametrize("value, turns", [
+    (RED, [_user([{**IMAGE, "image": BLUE}] + _text(Q)), _answer(A)]),
+    (RED, [_user([{**IMAGE, "path": "blue.png"}] + _text(Q)), _answer(A)]),
+    (RED, [_user(_text(Q)), _answer(A)]),
+    (RED, [_user("<|image_1|>" + Q), _answer(A)]),
+    (RED, [_user("<image><image>" + Q), _answer(A)]),
+    ("a red cat", [_user(Q), _answer(A)]),
+    ("no_such.png", [_user(Q), _answer(A)]),
+    (7, [_user(Q), _answer(A)]),
+    (None, [_user(Q), _answer(A)]),
+], ids = ["own picture", "own path", "text parts", "marker of another model", "two markers", "words", "missing file", "number", "none"])
+def test_a_single_image_column_changes_no_other_row(value, turns, prompt_completion):
+    def result(row):
+        try: return _collator()([row])
+        except Exception as error: return {"error": str(error)}
+
+    row = _single(value, prompt_completion, turns)
+    left, right = result(row), result({key: value for key, value in row.items() if key != "image"})
+    if "error" in left: assert left == right
+    else: _same(left, right)
+
+
+def test_the_images_column_wins_over_the_single_one():
+    collator = _collator()
+    _same(collator([{**_row([RED], False), "image": BLUE}]), collator([_row([RED], False)]))
+
+
+NO_PICTURE_WITH_SYSTEM = "{% if messages[0]['role'] == 'system' %}{{ raise_exception('no') if '<image>' in (messages | string) or 'image' in (messages | string) }}{% endif %}" + READS_BOTH
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_a_row_the_template_refuses_with_a_picture_still_trains_on_its_text(prompt_completion):
+    collator = _collator(NO_PICTURE_WITH_SYSTEM)
+    row = lambda: _single(RED, prompt_completion, [_system("Be short."), _user(Q), _answer(A)])
+    text = {key: value for key, value in row().items() if key != "image"}
+    for _ in range(2): _same(collator([row()]), collator([text]))
+    assert _images_in(collator([row(), _single(RED, prompt_completion)])) == [0, 4]
+    assert len(collator._picture_rows) == 2
+
+
+def test_the_model_is_asked_once_per_kind_of_row(monkeypatch):
+    collator, tried = _collator(), []
+    collate = UnslothVisionDataCollator._collate_rows
+    monkeypatch.setattr(UnslothVisionDataCollator, "_collate_rows", lambda self, rows: tried.append(len(rows)) or collate(self, rows))
+    rows = [_single(RED, False, [_user(f"{Q} {i}"), _answer(A * (i + 1))]) for i in range(8)]
+    for row in rows: collator([row])
+    assert len(tried) == len(rows) + 1
+
+
+class _Limits(LlavaProcessor):
+    def __call__(self, text = None, images = None, max_length = None, **kwargs):
+        for picture in [picture for pictures in (images or ()) for picture in pictures]:
+            if picture.size[0] > 200 * picture.size[1]: raise ValueError("aspect ratio")
+        batch = super().__call__(text = text, images = images, **kwargs)
+        if images and max_length and batch["input_ids"].shape[1] > max_length: raise ValueError("Mismatch in image token count")
+        return batch
+
+
+def _limited(max_seq_length = None):
+    collator = _collator()
+    collator.processor.__class__ = _Limits
+    collator.max_seq_length, collator.truncation = max_seq_length, max_seq_length is not None
+    return collator
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_a_picture_that_stops_the_batch_is_left_out_and_its_neighbours_keep_theirs(prompt_completion):
+    wide, collator = Image.new("RGB", (900, 2)), _limited()
+    rows = lambda *values: [_single(value, prompt_completion) for value in values]
+    _same(collator(rows(wide)), collator(rows(None)))
+    _same(collator(rows(RED, wide, BLUE)), collator(rows(RED, None, BLUE)))
+    marked = _single(wide, prompt_completion, [_user([IMAGE] + _text(Q)), _answer(A)])
+    with pytest.raises(ValueError, match = "aspect ratio"): collator([marked])
+
+
+def test_a_picture_that_does_not_fit_max_seq_length_is_left_out():
+    room = _limited()([_single(None, False)])["input_ids"].shape[1]
+    collator, row = _limited(room + 1), _single(RED, False)
+    _same(collator([row]), _limited(room + 1)([_single(None, False)]))
+
+
+def test_long_chats_are_no_new_kind_and_kinds_are_limited():
+    collator, turns = _collator(), [_user(Q), _answer(A)]
+    for count in range(1, 9): collator([_single(RED, False, turns * count)])
+    assert len(collator._picture_rows) == 1
+    collator([{**_single(RED, False), "tools": [{"type": "function", "function": {"name": "f"}}]}])
+    assert len(collator._picture_rows) == 2
+    tried, known = [], PictureRows()
+    assert all(known.takes(kind, lambda: tried.append(1), print) for kind in range(200)) and len(tried) == 64
+
+
+@pytest.mark.parametrize("prompt_completion", [False, True])
+def test_template_options_of_a_row_are_a_kind_of_their_own(prompt_completion):
+    refuses = "{% if text_only and '<image>' in (messages | string) or text_only and 'image' in (messages | string) %}{{ raise_exception('no') }}{% endif %}"
+    collator = _collator(refuses + READS_BOTH)
+    row = lambda text_only: {**_single(RED, prompt_completion), "chat_template_kwargs": {"text_only": text_only}}
+    assert [_images_in(collator([row(text_only)])) for text_only in (True, False)] == [[0], [4]]
+
+
+def test_warnings_and_dead_links_do_not_repeat_for_every_row(monkeypatch):
+    clock, told, asked = [0.0], [], []
+    monkeypatch.setattr("unsloth_zoo.vlm_tokens.time.monotonic", lambda: clock[0])
+
+    def load(images):
+        asked.append(images[0]); clock[0] += 30
+        if "ok" not in images[0]: raise OSError("timed out")
+        return images
+
+    known = PictureRows()
+    for i in range(100): assert known.read([f"https://dead.example/{i}"], load, told.append) is None
+    assert len(asked) == len(told) == 8
+    assert known.read(["ok.png"], load, told.append) == ["ok.png"]
+    known, asked[:] = PictureRows(), []
+    known.read(["https://ok.example"], load, told.append)
+    for i in range(20): known.read([{"path": f"https://dead.example/{i}"}], lambda images: load([images[0]["path"]]), told.append)
+    assert len(asked) == 21, "a run that has read a link goes on asking"
