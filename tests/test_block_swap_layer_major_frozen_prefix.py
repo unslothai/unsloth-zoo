@@ -31,7 +31,7 @@ def _swapped(model, layers, frozen):
     swapper._rekey = swapper._hook_state = lambda *args: None
     swapper._install_hooks(layers)
     layers._unsloth_block_swap = swapper
-    model._unsloth_frozen_prefix = True   # set by unsloth's install_frozen_prefix_skip
+    model._unsloth_frozen_prefix = True
     return swapper
 
 
@@ -44,7 +44,7 @@ def _check(model, swapper, batches, items, replays):
     assert all(torch.equal(a, b) for a, b in zip(losses, new_losses, strict = True))
     assert lm.layer_major_stats()["recomputes"] == replays
     assert not swapper._backward_cut and not getattr(swapper, "_held", None) and not swapper._grew
-    assert all(swapper.blocks[i].resident for i in range(DEPTH))   # the next forward starts with these
+    assert all(swapper.blocks[i].resident for i in range(DEPTH))
     return sum(block.fetches for block in swapper.blocks) - before
 
 
@@ -126,7 +126,6 @@ def test_an_aborted_window_leaves_nothing_behind():
 
 @pytest.mark.parametrize("reentrant", [True, False])
 def test_an_ordinary_step_ends_at_the_cut(reentrant):
-    """What unsloth's _frozen_prefix.py does around a forward: the frozen layers stay out of the graph."""
     runs = {}
     for cut in (0, 6):
         model = _model(reentrant = reentrant, layers = LAYERS, arch = "qwen3")
@@ -153,7 +152,6 @@ def test_an_ordinary_step_ends_at_the_cut(reentrant):
             _step(model, batches[1], items)
         runs[cut] = _grads(model), sum(block.fetches for block in swapper.blocks) - before
     _assert_same(runs[0][0], runs[6][0])
-    # Forward: all but the 2 fetched before it. Backward: from 5 to 0, or none and the first 2 again.
     assert runs[0][1] == 2 * 12 and runs[6][1] == 2 * 8
 
 

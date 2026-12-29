@@ -2397,7 +2397,6 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
             if first:
                 allowed = {id(t) for t in (ref() for ref in leaves) if t is not None and not t._backward_hooks}
                 cut = swapper.cut_for(first)
-                # The whole backward runs when something could still read a gradient below the cut.
                 if (not cut or any(b.pending for b in swapper.blocks[:cut]) or len(allowed) != n
                         or any(h is None or h._backward_hooks or (not h.is_leaf and h.retains_grad) for h in w.h0)
                         or _grad_observable(w.h0, allowed)):

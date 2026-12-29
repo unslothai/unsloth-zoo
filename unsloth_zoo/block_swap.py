@@ -3642,7 +3642,7 @@ class BlockSwap:
         if i >= cut and _autograd_keeps_weights():
             nxt = i - self.depth
             if 0 <= nxt < cut:
-                nxt = cut - 1 - nxt   # the sweep ends at the cut: fetch the next forward's first blocks instead
+                nxt = cut - 1 - nxt
         else:
             nxt = i + self.depth
         if 0 <= nxt < len(self.blocks):
@@ -3776,13 +3776,11 @@ class BlockSwap:
         if self.lifted or self._experts is not None or getattr(self, "spans_devices", False):
             return None
         cut = sum(i < layer for i in self.indices)
-        # Around the turn both sweeps need a full prefetch depth of blocks.
         return cut if not cut or min(cut, len(self.indices) - cut) >= self.depth else None
 
     def end_backward_at(self, layer):
-        """Unsloth calls this before each forward; True: it may keep the layers below `layer` out of the graph."""
         if self.__dict__.get("_layer_major_active", False):
-            return False   # the window chooses its own cut
+            return False
         cut = self.cut_for(layer) if layer else 0
         self._backward_cut = cut or 0
         return cut is not None
