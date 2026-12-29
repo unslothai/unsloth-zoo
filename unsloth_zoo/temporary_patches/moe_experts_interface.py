@@ -354,7 +354,6 @@ _SLOW_GROUPED_MM_DTYPE = {}
 
 @getattr(torch.compiler, "assume_constant_result", lambda fn: fn)
 def _grouped_mm_measured_slow(index, dtype) -> bool:
-    """Only where the other routes were timed: T4 in float16, Strix Halo (gfx1151) in bfloat16."""
     if index not in _SLOW_GROUPED_MM_DTYPE:
         slow = None
         try:
@@ -385,7 +384,7 @@ def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
         return False
     if _TRANSFORMERS_CHOOSER(module, hidden_states, top_k_index) != "batched_mm":
         return False
-    # The choice charges grouped_mm one host sync per expert, which our Triton kernel does not have.
+    # The chooser charges grouped_mm a host sync per expert; our Triton kernel has none.
     return not _triton_serves_grouped_mm(module, hidden_states, top_k_index)
 
 
