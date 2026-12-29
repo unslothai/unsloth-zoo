@@ -9,7 +9,7 @@ __all__ = ["patch_datasets_map_batched_tokenize"]
 
 from .common import TEMPORARY_PATCHES
 
-_ROW_FUNCTIONS = {"tokenize_fn", "tokenize_row", "dpo_trainer_vision_process_row"}  # the last one is Unsloth's
+_ROW_FUNCTIONS = {"tokenize_fn", "tokenize_row", "dpo_trainer_vision_process_row"}
 _CHECKED_ROWS = 8
 
 
@@ -23,7 +23,7 @@ class _BatchTokenizer:
     def __init__(self, tokenizer, calls = None):
         from transformers import ProcessorMixin
         self._tokenizer, self._is_processor = tokenizer, isinstance(tokenizer, ProcessorMixin)
-        self._calls = collections.deque() if calls is None else calls  # [tokenizer, asked, text, special, answer]
+        self._calls = collections.deque() if calls is None else calls
 
     # TRL asks whether it has a ProcessorMixin.
     __class__ = property(lambda self: type(self._tokenizer))

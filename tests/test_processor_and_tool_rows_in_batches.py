@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Text chats with a processor, and rows with tools, are tokenized in batches: same rows, fewer calls."""
-
 import inspect
 import json
 import random
@@ -55,7 +53,6 @@ class ToyProcessor(ProcessorMixin):
         self.texts += len(texts)
         if any("<image>" in t for t in texts):
             raise ValueError("Found <image> in the text but no images were passed.")
-        # Transformers 4 also sends the settings of the template here, and processors drop them.
         known = ("add_special_tokens", "return_offsets_mapping", "sanitize_control_tokens", "return_tensors")
         kwargs = {key: value for key, value in kwargs.items() if key in known}
         out = self.tokenizer(texts, padding = padding if self.ragged else True, **kwargs)

@@ -3627,7 +3627,6 @@ def _only_text(messages):
 pass
 
 
-# Settings of one row that would change its neighbours in a batch, or the call itself.
 _SINGLE_CHAT_KWARGS = {
     "tools", "tokenize", "padding", "pad_to_multiple_of", "truncation", "max_length", "return_tensors", "return_dict", "documents",
     "return_assistant_tokens_mask", "sanitize_control_tokens", "tokenizer_kwargs", "processor_kwargs",
@@ -3635,7 +3634,6 @@ _SINGLE_CHAT_KWARGS = {
 
 
 def _group_chats(rows, *chats):
-    """(tools, chat_template_kwargs, row numbers) of the rows that can share a template call."""
     groups = {}
     for i, row in enumerate(rows):
         own = row.get("chat_template_kwargs") or {}
@@ -3675,7 +3673,6 @@ def _tokenize_chats(processing_class, chats, groups, shared_kwargs, assistant_ma
             keep(at, processing_class.apply_chat_template(
                 group, tokenize = True, return_dict = True, return_assistant_tokens_mask = assistant_masks,
                 **no_padding, **settings, **kwargs))
-            # Its first text decides for all whether a BOS is added.
             bos = getattr(tokenizer, "bos_token_id", None)
             if is_processor and bos is not None and len({tuple(x == bos for x in ids[i][:2]) for i in at}) > 1:
                 raise ValueError("Unsloth: only some of the chats start with BOS")
@@ -3683,8 +3680,7 @@ def _tokenize_chats(processing_class, chats, groups, shared_kwargs, assistant_ma
             rendered = processing_class.apply_chat_template(group, tokenize = False, **settings, **kwargs)
             _check_batch_lengths(at, rendered)
             texts.update(zip(at, rendered))
-    # One call for all groups, as every row can have its own tools. apply_chat_template adds special tokens only
-    # for a processor, to a text without BOS.
+    # A processor adds special tokens only to a text without BOS, so the texts are split on that.
     bos_token = getattr(tokenizer, "bos_token", None)
     for bare in (False, True):
         at = [i for i in texts if (is_processor and not _starts_with_bos(texts[i], bos_token)) is bare]
@@ -3898,7 +3894,6 @@ _CHECKED_ROWS = 8
 
 
 def _batched_rows(tokenize_row, tokenize_rows, check = False):
-    """check: also build some rows of the first batch one by one. After a difference or an error all rows are."""
     together = True
 
     def tokenize_batch(batch):
