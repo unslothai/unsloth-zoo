@@ -122,6 +122,9 @@ def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs(
 def test_media_cannot_be_discarded():
     ids = dict(chosen_ids = [5], rejected_ids = [6])
     assert prepare_reward_dataset([dict(ids, prompt = [2, 3])], _Tokenizer()) == [ids]
+    assert prepare_reward_dataset([dict(ids, chosen_mm_token_type_ids = [0])], _Tokenizer()) == [ids]
+    with pytest.raises(ValueError, match = "token_type_ids"):
+        prepare_reward_dataset([dict(ids, rejected_mm_token_type_ids = [0, 2])], _Tokenizer())
     with pytest.raises(ValueError, match = "pretokenized"):
         prepare_reward_dataset([dict(ids, prompt = dict(role = "user", content = [dict(type = "image", image = 1)]))], _Tokenizer())
     for key in ("image", "videos", "audio"):

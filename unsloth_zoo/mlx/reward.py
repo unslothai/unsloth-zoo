@@ -279,11 +279,17 @@ def _columns(row, kind, side=None):
 
 
 def check_model_inputs(row):
-    extra = [name for name, value in row.items() if _filled(value) and any(
-        key in name for key in (*utils._AUDIO_FEATURE_PAYLOAD_KEYS, "pixel_values", "image_grid", "video_grid",
-                                 "position_ids", "inputs_embeds", "token_type_ids", "image_features", "video_features",
-                                 "image_embeds", "video_embeds", "audio_embeds", "images_seq_mask")
-    )]
+    fields = (*utils._AUDIO_FEATURE_PAYLOAD_KEYS, "pixel_values", "image_grid", "video_grid", "position_ids",
+              "inputs_embeds", "token_type_ids", "image_features", "video_features", "image_embeds",
+              "video_embeds", "audio_embeds", "images_seq_mask")
+    extra = []
+    for name, value in row.items():
+        if not _filled(value) or not any(key in name for key in fields):
+            continue
+        # Gemma 4 returns these even on plain text. Zero denotes a text token.
+        if "token_type_ids" in name and not np.asarray(value).any():
+            continue
+        extra.append(name)
     if extra:
         raise ValueError(f"Unsloth MLX: cannot align {extra} with the scored tokens. Pass raw media and the processor.")
 
