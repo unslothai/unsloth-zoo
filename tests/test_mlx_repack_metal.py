@@ -7,7 +7,7 @@ from contextvars import copy_context
 from copy import copy, deepcopy
 from threading import Event, get_ident
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -1919,6 +1919,7 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
     root.parts = [_qlinear(512, 96, bits=5, group_size=gs, dtype=dtype, freeze=True) for _ in range(4)]
     root.lm_head = _qlinear(512, 96, freeze=True)
     root.admitted = [_qlinear(512, 96, bits=b, group_size=gs, dtype=dtype, freeze=True) for b in (3, 4, 6)]
+    root.admitted.append(_qlinear(512, 1088, bits=5, group_size=gs, dtype=dtype, freeze=True))
     root.refused = [_qlinear(512, 96, bits=2, group_size=gs, freeze=True)]
     root.refused.extend([_qlinear(512, 88, freeze=True), _qlinear(512, 96, dtype=mx.float32, freeze=True)])
     root.eval()
@@ -2051,6 +2052,24 @@ def test_simd_record_target(monkeypatch, tmp_path, dtype, gs):
     stock = mx.quantized_matmul(prompt, *p.borrow(), group_size=gs, bits=5)
     assert mx.allclose(actual, stock, atol=0.0001, rtol=0.008 if dtype == mx.bfloat16 else 0.001).item()
     assert inference.prefill_route(p, 64) == inference.prefill_route(p, 4096) == "compact"
+    wide = root.admitted[-1]
+    assert matmul.record_prefill_grid(1023, 1088, gs) is None
+    assert matmul.record_prefill_grid(1024, 96, gs) is None
+    assert matmul.record_prefill_grid(1024, 1 << 26, gs) is None
+    if gs >= 64:
+        assert matmul.record_prefill_grid(1024, 1088, gs) == (128 * 17 * 16, 1, 1)
+        rows = mx.random.normal((1115, 512), key=mx.random.key(7)).astype(dtype)
+        with patch.object(matmul, "record_prefill_grid", return_value=None):
+            expected = wide(rows)
+        launch = Mock(wraps=matmul._record_tile(matmul._LaneRecord(5, gs)))
+        with inference.dense_prefill_linear(root), patch.object(matmul, "_record_tile", return_value=launch), \
+                patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
+            route = "dense" if inference._dense_prefill_serves() else "compact"
+            assert inference.prefill_route(wide, len(rows)) == route
+            assert mx.array_equal(wide(rows).view(mx.uint16), expected.view(mx.uint16)).item()
+            assert launch.call_args.kwargs["grid"] == (128 * 17 * 18, 1, 1)
+    else:
+        assert matmul.record_prefill_grid(1024, 1088, gs) is None
     with inference.dense_prefill_linear(root), patch.object(matmul, "simd_record_unpack", wraps=matmul.simd_record_unpack) as unpack:
         assert inference.prefill_route(p, 64) == inference.prefill_route(p, 4096) == "compact"
         dense = p(mx.tile(prompt, (3, 1)))

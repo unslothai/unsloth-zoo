@@ -2373,7 +2373,14 @@ def _record_tile(layout):
     threadgroup X wa[BN*LD],xa[BM*LD];
     const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W;
     const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
-    const uint n0=BN*threadgroup_position_in_grid.x,m0=BM*threadgroup_position_in_grid.y;
+    uint col=threadgroup_position_in_grid.x,row=threadgroup_position_in_grid.y;
+    if(threadgroups_per_grid.y==1){
+        const uint width=N/BN,start=col/(4*width)*4,pos=col%(4*width);
+        const uint height=min(4u,(uint(x_shape[0])+BM-1)/BM-start);
+        row=start+pos%height;
+        col=pos/height;
+    }
+    const uint n0=BN*col,m0=BM*row;
     const uint n=n0+tid/(BK/V);
     mlx::steel::BlockMMA<X,U,BM,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
     const uint part=threadgroup_position_in_grid.z, span=K/threadgroups_per_grid.z;
@@ -2400,6 +2407,15 @@ def _record_tile(layout):
                                 header=header, source=src)
 
 
+def record_prefill_grid(m, n, group_size):
+    from .inference import _DENSE_QMM_MIN_ROWS
+
+    if m >= _DENSE_QMM_MIN_ROWS and group_size >= 64 and n % 64 == 0:
+        threads = 128 * (n // 64) * -(-m // 64)
+        if threads < 1 << 31:
+            return (threads, 1, 1)
+
+
 def simd_record_prefill(x, w, b, group_size=64):
     from .repack import _native_simd_qmm_splits
 
@@ -2410,12 +2426,14 @@ def simd_record_prefill(x, w, b, group_size=64):
     parts = _native_simd_qmm_splits(m, n, x.shape[1], group_size)
     layout = _LaneRecord(b, group_size)
     # One span per thread. Group 32 loads half as many codes.
-    bm = 32 if parts > 1 or 0 < m % 64 <= 32 else 64
+    # A single strip walks four row tiles per weight tile, sharing its reads through cache.
+    grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
+    bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
     bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64
     out = x.dtype if parts == 1 else mx.float32
     y, = _record_tile(layout)(
         inputs=[x, w.reshape(n, -1)], template=[("T", dtype), ("X", x.dtype), ("U", out), ("BM", bm), ("BN", bn)],
-        grid=(128 * (n // bn), -(-m // bm), parts), threadgroup=(128, 1, 1),
+        grid=grid or (128 * (n // bn), -(-m // bm), parts), threadgroup=(128, 1, 1),
         output_shapes=[(m, n) if parts == 1 else (parts, m, n)], output_dtypes=[out])
     return y if parts == 1 else mx.sum(y, axis=0).astype(x.dtype)
 
