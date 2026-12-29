@@ -16,6 +16,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import stat
 import sys
 import time
@@ -28,6 +29,11 @@ _MANIFEST_NAME = "manifest.json"
 _LOCK_NAME = ".lock"
 # Bounded so a wedged writer cannot hang interpreter exit; on timeout the save is skipped.
 _LOCK_TIMEOUT = 60
+
+# Every upgrade or source edit starts a new key folder, so folders nobody loads any more would pile up.
+# Only age decides: other environments share this cache, and each of their load hits renews the folder.
+_KEY_FOLDER = re.compile(r"[0-9a-f]{32}")
+_UNUSED_SECONDS = 30 * 24 * 60 * 60
 
 # The key is the set of models loaded in this process, not the call order.
 _STATE = {
@@ -553,7 +559,7 @@ pass
 
 
 @contextlib.contextmanager
-def _key_lock(directory):
+def _key_lock(directory, timeout = None):
     """Concurrent savers of one key would drop artifacts; yields True unlocked where locking is unsupported."""
     lock = None
     may_save = True
@@ -564,17 +570,18 @@ def _key_lock(directory):
         if _prepare_lock_file(path):
             _probe_os_lock(path)
             lock = _platform_lock(path)
-            lock.acquire()
+            # The clean-up passes 0: it never waits for another process.
+            lock.acquire() if timeout is None else lock.acquire(timeout = timeout)
         else:
-            _log("lock file is not a private regular file; skipping save")
+            _log("lock file is not a private regular file; skipping")
             may_save = False
     except Exception as error:
         lock = None
         may_save = _locking_unsupported(error)
         if may_save:
-            _log(f"save lock unsupported ({error!r}); saving unlocked")
+            _log(f"lock unsupported ({error!r}); continuing unlocked")
         else:
-            _log(f"save lock not acquired ({error!r}); skipping save")
+            _log(f"lock not acquired ({error!r}); skipping")
     try:
         yield may_save
     finally:
@@ -636,6 +643,9 @@ def megacache_load(model_type, compile_kwargs = None, torch_compile_options = No
             _log("torch reported no loadable artifacts; ignoring")
             return False
         _STATE["hit"] = True
+        # Marks the last use for _remove_unused_keys; a read-only cache keeps its old time.
+        with contextlib.suppress(OSError):
+            os.utime(manifest_path)
         _log(f"loaded bundle for key {key} ({len(data)} bytes)")
         return True
     except Exception as error:
@@ -678,10 +688,63 @@ def _save_key(key, model_keys):
         with _key_lock(directory) as may_save:
             if not may_save:
                 return False
-            return _save_locked(torch, key, directory, manifest_path, model_keys)
+            saved = _save_locked(torch, key, directory, manifest_path, model_keys)
+        # After the lock is released, so two processes cleaning up never hold one lock and want the other.
+        if saved:
+            _remove_unused_keys(directory)
+        return saved
     except Exception as error:
         _log(f"save failed ({error})")
         return False
+pass
+
+
+def _remove_key_folder(folder, unused_since):
+    """Unlinks only files this module writes and never recurses, so a folder holding anything else stays."""
+    manifest_path = os.path.join(folder, _MANIFEST_NAME)
+
+    def last_use():
+        # A save or a load hit stamps the manifest.
+        try:
+            return os.lstat(manifest_path).st_mtime
+        except FileNotFoundError:
+            return None
+
+    # Without a manifest the folder's own time counts, read before the lock file can change it.
+    if (last_use() or os.lstat(folder).st_mtime) > unused_since:
+        return False
+    with _key_lock(folder, timeout = 0) as may_remove:
+        # Again under the lock: it may have been loaded or saved meanwhile.
+        if not may_remove or (last_use() or 0) > unused_since:
+            return False
+        # The manifest first, so that none is left naming a removed bundle.
+        for name in sorted(os.listdir(folder), key = lambda name: name != _MANIFEST_NAME):
+            if name == _LOCK_NAME or name.startswith((_MANIFEST_NAME, "megacache")):
+                with contextlib.suppress(OSError):
+                    os.unlink(os.path.join(folder, name))
+    if os.name == "nt":  # which cannot unlink the lock file while it is held
+        with contextlib.suppress(OSError):
+            os.unlink(os.path.join(folder, _LOCK_NAME))
+    os.rmdir(folder)
+    return True
+pass
+
+
+def _remove_unused_keys(directory):
+    """Best-effort: a removed folder only ever costs its next user one local compile."""
+    try:
+        root, current = os.path.split(directory)
+        # Counted from the time the save just stamped: a file server's clock may differ from ours.
+        unused_since = os.lstat(os.path.join(directory, _MANIFEST_NAME)).st_mtime - _UNUSED_SECONDS
+        for name in os.listdir(root):
+            if not _KEY_FOLDER.fullmatch(name) or name in (current, _STATE["loaded_key"]):
+                continue
+            folder = os.path.join(root, name)
+            with contextlib.suppress(OSError):
+                if _is_trusted_directory(folder, allow_missing = False) and _remove_key_folder(folder, unused_since):
+                    _log(f"removed bundle folder {name}, unused for a month")
+    except Exception as error:
+        _log(f"clean-up skipped ({error})")
 pass
 
 
