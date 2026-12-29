@@ -22,6 +22,7 @@ import operator
 import textwrap
 import numpy as np
 import os
+import pickle
 import random
 import re
 import sys
@@ -6275,7 +6276,10 @@ def _tokenize_mlx_prompt_completion_row(
     )
 
 
-def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
+ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
+
+
+def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_generation_prompt=False):
     messages = (
         item if _looks_like_mlx_chat_messages(item)
         else _select_mlx_messages_or_raw(item)
@@ -6314,6 +6318,18 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask, stops=stops)
         if assistant_mask is not None else None
     )
+    if after_generation_prompt and labels is not None and messages[-1].get("role") == "assistant":
+        from .distill import chatml_row, supports_byte_offsets
+
+        options = _vlm_row_template_options(item, messages)
+        if supports_byte_offsets(tokenizer) or callable(getattr(tokenizer, "encode", None)):
+            _, cut = chatml_row(tokenizer, messages, template_kwargs=options)
+        else:
+            prompt_ids = _apply_mlx_chat_template_ids(
+                tokenizer, messages[:-1], state, tokenize=True, add_generation_prompt=True, **options,
+            )
+            cut = len(prompt_ids) if input_ids[:max(len(prompt_ids) - 1, 0)] == prompt_ids[:-1] else 0
+        labels[:cut] = [-100] * min(cut, len(labels))
     return input_ids, labels
 
 
@@ -6343,7 +6359,10 @@ def _prepare_labeled_text_dataset(
                 assistant_only_loss=assistant_only_loss,
             )
             if tokenized is None and assistant_only_loss:
-                tokenized = _tokenize_mlx_assistant_messages_row(tokenizer, row)
+                tokenized = _tokenize_mlx_assistant_messages_row(
+                    tokenizer, row,
+                    after_generation_prompt=assistant_only_loss == ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
+                )
             if tokenized is None and assistant_only_loss:
                 raise ValueError(
                     "You set `assistant_only_loss=True`, but the dataset is not "
@@ -7398,10 +7417,25 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
     )
 
 
+_VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
+
+
+@contextlib.contextmanager
+def _vlm_sizes_only(library_code):
+    """Shapes and ids only: the cheap resize filter is for library processors; custom ones get real pixels."""
+    token = _VLM_SIZES_ONLY.set(library_code)
+    try:
+        yield
+    finally:
+        _VLM_SIZES_ONLY.reset(token)
+
+
 def _resize_vlm_images(images, image_size):
     from PIL import Image
 
     target = (image_size, image_size) if isinstance(image_size, int) else image_size
+    sizes_only = _VLM_SIZES_ONLY.get()
+    resample = Image.Resampling.NEAREST if sizes_only else Image.Resampling.LANCZOS
     resized = []
     for image in images:
         if isinstance(image, (bytes, dict, str, os.PathLike)):
@@ -7422,9 +7456,12 @@ def _resize_vlm_images(images, image_size):
             from unsloth_zoo.image_orientation import turn_upright
             image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
-            image = image.convert("RGB")
+            if not (sizes_only and isinstance(image_size, int)):
+                image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
                 pass
+            elif sizes_only and getattr(image_size, "func", None) is _shrink_to_processor_size:
+                image = image_size(image, resample=resample)
             elif callable(image_size):
                 image = image_size(image)
             elif isinstance(image_size, int):
@@ -7434,9 +7471,11 @@ def _resize_vlm_images(images, image_size):
                 if side > image_size:
                     new_width = max(1, (width * image_size + side // 2) // side)
                     new_height = max(1, (height * image_size + side // 2) // side)
-                    image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                    image = image.resize((new_width, new_height), resample)
+                if sizes_only:
+                    image = image.convert("RGB")
             else:
-                image = image.resize(target, Image.Resampling.LANCZOS)
+                image = image.resize(target, resample)
             resized.append(image)
         else:
             resized.append(image)
@@ -10494,22 +10533,24 @@ def _filter_trainable_vlm_indices(
     removed = 0
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
     media_pins = []
+    library_code = _vlm_pipeline_is_library_code(processor, response_mask_fn, image_size)
     for idx in indices:
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
         )
-        batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
-            [item],
-            processor,
-            config,
-            max_seq_length,
-            image_size,
-            response_mask_fn=response_mask_fn,
-            formatting_func=None,
-            ignore_token_ids=ignore_token_ids,
-            completion_only_loss=completion_only_loss,
-            return_prompt_completion=True,
-        )
+        with _vlm_sizes_only(library_code):
+            batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
+                [item],
+                processor,
+                config,
+                max_seq_length,
+                image_size,
+                response_mask_fn=response_mask_fn,
+                formatting_func=None,
+                ignore_token_ids=ignore_token_ids,
+                completion_only_loss=completion_only_loss,
+                return_prompt_completion=True,
+            )
         valid_rows = _vlm_trainable_label_rows(batch_dict)
         # Removal uses the causal-shift predicate, the checker flag the full row; a 1-token row can pass only one.
         labels = batch_dict.get("labels")
@@ -10663,6 +10704,68 @@ def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=
         checker_good,
         tuple(pins),
     )
+
+
+def _same_decoded_vlm_picture(first, second):
+    """Not Pillow's ==: it leaves out palette alpha and EXIF edits, and copies both pictures whole."""
+    if (first.mode, first.size, first.info) != (second.mode, second.size, second.info):
+        return False
+    if getattr(first, "_exif", None) != getattr(second, "_exif", None):
+        return False
+    if any(first.getpalette(raw) != second.getpalette(raw) for raw in ("RGB", None)):
+        return False
+    width, height = first.size
+    rows = max(1, (1 << 18) // max(1, width))
+    boxes = ((0, top, width, min(height, top + rows)) for top in range(0, height, rows))
+    return all(first.crop(box).tobytes() == second.crop(box).tobytes() for box in boxes)
+
+
+def _same_vlm_value(first, second, _depth=0):
+    """Exact equality of two reads of one row; anything unknown counts as different."""
+    if first is second:
+        return True
+    kind = type(first)
+    if kind is not type(second) or _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
+        return False
+    if kind is dict:
+        return list(first) == list(second) and all(
+            _same_vlm_value(first[key], second[key], _depth + 1) for key in first
+        )
+    if kind in (list, tuple):
+        return len(first) == len(second) and all(
+            _same_vlm_value(a, b, _depth + 1) for a, b in zip(first, second)
+        )
+    if kind is float:
+        return first.hex() == second.hex()
+    if kind in (str, int, bool, bytes, bytearray):
+        return first == second
+    if kind is _LazyVLMImage:
+        return first.path == second.path
+    if kind is np.ndarray:
+        return first.dtype == second.dtype and not first.dtype.hasobject and np.array_equal(first, second)
+    pil_image = sys.modules.get("PIL.Image")
+    if pil_image is not None and isinstance(first, pil_image.Image):
+        return (
+            _vlm_pil_image_is_decoded(first) and _vlm_pil_image_is_decoded(second)
+            and _same_decoded_vlm_picture(first, second)
+        )
+    return False
+
+
+def _shared_finite_vlm_row(kept, item, checker_good, all_pins):
+    """kept (an earlier read of the row) if this read equals it, so epochs do not each hold the pictures."""
+    pins = []
+    row = _pinned_finite_vlm_row(item, checker_good, _all_pins=pins)
+    if kept is not None:
+        try:
+            if [taken for _, taken in kept.pins] == [taken for _, taken in pins] and _same_vlm_value(
+                kept.item, row.item
+            ):
+                return kept
+        except Exception:
+            pass
+    all_pins.extend(pins)
+    return row
 
 
 # Descriptors are captured at import so later mx.array patches cannot forge shape or dtype.
@@ -11199,6 +11302,64 @@ def recompute_in_backward(fn, captured):
     return call
 
 
+def _preprocessing_rng_states():
+    """Comparable copies of the global generators a processor can draw from; an unreadable one equals nothing."""
+    states = []
+    torch_module = sys.modules.get("torch")
+    for read in (
+        random.getstate,
+        lambda: pickle.dumps(np.random.get_state(legacy=False)),
+        lambda: None if torch_module is None else torch_module.random.get_rng_state().numpy().tobytes(),
+        lambda: _mlx_rng_key() or object(),
+    ):
+        try:
+            states.append(read())
+        except Exception:
+            states.append(object())
+    return states
+
+
+_VLM_LIBRARY_PACKAGES = frozenset({"transformers", "mlx_vlm", "unsloth", "unsloth_zoo"})
+_VLM_DECORATOR_PACKAGES = _VLM_LIBRARY_PACKAGES | {"torch", "functools", "contextlib", "dataclasses"}
+
+
+def _vlm_pipeline_is_library_code(processor, *hooks):
+    def root(module):
+        return str(module).partition(".")[0]
+
+    pending = [processor, *hooks] + [
+        getattr(processor, name, None)
+        for name in ("tokenizer", "image_processor", "video_processor", "feature_extractor")
+    ]
+    seen = {}
+    while pending:
+        value = pending.pop()
+        if value is None or isinstance(value, (type, int, str, tuple, list)) or id(value) in seen:
+            continue
+        seen[id(value)] = value
+        if isinstance(value, partial):
+            pending += [value.func, *filter(callable, (*value.args, *value.keywords.values()))]
+        elif isinstance(value, types.MethodType):
+            pending += [value.__func__, value.__self__]
+        elif isinstance(value, (types.FunctionType, functools._lru_cache_wrapper)):
+            # functools.wraps copies __module__, so ask where the function was really defined.
+            if isinstance(value, types.FunctionType) and (
+                root(value.__globals__.get("__name__")) not in _VLM_DECORATOR_PACKAGES
+            ):
+                return False
+            pending.append(getattr(value, "__wrapped__", None))
+        elif root(type(value).__module__) not in _VLM_LIBRARY_PACKAGES:
+            return False
+        else:
+            pending += filter(callable, getattr(value, "__dict__", {}).values())
+            for klass in type(value).__mro__[:-1]:
+                for member in vars(klass).values():
+                    member = member.fget if isinstance(member, property) else getattr(member, "__func__", member)
+                    if callable(member):
+                        pending.append(member)
+    return True
+
+
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
     """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
@@ -11446,6 +11607,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         "_visit_epoch_cache",
         "_mru",
         "_descriptors",
+        "_survey_drew_nothing",
         "_audio_flags",
         "_widths",
         "_padable",
@@ -11502,6 +11664,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         self._visit_epoch_cache = None
         self._mru = None
         self._descriptors = None
+        self._survey_drew_nothing = False
         self._audio_flags = None
         self._widths = None
         self._padable = None
@@ -11729,10 +11892,15 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                     return seen_bad, seen_good
         return seen_bad, seen_good
 
+    def _is_library_code(self):
+        return _vlm_pipeline_is_library_code(self._processor, self._response_mask_fn, self._image_size)
+
     def advance_preprocessing(self, visits):
         """Replays the processor over the first visits so a resumed run's RNG draws match the killed run."""
         visits = min(operator.index(visits), len(self._schedule))
         if visits <= 0:
+            return
+        if self._survey_drew_nothing and self._is_library_code():
             return
         self._mru = None
         for visit in range(visits):
@@ -11751,9 +11919,13 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         forbidden_sets = []
         audio_flags = []
         real_tokens = []
-        with _preserved_preprocessing_rng():
+        with _preserved_preprocessing_rng(), _vlm_sizes_only(self._is_library_code()):
+            rng_before = _preprocessing_rng_states()
+            drew_nothing = True
             for index in range(len(self._schedule)):
                 batch = self._build_batch(index)
+                # After every batch: a processor that seeds itself can end on the state it started from.
+                drew_nothing = drew_nothing and _preprocessing_rng_states() == rng_before
                 real_tokens.append(_real_token_count(batch))
                 width, axes, padable, forbidden = _vlm_width_survey(
                     batch,
@@ -11771,6 +11943,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                 padable_flags.append(bool(padable))
                 forbidden_sets.append(forbidden)
         self._descriptors = tuple(families)
+        self._survey_drew_nothing = drew_nothing
         self._real_tokens = tuple(real_tokens)
         self._audio_flags = tuple(audio_flags)
         self._widths = tuple(widths)
@@ -12000,21 +12173,25 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         )
 
     if formatted_items is None:
-        # Rows are read per scheduled slot so stochastic datasets refresh.
+        # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
-        rows = tuple(
-            # Release before pinning: a pin holds its payload and would keep each file open.
-            _pinned_finite_vlm_row(
-                _release_vlm_row_image_handles(
-                    _format_vlm_row_gating_audio(
-                        dataset[idx], formatting_func, processor,
-                    )
-                ),
-                True if _supervision is None else _supervision[idx],
-                _all_pins=media_pins,
-            )
-            for batch in schedule for idx in batch
-        )
+        first_reads = {}
+        rows = []
+        for batch in schedule:
+            for idx in batch:
+                # Release before pinning: a pin holds its payload and would keep each file open.
+                row = _shared_finite_vlm_row(
+                    first_reads.get(idx),
+                    _release_vlm_row_image_handles(
+                        _format_vlm_row_gating_audio(
+                            dataset[idx], formatting_func, processor,
+                        )
+                    ),
+                    True if _supervision is None else _supervision[idx],
+                    media_pins,
+                )
+                first_reads.setdefault(idx, row)
+                rows.append(row)
         _verify_vlm_media_pins(media_pins)
         remapped = []
         offset = 0
@@ -13667,7 +13844,10 @@ def _iter_lazy_tokenized_text_rows(
                     state=state,
                 )
                 if labeled is None and assistant_only_loss:
-                    labeled = _tokenize_mlx_assistant_messages_row(tokenizer, row, state=state)
+                    labeled = _tokenize_mlx_assistant_messages_row(
+                        tokenizer, row, state=state,
+                        after_generation_prompt=assistant_only_loss == ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
+                    )
             if labeled is not None:
                 ids, labels = labeled
                 if max_seq_length is not None:

@@ -353,6 +353,60 @@ def image_placeholders(model):
     return getattr(model.vllm_engine, "_unsloth_placeholder_ids", None)
 
 
+_TRL_ENGINE_KNOBS = {
+    "vllm_model_impl": "vllm", "vllm_enable_sleep_mode": False, "vllm_gpu_memory_utilization": 0.3,
+    "vllm_max_model_length": None,
+}
+
+
+def rollout_engine(model, args, who):
+    if not getattr(args, "use_vllm", False):
+        return False
+    if getattr(args, "vllm_mode", "colocate") != "colocate":
+        raise NotImplementedError(f"Unsloth MLX {who}: vllm_mode='server' is not supported; the vLLM engine runs in-process.")
+    if getattr(args, "vllm_tensor_parallel_size", 1) != 1 or getattr(args, "vllm_structured_outputs_regex", None):
+        raise NotImplementedError(
+            f"Unsloth MLX {who}: vllm_tensor_parallel_size > 1 and vllm_structured_outputs_regex are not supported."
+        )
+    defaults = {**_TRL_ENGINE_KNOBS, **{name: getattr(type(args), name) for name in _TRL_ENGINE_KNOBS if hasattr(type(args), name)}}
+    changed = sorted(name for name, default in defaults.items() if getattr(args, name, default) != default)
+    if changed:
+        warnings.warn(
+            f"Unsloth MLX {who}: {changed} have no effect; from_pretrained(fast_inference=True) builds the vLLM engine.",
+            stacklevel=3,
+        )
+    if getattr(model, "vllm_engine", None) is None:
+        raise ValueError(
+            f"Unsloth MLX {who}: use_vllm samples with the vLLM engine that "
+            "from_pretrained(fast_inference=True) starts when vllm-metal is installed; this model has none."
+        )
+    if not plain_lora(model):
+        raise ValueError(
+            f"Unsloth MLX {who}: use_vllm needs plain LoRA training; the vLLM engine keeps the loaded weights and "
+            "applies only LoRA A/B, so full fine-tuning, DoRA, QAT, MoE expert LoRA and trained full modules "
+            "sample on MLX."
+        )
+    if not getattr(model, "_unsloth_vllm_shared", False):
+        raise ValueError(
+            f"Unsloth MLX {who}: use_vllm needs an in-process vLLM engine that shares the training model's weights; "
+            "this one loaded its own copy (a multiprocess engine, or a layout it could not match), so its base "
+            f"differs from the one being trained and {who} samples on MLX."
+        )
+    return True
+
+
+def generate_with_live_adapter(model, prompts, params):
+    """Token ids the model's vLLM engine samples for each prompt under a snapshot of the live adapter, stop id included."""
+    request = load_lora(model, load_tensors=True)
+    try:
+        outputs = model.vllm_engine.generate(
+            [{"prompt_token_ids": list(prompt)} for prompt in prompts], params, lora_request=request, use_tqdm=False,
+        )
+    finally:
+        release_lora(model, request)
+    return [list(output.outputs[0].token_ids) for output in outputs]
+
+
 def _live_adapter(model):
     """Live LoRA per module in PEFT layout (A = lora_a.T, B = lora_b.T, scale); None unless plain LoRA."""
     import mlx.core as mx

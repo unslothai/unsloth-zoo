@@ -5,7 +5,7 @@ import contextlib
 import io
 
 import pytest
-from datasets import Dataset
+from datasets import Dataset, DatasetDict
 from torch.utils.data import DataLoader
 
 from unsloth_zoo.dataset_utils import train_on_responses_only
@@ -105,3 +105,16 @@ def test_an_all_masked_arrow_split_fails_like_the_default_format():
     arrow, _ = _run(_rows([NO_RESPONSE, NO_RESPONSE]).with_format("arrow"))
     assert base[0] == "error" and "nothing to train on" in base[2]
     assert arrow == base
+
+
+@pytest.mark.parametrize("mapping", [dict, DatasetDict])
+def test_response_masking_does_not_replace_the_callers_splits(mapping):
+    rows = _rows(MIXED)
+    splits = mapping(train = rows, test = _rows([list(ROW)]))
+    original = dict(splits)
+    trainer, _ = _run(splits["train"], splits)
+    assert type(trainer.eval_dataset) is mapping
+    assert len(trainer.eval_dataset["train"]) == 3
+    assert "labels" in trainer.eval_dataset["test"].column_names
+    for name, split in original.items():
+        assert splits[name] is split

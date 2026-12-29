@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import functools
 import inspect
 import json
 import os
+import types
 
 import numpy as np
 import pytest
@@ -1313,6 +1315,146 @@ def test_vlm_resume_replays_the_skipped_preprocessing_stream(
     assert resumed == full[4:]
 
 
+def _count_this_file_as_library_code(monkeypatch):
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    for name in ("_VLM_LIBRARY_PACKAGES", "_VLM_DECORATOR_PACKAGES"):
+        packages = getattr(utils_mod, name, frozenset())
+        monkeypatch.setattr(utils_mod, name, packages | {__name__.partition(".")[0]}, raising=False)
+
+
+def _user_function(wrapped=lambda *args, **_kwargs: args[0]):
+    def user(*args, **kwargs):
+        return wrapped(*args, **kwargs)
+
+    user = types.FunctionType(user.__code__, {"__name__": "my_project"}, "user", None, user.__closure__)
+    return functools.wraps(wrapped)(user)
+
+
+def _skipped_visits_case(monkeypatch, kind, surveyed=True):
+    import random
+    from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
+
+    calls = []
+
+    class Processor(_RandomAugmentingProcessor if kind == "draws" else _ContentProcessor):
+        def __call__(self, text, **kwargs):
+            calls.append(list(text))
+            if kind == "seeds itself":
+                np.random.seed(len(calls) % 4)
+            return super().__call__(text, **kwargs)
+
+    _count_this_file_as_library_code(monkeypatch)
+    Processor.tokenizer = _TinyTokenizer()
+    Processor.image_processor = None
+    processor = Processor()
+    if kind == "custom":
+        Processor.__module__ = "transformers_modules.my_model.processing"
+    elif kind == "patched part":
+        processor.tokenizer.pad = _user_function()
+    elif kind == "patched class":
+        Processor.__call__ = _user_function(Processor.__call__)
+    elif kind == "patched with an object":
+        processor.tokenizer.pad = type("Pad", (), {"__module__": "my_project", "__call__": lambda self: None})()
+    elif kind == "own generator":
+        processor.tokenizer.pad = np.random.RandomState(0).permutation
+    random.seed(7)
+    np.random.seed(0)
+    plan = _create_vlm_batch_plan(
+        dataset=[{"text": str(i)} for i in range(4)],
+        processor=processor,
+        config={"image_size": 16, "image_token_id": 200},
+        batch_size=1,
+        max_seq_length=8,
+        dataset_order="sequential",
+        image_size=_user_function() if kind == "own resize" else None,
+    )
+    if surveyed:
+        plan.ensure_descriptors()
+    del calls[:]
+    plan.advance_preprocessing(2)
+    replayed = len(calls)
+    return replayed, [plan.materialize(i)["input_ids"].tolist() for i in (2, 3)]
+
+
+def test_vlm_resume_does_not_rebuild_trained_batches_when_the_survey_drew_nothing(monkeypatch):
+    _skip_if_mlx_core_was_replaced()
+
+    replayed, batches = _skipped_visits_case(monkeypatch, "draws nothing")
+    assert replayed == 0
+    assert batches == _skipped_visits_case(monkeypatch, "draws nothing", surveyed=False)[1]
+
+
+@pytest.mark.parametrize("kind, surveyed", [
+    ("draws", True), ("seeds itself", True), ("draws nothing", False), ("custom", True), ("patched part", True),
+    ("patched class", True), ("patched with an object", True), ("own generator", True), ("own resize", True),
+])
+def test_vlm_resume_still_replays_what_may_have_drawn(monkeypatch, kind, surveyed):
+    _skip_if_mlx_core_was_replaced()
+
+    replayed, batches = _skipped_visits_case(monkeypatch, kind, surveyed)
+    assert replayed == 2
+    if kind == "draws":
+        assert batches == _skipped_visits_case(monkeypatch, kind, False)[1]
+
+
+@pytest.mark.parametrize("library", [True, False])
+@pytest.mark.parametrize("masked", [True, False])
+def test_vlm_survey_and_label_filter_skip_the_slow_resize_with_the_same_result(monkeypatch, library, masked):
+    _skip_if_mlx_core_was_replaced()
+    from PIL import Image
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    seen = []
+
+    class Processor(_ContentProcessor):
+        def __call__(self, text, images=None, **_kwargs):
+            pictures = [row[0] if isinstance(row, (list, tuple)) else row for row in images]
+            seen.append([(p.mode, p.size, p.tobytes()) for p in pictures])
+            rows = [[int(t), *[200] * (p.width // 8), int(t) + 1] for t, p in zip(text, pictures)]
+            width = max(map(len, rows))
+            return {
+                "input_ids": np.array([r + [2] * (width - len(r)) for r in rows], dtype=np.int32),
+                "attention_mask": np.array([[1] * len(r) + [0] * (width - len(r)) for r in rows], dtype=np.int32),
+            }
+
+    def mask_fn(batch):
+        return {"labels": [[-100] * len(r) if r[0] == 13 else list(r) for r in batch["input_ids"]]}
+
+    if library:
+        _count_this_file_as_library_code(monkeypatch)
+        Processor.image_processor = None
+    noise = np.random.RandomState(0)
+    pictures = [Image.fromarray(noise.randint(0, 255, (h, w, 3), dtype=np.uint8))
+                for w, h in ((64, 32), (32, 64), (100, 7), (9, 16))]
+    pictures.append(pictures[0].convert("P"))
+    pictures.append(pictures[0].convert("RGBA"))
+    dataset = [{"text": str(10 + i), "images": [p]} for i, p in enumerate(pictures)]
+
+    def run(real_pixels):
+        if real_pixels:
+            monkeypatch.setattr(utils_mod, "_vlm_sizes_only", lambda *a: contextlib.nullcontext(), raising=False)
+        del seen[:]
+        plan = utils_mod._create_vlm_batch_plan(
+            dataset, Processor(), {"image_token_id": 200}, 2, 64, image_size=16,
+            response_mask_fn=mask_fn if masked else None, dataset_order="sequential",
+        )
+        plan.ensure_descriptors()
+        before_training = list(seen)
+        del seen[:]
+        batches = [{k: v.tolist() for k, v in plan.materialize(i).items()} for i in range(len(plan))]
+        facts = (plan.schedule, plan._descriptors, plan._widths, plan._real_tokens, plan._padable, plan._forbidden,
+                 [row.checker_good for row in plan.rows])
+        return before_training, list(seen), batches, facts
+
+    fast, slow = run(False), run(True)
+    assert fast[1:] == slow[1:]
+    assert len(fast[2]) == 3
+    sizes = [[[(mode, size) for mode, size, _ in call] for call in arm[0]] for arm in (fast, slow)]
+    assert sizes[0] == sizes[1]
+    assert (fast[0] == slow[0]) is (not library)
+
+
 def test_vlm_eval_batches_leave_the_training_preprocessing_stream_alone(
     monkeypatch, tmp_path,
 ):
@@ -1473,6 +1615,62 @@ def test_vlm_plan_resamples_a_visit_dependent_dataset_per_occurrence():
     plan.materialize_all()
     assert dataset.visits == [2, 2, 2]
     assert [int(plan[i]["input_ids"][0, 0].item()) for i in range(len(plan))] == heads
+
+
+def test_vlm_plan_keeps_one_copy_of_a_picture_that_reads_the_same_every_epoch():
+    _skip_if_mlx_core_was_replaced()
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
+
+    class _DecodingDataset:
+        """Like a datasets.Dataset: a new picture object per read; row 1 is a random crop."""
+
+        def __init__(self):
+            self.reads = 0
+
+        def __len__(self):
+            return 3
+
+        def __getitem__(self, index):
+            self.reads += 1
+            tone = self.reads if index == 1 else index
+            return {"text": str(index), "meta": [{"image": Image.new("RGB", (8, 8), (tone, 0, 0))}],
+                    "array": np.full((2, 2), index)}
+
+    dataset = _DecodingDataset()
+    plan = _create_vlm_batch_plan(
+        dataset=dataset,
+        processor=_ContentProcessor(),
+        config={"image_size": 16, "image_token_id": 200},
+        batch_size=1,
+        max_seq_length=8,
+        num_batches=9,
+        dataset_order="sequential",
+    )
+    assert dataset.reads == len(plan.rows) == 9
+    for index, copies in ((0, 1), (1, 3), (2, 1)):
+        assert len({id(row.item["meta"][0]["image"]) for row in plan.rows[index::3]}) == copies
+    assert [row.item["meta"][0]["image"].getpixel((0, 0))[0] for row in plan.rows] == [0, 2, 2, 0, 5, 2, 0, 8, 2]
+
+    from unsloth_zoo.mlx.utils import _same_vlm_value
+
+    turned = Image.new("RGB", (8, 8))
+    turned.info["exif"] = b"turned"
+    edited = Image.new("RGB", (8, 8))
+    edited.getexif()[0x0112] = 6
+    clear, solid = Image.new("P", (8, 8)), Image.new("P", (8, 8))
+    clear.putpalette(bytes([9, 9, 9, 0]), "RGBA")
+    solid.putpalette(bytes([9, 9, 9, 255]), "RGBA")
+    tall = Image.new("RGB", (1024, 600))
+    tall_edit = tall.copy()
+    tall_edit.putpixel((1023, 599), (0, 0, 1))
+    assert _same_vlm_value(tall, tall.copy())
+    assert _same_vlm_value(clear, clear.copy()) and _same_vlm_value(float("nan"), float("nan"))
+    for a, b in ((turned, Image.new("RGB", (8, 8))), (Image.new("L", (8, 8)), Image.new("P", (8, 8))),
+                 (edited, Image.new("RGB", (8, 8))), (clear, solid), (tall, tall_edit), (0.0, -0.0),
+                 (1, True), (np.zeros(2), np.zeros(2, np.float32)), ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+                 (object(), object()), ([1], [1, 2]), ("a", "b")):
+        assert not _same_vlm_value(a, b)
 
 
 def test_vlm_plan_pins_each_visit_against_a_nested_in_place_formatting_func():
@@ -3031,3 +3229,106 @@ def test_qwen4_exp_ngram_table_gathers_on_device_while_training_as_upstream(monk
     assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
     model.config = SimpleNamespace(model_type="qwen4_moe_text", ple_storage={"manifest": "ple/manifest.json"})
     assert not resolve_training_compile(model, policy=MLXVLMCompilePolicy(mode="best_effort")).enabled
+
+
+def test_vlm_sizes_only_shrinks_to_the_processor_size_without_the_slow_filter():
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _get_vlm_image_size, _resize_vlm_images, _vlm_sizes_only
+
+    image_processor = types.SimpleNamespace(
+        do_resize=True, size={"height": 16, "width": 16}, resample=Image.Resampling.BICUBIC)
+    shrink = _get_vlm_image_size({"model_type": "gemma3"}, types.SimpleNamespace(image_processor=image_processor))
+    picture = Image.fromarray(np.random.RandomState(0).randint(0, 255, (90, 70, 3), dtype=np.uint8))
+    for sizes_only, filter_ in ((True, Image.Resampling.NEAREST), (False, Image.Resampling.BICUBIC)):
+        with _vlm_sizes_only(sizes_only):
+            (shrunk,) = _resize_vlm_images([picture], shrink)
+        assert shrunk.tobytes() == picture.resize((16, 16), filter_).tobytes()
+
+
+@pytest.mark.parametrize("draws", [False, True])
+def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch, tmp_path, draws):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    from mlx.utils import tree_flatten
+    from mlx_vlm.models.qwen2_5_vl import config as configs, qwen2_5_vl
+    from PIL import Image
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast, Qwen2_5_VLProcessor, Qwen2VLImageProcessor, Qwen2VLVideoProcessor
+    import unsloth_zoo.mlx.utils as utils_mod
+    from unsloth_zoo.mlx.compile import install_mlx_compile_patches
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    install_mlx_compile_patches()
+    words = ["<pad>", "<unk>", "<|im_start|>", "<|im_end|>", "<|image_pad|>", "<|video_pad|>", "<|vision_start|>",
+             "<|vision_end|>", "user", "assistant", "look", *map(str, range(8))]
+    ids = {word: i for i, word in enumerate(words)}
+    template = (
+        "{% for m in messages %}<|im_start|> {{ m['role'] }} {% for c in m['content'] %}{% if c['type'] == 'image' %}"
+        "<|vision_start|><|image_pad|><|vision_end|>{% else %} {{ c['text'] }} {% endif %}{% endfor %}<|im_end|> "
+        "{% endfor %}")
+
+    def processor():
+        backend = Tokenizer(models.WordLevel(ids, unk_token="<unk>"))
+        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>", eos_token="<|im_end|>",
+            additional_special_tokens=[w for w in words if w.startswith("<|")])
+        pixels = {"min_pixels": 28 * 28, "max_pixels": 112 * 112}
+        built = Qwen2_5_VLProcessor(Qwen2VLImageProcessor(**pixels), tokenizer, Qwen2VLVideoProcessor(**pixels),
+                                    chat_template=template)
+        if draws:
+            inner = built.image_processor.preprocess
+
+            def brighten(*args, **kwargs):
+                out = inner(*args, **kwargs)
+                out["pixel_values"] = out["pixel_values"] * (1 + np.random.rand())
+                return out
+            built.image_processor.preprocess = brighten
+        return built
+
+    noise = np.random.RandomState(0)
+    dataset = [{
+        "messages": [
+            {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "look"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": str(i)}]},
+        ],
+        "images": [Image.fromarray(noise.randint(0, 255, (200 + 90 * (i % 3), 240, 3), dtype=np.uint8))],
+    } for i in range(6)]
+    built, visits = utils_mod.FiniteVLMBatchPlan._build_batch, []
+    monkeypatch.setattr(utils_mod.FiniteVLMBatchPlan, "_build_batch",
+                        lambda self, index, **kw: visits.append(index) or built(self, index, **kw))
+
+    def train(name, resume=None):
+        mx.random.seed(0)
+        np.random.seed(0)
+        config = {
+            "model_type": "qwen2_5_vl", "vocab_size": len(words), "image_token_id": ids["<|image_pad|>"],
+            "video_token_id": ids["<|video_pad|>"], "vision_start_token_id": ids["<|vision_start|>"],
+            "vision_end_token_id": ids["<|vision_end|>"],
+        }
+        model = qwen2_5_vl.Model(configs.ModelConfig(
+            **config,
+            text_config=configs.TextConfig(
+                model_type="qwen2_5_vl", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
+                num_attention_heads=2, rms_norm_eps=1e-6, vocab_size=len(words), num_key_value_heads=1,
+                max_position_embeddings=256, rope_scaling={"type": "mrope", "mrope_section": [4, 2, 2]}),
+            vision_config=configs.VisionConfig(
+                depth=2, hidden_size=32, intermediate_size=64, out_hidden_size=32, num_heads=2, patch_size=14,
+                window_size=56, fullatt_block_indexes=[1])))
+        model._config = config
+        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=4, random_state=3407)
+        proc = processor()
+        trainer = MLXTrainer(model=model, tokenizer=proc, processor=proc, train_dataset=dataset, args=MLXTrainingConfig(
+            per_device_train_batch_size=1, gradient_accumulation_steps=2, max_steps=6, save_steps=3, logging_steps=1,
+            learning_rate=1e-2, max_seq_length=128, image_size=112, compile=True, compile_mode="strict",
+            use_cce=False, seed=3407, report_to="none", output_dir=str(tmp_path / name)))
+        del visits[:]
+        trainer.train(resume_from_checkpoint=resume)
+        return trainer._train_loss_history, dict(tree_flatten(model.trainable_parameters())), len(visits)
+
+    losses, weights, built_full = train("full")
+    resumed_losses, resumed_weights, built_resumed = train("resumed", str(tmp_path / "full" / "checkpoint-3"))
+    assert len(set(losses)) == 6 and resumed_losses == losses
+    assert all(mx.array_equal(weights[name], resumed_weights[name]).item() for name in weights)
+    assert (built_full, built_resumed) == (24, 24 if draws else 18)

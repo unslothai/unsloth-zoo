@@ -26,8 +26,14 @@ from unsloth_zoo.mlx.speculative import (
 def _simulated_attention_tree_imports(request, monkeypatch):
     from mlx_simulation import mlx_is_simulated
 
+    if not mlx_is_simulated():
+        return
+    # By what a test calls, not by its name: a new test that builds an engine is covered too.
+    called = request.function.__code__.co_names
+    if "_bare_engine" in called:
+        monkeypatch.setattr(S.mx, "stream", nullcontext)
     # The simulation hides this package so that nothing reports the engine as available; these tests build one anyway.
-    if mlx_is_simulated() and request.node.name.startswith("test_attention_"):
+    if "_attention_steps" in called or request.node.name.startswith("test_attention_"):
         common = SimpleNamespace(DECODE_BLOCK_SIZE = 8, generation_stream = None, verify_forward = None)
         monkeypatch.setitem(sys.modules, "mlx_vlm.speculative", SimpleNamespace(common = common))
         monkeypatch.setitem(sys.modules, "mlx_vlm.speculative.common", common)
@@ -2276,6 +2282,10 @@ def test_a_temperature_whose_scores_overflow_drafts_without_noise():
 def test_the_ranked_head_leaves_extreme_sampling_to_the_sampler(monkeypatch):
     monkeypatch.setattr(I, "_fast_verify_held", lambda model: True)
     monkeypatch.setattr(S.mx.metal, "is_available", lambda: True)
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():  # torch has no uint64 addition; which requests are served does not depend on the keys
+        monkeypatch.setattr(S, "_ranked_position_keys", lambda seed, positions: positions)
     engine = SimpleNamespace(_invariant = True, lm = None)
     drafted = SimpleNamespace(seed_tokens = None, tokens = S.mx.array([1, 2]), block = SimpleNamespace(depth = S.mx.array([0, 1])))
 

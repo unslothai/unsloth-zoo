@@ -1478,6 +1478,10 @@ def patch_flex_mask_keeps_padding_mask_mod():
             return original(*args, **kwargs)
         bound.apply_defaults()
         arguments = bound.arguments
+        q_offset = arguments.get("q_offset", None)
+        if isinstance(q_offset, torch.Tensor):
+            # A used static cache hands over its live counter, and moves it before attention reads the mask.
+            arguments["q_offset"] = q_offset.clone()
         mask = arguments["attention_mask"]
         if (
             isinstance(mask, torch.Tensor)
