@@ -18446,18 +18446,23 @@ def _draft_selector_kernel():
                 total = simd_sum(total);
                 if (lane == 0) scores[candidate] = float(T(float(unary[(b * LENGTH + p) * TOP + candidate]) + float(T(total))));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (thread_index_in_threadgroup == 0) {
-                    uint best = 0;
-                    for (uint j = 1; j < TOP; ++j) if (scores[j] > scores[best]) best = j;
-                    previous = ids[(b * LENGTH + p) * TOP + best];
-                    path[b * LENGTH + p] = previous;
+                if (candidate == 0) {
+                    float score = lane < TOP ? scores[lane] : -INFINITY;
+                    float peak = simd_max(isnan(score) ? -INFINITY : score);
+                    uint best = simd_min(score == peak ? lane : 32u);
+                    if (isnan(scores[0])) best = 0;  // No later score compares greater than an initial NaN.
                     if (SOFTCAP) {
                         const float cap = as_type<float>(uint(SOFTCAP));
-                        for (uint j = 0; j < TOP; ++j) scores[j] = cap * metal::precise::tanh(scores[j] / cap);
+                        score = cap * metal::precise::tanh(score / cap);
                     }
+                    float value = exp(score - simd_shuffle(score, best));
                     float denominator = 0.0f;
-                    for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - scores[best]);
-                    confidence[b * LENGTH + p] = 1.0f / denominator;
+                    for (uint j = 0; j < TOP; ++j) denominator += simd_shuffle(value, j);
+                    if (lane == 0) {
+                        previous = ids[(b * LENGTH + p) * TOP + best];
+                        path[b * LENGTH + p] = previous;
+                        confidence[b * LENGTH + p] = 1.0f / denominator;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }

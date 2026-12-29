@@ -7377,6 +7377,18 @@ def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
     selector.predecessor_codebook.weight = mx.zeros_like(selector.predecessor_codebook.weight)
     assert mx.array_equal(inference._draft_selector(selector, previous, hidden, candidates, mx.zeros_like(unary)), candidates[:, :, 0])
     assert mx.allclose(selector.__dict__["_unsloth_confidence"], mx.full((2, 7), 1 / 16))
+    ids = mx.arange(18, dtype = mx.uint32).reshape(2, 3, 3)
+    scores = mx.array([[[mx.nan, 1, 2], [0, mx.nan, 1], [-1, -1, -2]],
+                       [[1, 3, 3], [300, 500, 400], [-mx.inf, -mx.inf, -mx.inf]]], dtype)
+    path = inference._draft_selector(selector, previous[:, :3, :3], hidden[:, :3], ids, scores, softcap = 30.0)
+    assert path.tolist() == [[0, 5, 6], [10, 13, 15]]
+    confidence = selector.__dict__["_unsloth_confidence"]
+    assert mx.all(mx.isnan(confidence[0, :2])) and mx.allclose(confidence[1, 1:], mx.full((2,), 1 / 3))
+    # Each exp(-17) rounds away after 1.0, but fifteen of them added first contribute five float32 ulps.
+    scores = mx.full(unary.shape, -17, dtype)
+    scores[0, :, 0], scores[1, :, -1] = 0, 0
+    inference._draft_selector(selector, previous, hidden, candidates, scores)
+    assert selector.__dict__["_unsloth_confidence"].tolist() == [[1.0] * 7, [1.0 - 5 * 2**-23] * 7]
 
 
 def _contract_target():
