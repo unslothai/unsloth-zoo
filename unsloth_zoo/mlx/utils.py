@@ -10619,6 +10619,20 @@ def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=
     )
 
 
+def _same_decoded_vlm_picture(first, second):
+    """Not Pillow's ==: it leaves out palette alpha and EXIF edits, and copies both pictures whole."""
+    if (first.mode, first.size, first.info) != (second.mode, second.size, second.info):
+        return False
+    if getattr(first, "_exif", None) != getattr(second, "_exif", None):
+        return False
+    if any(first.getpalette(raw) != second.getpalette(raw) for raw in ("RGB", None)):
+        return False
+    width, height = first.size
+    rows = max(1, (1 << 18) // max(1, width))
+    boxes = ((0, top, width, min(height, top + rows)) for top in range(0, height, rows))
+    return all(first.crop(box).tobytes() == second.crop(box).tobytes() for box in boxes)
+
+
 def _same_vlm_value(first, second, _depth=0):
     """Exact equality of two reads of one row; anything unknown counts as different."""
     if first is second:
@@ -10634,7 +10648,9 @@ def _same_vlm_value(first, second, _depth=0):
         return len(first) == len(second) and all(
             _same_vlm_value(a, b, _depth + 1) for a, b in zip(first, second)
         )
-    if kind in (str, int, float, bool, bytes, bytearray):
+    if kind is float:
+        return first.hex() == second.hex()
+    if kind in (str, int, bool, bytes, bytearray):
         return first == second
     if kind is _LazyVLMImage:
         return first.path == second.path
@@ -10642,9 +10658,9 @@ def _same_vlm_value(first, second, _depth=0):
         return first.dtype == second.dtype and not first.dtype.hasobject and np.array_equal(first, second)
     pil_image = sys.modules.get("PIL.Image")
     if pil_image is not None and isinstance(first, pil_image.Image):
-        # Pillow compares mode, size, info, palette and pixels, and would decode an unread picture.
         return (
-            _vlm_pil_image_is_decoded(first) and _vlm_pil_image_is_decoded(second) and first == second
+            _vlm_pil_image_is_decoded(first) and _vlm_pil_image_is_decoded(second)
+            and _same_decoded_vlm_picture(first, second)
         )
     return False
 
@@ -10660,7 +10676,6 @@ def _shared_finite_vlm_row(kept, item, checker_good, all_pins):
             ):
                 return kept
         except Exception:
-            # A value that cannot be compared stays separate.
             pass
     all_pins.extend(pins)
     return row

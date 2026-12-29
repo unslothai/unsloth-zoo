@@ -1514,7 +1514,18 @@ def test_vlm_plan_keeps_one_copy_of_a_picture_that_reads_the_same_every_epoch():
 
     turned = Image.new("RGB", (8, 8))
     turned.info["exif"] = b"turned"
+    edited = Image.new("RGB", (8, 8))
+    edited.getexif()[0x0112] = 6
+    clear, solid = Image.new("P", (8, 8)), Image.new("P", (8, 8))
+    clear.putpalette(bytes([9, 9, 9, 0]), "RGBA")
+    solid.putpalette(bytes([9, 9, 9, 255]), "RGBA")
+    tall = Image.new("RGB", (1024, 600))
+    tall_edit = tall.copy()
+    tall_edit.putpixel((1023, 599), (0, 0, 1))
+    assert _same_vlm_value(tall, tall.copy())
+    assert _same_vlm_value(clear, clear.copy()) and _same_vlm_value(float("nan"), float("nan"))
     for a, b in ((turned, Image.new("RGB", (8, 8))), (Image.new("L", (8, 8)), Image.new("P", (8, 8))),
+                 (edited, Image.new("RGB", (8, 8))), (clear, solid), (tall, tall_edit), (0.0, -0.0),
                  (1, True), (np.zeros(2), np.zeros(2, np.float32)), ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
                  (object(), object()), ([1], [1, 2]), ("a", "b")):
         assert not _same_vlm_value(a, b)
