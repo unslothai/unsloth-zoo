@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A save removes key folders nobody has used for a long time, and nothing else."""
+"""A save removes bundles nobody has used for a long time, and nothing else."""
 
 from __future__ import annotations
 
@@ -87,6 +87,11 @@ def _seed(root, name, days, size = 10):
     return folder
 
 
+def _emptied(folder):
+    # The folder and its lock file stay; some filelock versions remove the lock file on release.
+    return folder.is_dir() and {p.name for p in folder.iterdir()} <= {".lock"}
+
+
 def _age(path, days):
     then = time.time() - days * _DAY
     os.utime(path, (then, then))
@@ -95,7 +100,7 @@ def _age(path, days):
 def test_a_save_removes_only_folders_unused_for_a_month(cache, root):
     old, older, recent = _seed(root, "a" * 32, 31), _seed(root, "b" * 32, 400), _seed(root, "d" * 32, 29)
     assert cache.megacache_save() is True
-    assert not old.exists() and not older.exists()
+    assert _emptied(old) and _emptied(older)
     assert (recent / "manifest.json").exists() and (recent / _BUNDLE).exists()
     assert (root / _CURRENT / "manifest.json").exists()
 
@@ -150,7 +155,7 @@ def test_the_clean_up_can_be_switched_off(cache, root, monkeypatch, value, remov
     old = _seed(root, "a" * 32, 400)
     monkeypatch.setenv("UNSLOTH_MEGA_CACHE_CLEANUP", value)
     assert cache.megacache_save() is True
-    assert old.exists() is not removed
+    assert _emptied(old) is removed
 
 
 @pytest.mark.parametrize("newest", ("st_mtime", "st_atime", "st_ctime"))
@@ -169,7 +174,7 @@ def test_real_times_a_restored_backup_stays_until_it_is_unused(cache, root, monk
     time.sleep(2.5)
     monkeypatch.setattr(sys.modules["torch"].compiler, "save_cache_artifacts", lambda: (b"newer bundle", {}))
     assert cache.megacache_save() is True
-    assert not restored.exists()
+    assert _emptied(restored)
 
 
 def test_a_time_in_the_future_stays(cache, root):
@@ -183,7 +188,7 @@ def test_other_names_stay(cache, root, name):
     folder = _seed(root, name, 400)
     control = _seed(root, "b" * 32, 400)
     assert cache.megacache_save() is True
-    assert len(list(folder.iterdir())) == 3 and not control.exists()
+    assert len(list(folder.iterdir())) == 3 and _emptied(control)
 
 
 @pytest.mark.parametrize("extra", ("mine.txt", "manifest.json.bak", "megacache-notes.bin", "megacache-dir/"))
@@ -195,7 +200,7 @@ def test_a_key_folder_with_anything_else_in_it_stays_whole(cache, root, extra):
         (folder / extra).write_text("keep")
         _age(folder / extra, 400)
     assert cache.megacache_save() is True
-    assert len(list(folder.iterdir())) == 4 and not control.exists()
+    assert len(list(folder.iterdir())) == 4 and _emptied(control)
 
 
 @pytest.mark.parametrize("names", ((), (".lock",), ("manifest.json",), ("manifest.json", ".lock"), ("index",)))
@@ -233,7 +238,7 @@ def test_an_untrusted_folder_stays(cache, root, tmp_path, monkeypatch, kind):
 
         monkeypatch.setattr(os, "lstat", foreign)
     assert cache.megacache_save() is True
-    assert len(list(folder.iterdir())) == 3 and not control.exists()
+    assert len(list(folder.iterdir())) == 3 and _emptied(control)
 
 
 @pytest.mark.skipif(os.name != "posix", reason = "POSIX symlinks")
@@ -273,25 +278,21 @@ def test_a_folder_in_use_is_skipped_without_waiting(cache, root):
         assert time.monotonic() - started < 20  # the save lock would wait 60 s
     finally:
         holder.release()
-    assert (busy / _BUNDLE).exists() and not free.exists()
+    assert (busy / _BUNDLE).exists() and _emptied(free)
 
 
-@pytest.mark.skipif(os.name != "posix", reason = "POSIX modes")
-def test_a_key_folder_that_filelock_makes_anew_stays_trusted(cache, root):
-    # Another process removes the folder just before the lock is taken; umask 002 is the default of many distributions.
-    folder, probe, umask = root / _CURRENT, cache._probe_os_lock, os.umask(0o002)
+def test_a_waiting_saver_keeps_the_only_lock(cache, root):
+    # A lock file made anew would let two savers in at once.
+    folder = _seed(root, "a" * 32, 400)
+    unlink, seen = os.unlink, []
 
-    def removed_meanwhile(path):
-        probe(path)
-        os.unlink(path)
-        os.rmdir(folder)
+    def watched(path, *args, **kwargs):
+        seen.append(os.path.basename(path))
+        unlink(path, *args, **kwargs)
 
-    cache._probe_os_lock = removed_meanwhile
-    try:
-        assert cache.megacache_save() is True
-    finally:
-        os.umask(umask)
-    assert cache._is_trusted_directory(str(folder), allow_missing = False)
+    cache.os = types.SimpleNamespace(**{**vars(os), "unlink": watched})
+    assert cache.megacache_save() is True
+    assert _emptied(folder) and ".lock" not in seen and "manifest.json" in seen
 
 
 def test_a_folder_loaded_after_the_listing_stays(cache, root):
@@ -315,7 +316,7 @@ def test_a_leftover_without_a_manifest_goes_by_its_other_files(cache, root):
         (folder / "manifest.json").unlink()
         (folder / _BUNDLE).rename(folder / f"{_BUNDLE}.tmp.123")
     assert cache.megacache_save() is True
-    assert not old.exists() and new.exists()
+    assert _emptied(old) and not _emptied(new)
 
 
 def test_a_failing_clean_up_does_not_fail_the_save(cache, root, monkeypatch):
@@ -324,9 +325,9 @@ def test_a_failing_clean_up_does_not_fail_the_save(cache, root, monkeypatch):
     def refuse(*args):
         raise RuntimeError("no")
 
-    monkeypatch.setattr(cache, "_remove_key_folder", refuse, raising = False)
+    monkeypatch.setattr(cache, "_remove_bundle", refuse)
     assert cache.megacache_save() is True
-    assert old.exists() and (root / _CURRENT / "manifest.json").exists()
+    assert (old / _BUNDLE).exists() and (root / _CURRENT / "manifest.json").exists()
 
 
 _WRITER = """

@@ -580,10 +580,6 @@ def _key_lock(directory, timeout = None):
             lock = _platform_lock(path)
             # The clean-up passes 0: it never waits for another process.
             lock.acquire() if timeout is None else lock.acquire(timeout = timeout)
-            # If a clean-up just removed the folder, filelock makes it anew with the umask's mode, which no load trusts.
-            with contextlib.suppress(OSError):
-                if os.name == "posix" and os.lstat(directory).st_mode & 0o022:
-                    os.chmod(directory, 0o700)
         else:
             _log("lock file is not a private regular file; skipping")
             may_save = False
@@ -730,32 +726,24 @@ def _unused_files(folder, unused_since):
 pass
 
 
-def _remove_key_folder(folder, unused_since):
+def _remove_bundle(folder, unused_since):
+    """Leaves the folder and its lock file: with a new lock file, two savers could hold the lock at once."""
     names = _unused_files(folder, unused_since)
     # Other programs write a manifest.json too, so only a bundle proves that the folder is ours.
     if not names or not any(name.startswith("megacache") for name in names):
         return False
-    lock_path = os.path.join(folder, _LOCK_NAME)
     with _key_lock(folder, timeout = 0) as may_remove:
         # Again under the lock: it may have been loaded or saved meanwhile.
         names = _unused_files(folder, unused_since) if may_remove else None
-        if names is None:
-            return False
         # The manifest first, and stop at the first error, so that none is left naming a removed bundle.
-        for name in sorted(names, key = lambda name: name != _MANIFEST_NAME):
+        for name in sorted(names or (), key = lambda name: name != _MANIFEST_NAME):
             os.unlink(os.path.join(folder, name))
-        if os.name != "nt":
-            os.unlink(lock_path)
-    if os.name == "nt":  # which cannot unlink the lock file while it is held
-        with contextlib.suppress(OSError):
-            os.unlink(lock_path)
-    os.rmdir(folder)
-    return True
+    return bool(names)
 pass
 
 
 def _remove_unused_keys(current):
-    """Best-effort: a removed folder only ever costs its next user one local compile."""
+    """Best-effort: a removed bundle only ever costs its next user one local compile."""
     try:
         directory, manifest_path = _bundle_paths(current)
         root = os.path.dirname(directory)
@@ -766,8 +754,8 @@ def _remove_unused_keys(current):
                 continue
             folder = os.path.join(root, name)
             with contextlib.suppress(OSError):
-                if _is_trusted_directory(folder, allow_missing = False) and _remove_key_folder(folder, unused_since):
-                    _log(f"removed bundle folder {name}, unused for a month")
+                if _is_trusted_directory(folder, allow_missing = False) and _remove_bundle(folder, unused_since):
+                    _log(f"removed the bundle of key {name}, unused for a month")
     except Exception as error:
         _log(f"clean-up skipped ({error})")
 pass
