@@ -142,6 +142,7 @@ def test_rank_check_fails_open_when_the_engine_is_unreachable(tmp_path, load_lor
 def test_load_lora_serves_each_module_at_its_scale(tmp_path, load_lora, monkeypatch, live, settings, supported, rescaled):
     import torch
     from peft import get_peft_model
+    from unsloth_zoo.vllm_lora_worker_manager import _tensors_vllm_may_scale
 
     helper = types.ModuleType("vllm.lora.peft_helper")
     helper.PEFTHelper = type("PEFTHelper", (), {})
@@ -158,7 +159,7 @@ def test_load_lora_serves_each_module_at_its_scale(tmp_path, load_lora, monkeypa
         base.mlp.experts = nn.Module()
         base.mlp.experts.gate_up_proj = nn.Parameter(torch.ones(2, 64, 32))
         base.mlp.experts.down_proj = nn.Parameter(torch.ones(2, 32, 32))
-    config = LoraConfig(r = 16, lora_alpha = 32, target_modules = ["q_proj"], **settings)
+    config = LoraConfig(r = 16, lora_alpha = 32, target_modules = ["q_proj"], init_lora_weights = False, **settings)
     model = get_peft_model(base, config)
     directory = str(tmp_path / "adapter")
     if not live:
@@ -168,7 +169,7 @@ def test_load_lora_serves_each_module_at_its_scale(tmp_path, load_lora, monkeypa
         assert request.lora_tensors or request.lora_path == directory
         return
     # The path route has to send tensors: vLLM would read the unscaled file.
-    served = request.lora_tensors
+    served = _tensors_vllm_may_scale(request.lora_tensors, None, request.lora_config[vu._LORA_B_FACTORS])
     trained = {k.replace(".default", ""): v for k, v in model.state_dict().items() if ".lora_" in k}
     module, factor = rescaled
     moved = f"base_model.model.{module}.lora_B.weight"

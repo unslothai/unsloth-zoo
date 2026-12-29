@@ -8755,6 +8755,8 @@ pass
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
 _LORA_B_KEY_RE = re.compile(r"\.lora_(?:embedding_)?B(?:\.|$)")
+# LoRARequest.lora_config entry read by our WorkerLoRAManager; PEFTHelper.from_dict drops unknown keys.
+_LORA_B_FACTORS = "unsloth_lora_B_factors"
 _SAVE_LORA_KEY_RE = re.compile(
     r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
 )
@@ -9266,11 +9268,15 @@ def _vllm_lora_scales_per_module():
 pass
 
 
-def _target_parameter_pattern_name(name, targets):
+def _target_parameter_pattern_name(name, targets, target_modules):
     """A target_parameters key names its wrapper; PEFT matches patterns against `<module>.<parameter>`."""
     # All Unsloth Zoo code licensed under LGPLv3
+    # A bare `gate_up_proj` (what PEFT writes for Transformers 5 MoE) would otherwise fit every module.
+    if isinstance(target_modules, str):
+        if re.fullmatch(target_modules, name): return name
+    elif any(f".{name}".endswith(f".{m}") for m in target_modules or ()): return name
     stem = name[:-len(".base_layer")] if name.endswith(".base_layer") else name
-    params = sorted({t.rpartition(".")[2] for t in targets if f"{stem}.{t.rpartition('.')[2]}".endswith(t)})
+    params = sorted({p for p, t in ((t.rpartition(".")[2], t) for t in targets) if f".{stem}.{p}".endswith(f".{t}")})
     if not params: return name
     if len(params) == 1: return f"{stem}.{params[0]}"
     # A gate_up / down_proj pair nests gate_up_proj under `<experts>.base_layer`.
@@ -9300,7 +9306,7 @@ def _lora_pattern_rescales(peft_config, keys):
         if module in factors: continue
         # PEFT matches patterns against the base model's module names.
         name = module[len("base_model.model."):] if module.startswith("base_model.model.") else module
-        name = _target_parameter_pattern_name(name, targets)
+        if targets: name = _target_parameter_pattern_name(name, targets, get("target_modules", None))
         m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
         m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
         m_scale = scale(m_r, m_alpha)
@@ -9315,20 +9321,6 @@ def _lora_pattern_rescales(peft_config, keys):
             continue
         factors[module] = m_scale / base
     return {m: f for m, f in factors.items() if not math.isclose(f, 1.0, rel_tol = 1e-9)}
-pass
-
-
-def _rescale_lora_patterns_for_vllm(state_dict, peft_config):
-    """Fold each patterned module's true scale into a copy of its lora_B, so vLLM's one scale serves it right."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    factors = _lora_pattern_rescales(peft_config, state_dict)
-    if not factors: return state_dict
-    out = {}
-    with torch.no_grad():
-        for key, value in state_dict.items():
-            factor = factors.get(_LORA_KEY_RE.split(key)[0])
-            out[key] = value * factor if factor is not None and _LORA_B_KEY_RE.search(key) else value
-    return out
 pass
 
 
@@ -11222,6 +11214,24 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
 pass
 
 
+def _vllm_lora_payload(model, state_dict, peft_config, source):
+    """Tensors and config for vLLM. Tensors stay live views: the loader applies the pattern factors to its own copy."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    factors = _lora_pattern_rescales(peft_config, state_dict)
+    # By identity: the expert rename and padding below change key names, not tensors.
+    factors = {
+        id(v): factors[m] for k, v in state_dict.items()
+        if _LORA_B_KEY_RE.search(k) and (m := _LORA_KEY_RE.split(k)[0]) in factors
+    } if factors else {}
+    state_dict = _remap_moe_expert_lora_keys(model, state_dict)
+    _check_lora_is_servable(model, list(state_dict), source, peft_config)
+    state_dict = _pad_lone_moe_expert_lora(model, state_dict)
+    if factors:
+        peft_config = {**peft_config, _LORA_B_FACTORS: {k: factors[id(v)] for k, v in state_dict.items() if id(v) in factors}}
+    return state_dict, peft_config
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11239,11 +11249,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)
 
-        state_dict = _rescale_lora_patterns_for_vllm(state_dict, peft_config)
-        state_dict = _remap_moe_expert_lora_keys(model, state_dict)
-        _check_lora_is_servable(model, list(state_dict), "the training model", peft_config)
-        state_dict = _pad_lone_moe_expert_lora(model, state_dict)
-
+        state_dict, peft_config = _vllm_lora_payload(model, state_dict, peft_config, "the training model")
         lora_request = LoRARequest(str(lora_request_id), lora_request_id, lora_tensors = state_dict, lora_config = peft_config)
     else:
         _check_lora_rank_fits(model, save_directory)
@@ -11259,10 +11265,9 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0
         _pattern_rescale = len(_lora_pattern_rescales(_saved_peft_config, _saved_keys)) != 0
         if _saved_peft_config is not None and (_remapped_keys != _saved_keys or _lone_expert_pairs or _pattern_rescale):
-            state_dict = _rescale_lora_patterns_for_vllm(_saved_adapter_lora_tensors(save_directory), _saved_peft_config)
-            state_dict = _remap_moe_expert_lora_keys(model, state_dict)
-            _check_lora_is_servable(model, list(state_dict), save_directory, _saved_peft_config)
-            state_dict = _pad_lone_moe_expert_lora(model, state_dict)
+            state_dict, _saved_peft_config = _vllm_lora_payload(
+                model, _saved_adapter_lora_tensors(save_directory), _saved_peft_config, save_directory,
+            )
             lora_request = LoRARequest(
                 str(lora_request_id), lora_request_id,
                 lora_tensors = state_dict, lora_config = _saved_peft_config,

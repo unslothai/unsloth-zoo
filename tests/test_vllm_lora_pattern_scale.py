@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import unsloth_zoo.vllm_utils as vu
+from unsloth_zoo.vllm_lora_worker_manager import _tensors_vllm_may_scale
 
 PREFIX = "base_model.model.model.layers.0."
 MODULES = {"q_proj": "self_attn.q_proj", "v_proj": "self_attn.v_proj", "down_proj": "mlp.down_proj"}
@@ -49,7 +50,7 @@ def _served_deltas(request):
     # vLLM <= 0.31 reads only r / lora_alpha / use_rslora and scales every lora_B by that one number.
     config = request.lora_config
     s = config["lora_alpha"] / (config["r"] ** 0.5 if config.get("use_rslora") else config["r"])
-    t = request.lora_tensors
+    t = _tensors_vllm_may_scale(request.lora_tensors, torch.float32, config.get(vu._LORA_B_FACTORS))
     return {
         name: s * t[f"{PREFIX}{path}.lora_B.weight"].float() @ t[f"{PREFIX}{path}.lora_A.weight"].float()
         for name, path in MODULES.items()
@@ -91,8 +92,48 @@ def test_rescale_leaves_training_tensors_alone(monkeypatch, tmp_path):
     q = model.base_model.model.model.layers[0].self_attn.q_proj
     before = q.lora_B["default"].weight.detach().clone()
     with torch.inference_mode():
-        vu._build_lora_request(model, str(tmp_path), True, 1)
+        _served_deltas(vu._build_lora_request(model, str(tmp_path), True, 1))
     assert torch.equal(q.lora_B["default"].weight, before)
+
+
+def test_request_follows_an_update_made_before_vllm_loads_it(monkeypatch, tmp_path):
+    _install_vllm(monkeypatch, per_module_scaling = False)
+    model = _peft_model(**CONFIGS["alpha_pattern"])
+    with torch.inference_mode():
+        request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if ".lora_" in name: param.mul_(-1.5 if ".lora_B." in name else 2.0)
+    trained = _trained_deltas(model)
+    for name, served in _served_deltas(request).items():
+        torch.testing.assert_close(served, trained[name], msg = lambda m: f"{name}: {m}")
+
+
+def test_factors_follow_the_expert_rename_and_padding(monkeypatch):
+    monkeypatch.setattr(vu, "_vllm_lora_scales_per_module", lambda: False)
+    monkeypatch.setattr(vu, "_check_lora_is_servable", lambda *args: None)
+    A, B, old = torch.ones(2, 3), torch.ones(3, 2), "base_model.model.model.layers.0.mlp.experts"
+    new = old.replace(".experts", ".moe.experts")
+    monkeypatch.setattr(vu, "_remap_moe_expert_lora_keys", lambda m, sd: {k.replace(old, new): v for k, v in sd.items()})
+    monkeypatch.setattr(vu, "_pad_lone_moe_expert_lora", lambda m, sd: {
+        f"{new}.base_layer.lora_A.weight": A, f"{new}.base_layer.lora_B.weight": B,
+        f"{new}.lora_A.weight": torch.zeros(2, 3), f"{new}.lora_B.weight": torch.zeros(3, 2),
+    })
+    config = {"r": 2, "lora_alpha": 4, "target_modules": ["q_proj"], "target_parameters": ["gate_up_proj"],
+              "alpha_pattern": {"gate_up_proj": 12}}
+    tensors, sent = vu._vllm_lora_payload(None, {f"{old}.lora_A.weight": A, f"{old}.lora_B.weight": B}, config, "test")
+    assert sent[vu._LORA_B_FACTORS] == {f"{new}.base_layer.lora_B.weight": 3.0}
+    assert tensors[f"{new}.base_layer.lora_B.weight"] is B and vu._LORA_B_FACTORS not in config
+
+
+def test_embedding_lora_is_scaled(monkeypatch):
+    monkeypatch.setattr(vu, "_vllm_lora_scales_per_module", lambda: False)
+    monkeypatch.setattr(vu, "_check_lora_is_servable", lambda *args: None)
+    embed = "base_model.model.model.embed_tokens"
+    keys = {f"{embed}.lora_embedding_A": torch.ones(2, 8), f"{embed}.lora_embedding_B": torch.ones(4, 2)}
+    config = {"r": 2, "lora_alpha": 4, "target_modules": ["embed_tokens"], "alpha_pattern": {"embed_tokens": 2}}
+    _, sent = vu._vllm_lora_payload(None, keys, config, "test")
+    assert sent[vu._LORA_B_FACTORS] == {f"{embed}.lora_embedding_B": 0.5}
 
 
 def test_vllm_with_per_module_scaling_gets_tensors_unchanged(monkeypatch, tmp_path):
@@ -101,15 +142,19 @@ def test_vllm_with_per_module_scaling_gets_tensors_unchanged(monkeypatch, tmp_pa
     with torch.inference_mode():
         request = vu._build_lora_request(model, str(tmp_path), True, 1)
     q = model.base_model.model.model.layers[0].self_attn.q_proj
-    assert torch.equal(request.lora_tensors[f"{PREFIX}self_attn.q_proj.lora_B.weight"], q.lora_B["default"].weight)
+    assert request.lora_tensors[f"{PREFIX}self_attn.q_proj.lora_B.weight"].data_ptr() == q.lora_B["default"].weight.data_ptr()
+    assert vu._LORA_B_FACTORS not in request.lora_config
 
 
 @pytest.mark.parametrize("pattern", [
     {"alpha_pattern": {"experts.gate_up_proj": 32}},
     {"alpha_pattern": {"experts.down_proj": 32}},
     {"rank_pattern": {"experts.gate_up_proj": 2}},
+    {"alpha_pattern": {"down_proj": 4, "q_proj": 32}},
 ])
-def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, pattern):
+# Bare names are what PEFT itself writes when it converts an expert target_modules list on Transformers 5.
+@pytest.mark.parametrize("prefix", ["mlp.experts.", ""])
+def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, pattern, prefix):
     from peft import LoraConfig, get_peft_model
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
 
@@ -122,17 +167,17 @@ def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, patt
     base = Qwen3MoeForCausalLM(config)
     # Before Transformers 5, Qwen3-MoE experts are one Linear per expert, with no packed parameter to target.
     if not hasattr(base.model.layers[0].mlp.experts, "gate_up_proj"):
-        pytest.skip("this Transformers has no packed MoE expert parameters")
+        pytest.skip(reason = "Transformers before 5 has no packed MoE expert parameters")
     peft_config = LoraConfig(
-        r = 4, lora_alpha = 8, target_modules = [], init_lora_weights = False,
-        target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"], **pattern,
+        r = 4, lora_alpha = 8, target_modules = ["q_proj", "o_proj"], init_lora_weights = False,
+        target_parameters = [f"{prefix}gate_up_proj", f"{prefix}down_proj"], **pattern,
     )
     model = get_peft_model(base, peft_config)
     keys = [k.replace(".default", "") for k in model.state_dict() if ".lora_" in k]
     factors = vu._lora_pattern_rescales(model.peft_config["default"], keys)
     expected = {}
     for name, module in model.named_modules():
-        if type(module).__name__ == "ParamWrapper":
+        if isinstance(getattr(module, "scaling", None), dict) and "default" in module.scaling:
             factor = module.scaling["default"] / 2.0
             if factor != 1.0: expected[name] = factor
     assert expected and factors == pytest.approx(expected)
