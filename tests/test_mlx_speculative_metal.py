@@ -5348,9 +5348,10 @@ def test_a_copies_only_draft_prefills_in_chunks_on_a_target_naming_no_chunking_p
 def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monkeypatch, path):
     import functools
     import importlib
+    from contextvars import ContextVar
     from mlx.utils import tree_flatten
     from mlx_vlm.models.cache import make_prompt_cache
-    from unsloth_zoo.mlx import generate, speculative
+    from unsloth_zoo.mlx import generate, inference, speculative
     from unsloth_zoo.mlx.speculative import EngineRow, SpeculativeDraft, install_speculative_seam
     ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
     model, ids = request.getfixturevalue("qwen_mtp" if path == "mtp" else "qwen")[:2]
@@ -5385,8 +5386,13 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
         return tokens + marks, [a for _, a in tree_flatten(([entry.state for entry in cache], hidden, copies)) if isinstance(a, mx.array)], list(calls)
 
     chunks = -(-(len(ids[0]) - 2) // 16) + 1
-    stock, overlapped = run(False), run(True)
-    # The last chunk is only submitted, and released once the first-token step is.
+    with patch.object(generate, "_checked_int8_prefill", wraps=generate._checked_int8_prefill) as checked:
+        stock, overlapped = run(False), run(True)
+        assert not checked.called
+        with patch.object(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=True)):
+            assert run(True)[0] == stock[0]
+        assert checked.call_count == chunks and all(c.args == (model.language_model, False) for c in checked.call_args_list)
+    # Earlier chunks still wait and release; the last is submitted, and released once the first-token step is.
     assert chunks > 2 and stock[2][:2 * chunks] == ["eval", "clear_cache"] * chunks
     assert overlapped[2][:2 * chunks + 1] == ["eval", "clear_cache"] * (chunks - 1) + ["async_eval"] * 2 + ["clear_cache"]
     assert overlapped[0] == stock[0] and stock[0][-2:] == [len(ids[0]) - 2, len(ids[0]) - 1]
