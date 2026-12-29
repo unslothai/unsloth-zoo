@@ -315,12 +315,15 @@ class _WeightedUnpermute(torch.autograd.Function):
             try:
                 triton, _, _, bwd_dy, bwd_dw = _get_kernels()
                 BLOCK_T, BLOCK_H = 16, 512
-                dy = torch.empty((T, H), dtype = y_dtype, device = y_device)
-                dw = None
+                dy = dw = None
                 with _launch_device(y_device):
-                    bwd_dy[(triton.cdiv(T, BLOCK_T), triton.cdiv(H, BLOCK_H))](
-                        dout, sorted_indices, w_perm, dy, T, H, top_k, BLOCK_T, BLOCK_H,
-                        num_warps = 4, enable_fp_fusion = False)
+                    # Router-only training can have constant expert outputs. Skip
+                    # the [tokens * top_k, hidden] gradient and its kernel then.
+                    if ctx.needs_input_grad[0]:
+                        dy = torch.empty((T, H), dtype = y_dtype, device = y_device)
+                        bwd_dy[(triton.cdiv(T, BLOCK_T), triton.cdiv(H, BLOCK_H))](
+                            dout, sorted_indices, w_perm, dy, T, H, top_k, BLOCK_T, BLOCK_H,
+                            num_warps = 4, enable_fp_fusion = False)
                     if ctx.needs_w:
                         dw32 = torch.empty((T,), device = y_device, dtype = torch.float32)
                         bwd_dw[(T,)](y, dout, sorted_indices, dw32, H, top_k, 1024,
@@ -334,7 +337,7 @@ class _WeightedUnpermute(torch.autograd.Function):
 
 def _weighted_unpermute_backward_eager(ctx, dout, y, sorted_indices, w_perm, y_dtype, top_k):
     token_rows = dout.float().index_select(0, torch.div(sorted_indices, top_k, rounding_mode = "floor"))
-    dy = (token_rows * w_perm.float().unsqueeze(-1)).to(y_dtype)
+    dy = (token_rows * w_perm.float().unsqueeze(-1)).to(y_dtype) if ctx.needs_input_grad[0] else None
     dw = None
     if ctx.needs_w:
         dw = (y.float() * token_rows).sum(-1).to(w_perm.dtype)

@@ -302,7 +302,8 @@ def test_wrappers_reject_unsupported_inputs(emulated):
     assert not glue.usable(gu, torch.float16, ALPHA, LIMIT)
 
 
-def test_weighted_unpermute_create_graph_uses_the_differentiable_branch(monkeypatch):
+@pytest.mark.parametrize("needs_y", [True, False])
+def test_weighted_unpermute_create_graph_uses_the_differentiable_branch(monkeypatch, needs_y):
     from unsloth_zoo.temporary_patches import moe_triton_kernels as K
     monkeypatch.setattr(K, "_DISABLED_REASON", None)
     monkeypatch.setattr(K, "moe_triton_kernels_available", lambda device = None: True)
@@ -312,18 +313,23 @@ def test_weighted_unpermute_create_graph_uses_the_differentiable_branch(monkeypa
 
     monkeypatch.setattr(K, "_get_kernels", no_kernels)
     T, k, H = 3, 2, 4
-    y = torch.randn(T * k, H, requires_grad = True)
+    y = torch.randn(T * k, H, requires_grad = needs_y)
     w = torch.rand(T * k, requires_grad = True)
     sidx = torch.randperm(T * k)
-    ctx = types.SimpleNamespace(needs_w = True, saved_tensors = (y, sidx, w), y_meta = ((T, H), y.dtype, y.device),
+    ctx = types.SimpleNamespace(needs_w = True, needs_input_grad = (needs_y, False, True, False, False, False),
+                                saved_tensors = (y, sidx, w), y_meta = (y.shape, y.dtype, y.device),
                                 top_k = k, round_product = False)
     dout = torch.randn(T, H, requires_grad = True)
     with torch.enable_grad():
         dy, _, dw, *_ = K._WeightedUnpermute.backward(ctx, dout)
-    assert dy.requires_grad and dw.requires_grad and K._DISABLED_REASON is None
+    if needs_y:
+        assert dy.requires_grad
+    else:
+        assert dy is None
+    assert dw.requires_grad and K._DISABLED_REASON is None
     (gw,) = torch.autograd.grad(dw.sum(), w, allow_unused = True)
     assert gw is None or torch.equal(gw, torch.zeros_like(w))
-    assert torch.autograd.grad(dw.sum(), y)[0].abs().sum() > 0
+    assert torch.autograd.grad(dw.sum(), y if needs_y else dout)[0].abs().sum() > 0
 
 
 def test_moe_triton_disable_reraises_oom(monkeypatch):
