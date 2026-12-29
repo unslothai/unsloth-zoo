@@ -96,6 +96,7 @@ from .log import logger
 from unsloth_zoo_downloads import vllm_lora_add
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 global LORA_REQUEST_ID
 
 # Must be absolute: FlashInfer symlinks trtllm-gen MoE headers here; a relative one breaks sm100 builds.
@@ -2743,7 +2744,7 @@ def _dense_lora_mm_fp32(a, b):
     if a.is_cuda and _DENSE_LORA_MM_FP32[0]:
         try:
             return torch.mm(a, b, out_dtype = torch.float32)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # OOM says nothing about out_dtype support; the fp32 copies below need more memory.
             raise
         except (TypeError, RuntimeError, NotImplementedError):
@@ -10563,7 +10564,7 @@ def _merged_rollout_restore(state):
                 retry = False
                 try:
                     exact_unfold(targets, stream = state.stream)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     # OOM before any in-place write (no target restoring): safe to retry once.
                     if any(t.restoring for t in targets): raise
                     retry = True

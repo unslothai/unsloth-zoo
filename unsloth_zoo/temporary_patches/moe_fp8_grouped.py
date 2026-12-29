@@ -18,6 +18,7 @@ import os
 
 import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 logger = logging.getLogger(__name__)
 
@@ -292,7 +293,7 @@ def _passthrough_errors():
         flow = _autograd_control_flow_errors()
     except ImportError:
         flow = ()
-    return flow + (torch.cuda.OutOfMemoryError,)
+    return flow + out_of_memory_errors()
 
 
 def _failure_key(x, w, s, transpose_b, block, lora_in, addend = None):
@@ -714,7 +715,7 @@ def fp8_fused_enabled(device) -> bool:
             with torch.cuda.device(device), torch.autocast(device.type, enabled = False), torch.no_grad():
                 ok = _probe(device)
             FP8_FUSED_STATS.update(before)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return False  # transient: dequantize this call, probe again on the next one
     except Exception as exc:
         logger.warning(f"Unsloth: FP8 W8A16 grouped GEMM unavailable ({type(exc).__name__}: {exc}); dequantizing instead.")

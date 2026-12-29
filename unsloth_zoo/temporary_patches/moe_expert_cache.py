@@ -22,6 +22,7 @@ import weakref
 from collections import OrderedDict
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 from unsloth_zoo.memory_budget import windows_spare_bytes
 
@@ -451,7 +452,7 @@ def with_expert_cache_oom_retry(fn):
     """Retry outside the except block, so the failed call's frames and tensors are released first."""
     try:
         return fn()
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         if not EXPERT_CACHE_STATS.get("bytes"):
             raise
         clear_expert_cache(oom = True)

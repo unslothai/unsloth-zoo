@@ -1218,8 +1218,8 @@ def _make_flashqla_chunk_gated_delta_rule(original):
                 state_v_first = a.get("state_v_first", False),
             )
         except Exception as e:
-            import torch
-            if isinstance(e, getattr(torch.cuda, "OutOfMemoryError", ())):
+            from unsloth_zoo.out_of_memory import is_out_of_memory
+            if is_out_of_memory(e):
                 raise
             failed_calls.add(failed_key)
             # A build failure dumps the generated source: report its first compiler error.

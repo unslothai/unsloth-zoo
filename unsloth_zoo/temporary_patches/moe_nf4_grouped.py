@@ -16,6 +16,7 @@ import math
 import os
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 logger = logging.getLogger(__name__)
@@ -308,7 +309,7 @@ def _passthrough_errors():
         flow = _autograd_control_flow_errors()
     except ImportError:
         flow = ()
-    return flow + (torch.cuda.OutOfMemoryError,)
+    return flow + out_of_memory_errors()
 
 
 def _launch(a, packed, absmax, code2, absmax2, offset, code, ends, inner, outer, s_i, s_j, blocksize, blocksize2, nested, w_dtype,

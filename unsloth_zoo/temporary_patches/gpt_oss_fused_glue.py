@@ -9,6 +9,7 @@ import warnings
 
 import torch
 from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 try:
@@ -368,7 +369,8 @@ def _passthrough(err):
     """True for OOM, Dynamo and checkpoint control-flow errors: not kernel faults, so callers must re-raise them."""
     from .moe_triton_kernels import _autograd_control_flow_errors
     return (
-        isinstance(err, (torch.cuda.OutOfMemoryError,) + _autograd_control_flow_errors())
+        is_out_of_memory(err)
+        or isinstance(err, _autograd_control_flow_errors())
         or type(err).__module__.startswith("torch._dynamo")
     )
 

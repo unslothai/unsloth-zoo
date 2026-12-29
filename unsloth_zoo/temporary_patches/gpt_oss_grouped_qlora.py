@@ -25,6 +25,7 @@ from .moe_grouped_modulelist import (
 )
 # Read as module attributes so monkeypatches reach them.
 from . import moe_utils as _moe_utils
+from unsloth_zoo.out_of_memory import is_out_of_memory
 _GPT_OSS = None   # gpt_oss imports this module lazily: resolved on first use
 
 
@@ -143,7 +144,7 @@ def nf4_dequant_expert_stack(tb, dtype, out = None):
         if isinstance(exc, tuple(c for c in (getattr(checkpoint, "_StopRecomputationError", None),
                                              getattr(checkpoint, "CheckpointError", None)) if c is not None)):
             raise
-        if isinstance(exc, torch.OutOfMemoryError):
+        if is_out_of_memory(exc):
             raise
         _disable(exc)
         return None
