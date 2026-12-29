@@ -1946,7 +1946,7 @@ def grpo_compute_loss(
     else:
         raise ValueError(f"Unknown loss type: {loss_type}")
 
-    # The reported KL is a mean over completion tokens, as in TRL; rejected tokens add nothing but still count.
+    # Token-mean as in TRL; rejected tokens add no KL but still count in the denominator.
     kl_metric = kl_i if rs_keep is None or beta == 0.0 else torch.where(rs_keep, kl_i, 0.0)
     with torch.inference_mode():
         completion_length = n_mask_per_reward.mean()

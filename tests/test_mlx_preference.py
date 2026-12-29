@@ -4365,7 +4365,7 @@ def test_grpo_kl_is_a_mean_over_completion_tokens():
     objective = grpo_objective(MLXGRPOConfig(loss_type="grpo", beta=0.1))
     kl, mask = mx.array([[4.0, 9.0, 9.0], [1.0, 1.0, 1.0], [9.0, 9.0, 9.0]]), mx.array([[1.0, 0, 0], [1, 1, 1], [0, 0, 0]])
     stats = lambda kl, mask: grpo_stats(objective, kl, mx.ones(mask.shape), mx.ones((3,)), mask)[0].item()  # noqa: E731
-    assert stats(kl, mask) == 7 / 4  # one token of 4, three of 1
+    assert stats(kl, mask) == 7 / 4
     assert stats(kl, mx.zeros(mask.shape)) == stats(mx.zeros((3, 1)), mask) == 0
 
 
