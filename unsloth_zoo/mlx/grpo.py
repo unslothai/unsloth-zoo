@@ -1155,11 +1155,7 @@ def grpo_rollout_stats(objective, rollout, mask, entropies=None):
 def grpo_stats(objective, kl, coef_1, advantages, mask, entropies=None):
     """Metric values over the loss's own mask: a truncated row TRL masked counts no tokens."""
     rows = mask.sum(-1)
-    if kl.shape[1] == 1 and mask.shape[1] != 1:
-        mean_kl = kl.mean()
-    else:
-        row_kl = (kl * mask).sum(-1) / mx.maximum(rows, mx.array(1.0))
-        mean_kl = row_kl.sum() / mx.maximum((rows > 0).sum(), mx.array(1))
+    mean_kl = (kl * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
     values = [
         mean_kl,
         rows.mean(),

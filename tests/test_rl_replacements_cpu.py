@@ -650,7 +650,7 @@ def _trl_mirror_grpo_loss(
         per_token_loss = per_token_loss * vllm_is_ratio
     per_token_loss = per_token_loss + beta * per_token_kl
     loss = ((per_token_loss * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)).mean()
-    mean_kl = ((per_token_kl * mask).sum(-1) / mask.sum(-1)).mean()
+    mean_kl = (per_token_kl * mask).sum() / mask.sum().clamp(min=1.0)
     return loss, mean_kl
 
 
