@@ -10171,6 +10171,8 @@ def _prepare_response_labeled_eval_batches(
         return batches, response_masked_dataset
 
     if isinstance(trainer.eval_dataset, dict):
+        # The caller keeps its own splits: a second trainer may train on all tokens.
+        trainer.eval_dataset = copy.copy(trainer.eval_dataset)
         if sized_only and any(lazy_splits):
             for key, value in trainer.eval_dataset.items():
                 if _is_mlx_lazy_text_source(value):

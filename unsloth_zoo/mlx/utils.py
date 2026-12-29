@@ -10665,6 +10665,68 @@ def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=
     )
 
 
+def _same_decoded_vlm_picture(first, second):
+    """Not Pillow's ==: it leaves out palette alpha and EXIF edits, and copies both pictures whole."""
+    if (first.mode, first.size, first.info) != (second.mode, second.size, second.info):
+        return False
+    if getattr(first, "_exif", None) != getattr(second, "_exif", None):
+        return False
+    if any(first.getpalette(raw) != second.getpalette(raw) for raw in ("RGB", None)):
+        return False
+    width, height = first.size
+    rows = max(1, (1 << 18) // max(1, width))
+    boxes = ((0, top, width, min(height, top + rows)) for top in range(0, height, rows))
+    return all(first.crop(box).tobytes() == second.crop(box).tobytes() for box in boxes)
+
+
+def _same_vlm_value(first, second, _depth=0):
+    """Exact equality of two reads of one row; anything unknown counts as different."""
+    if first is second:
+        return True
+    kind = type(first)
+    if kind is not type(second) or _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
+        return False
+    if kind is dict:
+        return list(first) == list(second) and all(
+            _same_vlm_value(first[key], second[key], _depth + 1) for key in first
+        )
+    if kind in (list, tuple):
+        return len(first) == len(second) and all(
+            _same_vlm_value(a, b, _depth + 1) for a, b in zip(first, second)
+        )
+    if kind is float:
+        return first.hex() == second.hex()
+    if kind in (str, int, bool, bytes, bytearray):
+        return first == second
+    if kind is _LazyVLMImage:
+        return first.path == second.path
+    if kind is np.ndarray:
+        return first.dtype == second.dtype and not first.dtype.hasobject and np.array_equal(first, second)
+    pil_image = sys.modules.get("PIL.Image")
+    if pil_image is not None and isinstance(first, pil_image.Image):
+        return (
+            _vlm_pil_image_is_decoded(first) and _vlm_pil_image_is_decoded(second)
+            and _same_decoded_vlm_picture(first, second)
+        )
+    return False
+
+
+def _shared_finite_vlm_row(kept, item, checker_good, all_pins):
+    """kept (an earlier read of the row) if this read equals it, so epochs do not each hold the pictures."""
+    pins = []
+    row = _pinned_finite_vlm_row(item, checker_good, _all_pins=pins)
+    if kept is not None:
+        try:
+            if [taken for _, taken in kept.pins] == [taken for _, taken in pins] and _same_vlm_value(
+                kept.item, row.item
+            ):
+                return kept
+        except Exception:
+            pass
+    all_pins.extend(pins)
+    return row
+
+
 # Descriptors are captured at import so later mx.array patches cannot forge shape or dtype.
 _MX_ARRAY_TYPE = mx.array
 _MX_ARRAY_SHAPE = getattr(mx.array, "shape", None)
@@ -12000,21 +12062,25 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         )
 
     if formatted_items is None:
-        # Rows are read per scheduled slot so stochastic datasets refresh.
+        # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
-        rows = tuple(
-            # Release before pinning: a pin holds its payload and would keep each file open.
-            _pinned_finite_vlm_row(
-                _release_vlm_row_image_handles(
-                    _format_vlm_row_gating_audio(
-                        dataset[idx], formatting_func, processor,
-                    )
-                ),
-                True if _supervision is None else _supervision[idx],
-                _all_pins=media_pins,
-            )
-            for batch in schedule for idx in batch
-        )
+        first_reads = {}
+        rows = []
+        for batch in schedule:
+            for idx in batch:
+                # Release before pinning: a pin holds its payload and would keep each file open.
+                row = _shared_finite_vlm_row(
+                    first_reads.get(idx),
+                    _release_vlm_row_image_handles(
+                        _format_vlm_row_gating_audio(
+                            dataset[idx], formatting_func, processor,
+                        )
+                    ),
+                    True if _supervision is None else _supervision[idx],
+                    media_pins,
+                )
+                first_reads.setdefault(idx, row)
+                rows.append(row)
         _verify_vlm_media_pins(media_pins)
         remapped = []
         offset = 0

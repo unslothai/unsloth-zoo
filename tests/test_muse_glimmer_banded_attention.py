@@ -289,7 +289,7 @@ def test_patch_is_idempotent():
         return "PLAIN", None
 
     try:
-        registry["sdpa"] = plain_sdpa
+        registry["sdpa"], mg._ORIG_SDPA[0] = plain_sdpa, None
         mg.patch_muse_glimmer_banded_sliding_attention()
         installed = registry["sdpa"]
         assert installed is not plain_sdpa
@@ -313,7 +313,7 @@ def test_patch_preserves_wrapped_router_sentinels():
 
     gemma4_like._unsloth_gemma4_flash = True
     try:
-        registry["sdpa"] = gemma4_like
+        registry["sdpa"], mg._ORIG_SDPA[0] = gemma4_like, None
         mg.patch_muse_glimmer_banded_sliding_attention()
         installed = registry["sdpa"]
         assert installed is not gemma4_like
@@ -344,7 +344,7 @@ def test_sentinel_test_leaves_a_live_chain_intact():
 
     try:
         vars(mg._sdpa_maybe_muse_glimmer_banded).pop("_unsloth_gemma4_flash", None)
-        registry["sdpa"] = stock
+        registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0] = stock, None, None
         gf.patch_gemma4_flash_sliding()
         mg.patch_muse_glimmer_banded_sliding_attention()
         assert registry["sdpa"] is mg._sdpa_maybe_muse_glimmer_banded
@@ -362,6 +362,81 @@ def test_sentinel_test_leaves_a_live_chain_intact():
         ):
             vars(function).clear()
             vars(function).update(attrs)
+
+
+@pytest.fixture
+def fresh_sdpa_chain():
+    gf = pytest.importorskip("unsloth_zoo.temporary_patches.gemma4_flash_sliding")
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    registry = _sdpa_registry()
+    routers = mg._sdpa_maybe_muse_glimmer_banded, gf._sdpa_maybe_flash_sliding
+    saved = registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0], [dict(vars(router)) for router in routers]
+    for router in routers: vars(router).clear()
+    registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0] = sdpa_attention_forward, None, None
+
+    def install():
+        gf.patch_gemma4_flash_sliding()
+        mg.patch_muse_glimmer_banded_sliding_attention()
+
+    install()
+    yield registry, gf, install
+    registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0], attrs = saved
+    for router, old in zip(routers, attrs):
+        vars(router).clear()
+        vars(router).update(old)
+
+
+LAYERS = ["sliding_attention", "sliding_attention", "full_attention"] * 2
+TINY = dict(vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_attention_heads = 2, num_key_value_heads = 1,
+            head_dim = 16, num_hidden_layers = len(LAYERS), layer_types = LAYERS, sliding_window = 4)
+
+
+def _tiny_gemma4():
+    pytest.importorskip("transformers.models.gemma4")
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+    return Gemma4ForCausalLM(Gemma4TextConfig(
+        **TINY, global_head_dim = 16, num_global_key_value_heads = 1, hidden_size_per_layer_input = 0))
+
+
+def _tiny_muse():
+    pytest.importorskip("transformers.models.muse_glimmer")
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+    return MuseGlimmerForConditionalGeneration(MuseGlimmerConfig(text_config = TINY, vision_config = dict(
+        hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2)))
+
+
+@pytest.mark.parametrize("build", [_tiny_gemma4, _tiny_muse], ids = ["gemma4", "muse_glimmer"])
+def test_a_users_sdpa_wrapper_keeps_the_fast_path_in_every_sliding_layer(build, fresh_sdpa_chain):
+    registry, gf, install = fresh_sdpa_chain
+    torch.manual_seed(0)
+    model = build().eval()
+    model.set_attn_implementation("sdpa")
+    ids = torch.arange(3, 51)[None]
+
+    def run():
+        counters = gf._ENGAGED, gf._BANDED_ENGAGED, gf._CAUSAL_ENGAGED, mg._ENGAGED, mg._BANDED_ENGAGED
+        before = sum(c[0] for c in counters)
+        with torch.no_grad(): logits = model(input_ids = ids).logits
+        return logits, sum(c[0] for c in counters) - before
+
+    logits, engaged = run()
+    assert engaged == LAYERS.count("sliding_attention")
+    ours, calls = registry["sdpa"], []
+
+    def users_wrapper(*args, **kwargs):
+        calls.append(1)
+        return ours(*args, **kwargs)
+
+    registry["sdpa"] = users_wrapper
+    install()  # the next model load
+    assert registry["sdpa"] is users_wrapper
+    again, engaged = run()
+    assert engaged == LAYERS.count("sliding_attention") and len(calls) == len(LAYERS)
+    assert torch.equal(logits, again)
+
+    registry["sdpa"] = gf._ORIG_SDPA[0]
+    install()
+    assert registry["sdpa"] is ours and run()[1] == LAYERS.count("sliding_attention")
 
 
 if __name__ == "__main__":
