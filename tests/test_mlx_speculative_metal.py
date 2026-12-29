@@ -7331,15 +7331,16 @@ def test_predraft_context_rows_append_in_place_and_wrap_once_the_window_fills():
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype):
+@pytest.mark.parametrize("width,taps", [(64, 3), (264, 2)])
+def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype, width, taps):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import _grouped_dynamic_convolve
     from unsloth_zoo.mlx import inference
-    hidden = mx.random.normal((4, 9, 128), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
-    base = mx.random.normal((2, 3, 128), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
-    dynamic = mx.random.normal((4, 9, 2, 3, 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
-    residual = mx.random.normal((4, 9, 128), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
-    for sign in (-1, 1):
-        changed = mx.concatenate([hidden[:1], hidden[1:] * sign])
+    hidden = mx.random.normal((4, 9, width * 2), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
+    base = mx.random.normal((2, taps, width * 2), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
+    dynamic = mx.random.normal((4, 9, 2, taps, width // 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
+    residual = mx.random.normal((4, 9, width * 2), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
+    for sign in (None, -1, 1):
+        changed = hidden if sign is None else mx.concatenate([hidden[:1], hidden[1:] * sign])
         expected = _grouped_dynamic_convolve(changed, dynamic, base, 8)
         for add in (None, residual):
             actual = inference._draft_convolution(changed, dynamic, base, 8, add)

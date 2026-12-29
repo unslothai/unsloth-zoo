@@ -18393,12 +18393,12 @@ def _draft_convolution_kernel(residual):
         input_names = ["hidden", "dynamic", "base", *(["residual"] if residual else [])], output_names = ["out"],
         ensure_row_contiguous = False, compile_options = {"math_mode": "safe"},
         source = r"""
-            uint i = thread_position_in_grid.x;
+            uint c = thread_position_in_grid.x, r = thread_position_in_grid.y, b = thread_position_in_grid.z;
             uint C = hidden_shape[2], L = hidden_shape[1];
-            if (i >= hidden_shape[0] * L * C) return;
-            uint c = i % C, r = (i / C) % L, b = i / (C * L);
+            if (c >= C) return;
+            uint i = (b * L + r) * C + c;
             T sum = T(0);
-            for (uint t = 0; t < base_shape[0]; ++t) {
+            for (uint t = 0; t < TAPS; ++t) {
                 T v = r < t ? T(0) : hidden[b * hidden_strides[0] + (r - t) * hidden_strides[1] + c * hidden_strides[2]];
                 T k = T(float(base[t * base_strides[0] + c * base_strides[1]])
                       + float(dynamic[b * dynamic_strides[0] + r * dynamic_strides[1]
@@ -18420,7 +18420,8 @@ def _draft_convolution(hidden, dynamic, base, group_size, residual = None):
         return None
     return _draft_convolution_kernel(residual is not None)(
         inputs = [hidden, dynamic, base, *([] if residual is None else [residual])],
-        template = [("T", hidden.dtype), ("GROUP", group_size)], grid = (hidden.size, 1, 1),
+        template = [("T", hidden.dtype), ("GROUP", group_size), ("TAPS", base.shape[0])],
+        grid = (hidden.shape[2], hidden.shape[1], hidden.shape[0]),
         threadgroup = (256, 1, 1), output_shapes = [hidden.shape], output_dtypes = [hidden.dtype])[0]
 
 
