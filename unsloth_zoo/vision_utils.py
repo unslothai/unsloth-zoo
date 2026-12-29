@@ -2306,6 +2306,7 @@ class UnslothVisionDataCollator:
         return text
 
     def _follow(self):
+        """A trainer's own copy takes over what is changed later on the collator it was made from."""
         collator, seen = self._followed
         settings = _collator_settings(collator)
         for name, value in settings.items():
