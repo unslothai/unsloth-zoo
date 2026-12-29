@@ -500,3 +500,32 @@ def test_score_tail_reduces_in_place_with_full_and_empty_supports(dtype):
     assert torch.equal(got, ref)
     assert got[0] == math.log(torch.finfo(torch.float32).tiny)
     assert got[1] == 0
+
+
+@pytest.mark.parametrize("train_head", [False, True])
+def test_all_requested_ids_suppressed_by_bias(train_head):
+    # Row 0 has no support among its requested ids. Row 1 also pads the target.
+    h = (torch.arange(5 * 8, device = DEV).view(5, 8).float() % 13 / 8).requires_grad_()
+    w = (torch.arange(11 * 8, device = DEV).view(11, 8).float() % 7 / 16).requires_grad_(train_head)
+    b = torch.zeros(11, device = DEV)
+    b[[2, 5]] = -math.inf
+    b.requires_grad_(train_head)
+    t = torch.tensor([2, -100, 4, 2, 1], device = DEV)
+    ids = torch.tensor([[2, 5, 5, -1], [2, 5, -1, -1], [1, 2, 1, -1], [-1, 5, 2, 1], [4, 5, 8, -1]], device = DEV)
+    mask = torch.tensor([True, True, True, False, True], device = DEV)
+    main, scores, tail = fl.fused_linear_logprobs(
+        h, w, t, bias = b, mask = mask, score_ids = ids, return_score_tail = True, rows_per_chunk = 2,
+    )
+    lp = (h.double() @ w.double().t() + b.double()).log_softmax(-1)
+    mt = torch.where(mask & (t >= 0), lp.gather(1, t.clamp_min(0)[:, None]).squeeze(1), 0.0)
+    sc = torch.where(mask[:, None] & (ids >= 0), lp.gather(1, ids.clamp_min(0)), 0.0)
+    scored = (ids[:, :, None] == torch.arange(len(w), device = DEV)).any(1) & mask[:, None]
+    rest = lp.masked_fill(scored, -math.inf).logsumexp(-1)
+    for actual, expected in zip((main, scores, tail), (mt, sc, rest)):
+        torch.testing.assert_close(actual.double(), expected, rtol = 1e-5, atol = 1e-6)
+    # The finite tail alone must not leak NaNs from unused score outputs.
+    inputs = (h, w, b) if train_head else (h,)
+    grads = torch.autograd.grad(tail.sum(), inputs)
+    ref = torch.autograd.grad(rest.sum(), inputs)
+    for actual, expected in zip(grads, ref):
+        torch.testing.assert_close(actual, expected, rtol = 2e-5, atol = 1e-6)

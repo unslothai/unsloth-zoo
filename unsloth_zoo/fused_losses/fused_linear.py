@@ -2327,6 +2327,12 @@ def _score_overwrite(dz, ids, vals, write, first, last):
     dz.scatter_(1, torch.where(ok, loc, loc_j), torch.where(ok, vals, val_j))
 
 
+def _score_gap(z, ref):
+    # A vocabulary bias can suppress every requested id while other tokens
+    # still have mass. A zero origin preserves their -inf instead of -inf - -inf.
+    return z - ref.masked_fill(ref == -math.inf, 0.0)
+
+
 def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul, div, cap, compute_dtype,
                 need_any, need_w, rows, want_tail = False, want_entropy = False):
     device = weight.device
@@ -2345,7 +2351,7 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
         hidden, weight, bias, ref, None, temperature, mul, div, cap, compute_dtype,
         want_entropy, False, False, False, False, rows, need_any, need_w,
     )
-    lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z))
+    lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + _score_gap(z, z.gather(1, pick)), torch.zeros_like(z))
     if want_tail:
         _, write, scored = _score_dupes(ids, valid)
         tail = _score_tail(hidden, weight, bias, ids, write & scored, inv_t, scale, cap, compute_dtype, half_logits,
@@ -2373,7 +2379,7 @@ def _score_bwd_impl(hidden, weight, bias, targets, mask, score_ids, ref, x, idx,
     lp_ref = lpt.to(sd).unsqueeze(1)
     G = gall.sum(-1, keepdim = True)
     g_id, write, scored = _score_dupes(ids, valid, gall)
-    lp_col = torch.where(is_ref, lp_ref, lp_ref + (z - z_ref))
+    lp_col = torch.where(is_ref, lp_ref, lp_ref + _score_gap(z, z_ref))
     p_col = torch.where(write, torch.exp(lp_col), torch.zeros_like(lp_col))
     # dlog T/dz_v = p_v/T - p_v off ids, -p_v on; off part joins G as -gt(1/T - 1), ids written directly.
     gt = gt.to(device = device, dtype = sd).unsqueeze(1)
