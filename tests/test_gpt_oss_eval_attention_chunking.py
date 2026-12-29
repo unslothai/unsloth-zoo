@@ -140,7 +140,12 @@ os.environ['UNSLOTH_MODEL_NAME'] = 'unsloth/gpt-oss-test'
 import torch, unsloth_zoo
 import unsloth_zoo.temporary_patches.gpt_oss as G
 import transformers.models.gpt_oss.modeling_gpt_oss as M
-G.patch_GptOssAttention(); G.patch_GptOssAttention()
+import transformers.models.llama.modeling_llama as other
+others = other.eager_attention_forward
+G.patch_GptOssAttention(); once = M.eager_attention_forward
+G.patch_GptOssAttention()
+assert M.eager_attention_forward is once and not hasattr(once.__wrapped__, '__wrapped__'), "patched once"
+assert other.eager_attention_forward is others, "other models keep theirs"
 if os.environ['REWRITE'] == '1':
     from unsloth_zoo.compiler import unsloth_compile_transformers
     unsloth_compile_transformers('gpt_oss')
@@ -173,7 +178,45 @@ G._EAGER_ATTENTION_CHUNK_BYTES = 7 * 2 * 4 * 25 * 16
 split, few = run()
 assert (one, few) == (24, 7), (one, few)
 assert torch.allclose(full, split, rtol = 1e-5, atol = 1e-5), (full - split).abs().max()
-model.train()
+with torch.no_grad():
+    out = model(input_ids = ids, attention_mask = mask, output_attentions = True)
+assert [a.shape[-2] for a in out.attentions] == [24, 24], "asking for the weights returns them"
+model.config.output_attentions = True
+assert run()[1] == 24
+model.config.output_attentions = False
+
+model.requires_grad_(False)
+assert run(grad = True)[1] == 7, "a frozen model has no gradients"
+for name in ('q_proj', 'k_proj', 'v_proj'):
+    weight = getattr(model.model.layers[-1].self_attn, name).weight.requires_grad_(True)
+    assert run(grad = True)[1] == 24, name
+    weight.requires_grad_(False)
+
+attn = model.model.layers[0].self_attn
+x = torch.randn(2, 24, 64); rope = model.model.rotary_emb(x, torch.arange(24)[None])
+causal = torch.zeros(2, 1, 24, 24).masked_fill(~torch.ones(24, 24, dtype = torch.bool).tril(), torch.finfo(torch.float32).min)
+def attend(mask, budget):
+    G._EAGER_ATTENTION_CHUNK_BYTES = budget
+    rows.clear()
+    with torch.no_grad():
+        return attn(x, position_embeddings = rope, attention_mask = mask)[0], max(rows)
+masks = [causal, causal[:, :, -1:], None]
+if hasattr(attn, 'layer_type'):
+    masks.append({'full_attention': causal, 'sliding_attention': None})
+for m in masks:
+    whole = attend(causal if isinstance(m, dict) else m, 1 << 40)[0]
+    parts, most = attend(m, 7 * 2 * 4 * 25 * 16)
+    assert most == 7 and torch.allclose(whole, parts, rtol = 1e-5, atol = 1e-5), type(m)
+if not hasattr(attn, 'layer_type'):
+    try:
+        attend({'full_attention': causal}, 1)
+    except (KeyError, TypeError):
+        pass
+    else:
+        raise AssertionError('a mask that cannot be chosen must not be dropped')
+
+G._EAGER_ATTENTION_CHUNK_BYTES = 7 * 2 * 4 * 25 * 16
+model.requires_grad_(True).train()
 assert run(grad = True)[1] == 24, "training is never split"
 print('STOCK_OK')
 """)

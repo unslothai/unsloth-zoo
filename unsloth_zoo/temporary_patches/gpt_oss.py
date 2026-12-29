@@ -3170,7 +3170,10 @@ def _split_stock_eager_attention():
         qlen = rows = query.shape[-2]
         if (
             qlen > 1 and not module.training and not torch.compiler.is_compiling()
-            and not (torch.is_grad_enabled() and query.requires_grad)
+            and not (torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, module.sinks)))
+            # A split prompt has no weights to return.
+            and not kwargs.get("output_attentions", getattr(module.config, "output_attentions", False))
+            and (not isinstance(attention_mask, dict) or getattr(module, "layer_type", None) in attention_mask)
         ):
             # It holds the scores three times, and once more in float32.
             bytes_per_score = 3 * query.element_size() + 4
@@ -3179,7 +3182,7 @@ def _split_stock_eager_attention():
             return stock(module, query, key, value, attention_mask, *args, **kwargs)
         mask = attention_mask
         if isinstance(mask, dict):
-            mask = mask.get(getattr(module, "layer_type", None), None)
+            mask = mask[module.layer_type]
         by_row = mask is not None and mask.shape[-2] != 1
         # Softmax is per row, so chunking the query rows is exact.
         out = []
