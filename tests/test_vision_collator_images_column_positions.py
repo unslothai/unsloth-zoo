@@ -327,8 +327,6 @@ def test_the_model_is_asked_once_per_kind_of_row(monkeypatch):
 
 
 class _Limits(LlavaProcessor):
-    """Stops at a very wide picture and at a text longer than `max_length`, as Qwen's and Pixtral's do."""
-
     def __call__(self, text = None, images = None, max_length = None, **kwargs):
         for picture in [picture for pictures in (images or ()) for picture in pictures]:
             if picture.size[0] > 200 * picture.size[1]: raise ValueError("aspect ratio")

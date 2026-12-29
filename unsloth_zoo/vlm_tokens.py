@@ -118,7 +118,6 @@ def column_image_count(images):
 
 
 def single_image_column(row, messages, markers):
-    """TRL reads an `image` column as `images = [image]`. None if the turns have no place for exactly one picture."""
     if not isinstance(row, Mapping) or row.get("image") is None or row.get("images") is not None: return None
     images = row["image"]
     images = [images] if getattr(images, "ndim", 0) in (2, 3) else as_image_column(images)
@@ -136,7 +135,6 @@ def single_image_column(row, messages, markers):
 
 
 class PictureRows(dict):
-    """What a run learned about its `image` column: which kinds of rows take a picture."""
     told = dead_links = 0
     dead_seconds = 0.0
 
@@ -156,7 +154,6 @@ class PictureRows(dict):
         return self[key]
 
     def read(self, images, load, say):
-        """None if they cannot be read. Links that only time out must not stall every row."""
         image = next(image for image in images if image is not None)
         if isinstance(image, Mapping): image = image.get("path") or image.get("url")
         link = isinstance(image, str) and image.startswith(("http://", "https://"))
@@ -175,7 +172,6 @@ class PictureRows(dict):
 
 
 def collate_image_column_rows(collate, rows, known, say):
-    """Rows whose picture stops the batch (cut by max_seq_length, for example) train on their text, as without the column."""
     try:
         return collate(rows)
     except Exception as error:
@@ -207,7 +203,6 @@ def _only_the_column_has_an_image(row):
 
 
 def short_row(row, messages, markers, picture):
-    """The row with `picture` and each text cut to its image markers, and a key for rows a chat template treats alike."""
     def short(text): return "".join(marker for marker in markers if marker in text) + "a"
     turns, key = [], []
     for message in messages:
@@ -230,7 +225,7 @@ def short_row(row, messages, markers, picture):
         if isinstance(row["completion"], list): row["completion"] = turns[split:]
     else: row["prompt"] = turns[0]["content"]
     if isinstance(row.get("completion"), str): row["completion"] = "a"
-    # Not the order of the turns: every length of chat would be a kind of its own.
+    # A set, not a tuple: a tuple would make every length of chat a kind of its own.
     return row, (key[0] if key else None, frozenset(key), bool(row.get("tools")), bool(row.get("chat_template_kwargs")))
 
 

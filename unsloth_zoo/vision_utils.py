@@ -2485,7 +2485,7 @@ class UnslothVisionDataCollator:
         return example if images is None else {**example, "images": images}
 
     def _known_picture_rows(self):
-        known = getattr(self, "_picture_rows", None)  # subclasses may skip __init__
+        known = getattr(self, "_picture_rows", None)
         if known is None: self._picture_rows = known = PictureRows()
         return known
 

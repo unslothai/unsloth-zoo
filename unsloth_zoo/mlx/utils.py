@@ -5423,7 +5423,6 @@ def _place_vlm_column_images(processor, item, messages):
 
 
 def _vlm_row_trains_on_a_picture(item, messages, processor):
-    """As in the CUDA collator, tried once per kind of row."""
     from PIL import Image
 
     row, key = short_row(item, messages, _vlm_image_markers(processor), Image.new("RGB", (64, 64)))
