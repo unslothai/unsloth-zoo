@@ -20616,6 +20616,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         _raise_rejected,
         _reject_dora_dropout,
         group_peft_lora_pairs,
+        rename_to_mlx_tree,
     )
     import mlx.core as mx
     import mlx.nn as nn
@@ -20638,6 +20639,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"Unsloth MLX: {adapter_dir!r} has no LoRA tensor pairs."
         )
     by_name = dict(model.named_modules())
+    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name)
+    full_state, _ = rename_to_mlx_tree(full_state, by_name)
     linear_types = (nn.Linear, nn.QuantizedLinear)
     dropout = float(cfg.get("lora_dropout") or 0.0)
     unmatched = []
@@ -20664,7 +20667,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                 "unsupported linear variant)"
             )
             continue
-        scale = _effective_scale(cfg, path, rank)
+        # alpha_pattern is written for the names in the adapter file.
+        scale = _effective_scale(cfg, peft_paths[path], rank)
         mag = pairs[path].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")
