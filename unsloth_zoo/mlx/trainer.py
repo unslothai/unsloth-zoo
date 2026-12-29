@@ -1557,6 +1557,15 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
 )
 
 
+def _reporting_args(args):
+    values = vars(args).copy()
+    options = values.get("model_init_kwargs")
+    if options is not None:
+        private = {"token", "use_auth_token", "hub_token", "api_key", "headers", "proxies"}
+        values["model_init_kwargs"] = {k: v for k, v in options.items() if k not in private}
+    return values
+
+
 @dataclass
 class MLXTrainingConfig:
     """Training configuration mirroring SFTConfig / TrainingArguments field names."""
@@ -1820,7 +1829,7 @@ class MLXTrainingConfig:
 
     def to_dict(self):
         output = {}
-        for key, value in vars(self).items():
+        for key, value in _reporting_args(self).items():
             if is_dataclass(value):
                 value = asdict(value)
             elif hasattr(value, "to_dict"):
@@ -1988,7 +1997,7 @@ class MLXGRPOConfig(MLXTrainingConfig):
     entropy_target: float = field(default=0.2, kw_only=True)
     chat_template_kwargs: dict | str | None = field(default=None, kw_only=True)
     num_generations_eval: int | None = field(default=None, kw_only=True)
-    model_init_kwargs: dict | str | None = field(default=None, kw_only=True)
+    model_init_kwargs: dict | str | None = field(default=None, kw_only=True, repr=False)
     trust_remote_code: bool = field(default=False, kw_only=True)
 
     def __init__(self, *args, **kwargs):
@@ -4902,7 +4911,7 @@ class MLXTrainer:
                 wandb_run = wandb.init(
                     project=os.environ.get("WANDB_PROJECT", "unsloth-mlx"),
                     name=run_name,
-                    config={k: v for k, v in vars(self.args).items()
+                    config={k: v for k, v in _reporting_args(self.args).items()
                             if not k.startswith("_")},
                 )
             except Exception as e:
