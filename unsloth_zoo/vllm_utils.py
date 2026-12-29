@@ -7509,6 +7509,7 @@ def load_vllm(
     speculative_config     : Optional[dict] = None,
     expert_parallel        : bool = False,
     tensor_parallel_size   : int = 1, # > 1: one engine sharded over tp torchrun ranks (16-bit only)
+    tokenizer_path         : Optional[str] = None, # folder of the tokenizer to use, e.g. a LoRA's own. None = the model's
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     assert(config is not None)
@@ -8168,6 +8169,8 @@ def load_vllm(
             device                 = device,
             enable_sleep_mode      = unsloth_vllm_standby,
         )
+        if tokenizer_path is not None:
+            engine_args["tokenizer"] = tokenizer_path
         engine_args.update(_get_multimodal_engine_args(config, is_vision_model))
         # Not for return_args (`vllm serve`): its CLI drops False values such as async_scheduling.
         replay_moe_pin = False
