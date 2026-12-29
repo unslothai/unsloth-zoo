@@ -119,11 +119,15 @@ def test_target_parameters_experts_match_patterns_by_parameter(monkeypatch, patt
         num_attention_heads = 2, num_key_value_heads = 2, num_experts = 4, num_experts_per_tok = 2, head_dim = 8,
     )
     torch.manual_seed(0)
+    base = Qwen3MoeForCausalLM(config)
+    # Before Transformers 5, Qwen3-MoE experts are one Linear per expert, with no packed parameter to target.
+    if not hasattr(base.model.layers[0].mlp.experts, "gate_up_proj"):
+        pytest.skip("this Transformers has no packed MoE expert parameters")
     peft_config = LoraConfig(
         r = 4, lora_alpha = 8, target_modules = [], init_lora_weights = False,
         target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"], **pattern,
     )
-    model = get_peft_model(Qwen3MoeForCausalLM(config), peft_config)
+    model = get_peft_model(base, peft_config)
     keys = [k.replace(".default", "") for k in model.state_dict() if ".lora_" in k]
     factors = vu._lora_pattern_rescales(model.peft_config["default"], keys)
     expected = {}
