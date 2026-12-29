@@ -123,7 +123,9 @@ def test_lone_close_think_stripped_to_header():
     ins, res = get_chat_template_parts(tok)
     assert res == "<|assistant|>", res
     tr = _trained(tok, ins, res, REASON_MSGS, train_on_responses_only)
-    assert tr("REASONTWO") and tr("ANSWERTWO") and tr("ANSWERONE")
+    assert tr("REASONTWO") and tr("ANSWERTWO")
+    assert not tr("ANSWERONE")
+    assert _trained(tok, ins, res, PLAIN_MSGS, train_on_responses_only)("ANSWERONE")
     assert not tr("Q1 alpha") and not tr("Q2 bravo")
 
 

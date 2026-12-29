@@ -1144,6 +1144,50 @@ def _lora_launch_works(dtype, rank):
         return False
 
 
+def _is_stock_lora_call(call):
+    return (call.__module__, call.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__")
+
+
+_LORA_CALLS = []
+
+
+@contextlib.contextmanager
+def _lora_call(ours, stock):
+    """Contexts can exit out of order, so each removes only its own call and restores the newest left."""
+    from mlx_lm.tuner.lora import LoRALinear
+    ours._unsloth_stock_lora_call = stock
+    _LORA_CALLS.append(ours)
+    LoRALinear.__call__ = ours
+    try:
+        yield
+    finally:
+        _LORA_CALLS.remove(ours)
+        if hasattr(LoRALinear.__call__, "_unsloth_stock_lora_call"):
+            LoRALinear.__call__ = _LORA_CALLS[-1] if _LORA_CALLS else stock
+
+
+@contextlib.contextmanager
+def whole_lora_sums():
+    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step."""
+    from mlx_lm.tuner.lora import LoRALinear
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    if os.environ.get("UNSLOTH_MLX_WHOLE_LORA", "1") == "0" or not _is_stock_lora_call(stock):
+        yield
+        return
+
+    def whole(self, x):
+        linear = self.linear
+        if type(linear) is not nn.Linear or x.dtype not in (mx.bfloat16, mx.float16) or linear.weight.dtype != x.dtype:
+            return stock(self, x)
+        z = (self.dropout(x) @ self.lora_a) @ self.lora_b
+        y = mx.addmm((self.scale * z).astype(x.dtype), x, linear.weight.T)
+        return y + linear.bias if "bias" in linear else y
+
+    with _lora_call(whole, stock):
+        yield
+
+
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
@@ -1154,16 +1198,19 @@ def lean_lora_calls(call=None):
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
-    stock = LoRALinear.__call__
-    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
-               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0" and _is_stock_lora_call(stock)
+               and getattr(outside, "__name__", None) != "lean")
     add, last = _add_lora() if install else None, [None, None]
     single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
+        if self.training:
+            return (outside if outside in _LORA_CALLS else stock)(self, x)
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
-        if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
+        if self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
         y = self.linear(x)
         if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
@@ -1176,14 +1223,11 @@ def lean_lora_calls(call=None):
         return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
 
     _LORA_DRAFTING[0] += drafts
-    if install:
-        LoRALinear.__call__ = lean
     try:
-        yield
+        with _lora_call(lean, stock) if install else contextlib.nullcontext():
+            yield
     finally:
         _LORA_DRAFTING[0] -= drafts
-        if LoRALinear.__call__ is lean:
-            LoRALinear.__call__ = stock
         last[:] = None, None
 
 
@@ -5649,7 +5693,8 @@ def collect_mlx_texts(target, item, *, dataset_text_field="text", is_vlm=False):
         dataset_text_field=dataset_text_field,
         is_vlm=is_vlm,
     )
-    return [text] if text else []
+    own = item.get("chat_template_kwargs") if isinstance(item, Mapping) else None
+    return [text + _mlx_chat_stops(target).end_of_text(text, own)] if text else []
 
 
 def _render_mlx_prompt_completion_texts(
@@ -5742,8 +5787,29 @@ def _apply_mlx_chat_template_dict(tokenizer, messages, _unsloth_state=None, /, *
     return value
 
 
-def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None):
-    labels = list(input_ids)
+_MLX_CHAT_STOPS = weakref.WeakKeyDictionary()
+
+
+def _mlx_chat_stops(tokenizer):
+    from unsloth_zoo.chat_stops import _ChatStops, _response_tokenizer, _tell_chat_stops, _trains_to_stop
+    key = str(getattr(tokenizer, "chat_template", None)), _trains_to_stop()
+    try:
+        known, stops = _MLX_CHAT_STOPS[tokenizer]
+        if known == key: return stops
+    except (KeyError, TypeError):
+        pass
+    stops = _ChatStops(
+        _response_tokenizer(tokenizer)[0],
+        lambda messages: tokenizer.apply_chat_template(messages, tokenize=False),
+    )
+    if stops.answer is not None: _tell_chat_stops(stops)
+    try: _MLX_CHAT_STOPS[tokenizer] = key, stops
+    except TypeError: pass
+    return stops
+
+
+def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None, stops=None):
+    labels = list(input_ids) if stops is None or not stops.harmony else stops.labels(input_ids)
     if completion_mask is not None:
         labels = [
             int(label) if int(mask) != 0 else -100
@@ -5858,6 +5924,11 @@ def _tokenize_mlx_conversational_prompt_completion(
         _validate_mlx_assistant_mask(
             input_ids, [0] * len(input_ids), source="conversational"
         )
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(completion_messages, template_kwargs)
+    if end is not None:
+        input_ids = [*input_ids, end[1]]
+        if assistant_mask is not None: assistant_mask = [*assistant_mask, 1]
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
         prompt_ids,
@@ -5865,6 +5936,7 @@ def _tokenize_mlx_conversational_prompt_completion(
         append_eos=False,
         completion_only_loss=completion_only_loss,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
 
 
@@ -5956,6 +6028,7 @@ def _mask_mlx_prompt_completion_labels(
     append_eos=True,
     completion_only_loss=None,
     assistant_mask=None,
+    stops=None,
 ):
     if input_ids[:len(prompt_ids)] != prompt_ids:
         warnings.warn(
@@ -5977,6 +6050,7 @@ def _mask_mlx_prompt_completion_labels(
         input_ids,
         completion_mask=completion_mask,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
     return input_ids, labels
 
@@ -6055,8 +6129,12 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         _validate_mlx_assistant_mask(input_ids, assistant_mask, source="text")
     else:
         _validate_mlx_assistant_mask(input_ids, [0] * len(input_ids), source="text")
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(messages, template_kwargs)
+    if end is not None:
+        input_ids, assistant_mask = [*input_ids, end[1]], assistant_mask and [*assistant_mask, 1]
     labels = (
-        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask)
+        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask, stops=stops)
         if assistant_mask is not None else None
     )
     return input_ids, labels
@@ -7360,7 +7438,7 @@ def _extract_vlm_media(
                             if any(key in part for key in ("resized_height", "resized_width", "min_pixels", "max_pixels")):
                                 from unsloth_zoo.vision_utils import fetch_image
                                 image = _resize_vlm_images([image], None)[0]
-                                image = fetch_image({**part, "image": image})
+                                image = fetch_image({**part, "image": image}, image_processor=False)
                             images.append(image)
                 elif part_type in ("video", "video_url", "input_video"):
                     has_video_parts = True
@@ -7411,7 +7489,9 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
+            extracted = process_vision_info(
+                messages, return_video_kwargs=True, keep_image_size=True, image_processor=False, **factor_kwargs,
+            )  # False: mlx-vlm drops the alpha at inference too
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7443,7 +7523,7 @@ def _extract_vlm_media(
                 element = _video_element_dict(video)
                 try:
                     frames, fps = fetch_video(
-                        element, return_video_sample_fps=True,
+                        element, return_video_sample_fps=True, image_processor=False,
                         **({"image_factor": size_factor} if size_factor is not None else {}),
                         **({"clip_frames": clip_frames} if clip_frames else {}),
                     )
@@ -7512,7 +7592,9 @@ def _extract_vlm_pc_media(
 
             raw_images = item["images"]
             vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
+            extracted = process_vision_info(
+                vision_infos, return_video_kwargs=True, keep_image_size=True, image_processor=False,
+            )
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
@@ -13445,6 +13527,7 @@ def _iter_lazy_tokenized_text_rows(
                 ids = list(encode_mlx_text(tokenizer, text, state=state))
                 if eos_id is not None and (not ids or ids[-1] != eos_id):
                     ids.append(int(eos_id))
+                whole = ids
                 if max_seq_length is not None:
                     ids = ids[:max_seq_length]
                 source_usable = len(ids) >= 2
@@ -13453,6 +13536,11 @@ def _iter_lazy_tokenized_text_rows(
                     ids, labels = _apply_mlx_response_mask_to_text_row(
                         ids, None, response_mask_fn, state=state,
                     )
+                    if len(whole) > len(ids) and getattr(response_mask_fn, "finds_lost_reasoning", False):
+                        kept = _apply_mlx_response_mask_to_text_row(
+                            whole, None, response_mask_fn, state=state,
+                        )[1]
+                        labels = [a if b != -100 else -100 for a, b in zip(labels, kept)]
                 usable = len(ids) >= 2 and _labeled_row_has_supervision(
                     labels, len(ids)
                 )

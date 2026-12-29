@@ -17,5 +17,7 @@ from .runtime import (
 )
 from .loader import FastCPUModel
 from .trainer import install_cpu_training_defaults
+from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
 
 apply_cpu_security_patches()
+patch_pillow_gray16()

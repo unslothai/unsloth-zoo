@@ -114,6 +114,7 @@ def test_checkpoint_saved_with_a_4_bit_router_still_loads(tmp_path, monkeypatch,
 def test_router_stays_in_16_bit(tmp_path, monkeypatch, plain_transformers, config, router):
     from unsloth_zoo.cpu import loader
 
+    monkeypatch.setenv("UNSLOTH_CPU_LOAD_IN_4BIT", "1")  # also where bitsandbytes is not installed
     monkeypatch.setattr(loader, "cpu_bnb_4bit_supported", lambda: True)
     monkeypatch.setattr(transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: _Tokenizer())
     torch.manual_seed(0)

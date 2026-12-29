@@ -12,6 +12,7 @@ import weakref
 
 import torch
 
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import patch_function, logger
 
@@ -1188,7 +1189,7 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
 def _free_device_bytes(device):
     """Free on the card plus cached blocks, capped by the per-process memory fraction; None if unknown."""
     try:
-        free, total = torch.cuda.mem_get_info(device)
+        free, total = cuda_free_bytes(device)
         allocated = int(torch.cuda.memory_allocated(device))
         usable = int(free) + int(torch.cuda.memory_reserved(device)) - allocated
     except Exception:

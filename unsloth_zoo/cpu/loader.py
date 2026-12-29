@@ -34,6 +34,7 @@ from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
+from .without_bitsandbytes import stand_in_replaces_package, use_16bit_without_package
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
 from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
@@ -1550,6 +1551,17 @@ class FastCPUModel:
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
                 use_4bit, skipped_4bit = False, f"prequantized_{quant_method}"
+        if use_4bit and not user_quantization and stand_in_replaces_package() and cpu_bnb_4bit_supported():
+            use_16bit, size, available = use_16bit_without_package(
+                model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
+                lambda repo: pinned(repo, asked_revision), architecture_skip_modules = architecture_skip_modules,
+                **{k: v for k, v in dict(probe_kwargs, config = kwargs.get("config")).items() if v is not None})
+            if use_16bit:
+                sizes = "" if size is None else \
+                    f": they fit in RAM ({size / 1024 ** 3:.2f} GB of {available / 1024 ** 3:.1f} GB free)"
+                _print(f"load_in_4bit = True without bitsandbytes, loading 16-bit weights instead{sizes}. "
+                       "Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit (NF4) weights.")
+                use_4bit, skipped_4bit = False, "fits_in_ram"
         if dtype == torch.bfloat16 and not cpu_bf16_supported():
             # Full finetuning stays in bf16 unless bf16 crashes: float32 would double its weights and AdamW states.
             if cpu_bf16_crashes():
@@ -5006,6 +5018,34 @@ def _patched_converter(converter):
         return llama_cpp._download_convert_hf_to_gguf()[0]
 
 
+def _link_folder(folder, link):
+    try:
+        os.symlink(folder, link, target_is_directory = True)
+    except OSError:
+        if os.name != "nt":
+            raise
+        import _winapi
+        _winapi.CreateJunction(folder, link)
+
+
+@contextlib.contextmanager
+def _folder_with_name(folder, name):
+    """Link, never rename: llama.cpp names the GGUF after the folder, and a killed export would strand the model."""
+    parent, named = None, folder
+    try:
+        if os.path.basename(folder) != name:
+            with contextlib.suppress(OSError):
+                parent = tempfile.mkdtemp(prefix = "unsloth_gguf_")
+                link = os.path.join(parent, name)
+                _link_folder(os.path.abspath(folder), link)
+                if os.path.isdir(link):  # a junction to a network drive is made, but leads nowhere
+                    named = link
+        yield named
+    finally:
+        if parent is not None:
+            shutil.rmtree(parent, ignore_errors = True)
+
+
 def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     refuse = getattr(self, "unsloth_refuse_merged_gguf", None)
     if callable(refuse):
@@ -5027,11 +5067,11 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
                                                 base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     quantizer, converter = install_llama_cpp(print_output = False)
     converter = _patched_converter(converter)
-    base_name = os.path.basename(os.path.normpath(save_directory)) or "model"
+    base_name = os.path.basename(os.path.abspath(save_directory)) or "model"
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
-    with _converter_remote_code(approved):
+    with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
         outputs, _ = convert_to_gguf(
-            os.path.join(save_directory, base_name), merged_directory, model_dtype = "bf16",
+            os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
             quantization_type = first, converter_location = converter,
         )
     first_file = outputs[0]
@@ -5041,9 +5081,9 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
             continue
         if method in unrounded:
             # Convert from the unrounded staging checkpoint; llama-quantize would re-cast the bf16 GGUF.
-            with _converter_remote_code(approved):
+            with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
                 direct_outputs, _ = convert_to_gguf(
-                    os.path.join(save_directory, base_name), merged_directory, model_dtype = "bf16",
+                    os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
                     quantization_type = method, converter_location = converter,
                 )
             results.extend(direct_outputs)
