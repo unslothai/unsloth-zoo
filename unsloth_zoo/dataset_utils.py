@@ -3639,13 +3639,11 @@ def _group_chats(rows, *chats):
         own = row.get("chat_template_kwargs") or {}
         if _SINGLE_CHAT_KWARGS.isdisjoint(own) and all(_is_conversation(chat[i]) for chat in chats):
             groups.setdefault(repr((row.get("tools"), own)), []).append(i)
-    # Llama renders tool instructions even for an empty list.
     return [(_row_tools(rows[at[0]]) or None, rows[at[0]].get("chat_template_kwargs") or {}, at) for at in groups.values()]
 pass
 
 
 def _tokenize_chats(processing_class, chats, groups, shared_kwargs, assistant_masks, **kwargs):
-    """Ids and assistant masks of the grouped chats, as one apply_chat_template call per chat gives them."""
     import inspect
     tokenizer = getattr(processing_class, "tokenizer", processing_class)
     is_processor = tokenizer is not processing_class
@@ -3668,7 +3666,6 @@ def _tokenize_chats(processing_class, chats, groups, shared_kwargs, assistant_ma
     for tools, own, at in groups:
         group = [chats[i] for i in at]
         settings = {"tools": tools, **own, **shared_kwargs}
-        # A processor also reads its own arguments from the settings of a row.
         if direct or is_processor and own:
             keep(at, processing_class.apply_chat_template(
                 group, tokenize = True, return_dict = True, return_assistant_tokens_mask = assistant_masks,
@@ -3895,7 +3892,6 @@ _CHECKED_ROWS = 8
 
 
 def _rows_to_check(rows, seen, first):
-    """Rows of a batch to also build alone: some of the first batch, and each with settings or turns not in `seen` yet."""
     def names(x): return frozenset(k for k, v in x.items() if v is not None)
     at = set(range(0, len(rows), -(-len(rows) // _CHECKED_ROWS))) if first and rows else set()
     for i, row in enumerate(rows):
@@ -3911,7 +3907,6 @@ pass
 
 
 def _row_parts(rows, most = 8_000_000):
-    """Rows in runs of at most `most` characters: the tokenizer's output takes about 100 bytes a token until it is read."""
     def size(x):
         if isinstance(x, str): return len(x)
         return sum(map(size, x.values() if isinstance(x, dict) else x)) if isinstance(x, (dict, list)) else 0
@@ -4521,7 +4516,6 @@ def sft_prepare_dataset(
 
             def _shared_calls(rows, *chats):
                 if not _batch_chat_template: return []
-                # A processor loads pictures and clips: such a row stays alone.
                 if is_vlm: chats = [[c if _only_text(c) else None for c in column] for column in chats]
                 return _group_chats(rows, *chats)
 

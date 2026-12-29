@@ -17,7 +17,6 @@ class _Unsupported(Exception):
 
 
 class _BatchTokenizer:
-    """Stands in for the tokenizer or processor: pass one notes the texts asked for; pass two gets their ids in batches."""
 
     def __init__(self, tokenizer, calls = None):
         from transformers import ProcessorMixin
@@ -50,7 +49,6 @@ class _BatchTokenizer:
 
         def render():
             text = self._tokenizer.apply_chat_template(conversation, tokenize = False, **kwargs)
-            # As in apply_chat_template: a tokenizer adds no special tokens, a processor only to a text without BOS.
             bare = self._is_processor and not _starts_with_bos(text, tokenizer.bos_token)
             return text, None if bare else False
 
@@ -66,7 +64,6 @@ class _BatchTokenizer:
         if not isinstance(text, str):
             raise _Unsupported
         self._calls.append([self._tokenizer, asked, text, special, None])
-        # A processor answers one text with a batch of one.
         return {key: [[]] if self._is_processor else [] for key in ("input_ids", "attention_mask")}
 
     def _tokenize_calls(self):
@@ -95,7 +92,7 @@ class _TokenizeBatch:
         self.function, self.tokenizer_key, self.checked, self.seen = function, tokenizer_key, False, set()
 
     def __getstate__(self):
-        # Hashed for the cache file name: only what decides the rows. Raise "version" when the rows of a batch change.
+        # Hashed for the cache file name: raise "version" when a batch's rows change.
         return {"function": self.function, "tokenizer_key": self.tokenizer_key, "checked": False, "seen": set(), "version": 2}
 
     def _one_by_one(self, rows, tokenizer, kwargs):

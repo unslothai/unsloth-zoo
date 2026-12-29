@@ -140,7 +140,6 @@ def test_cut_rows_are_equal(cut):
 def test_a_processor_is_called_once_for_a_batch(tools):
     processor = _processor()
     _prepare(processor, _rows(tools = tools, pairs = True))
-    # Prompts and whole chats, and both for each compared row.
     assert processor.bare_calls <= 2 + 2 * 20, processor.bare_calls
 
 
@@ -296,7 +295,6 @@ def _preference_rows(chat):
 
 def _prepare_dpo(processing_class, rows):
     trl = pytest.importorskip("trl")
-    # On a Mac the name is the MLX trainer.
     if not hasattr(trl.DPOTrainer, "_prepare_dataset"):
         pytest.skip("not TRL's DPOTrainer")
     source = inspect.getsource(trl.DPOTrainer._prepare_dataset)
@@ -352,7 +350,6 @@ def test_control_tokens_in_a_later_row_are_sanitized(make, together, monkeypatch
     _same(_prepare_dpo(processing_class, rows), expected)
 
 
-# Unsloth's DPO rows for a vision model on TRL 0.2x: the prompt goes to the processor, the answers to its tokenizer.
 def dpo_trainer_vision_process_row(features, processing_class, add_special_tokens = True):
     tokenizer = processing_class.tokenizer
     prompt = processing_class(images = features.get("images"), text = features["prompt"], add_special_tokens = False)
