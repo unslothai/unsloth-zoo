@@ -18483,8 +18483,8 @@ _MODEL_WEIGHT_SUFFIXES = (
     ".pth",
 )
 _MODEL_SIDECAR_SUFFIXES = (".json", ".jinja", ".model", ".txt", ".py")
-# Merged saves emit MLX weights: a copied GPTQ/AWQ descriptor would mis-detect the export as packed.
-_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"})
+# A copied GPTQ/AWQ or ModelOpt descriptor would make this MLX export look packed.
+_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json", "hf_quant_config.json"})
 
 
 def _asset_link_stays_in_the_model(file, source):
@@ -18645,7 +18645,7 @@ def _copy_source_sidecars(src_path, path):
         if not source.is_file():
             continue
         name = source.name
-        if name in _CORE_SAVE_FILENAMES:
+        if name in _CORE_SAVE_FILENAMES or name == "adapter_config.json":
             continue
         if name in _PACKED_QUANT_SIDECARS:
             continue
@@ -19160,6 +19160,51 @@ def _save_model_files(path, model, blocks=None):
         os.replace(tmp_file, target)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
+    return set(weight_map.values())
+
+
+_LORA_ADAPTER_FILES = (
+    "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
+    "unsloth_gguf.json", "mtp_head.safetensors",
+)
+
+
+def _move_aside_lora_adapter(directory):
+    """Move an earlier adapter aside rather than delete it: it may be the only copy."""
+    if not (directory / "adapter_config.json").is_file():
+        return
+    target, suffix = directory / "lora_adapter_before_merge", 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = directory / f"lora_adapter_before_merge_{suffix}"
+    target.mkdir(mode=0o700)
+    moved = [directory / name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
+    # Resolve the entire chain before moving any of its targets.
+    links = {p: p.resolve(strict=True) for p in moved if p.is_symlink()}
+    for source, dest in links.items():
+        if dest.parent == directory.resolve() and directory / dest.name in moved:
+            link = dest.name
+        else:
+            link = dest if source.readlink().is_absolute() else os.path.relpath(dest, target.resolve())
+        (target / source.name).symlink_to(link)
+    for source in moved:
+        if source in links:
+            source.unlink()
+        else:
+            os.replace(source, target / source.name)
+    print(f"Unsloth: Moved the earlier LoRA adapter to {target}.")
+
+
+def _remove_earlier_weights(directory, keep):
+    from .push_files import MLX_WEIGHT
+
+    for name in os.listdir(directory):
+        if name in keep or not (name == "hf_quant_config.json" or MLX_WEIGHT.fullmatch(name)):
+            continue
+        try:
+            (directory / name).unlink()
+        except OSError as error:
+            print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
@@ -19235,7 +19280,7 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    _save_model_files(path, model, blocks)
+    written = _save_model_files(path, model, blocks)
     config = _get_model_config(model)
 
     if config:
@@ -19263,6 +19308,9 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if not readme.exists():
             readme.write_text("---\nlibrary_name: mlx\ntags:\n- mlx\n- unsloth\n---\n")
 
+    if written:
+        _move_aside_lora_adapter(path)
+        _remove_earlier_weights(path, written)
     print(f"Unsloth: Merged model saved to {path}")
 
 
@@ -20093,70 +20141,61 @@ def push_to_hub_merged(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    from unsloth_zoo.mlx.push_files import (
+        files_not_to_push, forget_earlier_upload, merged_weight_files, remove_stale_remote_files,
+    )
     keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
+    weight_files, index = merged_weight_files(save_directory)
     upload_filter = {} if keep_card is False else {"ignore_patterns": ["README.md"]}
     if before_save is not None:
         import glob
         # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
         upload_filter["allow_patterns"] = sorted(
             glob.escape(rel) for rel, stamp in _stamps().items()
-            if before_save.get(rel) != stamp
+            if rel in weight_files or before_save.get(rel) != stamp
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
+    upload_filter["ignore_patterns"] = [
+        *upload_filter.get("ignore_patterns", ()), *files_not_to_push(save_directory, weight_files),
+    ]
+    upload = dict(folder_path=str(save_directory), repo_id=repo_id, repo_type="model", revision=revision, **upload_filter)
     commit = None
-    if _caller_wants_commit_metadata:
+    use_folder = _caller_wants_commit_metadata or not hasattr(api, "upload_large_folder")
+    if not use_folder:
+        try:
+            forget_earlier_upload(save_directory)
+        except OSError:
+            use_folder = True
+        else:
+            try:
+                api.upload_large_folder(**upload)
+            except (AttributeError, TypeError):
+                use_folder = True
+    if use_folder:
         try:
             commit = api.upload_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                commit_message=commit_message,
-                commit_description=commit_description,
-                create_pr=create_pr,
-                revision=revision,
-                **upload_filter,
+                **upload, commit_message=commit_message, commit_description=commit_description, create_pr=create_pr,
             )
         except (AttributeError, TypeError) as exc:
-            if _caller_wants_commit_metadata:
-                raise RuntimeError(
-                    "Unsloth: upload_folder() failed but commit metadata "
-                    "or create_pr=True was requested; upload_large_folder() "
-                    "cannot preserve commit_message, commit_description, or "
-                    "create a PR. Upgrade huggingface_hub or retry without "
-                    "those kwargs."
-                ) from exc
-            api.upload_large_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                revision=revision,
-                **upload_filter,
-            )
-    else:
-        try:
-            api.upload_large_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                revision=revision,
-                **upload_filter,
-            )
-        except (AttributeError, TypeError):
-            api.upload_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                commit_message=commit_message,
-                commit_description=commit_description,
-                create_pr=create_pr,
-                revision=revision,
-                **upload_filter,
-            )
+            if not _caller_wants_commit_metadata:
+                raise
+            raise RuntimeError(
+                "Unsloth: upload_folder() failed but commit metadata or create_pr=True was requested; "
+                "upload_large_folder() cannot preserve commit_message, commit_description, or create a PR. "
+                "Upgrade huggingface_hub or retry without those kwargs."
+            ) from exc
     if keep_card:
         add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
+
+    if weight_files:
+        # upload_folder opens no pull request when nothing changed, so the deletions need their own.
+        pull_request = getattr(commit, "pr_revision", None)
+        remove_stale_remote_files(
+            api, repo_id, weight_files, index, pull_request or revision, create_pr=bool(create_pr and not pull_request),
+        )
 
 
 def push_to_hub_gguf(
