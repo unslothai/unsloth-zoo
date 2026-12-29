@@ -770,6 +770,21 @@ def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
     assert next(filter(None, map(widths, reversed(processor.images_seen)))) == [8]
 
 
+@pytest.mark.parametrize("off_thread", [False, True])
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_picture_trial_stages_as_its_batch_does(monkeypatch, as_messages, off_thread):
+    from unsloth_zoo.mlx import utils
+
+    seen, collate = [], utils._collate_formatted_vlm_rows
+    monkeypatch.setattr(utils, "_collate_formatted_vlm_rows", lambda rows, **kwargs: seen.append(kwargs["reject_mlx_valued"]) or collate(rows, **kwargs))
+    prompt, answer = [{"role": "user", "content": "Q"}], [{"role": "assistant", "content": "A"}]
+    turns = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    utils._collate_vlm_batch(
+        [{**turns, "image": Image.new("RGB", (8, 8))}], _ConversationalPromptCompletionProcessor(), 64, None, reject_mlx_valued = off_thread,
+    )
+    assert seen == [off_thread] * 2
+
+
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
