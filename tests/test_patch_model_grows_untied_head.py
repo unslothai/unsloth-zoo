@@ -262,14 +262,68 @@ def test_a_tied_model_grows_and_reloads(build, tmp_path):
     _assert_reloads_equal(model, tmp_path)
 
 
-def test_weights_mapped_from_the_checkpoint_file_can_grow():
-    model = _llama(tied = True)
-    old = model.get_input_embeddings().weight.detach().clone()
+def _set_table(model, table, two_parameters = False):
+    embed = nn.Parameter(table)
+    model.model.embed_tokens.weight = embed
+    model.lm_head.weight = nn.Parameter(table) if two_parameters else embed
+
+
+def _mapped(table):
     # A fixed size, as safetensors gives them on the CPU.
-    mapped = torch.frombuffer(bytearray(old.numpy().tobytes()), dtype = old.dtype).view_as(old)
+    mapped = torch.frombuffer(bytearray(table.numpy().tobytes()), dtype = table.dtype).view_as(table)
     assert not mapped.untyped_storage().resizable()
-    model.model.embed_tokens.weight = nn.Parameter(mapped)
-    model.tie_weights()
+    return mapped
+
+
+@pytest.mark.parametrize("config_tied", [True, False])
+@pytest.mark.parametrize("two_parameters", [True, False])
+@pytest.mark.parametrize("mapped", [True, False])
+def test_a_shared_table_grows_as_one_parameter(config_tied, two_parameters, mapped):
+    model = _llama(config_tied)
+    old = model.get_input_embeddings().weight.detach().clone()
+    _set_table(model, _mapped(old) if mapped else old.clone(), two_parameters)
     _patch(model, GROWN)
     embed, head = _tables(model)
     assert embed is head and embed.shape[0] == GROWN and torch.equal(embed[:ROWS], old)
+
+
+@pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.int8])
+def test_stored_fp8_and_int8_rows_grow(dtype):
+    model = _llama(tied = True)
+    old = (model.get_input_embeddings().weight.detach() * 50).to(dtype)
+    embed = nn.Parameter(old.clone(), requires_grad = False)
+    model.model.embed_tokens.weight = model.lm_head.weight = embed
+    _patch(model, GROWN)
+    embed, head = _tables(model)
+    rows = old.float().mean(0).to(dtype) if dtype.is_floating_point else torch.zeros(16, dtype = dtype)
+    assert embed is head and embed.dtype == dtype and torch.equal(embed[:ROWS].float(), old.float())
+    assert torch.equal(embed[ROWS:].float(), rows.float().expand(GROWN - ROWS, -1))
+
+
+def test_growing_does_not_write_into_the_tensor_behind_the_table():
+    model = _llama(tied = True)
+    old = model.get_input_embeddings().weight.detach().clone()
+    storage = torch.cat((old, torch.full_like(old, 7)))
+    _set_table(model, storage[:ROWS])
+    _patch(model, GROWN)
+    assert torch.equal(_tables(model)[0][:ROWS], old) and bool((storage[ROWS:] == 7).all())
+
+
+def test_a_remote_vision_config_keeps_its_language_vocabulary_in_step():
+    # Remote code names the section language_config or llm_config, which get_text_config() does not find.
+    model = _llama(tied = True)
+    model.config.language_config = transformers.LlamaConfig(**SIZES)
+    _patch(model, GROWN)
+    assert model.config.vocab_size == model.config.language_config.vocab_size == GROWN
+
+
+@pytest.mark.parametrize("length", [ROWS - 8, ROWS])
+def test_a_padded_table_keeps_the_nested_vocabulary(length):
+    model = _llava(tied = True)
+    config = model.config.to_dict()
+    embed = _state(model)
+    _patch(model, length)
+    assert model.config.get_text_config().vocab_size == ROWS
+    assert model.config.to_dict().get("vocab_size") == config.get("vocab_size")
+    assert _tables(model)[0] is _tables(model)[1]
+    assert all(torch.equal(embed[k], v) for k, v in _state(model).items())
