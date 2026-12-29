@@ -544,6 +544,21 @@ def test_vlm_rows_render_with_their_tools_and_chat_template_kwargs(columns, opti
     assert trained == ("R;" if columns == "prompt_completion" else expected)
 
 
+@pytest.mark.parametrize("raw_prompt", [True, False])
+def test_vlm_mixed_chat_and_text_keep_row_options(raw_prompt):
+    from unsloth_zoo.mlx.utils import render_mlx_chat_example
+
+    row = {
+        "prompt": "Q" if raw_prompt else [{"role": "user", "content": "Q"}],
+        "completion": [{"role": "assistant", "content": "R"}] if raw_prompt else "R",
+        "tools": [{"name": "lookup"}], "chat_template_kwargs": {"mode": "+"},
+    }
+    text = render_mlx_chat_example(_TemplateOptionsProcessor(), row, is_vlm=True)
+    answer = "R;" if raw_prompt else "R"
+    assert text == "Tlookup;U+Q;A+" + answer
+    assert _vlm_row_texts(row) == (text, answer)
+
+
 @pytest.mark.parametrize(("row", "trained"), [({"prompt": "Q", "completion": "R"}, "R"), ({"messages": "QR"}, "QR")])
 def test_vlm_rendered_rows_need_no_readable_tools(row, trained):
     assert _vlm_row_texts({**row, "tools": "N/A"}) == ("QR", trained)

@@ -5562,6 +5562,14 @@ def _vlm_row_template_options(row, messages):
     return options
 
 
+def _vlm_prompt_completion(row):
+    prompt = _normalize_vlm_messages(row.get("prompt", ""))
+    completion = _normalize_vlm_messages(row.get("completion", ""))
+    if isinstance(completion, list) and isinstance(prompt, str):
+        prompt = [{"role": "user", "content": prompt}]
+    return prompt, completion
+
+
 def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
         messages = _normalize_mlx_messages(messages, is_vlm=True)
@@ -5625,15 +5633,24 @@ def render_mlx_chat_example(
         return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if is_vlm and all(
+            (allow_raw_text and isinstance(half, str)) or _looks_like_mlx_chat_value(half)
+            for half in (item["prompt"], item["completion"])
+        ):
+            prompt, completion = _vlm_prompt_completion(item)
+            if isinstance(prompt, str):
+                return prompt + completion
+            options = _vlm_row_template_options(item, prompt)
+            if isinstance(completion, str):
+                return _render_vlm_messages(target, prompt, add_generation_prompt=True, **options) + completion
+            return _render_vlm_messages(target, prompt + completion, **options)
         if (
-            _looks_like_mlx_chat_value(item["prompt"])
+            not is_vlm
+            and _looks_like_mlx_chat_value(item["prompt"])
             and _looks_like_mlx_chat_value(item["completion"])
         ):
-            messages = [
-                message for half in (item["prompt"], item["completion"])
-                for message in _normalize_mlx_messages(half, is_vlm=is_vlm)
-            ]
-            return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
+            messages = _normalize_mlx_messages(item["prompt"]) + _normalize_mlx_messages(item["completion"])
+            return _render_mlx_messages(target, messages, row=item)
         prompt = render_mlx_chat_example(
             target, item.get("prompt"), dataset_text_field=dataset_text_field,
             is_vlm=is_vlm, allow_raw_text=allow_raw_text,
@@ -9667,13 +9684,7 @@ def _collate_vlm_prompt_completion_batch(
     all_video_kwargs = []
 
     for item in items:
-        prompt_raw = item.get("prompt", "")
-        completion_raw = item.get("completion", "")
-        prompt = _normalize_vlm_messages(prompt_raw)
-        completion = _normalize_vlm_messages(completion_raw)
-        # If the completion is chat-style, wrap a raw prompt as a user message so both render through one template.
-        if isinstance(completion, list) and isinstance(prompt, str):
-            prompt = [{"role": "user", "content": prompt}]
+        prompt, completion = _vlm_prompt_completion(item)
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
         template_options = _vlm_row_template_options(item, prompt_messages)

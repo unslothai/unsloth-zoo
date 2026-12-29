@@ -20,9 +20,6 @@ try:
 except Exception:
     _METAL = False
 
-if not _METAL:
-    print("NOTICE: Metal unavailable; all MLX e2e training tests will be skipped.")
-
 metal_only = pytest.mark.skipif(not _METAL, reason="requires Apple Silicon Metal")
 
 if _METAL:
@@ -1935,10 +1932,10 @@ def _tiny_language_model(family):
     return model
 
 
-@metal_only
 @pytest.mark.parametrize("family", ["inkling", "ernie5_5_moe"])
 def test_the_fast_losses_apply_what_the_model_does_after_its_head(family):
-    from unsloth_zoo.mlx import distill, preference
+    nn = pytest.importorskip("mlx.nn")
+    from unsloth_zoo.mlx import distill, preference, utils as mlx_utils
 
     mx.random.seed(0)
     model = _tiny_language_model(family)
