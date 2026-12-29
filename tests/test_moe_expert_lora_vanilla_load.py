@@ -11,6 +11,9 @@ import textwrap
 import pytest
 from _stale_torchao import with_prelude
 
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("unsloth") is None, reason = "unsloth_zoo needs an importable unsloth"
+)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 COMMON = r'''
@@ -224,8 +227,6 @@ def _run(code, family, work, zoo, **extra):
     env.update(HF_HUB_OFFLINE = "1", OMP_NUM_THREADS = "4", REPO = REPO,
                UNSLOTH_COMPILE_LOCATION = os.path.join(work, "ucc"))
     if zoo:
-        if importlib.util.find_spec("unsloth") is None:
-            pytest.skip("unsloth_zoo needs an importable unsloth")
         path = os.pathsep.join(filter(None, (REPO, env.get("PYTHONPATH"))))
         env.update(PYTHONPATH = path, UNSLOTH_IS_PRESENT = "1", **extra)
     else:
