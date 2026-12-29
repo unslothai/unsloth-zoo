@@ -6789,6 +6789,12 @@ def merge_and_overwrite_lora(
                 _hub_revision = None
                 _, _, _, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
 
+        # transformers loads this file before an index, which can be of an earlier save. vLLM follows the index.
+        _named_file = getattr(config, "transformers_weights", None)
+        _single_file = "model.safetensors"
+        if _named_file or getattr(model, "vllm_engine", None) is not None or getattr(model, "_unsloth_hub_variant", None): _single_file = None
+        _indexed = set()
+
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
         _local_tokenizer_model = None
@@ -6829,22 +6835,23 @@ def merge_and_overwrite_lora(
                                         max_size_in_bytes = max(max_size_in_bytes, file_size)
                                         total_size_in_bytes += file_size
                             else:
-                                # Drop shards the index does not reference: stale ones with other shapes raise "Bad in-place call".
                                 _indexed = {os.path.split(v)[-1] for v in index_data["weight_map"].values()}
-                                if _indexed and not set(safetensors_list).issubset(_indexed):
-                                    _kept = [s for s in safetensors_list if s in _indexed]
-                                    if _kept and len(_kept) != len(safetensors_list):
-                                        safetensors_list    = _kept
-                                        max_size_in_bytes   = 0
-                                        total_size_in_bytes = 0
-                                        for _s in safetensors_list:
-                                            _sp = os.path.join(model_name, _s)
-                                            if os.path.exists(_sp):
-                                                _sz = os.path.getsize(_sp)
-                                                max_size_in_bytes   = max(max_size_in_bytes, _sz)
-                                                total_size_in_bytes += _sz
                 except Exception as e:
                     print(f"Warning: Could not process index file: {e}")
+            _kept = _files_of_one_save(safetensors_list, _indexed, _single_file)
+            if len(_kept) != len(safetensors_list):
+                if (
+                    _single_file in _kept and _single_file not in _indexed and not push_to_hub and save_method not in _MERGES_FROM_LOADED_WEIGHTS
+                    and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
+                ):
+                    raise RuntimeError(
+                        f"Unsloth: `{model_name}` holds two saves of the model: `{_single_file}`, which was loaded, and "
+                        f"{', '.join(sorted(set(safetensors_list) - set(_kept))[:3])}. A merge into the same folder would leave those "
+                        "unmerged, and vLLM and llama.cpp read them. Nothing was written. Save to another folder."
+                    )
+                safetensors_list = _kept
+                _sizes = [os.path.getsize(os.path.join(model_name, _s)) for _s in _kept]
+                max_size_in_bytes, total_size_in_bytes = max(_sizes), sum(_sizes)
             tokenizer_model_path = os.path.join(model_name, "tokenizer.model")
             if os.path.exists(tokenizer_model_path):
                 # Copied after the previous export snapshot below, so a rollback restores it too.
@@ -6881,7 +6888,6 @@ def merge_and_overwrite_lora(
                     max_size_in_bytes = max(_hub_shard_sizes.values())
                     total_size_in_bytes = sum(_hub_shard_sizes.values())
 
-            # Drop shards the index does not reference: stale ones with other shapes raise "Bad in-place call".
             try:
                 _weight_map = {}
                 if _hub_files is None or "model.safetensors.index.json" in _hub_files:
@@ -6898,20 +6904,25 @@ def merge_and_overwrite_lora(
                     _root_files = {os.path.split(x["name"])[-1] for x in file_list}
                     _absent = _absent_shards({v for v in _weight_map.values() if "/" not in v}, _root_files.__contains__)
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
-                if _indexed and not set(safetensors_list).issubset(_indexed):
-                    _kept = [s for s in safetensors_list if s in _indexed]
-                    if _kept and len(_kept) != len(safetensors_list):
-                        _sizes = {os.path.split(x["name"])[-1] : x["size"] for x in _hf_entries}
-                        safetensors_list      = _kept
-                        max_size_in_bytes     = 0
-                        total_size_in_bytes   = 0
-                        for _s in safetensors_list:
-                            _sz = _sizes.get(_s, 0)
-                            max_size_in_bytes   = max(max_size_in_bytes, _sz)
-                            total_size_in_bytes += _sz
             except Exception:
                 # Best-effort: without a readable index, keep the full shard list.
                 pass
+            _kept = _files_of_one_save(safetensors_list, _indexed, _single_file)
+            if len(_kept) != len(safetensors_list):
+                safetensors_list = _kept
+                _sizes = [_hub_shard_sizes[_s] for _s in _kept]
+                max_size_in_bytes, total_size_in_bytes = max(_sizes), sum(_sizes)
+
+        if (
+            str(_named_file).endswith(".safetensors") and safetensors_list != [_named_file]
+            and model_name == getattr(config, "_name_or_path", None) and save_method not in _MERGES_FROM_LOADED_WEIGHTS
+        ):
+            raise RuntimeError(
+                f"Unsloth: the model was loaded from `{_named_file}`, which the config of `{model_name}` names, but the merge would "
+                f"read {', '.join(sorted(safetensors_list)[:3])}. Nothing was written. Keep only `{_named_file}` in a local copy, "
+                "named `model.safetensors`, remove `transformers_weights` from its config and load that copy."
+            )
+        if _single_file in safetensors_list and _single_file not in _indexed: _absent = []
 
         if not safetensors_list:
              raise RuntimeError(f"No '.safetensors' files found for the base model: {model_name}")
@@ -10261,6 +10272,15 @@ def _absent_shards(names, is_there):
     return absent if len(absent) < len(names) else []
 
 
+_ONE_SAVE = re.compile(r"model(\.[^.]+)?(-\d{5}-of-\d{5})?\.safetensors")
+
+def _files_of_one_save(names, indexed, single_file = "model.safetensors"):
+    """The files that were loaded: a stale second save would give wrong tensors or "Bad in-place call"."""
+    if single_file in names and single_file not in indexed:
+        return [n for n in names if n == single_file or not (indexed or _ONE_SAVE.fullmatch(n))]
+    return [n for n in names if n in indexed] or names
+
+
 def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""
     # Every subfolder shard the root index names is on disk (Cosmos3).
@@ -10275,6 +10295,7 @@ def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
         except Exception:
             return False
         if not indexed: return False
+        if "model.safetensors" not in indexed and os.path.isfile(os.path.join(local_path, "model.safetensors")): return True
         if not all(os.path.isfile(os.path.join(local_path, name)) for name in indexed):
             return False
 
@@ -10300,11 +10321,7 @@ def _safetensors_the_merge_would_read(entries, indexed = None):
     files = [entry for entry in entries if entry.endswith(".safetensors")]
     if any(name != _CONSOLIDATED for name in files):
         files = [name for name in files if name != _CONSOLIDATED]
-    if indexed and not set(files).issubset(indexed):
-        kept = [name for name in files if name in indexed]
-        if kept and len(kept) != len(files):
-            files = kept
-    return files
+    return _files_of_one_save(files, indexed or ())
 
 def _one_snapshot_on_disk(files):
     """The merge reads every file here, so a stale second snapshot could silently replace tensors."""
