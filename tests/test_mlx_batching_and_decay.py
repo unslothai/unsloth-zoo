@@ -1313,6 +1313,64 @@ def test_vlm_resume_replays_the_skipped_preprocessing_stream(
     assert resumed == full[4:]
 
 
+def _skipped_visits_case(kind, surveyed=True):
+    """(processor calls of a two-visit replay, random stamps of the next two batches) of a resumed plan."""
+    import random
+    from unsloth_zoo.mlx.utils import _create_vlm_batch_plan
+
+    calls = []
+
+    class Processor(_RandomAugmentingProcessor if kind == "draws" else _ContentProcessor):
+        def __call__(self, text, **kwargs):
+            calls.append(list(text))
+            if kind == "seeds itself":
+                np.random.seed(len(calls) % 4)
+            return super().__call__(text, **kwargs)
+
+    if kind != "custom":
+        Processor.__module__ = "transformers.models.tiny.processing_tiny"
+        Processor.tokenizer = type("Tok", (_TinyTokenizer,), {"__module__": "transformers.tok"})()
+        Processor.image_processor = None
+    processor = Processor()
+    if kind == "patched part":
+        processor.tokenizer.pad = lambda *a, **k: None
+    random.seed(7)
+    np.random.seed(0)
+    plan = _create_vlm_batch_plan(
+        dataset=[{"text": str(i)} for i in range(4)],
+        processor=processor,
+        config={"image_size": 16, "image_token_id": 200},
+        batch_size=1,
+        max_seq_length=8,
+        dataset_order="sequential",
+    )
+    if surveyed:
+        plan.ensure_descriptors()
+    del calls[:]
+    plan.advance_preprocessing(2)
+    replayed = len(calls)
+    return replayed, [plan.materialize(i)["input_ids"].tolist() for i in (2, 3)]
+
+
+def test_vlm_resume_does_not_rebuild_trained_batches_when_the_survey_drew_nothing():
+    _skip_if_mlx_core_was_replaced()
+
+    replayed, batches = _skipped_visits_case("draws nothing")
+    assert replayed == 0
+    assert batches == _skipped_visits_case("draws nothing", surveyed=False)[1]
+
+
+@pytest.mark.parametrize("kind, surveyed", [
+    ("draws", True), ("seeds itself", True), ("custom", True), ("patched part", True), ("draws nothing", False),
+])
+def test_vlm_resume_still_replays_what_may_have_drawn(kind, surveyed):
+    _skip_if_mlx_core_was_replaced()
+
+    assert _skipped_visits_case(kind, surveyed)[0] == 2
+    if kind == "draws":
+        assert _skipped_visits_case(kind, True)[1] == _skipped_visits_case(kind, False)[1]
+
+
 def test_vlm_eval_batches_leave_the_training_preprocessing_stream_alone(
     monkeypatch, tmp_path,
 ):

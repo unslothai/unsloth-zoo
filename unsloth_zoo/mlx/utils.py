@@ -11072,6 +11072,47 @@ def recompute_in_backward(fn, captured):
     return call
 
 
+def _preprocessing_rng_states():
+    """Comparable copies of the global generators a processor can draw from; an unreadable one equals nothing."""
+    states = []
+    torch_module = sys.modules.get("torch")
+    for read in (
+        random.getstate,
+        lambda: tuple(x.tobytes() if isinstance(x, np.ndarray) else x for x in np.random.get_state()),
+        lambda: None if torch_module is None else torch_module.random.get_rng_state().numpy().tobytes(),
+        lambda: _mlx_rng_key() or object(),
+    ):
+        try:
+            states.append(read())
+        except Exception:
+            states.append(object())
+    return states
+
+
+_VLM_LIBRARY_PACKAGES = frozenset({"transformers", "mlx_vlm", "unsloth", "unsloth_zoo"})
+
+
+def _vlm_pipeline_is_library_code(processor, response_mask_fn=None):
+    """False for a custom processor, part or patched method: it may own a random generator we cannot see."""
+    def known(module):
+        return str(module).partition(".")[0] in _VLM_LIBRARY_PACKAGES
+
+    parts = [processor] + [
+        getattr(processor, name, None)
+        for name in ("tokenizer", "image_processor", "video_processor", "feature_extractor")
+    ]
+    for part in parts:
+        if part is None:
+            continue
+        if not known(type(part).__module__):
+            return False
+        for value in getattr(part, "__dict__", {}).values():
+            value = value.func if isinstance(value, partial) else value
+            if isinstance(value, (types.FunctionType, types.MethodType)) and not known(value.__module__):
+                return False
+    return response_mask_fn is None or known(getattr(response_mask_fn, "__module__", None))
+
+
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
     """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
@@ -11319,6 +11360,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         "_visit_epoch_cache",
         "_mru",
         "_descriptors",
+        "_survey_drew_nothing",
         "_audio_flags",
         "_widths",
         "_padable",
@@ -11375,6 +11417,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         self._visit_epoch_cache = None
         self._mru = None
         self._descriptors = None
+        self._survey_drew_nothing = False
         self._audio_flags = None
         self._widths = None
         self._padable = None
@@ -11607,6 +11650,9 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         visits = min(operator.index(visits), len(self._schedule))
         if visits <= 0:
             return
+        # The survey built these batches: if no generator moved, building them again changes nothing.
+        if self._survey_drew_nothing and _vlm_pipeline_is_library_code(self._processor, self._response_mask_fn):
+            return
         self._mru = None
         for visit in range(visits):
             batch = self._build_batch(self.batch_index_for_visit(visit))
@@ -11625,8 +11671,12 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         audio_flags = []
         real_tokens = []
         with _preserved_preprocessing_rng():
+            rng_before = _preprocessing_rng_states()
+            drew_nothing = True
             for index in range(len(self._schedule)):
                 batch = self._build_batch(index)
+                # After every batch: a processor that seeds itself can end on the state it started from.
+                drew_nothing = drew_nothing and _preprocessing_rng_states() == rng_before
                 real_tokens.append(_real_token_count(batch))
                 width, axes, padable, forbidden = _vlm_width_survey(
                     batch,
@@ -11644,6 +11694,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                 padable_flags.append(bool(padable))
                 forbidden_sets.append(forbidden)
         self._descriptors = tuple(families)
+        self._survey_drew_nothing = drew_nothing
         self._real_tokens = tuple(real_tokens)
         self._audio_flags = tuple(audio_flags)
         self._widths = tuple(widths)
