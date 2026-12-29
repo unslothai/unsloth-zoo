@@ -4856,26 +4856,46 @@ pass
 
 import sys
 import os as torch_os
+import types as torch_types
 torch_bfloat16 = torch.bfloat16
+torch_float32 = torch.float32
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
+# 4-bit and other packed layers of a split model or with several adapters: 0.8% and 0.6% slower at 1 x 512 tokens (RTX 3060),
+# else equal or faster.
+torch_lora_first_more_packed = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") in ("all",)
 
 def lora_first_wanted():
     # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
     utils = sys.modules.get("unsloth.kernels.utils")
     return torch_lora_first and (utils is None or getattr(utils, "LORA_FUSED_PASSES", True))
 
-def lora_plain_module(module):
+def lora_input_already_there(module, x):
+    # A model split over several cards has accelerate's hook on every layer. It moves the input to the layer's card.
+    state = module.__dict__
+    hook, forward = state["_hf_hook"], state.get("forward")
+    return (
+        # Not the plain name: create_new_function would import the peft module's over the generated module's own.
+        type(hook).__qualname__ == "AlignDevicesHook"
+        and type(hook).__module__ == "accelerate.hooks"
+        and not (hook.offload or hook.no_grad)
+        and hook.execution_device in (x.device, str(x.device), x.device.index)
+        and getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
+        # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
+        and "_old_forward" in state
+        and isinstance(module._old_forward, torch_types.MethodType)
+        and module._old_forward.__func__ is type(module).forward
+    )
+
+def lora_plain_module(module, x):
     # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.
     state = module.__dict__
-    return not (
-        ("forward" in state and "_unsloth_lora_add" not in state)
-        or "_hf_hook" in state
-        or state["_forward_hooks"]
-        or state["_forward_pre_hooks"]
-        or state["_backward_hooks"]
-        or state["_backward_pre_hooks"]
-    )
+    if state["_forward_hooks"] or state["_forward_pre_hooks"] or state["_backward_hooks"] or state["_backward_pre_hooks"]:
+        return False
+    if "_hf_hook" in state:
+        packed = getattr(module, "_unsloth_lora_add", None) is not None
+        return (torch_lora_first_more_packed or not packed) and lora_input_already_there(module, x)
+    return "forward" not in state or "_unsloth_lora_add" in state
 
 def lora_first_decode(x, base):
     # One token of generation, on the terms of Core's own decode (UNSLOTH_DECODE_LORA_FIRST).
@@ -4894,35 +4914,39 @@ def lora_first_forward(self, x, args, kwargs):
     # base_layer(x) + LoRA with one rounding: the LoRA term is written first and the base GEMM adds itself onto it.
     # The other order rounds the base output to bfloat16 first, so a LoRA term under half a step of it is lost.
     # Same GEMMs and one output buffer less. None: base_layer(x), then lora_forward.
-    adapters = self.active_adapters
-    if args or kwargs or len(adapters) != 1 or adapters[0] not in self.lora_A.keys():
+    compiling = torch_is_compiling()
+    if compiling and torch_lora_no_compiled_addmm:
+        return None  # before any look at a hook: torch 2.6 breaks the graph there
+    adapters = [adapter for adapter in self.active_adapters if adapter in self.lora_A.keys()]
+    base = self.base_layer
+    if args or kwargs or not adapters or x.dim() < 2 or not lora_first_wanted() or not lora_plain_module(base, x):
         return None
-    adapter = adapters[0]
-    base, lora_A, lora_B = self.base_layer, self.lora_A[adapter], self.lora_B[adapter]
-    if (
-        adapter in getattr(self, "lora_variant", {})
-        or x.dim() < 2
-        or not lora_first_wanted()
-        or type(lora_A) is not torch_nn_Linear
-        or type(lora_B) is not torch_nn_Linear
-        or not lora_plain_module(base)
-    ):
-        return None
+    for adapter in adapters:
+        lora_A = self.lora_A[adapter]
+        if (
+            adapter in getattr(self, "lora_variant", {})
+            or type(lora_A) is not torch_nn_Linear
+            or type(self.lora_B[adapter]) is not torch_nn_Linear
+            or lora_A.weight.device != x.device
+        ):
+            return None
+    ktail = (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x)
     decode = None
     if not (self.training or x.shape[-2] > 1):
-        decode = lora_first_decode(x, base)
+        ktail, decode = False, lora_first_decode(x, base)
         if decode is None:
             return None
-    if torch.is_autocast_enabled(x.device.type):
-        dtype = torch.get_autocast_dtype(x.device.type)
-    else:
-        dtype = x.dtype
-    compiling = torch_is_compiling()
-    if dtype is not torch_bfloat16 or (compiling and torch_lora_no_compiled_addmm):
+    if ktail and len(adapters) > 1:
+        return None
+    autocast = torch.is_autocast_enabled(x.device.type)
+    dtype = torch.get_autocast_dtype(x.device.type) if autocast else x.dtype
+    if dtype is not torch_bfloat16:
         return None
     # 4-bit and int8 bases carry this method, set by Unsloth. Asked first: on a packed layer `weight` unpacks it all.
     add = getattr(base, "_unsloth_lora_add", None)
-    if (add is None and type(base) is not torch_nn_Linear) or lora_A.weight.device != x.device:
+    if add is None and type(base) is not torch_nn_Linear:
+        return None
+    if add is not None and len(self.active_adapters) > 1 and not torch_lora_first_more_packed:
         return None
     x2 = x.reshape(-1, x.shape[-1]).to(dtype)
     if add is not None:
@@ -4934,46 +4958,54 @@ def lora_first_forward(self, x, args, kwargs):
         if (
             W.requires_grad
             or W.device != x.device
-            or W.dtype is not torch_bfloat16
+            # Autocast rounds the product of a float32 weight too.
+            or not (W.dtype is torch_bfloat16 or (autocast and W.dtype is torch_float32))
             or W.dim() != 2
             or type(W) is not torch.nn.Parameter
             or type(W.data) is not torch.Tensor
         ):
             return None
-    A, B = lora_A.weight, lora_B.weight
-    if decode is not None and not compiling:
-        A, B = decode._fast_lora_weights(A, B, dtype)  # cast once per update, not once per token
-    scaling = self.scaling[adapter]
-    bias = base.bias
-    if lora_B.bias is not None:
-        lora_bias = scaling * lora_B.bias.to(dtype)
-        bias = lora_bias if bias is None else bias.to(dtype) + lora_bias
-    if decode is None and (torch_lora_ktail_devices or torch_lora_ktail_force) and torch_lora_ktail_pad(x):
-        # Radeon gfx12: the same order, with the padded weight gradients of lora_forward.
-        delta = torch_lora_ktail_forward(
-            None if bias is None else bias.to(dtype), self.lora_dropout[adapter](x).to(dtype), A.to(dtype), B.to(dtype), scaling,
-        )
-        if add is not None:
-            output = add(delta)
+        W = W.to(dtype)
+    delta = base.bias
+    for adapter in adapters:
+        lora_bias = self.lora_B[adapter].bias
+        if lora_bias is not None:
+            lora_bias = self.scaling[adapter] * lora_bias.to(dtype)
+            delta = lora_bias if delta is None else delta.to(dtype) + lora_bias
+    if delta is not None:
+        delta = delta.to(dtype)
+    # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
+    scale_later = decode is not None and add is None and delta is None and not compiling
+    scale = 1
+    for adapter in adapters:
+        A, B, scaling = self.lora_A[adapter].weight, self.lora_B[adapter].weight, self.scaling[adapter]
+        if decode is not None and not compiling:
+            A, B = decode._fast_lora_weights(A, B, dtype)  # cast once per update, not once per token
+        dropped = self.lora_dropout[adapter](x).to(dtype)
+        if ktail:
+            # Radeon gfx12: the same order, with the padded weight gradients of lora_forward.
+            delta = torch_lora_ktail_forward(delta, dropped, A.to(dtype), B.to(dtype), scaling)
+            break
+        xA = dropped @ A.to(dtype).t()
+        xA = xA.reshape(-1, xA.shape[-1])
+        Bt = B.to(dtype).t()
+        if scale_later:
+            if delta is None:
+                delta, scale = xA @ Bt, scaling
+            else:
+                delta, scale = delta.addmm_(xA, Bt, beta = scale, alpha = scaling), 1
+        elif delta is None:
+            delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
         else:
-            output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
-        return output.view(*x.shape[:-1], output.shape[-1])
-    xA = self.lora_dropout[adapter](x).to(dtype) @ A.to(dtype).t()
-    xA = xA.reshape(-1, xA.shape[-1])
-    Bt = B.to(dtype).t()
-    if decode is not None and add is None and bias is None and not compiling:
-        # The scale goes into the last product, as in Core's decode: the LoRA needs no buffer filled with zeros.
-        delta = xA @ Bt
-        if x2.shape[0] < 8:
-            return decode._add_product(delta.addmm_, x2, W.t(), scaling).view(*x.shape[:-1], -1)
-        # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
-        return delta.addmm_(x2, W.t(), beta = scaling).view(*x.shape[:-1], -1)
-    if bias is None:
-        delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
-    else:
-        delta = torch_addmm(bias.to(dtype), xA, Bt, alpha = scaling)
+            delta = torch_addmm(delta, xA, Bt, alpha = scaling)
     if add is not None:
         output = add(delta)
+    elif scale_later:
+        if len(adapters) == 1 and x2.shape[0] < 8:
+            output = decode._add_product(delta.addmm_, x2, W.t(), scale)
+        else:
+            # Core's product costs 8% more time per token from 8 rows on (RTX 3090) and keeps no more of the LoRA there.
+            output = delta.addmm_(x2, W.t(), beta = scale)
     else:
         output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
     return output.view(*x.shape[:-1], output.shape[-1])

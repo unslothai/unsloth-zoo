@@ -62,9 +62,8 @@ def test_offloaded_ends_grow_with_the_tokenizer(names, tied, disk, tmp_path):
     for name in names: assert model.get_submodule(name).weight.device.type == "meta"
     with torch.no_grad():
         for _ in range(2): assert torch.equal(model(IDS).logits[..., :64], expected)
-        if not tied:  # the new rows start at the mean of the old ones; a tied table leaves them unset
-            logits = model(torch.tensor([[1, 2, 68]])).logits
-            assert torch.allclose(logits[..., 64:], logits[..., :64].mean(-1, keepdim = True), atol = 1e-5)
+        logits = model(torch.tensor([[1, 2, 68]])).logits
+        assert torch.allclose(logits[..., 64:], logits[..., :64].mean(-1, keepdim = True), atol = 1e-5)
 
 
 def test_a_tied_head_that_is_not_offloaded_returns_to_its_device(monkeypatch):

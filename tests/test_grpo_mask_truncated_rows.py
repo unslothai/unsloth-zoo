@@ -133,6 +133,11 @@ def test_the_kl_metric_leaves_dropped_rows_out():
     only_row0 = kl(mask[:1].expand(B, T) * kept)
     per_row = (torch.exp(ref - new) - (ref - new) - 1).mean(1)
     torch.testing.assert_close(full, per_row.mean())
+    uneven = torch.zeros_like(mask)
+    uneven[0, 0] = 1
+    uneven[1] = 1
+    k3 = torch.expm1(ref - new) - (ref - new)
+    torch.testing.assert_close(kl(uneven), (k3 * uneven).sum() / uneven.sum())
     torch.testing.assert_close(only_row0, per_row[0])
     assert kl(torch.zeros_like(mask)).item() == 0.0
 

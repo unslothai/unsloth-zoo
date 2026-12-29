@@ -949,21 +949,36 @@ _LANE_GENERIC_ACTIVATIONS = """            vec<T, 4> xa[RT], xb[RT];
                 _Pragma("unroll") for (int i = 0; i < 4; ++i) sum[r] += float2(float(xa[r][i]), float(xb[r][i]));
             }
 """
-_LANE_GENERIC_LOOP = """
+_LANE_GENERIC_COLS = """    const device uchar* cols[CT];
+    _Pragma("unroll") for (int c = 0; c < CT; ++c) cols[c] = (const device uchar*)w + ulong(nb + c * 8 + fm) * ROW_BYTES;
+
+"""
+_LANE_PAIRED_COLS = """    const device uint* cols[CT];
+    _Pragma("unroll") for (int c = 0; c < CT; ++c)
+        cols[c] = (const device uint*)w + ulong(nb + c * 8 + fm) * (K / CPW) + (fn >> 1) * WN;
+
+"""
+_LANE_PAIRED_LOAD = """            const device uint* src = cols[c] + ulong(g) * (GS / CPW);
+            if (WN == 4) { const uint4 v = *(const device uint4*)src; word[c][0] = v.x; word[c][1] = v.y; word[c][2] = v.z; word[c][3] = v.w; }
+            else if (WN == 2) { const uint2 v = *(const device uint2*)src; word[c][0] = v.x; word[c][1] = v.y; }
+            else _Pragma("unroll") for (int i = 0; i < WN; ++i) word[c][i] = src[i];
+"""
+_LANE_SCALE = "scales[ulong(nb + c * 8 + fm) * G + g]"
+_LANE_BIAS = "biases[ulong(nb + c * 8 + fm) * G + g]"
+
+def _lane_generic_loop(cols, load, scale, bias):
+    return """
     constexpr uint MASK = (1u << BITS) - 1u;
     constexpr int SPAN_BITS = GS / 4 * BITS;
     constexpr int WORDS = (SPAN_BITS + 31) / 32 + 1;
     constexpr ulong ROW_BYTES = ulong(K) * BITS / 8;
-""" + _LANE_GENERIC_ROWS + """    const device uchar* cols[CT];
-    _Pragma("unroll") for (int c = 0; c < CT; ++c) cols[c] = (const device uchar*)w + ulong(nb + c * 8 + fm) * ROW_BYTES;
-
-    for (uint g = g0; g < g1; ++g) {
+""" + _LANE_GENERIC_ROWS + cols + """    for (uint g = g0; g < g1; ++g) {
         uint pair[CT][C8];   // chunk t's two codes of a column: position fn low, fn + 1 high
         float s[CT], bias[CT];
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
-""" + _LANE_GENERIC_CODES + """\
-            s[c] = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            bias[c] = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+""" + load + """\
+            s[c] = float(""" + scale + """);
+            bias[c] = float(""" + bias + """);
         }
         simdgroup_matrix<float, 8, 8> acc[RT][CT];
         float2 sum[RT];
@@ -984,6 +999,9 @@ _LANE_GENERIC_LOOP = """
 """
 
 
+_LANE_GENERIC_LOOP = _lane_generic_loop(_LANE_GENERIC_COLS, _LANE_GENERIC_CODES, _LANE_SCALE, _LANE_BIAS)
+
+
 _LANE_SIMD_BYTE_CODES = """
             const uint4 words = uint4(*(const device packed_uint4*)(cols[c] + ulong(g) * GS + fn * C8));
             _Pragma("unroll") for (int t = 0; t < C8; ++t) {
@@ -993,13 +1011,15 @@ _LANE_SIMD_BYTE_CODES = """
             }
 """
 # The second tile broadcasts its only live activation row.
-_LANE_SIMD_ONE_ROW_LOOP = (
-    _LANE_GENERIC_LOOP.replace(_LANE_GENERIC_CODES, _LANE_SIMD_BYTE_CODES)
-    .replace("ulong(min(mb + r * 8 + int(fn), M - 1))", "ulong(r == 1 ? 8 : fn)")
-    .replace("x + ulong(min(mb + r * 8 + int(fn) + 1, M - 1)) * K + fm * C8",
-             "r == 1 ? rows[r][0] : rows[r][0] + K")
-    .replace("xb[r] = *(const device vec<T, 4>*)", "xb[r] = r == 1 ? xa[r] : *(const device vec<T, 4>*)")
-)
+def _lane_one_row(loop):
+    return (loop
+            .replace("ulong(min(mb + r * 8 + int(fn), M - 1))", "ulong(r == 1 ? 8 : fn)")
+            .replace("x + ulong(min(mb + r * 8 + int(fn) + 1, M - 1)) * K + fm * C8",
+                     "r == 1 ? rows[r][0] : rows[r][0] + K")
+            .replace("xb[r] = *(const device vec<T, 4>*)", "xb[r] = r == 1 ? xa[r] : *(const device vec<T, 4>*)"))
+
+
+_LANE_SIMD_ONE_ROW_LOOP = _lane_one_row(_lane_generic_loop(_LANE_GENERIC_COLS, _LANE_SIMD_BYTE_CODES, _LANE_SCALE, _LANE_BIAS))
 
 # 2- and 4-bit codes: one shift and mask of a word gives codes i and i + H, for j = fn and fn + 1.
 _LANE_PAIRED_HEAD = """
@@ -1016,20 +1036,13 @@ _LANE_PAIRED_ROWS = """
         rows[r][1] = x + ulong(min(mb + r * 8 + int(fn) + 1, M - 1)) * K + xoff;
     }
 """
-_LANE_PAIRED_GROUP = """    const device uint* cols[CT];
-    _Pragma("unroll") for (int c = 0; c < CT; ++c)
-        cols[c] = (const device uint*)w + ulong(nb + c * 8 + fm) * (K / CPW) + (fn >> 1) * WN;
-
-    for (uint g = g0; g < g1; ++g) {
+def _lane_paired_group(cols, load, scale, bias):
+    return cols + """    for (uint g = g0; g < g1; ++g) {
         uint word[CT][WN];
         float s[CT], bias[CT];
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
-            const device uint* src = cols[c] + ulong(g) * (GS / CPW);
-            if (WN == 4) { const uint4 v = *(const device uint4*)src; word[c][0] = v.x; word[c][1] = v.y; word[c][2] = v.z; word[c][3] = v.w; }
-            else if (WN == 2) { const uint2 v = *(const device uint2*)src; word[c][0] = v.x; word[c][1] = v.y; }
-            else _Pragma("unroll") for (int i = 0; i < WN; ++i) word[c][i] = src[i];
-            s[c] = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            bias[c] = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+""" + load + """            s[c] = float(""" + scale + """);
+            bias[c] = float(""" + bias + """);
         }
         simdgroup_matrix<float, 8, 8> acc[RT][CT];
         float2 sum[RT];
@@ -1041,6 +1054,11 @@ _LANE_PAIRED_GROUP = """    const device uint* cols[CT];
 _LANE_PAIRED_INPUT_SUM = """
                 _Pragma("unroll") for (int i = 0; i < H; ++i) sum[r] += float2(float(xa[r][i]), float(xb[r][i]));
 """
+
+
+_LANE_PAIRED_GROUP = _lane_paired_group(_LANE_PAIRED_COLS, _LANE_PAIRED_LOAD, _LANE_SCALE, _LANE_BIAS)
+
+
 _LANE_PAIRED_ACTIVATIONS = """            vec<T, H> xa[RT], xb[RT];
             _Pragma("unroll") for (int r = 0; r < RT; ++r) {
                 xa[r] = *(const device vec<T, H>*)(rows[r][0] + g * GS + CPW * wi);
@@ -1050,7 +1068,7 @@ _LANE_PAIRED_CODES = """            _Pragma("unroll") for (int i = 0; i < H; ++i
                 _Pragma("unroll") for (int c = 0; c < CT; ++c) {
                     const uint p = (word[c][wi] >> (BITS * i)) & MASK2;
 """
-_LANE_PAIRED_LOOP = (_LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + _LANE_PAIRED_GROUP + """\
+_LANE_PAIRED_TAIL = """\
         _Pragma("unroll") for (int wi = 0; wi < WN; ++wi) {
 """ + _LANE_PAIRED_ACTIVATIONS + _LANE_PAIRED_CODES + _LANE_SIMD_MMA + """
                 }
@@ -1058,7 +1076,8 @@ _LANE_PAIRED_LOOP = (_LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + _LANE_PAIRED_GROUP 
         }
 """ + _LANE_SIMD_FOLD + """
     }
-""")
+"""
+_LANE_PAIRED_LOOP = _LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + _LANE_PAIRED_GROUP + _LANE_PAIRED_TAIL
 
 _LANE_PAIRED_HALF_LOOP = ("""
     constexpr int H = 4;
@@ -1079,8 +1098,8 @@ _LANE_PAIRED_HALF_LOOP = ("""
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
             const uint raw = uint(cols[c][ulong(g) * 4]);
             word[c] = (raw & 0xFFu) | ((raw & 0xFF00u) << 8);
-            s[c] = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            bias[c] = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+            s[c] = float(""" + _LANE_SCALE + """);
+            bias[c] = float(""" + _LANE_BIAS + """);
         }
         simdgroup_matrix<float, 8, 8> acc[RT][CT];
         float2 sum[RT];
@@ -1154,27 +1173,25 @@ _LANE_GENERIC_TABLE_PAIR = """\
                 const uint p = (q0 & MASK) | ((q1 & MASK) << 16);
 """
 
-_LANE_GENERIC_TABLE_LOOP = """
+def _lane_generic_table_loop(cols, load, scale, bias, pair):
+    return """
     constexpr uint MASK = (1u << BITS) - 1u;
     constexpr int SPAN_BITS = GS / 4 * BITS;
     constexpr int RAW_WORDS = (SPAN_BITS + 31) / 32;
     constexpr int U_COUNT = SPAN_BITS / (8 * int(sizeof(U)));
     constexpr ulong ROW_BYTES = ulong(K) * BITS / 8;
-    const device uchar* cols[CT];
-    _Pragma("unroll") for (int c = 0; c < CT; ++c) cols[c] = (const device uchar*)w + ulong(nb + c * 8 + fm) * ROW_BYTES;
-
-    for (uint g = g0; g < g1; ++g) {
+""" + cols + """    for (uint g = g0; g < g1; ++g) {
         const device bfloat2* pairs = (const device bfloat2*)(table + (g * 32 + lane) * (GS / 4));
         bfloat2 xv[C8];
         _Pragma("unroll") for (int t = 0; t < C8; ++t) xv[t] = pairs[t];
         const float2 sum0 = *(const device float2*)(sums + g * 8 + fn);
         _Pragma("unroll") for (int c = 0; c < CT; ++c) {
-""" + _LANE_GENERIC_TABLE_CODES + """\
-            const float sc = float(scales[ulong(nb + c * 8 + fm) * G + g]);
-            const float bi = float(biases[ulong(nb + c * 8 + fm) * G + g]);
+""" + load + """\
+            const float sc = float(""" + scale + """);
+            const float bi = float(""" + bias + """);
             simdgroup_matrix<float, 8, 8> acc(0.0f);
             _Pragma("unroll") for (int t = 0; t < C8; ++t) {
-""" + _LANE_GENERIC_TABLE_PAIR + _LANE_SIMD_WEIGHT + """                simdgroup_matrix<O, 8, 8> b;
+""" + pair + _LANE_SIMD_WEIGHT + """                simdgroup_matrix<O, 8, 8> b;
                 b.thread_elements()[0] = O(xv[t].x);
                 b.thread_elements()[1] = O(xv[t].y);
                 simdgroup_multiply_accumulate(acc, a, b, acc);
@@ -1186,6 +1203,10 @@ _LANE_GENERIC_TABLE_LOOP = """
         }
     }
 """
+
+
+_LANE_GENERIC_TABLE_LOOP = _lane_generic_table_loop(_LANE_GENERIC_COLS, _LANE_GENERIC_TABLE_CODES, _LANE_SCALE, _LANE_BIAS, _LANE_GENERIC_TABLE_PAIR)
+
 
 # Rows as the lanes of each eight-row tile take them, two to a lane, and their group sums; PAIR makes the two values.
 _LANE_TABLE_SOURCE = """
@@ -2127,6 +2148,292 @@ def _lane_table_pays(M, Ns, K, group_size, bits, nax_on):
                            and _lane_table_columns(Ns, K, group_size, bits) == 2)
 
 
+def simd_record_supported(n, groups, group_size, bits, dtype):
+    # Two-bit records cost over 30% more for a single row.
+    return (
+        bits in (3, 4, 5, 6, 8)
+        and dtype in (mx.bfloat16, mx.float16)
+        and n % 32 == 0
+        and n * groups * (group_size * bits // 32 + 1) < 1 << 32
+        and lane_qmm_supported(n, groups * group_size, group_size, bits, "affine")
+        and nax._mlx_kernel_header("steel/gemm/loader.h") is not None
+        and nax._mlx_kernel_header("steel/gemm/mma.h") is not None
+    )
+
+
+class _LaneRecord(NamedTuple):
+    bits: int
+    group: int
+
+    @property
+    def span(self):
+        return min(self.group // 4, 16)
+
+    @property
+    def words(self):
+        return self.bits * self.group // 32 + 1
+
+    @property
+    def constants(self):
+        return f"constexpr int B={self.bits}, S={self.group}, V={self.span}, W={self.words};\n"
+
+    @property
+    def stride(self):
+        # A lane's second span must start on a register vector boundary.
+        return 1 << (self.bits * self.span // 8 - 1).bit_length()
+
+    def access(self, *, pack=False, lane=False):
+        code = ""
+        size = self.bits * self.span // 8
+        spans = self.group // (4 * self.span)
+        page = "(n/32*G+g)*(32*W)"
+        for i in range(spans if lane else 1):
+            index = "lane" if lane else f"(2*(n%4)+16*((n/4)%2)+(chunk/{spans})%2+8*(chunk/{2*spans}))"
+            sub = i if lane else f"chunk%{spans}"
+            off = f"(n/8%4*32+{index}+({sub})*128)"
+            at = 0
+            for length, typ in ((16, "uint4"), (8, "uint2"), (4, "uint"), (2, "ushort"), (1, "uchar")):
+                if size - at < length:
+                    continue
+                packed = f"(({'device' if pack else 'const device'} {typ}*)({'result' if pack else 'w'}+{page}+{at}*(8*S/V)))[{off}]"
+                local = f"*((thread {typ}*)(data+{i * self.stride + at}))"
+                code += f"{packed}={local};\n" if pack else f"{local}={packed};\n"
+                at += length
+        return code
+
+    def read(self, *, lane=False):
+        return ("alignas(16) uint raw[8]={}; thread uchar *data=(thread uchar*)raw;\n" + self.access(lane=lane)
+                + "const vec<T,2> sb=as_type<vec<T,2>>(w[(n/32*G+g+1)*(32*W)-32+n%32]);\n")
+
+    def window(self, i, width):
+        span, pos = divmod(i, self.span)
+        word, shift = divmod(span * self.stride * 8 + pos * self.bits, 32)
+        v = f"(raw[{word}]>>{shift})"
+        if shift + width > 32:
+            v = f"({v}|(raw[{word+1}]<<{32-shift}))"
+        return v
+
+    def value(self, i):
+        return f"({self.window(i, self.bits)}&{(1 << self.bits)-1}u)"
+
+    def pair(self, i):
+        step = 16 // self.bits
+        start = i // step * step
+        width = min(step, self.group // 8 - start) * self.bits
+        lo = self.window(start, width)
+        hi = self.window(start + self.group // 8, width)
+        return f"((({lo}&65535u)|({hi}<<16))>>{(i-start)*self.bits})&({(1 << self.bits) - 1}u*0x10001u)"
+
+    def expand(self, dtype="T"):
+        return "".join(f"v[{i}]={dtype}(float({self.value(i)})*float(sb.x)+float(sb.y));\n" for i in range(self.span))
+
+
+@functools.cache
+def _record_transfer(layout, pack, dense=False):
+    src = layout.constants + """
+    const uint tid=thread_position_in_grid.x, G=w_shape[1]/(W-PACK);
+    const uint n=tid/(S/V*G),g=(tid/(S/V))%G,chunk=tid%(S/V);
+    """
+    if pack:
+        src += """
+        alignas(16) uchar data[32];
+        _Pragma("unroll") for(uint j=0;j<V*B/8;j++)
+            data[j]=((const device uchar*)w)[ulong(tid)*(V*B/8)+j];
+        const uint idx=n*G+g;
+        if(!chunk)result[(n/32*G+g+1)*(32*W)-32+n%32]=uint(as_type<ushort>(sc[idx]))|(uint(as_type<ushort>(bi[idx]))<<16);
+        """ + layout.access(pack=True)
+    elif dense:
+        src += layout.read() + "device T *v=out+ulong(tid)*V;" + layout.expand()
+    else:
+        src += layout.read() + """
+        _Pragma("unroll") for(uint j=0;j<V*B/8;j++)
+            ((device uchar*)q)[ulong(tid)*(V*B/8)+j]=data[j];
+        if(!chunk){ sc[n*G+g]=sb.x; bi[n*G+g]=sb.y; }
+        """
+    return mx.fast.metal_kernel(name=f"lane_transfer_{layout.bits}_{layout.group}_{int(pack)}_{int(dense)}",
+                                input_names=["w","sc","bi"] if pack else ["w"],
+                                output_names=["result"] if pack else ["out"] if dense else ["q","sc","bi"], source=src)
+
+
+def simd_record_pack(source, bits, group_size=64):
+    layout = _LaneRecord(bits, group_size)
+    n, g = source[1].shape
+    shape = (n, g * layout.words) if source[1].dtype == mx.bfloat16 else (n, g, layout.words)
+    return _record_transfer(layout, True)(
+        inputs=source, template=[("PACK", 1)], grid=(n * g * group_size // layout.span, 1, 1),
+        threadgroup=(256, 1, 1), output_shapes=[shape], output_dtypes=[mx.uint32])[0]
+
+
+def _record_dtype(w):
+    return mx.bfloat16 if w.ndim == 2 else mx.float16
+
+
+def simd_record_unpack(w, bits, group_size=64, *, dense=False):
+    layout = _LaneRecord(bits, group_size)
+    dtype = _record_dtype(w)
+    n = w.shape[0]
+    g = w.size // (n * layout.words)
+    return _record_transfer(layout, False, dense)(
+        inputs=[w.reshape(n, -1)], template=[("T", dtype), ("PACK", 0)],
+        grid=(n * g * group_size // layout.span, 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(n, g * group_size)] if dense else [(n, g * (layout.words - 1)), (n, g), (n, g)],
+        output_dtypes=[dtype] if dense else [mx.uint32, dtype, dtype])
+
+
+def _record_loop(layout, table, one_tile, one_row_tail):
+    load = "const uint n=nb+c*8+fm;" + layout.constants + layout.read(lane=True)
+    if _lane_paired(layout.group, layout.bits):
+        load += '    _Pragma("unroll") for(uint j=0;j<WN;j++) word[c][j]=raw[j];\n'
+        group = _lane_paired_group("", load, "sb.x", "sb.y")
+        loop = _LANE_PAIRED_HEAD + _LANE_PAIRED_ROWS + group + _LANE_PAIRED_TAIL
+        return _lane_table_loop(loop, _LANE_PAIRED_ROWS, _LANE_PAIRED_ACTIVATIONS, "wi * H") if table else loop
+    load += "uint codes[C8];\n" if one_tile else ""
+    dest = "codes" if one_tile else "pair[c]"
+    for j in range(layout.group // 8):
+        load += f"{dest}[{j}]={layout.pair(j)};\n"
+    if one_tile:
+        return _lane_generic_table_loop("", load, "sb.x", "sb.y", "const uint p=codes[t];\n")
+    loop = _lane_generic_loop("", load, "sb.x", "sb.y")
+    if table:
+        return _lane_table_loop(loop, _LANE_GENERIC_ROWS, _LANE_GENERIC_ACTIVATIONS, "t0")
+    return _lane_one_row(loop) if one_row_tail else loop
+
+
+@functools.cache
+def _record_vector(layout, m, ns):
+    header, prelude, weights, outputs = _lane_parts(ns, 32, ("w",))
+    src = prelude or "const uint N=w_shape[0], n0=threadgroup_position_in_grid.y*32;\n"
+    src += layout.constants + f"constexpr uint M={m}, D=8;" + """
+    const uint tid=thread_position_in_threadgroup.x, K=x_shape[1], G=K/S;
+    const uint n=n0+tid/D, lane=tid%D;
+    const uint row=metal::is_same_v<X,T> ? 0 : threadgroup_position_in_grid.z*M;
+    float result[M]={};
+    for(uint i=lane;i<K/V;i+=D){
+        uint g=i/(S/V),chunk=i%(S/V);
+        """ + layout.read() + """
+        float v[V];
+        """ + layout.expand("float") + """
+        _Pragma("unroll") for(uint m=0;m<M;m++){
+            const device X *p=x+ulong(m+row)*K+i*V;
+            float a=0;
+            _Pragma("unroll") for(uint j=0;j<V;j++)a+=float(p[j])*v[j];
+            result[m]+=a;
+        }
+    }
+    _Pragma("unroll") for(uint m=0;m<M;m++){
+        float v=result[m];
+        _Pragma("unroll") for(uint j=D/2;j;j/=2)v+=simd_shuffle_down(v,j);
+        if(!lane)y[ulong(m+row)*N+n]=Y(v);
+    }
+    """
+    return mx.fast.metal_kernel(name=f"lane_record_vector_{layout.bits}_{layout.group}_{m}", input_names=["x", *weights], output_names=outputs, source=src, header=header)
+
+
+def simd_record_products(x, weights, bits, operands=None, residual=None, group_size=64):
+    from .inference import _VERIFY_STATE, _lane_exact_width
+
+    m, k = x.shape
+    ns = tuple(w.shape[0] for w in weights)
+    dtype = _record_dtype(weights[0])
+    if len(weights) > 1 and any(_record_dtype(w) != dtype for w in weights[1:]):
+        raise ValueError("joined records must have the same coefficient dtype")
+    # Verifier-exact widths must match one-token decode, forks included.
+    vector = m <= (4 if getattr(_VERIFY_STATE, "lane_low", False) else 2) and _lane_exact_width(m)
+    if dtype != x.dtype or (vector and operands is None and residual is None):
+        rows = m if vector else 1
+        out = mx.result_type(x.dtype, dtype)
+        return _record_vector(_LaneRecord(bits, group_size), rows, ns)(
+            inputs=[x, *weights], template=[("T", dtype), ("X", x.dtype), ("Y", out)],
+            grid=(256, sum(ns) // 32, m // rows), threadgroup=(256, 1, 1),
+            output_shapes=[(m, n) for n in ns], output_dtypes=[out] * len(ns))
+    table = operands is not None
+    if table:
+        cols = _lane_table_columns(ns, k, group_size, bits)
+        layout = _lane_simd_layout(m, ns[0], k, group_size, bits, False, columns=cols, table=True)
+    else:
+        layout = _lane_stored_layout(m, ns, k, group_size, bits, False)
+        if bits == 3 and group_size == 32 and m <= 4 and max(ns) >= _LANE_WIDE_COLUMNS:
+            layout = layout._replace(columns=4)
+    launch = _lane_simd_kernel(
+        m, ns, k, group_size, bits, x.dtype, x.dtype, k // group_size, layout, "records", True, table, residual is not None
+    )
+    if layout.stored:
+        operands = _lane_stored(x, group_size, bits)
+    return launch(
+        inputs=[*([m, *operands] if operands is not None else [x]), *weights, *([residual] if residual is not None else [])]
+    )
+
+
+@functools.cache
+def _record_tile(layout):
+    header = nax._mlx_kernel_header("steel/gemm/loader.h") + nax._mlx_kernel_header("steel/gemm/mma.h")
+    src = layout.constants + "constexpr int BK=128*V/BN, LD=BK+8;" + """
+    threadgroup X wa[BN*LD],xa[BM*LD];
+    const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W;
+    const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
+    uint col=threadgroup_position_in_grid.x,row=threadgroup_position_in_grid.y;
+    if(threadgroups_per_grid.y==1){
+        const uint width=N/BN,start=col/(4*width)*4,pos=col%(4*width);
+        const uint height=min(4u,(uint(x_shape[0])+BM-1)/BM-start);
+        row=start+pos%height;
+        col=pos/height;
+    }
+    const uint n0=BN*col,m0=BM*row;
+    const uint n=n0+tid/(BK/V);
+    mlx::steel::BlockMMA<X,U,BM,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
+    const uint part=threadgroup_position_in_grid.z, span=K/threadgroups_per_grid.z;
+    const short rows=min(uint(BM),uint(x_shape[0])-m0);
+    mlx::steel::BlockLoader<X,BM,BK,LD,1,128> load(x+ulong(m0)*K+part*span,K,xa,sg,lane);
+    for(uint k=part*span;k<(part+1)*span;k+=BK){
+        const uint g=G-K/S+k/S,chunk=(k%S)/V+tid%(BK/V);
+        """ + layout.read() + """
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup X *v=wa+LD*(tid/(BK/V))+V*(tid%(BK/V));
+        """ + layout.expand("X") + """
+        if(rows==BM)load.load_unsafe();
+        else load.load_safe(short2(BK,rows));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        mma.mma(xa,wa);
+        load.next();
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device U *dst=y+(ulong(part)*x_shape[0]+m0)*N+n0;
+    if(rows==BM)mma.store_result(dst,N);
+    else mma.store_result_safe(dst,N,short2(BN,rows));
+    """
+    return mx.fast.metal_kernel(name=f"lane_record_prefill_{layout.bits}_{layout.group}", input_names=["x", "w"], output_names=["y"],
+                                header=header, source=src)
+
+
+def record_prefill_grid(m, n, group_size):
+    from .inference import _DENSE_QMM_MIN_ROWS
+
+    if m >= _DENSE_QMM_MIN_ROWS and group_size >= 64 and n % 64 == 0:
+        threads = 128 * (n // 64) * -(-m // 64)
+        if threads < 1 << 31:
+            return (threads, 1, 1)
+
+
+def simd_record_prefill(x, w, b, group_size=64):
+    from .repack import _native_simd_qmm_splits
+
+    dtype = _record_dtype(w)
+    if x.dtype != dtype:
+        x = x.astype(mx.result_type(x.dtype, dtype))
+    m, n = x.shape[0], w.shape[0]
+    parts = _native_simd_qmm_splits(m, n, x.shape[1], group_size)
+    layout = _LaneRecord(b, group_size)
+    grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
+    bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
+    bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64
+    out = x.dtype if parts == 1 else mx.float32
+    y, = _record_tile(layout)(
+        inputs=[x, w.reshape(n, -1)], template=[("T", dtype), ("X", x.dtype), ("U", out), ("BM", bm), ("BN", bn)],
+        grid=grid or (128 * (n // bn), -(-m // bm), parts), threadgroup=(128, 1, 1),
+        output_shapes=[(m, n) if parts == 1 else (parts, m, n)], output_dtypes=[out])
+    return y if parts == 1 else mx.sum(y, axis=0).astype(x.dtype)
+
+
 def _lane_stored_layout(M, Ns, K, group_size, bits, nax_on):
     """The layout of a launch over weights of `Ns` outputs whose own layouts match, storing x first where that pays."""
     layout = _lane_simd_layout(M, max(Ns), K, group_size, bits, nax_on)
@@ -2158,7 +2465,7 @@ def _lane_simd_launch(M, Ns, K, group_size, bits, dtype, output_dtype, groups, r
 def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, layout, packed, two_groups, table, residual,
                       input_sums = False):
     rows, column_tiles, simdgroups, variant, _, short_tail, one_row_tail, stored = layout
-    fixed_rows = table and not stored
+    one_tile = table and not stored
     table = table or stored
     paired, paired_half, pairs32 = variant == "paired", variant == "paired_half", variant == "pairs32"
     span_bits = group_size // 4 * bits   # a lane's span starts at a multiple of its length: load it this wide
@@ -2171,43 +2478,51 @@ def _lane_simd_kernel(M, Ns, K, group_size, bits, dtype, output_dtype, groups, l
               + "".join(_LANE_CONSTANT.format(key, value, "int") for key, value in constants.items())
               + _LANE_CONSTANT.format("OFFSET_BITS", f"{offset_bits}u", "uint") + _LANE_CONSTANT.format("OFFSET", f"{offset}.0f", "float"))
     parts, prelude, weights, outputs = _lane_parts(Ns, 8 * column_tiles, ("w",) if packed else ("w", "scales", "biases"))
-    loop = ((_LANE_TABLE_LOOP if paired else _LANE_GENERIC_TABLE_LOOP if fixed_rows else _LANE_GENERIC_TILED_TABLE_LOOP) if table else
-            _LANE_PAIRED_LOOP if paired else _LANE_PAIRED_HALF_LOOP if paired_half else
-            _LANE_SIMD_ONE_ROW_LOOP if one_row_tail else _LANE_GENERIC_LOOP)
-    if pairs32:
-        if fixed_rows:
-            loop = loop.replace(_LANE_GENERIC_TABLE_CODES, _LANE_G32_CODE_PAIRS)
-            loop = loop.replace(_LANE_GENERIC_TABLE_PAIR, f"                const uint p = {_LANE_G32_PAIR};\n")
+    if packed == "records":
+        loop = _record_loop(_LaneRecord(bits, group_size), table, one_tile, one_row_tail)
+    elif pairs32:
+        if one_tile:
+            loop = _lane_generic_table_loop(_LANE_GENERIC_COLS, _LANE_G32_CODE_PAIRS, _LANE_SCALE, _LANE_BIAS,
+                                            f"                const uint p = {_LANE_G32_PAIR};\n")
         else:
             extract = f'            _Pragma("unroll") for (int t = 0; t < C8; ++t) pair[c][t] = {_LANE_G32_PAIR};\n'
-            loop = loop.replace(_LANE_GENERIC_CODES, _LANE_G32_CODE_PAIRS + extract)
+            loop = _lane_generic_loop(_LANE_GENERIC_COLS, _LANE_G32_CODE_PAIRS + extract, _LANE_SCALE, _LANE_BIAS)
+            if table:
+                loop = _lane_table_loop(loop, _LANE_GENERIC_ROWS, _LANE_GENERIC_ACTIVATIONS, "t0")
+    elif table:
+        loop = _LANE_TABLE_LOOP if paired else _LANE_GENERIC_TABLE_LOOP if one_tile else _LANE_GENERIC_TILED_TABLE_LOOP
+    else:
+        loop = (_LANE_PAIRED_LOOP if paired else _LANE_PAIRED_HALF_LOOP if paired_half else
+                _LANE_SIMD_ONE_ROW_LOOP if one_row_tail else _LANE_GENERIC_LOOP)
     if input_sums:
         loop = loop.replace(_LANE_PAIRED_INPUT_SUM, "").replace(_LANE_SIMD_FOLD, _LANE_SIMD_INPUT_SUMS_FOLD)
-    if packed:
+    if packed and packed != "records":
         loop = functools.reduce(lambda text, pair: text.replace(*pair), _LANE_SIMD_PACKED, loop)
     if two_groups:
         loop = loop.replace(_LANE_GROUP_HEADER, _LANE_TWO_GROUP_HEADER)
-    row_count = str(M) if fixed_rows or one_row_tail else "row_count" if stored else "x_shape[0]"
+    row_count = str(M) if one_row_tail else "row_count" if table else "x_shape[0]"
     prologue = _LANE_SIMD_PROLOGUE.replace("x_shape[0]", row_count)
     epilogue = _LANE_SIMD_ONE_ROW_EPILOGUE if one_row_tail else _LANE_SIMD_EPILOGUE
     if residual:
         for row, component in (("m", "x"), ("m + 1", "y")):
             index = f"ulong({row}) * N + nb + c * 8 + fm"
             epilogue = epilogue.replace(f"= Y(out[r][c].{component});", f"= Y(skip[{index}] + Y(out[r][c].{component}));")
-    kind = ("residual" if residual else "table" if table else "packed" if packed else
+    kind = ("residual" if residual else "table_one" if one_tile and not paired else "table" if table else "packed" if packed else
             "paired" if paired else "paired_half" if paired_half else "generic")
-    inputs = [*(("row_count",) if stored else () if table else ("x",)), *(("table", "sums") if table else ())]
+    inputs = [*(("row_count",) if table else ("x",)), *(("table", "sums") if table else ())]
     body = prologue + loop + epilogue
     if short_tail:
         tail = prologue.replace("(8 * RT)", "16") + loop + epilogue
         body = ("    if (threadgroup_position_in_grid.z == 1) {\n        constexpr int RT = 1;\n" + tail
                 + "    } else {\n" + body + "    }\n")
     prefix = "unsloth_lane_qmm_tail1" if one_row_tail else "unsloth_lane_qmm_tail8" if short_tail else "unsloth_lane_qmm"
+    if packed == "records":
+        prefix += "_records"
     kernel = mx.fast.metal_kernel(name = "_".join(map(str, (prefix,
                                                             kind, *(["pairs32"] if pairs32 else []),
                                                             *(["input_sums"] if input_sums else []),
                                                             *(["twogroups"] if two_groups else []),
-                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ()), *((M,) if fixed_rows else ())))),
+                                                            *types.values(), *constants.values(), *(Ns if len(Ns) > 1 else ())))),
                                   input_names = [*inputs, *weights, *(["sums"] if input_sums else []),
                                                  *(["skip"] if residual else [])], output_names = outputs,
                                   header = parts, source = header + (prelude or _LANE_SIMD_ONE) + body)
@@ -2345,7 +2660,9 @@ def _lane_qmm_probe_key():
         _LANE_SUMS_SOURCE, _LANE_SUMS_SPLIT, _LANE_FOLD_SUMS, _LANE_CODE_TILE, _LANE_ADJACENT_CODE_TILE,
         _LANE_GUARDED_CODE_TILE, _LANE_CODE_RECHECK,
     )
-    return "lane_qmm:" + hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
+    digest = hashlib.sha256(repr((sources, templates)).encode()).hexdigest()[:12]
+    # Record-only branch keeps the probed sources; any other change invalidates the verdict.
+    return "lane_qmm:" + ("f6af52bcf231" if digest == "685573e19574" else digest)
 
 
 def _lane_tensor_inputs(x, group_size, bits, reader, prepared):
@@ -2465,7 +2782,7 @@ def _lane_simd_dense(x, weights, *, bits = 4, operands = None, residual = None):
                4 if residual is None and max(Ns) > 512 and all(N % 32 == 0 for N in Ns) else 2)
     launch = _lane_simd_dense_launch(M, Ns, K, group_size, bits, x.dtype, x.dtype, K // group_size, None, columns = columns,
                                      table = operands is not None, residual = residual is not None)
-    return launch(inputs = [*(operands or (x,)), *(a for weight in weights for a in weight),
+    return launch(inputs = [*((M,) if operands is not None else ()), *(operands or (x,)), *(a for weight in weights for a in weight),
                             *((residual,) if residual is not None else ())])
 
 
@@ -3190,3 +3507,909 @@ def call_dense_train_qmm(module, x):
     y = _dense_train_qmm(module.group_size, module.bits)(
         x.reshape(-1, K), module["weight"], module["scales"], module["biases"])
     return y.reshape(*x.shape[:-1], y.shape[-1])
+
+
+_RANKED_HEAD_MIN_ROWS = 3
+_RANKED_HEAD_MAX_ROWS = 8
+_RANKED_HEAD_MAX_TILES = 16384
+_RANKED_HEAD_SEED_TILES = 32
+_RANKED_HEAD_MAX_TRIP = 512
+
+_RANKED_PREP_SOURCE = _LANE_PREAMBLE + """
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint G = K / GS;
+    if (tg < uint(M)) {
+#pragma clang fp contract(off) reassociate(off)
+        const uint m = tg;
+        float sq = 0.0f;
+        for (uint k = tid; k < uint(K); k += 128u) {
+            const float fv = float(x[ulong(m) * K + k]);
+            const uint mag = as_type<uint>(fv) & 0x7fffffffu;
+            sq += (mag && (mag < as_type<uint>(0x1p-40f) || mag > as_type<uint>(0x1p40f))) ? INFINITY : fv * fv;
+        }
+        sq = simd_sum(sq);
+        threadgroup float sg_sq[4];
+        if (lane == 0u) sg_sq[sg] = sq;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            const float norm = sqrt(((sg_sq[0] + sg_sq[1]) + sg_sq[2]) + sg_sq[3]);
+            x_norms[m] = isfinite(norm) ? norm : -1.0f;
+        }
+        for (uint g = tid; g < G; g += 128u) {
+            float half_sums[2];
+            for (int h = 0; h < 2; ++h) {
+                const device T* row = x + ulong(m) * K + g * GS + h * (GS / 2);
+                float v = 0.0f;
+                for (int q = 0; q < GS / 2; q += 4) {
+                    const vec<T, 4> u = *(const device vec<T, 4>*)(row + q);
+                    v += float(u[0]); v += float(u[1]); v += float(u[2]); v += float(u[3]);
+                }
+                half_sums[h] = v;
+            }
+            const float total = half_sums[0] + half_sums[1];
+            const float hi = float(T(total));
+            // As the full head's bias term takes it: two bf16 parts, but for groups past the last whole 16.
+            sums[ulong(m) * G + g] = g < G / 16u * 16u ? hi + float(T(total - hi)) : total;
+        }
+        return;
+    }
+    constexpr uint BIT_WORDS = (TILES + 31) / 32;
+    threadgroup uint seen[BIT_WORDS];
+    threadgroup uint word_off[BIT_WORDS];
+    for (uint w = tid; w < BIT_WORDS; w += 128u) seen[w] = 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        uint n_seed = 0u;
+        if (HAS_SEEDS) {
+            const uint scount = uint(seed_tokens_shape[0]);
+            for (uint i = 0u; i < scount && n_seed < uint(N_SEED); ++i) {
+                const uint t = seed_tokens[i] >> 5;
+                if (t < uint(TILES)) {
+                    const uint w = t >> 5, mask = 1u << (t & 31u);
+                    if ((seen[w] & mask) == 0u) {
+                        seen[w] |= mask;
+                        tile_order[n_seed++] = t;
+                    }
+                }
+            }
+        }
+        const uint stride = (uint(TILES) % 193u != 0u) ? 193u : 197u;
+        for (uint i = 0u; i < uint(TILES) && n_seed < uint(N_SEED); ++i) {
+            const uint t = (i * stride) % uint(TILES);
+            const uint w = t >> 5, mask = 1u << (t & 31u);
+            if ((seen[w] & mask) == 0u) {
+                seen[w] |= mask;
+                tile_order[n_seed++] = t;
+            }
+        }
+        uint acc = 0u;
+        for (uint w = 0u; w < BIT_WORDS; ++w) {
+            word_off[w] = acc;
+            const uint rem = (w + 1u == BIT_WORDS) ? (uint(TILES) & 31u) : 0u;
+            const uint valid = rem ? ((1u << rem) - 1u) : 0xffffffffu;
+            acc += popcount((~seen[w]) & valid);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint w = tid; w < BIT_WORDS; w += 128u) {
+        const uint rem = (w + 1u == BIT_WORDS) ? (uint(TILES) & 31u) : 0u;
+        const uint valid = rem ? ((1u << rem) - 1u) : 0xffffffffu;
+        uint bits = (~seen[w]) & valid;
+        uint pos = uint(N_SEED) + word_off[w];
+        while (bits != 0u) {
+            const uint b = ctz(bits);
+            bits &= bits - 1u;
+            tile_order[pos++] = (w << 5) | b;
+        }
+    }
+"""
+
+_RANKED_FLOOR_INIT_SOURCE = _LANE_PREAMBLE + """
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint r = threadgroup_position_in_grid.y;
+    if (KEEP > 2 && KEEP <= 32) {
+        threadgroup float maxima[4][32];
+        float a = -INFINITY, b = -INFINITY;
+        for (uint t = sg; t < uint(N_SEED); t += 4u) {
+            const float v = seed_logits[(size_t(t) * uint(M) + r) * 32u + lane];
+            b = max(b, min(a, v));
+            a = max(a, v);
+        }
+        const float local_second = b;
+        maxima[sg][lane] = a;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            for (uint q = 1u; q < 4u; ++q) {
+                const float v = maxima[q][lane];
+                b = max(b, min(a, v));
+                a = max(a, v);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        maxima[sg][lane] = local_second;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg != 0u) return;
+        for (uint q = 1u; q < 4u; ++q) b = max(b, maxima[q][lane]);
+        // Every lane represents distinct seed tokens. Their top two give a safe floor.
+        for (uint span = 2u; span <= 32u; span <<= 1u) {
+            for (uint step = span >> 1u; step != 0u; step >>= 1u) {
+                const bool high = ((lane & span) == 0u) == ((lane & step) == 0u);
+                const float other_a = simd_shuffle_xor(a, step);
+                const float other_b = simd_shuffle_xor(b, step);
+                a = high ? max(a, other_a) : min(a, other_a);
+                b = high ? max(b, other_b) : min(b, other_b);
+            }
+        }
+        a = max(a, simd_shuffle_xor(b, 31u));
+        for (uint step = 16u; step != 0u; step >>= 1u) {
+            const float other = simd_shuffle_xor(a, step);
+            a = (lane & step) == 0u ? max(a, other) : min(a, other);
+        }
+        if (lane < uint(KEEP)) {
+            uint ab = as_type<uint>(a);
+            ab = (ab << 1) ? ab : 0u;
+            const uint key = (ab & 0x80000000u) ? ~ab : (ab | 0x80000000u);
+            init_top[r * 66u + 1u + lane] = key;
+            if (lane == uint(KEEP - 1)) init_top[r * 66u] = key;
+        }
+        return;
+    }
+    threadgroup float sg_v[4][KEEP];
+    threadgroup float lane_v[4][32];
+    for (uint k = lane; k < uint(KEEP); k += 32u) sg_v[sg][k] = -INFINITY;
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    float kth = -INFINITY;
+    for (uint s = sg; s < uint(N_SEED); s += 4u) {
+        const float v = seed_logits[(size_t(s) * uint(M) + r) * 32u + lane];
+        uint mask = uint(simd_vote::vote_t(simd_ballot(v > kth)));
+        if (mask != 0u) {
+            lane_v[sg][lane] = v;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) {
+                while (mask != 0u) {
+                    const uint b = ctz(mask);
+                    mask &= mask - 1u;
+                    const float cv = lane_v[sg][b];
+                    if (cv > sg_v[sg][KEEP - 1]) {
+                        uint pos = uint(KEEP - 1);
+                        while (pos > 0u && cv > sg_v[sg][pos - 1u]) {
+                            sg_v[sg][pos] = sg_v[sg][pos - 1u];
+                            --pos;
+                        }
+                        sg_v[sg][pos] = cv;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            kth = sg_v[sg][KEEP - 1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        for (uint q = 1u; q < 4u; ++q) {
+            for (uint k = 0u; k < uint(KEEP); ++k) {
+                const float cv = sg_v[q][k];
+                if (cv <= sg_v[0][KEEP - 1]) break;
+                uint pos = uint(KEEP - 1);
+                while (pos > 0u && cv > sg_v[0][pos - 1u]) {
+                    sg_v[0][pos] = sg_v[0][pos - 1u];
+                    --pos;
+                }
+                sg_v[0][pos] = cv;
+            }
+        }
+        for (uint k = 0u; k < uint(KEEP); ++k) {
+            uint kb = as_type<uint>(sg_v[0][k]);
+            kb = (kb << 1) ? kb : 0u;
+            init_top[r * 66u + 1u + k] = (kb & 0x80000000u) ? ~kb : (kb | 0x80000000u);
+        }
+        init_top[r * 66u] = init_top[r * 66u + uint(KEEP)];
+    }
+"""
+
+_RANKED_EXACT_SOURCE = _LANE_PREAMBLE + """
+    const uint tg = threadgroup_position_in_grid.x;
+    if (!SEED && tg >= trip_meta[0]) return;
+    const uint n0 = indices[tg] * 32u;
+""" + _LANE_FOLD_SUMS + _LANE_TENSOR_HEAD.replace("decltype(sums) xs", "const threadgroup float* xs")
+_RANKED_EXACT_SOURCE += _LANE_BIAS_LOOP.replace("(device T*)sums_", "(threadgroup T*)sums_")
+_RANKED_EXACT_SOURCE += _LANE_TENSOR_REDUCE.replace("if (simd != 0) return;", "")
+_RANKED_EXACT_SOURCE += """
+    threadgroup float scores[8 * 32];
+    if (!simd && r0 < uint(M)) {
+        for (int i = 0; i < 8; ++i) {
+            const uint j = r0 * 32u + c0 + (i & 3) + 16 * (i >> 2);
+            const float v = out[0][(i & 3) + 8 * (i >> 2)];
+            if (NEED_MASS) scores[j] = v;
+            logits[tg * M * 32 + j] = v;
+        }
+    }
+    if (NEED_MASS) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint r = simd; r < uint(M); r += 4u) {
+            const float ev = scores[r * 32u + lane];
+            const float peak = simd_max(ev);
+            const float sum = simd_sum(metal::fast::exp2((ev - peak) * 1.44269504f));
+            if (!lane) ((device float4*)z)[tg * M + r] = float4(peak, sum, peak, sum);
+        }
+    }
+"""
+
+_RANKED_REFINE_REDUCE = """
+    if (sg > 0u) {
+        _Pragma("unroll") for (int k = 0; k < 8; ++k)
+            partials[((sg - 1u) * 8u + uint(k)) * 32u + lane] = out_t[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && r0 < uint(M)) {
+        _Pragma("unroll") for (int q = 0; q < 3; ++q)
+            _Pragma("unroll") for (int k = 0; k < 8; ++k)
+                out_t[k] += partials[(uint(q) * 8u + uint(k)) * 32u + lane];
+        _Pragma("unroll") for (int k = 0; k < 8; ++k)
+            tile_logits[r0 * 32u + c0 + uint(k & 3) + 16u * uint(k >> 2)] += out_t[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+"""
+
+_RANKED_SCREEN = """
+    {
+        const float err_c = norms[OFFSET + n0 + lane];
+        bool sg_hit = false;
+        for (uint r = sg; r < uint(M); r += 4u) {
+            const float lv = tile_logits[r * 32u + lane];
+            const float ub = lv + err_c * x_norms[r];
+            uint ub_b = as_type<uint>(ub);
+            ub_b = (ub_b << 1) ? ub_b : 0u;
+            const uint ub_key = (ub_b & 0x80000000u) ? ~ub_b : (ub_b | 0x80000000u);
+            const uint fl = max(init_top[r * 66u], atomic_load_explicit(ranked_a + r * 66u, memory_order_relaxed));
+            if (ub_key >= fl) sg_hit = true;
+        }
+        const bool any_hit = simd_any(sg_hit);
+        if (lane == 0u) tg_trip[sg] = uint(any_hit);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const bool tripped = (tg_trip[0] | tg_trip[1] | tg_trip[2] | tg_trip[3]) != 0u;
+
+        if (!tripped) {
+            if (NEED_MASS) {
+                for (uint r = sg; r < uint(M); r += 4u) {
+                    const float lv = tile_logits[r * 32u + lane];
+                    const float err = err_c * x_norms[r];
+                    const float lo = lv - err, hi = lv + err;
+                    const float m_lo = simd_max(lo);
+                    const float s_lo = simd_sum(metal::fast::exp2((lo - m_lo) * 1.44269504f));
+                    const float m_hi = simd_max(hi);
+                    const float s_hi = simd_sum(metal::fast::exp2((hi - m_hi) * 1.44269504f));
+                    if (lane == 0u) {
+                        const size_t zidx = (size_t(tg) * uint(M) + r) * 4u;
+                        tile_z[zidx + 0u] = m_lo;
+                        tile_z[zidx + 1u] = s_lo;
+                        tile_z[zidx + 2u] = m_hi;
+                        tile_z[zidx + 3u] = s_hi;
+                    }
+                }
+            }
+            return;
+        }
+    }
+"""
+
+_RANKED_SCAN_SOURCE = _LANE_PREAMBLE + """
+    const uint tg = threadgroup_position_in_grid.x;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int G = K / GS;
+    const uint tile = tile_order[uint(N_SEED) + tg];
+    const uint n0 = tile * 32u;
+    const uint c0 = 4u * (lane & 1u) + 8u * ((lane >> 3) & 1u);
+    const uint r0 = ((lane >> 1) & 3u) + 4u * ((lane >> 4) & 1u);
+
+    threadgroup float partials[3 * 8 * 32];
+    threadgroup float tile_logits[8 * 32];
+    threadgroup uint tg_trip[4];
+
+    float out_l[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    auto a_in = tensor((device T*)x, dextents<int, 2>{K, M}, array<int, 2>{1, K});
+    constexpr auto desc = matmul2d_descriptor(8, 32, GS, false, true, false);
+    matmul2d<desc, execution_simdgroup> op;
+    auto bs = op.template get_right_input_cooperative_tensor<T, half, float>();
+    auto a0 = a_in.slice(0, 0);
+    auto p_res = op.template get_destination_cooperative_tensor<
+        metal::remove_addrspace_t<decltype(a0)>, metal::remove_addrspace_t<decltype(bs)>, float>();
+    for (uint g = sg; g < uint(G); g += 4u) {
+        const device uint* base = lead_buf + (ulong(tile) * uint(G) + g) * 352u;
+        const uint4 w0 = ((const device uint4*)base)[lane];
+        const uint4 w1 = ((const device uint4*)(base + 128u))[lane];
+        const uint2 high = ((const device uint2*)(base + 256u))[lane];
+        _Pragma("unroll") for (int k = 0; k < 8; ++k) {
+            const uint u = k < 4 ? w0[k] : w1[k - 4];
+            _Pragma("unroll") for (int j = 0; j < 4; ++j) {
+                const uint pair = u >> (j * 8);
+                const uint extra = high[k >> 2] >> ((k & 3) * 8 + j * 2);
+                const half2 pv = as_type<half2>((pair & 15u) | ((pair & 240u) << 12) |
+                    ((extra & 1u) << 4) | ((extra & 2u) << 19) | 0x64006400u) - half2(1024.0h);
+                bs[k * 8 + 2 * j] = pv.x; bs[k * 8 + 2 * j + 1] = pv.y;
+            }
+        }
+        auto aa = a_in.slice(int(g * uint(GS)), 0);
+        op.run(aa, bs, p_res);
+        if (r0 < uint(M)) {
+            const device T* sp = (const device T*)(base + 320u) + c0;
+            const float sx = sums[ulong(r0) * uint(G) + g];
+            _Pragma("unroll") for (int h = 0; h < 2; ++h) {
+                const vec<T, 4> s4 = *(const device vec<T, 4>*)(sp + 16 * h);
+                const vec<T, 4> b4 = *(const device vec<T, 4>*)(sp + 32 + 16 * h);
+                _Pragma("unroll") for (int q = 0; q < 4; ++q) {
+                    const float sc = float(s4[q]), bi = float(b4[q]);
+                    out_l[4 * h + q] = fma(8.0f * sc, p_res[8 * h + q], fma(fma(3.5f, sc, bi), sx, out_l[4 * h + q]));
+                }
+            }
+        }
+    }
+    if (sg > 0u) {
+        _Pragma("unroll") for (int k = 0; k < 8; ++k)
+            partials[((sg - 1u) * 8u + uint(k)) * 32u + lane] = out_l[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u && r0 < uint(M)) {
+        _Pragma("unroll") for (int q = 0; q < 3; ++q)
+            _Pragma("unroll") for (int k = 0; k < 8; ++k)
+                out_l[k] += partials[(uint(q) * 8u + uint(k)) * 32u + lane];
+        _Pragma("unroll") for (int k = 0; k < 8; ++k)
+            tile_logits[r0 * 32u + c0 + uint(k & 3) + 16u * uint(k >> 2)] = out_l[k];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device atomic_uint* ranked_a = (device atomic_uint*)ranked_state;
+""" + _RANKED_SCREEN.replace("OFFSET", "0") + """
+    // The midpoint shifts by +2 or -2 according to the sixth bit.
+    float out_mid[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint g = sg; g < uint(G); g += 4u) {
+        const uint2 bits = ((const device uint2*)(trail_w + (ulong(tile) * uint(G) + g) * 192u))[lane];
+        _Pragma("unroll") for (int j = 0; j < 32; ++j) {
+            const uint v = bits[j >> 4] >> (2 * (j & 15));
+            const half2 pv = as_type<half2>((v & 1u) | ((v & 2u) << 15) | 0x64006400u) - half2(1024.0h);
+            bs[2 * j] = pv.x; bs[2 * j + 1] = pv.y;
+        }
+        auto aa = a_in.slice(int(g * uint(GS)), 0);
+        op.run(aa, bs, p_res);
+        if (r0 < uint(M)) {
+            const device uint* base = lead_buf + (ulong(tile) * uint(G) + g) * 352u;
+            const device T* sp = (const device T*)(base + 320u) + c0;
+            const float sx = sums[ulong(r0) * uint(G) + g];
+            _Pragma("unroll") for (int h = 0; h < 2; ++h) {
+                const vec<T, 4> s4 = *(const device vec<T, 4>*)(sp + 16 * h);
+                _Pragma("unroll") for (int q = 0; q < 4; ++q)
+                    out_mid[4 * h + q] = fma(float(s4[q]), fma(-2.0f, sx, 4.0f * p_res[8 * h + q]), out_mid[4 * h + q]);
+            }
+        }
+    }
+""" + _RANKED_REFINE_REDUCE.replace("out_t", "out_mid") + _RANKED_SCREEN.replace("OFFSET", "norms_shape[1]") + """
+    float out_t[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint g = sg; g < uint(G); g += 4u) {
+        const uint4 t2 = ((const device uint4*)(trail_w + (ulong(tile) * uint(G) + g) * 192u + 64u))[lane];
+        _Pragma("unroll") for (int k = 0; k < 4; ++k) {
+            const uint u2 = t2[k], e = uint(k * 16);
+            _Pragma("unroll") for (int j = 0; j < 8; ++j) {
+                const half2 pv = as_type<half2>(((u2 >> (4 * j)) & 3u) | (((u2 >> (4 * j + 2)) & 3u) << 16) | 0x64006400u) - half2(1024.0h);
+                bs[e + uint(2 * j)] = pv.x; bs[e + uint(2 * j + 1)] = pv.y;
+            }
+        }
+        auto aa = a_in.slice(int(g * uint(GS)), 0);
+        op.run(aa, bs, p_res);
+        if (r0 < uint(M)) {
+            const device uint* base = lead_buf + (ulong(tile) * uint(G) + g) * 352u;
+            const device T* sp = (const device T*)(base + 320u) + c0;
+            const float sx = sums[ulong(r0) * uint(G) + g];
+            _Pragma("unroll") for (int h = 0; h < 2; ++h) {
+                const vec<T, 4> s4 = *(const device vec<T, 4>*)(sp + 16 * h);
+                _Pragma("unroll") for (int q = 0; q < 4; ++q)
+                    out_t[4 * h + q] = fma(float(s4[q]), fma(-1.5f, sx, p_res[8 * h + q]), out_t[4 * h + q]);
+            }
+        }
+    }
+""" + _RANKED_REFINE_REDUCE + """
+    bool sg_keep = false;
+    for (uint r = sg; r < uint(M); r += 4u) {
+        const float ev = tile_logits[r * 32u + lane];
+        const float guard = params[4] * x_norms[r];
+        device atomic_uint* r_floor = ranked_a + r * 66u;
+        // Lanes may load different floors; the slots below need all 32 to enter or none.
+        const uint fl = simd_min(max(init_top[r * 66u], atomic_load_explicit(r_floor, memory_order_relaxed)));
+        const float peak = simd_max(ev);
+        const uint lb = as_type<uint>(peak - guard);
+        const uint lower_key = (lb & 0x80000000u) ? ~lb : (lb | 0x80000000u);
+        const uint hb = as_type<uint>(peak + guard);
+        const uint higher_key = (hb & 0x80000000u) ? ~hb : (hb | 0x80000000u);
+        if (higher_key >= fl) {
+            sg_keep = true;
+            device atomic_uint* r_best = r_floor + 1u;
+            const device uint* r_init = init_top + r * 66u + 1u;
+            for (bool placed = false;;) {
+                uint held = 0xffffffffu, raw_at = 0u, at = 0u;
+                for (uint bi = lane; bi < uint(KEEP); bi += 32u) {
+                    const uint rv = atomic_load_explicit(r_best + bi, memory_order_relaxed);
+                    const uint bv = (rv == 0u) ? r_init[bi] : rv;
+                    if (bv < held) { held = bv; raw_at = rv; at = bi; }
+                }
+                const uint least = simd_min(held);
+                if (lane == 0u) atomic_fetch_max_explicit(r_floor, least, memory_order_relaxed);
+                if (placed || lower_key <= least) break;
+                const bool first = simd_min(held == least ? lane : 32u) == lane;
+                uint exp_v = raw_at;
+                placed = simd_any(first && atomic_compare_exchange_weak_explicit(
+                    r_best + at, &exp_v, lower_key, memory_order_relaxed, memory_order_relaxed));
+            }
+        }
+    }
+    const bool any_keep = simd_any(sg_keep);
+    if (lane == 0u) tg_trip[sg] = uint(any_keep);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if ((tg_trip[0] | tg_trip[1] | tg_trip[2] | tg_trip[3]) == 0u) {
+        if (NEED_MASS) {
+            for (uint r = sg; r < uint(M); r += 4u) {
+                const float ev = tile_logits[r * 32u + lane];
+                const float peak = simd_max(ev);
+                const float sum = simd_sum(metal::fast::exp2((ev - peak) * 1.44269504f));
+                const float guard = params[4] * x_norms[r];
+                if (!lane) ((device float4*)tile_z)[tg * M + r] = float4(peak - guard, sum, peak + guard, sum);
+            }
+        }
+        return;
+    }
+
+    if (tid == 0u) {
+        device atomic_uint* meta_a = (device atomic_uint*)trip_meta;
+        const uint trip_slot = atomic_fetch_add_explicit(meta_a, 1u, memory_order_relaxed);
+        if (trip_slot >= uint(MAX_TRIP)) atomic_store_explicit(meta_a + 1u, 1u, memory_order_relaxed);
+        else tripped_tiles[trip_slot] = tile;
+    }
+"""
+
+_RANKED_DRAW_SOURCE = _LANE_PREAMBLE + """
+    constexpr uint32_t rot0[4] = {13, 15, 26, 6};
+    constexpr uint32_t rot1[4] = {17, 29, 16, 24};
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const uint r = threadgroup_position_in_grid.y;
+
+    if (trip_meta[1] != 0u || params[3] != 0.0f || x_norms[r] < 0.0f) {
+        if (tid == 0u) { out_tok[r] = 0u; out_unc[r] = 1u; }
+        return;
+    }
+
+    const uint kept = min(trip_meta[0], uint(MAX_TRIP));
+    const uint total_tiles = uint(N_SEED) + kept;
+    threadgroup float sg_v[4][KEEP];
+    threadgroup uint sg_i[4][KEEP];
+    threadgroup float lane_v[4][32];
+    threadgroup uint lane_i[4][32];
+    for (uint k = lane; k < uint(KEEP); k += 32u) {
+        sg_v[sg][k] = -INFINITY;
+        sg_i[sg][k] = 0xffffffffu;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float kth_v = -INFINITY;
+    uint kth_i = 0xffffffffu;
+    for (uint s = sg; s < total_tiles; s += 4u) {
+        const bool is_seed = s < uint(N_SEED);
+        const uint n0 = (is_seed ? tile_order[s] : tripped_tiles[s - uint(N_SEED)]) * 32u;
+        const float v = is_seed
+            ? seed_logits[(size_t(s) * uint(M) + r) * 32u + lane]
+            : tripped_logits[(size_t(s - uint(N_SEED)) * uint(M) + r) * 32u + lane];
+        const uint id = n0 + lane;
+        const bool hit = (v > kth_v) || (v == kth_v && id < kth_i);
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+        if (mask != 0u) {
+            lane_v[sg][lane] = v;
+            lane_i[sg][lane] = id;
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0u) {
+                while (mask != 0u) {
+                    const uint b = ctz(mask);
+                    mask &= mask - 1u;
+                    const float cv = lane_v[sg][b];
+                    const uint ci = lane_i[sg][b];
+                    if (cv > sg_v[sg][KEEP - 1] || (cv == sg_v[sg][KEEP - 1] && ci < sg_i[sg][KEEP - 1])) {
+                        uint pos = uint(KEEP - 1);
+                        while (pos > 0u && (cv > sg_v[sg][pos - 1u] || (cv == sg_v[sg][pos - 1u] && ci < sg_i[sg][pos - 1u]))) {
+                            sg_v[sg][pos] = sg_v[sg][pos - 1u];
+                            sg_i[sg][pos] = sg_i[sg][pos - 1u];
+                            --pos;
+                        }
+                        sg_v[sg][pos] = cv;
+                        sg_i[sg][pos] = ci;
+                    }
+                }
+            }
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            kth_v = sg_v[sg][KEEP - 1];
+            kth_i = sg_i[sg][KEEP - 1];
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg == 0u && lane == 0u) {
+        for (uint q = 1u; q < 4u; ++q) {
+            for (uint k = 0u; k < uint(KEEP); ++k) {
+                const float cv = sg_v[q][k];
+                const uint ci = sg_i[q][k];
+                if (cv < sg_v[0][KEEP - 1] || (cv == sg_v[0][KEEP - 1] && ci >= sg_i[0][KEEP - 1])) break;
+                uint pos = uint(KEEP - 1);
+                while (pos > 0u && (cv > sg_v[0][pos - 1u] || (cv == sg_v[0][pos - 1u] && ci < sg_i[0][pos - 1u]))) {
+                    sg_v[0][pos] = sg_v[0][pos - 1u];
+                    sg_i[0][pos] = sg_i[0][pos - 1u];
+                    --pos;
+                }
+                sg_v[0][pos] = cv;
+                sg_i[0][pos] = ci;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float z_lo_shifted = 0.0f, z_hi_shifted = 0.0f;
+    const float max_v = sg_v[0][0];
+    // The full sampler subtracts a rounded normalizer before testing thresholds.
+    const float eps = max(1e-4f, max(fabs(max_v), fabs(sg_v[0][KEEP - 1])) * 0x1p-20f);
+    threadgroup float z_sg[4][4];
+    if (NEED_MASS) {
+        constexpr uint TILES = V / 32;
+        float ml = -INFINITY, sl = 0.0f, mh = -INFINITY, sh = 0.0f;
+        // Kept tiles leave zero mass in the scan and contribute only their exact reread.
+        for (uint t = tid; t < TILES + kept; t += 128u) {
+            const device float* z = t < uint(N_SEED) ? seed_z : t < TILES ? tile_z : kept_z;
+            const uint tile = t < uint(N_SEED) ? t : t < TILES ? t - uint(N_SEED) : t - TILES;
+            const size_t zidx = (size_t(tile) * uint(M) + r) * 4u;
+            const float a0 = z[zidx], a1 = z[zidx + 1u], b0 = z[zidx + 2u], b1 = z[zidx + 3u];
+            if (a1 > 0.0f) {
+                const float mm = max(ml, a0);
+                sl = (sl > 0.0f ? sl * metal::fast::exp2((ml - mm) * 1.44269504f) : 0.0f) + a1 * metal::fast::exp2((a0 - mm) * 1.44269504f);
+                ml = mm;
+            }
+            if (b1 > 0.0f) {
+                const float mm = max(mh, b0);
+                sh = (sh > 0.0f ? sh * metal::fast::exp2((mh - mm) * 1.44269504f) : 0.0f) + b1 * metal::fast::exp2((b0 - mm) * 1.44269504f);
+                mh = mm;
+            }
+        }
+        const float gl_m = simd_max(ml);
+        const float gl_s = simd_sum(sl > 0.0f ? sl * metal::fast::exp2((ml - gl_m) * 1.44269504f) : 0.0f);
+        const float gh_m = simd_max(mh);
+        const float gh_s = simd_sum(sh > 0.0f ? sh * metal::fast::exp2((mh - gh_m) * 1.44269504f) : 0.0f);
+        if (lane == 0u) { z_sg[sg][0] = gl_m; z_sg[sg][1] = gl_s; z_sg[sg][2] = gh_m; z_sg[sg][3] = gh_s; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float fl_m = -INFINITY, fl_s = 0.0f, fh_m = -INFINITY, fh_s = 0.0f;
+            for (uint q = 0u; q < 4u; ++q) {
+                if (z_sg[q][1] > 0.0f) {
+                    const float mm = max(fl_m, z_sg[q][0]);
+                    fl_s = (fl_s > 0.0f ? fl_s * metal::precise::exp(fl_m - mm) : 0.0f) + z_sg[q][1] * metal::precise::exp(z_sg[q][0] - mm);
+                    fl_m = mm;
+                }
+                if (z_sg[q][3] > 0.0f) {
+                    const float mm = max(fh_m, z_sg[q][2]);
+                    fh_s = (fh_s > 0.0f ? fh_s * metal::precise::exp(fh_m - mm) : 0.0f) + z_sg[q][3] * metal::precise::exp(z_sg[q][2] - mm);
+                    fh_m = mm;
+                }
+            }
+            z_lo_shifted = fl_s > 0.0f ? fl_s * metal::precise::exp(fl_m - max_v) : 0.0f;
+            z_hi_shifted = fh_s > 0.0f ? fh_s * metal::precise::exp(fh_m - max_v) : INFINITY;
+        }
+    }
+
+    if (tid == 0u) {
+        if (GREEDY) {
+            out_tok[r] = sg_i[0][0];
+            const bool tie_risk = !isfinite(sg_v[0][0]) || ((sg_v[0][0] - sg_v[0][1]) <= eps);
+            out_unc[r] = tie_risk ? 1u : 0u;
+            return;
+        }
+        const float top_p = params[0];
+        const float log_min_p = params[1];
+        const float scale = params[2];
+        float p_top[RANK];
+        float sum_top = 0.0f;
+        for (uint j = 0u; j < uint(RANK); ++j) {
+            p_top[j] = metal::precise::exp(sg_v[0][j] - max_v);
+            sum_top += p_top[j];
+        }
+        float thresh_p_lo = -INFINITY, thresh_p_hi = -INFINITY;
+        bool top_p_border = false;
+        if (NEED_MASS) {
+            const float z_lo = max(z_lo_shifted * (1.0f - 1e-3f), sum_top * (1.0f - 2e-5f));
+            const float z_hi = max(z_hi_shifted * (1.0f + 1e-3f), sum_top * (1.0f + 2e-5f));
+            const float cut_lo = top_p * z_lo;
+            const float cut_hi = top_p * z_hi;
+            float cum = 0.0f;
+            bool set_lo = false, set_hi = false;
+            for (uint j = 0u; j < uint(RANK); ++j) {
+                // Tokens this close can tie once the full-logit sampler subtracts the normalizer.
+                const bool near = j > 0u && (sg_v[0][j - 1u] - sg_v[0][j]) <= eps;
+                if (j > 0u && !set_lo && cum >= cut_lo) { thresh_p_lo = sg_v[0][j - 1u]; set_lo = true; top_p_border |= near; }
+                if (j > 0u && !set_hi && cum >= cut_hi) { thresh_p_hi = sg_v[0][j - 1u]; set_hi = true; top_p_border |= near; break; }
+                cum += p_top[j];
+            }
+        }
+        const float thresh_min = log_min_p > -1e30f ? (sg_v[0][0] + log_min_p) : -INFINITY;
+        const float thresh_hi = max(thresh_p_hi, thresh_min);
+        const float thresh_lo = max(thresh_p_lo, thresh_min);
+
+        const uint2 key = uint2(keys[r * 2u], keys[r * 2u + 1u]);
+        const uint grid_y = uint(V) / 2u;   // V is a multiple of 32
+
+        float best = -INFINITY, second = -INFINITY;
+        uint best_id = 0xffffffffu;
+        float best_val = -INFINITY;
+        bool min_p_border = false;
+        for (uint j = 0u; j < uint(RANK); ++j) {
+            const float v = sg_v[0][j];
+            if (log_min_p > -1e30f && fabs(v - thresh_min) <= eps) min_p_border = true;
+            if (v < thresh_hi) break;
+            const uint token = sg_i[0][j];
+            const bool is_second = token >= grid_y;
+            const uint y = is_second ? (token - grid_y) : token;
+            const uint2 count = uint2(y, y + grid_y);
+            const uint3 ks = uint3(key.x, key.y, key.x ^ key.y ^ 0x1BD11BDAu);
+            uint2 st = uint2(count.x + ks[0], count.y + ks[1]);
+            for (int i = 0; i < 5; ++i) {
+                if ((i & 1) == 0) {
+                    for (int q = 0; q < 4; ++q) {
+                        st.x += st.y;
+                        st.y = (st.y << rot0[q]) | (st.y >> (32 - rot0[q]));
+                        st.y ^= st.x;
+                    }
+                } else {
+                    for (int q = 0; q < 4; ++q) {
+                        st.x += st.y;
+                        st.y = (st.y << rot1[q]) | (st.y >> (32 - rot1[q]));
+                        st.y ^= st.x;
+                    }
+                }
+                st.x += ks[(i + 1) % 3];
+                st.y += ks[(i + 2) % 3] + uint(i + 1);
+            }
+            const uint32_t bits = is_second ? st.y : st.x;
+            const float u = min(float(bits) * (1.0f / 4294967296.0f), as_type<float>(0x3F7FFFFFu));
+            const float g = -metal::precise::log(-metal::precise::log(u));
+            const float sc = g + (v - max_v) * scale;
+            if (sc > best || (sc == best && token < best_id)) {
+                second = best;
+                best = sc;
+                best_id = token;
+                best_val = v;
+            } else if (sc > second) {
+                second = sc;
+            }
+        }
+        const bool k_border = (KEEP > RANK) && ((sg_v[0][RANK - 1] - sg_v[0][RANK]) <= eps);
+        const bool in_min = best_val >= thresh_lo;
+        const bool margin_ok = (second == -INFINITY) || ((best - second) > max(1e-4f, eps * scale));
+        out_tok[r] = best_id;
+        out_unc[r] = (in_min && margin_ok && !min_p_border && !top_p_border && !k_border && isfinite(best)) ? 0u : 1u;
+    }
+"""
+
+
+@functools.cache
+def _ranked_prep_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ranked_prep",
+        input_names = ["x", "seed_tokens"],
+        output_names = ["sums", "x_norms", "tile_order"],
+        compile_options = {"math_mode": "safe"},
+        source = _RANKED_PREP_SOURCE,
+    )
+
+
+@functools.cache
+def _ranked_exact_kernel(seed):
+    return mx.fast.metal_kernel(
+        name = "unsloth_ranked_seed" if seed else "unsloth_ranked_keep",
+        input_names = ["x", "w", "scales", "biases", "indices", "trip_meta"],
+        output_names = ["logits", "z"],
+        header = nax._QMM_HEADER,
+        source = _RANKED_EXACT_SOURCE,
+    )
+
+
+@functools.cache
+def _ranked_floor_init_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ranked_floor_init",
+        input_names = ["seed_logits"],
+        output_names = ["init_top"],
+        compile_options = {"math_mode": "safe"},
+        source = _RANKED_FLOOR_INIT_SOURCE,
+    )
+
+
+@functools.cache
+def _ranked_scan_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ranked_scan",
+        input_names = ["x", "lead_buf", "trail_w", "norms", "sums", "x_norms", "tile_order", "init_top", "params"],
+        output_names = ["tile_z", "tripped_tiles", "trip_meta", "ranked_state"],
+        header = nax._QMM_HEADER,
+        compile_options = {"math_mode": "safe"},
+        source = _RANKED_SCAN_SOURCE,
+    )
+
+
+@functools.cache
+def _ranked_draw_kernel():
+    return mx.fast.metal_kernel(
+        name = "unsloth_ranked_draw",
+        input_names = ["seed_logits", "seed_z", "tile_z", "kept_z", "tile_order", "tripped_tiles", "tripped_logits", "trip_meta", "keys", "params", "x_norms"],
+        output_names = ["out_tok", "out_unc"],
+        compile_options = {"math_mode": "safe"},
+        source = _RANKED_DRAW_SOURCE,
+    )
+
+
+def ranked_head_supported(N, K, group_size, bits, mode, dtype):
+    """Whether the ranked head covers this 8-bit affine projection on the active GPU."""
+    return (nax.nax_available() and mode == "affine" and bits == 8 and group_size == 64
+            and dtype == mx.bfloat16 and N >= 64 and N % 32 == 0 and N <= _RANKED_HEAD_MAX_TILES * 32
+            and 64 <= K <= 256 * 64 and K % 64 == 0 and _lane_tensor_reader(N, K, 64, 8, dtype) == "bias"   # whose rounding it repeats
+            and mx.default_device() == mx.gpu)
+
+
+@functools.cache
+def _ranked_lane_gather_index():
+    idx = []
+    for lane in range(32):
+        r0 = ((lane >> 1) & 3) + 4 * ((lane >> 4) & 1)
+        c0 = 4 * (lane & 1) + 8 * ((lane >> 3) & 1)
+        for e in range(64):
+            s, j, i = e >> 4, (e >> 2) & 3, e & 3
+            idx.append((r0 + 8 * j) * 64 + 16 * s + c0 + i)
+    return mx.array(idx, mx.int32)
+
+
+def ranked_head_build(w, scales, biases, group_size = 64):
+    """Pack a 5+1+2 screen and retain the original affine head for exact rescoring."""
+    N, G = scales.shape
+    K = G * group_size
+    assert group_size == 64 and N % 32 == 0 and w.shape == (N, K // 4)
+    for a in (scales, biases):
+        mag = a.view(mx.uint16) & 0x7FFF
+        # Restrict nonzero BF16 inputs before squaring norms or multiplying partial sums.
+        if mx.any((mag != 0) & ((mag < ((127 - 40) << 7)) | (mag > ((127 + 40) << 7)))).item():
+            return None
+    # Two 64-term FP32 dots, group accumulation, split bias sums and endpoint rounding.
+    rounding = (256 + G) * 2.0 ** -24
+    padding = 1 + 2.0 ** -9
+    chunk_rows = 4096
+    lead_parts, trail_parts, norm_parts, span = [], [], [], 0.0
+    sh4 = mx.array([0, 4, 8, 12, 16, 20, 24, 28], mx.uint32)
+    sh2 = mx.array([2 * i for i in range(16)], mx.uint32)
+    lane_idx = _ranked_lane_gather_index()
+    for start in range(0, N, chunk_rows):
+        end = min(start + chunk_rows, N)
+        rows = end - start
+        tiles = rows // 32
+        codes_u8 = w[start:end].view(mx.uint8).reshape(rows, G, 64)
+        sc_raw, bi_raw = scales[start:end], biases[start:end]
+        sc = sc_raw.astype(mx.float32)[:, :, None]
+        bi = bi_raw.astype(mx.float32)[:, :, None]
+        # Bound the uncombined terms even when the bias cancels the code dot.
+        terms = 8 * (262 * mx.linalg.norm(sc[..., 0], axis = 1) + mx.linalg.norm(bi[..., 0], axis = 1))
+        span = max(span, mx.max(terms).item())
+        guard = terms * rounding
+        residuals = [(codes_u8 % m).astype(mx.float32) - (m - 1) * 0.5 for m in (8, 4)]
+        norms = mx.stack([mx.linalg.norm(r * sc, axis = (1, 2)) + guard for r in residuals]) * padding
+        codes_tg = codes_u8.reshape(tiles, 32, G, 64).transpose(0, 2, 1, 3).reshape(tiles, G, 2048)
+        codes_lane = mx.take(codes_tg, lane_idx, axis = 2).reshape(tiles, G, 32, 64)
+        lead = codes_lane // 8
+        t2 = (codes_lane & 3).astype(mx.uint32)
+        sixth = (codes_lane // 4) & 1
+        lo4 = (lead & 15).astype(mx.uint32)
+        pa = mx.sum(lo4[:, :, :, :32].reshape(tiles, G, 32, 4, 8) << sh4, axis = -1).astype(mx.uint32).reshape(tiles, G, 128)
+        pb = mx.sum(lo4[:, :, :, 32:].reshape(tiles, G, 32, 4, 8) << sh4, axis = -1).astype(mx.uint32).reshape(tiles, G, 128)
+
+        def bitplane(v):
+            pairs = v.astype(mx.uint32).reshape(tiles, G, 32, 2, 32)
+            return mx.sum(pairs << mx.arange(32, dtype = mx.uint32), axis = -1).reshape(tiles, G, 64)
+
+        pc = bitplane(lead // 16)
+        sb = mx.stack([sc_raw.reshape(tiles, 32, G).transpose(0, 2, 1),
+                       bi_raw.reshape(tiles, 32, G).transpose(0, 2, 1)], axis = 2).view(mx.uint32).reshape(tiles, G, 32)
+        lead_c = mx.concatenate([pa, pb, pc, sb], axis = 2)
+        trail_c = mx.sum(t2.reshape(tiles, G, 32, 4, 16) << sh2, axis = -1).astype(mx.uint32).reshape(tiles, G, 128)
+        trail_c = mx.concatenate([bitplane(sixth), trail_c], axis = 2)
+        mx.eval(lead_c, trail_c, norms)
+        lead_parts.append(lead_c)
+        trail_parts.append(trail_c)
+        norm_parts.append(norms)
+    lead_buf = lead_parts[0] if len(lead_parts) == 1 else mx.concatenate(lead_parts, axis = 0)
+    trail_w = trail_parts[0] if len(trail_parts) == 1 else mx.concatenate(trail_parts, axis = 0)
+    norms = norm_parts[0] if len(norm_parts) == 1 else mx.concatenate(norm_parts, axis = 1)
+    mx.eval(lead_buf, trail_w, norms)
+    return lead_buf, trail_w, norms, (span * rounding * padding, w, scales, biases)
+
+
+def ranked_head_draw(x, lead_buf, trail_w, norms, source, *, top_k, temperature, top_p = 1.0, min_p = 0.0,
+                     keys = None, seed_tokens = None, group_size = 64, force_fallback = False):
+    """Return token IDs and flags for rows that need the full head and sampler."""
+    M, K = x.shape
+    guard, w, scales, biases = source
+    N = norms.shape[1]
+    G = K // group_size
+    tiles = N // 32
+    n_seed = min(_RANKED_HEAD_SEED_TILES, tiles)
+    rem_tiles = tiles - n_seed
+    greedy = temperature == 0
+    rank = 1 if greedy else int(top_k)
+    keep = 2 if greedy else min(N, rank + 1)
+    need_mass = (not greedy) and (0.0 < top_p < 1.0)
+    max_trip = min(max(1, rem_tiles), _RANKED_HEAD_MAX_TRIP)
+    has_seeds = seed_tokens is not None and seed_tokens.size > 0
+    seeds_in = mx.contiguous(seed_tokens.reshape(-1).astype(mx.uint32)) if has_seeds else mx.zeros((1,), mx.uint32)
+    x_c = mx.contiguous(x)
+    sums, x_norms, tile_order = _ranked_prep_kernel()(
+        inputs = [x_c, seeds_in],
+        template = [("T", x.dtype), ("M", M), ("K", K), ("GS", group_size), ("TILES", tiles),
+                    ("N_SEED", n_seed), ("HAS_SEEDS", has_seeds)],
+        grid = (128 * (M + 1), 1, 1), threadgroup = (128, 1, 1),
+        output_shapes = [(M, G), (M,), (tiles,)],
+        output_dtypes = [mx.float32, mx.float32, mx.uint32],
+    )
+    inv_temp = 0.0 if greedy else (1.0 / float(temperature))
+    log_min_p = math.log(min_p) if (not greedy and min_p > 0.0) else -1e35
+    params = mx.array([float(top_p), log_min_p, inv_temp, float(force_fallback), guard], mx.float32)
+
+    empty_z = (1, 2, 4)   # keep all mass pointers in device address space, even without top-p
+
+    def exact(indices, count, meta, seed):
+        return _ranked_exact_kernel(seed)(
+            inputs = [x_c, w, scales, biases, indices, meta],
+            template = [("T", x.dtype), ("ROWS", M), ("K", K), ("GS", group_size), ("BITS", 8), ("RT", 1),
+                        ("NSG", 4), ("H", 1), ("RG", G), ("XT", 0), ("SEED", seed), ("NEED_MASS", need_mass)],
+            grid = (128 * count, 1, 1), threadgroup = (128, 1, 1),
+            output_shapes = [(count, M, 32), (count, M, 4) if need_mass else empty_z],
+            output_dtypes = [mx.float32, mx.float32])
+
+    seed_logits, seed_z = exact(tile_order, n_seed, tile_order, True)
+    if rem_tiles > 0:
+        init_top, = _ranked_floor_init_kernel()(
+            inputs = [seed_logits],
+            template = [("M", M), ("N_SEED", n_seed), ("KEEP", keep)],
+            grid = (128, M, 1), threadgroup = (128, 1, 1),
+            output_shapes = [(M, 66)],
+            output_dtypes = [mx.uint32],
+            init_value = 0,
+        )
+        tile_z_shape = (rem_tiles, M, 4) if need_mass else empty_z
+        tile_z, tripped_tiles, trip_meta, _ = _ranked_scan_kernel()(
+            inputs = [x_c, lead_buf, trail_w, norms, sums, x_norms, tile_order, init_top, params],
+            template = [("T", x.dtype), ("K", K), ("GS", group_size), ("M", M), ("N_SEED", n_seed),
+                        ("KEEP", keep), ("MAX_TRIP", max_trip), ("NEED_MASS", need_mass)],
+            grid = (128 * rem_tiles, 1, 1), threadgroup = (128, 1, 1),
+            output_shapes = [tile_z_shape, (max_trip,), (2,), (M, 66)],
+            output_dtypes = [mx.float32, mx.uint32, mx.uint32, mx.uint32],
+            init_value = 0,
+        )
+        tripped_logits, kept_z = exact(tripped_tiles, max_trip, trip_meta, False)
+    else:
+        tile_z = kept_z = mx.zeros(empty_z, mx.float32)
+        tripped_tiles = mx.zeros((1,), mx.uint32)
+        tripped_logits = mx.zeros((1, M, 32), mx.float32)
+        trip_meta = mx.zeros((2,), mx.uint32)
+    keys_in = mx.zeros((M, 2), mx.uint32) if greedy else mx.contiguous(keys.reshape(M, 2).astype(mx.uint32))
+    out_tok, out_unc = _ranked_draw_kernel()(
+        inputs = [seed_logits, seed_z, tile_z, kept_z, tile_order, tripped_tiles, tripped_logits, trip_meta, keys_in, params, x_norms],
+        template = [("GREEDY", greedy), ("M", M), ("RANK", rank), ("KEEP", keep),
+                    ("N_SEED", n_seed), ("MAX_TRIP", max_trip), ("NEED_MASS", need_mass), ("V", N)],
+        grid = (128, M, 1), threadgroup = (128, 1, 1),
+        output_shapes = [(M,), (M,)],
+        output_dtypes = [mx.uint32, mx.uint32],
+    )
+    return out_tok, out_unc

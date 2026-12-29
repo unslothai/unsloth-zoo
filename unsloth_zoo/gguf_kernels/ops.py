@@ -1277,11 +1277,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
         # On Turing tl.dot lowers to FMA. Read the GGUF blocks in the tensor-core kernel instead.
-        if (not fused and addend is None and x.dtype == torch.float16
+        if (not fused and x.dtype == torch.float16
                 and M <= _SM75_ROWS_PER_EXPERT.get(ggml_type, 0) * E and E >= 64 and 0 < N <= 8192 and 0 < K <= 8192 and N % 8 == 0
                 and x.data_ptr() % 16 == 0 and packed.data_ptr() % 8 == 0
                 and _sm75_packed(x, packed, ggml_type, out, counts, trans_b)):
-            return out
+            return _add_after(out, addend)  # as after a decode
     elif fused and not _no_host_sync(x.device):
         cap = _grouped_row_cap(x.device, ggml_type)
         device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)

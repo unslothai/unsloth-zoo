@@ -16,6 +16,7 @@ import os
 
 import torch
 from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 from . import moe_ready_epoch as _ready_epoch
@@ -676,7 +677,7 @@ def _expert_window(E, bytes_per_expert, device, cap_bytes = None):
     if pinned:
         return max(1, min(E, int(pinned)))
     try:
-        free, _ = torch.cuda.mem_get_info(device)
+        free, _ = cuda_free_bytes(device)
         free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     except Exception:
         free = None

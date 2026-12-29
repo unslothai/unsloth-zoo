@@ -929,6 +929,12 @@ def test_mlx_training_config_exposes_completion_only_loss():
         MLXTrainingConfig(assistant_only_loss=True)
     ) is True
     assert _text_assistant_only_loss_arg(MLXTrainingConfig()) is False
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+    configs = [MLXTrainingConfig(assistant_only_loss=True, gkd_lmbda=0.5, teacher_model_name_or_path=teacher)
+               for teacher in (None, "base")]
+    assert [_text_assistant_only_loss_arg(c, MLXTrainer._distillation_spec(SimpleNamespace(args=c))) for c in configs] \
+        == [True, "after_generation_prompt"]  # only on-policy GKD masks to the prompt
 
 
 @pytest.mark.parametrize("value", [True, False, 0, 257, 1.5, "32"])
@@ -1622,6 +1628,166 @@ def test_text_conversational_prompt_completion_uses_generation_boundary():
     assert labels.tolist() == [[-100, -100, -100, -100, -100, -100, 3, 4]]
 
 
+class _RewritingTemplateTokenizer:
+    chat_template = "{{ messages }}"
+    eos_token_id, pad_token_id = 1, 0
+
+    def __init__(self, round_trips=True):
+        self.round_trips = round_trips
+
+    def encode(self, text, add_special_tokens=True):
+        return [2] * add_special_tokens + [ord(char) + (not self.round_trips) for char in text]
+
+    def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=False, return_dict=False, tools=None,
+                            return_assistant_tokens_mask=False, system="", opening="<think></think>"):
+        last = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        text = "".join(
+            f"<|{message['role']}|>"
+            + ("" if message["role"] != "assistant" or i < last
+               else f"<think>{message['thinking']}</think>" if "thinking" in message else opening)
+            + message["content"] + "<|end|>" for i, message in enumerate(messages)
+        ) + (f"<|assistant|>{opening}" if add_generation_prompt else "")
+        text = system + "".join(tool["name"] for tool in tools or []) + text
+        if not tokenize:
+            return text
+        ids = [ord(char) for char in text]
+        return {"input_ids": ids} if return_dict else ids
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize(("tool_history", "repeated", "opening"), [
+    (False, False, "<think></think>"), (True, False, "<think></think>"), (True, True, ""),
+])
+def test_prompt_completion_masks_a_prompt_the_template_rewrites(streaming, tool_history, repeated, opening):
+    from unsloth_zoo.mlx.utils import create_batches
+
+    history = [
+        {"role": "assistant", "content": "lookup(city = 'Paris')", "thinking": "I should look it up."},
+        {"role": "tool", "content": "It is 42 degrees."},
+    ]
+    question = {"role": "user", "content": "Is it hot in Paris?"}
+    row = {
+        "prompt": [question] + history * tool_history,
+        "completion": [{"role": "assistant", "content": "It is hot."}, question] + history * repeated + [
+            {"role": "assistant", "content": "I do not know."}],
+        "tools": [{"name": "lookup"}], "chat_template_kwargs": {"system": "Be brief.", "opening": opening},
+    }
+    kwargs = dict(tokenizer=_RewritingTemplateTokenizer(), max_seq_length=512, append_eos=False)
+    batch, _, labels = (
+        next(_streaming_text_batches(iter([row]), **kwargs)) if streaming
+        else create_batches([row], batch_size=1, seed=0, **kwargs)[0]
+    )
+
+    full, trained = ("".join(chr(token) for token in ids.tolist()[0] if token > 0) for ids in (batch, labels))
+    exchange = ("<|assistant|><think>I should look it up.</think>lookup(city = 'Paris')<|end|>"
+                "<|tool|>It is 42 degrees.<|end|>") * repeated
+    assert full.count("I should look it up.") == repeated and ("It is 42 degrees." in full) is tool_history
+    assert trained == ("It is hot.<|end|><|user|>Is it hot in Paris?<|end|>" + exchange
+                       + f"<|assistant|>{opening}I do not know.<|end|>")
+
+
+def test_gkd_does_not_sample_from_reference_reasoning():
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    tok = _RewritingTemplateTokenizer()
+    turns = [{"role": "user", "content": "Why?"}, {"role": "assistant", "thinking": "a short proof", "content": "Yes."}]
+    ids = tok.apply_chat_template(turns)
+    for extra in ({}, {"input_ids": ids}, {"input_ids": [*ids, tok.eos_token_id]}):
+        row = _chatml_rows([{"messages": turns, **extra}], tok)[0]
+        assert "".join(chr(t) for t in row["labels"] if t > 1) == "a short proof</think>Yes.<|end|>"
+
+
+def test_rewritten_prompt_needs_no_boundary_for_full_loss(monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    monkeypatch.setattr(utils, "_split_rendered_chat", lambda *args: pytest.fail("unexpected boundary search"))
+    ids, labels = utils._tokenize_mlx_conversational_prompt_completion(
+        _RewritingTemplateTokenizer(), [{"role": "user", "content": "Paris?"}],
+        [{"role": "assistant", "content": "Yes."}, {"role": "user", "content": "Rome?"}],
+        completion_only_loss=False,
+    )
+    assert labels == ids
+
+
+def _tool_call(content=None, arguments="Rome"):
+    call = {"id": "1", "type": "function", "function": {"name": "lookup", "arguments": {"city": arguments}}}
+    return {"role": "assistant", "content": content, "tool_calls": [call]}
+
+
+_ANSWER, _RESULT = {"role": "assistant", "content": "Yes."}, {"role": "tool", "content": "42"}
+
+
+@pytest.mark.parametrize(("template", "turns", "completion", "trained"), [
+    ("", [], [{**_ANSWER, "thinking": "Hm."}], "Hm.</think>Yes.<|end|>"),
+    ("", [_tool_call(), _RESULT], [_tool_call()], "<tool_call>lookupRome<|end|>"),
+    ("", [_tool_call()], [{"role": "user", "content": "<result>42</result>"}], "<|user|><result>42</result><|end|>"),
+    ("gpt-oss", [_tool_call("Let me see.")], [_RESULT, _ANSWER], "<|tool|>42<|end|><|assistant|>Yes.<|end|>"),
+    ("echo", [_tool_call()], [_RESULT], "<|tool|>Rome:42<|end|>"),
+    ("gpt-oss", [{**_tool_call("Let me see."), "tool_calls": 2 * _tool_call()["tool_calls"]}], [_RESULT, _ANSWER],
+     "<|tool|>42<|end|><|assistant|>Yes.<|end|>"),
+    ("gemma", [_tool_call("Let me see.", 5)], [_RESULT], "<|tool|>lookup:42Let me see.<|end|>"),
+    ("gpt-oss", [_tool_call("Let me see."), {**_RESULT, "content": [{"type": "text", "text": "42"},
+                                                                    {"type": "image", "image": "a.png"}]}], [_ANSWER], "Yes.<|end|>"),
+    ("refuses", [_tool_call("Let me see."), _RESULT], [_ANSWER], "Yes.<|end|>"),
+    ("", [{"role": "user", "content": ""}],
+     [{**_ANSWER, "thinking": "Hm."}, _ANSWER, {**_ANSWER, "thinking": ""}],
+     "Hm.</think>Yes.<|end|><|assistant|>Yes.<|end|><|assistant|><think></think>Yes.<|end|>"),
+])
+def test_prompt_completion_splits_where_the_completion_departs(template, turns, completion, trained):
+    from unsloth_zoo.mlx.utils import _split_rendered_chat
+
+    def render(messages, add_generation_prompt=False):
+        last = max(i for i, message in enumerate(messages) if message["role"] == "user"
+                   and not (message["content"].startswith("<result>") and message["content"].endswith("</result>")))
+        answered = messages[-1]["role"] == "assistant" and "tool_calls" not in messages[-1]
+        text = moved = ""
+        for i, message in enumerate(messages):
+            text += f"<|{message['role']}|>" + (f"<think>{message['thinking']}</think>" if "thinking" in message and i > last else "")
+            if template in ("gemma", "echo") and message["role"] == "tool":
+                call = messages[i - 1]["tool_calls"][0]["function"]
+                text += (call["name"] if template == "gemma" else "".join(call["arguments"].values())) + ":"
+            if "tool_calls" not in message:
+                content = message["content"]
+                content = content if isinstance(content, str) else content[0]["text"]
+                text, moved = text + content + moved, ""
+            else:
+                call, content = message["tool_calls"][0]["function"], message["content"] or ""
+                if template == "gemma" and messages[i + 1:]:
+                    content, moved = "", content
+                elif answered:
+                    content = ""
+                text += f"{content}<tool_call>{call['name']}" + "".join(map(str, call["arguments"].values()))
+            text += "<|end|>"
+        text += "<|assistant|><think></think>" * add_generation_prompt
+        if template == "refuses" and "\ue000" in text:
+            raise ValueError("unknown text")
+        return text
+
+    prompt = turns if turns and turns[0]["role"] == "user" else [{"role": "user", "content": "Is it hot?"}, *turns]
+    full, end = _split_rendered_chat(render, render(prompt, True), prompt, completion)
+    assert full[end:] == trained
+
+
+def test_prompt_completion_keeps_a_bracket_of_the_prompts_own_text():
+    from unsloth_zoo.mlx.utils import _split_rendered_chat
+
+    def render(messages, add_generation_prompt=False):
+        return "".join(message["content"] for message in messages) + "[go]" * add_generation_prompt
+
+    prompt = [{"role": "assistant", "content": "So x<y"}]
+    assert _split_rendered_chat(render, render(prompt, True), prompt, [{"role": "assistant", "content": ", yes."}]) == ("So x<y, yes.", 6)
+
+
+def test_prompt_completion_matches_ids_when_the_text_encodes_to_others():
+    from unsloth_zoo.mlx.utils import _tokenize_mlx_conversational_prompt_completion as tokenize
+
+    _, labels = tokenize(
+        _RewritingTemplateTokenizer(round_trips=False), [{"role": "user", "content": "Is it hot in Paris?"}],
+        [{"role": "assistant", "content": "It is hot."}, {"role": "user", "content": "And in Rome?"}],
+    )
+    assert "".join(chr(label) for label in labels if label > 0) == "It is hot.<|end|><|user|>And in Rome?<|end|>"
+
+
 class _TextChatTemplateTokenizer:
     """9 is the template's default system turn, 30 the tool schema."""
 
@@ -1649,6 +1815,18 @@ class _TextChatTemplateTokenizer:
 
     def encode(self, text, add_special_tokens=True):
         return [int(part) for part in text.split()]
+
+
+@pytest.mark.parametrize("field", ["messages", "conversations", "chat"])
+def test_gkd_normalizes_text_parts_before_rendering(field):
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    turns = [{"role": role, "content": [{"type": "text", "text": value}]}
+             for role, value in (("user", "1"), ("assistant", "2"))]
+    expected = {"input_ids": [9, 10, 1, 20, 2], "labels": [-100] * 4 + [2]}
+    rows = [{field: turns}, {field: turns, "input_ids": expected["input_ids"]}]
+    assert _chatml_rows(rows, _TextChatTemplateTokenizer(), config=types.SimpleNamespace(dataset_text_field="chat")) == [expected] * 2
+    assert isinstance(turns[0]["content"], list)
 
 
 def _trained_text_tokens(row, **kwargs):
@@ -1807,6 +1985,28 @@ def test_text_assistant_only_loss_masks_non_assistant_tokens(dataset, extra_kwar
 
     assert batch.tolist() == [[10, 1, 20, 2, 3]]
     assert labels.tolist() == [[-100, -100, -100, 2, 3]]
+
+
+def test_on_policy_gkd_supervises_only_after_the_last_generation_prompt():
+    from unsloth_zoo.mlx.utils import ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, create_batches
+    turns = [{"role": r, "content": c} for r, c in (("user", "1"), ("assistant", "2"), ("user", "4"), ("assistant", "5 6"))]
+    row = {"messages": turns, "tools": "[]", "chat_template_kwargs": {"add_generation_prompt": False}}
+    labels = create_batches(dataset=[row], tokenizer=_AssistantMaskTokenizer(), batch_size=1, max_seq_length=16,
+                            assistant_only_loss=ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, completion_only_loss=False)[0][2]
+    assert labels.tolist() == [[-100] * 7 + [5, 6]]  # as TRL's GKD collator, which renders messages[:-1] as the prompt
+
+
+def test_an_answer_that_merges_into_the_generation_prompt_is_still_found():
+    from unsloth_zoo.mlx.utils import ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, create_batches
+
+    class Merging(_AssistantMaskTokenizer):  # the prompt ends in 19, which becomes 20 before an answer
+        def apply_chat_template(self, *args, add_generation_prompt=False, **kwargs):
+            return super().apply_chat_template(*args, **kwargs) + [19] if add_generation_prompt else super().apply_chat_template(*args, **kwargs)
+
+    turns = [{"role": r, "content": c} for r, c in (("user", "1"), ("assistant", "2"), ("user", "4"), ("assistant", "5 6"))]
+    labels = create_batches(dataset=[{"messages": turns}], tokenizer=Merging(), batch_size=1, max_seq_length=16,
+                            assistant_only_loss=ASSISTANT_ONLY_AFTER_GENERATION_PROMPT, completion_only_loss=False)[0][2]
+    assert labels.tolist() == [[-100] * 7 + [5, 6]]
 
 
 @pytest.mark.parametrize(
@@ -2076,6 +2276,27 @@ def test_train_on_responses_only_masks_unsized_text_lazily():
     assert next(prepared_rows) == source_rows[2] | {"input_ids": [10, 4, 20, 5], "labels": [-100, -100, -100, 5]}
     assert trainer.eval_dataset["sized"][0]["labels"] == [-100, -100, -100, 7]
     assert lazy_eval.pulls == 0
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_response_masks_stay_out_of_the_callers_eval_splits(lazy):
+    from unsloth_zoo.mlx.trainer import (
+        MLXTrainer, MLXTrainingConfig, train_on_responses_only,
+    )
+
+    rows = [{"text": "10 1 20 2"}]
+    splits = {"a": rows, "b": _CountingTextRows(rows) if lazy else [{"text": "10 6 20 7"}]}
+    original = dict(splits)
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _StreamingTextTokenizer(), rows, eval_dataset=splits,
+        args=MLXTrainingConfig(
+            streaming=lazy, max_steps=1, per_device_train_batch_size=1, completion_only_loss=False,
+        ),
+    )
+    train_on_responses_only(trainer, instruction_part="10", response_part="20")
+    assert trainer.eval_dataset["a"][0]["labels"] == [-100, -100, -100, 2]
+    assert all(splits[name] is split for name, split in original.items())
+
 
 def test_sized_response_training_defers_lazy_eval_with_override_tokenizer():
     from unsloth_zoo.mlx.trainer import (
@@ -8025,6 +8246,7 @@ def test_new_scheduler_fields_do_not_shift_existing_positional_slots():
         "teacher_model_name_or_path", "gkd_beta", "gkd_temperature", "gkd_lmbda",
         "gkd_chunk_size", "gkd_skip_memory_preflight", "group_by_length",
         "length_sorted_microbatches", "loss_type", "padding_free", "fp16_loss_scaling", "gkd_candidate_k",
+        "gkd_max_new_tokens",
     }
     assert set(current) - set(_MAIN_MLX_CONFIG_POSITIONAL_FIELDS) - gkd == {
         "lr_scheduler_min_lr_rate",

@@ -9,9 +9,14 @@ import torch
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_shim():
-    from mlx_simulation import simulate_mlx_on_torch
+    from mlx_simulation import mlx_stub, simulate_mlx_on_torch
     simulate_mlx_on_torch()
+    from unsloth_zoo.mlx.cce import runtime_cce
 
+    # The runtime may have bound native MLX before this fixture installed the torch shim.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(runtime_cce, "mx", mlx_stub)
+        yield
 
 
 def _ce_reference(hidden, weight, targets, ignore_index=-100, softcap=0.0):
@@ -258,6 +263,9 @@ def _knobbed(_where="args", **attrs):
          "tied", "outside the range"),  # Falcon-H1 defaults ~x0.0069 -> fallback
         (dict(dim_model_base=16, hidden_size=32), "untied", (0.5, None)),  # minicpm, untied only
         (dict(mup_width_multiplier=2.0), "untied", "cannot reproduce"),  # phi3small masked tail
+        (dict(_where="config", logits_mup_width_multiplier=16.0), "untied", (0.0625, None)),
+        (dict(logits_mup_width_multiplier=24.0), "tied", (1 / 24, None)),
+        (dict(logits_mup_width_multiplier=1.0), "untied", (None, None)),
         (dict(logit_scale=None), "tied", "present but None"),  # malformed -> fail closed
         (dict(logit_scale=0.0625, logits_scaling=4.0), "tied", "multiple output-transform knobs"),
         # Muse Glimmer multiplies before the softcap, on either head status.
@@ -280,6 +288,15 @@ def test_detect_head_transform_rows(attrs, status, expected):
         assert problem is not None and expected in problem
     else:
         assert (scale, problem) == expected
+
+
+def test_a_multimax_head_is_refused():
+    from unsloth_zoo.mlx.utils import _detect_head_transform
+
+    model = _knobbed()
+    model.multimax = object()
+    scale, problem = _detect_head_transform(model, "untied")
+    assert scale is None and "cannot reproduce" in problem
 
 
 def test_output_multiplier_is_read_from_the_module_attribute():

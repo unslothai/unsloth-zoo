@@ -1727,16 +1727,17 @@ def _swapped_blocks_of(params):
 
 
 @contextmanager
-def swapped_weights_resident(module):
+def swapped_weights_resident(module, *, wait_only = False):
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
+            if wait_only and not b.resident:
+                continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
-            was = b.resident
+            held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
-            held.append((sw, b, was))
         yield
     finally:
         for sw, b, was in reversed(held):
@@ -1890,6 +1891,42 @@ def _patch_peft_merge():
             setattr(cls, name, _wrap_peft_merge(original, name))
 
 
+def _patch_peft_adapter_init():
+    """DoRA and modules_to_save read the base weight: it can be evicted, or in a slot whose copy has not finished."""
+    try:
+        from peft.tuners.lora.dora import DoraLinearLayer
+        from peft.utils.other import ModulesToSaveWrapper
+    except ImportError:
+        return
+
+    dora = DoraLinearLayer.update_layer
+    if not getattr(dora, "_unsloth_block_swap", False):
+        @functools.wraps(dora)
+        def update_layer(self, *, base_layer, **kwargs):
+            if not _LIVE_SWAPS:
+                return dora(self, base_layer = base_layer, **kwargs)
+            with swapped_weights_resident(base_layer):
+                return dora(self, base_layer = base_layer, **kwargs)
+
+        update_layer._unsloth_block_swap = True
+        DoraLinearLayer.update_layer = update_layer
+
+    save = ModulesToSaveWrapper.update
+    if not getattr(save, "_unsloth_block_swap", False):
+        @functools.wraps(save)
+        def update(self, adapter_name, *args, **kwargs):
+            if not _LIVE_SWAPS or adapter_name in self.modules_to_save:
+                return save(self, adapter_name, *args, **kwargs)
+            # A reload may already have given the module its shape: then only a copy under way is waited for.
+            module = self.original_module
+            missing = any(t.numel() == 0 for p in module.parameters() for t in _tensors(_held(p)))
+            with swapped_weights_resident(module, wait_only = not missing):
+                return save(self, adapter_name, *args, **kwargs)
+
+        update._unsloth_block_swap = True
+        ModulesToSaveWrapper.update = update
+
+
 def _patch_peft_adapter_save():
     try:
         sl = importlib.import_module("peft.utils.save_and_load")
@@ -1919,6 +1956,7 @@ class BlockSwap:
     _tot = None
     _auto_codec = False
     _layer_major_seen = False
+    _backward_cut = 0
     _codec_seen = None
     _codec_from = 0
     _codec_share = None
@@ -2182,6 +2220,7 @@ class BlockSwap:
                 self._optimizer_reserve = self._optimizer_bytes()
                 # Allocator high-water mark at install: only a rise past it is training.
                 self._hwm_base = {_cuda_index(dv): torch.cuda.max_memory_allocated(dv) for dv in self._peak_devs}
+            _patch_peft_adapter_init()
             _patch_peft_adapter_save()
             _patch_peft_merge()
             self._install_hooks(layers)
@@ -3637,7 +3676,13 @@ class BlockSwap:
         if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
             _rebuild_nf4_tables((b,))
         # Weights kept for backward = recompute sweep, which walks layers in reverse.
-        nxt = i - self.depth if _autograd_keeps_weights() else i + self.depth
+        cut = self._backward_cut
+        if i >= cut and _autograd_keeps_weights():
+            nxt = i - self.depth
+            if 0 <= nxt < cut:
+                nxt = cut - 1 - nxt   # past the turn: the next forward's first blocks
+        else:
+            nxt = i + self.depth
         if 0 <= nxt < len(self.blocks):
             self._fetch(self.blocks[nxt])
         # Input-grad hook: a full backward hook adds a node that reorders grad sums of shared inputs.
@@ -3749,20 +3794,36 @@ class BlockSwap:
                     release(self.blocks[i])
             else:
                 release(self.blocks[i])
+            cut = getattr(self, "_backward_cut", 0)
             # Queue only when the output's grad hook did not; else a checkpoint replay ends the step twice.
-            if i == 0 and not self._step_queued:
+            if i == cut and not self._step_queued:
                 self._step_queued = True
                 try:
                     torch.autograd.Variable._execution_engine.queue_callback(self._end_step)
                 except RuntimeError:  # not inside a backward
                     self._end_step()
-            elif i == 0:
+            elif i == cut:
                 # A deferred release can run after _end_step armed the next forward: arm again, no new step.
                 self._arm(forward = True)
         return _opaque(hook)
 
     def _clear_step_queued(self):
         self._step_queued = False
+
+    def cut_for(self, layer):
+        if self.lifted or self._experts is not None or getattr(self, "spans_devices", False):
+            return None
+        cut = sum(i < layer for i in self.indices)
+        # Around the turn both sweeps need a full prefetch depth of blocks.
+        return cut if not cut or min(cut, len(self.indices) - cut) >= self.depth else None
+
+    def end_backward_at(self, layer):
+        """Unsloth calls this before each forward; True: it may keep the layers below `layer` out of the graph."""
+        if self.__dict__.get("_layer_major_active", False):
+            return False
+        cut = self.cut_for(layer) if layer else 0
+        self._backward_cut = cut or 0
+        return cut is not None
 
     @contextmanager
     def layer_major_window(self):
@@ -3775,6 +3836,7 @@ class BlockSwap:
             yield
         finally:
             self._layer_major_active = False
+            self._backward_cut = 0
 
     def _end_step(self):
         if self.__dict__.get("_layer_major_active", False):

@@ -197,3 +197,25 @@ def test_prompt_completion_cross_attention_mask_follows_truncation(padding_side,
         after_image = torch.cumsum(ids == IMG_ID, 0) > 0
         assert torch.equal(cross[j][attn[j]][:, 0, 0].bool(), after_image)
         assert (cross[j][~attn[j]] == 0).all()
+
+
+class MllamaProcessor(_FakeMllamaProcessor):
+    """Newer transformers: no error for mixed rows, but aspect ratios of the picture rows only."""
+
+    def __call__(self, text, images=None, **kwargs):
+        pictured = [bool(row) for row in images or ()]
+        if not any(pictured) or all(pictured):
+            return super().__call__(text, images, **kwargs)
+        out = super().__call__(text, [row or [IMG] for row in images], **kwargs)
+        return {**out, "aspect_ratio_ids": out["aspect_ratio_ids"][: sum(pictured)]}
+
+
+@pytest.mark.parametrize("layout", [(1, 0), (0, 1, 0)])
+def test_mixed_rows_split_when_the_processor_does_not_refuse_them(layout):
+    collator = make_collator()
+    collator.processor = MllamaProcessor()
+    texts = ["<img> a b" if n else "x y" for n in layout]
+    out = collator._call_processor(dict(text = texts, images = [[IMG] * n for n in layout]), True)
+    assert out["aspect_ratio_ids"][:, 0].tolist() == [3 * n for n in layout]
+    assert out["aspect_ratio_mask"][:, 0].tolist() == [[1, n] for n in layout]
+    assert {len(value) for value in out.values()} == {len(layout)}

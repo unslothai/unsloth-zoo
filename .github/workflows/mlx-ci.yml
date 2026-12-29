@@ -110,6 +110,10 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_lean_lora.py -v -rs
 
+      - name: tests/test_mlx_whole_lora_sums.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_whole_lora_sums.py -v -rs
+
       - name: tests/test_mlx_keep_layers.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_keep_layers.py -v -rs
@@ -159,6 +163,10 @@ jobs:
       - name: tests/test_mlx_gkd_hidden_route.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
+
+      - name: tests/test_mlx_distill_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_distill_metal.py -v -rs
 
       - name: tests/test_mlx_generate.py
         if: matrix.part == 1
@@ -282,6 +290,10 @@ jobs:
       - name: tests/test_mlx_decision_metal.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_decision_metal.py -v -rs
+
+      - name: tests/test_mlx_deepseek_v4_overlap.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_deepseek_v4_overlap.py -v -rs
 
       - name: tests/test_mlx_qat.py
         if: matrix.part == 2

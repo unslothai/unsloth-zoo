@@ -1946,25 +1946,11 @@ def grpo_compute_loss(
     else:
         raise ValueError(f"Unknown loss type: {loss_type}")
 
-    def masked_batch_mean(x):
-        with torch.inference_mode():
-            completion_length = n_mask_per_reward.mean()
-            # Sequence level only if x is narrower than mask: one-token completions are (B, 1) too.
-            if x.shape[1] == 1 and mask.shape[1] != 1:
-                return completion_length, x.mean()
-            else:
-                # Rows with no tokens (mask_truncated_completions) are left out, as in TRL.
-                mean_kl_per_reward = (x * mask).sum(1) / n_mask_per_reward.clamp(min = 1.0)
-                kept_rows = (n_mask_per_reward > 0).sum()
-                mean_kl = torch.where(
-                    kept_rows == n_mask_per_reward.numel(),
-                    mean_kl_per_reward.mean(),
-                    mean_kl_per_reward.sum() / kept_rows.clamp(min = 1),
-                )
-                return completion_length, mean_kl
-    # Rejected tokens add nothing to the reported KL; the denominator still keeps every completion token.
+    # Token-mean as in TRL; rejected tokens add no KL but still count in the denominator.
     kl_metric = kl_i if rs_keep is None or beta == 0.0 else torch.where(rs_keep, kl_i, 0.0)
-    completion_length, mean_kl = masked_batch_mean(kl_metric)
+    with torch.inference_mode():
+        completion_length = n_mask_per_reward.mean()
+        mean_kl = (kl_metric * mask).sum() / n_mask_per_reward.sum().clamp(min = 1.0)
     return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, mask
 pass
 RL_REPLACEMENTS["grpo_compute_loss"]      = grpo_compute_loss
@@ -4239,7 +4225,8 @@ def grpo_zero_gradient_loss(model, lm_head, lm_head_bias, input_ids, pictures = 
     zero = (torch.nan_to_num(out.float()) * 0.0).sum()
     for p in (lm_head, lm_head_bias):
         if p is not None and p.requires_grad:
-            zero = zero + (p.float() * 0.0).sum().to(zero.device)
+            # Empty slice: dense zero grads with no float32 copy of the vocab-sized weight.
+            zero = zero + p[:0].sum(dtype = torch.float32).to(zero.device)
     return zero
 pass
 
@@ -4313,7 +4300,7 @@ def grpo_fused_head_fits(lm_head, budget_fraction = None):
     if budget_fraction is None:
         budget_fraction = float(os.environ.get("UNSLOTH_GRPO_FUSED_HEAD_BUDGET", "0.5"))
     from unsloth_zoo.memory_budget import cuda_reusable_bytes
-    free, _ = cuda_reusable_bytes(device)
+    free, _ = cuda_reusable_bytes(device, windows_limit = True)
     return extra <= budget_fraction * free
 pass
 RL_REPLACEMENTS["grpo_fused_head_fits"] = grpo_fused_head_fits

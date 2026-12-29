@@ -62,7 +62,6 @@ def dequantizing_is_smaller(queries, q_keys, q_values, group_size):
 # Shapes mlx fuses (has_fused_kernel and use_fallback, mlx 0.32.5); elsewhere a copy would add cost.
 _FUSED_FULL_HEAD_DIMS = frozenset((64, 72, 80, 96, 128))
 _FUSED_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 256))
-# mlx's sdpa_split serves 33 to 128 stacked query rows at these head dims (the vector kernels hold 32).
 _SPLIT_VECTOR_HEAD_DIMS = frozenset((64, 96, 128, 192, 256))
 _SPLIT_MIN_QUERIES = 1024
 # On NAX, half-precision head_dim 256 also fuses from this many queries once batch x heads fills the machine.
@@ -114,20 +113,44 @@ def _full_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask):
             or (head_dim, value_dim) == (96, 64))
 
 
+@functools.lru_cache(maxsize=4)
+def _mlx_version(version):
+    return tuple(map(int, version.split(".")[:2]))
+
+
+def _early_split_keys(batch, kv_heads):
+    if _mlx_version(mx.__version__) < (0, 34) or not batch or (kv_heads == 1 and not _stock_runs_nax()):
+        return math.inf
+    return max(128, -(-1024 // (batch * kv_heads)))
+
+
 def _vector_kernel_exists(queries, q_keys, head_dim, value_dim, dtype, mask, sinks=None):
     L, S, HKV = queries.shape[-2], q_keys[0].shape[-2], q_keys[0].shape[-3]
     gqa = queries.shape[-3] // HKV
     if L > S:
         return False
-    if L * gqa > 32:
+    split = L * gqa > 32
+    if not split and head_dim == value_dim == 192 and _mlx_version(mx.__version__) >= (0, 34):
+        split = (L * gqa > 8 and (nax._gpu_generation() or 15) < 15
+                 or L > 1 and L * gqa >= 16 and S >= _early_split_keys(queries.shape[0], HKV))
+    if split:
         return (sinks is None and L * gqa <= 128 and head_dim == value_dim and head_dim in _SPLIT_VECTOR_HEAD_DIMS
                 and S >= 128 and not isinstance(mask, mx.array)
                 and (HKV > 1 or _stock_runs_nax() and (_tf32_enabled() or dtype != mx.float32)))
     if head_dim == value_dim == 512:
-        # 0 also lifts the other defaults.
-        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", 1024)
-        return S >= min_keys and (min_keys == 0
-                                  or (L == 1 and gqa == 8 and not isinstance(mask, mx.array)))
+        modern = _mlx_version(mx.__version__) >= (0, 34)
+        min_keys = mlx_setting("MLX_SDPA_D512_MIN_KL", -1 if modern else 1024)
+        if min_keys == 0:
+            return True
+        half = dtype in (mx.bfloat16, mx.float16)
+        if modern and min_keys < 0:
+            min_keys = 512 if half else 1024
+        if L != 1 or S < min_keys:
+            return False
+        masked = isinstance(mask, mx.array)
+        if not modern or not half:
+            return gqa == 8 and not masked
+        return 4 <= gqa <= 8 or 9 <= gqa <= 20 and (queries.shape[0] * HKV > 1 or masked and S < 1536)
     return ((head_dim == value_dim and head_dim in _FUSED_VECTOR_HEAD_DIMS)
             or (head_dim, value_dim) in ((192, 128), (96, 64)))
 
@@ -676,6 +699,11 @@ def _divisor(head_dim):
     return mx.array([math.sqrt(head_dim)], dtype = mx.float32)
 
 
+@functools.lru_cache(maxsize = 128)
+def _select_dims(nb, length, extra):
+    return mx.array([nb, length, extra], dtype = mx.int32)
+
+
 _SELECT_MAX_HEADS = 31  # MLX col_reduce_small uses 8 partial accumulators for H < 32; H >= 32 switches to col_reduce_looped
 
 
@@ -692,7 +720,7 @@ def select_blocks(scores, complete, topk, head_dim, own = None):
     threads = _select_threads()
     out, _ = (_select_kernel() if own is None else _select_kernel(True))(
         inputs = [scores, mx.contiguous(complete.astype(mx.int32)), _divisor(head_dim),
-                  mx.array([nb, L, extra], dtype = mx.int32), *([] if own is None else [own])],
+                  _select_dims(nb, L, extra), *([] if own is None else [own])],
         template = [("H", H), ("TOPK", topk), ("TG", threads)],
         grid = (threads, B * L, 1), threadgroup = (threads, 1, 1),
         output_shapes = [(B, L, topk), (B * L, max(nb + extra, 1))], output_dtypes = [mx.int32, mx.uint32],
@@ -3779,7 +3807,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
   using namespace mpp::tensor_ops;
   constexpr int BK = 32, BQ = 16;
   constexpr float NONE = -metal::numeric_limits<float>::max();
-  const int H = q_shape[1], qL = q_shape[2], kL = k_shape[2], gqa = H / k_shape[1];
+  const int H = q_shape[1], qL = FULL_ROWS ? BQ : q_shape[2], kL = k_shape[2], gqa = H / k_shape[1];
   const int n_rows = gqa * qL, row_blocks = (n_rows + BQ - 1) / BQ;
   const int index = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
   const int split = index / row_blocks, row0 = BQ * (index % row_blocks);
@@ -3803,10 +3831,20 @@ _SPLIT_TREE_NAX_SOURCE = r"""
 
   const device T* q_head = q + batch * q_strides[0] + kv_head * gqa * q_strides[1];
   STEEL_PRAGMA_UNROLL
-  for (ushort e = 0; e < Q.get_capacity(); e++) {
+  for (ushort e = 0; e < Q.get_capacity(); e += 4) {
     const auto at = Q.get_multidimensional_index(e);
     const int row = row0 + at[1];
-    Q[e] = row < n_rows ? q_head[(row / qL) * q_strides[1] + (row % qL) * q_strides[2] + at[0] * q_strides[3]] : T(0);
+    vec<T, 4> x(0);
+    if (FULL_ROWS || row < n_rows) {
+      const device T* loc = q_head + (row / qL) * q_strides[1] + (row % qL) * q_strides[2] + at[0] * q_strides[3];
+      if (q_strides[3] == 1) x = *(const device packed_vec<T, 4>*)loc;
+      else {
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 4; j++) x[j] = loc[j * q_strides[3]];
+      }
+    }
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 4; j++) Q[e + j] = x[j];
   }
   STEEL_PRAGMA_UNROLL
   for (ushort e = 0; e < O.get_capacity(); e++) O[e] = 0;
@@ -3820,6 +3858,18 @@ _SPLIT_TREE_NAX_SOURCE = r"""
     // The last block starts early and masks the columns the one before it took.
     const int at = min(from, kL - BK);
     auto ks = rows_of(K, k_strides[2], at);
+    auto read_mask = [&](short t, short r) {
+      const int column = at + 16 * t + coord.x;
+      return uchar4(*(const device packed_uchar4*)(tree_mask + (int64_t(batch) * qL + rows[r] % qL) * kL + column));
+    };
+    uchar4 visible[BK / 16][2];
+    if constexpr (FULL_ROWS) {
+      STEEL_PRAGMA_UNROLL
+      for (short t = 0; t < BK / 16; t++) {
+        STEEL_PRAGMA_UNROLL
+        for (short r = 0; r < 2; r++) visible[t][r] = read_mask(t, r);
+      }
+    }
     score_op.run(Q, ks, S);
     NAXTile<float, 1, BK / 16> s;
     STEEL_PRAGMA_UNROLL
@@ -3827,8 +3877,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
       STEEL_PRAGMA_UNROLL
       for (short r = 0; r < 2; r++) {
         const int column = at + 16 * t + coord.x;
-        const bool4 seen = rows[r] < n_rows
-            ? bool4(*(const device packed_uchar4*)(tree_mask + (int64_t(batch) * qL + rows[r] % qL) * kL + column)) : bool4(false);
+        const bool4 seen = FULL_ROWS ? bool4(visible[t][r]) : rows[r] < n_rows ? bool4(read_mask(t, r)) : bool4(false);
         STEEL_PRAGMA_UNROLL
         for (short j = 0; j < 4; j++)
           s.frag_at(0, t)[4 * r + j] = seen[j] && column + j >= from ? S[8 * t + 4 * r + j] * scale2 : NONE;
@@ -3841,7 +3890,7 @@ _SPLIT_TREE_NAX_SOURCE = r"""
     const float2 factor = fast::exp2(max_score - new_max);
     sum_score = sum_score * factor + part;
     max_score = new_max;
-    if (simd_any(any(factor != 1.0f))) {
+    if ((!FULL_ROWS || from > split * split_blocks * BK) && simd_any(any(factor != 1.0f))) {
       STEEL_PRAGMA_UNROLL
       for (ushort e = 0; e < O.get_capacity(); e++) O[e] *= factor[int(O.get_multidimensional_index(e)[1]) != coord.y];
     }
@@ -3862,10 +3911,14 @@ _SPLIT_TREE_NAX_SOURCE = r"""
     }
   }
   STEEL_PRAGMA_UNROLL
-  for (ushort e = 0; e < O.get_capacity(); e++) {
+  for (ushort e = 0; e < O.get_capacity(); e += 4) {
     const auto at = O.get_multidimensional_index(e);
-    if (row0 + int(at[1]) < n_rows)
-      partials[((first + row0 + at[1]) * blocks + split) * D + at[0]] = max_score[int(at[1]) != coord.y] == NONE ? 0 : O[e];
+    if (!FULL_ROWS && row0 + int(at[1]) >= n_rows) continue;
+    float4 out;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < 4; j++) out[j] = O[e + j];
+    const int64_t offset = ((first + row0 + at[1]) * blocks + split) * D + at[0];
+    *(device float4*)(partials + offset) = max_score[int(at[1]) != coord.y] == NONE ? float4(0) : out;
   }
 """
 
@@ -4111,7 +4164,7 @@ def _split_tree_nax(queries, keys, values, scale, mask):
     threads, cells = 32 * _SPLIT_TREE_NAX_SIMDGROUPS, B * H * qL * blocks
     outputs = _split_tree_nax_kernel()(
         inputs = [queries, keys, values, float(scale), split_blocks, blocks, _split_mask(mask, B, qL, kL)],
-        template = [("T", queries.dtype), ("D", D)],
+        template = [("T", queries.dtype), ("D", D), ("FULL_ROWS", qL == 16)],
         grid = (-(-row_blocks * blocks // _SPLIT_TREE_NAX_SIMDGROUPS) * threads, HKV, B), threadgroup = (threads, 1, 1),
         output_shapes = [(cells * D,), (cells,), (cells,)], output_dtypes = [mx.float32] * 3,
     )

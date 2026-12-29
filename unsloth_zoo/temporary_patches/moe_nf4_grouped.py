@@ -823,7 +823,7 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, kee
         from .moe_grouped_sm75 import NF4_ROWS_PER_EXPERT
         K, N, E = spec["K"], spec["N"], spec["num_experts"]
         if (
-            addend is not None or inputs.dtype != torch.float16 or offsets.ndim != 1
+            inputs.dtype != torch.float16 or offsets.ndim != 1
             or not 64 <= E <= 1024 or not E < inputs.shape[0] <= NF4_ROWS_PER_EXPERT * E
             or K % 64 or N % 64 or min(K, N) < 64 or max(K, N) > 8192
             or not spec["nested"] or spec["blocksize"] != 64 or spec["blocksize2"] != 256
@@ -844,6 +844,8 @@ def maybe_nf4_grouped_mm(inputs, offsets, source, preprocess, addend = None, kee
         )
         if addend is not None:
             out = out + addend
+    elif mode == "sm75" and addend is not None:
+        out = nf4_grouped_mm(inputs, offsets, spec, None, keep_slot, proj) + addend  # this kernel takes no addend
     else:
         out = nf4_grouped_mm(inputs, offsets, spec, addend, keep_slot, proj)
     if not torch.compiler.is_compiling():

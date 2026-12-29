@@ -217,3 +217,23 @@ def test_network_bound_installs_are_retried() -> None:
                     f"{workflow}: job '{job}' step '{name}': network-bound install is not "
                     f"wrapped in retry():\n    {stmt}"
                 )
+
+
+def test_a_stalled_git_download_gives_up() -> None:
+    """git waits forever on a stalled download, so the retry around it never runs."""
+    checked = 0
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        doc = yaml.safe_load(path.read_text(encoding = "utf-8"))
+        for job_id, job in (doc.get("jobs") or {}).items():
+            for step in job.get("steps") or []:
+                if not re.search(r"git\+https://|\bgit clone\b", str(step.get("run") or "")):
+                    continue
+                checked += 1
+                env = {**(doc.get("env") or {}), **(job.get("env") or {}), **(step.get("env") or {})}
+                limit = int(env.get("GIT_HTTP_LOW_SPEED_LIMIT", 0))
+                seconds = int(env.get("GIT_HTTP_LOW_SPEED_TIME", 0))
+                assert limit > 0 and 0 < seconds <= 120, (
+                    f"{path.name}: job '{job_id}' step '{step.get('name', '<unnamed>')}' downloads "
+                    f"with git: set GIT_HTTP_LOW_SPEED_LIMIT and GIT_HTTP_LOW_SPEED_TIME"
+                )
+    assert checked >= 3, f"only {checked} git download steps found; the detector looks broken"

@@ -686,6 +686,45 @@ def _vlm_text_decoder_prefix(model_type):
     return _VLM_TEXT_DECODER_PEFT_PREFIX.get(str(model_type or "").lower())
 
 
+# Order matters: the first pair whose renamed name exists in the model wins.
+_PEFT_TO_MLX_VLM_PREFIXES = (
+    ("model.language_model.", _MLX_VLM_TEXT_PREFIX),
+    ("model.", _MLX_VLM_TEXT_PREFIX),
+    ("model.", ""),
+    ("model.visual.", "vision_tower."),
+    ("visual.", "vision_tower."),
+    ("model.vision_tower.", "vision_tower.vision_model."),
+    ("lm_head", "language_model.lm_head"),
+)
+
+
+def peft_spellings(path):
+    # The trailing dot also matches a prefix's own module, such as vision_tower.
+    dotted = path + "."
+    return [path] + [
+        (peft + dotted[len(mlx):])[:-1] for peft, mlx in _PEFT_TO_MLX_VLM_PREFIXES if dotted.startswith(mlx)
+    ]
+
+
+def rename_to_mlx_tree(entries, module_names):
+    renamed, origins = {}, {}
+    for path, value in entries.items():
+        target = path
+        if path not in module_names:
+            for peft_prefix, mlx_prefix in _PEFT_TO_MLX_VLM_PREFIXES:
+                candidate = mlx_prefix + path[len(peft_prefix):]
+                if path.startswith(peft_prefix) and candidate in module_names:
+                    target = candidate
+                    break
+        if target in renamed or (target != path and target in entries):
+            raise ValueError(
+                f"Unsloth MLX: the adapter names {target!r} twice, as {path!r} "
+                f"and {origins.get(target, target)!r}; the file is inconsistent."
+            )
+        renamed[target], origins[target] = value, path
+    return renamed, origins
+
+
 def _peft_module_path(path, module_types=None, model_type=None):
     """Map an MLX adapter module path to its transformers path; returns (peft_path, None) or (None, reason)."""
     if _MLX_VLM_TEXT_STACK.match(path):

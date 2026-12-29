@@ -247,10 +247,10 @@ def test_head_dim_256_prefill_on_nax_is_the_dequantized_kernel(monkeypatch):
     (512, 512, 64, 1000, 1024, "causal", None, False),
     (512, 512, 30, 1089, 1089, "causal", None, True),   # query blocks round up
     (512, 512, 16, 1, 1024, None, None, True),
-    (512, 512, 16, 1, 1023, None, None, False),
-    (512, 512, 8, 1, 1024, None, None, False),
+    (512, 512, 16, 1, 1023, None, None, "modern"),
+    (512, 512, 8, 1, 1024, None, None, "modern"),
     (512, 512, 16, 2, 1024, None, None, False),
-    (512, 512, 16, 1, 1024, "bool", None, False),
+    (512, 512, 16, 1, 1024, "bool", None, "modern"),
     (512, 512, 16, 1, 512, None, 512, True),
     (512, 512, 8, 2, 16, "bool", 0, True),
     (96, 64, 8, 16, 512, None, None, True),
@@ -265,8 +265,45 @@ def test_head_dim_512_and_96_64_are_fused_where_mlx_has_a_kernel(monkeypatch, D,
     monkeypatch.setattr(nax, "nax_available", lambda: True)
     mask = mx.ones((L, S), mx.bool_) if mask == "bool" else mask
     cache = _cache(1, 2, S, D, 8, group_size=32, Dv=Dv)
+    if expected == "modern":
+        expected = tuple(map(int, mx.__version__.split(".")[:2])) >= (0, 34)
     with mx.config.scoped_update(**({} if min_keys is None else {"MLX_SDPA_D512_MIN_KL": min_keys})):
         assert fused_kernel_exists(_queries(1, HQ, L, D), *cache, 32, mask) is expected
+
+
+def test_main_vector_dispatch(monkeypatch):
+    monkeypatch.setattr(mx, "__version__", "0.34.0.dev")
+    monkeypatch.setattr(nax, "_gpu_generation", lambda: 15)
+    monkeypatch.setattr(attention, "_stock_runs_nax", lambda: False)
+    defaults = []
+    monkeypatch.setattr(attention, "mlx_setting", lambda name, value: defaults.append(value) or value)
+
+    def fused(gqa, keys, masked = False, dtype = mx.float16, batch = 1, heads = 1, length = 1, dim = 512):
+        return attention._vector_kernel_exists(mx.zeros((batch, heads * gqa, length, dim), dtype),
+            (mx.zeros((batch, heads, keys, dim), dtype),), dim, dim, dtype, mx.array(True) if masked else None)
+
+    assert not fused(4, 511) and fused(4, 512, True) and defaults == [-1, -1]
+    assert not fused(3, 512) and fused(8, 512, True) and not fused(9, 512)
+    assert fused(9, 1535, True) and not fused(9, 1536, True)
+    assert fused(20, 1536, batch = 2) and not fused(21, 1536, batch = 2)
+    assert not fused(8, 1023, dtype = mx.float32) and fused(8, 1024, dtype = mx.float32)
+    assert not fused(8, 1024, True, mx.float32) and not fused(4, 1024, dtype = mx.float32)
+    assert not fused(8, 511, heads = 2, length = 2, dim = 192)
+    assert not fused(8, 127, heads = 8, length = 2, dim = 192)
+    assert not fused(7, 512, heads = 2, length = 2, dim = 192)
+    assert not fused(16, 512, heads = 2, dim = 192)
+    assert not fused(8, 1024, length = 2, dim = 192)
+    assert fused(8, 128, heads = 8, length = 2, dim = 192)
+    assert fused(8, 128, True, heads = 2, length = 4, dim = 128)
+    assert fused(8, 512, heads = 2, length = 2, dim = 192)
+    assert not fused(8, 512, True, heads = 2, length = 2, dim = 192)
+    monkeypatch.setattr(nax, "_gpu_generation", lambda: 14)
+    assert fused(9, 128, heads = 2, dim = 192) and not fused(8, 128, heads = 2, dim = 192)
+    monkeypatch.setattr(attention, "mlx_setting", lambda *args: 513)
+    assert not fused(8, 512) and fused(8, 513)
+    monkeypatch.setattr(attention, "mlx_setting", lambda name, value: defaults.append(value) or value)
+    monkeypatch.setattr(mx, "__version__", "0.33.0")
+    assert not fused(9, 128, heads = 2, dim = 192) and not fused(4, 1024) and defaults[-1] == 1024
 
 
 @pytest.mark.parametrize("D,Dv,HQ,HKV,L,S,mask", [
@@ -1272,6 +1309,23 @@ def test_qsa_block_selection_of_a_trees_rows_reads_their_own_path_blocks(kind):
         select_blocks(scores, complete, 512, 128, own[:-1])
 
 
+def test_qsa_block_selection_reuses_dimensions_across_layers(monkeypatch):
+    dims = []
+    kernel = attention._select_kernel
+
+    def launch(own = False):
+        def capture(**kw):
+            dims.append(kw["inputs"][3])
+            return kernel(own)(**kw)
+        return capture
+
+    monkeypatch.setattr(attention, "_select_kernel", launch)
+    scores, complete = mx.zeros((1, 4, 2, 64)), mx.full((1, 2), 64, mx.int32)
+    for own in (None, mx.zeros((2, 4, 1, 3)), None):
+        mx.eval(select_blocks(scores, complete, 4, 128, own))
+    assert dims[0] is dims[2] and dims[0].tolist() == [64, 2, 0] and dims[1].tolist() == [64, 2, 3]
+
+
 def test_qsa_block_selection_refuses_a_zero_budget():
     scores, complete = mx.random.normal((1, 4, 2, 64)), mx.full((1, 2), 64, dtype = mx.int32)
     with pytest.raises(ValueError, match = "topk >= 1"):
@@ -2134,6 +2188,25 @@ def test_banded_inference_refuses_replaced_code(banded_case, monkeypatch, bindin
             assert (actual == 0).all().item()
 
 
+def test_known_attention_struct_exports(banded_case, monkeypatch):
+    kernels = pytest.importorskip("mlx_vlm.models.inkling2.kernels")
+    inference = banded_case.inference
+    export = mx.export_function
+
+    def changed_export(callback, *args):
+        def inspect(node):
+            if node.get("name") == "CustomKernel":
+                args = node["arguments"]
+                node["arguments"] = [*(args[:-1] if args[-1] == [] else args), *suffix]
+            callback(node)
+        export(inspect, *args)
+
+    monkeypatch.setattr(mx, "export_function", changed_export)
+    for suffix, expected in (([], True), ([[]], True), ([["payload"]], False), ([[], []], False)):
+        assert inference._known_banded_kernel.__wrapped__(banded_case.producer._mask_v2_kernel) is expected
+        assert inference._known_head_kernel_export.__wrapped__(kernels._attention_head_kernel()) is expected
+
+
 @pytest.mark.parametrize("change", ["missing-field", "abi", "source"])
 def test_banded_inference_refuses_an_unknown_kernel_export(banded_case, monkeypatch, change):
     case = banded_case
@@ -2985,17 +3058,26 @@ def test_split_verify_attention_matches_fp32_and_per_row_window(split_verify_ker
 
 
 @pytest.mark.skipif(not nax.nax_available(), reason="needs NAX")
-@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (1, 8, 13, 2077), (2, 4, 9, 2049)])
+@pytest.mark.parametrize("B,HKV,T,S", [(1, 2, 16, 2063), (2, 2, 16, 4301), (1, 8, 13, 2077), (2, 4, 9, 2049)])
 def test_split_tree_nax_reads_every_masked_key(monkeypatch, B, HKV, T, S):
+    from unittest.mock import Mock
+
     from unsloth_zoo.mlx import attention
 
+    kernel = Mock(wraps=attention._split_tree_nax_kernel())
+    monkeypatch.setattr(attention, "_split_tree_nax_kernel", lambda: kernel)
     monkeypatch.setitem(attention._SPLIT_TREE_PROBES, ":nax", True)
     monkeypatch.setattr(attention, "split_verify_attention", lambda *a, **k: pytest.fail("left the NAX kernel"))
     q, k, v = (_split_rn(shape, S + i, mx.bfloat16) for i, shape in enumerate(((B, 32, T, 128), (B, HKV, S + 40, 128), (B, HKV, S + 40, 128))))
+    if B == 2:
+        q = mx.stack([mx.zeros_like(q), q], axis=-1)[..., 1]
+    else:
+        q = mx.pad(q, [(0, 0)] * 3 + [(1, 0)])[..., 1:]
     k, v = k[:, :, :S], v[:, :, :S]
     mask = mx.random.uniform(shape=(B, T, S), key=mx.random.key(T)) < 0.5
     mask[:, 3], mask[:, 5] = False, mx.arange(S) >= S - 5
     got = attention.split_tree_attention(q, k, v, 128 ** -0.5, mask).astype(mx.float32)
+    assert dict(kernel.call_args.kwargs["template"])["FULL_ROWS"] == (T == 16)
     with mx.stream(mx.cpu):
         want = attention._NATIVE_SDPA(*(x.astype(mx.float32) for x in (q, k, v)), scale=128 ** -0.5, mask=mask[:, None])
     kept = mx.array([i for i in range(T) if i != 3])

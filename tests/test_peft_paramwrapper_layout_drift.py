@@ -100,3 +100,28 @@ def test_zoo_detector_classifies_both_known_layouts():
     assert _detect_moe_lora_layout(A, B, NUM_EXPERTS, TWO_INTER, HIDDEN) == ("swapped", PER_EXPERT_R)
     A = torch.empty(TOTAL_RANK, HIDDEN);    B = torch.empty(TWO_INTER, TOTAL_RANK)
     assert _detect_moe_lora_layout(A, B, NUM_EXPERTS, TWO_INTER, HIDDEN) == ("standard", PER_EXPERT_R)
+
+
+@pytest.mark.skipif(not _peft_supports_target_parameters(),
+                    reason="PEFT < 0.18 lacks target_parameters")
+def test_square_stack_merges_as_the_installed_peft_trains_it():
+    """2 * intermediate == hidden (OLMoE): the shapes fit both layouts."""
+    from unsloth_zoo.saving_utils import LoraStats, _merge_moe_gate_or_up_expert
+    torch.manual_seed(0)
+    base = _ToyMoE()
+    base.experts.gate_up_proj = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN, HIDDEN))
+    model = get_peft_model(base, LoraConfig(r = PER_EXPERT_R, target_parameters = ["experts.gate_up_proj"]))
+    wrapper = model.base_model.model.experts
+    nn.init.normal_(wrapper.lora_B["default"].weight)
+    wanted = wrapper.get_param() + wrapper.get_delta_weight("default")
+    stats = LoraStats(
+        nn.Identity(), wrapper.lora_A["default"].weight, wrapper.lora_B["default"].weight, wrapper.scaling["default"],
+    )
+    half = HIDDEN // 2
+    for e in range(NUM_EXPERTS):
+        W = wrapper.get_param()[e].detach()
+        merged = [
+            _merge_moe_gate_or_up_expert(w, stats, e, NUM_EXPERTS, torch.float32, role = role).cpu()
+            for role, w in (("gate", W[:half]), ("up", W[half:]))
+        ]
+        torch.testing.assert_close(torch.cat(merged), wanted[e].detach())
