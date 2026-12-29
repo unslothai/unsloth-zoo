@@ -11144,6 +11144,51 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
 pass
 
 
+def _check_lora_pattern_scaling(keys, config):
+    """Older vLLM applies one scale to every module, even for patterned adapters."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not config: return
+    ranks = config.get("rank_pattern") or {}
+    alphas = config.get("alpha_pattern") or {}
+    if not ranks and not alphas: return
+
+    from vllm.lora.peft_helper import PEFTHelper
+    if hasattr(PEFTHelper, "get_rank_and_scaling"): return
+
+    from peft.utils.other import get_pattern_key
+    def scale(alpha, rank):
+        return alpha / (math.sqrt(rank) if config.get("use_rslora") else rank)
+
+    default = scale(config["lora_alpha"], config["r"])
+    targets = tuple("." + name for name in config.get("target_parameters") or ())
+    seen = set()
+    for key in keys:
+        match = _LORA_KEY_RE.search(key)
+        if match is None: continue
+        module = key[:match.start()].removeprefix("base_model.model.")
+        if module in seen: continue
+        seen.add(module)
+        # With both fused expert projections, gate_up is the inner wrapper.
+        # A single projection always lives on the outer wrapper, even gate_up.
+        if module.endswith(".experts.base_layer"):
+            module = module.removesuffix(".base_layer") + ".gate_up_proj"
+        elif module.endswith(".experts"):
+            for suffix in (".down_proj", ".gate_up_proj"):
+                if ("." + module + suffix).endswith(targets):
+                    module += suffix
+                    break
+        rank = ranks.get(get_pattern_key(ranks.keys(), module), config["r"])
+        alpha = alphas.get(get_pattern_key(alphas.keys(), module), config["lora_alpha"])
+        expected = scale(alpha, rank)
+        if not math.isclose(expected, default):
+            raise ValueError(
+                f"Unsloth: {module} needs LoRA scaling {expected}, but vLLM before 0.32 "
+                f"applies {default} to every module and ignores rank_pattern and alpha_pattern. "
+                "Upgrade vLLM to 0.32 or newer or use fast_inference=False."
+            )
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11161,6 +11206,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)
 
+        _check_lora_pattern_scaling(state_dict, peft_config)
         state_dict = _remap_moe_expert_lora_keys(model, state_dict)
         _check_lora_is_servable(model, list(state_dict), "the training model", peft_config)
         state_dict = _pad_lone_moe_expert_lora(model, state_dict)
@@ -11175,6 +11221,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
+        _check_lora_pattern_scaling(_saved_keys, _saved_peft_config)
         # Path loading skips the expert rename and lone-pair padding: pass tensors when either applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0

@@ -40,7 +40,6 @@ def load_lora(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.lora.request", request_mod)
     monkeypatch.setattr(vu, "_remap_moe_expert_lora_keys", lambda model, sd: sd)
     monkeypatch.setattr(vu, "_check_lora_is_servable", lambda *a, **k: None)
-    monkeypatch.setattr(vu, "_saved_adapter_lora_keys", lambda d: [])
     monkeypatch.setattr(vu, "_LIVE_LORA_CONFIGS", {}, raising = False)
     # Not the first request of the process: an earlier generate already loaded a LoRA.
     monkeypatch.setattr(vu, "LORA_REQUEST_ID", 5, raising = False)
@@ -123,3 +122,48 @@ def test_rank_check_fails_open_when_the_engine_is_unreachable(tmp_path, load_lor
     model = _Model()
     model.vllm_engine = object()
     assert load_lora(model, str(directory)).lora_path == str(directory)
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("settings, supported, refuse", [
+    ({"alpha_pattern": {"q_proj": 16}}, False, True),
+    ({"rank_pattern": {r"^layers\.0\.q_proj": 8}}, False, True),
+    ({"rank_pattern": {"q_proj": 8}, "alpha_pattern": {"q_proj": 16}}, False, False),
+    ({"alpha_pattern": {"removed_module": 16}}, False, False),
+    ({"use_rslora": True, "rank_pattern": {"q_proj": 4}, "alpha_pattern": {"q_proj": 16}}, False, False),
+    ({"alpha_pattern": {"q_proj": 16}}, True, False),
+    ({"target_parameters": ["mlp.experts.gate_up_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False, True),
+    ({"target_parameters": ["mlp.experts.down_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False, False),
+    ({"target_parameters": ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+      "alpha_pattern": {"gate_up_proj": 16}}, False, True),
+])
+def test_load_lora_checks_per_module_scaling(tmp_path, load_lora, monkeypatch, live, settings, supported, refuse):
+    import torch
+    from peft import get_peft_model
+
+    helper = types.ModuleType("vllm.lora.peft_helper")
+    helper.PEFTHelper = type("PEFTHelper", (), {})
+    if supported:
+        helper.PEFTHelper.get_rank_and_scaling = lambda self, name: (16, 1.0)
+    monkeypatch.setitem(sys.modules, "vllm.lora.peft_helper", helper)
+
+    nn = torch.nn
+    base = nn.Module()
+    base.layers = nn.ModuleList([nn.Module()])
+    base.layers[0].q_proj = nn.Linear(32, 32)
+    if "target_parameters" in settings:
+        base.mlp = nn.Module()
+        base.mlp.experts = nn.Module()
+        base.mlp.experts.gate_up_proj = nn.Parameter(torch.ones(2, 64, 32))
+        base.mlp.experts.down_proj = nn.Parameter(torch.ones(2, 32, 32))
+    config = LoraConfig(r = 16, lora_alpha = 32, target_modules = ["q_proj"], **settings)
+    model = get_peft_model(base, config)
+    directory = str(tmp_path / "adapter")
+    if not live:
+        model.save_pretrained(directory)
+    if refuse:
+        with pytest.raises(ValueError, match = r"proj.*0\.32"):
+            load_lora(model, directory, load_tensors = live)
+    else:
+        request = load_lora(model, directory, load_tensors = live)
+        assert request.lora_tensors or request.lora_path == directory
