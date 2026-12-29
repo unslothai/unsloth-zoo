@@ -3,9 +3,9 @@
 
 """Shared by CUDA and MLX: import neither torch nor mlx here."""
 
+import mmap
 import sys
 from collections.abc import Mapping
-from functools import lru_cache
 
 __all__ = [
     "IMAGE_TOKENS",
@@ -84,8 +84,13 @@ def text_turns_as_parts(messages, keep = ()):
     ]
 
 
-@lru_cache(maxsize = None)
+# Shared memory: dataloader workers are forked again every epoch and would each tell it again.
+_images_placed_told = mmap.mmap(-1, 1)
+
+
 def tell_column_images_placed():
+    if _images_placed_told[0]: return
+    _images_placed_told[0] = 1
     print("Unsloth: Your rows have an `images` column and plain text turns, so the images go in front of the first "
           "user turn, as in TRL. To place them yourself, use {'type': 'image'} parts.")
 

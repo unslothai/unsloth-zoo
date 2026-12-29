@@ -715,6 +715,12 @@ def test_vlm_prompt_completion_with_an_empty_column(images):
     assert not _pictures_of(_COLUMN_PROMPTS["plain turns"], images)
 
 
+def test_vlm_prompt_completion_with_only_none_entries_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert not _pictures_of(_COLUMN_PROMPTS["plain turns"], [None])
+
+
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 

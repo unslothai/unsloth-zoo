@@ -5428,6 +5428,7 @@ def _read_vlm_prompt_completion_images(item, processor):
     """The row with its pictures read. One whose pictures cannot be used trains on its text, with a warning."""
     images = item.get("images") if isinstance(item, dict) else None
     if images is None or (isinstance(images, (str, bytes, list, tuple, dict)) and not images): return item
+    if isinstance(images, (list, tuple)) and all(image is None for image in images): return item
     prompt, completion = item.get("prompt", ""), item.get("completion", "")
     turns = prompt if isinstance(prompt, list) else [{"content": str(prompt)}]
     if isinstance(prompt, list) and isinstance(completion, list): turns = turns + completion

@@ -8,6 +8,7 @@ from __future__ import annotations
 import copy
 import inspect
 import io
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -234,15 +235,18 @@ def test_a_marker_the_template_would_drop_still_stops():
         _collator(SKIPS_SYSTEM)([row])
 
 
-def test_told_once(capsys):
-    from unsloth_zoo.vlm_tokens import tell_column_images_placed
+@pytest.mark.parametrize("workers", [0, pytest.param(2, marks = pytest.mark.skipif(sys.platform != "linux", reason = "forks"))])
+def test_told_once(capfd, workers):
+    from unsloth_zoo import vlm_tokens
 
-    tell_column_images_placed.cache_clear()
-    collator = _collator()
-    capsys.readouterr()
+    vlm_tokens._images_placed_told[0] = 0
+    collator, rows = _collator(), [_row([RED], False)] * 4
+    context = "fork" if workers else None
+    capfd.readouterr()
     for _ in range(2):
-        collator([{"images": [RED], "messages": [_user(Q), _answer(A)]}])
-    assert capsys.readouterr().out.count("in front of the first user turn") == 1
+        loader = torch.utils.data.DataLoader(rows, 1, collate_fn = collator, num_workers = workers, multiprocessing_context = context)
+        assert [_images_in(batch) for batch in loader] == [[4]] * 4
+    assert capfd.readouterr().out.count("in front of the first user turn") == 1
 
 
 def test_tool_calls_without_content_do_not_get_in_the_way():
