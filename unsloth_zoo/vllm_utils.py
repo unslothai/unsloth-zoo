@@ -97,7 +97,6 @@ from unsloth_zoo_downloads import vllm_lora_add
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 from unsloth_zoo.out_of_memory import out_of_memory_errors
-global LORA_REQUEST_ID
 
 # Must be absolute: FlashInfer symlinks trtllm-gen MoE headers here; a relative one breaks sm100 builds.
 def _maybe_set_flashinfer_workspace_base():
@@ -848,6 +847,7 @@ def _install_tp_group_generate(llm):
     # All Unsloth Zoo code licensed under LGPLv3
     group = _vllm_tp_group()
     if group is None or getattr(llm.generate, "_unsloth_tp_group", False): return
+    _align_lora_ids(group)
     original = llm.generate
 
     @functools.wraps(original)
@@ -3219,9 +3219,6 @@ def patch_vllm(debug = True):
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
-    global LORA_REQUEST_ID
-    LORA_REQUEST_ID = 1
-    _RESERVED_LORA_IDS.clear()
 pass
 
 
@@ -10682,7 +10679,9 @@ pass
 
 
 # vLLM caches LoRA by id: an automatic request reusing an explicit id would get that adapter's weights.
-_RESERVED_LORA_IDS = set()
+# Never restarted, also not by importlib.reload: an earlier engine still holds its adapters.
+LORA_REQUEST_ID = globals().get("LORA_REQUEST_ID", 1)
+_RESERVED_LORA_IDS = globals().get("_RESERVED_LORA_IDS", set())
 
 def _reserve_lora_id(lora_request_id):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -10698,6 +10697,18 @@ def _next_auto_lora_id():
         _RESERVED_LORA_IDS.discard(LORA_REQUEST_ID)
         LORA_REQUEST_ID += 1
     return LORA_REQUEST_ID
+pass
+
+def _align_lora_ids(group):
+    """tp ranks must name an adapter alike, but may have loaded different numbers of adapters before."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    global LORA_REQUEST_ID
+    import torch.distributed as dist
+    if not dist.is_initialized(): return
+    ranks = [None] * group.world_size
+    dist.all_gather_object(ranks, (LORA_REQUEST_ID or 1, _RESERVED_LORA_IDS), group = group.cpu_group)
+    LORA_REQUEST_ID = max(x[0] for x in ranks)
+    _RESERVED_LORA_IDS.update(*(x[1] for x in ranks))
 pass
 
 
