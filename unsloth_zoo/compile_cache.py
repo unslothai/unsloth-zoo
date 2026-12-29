@@ -30,9 +30,7 @@ _LOCK_NAME = ".lock"
 # Bounded so a wedged writer cannot hang interpreter exit; on timeout the save is skipped.
 _LOCK_TIMEOUT = 60
 
-# Every upgrade or source edit starts a new key folder, so folders nobody loads any more would pile up.
-# Only age decides: other environments share this cache, and each of their load hits renews the folder.
-# The root may be any folder of the user, so a folder is ours only if every name in it matches.
+# Only age decides: other environments share this cache and renew their manifests on load hits.
 _KEY_FOLDER = re.compile(r"[0-9a-f]{32}")
 _OWN_FILE = re.compile(r"(manifest\.json|megacache(-[0-9a-f]{16})?\.bin)(\.tmp\.[0-9]+)?")
 _UNUSED_SECONDS = 30 * 24 * 60 * 60
@@ -578,7 +576,6 @@ def _key_lock(directory, timeout = None):
         if _prepare_lock_file(path):
             _probe_os_lock(path)
             lock = _platform_lock(path)
-            # The clean-up passes 0: it never waits for another process.
             lock.acquire() if timeout is None else lock.acquire(timeout = timeout)
         else:
             _log("lock file is not a private regular file; skipping")
@@ -708,13 +705,12 @@ pass
 
 
 def _last_use(info):
-    # A load hit moves mtime, or in an older unsloth_zoo only atime. A restored backup has an old mtime but a new ctime.
+    # Load hits move mtime (atime in older unsloth_zoo); a restored backup gets a new ctime.
     return max(info.st_mtime, info.st_atime, info.st_ctime)
 pass
 
 
 def _unused_files(folder, unused_since):
-    """The files in a key folder except its lock, or None if one is not ours or was used since."""
     names = [name for name in os.listdir(folder) if name != _LOCK_NAME]
     for name in names:
         if not _OWN_FILE.fullmatch(name):
@@ -727,15 +723,14 @@ pass
 
 
 def _remove_bundle(folder, unused_since):
-    """Leaves the folder and its lock file: with a new lock file, two savers could hold the lock at once."""
+    """Leaves the folder and its lock file: a new lock file would let two savers hold the lock at once."""
     names = _unused_files(folder, unused_since)
-    # Other programs write a manifest.json too, so only a bundle proves that the folder is ours.
+    # Other programs write manifest.json too; only a bundle proves the folder is ours.
     if not names or not any(name.startswith("megacache") for name in names):
         return False
     with _key_lock(folder, timeout = 0) as may_remove:
-        # Again under the lock: it may have been loaded or saved meanwhile.
         names = _unused_files(folder, unused_since) if may_remove else None
-        # The manifest first, and stop at the first error, so that none is left naming a removed bundle.
+        # Manifest first, and stop at the first error: no manifest may name a removed bundle.
         for name in sorted(names or (), key = lambda name: name != _MANIFEST_NAME):
             os.unlink(os.path.join(folder, name))
     return bool(names)
@@ -743,7 +738,6 @@ pass
 
 
 def _remove_unused_keys(current):
-    """Best-effort: a removed bundle only ever costs its next user one local compile."""
     try:
         directory, manifest_path = _bundle_paths(current)
         root = os.path.dirname(directory)

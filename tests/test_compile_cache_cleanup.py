@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""A save removes bundles nobody has used for a long time, and nothing else."""
-
 from __future__ import annotations
 
 import hashlib
@@ -41,7 +39,7 @@ def root(tmp_path):
 def cache(monkeypatch, tmp_path, root):
     module = _load_module()
     if os.name == "posix":
-        # A CI temp root may be group-writable, which would make every test path untrusted.
+        # A group-writable CI temp root would make every test path untrusted.
         ambient, real_lstat = {str(p) for p in tmp_path.parents}, os.lstat
 
         def lstat(path, *args, **kwargs):
@@ -88,7 +86,7 @@ def _seed(root, name, days, size = 10):
 
 
 def _emptied(folder):
-    # The folder and its lock file stay; some filelock versions remove the lock file on release.
+    # Some filelock versions delete .lock on release, so it may be missing.
     return folder.is_dir() and {p.name for p in folder.iterdir()} <= {".lock"}
 
 
@@ -134,15 +132,13 @@ def test_a_read_only_cache_still_loads(cache, root, monkeypatch):
 
 
 def test_many_large_recent_folders_all_stay(cache, root):
-    # No size limit: another environment sharing this cache may still use each of them.
     folders = [_seed(root, f"{index:032x}", 29, size = 1 << 20) for index in range(30)]
     assert cache.megacache_save() is True
     assert all((folder / _BUNDLE).exists() for folder in folders)
 
 
 def test_an_old_key_that_is_about_to_be_loaded_stays(cache, root, monkeypatch):
-    # A second model joins: the first key is saved, then the bundle of both models is looked up.
-    both = _seed(root, "a" * 32, 400)
+    both =_seed(root, "a" * 32, 400)
     cache._STATE.update(model_keys = [], loaded_model_keys = [])
     monkeypatch.setattr(cache, "_recorded_identities", lambda: {"graph"})
     monkeypatch.setattr(cache, "_bundle_key", lambda: "a" * 32)
@@ -165,7 +161,6 @@ def test_real_times_the_latest_of_the_three_counts(cache, newest):
 
 
 def test_real_times_a_restored_backup_stays_until_it_is_unused(cache, root, monkeypatch):
-    # Restoring keeps the old mtime and atime; the ctime (on Windows the creation time) is new.
     monkeypatch.setattr(cache, "_last_use", cache.real_last_use)
     restored = _seed(root, "a" * 32, 400)
     assert cache.megacache_save() is True
@@ -205,7 +200,6 @@ def test_a_key_folder_with_anything_else_in_it_stays_whole(cache, root, extra):
 
 @pytest.mark.parametrize("names", ((), (".lock",), ("manifest.json",), ("manifest.json", ".lock"), ("index",)))
 def test_a_folder_of_another_program_is_not_touched(cache, root, names):
-    # UNSLOTH_MEGA_CACHE_DIR may name a folder in which others also use MD5 names and a manifest.json.
     folder = root / hashlib.md5(b"theirs").hexdigest()
     folder.mkdir(mode = 0o700)
     for name in names:
@@ -254,7 +248,6 @@ def test_a_folder_with_a_linked_file_stays(cache, root, tmp_path):
 
 
 def test_a_file_that_cannot_be_removed_leaves_a_bundle_that_loads(cache, root, monkeypatch):
-    # Windows refuses to unlink a file that another process reads.
     folder, unlink = _seed(root, "a" * 32, 400), os.unlink
 
     def refuse(path, *args, **kwargs):
@@ -282,7 +275,6 @@ def test_a_folder_in_use_is_skipped_without_waiting(cache, root):
 
 
 def test_a_waiting_saver_keeps_the_only_lock(cache, root):
-    # A lock file made anew would let two savers in at once.
     folder = _seed(root, "a" * 32, 400)
     unlink, seen = os.unlink, []
 
@@ -354,8 +346,7 @@ def test_processes_saving_and_cleaning_at_once(root, tmp_path):
     for index in range(40):
         _seed(root, f"{index:032x}", 40 + index)
     go = tmp_path / "go"
-    # Two savers of a fresh key, and one that saves into a folder the others are removing.
-    keys = ("e" * 32, "f" * 32, f"{39:032x}")
+    keys =("e" * 32, "f" * 32, f"{39:032x}")
     writers = [
         subprocess.Popen([sys.executable, "-I", "-c", _WRITER, str(_COMPILE_CACHE_PATH), str(root), key, str(go)],
                          stdout = subprocess.PIPE, stderr = subprocess.PIPE, text = True)
