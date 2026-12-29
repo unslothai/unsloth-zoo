@@ -10,7 +10,6 @@ __all__ = ["patch_datasets_map_batched_tokenize"]
 from .common import TEMPORARY_PATCHES
 
 _ROW_FUNCTIONS = {"tokenize_fn", "tokenize_row", "dpo_trainer_vision_process_row"}
-_CHECKED_ROWS = 8
 
 
 class _Unsupported(Exception):
@@ -93,11 +92,11 @@ class _TokenizeBatch:
     """checked: False until the first rows equal the function's own, None once they differ (then always row by row)."""
 
     def __init__(self, function, tokenizer_key):
-        self.function, self.tokenizer_key, self.checked = function, tokenizer_key, False
+        self.function, self.tokenizer_key, self.checked, self.seen = function, tokenizer_key, False, set()
 
     def __getstate__(self):
-        # Hashed for the cache file name: only what decides the rows.
-        return {"function": self.function, "tokenizer_key": self.tokenizer_key, "checked": False}
+        # Hashed for the cache file name: only what decides the rows. Raise "version" when the rows of a batch change.
+        return {"function": self.function, "tokenizer_key": self.tokenizer_key, "checked": False, "seen": set(), "version": 2}
 
     def _one_by_one(self, rows, tokenizer, kwargs):
         if self.tokenizer_key is not None:
@@ -127,13 +126,15 @@ class _TokenizeBatch:
     def rows(self, rows, tokenizer, kwargs):
         if self.checked is None:
             return self._one_by_one(rows, tokenizer, kwargs)
-        untouched = rows if self.checked else copy.deepcopy(rows)
+        from unsloth_zoo.dataset_utils import _row_parts, _rows_to_check
+        untouched = rows
         try:
-            out = self._together(rows, tokenizer, kwargs)
-            if not self.checked:
-                if self._one_by_one(copy.deepcopy(untouched[:_CHECKED_ROWS]), tokenizer, kwargs) != out[:_CHECKED_ROWS]:
-                    raise _Unsupported
-                self.checked = True
+            at = _rows_to_check(rows, self.seen, not self.checked)
+            if at: untouched = copy.deepcopy(rows)
+            out = [row for part in _row_parts(rows) for row in self._together(part, tokenizer, kwargs)]
+            if self._one_by_one([copy.deepcopy(untouched[i]) for i in at], tokenizer, kwargs) != [out[i] for i in at]:
+                raise _Unsupported
+            self.checked = True
             return out
         except Exception:
             # An error of the function itself is raised again here, at its own row.

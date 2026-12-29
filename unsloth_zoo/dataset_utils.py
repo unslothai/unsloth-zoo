@@ -3686,6 +3686,7 @@ def _tokenize_chats(processing_class, chats, groups, shared_kwargs, assistant_ma
         at = [i for i in texts if (is_processor and not _starts_with_bos(texts[i], bos_token)) is bare]
         if at:
             special = {} if bare else {"add_special_tokens": False}
+            if is_processor: special["return_tensors"] = None
             keep(at, processing_class(text = [texts[i] for i in at], padding = False, **special))
     at = sorted(ids)
     return at, [ids[i] for i in at], [masks[i] for i in at]
@@ -3893,22 +3894,52 @@ pass
 _CHECKED_ROWS = 8
 
 
+def _rows_to_check(rows, seen, first):
+    """Rows of a batch to also build alone: some of the first batch, and each with settings or turns not in `seen` yet."""
+    def names(x): return frozenset(k for k, v in x.items() if v is not None)
+    at = set(range(0, len(rows), -(-len(rows) // _CHECKED_ROWS))) if first and rows else set()
+    for i, row in enumerate(rows):
+        if len(seen) >= 64: break
+        turns = [m for value in row.values() if isinstance(value, list) for m in value if isinstance(m, dict) and "role" in m]
+        kinds = {(m["role"], m is turns[0], names(m), bool(m.get("content")), _only_text([m])) for m in turns}
+        kinds.add((bool(row.get("tools")), names(row.get("chat_template_kwargs") or {})))
+        if not kinds <= seen:
+            seen |= kinds
+            at.add(i)
+    return sorted(at)
+pass
+
+
+def _row_parts(rows, most = 8_000_000):
+    """Rows in runs of at most `most` characters: the tokenizer's output takes about 100 bytes a token until it is read."""
+    def size(x):
+        if isinstance(x, str): return len(x)
+        return sum(map(size, x.values() if isinstance(x, dict) else x)) if isinstance(x, (dict, list)) else 0
+    parts, total = [[]], 0
+    for row in rows:
+        length = size(row)
+        if parts[-1] and total + length > most:
+            parts.append([])
+            total = 0
+        parts[-1].append(row)
+        total += length
+    return parts
+pass
+
+
 def _batched_rows(tokenize_row, tokenize_rows, check = False):
-    together = True
+    together, seen = True, set()
 
     def tokenize_batch(batch):
-        nonlocal together, check
+        nonlocal together
         columns = list(batch.keys())
         n = len(batch[columns[0]]) if columns else 0
         rows = [{column: batch[column][i] for column in columns} for i in range(n)]
         if together:
             try:
-                results = tokenize_rows(rows)
-                if check:
-                    for i in range(0, n, -(-n // _CHECKED_ROWS) or 1):
-                        if tokenize_row(rows[i]) != results[i]:
-                            raise ValueError("Unsloth: a batch gives other tokens than its rows")
-                    check = False
+                results = [result for part in _row_parts(rows) for result in tokenize_rows(part)]
+                if check and any(tokenize_row(rows[i]) != results[i] for i in _rows_to_check(rows, seen, not seen)):
+                    raise ValueError("Unsloth: a batch gives other tokens than its rows")
             except Exception:
                 together = False
         if not together:
@@ -4460,7 +4491,8 @@ def sft_prepare_dataset(
             _batch_map = _batched_columns(dataset)
             _batch_chat_template = _chat_template_batches_like_rows(processing_class, tokenizer)
             _check_rows = is_vlm or not column_names.isdisjoint(("tools", "chat_template_kwargs"))
-            _shared_template_kwargs = {}
+            # Pixtral's processor returns padded tensors by default.
+            _shared_template_kwargs = {"return_tensors": None} if is_vlm else {}
             if training_chat_template is not None:
                 _shared_template_kwargs["chat_template"] = training_chat_template
 
@@ -4535,9 +4567,7 @@ def sft_prepare_dataset(
             def _tokenize_pc(example):
                 pc_masks = None
                 if _is_conv:
-                    template_kwargs = dict(example.get("chat_template_kwargs") or {})
-                    if training_chat_template is not None:
-                        template_kwargs["chat_template"] = training_chat_template
+                    template_kwargs = {**(example.get("chat_template_kwargs") or {}), **_shared_template_kwargs}
                     # Llama renders tool instructions even for an empty list.
                     tools = _row_tools(example) or None
                     prompt = _clean_messages(example["prompt"])
@@ -4595,7 +4625,7 @@ def sft_prepare_dataset(
                         )
                         if stops.answer is not None:
                             pc_ids, pc_masks = zip(*(
-                                _end_answer(pcs[i], *answer, rows[i].get("chat_template_kwargs"))
+                                _end_answer(rows[i]["completion"], *answer, rows[i].get("chat_template_kwargs"))
                                 for i, *answer in zip(batch_rows, pc_ids, pc_masks)
                             ))
                     else:
@@ -4659,9 +4689,7 @@ def sft_prepare_dataset(
                 return result
 
             def _tokenize_messages(example):
-                template_kwargs = dict(example.get("chat_template_kwargs") or {})
-                if training_chat_template is not None:
-                    template_kwargs["chat_template"] = training_chat_template
+                template_kwargs = {**(example.get("chat_template_kwargs") or {}), **_shared_template_kwargs}
                 messages = _clean_messages(example["messages"])
                 # Keep this in both map functions so datasets invalidates old tokenized rows.
                 tools = _row_tools(example) or None

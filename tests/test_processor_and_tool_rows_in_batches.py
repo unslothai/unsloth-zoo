@@ -45,9 +45,10 @@ def _tokenizer():
 class ToyProcessor(ProcessorMixin):
     attributes = ["tokenizer"]
     tokenizer_class = "PreTrainedTokenizerFast"
-    ragged, changes, bare_calls, texts = True, None, 0, 0
+    ragged, changes, bare_calls, texts, tensors = True, None, 0, 0, None
 
     def __call__(self, images = None, text = None, videos = None, audio = None, padding = True, **kwargs):
+        kwargs.setdefault("return_tensors", self.tensors)
         texts = [text] if isinstance(text, str) else list(text)
         self.bare_calls += 1
         self.texts += len(texts)
@@ -87,7 +88,7 @@ def _rows(n = 60, tools = None, settings = False, pairs = False):
     return rows
 
 
-def _prepare(processing_class, rows, masks = None, one_by_one = False, **changes):
+def _prepare(processing_class, rows, masks = None, one_by_one = False, train_to_stop = "0", **changes):
     trainer = SimpleNamespace(
         chat_template = None, _unsloth_assistant_mask_fallback = False, data_collator = None, model = None,
         completion_only_loss = None,
@@ -97,7 +98,7 @@ def _prepare(processing_class, rows, masks = None, one_by_one = False, **changes
         dataset_num_proc = 1, packing_strategy = "bfd", truncation_mode = "keep_start"), **changes})
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(dataset_utils, "trl_collator_applies_masks", lambda: True)
-        patch.setenv("UNSLOTH_TRAIN_TO_STOP", "0")
+        patch.setenv("UNSLOTH_TRAIN_TO_STOP", train_to_stop)
         if one_by_one:
             patch.setattr(dataset_utils, "_batched_columns", lambda dataset: False)
         return dataset_utils.sft_prepare_dataset(
@@ -139,8 +140,8 @@ def test_cut_rows_are_equal(cut):
 def test_a_processor_is_called_once_for_a_batch(tools):
     processor = _processor()
     _prepare(processor, _rows(tools = tools, pairs = True))
-    # Prompts and whole chats, and both for each of the 8 compared rows (60 rows: every 8th).
-    assert processor.bare_calls == 2 + 2 * 8, processor.bare_calls
+    # Prompts and whole chats, and both for each compared row.
+    assert processor.bare_calls <= 2 + 2 * 20, processor.bare_calls
 
 
 def test_rows_with_their_own_tools_share_a_tokenizer_call(monkeypatch):
@@ -158,6 +159,70 @@ def test_a_processor_that_batches_differently_goes_row_by_row(fault):
     for name, value in fault.items():
         setattr(processor, name, value)
     _same(_prepare(processor, rows), _prepare(_processor(), rows, one_by_one = True))
+
+
+@pytest.mark.parametrize("pairs", [False, True])
+def test_a_processor_that_returns_tensors_by_default(pairs):
+    processor, rows = _processor(), _rows(pairs = pairs)
+    processor.tensors = "pt"
+    expected = _prepare(_processor(), rows, one_by_one = True)
+    _same(_prepare(processor, rows), expected)
+    _same(_prepare(processor, rows, one_by_one = True), expected)
+    assert len(set(map(len, expected["input_ids"]))) > 1
+
+
+def _late_kind(n = 1100, **kwargs):
+    rows = _rows(n, **kwargs)
+    for row in rows[:1000]:
+        chat = row["prompt" if "prompt" in row else "messages"]
+        if chat[0]["role"] == "system":
+            del chat[0]
+    return rows
+
+
+def _batches_system_turns_differently():
+    processor = _processor()
+    system = processor.tokenizer("<|im_start|>system", add_special_tokens = False)["input_ids"]
+    processor.changes = lambda ids: ids + [5] if ids[1:1 + len(system)] == system else ids
+    return processor
+
+
+def test_a_kind_of_row_that_first_comes_late_is_compared_too():
+    rows = _late_kind()
+    _same(_prepare(_batches_system_turns_differently(), rows), _prepare(_processor(), rows, one_by_one = True))
+
+
+def test_a_late_row_differs_after_a_batch_of_rows_that_stay_alone():
+    processor, rows = _processor(), _rows(1100)
+    for row in rows[:1000]:
+        row["chat_template_kwargs"] = {"padding": False}
+    processor.changes = lambda ids: ids + [5]
+    _same(_prepare(processor, rows), _prepare(_processor(), rows, one_by_one = True))
+
+
+def test_an_empty_completion_gets_no_end(monkeypatch):
+    rows = _rows(pairs = True)
+    rows[9] = {"prompt": rows[9]["prompt"] + rows[9]["completion"], "completion": []}
+    from unsloth_zoo.chat_stops import _ChatStops
+    monkeypatch.setattr(_ChatStops, "_find_ends", lambda self, *args: setattr(self, "answer", ("</s>", 2)))
+    got, expected = (_prepare(
+        _tokenizer(), rows, one_by_one = one, completion_only_loss = False, train_to_stop = "1") for one in (False, True))
+    assert expected["input_ids"][0][-1] == 2
+    _same(got, expected)
+
+
+def test_long_rows_are_split_into_parts(monkeypatch):
+    rows = _rows(tools = "own", settings = True)
+    inner, sizes = dataset_utils._row_parts, []
+
+    def small(rows):
+        parts = inner(rows, most = 9000)
+        sizes.extend(map(len, parts))
+        return parts
+
+    monkeypatch.setattr(dataset_utils, "_row_parts", small)
+    _same(_prepare(_processor(), rows, True), _prepare(_processor(), rows, True, one_by_one = True))
+    assert len(sizes) > 1 and sum(sizes) == 60 and 0 not in sizes
 
 
 def test_a_processor_that_cannot_batch_is_asked_once():
@@ -257,6 +322,18 @@ def test_dpo_rows_equal_one_call_per_row(make, chat, together, monkeypatch):
     _same(got, _dpo_one_by_one(make(), _preference_rows(chat), monkeypatch))
 
 
+def test_a_late_kind_of_dpo_row_is_compared_too(together, monkeypatch):
+    rows = _late_kind(pairs = True)
+    for row in rows:
+        row["chat_template_kwargs"] = {"thinking": False}
+        row["chosen"] = row.pop("completion")
+        row["rejected"] = [{"role": "assistant", "content": "no"}]
+    rows = datasets.Dataset.from_list(rows)
+    got = _prepare_dpo(_batches_system_turns_differently(), rows)
+    assert sum(together) > 1000
+    _same(got, _dpo_one_by_one(_processor(), rows, monkeypatch))
+
+
 @pytest.mark.parametrize("make", [_tokenizer, _processor])
 def test_control_tokens_in_a_later_row_are_sanitized(make, together, monkeypatch):
     processing_class = make()
@@ -288,6 +365,6 @@ def test_vision_dpo_rows_without_pictures_are_batched(together, monkeypatch):
     monkeypatch.setattr(dpo_trainer_vision_process_row, "__module__", "cache.UnslothDPOTrainer")
     rows, processor = _preference_rows(False), _processor()
     got = rows.map(dpo_trainer_vision_process_row, fn_kwargs = {"processing_class": processor}, remove_columns = ["chosen"])
-    assert together == [60] and processor.bare_calls == 1 + batched._CHECKED_ROWS
+    assert together == [60] and processor.bare_calls <= 1 + dataset_utils._CHECKED_ROWS + 2
     assert got.to_list() == [
         {**{k: v for k, v in row.items() if k != "chosen"}, **dpo_trainer_vision_process_row(row, processor)} for row in rows]
