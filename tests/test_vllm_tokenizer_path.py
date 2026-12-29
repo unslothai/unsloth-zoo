@@ -39,7 +39,6 @@ class EngineArgs:
 
 @pytest.fixture
 def engine_tokenizers(monkeypatch):
-    """The tokenizer argument of each engine that is built; "model" where vLLM falls back to the model's."""
     seen, failures = [], []
 
     def build(**given):
