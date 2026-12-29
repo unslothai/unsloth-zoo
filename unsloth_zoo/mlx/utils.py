@@ -18431,7 +18431,7 @@ _MODEL_WEIGHT_SUFFIXES = (
     ".pth",
 )
 _MODEL_SIDECAR_SUFFIXES = (".json", ".jinja", ".model", ".txt", ".py")
-# Merged saves emit MLX weights: a copied GPTQ/AWQ or ModelOpt descriptor would mis-detect the export as packed.
+# A copied GPTQ/AWQ or ModelOpt descriptor would make this MLX export look packed.
 _PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json", "hf_quant_config.json"})
 
 
@@ -19110,7 +19110,7 @@ def _save_model_files(path, model, blocks=None):
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
 
 
-# unsloth's _move_aside_lora_adapter list plus MLX's adapters.safetensors; the last two are sidecars an adapter reload reads.
+# unsloth's move-aside list, plus MLX's adapters.safetensors and the sidecars an adapter reload reads.
 _LORA_ADAPTER_FILES = (
     "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
     "unsloth_gguf.json", "mtp_head.safetensors",
@@ -19118,8 +19118,7 @@ _LORA_ADAPTER_FILES = (
 
 
 def _move_aside_lora_adapter(directory):
-    """Move an earlier LoRA adapter into a subfolder: a reload would take it and ignore the merged weights. Never
-    deleted, since it may be the only copy."""
+    """Move an earlier adapter aside rather than delete it: it may be the only copy."""
     if not (directory / "adapter_config.json").is_file():
         return
     target, suffix = directory / "lora_adapter_before_merge", 1
@@ -19136,13 +19135,12 @@ def _move_aside_lora_adapter(directory):
     )
 
 
-# Every shard spelling in use, with the .tmp of an interrupted save; other names, such as model-mtp.safetensors, stay.
+# Shard spellings in use and the .tmp of an interrupted save; other names, like model-mtp.safetensors, stay.
 _MERGED_WEIGHT_FILE = re.compile(r"model(\.safetensors)?(-\d{5}(-of-\d{5})?)?(\.tmp)?\.safetensors")
 
 
 def _remove_earlier_weights(directory):
-    """Remove weight files the index just written does not name: mlx-lm loads every model*.safetensors, index or not.
-    ModelOpt's hf_quant_config.json goes too, since it labels the new weights FP8 / NVFP4."""
+    """Remove earlier weight files the new index does not name, and hf_quant_config.json (labels the new weights FP8/NVFP4)."""
     try:
         index = json.loads((directory / "model.safetensors.index.json").read_text(encoding="utf-8"))
         keep = set(index["weight_map"].values())
@@ -19153,7 +19151,7 @@ def _remove_earlier_weights(directory):
         if name != "hf_quant_config.json" and (name in keep or not _MERGED_WEIGHT_FILE.fullmatch(name)):
             continue
         try:
-            os.remove(directory / name)   # a link is unlinked, never followed
+            os.remove(directory / name)
             removed.append(name)
         except OSError as error:
             print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
@@ -19237,7 +19235,6 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
     _save_model_files(path, model, blocks)
     config = _get_model_config(model)
 
-    # Only once the new weights are written, so a failed write does not cost the old ones.
     _move_aside_lora_adapter(path)
     _remove_earlier_weights(path)
 
@@ -20171,7 +20168,7 @@ def push_to_hub_merged(
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
 
     if weight_files:
-        # upload_folder opens no pull request when every file is unchanged; the deletions then need their own.
+        # upload_folder opens no pull request when nothing changed, so the deletions need their own.
         pull_request = getattr(commit, "pr_revision", None)
         remove_stale_remote_files(
             api, repo_id, weight_files, pull_request or revision, create_pr=bool(create_pr and not pull_request),

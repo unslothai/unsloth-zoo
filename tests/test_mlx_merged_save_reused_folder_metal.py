@@ -2,8 +2,8 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""What loads from a folder after a merged save must be the merged model, whatever the folder held before."""
 
 import json
 
@@ -62,7 +60,6 @@ def _load(folder, **kwargs):
 
 
 def _train(model):
-    """New LoRA weights, as another round of training would leave."""
     new = [(k, mx.random.normal(v.shape) * 0.3) for k, v in tree_flatten(model.trainable_parameters()) if k.endswith("lora_b")]
     assert new
     model.update(tree_unflatten(new))

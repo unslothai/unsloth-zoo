@@ -2,8 +2,8 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
@@ -13,8 +13,6 @@
 #
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A merged MLX save into a folder an earlier save used: only the new model is left to load."""
 
 import json
 import sys
@@ -41,7 +39,6 @@ def _install_mlx_torch_shim():
 
 @pytest.fixture
 def save(monkeypatch):
-    """save_merged_model with its weight writer replaced by one that writes the named files."""
     import unsloth_zoo.mlx.utils as mutils
 
     def run(folder, weights = ("model.safetensors",), source = None, error = None):

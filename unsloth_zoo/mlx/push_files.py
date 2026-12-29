@@ -2,8 +2,8 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Files a merged MLX push replaces in a Hub repo. Uploads only add files, so weights or an adapter from an earlier
-push would stay and be loaded instead."""
+"""Files a merged MLX push replaces on the Hub: uploads only add, so an earlier weight or adapter would still load."""
 
 import json
 import os
@@ -24,9 +23,7 @@ import shutil
 
 _INDEX = "model.safetensors.index.json"
 _MODELOPT = "hf_quant_config.json"
-# What saving_utils._remove_previous_remote_weights removes (it needs torch), plus MLX's adapters.safetensors and the
-# other shard spellings mlx-lm loads, with the .tmp of an interrupted save. Other model-*.safetensors names stay: they
-# hold separate parts such as an MTP head.
+# Mirrors saving_utils._remove_previous_remote_weights (needs torch), plus mlx-lm's shard names; other model-*.safetensors stay.
 _WEIGHT_FILE = re.compile(
     r"model(\.safetensors)?(-\d{5}(-of-\d{5})?)?(\.tmp)?\.safetensors|pytorch_model(-\d{5}-of-\d{5})?\.bin"
 )
@@ -37,8 +34,6 @@ _STALE_FILES = frozenset({
 
 
 def merged_weight_files(folder):
-    """The index and weight files of the merged save in `folder`, with ModelOpt's marker if it has one; empty when the
-    index does not describe a save."""
     try:
         with open(os.path.join(folder, _INDEX), encoding="utf-8") as file:
             shards = set(json.load(file)["weight_map"].values())
@@ -57,17 +52,15 @@ def _stale(names, weight_files):
 
 
 def forget_earlier_upload(folder):
-    """upload_large_folder skips files it once sent from `folder`, even to another repo or replaced there since."""
+    """upload_large_folder skips files it already sent from `folder`, even to another repo or after they changed."""
     shutil.rmtree(os.path.join(folder, ".cache", "huggingface", "upload"), ignore_errors=True)
 
 
 def files_not_to_push(folder, weight_files):
-    """Ignore patterns: an adapter, also one a merged save moved aside, and weights the index does not name."""
     return ["lora_adapter_before_merge*", *(_stale(os.listdir(folder), weight_files) if weight_files else ())]
 
 
 def remove_stale_remote_files(api, repo_id, weight_files, revision=None, create_pr=False):
-    """Delete what an earlier push left on `revision`, or propose it with `create_pr`; a failure only warns."""
     try:
         if "/" not in repo_id:   # the uploads accept a bare name, listing and committing do not
             repo_id = f"{api.whoami()['name']}/{repo_id}"

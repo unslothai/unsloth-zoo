@@ -2,8 +2,8 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 #
 # This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
 # (at your option) any later version.
 #
 # This program is distributed in the hope that it will be useful,
@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""A merged MLX push replaces the weights and adapter an earlier push left in the repo. The Hub is a dict of branches;
-upload_folder is the real one. push_to_hub_merged is read with ast: importing mlx/utils.py pulls in mlx."""
+"""push_to_hub_merged is read with ast: importing mlx/utils.py pulls in mlx."""
 
 import ast
 import json
@@ -67,7 +66,7 @@ def hub(monkeypatch):
         ref = revision or "main"
         added = {op.path_in_repo: Path(op.path_or_fileobj).read_text() for op in operations if isinstance(op, CommitOperationAdd)}
         added = {name: text for name, text in added.items() if state.refs[ref].get(name) != text}
-        if not added and not deleted: return SimpleNamespace(pr_revision = None)  # nor does the Hub client open an empty one
+        if not added and not deleted: return SimpleNamespace(pr_revision = None)
         if create_pr:
             ref, state.refs["refs/pr/1"] = "refs/pr/1", dict(state.refs["main"])
         commit(ref, added, deleted)
@@ -75,7 +74,6 @@ def hub(monkeypatch):
 
     def upload_large_folder(self, repo_id, folder_path, *, repo_type, revision = None, allow_patterns = None,
                             ignore_patterns = None):
-        # Like the real one, never sends a file again that it already committed from this folder, wherever to.
         names = [p.relative_to(folder_path).as_posix() for p in Path(folder_path).rglob("*") if p.is_file()]
         names = list(filter_repo_objects(names, allow_patterns = allow_patterns, ignore_patterns = ignore_patterns))
         sent = Path(folder_path) / ".cache" / "huggingface" / "upload"
@@ -125,7 +123,7 @@ def test_only_the_new_weights_stay(hub, tmp_path, before, after, kwargs, ref):
         INDEX: (tmp_path / "out" / INDEX).read_text(),
     }
     assert all(files == earlier for files in hub.refs.values())
-    assert hub.commits == [ref, ref]  # weights first, then the deletion
+    assert hub.commits == [ref, ref]
 
 
 @pytest.mark.parametrize("implicit", [False, True])
@@ -140,7 +138,7 @@ def test_leftovers_in_the_folder_are_not_pushed(hub, tmp_path, kwargs, implicit)
     _save(out, SINGLE)
     _push(out, model = SINGLE, _always_save = implicit, **kwargs)
     assert set(hub.refs["main"]) == {*SINGLE, INDEX, "config.json"}
-    assert hub.commits == ["main"]  # never uploaded, rather than uploaded and deleted
+    assert hub.commits == ["main"]
 
 
 @pytest.mark.parametrize("other", [SINGLE, SHARDS])
@@ -148,7 +146,7 @@ def test_a_folder_pushed_before_is_pushed_in_full_again(hub, tmp_path, other):
     hub.refs = {"main": {}, "dev": {}}
     _save(tmp_path / "a", SHARDS, "a")
     _save(tmp_path / "b", other, "b")
-    (tmp_path / "a" / "hf_quant_config.json").write_text("a")  # belongs to a's weights, not to b's
+    (tmp_path / "a" / "hf_quant_config.json").write_text("a")
     wanted = {p.name: p.read_text() for p in (tmp_path / "a").iterdir()}
     for name in ("a", "b", "a"):
         _push(tmp_path / name)
