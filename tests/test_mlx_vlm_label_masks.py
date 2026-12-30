@@ -569,7 +569,7 @@ def test_vlm_prompt_completion_refuses_a_picture_in_the_completion():
             collate(**row)
     collate([own, text], [text])
     with pytest.warns(UserWarning, match = "an image in the completion half is not supported"):
-        collate([text], "<image>A", image = red)  # a row's `image` column is left out where it cannot be used
+        collate([text], "<image>A", image = red)
     collate([own, text], "Write <image> or <|image_1|> there.")
     collate([text], "Write <image> there.")
 
