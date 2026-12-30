@@ -755,7 +755,7 @@ class RowNotes:
     """A staged row's note key is its first supervised label."""
 
     def __init__(self):
-        self._notes, self._keys = {}, itertools.count(1)
+        self._notes, self._keys = {}, itertools.count(1)  # next() is atomic: a prefetch thread and evaluation both stage rows
 
     def put(self, note, once = False, unanswered = False, *, negative = False):
         key = next(self._keys)
