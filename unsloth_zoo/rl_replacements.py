@@ -2370,6 +2370,17 @@ def grpo_high_entropy_mask(trainer, entropies, mask, threshold, sample_weight = 
 pass
 
 
+_MISSING = object()
+
+
+def grpo_trainer_setting(trainer, name, default = None):
+    """TRL's trainer keeps these settings from __init__: `args` can already hold the ones of the next trial."""
+    value = getattr(trainer, name, _MISSING)
+    return getattr(getattr(trainer, "args", None), name, default) if value is _MISSING else value
+pass
+RL_REPLACEMENTS["grpo_trainer_setting"] = grpo_trainer_setting
+
+
 def _warn_unsupported_grpo_options(trainer):
     """Warn once per trainer about GRPOConfig options this path ignores."""
     if getattr(trainer, "_unsloth_grpo_unsupported_warned", False):
@@ -2377,10 +2388,10 @@ def _warn_unsupported_grpo_options(trainer):
     args = getattr(trainer, "args", None)
 
     unsupported = []
-    top_entropy_quantile = getattr(args, "top_entropy_quantile", 1.0)
+    top_entropy_quantile = grpo_trainer_setting(trainer, "top_entropy_quantile", 1.0)
     if top_entropy_quantile is not None and top_entropy_quantile < 1.0 and not hasattr(trainer, "get_high_entropy_mask"):
         unsupported.append(f"top_entropy_quantile={top_entropy_quantile}")
-    if getattr(args, "use_adaptive_entropy", False) and not hasattr(args, "entropy_target"):
+    if grpo_trainer_setting(trainer, "use_adaptive_entropy", False) and not hasattr(args, "entropy_target"):
         unsupported.append("use_adaptive_entropy=True (this TRL has no entropy_target)")
     # These only act on vLLM sampling logprobs, which need vllm_importance_sampling_correction.
     if not (getattr(trainer, "use_vllm", False) and getattr(trainer, "vllm_importance_sampling_correction", False)):
@@ -2434,7 +2445,7 @@ pass
 def _grpo_rollout_sampling_params(trainer, keys):
     """Later sources override earlier ones, as they do for the SamplingParams."""
     args = getattr(trainer, "args", None)
-    params = {key: getattr(args, key, None) for key in keys}
+    params = {key: grpo_trainer_setting(trainer, key) for key in keys}
     vllm_sampling_params = getattr(args, "vllm_sampling_params", None)
     if vllm_sampling_params is not None and not _grpo_vllm_sampling_params_reach_generation(trainer):
         vllm_sampling_params = None
@@ -2451,8 +2462,14 @@ def _grpo_rollout_sampling_params(trainer, keys):
             vllm_overrides = update(type(vllm_sampling_params), {}, vllm_sampling_params)
         except Exception:
             vllm_overrides = grpo_update_SamplingParams(type(vllm_sampling_params), {}, vllm_sampling_params)
+    generation_kwargs = getattr(args, "generation_kwargs", None)
+    # TRL >= 0.28 copies them at __init__; its own logit_bias for image tokens is handled as excluded ids.
+    kept = getattr(getattr(trainer, "vllm_generation", None), "generation_kwargs", None)
+    if isinstance(kept, dict):
+        asked = generation_kwargs if isinstance(generation_kwargs, dict) else {}
+        generation_kwargs = {**kept, "logit_bias": asked.get("logit_bias")}
     for overrides in (
-        getattr(args, "generation_kwargs", None),
+        generation_kwargs,
         vllm_overrides,
     ):
         if isinstance(overrides, dict):
@@ -2630,7 +2647,7 @@ def grpo_truncated_support_kwargs(trainer):
         args = getattr(trainer, "args", None)
         consumed = (
             getattr(trainer, "vllm_importance_sampling_correction", False)
-            or getattr(args, "off_policy_mask_threshold", None) is not None
+            or grpo_trainer_setting(trainer, "off_policy_mask_threshold") is not None
         )
         if setting != "off" and consumed and not getattr(trainer, "_unsloth_truncated_support_warned", False):
             truncation = (
@@ -4612,18 +4629,19 @@ def grpo_accumulated_loss(
         grpo_rollout_old_fill_unscored,
         grpo_score_centering_term,
         grpo_score_centering_k,
+        grpo_trainer_setting,
     )
     if os.environ.get("UNSLOTH_GRPO_LOGPROB_RECOMPUTE", "0") == "1":
         from unsloth_zoo.rl_replacements import (
             chunked_hidden_states_selective_log_softmax_recompute as chunked_hidden_states_selective_log_softmax,
         )
-    _entropy_quantile = getattr(trainer.args, "top_entropy_quantile", 1.0)
+    _entropy_quantile = grpo_trainer_setting(trainer, "top_entropy_quantile", 1.0)
     _entropy_mask_on = (
         _entropy_quantile is not None and _entropy_quantile < 1.0
         and hasattr(trainer, "get_high_entropy_mask")
     )
     _entropy_coef = float(getattr(trainer, "entropy_coef", getattr(trainer.args, "entropy_coef", 0.0)) or 0.0)
-    _adaptive_entropy = bool(getattr(trainer.args, "use_adaptive_entropy", False)) and hasattr(trainer.args, "entropy_target")
+    _adaptive_entropy = bool(grpo_trainer_setting(trainer, "use_adaptive_entropy", False)) and hasattr(trainer.args, "entropy_target")
     if _adaptive_entropy:
         from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_coef as _grpo_adaptive_entropy_coef
         _entropy_coef = _grpo_adaptive_entropy_coef(trainer)
@@ -4677,7 +4695,7 @@ def grpo_accumulated_loss(
     # TRL defaults the correction flag to True without vLLM too, but only applies the ratio with use_vllm.
     _sampling_logps_used = (
         (getattr(trainer, "use_vllm", False) and getattr(trainer, "vllm_importance_sampling_correction", False))
-        or getattr(trainer.args, "off_policy_mask_threshold", None) is not None
+        or grpo_trainer_setting(trainer, "off_policy_mask_threshold") is not None
         or _rollout_logps_as_old
         or _sampler_kl_coef != 0.0
     )
@@ -4689,9 +4707,9 @@ def grpo_accumulated_loss(
     prev_max_left_pad    = kwargs.get("max_left_pad", 0)
 
     _ = kwargs.pop("sampling_per_token_logps", None)
-    kwargs["vllm_importance_sampling_cap"] = getattr(trainer.args, "vllm_importance_sampling_cap", None)
+    kwargs["vllm_importance_sampling_cap"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_cap")
     # Older TRL lacks this arg; token_truncate is its legacy clamp(max=cap) behavior.
-    kwargs["vllm_importance_sampling_mode"] = getattr(trainer.args, "vllm_importance_sampling_mode", None) or "token_truncate"
+    kwargs["vllm_importance_sampling_mode"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_mode") or "token_truncate"
     # Opt-in for TRL versions without the field or the geometric modes.
     if os.environ.get("UNSLOTH_GRPO_VLLM_IS_MODE", ""):
         kwargs["vllm_importance_sampling_mode"] = os.environ["UNSLOTH_GRPO_VLLM_IS_MODE"]
@@ -4711,8 +4729,8 @@ def grpo_accumulated_loss(
             "Unsloth: VESPO loss requires vllm_importance_sampling_mode to be 'token_truncate' or 'token_mask'. "
             f"Got: {kwargs['vllm_importance_sampling_mode']}."
         )
-    kwargs["vllm_importance_sampling_clip_min"] = getattr(trainer.args, "vllm_importance_sampling_clip_min", None)
-    kwargs["vllm_importance_sampling_clip_max"] = getattr(trainer.args, "vllm_importance_sampling_clip_max", None)
+    kwargs["vllm_importance_sampling_clip_min"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_clip_min")
+    kwargs["vllm_importance_sampling_clip_max"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_clip_max")
     kwargs["get_sapo_token_loss"] = trainer.get_sapo_token_loss if hasattr(trainer, "get_sapo_token_loss") else None
     kwargs["sapo_temperature_pos"] = trainer.args.sapo_temperature_pos if hasattr(trainer.args, "sapo_temperature_pos") else None
     kwargs["sapo_temperature_neg"] = trainer.args.sapo_temperature_neg if hasattr(trainer.args, "sapo_temperature_neg") else None
@@ -4721,7 +4739,7 @@ def grpo_accumulated_loss(
     kwargs["vespo_k_neg"] = trainer.args.vespo_k_neg if hasattr(trainer.args, "vespo_k_neg") else 3.0
     kwargs["vespo_lambda_pos"] = trainer.args.vespo_lambda_pos if hasattr(trainer.args, "vespo_lambda_pos") else 3.0
     kwargs["vespo_lambda_neg"] = trainer.args.vespo_lambda_neg if hasattr(trainer.args, "vespo_lambda_neg") else 2.0
-    off_policy_mask_threshold = trainer.args.off_policy_mask_threshold if hasattr(trainer.args, "off_policy_mask_threshold") else None
+    off_policy_mask_threshold = grpo_trainer_setting(trainer, "off_policy_mask_threshold")
     kwargs["off_policy_mask_threshold"] = off_policy_mask_threshold
     # TRL 0.27.1 renamed a get_off_policy_mask argument (trl#4857): cache one adapter, new closures recompile.
     _off_policy_mask_fn = trainer.get_off_policy_mask if hasattr(trainer, "get_off_policy_mask") else None
