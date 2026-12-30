@@ -71,7 +71,7 @@ def nf4(monkeypatch):
 
 
 def _model(kind, offloaded, n = 5):
-    layers = torch.nn.ModuleList(Layer(s, kind) for s in range(n))
+    layers = torch.nn.ModuleList(Layer(s, kind) for s in range(n)).eval()
     sw = mod.BlockSwap.__new__(mod.BlockSwap)
     sw.depth, sw.free, sw.handles, sw.device = 1, {}, [], _CARD
     sw.streams, sw.blocks, sw.indices = {_CARD: _Event()}, [], list(offloaded)
@@ -241,8 +241,10 @@ def test_who_does_not_lend(card, nf4, home, monkeypatch):
         assert sw._lend_experts(stacks) == {}
 
 
-@pytest.mark.parametrize("setting, timed, other", [(None, True, False), ("0", False, False), ("1", True, True)])
-def test_only_timed_cards_share_by_default(monkeypatch, setting, timed, other):
+@pytest.mark.parametrize("setting, system, timed, other", [
+    (None, True, True, False), (None, False, False, False), ("0", True, False, False), ("1", False, True, True)])
+def test_only_timed_cards_share_by_default(monkeypatch, setting, system, timed, other):
+    monkeypatch.setattr(oe, "_timed_system", lambda: system)
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: d)
     monkeypatch.setattr(oe, "IN_PLACE_REFUSED", [False])
@@ -312,6 +314,14 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
     assert all(torch.equal(now[n], p) for n, p in kept.items())
 
 
+@pytest.mark.parametrize("system, release, timed", [
+    ("linux", "6.8.0-generic", True), ("linux", "5.15.167.4-microsoft-standard-WSL2", False), ("win32", "11", False)])
+def test_wsl_and_windows_were_not_timed(monkeypatch, system, release, timed):
+    monkeypatch.setattr(oe, "sys", types.SimpleNamespace(platform = system))
+    monkeypatch.setattr(oe, "platform", types.SimpleNamespace(release = lambda: release))
+    assert oe._timed_system() is timed
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_a_placed_expert_is_found_from_its_table(nested):
     E, N, K = 4, 8, 256
@@ -351,3 +361,119 @@ def test_a_refused_step_asks_for_whole_layers_and_ends_reading_in_place(monkeypa
     with pytest.raises(RuntimeError, match = "UNSLOTH_DECODE_EXPERTS_SHARE") as error:
         bnb4bit.forward_moe_backend_bnb4bit(experts, torch.zeros(1, 2), None, None)
     assert error.value._unsloth_needs_whole_layers and not oe.shares_the_card(0)
+
+
+def _borrowed(offloaded = (1, 2), kind = Placed):
+    layers, sw = _model(kind, offloaded)
+    whole = {n: p.clone() for n, p in layers.named_parameters() if int(n[0]) not in offloaded}
+    x = torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(9))
+    with torch.no_grad():
+        sw.lift_experts({_CARD: 1 << 20}, lend = True)
+        sw._experts.spare = lambda d: 6 * sw._experts.per_slot[d]
+        _run(sw, layers, x), _run(sw, layers, x)
+    assert sw._experts.borrowed
+    return layers, sw, whole, x
+
+
+def _is_whole(layers, whole):
+    now = dict(layers.named_parameters())
+    return all(torch.equal(now[n], p) for n, p in whole.items()) and not any(
+        moe_routed.PLACED_EXPERTS in l.experts.__dict__ for l in layers)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, torch.OutOfMemoryError])
+def test_training_gets_whole_layers_after_a_stop_while_they_come_back(card, nf4, home, error):
+    C = oe.OffloadedExperts
+    codes = {f.__code__ for f in (C.rest, C.drop_cache, C._give_back, mod._Block.come_back)}
+    at, stops, tracing = 0, 0, sys.gettrace()
+    while True:
+        layers, sw, whole, _ = _borrowed()
+        left = [at]
+
+        def stop(frame, event, arg):
+            if frame.f_code not in codes:
+                return None
+            if event == "line":
+                left[0] -= 1
+                if left[0] < 0:
+                    raise error("stopped")
+            return stop
+
+        sys.settrace(stop)
+        try:
+            sw.unlift()
+        except error:
+            stops, at = stops + 1, at + 1
+        else:
+            break
+        finally:
+            sys.settrace(tracing)
+        sw.unlift()   # what the training step after it does
+        assert _is_whole(layers, whole), at
+    assert stops > 30
+
+
+@pytest.mark.parametrize("grad", [False, True])
+def test_a_training_forward_gets_whole_layers(card, nf4, home, monkeypatch, grad):
+    monkeypatch.setattr(oe, "IN_PLACE_REFUSED", [False])
+    layers, sw, whole, x = _borrowed()
+    ex = sw._experts
+    layers.train(not grad)   # a checkpointed forward runs without gradients first
+    with torch.set_grad_enabled(grad):
+        layers[0](x)
+    assert not ex.borrowed and not ex.may_borrow and _is_whole(layers, whole)
+
+
+@pytest.mark.parametrize("why", ["disk", "cards"])
+def test_disk_layers_and_several_cards_keep_the_old_way(card, nf4, home, monkeypatch, why):
+    layers, sw = _model(Placed, (1, 2))
+    asked = []
+    monkeypatch.setattr(oe.OffloadedExperts, "lending", lambda self, on: asked.append(on) or setattr(self, "may_borrow", on))
+    monkeypatch.setattr(oe, "_source", lambda *a: None)
+    monkeypatch.setattr(oe, "_whole", lambda b, k: b.host[k].clone())
+    if why == "disk":
+        for b in sw.blocks:
+            b.disk = {}
+    else:
+        other = torch.device("cuda", 1)
+        sw.blocks[1].home, sw.streams[other] = other, _Event()
+    assert sw.lift_experts({_CARD: 1 << 20, torch.device("cuda", 1): 1 << 20}, lend = True) == 2
+    assert not any(asked) and not sw._experts.lent
+
+
+@pytest.mark.parametrize("how", ["same place", "new parameter", "new layer"])
+def test_replaced_weights_are_copied_again(card, nf4, home, how):
+    layers, sw = _model(Placed, (1, 2))
+    stacks = [oe.expert_stacks(b) for b in sw.blocks]
+    first = sw._lend_experts(stacks)
+    up = layers[3].experts.up
+    if how == "same place":   # a merge, then a second one in the memory the first gave back
+        mark = [(p.data_ptr(), p._version) for p in first[3].params]
+        raw = (ctypes.c_char * up.nbytes).from_address(up.data_ptr())
+        keep = up.data
+        up.data = torch.frombuffer(raw, dtype = up.dtype).view(up.shape)
+        assert mark == [(p.data_ptr(), p._version) for p in first[3].params]
+    elif how == "new parameter":
+        layers[3].experts.up = torch.nn.Parameter(up + 1, requires_grad = False)
+        layers[3].experts.up.quant_state = 1
+    else:
+        new = Layer(33, Placed)
+        layers[3] = new
+        sw._install_hooks(list(layers))
+    again = sw._lend_experts(stacks)
+    assert again[0] is first[0] and again[3] is not first[3]
+    assert any(p is layers[3].experts.up for p in again[3].params)
+
+
+def test_every_layer_of_a_chain_reads_in_place(card, nf4, home):
+    layers, sw, _, x = _borrowed((1, 3, 4))
+    ex, before = sw._experts, [l.experts.read for l in layers]
+    start = ex.report()["in_place"]
+    with torch.no_grad():
+        for _ in range(20):
+            _run(sw, layers, x)
+    assert ex.borrowed and ex.report()["in_place"] - start == 20 * 5
+    assert [l.experts.read - b for l, b in zip(layers, before)] == [20] * 5
+    copies = dict(sw._lent)
+    sw.unlift()
+    assert sw._lend_experts([oe.expert_stacks(b) for b in sw.blocks]) == copies   # RAM is written once, not per rollout

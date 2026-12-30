@@ -6,6 +6,7 @@ import functools
 import inspect
 import itertools
 import os
+import platform
 import sys
 import time
 
@@ -98,13 +99,19 @@ IN_PLACE_REFUSED = [False]
 _TIMED_CARDS = {(8, 6), (12, 0)}
 
 
+def _timed_system():
+    """Linux but not WSL, which caps page-locked memory: the copies would take what training needs."""
+    return sys.platform == "linux" and "microsoft" not in platform.release().lower()
+
+
 def shares_the_card(device):
     """Whether several rows are written with one cache for all layers and their experts read in place.
-    UNSLOTH_DECODE_EXPERTS_SHARE: 0 never, 1 on every CUDA card; else only on the cards it was timed on."""
+    UNSLOTH_DECODE_EXPERTS_SHARE: 0 never, 1 on every CUDA card; else only on the cards and systems it was timed on."""
     setting = os.environ.get("UNSLOTH_DECODE_EXPERTS_SHARE", "auto").strip().lower()
     if IN_PLACE_REFUSED[0] or setting in ("0", "off", "false", "no") or not torch.version.cuda:
         return False
-    return setting in ("1", "on", "true", "yes") or torch.cuda.get_device_capability(device) in _TIMED_CARDS
+    return setting in ("1", "on", "true", "yes") or (
+        _timed_system() and torch.cuda.get_device_capability(device) in _TIMED_CARDS)
 
 
 def _id_argument(module):
@@ -479,7 +486,7 @@ class OffloadedExperts:
         with torch.inference_mode(False), torch.no_grad():
             for b in self.lent:
                 b.come_back()
-                b.marks = [(p.data_ptr(), p._version) for p in b.params]
+                b.marks = block_swap._marks(b)
             for d in self.streams:
                 torch.cuda.synchronize(d)
             if scratch:
@@ -568,6 +575,9 @@ class OffloadedExperts:
         return all(e.filled for e in self.layers[i])
 
     def fill(self, e, ids):
+        if self.may_borrow and (torch.is_grad_enabled() or e.module.training):
+            self.rest()   # the routed kernels leave such a forward to the whole stacks
+            self.lending(False)
         cut = self.cut
         if cut is None or not torch.cuda.is_current_stream_capturing():
             return self._fill(e, ids)

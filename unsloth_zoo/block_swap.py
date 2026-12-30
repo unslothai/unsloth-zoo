@@ -968,6 +968,17 @@ def _device_of(p):
     return p.data.device
 
 
+def _marks(block):
+    # The weak reference keeps the storage's identity from being reused, as an address is after a merge.
+    from torch.multiprocessing.reductions import StorageWeakRef
+    return [(StorageWeakRef(p.data.untyped_storage()), p.data_ptr(), p._version) for p in block.params]
+
+
+def _still_lends(block, layer):
+    return block is not None and block.modules[0] is layer and all(
+        m._parameters.get(name) is block.params[k] for m, name, k in block.where) and block.marks == _marks(block)
+
+
 def _own_bytes(p):
     """A wrapper's nbytes follows the dtype it stands for: twice the real size for FP8."""
     return sum(t.nbytes for t in _tensors(p)) if _wraps(p) else p.nbytes
@@ -3175,6 +3186,8 @@ class BlockSwap:
 
     def unlift(self):
         """Back to streamed layers; the frozen host copies never left, so nothing is copied."""
+        if self.__dict__.get("_experts") is not None:
+            self._experts.rest(scratch = False)   # before it is let go: after a stop in here the next call goes on
         experts = self.__dict__.pop("_experts", None)
         if not self.__dict__.pop("_lifted", False) and experts is None:
             return 0
@@ -3219,7 +3232,7 @@ class BlockSwap:
             return {}   # only the 4-bit kernels read an expert wherever it lies
         shapes = {tuple(tuple(b.sig[k][:2]) for k in ks) for b, s in zip(self.blocks, stacks) for ks in s.values() if not any(
             isinstance(k, tuple) for k in ks)}
-        if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1 or getattr(self, "_disk_tier", None) is not None or len({b.home for b in self.blocks}) != 1:
+        if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1:
             return {}
         if self.lent_ram_is_needed():
             self._return_lent_ram()
@@ -3230,7 +3243,7 @@ class BlockSwap:
             self._swap_before = _swap_used()
         for i in (i for i in range(len(layers)) if i not in self.pos):
             b = lent.get(i)
-            if b is not None and b.marks == [(p.data_ptr(), p._version) for p in b.params]:
+            if _still_lends(b, layers[i]):
                 continue
             lent.pop(i, None)
             probe = _Block(layers[i], self.streams, self.device)
@@ -3244,7 +3257,7 @@ class BlockSwap:
                 break
             buf, pinned = _host_chunk(b.nbytes(), _pin_budget())
             b.pack({home: buf})
-            b.marks = [(p.data_ptr(), p._version) for p in b.params]
+            b.marks = _marks(b)
             lent[i] = b
         return dict(lent)
 
@@ -3263,6 +3276,7 @@ class BlockSwap:
         room = {b.home: room.get(_card(b.home), 0) for b in self.blocks}
         if plan_scratch(self.blocks, stacks, room) is None:
             return 0   # before the slots are given up: every GRPO rollout asks again
+        lend = lend and len(room) == 1 and all(b.disk is None for b in self.blocks)
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
