@@ -11426,8 +11426,8 @@ def delete_vllm(llm = None):
         destroy_distributed_environment,
     )
     if llm is not None:
-        client = getattr(llm.llm_engine, "engine_core", None)
-        _LIVE_VLLM_ENGINES.discard(getattr(client, "engine_core", None))
+        core = getattr(getattr(llm.llm_engine, "engine_core", None), "engine_core", None)
+        if core is not None: _LIVE_VLLM_ENGINES.discard(core)
     if len(_LIVE_VLLM_ENGINES) > 0:
         gc.unfreeze()   # vLLM freezes the heap after a load, which hides an engine the caller dropped
         gc.collect()

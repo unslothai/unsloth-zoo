@@ -169,6 +169,12 @@ def test_delete_vllm_closes_the_groups_with_the_last_engine(vllm):
     assert vllm.state.closed == ["groups", "world", "torch"]
 
 
+def test_delete_vllm_of_an_engine_without_a_core_in_this_process(vllm):
+    llm = types.SimpleNamespace(llm_engine = types.SimpleNamespace(model_executor = object()))
+    vllm_utils.delete_vllm(llm)
+    assert vllm.state.closed == ["groups", "world", "torch"] and not hasattr(llm.llm_engine, "model_executor")
+
+
 def test_an_unknown_vllm_loads_as_before(monkeypatch):
     for name in ("vllm", "vllm.distributed", "vllm.v1", "vllm.v1.engine", "vllm.v1.engine.core"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
