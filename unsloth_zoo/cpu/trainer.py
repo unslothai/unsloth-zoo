@@ -5,6 +5,7 @@ __all__ = ["install_cpu_training_defaults", "normalize_cpu_training_arguments", 
 
 import contextlib
 import functools
+import inspect
 import json
 import math
 import os
@@ -1146,6 +1147,74 @@ def _patch_cpu_num_items(trainer_cls):
     get_batch_samples._unsloth_cpu = True
     trainer_cls.get_batch_samples = get_batch_samples
     return True
+
+
+@functools.lru_cache(maxsize = None)
+def _forward_returns_token_mean(head):
+    """Whether a causal head's loss is the mean over its shifted labels when it is given no count."""
+    if not head.__name__.endswith(("ForCausalLM", "ForConditionalGeneration")):
+        return False
+    try:
+        source = inspect.getsource(inspect.unwrap(head.forward))
+    except (OSError, TypeError):
+        return False
+    shifted = "self.loss_function(" in source or ("CrossEntropyLoss()" in source and "1:" in source)
+    return shifted and "reduction" not in source
+
+
+def _patch_cpu_own_mean_loss(trainer_cls):
+    """Gemma 3 / 4, Qwen-VL and others average each micro-batch and Trainer averages those: weigh them by tokens."""
+    get_batch_samples, original = trainer_cls.get_batch_samples, trainer_cls.compute_loss
+    if getattr(original, "_unsloth_cpu_own_mean", False):
+        return
+
+    def averages_itself(trainer):
+        from unsloth_zoo.loss_utils import _unwrap_training_wrappers
+        head = _unwrap_training_wrappers(trainer.model)
+        head = head.get_base_model() if hasattr(head, "get_base_model") else head
+        return (
+            _forward_returns_token_mean(type(head))
+            and not getattr(getattr(head, "config", None), "is_encoder_decoder", False)
+            and getattr(trainer, "model_accepts_loss_kwargs", True) is False
+            and getattr(trainer, "compute_loss_func", None) is None
+            and trainer.label_smoother is None
+        )
+
+    @functools.wraps(get_batch_samples)
+    def counted_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs):
+        self._cpu_step_tokens = None
+        world = self.accelerator.num_processes if self.args.average_tokens_across_devices else 1
+        if num_batches * world == 1 or not averages_itself(self):
+            return get_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs)
+        from unsloth_zoo.loss_utils import _unsloth_get_batch_samples
+        self.model_accepts_loss_kwargs = True  # else it does not return the count
+        try:
+            batches, tokens = _unsloth_get_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs)
+        finally:
+            self.model_accepts_loss_kwargs = False
+        if tokens is not None:
+            self._cpu_step_tokens = tokens / (len(batches) * world)
+        return batches, None
+
+    @functools.wraps(original)
+    def compute_loss(self, model, inputs, return_outputs = False, *args, **kwargs):
+        average, share = getattr(self, "_cpu_step_tokens", None), None
+        if average is not None and torch.is_grad_enabled() and "labels" in inputs:
+            from unsloth_zoo.loss_utils import count_batch_items
+            tokens, short, degenerate = count_batch_items(
+                inputs["labels"], inputs.get("attention_mask"), inputs.get("input_ids"),
+                inputs.get("packed_seq_lengths"), shift_labels = inputs.get("shift_labels"),
+            )
+            share = None if short or degenerate else tokens / average
+        result = original(self, model, inputs, return_outputs, *args, **kwargs)
+        if share is None:
+            return result
+        return (result[0] * share, result[1]) if return_outputs else result * share
+
+    counted_batch_samples._unsloth_cpu = True
+    compute_loss._unsloth_cpu_own_mean = True
+    trainer_cls.get_batch_samples = counted_batch_samples
+    trainer_cls.compute_loss = compute_loss
 
 
 def _chunked_ce_model(trainer, model):
@@ -2929,6 +2998,7 @@ def install_cpu_training_defaults():
     _patch_cpu_heap_reuse(Trainer)
     if os.environ.get("UNSLOTH_CPU_NUM_ITEMS", "1") != "0":
         _patch_cpu_num_items(Trainer)
+        _patch_cpu_own_mean_loss(Trainer)
     try:
         import trl
         from trl.trainer import sft_trainer
