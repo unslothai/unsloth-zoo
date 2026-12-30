@@ -8909,7 +8909,6 @@ class MLXTrainer:
         })
 
     def _correct_audio_merge(self, model):
-        """Patch ``model``'s audio merge until this run ends, if its family needs it; returns whether it did."""
         config = getattr(model, "config", None)
         token_id = _config_get(config, "audio_token_id") if audio_merge_patch_needed(config) else None
         if token_id is None or not install_audio_merge_patch(model, int(token_id)):
@@ -8939,10 +8938,10 @@ class MLXTrainer:
     def _distillation_vllm_params(self, model):
         return None
 
-    _tool_loop = None  # DistillationTrainer's tools
-    _image_prompts = _row_notes = None  # a vision student's ImagePrompts and RowNotes
-    _one_modality = False  # the student or its teacher picks its decoder weights by a batch's media
-    _stages_text_rows = False  # True: a vision model's rows are staged as ids too
+    _tool_loop = None
+    _image_prompts = _row_notes = None
+    _one_modality = False
+    _stages_text_rows = False
 
     def _skip_batch(self, batch_iter):
         batch = next(batch_iter)
@@ -10192,13 +10191,12 @@ class MLXGKDTrainer(MLXTrainer):
         self._distillation_spec()
 
     def _take_processor(self, model, tokenizer, config, processor):
-        """(tokenizer, processor) of a vision student: the first stages every row, the second reads its image prompts."""
         from .distill import ImagePrompts, RowNotes
 
         processor = next(filter(_looks_like_processor, (processor, tokenizer, getattr(model, "_processor", None))), None)
         if processor is None:
             raise ValueError("Unsloth: a vision student needs its processor. Pass it as processing_class.")
-        if config.vlm_chat_template is not None:  # rows are staged before MLXTrainer applies it
+        if config.vlm_chat_template is not None:
             processor = normalize_vlm_processor_chat_template(processor, chat_template=config.vlm_chat_template)
             config.vlm_chat_template = processor.chat_template
         if config.compile_mode == "strict":
@@ -10254,7 +10252,7 @@ class MLXGKDTrainer(MLXTrainer):
         return _chatml_rows(dataset, tokenizer, limit, args, formatting_func)
 
 
-_NO_COMPLETION = -101  # the label of a prompt-only row's one marker token
+_NO_COMPLETION = -101
 
 
 def _vision_distillation_rows(trainer, dataset, args, limit, plain=None):
@@ -10301,7 +10299,7 @@ def _vision_distillation_batch(trainer, batch, visit, sampler, teacher):
     prompts = trainer._image_prompts
     mask_fn = getattr(trainer, "_vlm_response_mask_fn", None)
 
-    def masked(batch):  # train_on_responses_only, for completions the dataset holds
+    def masked(batch):
         if mask_fn is None:
             return batch
         ids, lengths, *held = batch
@@ -10385,7 +10383,6 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, for
 
 
 class _FormattedRows:
-    """Stage expanded rows without keeping a finite dataset's decoded media."""
 
     def __init__(self, source, convert):
         self.source, self.convert = source, convert
@@ -10580,7 +10577,6 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         return images
 
     def _vision_batch(self, teacher, batch, images):
-        """The rows as a vision batch, or None for text rows a text teacher reads too."""
         from .distill import check_vision_teacher
 
         if any(prompt.images for prompt in images):
@@ -10590,7 +10586,6 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         return self._image_prompts.batch(*batch[:2], images)
 
     def _recorded_sampler(self, sampler, mode):
-        """TRL's per-generation completion metrics, and with log_completions the decoded rows train and eval share."""
         from .distill import gkd_stop_ids
 
         if sampler is None:
@@ -10725,7 +10720,6 @@ def _micro_batch_weighted(loss_fn, loss, toks, stats, grad):
 
 
 def _noted_rows(dataset, encode, streamed):
-    """Every row staged by ``encode(row, read, once)``: ``read()`` gives the row again, once when it is ``streamed``."""
     if isinstance(dataset, _FormattedRows):
         return dataset.stage(encode)
     if _is_mlx_lazy_text_source(dataset):  # without args.streaming it becomes a list, which every epoch reads again

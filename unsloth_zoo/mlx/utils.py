@@ -14942,8 +14942,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
                              width_policy=None, on_skipped=None):
-    """Yields (batch, lengths, labels); labels is None unless prompt/completion masking applies. ``on_skipped`` takes the
-    labels of batches the prefetcher skips on resume."""
+    """Yields (batch, lengths, labels); ``on_skipped`` gets the labels of batches a resume skips."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):

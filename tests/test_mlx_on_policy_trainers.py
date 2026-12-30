@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""On-policy MLX training with real arrays."""
-
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,7 +22,6 @@ from unsloth_zoo.mlx.trainer import MLXDistillationTrainer  # noqa: E402
 
 
 class _Table(nn.Module):
-    """Logits from the token and its position, so a misaligned score shows."""
 
     def __init__(self, vocab, seed):
         super().__init__()
@@ -80,7 +77,7 @@ def test_phi4_distillation_takes_one_kind_of_media_per_batch():
     processor, staged = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), SimpleNamespace()
     sft = object.__new__(trainer.MLXTrainer)
     sft.args, sft.processor, sft._image_prompts = SimpleNamespace(), processor, SimpleNamespace(processor=staged)
-    for own, other in (({}, {}), ({"w": 1}, {}), ({}, {"w": 1})):  # full finetuning empties the student's
+    for own, other in (({}, {}), ({"w": 1}, {}), ({}, {"w": 1})):
         sft.model = SimpleNamespace(_config={"model_type": "phi4mm"}, _base_weights=own)
         planned = sft._resolve_vlm_processor()
         sft._keep_one_modality(SimpleNamespace(_base_weights=other))
@@ -132,14 +129,14 @@ def test_vision_distillation_labels_follow_drawn_rows():
         assert _vision_distillation_batch(trainer, batch, 0, None, _Table(8, 2))[2] is None
         plain = _vision_distillation_batch(trainer, restored, 0, None, None)
         assert plain[0] is restored and plain[2] is None
-        trainer._one_modality = True  # text after an image must not keep the image's weights
+        trainer._one_modality = True  # text after an image must not keep its weights
         assert _vision_distillation_batch(trainer, restored, 0, None, None)[2] == ["", ""]
         del trainer._one_modality
         trainer._vlm_response_mask_fn = lambda rows: {"labels": [[-100] * 4 + ids[4:] for ids in rows["input_ids"]]}
-        for source in (batch, restored):  # with and without media rows
+        for source in (batch, restored):
             kept = np.array(_vision_distillation_batch(trainer, source, 0, None, None)[0][2])
             assert (kept[:, :4] == -100).all() and kept[order.index(0), 4:].tolist() == rows[0]["input_ids"][4:]
-        whole = _vision_distillation_batch(trainer, (*batch[:2], None), 0, None, None)[0][2]  # a plain text column
+        whole = _vision_distillation_batch(trainer, (*batch[:2], None), 0, None, None)[0][2]
         assert [[i for i in row if i != -100] for row in whole.tolist()] == [rows[i]["input_ids"][4:] for i in order]
         del trainer._vlm_response_mask_fn
     chat = {"conversations": [{"from": "user", "value": [{"type": "image", "image": _image("red")}]}, {"from": "assistant", "value": "cat"}]}
@@ -186,7 +183,7 @@ def test_tool_results_extend_a_completion_and_are_not_trained_on(monkeypatch):
     result, missing = "\nt3$\na", "\nt{'error': 'Tool gone not found.'}$\na"
     room = 40 - len("!add$" + result)
     assert "".join(map(chr, completions[1])) == "ok$" and masks[1] == [1] * 3
-    assert "".join(map(chr, completions[0])) == "!add$" + result + "!gone$"  # the second result does not fit
+    assert "".join(map(chr, completions[0])) == "!add$" + result + "!gone$"
     assert masks[0] == [1] * 5 + [0] * len(result) + [1] * 6 and asked == [({0: room}, 1)]
     assert (loop.calls, loop.failures) == (2, 1)
     loop, answers = _tool_loop(monkeypatch, [add], max_completion_length=99), iter(["!gone$", "yes$"])
@@ -201,11 +198,11 @@ def test_a_tool_result_follows_the_call_itself(monkeypatch, closes, suffix):
     def add():
         return 3
 
-    loop = _tool_loop(monkeypatch, [add], closes=closes)  # Gemma 4 writes no EOS after a call
+    loop = _tool_loop(monkeypatch, [add], closes=closes)
     ids, _ = loop._suffix([{"role": "tool", "name": "add", "content": "3"}], [])
     assert "".join(map(chr, ids)) == suffix
     ran, _ = loop.run({0: [1]}, {0: list(map(ord, "!add" + suffix[0]))}, lambda *_: {0: []}, 99)
-    assert "".join(map(chr, ran[0])) == "!add" + suffix  # GLM stops on the token that opens the result
+    assert "".join(map(chr, ran[0])) == "!add" + suffix
     loop._named["cities"] = lambda: ["Rome", "Oslo"]
     reply = loop._message({"id": "cities001", "type": "function", "function": {"name": "cities", "arguments": {}}})
     assert isinstance(reply["content"], str)
@@ -287,7 +284,7 @@ def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
     marks, pixels, rendered = np.array([[0, 1, 1]]), np.ones((2, 3)), []
     tiles = np.array([0, 1, 1]).reshape(1, 3, 1, 1)
     prompt = ImagePrompt((5, 9, 9), "x", ("image",), {"token_type_ids": marks, "pixel_values": pixels, "cross_attention_mask": tiles})
-    longer = prompts.extended(prompt, [5, 9, 9, 6, 9, 7])  # a tool's image token is marked too
+    longer = prompts.extended(prompt, [5, 9, 9, 6, 9, 7])
     assert longer.inputs["cross_attention_mask"].ravel().tolist() == [0, 1, 1, 1, 1, 1]
     assert longer.inputs["token_type_ids"].tolist() == [[0, 1, 1, 0, 1, 0]] and longer.inputs["pixel_values"] is pixels
     prompts.tokenizer = SimpleNamespace(encode=lambda text, **_: [int(c) for c in text])
@@ -319,9 +316,9 @@ def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
             check_vision_teacher(model("a", _is_vlm_model=True), teacher)
     check_vision_teacher(model("a", _is_vlm_model=True), model("a_moe", _is_vlm_model=True))
     (trainer := object.__new__(MLXDistillationTrainer)).__dict__.update(model=model("a", _is_vlm_model=True), _image_prompts=prompts)
-    with pytest.raises(ValueError, match="both student and teacher"):  # an image a tool returned to a text teacher
+    with pytest.raises(ValueError, match="both student and teacher"):
         trainer._vision_batch(model("a"), (None, None), [prompt])
-    own, given = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), lambda: None  # a tokenizer
+    own, given = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), lambda: None
     student = SimpleNamespace(_processor=own, _config={"model_type": "phi4mm"}, _base_weights={"w": 1})
     _, used = trainer._take_processor(student, None, SimpleNamespace(vlm_chat_template=None, compile_mode="auto", image_size=64), given)
     assert used is own and trainer._image_prompts.processor is own and trainer._image_prompts.image_size == 64
@@ -339,7 +336,6 @@ def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
 
 
 def test_a_vision_students_plain_prompt_keeps_its_bos():
-    # as Llama's, it reads text after a BOS it is given ("^") otherwise than after the BOS it adds
     tokenizer = SimpleNamespace(bos_token="^", decode=lambda ids, **_: "^" * len(ids), encode=lambda text, add_special_tokens:
                                 [ord("^")] * add_special_tokens + [ord(c) for c in (text.upper() if "^" in text else text)])
     vars(trainer := object.__new__(MLXDistillationTrainer)).update(_tool_loop=None, _row_notes=distill.RowNotes(), _image_prompts=ImagePrompts(SimpleNamespace(tokenizer=tokenizer), {}))
@@ -355,11 +351,11 @@ def test_streamed_image_rows_without_room_are_not_held():
     with pytest.warns(UserWarning, match="streamed prompt"):
         list(trainer._distillation_dataset(iter([{"prompt": "abcd"}, {"prompt": "abc"}]), None, SimpleNamespace(max_seq_length=4, streaming=True)))
     assert [note[0] for note, *_ in trainer._row_notes._notes.values()] == ["abc"]
-    trainer._skip_batch(iter([(None, None, mx.array([[-100, 1]]))]))  # nor one whose batch a resume skips
+    trainer._skip_batch(iter([(None, None, mx.array([[-100, 1]]))]))
     trainer._skip_batch(iter([(None, None, None)]))
     assert not trainer._row_notes._notes
     (row,) = trainer._distillation_dataset(iter([{"prompt": "abc"}]), None, SimpleNamespace(max_seq_length=4, streaming=False))
-    for _ in range(2):  # read into a list, a stream's rows serve every epoch
+    for _ in range(2):
         assert trainer._row_notes.drop([row["labels"]])[0][0] == "abc"
 
 
@@ -547,7 +543,7 @@ def test_a_vision_student_distills_what_its_images_show(tiny_vision, tmp_path, m
         if kind == "tools":
             logged = [entry["tools/call_frequency"] for entry in trainer.state.log_history if "tools/call_frequency" in entry]
             assert logged == [1.0, 1.0] and trainer._tool_loop.failures == 0
-        if kind.startswith("gkd"):  # only a step that samples reads the images twice
+        if kind.startswith("gkd"):
             assert encoded == [kind == "gkd_sampled"] * 2
         return [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
 

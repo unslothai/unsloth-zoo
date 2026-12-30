@@ -1324,7 +1324,7 @@ def _grpo_has_media(item):
 
 
 def _place_image_column(row, messages):
-    # Keep placeholder resize options when the extractor would read directly from the column.
+    # a placeholder already holding an image is cleared; otherwise its resize options stay
     images = _grpo_images(row)
     if not images:
         return
@@ -3820,8 +3820,6 @@ def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False, 
 
 
 def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
-    """(model, batch, terminal, suppressed) -> the teacher's untempered log-prob of each next token: teacher_model's, or
-    the policy's own under teacher_policy (the adapter-off base)."""
 
     def logps(model, batch, terminal=None, suppressed=()):
         if teacher_policy is None:

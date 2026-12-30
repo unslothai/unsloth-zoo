@@ -670,12 +670,11 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args = MLXDistillationConfig(output_dir="/tmp/d", use_vllm=True, generation_kwargs={"n": 2})
     with pytest.raises(ValueError, match="n=1"):
         trainer._distillation_vllm_params("student")
-    monkeypatch.setattr(vllm_utils, "rollout_engine", None)  # a vision student asks for no engine
+    monkeypatch.setattr(vllm_utils, "rollout_engine", None)
     trainer._image_prompts = object()
     with pytest.warns(UserWarning, match="samples on MLX"):
         assert trainer._distillation_vllm_params("student") is None
-    # TRL's completions/* metrics: one value per generation (the accumulation window in training, each batch in
-    # evaluation), averaged over the log. Rows: EOS after 2 tokens, clipped at 3; here one row per micro-batch.
+    # one row per micro-batch: EOS after 2 tokens, clipped at 3
     trainer = MLXDistillationTrainer.__new__(MLXDistillationTrainer)
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_completions=True, per_device_train_batch_size=4)
     trainer.tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, decode=lambda ids, **k: str(ids))

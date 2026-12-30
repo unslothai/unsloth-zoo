@@ -267,7 +267,6 @@ def _full_width(values, inputs):
 
 
 def forward_logits(model, inputs):
-    """``model``'s logits for token ids or a collated vision batch."""
     from . import utils
 
     if isinstance(inputs, Mapping):
@@ -277,7 +276,7 @@ def forward_logits(model, inputs):
     else:
         logits = _model_logits(model(inputs))
     if isinstance(inputs, Mapping) or utils._is_vlm_model(model):
-        # Some audio models mask speech placeholders with -inf. Zero mass must contribute zero to KL.
+        # -inf (masked speech slots) would NaN the KL; -1e4 gives them zero mass.
         logits = mx.where(logits == -mx.inf, -1e4, logits)
     return logits
 
@@ -753,10 +752,10 @@ def _last_supervised_start(labels, start, end):
 
 
 class RowNotes:
-    """What staged rows carry beside their ids: a row's first supervised label is its note's key."""
+    """A staged row's note key is its first supervised label."""
 
     def __init__(self):
-        self._notes, self._keys = {}, itertools.count(1)  # atomic: a prefetch thread and evaluation both stage rows
+        self._notes, self._keys = {}, itertools.count(1)
 
     def put(self, note, once = False, unanswered = False, *, negative = False):
         key = next(self._keys)
@@ -765,7 +764,6 @@ class RowNotes:
         return key
 
     def drop(self, labels):
-        """The note of each row, given its labels; a stream's is forgotten."""
         return [note for note, _ in self._pop(labels)]
 
     def _pop(self, labels):
@@ -777,8 +775,6 @@ class RowNotes:
         return [(note, unanswered) for note, _, unanswered in held]
 
     def take(self, batch, marker = -100):
-        """(each row's note, the batch with its keys replaced by the tokens they stand on, an unanswered row's by
-        ``marker``)."""
         ids, _, labels = (np.array(a) for a in batch[:3])
         notes, unanswered = zip(*self._pop(labels))
         tokens = np.where(np.array(unanswered)[:, None], marker, ids)
@@ -806,9 +802,6 @@ def teacher_context(teacher_model, teacher_policy):
 
 def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
                                vllm_params = None, tools = None, vision = None):
-    """TRL GKDTrainer's on-policy branch: with probability lmbda, completions are the student's own (else the teacher's
-    under seq_kd). ``tools`` is a ToolLoop, ``vision`` the student's ImagePrompts; ``sample(batch, visit, images)`` updates
-    images, each row's ImagePrompt, with those its tools return."""
     from . import generate as generate_module
     from .generate import GenerationDefaults, GenerationRequest, SamplingParams
     from .grpo import _derived_seed, _rollout_sampling
@@ -841,7 +834,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
 
             from .vllm_utils import generate_with_live_adapter
 
-            extra = dict(vllm_params)  # the caller's keys win, as TRL updates SamplingParams with them
+            extra = dict(vllm_params)
             eos = () if extra.get("ignore_eos") else stop_ids
             stops = list(dict.fromkeys([*eos, *(extra.pop("stop_token_ids", None) or ())]))
             cap = extra.pop("max_tokens", None)
@@ -861,7 +854,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
             results = generate_module.generate_batch(writing_model, reader, requests, defaults=GenerationDefaults(
                 stop_token_ids=stops, token_ids_only=True, completion_batch_size=len(requests),
                 logits_warp=_rollout_sampling(sampling, ())[1],
-                prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs <=
+                prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs prefill <= completion batch
             ))
         return {row: list(result.token_ids) + ([] if result.finish_reason != "stop" else [
             eos_id if result.stop_token_id is None else result.stop_token_id]) for row, result in zip(prompts, results)}
@@ -921,7 +914,7 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
                 new_labels[row, len(prompt):len(tokens)] = tokens[len(prompt):]
                 if row in trained:
                     new_labels[row, len(prompt):len(tokens)][np.array(trained[row]) == 0] = -100
-        if not (new_labels != -100).any():  # no row had room to sample: keep the dataset rows
+        if not (new_labels != -100).any():
             return batch, False
         return (mx.array(new_ids), mx.array(new_lengths), mx.array(new_labels)), True
 
@@ -982,8 +975,7 @@ def teacher_load_kwargs(init_kwargs = None, revision = None):
 
 
 def load_teacher(model_name_or_path, revision = None, dtype = None, vision = False):
-    """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it;
-    ``vision`` keeps a vision model's tower and returns its processor."""
+    """Load and freeze a teacher in eval mode, set explicitly so dropout-bearing teachers stay deterministic."""
     from mlx.utils import tree_flatten
     from mlx_lm import load
 
@@ -1028,8 +1020,6 @@ def load_teacher(model_name_or_path, revision = None, dtype = None, vision = Fal
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
                       resident_bytes, system_bytes, student_model = None, teacher_policy = None, vision_labels = None):
-    """``teacher_policy`` scores the teacher as the student under it (adapters off); ``teacher_model`` is then unused.
-    ``vision_labels`` (ignored token ids, assistant token id) reads collated vision batches."""
     spec = gkd_spec(args)
     beta, temperature, chunk_size = spec.beta, spec.loss_temperature, spec.chunk_size
     candidate_k = _candidate_k(spec.candidate_k, vocab_size)
@@ -1096,7 +1086,6 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         return divergence(model, batch, mask if seen is None else mx.logical_and(mask, seen[:, 1:]))
 
     def loss_fn(model, batch, lengths, labels=None, vision=None):
-        # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
         steps = mx.arange(1, batch.shape[1])
         mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
         if labels is not None:
@@ -1127,7 +1116,7 @@ class ImagePrompt(NamedTuple):
     ids: tuple
     text: str
     images: tuple
-    inputs: dict | None  # the processor's outputs beside the ids
+    inputs: dict | None
 
 
 def place_column_images(row, processor = None):
@@ -1199,7 +1188,6 @@ def row_images(row, processor = None):
 
 
 class ImagePrompts:
-    """One vision model's processor over staged rows; ``options`` go to its chat template."""
 
     def __init__(self, processor, config, options = None):
         self.processor, self.tokenizer = processor, _get_processor_tokenizer(processor)
@@ -1207,12 +1195,10 @@ class ImagePrompts:
         self.options = dict(options or {})
 
     def render(self, row, prompt, completion = None):
-        """The ``row``'s prompt's text with its generation prompt; with a completion, (prompt text, completion text)."""
         if isinstance(prompt, str):
             if not isinstance(completion, list):
                 return prompt if completion is None else (prompt, completion)
             prompt = [{"role": "user", "content": prompt}]
-        # TRL's GOLD collator renders a prompt/completion row with its own options
         own = _vlm_row_template_options(row, prompt)
         options = {**self.options, **(own or {})}
         options.pop("add_generation_prompt", None)
@@ -1227,7 +1213,7 @@ class ImagePrompts:
             return _chat_template(self.processor, _normalize_mlx_messages(turns, is_vlm = True), tools = tools,
                                   kwargs = options, is_vlm = True, **mode)
 
-        if messages and messages[-1]["role"] == "assistant":  # TRL goes on with a prefilled answer
+        if messages and messages[-1]["role"] == "assistant":
             asked = text(messages, add_generation_prompt = False, continue_final_message = True)
         else:
             asked = text(messages, add_generation_prompt = True)
@@ -1240,7 +1226,6 @@ class ImagePrompts:
         return full[:split], full[split:]
 
     def plain(self, text, images):
-        """A prompt without a template, which would write the special tokens: those its tokenizer adds lead it."""
         bare, ids = (list(encode_mlx_text(self.tokenizer, text, add_special_tokens = add)) for add in (False, None))
         lead = ids[:len(ids) - len(bare)]
         if lead and ids == lead + bare:
@@ -1251,21 +1236,19 @@ class ImagePrompts:
     image_size = None
 
     def encode(self, text, images, ids = None):
-        """``text`` through the processor; staged ``ids`` stand for its result where no sample reads the rest."""
         if self.image_size is not None:
             images = tuple(item if isinstance(item, (PromptVideo, _AudioClip)) else
                            _resize_vlm_images([item], self.image_size)[0] for item in images)
         if ids is not None:
             return ImagePrompt(tuple(ids), text, tuple(images), None)
         prompt = ImagePrompt(*_encode_grpo_text(self.tokenizer, text, tuple(images), self.processor))
-        # A processor may still return pixels, which a model would then place in another row of the batch.
+        # pixels without an image token here would land in another row of the batch
         if any(not isinstance(item, (PromptVideo, _AudioClip)) for item in images) and self.image_token is not None and self.image_token not in prompt.ids \
                 and len(prompt.ids) <= len(encode_mlx_text(self.tokenizer, text)):
             raise ValueError("Unsloth: a row has images, but its prompt has no image token: use chat messages, or write the token.")
         return prompt
 
     def extended(self, prompt, ids, text = "", images = ()):
-        """``prompt`` as the head of ``ids``, which may hold ``images`` placed by ``text``."""
         original = prompt.ids
         if images:
             prompt = self.encode(prompt.text + text, (*prompt.images, *images))
@@ -1305,14 +1288,12 @@ class ImagePrompts:
         return None
 
     def unsampled(self):
-        """The tokens a rollout must not write: an image token without its image."""
         start = _config_get(self.config, "vision_start_token_id")
         extra = () if start is None else (start,)
         return sorted(_rollout_media_ids(self.processor, self.tokenizer, self.config, extra))
 
 
 def check_vision_teacher(student, teacher):
-    """TRL GOLD's rules for a teacher that reads the student's images."""
     if teacher is None:
         return
     if not _is_vlm_model(teacher):
@@ -1325,7 +1306,6 @@ def check_vision_teacher(student, teacher):
 
 
 def _chatml(example):
-    """TRL's maybe_convert_to_chatml: ``from``/``value`` turns become ``role``/``content``, ``conversations`` ``messages``."""
     names, row = {"from": "role", "value": "content"}, dict(example)
     for key in ("prompt", "completion", "messages", "conversations"):
         if isinstance(row.get(key), list):
@@ -1337,7 +1317,6 @@ def _chatml(example):
 
 
 def image_row(example):
-    """``example`` as a prompt and a completion: its own, or its messages split at their last assistant turn."""
     example = _chatml(example)
     if "prompt" in example:
         return example
@@ -1349,8 +1328,6 @@ def image_row(example):
 
 
 def image_completion_row(images, example, max_length):
-    """TRL's vision collator for one row, as (ids, completion start, prompt text): the prompt through the processor, the
-    completion's text encoded after it, the start kept over ``max_length``."""
     text, answer = images.render(example, example["prompt"], example["completion"])
     ids = list(images.encode(text, row_images(example, images.processor)).ids)
     room = max(max_length - len(ids), 0)
@@ -1360,7 +1337,6 @@ def image_completion_row(images, example, max_length):
 
 
 class ToolLoop:
-    """Runs each completion's tool calls and samples again after their results, whose tokens are not trained on."""
 
     def __init__(self, tokenizer, tools, max_completion_length, max_iterations = None, template_kwargs = None):
         try:
@@ -1387,8 +1363,8 @@ class ToolLoop:
         if not is_chat_template_prefix_preserving(tokenizer):
             self.template_kwargs["chat_template"] = get_training_chat_template(tokenizer)
         self._named = {tool.__name__: tool for tool in tools}
-        self.vision = None  # a vision student's ImagePrompts
-        self.calls = self.failures = 0  # since the caller last read them
+        self.vision = None
+        self.calls = self.failures = 0
 
     def _tool_calls(self, prompt, completion):
         if not completion:
@@ -1417,7 +1393,6 @@ class ToolLoop:
         return _normalize_mlx_messages([message], is_vlm = True)[0] if _row_has_images(message["content"]) else message
 
     def _suffix(self, messages, images):
-        """What tool messages add after an assistant turn, through the next generation prompt: (tokens, text)."""
         messages = [dict(message, tool_call_id=message.get("tool_call_id", f"{i:09d}")) for i, message in enumerate(messages)]
         calls = [{"type": "function", "id": message["tool_call_id"], "function": {"name": message["name"], "arguments": {}}}
                  for message in messages]
@@ -1437,9 +1412,6 @@ class ToolLoop:
         return after[len(before):], texts[1][len(texts[0]):]
 
     def run(self, prompts, completions, generate, max_length, images = None):
-        """(completions, masks) by row, extended by tool results (mask 0) and what ``generate({row: ids}, {row: budget},
-        turn)`` samples after them, within max_completion_length and max_length. ``images`` (each row's ImagePrompt) gain
-        those the tools return."""
         completions = {row: list(ids) for row, ids in completions.items()}
         masks, turn = {row: [1] * len(ids) for row, ids in completions.items()}, 0
         asked, pending = prompts, completions
