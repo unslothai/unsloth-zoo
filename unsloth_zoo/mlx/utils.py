@@ -7595,6 +7595,102 @@ def _vlm_clip_frames(processor):
     return _fixed_frame_count(video_processor)
 
 
+def _bind_prompt_media(row, messages, *kinds):
+    row = dict(row)
+    for kind in kinds:
+        parts = [
+            part for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"] if part.get("type") == kind
+        ]
+        if not parts:
+            continue
+        keys = (kind + "s", kind) if kind != "audio" else ("audio", "audios")
+        column = []
+        for key in keys:
+            value = row.get(key)
+            if value is not None:
+                column = value if isinstance(value, list) else [value]
+                column = [item for item in column if item is not None]
+                if kind == "video" and column:
+                    row[key] = column = [
+                        {k: v for k, v in item.items() if v is not None} if isinstance(item, dict) else item
+                        for item in column
+                    ]
+                if column:
+                    break
+        aliases = _AUDIO_PART_TYPES if kind == "audio" else (kind,)
+        inline = [next((part[k] for k in aliases if k in part), None) for part in parts]
+        bare = [part for part, value in zip(parts, inline) if value is None]
+        if kind == "image" and not bare and row.get("images") is None:
+            continue
+        if len(bare) in (0, len(parts)) and len(column) in (0, len(parts)):
+            if kind == "image" and bare and column:
+                row["images"] = column
+            continue
+        if len(column) == len(parts):
+            bare = parts
+        if len(column) != len(bare):
+            raise ValueError(
+                f"Unsloth MLX: {len(bare)} bare {kind} placeholders but {len(column)} column items. "
+                "Supply one item per bare placeholder in prompt order."
+            )
+        for part, item in zip(bare, column):
+            media = {kind: item}
+            if kind == "video":
+                media = _video_element_dict(list(item) if isinstance(item, tuple) else item)
+            if part.get(kind) is not None:
+                part.clear()
+            part.update(media, type=kind)
+        for key in keys:
+            row.pop(key, None)
+    return row
+
+
+def _flat_media_column(column, kind):
+    ndim, flat = 3 if kind == "image" else 4, []
+    for entry in column:
+        if isinstance(entry, (list, tuple)):  # images or whole clips, not one picture's pixels or one clip's frames
+            nested = not any(isinstance(x, (list, tuple)) or kind == "video" and getattr(x, "ndim", 0) != ndim for x in entry)
+        else:
+            nested = getattr(entry, "ndim", 0) == ndim + 1
+        flat.extend(entry if nested else [entry])
+    return [entry for entry in flat if entry is not None]
+
+
+def _bind_mixed_media(item, messages, processor, prompt_completion=False):
+    """Fill the empty parts of a prompt that also holds its own media; the extractor reads every other row."""
+    if not isinstance(item, dict) or not isinstance(messages, list):
+        return item
+    parts = [
+        part for message in messages
+        for part in (message["content"] if isinstance(message.get("content"), list) else [{"text": message.get("content")}])
+    ]
+    for kind in ("image", "video"):
+        filled = [part.get(kind) is not None for part in parts if part.get("type") == kind]
+        columns = (item.get(kind + "s"), item.get(kind))
+        if all(filled) or not any(filled) or all(
+            column is None or isinstance(column, (list, tuple)) and all(entry is None for entry in column)
+            for column in columns
+        ):
+            continue
+        if kind == "image":
+            slots = image_places(messages, _vlm_image_markers(processor)) or len(filled)  # None: numbered in the text
+        else:
+            marker = getattr(processor, "video_token", None)
+            slots = len(filled) + (sum(str(part.get("text")).count(marker) for part in parts) if marker else 0)
+        column = columns[0]
+        if isinstance(column, (list, tuple)) or getattr(column, "ndim", 0) in (1, 4 if kind == "image" else 5):
+            flat = _flat_media_column(column, kind)
+            full = len(flat) == slots and not (kind == "image" and prompt_completion)
+            if full and isinstance(column, (list, tuple)):  # nested images stay nested: the extractor does not resize them
+                flat = type(column)(entry for entry in column if entry is not None)
+            item = {**item, kind + "s": flat}
+            if full:
+                continue  # the extractor reads a full column itself, but hides a prompt/completion row's images
+        item = _bind_prompt_media(item, messages, kind)
+    return item
+
+
 def _extract_vlm_media(
     item,
     messages,
@@ -7621,7 +7717,7 @@ def _extract_vlm_media(
     if isinstance(item, dict):
         image = item.get("images")
         if image is not None:
-            images = image if isinstance(image, list) else [image]
+            images = list(image) if isinstance(image, list) else [image]  # a copy: the prompt's media join it below
             if any(entry is None for entry in images): images = [entry for entry in images if entry is not None]
         elif "image" in item:
             image = item.get("image")
@@ -7629,7 +7725,7 @@ def _extract_vlm_media(
                 top_level_image = image if isinstance(image, list) else [image]
         video = item.get("videos")
         if video is not None:
-            videos = video if isinstance(video, list) else [video]
+            videos = list(video) if isinstance(video, list) else [video]
             videos_from_row = True
         elif "video" in item:
             video = item.get("video")
@@ -9996,6 +10092,9 @@ def _collate_vlm_prompt_completion_batch(
                 prompt_messages, audio, processor,
             )
         all_audio.append(audio)
+        item = _bind_mixed_media(
+            item, (prompt_messages or []) + (completion_messages or []), processor, prompt_completion=True,
+        )
 
         if prompt_messages is not None:
             prompt_text = _render_vlm_messages(
@@ -10280,6 +10379,7 @@ def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, imag
             )
         else:
             messages = _normalize_vlm_messages(raw)
+            item = _bind_mixed_media(item, messages, processor)
             text = _render_vlm_messages(processor, messages, **_vlm_row_template_options(item, messages))
         if not text:
             raise ValueError(

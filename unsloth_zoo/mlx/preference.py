@@ -19,11 +19,10 @@ import numpy as np
 # Absolute: transformers' remote-code walk misresolves `from .cce.runtime_cce` and dies on a missing file.
 from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _resolve_chunk_size
 from .utils import (
+    _bind_prompt_media,
     live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
-    _AUDIO_PART_TYPES,
     _VIDEO_PART_TYPES,
-    _video_element_dict,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
     _VLM_RAGGED_MEDIA_PAYLOAD_KEYS,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
@@ -169,57 +168,6 @@ class PromptVideo:
 
     def __array__(self, dtype=None, copy=None):
         return np.asarray(self.frames, dtype=dtype)
-
-
-def _bind_prompt_media(row, messages, *kinds):
-    row = dict(row)
-    for kind in kinds:
-        parts = [
-            part for message in messages if isinstance(message.get("content"), list)
-            for part in message["content"] if part.get("type") == kind
-        ]
-        if not parts:
-            continue
-        keys = (kind + "s", kind) if kind != "audio" else ("audio", "audios")
-        column = []
-        for key in keys:
-            value = row.get(key)
-            if value is not None:
-                column = value if isinstance(value, list) else [value]
-                column = [item for item in column if item is not None]
-                if kind == "video" and column:
-                    row[key] = column = [
-                        {k: v for k, v in item.items() if v is not None} if isinstance(item, dict) else item
-                        for item in column
-                    ]
-                if column:
-                    break
-        aliases = _AUDIO_PART_TYPES if kind == "audio" else (kind,)
-        inline = [next((part[k] for k in aliases if k in part), None) for part in parts]
-        bare = [part for part, value in zip(parts, inline) if value is None]
-        if kind == "image" and not bare and row.get("images") is None:
-            continue
-        if len(bare) in (0, len(parts)) and len(column) in (0, len(parts)):
-            if kind == "image" and bare and column:
-                row["images"] = column
-            continue
-        if len(column) == len(parts):
-            bare = parts
-        if len(column) != len(bare):
-            raise ValueError(
-                f"Unsloth MLX: {len(bare)} bare {kind} placeholders but {len(column)} column items. "
-                "Supply one item per bare placeholder in prompt order."
-            )
-        for part, item in zip(bare, column):
-            media = {kind: item}
-            if kind == "video":
-                media = _video_element_dict(list(item) if isinstance(item, tuple) else item)
-            if part.get(kind) is not None:
-                part.clear()
-            part.update(media, type=kind)
-        for key in keys:
-            row.pop(key, None)
-    return row
 
 
 def _prompt_audio(row, processor):
