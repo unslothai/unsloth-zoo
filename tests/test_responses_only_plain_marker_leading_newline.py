@@ -29,15 +29,15 @@ def _render(turns):
     return text
 
 
-def _tokenizer():
+def _tokenizer(split = LLAMA3_SPLIT):
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.Sequence([
-        pre_tokenizers.Split(Regex(LLAMA3_SPLIT), behavior = "isolated"),
+        pre_tokenizers.Split(Regex(split), behavior = "isolated"),
         pre_tokenizers.ByteLevel(add_prefix_space = False, use_regex = False),
     ])
     tok.decoder = decoders.ByteLevel()
     questions = ["Explain gravity.", "Why is the sky blue?", "Name a color", "List two fruits!"]
-    corpus = [_render([(q, "Mass attracts mass.")]) for q in questions] * 50
+    corpus = [_render([(q, "Mass attracts mass.")]) + "\n\n\n" for q in questions] * 50
     trainer = trainers.BpeTrainer(
         vocab_size = 400, special_tokens = [EOS],
         initial_alphabet = pre_tokenizers.ByteLevel.alphabet(),
@@ -87,3 +87,10 @@ def test_a_marker_typed_without_its_newlines_is_user_text(before):
     tok = _tokenizer()
     question = f"{before}### Response:\nExplain gravity."
     assert _trained(tok, [(question, "Mass attracts mass.")]) == "Mass attracts mass." + EOS
+
+
+def test_a_marker_that_drops_one_of_its_two_newlines_finds_every_answer():
+    # GPT-2 and SmolLM2 write "\n\n###" as "\n", "\n", "###", but "\n\n\n###" as "\n\n", "\n", "###".
+    tok = _tokenizer(r" ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+")
+    turns = [("Explain gravity.", "Mass attracts mass."), ("Name a color", "Red.")]
+    assert _trained(tok, turns) == "Mass attracts mass." + EOS + "Red." + EOS

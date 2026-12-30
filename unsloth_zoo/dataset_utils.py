@@ -204,15 +204,20 @@ def _find_marker(marker, ids, spaces, tokenizer):
 pass
 
 
-def _without_lead(core, lead, ids, tokenizer):
-    """Starts of `core` in `ids` whose text before does not end in `lead` (".\\n\\n" can be one token)."""
+def _follows(lead, tokenizer):
+    """Whether the text of the tokens before a marker ends in `lead` (".\\n\\n" can be one token)."""
+    ends = _functools.lru_cache(maxsize = 1 << 16)(
+        lambda before: tokenizer.decode(list(before), clean_up_tokenization_spaces = False).endswith(lead))
+    return lambda ids, i: i > 0 and (ends((ids[i - 1],)) or ends(tuple(ids[max(0, i - len(lead)) : i])))
+pass
+
+
+def _without_lead(core, follows, ids):
     found, i = [], -1
     while True:
         try: i = ids.index(core[0], i + 1)
         except ValueError: return found
-        if ids[i : i + len(core)] == core and \
-            not tokenizer.decode(ids[max(0, i - len(lead)) : i], clean_up_tokenization_spaces = False).endswith(lead):
-            found.append(i)
+        if ids[i : i + len(core)] == core and not follows(ids, i): found.append(i)
 pass
 
 
@@ -1193,14 +1198,14 @@ def train_on_responses_only(
             spaced_markers = [(marker, spaces) for marker, spaces in ((free_Q, Q_spaces), (free_A, A_spaces)) if spaces]
             skip_spaces = skip_spaces or A_spaces
 
-    # A plain-text marker without its leading newline must still follow one, or "1### Response:" in a question matches.
+    # A plain-text marker must still follow the newline it dropped, or "1### Response:" in a question matches.
     led_markers = []
     if force_match and not native_tokens:
         added = _added_tokens(tokenizer)
-        for part, core, left in ((instruction_part, Q_must, Q_left), (response_part, A_must, A_left)):
-            lead = part[:len(part) - len(part.lstrip())]
-            if left and "\n" in lead and not any(str(added.get(i, "")).strip() for i in core):
-                led_markers.append((core, lead))
+        for core, left in ((Q_must, Q_left), (A_must, A_left)):
+            lead = tokenizer.decode(left, clean_up_tokenization_spaces = False) if left else ""
+            if "\n" in lead and not any(str(added.get(i, "")).strip() for i in core):
+                led_markers.append((core, _follows(lead, tokenizer)))
 
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
@@ -1926,7 +1931,7 @@ def train_on_responses_only(
             if (spaced_markers or led_markers) and forged_filler is not None:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer)[1] for m, s in spaced_markers),
-                                           *(_without_lead(core, lead, source_list, tokenizer) for core, lead in led_markers))
+                                           *(_without_lead(core, follows, source_list) for core, follows in led_markers))
             if forged:
                 input_ids = list(input_ids)
                 for i in forged: input_ids[i] = forged_filler
