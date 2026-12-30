@@ -14,6 +14,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 
 import torch
 import torch.utils.checkpoint
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 __all__ = [
     "LayerMajorAbort",
@@ -2155,7 +2156,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
                 params.append(p)
     try:
         outside = [(p, None if p.grad is None else p.grad.clone()) for p in params]
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         return None, "out of memory while saving the gradients a window would have to restore"
     if _compiles_unguarded():
         return None, "this torch has no torch.compiler.set_stance (2.6+) to keep a window from compiling"
@@ -2164,7 +2165,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         return None, f"over {_BUFFER_SNAPSHOT_MAX >> 20} MiB of decoder buffers to keep for a rollback"
     try:
         buffers.snapshot()
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         return None, "out of memory while saving the decoder buffers a window would have to restore"
     rng = _all_rng_state()
     watched = [(p, p.grad, None if p.grad is None else p.grad._version) for p in decoder]
@@ -2201,7 +2202,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
             if scope is not None:
                 try:
                     swapper._end_step()
-                except torch.OutOfMemoryError:
+                except out_of_memory_errors():
                     # Only the optional prefetch for the next step ran out: the step's gradients are complete.
                     reset = getattr(swapper, "reset", None)
                     if reset is not None:
@@ -2378,7 +2379,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         w.saved = w.outs = w.h0 = w.aux = w.routing = w.graphs = w.states = w.carried = w.consumed = None
         error, w.error = w.error, None
         if error is not None and (agreement.stage == 1 or
-                                  (not isinstance(error, torch.OutOfMemoryError) and not _recompile_limit(error))):
+                                  (not is_out_of_memory(error) and not _recompile_limit(error))):
             # Loss parts may have run collectives a rollback vote could pair with: raise as a standard step would.
             raise error
         if error is not None and _NO_COMPILE_MESSAGE in str(error):
@@ -2404,12 +2405,12 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
                 else:
                     swapper._backward_cut = cut
             w.backward(orig_calls, first = first)
-    except (torch.OutOfMemoryError, _ReplayAbort, Exception) as error:
+    except Exception as error:
         # With strict_backward, raise unless after_collectives is set: other ranks are still inside the backward.
-        if (not isinstance(error, (torch.OutOfMemoryError, _ReplayAbort)) and not _recompile_limit(error)) or \
+        if (not is_out_of_memory(error) and not isinstance(error, _ReplayAbort) and not _recompile_limit(error)) or \
                 (getattr(provider, "strict_backward", False) and not getattr(error, "after_collectives", False)):
             raise
-        reason = ("out of memory in the decoder backward" if isinstance(error, torch.OutOfMemoryError)
+        reason = ("out of memory in the decoder backward" if is_out_of_memory(error)
                   else str(error) if isinstance(error, _ReplayAbort)
                   else f"{COMPILED_IN_WINDOW} (decoder backward: {_first_line(error)})"
                   if _NO_COMPILE_MESSAGE in str(error)

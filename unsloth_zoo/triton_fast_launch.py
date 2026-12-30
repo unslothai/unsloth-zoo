@@ -12,6 +12,7 @@ import os
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 try:
     import triton
@@ -172,7 +173,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
             return compiled  # check syncs to host: defer to an eager call
         try:
             refs = [t.clone() for t in outs]
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return compiled  # outs are already valid; check on a later call
         for t in outs:  # flip bits so an unwritten element cannot match
             _poison(t)
@@ -182,7 +183,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
         except Exception as exc:
             for t, r in zip(outs, refs):
                 t.copy_(r)
-            if isinstance(exc, torch.cuda.OutOfMemoryError):
+            if is_out_of_memory(exc):
                 return compiled  # Out of memory is transient: record no verdict and keep fast launch on.
             _ENABLED = False
             _PLANS.clear()
@@ -196,7 +197,7 @@ def launch(kernel, grid, args, constexprs, device, outs, **options):
         return _full(kernel, grid, args, constexprs, options)
     try:
         _run(entry, grid, device, args)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return _full(kernel, grid, args, constexprs, options)  # transient: keep fast launch on
     except Exception:
         # An incompatible launcher signature raises before launching.

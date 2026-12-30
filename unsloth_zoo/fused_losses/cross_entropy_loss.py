@@ -26,6 +26,7 @@ import sys
 import contextlib
 import threading
 from unsloth_zoo.temporary_patches.common import UNSLOTH_ENABLE_LOGGING, UNSLOTH_COMPILE_DISABLE, torch_compile_options, logger
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from unsloth_zoo.temporary_patches.common import CHUNK_ALIGN_ROWS, chunk_row_bounds
 from unsloth_zoo.device_type import DEVICE_TYPE
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
@@ -61,9 +62,7 @@ _FUSED_CE_COMPILE_SUPPORTED = None if not _FUSED_CE_COMPILE_DISABLED else False
 
 def _is_out_of_memory(error):
     # BackendCompilerFailed / InductorError keep an OOM raised while compiling as inner_exception.
-    return isinstance(error, torch.OutOfMemoryError) or isinstance(
-        getattr(error, "inner_exception", None), torch.OutOfMemoryError
-    )
+    return is_out_of_memory(error) or is_out_of_memory(getattr(error, "inner_exception", None))
 
 @functools.cache
 def _get_mapping(autograd):
