@@ -1749,6 +1749,8 @@ def swapped_weights_resident(module, *, wait_only = False):
                 continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
+            if b.resident and getattr(b, "follower", None) is not None:
+                sw._release(b)   # its follower may have used up the copy on the card
             held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
@@ -3444,6 +3446,17 @@ class BlockSwap:
         b.follower = follower
         return b.home
 
+    def host_copy(self, idx, param):
+        """The weight of layer `idx` in host RAM. Its copy on the card then belongs to the follower until `left()`: it may
+        overwrite it, with `param.data` set to this one. None if the weight is not streamed from plain host RAM."""
+        i = self.pos.get(idx, -1)
+        b = self.blocks[i] if 0 <= i < len(self.blocks) else None
+        k = None if b is None else b.index.get(id(param))
+        if (k is None or not b.resident or b.slot is None or b.disk is not None or b.compressed() or b.in_vram()
+                or not b.host or b.host[k] is None or b.host[k].shape != param.shape):
+            return None
+        return b.host[k]
+
     def unhold(self, idx):
         """Stop holding layer `idx`; a release requested while it was held happens now."""
         i = self.pos.get(idx, -1)
@@ -4133,6 +4146,8 @@ class BlockSwap:
         self._slab_views = {}
         with _no_inference_mode():
             for b in self.blocks:
+                if b.resident and getattr(b, "follower", None) is not None:
+                    b.evict()   # its follower may have used up the copy on the card
                 if b.resident and getattr(b, "slot", None) is not None:
                     # torch.save refuses weights of several dtypes viewing one uint8 slot arena.
                     _own_slot_weights(b)

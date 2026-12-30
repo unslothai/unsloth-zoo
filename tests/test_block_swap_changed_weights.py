@@ -231,3 +231,38 @@ def test_a_follower_sees_the_weights_of_its_layer_at_every_visit():
     sw.enter(0)
     sw.enter(1)
     assert seen[-1] == 1 and seen.count(0) == 2
+
+
+def test_a_follower_may_use_up_the_copy_on_the_card():
+    class Follower:
+        def __init__(self, k, layer):
+            self.k, self.p = k, layer.w.weight
+
+        def arrived(self):
+            host = sw.host_copy(self.k, self.p)
+            assert torch.equal(self.p, host)
+            if self.p.data_ptr() != host.data_ptr():
+                self.p.data.fill_(7)
+                self.p.data = host
+
+        def left(self):
+            pass
+
+    layers = _layers().train()
+    wants = [layer.w.weight.detach().clone() for layer in layers]
+    sw = _swap(layers)
+    _mod._LIVE_SWAPS.add(sw)
+    for k, layer in enumerate(layers):
+        sw.follow(k, Follower(k, layer))
+    assert sw.host_copy(N, layers[0].w.weight) is None
+    assert sw.host_copy(0, layers[1].w.weight) is None
+    h = torch.randn(3, D)
+    for layer in layers:
+        h = torch.utils.checkpoint.checkpoint(layer, h.requires_grad_(), use_reentrant = False)
+    h.sum().backward()
+    for layer, want in zip(layers, wants):
+        with _mod.swapped_weights_resident(layer):
+            assert torch.equal(layer.w.weight, want)
+    layers[0](torch.randn(3, D))
+    sw.remove()
+    assert all(torch.equal(layer.w.weight, want) for layer, want in zip(layers, wants))
