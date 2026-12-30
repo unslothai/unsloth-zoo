@@ -19,6 +19,8 @@ KEPT_OUTPUT_STATS = collections.Counter()
 _KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide")
 # The 4-bit experts' products: only beside offloaded layers, and all of one kind or none, with a quarter of the RAM left free.
 _NF4_KINDS = ("nf4_narrow", "nf4_wide")
+_LINK_FULL = 0.15                        # share of a step spent waiting for weights: the products would wait there too
+_SWAPS = weakref.WeakSet()               # whose layers are offloaded
 LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
@@ -68,6 +70,12 @@ def _setting():
     if value in ("1", "true", "yes", "on"):
         return "on"
     return "auto" if measured_platform() else "off"
+
+
+def _waited_ms():
+    """The card's waits for offloaded weights, all steps together."""
+    from .block_swap_layer_major import swap_totals
+    return sum((swap_totals(swap) or {}).get("stall_ms", 0.0) for swap in list(_SWAPS))
 
 
 def _swap_used():
@@ -241,6 +249,7 @@ class _State:
     def __init__(self):
         self.phase, self.steps, self.last = "off", 0, None
         self.plain_s, self.kept_s = [], []
+        self.waited, self.plain_wall = 0.0, 0.0   # _waited_ms when the plain steps began, and their seconds
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, collections.Counter()
         self.layer = collections.Counter()   # most bytes of each kind in one layer
@@ -259,6 +268,8 @@ class _State:
         self.limit = {}
         if self.tokens > 1.05 * self.sized_for:
             # Runs without kept outputs once: its peak then says what fits beside it.
+            if self.sized_for and any(self.layer[k] for k in _NF4_KINDS):
+                _free_pool()   # too small for this length, yet still page-locked: the RAM rule would count them as reusable
             self.sized_for, self.kinds = self.tokens, None
         elif self.phase in ("fill", "kept", "on"):
             self.limit = self._limits(device)
@@ -319,11 +330,16 @@ class _State:
         elif self.phase == "warmup":
             if forced or self.steps >= (3 if MICRO_BATCHES[0] == 1 else 2 * MICRO_BATCHES[0] + 1):
                 self.phase = "fill" if forced else "plain"
+                self.waited = 0.0 if forced else _waited_ms()
         elif self.phase == "plain":
             if seconds is not None:
                 self.plain_s.append(seconds)
+            self.plain_wall += last[0] if last is not None else 0.0
             if _enough(self.plain_s):
                 self.phase = "fill"
+                if _waited_ms() - self.waited > _LINK_FULL * 1e3 * self.plain_wall:
+                    KEPT_OUTPUT_STATS["link_full"] += 1
+                    self.allowed = tuple(k for k in self.allowed if k not in _NF4_KINDS)
             elif self.steps > 12 * MICRO_BATCHES[0]:
                 self.phase = "off"   # no token counts to time steps by
         elif self.phase == "fill" and self.limit:
@@ -396,8 +412,10 @@ def replaying():
     return _frame()[1]
 
 
-def layers_offloaded():
+def layers_offloaded(swap = None):
     LINEARS[0] = _setting() != "off"
+    if swap is not None:
+        _SWAPS.add(swap)
 
 
 def nf4_kind(outputs, inputs):

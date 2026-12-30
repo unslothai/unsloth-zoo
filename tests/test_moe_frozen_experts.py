@@ -6,6 +6,8 @@ import os
 import subprocess
 import sys
 import threading
+import types
+import weakref
 
 import pytest
 import torch
@@ -579,3 +581,36 @@ def test_offloaded_layers_reuse_the_nf4_products_that_fit(host, monkeypatch, ram
     assert len(calls) == 6 - hits
     assert KO.KEPT_OUTPUT_STATS["taken_nf4_narrow"] == (hits >= 1)
     assert KO.KEPT_OUTPUT_STATS["taken_nf4_wide"] == (hits == 2)
+
+
+@pytest.mark.parametrize("kind, longer, freed", [("nf4_narrow", 48, 1), ("nf4_narrow", 25, 0), ("experts", 48, 0)])
+def test_a_longer_batch_first_gives_back_the_blocks_of_the_shorter_products(host, monkeypatch, kind, longer, freed):
+    calls, x = [], torch.zeros(4, 8)
+    monkeypatch.setattr(KO, "_free_pool", lambda: calls.append(1))
+    monkeypatch.setattr(KO, "_frame", lambda: (types.SimpleNamespace(outputs = None), False))
+    for tokens in (24, 24, 24, longer, 24):
+        KO.step_begin(tokens)
+        KO.keep(kind, [x])
+    assert len(calls) == freed
+
+
+@pytest.mark.parametrize("share, tried", [(0.05, True), (0.4, False)])
+def test_no_nf4_product_is_tried_where_the_link_is_full(host, monkeypatch, share, tried):
+    from unsloth_zoo import block_swap_layer_major as lm
+
+    class Swap:
+        pass
+
+    now, x, swap = [0.0], torch.zeros(4, 8), Swap()
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "_SWAPS", weakref.WeakSet())
+    monkeypatch.setattr(lm, "swap_totals", lambda s: {"stall_ms": share * 1e3 * now[0]} if s is swap else None)
+    KO.layers_offloaded(swap)
+    for _ in range(9):
+        monkeypatch.setattr(KO, "_frame", lambda frame = types.SimpleNamespace(outputs = None): (frame, False))
+        KO.step_begin(1000, clock = lambda: now[0])
+        KO.keep("linear_attention", [x])
+        KO.keep("nf4_wide", [x])
+        now[0] += 2
+    assert KO.KEPT_OUTPUT_STATS["kept_linear_attention"]
+    assert bool(KO.KEPT_OUTPUT_STATS["kept_nf4_wide"]) == tried and KO.KEPT_OUTPUT_STATS["link_full"] == (not tried)
