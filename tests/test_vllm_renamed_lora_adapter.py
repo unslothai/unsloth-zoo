@@ -88,3 +88,81 @@ def test_strip_keeps_module_names_that_contain_the_adapter_name(name):
         f"m.layers.0.{name}_mlp.up.lora_A.weight": 1,
         f"m.layers.0.{name}_mlp.up.lora_B.weight": 2,
     }
+
+
+def test_live_request_follows_base_model_set_adapter(lora_request, tmp_path):
+    model = _peft_model("default", "other")
+    model.base_model.set_adapter(["other"])
+    request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    assert request.lora_config["r"] == model.peft_config["other"].r
+    q = model.base_model.model.model.layers[0].self_attn.q_proj
+    a = request.lora_tensors["base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight"]
+    assert torch.equal(a, q.lora_A["other"].weight)
+
+
+def test_live_request_holds_every_active_adapter(lora_request, tmp_path):
+    from peft import LoraConfig
+
+    model = _peft_model("default", "inactive")
+    model.add_adapter("other", LoraConfig(r = 4, lora_alpha = 8, target_modules = ["v_proj"]))
+    model.base_model.set_adapter(["default", "other"])
+    request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    assert request.lora_config["target_modules"] == ["q_proj", "v_proj"]
+    attn = model.base_model.model.model.layers[0].self_attn
+    assert len(request.lora_tensors) == 4
+    for proj, name in (("q_proj", "default"), ("v_proj", "other")):
+        for side in ("lora_A", "lora_B"):
+            key = f"base_model.model.model.layers.0.self_attn.{proj}.{side}.weight"
+            assert torch.equal(request.lora_tensors[key], getattr(getattr(attn, proj), side)[name].weight)
+    model.set_adapter("default")
+    request = vu._build_lora_request(model, str(tmp_path), True, 2)
+    assert request.lora_config["target_modules"] == ["q_proj"]
+    assert len(request.lora_tensors) == 2
+
+
+@pytest.mark.parametrize("target,alpha", [("q_proj", 8), ("v_proj", 4)], ids = ["same_layer", "other_scale"])
+def test_live_request_refuses_adapters_vllm_cannot_join(lora_request, tmp_path, target, alpha):
+    from peft import LoraConfig
+
+    model = _peft_model("default")
+    model.add_adapter("other", LoraConfig(r = 4, lora_alpha = alpha, target_modules = [target]))
+    model.base_model.set_adapter(["default", "other"])
+    with pytest.raises(NotImplementedError, match = "fast_inference = False"):
+        vu._build_lora_request(model, str(tmp_path), True, 1)
+
+
+def test_joined_request_uses_the_config_of_the_active_adapters(lora_request, tmp_path):
+    from peft import LoraConfig
+
+    model = _peft_model("default")
+    model.add_adapter("a", LoraConfig(r = 8, lora_alpha = 64, target_modules = ["k_proj"]))
+    model.add_adapter("b", LoraConfig(r = 8, lora_alpha = 64, target_modules = ["v_proj"], modules_to_save = []))
+    model.base_model.set_adapter(["a", "b"])
+    request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    assert (request.lora_config["r"], request.lora_config["lora_alpha"]) == (8, 64)
+    assert request.lora_config["target_modules"] == ["k_proj", "v_proj"]
+
+
+def test_joined_request_leaves_out_folded_layers(lora_request, tmp_path):
+    from peft import LoraConfig
+
+    model = _peft_model("default")
+    model.add_adapter("other", LoraConfig(r = 4, lora_alpha = 8, target_modules = ["v_proj"]))
+    model.base_model.set_adapter(["default", "other"])
+    attn = "base_model.model.model.layers.0.self_attn"
+    request = vu._build_lora_request(model, str(tmp_path), True, 1, exclude = {f"{attn}.q_proj"})
+    assert sorted(request.lora_tensors) == [f"{attn}.v_proj.lora_A.weight", f"{attn}.v_proj.lora_B.weight"]
+    assert vu._build_lora_request(model, str(tmp_path), True, 2, exclude = {f"{attn}.q_proj", f"{attn}.v_proj"}) is None
+
+
+@pytest.mark.parametrize("target", ["q_proj", "v_proj"])
+def test_added_but_inactive_adapter_changes_nothing(lora_request, tmp_path, target):
+    from peft import LoraConfig
+
+    model = _peft_model("default")
+    before = vu._build_lora_request(model, str(tmp_path), True, 1)
+    model.add_adapter("ref", LoraConfig(r = 2, lora_alpha = 2, target_modules = [target]))
+    after = vu._build_lora_request(model, str(tmp_path), True, 2)
+    assert after.lora_config == before.lora_config
+    assert list(after.lora_tensors) == list(before.lora_tensors)
+    assert all(torch.equal(after.lora_tensors[k], v) for k, v in before.lora_tensors.items())
