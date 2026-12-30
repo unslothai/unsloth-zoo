@@ -11,6 +11,7 @@ __all__ = [
     "CALLS",
 ]
 
+from contextvars import ContextVar
 import functools
 import math
 import os
@@ -2149,6 +2150,9 @@ if _OPS is None:
         (hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
          want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy, *_) = inputs
         ctx.want_u = want_u
+        # Read the permission now: the ContextVar is reset before backward runs.
+        manual = _GRPO_MANUAL_DDP.get() if need_w and not torch.compiler.is_compiling() else None
+        ctx.manual_ddp = weakref.ref(manual[1]) if manual is not None and manual[0] is weight else None
         # Lazy entropy: its gradient is recomputed only when one arrives (a logged entropy costs nothing).
         ctx.ent_lazy = bool(want_u and ent_lazy and want_ent)
         ctx.need = (need_h, need_w, need_b)
@@ -2188,7 +2192,7 @@ if _OPS is None:
         g = g_logps.float() if g_logps is not None else torch.zeros_like(lse)
         ge = g_ent.float() if (g_ent is not None and ent.numel() > 0) else lse.new_empty(0)
         temperature, mul, div, cap, compute_dtype, rows = ctx.args
-        if need_w and _head_grad_ready(weight):
+        if need_w and _head_grad_ready(weight, ctx.manual_ddp):
             CALLS["lp_head_inplace"] += 1
             gh, _, gb = _OPS["lp_bwd_impl"](
                 hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul, div, cap,
@@ -3297,7 +3301,10 @@ CALLS.setdefault("ce_head_repair", 0)
 CALLS.setdefault("ce_head_undo", 0)
 
 
-def _plain_head_leaf(weight):
+_GRPO_MANUAL_DDP = ContextVar("_GRPO_MANUAL_DDP", default = None)
+
+
+def _plain_head_leaf(weight, manual_ddp = None):
     if torch.compiler.is_compiling() or weight.device.type not in _HEAD_DEVICES:
         return False
     if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
@@ -3307,6 +3314,8 @@ def _plain_head_leaf(weight):
         return False
     if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
         return False
+    if manual_ddp is not None and getattr(manual_ddp(), "_unsloth_ddp_forward_with_grad", None) is False:
+        return True
     return not (torch.distributed.is_available() and torch.distributed.is_initialized())
 
 
@@ -3315,9 +3324,9 @@ def _plain_head_grad(weight, g):
             and g.device == weight.device and g.is_contiguous() and g._base is None and not g.requires_grad)
 
 
-def _head_grad_ready(weight):
+def _head_grad_ready(weight, manual_ddp = None):
     """The log-prob backward may add straight into weight.grad: accumulation steps after the first one."""
-    return (_HEAD_INPLACE and not torch.is_grad_enabled() and _plain_head_leaf(weight) and weight.grad is not None
+    return (_HEAD_INPLACE and not torch.is_grad_enabled() and _plain_head_leaf(weight, manual_ddp) and weight.grad is not None
             and _plain_head_grad(weight, weight.grad) and _head_accumulates(weight))
 
 
