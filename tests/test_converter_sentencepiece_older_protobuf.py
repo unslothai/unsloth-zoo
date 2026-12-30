@@ -6,14 +6,17 @@
 import os
 import subprocess
 import sys
+from importlib.metadata import distributions
 
 import pytest
 
-pytest.importorskip("sentencepiece")
-pytest.importorskip("transformers")
+from unsloth_zoo import gguf_tokenizers_compat
+from unsloth_zoo.gguf_tokenizers_compat import patch_converter_source_for_sentencepiece_protobuf
 
-from unsloth_zoo import gguf_tokenizers_compat  # noqa: E402
-from unsloth_zoo.gguf_tokenizers_compat import patch_converter_source_for_sentencepiece_protobuf  # noqa: E402
+# Installed, not importable: Unsloth blocks sentencepiece in its own process on Windows, not in the converter's.
+needs_packages = pytest.mark.skipif(
+    not all(any(distributions(name = name)) for name in ("sentencepiece", "transformers")),
+    reason = "sentencepiece or transformers is not installed")
 
 # llama.cpp's converters of XLM-RoBERTa and T5 import the file like this.
 CONVERTER = b"""import os, sys
@@ -47,6 +50,7 @@ def _run(tmp_path, source):
                           errors = "replace", env = env, timeout = 600)
 
 
+@needs_packages
 @pytest.mark.skipif(sys.platform == "win32", reason = "the converter leaves sentencepiece alone on Windows")
 def test_refused_file_is_replaced_by_the_one_of_transformers(tmp_path):
     assert _run(tmp_path, OLDER_PROTOBUF + CONVERTER).returncode != 0
@@ -54,6 +58,7 @@ def test_refused_file_is_replaced_by_the_one_of_transformers(tmp_path):
     assert out.returncode == 0 and "OK transformers.utils.sentencepiece_model_pb2" in out.stdout, out.stderr[-1500:]
 
 
+@needs_packages
 def test_working_pair_runs_as_without_the_patch(tmp_path):
     """Same file, same protobuf backend, and nothing of either package loaded before the converter asks for it."""
     before = _run(tmp_path, CONVERTER)
