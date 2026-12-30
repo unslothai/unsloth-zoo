@@ -182,22 +182,32 @@ SENTENCEPIECE_PROTOBUF_MARKER = "# unsloth: sentencepiece built for a newer prot
 
 # Pasted into the generated converter too.
 def _unsloth_sentencepiece_protobuf():
-    # sentencepiece 0.2.3 refuses protobuf below 7.36.1 (Colab has 6.33.6), and the converters of XLM-RoBERTa, T5
-    # and InternLM2 import its file. Transformers ships the same definition for older protobuf.
+    # sentencepiece 0.2.3 refuses protobuf below 7.36.1 (Colab has 6.33.6); Transformers ships its file for older ones.
+    # Acts only when the file is imported: llama.cpp picks the protobuf backend right before, for XLM-RoBERTa and T5.
     import importlib, sys
-    name = "sentencepiece.sentencepiece_model_pb2"
-    try:
-        # Windows policies may block sentencepiece, so only the models that need it load it there.
-        if sys.platform == "win32" or name in sys.modules: return False
-        importlib.import_module("sentencepiece")
-    except Exception: return False
-    try: importlib.import_module(name)
-    except Exception:
-        for older in ("sentencepiece_model_pb2_new", "sentencepiece_model_pb2"):
-            try: sys.modules[name] = importlib.import_module("transformers.utils." + older)
-            except Exception: continue
-            return True
-    return False
+    if sys.platform == "win32": return False
+
+    class Finder:
+        @classmethod
+        def find_spec(cls, name, path = None, target = None):
+            if name != "sentencepiece.sentencepiece_model_pb2": return None
+            found = (finder.find_spec(name, path, target) for finder in list(sys.meta_path) if finder is not cls)
+            spec = next(filter(None, found), None)
+            run = getattr(getattr(spec, "loader", None), "exec_module", None)
+            if run is None: return spec
+
+            def exec_module(module):
+                try: run(module)
+                except Exception:
+                    for older in ("sentencepiece_model_pb2_new", "sentencepiece_model_pb2"):
+                        try: sys.modules[name] = importlib.import_module("transformers.utils." + older)
+                        except Exception: continue
+                        return
+                    raise
+            spec.loader.exec_module = exec_module
+            return spec
+    sys.meta_path.insert(0, Finder)
+    return True
 
 
 try:
