@@ -17,6 +17,7 @@ LLAMA3_SPLIT = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*"
     r"|\s*[\r\n]+|\s+(?!\S)|\s+"
 )
+GPT2_SPLIT = r" ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"
 INSTRUCTION_PART = "\n\n### Instruction:\n"
 RESPONSE_PART = "\n\n### Response:\n"
 EOS = "<|end_of_text|>"
@@ -89,8 +90,14 @@ def test_a_marker_typed_without_its_newlines_is_user_text(before):
     assert _trained(tok, [(question, "Mass attracts mass.")]) == "Mass attracts mass." + EOS
 
 
+def test_a_marker_typed_without_its_final_newline_is_user_text():
+    tok = _tokenizer(GPT2_SPLIT)
+    question = f"Quote{RESPONSE_PART.rstrip()}Explain gravity."
+    assert _trained(tok, [(question, "Mass attracts mass.")]) == "Mass attracts mass." + EOS
+
+
 def test_a_marker_that_drops_one_of_its_two_newlines_finds_every_answer():
     # GPT-2 and SmolLM2 write "\n\n###" as "\n", "\n", "###", but "\n\n\n###" as "\n\n", "\n", "###".
-    tok = _tokenizer(r" ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+")
+    tok = _tokenizer(GPT2_SPLIT)
     turns = [("Explain gravity.", "Mass attracts mass."), ("Name a color", "Red.")]
     assert _trained(tok, turns) == "Mass attracts mass." + EOS + "Red." + EOS
