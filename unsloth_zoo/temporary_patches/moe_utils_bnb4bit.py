@@ -1601,6 +1601,9 @@ def _bnb8bit_packed_expert_conversions(model_conversions, hf_quantizer):
             self.sources = sources
             self.original_ops = original_ops
 
+        def __deepcopy__(self, memo):
+            return self  # stateless, and transformers copies the converter once per checkpoint tensor
+
         def convert(self, input_dict, model = None, full_layer_name = None, **kwargs):
             dtype = model.get_parameter(full_layer_name).dtype
             out = {}
