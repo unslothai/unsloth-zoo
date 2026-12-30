@@ -281,38 +281,33 @@ def test_a_model_split_over_cards_keeps_a_small_lora(first):
     assert first == [True, True]
 
 
-@pytest.mark.parametrize("on", [None, False, True])
-def test_a_packed_layer_of_a_split_model_rounds_once_only_on_request(first, monkeypatch, on):
-    layer, x = _layer(), _x()
-    layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
-    layer(x)
-    _placed(layer)
-    if on is not None:
-        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first_more_packed", on)
-    layer(x)
-    assert first == [True, bool(on)]
+def _packed(layer):
+    base = layer.base_layer
+    base._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, base.weight.t())
 
 
-@pytest.mark.parametrize("on", [None, False, True])
-def test_a_packed_layer_with_two_adapters_rounds_once_only_on_request(first, monkeypatch, on):
-    layer, x = _layer(), _x()
-    layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
-    layer(x)
-    _two_adapters(layer)
-    if on is not None:
-        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_first_more_packed", on)
-    layer(x)
-    assert first == [True, bool(on)]
+@pytest.mark.parametrize("change", [_placed, _two_adapters])
+def test_a_packed_layer_of_a_split_model_or_with_two_adapters_keeps_a_small_lora(first, change):
+    grads, x = [], _x()
+    for packed in (False, True):
+        torch.manual_seed(5)
+        layer = _layer()
+        change(layer)
+        if packed:
+            _packed(layer)
+        grads.append(_grads(layer, x))
+    assert first == [True, True]
+    assert all(torch.equal(a, b) for a, b in zip(*grads))
 
 
 @pytest.mark.parametrize("packed", [False, True])
 def test_a_layer_with_one_of_two_active_adapters(first, packed):
     layer, x = _layer(), _x()
     if packed:
-        layer.base_layer._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, layer.base_layer.weight.t())
+        _packed(layer)
     layer.set_adapter(["default", "on_other_layers"])
     layer(x)
-    assert first == [not packed]
+    assert first == [True]
 
 
 def test_every_layer_of_a_chain_takes_the_fast_path(first):
