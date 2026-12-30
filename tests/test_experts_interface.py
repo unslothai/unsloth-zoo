@@ -472,6 +472,80 @@ def test_dense_stacks_follow_generates_decode_switch_to_batched_mm(monkeypatch):
     assert calls == ["batched_mm", "grouped_mm", "unsloth"]
 
 
+def _writes_with(monkeypatch, card, answers, experts, top_k, hidden, intermediate, dtype = torch.float16, triton = False,
+                 cuda = "13.0"):
+    """The implementation of one generate() step on a card this machine does not have."""
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    monkeypatch.setattr(MEI, "_MEMORY_BANDWIDTH", {}, raising = False)
+    monkeypatch.setattr(torch.version, "cuda", cuda)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(**card))
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda *a: None)
+    monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", None)
+    monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h, i: triton)
+    monkeypatch.setattr(MEI, "_DECODING_DEPTH", 1)
+
+    def stack(*shape):
+        meta = torch.empty(experts, *shape, dtype = dtype, device = "meta")
+        return types.SimpleNamespace(
+            shape = meta.shape, dtype = dtype, device = torch.device("cuda", 0), numel = meta.numel,
+        )
+    m = types.SimpleNamespace(_parameters = {
+        "gate_up_proj": stack(2 * intermediate, hidden), "down_proj": stack(hidden, intermediate),
+    })
+    h, i = torch.zeros(answers, 1), torch.zeros(answers, top_k, dtype = torch.long)
+    with torch.no_grad():
+        return "batched_mm" if MEI._batched_mm_is_faster(m, h, i) else "grouped_mm"
+
+
+_T4 = dict(memory_clock_rate = 5001000, memory_bus_width = 256, major = 7, minor = 5)
+_RADEON_8060S = dict(memory_clock_rate = 4000000, memory_bus_width = 256, major = 11, minor = 5, is_integrated = True)
+_EXPERT_SIZES = {
+    "glm": dict(experts = 64, top_k = 4, hidden = 2048, intermediate = 1536),
+    "granite": dict(experts = 40, top_k = 8, hidden = 1536, intermediate = 512),
+    "deepseek": dict(experts = 64, top_k = 6, hidden = 2048, intermediate = 1408),
+    "olmoe": dict(experts = 64, top_k = 8, hidden = 2048, intermediate = 1024),
+}
+
+
+@pytest.mark.parametrize("sizes, last_batched, first_grouped", [("glm", 4, 8), ("granite", 8, 16), ("deepseek", 4, 8), ("olmoe", 4, 8)])
+def test_many_answers_are_written_with_grouped_mm_before_transformers_5_27(monkeypatch, sizes, last_batched, first_grouped):
+    # The faster one as timed on a T4 with transformers 5.5.4 and 5.22.2.
+    route = lambda answers: _writes_with(monkeypatch, _T4, answers, **_EXPERT_SIZES[sizes])
+    assert route(first_grouped) == route(4 * first_grouped) == "grouped_mm"
+    assert route(1) == route(last_batched) == "batched_mm"
+
+
+def test_a_kernel_without_a_loop_takes_over_earlier_and_a_fast_card_later(monkeypatch):
+    glm = _EXPERT_SIZES["glm"]
+    radeon = dict(cuda = None, dtype = torch.bfloat16, **glm)
+    assert _writes_with(monkeypatch, _RADEON_8060S, 1, triton = True, **radeon) == "batched_mm"
+    assert _writes_with(monkeypatch, _RADEON_8060S, 2, triton = True, **radeon) == "grouped_mm"
+    b200 = dict(memory_clock_rate = 3996000, memory_bus_width = 8192, major = 10, minor = 0)
+    assert _writes_with(monkeypatch, b200, 16, triton = True, **glm) == "batched_mm"
+    assert _writes_with(monkeypatch, b200, 128, triton = True, **glm) == "grouped_mm"
+
+
+@pytest.mark.parametrize("card, bandwidth", [
+    (_RADEON_8060S, 256e9),
+    (dict(memory_clock_rate = 1258000, memory_bus_width = 256, major = 12, minor = 0, is_integrated = False), 644e9),
+    (dict(memory_clock_rate = 1300000, memory_bus_width = 8192, major = 9, minor = 4), 5325e9),
+])
+def test_the_memory_bandwidth_of_radeon_cards(monkeypatch, card, bandwidth):
+    import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
+    monkeypatch.setattr(MEI, "_MEMORY_BANDWIDTH", {})
+    monkeypatch.setattr(torch.version, "cuda", None)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(**card))
+    assert MEI._memory_bandwidth(0) == pytest.approx(bandwidth, rel = 0.01)
+
+
+def test_writing_keeps_batched_mm_where_the_estimate_has_no_facts(monkeypatch):
+    many = dict(answers = 32, **_EXPERT_SIZES["glm"])
+    no_clock = dict(major = 7, minor = 5)   # torch before it reported the memory clock
+    assert _writes_with(monkeypatch, no_clock, **many) == "batched_mm"
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert _writes_with(monkeypatch, _T4, **many) == "batched_mm"
+
+
 def test_dense_stacks_follow_transformers_choice_per_call(monkeypatch):
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
     calls = []
