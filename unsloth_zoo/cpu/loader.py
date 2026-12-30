@@ -4,6 +4,7 @@
 __all__ = ["FastCPUModel"]
 
 import contextlib
+import fnmatch
 import gc
 import functools
 import inspect
@@ -5013,24 +5014,32 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
-# In the order in which Transformers looks for them.
-_HUB_WEIGHT_FILES = ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json")
+# In the order in which Transformers looks for them, with the shards of an index.
+_HUB_WEIGHT_FILES = {
+    "model.safetensors": None,
+    "model.safetensors.index.json": "model*-of-*.safetensors",
+    "pytorch_model.bin": None,
+    "pytorch_model.bin.index.json": "pytorch_model*-of-*.bin",
+}
 
 
 def _say_what_stays_on_the_hub(repo_id, token = None, revision = None):
     """Called after merged weights were uploaded. Files of the user on the Hub are never deleted."""
     try:
         from huggingface_hub import HfApi
-        api = HfApi(token = token)
-        if api.file_exists(repo_id, "adapter_config.json", revision = revision):
+        files = HfApi(token = token).list_repo_tree(repo_id, expand = True, revision = revision)
+        written, dates = {file.path: file.last_commit.date for file in files}, {}
+        if "adapter_config.json" in written:
             print(
                 f"Unsloth: {repo_id} still holds a LoRA adapter (adapter_config.json) from an earlier upload. Nothing was "
                 "deleted, but loading this repo can apply that LoRA on top of the merged weights, or load the base "
                 "model instead of them. Delete that file on the Hub, or push to a new repo."
             )
-        info = api.get_paths_info(repo_id, list(_HUB_WEIGHT_FILES), expand = True, revision = revision)
-        dates = {file.path: file.last_commit.date for file in info}
-        loaded, newest = next(name for name in _HUB_WEIGHT_FILES if name in dates), max(dates, key = dates.get)
+        for weights, shards in _HUB_WEIGHT_FILES.items():
+            if weights in written:
+                # The Hub does not commit an unchanged index again, only its shards.
+                dates[weights] = max(written[name] for name in (weights, *fnmatch.filter(written, shards or "")))
+        loaded, newest = next(iter(dates)), max(dates, key = dates.get)
         if dates[loaded] < dates[newest]:
             print(
                 f"Unsloth: {repo_id} still holds {loaded} from an earlier upload. Nothing was deleted, but "

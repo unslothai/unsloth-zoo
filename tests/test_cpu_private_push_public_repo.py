@@ -105,9 +105,8 @@ def _upload(files, save_method = "merged_16bit", **push):
     L = _loader()
     m = _model(L)
     api = _fake_api(True)
-    api.file_exists.side_effect = lambda repo, name, revision = None: name in files
-    api.get_paths_info.side_effect = lambda repo, names, expand, revision = None: [
-        types.SimpleNamespace(path = n, last_commit = types.SimpleNamespace(date = files[n])) for n in names if n in files
+    api.list_repo_tree.side_effect = lambda repo, expand, revision = None: [
+        types.SimpleNamespace(path = n, last_commit = types.SimpleNamespace(date = date)) for n, date in files.items()
     ]
     info = types.SimpleNamespace(pr_revision = "refs/pr/3", repo_url = types.SimpleNamespace(repo_id = "me/existing"))
     with mock.patch("huggingface_hub.HfApi", return_value = api), mock.patch.object(type(m), "push_to_hub", return_value = info):
@@ -120,6 +119,10 @@ def _upload(files, save_method = "merged_16bit", **push):
     ({"model.safetensors": 1, "pytorch_model.bin": 2}, "me/existing still holds model.safetensors"),
     ({"model.safetensors": 2, "adapter_config.json": 1}, "me/existing still holds a LoRA adapter"),
     ({"model.safetensors": 2, "pytorch_model.bin": 1, "model.safetensors.index.json": 1}, None),
+    # The same index as before: only the shards are committed again.
+    ({"model.safetensors": 2, "model.safetensors.index.json": 1, "model-00001-of-00002.safetensors": 3},
+     "me/existing still holds model.safetensors"),
+    ({"pytorch_model.bin": 2, "model.safetensors.index.json": 1, "model-00001-of-00002.safetensors": 3}, None),
     ({"model.safetensors": 1}, None),
     ({}, None),
 ])
@@ -129,14 +132,15 @@ def test_a_merged_push_names_old_files_that_are_still_loaded(capsys, files, told
     assert out.count("still holds") == bool(told) and (told or "") in out
     api.delete_file.assert_not_called()
     api.create_commit.assert_not_called()
+    api.list_repo_tree.assert_called_once()
 
 
 def test_old_files_are_looked_for_where_the_push_went(capsys):
     old = {"model.safetensors": 1, "model.safetensors.index.json": 2, "adapter_config.json": 1}
-    assert _upload(old, create_pr = True).get_paths_info.call_args.kwargs["revision"] == "refs/pr/3"
-    assert _upload(old, revision = "dev").get_paths_info.call_args.kwargs["revision"] == "dev"
+    assert _upload(old, create_pr = True).list_repo_tree.call_args.kwargs["revision"] == "refs/pr/3"
+    assert _upload(old, revision = "dev").list_repo_tree.call_args.kwargs["revision"] == "dev"
     capsys.readouterr()
-    _upload(old, save_method = "lora").get_paths_info.assert_not_called()
+    _upload(old, save_method = "lora").list_repo_tree.assert_not_called()
     assert "still holds" not in capsys.readouterr().out
 
 
