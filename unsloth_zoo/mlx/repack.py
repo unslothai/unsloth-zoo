@@ -5277,6 +5277,8 @@ def repack_target(model):
                             else:
                                 batch.flush()
                                 _repack_one(projection, owners, head = is_head, verifier = verifier)
+                if simd:
+                    _warm_simd_prefill(languages)
                 batch.flush()
         except BaseException:
             if not nax.nax_available():
@@ -5301,6 +5303,16 @@ def _served_widths(model):
     tile = inference.lane_tile_rows(model)
     below = max((band for band in (1, *VERIFY_BANDS) if band < tile), default=1)
     return tuple(range(below + 1, tile + 1)) if tile in VERIFY_BANDS else ()
+
+
+def _warm_simd_prefill(roots):
+    shapes = {
+        (*m.logical_shape, m.bits, m.group_size, m.dtype)
+        for root in roots for _, m in root.named_modules() if simd_record(m)
+    }
+    matmul.compile_simd_record_wides((b, gs, dt) for n, _, b, gs, dt in shapes if n % 64 == 0)
+    for shape in sorted(shapes, key=str):
+        matmul.warm_simd_record_prefill(*shape, probe=False)
 
 
 def _target_layout(p, source, simd):
