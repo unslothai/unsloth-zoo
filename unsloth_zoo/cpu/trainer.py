@@ -2584,7 +2584,8 @@ def _has_token_labels(rows):
     names = getattr(rows, "column_names", None)
     if names is None:
         names = next(iter(rows), ())
-    feature =(getattr(rows, "features", None) or {}).get("labels")
+    # An all-None or one-number column holds no label per token.
+    feature = (getattr(rows, "features", None) or {}).get("labels")
     return "input_ids" in names and "labels" in names and not isinstance(feature, Value)
 
 
