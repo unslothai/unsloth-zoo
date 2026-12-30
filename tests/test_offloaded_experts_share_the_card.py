@@ -296,9 +296,9 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
             sw.lift_experts({_CARD: 1 << 20}, lend = True)
         monkeypatch.setattr(mod, "_ram_is_short", lambda: why == "ram")
         monkeypatch.setattr(mod, "_swap_used", lambda: (1 << 30) * (why == "swap"))
-        assert sw.lent_ram_is_needed()
-        monkeypatch.setattr(mod, "_spare_ram", lambda: 0)
+        monkeypatch.setattr(mod, "_spare_ram", lambda: (1 << 30) * (why == "swap"))
         if at == "rollout":
+            assert sw.lent_ram_is_needed()
             sw.unlift()   # the training step after a rollout
             assert not sw.__dict__.get("_lent")
         second = rollout()

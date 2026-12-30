@@ -3232,10 +3232,10 @@ class BlockSwap:
             return {}   # only the 4-bit kernels read an expert wherever it lies
         shapes = {tuple(tuple(b.sig[k][:2]) for k in ks) for b, s in zip(self.blocks, stacks) for ks in s.values() if not any(
             isinstance(k, tuple) for k in ks)}
-        if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1:
-            return {}
         if self.lent_ram_is_needed():
             self._return_lent_ram()
+        if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1:
+            return {}
         home, lent = self.blocks[0].home, self.__dict__.setdefault("_lent", {})
         for i in set(lent) & set(self.pos):
             del lent[i]
