@@ -656,3 +656,77 @@ def test_compiled_grad_call_keeps_its_route(monkeypatch):
     out = torch.compile(MU._grouped_mm_with_backward_fix, backend = "eager")(x, w, offsets)
     torch.testing.assert_close(out, _reference(x, w.detach(), offsets))
     assert seen == []
+
+
+# H100: torch's own kernel for the base alone, one GEMM for base + LoRA.
+_H100 = [  # experts, K, N, rows per expert, fold, input gradient in one GEMM
+    (128, 2048, 1536, 1024, True, True), (128, 2048, 1536, 1025, False, False),
+    (32, 2880, 5760, 64, True, True), (32, 2880, 5760, 65, True, False), (32, 2880, 5760, 257, False, False),
+    (8, 4096, 28672, 32, True, True), (8, 4096, 28672, 256, True, False), (8, 4096, 28672, 257, False, False),
+]
+
+
+@pytest.mark.parametrize("experts, k, n, rows, fold, dx", _H100)
+def test_h100_folds_the_lora_and_keeps_torch_for_the_base(sim, monkeypatch, experts, k, n, rows, fold, dx):
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (9, 0), 1: (8, 0), None: (9, 0)})
+    monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT", raising = False)
+    M = rows * experts
+    assert not MU._triton_grouped_mm_rows_ok(_CUDA0, M, experts, k, n)
+    for at_run in (False, True):
+        assert MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, k, n, at_run = at_run) is fold
+        assert MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, n, k, "dx", at_run = at_run) is dx
+    # Another card: the limits of its base GEMM, for both parts.
+    a100 = torch.device("cuda", 1)
+    base = MU._triton_grouped_mm_rows_ok(a100, M, experts, k, n)
+    assert MU._triton_lora_fold_limit(1, "dx", n, k, experts) is None
+    assert MU._triton_lora_fold_rows_ok(a100, M, experts, k, n) is MU._triton_lora_fold_rows_ok(a100, M, experts, n, k, "dx") is base
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
+    assert not MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, k, n)
+    assert MU._triton_lora_fold_rows_ok(a100, M, experts, k, n) is base
+
+
+def test_a_few_decoded_experts_count_as_the_whole_layer(sim, monkeypatch):
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (9, 0), None: (9, 0)})
+    monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT", raising = False)
+    assert MU._triton_lora_fold_rows_ok(_CUDA0, 512 * 16, 16, 1536, 2048, "dx", experts = 128)
+    assert not MU._triton_lora_fold_rows_ok(_CUDA0, 512 * 16, 16, 1536, 2048, "dx")
+
+
+@pytest.mark.parametrize("rows, route", [(64, ["fold"]), (65, ["eager", "triton"])])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_h100_input_gradient_takes_two_products_above_its_limit(sim, monkeypatch, rows, route, compiled):
+    make, calls = sim
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (9, 0), None: (9, 0)})
+    monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT", raising = False)
+    monkeypatch.setattr(MG, "generic_grouped_mm_lora", lambda *a, **k: calls.append("fold"))
+    monkeypatch.setattr(MU, "_grouped_mm_eager", lambda x, w, o: calls.append("eager") or torch.zeros(x.shape[0], w.shape[-1], dtype = x.dtype))
+    monkeypatch.setattr(MU, "_grouped_mm_triton_op_impl", lambda x, w, o: calls.append("triton") or torch.zeros(x.shape[0], w.shape[-1], dtype = x.dtype))
+    x, w, offsets = _problem(make, rows)
+    if compiled:   # what the traced op runs
+        assert LF._DX_OP is not None
+        LF._fold_mm_impl(x, w, offsets, make(x.shape[0], R), make(E, R, N), 2.0, "dx", E)
+    else:
+        LF._dx_mm(x, w, offsets, make(x.shape[0], R), make(E, R, N), 2.0)
+    assert calls == route
+
+
+def test_input_gradient_with_two_products_is_the_folded_one(monkeypatch):
+    # The whole backward on the CPU, once per route.
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(40, K, generator = g).bfloat16()
+    w, a, b = (torch.randn(*s, generator = g).bfloat16() * 0.1 for s in ((E, K, N), (E, K, R), (E, R, N)))
+    offsets, got = torch.tensor([10, 10, 32, 40], dtype = torch.int32), {}
+
+    def mm(i, m, o):
+        ends = [0, *o.tolist()]
+        return torch.cat([i[lo:hi].float() @ m[e].float() for e, (lo, hi) in enumerate(zip(ends, ends[1:]))])
+
+    monkeypatch.setattr(LF, "_fold_mm", lambda i, m, o, li, lw, s: (mm(i, m, o) + s * mm(li, lw, o)).to(i.dtype))
+    monkeypatch.setattr(LF, "_rank_mm", lambda i, m, o: mm(i, m, o).to(i.dtype))
+    monkeypatch.setattr(LF, "_wgrad", lambda i, d, o: torch.zeros(E, i.shape[1], d.shape[1], dtype = i.dtype))
+    for name, limit in (("one", None), ("two", 0)):
+        monkeypatch.setattr(MU, "_triton_lora_fold_limit", lambda index, part, *shape, _l = limit: _l)
+        leaves = [t.clone().requires_grad_(True) for t in (x, a, b)]
+        LF._GroupedLoraFold.apply(*leaves, offsets, 0.5, lambda: w, False, None).backward(torch.ones(40, N).bfloat16())
+        got[name] = leaves[0].grad.float()
+    torch.testing.assert_close(got["two"], got["one"], rtol = 2e-2, atol = 2e-2)

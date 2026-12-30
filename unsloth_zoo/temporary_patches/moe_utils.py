@@ -674,6 +674,9 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 9):  {"lora": -1, "many": 1024, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (8, 6):  {"lora": -1, "many": 2048, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
+    # torch has a kernel of its own here: the base GEMM alone stays on it, base + LoRA in one GEMM is faster than two.
+    (9, 0):  {"lora": -1, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0,
+              "fold_many": 1024, "fold_mid": 256, "fold_few": 256, "dx_many": 1024, "dx_mid": 64, "dx_few": 32},
 }
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # (12,) is every gfx12 card: LoRA only. Auto base GEMMs also need K-major weights; Triton loses on N-major.
@@ -904,6 +907,31 @@ def _triton_grouped_mm_rows_ok(device, M, E, K, N):
         # Triton's LoRA cost grows with the rank, the per-expert loop's does not; ceil so no row is over budget.
         M = (M * max(min(K, N), 16) + 15) // 16
     return _rows_within(limit, M, E)
+
+
+@_assume_constant_result
+def _triton_lora_fold_limit(index, part, K, N, E):
+    """Row limit of the LoRA fold (part "fold") or its input gradient ("dx"); None: the card uses the base GEMM's."""
+    if index is None or is_rocm_torch(torch):
+        return None
+    kind = f"{part}_{_triton_grouped_mm_kind(K, N, E, index)}"
+    if kind not in _TRITON_GROUPED_MM_AUTO_ROWS.get(_triton_grouped_mm_capability(index), ()):
+        return None
+    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return 0
+    return _triton_grouped_mm_max_rows(index, kind)
+
+
+def _triton_lora_fold_rows_ok(device, M, E, K, N, part = "fold", experts = None, at_run = False):
+    """M rows for E experts; experts: of the whole layer, when only E are decoded now. at_run: in a traced op's body."""
+    limit = _triton_lora_fold_limit(device.index, part, K, N, experts or E)
+    if limit is not None:
+        if torch.compiler.is_compiling() or not isinstance(M, int):
+            return limit != 0   # the op's body checks the rows
+        return _rows_within(limit, M, E)
+    if at_run and _triton_grouped_mm_max_rows(device.index, _triton_grouped_mm_kind(K, N, E, device.index)) == 0:
+        return True   # the traced gate has checked the class
+    return _triton_grouped_mm_rows_ok(device, M, E, K, N)
 
 
 def _triton_grouped_mm_class_on(index, K, N, E):
@@ -1726,7 +1754,7 @@ def _triton_takes_addend(inputs, weight):
     return (
         inputs.device.type == "cuda" and not _triton_grouped_mm_layout_declines(inputs.device, weight)
         and _triton_grouped_mm_max_rows(inputs.device.index, "lora") != 0
-        and (_triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape) or _cuda_capturing(inputs.device))
+        and (_triton_lora_fold_rows_ok(inputs.device, inputs.shape[0], *weight.shape, at_run = True) or _cuda_capturing(inputs.device))
     )
 
 
@@ -1882,7 +1910,7 @@ def base_mm_from_lora(inputs, offsets, weight_provider, recompute, plan, lora_te
     parts = [(inputs.shape[0], offsets.shape[0])]
     if recompute and plan is not None:
         parts = [(hi - lo, ends.shape[0]) for _, lo, hi, ends in plan.chunks]
-    if not all(_triton_grouped_mm_rows_ok(inputs.device, rows, experts, inputs.shape[1], N) for rows, experts in parts):
+    if not all(_triton_lora_fold_rows_ok(inputs.device, rows, experts, inputs.shape[1], N) for rows, experts in parts):
         return None
     from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
     if not mg.triton_grouped_available(inputs.device):
