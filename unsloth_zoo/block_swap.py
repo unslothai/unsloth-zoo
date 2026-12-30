@@ -2032,7 +2032,7 @@ class BlockSwap:
             return
         try:
             from .kept_outputs import layers_offloaded
-            layers_offloaded()
+            layers_offloaded(self)
         except ImportError:   # this file loaded on its own
             pass
         swapped = [layers[i] for i in self.indices]

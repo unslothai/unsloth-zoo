@@ -2611,6 +2611,42 @@ def _vllm_cublas_workspace_held(enabled = True):
 pass
 
 
+def _vllm_graph_entries():
+    # All Unsloth Zoo code licensed under LGPLv3
+    found = []
+    for module, name, attribute in (
+        ("vllm.compilation.cuda_graph", "CUDAGraphWrapper", "concrete_cudagraph_entries"),
+        ("vllm.compilation.breakable_cudagraph", "BreakableCUDAGraphWrapper", "entries"),
+    ):
+        wrapper = getattr(sys.modules.get(module), name, None)
+        for instance in list(getattr(wrapper, "_all_instances", None) or ()):
+            # vars(): both wrappers forward unknown attributes to the model they wrap.
+            entries, config = vars(instance).get(attribute), vars(instance).get("compilation_config")
+            # Emptied at shutdown; torch's bytecode hooks can keep such a model alive, so its graphs must still go.
+            if getattr(config, "static_forward_context", None) == {}: continue
+            if isinstance(entries, dict) and entries: found.append((entries, dict(entries)))
+    return found
+pass
+
+
+def _keep_other_engines_graphs(cls):
+    """vLLM's memory estimate clears the other engines' graphs; re-capturing one mid-request computes nothing."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    original = getattr(cls, "profile_cudagraph_memory", None)
+    if original is None or getattr(original, "_unsloth_keeps_graphs", False): return
+
+    @functools.wraps(original)
+    def profile_cudagraph_memory(self, *args, **kwargs):
+        others = _vllm_graph_entries()
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            for entries, kept in others: entries.update(kept)
+    profile_cudagraph_memory._unsloth_keeps_graphs = True
+    cls.profile_cudagraph_memory = profile_cudagraph_memory
+pass
+
+
 def patch_vllm_graph_capture():
     from contextlib import contextmanager
     import gc
@@ -2636,6 +2672,7 @@ def patch_vllm_graph_capture():
     def wrap(load, tag, gc_cleanup = True, absent_ok = None):
         try:
             cls, log = load()
+            _keep_other_engines_graphs(cls)
             original = cls.capture_model
             # patch_vllm() runs on every fast_inference load: nesting would repeat the cleanup per load.
             if getattr(original, "_unsloth_graph_capture", False): return

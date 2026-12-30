@@ -770,11 +770,11 @@ def release_saved_attention_host_pool():
         _drop_block(block)
 
 
-def host_pool_bytes():
+def host_pool_bytes(block_bytes = int):
     drops = []
     with _HOST_POOL_LOCK:
         _drain_returns_locked(drops)
-        idle = sum(block.numel() for free in _HOST_POOL.values() for block, _ in free)
+        idle = sum(block_bytes(block.numel()) for free in _HOST_POOL.values() for block, _ in free)
     for block in drops:
         _drop_block(block)
     return idle
