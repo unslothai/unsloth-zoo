@@ -6,7 +6,9 @@
 __all__ = [
     "GGUF_TOKENIZERS_V1_MARKER",
     "GGUF_TOKENIZERS_V1_PRELUDE",
+    "SENTENCEPIECE_PROTOBUF_MARKER",
     "install_gguf_tokenizers_v1_compat",
+    "patch_converter_source_for_sentencepiece_protobuf",
     "patch_converter_source_for_tokenizers_v1",
 ]
 
@@ -160,13 +162,52 @@ def install_gguf_tokenizers_v1_compat():
 _IMPORT_GGUF = re.compile(rb"(^import gguf[ \t]*\r?\n)", re.MULTILINE)
 
 
-def patch_converter_source_for_tokenizers_v1(content):
-    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
-    if GGUF_TOKENIZERS_V1_PRELUDE is None or GGUF_TOKENIZERS_V1_MARKER.encode("utf-8") in content:
+def _insert_after_import_gguf(content, prelude, marker):
+    if prelude is None or marker.encode("utf-8") in content:
         return content
     match = _IMPORT_GGUF.search(content)
     if match is None:
         return content
     eol = b"\r\n" if match.group(1).endswith(b"\r\n") else b"\n"
-    prelude = GGUF_TOKENIZERS_V1_PRELUDE.encode("utf-8").replace(b"\n", eol)
-    return content[:match.end()] + prelude + eol + content[match.end():]
+    return content[:match.end()] + prelude.encode("utf-8").replace(b"\n", eol) + eol + content[match.end():]
+
+
+def patch_converter_source_for_tokenizers_v1(content):
+    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
+    return _insert_after_import_gguf(content, GGUF_TOKENIZERS_V1_PRELUDE, GGUF_TOKENIZERS_V1_MARKER)
+
+
+SENTENCEPIECE_PROTOBUF_MARKER = "# unsloth: sentencepiece built for a newer protobuf"
+
+
+# Pasted into the generated converter too.
+def _unsloth_sentencepiece_protobuf():
+    # sentencepiece 0.2.3 refuses protobuf below 7.36.1 (Colab has 6.33.6), and the converters of XLM-RoBERTa, T5
+    # and InternLM2 import its file. Transformers ships the same definition for older protobuf.
+    import importlib, sys
+    from importlib.metadata import version
+    name = "sentencepiece.sentencepiece_model_pb2"
+    try:
+        if name in sys.modules or int(version("protobuf").split(".")[0]) >= 7: return False
+        importlib.import_module("sentencepiece")
+    except Exception: return False
+    try: importlib.import_module(name)
+    except Exception:
+        for older in ("sentencepiece_model_pb2_new", "sentencepiece_model_pb2"):
+            try: sys.modules[name] = importlib.import_module("transformers.utils." + older)
+            except Exception: continue
+            return True
+    return False
+
+
+try:
+    SENTENCEPIECE_PROTOBUF_PRELUDE = "\n".join((
+        SENTENCEPIECE_PROTOBUF_MARKER, inspect.getsource(_unsloth_sentencepiece_protobuf).rstrip("\n"),
+        "try: _unsloth_sentencepiece_protobuf()", "except Exception: pass", ""))
+except (OSError, TypeError):
+    SENTENCEPIECE_PROTOBUF_PRELUDE = None
+
+
+def patch_converter_source_for_sentencepiece_protobuf(content):
+    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
+    return _insert_after_import_gguf(content, SENTENCEPIECE_PROTOBUF_PRELUDE, SENTENCEPIECE_PROTOBUF_MARKER)
