@@ -6071,6 +6071,8 @@ def test_batch_decode_attention_matches_fp32(monkeypatch, mode, window, total, p
 
 def test_batch_decode_attention_tracks_rotations_between_membership_changes(monkeypatch):
     from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention
+    if not attention.invariant_attention_available():
+        pytest.skip("the kernel needs an Apple GPU")
     model, route, x, q = nn.Module().eval(), decode._BatchDecode(), mx.zeros((4, 2, 512, 128), mx.float16), mx.zeros((4, 16, 1, 128), mx.float16)
     rings = [BatchRotatingKVCache(512, [0, 3, 4, 0]) for _ in range(2)]; batch = SimpleNamespace(uids = range(4), prompt_cache = rings)
     for ring in rings: ring.update_and_fetch(x[:, :, :-2], x[:, :, :-2])
@@ -6143,6 +6145,8 @@ def test_batch_decode_attention_schedules_interception(monkeypatch, kv, share, w
 
 def test_batch_decode_attention_discovers_runtime_eligibility_and_declines_unproven_scopes(monkeypatch):
     from mlx_vlm.models import cache as runtime; from unsloth_zoo.mlx import attention, generate, utils as mlx_utils
+    if not attention.invariant_attention_available():
+        pytest.skip("the kernel needs an Apple GPU")
     attention.install_fused_attention(); locked = []
     _Lock = type("_L", (), {"__enter__": lambda s: locked.append(1), "__exit__": lambda s, *a: locked.append(0)})
     with monkeypatch.context() as mp: mp.setattr(decode, "_PADDED_ROW_LOCK", _Lock()); assert decode._padded_row_active() is False and locked == [1, 0]
