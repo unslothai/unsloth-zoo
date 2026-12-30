@@ -100,6 +100,7 @@ def test_a_zoo_mlx_module_is_registered_when_a_test_imports_it(tmp_path):
         worlds._install(worlds.base)
         from unsloth_zoo.mlx import whole as again
         assert again is whole and sys.modules.get("unsloth_zoo.mlx.part") is part
+        assert package.part is part  # monkeypatch.setattr("unsloth_zoo.mlx.part.x", ...) looks there
         print("OK")
     """)
     (tmp_path / "part.py").write_text("")

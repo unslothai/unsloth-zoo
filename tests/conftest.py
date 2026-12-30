@@ -516,6 +516,10 @@ class _RealMlxKeeper:
         for name, (kept, _) in self.modules.items():
             if package and name.startswith(f"{package}."):
                 sys.modules.setdefault(name, kept)
+                # An import of a registered module does not set it on its package.
+                parent, _, child = name.rpartition(".")
+                if parent in sys.modules:
+                    vars(sys.modules[parent]).setdefault(child, sys.modules[name])
 
 
 class _MlxModuleWorlds:
