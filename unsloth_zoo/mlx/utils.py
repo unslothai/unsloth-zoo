@@ -15457,9 +15457,11 @@ def _packed_only_modules(model):
 
 
 def _dense_quantized_modules_mlx_lm_skips(model):
-    """Dequantize the global-scale NVFP4 and mlx-vlm switch layers that mlx-lm's dequantize_model skips."""
+    """Dequantize the global-scale NVFP4, mlx-vlm switch and latent attention layers that mlx-lm's dequantize_model skips."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
     vlm_switch = vlm_switch if isinstance(vlm_switch, type) else ()
+    mla = sys.modules.get("mlx_lm.models.mla")
+    latent = getattr(mla, "QuantizedMultiLinear", ())
     kept = _packed_only_modules(model)
     dense = []
     for name, module in model.named_modules():
@@ -15468,7 +15470,7 @@ def _dense_quantized_modules_mlx_lm_skips(model):
         components = _scaled_quantized_weight_components(module)
         if components is not None:
             weight = components[1].astype(mx.bfloat16)
-        elif isinstance(module, vlm_switch) and getattr(module.weight, "dtype", None) == mx.uint32:
+        elif isinstance(module, (vlm_switch, latent)) and getattr(module.weight, "dtype", None) == mx.uint32:
             weight = mx.dequantize(module.weight, module.scales, getattr(module, "biases", None),
                                    module.group_size, module.bits, module.mode)
         else:
@@ -15476,6 +15478,8 @@ def _dense_quantized_modules_mlx_lm_skips(model):
         bias = getattr(module, "bias", None)
         if hasattr(module, "num_embeddings"):
             layer = nn.Embedding(*weight.shape)
+        elif isinstance(module, latent):
+            layer = mla.MultiLinear(weight.shape[2], weight.shape[1], weight.shape[0])
         elif weight.ndim == 3:
             switch_cls = _scaled_switch_linear_class(module)
             layer = switch_cls(weight.shape[2], weight.shape[1], weight.shape[0], bias=bias is not None)
@@ -19590,7 +19594,7 @@ def _copied_tensors(path, names):
 
 
 def _base_layout(model, blocks, trained):
-    from .hub_names import are_transformers_names, base_layout, expert_list_shapes, source_shapes
+    from .hub_names import base_layout, source_shapes, transformers_shapes
 
     parameters, shapes, layout, why = dict(mlx.utils.tree_flatten(model.parameters())), {}, None, ""
     try:
@@ -19608,10 +19612,8 @@ def _base_layout(model, blocks, trained):
         sanitize = _MlxReplayedSanitizers(owners, list(model.modules())).sanitize
         layout = base_layout(shapes, sanitize, parameters, trained)
         if not layout and any(name.endswith((".scales", ".qweight")) for name in shapes):  # packed: its shapes say nothing
-            listed = expert_list_shapes(parameters)
-            layout, shapes = (base_layout(listed, sanitize, parameters, trained), listed) if listed else (None, shapes)
-            if not layout and not vlm and are_transformers_names(base, parameters):
-                return None
+            shapes = transformers_shapes(base, vlm=vlm)
+            layout = base_layout(shapes, sanitize, parameters, trained)
     except Exception as error:
         why = f" ({type(error).__name__}: {error})"
     moved = {piece[0] for pieces in (layout or {}).values() for piece in pieces if piece[1:4] != (None, None, None)}

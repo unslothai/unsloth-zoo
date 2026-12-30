@@ -7267,13 +7267,15 @@ def _packed_experts_need_dense(local_path, config_data, method):
     """mlx-lm stacks an expert list before it unpacks AWQ, and for some models (Qwen3 MoE) only the experts' `.weight`."""
     from .hub_names import source_shapes
 
-    if not any(re.search(r"\.experts\.\d+\..*\.qweight$", name) for name in source_shapes(local_path)):
+    # vlm: all file names, as GPTQ files can be called gptq_model-*.safetensors.
+    if not any(re.search(r"\.experts\.\d+\..*\.qweight$", name) for name in source_shapes(local_path, vlm=True)):
         return False
     if method == "awq":
         return True
     try:
         from mlx_lm.utils import _get_classes
-        return "scales" not in inspect.getsource(_get_classes(config_data)[0].sanitize)
+        # `for k in ["weight", "scales", "biases"]`: other uses of "scales" are not about experts.
+        return not re.search(r"""["']weight["'],[^\])]*["']scales["']""", inspect.getsource(_get_classes(config_data)[0].sanitize))
     except Exception:
         return True
 
@@ -7678,7 +7680,7 @@ def _one_weight_at_a_time_on_old_mps(device):
 
 
 def _unpack_bnb_experts(source, folder, device):
-    """Write a 4-bit checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
+    """Write a bitsandbytes checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
     import bitsandbytes as bnb
     import torch
     from safetensors import safe_open
@@ -7700,7 +7702,7 @@ def _unpack_bnb_experts(source, folder, device):
     for path, file in files.items():
         tensors = {}
         for name in file.keys():
-            if ".weight." in name:
+            if ".weight." in name or name.endswith((".SCB", ".weight_format")):
                 continue
             tensor = file.get_tensor(name)
             if name in states:
@@ -7708,6 +7710,8 @@ def _unpack_bnb_experts(source, folder, device):
                 state = {key: owner[part].get_tensor(part) for key, part in states[name].items()}
                 state = bnb.functional.QuantState.from_dict(state, device=torch.device(device))
                 tensor = bnb.functional.dequantize_4bit(tensor.to(device), state).cpu()
+            elif (scale := name.removesuffix("weight") + "SCB") in owner:
+                tensor = tensor.float() * owner[scale].get_tensor(scale).float().reshape(-1, 1) / 127
             # transformers keeps the router's correction bias in 32 bit.
             if tensor.is_floating_point() and not name.endswith("e_score_correction_bias"):
                 tensor = tensor.to(torch.float16)
@@ -7728,11 +7732,12 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
+        from transformers import AutoModelForCausalLM
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            if not load_in_8bit and _unpack_bnb_experts(source, tmpdir, device):
+            if _unpack_bnb_experts(source, tmpdir, device):
                 _load_mlx_tokenizer(
                     source, token=token, trust_remote_code=trust_remote_code,
                 ).save_pretrained(tmpdir)

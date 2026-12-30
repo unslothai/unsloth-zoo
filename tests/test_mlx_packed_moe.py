@@ -40,12 +40,12 @@ def _dense():
     return {name: torch.ones(shape) if len(shape) == 1 else torch.randn(shape) / 8 for name, shape in shapes.items()}
 
 
-def _write(folder, tensors, quantization = None):
+def _write(folder, tensors, quantization = None, config = CONFIG):
     from tokenizers import Tokenizer, models
 
     folder.mkdir()
     save_file({name: value.contiguous() for name, value in tensors.items()}, folder / "model.safetensors", metadata = {"format": "pt"})
-    (folder / "config.json").write_text(json.dumps({**CONFIG, **({"quantization_config": quantization} if quantization else {})}))
+    (folder / "config.json").write_text(json.dumps({**config, **({"quantization_config": quantization} if quantization else {})}))
     words = Tokenizer(models.WordLevel({f"w{i}": i for i in range(256)}, unk_token = "w3"))
     transformers.PreTrainedTokenizerFast(tokenizer_object = words, eos_token = "w2", unk_token = "w3").save_pretrained(folder)
 
@@ -60,6 +60,11 @@ def _packed(kind, dense):
     tensors = {name: value.half() for name, value in dense.items() if not name.endswith("_proj.weight")}
     for name, value in dense.items():
         if name in tensors:
+            continue
+        if kind == "bitsandbytes_8bit":
+            scale = value.abs().amax(1)
+            tensors.update({name: (value / scale[:, None] * 127).round().to(torch.int8), name.removesuffix("weight") + "SCB": scale})
+            tensors[name + "_format"] = torch.tensor(0, dtype = torch.uint8)
             continue
         if kind == "bitsandbytes":
             from bitsandbytes.functional import quantize_4bit
@@ -82,7 +87,7 @@ def _packed(kind, dense):
     return tensors
 
 
-@pytest.fixture(params = ["bitsandbytes", "gptq", "awq", "mlx"])
+@pytest.fixture(params = ["bitsandbytes", "bitsandbytes_8bit", "gptq", "awq", "mlx"])
 def source(request, tmp_path):
     from unsloth_zoo.mlx import loader
 
@@ -95,6 +100,8 @@ def source(request, tmp_path):
         except ImportError:
             pytest.skip(reason = "needs bitsandbytes or Unsloth's stand-in for it")
         _write(folder, tensors, {"quant_method": kind, "load_in_4bit": True, "bnb_4bit_quant_type": "nf4", "bnb_4bit_use_double_quant": True})
+    elif kind == "bitsandbytes_8bit":
+        _write(folder, _packed(kind, dense), {"quant_method": "bitsandbytes", "load_in_8bit": True})
     elif kind == "mlx":
         from mlx_lm.convert import convert
         _write(tmp_path / "dense", {name: value.half() for name, value in dense.items()})
@@ -124,3 +131,45 @@ def test_it_loads_and_merges_under_the_names_of_the_base(source, tmp_path, load_
     _, info = transformers.AutoModelForCausalLM.from_pretrained(merged, output_loading_info = True)
     assert not info["missing_keys"] and not info["unexpected_keys"]
     shutil.rmtree(merged)
+
+
+MODELS = {
+    "mixtral": dict(num_local_experts = EXPERTS),
+    "lfm2_moe": dict(num_experts = EXPERTS, moe_intermediate_size = 64, num_dense_layers = 1, layer_types = ["conv", "full_attention"], tie_word_embeddings = True),
+    "glm4_moe_lite": dict(
+        n_routed_experts = EXPERTS, moe_intermediate_size = 64, n_shared_experts = 1, first_k_dense_replace = 1, num_key_value_heads = 4,
+        q_lora_rank = 32, kv_lora_rank = 32, qk_rope_head_dim = 16, qk_nope_head_dim = 32, v_head_dim = 32),
+}
+
+
+@pytest.mark.parametrize("model_type", MODELS)
+def test_an_mlx_source_merges_under_the_names_of_transformers(model_type, tmp_path):
+    from mlx_lm.convert import convert
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    if model_type not in transformers.CONFIG_MAPPING:
+        pytest.skip(reason = f"this transformers has no {model_type}")
+    config = transformers.CONFIG_MAPPING[model_type](**{
+        "vocab_size": 256, "hidden_size": 64, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4, "num_key_value_heads": 2,
+        "num_experts_per_tok": 2, "max_position_embeddings": 64, "tie_word_embeddings": False, "pad_token_id": 0, **MODELS[model_type]})
+    transformers.AutoModelForCausalLM.from_config(config).half().save_pretrained(tmp_path / "base")
+    base = load_file(tmp_path / "base" / "model.safetensors")
+    written = json.loads((tmp_path / "base" / "config.json").read_text())
+    shutil.rmtree(tmp_path / "base")
+    _write(tmp_path / "base", base, config = {"rope_theta": 10000.0, "num_experts": EXPERTS, **written})
+    convert(str(tmp_path / "base"), mlx_path = str(tmp_path / "mlx"), quantize = True, q_group_size = GROUP, q_bits = 4)
+    model, tokenizer = FastMLXModel.from_pretrained(str(tmp_path / "mlx"), max_seq_length = 64, load_in_4bit = True)
+    model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer)
+    merged = {name: value for file in (tmp_path / "merged").glob("*.safetensors") for name, value in load_file(file).items()}
+    assert {name: value.shape for name, value in merged.items()} == {name: value.shape for name, value in base.items()}
+
+
+@pytest.mark.parametrize("model_type, name, needed", [
+    ("mixtral", "block_sparse_moe.experts.0.w1", False), ("qwen3_moe", "mlp.experts.0.up_proj", True),
+    ("kimi_linear", "block_sparse_moe.experts.0.w1", True), ("qwen3", "mlp.up_proj", False),
+])
+def test_gptq_experts_that_mlx_lm_stacks_keep_their_codes(model_type, name, needed, tmp_path):
+    from unsloth_zoo.mlx import loader
+
+    save_file({f"model.layers.0.{name}.qweight": torch.zeros(1)}, tmp_path / "gptq_model-4bit-128g.safetensors")
+    assert loader._packed_experts_need_dense(tmp_path, {"model_type": model_type}, "gptq") is needed
