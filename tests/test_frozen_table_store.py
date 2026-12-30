@@ -767,6 +767,10 @@ def test_tables_with_a_scale_per_block_are_decoded(tmp_path, kind, mode):
         full = model.state_dict()
     assert list(full) == ["tbl.weight"]
     torch.testing.assert_close(full["tbl.weight"], want.float(), rtol=1e-6, atol=0)
+    for saved in (sd, full):  # a resume loads either back
+        assert model.load_state_dict(saved, strict=True).unexpected_keys == []
+    with pytest.raises(RuntimeError, match="Unexpected key"), pytest.warns(UserWarning, match="not loaded"):
+        model.load_state_dict({"tbl.weight": full["tbl.weight"] * 2})
 
 
 @needs_fp8
@@ -780,6 +784,75 @@ def test_block_scales_that_do_not_fit_the_rows_stop(tmp_path):
     model.tbl = UnslothFrozenTableEmbedding(64, 64)
     with pytest.raises(RuntimeError, match="without a per-tensor weight_scale"):
         fts.bind_frozen_tables(model, path, mode="disk")
+
+
+@needs_fp8
+@pytest.mark.parametrize("fault", ["wide blocks", "no weight_scale_2", "two weight_scale_2", "a shard without scales"])
+def test_an_nvfp4_table_that_cannot_be_decoded_stops(tmp_path, fault):
+    tensors, _ = _block_scaled_shards("nvfp4")
+    match = "stored as NVFP4"
+    if fault == "wide blocks":
+        for i in range(4):
+            tensors[f"tbl.shard_{i}.weight_scale"] = tensors[f"tbl.shard_{i}.weight_scale"][:, :2].contiguous()
+    elif fault == "no weight_scale_2":
+        del tensors["tbl.weight_scale_2"]
+    elif fault == "two weight_scale_2":
+        tensors["tbl.weight_scale_2"] = torch.ones(2)
+    else:
+        del tensors["tbl.shard_2.weight_scale"]
+        match = "expected"
+    path = str(tmp_path / "model.safetensors")
+    save_file(tensors, path)
+    model = torch.nn.Module()
+    model.tbl = UnslothFrozenTableEmbedding(64, 64)
+    with pytest.raises(RuntimeError, match=match):
+        fts.bind_frozen_tables(model, path, mode="disk")
+
+
+@needs_fp8
+@pytest.mark.parametrize("kind", ["mxfp8", "nvfp4"])
+def test_block_scaled_decode_without_the_float8_view_is_bitwise_equal(monkeypatch, kind):
+    if kind == "mxfp8":
+        decode, width, scale = fts.make_mxfp8_decode(256, 8), 256, torch.arange(256).to(torch.uint8).view(32, 8)
+    else:
+        decode, width = fts.make_nvfp4_decode(512, 32, torch.tensor([1 / 800.0])), 256
+        scale = torch.arange(256).to(torch.uint8).repeat(4).view(32, 32)
+    codes = (torch.arange(32)[:, None] * 7 + torch.arange(width)).to(torch.uint8)
+    planes = {"weight": codes, "weight_scale": scale}
+    want = decode(planes, torch.bfloat16)
+    monkeypatch.setattr(fts, "_fp8_view_supported", lambda device: False)
+    assert torch.equal(decode(planes, torch.bfloat16).view(torch.int16), want.view(torch.int16))
+
+
+@needs_fp8
+def test_provenance_tells_another_weight_scale_2(tmp_path):
+    tensors, _ = _block_scaled_shards("nvfp4")
+    models = []
+    for name in ("a", "b"):
+        path = str(tmp_path / f"{name}.safetensors")
+        save_file(tensors, path)
+        model = torch.nn.Module()
+        model.tbl = UnslothFrozenTableEmbedding(64, 64)
+        fts.bind_frozen_tables(model, path, mode="disk")
+        models.append(fts.frozen_table_provenance(model))
+        tensors["tbl.weight_scale_2"] = tensors["tbl.weight_scale_2"] * 2
+    assert fts.compare_frozen_table_provenance(models[0], models[0]) == []
+    assert fts.compare_frozen_table_provenance(*models) == ["tbl: decoder scale differs from the saved base table"]
+
+
+@needs_fp8
+@pytest.mark.parametrize("sharded, reads", [(True, 4), (False, 4)])  # counts before scales per block were read
+def test_a_table_with_one_scale_reads_no_more_headers(tmp_path, monkeypatch, sharded, reads):
+    q = torch.randn(64, 32).to(torch.float8_e4m3fn)
+    path, _ = _scaled_fp8_checkpoint(tmp_path, q, torch.tensor([0.5]), sharded=sharded)
+    calls, header = [], fts.read_safetensors_header
+    monkeypatch.setattr(fts, "read_safetensors_header", lambda p: calls.append(p) or header(p))
+    model = torch.nn.Module()
+    model.tbl = UnslothFrozenTableEmbedding(64, 32, dtype=torch.float32)
+    fts.bind_frozen_tables(model, path, mode="disk")
+    ids = torch.arange(64)
+    assert torch.equal(model.tbl(ids), q.float() * 0.5)
+    assert len(calls) <= reads and model.tbl.frozen_table_store.planes.keys() == {"weight"}
 
 
 def _scaled_fp8_checkpoint(tmp_path, q, scale, sharded=True):

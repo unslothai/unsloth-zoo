@@ -748,7 +748,7 @@ def make_nvfp4_decode(columns: int, blocks: int, scale_2: torch.Tensor):
     values = torch.tensor(_E2M1_VALUES + tuple(-v for v in _E2M1_VALUES), dtype=torch.float32)
     byte = torch.arange(256)
     pairs = torch.stack([values[byte & 15], values[byte >> 4]], -1)
-    scale_2 = float(scale_2)
+    factor = float(scale_2)
     on = {}
 
     def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
@@ -756,10 +756,11 @@ def make_nvfp4_decode(columns: int, blocks: int, scale_2: torch.Tensor):
         table = on.get(codes.device)
         if table is None:
             table = on[codes.device] = pairs.to(codes.device)
-        scales = _e4m3_values(planes["weight_scale"].view(torch.uint8)) * scale_2
+        scales = _e4m3_values(planes["weight_scale"].view(torch.uint8)) * factor
         out = (table[codes.long()].flatten(-2).unflatten(-1, (blocks, size)) * scales.unsqueeze(-1)).flatten(-2)
         return out if dtype is None else out.to(dtype)
 
+    decode.scale = scale_2  # a resume compares it with the saved run's
     return decode
 
 
@@ -2254,13 +2255,20 @@ def bind_frozen_tables(
             make_decode = getattr(module, "make_decode", None)
             if decode is None and make_decode is not None:
                 decode = make_decode(set(planes))
-            extras, blocks = {}, None
+            extras, blocks, locs = {}, None, {}
             if decode is None and spec is DEFAULT_CHECKPOINT_PLANES:
-                blocks = _block_scaled_decode(source, keys, name, found, prefixes)
+                scales = [f"{k}_scale" for k in planes["weight"]]
+                if set(scales).issubset(keys):  # else one scale for the table, or none
+                    locs = resolve_tensor_locations(source, names=planes["weight"] + scales)
+                    first = planes["weight"][0]
+                    prefix = first[: len(first) - len(suffixes["weight"][0])]
+                    blocks = _block_scaled_decode(source, keys, name, prefix, locs[first], locs[scales[0]])
                 if blocks is not None:
-                    planes, suffixes, decode, extras = blocks
+                    decode, extras = blocks
+                    planes["weight_scale"] = scales
+                    suffixes["weight_scale"] = [f"{x}_scale" for x in suffixes["weight"]]
             if decode is None and len(planes) == 1:
-                decode, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
+                decode, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes, locs)
             store = FrozenTableStore.from_checkpoint(
                 source, planes, decode=decode, mode=mode, reader=reader, device=device, name=name,
             )
@@ -2310,10 +2318,10 @@ def _read_small_tensor(loc: "TensorLocation") -> torch.Tensor:
     return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(_ST_DTYPES[loc.dtype][0]).reshape(loc.shape)
 
 
-def _scaled_fp8_decode(source, keys, name, planes, suffixes):
+def _scaled_fp8_decode(source, keys, name, planes, suffixes, known=None):
     """Raises for fp8 without a scale: decoding raw values would silently scale every row wrong."""
     ((plane, names),) = planes.items()
-    locs = resolve_tensor_locations(source, names=names[:1])
+    locs = known or resolve_tensor_locations(source, names=names[:1])
     st_dtype = locs[names[0]].dtype
     if st_dtype not in _FP8_ST_DTYPES:
         return None, {}
@@ -2326,7 +2334,9 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
             f"(found {found[:2] or 'no scale'}), which the disk / ram table cannot decode. "
             "Set UNSLOTH_FROZEN_TABLE=gpu for a normal load."
         )
-    scale = _read_small_tensor(resolve_tensor_locations(source, names=[scale_key])[scale_key])
+    if scale_key not in locs:
+        locs = resolve_tensor_locations(source, names=[scale_key])
+    scale = _read_small_tensor(locs[scale_key])
     if scale.numel() != 1:
         raise RuntimeError(
             f"Unsloth: frozen table {name} has a {tuple(scale.shape)} weight_scale; only a per-tensor scale is "
@@ -2335,37 +2345,25 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
     return make_fp8_tensor_scaled_decode(st_dtype, scale), {"weight_scale": scale.reshape(tuple(scale.shape))}
 
 
-_BLOCK_SCALES = (r"shard_(\d+)\.weight_scale", r"weight_scale")
-
-
-def _block_scaled_decode(source, keys, name, found, prefixes=None):
-    """(planes, suffixes, decode, extras) of a table with a scale per block of each row, else None."""
-    weights = [k for k, _ in found]
-    scales = _match_plane(name, keys, _BLOCK_SCALES, prefixes)
-    if len(scales) != len(weights):
-        return None
-    locs = resolve_tensor_locations(source, names=weights + [k for k, _ in scales])
-    weight, scale = locs[weights[0]], locs[scales[0][0]]
-    if len(weight.shape) != 2 or len(scale.shape) != 2 or weight.shape[0] != scale.shape[0]:
-        return None
-    width, blocks, extras = int(weight.shape[1]), int(scale.shape[1]), {}
+def _block_scaled_decode(source, keys, name, prefix, weight, scale):
+    """(decode, extras) of a table with a scale per block of each row, else None."""
     kinds = weight.dtype, scale.dtype
-    if kinds == ("F8_E4M3", "U8") and blocks and width == 32 * blocks:
-        decode = make_mxfp8_decode(width, blocks)
-    elif kinds == ("U8", "F8_E4M3") and blocks and width == 8 * blocks:
-        prefix = weights[0][: len(weights[0]) - len(found[0][1])]
-        key = prefix + "weight_scale_2"
-        if key not in keys:
-            return None
-        scale_2 = _read_small_tensor(resolve_tensor_locations(source, names=[key])[key])
-        if scale_2.numel() != 1:
-            return None
-        decode, extras = make_nvfp4_decode(2 * width, blocks, scale_2.reshape(())), {"weight_scale_2": scale_2}
-    else:
+    if len(weight.shape) != 2 or len(scale.shape) != 2:
         return None
-    planes = {"weight": weights, "weight_scale": [k for k, _ in scales]}
-    suffixes = {"weight": [x for _, x in found], "weight_scale": [x for _, x in scales]}
-    return planes, suffixes, decode, extras
+    width, blocks = weight.shape[1], scale.shape[1]
+    if kinds == ("F8_E4M3", "U8") and blocks and width == 32 * blocks:
+        return make_mxfp8_decode(width, blocks), {}
+    if kinds != ("U8", "F8_E4M3"):
+        return None
+    key = prefix + "weight_scale_2"
+    scale_2 = _read_small_tensor(resolve_tensor_locations(source, names=[key])[key]) if key in keys else None
+    if not blocks or width != 8 * blocks or scale_2 is None or scale_2.numel() != 1:
+        raise RuntimeError(
+            f"Unsloth: frozen table {name} is stored as NVFP4 with {2 * width} values and {blocks} scales per row and "
+            f"{'no' if scale_2 is None else tuple(scale_2.shape)} weight_scale_2. Only a scale per 16 values and one "
+            "weight_scale_2 for the table can be decoded."
+        )
+    return make_nvfp4_decode(2 * width, blocks, scale_2), {"weight_scale_2": scale_2}
 
 
 # Marks an nn.Embedding whose checkpoint may hold fp8 rows and one weight_scale (UNSLOTH_FROZEN_TABLE=gpu).
