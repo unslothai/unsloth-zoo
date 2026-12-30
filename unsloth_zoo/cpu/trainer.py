@@ -1151,7 +1151,7 @@ def _patch_cpu_num_items(trainer_cls):
 
 @functools.lru_cache(maxsize = None)
 def _forward_returns_token_mean(head):
-    """Whether a causal head's loss is the mean over its shifted labels when it is given no count."""
+    """Whether a causal head's loss averages over its shifted labels when given no token count."""
     if not head.__name__.endswith(("ForCausalLM", "ForConditionalGeneration")):
         return False
     try:
@@ -1163,7 +1163,7 @@ def _forward_returns_token_mean(head):
 
 
 def _patch_cpu_own_mean_loss(trainer_cls):
-    """Gemma 3 / 4, Qwen-VL and others average each micro-batch and Trainer averages those: weigh them by tokens."""
+    """Heads that average per micro-batch: Trainer averages those too, so weigh them by tokens."""
     get_batch_samples, original = trainer_cls.get_batch_samples, trainer_cls.compute_loss
     if getattr(original, "_unsloth_cpu_own_mean", False):
         return
@@ -1187,7 +1187,7 @@ def _patch_cpu_own_mean_loss(trainer_cls):
         if num_batches * world == 1 or not averages_itself(self):
             return get_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs)
         from unsloth_zoo.loss_utils import _unsloth_get_batch_samples
-        self.model_accepts_loss_kwargs = True  # else it does not return the count
+        self.model_accepts_loss_kwargs = True  # else no token count is returned
         try:
             batches, tokens = _unsloth_get_batch_samples(self, epoch_iterator, num_batches, *args, **kwargs)
         finally:
