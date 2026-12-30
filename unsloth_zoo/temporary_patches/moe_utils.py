@@ -1739,14 +1739,19 @@ def _grouped_addmm_impl(inputs, weight, offsets, addend, in_place = False):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_addmm(inputs.contiguous(), weight, offsets, addend, in_place)
     _count_grouped_mm_sync("loop")
-    out = addend if in_place else torch.empty_like(addend)
-    start = 0
+    rows, start = [], 0
+    for end in offsets.tolist():
+        rows.append(max(end - start, 0))
+        start = max(start, end)
+    rows.append(addend.shape[0] - start)
     with torch.no_grad(), torch.autocast(device_type = inputs.device.type, enabled = False):
-        for expert, end in enumerate(offsets.tolist()):
-            if start < end:
-                torch.addmm(addend[start:end], inputs[start:end], weight[expert], out = out[start:end])
-            start = max(start, end)
-        out[start:] = 0
+        out = addend if in_place else addend.clone()
+        # Views made in one call each: a Python slice per expert costs more than the launch.
+        for n, x, w, y in zip(rows, inputs.split(rows), weight.unbind(0), out.split(rows)):
+            if n:
+                y.addmm_(x, w)
+        if rows[-1]:
+            out[start:] = 0
     return out
 
 
