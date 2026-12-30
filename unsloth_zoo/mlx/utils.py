@@ -7528,6 +7528,8 @@ def _vlm_vision_part_state(messages):
 
 
 _VIDEO_PART_TYPES = ("video", "video_url", "input_video")
+# Frames, and pictures that a row wants in a size of its own.
+_VLM_ORIGINAL_SIZE_KEYS = (*_VIDEO_PART_TYPES, "videos", "resized_height", "resized_width", "min_pixels", "max_pixels")
 
 
 # A class, so no dataset field can forge an already-decoded clip.
@@ -10685,6 +10687,7 @@ def _filter_trainable_vlm_indices(
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
     media_pins = []
     library_code = _vlm_pipeline_is_library_code(processor, response_mask_fn, image_size)
+    fit = _vlm_rows_at_training_size(image_size)
     for idx in indices:
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
@@ -10710,6 +10713,9 @@ def _filter_trainable_vlm_indices(
         else:
             first_row = labels.tolist()[0]
             checker_good = any(int(x) != -100 for x in first_row)
+        if formatted_items is not None:
+            read, item = [item], None
+            item = fit(read.pop)
         if is_prompt_completion:
             kept_indices.append(idx)
             supervision[idx] = checker_good
@@ -11659,6 +11665,59 @@ def _restore_vlm_row_image_handles(item):
     return _map_vlm_row(item, lambda value: value.open() if isinstance(value, _LazyVLMImage) else value)
 
 
+def _vlm_rows_at_training_size(image_size):
+    """fit(read) is the row that read() returns, with its pictures at training size where that gives the same batch."""
+    from PIL import Image
+
+    if _is_vlm_no_resize_image_size(image_size) or (
+        callable(image_size) and getattr(image_size, "func", None) is not _shrink_to_processor_size
+    ):
+        return lambda read: read()
+    worth = None
+
+    def fitted(picture):
+        # Pillow keeps 4 bytes per RGB pixel. fetch_image enlarges sides up to 3; Gemma 4 can shrink a picture twice.
+        small = _resize_vlm_images([picture], image_size)[0]
+        if (
+            small.width * small.height * 3 < picture.width * picture.height * len(picture.getbands())
+            and min(small.size) > 3
+            and _resize_vlm_images([small], image_size)[0].size == small.size
+        ):
+            return small
+        return picture
+
+    def fit(read):
+        nonlocal worth
+        if worth is False:
+            return read()
+        kept, originals = {}, {}
+
+        def shrink(value):
+            if isinstance(value, dict) and any(value.get(key) is not None for key in _VLM_ORIGINAL_SIZE_KEYS):
+                return copy.copy(value)  # not walked, so its pictures stay as they are
+            if not isinstance(value, Image.Image) or value.mode not in ("RGB", "RGBA", "L"):
+                return value
+            if id(value) not in kept:
+                try:
+                    small = fitted(value)
+                except Exception:
+                    return value  # a broken picture is reported where the row is used
+                if small is value:
+                    return value
+                kept[id(value)] = small
+                originals[id(small)] = weakref.ref(value)
+            return kept[id(value)]
+
+        row = _map_vlm_row(read(), shrink)
+        # What the dataset still holds, as a list of pictures does, stays the row's picture: a copy would only add memory.
+        held = {small: original() for small, original in originals.items()}
+        if worth is None and held:
+            worth = any(original is None for original in held.values())
+        return _map_vlm_row(row, lambda value: held.get(id(value)) or value)
+
+    return fit
+
+
 def _vlm_cce_indices(selected, tokens, small_capacity_limit):
     """Fixed-capacity (row, column) indices padded with -1, or None when the selection exceeds capacity."""
     capacity = tokens // 512 * 256
@@ -12546,17 +12605,18 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
         first_reads = {}
+        fit = _vlm_rows_at_training_size(image_size)
         rows = []
         for batch in schedule:
             for idx in batch:
                 # Release before pinning: a pin holds its payload and would keep each file open.
                 row = _shared_finite_vlm_row(
                     first_reads.get(idx),
-                    _release_vlm_row_image_handles(
+                    fit(lambda: _release_vlm_row_image_handles(
                         _format_vlm_row_gating_audio(
                             dataset[idx], formatting_func, processor,
                         )
-                    ),
+                    )),
                     True if _supervision is None else _supervision[idx],
                     media_pins,
                 )
