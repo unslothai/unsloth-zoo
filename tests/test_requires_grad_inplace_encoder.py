@@ -11,7 +11,7 @@ from unsloth_zoo.peft_utils import requires_grad_for_gradient_checkpointing
 transformers = pytest.importorskip("transformers")
 peft = pytest.importorskip("peft")
 
-FAMILIES ={"Wav2Vec2": True, "Hubert": True, "WavLM": True, "Data2VecAudio": False, "UniSpeech": True}
+FAMILIES = {"Wav2Vec2": True, "Hubert": True, "WavLM": True, "Data2VecAudio": False, "UniSpeech": True}
 
 
 def _model(family, stable):
