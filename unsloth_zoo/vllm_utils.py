@@ -9357,7 +9357,7 @@ def _lora_pattern_rescales(peft_config, keys, exclude = None):
     for key in keys:
         module = _LORA_KEY_RE.split(key)[0]
         if module in factors or (exclude and module in exclude): continue
-        name = module[len("base_model.model."):] if module.startswith("base_model.model.") else module
+        name = module.removeprefix("base_model.model.")
         if targets: name = _target_parameter_pattern_name(name, targets, get("target_modules", None))
         m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
         m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
@@ -11301,13 +11301,29 @@ _JOINED_LORA_FIELDS = (
 )
 
 
+def _patterns_match_alike(first, config, part):
+    """vLLM gets the first adapter's patterns: equal ones in another order can match another key."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    pairs = [(getattr(first, f, None) or {}, getattr(config, f, None) or {}) for f in ("rank_pattern", "alpha_pattern")]
+    if all(list(a) == list(b) for a, b in pairs) or not _vllm_lora_scales_per_module(): return True
+    from peft.utils.other import get_pattern_key
+    targets = getattr(config, "target_parameters", None) or ()
+    for name in {_LORA_KEY_RE.split(k)[0].removeprefix("base_model.model.") for k in part}:
+        if targets: name = _target_parameter_pattern_name(name, targets, config.target_modules)
+        if any(a.get(get_pattern_key(a, name)) != b.get(get_pattern_key(b, name)) for a, b in pairs): return False
+    return True
+pass
+
+
 def _join_active_loras(model, names, peft_config, state_dict):
     """One vLLM LoRA holds several adapters when they train different layers with the same rank and scale."""
     # All Unsloth Zoo code licensed under LGPLv3
     parts = [_strip_lora_adapter_name(state_dict, name) for name in names]
     joined = {k: v for part in parts for k, v in part.items()}
     settings = [[getattr(model.peft_config[name], field, None) or None for field in _JOINED_LORA_FIELDS] for name in names]
-    same = all(x == settings[0] for x in settings)
+    same = all(x == settings[0] for x in settings) and all(
+        _patterns_match_alike(model.peft_config[names[0]], model.peft_config[name], part) for name, part in zip(names, parts)
+    )
     if not same or len(joined) != sum(len(part) for part in parts):
         raise NotImplementedError(
             f"Unsloth: vLLM (fast_inference = True) cannot sample with the active LoRAs {names} together, because they "

@@ -70,7 +70,7 @@ def _trained_deltas(model):
     out = {}
     for name, path in MODULES.items():
         module = layer.get_submodule(path)
-        for adapter in module.active_adapters:
+        for adapter in getattr(module, "active_adapters", ()):
             if adapter not in module.lora_B: continue
             assert name not in out
             out[name] = module.scaling[adapter] * module.lora_B[adapter].weight.float() @ module.lora_A[adapter].weight.float()
@@ -131,6 +131,24 @@ def test_joined_adapters_keep_each_module_scale(monkeypatch, tmp_path, config, p
     for name in trained:
         torch.testing.assert_close(served[name], trained[name], msg = lambda m: f"{name}: {m}")
     assert (vu._LORA_B_FACTORS in request.lora_config) == (config != "plain" and not per_module_scaling)
+
+
+@pytest.mark.parametrize("per_module_scaling", [False, True], ids = ["old_vllm", "new_vllm"])
+@pytest.mark.parametrize("target", ["q_proj", "v_proj"])
+def test_joined_adapters_with_reordered_patterns(monkeypatch, tmp_path, target, per_module_scaling):
+    from peft import LoraConfig
+
+    _install_vllm(monkeypatch, per_module_scaling)
+    model = _peft_model(**OVERLAP, targets = ["down_proj"])
+    settings = {**OVERLAP, "alpha_pattern": dict(reversed(OVERLAP["alpha_pattern"].items()))}
+    model.add_adapter("other", LoraConfig(target_modules = [target], init_lora_weights = False, **settings))
+    model.base_model.set_adapter(["default", "other"])
+    if per_module_scaling and target == "q_proj":
+        with pytest.raises(NotImplementedError, match = "fast_inference = False"):
+            vu._build_lora_request(model, str(tmp_path), True, 1)
+        return
+    served = _served_deltas(vu._build_lora_request(model, str(tmp_path), True, 1), per_module_scaling)
+    torch.testing.assert_close(served[target], _trained_deltas(model)[target])
 
 
 def test_folded_module_needs_no_rescale(monkeypatch, tmp_path):
