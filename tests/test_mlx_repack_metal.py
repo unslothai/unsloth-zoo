@@ -5,7 +5,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy, deepcopy
-from threading import Event, get_ident
+from threading import Event, Thread, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -833,6 +833,71 @@ def test_narrow_kv_projections_pack_and_preserve_decode_prefill_and_restore(monk
     finally:
         repack.restore_model(root)
     assert all(type(p) is nn.QuantizedLinear for p in projs.values()) and repack._same_bits(projs["k4"](xs[64]), stock[("k4", 64)])
+
+
+@nax_only
+@pytest.mark.parametrize("dtype,bits,gs", [(mx.bfloat16, 4, 64), (mx.float16, 4, 32), (mx.bfloat16, 5, 128), (mx.bfloat16, 8, 64)])
+def test_repacked_swiglu_up_matches_stock_and_differentiates(monkeypatch, tmp_path, dtype, bits, gs):
+    from mlx_vlm.models.muse_glimmer.language import MLP
+    from mlx_vlm.models.muse_glimmer.config import TextConfig
+    mlp = MLP(TextConfig(hidden_size=2048, intermediate_size=2048))
+    mlp.set_dtype(dtype)
+    nn.quantize(mlp, group_size=gs, bits=bits)
+    mlp.eval().freeze()
+    x = (mx.random.normal((1, 257, 2048), key=mx.random.key(bits + gs)) * 1.5).astype(dtype)
+    c = mx.random.normal((1, 257, 2048), key=mx.random.key(9)).astype(dtype)
+    want = mlp(x)
+    want_dx = mx.grad(lambda v: (mlp(v) * c).astype(mx.float32).sum())(x)
+    want_jvp = mx.jvp(mlp, [x], [c])[1][0]
+    mx.eval(want, want_dx, want_jvp)
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    root = nn.Module(); root.mlp = mlp; root.eval()
+    projs = [mlp.gate_proj, mlp.up_proj, mlp.down_proj]
+    with monkeypatch.context() as mp:
+        mp.setattr(repack, "_CACHE_PATH", tmp_path)
+        mp.setattr(repack, "_READY", {})
+        mp.setattr(repack, "worth_repacking", lambda *_: True)
+        mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [root], projs))
+        repack.repack_target(root)
+    assert all(isinstance(p, repack.RepackedLinear) for p in projs)
+    try:
+        with inference.dense_prefill_linear(root):
+            with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE=0), patch.object(
+                    repack.RepackedAffineProjection, "borrow", side_effect=AssertionError("unpacked")):
+                got = mlp(x)
+                mx.eval(got)
+            assert repack._same_bits(got, want)
+            with patch.object(repack, "repacked_staged_qmm", wraps=repack.repacked_staged_qmm) as qmm:
+                assert repack._same_bits(mlp(x), want) and [ca.kwargs.get("gate") is not None for ca in qmm.call_args_list] == [False, True, False]
+            assert repack._same_bits(mx.grad(lambda v: (mlp(v) * c).astype(mx.float32).sum())(x), want_dx)
+            assert repack._same_bits(mx.jvp(mlp, [x], [c])[1][0], want_jvp)
+            bias = mx.linspace(-0.5, 0.5, 2048).astype(dtype)
+            dict.__setitem__(mlp.up_proj, "bias", bias)
+            try:
+                gate = mlp.gate_proj(x)
+                up_raw = mx.quantized_matmul(x, *mlp.up_proj.borrow(), transpose=True, group_size=gs, bits=bits) + bias
+                assert repack._same_bits(mlp(x), mlp.down_proj(nn.silu(gate) * up_raw))
+            finally:
+                dict.__delitem__(mlp.up_proj, "bias")
+        with monkeypatch.context() as mp:
+            free, native = [], inference._lane_block_native
+            def probe():
+                if (got := inference._DENSE_QMM_LOCK.acquire(blocking=False)):
+                    inference._DENSE_QMM_LOCK.release()
+                free.append(got)
+            def watched(module):
+                thread = Thread(target=probe); thread.start(); thread.join()
+                return native(module)
+            mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [root], projs))
+            with inference.dense_prefill_linear(root):
+                mp.setattr(inference, "_lane_block_native", watched)
+                with inference.row_invariant_lane_projections(root):
+                    entered = len(free)
+                assert 0 < entered < len(free) and not any(free) and repack._same_bits(mlp(x), want)
+            assert "_unsloth_lane_block" not in vars(mlp) and type(mlp) is MLP
+    finally:
+        repack.restore_model(root)
+    assert type(mlp) is MLP and all(type(p) is nn.QuantizedLinear for p in projs)
 
 
 def test_repack_prefill_preparation_samples_past_the_batched_heights(monkeypatch):

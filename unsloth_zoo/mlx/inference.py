@@ -13840,7 +13840,7 @@ def _dense_qmm_class(*cache_key):
 
 @contextmanager
 def dense_prefill_linear(model, *, _modules = None):
-    changed = []
+    changed, swiglu_blocks = [], []
     try:
         with _DENSE_QMM_LOCK:
             fused = None
@@ -13854,6 +13854,19 @@ def dense_prefill_linear(model, *, _modules = None):
                     if id(module) in seen:   # named_modules() yields a shared module once per path
                         continue
                     seen.add(id(module))
+                    if (not module.training and isinstance(getattr(module, "up_proj", None), repack.RepackedLinear)
+                            and not repack.simd_record(module.up_proj)
+                            and (swapped := _lane_block_class(_lane_block_native(module), False)) is not None):
+                        if module.__dict__.get("_unsloth_swiglu_prefill_scopes"):
+                            module._unsloth_swiglu_prefill_scopes += 1
+                        else:
+                            module._unsloth_swiglu_prefill_scopes = 1
+                            if "_unsloth_lane_block" not in module.__dict__:
+                                module._unsloth_lane_block = swapped
+                                if "_unsloth_ane_native" not in vars(type(module)) and "_unsloth_lane_native" not in vars(type(module)):
+                                    module.__class__ = swapped
+                        swiglu_blocks.append(module)
+                        continue
                     if (type(module) not in (fused, nn.QuantizedLinear, repack.RepackedLinear) and not repack.simd_record(module)
                             and getattr(type(module), "_unsloth_nax_qmm_native", None) is not nn.QuantizedLinear):
                         continue
@@ -13873,6 +13886,15 @@ def dense_prefill_linear(model, *, _modules = None):
         yield model
     finally:
         with _DENSE_QMM_LOCK:
+            for module in reversed(swiglu_blocks):
+                module._unsloth_swiglu_prefill_scopes -= 1
+                if not module._unsloth_swiglu_prefill_scopes:
+                    module.__dict__.pop("_unsloth_swiglu_prefill_scopes", None)
+                    if not module.__dict__.get("_unsloth_lane_verify_scopes"):
+                        base = _lane_block_native(module)
+                        module.__dict__.pop("_unsloth_lane_block", None)
+                        if "_unsloth_lane_native" in vars(type(module)):
+                            module.__class__ = base
             for module, fused in reversed(changed):
                 module._unsloth_dense_qmm_scopes -= 1
                 if not module._unsloth_dense_qmm_scopes:
@@ -19807,27 +19829,29 @@ def _lane_module_class(base):
     return type(f"_Lane{base.__name__}", (base,), {**methods, "_unsloth_lane_native": base})
 
 
-_LANE_BLOCK_CALL = "b54b0b214973cff3"   # the stock SwiGLU block's, with its types written out
+_LANE_BLOCK_CALL = ("b54b0b214973cff3", "79476ad65df9baa6", "ec6fbfefb1f0b4c0")
 
 
 @functools.cache
-def _lane_block_class(base):
+def _lane_block_class(base, lane_rows = True):
     """`base`, a SwiGLU block, with its gate and up projections in one lane launch, or None if its call is not pinned."""
     call = vars(base).get("__call__")
     if not isinstance(call, FunctionType) or not _pinned_body(call, _LANE_BLOCK_CALL):
         return None
-    pins, swiglu = _shared_expert_bindings(base, _LANE_BLOCK_CALL), call.__globals__["swiglu"]
+    pins, swiglu = _shared_expert_bindings(base, _ast_fingerprint(call)), call.__globals__["swiglu"]
     if pins is None:
         return None
 
     def invoke(self, x):
         if not _bindings_intact(pins):
             return base.__call__(self, x)
-        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings())
+        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings()) if lane_rows else {}
         if len(pair) != 2:
             if products := _int8_products(self, ("gate_proj", "up_proj"), x):
                 return self.down_proj(swiglu(products["gate_proj"], products["up_proj"]))
-            return base.__call__(self, x)
+            gate = self.gate_proj(x)
+            fused = repack.repacked_swiglu_up(self.up_proj, x, gate)
+            return self.down_proj(swiglu(gate, self.up_proj(x)) if fused is None else fused)
         y = _lane_product(self.down_proj, pair[0], pair[1], nn.silu)
         return self.down_proj(swiglu(pair[0], pair[1])) if y is None else y
 
@@ -20151,7 +20175,7 @@ def row_invariant_lane_projections(model, *, _modules = None):
     """In speculative calls, affine projections over `_LANE_LOW_ROWS` and up to 32 rows run on `matmul.lane_qmm`."""
     owners, verifier = [], None
     try:
-        with ane._LOCK, _VERIFY_LOCK, repack.publication_lock:
+        with ane._LOCK, _VERIFY_LOCK, _DENSE_QMM_LOCK, repack.publication_lock:
             target, native, found, covered = _lane_coverage(model, _modules)
             if covered:
                 bindings = _resolved_bindings(_NAX_QMM_CONTRACT)
@@ -20183,14 +20207,21 @@ def row_invariant_lane_projections(model, *, _modules = None):
                             block.__class__ = swapped
         yield model
     finally:
-        with ane._LOCK, _VERIFY_LOCK, repack.publication_lock:
+        with ane._LOCK, _VERIFY_LOCK, _DENSE_QMM_LOCK, repack.publication_lock:
             for owner in owners:
                 owner._unsloth_lane_verify_scopes -= 1
                 if not owner._unsloth_lane_verify_scopes:
+                    keep_prefill = bool(owner.__dict__.get("_unsloth_swiglu_prefill_scopes"))
                     for name in ("_unsloth_lane_verify_scopes", "_unsloth_lane_qmm", "_unsloth_lane_qmm_ready",
-                                 "_unsloth_lane_bindings", "_unsloth_lane_block"):
+                                 "_unsloth_lane_bindings", *(() if keep_prefill else ("_unsloth_lane_block",))):
                         owner.__dict__.pop(name, None)
-                    if "_unsloth_lane_native" in vars(type(owner)):
+                    if keep_prefill:
+                        base = _lane_block_native(owner)
+                        swapped = _lane_block_class(base, False)
+                        owner._unsloth_lane_block = swapped
+                        if "_unsloth_lane_native" in vars(type(owner)):
+                            owner.__class__ = swapped
+                    elif "_unsloth_lane_native" in vars(type(owner)):
                         owner.__class__ = type(owner)._unsloth_lane_native
                     if owner is verifier:
                         _layer_verifier(verifier, _verifier_native(type(verifier)))

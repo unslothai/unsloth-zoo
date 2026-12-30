@@ -4835,7 +4835,6 @@ def test_nax_int8_prefill_row_thresholds():
     assert [lookup(*args) for lookup, args, _ in cases] == [rows for _, _, rows in cases]
 
 
-
 @real_mlx_only
 @metal_only
 def test_generation_mode_discovers_fusion_modules_once_per_entry(monkeypatch):
@@ -5098,8 +5097,6 @@ def test_g32_lane_readers_check_first_use_independently(monkeypatch, rejected):
     p.set_dtype(mx.bfloat16)
     result = [inference._nax_small_m_qmm(p, mx.ones((m, 2048), mx.bfloat16), (), inference._LANE_QMM_ROUTE, (1, 7)) for m in (1, 5, 4, 7)]
     assert [y is not None for y in result] == [rejected == 5, rejected == 1] * 2
-
-
 
 
 if _HAS_REAL_MLX:
