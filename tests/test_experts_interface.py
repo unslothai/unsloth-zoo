@@ -473,7 +473,7 @@ def test_dense_stacks_follow_generates_decode_switch_to_batched_mm(monkeypatch):
 
 
 def _writes_with(monkeypatch, card, answers, experts, top_k, hidden, intermediate, dtype = torch.float16, triton = False,
-                 cuda = "13.0"):
+                 cuda = "13.0", change = lambda m: None):
     """The implementation of one generate() step on a card this machine does not have."""
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
     monkeypatch.setattr(MEI, "_MEMORY_BANDWIDTH", {}, raising = False)
@@ -492,6 +492,7 @@ def _writes_with(monkeypatch, card, answers, experts, top_k, hidden, intermediat
     m = types.SimpleNamespace(_parameters = {
         "gate_up_proj": stack(2 * intermediate, hidden), "down_proj": stack(hidden, intermediate),
     })
+    change(m)
     h, i = torch.zeros(answers, 1), torch.zeros(answers, top_k, dtype = torch.long)
     with torch.no_grad():
         return "batched_mm" if MEI._batched_mm_is_faster(m, h, i) else "grouped_mm"
@@ -518,8 +519,8 @@ def test_many_answers_are_written_with_grouped_mm_before_transformers_5_27(monke
 def test_a_kernel_without_a_loop_takes_over_earlier_and_a_fast_card_later(monkeypatch):
     glm = _EXPERT_SIZES["glm"]
     radeon = dict(cuda = None, dtype = torch.bfloat16, **glm)
-    assert _writes_with(monkeypatch, _RADEON_8060S, 1, triton = True, **radeon) == "batched_mm"
-    assert _writes_with(monkeypatch, _RADEON_8060S, 2, triton = True, **radeon) == "grouped_mm"
+    assert _writes_with(monkeypatch, _RADEON_8060S, 4, triton = True, **radeon) == "batched_mm"
+    assert _writes_with(monkeypatch, _RADEON_8060S, 5, triton = True, **radeon) == "grouped_mm"
     b200 = dict(memory_clock_rate = 3996000, memory_bus_width = 8192, major = 10, minor = 0)
     assert _writes_with(monkeypatch, b200, 16, triton = True, **glm) == "batched_mm"
     assert _writes_with(monkeypatch, b200, 128, triton = True, **glm) == "grouped_mm"
@@ -544,6 +545,27 @@ def test_writing_keeps_batched_mm_where_the_estimate_has_no_facts(monkeypatch):
     assert _writes_with(monkeypatch, no_clock, **many) == "batched_mm"
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     assert _writes_with(monkeypatch, _T4, **many) == "batched_mm"
+
+
+def test_writing_keeps_batched_mm_for_expert_lora_and_offloaded_experts(monkeypatch):
+    hooks = pytest.importorskip("accelerate.hooks")
+
+    def fold(m):
+        m._parameters["gate_up_proj"] = torch.empty(64, 3072, 2048, dtype = torch.float16, device = "meta")
+
+    def parametrize(m):
+        m._modules = {"parametrizations": object()}
+        del m._parameters["gate_up_proj"]
+
+    def hook(m, offload, chained = False):
+        m._hf_hook = hooks.AlignDevicesHook(execution_device = 0, offload = offload)
+        if chained:
+            m._hf_hook = hooks.SequentialHook(hooks.ModelHook(), m._hf_hook)
+
+    route = lambda change: _writes_with(monkeypatch, _T4, 32, change = change, **_EXPERT_SIZES["glm"])
+    assert route(fold) == route(parametrize) == "batched_mm"
+    assert route(lambda m: hook(m, True)) == route(lambda m: hook(m, True, chained = True)) == "batched_mm"
+    assert route(lambda m: hook(m, False)) == route(lambda m: None) == "grouped_mm"
 
 
 def test_dense_stacks_follow_transformers_choice_per_call(monkeypatch):

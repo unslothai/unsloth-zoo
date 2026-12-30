@@ -401,13 +401,25 @@ def _memory_bandwidth(index) -> float:
 # Seconds for one kernel launch from Python (transformers 5.27) and for one expert of a grouped_mm loop, measured on the
 # slow host of a T4: a faster host only switches later than it could.
 _LAUNCH, _LOOP = 12e-6, 40e-6
+_FEW_ANSWERS = 4
+
+
+def _folds_lora_or_offloads(module) -> bool:
+    """Both make the stacks anew for each call, which the estimate does not know."""
+    if "parametrizations" in module.__dict__.get("_modules", ()) \
+            or any(type(module._parameters.get(name)) is torch.Tensor for name in _EXPERT_STACK_NAMES):
+        return True
+    hook = module.__dict__.get("_hf_hook")
+    return any(getattr(h, "offload", False) for h in getattr(hook, "hooks", (hook,)))
 
 
 def _grouped_mm_writes_faster(module, hidden_states, top_k_index) -> bool:
     """transformers 5.0 to 5.26 write every token with batched_mm, which copies one expert per token and slot and reads
     it back. grouped_mm reads each expert once, but loops over them on the host. Same estimate as transformers 5.27."""
+    if torch.compiler.is_compiling() or hidden_states.shape[0] <= _FEW_ANSWERS:
+        return False
     weight = module._parameters.get("down_proj")
-    if weight is None or weight.device.type != "cuda" or torch.compiler.is_compiling():
+    if weight is None or weight.device.type != "cuda" or _folds_lora_or_offloads(module):
         return False
     bandwidth = _memory_bandwidth(weight.device.index)
     if not bandwidth:
