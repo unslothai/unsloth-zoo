@@ -4,7 +4,6 @@
 __all__ = ["FastCPUModel"]
 
 import contextlib
-import fnmatch
 import gc
 import functools
 import inspect
@@ -4982,7 +4981,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 
 @contextlib.contextmanager
-def _pushes_merged(model, save_method, token = None):
+def _pushes_merged(model, save_method, token = None, written = None):
     """Merged weights are streamed to disk first, so RAM holds no merged copy."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     if save_method == "lora" or not isinstance(base, torch.nn.Module) or "save_pretrained" in vars(base):
@@ -4992,6 +4991,8 @@ def _pushes_merged(model, save_method, token = None):
         return
     with tempfile.TemporaryDirectory() as merged:
         _save_merged(model, merged, save_method, token = token)
+        if written is not None:
+            written.extend(os.listdir(merged))
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
@@ -5014,35 +5015,23 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
-# In the order in which Transformers looks for them.
-_HUB_WEIGHT_FILES = {
-    "model.safetensors": None,
-    "model.safetensors.index.json": "model*-of-*.safetensors",
-    "pytorch_model.bin": None,
-    "pytorch_model.bin.index.json": "pytorch_model*-of-*.bin",
-}
-
-
-def _say_what_stays_on_the_hub(repo_id, token = None, revision = None):
+def _say_what_stays_on_the_hub(repo_id, written, token = None, revision = None):
     try:
         from huggingface_hub import HfApi
-        files = HfApi(token = token).list_repo_tree(repo_id, expand = True, revision = revision)
-        written, dates = {file.path: file.last_commit.date for file in files}, {}
-        if "adapter_config.json" in written:
+        loaded, index = "model.safetensors", "model.safetensors.index.json"
+        # Transformers looks for the single file first, so only new shards can be hidden.
+        names = ["adapter_config.json"] + [loaded] * (index in written and loaded not in written)
+        found = {file.path for file in HfApi(token = token).get_paths_info(repo_id, names, revision = revision)}
+        if "adapter_config.json" in found:
             print(
                 f"Unsloth: {repo_id} still holds a LoRA adapter (adapter_config.json) from an earlier upload. Nothing was "
                 "deleted, but loading this repo can apply that LoRA on top of the merged weights, or load the base "
                 "model instead of them. Delete that file on the Hub, or push to a new repo."
             )
-        for weights, shards in _HUB_WEIGHT_FILES.items():
-            if weights in written:
-                # The Hub does not commit an unchanged index again, only its shards.
-                dates[weights] = max(written[name] for name in (weights, *fnmatch.filter(written, shards or "")))
-        loaded, newest = next(iter(dates)), max(dates, key = dates.get)
-        if dates[loaded] < dates[newest]:
+        if loaded in found:
             print(
                 f"Unsloth: {repo_id} still holds {loaded} from an earlier upload. Nothing was deleted, but "
-                f"Transformers loads that file instead of the new {newest}, so this repo still gives the OLD "
+                f"Transformers loads that file instead of the new {index}, so this repo still gives the OLD "
                 "weights. Delete that file on the Hub, or push to a new repo."
             )
     except Exception:
@@ -5056,7 +5045,8 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
         return
     _refuse_public_repo_for_private_push(repo_id, token, private)
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    with _pushes_merged(self, save_method, token) as model:
+    written = []
+    with _pushes_merged(self, save_method, token, written) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
     target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
@@ -5074,7 +5064,7 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
         with _left_padding_side(tokenizer, self):
             tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
     if save_method != "lora":
-        _say_what_stays_on_the_hub(target, token, revision)
+        _say_what_stays_on_the_hub(target, written, token, revision)
     return repo_id
 
 

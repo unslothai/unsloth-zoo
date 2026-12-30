@@ -100,48 +100,50 @@ def test_peft_lora_save_is_adapter_only(tmp_path):
     assert "adapter_model.safetensors" in files and "model.safetensors" not in files, files
 
 
-def _upload(files, save_method = "merged_16bit", **push):
+def _upload(files, save_method = "merged_16bit", shards = False, **push):
     L = _loader()
     m = _model(L)
     api = _fake_api(True)
-    api.list_repo_tree.side_effect = lambda repo, expand, revision = None: [
-        types.SimpleNamespace(path = n, last_commit = types.SimpleNamespace(date = date)) for n, date in files.items()
+    api.get_paths_info.side_effect = lambda repo, names, revision = None: [
+        types.SimpleNamespace(path = name) for name in names if name in files
     ]
+    save, size = L._save_merged, {"max_shard_size": "20KB"} if shards else {}
     info = types.SimpleNamespace(pr_revision = "refs/pr/3", repo_url = types.SimpleNamespace(repo_id = "me/existing"))
-    with mock.patch("huggingface_hub.HfApi", return_value = api), mock.patch.object(type(m), "push_to_hub", return_value = info):
+    with mock.patch("huggingface_hub.HfApi", return_value = api), \
+         mock.patch.object(L, "_save_merged", lambda *args, **kwargs: save(*args, **kwargs, **size)), \
+         mock.patch.object(type(m), "push_to_hub", return_value = info):
         assert m.push_to_hub_merged("existing", save_method = save_method, token = "x", **push) == "existing"
     return api
 
 
-@pytest.mark.parametrize("files, told", [
-    ({"model.safetensors": 1, "model.safetensors.index.json": 2}, "me/existing still holds model.safetensors"),
-    ({"model.safetensors": 1, "pytorch_model.bin": 2}, "me/existing still holds model.safetensors"),
-    ({"model.safetensors": 2, "adapter_config.json": 1}, "me/existing still holds a LoRA adapter"),
-    ({"model.safetensors": 2, "pytorch_model.bin": 1, "model.safetensors.index.json": 1}, None),
-    ({"model.safetensors": 2, "model.safetensors.index.json": 1, "model-00001-of-00002.safetensors": 3},
-     "me/existing still holds model.safetensors"),
-    ({"pytorch_model.bin": 2, "model.safetensors.index.json": 1, "model-00001-of-00002.safetensors": 3}, None),
-    ({"model.safetensors": 1}, None),
-    ({}, None),
+SHARDS = ["model.safetensors.index.json", "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"]
+
+
+@pytest.mark.parametrize("files, shards, told", [
+    (["model.safetensors", *SHARDS], True, "me/existing still holds model.safetensors"),
+    (["model.safetensors", "adapter_config.json"], False, "me/existing still holds a LoRA adapter"),
+    (["model.safetensors", "pytorch_model.bin", *SHARDS], False, None),
+    (["pytorch_model.bin", *SHARDS], True, None),
+    (["model.safetensors"], False, None),
 ])
-def test_a_merged_push_names_old_files_that_are_still_loaded(capsys, files, told):
-    api = _upload(files)
+def test_a_merged_push_names_old_files_that_are_still_loaded(capsys, files, shards, told):
+    api = _upload(files, shards = shards)
     out = capsys.readouterr().out
     assert out.count("still holds") == bool(told) and (told or "") in out
     api.delete_file.assert_not_called()
     api.create_commit.assert_not_called()
-    api.list_repo_tree.assert_called_once()
+    api.get_paths_info.assert_called_once()
 
 
 def test_old_files_are_looked_for_where_the_push_went(capsys):
-    old = {"model.safetensors": 1, "model.safetensors.index.json": 2, "adapter_config.json": 1}
-    assert _upload(old, create_pr = True).list_repo_tree.call_args.kwargs["revision"] == "refs/pr/3"
-    assert _upload(old, revision = "dev").list_repo_tree.call_args.kwargs["revision"] == "dev"
+    old = ["model.safetensors", "adapter_config.json", *SHARDS]
+    assert _upload(old, create_pr = True).get_paths_info.call_args.kwargs["revision"] == "refs/pr/3"
+    assert _upload(old, revision = "dev").get_paths_info.call_args.kwargs["revision"] == "dev"
     capsys.readouterr()
-    _upload(old, save_method = "lora").list_repo_tree.assert_not_called()
+    _upload(old, save_method = "lora").get_paths_info.assert_not_called()
     assert "still holds" not in capsys.readouterr().out
 
 
 def test_a_push_does_not_fail_when_the_hub_cannot_be_asked_afterwards():
     with mock.patch("huggingface_hub.HfApi", side_effect = OSError("network down")):
-        _loader()._say_what_stays_on_the_hub("me/existing")
+        _loader()._say_what_stays_on_the_hub("me/existing", [])
