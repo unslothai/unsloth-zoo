@@ -6505,6 +6505,301 @@ def test_pin_packing_preserves_open_dense_scopes(monkeypatch, scopes):
     assert not (flags.keys() | {"_unsloth_repacked_nax_call"}) & vars(stock).keys()
 
 
+@apple_gpu_only
+@pytest.mark.parametrize("bits,gs,rows", [(5, 32, 7), (6, 64, 15), (8, 128, 7)])
+def test_draft_scan_rescoring(bits, gs, rows):
+    head = _qlinear(512, 16384, bits = bits, group_size = gs, freeze = True)
+    work = inference._FIRST_USE_WORK[0]
+    compact = inference._DraftHeadScan(head, 16384, 512)
+    assert inference._FIRST_USE_WORK[0] == work + 1
+    x = mx.random.normal((rows, 512), key = mx.random.key(rows)).astype(mx.bfloat16)
+    source = head.weight, head.scales, head.biases
+    half = mx.quantize(mx.dequantize(*source, gs, bits)[:, :256], gs, 4)
+    assert _same_bits(compact.weights, half)
+    ids = matmul.radix_shortlist(matmul.lane_qmm(x[:, :256], *half, gs, 4))
+    groups = 4 if rows == 15 and not nax.nax_available() else 1
+    exact = matmul._lane_indexed(x, *source, ids, gs, bits, simdgroups = groups)
+    got = inference._sparse_head_candidates(head, x, inference._sparse_head_shape(head), compact = compact)
+    assert _same_bits(got, (ids, exact))
+
+
+def _build_scan_drafter(monkeypatch, *, bits = 6, fast = True, block = 16, quantization = None, attention = True, experts = False):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+    from unsloth_zoo.mlx import speculative
+
+    extra = {"layer_types": ["sliding_attention"] * 2, "sliding_window": 32} if hasattr(DFlash2DraftModel, "_window_context") else {}
+    model = DFlash2DraftModel(DFlash2Config(hidden_size = 256, intermediate_size = 256, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = 2048,
+        block_size = block, mask_token_id = 0, target_layer_ids = [0], num_target_layers = 1,
+        conv_kernel_size = 3, conv_group_size = 64, selector_rank = 16, selector_top_k = 16, **extra)).eval()
+    model.set_dtype(mx.bfloat16)
+    base = sum(a.nbytes for _, a in tree_flatten(model.parameters()))
+    target = nn.Module()
+    target.config = types.SimpleNamespace(hidden_size = 256, num_hidden_layers = 1, vocab_size = 2048)
+    target._config = {"quantization": quantization}
+    target.rollback_speculative_cache = Mock()
+    target.embed_tokens = nn.Embedding(2048, 256)
+    target.lm_head = _qlinear(256, 2048, bits = bits) if bits else nn.Linear(256, 2048, bias = False)
+    target.set_dtype(mx.bfloat16)
+    target.eval()
+    if experts:
+        target.switch_mlp = nn.Module()
+    monkeypatch.setattr(inference, "attention_tree_target", lambda *_: attention)
+    monkeypatch.setattr(inference, "fast_verify_covers", lambda *_: False)
+    owner = speculative._built(speculative.ContextDrafter, model, target, lazy = not bits, fast_verify = fast)
+    assert isinstance(owner._draft, inference._SparseDrafter) and owner._draft.compact is None
+    return owner, base
+
+
+@apple_gpu_only
+def test_draft_scan_sizing(monkeypatch):
+    quant = {"bits": 4, "group_size": 64, "language_model.lm_head": {"bits": 6, "group_size": 32}}
+    owner, base = _build_scan_drafter(monkeypatch, bits = None, quantization = quant)
+    assert owner.weight_bytes == base + 2048 * 4 * 20
+    assert owner._draft.scan_bytes() == 0
+    quant["language_model.lm_head"] = {"bits": 6}
+    owner, base = _build_scan_drafter(monkeypatch, bits = None, quantization = quant)
+    assert owner.weight_bytes == base + 2048 * 2 * 36
+    for options in ({"bits": None}, {"bits": None, "quantization": {"bits": 4, "group_size": 64}},
+                    {"bits": 4}, {"fast": False}, {"block": 8}):
+        owner, base = _build_scan_drafter(monkeypatch, **options)
+        assert owner.weight_bytes == base
+    monkeypatch.setattr(inference, "predraft_attention", lambda _: 16)
+    for language, experts, block in ((False, False, 8), (True, False, 8), (True, True, 8), (True, False, 16)):
+        monkeypatch.setattr(inference, "_lane_coverage", Mock(return_value = (None, None, [1] if language else [], [])))
+        owner, base = _build_scan_drafter(monkeypatch, bits = None, block = block, quantization = quant,
+                                          attention = False, experts = experts)
+        assert owner.wide_rows == 0
+        assert owner.weight_bytes == base + (2048 * 2 * 36 if language and not experts and block == 8 else 0)
+
+
+@apple_gpu_only
+def test_draft_scan_timings(monkeypatch):
+    owner, _ = _build_scan_drafter(monkeypatch, block = 8)
+    owner.tree_budget = types.SimpleNamespace(widest = 16)
+    draft = owner._draft
+    with patch.object(inference, "_sparse_head_candidates", wraps = inference._sparse_head_candidates) as probes:
+        first = draft.head_seconds()
+        draft.finish_trial(owner, True)
+        assert draft._scan_ratio > 0 and draft._head_seconds == [first]
+        assert draft.head_seconds(True) == min(draft._head_seconds) and len(draft._head_seconds) == 2
+        calls = 3 * draft.HEAD_TIMINGS
+        assert [c.args[1].shape[1] for c in probes.call_args_list] == [7] * 3 + [15] * (2 * calls) + [7] * 3
+        assert [c.args[4] for c in probes.call_args_list] == [None] * (calls + 3) + [draft.compact] * calls + [None] * 3
+    with patch.object(mx, "default_device", return_value = mx.cpu):
+        assert draft.head_seconds(True) is None
+    with (patch.object(inference, "_sparse_head_candidates", return_value = (mx.ones(1), mx.zeros(1))) as scores,
+          patch.object(mx, "eval") as evaluate):
+        assert draft.head_seconds() == min(draft._head_seconds) and not scores.called
+        for _ in range(draft.HEAD_TIMINGS):
+            draft.head_seconds(True)
+        assert len(draft._head_seconds) == draft.HEAD_TIMINGS
+        assert evaluate.called and all(c.args[0] is scores.return_value[0] for c in evaluate.call_args_list)
+    for bad in (None, 0.0):
+        draft.finish_trial(owner, False)
+        with patch.object(draft, "_head_probe", side_effect = [bad] + [1.] * (2 * draft.HEAD_TIMINGS - 1)):
+            draft.finish_trial(owner, True)
+        assert draft.compact is not None and draft._scan_ratio is None
+
+
+@apple_gpu_only
+def test_draft_scan_price_limits():
+    base, block = inference._HEAD_SCAN_BASE, inference._HEAD_SCAN_BLOCK
+    scan = inference._HeadScan(2 * base, miss_budget = 0.02)
+    assert scan._skips(0.875)
+    scan.note([base])
+    assert not scan._skips(0.875)
+    scan.note(list(range(base, base + base // 2 - block, block)) * 2)
+    assert not scan.below_coverage_cap() and not scan._skips(0.875)
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("miss,prompt,drop", [
+    (1, [1] * 4, True), (769, [1] * 4, False), (1, [769, 1, 1, 1], False), (1, [769, 769, 1025, 1025], False),
+    (1, [769] + [1] * 299, True),
+])
+def test_draft_scan_rule(monkeypatch, miss, prompt, drop):
+    from unsloth_zoo.mlx import speculative as S
+
+    owner, base = _build_scan_drafter(monkeypatch, block = 8)
+    owner.tree_budget = S.SizedTreeBudget({8: 1., 16: 1.5})
+    draft = owner._draft
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    with patch.object(draft, "_head_probe", side_effect = [9, 8, 10, 11, 15, 12, 5, 13]):
+        draft.finish_trial(owner, True)
+    assert draft._scan_ratio == 5 / 8 and owner.weight_bytes == base + 2048 * 2 * 36
+    controller = S.DraftController(max_depth = owner.max_depth, max_window = 1)
+    hidden = mx.random.normal((1, 4, 256)).astype(mx.bfloat16)
+
+    def row(uid = 1, tokens = (1,) * 4, **kwargs):
+        return S.EngineRow(cache = [], pending = 1, prompt = tokens, hidden = hidden, uid = uid, **kwargs)
+
+    other = S.SpeculativeEngine(draft.target, S.DraftController(max_depth = owner.max_depth), owner)
+    other.add(row())
+    active = other._rows[0].draft.scan
+    active.miss_budget = 0.02
+    broad = [513, 1025, 1281, 1537]   # Fill the history above the coverage cap, without measuring a budget.
+    for ending in ["limit"] * (controller.head_misses.maxlen - 4) + ["pair", "cancel", "stream"]:
+        engine = S.SpeculativeEngine(draft.target, controller, owner)
+        engine.round_refusal = "plain"
+        engine._step = lambda x: (mx.full((len(x),), 3, mx.int32), None, mx.broadcast_to(hidden, (len(x), 4, 256)))
+        engine.add(row(tokens = broad, max_tokens = 64 if ending in ("limit", "pair") else None))
+        if ending == "pair":
+            engine.add(row(2, broad, stop_tokens = {3}))
+        for state in engine._rows:
+            owner.push(state.draft, state.take([miss] * 62), mx.zeros((62, 256), mx.bfloat16))
+        steps = engine.step()
+        if ending == "stream":
+            assert next(steps).tokens == [3]
+            steps.close()   # The outer stream saw EOS and never removed the row.
+            assert engine.rows == [1]
+        else:
+            assert [s.finished for s in steps] == ([True, True] if ending == "pair" else [ending == "limit"])
+            if ending == "cancel":
+                engine.remove(1)
+            assert not engine.rows
+    assert list(controller.head_misses) == [[int(miss == 769), 64]] * controller.head_misses.maxlen
+    assert draft._drop_scan is None and draft.compact is not None
+    engine = S.SpeculativeEngine(draft.target, controller, owner)
+    draft._head_seconds = [24, 16, 32, 20]
+    engine.add(row())
+    assert controller.head_budget == 0. and draft._drop_scan is None and draft.compact is not None
+    for i, ema in enumerate(controller.draft_acceptance):
+        ema.value = float(i == 0)
+    engine.token_wall_cost.value = 256.
+    engine._update_scan_budget()
+    assert controller.head_budget == engine._rows[0].draft.scan.miss_budget == 1 / 16
+    engine.remove(1)
+    # At 15 rows the budget is 1/32, so one miss in 64 ties the copy at 3/8 coverage.
+    engine.add(row(tokens = prompt))
+    assert engine._rows[0].draft.scan.miss_budget == 0.
+    assert draft._drop_scan is drop and (draft.compact is None) == drop
+    assert owner.weight_bytes == base + (0 if drop else 2048 * 2 * 36)
+    draft.tree(3, hidden, owner.model.make_cache(), 8, 8, active)
+    assert (active._runs is not None) == drop
+    draft.finish_trial(owner, False)
+    assert draft.compact is None and owner.weight_bytes == base
+    draft.finish_trial(owner, True)
+    controller.head_misses.extend([[0, 64]] * controller.head_misses.maxlen)
+    with patch.object(inference._HeadScan, "_skips", side_effect = AssertionError):
+        engine.add(row(2))
+    assert (draft.compact is None) == drop and owner.weight_bytes == base + (0 if drop else 2048 * 2 * 36)
+
+
+@apple_gpu_only
+def test_draft_scan_trial(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+
+    owner, base = _build_scan_drafter(monkeypatch)
+    draft, size = owner._draft, 2048 * 2 * 36
+    assert owner.weight_bytes == base + size
+    engine = Mock(_rows = [Mock()], _stream = mx.default_stream(mx.gpu), _plain = lambda *_: [])
+    monkeypatch.setattr(inference, "attention_tree_fits", lambda *_: True)
+    monkeypatch.setattr(inference, "_tree_rows_exact", lambda *_: False)
+
+    def warm(offered):
+        before, weight = draft.compact, owner.weight_bytes
+        def trial(*args):
+            assert draft.compact is before and owner.weight_bytes == weight
+            return offered, 1.1 if offered else 1.5
+        with (patch.object(speculative, "_offer_wide_tree", side_effect = trial) as offer,
+              patch.object(draft, "_head_probe", wraps = draft._head_probe) as probes):
+            speculative._warm_trees(engine, owner, float)
+            assert offer.call_count == bool(owner.wide_rows)
+        if draft.compact is not None:
+            assert owner.tree_budget.widest == (16 if offered else 8)
+            assert [c.args[0] for c in probes.call_args_list] == [15 if offered else 7] * (2 * draft.HEAD_TIMINGS)
+        assert owner.weight_bytes == base + (0 if draft.compact is None else sum(a.nbytes for a in draft.compact.weights))
+
+    warm(False)
+    assert draft.compact is not None and owner.weight_bytes == base + size
+    with patch.object(mx, "device_info", return_value = {"max_recommended_working_set_size": 1}):
+        warm(True)
+        assert draft.compact is None
+    with patch.object(inference, "_DraftHeadScan", side_effect = MemoryError):
+        warm(True)
+        assert draft.compact is None
+    with patch.object(mx, "get_active_memory", return_value = 0), patch.object(
+        mx, "device_info", return_value = {"max_recommended_working_set_size": 2 * size}
+    ):
+        warm(True)
+    assert owner.weight_bytes == base + size
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    scan = draft.head_scan([769])
+    hidden = mx.random.normal((1, 4, 256)).astype(mx.bfloat16)
+    with patch.object(draft.compact, "candidates", wraps = draft.compact.candidates) as read:
+        draft.tree(3, hidden, owner.model.make_cache(), 8, 8, scan)
+        mx.eval(draft(3, hidden, owner.model.make_cache(), 8, None, scan = scan))
+        assert read.call_count == 2 and scan._runs is None
+    with patch.object(draft.compact, "candidates", return_value = None):
+        draft.tree(3, hidden, owner.model.make_cache(), 8, 8, scan)
+        assert scan._runs is not None
+    head, x = draft.head, hidden[0]
+    head.scales = -head.scales
+    shape = inference._sparse_head_shape(head)
+    expected = inference._sparse_head_candidates(head, x, shape, scan)
+    assert _same_bits(inference._sparse_head_candidates(head, x, shape, scan, draft.compact), expected)
+    warm(False)
+    assert draft.compact is not None
+    warm(True)
+    assert draft.compact is not None
+    owner.fast_verify = False
+    with patch.object(inference, "split_tree_widths", side_effect = lambda *args: args[-1]):
+        warm(True)
+    assert draft.compact is None and owner.weight_bytes == base
+    owner.fast_verify = True
+    with patch.object(inference, "attention_tree_fits", return_value = False):
+        speculative._warm_trees(engine, owner, float)
+    assert owner.tree_budget is None and draft.compact is None and owner.weight_bytes == base
+    owner.wide_rows, owner.tree_widths = 0, (8, 16)
+    warm(False)
+    assert 16 in owner.tree_budget.sampled.prior_work and draft.compact is None
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("bits,gs", [(6, 32), (6, 64), (8, 64)])
+def test_draft_scan_packed(monkeypatch, bits, gs):
+    if bits == 8 and not nax.nax_available():
+        pytest.skip("packed byte reader requires NAX")
+    n = 8448
+    p, head = _packed_pair(n, bits = bits, group_size = gs)
+    if bits == 6:
+        head = repack.RepackedRecordLinear(head.repacked, mx.bfloat16, group_size = gs, bits = bits)
+        vars(head)["_repack_profile"] = None
+    compact = inference._DraftHeadScan(head, n, 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    scan = inference._HeadScan(n, [769])
+    x = mx.random.normal((7, 512), key = mx.random.key(bits)).astype(mx.bfloat16)
+    shape = inference._sparse_head_shape(head)
+    if nax.nax_available() or gs == 64:
+        half = mx.dequantize(p.weight, p.scales, p.biases, gs, bits)[:, :256]
+        tile = matmul.lane_pack(*mx.quantize(half, gs, 4), gs)
+        assert _same_bits(compact.weights, (tile,))
+        ids = matmul.radix_shortlist(matmul.lane_packed_qmms(x[:, :256], (tile,), gs, record = False)[0])
+        exact = (repack._record_indexed(x, head.repacked, n, bits, ids, group_size = gs) if bits == 6
+                 else matmul.packed_head_scores(x, head.repacked, ids, bits, group_size = gs))
+        with patch.object(matmul, "_record_packed_lanes", side_effect = AssertionError):
+            assert _same_bits(inference._sparse_head_candidates(head, x, shape, scan, compact), (ids, exact))
+    available = nax.nax_available()
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    if gs == 32:
+        assert compact.candidates(x, (head.repacked,)) is None
+        if available:
+            expected = inference._sparse_head_candidates(head, x, shape, scan)
+            assert scan._packed_spans is not None
+            assert _same_bits(inference._sparse_head_candidates(head, x, shape, scan, compact), expected)
+    elif bits == 8:
+        assert inference._sparse_head_candidates(head, x, shape, scan, compact) is None
+    else:
+        mx.eval(inference._sparse_head_candidates(head, x, shape, scan, compact))
+
+
 @nax_only
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("rows", [1, 2, 3, 15, 16])

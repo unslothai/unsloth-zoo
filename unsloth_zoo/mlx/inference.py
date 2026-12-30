@@ -20764,7 +20764,7 @@ class _HeadScan:
     def below_coverage_cap(self):
         return 4 * (_HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK) < 3 * self.N
 
-    def _skips(self):
+    def _skips(self, whole = 1.0):
         # Skip rows only while the Good-Turing unseen-block miss rate stays below the token-wall budget.
         scanned = _HEAD_SCAN_BASE + len(self.blocks) * _HEAD_SCAN_BLOCK
         if 4 * scanned >= 3 * self.N:
@@ -20772,7 +20772,7 @@ class _HeadScan:
         if self.miss_budget is None or self._tokens <= 0:
             return True
         singletons = sum(1 for count in self._counts.values() if count == 1)
-        return max(singletons / self._tokens, self._typical) < self.miss_budget * ((self.N - scanned) / self.N)
+        return max(singletons / self._tokens, self._typical) < self.miss_budget * ((whole * self.N - scanned) / self.N)
 
     def runs(self, head, source = None):
         """Each scanned position's id and each span's (weight, scales, biases); None to read the whole head."""
@@ -20799,7 +20799,42 @@ class _HeadScan:
         return self._packed_spans
 
 
-def _sparse_head_candidates(head, hidden, shape, scan = None):
+class _DraftHeadScan:
+    """A drafter's four-bit shortlist over the first half of each vocabulary row."""
+
+    def __init__(self, head, n, k):
+        source = repack.capture_source(head)
+        self.source = tuple(map(ref, source.arrays))
+        self.group_size, self.columns = source.group_size, k // 2
+        for start in range(0, n, 8192):
+            rows = slice(start, start + 8192)
+            chunk = source._replace(arrays = tuple(a[rows] for a in source.arrays))
+            dense = mx.dequantize(*chunk.borrow(), source.group_size, source.bits)
+            weights = mx.quantize(dense[:, :self.columns], source.group_size, 4)
+            if source.encoding is not None:
+                weights = (matmul.lane_pack(*weights, source.group_size),)
+            if start == 0:
+                self.weights = tuple(mx.zeros((n, w.shape[1]), w.dtype) for w in weights)
+            for dst, part in zip(self.weights, weights):
+                dst[rows] = part
+            mx.eval(self.weights)
+        _FIRST_USE_WORK[0] += 1
+
+    def candidates(self, flat, source):
+        if len(source) != len(self.source) or any(link() is not a for link, a in zip(self.source, source)):
+            return None
+        x = flat[:, :self.columns]
+        if len(self.weights) == 1:
+            outputs = matmul.lane_packed_qmms(x, self.weights, self.group_size, record = False)
+            if outputs is None:
+                return None
+            coarse = outputs[0]
+        else:
+            coarse = matmul.lane_qmm(x, *self.weights, self.group_size, 4)
+        return matmul.radix_shortlist(coarse)
+
+
+def _sparse_head_candidates(head, hidden, shape, scan = None, compact = None):
     N, K, dtype = shape
     if hidden.dtype != dtype or hidden.shape[-1] != K or hidden.size > K * matmul.LANE_QMM_MAX_ROWS:
         return None
@@ -20807,6 +20842,8 @@ def _sparse_head_candidates(head, hidden, shape, scan = None):
     if (record := repack.read_record(head)) is not None:
         if repack.record_head_shape(head, record) != shape:
             return None
+        if compact is not None and (ids := compact.candidates(flat, (record.weight,))) is not None:
+            return ids, repack._record_indexed(flat, record.weight, N, record.bits, ids, group_size=record.group_size)
         spans = scan.packed_spans() if scan is not None and scan.N == N else None
         return repack.record_shortlist(flat, record.weight, N, record.bits, spans, group_size=record.group_size)
     with repack.read_repacked(head) as owner:
@@ -20814,6 +20851,8 @@ def _sparse_head_candidates(head, hidden, shape, scan = None):
             if not owner._lane_direct(flat) or owner.logical_shape != (N, K) or not nax.nax_available():
                 return None
             tile = owner.repacked
+            if compact is not None and (ids := compact.candidates(flat, (tile,))) is not None:
+                return ids, matmul.packed_head_scores(flat, tile, ids, owner.bits, group_size=owner.group_size)
             spans = scan.packed_spans() if scan is not None and scan.N == N else None
             ids = matmul.packed_head_candidates(flat, tile, [(0, N)] if spans is None else spans[0], owner.bits, group_size=owner.group_size)
             if spans is not None:
@@ -20823,13 +20862,14 @@ def _sparse_head_candidates(head, hidden, shape, scan = None):
     if _stock_sparse_head_shape(head, source) != shape:
         return None
     M = flat.shape[0]
-    coarse = functools.partial(matmul.lane_qmm, flat, group_size = head.group_size, bits = head.bits,
-                               groups = K // (2 * head.group_size), reader = matmul.lane_shortlist_reader(M, head.bits))
-    runs = scan.runs(head, source) if scan is not None and scan.N == N else None
-    if runs is None:
-        ids = matmul.radix_shortlist(coarse(w, scales, biases))
-    else:
-        ids = mx.take(runs[0], matmul.radix_shortlist(mx.concatenate([coarse(*run) for run in runs[1]], axis = 1)))
+    if compact is None or (ids := compact.candidates(flat, source)) is None:
+        coarse = functools.partial(matmul.lane_qmm, flat, group_size = head.group_size, bits = head.bits,
+                                   groups = K // (2 * head.group_size), reader = matmul.lane_shortlist_reader(M, head.bits))
+        runs = scan.runs(head, source) if scan is not None and scan.N == N else None
+        if runs is None:
+            ids = matmul.radix_shortlist(coarse(w, scales, biases))
+        else:
+            ids = mx.take(runs[0], matmul.radix_shortlist(mx.concatenate([coarse(*run) for run in runs[1]], axis = 1)))
     groups = 4 if 15 <= M <= 16 and head.group_size == 64 and head.bits == 6 and not nax.nax_available() else 1
     values = matmul._lane_indexed(flat, w, scales, biases, ids, head.group_size, head.bits, simdgroups = groups)
     return ids, values
@@ -20875,6 +20915,8 @@ class _SparseDrafter:
     """A proposal owns its shortlist until the selector consumes it; the head keeps only its weights."""
 
     HEAD_TIMINGS = 4
+    compact = _scan_ratio = None
+    _scan_bytes, _drop_scan = 0, None
 
     def __init__(self, model, target, original, bindings):
         self.model, self.target, self.original, self.bindings = model, target, original, bindings
@@ -20907,6 +20949,45 @@ class _SparseDrafter:
             return None
         return shape
 
+    def scan_bytes(self, lazy = False):
+        head = self.head
+        if lazy and isinstance(head, nn.Linear) and not hasattr(head, "bits") and "bias" not in head:
+            from .loader import _get_existing_mlx_quantization
+
+            config = getattr(self.target, "_config", getattr(self.target, "config", None))
+            quant = _get_existing_mlx_quantization(config)
+            layer = _layer_quantization(quant)("lm_head") if isinstance(quant, dict) else None
+            if not isinstance(layer, dict):
+                return 0
+            gs = layer.get("group_size") or 64   # MLX's default for an entry that names only its bits
+            spec = SimpleNamespace(group_size = gs, bits = layer.get("bits"), mode = layer.get("mode", "affine"))
+            n, k = head.weight.shape
+            if gs not in matmul._LANE_GROUP_SIZES or spec.bits not in (5, 6, 8) or not _sparse_head_supported(spec, n, k, head.weight.dtype):
+                return 0
+        else:
+            shape = _sparse_head_shape(head)
+            if shape is None or head.bits <= 4:
+                return 0
+            n, k, _ = shape
+            gs = head.group_size
+        return n * (k // (2 * gs)) * (gs // 2 + 4)
+
+    def finish_trial(self, drafter, enabled):
+        self.compact = self._scan_ratio = None
+        if enabled and not self._drop_scan and (size := self.scan_bytes()):
+            with repack._optional_repack():
+                if mx.get_active_memory() + 2 * size <= mx.device_info()["max_recommended_working_set_size"]:
+                    n, k, _ = _sparse_head_shape(self.head)
+                    self.compact = _DraftHeadScan(self.head, n, k)
+                    rows = drafter.tree_budget.widest - 1
+                    whole, copy = (min(self._head_probe(rows, source) or 0 for _ in range(self.HEAD_TIMINGS))
+                                   for source in (None, self.compact))
+                    self._wide_head_seconds = whole
+                    self._scan_ratio = copy / whole if whole and copy else None
+        size = 0 if self.compact is None else sum(w.nbytes for w in self.compact.weights)
+        drafter.weight_bytes += size - self._scan_bytes
+        self._scan_bytes = size
+
     def head_scan(self, tokens, past = None):
         """A reply's `_HeadScan`, started from its prompt; None when the head is not the sparse one."""
         shape = _sparse_head_shape(self.head)
@@ -20915,20 +20996,24 @@ class _SparseDrafter:
     def head_seconds(self, retime = False):
         if self._head_seconds and not (retime and len(self._head_seconds) < self.HEAD_TIMINGS):
             return min(self._head_seconds)
+        rows = min(max(1, int(getattr(self.model.config, "block_size", 2)) - 1), matmul.LANE_QMM_MAX_ROWS)
+        if (elapsed := self._head_probe(rows, None)) is not None:
+            self._head_seconds.append(elapsed)
+            return min(self._head_seconds)
+
+    def _head_probe(self, rows, compact):
         shape = _sparse_head_shape(self.head)
         if shape is None or mx.default_device() != mx.gpu:
             return None
-        rows = min(max(1, int(getattr(self.model.config, "block_size", 2)) - 1), matmul.LANE_QMM_MAX_ROWS)
         probe = mx.random.normal((1, rows, shape[1]), key = mx.random.key(0)).astype(shape[2])
-        out = _sparse_head_candidates(self.head, probe, shape, None)
+        out = _sparse_head_candidates(self.head, probe, shape, None, compact)
         if out is None:
             return None
         mx.eval(out[0])
         started = time.perf_counter()
         for _ in range(2):
-            mx.eval(_sparse_head_candidates(self.head, probe, shape, None)[0])
-        self._head_seconds.append((time.perf_counter() - started) / 2)
-        return min(self._head_seconds)
+            mx.eval(_sparse_head_candidates(self.head, probe, shape, None, compact)[0])
+        return (time.perf_counter() - started) / 2
 
     def __call__(self, last_bonus, hidden, cache, block_size, sampler, token_dtype = mx.int32, scan = None, *, retain = None):
         model, selector, original = self.model, self.selector, self.model.draft_block
@@ -20944,7 +21029,7 @@ class _SparseDrafter:
         if self.window_context is not None:
             hidden = self.window_context(hidden, cache)
         proposed = model._hidden(mx.concatenate([anchor[:, None], masks], axis = 1), hidden, cache)[:, 1:]
-        shortlist = _sparse_head_candidates(head, proposed, shape, scan) if proposed.shape == (batch, length, shape[1]) else None
+        shortlist = _sparse_head_candidates(head, proposed, shape, scan, self.compact) if proposed.shape == (batch, length, shape[1]) else None
         if shortlist is None:
             return selector.select(proposed, model._logits(proposed), anchor, sampler).astype(token_dtype)
         ids, values = shortlist
@@ -20969,7 +21054,7 @@ class _SparseDrafter:
             if self.window_context is not None:
                 hidden = self.window_context(hidden, cache)
             proposed = model._hidden(mx.concatenate([anchor[:, None], masks], axis = 1), hidden, cache)[:, 1:]
-            shortlist = None if shape is None else _sparse_head_candidates(self.head, proposed, shape, scan)
+            shortlist = None if shape is None else _sparse_head_candidates(self.head, proposed, shape, scan, self.compact)
             if shortlist is None:
                 values = model._logits(proposed)
                 candidates = mx.argpartition(values, -selector.top_k, axis = -1)[..., -selector.top_k:]
