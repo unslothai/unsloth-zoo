@@ -985,7 +985,7 @@ def _rope_backfills(config, parameters):
 
 
 def _renamed_backfills(config, parameters):
-    """Keys that transformers 5 saves under another name. num_experts needs no transformers 5 to be read back."""
+    """num_experts is read from num_local_experts even when transformers' attribute_map does not list it."""
     names = {}
     try:
         from transformers import CONFIG_MAPPING
@@ -7701,8 +7701,7 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
             try:
                 model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                # transformers 5.x can raise reverting leftover quantized-weight conversions. Without them it writes its
-                # own names, which mlx-lm cannot read for mixture-of-experts models.
+                # transformers 5 can raise reverting leftover quantized-weight conversions; without them it writes names mlx-lm cannot read for MoE.
                 model._weight_conversions = []
                 model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.

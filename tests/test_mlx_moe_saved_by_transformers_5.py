@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Transformers 5 saves Qwen3 MoE's num_experts as num_local_experts, which mlx-lm does not read."""
-
 import inspect
 import json
 import subprocess
@@ -52,7 +50,7 @@ def saved(tmp_path):
 def test_a_moe_model_saved_by_transformers_5_answers_the_same(saved, capsys):
     folder, model = saved
     config = json.loads((folder / "config.json").read_text())
-    if "num_experts" in config:  # what transformers 5 writes, when an older one runs this test
+    if "num_experts" in config:
         config["num_local_experts"] = config.pop("num_experts")
         (folder / "config.json").write_text(json.dumps(config))
     ours, _ = loader.FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, load_in_4bit = False, dtype = mx.float32)
@@ -82,7 +80,6 @@ def test_the_text_half_of_a_vision_moe_model_too():
 
 
 def test_a_bitsandbytes_moe_checkpoint_keeps_the_names_mlx_lm_reads(saved, tmp_path):
-    """The 4-bit copy is written back in 16 bit by transformers and then read by mlx-lm."""
     pytest.importorskip("bitsandbytes")
     folder, _ = saved
     # Packed by plain transformers, as on the Hub: this process holds Unsloth's patches.
