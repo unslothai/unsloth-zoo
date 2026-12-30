@@ -2610,6 +2610,44 @@ def _vllm_cublas_workspace_held(enabled = True):
 pass
 
 
+def _vllm_graph_entries():
+    """The captured CUDA graphs of every vLLM engine in this process: (their dict, a copy)."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    found = []
+    for module, name, attribute in (
+        ("vllm.compilation.cuda_graph", "CUDAGraphWrapper", "concrete_cudagraph_entries"),
+        ("vllm.compilation.breakable_cudagraph", "BreakableCUDAGraphWrapper", "entries"),
+    ):
+        # Only what vLLM itself has loaded: an unloaded module holds no graphs.
+        wrapper = getattr(sys.modules.get(module), name, None)
+        for instance in list(getattr(wrapper, "_all_instances", None) or ()):
+            # vars(): both wrappers forward unknown attributes to the model they wrap.
+            entries = vars(instance).get(attribute)
+            if isinstance(entries, dict) and entries: found.append((entries, dict(entries)))
+    return found
+pass
+
+
+def _keep_other_engines_graphs(cls):
+    """vLLM's memory estimate ends in clear_all_graphs(), which also clears the engines already running. They would
+    capture again inside a request, and a capture computes nothing: that request got a wrong answer."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    original = getattr(cls, "profile_cudagraph_memory", None)
+    if original is None or getattr(original, "_unsloth_keeps_graphs", False): return
+
+    @functools.wraps(original)
+    def profile_cudagraph_memory(self, *args, **kwargs):
+        # The engine being built has captured nothing yet: every graph found here belongs to another one.
+        others = _vllm_graph_entries()
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            for entries, kept in others: entries.update(kept)
+    profile_cudagraph_memory._unsloth_keeps_graphs = True
+    cls.profile_cudagraph_memory = profile_cudagraph_memory
+pass
+
+
 def patch_vllm_graph_capture():
     from contextlib import contextmanager
     import gc
@@ -2635,6 +2673,7 @@ def patch_vllm_graph_capture():
     def wrap(load, tag, gc_cleanup = True, absent_ok = None):
         try:
             cls, log = load()
+            _keep_other_engines_graphs(cls)
             original = cls.capture_model
             # patch_vllm() runs on every fast_inference load: nesting would repeat the cleanup per load.
             if getattr(original, "_unsloth_graph_capture", False): return
