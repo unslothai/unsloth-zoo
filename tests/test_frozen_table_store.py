@@ -452,6 +452,48 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mod
         fts.copy_missing_tables(path, str(tmp_path))
 
 
+@needs_qwen4
+@pytest.mark.parametrize("mode", ["gpu", "auto"])
+def test_tiny_qwen4_table_under_another_name_still_loads(tiny_qwen4, monkeypatch, tmp_path, mode):
+    # key_mapping: transformers finds the table, a match by its usual name does not.
+    path, shard_keys = tiny_qwen4
+    from safetensors.torch import load_file
+    index = json.loads((open(os.path.join(path, "model.safetensors.index.json")).read()))
+    tensors = {}
+    for f in sorted(set(index["weight_map"].values())):
+        tensors.update(load_file(os.path.join(path, f)))
+    prefix = shard_keys[0].split("ngram_embedding.shard_")[0]
+    for k in shard_keys:
+        tensors[k.replace(prefix + "ngram_embedding.", "my_table.")] = tensors.pop(k)
+    save_file(tensors, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    for f in os.listdir(path):
+        if f.endswith(".json") and "index" not in f:
+            (tmp_path / f).write_text(open(os.path.join(path, f)).read())
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+    cls = modeling.Qwen4ExpForConditionalGeneration
+    model = cls.from_pretrained(str(tmp_path), key_mapping={r"^my_table\.": prefix + "ngram_embedding."})
+    complete = cls.from_pretrained(path)
+    tables = [m.model.language_model.layers[1].ple.ple_embedding.ngram_embedding.weight for m in (model, complete)]
+    assert torch.equal(*tables)
+
+
+@needs_qwen4
+@pytest.mark.parametrize("mode", ["disk", "gpu", "auto"])
+def test_tiny_qwen4_text_only_and_adapter_folder_load(tiny_qwen4, monkeypatch, tmp_path, mode):
+    pytest.importorskip("peft")
+    from peft import AutoPeftModelForCausalLM, LoraConfig, get_peft_model
+    path, _ = tiny_qwen4
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+    text = modeling.Qwen4ExpForCausalLM.from_pretrained(path)
+    get_peft_model(text, LoraConfig(target_modules=["q_proj"], task_type="CAUSAL_LM")).save_pretrained(str(tmp_path))
+    again = AutoPeftModelForCausalLM.from_pretrained(str(tmp_path)).get_base_model()
+    ids = torch.arange(50)[None]
+    full = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path).model.language_model
+    want = full.layers[1].ple.ple_embedding.ngram_embedding(ids)
+    for model in (text, again):
+        assert torch.equal(model.model.layers[1].ple.ple_embedding.ngram_embedding(ids), want)
+
+
 def test_lookup_compiles_fullgraph_without_recompiles(bf16_table):
     index, names, full = bf16_table
     emb = UnslothFrozenTableEmbedding(full.shape[0], 20, dtype=torch.float32)

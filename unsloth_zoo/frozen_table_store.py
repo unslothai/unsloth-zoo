@@ -2269,6 +2269,28 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
 SCALED_TABLE_MARK = "_unsloth_maybe_scaled_fp8"
 
 
+def _loader_missing_keys(result):
+    """Parameters transformers found no tensor for: result[0].missing_keys in 5.x, result[1] in 4.5x."""
+    if not isinstance(result, tuple):
+        return ()
+    found = getattr(result[0], "missing_keys", None)
+    if found is None and len(result) > 2:
+        found = result[1]
+    return found or ()
+
+
+def _stop_on_missing_ngram_tables(checkpoint_files, missing_keys):
+    """An n-gram table kept as a parameter would start with random rows. Reads no file unless one is missing."""
+    lost = sorted(k for k in missing_keys if k.endswith("ple_embedding.ngram_embedding.weight"))
+    if not lost or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
+        return
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
+    # In the files after all: some other loader may fill it, so this is no reason to stop.
+    lost = [k for k in lost if not _match_plane(k[: -len(".weight")], keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)]
+    if lost:
+        raise _missing_table_error(lost, source)
+
+
 @torch.no_grad()
 def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> List[str]:
     """Multiply marked fp8 embeddings by weight_scale: transformers drops it unless its own fp8 quantizer runs."""
@@ -2276,17 +2298,15 @@ def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> 
               if type(m) is nn.Embedding and getattr(m, SCALED_TABLE_MARK, False)]
     if not marked or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
         return []
-    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
-    tables = {name: _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None) for name, _ in marked}
-    missing = [f"{name}.weight" for name, found in tables.items() if not found]
-    if missing:
-        raise _missing_table_error(missing, source)
     method = getattr(getattr(quantizer, "quantization_config", None), "quant_method", None)
     if str(getattr(method, "value", method)) == "fp8":
         return []  # FP8Embedding or the dequantizing load applied it
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
     done = []
     for name, module in marked:
-        found = tables[name]
+        found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
+        if not found:
+            continue
         planes, suffixes = {"weight": [k for k, _ in found]}, {"weight": [x for _, x in found]}
         try:
             _, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
@@ -2340,7 +2360,8 @@ def install_frozen_table_load_hook() -> bool:
         _LOAD_HOOK_INSTALLED[0] = True
         return True
 
-    def _bind_after_load(model, checkpoint_files, quantizer):
+    def _bind_after_load(model, checkpoint_files, quantizer, result):
+        _stop_on_missing_ngram_tables(checkpoint_files, _loader_missing_keys(result))
         scale_fp8_embeddings(model, checkpoint_files, quantizer)
         unbound = [n for n, m in iter_frozen_table_modules(model) if not m.is_bound]
         if unbound:
@@ -2356,13 +2377,13 @@ def install_frozen_table_load_hook() -> bool:
         @functools.wraps(original_fn)
         def _load_pretrained_model(cls, model, state_dict, checkpoint_files, *args, **kwargs):
             result = original_fn(cls, model, state_dict, checkpoint_files, *args, **kwargs)
-            _bind_after_load(model, checkpoint_files, kwargs.get("hf_quantizer"))
+            _bind_after_load(model, checkpoint_files, kwargs.get("hf_quantizer"), result)
             return result
     else:
         @functools.wraps(original_fn)
         def _load_pretrained_model(model, state_dict, checkpoint_files, load_config, *args, **kwargs):
             result = original_fn(model, state_dict, checkpoint_files, load_config, *args, **kwargs)
-            _bind_after_load(model, checkpoint_files, getattr(load_config, "hf_quantizer", None))
+            _bind_after_load(model, checkpoint_files, getattr(load_config, "hf_quantizer", None), result)
             return result
 
     _load_pretrained_model._unsloth_frozen_table_hook = True
