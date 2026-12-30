@@ -235,7 +235,6 @@ def _fits_embedding_rows(model, token_id, vocab_size):
 
 
 def _pad_only_lacks_its_row(model, inner):
-    """A saved LoRA's tokenizer has the pad that training added; a base vocabulary past the rows is a wrong tokenizer."""
     try:
         rows = model.get_input_embeddings().weight.shape[0]
         return inner.vocab_size <= rows <= inner.pad_token_id < len(inner.get_vocab())
