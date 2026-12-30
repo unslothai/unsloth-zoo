@@ -963,7 +963,7 @@ pass
 
 
 def _no_output_mark(function):
-    """block_swap's mark on its own hooks and closures, void on an observer that copied it (functools.wraps)."""
+    """block_swap's mark, but None on an observer that only copied it (functools.wraps)."""
     mark = getattr(function, "_unsloth_reads_no_output", None)
     return mark if type(mark) is tuple and mark[0]() is function else None
 pass

@@ -217,7 +217,7 @@ class _Kept:
     __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "layer", "asked", "__weakref__")
 
     def __init__(self, previous, layer = 0):
-        self.layer, self.asked = layer, collections.Counter()   # asked: calls of each kind; the cursor goes back per tile
+        self.layer, self.asked = layer, collections.Counter()
         self.entries, self.cursor, self.pass_key = {}, collections.Counter(), None
         self.loaded, self.nbytes = False, collections.Counter()
         self.previous = previous if previous is not None else lambda: None
@@ -230,7 +230,6 @@ class _Kept:
             saved.retire()
 
     def replayed(self):
-        """After a whole reentrant replay: what it did not ask for (a left-out MLP output) is not kept again."""
         unread = {(self.layer, kind, i) for kind, calls in self.entries.items() for i in range(self.asked[kind], len(calls))}
         if not unread <= _STATE.unread:
             _STATE.unread |= unread
@@ -264,7 +263,7 @@ class _State:
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, collections.Counter()
         self.layer = collections.Counter()   # most bytes of each kind in one layer
-        self.layers, self.unread, self.recount = 0, set(), False   # unread: (layer, kind, call)
+        self.layers, self.unread, self.recount = 0, set(), False
         self.kinds = None                # those the card has room for, once sized
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
         self.fresh, self.load_oom = True, False

@@ -159,7 +159,7 @@ def test_an_observer_of_an_offloaded_layer_keeps_its_output(place):
     layer, seen = _Layer(), []
     hook = _swap(layer)._post(0)
 
-    @functools.wraps(hook)   # copies the marks of the hook too
+    @functools.wraps(hook)
     def watch(module, args, output):
         seen.append(output)
         return hook(module, args, output) if place == "around" else None

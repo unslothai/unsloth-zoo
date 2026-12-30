@@ -742,8 +742,6 @@ class _TanhMLP(torch.autograd.Function):
 
 
 class _OffloadedLayer(torch.nn.Module):
-    """Leaves its MLP output out as Unsloth's fused LoRA MLP does, behind the real hook of offload_layers."""
-
     def __init__(self, seed):
         from unsloth_zoo import block_swap as bs
         super().__init__()
