@@ -122,7 +122,8 @@ def _push_function():
     namespace = {
         "os": os, "Path": Path, "_ensure_hub_repo_visibility": lambda *args: None,
         "_MODEL_SIDECAR_SUFFIXES": (".json",),
-        "save_merged_model": lambda model, tokenizer, path, base_names: _save(path, model),
+        "save_merged_model": lambda model, tokenizer, path, **kwargs: _save(path, model),
+        "_model_has_quantized_module": lambda model: False,
     }
     exec(compile(ast.Module(body = nodes, type_ignores = []), str(UTILS), "exec"), namespace)
     return namespace["push_to_hub_merged"]
