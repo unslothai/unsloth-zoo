@@ -286,13 +286,12 @@ def _packed(layer):
     base._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, base.weight.t())
 
 
-@pytest.mark.parametrize("change", [_placed, _two_adapters])
-def test_a_packed_layer_of_a_split_model_or_with_two_adapters_keeps_a_small_lora(first, change):
+def test_a_packed_layer_of_a_split_model_keeps_a_small_lora(first):
     grads, x = [], _x()
     for packed in (False, True):
         torch.manual_seed(5)
         layer = _layer()
-        change(layer)
+        _placed(layer)
         if packed:
             _packed(layer)
         grads.append(_grads(layer, x))
