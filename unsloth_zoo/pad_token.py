@@ -234,6 +234,15 @@ def _fits_embedding_rows(model, token_id, vocab_size):
     return token_id < rows and (vocab_size is None or token_id < vocab_size)
 
 
+def _pad_only_lacks_its_row(model, inner):
+    """True for a saved LoRA's tokenizer; a base vocabulary larger than the rows is a wrong tokenizer."""
+    try:
+        rows = model.get_input_embeddings().weight.shape[0]
+        return inner.vocab_size <= rows <= inner.pad_token_id < len(inner.get_vocab())
+    except Exception:
+        return False
+
+
 def fix_pad_token(
     tokenizer,
     model=None,
@@ -306,10 +315,13 @@ def fix_pad_token(
         if not allow_add:
             # No model here to resize embeddings; let the model-aware call repair.
             return result
-        new_pad = _MANUAL_PAD_TOKEN
-        vocab = inner.get_vocab()
-        while new_pad in vocab:
-            new_pad = f"<｜{new_pad}｜>"
+        if reason == "out_of_range" and _pad_only_lacks_its_row(model, inner):
+            new_pad = _token_content(inner.pad_token)
+        else:
+            new_pad = _MANUAL_PAD_TOKEN
+            vocab = inner.get_vocab()
+            while new_pad in vocab:
+                new_pad = f"<｜{new_pad}｜>"
         added = True
 
     inner.add_special_tokens({"pad_token": new_pad})
@@ -317,11 +329,12 @@ def fix_pad_token(
     result.update(changed=True, new_pad=new_pad, added=added)
 
     fits = added and _fits_embedding_rows(model, inner.pad_token_id, vocab_size)
-    resized = False
+    resized, resize_note = False, ""
     if model is not None:
         if added and hasattr(model, "resize_token_embeddings"):
             try:
-                if model.get_input_embeddings().weight.shape[0] < len(inner):
+                rows = model.get_input_embeddings().weight.shape[0]
+                if rows < len(inner):
                     from .tokenizer_utils import _vocab_pad_multiple, _round_up_vocab, _suppress_padded_rows
                     target = _round_up_vocab(len(inner), _vocab_pad_multiple())
                     # patch_tokenizer runs under inference_mode; rows built there cannot be saved for backward.
@@ -335,6 +348,7 @@ def fix_pad_token(
                             stack.enter_context(ctx)
                         model.resize_token_embeddings(target)
                     resized = True
+                    resize_note = f" The embeddings grew from {rows} to {target} rows."
                     _suppress_padded_rows(model, len(inner), target)
             except Exception:
                 pass
@@ -346,8 +360,11 @@ def fix_pad_token(
             model.generation_config.update(pad_token_id=inner.pad_token_id)
 
     name = _display_name(model, model_config, inner)
-    verb = "has no pad_token" if reason == "missing" else f"had a bad pad_token ({result['old_pad']})"
-    print(f"Unsloth: {name} {verb}. Using pad_token = {new_pad}.")
+    if new_pad == result["old_pad"]:
+        verb = "has no row for its pad_token yet"
+    else:
+        verb = "has no pad_token" if reason == "missing" else f"had a bad pad_token ({result['old_pad']})"
+    print(f"Unsloth: {name} {verb}. Using pad_token = {new_pad}.{resize_note}")
 
     if added and not fits:
         raise RuntimeError(
