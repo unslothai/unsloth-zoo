@@ -46,7 +46,11 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 from .repack import holds_layouts, restore_model
 from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
-from unsloth_zoo.tokenizers_from_transformers_5 import coerce_list_extra_special_tokens as _coerce_list_extra_special_tokens, patch_tokenizers_backend_class
+from unsloth_zoo.tokenizers_from_transformers_5 import (
+    coerce_list_extra_special_tokens as _coerce_list_extra_special_tokens,
+    patch_named_tokenizers_from_transformers_5,
+    patch_tokenizers_backend_class,
+)
 patch_pillow_gray16()
 
 _vlm_model_types_cache = None
@@ -10777,6 +10781,7 @@ class FastMLXModel:
         _warn_block_swap(kwargs)
         _coerce_list_extra_special_tokens()
         patch_tokenizers_backend_class()
+        patch_named_tokenizers_from_transformers_5()
         _mlx_active_distributed_groups(pipeline_group, tensor_group)
         from .offload import offload_setting
         offload = _settle_offload(
