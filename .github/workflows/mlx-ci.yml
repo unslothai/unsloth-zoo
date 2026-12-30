@@ -31,7 +31,7 @@ jobs:
       fail-fast: false
       matrix:
         mlx: ${{ fromJSON((github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '["pinned", "pinned-py310", "latest"]' || '["pinned"]') }}
-        # About 25 min each on the hosted M1. In one job the suite ran into the time limit, which GitHub shows as cancelled.
+        # About 30 min each on the hosted M1. In one job the suite ran into the time limit, which GitHub shows as cancelled.
         part: [1, 2]
     # `latest` installs unsupported combinations, so it does not gate.
     continue-on-error: ${{ matrix.mlx == 'latest' }}
@@ -196,6 +196,42 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_load_residency_metal.py -v -rs
 
+      - name: tests/test_mlx_dtype_resolution_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_dtype_resolution_metal.py -v -rs
+
+      - name: tests/test_mlx_rank_validation_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_rank_validation_metal.py -v -rs
+
+      - name: tests/test_mlx_quantize_embeddings_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_quantize_embeddings_metal.py -v -rs
+
+      - name: tests/test_mlx_loftq_default_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_loftq_default_metal.py -v -rs
+
+      - name: tests/test_mlx_keep_adapters_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_keep_adapters_metal.py -v -rs
+
+      - name: tests/test_mlx_merged_save_reused_folder_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_merged_save_reused_folder_metal.py -v -rs
+
+      - name: tests/test_mlx_preference_reference_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_preference_reference_metal.py -v -rs
+
+      - name: tests/test_mlx_ddp_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_ddp_metal.py -v -rs
+
+      - name: tests/test_mlx_gptq_awq_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_gptq_awq_metal.py -v -rs
+
       - name: tests/test_mlx_speculative_metal.py (qwen4_exp, FP verify rows, sparse drafter)
         if: matrix.part == 2
         # Deselected cases load bf16 checkpoints this runner cannot hold.
@@ -311,7 +347,7 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vllm.py -v -rs
 
-      - name: Install PEFT and Unsloth for the last two files
+      - name: Install PEFT and Unsloth for the last three files
         if: matrix.part == 2
         # Last: the files above must run without PEFT or accelerate, which pyproject omits on Apple Silicon.
         env:
@@ -332,3 +368,7 @@ jobs:
       - name: tests/test_mlx_loads_vision_peft_lora.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_loads_vision_peft_lora.py -v -rs
+
+      - name: tests/test_mlx_adapter_interop_metal.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_adapter_interop_metal.py -v -rs
