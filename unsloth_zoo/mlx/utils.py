@@ -7698,6 +7698,7 @@ def _extract_vlm_media(
     suppress_process_errors=False,
     size_factor=None,
     clip_frames=None,
+    default_video_fps=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
     factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
@@ -7829,8 +7830,9 @@ def _extract_vlm_media(
         for video in videos:
             if isinstance(video, _DecodedClip):
                 decoded.append(video.frames)
-                if video.fps is not None:
-                    sampled_fps.append(float(video.fps))
+                rate = video.fps if video.fps is not None else default_video_fps
+                if rate is not None:
+                    sampled_fps.append(float(rate))
             elif isinstance(video, (str, bytes, dict)):
                 element = _video_element_dict(video)
                 try:
@@ -7850,6 +7852,8 @@ def _extract_vlm_media(
                 sampled_fps.append(fps)
             else:
                 decoded.append(video)
+                if default_video_fps is not None:
+                    sampled_fps.append(float(default_video_fps))
         videos = decoded
         if len(sampled_fps) == len(videos) and "fps" not in video_kwargs:
             video_kwargs["fps"] = sampled_fps
@@ -9565,6 +9569,14 @@ def _validate_mlx_training_row(target, item):
         raise ValueError(error)
 
 
+def _check_one_modality(images, audio):
+    if len({(bool(row), bool(clips)) for row, clips in zip(images, audio)}) > 1:
+        raise ValueError(
+            "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
+            "Group rows with the same combination of images and audio."
+        )
+
+
 def _processor_vlm_inputs(
     processor,
     texts,
@@ -9579,6 +9591,17 @@ def _processor_vlm_inputs(
     all_video_kwargs=None,
 ):
     _validate_mlx_image_input(processor, any(all_images) or any(all_videos or ()))
+    if getattr(processor, "_unsloth_one_modality", False):
+        _check_one_modality(all_images, all_audio or [()] * len(texts))
+    model_type = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    marker = getattr(processor, "image_token", None)
+    if any(all_images) and marker and model_type in ("gemma4", "gemma4_unified"):
+        # Gemma 4 consumes a flat list of images across prompts.
+        for index, (text, row) in enumerate(zip(texts, _nest_vlm_images_by_sample(all_images))):
+            if text.count(marker) != len(row):
+                raise ValueError(
+                    f"Unsloth: row {index} has {len(row)} images and {text.count(marker)} image markers."
+                )
     legacy = legacy_image_inputs(
         processor, texts, all_images, max_seq_length, truncation, image_context_limit,
     )
@@ -9600,10 +9623,6 @@ def _processor_vlm_inputs(
                 f"Unsloth MLX: `{type(processor).__name__}` does not accept video "
                 "inputs. Video rows need a video-capable processor (Qwen-VL family)."
             )
-        # The loader stamps `_unsloth_model_type`; HF processors have no `model_type`.
-        model_type = getattr(processor, "_unsloth_model_type", None) or getattr(
-            processor, "model_type", None
-        )
         model_type = _mlx_vlm_canonical_model_type(model_type)
         if model_type in _VLM_TEXT_ONLY_EMBEDDER_MODEL_TYPES:
             raise ValueError(
@@ -10634,7 +10653,8 @@ def _filter_trainable_vlm_indices(
 ):
     """Filter VLM rows before batching, matching CUDA dataset.filter order."""
     kept_indices = []
-    formatted_items = {} if formatting_func is not None else None
+    cache_rows = formatting_func is not None and not getattr(formatting_func, "_unsloth_read_per_slot", False)
+    formatted_items = {} if cache_rows else None
     supervision = {}
     removed = 0
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
@@ -14133,7 +14153,8 @@ class _LazyTextPrefetcher:
     _QUIESCE_TIMEOUT = 30.0
 
     def __init__(self, make_iterator, depth, skip_batches=0,
-                 finalize=None, include_epoch=False):
+                 finalize=None, include_epoch=False, on_skipped=None):
+        self._on_skipped = on_skipped
         self._make_iterator = make_iterator
         self._depth = int(depth)
         self._skip_batches = int(skip_batches)
@@ -14160,7 +14181,9 @@ class _LazyTextPrefetcher:
                 if self._stop.is_set():
                     return
                 try:
-                    next(iterator)
+                    skipped = next(iterator)
+                    if self._on_skipped is not None and skipped.labels is not None:
+                        self._on_skipped(skipped.labels)
                 except StopIteration:
                     if self._stop.is_set():
                         return  # cooperative stop during skip, not exhaustion
@@ -15024,8 +15047,8 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_batches=0,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
-                             width_policy=None):
-    """Yields (batch, lengths, labels); labels is None unless prompt/completion masking applies."""
+                             width_policy=None, on_skipped=None):
+    """Yields (batch, lengths, labels)."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):
@@ -15058,6 +15081,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                 None,
                 prefetch_depth,
                 skip_batches=prefetch_skip_batches,
+                on_skipped=on_skipped,
             )
             prefetcher._make_iterator = (
                 lambda pf=prefetcher: _iterate_lazy_text_training_batches(

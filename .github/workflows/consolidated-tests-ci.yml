@@ -683,6 +683,9 @@ jobs:
             --require no-skips \
             --message "real mlx and mlx-lm are installed but the GKD hidden route tests skipped"
 
+      - name: tests/test_mlx_on_policy_trainers.py
+        run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_on_policy_trainers.py -v -rs
+
       - name: tests/test_mlx_decision.py
         run: .lanes/venv-suites/bin/python -m pytest tests/test_mlx_decision.py -v -rs
 
