@@ -4957,14 +4957,22 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
     # create_repo(private=True, exist_ok=True) keeps an existing public repo public: refuse before uploading.
     if not private: return
     from huggingface_hub import HfApi
+    api, is_private, error = HfApi(token = token), None, None
     try:
-        api = HfApi(token = token)
-        url = api.create_repo(repo_id = repo_id, private = True, exist_ok = True)
-        is_private = getattr(api.repo_info(repo_id = getattr(url, "repo_id", None) or repo_id, repo_type = "model"), "private", None)
+        repo_id = getattr(api.create_repo(repo_id = repo_id, private = True, exist_ok = True), "repo_id", None) or repo_id
+    except Exception:
+        pass  # a token without the right to create may still write to an existing repo
+    try:
+        is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
     except Exception as exc:
-        print(f"Unsloth: Could not confirm the visibility of {repo_id} ({exc}); continuing.")
-        return
-    if is_private is False:
+        error = exc
+    if is_private is None:
+        raise RuntimeError(
+            f"Unsloth: private=True was requested, but the Hugging Face Hub did not say whether {repo_id!r} is "
+            "private. Stopping the upload so private weights are not published. Check your connection and token, "
+            "then try again."
+        ) from error
+    if not is_private:
         raise RuntimeError(
             f"Unsloth: private=True was requested but the Hugging Face repo {repo_id!r} already exists and is "
             "public. Refusing to upload so private weights are not published. Make the repo private on the Hub, "

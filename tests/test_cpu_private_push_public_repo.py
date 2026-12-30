@@ -37,6 +37,29 @@ def test_private_push_to_existing_public_repo_refused():
     push.assert_not_called()
 
 
+def test_private_push_stops_when_the_hub_does_not_answer():
+    L = _loader()
+    m = _model(L)
+    api = _fake_api(True)
+    api.repo_info.side_effect = OSError("network down")
+    with mock.patch("huggingface_hub.HfApi", return_value = api), mock.patch.object(type(m), "push_to_hub") as push:
+        with pytest.raises(RuntimeError, match = "did not say whether"):
+            m.push_to_hub_merged("me/existing", save_method = "lora", token = "x", private = True)
+        push.assert_not_called()
+        m.push_to_hub_merged("me/existing", save_method = "lora", token = "x")
+    push.assert_called_once()
+
+
+def test_private_push_with_a_token_that_may_not_create_repos():
+    L = _loader()
+    m = _model(L)
+    api = _fake_api(True)
+    api.create_repo.side_effect = OSError("403")
+    with mock.patch("huggingface_hub.HfApi", return_value = api), mock.patch.object(type(m), "push_to_hub") as push:
+        m.push_to_hub_merged("me/existing", save_method = "lora", token = "x", private = True)
+    push.assert_called_once()
+
+
 def test_private_push_to_private_repo_and_public_push_unchanged():
     L = _loader()
     m = _model(L)
