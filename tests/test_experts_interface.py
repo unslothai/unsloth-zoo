@@ -473,7 +473,7 @@ def test_dense_stacks_follow_generates_decode_switch_to_batched_mm(monkeypatch):
 
 
 def _writes_with(monkeypatch, card, answers, experts, top_k, hidden, intermediate, dtype = torch.float16, triton = False,
-                 cuda = "13.0", change = lambda m: None):
+                 cuda = "13.0", change = lambda m: None, asked = []):
     """The implementation of one generate() step on a card this machine does not have."""
     import unsloth_zoo.temporary_patches.moe_experts_interface as MEI
     monkeypatch.setattr(MEI, "_MEMORY_BANDWIDTH", {}, raising = False)
@@ -481,7 +481,8 @@ def _writes_with(monkeypatch, card, answers, experts, top_k, hidden, intermediat
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda index: types.SimpleNamespace(**card))
     monkeypatch.setattr(MEI, "_TRANSFORMERS_BATCHED_MM", lambda *a: None)
     monkeypatch.setattr(MEI, "_TRANSFORMERS_CHOOSER", None)
-    monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h, i: triton)
+    monkeypatch.setattr(MEI, "_has_grouped_mm_kernel", lambda weight: triton is not None, raising = False)
+    monkeypatch.setattr(MEI, "_triton_serves_grouped_mm", lambda m, h, i: asked.append(answers) or bool(triton))
     monkeypatch.setattr(MEI, "_DECODING_DEPTH", 1)
 
     def stack(*shape):
@@ -548,6 +549,16 @@ def test_writing_keeps_batched_mm_where_the_estimate_has_no_facts(monkeypatch):
     assert _writes_with(monkeypatch, no_clock, **many) == "batched_mm"
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     assert _writes_with(monkeypatch, _T4, **many) == "batched_mm"
+
+
+def test_the_slow_kernel_question_is_only_asked_where_it_decides(monkeypatch):
+    asked, b200 = [], dict(memory_clock_rate = 3996000, memory_bus_width = 8192, major = 10, minor = 0)
+    glm = dict(asked = asked, **_EXPERT_SIZES["glm"])
+    assert _writes_with(monkeypatch, _T4, 32, **glm) == "grouped_mm"
+    assert _writes_with(monkeypatch, b200, 32, **glm) == _writes_with(monkeypatch, _T4, 5, triton = None, **glm) == "batched_mm"
+    assert asked == []
+    assert _writes_with(monkeypatch, _T4, 5, **glm) == "batched_mm"
+    assert asked == [5]
 
 
 def test_up_to_four_answers_keep_batched_mm_on_nvidia_cards(monkeypatch):

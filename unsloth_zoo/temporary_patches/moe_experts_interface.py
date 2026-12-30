@@ -413,12 +413,16 @@ def _folds_lora_or_offloads(module) -> bool:
     return any(getattr(h, "offload", False) for h in getattr(hook, "hooks", (hook,)))
 
 
+def _has_grouped_mm_kernel(weight) -> bool:
+    return _moe_utils_module()._triton_grouped_mm_class_on(weight.device.index, *weight.shape[1:], weight.shape[0])
+
+
 def _grouped_mm_writes_faster(module, hidden_states, top_k_index) -> bool:
     """transformers 5.0 to 5.26 write every token with batched_mm, which copies one expert per token and slot and reads
     it back. grouped_mm reads each expert once, but loops over them on the host. Same estimate as transformers 5.27."""
     if torch.compiler.is_compiling():
         return False
-    # So few answers gain on a Radeon 8060S and not on a T4; bf16 NVIDIA cards are not timed.
+    # Not timed yet on bf16 NVIDIA cards.
     if torch.version.cuda is not None and hidden_states.shape[0] <= _FEW_ANSWERS:
         return False
     weight = module._parameters.get("down_proj")
@@ -432,9 +436,12 @@ def _grouped_mm_writes_faster(module, hidden_states, top_k_index) -> bool:
     read_one = sum(p.numel() * p.dtype.itemsize for p in stacks if p is not None) / experts / bandwidth
     batched = 3 * rows * read_one
     grouped = experts * (1 - (1 - 1 / experts) ** rows) * read_one   # the experts hit by evenly routed tokens
-    if _triton_serves_grouped_mm(module, hidden_states, top_k_index):
-        return max(84 * _LAUNCH, grouped) < batched
-    return 82 * _LAUNCH + experts * _LOOP + grouped < batched
+    if batched <= max(84 * _LAUNCH, grouped):
+        return False
+    if 82 * _LAUNCH + experts * _LOOP + grouped < batched:
+        return True
+    # Asked last and only where it decides: about 40 us on the host of a T4.
+    return _has_grouped_mm_kernel(weight) and _triton_serves_grouped_mm(module, hidden_states, top_k_index)
 
 
 def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
