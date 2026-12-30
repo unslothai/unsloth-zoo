@@ -2329,7 +2329,7 @@ def _record_vector(layout, m, ns):
     return mx.fast.metal_kernel(name=f"lane_record_vector_{layout.bits}_{layout.group}_{m}", input_names=["x", *weights], output_names=outputs, source=src, header=header)
 
 
-def simd_record_products(x, weights, bits, operands=None, residual=None, group_size=64):
+def simd_record_products(x, weights, bits, operands=None, residual=None, group_size=64, *, exact_rows=True, input_sums=None):
     from .inference import _VERIFY_STATE, _lane_exact_width
 
     m, k = x.shape
@@ -2338,7 +2338,7 @@ def simd_record_products(x, weights, bits, operands=None, residual=None, group_s
     if len(weights) > 1 and any(_record_dtype(w) != dtype for w in weights[1:]):
         raise ValueError("joined records must have the same coefficient dtype")
     # Verifier-exact widths must match one-token decode, forks included.
-    vector = m <= (4 if getattr(_VERIFY_STATE, "lane_low", False) else 2) and _lane_exact_width(m)
+    vector = exact_rows and m <= (4 if getattr(_VERIFY_STATE, "lane_low", False) else 2) and _lane_exact_width(m)
     if dtype != x.dtype or (vector and operands is None and residual is None):
         rows = m if vector else 1
         out = mx.result_type(x.dtype, dtype)
@@ -2346,6 +2346,12 @@ def simd_record_products(x, weights, bits, operands=None, residual=None, group_s
             inputs=[x, *weights], template=[("T", dtype), ("X", x.dtype), ("Y", out)],
             grid=(256, sum(ns) // 32, m // rows), threadgroup=(256, 1, 1),
             output_shapes=[(m, n) for n in ns], output_dtypes=[out] * len(ns))
+    if input_sums is not None:
+        layout = _lane_simd_layout(m, ns[0], k, group_size, bits, False)
+        launch = _lane_simd_kernel(
+            m, ns, k, group_size, bits, x.dtype, x.dtype, k // group_size, layout, "records", True, False, False, True
+        )
+        return launch(inputs=[x, *weights, input_sums])
     table = operands is not None
     if table:
         cols = _lane_table_columns(ns, k, group_size, bits)

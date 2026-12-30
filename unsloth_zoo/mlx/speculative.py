@@ -4783,7 +4783,7 @@ class ContextDrafter:
 def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, quantize: bool = False,
            fast_verify: bool | None = None, **kwargs):
     from . import inference
-    from .repack import conversion_lock, publication_lock
+    from .repack import conversion_lock, publication_lock, restore_draft
 
     language = getattr(target, "language_model", target)
     state = vars(language)
@@ -4799,6 +4799,9 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
                 state["_unsloth_trial_packing"] = True
             state[inference._FAST_VERIFY_PIN] = pinned
             state["_unsloth_drafter_leases"] = state.get("_unsloth_drafter_leases", 0) + 1
+        was_packed = isinstance(model, nn.Module) and any(
+            vars(m).get("_unsloth_repacked_draft") for _, m in model.named_modules()
+        )
 
     def release(owner):
         language = owner()
@@ -4820,8 +4823,12 @@ def _built(wrapper, model: nn.Module, target: nn.Module, *, lazy: bool = False, 
         return drafter
     except BaseException:
         with conversion_lock:
-            release(owner)
-            inference._rollback_trial_packing(target)
+            try:
+                if isinstance(model, nn.Module) and not was_packed:
+                    restore_draft(model)
+            finally:
+                release(owner)
+                inference._rollback_trial_packing(target)
         raise
 
 
