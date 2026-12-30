@@ -3555,10 +3555,6 @@ def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume
         return collate(*args, **kwargs)
 
     monkeypatch.setattr(utils_mod, "_collate_vlm_batch", spied)
-    key = utils_mod._mlx_rng_key
-    # What a Mac does: the random state belongs to the main thread's stream.
-    monkeypatch.setattr(utils_mod, "_mlx_rng_key",
-                        lambda: key() if threading.current_thread() is threading.main_thread() else None)
 
     class Watch:
         def __getattr__(self, name):
@@ -3573,6 +3569,13 @@ def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume
     if case == "broken row":
         rows[7]["images"] = [str(tmp_path / "gone.png")]
     proc = _tiny_qwen_processor(draws=case == "draws")
+    if case.startswith("mlx arrays"):
+        # What mlx-vlm's own processors return.
+        def call(self, *args, _call=type(proc).__call__, **kwargs):
+            return {key: mx.array(np.asarray(value)) for key, value in _call(self, *args, **kwargs).items()}
+
+        _count_this_file_as_library_code(monkeypatch)
+        proc.__class__ = type("Processor", (type(proc),), {"__call__": call, "__module__": "mlx_vlm.models.tiny"})
     model = _tiny_qwen_model()
     name = ("ahead" if ahead else "inline") + ("-resumed" if resume else "")
     trainer = MLXTrainer(
@@ -3582,7 +3585,7 @@ def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume
             per_device_train_batch_size=1, gradient_accumulation_steps=2 if case == "accumulation" else 1, max_steps=12,
             save_steps=6, eval_steps=4, logging_steps=1, learning_rate=1e-2, max_seq_length=128, image_size=112,
             compile=case == "compiled", use_cce=False, seed=3407, report_to="none", output_dir=str(tmp_path / name)))
-    if case == "responses only":
+    if case.endswith("responses only"):
         trainer = train_on_responses_only(
             trainer, instruction_part="<|im_start|> user", response_part="<|im_start|> assistant")
     del built_on[:]
@@ -3597,7 +3600,7 @@ def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume
 
 
 @pytest.mark.parametrize("case", ["plain", "compiled", "accumulation", "evaluation", "responses only", "draws",
-                                  "broken row"])
+                                  "broken row", "mlx arrays", "mlx arrays, responses only"])
 def test_vlm_batches_prepared_during_the_step_train_the_same(monkeypatch, tmp_path, case):
     _skip_if_mlx_core_was_replaced()
     pytest.importorskip("torchvision")

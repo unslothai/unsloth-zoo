@@ -10511,15 +10511,19 @@ def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, imag
         _reject_non_integer_host_vlm_ids("the processor")
     else:
         # MLX-valued outputs get labels here, then are wrapped so the finalizer remains the only exit to the trainer.
-        batch = _to_mx_vlm_batch(inputs)
-        batch["labels"] = _apply_vlm_label_masks(
-            batch, ignore_token_ids=ignore_token_ids,
-        )
-        staged = _HostStagedVLMBatch(
-            None, None, host_valued=False,
-            ignore_token_ids=ignore_token_ids, prefinalized=batch,
-        )
+        staged = _label_mlx_vlm_inputs(inputs, ignore_token_ids)
     return (staged, False) if return_prompt_completion else staged
+
+
+def _label_mlx_vlm_inputs(inputs, ignore_token_ids):
+    batch = _to_mx_vlm_batch(inputs)
+    batch["labels"] = _apply_vlm_label_masks(
+        batch, ignore_token_ids=ignore_token_ids,
+    )
+    return _HostStagedVLMBatch(
+        None, None, host_valued=False,
+        ignore_token_ids=ignore_token_ids, prefinalized=batch,
+    )
 
 
 def _apply_response_mask_to_vlm_batch(batch_dict, mask_fn, ignore_token_ids=None):
@@ -11836,10 +11840,11 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
             return self._build_items(index, None, target_width, self._ahead.take(index))
         return self._build_items(index, self._items(index), target_width)
 
-    def _collate(self, index):
+    def _collate(self, index, on_thread=False):
         """The part of a batch that needs no GPU."""
         return _collate_vlm_batch(
             self._items(index), self._processor, self.max_seq_length, self._image_size,
+            reject_mlx_valued=on_thread,
             ignore_token_ids=self._ignore_token_ids,
             completion_only_loss=self._completion_only_loss,
             return_prompt_completion=True,
@@ -12200,7 +12205,7 @@ class VLMBatchAhead:
     """Prepares the next vision batch on a thread, but only while the main thread waits for the GPU.
 
     The thread ends with the step, so callbacks, evaluation, saves and the end of training never run beside it. What
-    it cannot do like the main thread (random draws, MLX arrays, errors) is dropped and done there at its turn.
+    it cannot do like the main thread (random draws, errors) is dropped and done there at its turn.
     """
 
     MIN_SECONDS, MIN_SHARE = 0.005, 0.01  # of a step, before a thread is worth it
@@ -12218,14 +12223,15 @@ class VLMBatchAhead:
         self.ready = None
         plan._ahead = self if self.usable else None
 
-    def _collate(self, index, with_mlx=True):
-        drawn = _preprocessing_rng_states(with_mlx)
-        staged = self.plan._collate(index)
+    def _collate(self, index, on_thread=False):
+        drawn = _preprocessing_rng_states(with_mlx=not on_thread)
+        staged = self.plan._collate(index, on_thread)
         batch = staged[0]
+        fields = batch.prefinalized or batch.inputs or {}
         if (
-            not batch.host_valued
-            or _preprocessing_rng_states(with_mlx) != drawn
-            or sum(getattr(value, "nbytes", 0) for value in batch.inputs.values()) > self.MAX_BYTES
+            batch.pc_opaque is not None
+            or _preprocessing_rng_states(with_mlx=not on_thread) != drawn
+            or sum(getattr(value, "nbytes", 0) for value in fields.values()) > self.MAX_BYTES
         ):
             self.usable = False
         return staged
@@ -12234,17 +12240,20 @@ class VLMBatchAhead:
         ready, self.ready = self.ready, None
         if ready is not None and ready[0] == index:
             self.used += 1
-            return ready[1]
+            batch, is_prompt_completion = ready[1]
+            if not batch.host_valued:
+                batch = _label_mlx_vlm_inputs(batch.inputs, batch.ignore_token_ids)
+            return batch, is_prompt_completion
         began = time.perf_counter()
         staged = self._collate(index) if self.usable else self.plan._collate(index)
         self.seconds += time.perf_counter() - began
         return staged
 
     def _run(self, index):
-        # Only the main thread may touch MLX: on a Mac its random state cannot even be read from here.
+        # MLX's own random state stays with the main thread.
         try:
             with _preserved_preprocessing_rng(with_mlx=False):
-                staged = self._collate(index, with_mlx=False)
+                staged = self._collate(index, on_thread=True)
             if self.usable:
                 self.ready = index, staged
         except BaseException:
