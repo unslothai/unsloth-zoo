@@ -4865,6 +4865,7 @@ def grpo_accumulated_loss(
         if os.environ.get('UNSLOTH_FORCE_FLOAT32', '0') == '1': trainer._autocast_dtype = None
     pass
     # Restored in `finally`: an OOM or interrupt must not leave later forwards returning hidden states.
+    _manual_ddp_token = None
     _unsloth_prior_hidden_states = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES")
     os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
     try:
@@ -5295,6 +5296,14 @@ def grpo_accumulated_loss(
             )
 
         unwrapped_model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper = False)
+        # Core's GRPO wrapper averages .grad itself after backward when the loss bypasses DDP.forward.
+        if _training and not _collective_forwards and getattr(lm_head, "requires_grad", False):
+            _ddp = getattr(trainer, "model_wrapped", None)
+            if (type(_ddp) is torch.nn.parallel.DistributedDataParallel and _ddp.module is unwrapped_model
+                    and getattr(_ddp, "_unsloth_ddp_forward_with_grad", None) is False
+                    and getattr(trainer.training_step, "_unsloth_grpo_ddp_sync_wrapped", False)):
+                from unsloth_zoo.fused_losses.fused_linear import _GRPO_MANUAL_DDP
+                _manual_ddp_token = _GRPO_MANUAL_DDP.set((lm_head, _ddp))
         if pixel_values is not None:
             # Encode each prompt's image once, not num_generations times (idempotent).
             try:
@@ -6611,6 +6620,8 @@ def grpo_accumulated_loss(
                     unwrapped_model, lm_head, lm_head_bias, input_ids, pictures = pixel_values is not None,
                 ).to(loss.device)
     finally:
+        if _manual_ddp_token is not None:
+            _GRPO_MANUAL_DDP.reset(_manual_ddp_token)
         if _no_signal:
             torch.set_grad_enabled(True)
         if _unsloth_prior_hidden_states is None:

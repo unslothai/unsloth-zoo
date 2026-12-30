@@ -126,3 +126,47 @@ def test_module_with_overridden_call_is_never_reported():
     assert gc._replayed_module(layer) is None
     assert gc._replayed_module(layer.__call__) is None
     assert gc._replayed_module(_Layer()) is not None
+
+
+def _swap(layer):
+    from unsloth_zoo import block_swap as bs
+
+    swap = bs.BlockSwap.__new__(bs.BlockSwap)
+    swap._enter = lambda i, args, kwargs: None
+    swap._leave = lambda i, module, output: output
+    return swap
+
+
+def test_an_offloaded_layer_is_still_the_whole_replay():
+    layer = _Layer()
+    layer.register_forward_hook(_swap(layer)._post(0))
+    x = torch.randn(3, 4, requires_grad = True)
+    gc.unsloth_gradient_checkpoint(layer.__call__, x, use_reentrant = True).sum().backward()
+    assert layer.seen == [None, layer]
+
+
+def test_a_checkpoint_inside_the_forward_of_an_offloaded_layer_resolves():
+    layer = _Layer()
+    layer._gradient_checkpointing_func = functools.partial(gc.unsloth_gradient_checkpoint, use_reentrant = True)
+    assert _swap(layer)._wrap_checkpoint(layer, 0)
+    x = torch.randn(3, 4, requires_grad = True)
+    layer._gradient_checkpointing_func(functools.partial(type(layer).forward, layer), x).sum().backward()
+    assert layer.seen == [None, layer]
+
+
+@pytest.mark.parametrize("place", ["beside", "around"])
+def test_an_observer_of_an_offloaded_layer_keeps_its_output(place):
+    layer, seen = _Layer(), []
+    hook = _swap(layer)._post(0)
+
+    @functools.wraps(hook)
+    def watch(module, args, output):
+        seen.append(output)
+        return hook(module, args, output) if place == "around" else None
+
+    if place == "beside":
+        layer.register_forward_hook(hook)
+    layer.register_forward_hook(watch)
+    x = torch.randn(3, 4, requires_grad = True)
+    gc.unsloth_gradient_checkpoint(layer.__call__, x, use_reentrant = True).sum().backward()
+    assert layer.seen == [None, None] and len(seen) == 2
