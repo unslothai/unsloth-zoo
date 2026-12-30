@@ -27,6 +27,7 @@ GOOD = ("MT64x64x32_MI16x16x1", "MT64x64x64_MI16x16x1", "MT128x128x16_MI16x16x1"
 _TRUE, _OFF = ("1", "on", "true", "yes"), ("0", "off", "false", "no")
 _HIPBLASLT_WANTED = {"TORCH_BLAS_PREFER_HIPBLASLT": _TRUE, "TORCH_BLAS_PREFER_CUBLASLT": _TRUE,
                      "UNSLOTH_ROCM_PREFER_ROCBLAS": _OFF}
+ROOM = 256 << 20  # free card memory for our test product
 RIGHT_SINCE = (7, 14)  # HIP of the first ROCm without a wrong product in our tests (ROCm 10.2 has HIP 7.17)
 # x @ W with exactly SLOW_LINE rows or columns gets kernels with tiny tiles, 3 to 16 times slower than those of the sizes
 # beside it. Inner sizes below SLOW_FROM stay: there the tiny tiles are about as fast.
@@ -531,6 +532,11 @@ def _products_may_have_run(torch_module):
         return False
 
 
+def _has_room(torch_module):
+    """A thread's first product needs 25 MiB for its library handle; without them hipBLASLt ends the process."""
+    return torch_module.cuda.mem_get_info()[0] >= ROOM
+
+
 def _runs_bad_kernel(torch_module):
     """Runs one product whose size had a bad kernel in every version we know; None if no name is found."""
     from torch.profiler import ProfilerActivity, profile
@@ -571,7 +577,7 @@ def check_late(torch_module, environ = None, say = _say):
         del environ[ours[0]]
         return
     try:
-        bad = _runs_bad_kernel(torch_module)
+        bad = _runs_bad_kernel(torch_module) if _has_room(torch_module) else None
     except Exception:
         return
     del environ[ours[0]]

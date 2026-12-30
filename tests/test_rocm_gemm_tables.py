@@ -758,8 +758,10 @@ class Card:
 
     def __init__(self, file, used, bad):
         self.__file__, self.bad, self.made = file, bad, []
+        self.free = 8 << 30
         self.cuda = types.SimpleNamespace(is_initialized = lambda: True, device_count = lambda: 1,
-                                          max_memory_allocated = lambda _i: 512 if used else 0)
+                                          max_memory_allocated = lambda _i: 512 if used else 0,
+                                          mem_get_info = lambda: (self.free, 16 << 30))
 
     def ones(self, *size, **kw):
         self.made.append((size, kw["dtype"]))
@@ -784,6 +786,22 @@ def test_products_before_the_import(install, monkeypatch, asked, used, bad):
         assert gt.STATE["how"] == "too late" and len(said) == 1 and said[0].endswith(f"start Python with {name}={value}")
     else:
         assert gt.STATE["how"] == how and said == []
+
+
+@pytest.mark.parametrize("free, runs", [(300 << 20, 1), (60 << 20, 0), (None, 0)])
+def test_no_test_product_on_a_full_card(install, monkeypatch, free, runs):
+    """It can be the first one of its thread, and hipBLASLt ends the process when its handle does not fit."""
+    torch, _, root = install
+    looked = []
+    monkeypatch.setattr(gt, "_runs_bad_kernel", lambda t: looked.append(1) or False)
+    env, said, card = {}, [], Card(torch.__file__, True, True)
+    card.free = free
+    if free is None:
+        card.cuda.mem_get_info = lambda: 1 / 0
+    gt.protect(card, {"gfx1201"}, env, root, say = lambda _: None)
+    gt.check_late(card, env, say = said.append)
+    assert len(looked) == runs and said == [] and gt.STATE["how"] == "tables"
+    assert (gt.LIBPATH in env) == (free is None)
 
 
 def on(*devices):
