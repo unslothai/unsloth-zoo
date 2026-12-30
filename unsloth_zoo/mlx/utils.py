@@ -7494,8 +7494,10 @@ def _resize_vlm_images(images, image_size):
             else:
                 image = image.resize(target, resample)
             resized.append(image)
-            if keep:
+            if keep and pictures[source] is None:
                 pictures[source] = (image_size, image)
+            elif keep:
+                del pictures[source]  # used in two sizes, so the row needs the original
         else:
             resized.append(image)
     return resized
@@ -12332,29 +12334,18 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         mx.eval(arrays)
         size = sum(array.nbytes for array in arrays)
         found = {source: kept for source, kept in pictures.items() if kept is not None}
-        originals = set()
+        originals, held = set(), {id(kept[1]): kept[1] for kept in found.values()}
 
         def shrink(value):
-            if isinstance(value, Image.Image) and id(value) in found:
+            if not isinstance(value, Image.Image):
+                return value
+            if id(value) in found:
                 originals.add(id(value))
                 return found[id(value)][1]
+            held[id(value)] = value
             return value
 
         items = [_map_vlm_row(item, shrink) for item in items]
-        # An id can come back once its picture is gone, so the originals leave the table with their rows.
-        found = {
-            **{source: kept for source, kept in found.items() if source not in originals},
-            **{id(kept[1]): kept for kept in found.values()},
-        }
-        held = {id(kept[1]): kept[1] for kept in found.values()}
-
-        def hold(value):
-            if isinstance(value, Image.Image):
-                held[id(value)] = value
-            return value
-
-        for item in items:
-            _map_vlm_row(item, hold)
         if (
             size <= self._room
             or not found
@@ -12366,7 +12357,9 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
             self._room -= size
             items = [None] * len(slots)
         else:
-            self._pictures[index] = found
+            # An id can come back once its picture is gone, so no original stays in the table.
+            self._pictures[index] = {
+                id(kept[1]) if source in originals else source: kept for source, kept in found.items()}
         for slot, item in zip(slots, items):
             self._rows[slot] = item
         return batch
@@ -12390,7 +12383,7 @@ def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_leng
         return create_vlm_batches(dataset, processor, config, batch_size, max_seq_length, **options)
     plan = _create_vlm_batch_plan(
         dataset, processor, config, batch_size, max_seq_length, rows_on_visit=True, **options)
-    if plan is None:
+    if plan is None or not len(plan):
         return []
     drew = plan._read(plan.schedule[0])
     if not drew:

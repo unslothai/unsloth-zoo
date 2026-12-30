@@ -3618,3 +3618,16 @@ def test_vlm_batches_prepared_during_the_step_resume_at_the_same_step(monkeypatc
     full = _train_with_batches_ahead(monkeypatch, tmp_path, True)
     resumed = _train_with_batches_ahead(monkeypatch, tmp_path, True, resume=str(tmp_path / "ahead" / "checkpoint-6"))
     assert resumed[0] == full[0] and resumed[1] == 2
+
+
+def test_vlm_evaluation_keeps_the_original_of_a_picture_used_in_two_sizes(monkeypatch):
+    from PIL import Image
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    picture, other = Image.new("RGB", (64, 32)), Image.new("RGB", (64, 32))
+    pictures = {id(picture): None, id(other): None}
+    with utils_mod._vlm_kept_pictures(pictures):
+        sizes = [utils_mod._resize_vlm_images([picture, other], size)[0].size for size in (None, 16)]
+        first = utils_mod._resize_vlm_images([Image.new("RGB", (64, 32))], 16)[0]
+    assert sizes == [(64, 32), (16, 8)] and first.size == (16, 8)
+    assert not pictures
