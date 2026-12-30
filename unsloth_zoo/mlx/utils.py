@@ -7418,6 +7418,7 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 
 _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
+# Keyed by id(), so only for pictures that the rows keep alive.
 _VLM_KEPT_PICTURES = contextvars.ContextVar("vlm_kept_pictures", default=None)
 
 
