@@ -16,6 +16,11 @@ from unsloth_zoo import triton_kernel_load as mod
 FULL = RuntimeError("Triton Error [CUDA]: out of memory")
 
 
+def _tritons_own_load():
+    load = triton_compiler.CompiledKernel._init_handles
+    return load.__wrapped__ if getattr(load, mod._ATTR, False) else load
+
+
 @pytest.fixture
 def card(monkeypatch):
     state = types.SimpleNamespace(errors = [], loads = 0, freed = 0, launched = [], capturing = False)
@@ -42,9 +47,8 @@ def card(monkeypatch):
             self.src = self.kernel = self.metadata_group = self.hash = None
             self.name = "kernel"
 
-    if not getattr(Kernel._init_handles, mod._ATTR, False):
-        monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles",
-                            mod._loads_again(triton_compiler.CompiledKernel._init_handles))
+    # `import unsloth` puts its own retry with the same mark there when this torch has no CUDA.
+    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", mod._loads_again(_tritons_own_load()))
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: setattr(state, "freed", state.freed + 1))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: state.capturing)
     state.kernel = Kernel()
@@ -91,16 +95,16 @@ def test_other_errors_are_raised_at_once(card, what):
 
 
 def test_install_wraps_once(monkeypatch):
-    original = triton_compiler.CompiledKernel._init_handles
-    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", original)
+    monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", _tritons_own_load())
     monkeypatch.setattr(torch.backends.cuda, "is_built", lambda: True)
     assert mod.install_kernel_load_retry()
     installed = triton_compiler.CompiledKernel._init_handles
+    assert installed.__code__ is mod._loads_again(installed).__code__
     assert mod.install_kernel_load_retry() and triton_compiler.CompiledKernel._init_handles is installed
 
 
 def test_an_intel_card_keeps_tritons_own_load(monkeypatch):
-    plain = getattr(triton_compiler.CompiledKernel._init_handles, "__wrapped__", triton_compiler.CompiledKernel._init_handles)
+    plain = _tritons_own_load()
     monkeypatch.setattr(triton_compiler.CompiledKernel, "_init_handles", plain)
     monkeypatch.setattr(torch.backends.cuda, "is_built", lambda: False)
     assert not mod.install_kernel_load_retry() and triton_compiler.CompiledKernel._init_handles is plain
