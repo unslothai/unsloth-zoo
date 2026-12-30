@@ -8593,7 +8593,7 @@ def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, **kwargs):
         (
             "save_method", "push_to_hub", "token", "private", "tags",
             "repo_id", "commit_message", "commit_description",
-            "create_pr", "revision",
+            "create_pr", "revision", "adapter_format",
         ),
         context="save_pretrained_merged",
     )
@@ -8622,7 +8622,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         kwargs,
         (
             "token", "private", "tags", "commit_message",
-            "commit_description", "create_pr", "revision",
+            "commit_description", "create_pr", "revision", "adapter_format",
         ),
         context="push_to_hub",
     )

@@ -610,6 +610,60 @@ def test_save_lora_adapters_peft_format(tmp_path, base_dir):
     )
 
 
+class _Tokenizer:
+    def save_pretrained(self, folder):
+        (Path(folder) / "tokenizer.json").write_text("{}")
+
+
+def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monkeypatch, recwarn):
+    import huggingface_hub
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir)
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+
+    def in_peft(folder):
+        assert (Path(folder) / "adapter_model.safetensors").exists()
+        assert not (Path(folder) / "adapters.safetensors").exists()
+        base = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=torch.float32)
+        return _peft_logits(peft.PeftModel.from_pretrained(base, str(folder)))
+
+    out = tmp_path / "exported"
+    for _ in range(2):  # a notebook cell that runs again
+        model.save_pretrained(str(out), _Tokenizer(), adapter_format="peft")
+    assert (out / "tokenizer.json").exists()
+    np.testing.assert_allclose(in_peft(out), _mlx_logits(model), atol=5e-3)
+    assert not [w for w in recwarn if "adapter_format" in str(w.message)]
+
+    pushed = {}
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def upload_folder(self, folder_path, allow_patterns, **kwargs):
+            pushed.update(kwargs, allowed=allow_patterns)
+            pushed["logits"] = in_peft(folder_path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(utils, "_ensure_hub_repo_visibility", lambda *args: None)
+    monkeypatch.setattr("unsloth_zoo.hub_card.prepare_mlx_card", lambda *args: False)
+    model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+    np.testing.assert_allclose(pushed["logits"], _mlx_logits(model), atol=5e-3)
+    assert "adapter_model.safetensors" in pushed["allowed"] and "adapters.safetensors" not in pushed["allowed"]
+    assert pushed["delete_patterns"] == ["adapters.safetensors"]
+
+    mlx_format = tmp_path / "mlx_format"
+    model.save_pretrained(str(mlx_format), _Tokenizer())
+    assert (mlx_format / "adapters.safetensors").exists() and not (mlx_format / "adapter_model.safetensors").exists()
+    with pytest.raises(ValueError, match="another folder"):
+        model.save_pretrained(str(mlx_format), _Tokenizer(), adapter_format="peft")
+    with pytest.raises(ValueError, match="adapter_format"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="bogus")
+
+
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):
     peft_dir = str(tmp_path / "peft")
     wrapped, _ = _make_peft_adapter(
