@@ -29,6 +29,7 @@ assert not {{"datasets", "pyarrow.dataset", "pyarrow.parquet"}} & set(sys.module
 """
 PROBE = """
 import sys
+import pandas
 import pyarrow
 pyarrow.__version__ = sys.argv[1]
 {install}
@@ -46,29 +47,46 @@ def show(label, read):
 options = dict(data_files = sys.argv[2], split = "train", cache_dir = sys.argv[3])
 show("LOAD", lambda: datasets.load_dataset("parquet", **options))
 show("STREAM", lambda: list(datasets.load_dataset("parquet", streaming = True, **options)))
+show("FILE", lambda: pq.ParquetFile(sys.argv[2]).read())
 show("TABLE", lambda: pq.read_table(sys.argv[2]))
+show("LIST", lambda: pq.read_table([sys.argv[2]]))
+show("FOLDER", lambda: pq.read_table(sys.argv[4]))
+show("DATASET", lambda: pq.ParquetDataset(sys.argv[4]).read())
+show("PANDAS", lambda: pandas.read_parquet(sys.argv[2]))
+show("PANDAS_FOLDER", lambda: pandas.read_parquet(sys.argv[4]))
 """
+FILE_READS = ["LOAD", "STREAM", "FILE", "TABLE", "LIST", "PANDAS"]
+FOLDER_READS = ["FOLDER", "DATASET", "PANDAS_FOLDER"]
+FILES = 40  # Enough to be checked in threads; only the last one has the codec under test.
 
 
 def _probe(tmp_path, install, version, compression):
     path = tmp_path / "rows.parquet"
     pq.write_table(pa.table({"text": ["one", "two"], "n": [1, 2]}), path, compression = compression)
+    folder = tmp_path / "folder"
+    folder.mkdir()
+    for index in range(FILES - 1):
+        pq.write_table(pa.table({"text": ["one", "two"], "n": [1, 2]}), folder / f"{index:02}.parquet")
+    (folder / f"{FILES - 1}.parquet").write_bytes(path.read_bytes())
     done = subprocess.run(
-        [sys.executable, "-c", PROBE.format(install = install), version, str(path), str(tmp_path / "cache")],
-        env = {**os.environ, "PYTHONPATH": str(ROOT), "HF_HUB_OFFLINE": "1", "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": ""},
+        [sys.executable, "-c", PROBE.format(install = install), version, str(path), str(tmp_path / "cache"), str(folder)],
+        cwd = ROOT, env = {**os.environ, "PYTHONPATH": str(ROOT), "HF_HUB_OFFLINE": "1", "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": ""},
         capture_output = True, text = True, timeout = 600,
     )
     assert done.returncode == 0, done.stderr[-3000:]
-    return [line.split()[1] for line in done.stdout.splitlines() if line.startswith(("LOAD ", "STREAM ", "TABLE "))]
+    lines = [line.split(maxsplit = 1) for line in done.stdout.splitlines()]
+    return {line[0]: line[1] for line in lines if line and line[0] in FILE_READS + FOLDER_READS}
 
 
 @pytest.mark.parametrize("install", [CPU, MLX], ids = ["cpu", "mlx"])
 @pytest.mark.parametrize("version, compression, expected", [
     ("23.0.1", {"text": "snappy", "n": "brotli"}, "refused"),
     ("26.0.0", "brotli", "refused"),
-    ("23.0.1", "snappy", "2"),
-    ("23.0.1", "zstd", "2"),
-    ("26.0.1", "brotli", "2"),
+    ("23.0.1", "snappy", "read"),
+    ("23.0.1", "zstd", "read"),
+    ("26.0.1", "brotli", "read"),
 ])
 def test_only_an_old_pyarrow_refuses_only_brotli(tmp_path, install, version, compression, expected):
-    assert _probe(tmp_path, install, version, compression) == [expected] * 3
+    rows = {**dict.fromkeys(FILE_READS, 2), **dict.fromkeys(FOLDER_READS, 2 * FILES)}
+    want = {name: "refused" if expected == "refused" else str(count) for name, count in rows.items()}
+    assert _probe(tmp_path, install, version, compression) == want

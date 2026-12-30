@@ -18,6 +18,7 @@
 
 import functools
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from .common import TEMPORARY_PATCHES
 
@@ -26,6 +27,7 @@ __all__ = ["patch_datasets_brotli_parquet"]
 _FIXED = (26, 0, 1)
 # Same mark as Unsloth Studio's own guard, so a file is checked once.
 _GUARD_FLAG = "_unsloth_brotli_guard"
+_THREADS = 8
 
 
 def _has_old_decoder(version):
@@ -44,6 +46,11 @@ def _check_metadata(metadata):
                     "safely. Run `pip install -U pyarrow` (26.0.1 or newer) and restart, or save the file with "
                     "Snappy or ZSTD compression."
                 )
+
+
+def _check_fragments(fragments):
+    for fragment in fragments:
+        _check_metadata(fragment.metadata)
 
 
 def patch_datasets_brotli_parquet():
@@ -70,6 +77,24 @@ def patch_datasets_brotli_parquet():
 
         setattr(__init__, _GUARD_FLAG, True)
         parquet_file.__init__ = __init__
+
+    # A path, folder or list gets its fragments in C++, past make_fragment.
+    parquet_dataset = pyarrow.parquet.ParquetDataset
+    original_read = parquet_dataset.read
+    if not getattr(original_read, _GUARD_FLAG, False):
+        @functools.wraps(original_read)
+        def read(self, *args, **kwargs):
+            # The fragments keep their footers for the read, and the filter skips whole files as the read does.
+            fragments = list(self._dataset.get_fragments(filter = self._filter_expression))
+            if len(fragments) < 4 * _THREADS:
+                _check_fragments(fragments)
+            else:
+                with ThreadPoolExecutor(_THREADS) as pool:
+                    list(pool.map(_check_fragments, (fragments[i::_THREADS] for i in range(_THREADS))))
+            return original_read(self, *args, **kwargs)
+
+        setattr(read, _GUARD_FLAG, True)
+        parquet_dataset.read = read
 
     original_format = getattr(pyarrow.dataset, "ParquetFileFormat", None)
     if original_format is not None and not getattr(original_format, _GUARD_FLAG, False):
