@@ -3,8 +3,10 @@
 
 import inspect
 import json
+import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -14,6 +16,7 @@ mx = pytest.importorskip("mlx.core")
 if mlx_is_simulated():
     pytest.skip(reason = "Needs native MLX, not the torch shim", allow_module_level = True)
 import torch
+from safetensors.torch import load_file, save_file
 from transformers import AutoModelForCausalLM, PreTrainedTokenizerFast, Qwen3MoeConfig
 
 from unsloth_zoo.mlx import loader
@@ -89,3 +92,36 @@ def test_a_bitsandbytes_moe_checkpoint_keeps_the_names_mlx_lm_reads(saved, tmp_p
     _tokenizer(tmp_path / "bnb")
     model, _ = loader.FastMLXModel.from_pretrained(str(tmp_path / "bnb"), max_seq_length = 64, load_in_4bit = True)
     assert mx.isfinite(model(mx.array([[3, 17, 42]]))).all().item()
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, renamed):
+    """As on the Hub, with the packing states in another shard. transformers 5 cannot read it, transformers 4 not with renamed keys."""
+    functional = pytest.importorskip("bitsandbytes").functional
+    folder, model = saved
+    config = json.loads((folder / "config.json").read_text())
+    experts = config.pop("num_experts", None) or config.pop("num_local_experts")
+    config["num_local_experts" if renamed else "num_experts"] = experts
+    config["quantization_config"] = {"quant_method": "bitsandbytes", "load_in_4bit": True, "bnb_4bit_quant_type": "nf4"}
+    weights, states = load_file(folder / "model.safetensors"), {}
+    names = set(weights)
+    for name in sorted(names):
+        if ".experts." in name:
+            weights[name], state = functional.quantize_4bit(weights[name], quant_type = "nf4", compress_statistics = True)
+            states.update({f"{name}.{key}": value for key, value in state.as_dict(packed = True).items()})
+    hub = tmp_path / "hub"
+    _tokenizer(hub)
+    (hub / "config.json").write_text(json.dumps(config))
+    save_file(weights, hub / "model-00001-of-00002.safetensors", metadata = {"format": "pt"})
+    save_file(states, hub / "model-00002-of-00002.safetensors", metadata = {"format": "pt"})
+
+    copy = Path(loader._dequantize_bnb_to_tempdir(str(hub), token = None, trust_remote_code = False))
+    written = {name: tensor for file in copy.glob("*.safetensors") for name, tensor in load_file(file).items()}
+    shutil.rmtree(copy)
+    assert set(written) == names and {tensor.dtype for tensor in written.values()} == {torch.float16}
+
+    ours, _ = loader.FastMLXModel.from_pretrained(str(hub), max_seq_length = 64, load_in_4bit = False, dtype = mx.float32)
+    ids = [[3, 17, 42, 9, 7, 21]]
+    with torch.no_grad():
+        want = model(torch.tensor(ids)).logits.numpy()
+    assert mx.abs(ours(mx.array(ids)) - mx.array(want)).max().item() < 0.1 * abs(want).max()
