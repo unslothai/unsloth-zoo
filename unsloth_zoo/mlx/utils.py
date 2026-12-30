@@ -11511,8 +11511,7 @@ def _vlm_pipeline_is_library_code(processor, *hooks):
     return True
 
 
-@contextlib.contextmanager
-def _preserved_preprocessing_rng(with_mlx=True):
+def _preprocessing_rng_snapshot(with_mlx=True):
     states = []
     try:
         states.append((random.setstate, random.getstate()))
@@ -11531,16 +11530,26 @@ def _preserved_preprocessing_rng(with_mlx=True):
             ))
         except Exception:
             pass
-    mx_state = _mlx_rng_key() if with_mlx else None
+    return states, _mlx_rng_key() if with_mlx else None
+
+
+def _restore_preprocessing_rng(taken):
+    states, mlx_key = taken
+    for restore, snapshot in states:
+        try:
+            restore(snapshot)
+        except Exception:
+            pass
+    _restore_mlx_rng_key(mlx_key)
+
+
+@contextlib.contextmanager
+def _preserved_preprocessing_rng(with_mlx=True):
+    taken = _preprocessing_rng_snapshot(with_mlx)
     try:
         yield
     finally:
-        for restore, snapshot in states:
-            try:
-                restore(snapshot)
-            except Exception:
-                pass
-        _restore_mlx_rng_key(mx_state)
+        _restore_preprocessing_rng(taken)
 
 
 def _vlm_file_identity(path):
@@ -12288,7 +12297,7 @@ def _vlm_eval_room():
 
 
 class VLMEvalBatchPlan(FiniteVLMBatchPlan):
-    __slots__ = ("_read_row", "_kept", "_room", "_pictures")
+    __slots__ = ("_read_row", "_kept", "_room", "_pictures", "_draws")
 
     def __init__(self, read_row, schedule, *args, **kwargs):
         super().__init__([None] * sum(map(len, schedule)), schedule, *args, **kwargs)
@@ -12297,6 +12306,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         self._kept = {}
         self._room = _vlm_eval_room()
         self._pictures = {}
+        self._draws = (), None
 
     def _read(self, slots):
         before = _preprocessing_rng_states()
@@ -12317,8 +12327,12 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
                 with _vlm_kept_pictures(self._pictures[index]):
                     return self._build_items(
                         index, [_restore_vlm_row_image_handles(self._rows[slot]) for slot in slots])
+            # First visits share one stream of random numbers, as when all rows were read at once.
+            _restore_preprocessing_rng(self._draws)
             self._read(slots)
-            return self._first_build(index, slots)
+            batch = self._first_build(index, slots)
+            self._draws = _preprocessing_rng_snapshot()
+            return batch
 
     def _first_build(self, index, slots):
         from PIL import Image
@@ -12333,8 +12347,10 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
 
         for item in items:
             _map_vlm_row(item, note)
+        before = _preprocessing_rng_states()
         with _vlm_kept_pictures(pictures):
             batch = self._build_items(index, items)
+        drew = _preprocessing_rng_states() != before
         arrays = [value for value in batch.values() if isinstance(value, _MX_ARRAY_TYPE)]
         mx.eval(arrays)
         size = sum(array.nbytes for array in arrays)
@@ -12355,6 +12371,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         items = [_map_vlm_row(item, shrink) for item in items]
         if (
             size <= self._room
+            or drew
             or not found
             or batch.get("pixel_values_videos") is not None
             or _vlm_batch_carries_audio(batch)
@@ -12396,6 +12413,7 @@ def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_leng
         before = _preprocessing_rng_states()
         plan._first_build(0, plan.schedule[0])
         drew = _preprocessing_rng_states() != before
+    plan._draws = _preprocessing_rng_snapshot()
     return plan.materialize_all() if drew else plan
 
 

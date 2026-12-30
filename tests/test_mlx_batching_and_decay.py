@@ -3467,6 +3467,40 @@ def test_vlm_evaluation_keeps_the_list_when_random_numbers_are_drawn(monkeypatch
     assert drawn[1:] == listed[1:]
 
 
+@pytest.mark.parametrize("source", ["processor", "later rows"])
+def test_vlm_evaluation_with_random_pictures_draws_the_numbers_of_the_list(monkeypatch, source):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    import random
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    _count_this_file_as_library_code(monkeypatch)
+    monkeypatch.setattr(utils_mod, "_vlm_eval_room", lambda: 0)
+
+    class Rows:
+        def __len__(self):
+            return 5
+
+        def __getitem__(self, index):
+            row = _picture_rows(5)[index]
+            if source == "later rows" and index:
+                row["images"] = [row["images"][0].rotate(random.randrange(360))]
+            return row
+
+    def batches(create):
+        random.seed(7)
+        np.random.seed(7)
+        made = create(Rows(), _tiny_qwen_processor(draws=source == "processor"),
+                      {"image_token_id": _QWEN_IDS["<|image_pad|>"]}, 1, 128, image_size=100)
+        random.seed(8)
+        return made, _batch_values(made)
+
+    batches(utils_mod.create_vlm_batches)
+    wanted, (made, first) = batches(utils_mod.create_vlm_batches)[1], batches(utils_mod.create_vlm_eval_batches)
+    assert isinstance(made, list) == (source == "processor")
+    assert first == wanted == _batch_values(made)
+
+
 def test_vlm_evaluation_prepares_a_batch_when_it_is_scored_and_holds_small_pictures(monkeypatch, tmp_path):
     _skip_if_mlx_core_was_replaced()
     pytest.importorskip("torchvision")
