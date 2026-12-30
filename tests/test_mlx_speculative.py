@@ -1759,6 +1759,24 @@ def test_mtp_plain_calibration_is_long_enough_to_time(max_window):
     assert c.plan([row]) == RoundPlan("plain", 3)
 
 
+def test_controller_does_not_spend_two_plain_steps_calibrating_a_two_token_tail():
+    controller = DraftController(max_depth=15, max_copy=16, can_copy=True)
+    controller.min_rows = 8
+    for _ in range(4):
+        stats = controller.new_reply()
+        # Tree rounds drain the controller's wider warmup depths while leaving plain_cost empty.
+        controller.record_round(
+            RoundPlan("round", rows=(RowPlan("draft", 7),), tree=8, controller_depth=15),
+            [RowState(stats, can_draft=True, remaining=100)], [2], seconds=0.063,
+        )
+        state = RowState(stats, can_draft=True, remaining=2)
+        plan = controller.plan([state])
+        assert plan.kind == "round" and plan.rows == (RowPlan("draft", 1),)
+        controller.record_round(plan, [state], [1], seconds=0.060)
+    assert controller.plan([RowState(controller.new_reply(), can_draft=True, remaining=1)]) == RoundPlan("plain", 1)
+    assert controller.plan([RowState(controller.new_reply(), can_draft=True, remaining=3)]) == RoundPlan("plain", 3)
+
+
 @pytest.mark.parametrize("priced", [False, True])
 def test_mtp_retries_deeper_positions_an_earlier_load_rejected(priced):
     c, row = _native_mtp([[0.016] * 5] + ([[0.020] * 5, [0.024] * 5] if priced else []))

@@ -968,8 +968,8 @@ class DraftController:
             )
             if any(row.source == "draft" for row in warmup):
                 return RoundPlan("round", rows = warmup, split = True)
-        if bucket not in self.plain_cost or self.plain_cost[bucket].count < 2:
-            return RoundPlan("plain", max(1, min(max(self.min_window, 3), room)))  # long enough to time a running step
+        if room > 2 and (bucket not in self.plain_cost or self.plain_cost[bucket].count < 2):
+            return RoundPlan("plain", min(max(self.min_window, 3), room))  # long enough to time a running step
 
         rounds = {}
         for width in range(2, self.max_width + 1):
