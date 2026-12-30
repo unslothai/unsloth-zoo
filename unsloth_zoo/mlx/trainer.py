@@ -9679,7 +9679,7 @@ class MLXTrainer:
 
             print(f"Unsloth: LoRA adapters saved to {output_dir}")
         else:
-            save_merged_model(self.model, self.tokenizer, output_dir)
+            save_merged_model(self.model, self.tokenizer, output_dir, base_names=True)
 
 
 class MLXORPOTrainer(MLXTrainer):
