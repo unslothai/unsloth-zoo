@@ -110,7 +110,7 @@ def test_the_scoring_keeps_the_truncation_of_its_rollouts():
     assert rr.grpo_sampling_support(trainer) == (20, 0.9, 0.05)
     assert rr._grpo_rollout_sampling_params(trainer, tuple(SAMPLING)) == SAMPLING
     assert rr.grpo_truncated_support_blockers(trainer) == ["repetition_penalty=1.1"]
-    old =_trainer(SAMPLING, own = False)
+    old = _trainer(SAMPLING, own = False)
     vars(old.args).update(NEXT)
     assert rr.grpo_sampling_support(old) is None
 

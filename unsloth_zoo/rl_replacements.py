@@ -2664,7 +2664,6 @@ def grpo_truncated_support_kwargs(trainer):
     setting = grpo_truncated_support_setting()
     automatic = setting == "default" and grpo_truncated_support_automatic(trainer, support)
     if setting != "on" and not automatic:
-        args = getattr(trainer, "args", None)
         consumed = (
             getattr(trainer, "vllm_importance_sampling_correction", False)
             or grpo_trainer_setting(trainer, "off_policy_mask_threshold") is not None
