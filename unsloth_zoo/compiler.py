@@ -4861,9 +4861,9 @@ torch_bfloat16 = torch.bfloat16
 torch_float32 = torch.float32
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
-# 4-bit and other packed layers of a split model or with several adapters: 0.8% and 0.6% slower at 1 x 512 tokens (RTX 3060),
-# else equal or faster.
-torch_lora_first_more_packed = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") in ("all",)
+# Packed layers of a split model or with several adapters: for fewer rows (batch x tokens) this order was up to 0.8% slower
+# (1 x 512 tokens, RTX 3060). Compiled layers have no limit: it would add a guard on the shape.
+torch_lora_first_min_rows = 768
 
 def lora_first_wanted():
     # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
@@ -4874,18 +4874,25 @@ def lora_input_already_there(module, x):
     # A model split over several cards has accelerate's hook on every layer. It moves the input to the layer's card.
     state = module.__dict__
     hook, forward = state["_hf_hook"], state.get("forward")
-    return (
+    if not (
         # Not the plain name: create_new_function would import the peft module's over the generated module's own.
         type(hook).__qualname__ == "AlignDevicesHook"
         and type(hook).__module__ == "accelerate.hooks"
         and not (hook.offload or hook.no_grad)
         and hook.execution_device in (x.device, str(x.device), x.device.index)
-        and getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
-        # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
-        and "_old_forward" in state
-        and isinstance(module._old_forward, torch_types.MethodType)
-        and module._old_forward.__func__ is type(module).forward
-    )
+    ):
+        return False
+    inside = getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
+    if inside:
+        if "_old_forward" not in state:
+            return False
+        forward = module._old_forward
+    if not isinstance(forward, torch_types.MethodType):
+        return False
+    if "_unsloth_lora_add" in state and str(forward.__func__.__module__).startswith("unsloth."):
+        return True  # an int8 or FP8 base: Unsloth binds its own forward, inside or in place of accelerate's
+    # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
+    return inside and module._old_forward.__func__ is type(module).forward
 
 def lora_plain_module(module, x):
     # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.
@@ -4893,8 +4900,7 @@ def lora_plain_module(module, x):
     if state["_forward_hooks"] or state["_forward_pre_hooks"] or state["_backward_hooks"] or state["_backward_pre_hooks"]:
         return False
     if "_hf_hook" in state:
-        packed = getattr(module, "_unsloth_lora_add", None) is not None
-        return (torch_lora_first_more_packed or not packed) and lora_input_already_there(module, x)
+        return lora_input_already_there(module, x)
     return "forward" not in state or "_unsloth_lora_add" in state
 
 def lora_first_decode(x, base):
@@ -4946,7 +4952,12 @@ def lora_first_forward(self, x, args, kwargs):
     add = getattr(base, "_unsloth_lora_add", None)
     if add is None and type(base) is not torch_nn_Linear:
         return None
-    if add is not None and len(self.active_adapters) > 1 and not torch_lora_first_more_packed:
+    if (
+        add is not None
+        and not compiling
+        and (len(self.active_adapters) > 1 or "_hf_hook" in base.__dict__)
+        and x.numel() < torch_lora_first_min_rows * x.shape[-1]
+    ):
         return None
     x2 = x.reshape(-1, x.shape[-1]).to(dtype)
     if add is not None:
@@ -4977,6 +4988,8 @@ def lora_first_forward(self, x, args, kwargs):
     # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
     scale_later = decode is not None and add is None and delta is None and not compiling
     scale = 1
+    # Several adapters on a packed layer: one product for all, or each more pass over the output costs 0.5% of a step (1 x 512).
+    joined = [] if add is not None and len(adapters) > 1 else None
     for adapter in adapters:
         A, B, scaling = self.lora_A[adapter].weight, self.lora_B[adapter].weight, self.scaling[adapter]
         if decode is not None and not compiling:
@@ -4989,7 +5002,9 @@ def lora_first_forward(self, x, args, kwargs):
         xA = dropped @ A.to(dtype).t()
         xA = xA.reshape(-1, xA.shape[-1])
         Bt = B.to(dtype).t()
-        if scale_later:
+        if joined is not None:
+            joined.append((xA, Bt, scaling))
+        elif scale_later:
             if delta is None:
                 delta, scale = xA @ Bt, scaling
             else:
@@ -4998,6 +5013,12 @@ def lora_first_forward(self, x, args, kwargs):
             delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
         else:
             delta = torch_addmm(delta, xA, Bt, alpha = scaling)
+    if joined:
+        same = all(part[2] == scaling for part in joined)
+        xA = torch.cat([part[0] for part in joined], dim = 1)
+        Bt = torch.cat([part[1] if same else part[1] * part[2] for part in joined], dim = 0)
+        alpha, beta = scaling if same else 1, 0 if delta is None else 1
+        delta = torch_addmm(xA.new_zeros(1) if delta is None else delta, xA, Bt, alpha = alpha, beta = beta)
     if add is not None:
         output = add(delta)
     elif scale_later:

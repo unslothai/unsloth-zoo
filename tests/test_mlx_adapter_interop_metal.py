@@ -610,6 +610,112 @@ def test_save_lora_adapters_peft_format(tmp_path, base_dir):
     )
 
 
+class _Tokenizer:
+    def save_pretrained(self, folder):
+        (Path(folder) / "tokenizer.json").write_text("{}")
+
+
+@pytest.mark.parametrize("lora", [
+    {},
+    {"use_dora": True, "rank_pattern": {"layers.0.self_attn.q_proj": 2}, "alpha_pattern": {"v_proj": 3}},
+    {"modules_to_save": ["lm_head"]},
+], ids=["plain", "dora_ranks", "head"])
+def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monkeypatch, recwarn, lora):
+    import huggingface_hub
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir, **lora)
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+
+    def in_peft(folder):
+        assert (Path(folder) / "adapter_model.safetensors").exists()
+        assert not (Path(folder) / "adapters.safetensors").exists()
+        base = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=torch.float32)
+        return _peft_logits(peft.PeftModel.from_pretrained(base, str(folder)))
+
+    out = tmp_path / "exported"
+    for _ in range(2):
+        model.save_pretrained(str(out), _Tokenizer(), adapter_format="peft")
+    assert (out / "tokenizer.json").exists()
+    np.testing.assert_allclose(in_peft(out), _mlx_logits(model), atol=5e-3)
+    assert not [w for w in recwarn if "adapter_format" in str(w.message)]
+
+    pushed = {}
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def upload_folder(self, folder_path, allow_patterns, **kwargs):
+            pushed.update(kwargs, allowed=allow_patterns)
+            pushed["logits"] = in_peft(folder_path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(utils, "_ensure_hub_repo_visibility", lambda *args: None)
+    monkeypatch.setattr("unsloth_zoo.hub_card.prepare_mlx_card", lambda *args: False)
+    model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+    np.testing.assert_allclose(pushed["logits"], _mlx_logits(model), atol=5e-3)
+    assert "adapter_model.safetensors" in pushed["allowed"] and "adapters.safetensors" not in pushed["allowed"]
+    assert pushed["delete_patterns"] == ["adapters.safetensors"]
+
+    mlx_format = tmp_path / "mlx_format"
+    model.save_pretrained(str(mlx_format), _Tokenizer())
+    assert (mlx_format / "adapters.safetensors").exists() and not (mlx_format / "adapter_model.safetensors").exists()
+    with pytest.raises(ValueError, match="another folder"):
+        model.save_pretrained(str(mlx_format), _Tokenizer(), adapter_format="peft")
+    with pytest.raises(ValueError, match="adapter_format"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="bogus")
+
+
+def test_what_peft_cannot_hold_is_neither_saved_nor_pushed(tmp_path, base_dir, monkeypatch):
+    import huggingface_hub
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    model, _ = FastMLXModel.from_pretrained(base_dir, load_in_4bit=False, max_seq_length=64)
+    model = FastMLXModel.get_peft_model(model, r=4, target_modules=["q_proj"], modules_to_save=["lm_head"])
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: pytest.fail("reached the Hub"))
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="peft")
+    assert not (tmp_path / "x").exists()
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+
+
+def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, monkeypatch):
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = tmp_path / "peft"
+    _make_peft_adapter(base_dir, str(peft_dir))
+    model, _ = FastMLXModel.from_pretrained(str(peft_dir), load_in_4bit=False, max_seq_length=64)
+    before = {file.name: file.read_bytes() for file in peft_dir.iterdir()}
+    first = model.model.layers[0].self_attn.q_proj
+    first.lora_b, first.scale = first.lora_b * 2, first.scale * 2
+
+    for file in peft_dir.iterdir():
+        file.chmod(0o600)
+    copied, copy = [], utils.shutil.copyfile
+
+    def disk_full(source, target):
+        if copied:
+            Path(target).write_bytes(b"half")
+            raise OSError("No space left on device")
+        copy(source, target)
+        copied.append(Path(target).stat().st_mode & 0o777)
+
+    monkeypatch.setattr(utils.shutil, "copyfile", disk_full)
+    with pytest.raises(OSError, match="No space"):
+        model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert {file.name: file.read_bytes() for file in peft_dir.iterdir()} == before
+    monkeypatch.setattr(utils.shutil, "copyfile", copy)
+    model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert (peft_dir / "adapter_model.safetensors").read_bytes() != before["adapter_model.safetensors"]
+    if os.name != "nt":
+        assert copied == [0o600] and (peft_dir / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o600
+
+
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):
     peft_dir = str(tmp_path / "peft")
     wrapped, _ = _make_peft_adapter(
