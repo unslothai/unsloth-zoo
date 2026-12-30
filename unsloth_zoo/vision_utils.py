@@ -2341,7 +2341,7 @@ class UnslothVisionDataCollator:
         if getattr(self, "split_generation_prompt", False) and getattr(self, "train_on_responses_only", None):
             split = self._split_at_generation_prompt(examples)
             if split is not None:
-                return self._collate_prompt_completion(split)
+                return self._collate_prompt_completion(split, keep_earlier_answers = True)
 
         texts  = []
         images = []
@@ -2467,19 +2467,17 @@ class UnslothVisionDataCollator:
             logger.warning(msg)
 
     def _split_at_generation_prompt(self, examples):
-        """Single-answer chats as prompt / completion rows; None if any row has another shape."""
+        """Chats split before their last answer, which is what generation sees; None if no row ends in an answer."""
         split = []
         for example in examples:
             messages = self._select_messages_or_raw(example)
-            if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-                return None
-            roles = [m.get("role") for m in messages]
-            if not roles or roles[-1] != "assistant" or roles.count("assistant") != 1:
+            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
                 return None
             row = dict(example) if isinstance(example, dict) else {}
-            row["prompt"], row["completion"] = messages[:-1], messages[-1:]
+            end = len(messages) - (messages[-1].get("role") == "assistant")
+            row["prompt"], row["completion"] = messages[:end], messages[end:]
             split.append(row)
-        return split
+        return split if any(row["completion"] for row in split) else None
 
     def _select_messages_or_raw(self, example):
         if "messages" in example:
@@ -3112,7 +3110,14 @@ class UnslothVisionDataCollator:
                 token_type_ids = torch.cat((token_type_ids, pad_token_type_ids), dim=1)
         return [input_ids, attention_mask, completion_mask] + ([token_type_ids] if token_type_ids is not None else [])
 
-    def _collate_prompt_completion(self, examples):
+    def _count_final_space_tokens(self, text):
+        """Tokens after the last visible character of the generation prompt, as "Assistant: " ends in."""
+        tokenizer = getattr(self.processor, "tokenizer", self.processor)
+        line = text[text.rstrip().rfind("\n") + 1:]
+        count = lambda part: len(tokenizer(part, add_special_tokens = False)["input_ids"])
+        return max(count(line) - count(line.rstrip()), 0)
+
+    def _collate_prompt_completion(self, examples, keep_earlier_answers = False):
         prompt_texts, completion_texts, images, videos, audios = [], [], [], [], []
         video_kwargs = {'fps': []}
         prompt_ids, completion_ids = ([], []) if _renders_segment_ids(self.processor) else (None, None)
@@ -3235,7 +3240,13 @@ class UnslothVisionDataCollator:
         input_ids = torch.cat((p_ids, c_ids), dim=1)
         untruncated_ids = input_ids
         attention_mask = torch.cat((p_m, c_m), dim=1)
-        completion_mask = torch.cat((torch.zeros_like(p_m), c_m), dim=1)
+        p_answers = torch.zeros_like(p_m)
+        if keep_earlier_answers:
+            # The response masker finds the earlier answers of a chat, but would also train the prompt's final space.
+            for i, ex in enumerate(examples):
+                if any(m.get("role") == "assistant" for m in ex["prompt"]):
+                    p_answers[i, :p_m.shape[1] - self._count_final_space_tokens(prompt_texts[i])] = 1
+        completion_mask = torch.cat((p_answers, c_m), dim=1)
         if p_tt is not None or c_tt is not None:
             # A side missing the key is text-only: type 0 in both vocabularies
             if p_tt is None: p_tt = torch.zeros_like(p_ids)
