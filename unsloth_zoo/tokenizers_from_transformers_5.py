@@ -75,6 +75,7 @@ def patch_tokenizers_backend_class():
         model_input_names = ["input_ids", "attention_mask"]
 
         def __init__(self, *args, **kwargs):
+            # Renamed in 5: the list is additional_special_tokens in 4, the dict extra_special_tokens.
             tokens = kwargs.pop("extra_special_tokens", None)
             named = kwargs.pop("model_specific_special_tokens", None)
             if isinstance(tokens, dict):
@@ -92,6 +93,7 @@ def patch_tokenizers_backend_class():
         def _from_pretrained(cls, *args, **kwargs):
             tokenizer = super()._from_pretrained(*args, **kwargs)
             if type(tokenizer) is TokenizersBackend:
+                # So that it pickles, and saves under a class name both versions read.
                 tokenizer.__class__ = PreTrainedTokenizerFast
                 tokenizer.model_input_names = list(tokenizer.model_input_names)
                 tokenizer.init_kwargs.setdefault("model_input_names", tokenizer.model_input_names)
