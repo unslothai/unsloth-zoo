@@ -5008,14 +5008,14 @@ def lora_first_forward(self, x, args, kwargs):
             else:
                 delta, scale = delta.addmm_(xA, Bt, beta = scale, alpha = scaling), 1
         elif delta is None:
-            delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
+            delta = torch_addmm(xA.new_empty(1), xA, Bt, alpha = scaling, beta = 0)
         else:
             delta = torch_addmm(delta, xA, Bt, alpha = scaling)
     if joined:
         same = all(part[2] == scaling for part in joined)
         xA = torch.cat([part[0] for part in joined], dim = 1)
         Bt = torch.cat([part[1] if same else part[1] * part[2] for part in joined], dim = 0)
-        delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling if same else 1, beta = 0)
+        delta = torch_addmm(xA.new_empty(1), xA, Bt, alpha = scaling if same else 1, beta = 0)
     if add is not None:
         output = add(delta)
     elif scale_later:
