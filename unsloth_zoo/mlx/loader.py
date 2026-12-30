@@ -7662,10 +7662,7 @@ def _one_weight_at_a_time_on_old_mps(device):
 
 
 def _unpack_bnb_experts(source, folder, device):
-    """Write a 4-bit checkpoint with one tensor per expert in 16 bit under its own names. False if it is another kind.
-
-    transformers 5 stacks the experts before unpacking them and fails; transformers 4 does not read num_local_experts.
-    """
+    """Write a 4-bit checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
     import bitsandbytes as bnb
     import torch
     from safetensors import safe_open
@@ -7691,11 +7688,11 @@ def _unpack_bnb_experts(source, folder, device):
                 continue
             tensor = file.get_tensor(name)
             if name in states:
-                # A weight's state can sit in the next shard.
+                # A weight's state can sit in another shard.
                 state = {key: owner[part].get_tensor(part) for key, part in states[name].items()}
                 state = bnb.functional.QuantState.from_dict(state, device=torch.device(device))
                 tensor = bnb.functional.dequantize_4bit(tensor.to(device), state).cpu()
-            # The router's correction is the one weight transformers keeps in 32 bit.
+            # transformers keeps the router's correction bias in 32 bit.
             if tensor.is_floating_point() and not name.endswith("e_score_correction_bias"):
                 tensor = tensor.to(torch.float16)
             tensors[name] = tensor.contiguous()
@@ -7762,7 +7759,7 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
             try:
                 model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                # transformers 5 can raise reverting leftover quantized-weight conversions; without them it writes names mlx-lm cannot read for MoE.
+                # transformers 5 can raise reverting leftover quantized-weight conversions; clearing them avoids MoE names mlx-lm cannot read.
                 model._weight_conversions = []
                 model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.

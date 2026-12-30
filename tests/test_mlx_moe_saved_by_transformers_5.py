@@ -85,7 +85,7 @@ def test_the_text_half_of_a_vision_moe_model_too():
 def test_a_bitsandbytes_moe_checkpoint_keeps_the_names_mlx_lm_reads(saved, tmp_path):
     pytest.importorskip("bitsandbytes")
     folder, _ = saved
-    # Packed by plain transformers, as on the Hub: this process holds Unsloth's patches.
+    # Pack in a fresh process: this one holds Unsloth's patches.
     packing = subprocess.run([sys.executable, "-c", PACK, str(folder), str(tmp_path / "bnb")], capture_output = True, text = True)
     if packing.returncode:
         pytest.skip(f"no bitsandbytes here: {packing.stderr[-300:]}")
@@ -96,7 +96,6 @@ def test_a_bitsandbytes_moe_checkpoint_keeps_the_names_mlx_lm_reads(saved, tmp_p
 
 @pytest.mark.parametrize("renamed", [False, True])
 def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, renamed):
-    """As on the Hub, with the packing states in another shard. transformers 5 cannot read it, transformers 4 not with renamed keys."""
     functional = pytest.importorskip("bitsandbytes").functional
     folder, model = saved
     config = json.loads((folder / "config.json").read_text())
