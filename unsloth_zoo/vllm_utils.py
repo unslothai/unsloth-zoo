@@ -2653,6 +2653,7 @@ _VLLM_ENGINE_AT_WORK = [None]
 
 @contextlib.contextmanager
 def _vllm_groups_stay_for_other_engines(engine):
+    """What vLLM closes while `engine` loads or shuts down waits for the other engines; it is dropped if any is left."""
     waiting = []
     before, _VLLM_ENGINE_AT_WORK[0] = _VLLM_ENGINE_AT_WORK[0], (engine, waiting)
     try:
@@ -2665,6 +2666,8 @@ pass
 
 
 def patch_vllm_shared_process_groups():
+    """All engines of a process share vLLM's process groups and workspaces; only the end of the last engine may
+    close them."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         from vllm.distributed import parallel_state

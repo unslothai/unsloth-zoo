@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+"""vLLM's process groups and workspaces belong to the process: they stay until its last engine is gone."""
 
 import gc
 import sys
@@ -37,7 +38,7 @@ def vllm(monkeypatch):
             state.groups = workspace.ready = True
             if while_loading is not None: while_loading()
             if fails_to_load is not None:
-                workspace.reset_workspace_manager()
+                workspace.reset_workspace_manager()   # vLLM 0.35 shuts the executor of a failed load down
                 state.destroy_model_parallel()
                 raise fails_to_load
             self.answer()
@@ -141,6 +142,7 @@ def frozen_heap():
 
 
 def test_a_dropped_engine_in_a_frozen_cycle_does_not_count(vllm, frozen_heap):
+    """vLLM freezes the heap after each load, which hides a dropped engine from the garbage collector."""
     dropped, last = vllm.Engine(), vllm.Engine()
     dropped.itself = dropped
     frozen_heap()
@@ -153,7 +155,7 @@ def test_the_shutdown_that_finds_a_dropped_engine_closes_the_groups(vllm):
     dropped, last = vllm.Engine(), vllm.Engine()
     dropped.itself = dropped
     del dropped
-    last.shutdown()
+    last.shutdown()   # vLLM collects garbage in it
     assert not vllm.state.groups and not vllm.workspace.ready
 
 
@@ -161,7 +163,7 @@ def test_delete_vllm_closes_the_groups_with_the_last_engine(vllm):
     first, second = _llm(vllm.Engine()), _llm(vllm.Engine())
     assert vllm_utils.delete_vllm(second) is None
     assert first.llm_engine.engine_core.engine_core.answer() == "right" and vllm.state.closed == []
-    vllm_utils.delete_vllm()
+    vllm_utils.delete_vllm()   # what an Unsloth without its own engine calls
     assert first.llm_engine.engine_core.engine_core.answer() == "right" and vllm.state.closed == []
     vllm_utils.delete_vllm(first)
     assert vllm.state.closed == ["groups", "world", "torch"]
@@ -180,6 +182,7 @@ def test_an_unknown_vllm_loads_as_before(monkeypatch):
 
 
 def test_vllm_0_11_whose_engines_close_nothing(monkeypatch):
+    """No workspace module, and only delete_vllm closes the groups."""
     closed, stopped = [], []
 
     class EngineCore:
