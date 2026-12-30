@@ -16,16 +16,7 @@
 
 """Embedded copies of the vendored third-party license and provenance text.
 
-The vendored components under ``unsloth_zoo/_vendored`` keep their upstream
-``LICENSE``, ``NOTICE`` and ``MANIFEST`` as plain files in the source tree, which
-are the canonical copies. A built wheel, however, installs only importable
-``.py`` modules (setuptools ``packages.find`` with ``include-package-data =
-false``), so those plain files do not travel inside the wheel. Redistributing the
-MIT-licensed ``fla`` sources requires the license and copyright notice to ship
-with them, so this module mirrors that text as importable module-level strings.
-It is discovered and packaged like any other module, so the attribution ships in
-the wheel without a ``pyproject.toml`` package-data entry. A test asserts these
-strings stay byte-identical to the canonical files so the two cannot drift.
+Keeps the text importable where only ``.py`` files are copied; a test checks it against the files.
 """
 
 # fla-core 0.5.1 upstream license, verbatim from unsloth_zoo/_vendored/fla/LICENSE.
