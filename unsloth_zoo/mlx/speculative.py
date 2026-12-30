@@ -3222,7 +3222,7 @@ class SpeculativeEngine:
         return [taken]
 
     def _round(self, plan: RoundPlan, states: list[RowState], *, retry: bool = False) -> list[list[int]] | None:
-        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, first_use_work
+        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, commit_verified, first_use_work
 
         if self._round_budget is not None and self._invariant and len(self._rows) == 1 and _fast_verify_held(self.lm):
             self._round_budget.enter_context(_buffer_budget(MLX_MAX_OPS_PER_BUFFER = 512, MLX_MAX_MB_PER_BUFFER = 4096))
@@ -3392,7 +3392,7 @@ class SpeculativeEngine:
                         self._materialize_deferred()
                         self.lm(inputs[:, : prefix[0]], cache = self._cache, **self._position_kwargs())
                     else:
-                        transaction.commit(prefix)
+                        commit_verified(transaction, prefix)
                 if len(set(prefix)) > 1:
                     # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
                     for entry in self._cache:

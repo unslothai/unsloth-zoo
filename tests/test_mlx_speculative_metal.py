@@ -8385,6 +8385,172 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
                     assert loaded.attention_tree and loaded.trained_depth == size - 1 and (loaded.tree_widths, loaded.wide_rows) == (offered, tried)
 
 
+def _window_prefilled(rows, *, one_by_one=False):
+    from mlx_vlm.models.muse_glimmer import language
+
+    mx.random.seed(11)
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=3,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention"],
+        sliding_window=16, num_attention_heads=4, num_key_value_heads=2, head_dim=16)).eval()
+    cache = lm.make_cache()
+    for part in (mx.arange(rows)[None].split(rows, axis=1) if one_by_one else [mx.arange(rows)[None]]):
+        mx.eval(lm(part * 7 % 80, cache=cache).logits)
+    return lm, cache
+
+
+def _same_windows(got, want, *, ordered=False):
+    for a, b in zip(got, want, strict=True):
+        assert type(a.offset) is int and a.offset == b.offset
+        if not hasattr(b, "max_size"):
+            assert all(map(_bits, a.state, b.state))
+        elif ordered:
+            assert a._idx == b.max_size and _bits(a.keys, b._temporal_order(b.keys)) and _bits(a.values, b._temporal_order(b.values))
+        else:
+            assert a._idx == b._idx and _bits(a.keys, b.keys) and _bits(a.values, b.values)
+
+
+@pytest.mark.parametrize("prompt", [5, 15, 20])
+@pytest.mark.parametrize("ring", [False, True])
+def test_partial_window_commit_keeps_the_verifys_arrays(prompt, ring):
+    import numpy as np
+    from mlx_vlm.models.cache import CacheList
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+    from unsloth_zoo.mlx import inference as I
+
+    address = lambda entry: [np.array(a, copy=False).ctypes.data for a in (entry.keys, entry.values)]
+    lm, held = _window_prefilled(prompt, one_by_one=ring)
+    for width, kept in ((4, 1), (4, 2), (4, 3), (5, [0, 2, 3]), (12, 9), (12, 10)):
+        count = kept if isinstance(kept, int) else len(kept)
+        last = count - (width - 1) // 8 * 8   # kept rows of the verify's last 8-row write
+        lone = last == 1 and prompt + count >= 16
+        got, want = _clone(held), _clone(held)
+        for caches in (got, want):
+            txn, moved = start_speculative_cache([CacheList(*caches)], width), {}
+            for start in range(0, width, 8):
+                mx.eval(lm(mx.arange(start, min(width, start + 8))[None], cache=caches).logits)
+            for entry in caches[:2]:
+                entry._extra = "verify"
+            mx.eval([entry.state for entry in caches])
+            mx.synchronize()
+            written, shared = [address(entry) for entry in caches[:2]], None
+            if isinstance(kept, list):
+                moved = {id(e): tuple(mx.take(rows, mx.array(kept), axis=2) for rows in txn._rotating[id(e)].updates[0]) for e in caches[:2]}
+                shared = caches[0].keys, caches[0].keys + 0
+                mx.eval(shared)
+            if caches is want:
+                for key, rows in moved.items():
+                    txn._rotating[key].updates[:] = [rows]
+                txn.commit([count])
+                continue
+            I.commit_verified(txn, [count], moved)
+            mx.eval([(entry.keys, entry.values) for entry in caches[:2]])
+            if moved:
+                assert _bits(*shared)
+            else:
+                assert ([address(entry) for entry in caches[:2]] == written) == (last > 1 or lone), (width, kept)
+            assert not any("_extra" in vars(entry) for entry in caches[:2])
+        _same_windows(got, want, ordered=lone)
+        assert mx.allclose(lm(mx.array([[53]]), cache=got).logits, lm(mx.array([[53]]), cache=want).logits, atol=1e-4).item()
+
+
+def test_window_commit_serves_rounds_trees_and_kept_heads():
+    from mlx_vlm.models.cache import CacheList, RotatingKVCache
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    lm, held = _window_prefilled(20)
+    caches, want = _clone(held), _clone(held)
+    for cur in (caches, want):
+        txn = start_speculative_cache([CacheList(*cur)], 5)
+        mx.eval(lm(mx.arange(5)[None], cache=cur).logits)
+        with patch.object(I, "_verified_window", wraps=I._verified_window) as served:
+            I.tree_commit(txn, cur, [0, 1]) if cur is caches else txn.commit([2])
+        assert served.call_count == 2 * (cur is caches)
+    _same_windows(caches, want)
+
+    engine = S.SpeculativeEngine(lm, S.DraftController(max_depth=0, max_copy=4))
+    first = lm(mx.array([[0]]), cache=_clone(held)).logits[0, -1].argmax().item()
+    wrong = (lm(mx.array([[first]]), cache=_clone(held)).logits[0, -1].argmax().item() + 1) % 80
+    engine.add(S.EngineRow(cache=held, pending=first, prompt=list(range(20)), uid=0))
+    engine._rows[0].proposer = SimpleNamespace(propose=lambda *_: [wrong] * 3)
+    engine.controller.plan = lambda *_: S.RoundPlan("round", rows=(S.RowPlan("copy", 3),))
+    with patch.object(I, "_verified_window", wraps=I._verified_window) as served:
+        list(engine.step())
+    assert served.call_count == 2 and all(entry._idx == 16 for entry in held[:2])
+
+    for kept in (1, 2):   # `keep` pins the first rows of the window
+        got, want = ([RotatingKVCache(max_size=16, keep=4)] for _ in range(2))
+        for caches in (got, want):
+            rows = mx.arange(24 * 32, dtype=mx.float32).reshape(1, 2, 24, 16)
+            mx.eval(caches[0].update_and_fetch(rows[:, :, :20], -rows[:, :, :20]))
+            txn = start_speculative_cache(caches, 4)
+            mx.eval(caches[0].update_and_fetch(rows[:, :, 20:], -rows[:, :, 20:]))
+            I.commit_verified(txn, [kept]) if caches is got else txn.commit([kept])
+        _same_windows(got, want, ordered=kept == 1)
+
+
+def test_window_commit_leaves_other_transactions_to_mlx_vlm(monkeypatch):
+    from mlx_vlm.models.cache import CacheList, RotatingKVCache
+    from mlx_vlm.speculative import cache_kernels
+    from mlx_vlm.speculative.cache_state import SpeculativeCacheTransaction, start_speculative_cache
+    from unsloth_zoo.mlx import inference as I
+
+    lm, held = _window_prefilled(20)
+    verified_window, served = I._verified_window, []
+    monkeypatch.setattr(I, "_verified_window", lambda *a: served.append(window := verified_window(*a)) or window)
+
+    def declined(width, lengths, change=lambda caches, txn: None, *, caches=held):
+        got, want = _clone(caches), _clone(caches)
+        for cur in (got, want):
+            txn = start_speculative_cache([CacheList(*cur)], width)
+            for start in range(0, width, 8):
+                mx.eval(lm(mx.arange(start, min(width, start + 8))[None], cache=cur).logits)
+            change(cur[:2], txn)
+            I.commit_verified(txn, lengths) if cur is got else txn.commit(lengths)
+        assert not any(served)
+        _same_windows(got, want)
+
+    class Window(RotatingKVCache): pass
+    class Transaction(SpeculativeCacheTransaction): pass
+
+    declined(4, [1], caches=_window_prefilled(10)[1])
+    for width, lengths in ((4, [0]), (4, [4]), (10, [3]), (10, [8]), (4, [2.0]), (4, [mx.array(2)]), (4, [True])):
+        declined(width, lengths)
+    declined(4, [2], lambda caches, txn: [setattr(entry, "__class__", Window) for entry in caches])
+    declined(4, [2], lambda caches, txn: setattr(txn, "__class__", Transaction))
+    declined(4, [2], lambda caches, txn: setattr(txn, "commit", functools.partial(SpeculativeCacheTransaction.commit, txn)))
+    for owner, name in ((cache_kernels, "commit_rotating_prefix"), (SpeculativeCacheTransaction, "validate"), (RotatingKVCache, "_trim")):
+        with monkeypatch.context() as patched:
+            stock = getattr(owner, name)
+            patched.setattr(owner, name, lambda *a, stock=stock, **k: stock(*a, **k))
+            declined(4, [2])
+
+
+def test_a_failed_window_commit_restores_the_transaction():
+    from mlx_vlm.models.cache import CacheList
+    from mlx_vlm.speculative.cache_state import _RotatingCacheTransaction, start_speculative_cache
+    from unsloth_zoo.mlx import inference as I
+
+    lm, held = _window_prefilled(20)
+    for fails_at in ("validate", "commit"):
+        got, want = _clone(held), _clone(held)
+        for cur in (got, want):
+            txn = start_speculative_cache([CacheList(*cur)], 4)
+            mx.eval(lm(mx.arange(4)[None], cache=cur).logits)
+            second = txn._rotating[id(cur[1])]
+            setattr(second, fails_at, Mock(side_effect=RuntimeError("rejected")))
+            with pytest.raises(RuntimeError, match="rejected"):
+                I.commit_verified(txn, [2]) if cur is got else txn.commit([2])
+            assert txn.active and all(type(rotation) is _RotatingCacheTransaction for rotation in txn._rotating.values())
+            if fails_at == "commit":
+                txn.abort()
+            else:
+                del second.validate
+                I.commit_verified(txn, [1]) if cur is got else txn.commit([1])
+        _same_windows(got, want, ordered=fails_at == "validate")
+
+
 def test_ranked_head_exact_bounds_and_lifecycle():
     import gc, weakref
     import mlx.nn as nn

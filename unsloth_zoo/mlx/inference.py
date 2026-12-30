@@ -15641,18 +15641,19 @@ class _AttentionTreeCommit:
         self.transaction.abort()
 
     def commit_path(self, path):
+        moved = {}
         if path != list(range(len(path))):
             indices = mx.array(path, mx.int32)
             for view in self.views:
                 entry = view.entry
                 keys, values = (mx.take(rows, indices, axis = 2) for rows in view.rows)
-                if (rotation := self.transaction._rotating.get(id(entry))) is not None:
-                    rotation.updates[:] = [(keys, values)]
+                if id(entry) in self.transaction._rotating:
+                    moved[id(entry)] = keys, values
                 else:
                     begin, end = view.offset, view.offset + len(path)
                     entry.keys[..., begin:end, :] = keys
                     entry.values[..., begin:end, :] = values
-        self.transaction.commit(len(path))
+        commit_verified(self.transaction, [len(path)], moved)
 
 
 def _split_tree_cell(rows, heads, kv_heads, dim, dtype):
@@ -19354,6 +19355,90 @@ def submitting_cache_writes(language_model):
     return call
 
 
+_WINDOW_COMMIT_CONTRACT = {
+    "mlx_vlm.speculative.cache_state": {
+        "SpeculativeCacheTransaction.commit": "657125b51fe60be7", "SpeculativeCacheTransaction.validate": "d0c4d10dacdbd9da",
+        "_trim_append_caches": "2129ebcea8fbc4cd", "_RotatingCacheTransaction.__init__": "71993c63214d1b34",
+        "_RotatingCacheTransaction.__call__": "e5c6bf8831e9d5fa", "_RotatingCacheTransaction.commit": "76805fef02c1b67a",
+        "_RotatingCacheTransaction.abort": "cdf381c51d2bd7c6", "_RotatingCacheTransaction.validate": "fb7a6650ab0e329d"},
+    "mlx_vlm.speculative.cache_kernels": {"commit_rotating_prefix": "dbfac8f4ca96cf20"},
+    "mlx_vlm.models.cache": {"RotatingKVCache.__init__": "9d9954d88a477f81", **_ROTATING_CACHE_FPS},
+}
+_WINDOW_COMMIT_BINDINGS = None
+
+
+def _window_commit_bindings():
+    global _WINDOW_COMMIT_BINDINGS
+    if _WINDOW_COMMIT_BINDINGS is not None:
+        return _WINDOW_COMMIT_BINDINGS
+    if any(_loaded_module(m) is None for m in ("mlx_vlm.speculative.cache_state", "mlx_vlm.models.cache")):
+        return None
+    if _loaded_module("mlx_vlm.speculative.cache_kernels") is None:
+        try:
+            importlib.import_module("mlx_vlm.speculative.cache_kernels")
+        except ImportError:
+            return None
+    if (bindings := _resolved_bindings(_WINDOW_COMMIT_CONTRACT, report = False)) is not None:
+        _WINDOW_COMMIT_BINDINGS = bindings
+    return bindings
+
+
+class _DeferredWindow:
+    def __init__(self, rotation, end, rows):
+        self.rotation, self.end, self.rows = rotation, end, rows
+
+    def validate(self, lengths):
+        self.rotation.validate(lengths)
+
+    def commit(self, lengths, length):
+        rotation, entry, end, kept = self.rotation, self.rotation.cache, self.end, lengths[0]
+        keys, values, offset = mx.array(entry.keys), mx.array(entry.values), entry.offset - (length - kept)
+        entry.__dict__.clear()
+        entry.__dict__.update(rotation.original)
+        if self.rows is not None:
+            keys[..., end - kept : end, :], values[..., end - kept : end, :] = (a[..., :kept, :] for a in self.rows)
+        entry.keys, entry.values, entry._idx, entry.offset = keys[..., :end, :], values[..., :end, :], end, offset
+        rotation.updates.clear()
+
+
+def _verified_window(rotation, kept, length, moved = None):
+    cache_mod, state_mod = _loaded_module("mlx_vlm.models.cache"), _loaded_module("mlx_vlm.speculative.cache_state")
+    if (cache_mod is None or state_mod is None or type(rotation) is not state_mod._RotatingCacheTransaction
+            or any(k != "update" and callable(v) for k, v in vars(rotation).items())):
+        return None
+    entry, cut, writes = rotation.cache, length - kept, [k.shape[2] for k, _ in rotation.updates]
+    if (type(entry) is not cache_mod.RotatingKVCache or any(map(callable, rotation.original.values()))
+            or sum(writes) != length or cut <= 0 or (moved is not None and len(writes) != 1)):
+        return None
+    end, kept_last = entry._idx - cut, writes[-1] - cut
+    return None if kept_last < 1 or (kept_last == 1 and end != entry.max_size) else _DeferredWindow(rotation, end, moved)
+
+
+def commit_verified(transaction, lengths, moved = None):
+    rotating, moved, swapped = getattr(transaction, "_rotating", None), moved or {}, {}
+    if rotating:
+        state_mod = _loaded_module("mlx_vlm.speculative.cache_state")
+        if (state_mod is not None and type(transaction) is state_mod.SpeculativeCacheTransaction
+                and not any(map(callable, vars(transaction).values()))
+                and isinstance(lengths, (list, tuple)) and len(lengths) == 1 and type(lengths[0]) is int
+                and (pins := _window_commit_bindings()) is not None and _bindings_intact(pins)):
+            swapped = {k: (r, d) for k, r in rotating.items()
+                       if (d := _verified_window(r, lengths[0], transaction.length, moved.get(k))) is not None}
+        for k, rows in moved.items():
+            if k not in swapped and (r := rotating.get(k)) is not None:
+                r.updates[:] = [rows]
+    try:
+        for k, (_, d) in swapped.items():
+            rotating[k] = d
+        transaction.commit(lengths)
+    except BaseException:
+        if getattr(transaction, "active", False):
+            for k, (r, _) in swapped.items():
+                if k in rotating:
+                    rotating[k] = r
+        raise
+
+
 _LANE_STATE = local()
 
 
@@ -21846,7 +21931,7 @@ def tree_commit(transaction, caches, path):
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
     indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
-        transaction.commit([len(path)])
+        commit_verified(transaction, [len(path)])
         for entry, index in zip(caches, indexed):
             if index is not None and "_unsloth_index_history" in vars(entry):
                 _qsa_history(entry)   # settles the rows a commit without a trim kept
