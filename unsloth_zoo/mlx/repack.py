@@ -4117,6 +4117,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
             if "weight" in changes or ("repacked" in changes and
                                       _tile_format(changes["repacked"].shape, self.group_size, self.bits)[3] != self.dtype):
                 vars(self).pop("_repack_small_rows", None)
+                vars(self).pop("_repack_few_rows", None)
                 vars(self).pop("_repack_profile", None)
             if "weight" in changes:
                 vars(self).pop("_unsloth_lane_qmm_ready", None)
@@ -4191,6 +4192,13 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
             y = self._submitted(y, self.repacked)
         return y + self["bias"] if "bias" in self else y
 
+    def _few_row_forward(self, x):
+        n, k = self.logical_shape
+        flat = mx.stop_gradient(x).reshape(-1, k)
+        y = few_rows(flat, self.repacked, self.bits, group_size = self.group_size)
+        y = repacked_input_derivative(self.group_size, bits = self.bits)(x, y.reshape(*x.shape[:-1], n), self.repacked)
+        return y + self["bias"] if "bias" in self else y
+
     def _one_row(self, x):
         """The stock one-row `mx.quantized_matmul` of x, without a bias."""
         with read_repacked(self) as p:
@@ -4216,6 +4224,10 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                     and 2 <= (rows := x.size // x.shape[-1]) <= 8):
                 exact = _exact_forward(native, False)
                 if exact is not None and inference._bindings_intact(exact[1]):
+                    if (vars(self).get("_repack_few_rows") and rows >= (4 if self.bits == 4 else 6)
+                            and self.logical_shape[0] >= 512
+                            and few_rows_supported(rows, self.bits, self.group_size, *self.logical_shape)):
+                        return self._few_row_forward(x)
                     return self._small_row_forward(x, rows)
         return native(self, x)
 
@@ -5260,13 +5272,15 @@ def _prepare_batch_unit(grouped, items):
         reference = (_fp64(x, (source[0] if sample_w is None else sample_w, sample_s32, sample_b32), bits)
                      if is_tile or check_data[2] else None)
         if is_tile:
-            f32_buckets, stock_f32 = check_data[2], check_data[3]
+            f32_buckets, stock_f32, few_exprs = check_data[2], check_data[3], check_data[4]
             if stock_f32 is None or not _accurate_bucket_widths(
                     [(ms, np.asarray(arr)) for ms, arr in f32_buckets], stock_f32, reference, dtype):
                 return None
             record = RepackedLinear(tile, dtype, projection.get("bias"), group_size = gs, bits = bits, _evaluated = True)
             if route_info:
                 record._repack_small_rows = route_info
+            if few_exprs is not None and all(e.item() for e in few_exprs):
+                record._repack_few_rows = True
         else:
             approx_widths, stock_f32, prof_by_m, half_profile, half_expr, half_by_m, verifier, few_widths, few_exprs = check_data[2:]
             selected = None
@@ -5343,7 +5357,11 @@ class _RepackBatch:
                         self.arrays.extend(arr for _, arr in f32_buckets)
             finally:
                 matmul.fast_lane_verify.reset(token)
-            check_data = (x, sample_f32, f32_buckets, stock_f32)
+            few_exprs = (_few_rows_check_exprs(source, tile, bits, gs, x)
+                         if few_rows_supported(8, bits, gs, n, k) and _few_rows_ready() else None)
+            if few_exprs is not None:
+                self.arrays.extend(few_exprs)
+            check_data = (x, sample_f32, f32_buckets, stock_f32, few_exprs)
         else:
             tile = record_pack(source, bits, group_size = gs)
             self.arrays.append(tile)
@@ -5655,8 +5673,12 @@ def _prepare_tile(projection, source, n, groups, dtype, head, *, verifier=None):
         tile = RepackedLinear.from_stock(projection)
         if tile is not None and head and not _check_head(projection, tile, groups, dtype):
             return None
-    if tile is not None and small_rows:
-        tile._repack_small_rows = small_rows
+    if tile is not None:
+        if small_rows:
+            tile._repack_small_rows = small_rows
+        if (few_rows_supported(8, projection.bits, gs, n, groups * gs) and _few_rows_ready()
+                and _few_rows_matches_stock(source, tile.repacked, projection.bits, gs, _inputs(groups * gs, dtype))):
+            tile._repack_few_rows = True
     return tile
 
 

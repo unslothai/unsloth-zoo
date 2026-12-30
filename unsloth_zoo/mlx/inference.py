@@ -16935,7 +16935,8 @@ class _ScopedMoEFFN:
             for p in projections[3:]:
                 if not isinstance(p, nn.Linear):
                     ns = vars(p)
-                    for key in ("_unsloth_lane_verify_scopes", "_repack_small_rows", "_unsloth_repacked_prefill_covered"):
+                    for key in ("_unsloth_lane_verify_scopes", "_repack_small_rows", "_repack_few_rows",
+                                "_unsloth_singleton_scopes", "_unsloth_repacked_prefill_covered"):
                         watch_dicts.append(ns)
                         watch_keys.append(key)
                         watch_vals.append(ns.get(key))
@@ -17124,13 +17125,16 @@ class _ScopedMoEFFN:
             lane = not low and p.__dict__.get("_unsloth_lane_qmm")
             lane_options = dispatch[:2] if lane else None
             if tile:
-                # Only lane or small-row calls: a tile's remaining routes read state the shared clone lacks.
+                # Only lane, small-row or few-row calls: a tile's remaining routes read state the shared clone lacks.
                 x, small = _Spec(((1, rows, k_in), dtype)), p._uses_small_rows(rows)
-                if (not p.__dict__.get("_unsloth_lane_qmm") or low or not p._direct(x) or not small and (
+                few = (not small and bool(vars(p).get("_repack_few_rows"))
+                       and not vars(p).get("_unsloth_singleton_scopes")
+                       and repack.few_rows_supported(rows, bits, gs, p.logical_shape[0], k_in))
+                if (not p.__dict__.get("_unsloth_lane_qmm") or low or not p._direct(x) or not (small or few) and (
                         not repack.lane_repacked_ready(p, x, p, verdicts)
                         or verdicts.get(_small_m_runtime_key(_LANE_QMM_ROUTE, rows, p.logical_shape[0], k_in, gs, bits, dtype, False)) is False)):
                     return None
-                proj_meta.append(("packed", small, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
+                proj_meta.append(("packed", small, few, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
                 continue
             if lane:
                 if k_in is None:
@@ -19428,6 +19432,10 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
             not module.__dict__.get("_unsloth_lane_qmm") or
             isinstance(x, mx.array) and x.ndim and x.shape[-1] and _lane_low(module, x.size // x.shape[-1]))):
         return None
+    if (packed and module.__dict__.get("_repack_few_rows") and not _lane_chunked(x)
+            and not module.__dict__.get("_unsloth_singleton_scopes") and _verify_bindings_intact(bindings)
+            and repack.few_rows_supported(x.size // x.shape[-1], module.bits, module.group_size, *module.logical_shape)):
+        return module._few_row_forward(x)
     draft = getattr(_LANE_STATE, "draft_mlp_sums", None)
     if (draft is not None and x is draft[0] and not packed and not module.training and "bias" not in module
             and module.group_size == 64 and module.bits == 4 and _verify_bindings_intact(bindings)):
@@ -19586,6 +19594,9 @@ def _lane_projections(ps, x, bindings):
             with repack.read_repacked(p) as owner:
                 if owner is not None and owner._lane_direct(x):
                     if owner._uses_small_rows(M) or vars(owner).get("_unsloth_repacked_target") and _lane_low(owner, M):
+                        continue
+                    if (vars(owner).get("_repack_few_rows") and not vars(owner).get("_unsloth_singleton_scopes")
+                            and repack.few_rows_supported(M, owner.bits, owner.group_size, *owner.logical_shape)):
                         continue
                     if repack.lane_repacked_ready(p, x, owner, verdicts):
                         groups.setdefault((owner.group_size, owner.bits, "packed"), []).append((i, owner.repacked))

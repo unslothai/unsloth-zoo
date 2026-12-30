@@ -1644,6 +1644,29 @@ def test_scoped_moe_graph_key_isolates_codes_guarded_ready_entries(monkeypatch):
             assert set(p.__dict__["_unsloth_lane_qmm_ready"]) == {(key, "codes_guarded")}
         with _fast_verify(False):
             assert plan._graph_key(hidden) is None
+        layers = [_moe_layer(4, (4, "affine", 64), (1024, 512), decoder = True) for _ in (0, 1)]
+        tiles = [nn.QuantizedLinear(1024, 512, group_size = 64, bits = 4, bias = False).eval().freeze() for _ in (0, 1)]
+        try:
+            for few, ly, tp in zip((True, False), layers, tiles):
+                tp.set_dtype(mx.bfloat16)
+                fusion.repack.RepackedLinear(fusion.matmul.lane_pack(tp.weight, tp.scales, tp.biases, 64, bits = 4), mx.bfloat16, group_size = 64, bits = 4, _evaluated = True)._adopt_target(tp)
+                tp._unsloth_lane_qmm, ly.mlp.shared_expert.gate_proj = True, tp
+                if few:
+                    tp._repack_few_rows = True
+            with _routed_speculative(layers[0].mlp), _routed_speculative(layers[1].mlp):
+                plans = [fusion._ScopedMoEFFN(verifier, ly, ly.mlp, ly.post_attention_layernorm, (
+                    ly.mlp.switch_mlp.gate_proj, ly.mlp.switch_mlp.up_proj, ly.mlp.switch_mlp.down_proj, ly.mlp.gate, ly.mlp.shared_expert_gate,
+                    ly.mlp.shared_expert.gate_proj, ly.mlp.shared_expert.up_proj, ly.mlp.shared_expert.down_proj), tensor_norm = False, nax_gpu = True) for ly in layers]
+                h8 = mx.zeros((1, 8, 1024), dtype = mx.bfloat16)
+                verdicts.clear()
+                assert (key_a := plans[0]._graph_key(h8)) is not None and plans[1]._graph_key(h8) is None
+                verdicts[fusion._small_m_runtime_key(fusion._LANE_QMM_ROUTE, 8, 512, 1024, 64, 4, mx.bfloat16, True)] = True
+                assert (key_b := plans[1]._graph_key(h8)) is not None and key_a != key_b and any(e[:3] == ("packed", False, True) for e in key_a[-1]) and any(e[:3] == ("packed", False, False) for e in key_b[-1])
+                tiles[0]._repack_few_rows = False
+                assert not plans[0].matches(verifier, layers[0])
+        finally:
+            for tp in tiles:
+                fusion.repack._restore(tp)
 
 
 def test_scoped_moe_ffn_host_fast_paths_respect_invalidation_hazards(monkeypatch):
