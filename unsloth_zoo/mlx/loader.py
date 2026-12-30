@@ -31,7 +31,7 @@ import warnings
 import weakref
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
 from functools import lru_cache, wraps
@@ -8581,23 +8581,29 @@ def _ensure_vlm_processor_inputs_patched():
         vlm_utils.process_inputs = adapted
 
 
-def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, **kwargs):
+def _mlx_save_pretrained(self, save_directory, tokenizer=None, save_method=None, **kwargs):
+    """The LoRA adapter, or the whole model without one."""
+    if save_method is None:
+        from .utils import collect_mlx_lora_adapter_tensors
+        save_method = "lora" if collect_mlx_lora_adapter_tensors(self) else "merged_16bit"
+    _mlx_save_pretrained_merged(self, save_directory, tokenizer, save_method, **kwargs)
+
+
+def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_method="merged_16bit", **kwargs):
     # A merged save refuses a released tower itself; an adapter save does not need it.
     _refuse_offloaded(self, "saving", needs_vision=False)
-    from .utils import collect_mlx_lora_adapter_tensors, save_pretrained_merged
+    from .utils import save_pretrained_merged
     tokenizer = tokenizer or self._tokenizer
-    if "save_method" not in kwargs and not collect_mlx_lora_adapter_tensors(self):
-        kwargs["save_method"] = "merged_16bit"
     kwargs = _mlx_supported_kwargs(
         kwargs,
         (
-            "save_method", "push_to_hub", "token", "private", "tags",
+            "push_to_hub", "token", "private", "tags",
             "repo_id", "commit_message", "commit_description",
             "create_pr", "revision",
         ),
         context="save_pretrained_merged",
     )
-    save_pretrained_merged(self, tokenizer, save_directory, **kwargs)
+    save_pretrained_merged(self, tokenizer, save_directory, save_method=save_method or "merged_16bit", **kwargs)
 
 
 def _mlx_supported_kwargs(kwargs, supported, context=None):
@@ -8627,7 +8633,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         context="push_to_hub",
     )
     if save_directory is not None:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             save_directory,
             tokenizer=tokenizer,
@@ -8637,7 +8643,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         )
         return
     with tempfile.TemporaryDirectory() as tmp_dir:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             tmp_dir,
             tokenizer=tokenizer,
@@ -8661,15 +8667,32 @@ def _mlx_save_pretrained_gguf(self, save_directory, tokenizer=None,
                          quantization_method=quantization_method, **kwargs)
 
 
-def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, save_directory=None, **kwargs):
-    _refuse_offloaded(self, "saving")
-    from .utils import push_to_hub_merged
+def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=None, save_directory=None, **kwargs):
+    """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
+    from .utils import mlx_save_method, push_to_hub_merged
+    for value in args:
+        if save_method is None and mlx_save_method(value, is_name=True):
+            save_method = value
+        elif save_directory is None and isinstance(value, (str, os.PathLike)):
+            save_directory = value
+        else:
+            raise TypeError(f"push_to_hub_merged() got an unexpected positional argument: {value!r}")
+    method = None if save_method is None else mlx_save_method(save_method)
+    _refuse_offloaded(self, "saving", needs_vision=method != "lora")
     tokenizer = tokenizer or self._tokenizer
+    kwargs = _mlx_supported_kwargs(
+        kwargs,
+        ("token", "private", "tags", "commit_message", "commit_description", "create_pr", "revision"),
+        context="push_to_hub_merged",
+    )
+    if method == "lora":
+        with nullcontext(save_directory) if save_directory else tempfile.TemporaryDirectory() as folder:
+            _mlx_save_pretrained_merged(self, folder, tokenizer, "lora", push_to_hub=True, repo_id=repo_id, **kwargs)
+        return
     # Without save_directory, save afresh: a save left in repo_id by an earlier push is an older model.
     if not save_directory:
         kwargs["_always_save"] = True
-    save_directory = save_directory or repo_id
-    push_to_hub_merged(self, tokenizer, save_directory, repo_id=repo_id, **kwargs)
+    push_to_hub_merged(self, tokenizer, save_directory or repo_id, repo_id=repo_id, save_method=method, **kwargs)
 
 
 def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
@@ -9275,7 +9298,7 @@ def _patch_mlx_saving(model, tokenizer):
     model.generate               = types.MethodType(_mlx_generate, model)
     from .generate import fast_generate
     model.fast_generate          = types.MethodType(fast_generate, model)
-    model.save_pretrained        = types.MethodType(_mlx_save_pretrained_merged, model)
+    model.save_pretrained        = types.MethodType(_mlx_save_pretrained, model)
     model.save_pretrained_merged = types.MethodType(_mlx_save_pretrained_merged, model)
     model.save_pretrained_gguf   = types.MethodType(_mlx_save_pretrained_gguf, model)
     model.push_to_hub            = types.MethodType(_mlx_push_to_hub, model)
