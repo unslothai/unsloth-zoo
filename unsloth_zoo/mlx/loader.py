@@ -989,9 +989,27 @@ def _rope_backfills(config, parameters):
     return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
 
 
+def _renamed_backfills(config, parameters):
+    """num_experts is read from num_local_experts even when transformers' attribute_map does not list it."""
+    names = {}
+    try:
+        from transformers import CONFIG_MAPPING
+        names = {key: name for key, name in CONFIG_MAPPING[config["model_type"]].attribute_map.items()
+                 if key in parameters and parameters[key].default is inspect.Parameter.empty}
+    except Exception:
+        pass
+    names["num_experts"] = "num_local_experts"
+    return {key: config[name] for key, name in names.items() if key in parameters and name not in parameters
+            and config.get(key) is None and config.get(name) is not None}
+
+
+def _transformers_5_backfills(config, parameters):
+    return {**_renamed_backfills(config, parameters), **_rope_backfills(config, parameters)}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = _rope_backfills(config, parameters)
+    filled = _transformers_5_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -1011,7 +1029,7 @@ def _mlx_lm_backfills(config, args_class):
 
 
 def _text_config_backfill(text_config, args_class):
-    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    filled = _transformers_5_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
     return {"text_config": {**text_config, **filled}} if filled else {}
 
 
@@ -1023,7 +1041,7 @@ def _mlx_vlm_rope_backfill(model_name, config):
         filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
     else:
         args_class = getattr(package, "ModelConfig", None)
-        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+        filled = _transformers_5_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
     return _with_backfills(model_name, config, config, filled)
 
 
@@ -7648,6 +7666,53 @@ def _one_weight_at_a_time_on_old_mps(device):
             os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = before
 
 
+def _unpack_bnb_experts(source, folder, device):
+    """Write a 4-bit checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
+    import bitsandbytes as bnb
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    files = {path.name: safe_open(path, "pt") for path in sorted(Path(source).glob("model*.safetensors"))}
+    owner = {name: file for file in files.values() for name in file.keys()}
+    if not any(re.search(r"\.experts\.\d+\.", name) for name in owner):
+        return False
+    config = json.loads((Path(source) / "config.json").read_text(encoding="utf-8"))
+    if "auto_map" in config:
+        return False
+    states = {}
+    for name in owner:
+        weight, found, key = name.partition(".weight.")
+        if found:
+            states.setdefault(f"{weight}.weight", {})[key] = name
+    weight_map = {}
+    for path, file in files.items():
+        tensors = {}
+        for name in file.keys():
+            if ".weight." in name:
+                continue
+            tensor = file.get_tensor(name)
+            if name in states:
+                # A weight's state can sit in another shard.
+                state = {key: owner[part].get_tensor(part) for key, part in states[name].items()}
+                state = bnb.functional.QuantState.from_dict(state, device=torch.device(device))
+                tensor = bnb.functional.dequantize_4bit(tensor.to(device), state).cpu()
+            # transformers keeps the router's correction bias in 32 bit.
+            if tensor.is_floating_point() and not name.endswith("e_score_correction_bias"):
+                tensor = tensor.to(torch.float16)
+            tensors[name] = tensor.contiguous()
+            weight_map[name] = path
+        save_file(tensors, os.path.join(folder, path), metadata={"format": "pt"})
+    if len(files) > 1:
+        index = {"metadata": {}, "weight_map": weight_map}
+        (Path(folder) / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    config = {k: v for k, v in config.items() if k not in ("quantization_config", "dtype")}
+    (Path(folder) / "config.json").write_text(json.dumps({**config, "torch_dtype": "float16"}), encoding="utf-8")
+    if (generation := Path(source) / "generation_config.json").exists():
+        shutil.copy(generation, folder)
+    return True
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
@@ -7655,6 +7720,17 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         from transformers import AutoModelForCausalLM
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
+        tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
+        try:
+            if not load_in_8bit and _unpack_bnb_experts(source, tmpdir, device):
+                _load_mlx_tokenizer(
+                    source, token=token, trust_remote_code=trust_remote_code,
+                ).save_pretrained(tmpdir)
+                return tmpdir
+        except BaseException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        os.rmdir(tmpdir)
 
         # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
         with _one_weight_at_a_time_on_old_mps(device):
@@ -7685,12 +7761,12 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         _strip_quant_meta(model.config)
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            # transformers 5.x save_pretrained raises reverting leftover quantized-weight conversions, so clear them.
             try:
-                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                pass
-            model.save_pretrained(tmpdir, safe_serialization=True)
+                # transformers 5 can raise reverting leftover quantized-weight conversions. Only then: without them it writes MoE names mlx-lm cannot read.
+                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.
             _load_mlx_tokenizer(
                 source, token=token, trust_remote_code=trust_remote_code,
