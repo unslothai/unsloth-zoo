@@ -736,15 +736,14 @@ class _ChunkedLogProbs(torch.autograd.Function):
         if d_entropy is not None and ctx.entropy_grad and (
             torch.compiler.is_compiling() or bool(torch.any(d_entropy != 0))
         ):
-            # dH/dz = -p (z - E_p[z]), recomputed only when entropy gets a gradient.
+            # dH/dz = -p (z - E_p[z]), from z - max(z): a large shared offset would round E_p[z].
             inv_t, softcap, logit_scale, rows = ctx.args
             for start in range(0, hidden.shape[0], rows):
                 end = min(start + rows, hidden.shape[0])
                 z, slope = _transformed_logits(hidden[start:end], weight, bias, inv_t, softcap, logit_scale)
+                z.sub_(z.amax(-1, keepdim = True)).clamp_min_(torch.finfo(z.dtype).min)
                 p = torch.softmax(z, dim = -1)
-                z.clamp_min_(torch.finfo(z.dtype).min)
-                g = -p * (z - (p * z).sum(-1, keepdim = True)) * slope
-                g = g * d_entropy[start:end].float().unsqueeze(-1)
+                g = z.sub_((p * z).sum(-1, keepdim = True)).mul_(p).mul_(-d_entropy[start:end].float().unsqueeze(-1) * slope)
                 dh[start:end] += (g @ weight.float()).to(dh.dtype)
         return (dh.to(hidden.dtype),) + (None,) * 9
 
