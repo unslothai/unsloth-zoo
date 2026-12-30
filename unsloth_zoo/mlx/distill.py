@@ -40,6 +40,8 @@ from .utils import (
     _RAW_INPUT_IDS_FOR_LABELS,
     _mask_image_tokens,
     _mask_prompt_tokens,
+    _mlx_rng_key,
+    _restore_mlx_rng_key,
     _model_logits,
     _split_rendered_chat,
     _normalize_cce_label_dtype,
@@ -993,10 +995,10 @@ def load_teacher(model_name_or_path, revision = None, dtype = None, vision = Fal
         if vision:
             from .loader import FastMLXModel
 
-            drawn = mx.random.state[0]
+            drawn = _mlx_rng_key()
             teacher, teacher_tokenizer = FastMLXModel.from_pretrained(
                 model_name_or_path, revision = revision, dtype = dtype, load_in_4bit = False)
-            mx.random.state[0] = drawn  # the loader seeds it, which would restart the student's dropout
+            _restore_mlx_rng_key(drawn)  # the loader seeds it, which would restart the student's dropout
         else:
             path = str(_mlx_download(model_name_or_path, revision=revision))
             teacher, teacher_tokenizer = load(path, model_config=_mlx_lm_config_backfill(model_name_or_path, path, {}))

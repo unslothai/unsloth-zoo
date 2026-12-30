@@ -496,6 +496,15 @@ def tiny_vision():
         pytest.skip(reason=f"the tiny model cannot be downloaded: {error}")
 
 
+def test_a_vision_teacher_given_as_a_path_keeps_the_random_state(tiny_vision):
+    mx.random.seed(5)
+    want = mx.random.uniform(shape=(4,))
+    mx.random.seed(5)
+    teacher, processor = distill.load_teacher(tiny_vision, vision=True)
+    assert mx.array_equal(mx.random.uniform(shape=(4,)), want).item()
+    assert teacher.vision_tower is not None and hasattr(processor, "image_processor")
+
+
 @pytest.mark.parametrize("kind", ["sft", "gkd", "gkd_sampled", "tools", "grpo"])
 def test_a_vision_student_distills_what_its_images_show(tiny_vision, tmp_path, monkeypatch, kind):
     from mlx.utils import tree_flatten, tree_unflatten
@@ -534,7 +543,7 @@ def test_a_vision_student_distills_what_its_images_show(tiny_vision, tmp_path, m
             run = trainer._tool_loop.run
             trainer._tool_loop.run = lambda prompts, written, *a: run(prompts, {row: ids[:4] for row, ids in written.items()}, *a)
         else:
-            trainer = T.MLXGKDTrainer(model, processor, [{"messages": turns}], teacher_model="base", args=T.MLXGKDConfig(
+            trainer = T.MLXGKDTrainer(model, processor, [{"messages": turns}], teacher_model=tiny_vision, args=T.MLXGKDConfig(
                 lmbda=float(kind == "gkd_sampled"), max_new_tokens=4, **options))
         encoded.clear()
         before = {name: mx.array(value) for name, value in tree_flatten(model.trainable_parameters())}

@@ -2659,7 +2659,8 @@ class GRPOBatchPlan:
             generate_module._restore_training_flags(flags)
         rows, gap, count = [], 0.0, 0
         for row, (q, p, prompt) in enumerate(zip(sampler, teacher, prompt_lengths)):
-            diff = np.asarray(q, np.float32) - np.asarray(p, np.float32)
+            with np.errstate(invalid="ignore"):  # a withheld media token is -inf on both sides
+                diff = np.asarray(q, np.float32) - np.asarray(p, np.float32)
             diff[:int(prompt) - 1] = 0.0
             diff[~np.isfinite(diff)] = 0.0
             if kept is None or kept[row]:
