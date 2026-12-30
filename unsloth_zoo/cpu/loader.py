@@ -5014,7 +5014,6 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
-# In the order in which Transformers looks for them, with the shards of an index.
 _HUB_WEIGHT_FILES = {
     "model.safetensors": None,
     "model.safetensors.index.json": "model*-of-*.safetensors",
@@ -5024,7 +5023,6 @@ _HUB_WEIGHT_FILES = {
 
 
 def _say_what_stays_on_the_hub(repo_id, token = None, revision = None):
-    """Called after merged weights were uploaded. Files of the user on the Hub are never deleted."""
     try:
         from huggingface_hub import HfApi
         files = HfApi(token = token).list_repo_tree(repo_id, expand = True, revision = revision)
@@ -5047,7 +5045,7 @@ def _say_what_stays_on_the_hub(repo_id, token = None, revision = None):
                 "weights. Delete that file on the Hub, or push to a new repo."
             )
     except Exception:
-        pass  # Only a hint: the upload itself is done.
+        pass
 
 
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):

@@ -101,7 +101,6 @@ def test_peft_lora_save_is_adapter_only(tmp_path):
 
 
 def _upload(files, save_method = "merged_16bit", **push):
-    """Pushes into a repo that holds files {name: commit number}."""
     L = _loader()
     m = _model(L)
     api = _fake_api(True)
@@ -119,7 +118,6 @@ def _upload(files, save_method = "merged_16bit", **push):
     ({"model.safetensors": 1, "pytorch_model.bin": 2}, "me/existing still holds model.safetensors"),
     ({"model.safetensors": 2, "adapter_config.json": 1}, "me/existing still holds a LoRA adapter"),
     ({"model.safetensors": 2, "pytorch_model.bin": 1, "model.safetensors.index.json": 1}, None),
-    # The same index as before: only the shards are committed again.
     ({"model.safetensors": 2, "model.safetensors.index.json": 1, "model-00001-of-00002.safetensors": 3},
      "me/existing still holds model.safetensors"),
     ({"pytorch_model.bin": 2, "model.safetensors.index.json": 1, "model-00001-of-00002.safetensors": 3}, None),
