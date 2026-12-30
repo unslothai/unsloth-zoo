@@ -109,6 +109,12 @@ def test_text_without_the_space_is_not_the_marker():
     assert trained(tok, "### Q: ", "### A: ", text) == "Four###Q:xisright|"
 
 
+def test_text_with_fewer_spaces_is_not_the_marker():
+    tok = make_tokenizer("byte-level")
+    text = "User:  is Bot: Yes right\nBot:  Four User: x is right</s>"
+    assert trained(tok, "User:  ", "Bot:  ", text) == "FourUser:xisright|"
+
+
 def test_a_marker_that_would_become_the_start_of_the_other_keeps_its_space():
     tok = make_tokenizer("byte-level")
     ids = tok("### User: What now\n### Four</s>", add_special_tokens = False).input_ids

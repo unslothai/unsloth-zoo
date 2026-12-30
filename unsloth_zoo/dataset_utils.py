@@ -189,7 +189,11 @@ def _find_marker(marker, ids, spaces, tokenizer):
         end = i + len(core)
         if ids[i:end] != core: continue
         found.append(i)
-        if spaces and (end >= len(ids) or not _token_spaces(ids[end], tokenizer)[0]): unspaced.append(i)
+        width, blank = 0, True
+        while blank and width < spaces and end < len(ids):
+            count, blank = _token_spaces(ids[end], tokenizer)
+            width, end = width + count, end + 1
+        if width < spaces: unspaced.append(i)
     return found, unspaced
 pass
 
