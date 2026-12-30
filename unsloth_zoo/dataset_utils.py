@@ -152,7 +152,8 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         if not any(str(added.get(i, "")).strip() for i in original[new_start:new_end]):
             # Plain text sheds only whitespace edges (Llama-3 ".\n\n" hides "\n\n###"), never down to one token: "Q:" -> "Q" hits user text.
             if tokenizer.decode(original[where:new_start]).strip(): new_start = where
-            if tokenizer.decode(original[new_end:where + len(substring)]).strip(): new_end = where + len(substring)
+            # _free_final_spaces handles a final space.
+            if component.endswith(" ") or tokenizer.decode(original[new_end:where + len(substring)]).strip(): new_end = where + len(substring)
             if new_end - new_start < 2: new_start, new_end = where, where + len(substring)
         if (new_start, new_end) != (where, where + len(substring)):
             substring      = original[new_start:new_end]

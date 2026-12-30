@@ -46,11 +46,12 @@ def _tokenizer():
     return PreTrainedTokenizerFast(tokenizer_object = tok, eos_token = EOS, pad_token = EOS)
 
 
-def _trained(tok, turns):
+def _trained(tok, turns, instruction_part = INSTRUCTION_PART, response_part = RESPONSE_PART):
     masker = train_on_responses_only(
-        None, INSTRUCTION_PART, RESPONSE_PART, tokenizer = tok, return_function = True,
+        None, instruction_part, response_part, tokenizer = tok, return_function = True,
     )
-    ids = tok(_render(turns), add_special_tokens = False).input_ids
+    text = _render(turns).replace(INSTRUCTION_PART, instruction_part).replace(RESPONSE_PART, response_part)
+    ids = tok(text, add_special_tokens = False).input_ids
     labels = masker({"input_ids": [ids]})["labels"][0]
     return tok.decode([t for t, lab in zip(ids, labels) if lab != -100])
 
@@ -73,3 +74,9 @@ def test_every_turn_of_a_conversation_is_trained():
     turns = [("Explain gravity.", "Mass attracts mass."), ("Why is the sky blue?", "Light scatters."), ("Name a color", "Red.")]
     text = _trained(_tokenizer(), turns)
     assert text == "Mass attracts mass." + EOS + "Light scatters." + EOS + "Red." + EOS
+
+
+def test_a_marker_with_a_final_space_still_needs_that_space():
+    turns = [("Why is the sky ### Reply:blue?", "Light scatters."), ("Explain gravity.", "Mass attracts mass.")]
+    text = _trained(_tokenizer(), turns, "\n\n### Ask: ", "\n\n### Reply: ")
+    assert text.replace(" ", "") == f"Lightscatters.{EOS}Massattractsmass.{EOS}"
