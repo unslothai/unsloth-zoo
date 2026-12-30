@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""wav2vec2-style encoders zero the padded frames of their input in place; the gradient hook must allow that."""
-
 import copy
 
 import pytest
@@ -13,8 +11,7 @@ from unsloth_zoo.peft_utils import requires_grad_for_gradient_checkpointing
 transformers = pytest.importorskip("transformers")
 peft = pytest.importorskip("peft")
 
-# Families with the option do_stable_layer_norm.
-FAMILIES = {"Wav2Vec2": True, "Hubert": True, "WavLM": True, "Data2VecAudio": False, "UniSpeech": True}
+FAMILIES ={"Wav2Vec2": True, "Hubert": True, "WavLM": True, "Data2VecAudio": False, "UniSpeech": True}
 
 
 def _model(family, stable):
@@ -38,7 +35,7 @@ def _step(model):
     mask[1, 700:] = 0
     loss = model(input_values = audio * mask, attention_mask = mask, labels = torch.tensor([[3, 4], [5, 6]])).loss
     loss.backward()
-    # WavLM's attention reads the q_proj / v_proj weights itself, so its LoRA layers get no gradient, with PEFT alone too.
+    # WavLM's attention reads q_proj/v_proj weights directly, so those LoRA layers get no grad, even under plain PEFT.
     grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
     model.zero_grad()
     return loss.detach(), grads

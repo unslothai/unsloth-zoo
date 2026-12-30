@@ -827,7 +827,6 @@ def _flagged_copy_hook(module, args, kwargs):
     if torch.compiler.is_compiling() or not torch.is_grad_enabled(): return None
 
     def flagged(x):
-        # Under the hook that flags in place: the leaf stays behind, the module writes into the copy.
         x = x.clone()
         x._unsloth_flagged_input = True
         return x
