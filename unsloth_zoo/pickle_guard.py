@@ -24,7 +24,6 @@ class UnsafePickleError(ValueError):
 
 
 def require_safe_torch_load(path, instead, torch = None):
-    """Call before torch.load of a file we did not write; `instead` names the safetensors way out."""
     from packaging.version import Version
     try:
         if torch is None:

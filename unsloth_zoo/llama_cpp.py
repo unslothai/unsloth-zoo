@@ -214,7 +214,6 @@ except ImportError:
 try:
     from .pickle_guard import require_safe_torch_load
 except ImportError:
-    # Standalone file load with no package context.
     import importlib.util as _importlib_util
     _pickle_guard_spec = _importlib_util.spec_from_file_location(
         "_unsloth_zoo_pickle_guard",

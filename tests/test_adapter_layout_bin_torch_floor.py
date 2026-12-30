@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""The CPU loader reads a LoRA's layer names first; torch < 2.6 must refuse adapter_model.bin there."""
-
 import os
 
 import pytest
