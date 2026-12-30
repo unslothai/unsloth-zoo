@@ -516,8 +516,6 @@ def get_peft_regex(
             disabled_tags = []
             if not finetune_vision_layers:   disabled_tags += vision_tags
             if not finetune_language_layers: disabled_tags += language_tags
-            # Vision only: an audio encoder never runs on images, so LoRA there would not train.
-            # A speech model has no vision part: there the vision flag is just the default.
             skipped_audio = (
                 not finetune_language_layers and not finetune_audio_layers
                 and any("audio" in x for x in linear_modules)

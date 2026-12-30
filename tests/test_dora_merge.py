@@ -155,7 +155,6 @@ def test_dora_on_mxfp4_packed_moe_is_refused(monkeypatch, tmp_path):
 @pytest.mark.parametrize("use_dora", [False, True])
 @pytest.mark.parametrize("conv, kernel", [("Conv1d", 3), ("Conv2d", 1), ("Conv2d", 3), ("Conv3d", (2, 3, 3))])
 def test_a_convolution_merges_as_in_peft(conv, kernel, use_dora):
-    """Gemma 3n's vision attention is made of 1x1 convolutions, Qwen-VL's patch embedding is a Conv3d."""
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.saving_utils import LoraStats, _merge_lora
 
