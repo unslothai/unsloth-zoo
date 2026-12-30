@@ -7790,6 +7790,44 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
 
 
+def test_row_sampler_expands_tree_positions_in_one_kernel(monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    seed = 2 ** 64 - 1
+    sampler = S._RowSampler(SamplingParams(temperature = 0.7, seed = seed))
+    kernel = Mock(wraps = S._ranked_position_keys_kernel())
+    monkeypatch.setattr(S, "_ranked_position_keys_kernel", lambda: kernel)
+    positions = mx.array([4, 0, -1, 1, 4, 2, 2 ** 31 - 1], mx.int32)[::2]
+    expected = mx.stack([mx.random.key(S._position_seed(seed, p)) for p in positions.tolist()])
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+    for other in (positions[None], positions.astype(mx.int64), positions[:0]):
+        assert mx.array_equal(sampler._keys(other.size, other), S._position_keys(seed, other)).item()
+    with mx.stream(mx.cpu):
+        assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+
+
+def test_sampled_top_k_orders_ties_across_partial_simd_groups():
+    from unsloth_zoo.mlx.inference import _sampled_topk_kernels
+
+    x = mx.stack([mx.arange(127) % 32, mx.arange(127, 0, -1) % 41]).astype(mx.float32)
+    rows = x.tolist()
+    for k in (1, 2, 3, 4, 5, 33, 63):
+        values, ids, _ = _sampled_topk_kernels()[0](
+            inputs = [x, mx.zeros((2,))],
+            template = [("T", x.dtype), ("TOP_K", k), ("TILE_ELEMS", 128), ("HAS_NORM", False), ("NEED_MASS", False)],
+            grid = (32, 2, 1), threadgroup = (32, 1, 1),
+            output_shapes = [(2, 1, k)] * 2 + [(2, 1)], output_dtypes = [mx.float32, mx.uint32, mx.float32],
+        )
+        expected = [sorted(range(len(row)), key = row.__getitem__, reverse = True)[:k] for row in rows]
+        assert ids[:, 0].tolist() == expected
+        assert values[:, 0].tolist() == [[row[i] for i in order] for row, order in zip(rows, expected)]
+
+
 def test_sampled_top_k_logits_matches_stock_sampler():
     from mlx_lm import sample_utils
     from unsloth_zoo.mlx import inference, speculative as S
@@ -7811,6 +7849,9 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             SamplingParams(temperature = 1.0, top_p = 1.0, min_p = 0.2, top_k = 20, seed = 8),   # min_p cuts first
             SamplingParams(temperature = 0.6, top_p = 1.0, min_p = 0.5, top_k = 10, seed = 9),
             SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 1, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 2, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 3, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 4, seed = 6),
         ):
             keys = S._position_keys(params.seed, positions)
             ref_keys = mx.stack([mx.random.key(S._position_seed(params.seed, int(p))) for p in positions.tolist()])

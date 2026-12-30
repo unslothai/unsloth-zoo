@@ -3,6 +3,7 @@
 
 import pytest
 
+from mlx_simulation import mlx_is_simulated
 from unsloth_zoo.mlx.peft_interop import peft_spellings, rename_to_mlx_tree
 
 VLM = {
@@ -58,6 +59,8 @@ def _tiny(architecture):
         import mlx.core  # noqa: F401
     except ImportError as error:
         pytest.skip(reason=f"MLX does not run here: {error}")
+    if mlx_is_simulated():  # an earlier test in this process installed the torch stand-in
+        pytest.skip(reason="needs real MLX: the stand-in cannot load a model folder")
     if not hasattr(transformers, architecture):
         pytest.skip(reason=f"this transformers has no {architecture}")
     try:
