@@ -75,15 +75,95 @@ def test_a_final_space_needs_no_chat_template(chat_template):
     assert trained(tok, "### Q: ", "### A: ", text) == "Fourisright|Yes|"
 
 
+def masked(tok, ids, instruction_part, response_part, **options):
+    mask = dataset_utils.train_on_responses_only(
+        None, instruction_part = instruction_part, response_part = response_part, tokenizer = tok,
+        return_function = True, **options,
+    )
+    return list(mask({"input_ids": [ids]})["labels"][0])
+
+
 def test_a_final_space_that_stays_alone_is_not_trained():
     tok = make_tokenizer("byte-level")
-    space = tok(" ", add_special_tokens = False).input_ids
-    core, _, right = dataset_utils._find_common_token_ids("Assistant: ", tok, True)
-    assert core == tok("Assistant:", add_special_tokens = False).input_ids and right == space
+    ids = tok("### Q: a\n### A: ", add_special_tokens = False).input_ids
+    answer = tok("Yes</s>", add_special_tokens = False).input_ids
+    assert masked(tok, ids + answer, "### Q: ", "### A: ") == [-100] * len(ids) + answer
 
 
-def test_other_markers_keep_their_tokens():
+def test_more_spaces_than_the_marker_has_belong_to_the_answer():
     tok = make_tokenizer("byte-level")
-    for marker in (">>> Assistant:", "Assistant:\n", " Assistant:"):
-        assert dataset_utils._find_common_token_ids(marker, tok, True) == \
-            (tok(marker, add_special_tokens = False).input_ids, [], [])
+    ids = tok("User:   What now\nBot:   Yes</s>", add_special_tokens = False).input_ids
+    space = tok(" ", add_special_tokens = False).input_ids
+    answer = tok(" Yes</s>", add_special_tokens = False).input_ids
+    assert [t for t in masked(tok, ids, "User: ", "Bot: ") if t != -100] == space + answer
+    assert [t for t in masked(tok, ids, "User:  ", "Bot:  ") if t != -100] == answer
+
+
+def test_text_without_the_space_is_not_the_marker():
+    tok = make_tokenizer("byte-level")
+    text = "### Q: is ### A:x or ### A:\n right\n### A: Four ### Q:x is right</s>"
+    assert trained(tok, "### Q: ", "### A: ", text) == "Four###Q:xisright|"
+
+
+def test_a_marker_that_would_become_the_start_of_the_other_keeps_its_space():
+    tok = make_tokenizer("byte-level")
+    ids = tok("### User: What now\n### Four</s>", add_special_tokens = False).input_ids
+    assert set(masked(tok, ids, "### User: ", "### ")) == {-100}
+
+
+HEADER_TEMPLATE = (
+    "{% for m in messages %}{{ '<|open|>' + m['role'] + '\n' + m['content'] + eos_token + '\n' }}{% endfor %}"
+    "{% if add_generation_prompt %}{{ '<|open|>assistant\n' }}{% endif %}"
+)
+
+
+def header_chat():
+    tok = make_tokenizer("byte-level")
+    tok.add_special_tokens({"additional_special_tokens": ["<|open|>"]})
+    tok.chat_template = HEADER_TEMPLATE
+    return tok, tok(tok.apply_chat_template(CHAT, tokenize = False), add_special_tokens = False).input_ids
+
+
+def test_a_header_found_without_its_space_keeps_its_labels():
+    # The added token anchors the header, so its space was optional already.
+    tok, ids = header_chat()
+    labels = masked(tok, ids, "<|open|>user ", "<|open|>assistant ")
+    assert tok.decode([t for t in labels if t != -100]) == "\nFour is right</s>\nYes</s>"
+
+
+@pytest.mark.parametrize("space", ["  ", " \n"])
+def test_a_space_the_template_does_not_write_labels_like_auto_detection(space):
+    tok, ids = header_chat()
+    auto = masked(tok, ids, None, None)
+    assert tok.decode([t for t in auto if t != -100]).startswith("Four is right</s>")
+    assert masked(tok, ids, "<|open|>user" + space, "<|open|>assistant" + space) == auto
+
+
+def test_a_newline_before_the_markers_still_ends_the_answer_there():
+    # The first turn has no newline before it, which is no reason to replace the marker.
+    tok, ids = header_chat()
+    newline = tok("\n", add_special_tokens = False).input_ids[0]
+    labels = masked(tok, ids, "\n<|open|>user\n", "\n<|open|>assistant\n")
+    second = len(ids) - ids[::-1].index(tok.convert_tokens_to_ids("<|open|>"), len(ids) // 3) - 1
+    assert ids[second - 1] == newline and labels[second - 1] == -100 and labels[second - 2] == tok.eos_token_id
+
+
+@pytest.mark.parametrize("options", [{"force_match": False}, {"last_response_only": True}, {}])
+def test_markers_without_a_final_space_keep_their_labels(options):
+    tok = make_tokenizer("byte-level")
+    ids = tok(tok.apply_chat_template(CHAT, tokenize = False), add_special_tokens = False).input_ids
+    labels = masked(tok, ids, ">>> User:", ">>> Assistant:", **options)
+    expected = "Yes|" if "last_response_only" in options else "Fourisright|Yes|"
+    assert tok.decode([t for t in labels if t != -100]).replace("</s>", "|").replace(" ", "") == expected
+
+
+def test_the_masker_is_the_same_after_pickling():
+    import pickle
+
+    tok = make_tokenizer("sentencepiece")
+    ids = tok(tok.apply_chat_template(CHAT, tokenize = False), add_special_tokens = False).input_ids
+    mask = dataset_utils.train_on_responses_only(
+        None, instruction_part = ">>> User: ", response_part = ">>> Assistant: ", tokenizer = tok, return_function = True,
+    )
+    labels = mask({"input_ids": [ids]})["labels"]
+    assert pickle.loads(pickle.dumps(mask))({"input_ids": [ids]})["labels"] == labels and set(labels[0]) != {-100}
