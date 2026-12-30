@@ -306,10 +306,14 @@ def fix_pad_token(
         if not allow_add:
             # No model here to resize embeddings; let the model-aware call repair.
             return result
-        new_pad = _MANUAL_PAD_TOKEN
-        vocab = inner.get_vocab()
-        while new_pad in vocab:
-            new_pad = f"<｜{new_pad}｜>"
+        if reason == "out_of_range" and inner.pad_token_id < len(inner.get_vocab()):
+            # The tokenizer of a saved LoRA has the pad that training added: a second one would not fit its rows.
+            new_pad = _token_content(inner.pad_token)
+        else:
+            new_pad = _MANUAL_PAD_TOKEN
+            vocab = inner.get_vocab()
+            while new_pad in vocab:
+                new_pad = f"<｜{new_pad}｜>"
         added = True
 
     inner.add_special_tokens({"pad_token": new_pad})
@@ -346,7 +350,10 @@ def fix_pad_token(
             model.generation_config.update(pad_token_id=inner.pad_token_id)
 
     name = _display_name(model, model_config, inner)
-    verb = "has no pad_token" if reason == "missing" else f"had a bad pad_token ({result['old_pad']})"
+    if new_pad == result["old_pad"]:
+        verb = "has no row for its pad_token yet"
+    else:
+        verb = "has no pad_token" if reason == "missing" else f"had a bad pad_token ({result['old_pad']})"
     print(f"Unsloth: {name} {verb}. Using pad_token = {new_pad}.")
 
     if added and not fits:
