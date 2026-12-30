@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A folder whose tokenizer Transformers 5 saved as `TokenizersBackend` loads the same on both versions."""
-
 import copy
 import json
 import pickle
@@ -44,7 +42,6 @@ def folder(request, tmp_path):
 
 
 def _check(tokenizer):
-    # Llama's own class would pad left, Llama's and Qwen2's would grow the vocabulary by one.
     assert len(tokenizer) == len(WORDS)
     assert (tokenizer.padding_side, tokenizer.model_max_length) == ("right", 64)
     batch = tokenizer(["hello world", "world"], padding=True)
