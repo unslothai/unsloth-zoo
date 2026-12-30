@@ -7245,6 +7245,21 @@ def _mlx_lm_would_reject_prequant(method, quant_config):
     return method == "gptq" or (method == "awq" and _awq_group_size_is_full(quant_config))
 
 
+def _packed_experts_need_dense(local_path, config_data, method):
+    """mlx-lm stacks an expert list before it unpacks AWQ, and for some models (Qwen3 MoE) only the experts' `.weight`."""
+    from .hub_names import source_shapes
+
+    if not any(re.search(r"\.experts\.\d+\..*\.qweight$", name) for name in source_shapes(local_path)):
+        return False
+    if method == "awq":
+        return True
+    try:
+        from mlx_lm.utils import _get_classes
+        return "scales" not in inspect.getsource(_get_classes(config_data)[0].sanitize)
+    except Exception:
+        return True
+
+
 def _adapter_base_prefers_native_prequant(
     adapter_cfg,
     *,
@@ -7644,13 +7659,107 @@ def _one_weight_at_a_time_on_old_mps(device):
             os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = before
 
 
+_BNB_4BIT_PARTS = (".absmax", ".quant_map", ".nested_absmax", ".nested_quant_map", ".quant_state.bitsandbytes__nf4", ".quant_state.bitsandbytes__fp4")
+
+
+def _unpack_bnb_files(folder, device):
+    """The dense float16 copy of a bitsandbytes folder, tensor by tensor under the folder's own names. transformers 5 stacks
+    experts while it loads, which packed ones do not survive. None: the folder has a tensor this does not know."""
+    import torch
+    from bitsandbytes.functional import QuantState, dequantize_4bit
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    folder = Path(folder)
+    index = folder / "model.safetensors.index.json"
+    if index.is_file():
+        names = sorted(set(json.loads(index.read_text(encoding="utf-8"))["weight_map"].values()))
+    else:
+        names = ["model.safetensors"]
+    if not all((folder / name).is_file() for name in names):
+        return None
+    files = [safe_open(folder / name, framework="pt") for name in names]
+    where = {name: file for file in files for name in file.keys()}
+    packed, sidecars = {}, set()
+    for name in where:
+        parts = {part[1:]: name + part for part in _BNB_4BIT_PARTS if name + part in where}
+        if any(part.startswith("quant_state") for part in parts):
+            packed[name] = parts
+            sidecars.update(parts.values())
+        elif name.endswith(".SCB"):
+            packed[name.removesuffix("SCB") + "weight"] = name
+            sidecars.update({name, name.removesuffix("SCB") + "weight_format"})
+    plain = [name for name in where if name not in packed and name not in sidecars]
+    if not packed or not all(name in where for name in packed):
+        return None
+    if any(not where[name].get_slice(name).get_dtype().startswith(("F", "BF")) for name in plain):
+        return None
+
+    def dense(name):
+        value, parts = where[name].get_tensor(name).to(device), packed.get(name)
+        if isinstance(parts, dict):
+            state = QuantState.from_dict({key: where[part].get_tensor(part).to(device) for key, part in parts.items()}, device)
+            value = dequantize_4bit(value.contiguous().view(torch.uint8).reshape(-1, 1), state).reshape(state.shape)
+        elif parts:
+            value = value.float() * where[parts].get_tensor(parts).to(device).float().reshape(-1, 1) / 127
+        return value.to(torch.float16).contiguous().cpu()
+
+    tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
+    try:
+        shard, size, weight_map = {}, 0, {}
+
+        def flush():
+            nonlocal shard, size
+            if shard:
+                file = f"model-{len(set(weight_map.values())) + 1:05d}.safetensors"
+                save_file(shard, os.path.join(tmpdir, file), metadata={"format": "pt"})
+                weight_map.update(dict.fromkeys(shard, file))
+            shard, size = {}, 0
+
+        for name in where:
+            if name in sidecars:
+                continue
+            shard[name] = dense(name)
+            size += shard[name].nbytes
+            if size >= _DEQUANT_SHARD_BYTES:
+                flush()
+        flush()
+        if len(set(weight_map.values())) == 1:
+            os.rename(os.path.join(tmpdir, "model-00001.safetensors"), os.path.join(tmpdir, "model.safetensors"))
+        else:
+            with open(os.path.join(tmpdir, "model.safetensors.index.json"), "w") as f:
+                json.dump({"metadata": {}, "weight_map": weight_map}, f)
+        for file in folder.iterdir():
+            if file.is_dir():
+                if not file.name.startswith("."):
+                    os.symlink(os.path.realpath(file), os.path.join(tmpdir, file.name))
+            elif not _is_dropped_dequant_sidecar(file.name):
+                shutil.copy(file, os.path.join(tmpdir, file.name))
+
+        def without_quantization(config):
+            config = {key: value for key, value in config.items() if key not in ("quantization_config", "quantization")}
+            config.update((key, "float16") for key in ("dtype", "torch_dtype") if key in config)
+            return {key: without_quantization(value) if key.endswith("_config") and isinstance(value, dict) else value for key, value in config.items()}
+
+        config = without_quantization(json.loads((folder / "config.json").read_text(encoding="utf-8")))
+        with open(os.path.join(tmpdir, "config.json"), "w") as f:
+            json.dump(config, f, indent=2)
+    except BaseException:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        raise
+    return tmpdir
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
-        from transformers import AutoModelForCausalLM
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
+        unpacked = _unpack_bnb_files(source, device) if os.path.isdir(source) else None
+        if unpacked is not None:
+            return unpacked
+        from transformers import AutoModelForCausalLM
 
         # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
         with _one_weight_at_a_time_on_old_mps(device):
@@ -11013,7 +11122,8 @@ class FastMLXModel:
                 )
             # Dense / full-finetuning needs trainable fp16 weights, not mlx-lm's quantized base.
             _force_dense_dequant = not quantization_spec.enabled
-            if _force_dense_dequant or _mlx_lm_would_reject_prequant(
+            _experts_need_dense = _packed_experts_need_dense(local_path, config_data, hf_prequant_method)
+            if _force_dense_dequant or _experts_need_dense or _mlx_lm_would_reject_prequant(
                 hf_prequant_method, hf_prequant_config
             ):
                 if distributed_requested:
@@ -11028,6 +11138,7 @@ class FastMLXModel:
                 # A plain 4-bit request keeps GPTQ's own 4-bit codes (lossless MLX affine repack).
                 _gptq_affine = (
                     hf_prequant_method == "gptq"
+                    and not _experts_need_dense
                     and quantization_spec.source == "load_in_4bit"
                     and quantization_spec.mode == "affine"
                     and quantization_spec.quantize_modules is None
@@ -11053,8 +11164,8 @@ class FastMLXModel:
                     _reason = (
                         "a dense / 16-bit / full-finetuning load was requested"
                         if _force_dense_dequant
-                        else "mlx-lm cannot load it natively (act-order g_idx "
-                             "or full-group AWQ)"
+                        else "mlx-lm cannot load it natively (act-order g_idx, "
+                             "full-group AWQ or packed experts)"
                     )
                     warnings.warn(
                         f"Unsloth: '{model_name}' is a {hf_prequant_method.upper()} "
@@ -11987,6 +12098,9 @@ class FastMLXModel:
             _patch_mlx_saving(model, tokenizer)
 
             if dequant_temp_dir is not None:
+                # For merged saves, as for a bitsandbytes folder.
+                from .hub_names import source_shapes
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(dequant_temp_dir))
                 _eval_in_chunks(model.parameters())
                 shutil.rmtree(dequant_temp_dir, ignore_errors=True)
             return _finish_load(model, tokenizer)

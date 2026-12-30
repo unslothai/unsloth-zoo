@@ -37,6 +37,30 @@ def source_shapes(folder, *, vlm=False):
     return shapes
 
 
+def expert_list_shapes(parameters):
+    """The names of a source that is itself packed or in MLX's names: its stacked experts as the list they came from. {}: none."""
+    shapes = {}
+    for name, value in parameters.items():
+        path, stacked, rest = name.partition(".switch_mlp.")
+        if stacked:
+            shapes.update((f"{path}.experts.{expert}.{rest}", tuple(value.shape[1:])) for expert in range(value.shape[0]))
+        else:
+            shapes[name] = tuple(value.shape)
+    return shapes if len(shapes) > len(parameters) else {}
+
+
+def are_transformers_names(config, parameters):
+    """Whether the model class of transformers has just these tensors; nothing is allocated for it."""
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    config = {key: value for key, value in config.items() if key not in ("quantization", "quantization_config")}
+    with torch.device("meta"):
+        model = AutoModelForCausalLM.from_config(AutoConfig.for_model(**config))
+    own = {name: tuple(value.shape) for name, value in model.state_dict().items()}
+    return all(own.get(name) == tuple(value.shape) for name, value in parameters.items())
+
+
 def _lines(value):
     found, constants = [], set()
     for axis in range(max(value.ndim, 1)):

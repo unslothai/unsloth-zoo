@@ -19590,7 +19590,7 @@ def _copied_tensors(path, names):
 
 
 def _base_layout(model, blocks, trained):
-    from .hub_names import base_layout, source_shapes
+    from .hub_names import are_transformers_names, base_layout, expert_list_shapes, source_shapes
 
     parameters, shapes, layout, why = dict(mlx.utils.tree_flatten(model.parameters())), {}, None, ""
     try:
@@ -19605,7 +19605,13 @@ def _base_layout(model, blocks, trained):
             owners += [getattr(model, name, None) for name in towers]
         owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
         shapes = getattr(model, "_unsloth_base_shapes", None) or source_shapes(folder, vlm=vlm)
-        layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
+        sanitize = _MlxReplayedSanitizers(owners, list(model.modules())).sanitize
+        layout = base_layout(shapes, sanitize, parameters, trained)
+        if not layout and any(name.endswith((".scales", ".qweight")) for name in shapes):  # packed: its shapes say nothing
+            listed = expert_list_shapes(parameters)
+            layout, shapes = (base_layout(listed, sanitize, parameters, trained), listed) if listed else (None, shapes)
+            if not layout and not vlm and are_transformers_names(base, parameters):
+                return None
     except Exception as error:
         why = f" ({type(error).__name__}: {error})"
     moved = {piece[0] for pieces in (layout or {}).values() for piece in pieces if piece[1:4] != (None, None, None)}
