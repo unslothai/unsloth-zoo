@@ -1694,9 +1694,8 @@ def _give_back(block, stays = True):
     if stays and block.resident:
         with torch.no_grad(), _no_inference_mode():
             for k, t in lent.items():
-                if block.params[k].data.data_ptr() != t.data_ptr():
-                    t.copy_(block.host[k])
-                    block.params[k].data = t
+                t.copy_(block.host[k])
+                block.params[k].data = t
 
 
 def _wait_fence(block, buf, stream):
@@ -2976,6 +2975,8 @@ class BlockSwap:
                 torch.cuda.synchronize(dev)
             except Exception:
                 pass
+        for k in host:
+            _follower_leaves(self.blocks[k], stays = True)
         moved, nbytes = 0, 0
         for k in _promotion_order(host, len(self.blocks), self.depth):
             b = self.blocks[k]
@@ -4444,6 +4445,8 @@ class BlockSwap:
             return 0
         # No copy may still read a host region that is about to be rewritten.
         self._sync_copies()
+        for b in host:
+            _follower_leaves(b, stays = True)
         done = 0
         with torch.no_grad():
             for b in host:
