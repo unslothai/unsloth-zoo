@@ -3793,6 +3793,12 @@ def test_dpo_rows_carry_their_own_clips(video_prompt):
     processor._unsloth_model_type = "gemma4"
     both = tokenize_vision_preference_row(processor, dict(pairs[1], image=vision_row()["images"][0]), length_policy=policy())
     assert both.chosen_prompt_ids.count(60) == 1 and both.chosen_prompt_ids.count(62) == 3
+    from PIL import Image
+    for part, width in (({"type": "image"}, 4), ({"type": "image", "image": Image.new("RGB", (7, 4))}, 7)):
+        row = dict(pairs[1], prompt=video_prompt("2.mp4"), image=vision_row()["images"][0])
+        row["prompt"][0]["content"].insert(0, part)
+        encoded = tokenize_vision_preference_row(processor, row, length_policy=policy())
+        assert encoded.images.load()[0].width == width
 
 
 @pytest.mark.parametrize("task", ["dpo", "kto", "grpo"])

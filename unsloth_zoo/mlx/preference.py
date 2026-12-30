@@ -197,7 +197,11 @@ def _bind_prompt_media(row, messages, *kinds):
         aliases = _AUDIO_PART_TYPES if kind == "audio" else (kind,)
         inline = [next((part[k] for k in aliases if k in part), None) for part in parts]
         bare = [part for part, value in zip(parts, inline) if value is None]
+        if kind == "image" and not bare and row.get("images") is None:
+            continue
         if len(bare) in (0, len(parts)) and len(column) in (0, len(parts)):
+            if kind == "image" and bare and column:
+                row["images"] = column
             continue
         if len(column) == len(parts):
             bare = parts
@@ -959,7 +963,8 @@ def _vision_prompt_media(row, image_size, processor):
         _raw_row_has_audio(row)
         or (_prompt_has_part(row["prompt"], _VIDEO_PART_TYPES) and _supports_joint_media(processor))
     ):
-        row = _with_trl_image_parts(row)
+        # A singular image fills missing slots; promoting it to images overrides inline pixels.
+        row["prompt"] = _with_trl_image_parts(row)["prompt"]
     filled = lambda item, *keys: any(
         item.get(key) is not None and (not isinstance(item[key], list) or item[key])
         for key in keys
