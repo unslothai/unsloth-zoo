@@ -19904,7 +19904,7 @@ def _push_lora_adapters_to_hub(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
-    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags, adapter_format)
 
     # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
     weights, stale = "adapters.safetensors", "adapter_model.safetensors"
@@ -19969,7 +19969,7 @@ def _push_lora_adapters_to_hub(
 
 
 def _save_peft_adapter_into(model, save_directory):
-    """The PEFT writer needs a new folder; save_pretrained may be run again on the same one, and push_to_hub has made its own."""
+    """The PEFT writer needs a new folder; this one may exist, from an earlier save or push_to_hub's own."""
     from .loader import _mlx_save_lora_adapters
 
     folder = Path(save_directory)
@@ -19983,7 +19983,14 @@ def _save_peft_adapter_into(model, save_directory):
         _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
         folder.mkdir(parents=True, exist_ok=True)
         for file in staged.iterdir():
-            shutil.move(str(file), str(folder / file.name))
+            # A move from another disk is a copy: one that stops halfway must not cost the earlier adapter.
+            target, part = folder / file.name, folder / f"{file.name}.tmp"
+            try:
+                shutil.move(str(file), str(part))
+                _inherit_target_permissions(part, target)
+                os.replace(part, target)
+            finally:
+                part.unlink(missing_ok=True)
 
 
 def save_pretrained_merged(

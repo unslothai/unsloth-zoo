@@ -615,13 +615,18 @@ class _Tokenizer:
         (Path(folder) / "tokenizer.json").write_text("{}")
 
 
-def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monkeypatch, recwarn):
+@pytest.mark.parametrize("lora", [
+    {},
+    {"use_dora": True, "rank_pattern": {"layers.0.self_attn.q_proj": 2}, "alpha_pattern": {"v_proj": 3}},
+    {"modules_to_save": ["lm_head"]},
+], ids=["plain", "dora_ranks", "head"])
+def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monkeypatch, recwarn, lora):
     import huggingface_hub
     from unsloth_zoo.mlx import utils
     from unsloth_zoo.mlx.loader import FastMLXModel
 
     peft_dir = str(tmp_path / "peft")
-    _make_peft_adapter(base_dir, peft_dir)
+    _make_peft_adapter(base_dir, peft_dir, **lora)
     model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
 
     def in_peft(folder):
@@ -662,6 +667,39 @@ def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monk
         model.save_pretrained(str(mlx_format), _Tokenizer(), adapter_format="peft")
     with pytest.raises(ValueError, match="adapter_format"):
         model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="bogus")
+
+
+def test_what_peft_cannot_hold_is_neither_saved_nor_pushed(tmp_path, base_dir, monkeypatch):
+    import huggingface_hub
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    model, _ = FastMLXModel.from_pretrained(base_dir, load_in_4bit=False, max_seq_length=64)
+    model = FastMLXModel.get_peft_model(model, r=4, target_modules=["q_proj"], modules_to_save=["lm_head"])
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: pytest.fail("reached the Hub"))
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="peft")
+    assert not (tmp_path / "x").exists()
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+
+
+def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, monkeypatch):
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = tmp_path / "peft"
+    _make_peft_adapter(base_dir, str(peft_dir))
+    model, _ = FastMLXModel.from_pretrained(str(peft_dir), load_in_4bit=False, max_seq_length=64)
+    before = {file.name: file.read_bytes() for file in peft_dir.iterdir()}
+
+    def disk_full(source, target):
+        Path(target).write_bytes(b"half")
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(utils.shutil, "move", disk_full)
+    with pytest.raises(OSError, match="No space"):
+        model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert {file.name: file.read_bytes() for file in peft_dir.iterdir()} == before
 
 
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):
