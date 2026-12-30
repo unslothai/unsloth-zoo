@@ -167,7 +167,7 @@ def test_a_method_name_wins_over_a_folder_of_that_name_and_says_so(base, hub, tm
     _sent_4bit(hub, model)
     assert not list((tmp_path / "merged_4bit").iterdir())
     # A path is always a folder.
-    model.push_to_hub_merged("me/model", tokenizer, "./merged_4bit")
+    model.push_to_hub_merged("me/model", tokenizer, tmp_path / "merged_4bit")
     _sent_16bit(hub, model)
     assert (tmp_path / "merged_4bit" / "model.safetensors").is_file()
 

@@ -8671,7 +8671,7 @@ def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=No
     """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
     from .utils import mlx_save_method, push_to_hub_merged
     for value in args:
-        if save_method is None and mlx_save_method(value, is_name=True):
+        if save_method is None and isinstance(value, str) and mlx_save_method(value, is_name=True):
             save_method = value
             if os.path.isdir(str(value)):
                 print(f"Unsloth: {value!r} is taken as save_method. For the folder of that name, use save_directory = {value!r}.")
