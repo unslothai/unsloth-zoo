@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""NVIDIA vGPU guests refuse the driver calls behind expandable_segments (unslothai/unsloth issue 1446)."""
-
 import ctypes
 import json
 import os

@@ -529,7 +529,7 @@ if not _SKIP_GPU_INIT:
         delete_key("PYTORCH_HIP_ALLOC_CONF")
         delete_key("PYTORCH_ALLOC_CONF")
 
-    # torch has started the driver by now, so ask it (unslothai/unsloth issue 1446: NVIDIA vGPU).
+    # Must run after torch has started the driver (unslothai/unsloth issue 1446).
     _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
     _CUDA_VMM_REFUSED = False
     if (
@@ -542,7 +542,7 @@ if not _SKIP_GPU_INIT:
         if _CUDA_VMM_REFUSED:
             remove_expandable_segments(_alloc_key)
 
-    # Windows, WSL and vGPU lack expandable_segments; this limits fragmentation (unslothai/unsloth#7203).
+    # No expandable_segments on Windows, WSL or vGPU: roundup limits fragmentation (unslothai/unsloth#7203).
     if (
         (IS_WSL_OR_WINDOWS or _CUDA_VMM_REFUSED)
         and DEVICE_TYPE == "cuda" and not IS_HIP_RUNTIME

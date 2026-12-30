@@ -354,7 +354,7 @@ class _VMMAccess(ctypes.Structure):
 
 _CUDA_NOT_SUPPORTED = 801
 _VMM_SUPPORTED_ATTRIBUTE = 102
-_VMM_PAGE = 2 << 20 # the page torch maps for its small pool
+_VMM_PAGE = 2 << 20  # torch's small-pool page size
 
 
 def _vmm_refused_on(lib, index):
@@ -388,8 +388,7 @@ def _vmm_refused_on(lib, index):
 
 
 def cuda_vmm_refused():
-    """True when a GPU's driver refuses the calls behind expandable segments, as vGPU guests do
-    (unslothai/unsloth issue 1446). Any other failure is False. Makes no CUDA context and never runs cuInit."""
+    """True when the driver refuses the VMM calls behind expandable segments (vGPU, issue 1446). Never calls cuInit."""
     if _env_tristate(FORCE_ENV) is not None:
         return False
     try:
