@@ -39,7 +39,7 @@ def test_crops_follow_their_image_whatever_row_it_is_in(rows):
         proc = AutoProcessor.from_pretrained(TINY)
     except OSError as e:
         pytest.skip(f"{TINY} not downloadable: {e}")
-    # Only every second image is wide enough for crops, so counts put on another image or row show.
+    # Only odd-indexed pictures are wide enough for crops, so a misplaced count shows.
     pictures = [Image.new("RGB", (192, 64) if i % 2 else (64, 64)) for i in range(sum(rows))]
     images = [[pictures.pop(0) for _ in range(count)] for count in rows]
     text = ["Look: " + f"{proc.boi_token} and " * count + "what now?" for count in rows]
