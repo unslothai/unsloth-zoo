@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A notebook with an older PyArrow refuses Brotli Parquet; every other file reads as before."""
-
 import os
 import subprocess
 import sys
@@ -20,7 +18,6 @@ import datasets
 from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
 assert apply_cpu_security_patches() == apply_cpu_security_patches()
 """
-# MLX startup must not import PyArrow or datasets: the guard waits until datasets loads.
 MLX = f"""
 import importlib.util
 spec = importlib.util.spec_from_file_location("mlx_runtime_under_test", {str(ROOT / "unsloth_zoo" / "mlx" / "runtime.py")!r})

@@ -24,7 +24,6 @@ def is_mlx_available() -> bool:
 _FOLDER_BUILDER = "datasets.packaged_modules.folder_based_builder.folder_based_builder"
 
 
-# Both patch modules the folder builder has imported by then, so neither adds an import.
 _DATASET_GUARDS = {
     "datasets_folder_metadata": "patch_datasets_folder_metadata_file_name",
     "datasets_brotli_parquet": "patch_datasets_brotli_parquet",

@@ -24,7 +24,6 @@ from .common import TEMPORARY_PATCHES
 __all__ = ["patch_datasets_brotli_parquet"]
 
 _FIXED = (26, 0, 1)
-# Unsloth Studio's own guard sets the same mark, so a file is checked once.
 _GUARD_FLAG = "_unsloth_brotli_guard"
 
 
@@ -33,7 +32,7 @@ def _has_old_decoder(version):
 
 
 def _check_metadata(metadata):
-    # Any column of any row group may name its own codec. Reads the footer only, no page.
+    # Any column of any row group may name its own codec.
     columns = range(metadata.num_columns)
     for index in range(metadata.num_row_groups):
         column = metadata.row_group(index).column
@@ -76,7 +75,6 @@ def patch_datasets_brotli_parquet():
         class ParquetFileFormat(original_format):
             def make_fragment(self, *args, **kwargs):
                 fragment = super().make_fragment(*args, **kwargs)
-                # The fragment keeps this footer for its own read.
                 _check_metadata(fragment.metadata)
                 return fragment
 
