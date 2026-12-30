@@ -1154,6 +1154,8 @@ def _patch_cpu_num_items(trainer_cls):
         return True
 
     def predicted(batch):
+        if not hasattr(batch, "get"):  # GRPO batches are lists of rows
+            return batch
         labels = batch.get("shift_labels")
         if labels is None and getattr(batch.get("labels"), "ndim", 0) == 2:
             # The first column is no target, but a batch without any other keeps it: 0 / 0 is nan.

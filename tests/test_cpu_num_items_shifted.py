@@ -80,6 +80,7 @@ print("RESULT " + json.dumps({
     },
     "eval_patched": hasattr(Trainer._get_num_items_in_batch, "__wrapped__"),
     "nothing": float(trainer.prediction_step(model, nothing, prediction_loss_only = True)[0]),
+    "rows": trainer._get_num_items_in_batch([[{"prompt": "a"}]], torch.device("cpu")),  # GRPO batches are lists
     "mlm_count": None if mlm_count is None else int(mlm_count),
     "cls_count": None if cls_count is None else int(cls_count),
     "count": None if count is None else int(count),
@@ -112,6 +113,7 @@ def test_cpu_route_counts_shifted_causal_targets():
     assert res["count"] == res["shifted"], res
     assert res["cls_count"] == 4, res
     assert res["mlm_count"] == 20, res
+    assert res["rows"] is None, res
     for name, (losses, by_hand) in res["evals"].items():
         assert losses == pytest.approx(by_hand, rel = 1e-5), name
     if res["eval_patched"]:  # newer transformers count right themselves, and log nan here
