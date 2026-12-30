@@ -98,7 +98,6 @@ def test_failed_resize_still_raises(tmp_path, monkeypatch):
     assert model.get_input_embeddings().weight.shape[0] == ROWS
 
 
-
 @pytest.mark.parametrize("pad_aliases_eos", [False, True])
 def test_loading_a_saved_lora_does_not_add_a_second_pad(tmp_path, monkeypatch, pad_aliases_eos):
     """The base model has no row for the pad that training added, and the LoRA was saved with exactly one more."""
@@ -111,3 +110,15 @@ def test_loading_a_saved_lora_does_not_add_a_second_pad(tmp_path, monkeypatch, p
     assert again.pad_token == tok.pad_token and len(again) == len(tok)
     _assert_agree(model, again, tok.pad_token)
     assert model.get_input_embeddings().weight.shape == trained.get_input_embeddings().weight.shape
+
+
+def test_wrong_tokenizer_is_not_taken_for_a_saved_lora(tmp_path, monkeypatch, capsys):
+    monkeypatch.delenv("UNSLOTH_VOCAB_PAD_MULTIPLE", raising = False)
+    tok = _tokenizer(tmp_path)
+    cfg = _model().config
+    cfg.update({"vocab_size": 64, "bos_token_id": 1, "eos_token_id": 1})
+    model = LlamaForCausalLM(cfg)
+    res = fix_pad_token(tok, model = model)
+    assert res["old_pad"] == "<pad>" and res["new_pad"] == "<｜PAD▁TOKEN｜>"
+    printed = capsys.readouterr().out
+    assert "had a bad pad_token" in printed and f"grew from 64 to {len(tok)} rows" in printed
