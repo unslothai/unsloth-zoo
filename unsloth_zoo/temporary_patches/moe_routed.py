@@ -87,6 +87,8 @@ NF4_SLOTS_PER_EXPERT = 1.0
 BF16_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", 32)
 # Slot cap for CUDA-graph steps below sm80 (no torch._grouped_mm) unless UNSLOTH_MOE_ROUTED_MAX_SLOTS is set.
 GRAPH_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_GRAPH_MAX_SLOTS", 128)
+# The 16-bit kernel changes its tiles above 16 slots: on a T4 24 take twice as long as eager experts, 48 take 40 times.
+BF16_GRAPH_MAX_SLOTS = min(GRAPH_MAX_SLOTS, 16)
 _SLOTS_PINNED = "UNSLOTH_MOE_ROUTED_MAX_SLOTS" in os.environ
 
 
@@ -1685,7 +1687,7 @@ def _graph_decode_step():
 def bf16_routes(one_token_only, rows, slots, graph_step = False):
     """Whether the 16-bit routed kernels take a call. one_token_only: below sm80, eager wins from 2 rows up."""
     if graph_step and one_token_only and not _SLOTS_PINNED:
-        return slots <= max(BF16_MAX_SLOTS, GRAPH_MAX_SLOTS)
+        return slots <= BF16_GRAPH_MAX_SLOTS
     return slots <= BF16_MAX_SLOTS and not (one_token_only and rows > 1)
 
 
