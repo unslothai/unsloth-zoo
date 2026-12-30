@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """CPU only: a toy packed stack and a device seam of CPU copies."""
 
+import collections
 import os
 import subprocess
 import sys
@@ -291,6 +292,30 @@ def test_lengths_one_side_never_ran_decide_nothing():
     after = [(_seconds(n) / 2, n, n * n) for n in (2000, 2001, 2002, 2003)]
     gain, chance = KO._gain(before, after)
     assert gain <= chance
+
+
+def test_the_curve_of_the_length_is_not_mistaken_for_a_gain():
+    lengths = [round(4000 * 1.045 ** i) for i in range(16)]   # each within 5% of the next
+    timed = [(_seconds(n), n, n * n) for n in lengths]
+    gain, chance = KO._gain(timed[:4] + timed[-4:], timed[4:12])
+    assert abs(gain) < 1e-6 and chance < 1e-6
+
+
+@pytest.mark.parametrize("gain", [-0.05, 0.05])
+def test_after_a_trial_with_close_lengths_every_layer_takes_its_outputs_or_none_does(host, monkeypatch, gain):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [1])
+    layers, x = _model(6)
+    draw, now = random.Random(3), [0.0]
+    for step in range(40):
+        tokens = 2048 if step == 0 else draw.randint(1500, 2048)
+        KO.step_begin(tokens, clock = lambda: now[0])
+        before = collections.Counter(KO.KEPT_OUTPUT_STATS)
+        _run(layers, x)
+        taken = [KO.KEPT_OUTPUT_STATS[k] - before[k] for k in ("taken_experts", "taken_expert_gate_up")]
+        now[0] += _seconds(tokens) * (1 - gain * (taken[0] > 0)) * (1 + 0.004 * draw.random())
+    assert KO._STATE.phase == ("on" if gain > 0 else "off")
+    assert taken == ([6, 6] if gain > 0 else [0, 0])
 
 
 def test_a_long_step_after_a_short_one_keeps_all_its_outputs(host):

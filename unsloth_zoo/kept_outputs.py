@@ -66,9 +66,10 @@ def _fitted_gain(before, after):
     The chance is infinite where their lengths cannot be compared."""
     both = before + after
     longest = max(s[1] for s in both)
-    lengths, distinct = sorted(s[1] for s in both), 1
-    for a, b in zip(lengths, lengths[1:]):
-        distinct += b > (1 + _QUIET) * a
+    distinct = shortest = 0   # groups of about one length, each counted from its shortest
+    for n in sorted(s[1] for s in both):
+        if n > (1 + _QUIET) * shortest:
+            distinct, shortest = distinct + 1, n
     rows = []
     for i, (_, tokens, squares) in enumerate(both):
         n = tokens / longest
