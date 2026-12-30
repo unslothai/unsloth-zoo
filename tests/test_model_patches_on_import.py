@@ -20,7 +20,9 @@ import builtins, importlib, inspect, json, os, sys, types
 import torch
 import unsloth_zoo
 from unsloth_zoo import model_patches_on_import as on_import
+from unsloth_zoo.fused_losses.forward_install import install_modeling_import_hook
 from unsloth_zoo.temporary_patches import TEMPORARY_PATCHES
+install_modeling_import_hook()  # unsloth_zoo itself does so only with a GPU build of torch
 MODELS = "transformers.models."
 """
 
@@ -68,9 +70,10 @@ def state_of(names):
     return state
 
 names = sorted(on_import.WATCHED, reverse = how == "reversed")
-import peft
+try: import peft
+except ImportError: peft = None
 # TRL's trainers capture it when they are imported, before any model is.
-state = {} if how == "alone" else {"peft:get_peft_model": where(peft.get_peft_model)}
+state = {} if how == "alone" or peft is None else {"peft:get_peft_model": where(peft.get_peft_model)}
 if how in ("alone", "start") and hasattr(os, "fork"):
     # One model per process: nothing else has to be imported for its patches to be complete.
     for name in names:

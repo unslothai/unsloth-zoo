@@ -110,7 +110,7 @@ _patched_at_import = set()
 
 def run_with(run):
     global _run
-    from .fused_losses.forward_install import _ModelingFinder
+    from unsloth_zoo.fused_losses.forward_install import _ModelingFinder
 
     if os.environ.get("UNSLOTH_LAZY_MODEL_PATCHES", "1") != "0" and any(
         isinstance(finder, _ModelingFinder) for finder in sys.meta_path
@@ -147,7 +147,7 @@ def patch_before_compile(name):
 
 def _run_patches(name, importing):
     import torch
-    from .temporary_patches.common import TEMPORARY_PATCHES
+    from unsloth_zoo.temporary_patches.common import TEMPORARY_PATCHES
 
     active = _running.__dict__.setdefault("patches", set())
     before, _running.importing = is_patching(), importing
