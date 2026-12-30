@@ -12329,7 +12329,8 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         with _preserved_preprocessing_rng():
             if index in self._pictures:
                 with _vlm_kept_pictures(self._pictures[index]):
-                    return self._build_items(index, [self._rows[slot] for slot in slots])
+                    return self._build_items(
+                        index, [_restore_vlm_row_image_handles(self._rows[slot]) for slot in slots])
             self._read(slots)
             return self._first_build(index, slots)
 
@@ -12352,15 +12353,17 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         mx.eval(arrays)
         size = sum(array.nbytes for array in arrays)
         found = {source: kept for source, kept in pictures.items() if kept is not None}
-        originals, held = set(), {id(kept[1]): kept[1] for kept in found.values()}
+        originals, held = set(), {id(kept[1]): kept[1].width * kept[1].height * 4 for kept in found.values()}
 
         def shrink(value):
-            if not isinstance(value, Image.Image):
-                return value
-            if id(value) in found:
+            # A path stays: it is small, and an equal text in the row can be the same object.
+            if id(value) in found and not (isinstance(value, (str, os.PathLike)) and not str(value).startswith("data:")):
                 originals.add(id(value))
                 return found[id(value)][1]
-            held[id(value)] = value
+            if isinstance(value, Image.Image):
+                held[id(value)] = value.width * value.height * 4
+            else:
+                held[id(value)] = len(value) if isinstance(value, (bytes, str)) else getattr(value, "nbytes", 0)
             return value
 
         items = [_map_vlm_row(item, shrink) for item in items]
@@ -12369,7 +12372,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
             or not found
             or batch.get("pixel_values_videos") is not None
             or _vlm_batch_carries_audio(batch)
-            or 2 * sum(picture.width * picture.height * 4 for picture in held.values()) > size
+            or 2 * sum(held.values()) > size
         ):
             self._kept[index] = batch
             self._room -= size
@@ -12379,7 +12382,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
             self._pictures[index] = {
                 id(kept[1]) if source in originals else source: kept for source, kept in found.items()}
         for slot, item in zip(slots, items):
-            self._rows[slot] = item
+            self._rows[slot] = _release_vlm_row_image_handles(item)
         return batch
 
     def materialize_all(self):

@@ -7,6 +7,7 @@ import functools
 import inspect
 import json
 import os
+import time
 import types
 
 import numpy as np
@@ -3361,7 +3362,7 @@ def _eval_rows(kind, tmp_path):
             return picture.convert("P")
         data = io.BytesIO()
         picture.save(data, "PNG")
-        if kind == "bytes":
+        if kind.startswith("bytes"):
             return {"bytes": data.getvalue(), "path": None}
         if kind == "data uri":
             return "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
@@ -3383,7 +3384,7 @@ def _eval_rows(kind, tmp_path):
             pictures = pictures * 2
             parts.insert(0, {"type": "image"})
         pictures = [given(picture, f"{number}-{i}") for i, picture in enumerate(pictures)]
-        if kind == "pil" and number % 2:
+        if kind == "bytes in a column" or kind == "pil" and number % 2:
             row["images"] = pictures
         else:
             for part, picture in zip(parts, pictures):
@@ -3400,7 +3401,8 @@ def _batch_values(batches):
 
 
 @pytest.mark.parametrize("masked", [False, True])
-@pytest.mark.parametrize("kind", ["pil", "transparent", "palette", "open file", "path", "bytes", "data uri",
+@pytest.mark.parametrize("kind", ["pil", "transparent", "palette", "open file", "path", "bytes",
+                                  "bytes in a column", "data uri",
                                   "text only", "prompt and completion"])
 def test_vlm_evaluation_batches_equal_the_prepared_list_on_every_visit(monkeypatch, tmp_path, kind, masked):
     _skip_if_mlx_core_was_replaced()
@@ -3638,3 +3640,66 @@ def test_vlm_evaluation_keeps_the_original_of_a_picture_used_in_two_sizes(monkey
         first = utils_mod._resize_vlm_images([Image.new("RGB", (64, 32))], 16)[0]
     assert sizes == [(64, 32), (16, 8)] and first.size == (16, 8)
     assert not pictures
+
+
+def test_vlm_evaluation_holds_neither_open_files_nor_the_compressed_pictures(monkeypatch, tmp_path):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    import io
+    from PIL import Image
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    _count_this_file_as_library_code(monkeypatch)
+    monkeypatch.setattr(utils_mod, "_vlm_eval_room", lambda: 0)
+    Image.new("RGB", (8, 8)).save(tmp_path / "mask.png")
+    row = _picture_rows(1)[0]
+    data = io.BytesIO()
+    row["images"][0].save(data, "PNG")
+
+    class Rows:
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            return {**row, "images": [{"bytes": data.getvalue(), "path": None}], "mask": Image.open(tmp_path / "mask.png")}
+
+    def batches(create):
+        return create(Rows(), _tiny_qwen_processor(), {"image_token_id": _QWEN_IDS["<|image_pad|>"]}, 1, 128, image_size=100)
+
+    wanted = _batch_values(batches(utils_mod.create_vlm_batches))
+    plan = batches(utils_mod.create_vlm_eval_batches)
+    assert _batch_values(plan) == wanted == _batch_values(plan)
+    assert isinstance(plan._rows[0]["images"][0], Image.Image)
+    assert isinstance(plan._rows[0]["mask"], utils_mod._LazyVLMImage)
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, RuntimeError])
+def test_vlm_batch_thread_ends_when_the_step_is_interrupted(error):
+    import threading
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    started, finished = threading.Event(), []
+
+    class Plan:
+        _mru = _ahead = None
+
+        def _is_library_code(self):
+            return True
+
+        def batch_index_for_visit(self, visit):
+            return visit
+
+        def _collate(self, index, on_thread):
+            started.set()
+            time.sleep(0.05)
+            finished.append(index)
+            raise error("in the thread")
+
+    ahead = utils_mod.VLMBatchAhead(Plan())
+    ahead.slow = ahead.SLOW_BATCHES
+    with pytest.raises(error, match="in the step"):
+        with ahead.during_step(4):
+            assert started.wait(10)
+            raise error("in the step")
+    assert finished == [4] and ahead.ready is None and not ahead.usable
+    assert not any(thread.name == "unsloth-mlx-vision-batch" for thread in threading.enumerate())
