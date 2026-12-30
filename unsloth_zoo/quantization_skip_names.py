@@ -53,6 +53,8 @@ def patch_should_convert_module(bnb_integration = None):
     inner = getattr(original, "_original_should_convert_module", original)
     if getattr(inner, "__name__", "") == "_unsloth_should_convert_module":
         return
+    # Not __module__, which functools.wraps copies onto a wrapper.
+    transformers_own = getattr(original, "__globals__", None) is vars(quantizers_utils)
 
     def _unsloth_should_convert_module(full_name, patterns = None):
         if patterns is None or _TRANSFORMERS_MATCHING.get():
@@ -65,8 +67,8 @@ def patch_should_convert_module(bnb_integration = None):
         )
         if should_not_convert:
             return False
-        # transformers' own rule skips nothing more than the one above and would fill re's cache again.
-        if len(patterns) > 200 and original.__module__ == quantizers_utils.__name__:
+        # transformers' own rule skips nothing more and would fill re's cache again, but may refuse inline flags.
+        if transformers_own and len(patterns) > 200 and not any(key.startswith("(?") for key in patterns):
             return True
         # original may be unsloth's wrapper, whose name aliases have to survive.
         return original(full_name, patterns)
