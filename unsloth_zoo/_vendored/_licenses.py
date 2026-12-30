@@ -16,10 +16,7 @@
 
 """Embedded copies of the vendored third-party license and provenance text.
 
-The plain ``LICENSE``, ``NOTICE`` and ``MANIFEST`` files next to the vendored code
-are the canonical copies and ship in the wheel and the sdist. This module keeps
-the same text importable, also where only ``.py`` files are copied. A test
-asserts these strings stay identical to the files so the two cannot drift.
+Keeps the text importable where only ``.py`` files are copied; a test checks it against the files.
 """
 
 # fla-core 0.5.1 upstream license, verbatim from unsloth_zoo/_vendored/fla/LICENSE.

@@ -76,7 +76,6 @@ def test_wheel_and_sdist_carry_the_license_files(tmp_path):
     if int(setuptools.__version__.split(".")[0]) < 77:
         pytest.skip("license-files needs setuptools 77; wheel-smoke.yml checks it with the pinned one")
     pytest.importorskip("wheel")
-    # A copy, so that no build folder stays here and git cannot add files to the sdist.
     source, out = tmp_path / "source", tmp_path / "out"
     source.mkdir()
     out.mkdir()
