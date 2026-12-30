@@ -8,6 +8,8 @@ import itertools
 import math
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import Lock
 from typing import NamedTuple
 
@@ -20,6 +22,38 @@ _NATIVE_SDPA = mx.fast.scaled_dot_product_attention
 _FUSED_NATIVE_SDPA = None
 _GUARDED_SDPA = None
 _FUSED_GUARDED_SDPA = None
+
+
+_TREE_PIPELINES = set()
+_TREE_WARMUP = ContextVar("tree_warmup", default = None)
+_TREE_WARMUP_LOCK = Lock()
+
+
+def _tree_pipeline_ready(probe, key, signature):
+    if (probe, signature) in _TREE_PIPELINES:
+        return True
+    if (pending := _TREE_WARMUP.get()) is not None:
+        pending.setdefault((probe, key), set()).add(signature)
+    return False
+
+
+@contextmanager
+def warm_tree_attention():
+    pending = {}
+    token = _TREE_WARMUP.set(pending)
+    try:
+        yield
+    finally:
+        _TREE_WARMUP.reset(token)
+    with _TREE_WARMUP_LOCK:
+        for (probe, key), requests in pending.items():
+            signatures = tuple(sorted(s for s in requests if (probe, s) not in _TREE_PIPELINES))
+            if signatures and nax.kernel_probe_passed(key, __name__, probe.__name__, lambda: True, args = (signatures,)):
+                try:
+                    probe(signatures, compare = False)
+                except (RuntimeError, ValueError):
+                    continue
+                _TREE_PIPELINES.update((probe, s) for s in signatures)
 
 
 def _register_sdpa_guard(guard, stock):
@@ -3451,7 +3485,11 @@ static void _unsloth_sv_steel_run(
   constexpr int BV = BD;
 
   const int H = q_shape[1];
+#if TREE_ROWS
+  constexpr int qL = TREE_ROWS;
+#else
   const int qL = q_shape[2];
+#endif
   const int kL = k_shape[2];
   const int gqa = H / k_shape[1];
   const int NK = (kL + BK - 1) / BK;
@@ -3525,12 +3563,18 @@ static void _unsloth_sv_steel_run(
   const int row = tq + tm + sm;
   const int r = row % qL;
   const int q_pos = qL_off + r;
-  const bool row_valid = row < n_rows;
+  const bool row_valid = TREE_ROWS || row < n_rows;
   const device T* q_src = q + batch * q_strides[0] +
       (kv_head * gqa + row / qL) * q_strides[1] +
       r * q_strides[2] + (d_half * BDh + sn) * q_strides[3];
   STEEL_PRAGMA_UNROLL
   for (short dd = 0; dd < TDh; dd++) {
+#if TREE_ROWS
+    auto qp = q_src + dd * kFragSize * q_strides[3];
+    using Frag = typename MMAFrag_in_t::frag_type;
+    Qtiles[dd].frag_at(0, 0) = q_strides[3] == 1
+        ? Frag(*(const device packed_vec<T, 2>*)qp) : Frag(qp[0], qp[q_strides[3]]);
+#else
     if (row_valid) {
       MMAFrag_in_t::load(
           Qtiles[dd].frag_at(0, 0),
@@ -3540,6 +3584,7 @@ static void _unsloth_sv_steel_run(
     } else {
       Qtiles[dd].frag_at(0, 0) = typename MMAFrag_in_t::frag_type(0);
     }
+#endif
   }
 
   constexpr auto neg_inf = Limits<AccumType>::finite_min;
@@ -3564,6 +3609,17 @@ static void _unsloth_sv_steel_run(
       }
     }
 
+#if TREE_ROWS
+    bool2 visible[TK];
+    const device bool* mask_row = tree_mask + (int64_t(batch) * qL + r) * kL;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < TK; ++j) {
+      const int column = kb * BK + sn + j * kFragSize;
+      visible[j] = column + 1 < kL
+          ? bool2(*(const device packed_uchar2*)(mask_row + column))
+          : bool2(column < kL && mask_row[column], false);
+    }
+#endif
     Stile.clear();
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3598,6 +3654,12 @@ static void _unsloth_sv_steel_run(
       Stile.elems()[ii] *= scale;
     }
 
+#if TREE_ROWS
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < TK; ++j) {
+      Stile.frag_at(0, j) = select(float2(neg_inf), Stile.frag_at(0, j), visible[j]);
+    }
+#else
     using stile_t = decltype(Stile);
     if (!ALIGNED_K && kb == NK_aligned) {
       STEEL_PRAGMA_UNROLL
@@ -3640,6 +3702,7 @@ static void _unsloth_sv_steel_run(
       }
     }
 
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (UNIT_KV) {
       if (loads) {
@@ -3666,7 +3729,7 @@ static void _unsloth_sv_steel_run(
     AccumType sum_score_tmp = 0;
     Stile.template row_reduce<SumOp>(&sum_score_tmp);
     sum_score = sum_score * factor + sum_score_tmp;
-    Otile.template row_bin_op<MulOp>(&factor);
+    if (!TREE_ROWS || kb != kb_start) Otile.template row_bin_op<MulOp>(&factor);
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     STEEL_PRAGMA_UNROLL
@@ -3707,10 +3770,14 @@ static void _unsloth_sv_steel_run(
   device float* O = partials + (idx * blocks + split) * BD + d_half * BVh + sn;
   STEEL_PRAGMA_UNROLL
   for (short id = 0; id < TVh; id++) {
+#if TREE_ROWS
+    *(device packed_float2*)(O + id * kFragSize) = packed_float2(Otile.frag_at(0, id));
+#else
     STEEL_PRAGMA_UNROLL
     for (short jj = 0; jj < 2; jj++) {
       O[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
     }
+#endif
   }
 }
 
@@ -3959,7 +4026,7 @@ SPLIT_VERIFY_PROBE_KEY = "split_verify_steel:" + hashlib.sha256(
 
 
 @functools.cache
-def _split_verify_kernels(masked = False):
+def _split_verify_kernels(masked = False, tree_rows = 0):
     from .nax import _mlx_kernel_header
 
     if not mx.metal.is_available():
@@ -3971,10 +4038,10 @@ def _split_verify_kernels(masked = False):
     source = source.replace("@MASK_INPUT@", ", tree_mask" if masked else "")
     return (
         mx.fast.metal_kernel(
-            name = "unsloth_split_verify_attention_steel",
+            name = "unsloth_split_verify_attention_steel" + (f"_tree{tree_rows}" if tree_rows else ""),
             input_names = ["q", "k", "v", "scale_in", "split_blocks", "win_size"] + (["tree_mask"] if masked else []),
             output_names = ["partials", "sums", "maxs"],
-            header = header + _SPLIT_VERIFY_STEEL_HELPER, source = source,
+            header = header + f"\n#define TREE_ROWS {tree_rows}\n" + _SPLIT_VERIFY_STEEL_HELPER, source = source,
             ensure_row_contiguous = False,
         ),
         mx.fast.metal_kernel(
@@ -4120,13 +4187,17 @@ def split_verify_attention_supported(queries, keys, values, *, window_size = -1,
             and split_verify_attention_available())
 
 
+def _split_verify_row_groups(rows):
+    return 4 if rows > 16 else (2 if rows > 8 else 1)
+
+
 def _split_verify_tiles(q_shape, k_shape, window_size):
     B, H, qL, D = q_shape
     HKV, kL = k_shape[1:3]
     min_k = max(0, kL - qL - window_size + 1) if window_size > 0 else 0
     n_rows = H // HKV * qL
     bk = 16 if D == 256 else 32
-    wm = 4 if n_rows > 16 else (2 if n_rows > 8 else 1)
+    wm = _split_verify_row_groups(n_rows)
     bq = wm * 8
     row_blocks = (n_rows + bq - 1) // bq
     key_tiles = (kL - min_k + bk - 1) // bk
@@ -4175,14 +4246,47 @@ def split_tree_attention(queries, keys, values, scale, mask):
     """`split_verify_attention` under each request's boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
     if _split_tree_nax_serves(queries.dtype, keys.shape[3], queries.shape[2], keys.shape[2]):
         return _split_tree_nax(queries, keys, values, scale, mask)
-    return split_verify_attention(queries, keys, values, scale, mask = mask)
+    rows = _split_tree_steel_rows(queries, keys, mask) if queries.dtype == keys.dtype == values.dtype else 0
+    return split_verify_attention(queries, keys, values, scale, mask = mask, tree_rows = rows) if rows else (
+        split_verify_attention(queries, keys, values, scale, mask = mask))
 
 
-def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None):
+def probe_split_tree_steel(signatures, *, compare = True):
+    for dtype, rows, dim, wm in signatures:
+        dtype = getattr(mx, dtype)
+        heads = math.lcm(wm * 8, rows) // rows
+        bk = 16 if dim == 256 else 32
+        q = mx.ones((1, heads, rows, dim), dtype)
+        for length in (2 * bk, 2 * bk + 1):
+            k = mx.ones((1, 1, length, dim), dtype)
+            v = mx.broadcast_to(mx.arange(length).astype(dtype)[None, None, :, None], k.shape)
+            mask = mx.arange(length)[None] <= length - rows + mx.arange(rows)[:, None]
+            out = split_verify_attention(q, k, v, dim ** -0.5, mask = mask, tree_rows = rows)
+            mx.eval(out)
+            if compare:
+                base = split_verify_attention(q, k, v, dim ** -0.5, mask = mask)
+                assert mx.array_equal(out.view(mx.uint16), base.view(mx.uint16)).item()
+
+
+def _split_tree_steel_rows(queries, keys, mask):
+    batch, heads, rows, dim = queries.shape
+    mask_shape = (rows, keys.shape[2])
+    if (mask is None or mask.dtype != mx.bool_ or mask.size < 8 or nax.nax_available()
+            or (mask.shape != (batch, *mask_shape) and (batch != 1 or mask.shape != mask_shape))):
+        return 0
+    grouped_rows = heads // keys.shape[1] * rows
+    wm = _split_verify_row_groups(grouped_rows)
+    if grouped_rows % (8 * wm):
+        return 0
+    signature = (str(queries.dtype).rsplit(".", 1)[-1], rows, dim, wm)
+    return rows if _tree_pipeline_ready(probe_split_tree_steel, SPLIT_VERIFY_PROBE_KEY, signature) else 0
+
+
+def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None, tree_rows = 0):
     """Fused split-K multi-row causal or causal-sliding-window attention."""
     if mask is not None:
         window_size = -1
-    first = _split_verify_kernels(mask is not None)[0]
+    first = _split_verify_kernels(mask is not None, tree_rows)[0]
     B, H, qL, D = queries.shape
     HKV = keys.shape[1]
     min_k, bk, wm, row_blocks, split_blocks, blocks = _split_verify_tiles(queries.shape, keys.shape, window_size)

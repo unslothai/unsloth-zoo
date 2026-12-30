@@ -3900,7 +3900,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
 
 
 def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
-    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx import attention, inference, speculative as S
     model = qwen4[0]
     monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
     monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
@@ -3908,7 +3908,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     drafter = _tree_drafter(model)
     drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
     served, target, selects, warm_select = [], S.SpeculativeEngine._greedy_tree_target, [], inference.warm_tree_select
-    monkeypatch.setattr(inference, "warm_tree_select", lambda *args: selects.append(args[2]) or warm_select(*args))
+    monkeypatch.setattr(inference, "warm_tree_select", lambda *args: selects.append(attention._TREE_WARMUP.get()) or warm_select(*args))
     monkeypatch.setattr(S.SpeculativeEngine, "_greedy_tree_target", lambda self, row, logits: served.append(row.greedy and row.normalizes) or target(self, row, logits))
     for predrafts in (True, False):
         if not predrafts:
@@ -3917,7 +3917,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
         assert (budget._plain_prior is not None) == drafter.fast_verify and not budget.compare_chain and budget._reply_widths is not None
-    assert served and all(served) and selects
+    assert served and all(served) and selects and None not in selects
 
     def fail_plain(*args):
         raise RuntimeError("plain timing failed")
