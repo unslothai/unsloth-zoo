@@ -4984,7 +4984,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 
 @contextlib.contextmanager
-def _pushes_merged(model, save_method, token = None):
+def _pushes_merged(model, save_method, token = None, written = None):
     """Merged weights are streamed to disk first, so RAM holds no merged copy."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     if save_method == "lora" or not isinstance(base, torch.nn.Module) or "save_pretrained" in vars(base):
@@ -4994,6 +4994,8 @@ def _pushes_merged(model, save_method, token = None):
         return
     with tempfile.TemporaryDirectory() as merged:
         _save_merged(model, merged, save_method, token = token)
+        if written is not None:
+            written.extend(os.listdir(merged))
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
@@ -5016,6 +5018,29 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
+def _say_what_stays_on_the_hub(repo_id, written, token = None, revision = None):
+    try:
+        from huggingface_hub import HfApi
+        loaded, index = "model.safetensors", "model.safetensors.index.json"
+        # Transformers looks for the single file first, so only new shards can be hidden.
+        names = ["adapter_config.json"] + [loaded] * (index in written and loaded not in written)
+        found = {file.path for file in HfApi(token = token).get_paths_info(repo_id, names, revision = revision)}
+        if "adapter_config.json" in found:
+            print(
+                f"Unsloth: {repo_id} still holds a LoRA adapter (adapter_config.json) from an earlier upload. Nothing was "
+                "deleted, but loading this repo can apply that LoRA on top of the merged weights, or load the base "
+                "model instead of them. Delete that file on the Hub, or push to a new repo."
+            )
+        if loaded in found:
+            print(
+                f"Unsloth: {repo_id} still holds {loaded} from an earlier upload. Nothing was deleted, but "
+                f"Transformers loads that file instead of the new {index}, so this repo still gives the OLD "
+                "weights. Delete that file on the Hub, or push to a new repo."
+            )
+    except Exception:
+        pass
+
+
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
@@ -5023,23 +5048,26 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
         return
     _refuse_public_repo_for_private_push(repo_id, token, private)
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    with _pushes_merged(self, save_method, token) as model:
+    written = []
+    with _pushes_merged(self, save_method, token, written) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
+    target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
+    revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision")
     processor_files = _kept_processor_files(self)
     if processor_files:
         from huggingface_hub import HfApi
         api = HfApi(token = token)
-        target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
         for path in processor_files:
-            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target,
-                            revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision"))
+            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target, revision = revision)
     if tokenizer is not None:
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
         with _left_padding_side(tokenizer, self):
             tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
+    if save_method != "lora":
+        _say_what_stays_on_the_hub(target, written, token, revision)
     return repo_id
 
 
