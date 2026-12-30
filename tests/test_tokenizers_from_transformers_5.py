@@ -95,3 +95,19 @@ def test_the_gpu_and_the_cpu_path_install_it(monkeypatch):
     monkeypatch.setattr(tokenization_auto, "tokenizer_class_from_name", getattr(undone, "__wrapped__", undone))
     importlib.reload(cpu)
     assert tokenization_auto.tokenizer_class_from_name("TokenizersBackend") is not None
+
+
+def test_the_cpu_path_accepts_a_list_and_leaves_transformers_5_alone(folder, monkeypatch):
+    import importlib
+
+    import transformers
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    init = PreTrainedTokenizerBase.__init__
+    init = getattr(init, "_unsloth_original_init", init)
+    monkeypatch.setattr(PreTrainedTokenizerBase, "__init__", init)
+    importlib.reload(importlib.import_module("unsloth_zoo.cpu"))
+    assert (PreTrainedTokenizerBase.__init__ is init) == (int(transformers.__version__.split(".")[0]) >= 5)
+    path = folder / "tokenizer_config.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "tokenizer_class": "PreTrainedTokenizerFast"}))
+    assert AutoTokenizer.from_pretrained(str(folder))("hello world")["input_ids"] == [4, 5]

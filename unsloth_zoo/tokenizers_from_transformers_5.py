@@ -19,9 +19,18 @@
 import functools
 
 __all__ = [
+    "before_transformers_5",
     "coerce_list_extra_special_tokens",
     "patch_tokenizers_backend_class",
 ]
+
+
+def before_transformers_5():
+    try:
+        import transformers
+        return int(transformers.__version__.split(".")[0]) < 5
+    except Exception:
+        return False
 
 
 def coerce_list_extra_special_tokens():
@@ -56,10 +65,9 @@ def patch_tokenizers_backend_class():
     The tokenizer class of the model type is no replacement: Llama's pads left, and Llama's and Qwen2's
     each add a token of their own, which grows the vocabulary.
     """
+    if not before_transformers_5():
+        return
     try:
-        import transformers
-        if int(transformers.__version__.split(".")[0]) >= 5:
-            return
         from transformers import PreTrainedTokenizerFast
         from transformers.models.auto import tokenization_auto
         from_name = tokenization_auto.tokenizer_class_from_name
