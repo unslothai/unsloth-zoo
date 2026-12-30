@@ -19,6 +19,7 @@ peft = pytest.importorskip("peft")
 from peft.tuners.lora.layer import Linear as LoraLinear
 
 BF16 = torch.bfloat16
+COMPILED_KEEPS_PEFTS_ORDER = tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10)
 K, N, R = 256, 192, 8
 
 
@@ -191,7 +192,7 @@ def test_an_input_without_a_token_axis_keeps_its_shape(padded, bias):
 
 @pytest.mark.parametrize("bias", [False, True])
 def test_a_compiled_step_gives_the_padded_gradients(monkeypatch, bias):
-    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+    if COMPILED_KEEPS_PEFTS_ORDER:
         pytest.skip("this torch keeps PEFT's order while compiling")
     from unsloth_zoo import rocm_gemm_ktail as kt
 
@@ -302,6 +303,8 @@ def test_a_packed_layer_of_a_split_model_keeps_a_small_lora(first):
 @pytest.mark.parametrize("slot", ["forward", "_old_forward"])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_an_int8_or_fp8_base_of_a_split_model_keeps_a_small_lora(first, slot, compiled):
+    if compiled and COMPILED_KEEPS_PEFTS_ORDER:
+        pytest.skip("this torch keeps PEFT's order while compiling")
     layer, x = _layer(), _x()
     want = _grads(layer, x)
     _placed(layer)
@@ -316,6 +319,45 @@ def test_an_int8_or_fp8_base_of_a_split_model_keeps_a_small_lora(first, slot, co
     assert False not in first
 
 
+@pytest.mark.parametrize("change", [_replaced_before_the_split, _replaced_after_the_split])
+def test_another_tools_forward_on_an_int8_or_fp8_base_of_a_split_model_still_runs(first, change):
+    layer, ran = _layer(), []
+    _packed(layer)
+    own = layer.base_layer.forward
+    layer.base_layer.forward = types.MethodType(lambda self, x: ran.append(1) or own(x), layer.base_layer)
+    change(layer)
+    layer(_x())
+    assert first == [False] and ran == [1]
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("adapters", [1, 2])
+def test_every_packed_layer_of_a_split_chain_takes_the_fast_path(first, adapters, compiled):
+    if compiled and COMPILED_KEEPS_PEFTS_ORDER:
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    layers = [_layer(size=0.1) for _ in range(3)]
+    fail = lambda self, x: pytest.fail("rounded before the LoRA")
+    for layer, kind in zip(layers, ("forward", "_old_forward", "4-bit")):
+        base = layer.base_layer
+        if adapters == 2:
+            _two_adapters(layer)
+        _packed(layer)
+        if kind == "4-bit":  # the method is on the class
+            add = staticmethod(base.__dict__.pop("_unsloth_lora_add"))
+            base.__class__ = type("Packed", (nn.Linear,), {"_unsloth_lora_add": add, "forward": fail})
+        _placed(layer)
+        if kind != "4-bit":
+            setattr(base, kind, types.MethodType(fail, base))
+    back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
+    chain = nn.Sequential(layers[0], back[0], layers[1], back[1], layers[2])
+    run = chain
+    if compiled:
+        run = torch.compile(chain, backend="aot_eager", fullgraph=True)
+        run.parameters = chain.parameters
+    _grads(run, _x())
+    assert compiled or first == [True] * 3
+
+
 @pytest.mark.parametrize("change", [None, _placed, _two_adapters])
 def test_few_rows_through_a_packed_layer_of_a_split_model_keep_pefts_order(first, change):
     layer = _layer()
@@ -326,7 +368,7 @@ def test_few_rows_through_a_packed_layer_of_a_split_model_keep_pefts_order(first
     layer(_x(384))
     assert first == [change is None, True]
     torch.compile(layer, backend="aot_eager")(_x(383))
-    assert first[-1]
+    assert first[-1] is not COMPILED_KEEPS_PEFTS_ORDER
 
 
 @pytest.mark.parametrize("packed", [False, True])
@@ -359,6 +401,8 @@ def test_a_hook_that_does_more_than_move_the_input_still_runs(first, change):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("packed, scales, bias", [(False, (1, 1), False), (True, (1, 1), False), (True, (1.7, 0.6), True)])
 def test_two_adapters_are_rounded_once(first, packed, scales, bias, compiled):
+    if compiled and COMPILED_KEEPS_PEFTS_ORDER:
+        pytest.skip("this torch keeps PEFT's order while compiling")
     layer, x = _layer(base_bias=bias, bias=bias), _x()
     _two_adapters(layer)
     layer.scaling.update(zip(("default", "second"), scales))
@@ -416,7 +460,7 @@ def core(monkeypatch):
 @pytest.mark.parametrize("rows", [2, 8])
 @pytest.mark.parametrize("compiled", [False, True])
 def test_one_token_of_a_reply_adds_the_lora_as_the_prompt_does(first, core, compiled, rows, base_bias):
-    if compiled and tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+    if compiled and COMPILED_KEEPS_PEFTS_ORDER:
         pytest.skip("this torch keeps PEFT's order while compiling")
     layer, x = _layer(base_bias=base_bias).eval(), _x(rows // 2).view(rows, 1, K)
     step = torch.compile(layer, backend="eager", fullgraph=True) if compiled else layer
@@ -575,7 +619,7 @@ def test_one_token_through_a_packed_gguf_layer_adds_the_lora_as_the_prompt_does(
 
 
 def test_compiled_step_gives_the_same_gradients():
-    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+    if COMPILED_KEEPS_PEFTS_ORDER:
         pytest.skip("this torch keeps PEFT's order while compiling")
     layer, x = _layer(), _x(32)
     want = _grads(layer, x)
@@ -599,7 +643,7 @@ def test_every_layer_of_a_compiled_split_chain_takes_the_fast_path(adapters):
     compiled = torch.compile(chain, backend="aot_eager", fullgraph=True)
     compiled.parameters = chain.parameters
     got = _grads(compiled, x)
-    if tuple(int(v) for v in torch.__version__.split(".")[:2]) >= (2, 10):
+    if not COMPILED_KEEPS_PEFTS_ORDER:
         for a, b in zip(got[0], want[0]):
             assert torch.equal(a, b)  # PEFT's order gives other bits
     for a, b in zip(got, want):
@@ -608,7 +652,7 @@ def test_every_layer_of_a_compiled_split_chain_takes_the_fast_path(adapters):
 
 @pytest.mark.parametrize("adapters", [1, 2])
 def test_every_layer_of_a_compiled_chain_writes_all_products_to_one_buffer(monkeypatch, adapters):
-    if tuple(int(v) for v in torch.__version__.split(".")[:2]) < (2, 10):
+    if COMPILED_KEEPS_PEFTS_ORDER:
         pytest.skip("this torch keeps PEFT's order while compiling")
     from torch._inductor.select_algorithm import extern_kernels
 

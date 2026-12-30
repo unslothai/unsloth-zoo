@@ -4874,24 +4874,24 @@ def lora_input_already_there(module, x):
     # A model split over several cards has accelerate's hook on every layer. It moves the input to the layer's card.
     state = module.__dict__
     hook, forward = state["_hf_hook"], state.get("forward")
-    return (
+    if not (
         # Not the plain name: create_new_function would import the peft module's over the generated module's own.
         type(hook).__qualname__ == "AlignDevicesHook"
         and type(hook).__module__ == "accelerate.hooks"
         and not (hook.offload or hook.no_grad)
         and hook.execution_device in (x.device, str(x.device), x.device.index)
-        # An int8 or FP8 base gets its own forward together with this method, inside or in place of accelerate's.
-        and (
-            "_unsloth_lora_add" in state
-            or (
-                getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
-                # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
-                and "_old_forward" in state
-                and isinstance(module._old_forward, torch_types.MethodType)
-                and module._old_forward.__func__ is type(module).forward
-            )
-        )
-    )
+    ):
+        return False
+    inside = getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
+    if inside:
+        if "_old_forward" not in state:
+            return False
+        forward = module._old_forward
+    # Unsloth binds an int8 or FP8 base's own forward, inside or in place of accelerate's. Another tool's is a function.
+    if not isinstance(forward, torch_types.MethodType):
+        return False
+    # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
+    return "_unsloth_lora_add" in state or (inside and module._old_forward.__func__ is type(module).forward)
 
 def lora_plain_module(module, x):
     # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.
