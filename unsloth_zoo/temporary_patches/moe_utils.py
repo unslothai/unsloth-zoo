@@ -1860,6 +1860,29 @@ def _lora_starts_base_mm(inputs, source) -> bool:
     return _grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype)
 
 
+def base_mm_from_lora(inputs, offsets, weight_provider, recompute, plan, lora_term, source, N):
+    """lora_term() + base product of N columns, rounded once, or None where that would be slower: the caller adds the term."""
+    if _lora_starts_base_mm(inputs, source):
+        return _GroupedAddMM.apply(inputs, lora_term(), offsets, weight_provider, recompute, plan)
+    if (
+        torch.compiler.is_compiling() or inputs.device.type != "cuda" or inputs.dtype not in (torch.bfloat16, torch.float16)
+        or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0" or not _base_is_recomputable(source)
+        or type(inputs) not in _PLAIN_TENSOR_TYPES or _raw_triton_launch_traced() or _functorch_transform_active()
+        or _triton_grouped_mm_max_rows(inputs.device.index, "lora") == 0
+        or _triton_grouped_mm_needs_k_major(inputs.device.index)
+    ):
+        return None
+    parts = [(inputs.shape[0], offsets.shape[0])]
+    if recompute and plan is not None:
+        parts = [(hi - lo, ends.shape[0]) for _, lo, hi, ends in plan.chunks]
+    if not all(_triton_grouped_mm_rows_ok(inputs.device, rows, experts, inputs.shape[1], N) for rows, experts in parts):
+        return None
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    if not mg.triton_grouped_available(inputs.device):
+        return None
+    return _GroupedAddMM.apply(inputs, lora_term(), offsets, weight_provider, recompute, plan)
+
+
 def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     if recompute:
         if plan is not None:
