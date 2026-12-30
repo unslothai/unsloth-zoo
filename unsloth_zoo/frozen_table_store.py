@@ -2300,9 +2300,12 @@ def _loader_missing_keys(result):
     return found or ()
 
 
-def _stop_on_missing_ngram_tables(checkpoint_files, missing_keys):
+def _stop_on_missing_ngram_tables(model, checkpoint_files, missing_keys):
     lost = sorted(k for k in missing_keys if k.endswith("ple_embedding.ngram_embedding.weight"))
     if not lost or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
+        return
+    # transformers 5 loads an adapter file through the same hook: the base model has its table already.
+    if getattr(model, "_hf_peft_config_loaded", False):
         return
     keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
     # Found in the files after all, so bind_frozen_tables binds it: not lost.
@@ -2381,7 +2384,7 @@ def install_frozen_table_load_hook() -> bool:
         return True
 
     def _bind_after_load(model, checkpoint_files, quantizer, result):
-        _stop_on_missing_ngram_tables(checkpoint_files, _loader_missing_keys(result))
+        _stop_on_missing_ngram_tables(model, checkpoint_files, _loader_missing_keys(result))
         scale_fp8_embeddings(model, checkpoint_files, quantizer)
         unbound = [n for n, m in iter_frozen_table_modules(model) if not m.is_bound]
         if unbound:
