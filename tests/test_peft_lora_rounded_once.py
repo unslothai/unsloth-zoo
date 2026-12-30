@@ -300,6 +300,19 @@ def test_a_packed_layer_of_a_split_model_or_with_two_adapters_keeps_a_small_lora
     assert all(torch.equal(a, b) for a, b in zip(*grads))
 
 
+@pytest.mark.parametrize("change", [None, _placed, _two_adapters])
+def test_few_rows_through_a_packed_layer_of_a_split_model_keep_pefts_order(first, change):
+    layer = _layer()
+    _packed(layer)
+    if change is not None:
+        change(layer)
+    layer(_x(383))  # two rows of tokens: 766
+    layer(_x(384))
+    assert first == [change is None, True]
+    torch.compile(layer, backend="aot_eager")(_x(383))
+    assert first[-1]
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_a_layer_with_one_of_two_active_adapters(first, packed):
     layer, x = _layer(), _x()
