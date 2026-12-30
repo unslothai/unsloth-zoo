@@ -24,6 +24,7 @@ from .common import TEMPORARY_PATCHES
 __all__ = ["patch_datasets_brotli_parquet"]
 
 _FIXED = (26, 0, 1)
+# Same mark as Unsloth Studio's own guard, so a file is checked once.
 _GUARD_FLAG = "_unsloth_brotli_guard"
 
 
