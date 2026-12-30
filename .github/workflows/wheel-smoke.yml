@@ -85,7 +85,11 @@ jobs:
               strays = [t for t in tops if t not in ("unsloth_zoo", "unsloth_zoo_downloads", f"unsloth_zoo-{version}.dist-info")]
               # License texts of the vendored code: their licenses ask that they ship.
               root = pathlib.Path("unsloth_zoo/_vendored")
-              texts = [str(p) for k in ("NOTICE", "*/LICENSE", "*/MANIFEST") for p in root.glob(k)]
+              parts = [d for d in root.iterdir() if d.is_dir() and d.name != "__pycache__"]
+              texts = [str(root / "NOTICE")] + [str(d / k) for d in parts for k in ("LICENSE", "MANIFEST")]
+              info = f"unsloth_zoo-{version}.dist-info"
+              listed = ["LICENSE", "COPYING"] + [t for t in texts if not t.endswith("MANIFEST")]
+              meta = z.read(f"{info}/METADATA").decode().splitlines()
               with tarfile.open(glob.glob("dist/unsloth_zoo-*.tar.gz")[0]) as t:
                   sdist = {s.split("/", 1)[1] for s in t.getnames() if "/" in s}
               # Hard checks: must hold for any zoo release wheel.
@@ -96,6 +100,7 @@ jobs:
                 "unsloth_zoo_downloads/__init__.py shipped": any(s == "unsloth_zoo_downloads/__init__.py" for s in n),
                 "vendored license texts in the wheel":  len(texts) > 1 and set(texts) <= set(n),
                 "vendored license texts in the sdist":  len(texts) > 1 and set(texts) <= sdist,
+                "license files named in the metadata":  all(f"{info}/licenses/{t}" in n and f"License-File: {t}" in meta for t in listed),
                 "no .pyc files":                        not any(s.endswith(".pyc") for s in n),
                 "no .git tree":                         not any(s.startswith(".git/") for s in n),
                 "version is not 0.0.0":                 version is not None and version != "0.0.0",
