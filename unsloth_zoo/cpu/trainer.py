@@ -1209,7 +1209,10 @@ def _patch_cpu_own_mean_loss(trainer_cls):
         result = original(self, model, inputs, return_outputs, *args, **kwargs)
         if share is None:
             return result
-        return (result[0] * share, result[1]) if return_outputs else result * share
+        loss = result[0] if return_outputs else result
+        # The mean over no labels is NaN, which Trainer logs as the running average.
+        loss = (loss if tokens else loss.nan_to_num(0.0)) * share
+        return (loss, result[1]) if return_outputs else loss
 
     counted_batch_samples._unsloth_cpu = True
     compute_loss._unsloth_cpu_own_mean = True

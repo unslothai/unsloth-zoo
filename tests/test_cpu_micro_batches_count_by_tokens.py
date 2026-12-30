@@ -5,7 +5,6 @@
 
 import json
 import os
-import socket
 import subprocess
 import sys
 
@@ -45,7 +44,7 @@ if kind == "gemma3":
 elif kind == "llama":
     model = LlamaForCausalLM(LlamaConfig(**small))
 else:
-    model = (OwnMeanForCausalLM if kind == "own mean" else NotShiftedForMaskedLM)(LlamaConfig(**small))
+    model = (NotShiftedForMaskedLM if kind == "masked" else OwnMeanForCausalLM)(LlamaConfig(**small))
 rows = [{"input_ids": torch.randint(4, 60, (n,)).tolist()} for n in (4, 30, 9, 17)]
 
 def collate(rows):
@@ -54,7 +53,7 @@ def collate(rows):
     ids = [r["input_ids"] for r in rows]
     extra = {"token_type_ids": torch.zeros(len(rows), width, dtype = torch.long)} if kind == "gemma3" else {}
     return {**extra, "input_ids": torch.tensor([pad(i, 0) for i in ids]), "attention_mask": torch.tensor([pad([1] * len(i), 0) for i in ids]),
-            "labels": torch.tensor([pad([-100] + i[1:], -100) for i in ids])}
+            "labels": torch.tensor([pad([-100] * len(i) if kind == "row without labels" and len(i) == 30 else [-100] + i[1:], -100) for i in ids])}
 
 grads = []
 class Grads(transformers.TrainerCallback):
@@ -75,10 +74,8 @@ def _run(tmp_path, kind, size, steps, world = 1, **extra):
     env = {k: v for k, v in os.environ.items() if k not in ("UNSLOTH_ALLOW_CPU", "UNSLOTH_DISABLE_CPU_FALLBACK")}
     env.update(CUDA_VISIBLE_DEVICES = "", UNSLOTH_FORCE_CPU = "1", OMP_NUM_THREADS = "1", TOKENIZERS_PARALLELISM = "false", **extra)
     if world > 1:
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = str(probe.getsockname()[1])
-        env.update(MASTER_ADDR = "127.0.0.1", MASTER_PORT = port, WORLD_SIZE = str(world), LOCAL_WORLD_SIZE = str(world))
+        from _rendezvous_port import free_port
+        env.update(MASTER_ADDR = "127.0.0.1", MASTER_PORT = str(free_port()), WORLD_SIZE = str(world), LOCAL_WORLD_SIZE = str(world))
     script = tmp_path / "train.py"  # a file, as the source of the forward is read
     script.write_text(_CODE, encoding = "utf-8")
     ranks = [subprocess.Popen(
@@ -96,7 +93,7 @@ def _same(a, b):
     return max(abs(x - y) for x, y in zip(a["grads"], b["grads"])) < 1e-5 * scale and abs(a["loss"] - b["loss"]) < 2e-3
 
 
-@pytest.mark.parametrize("kind", ["gemma3", "own mean", "llama"])
+@pytest.mark.parametrize("kind", ["gemma3", "own mean", "row without labels", "llama"])
 def test_micro_batches_give_the_gradients_of_one_batch(tmp_path, kind):
     whole = _run(tmp_path, kind, 4, 1)
     assert _same(_run(tmp_path, kind, 1, 4), whole)
