@@ -143,6 +143,21 @@ def test_only_the_adapter_goes_up_for_lora(base, hub, tmp_path, folder):
     assert not (tmp_path / "me").exists() and (folder is None or (tmp_path / folder / "adapters.safetensors").is_file())
 
 
+def test_the_adapter_goes_up_in_the_peft_format_when_asked(base, hub, recwarn):
+    model, tokenizer = _model(base)
+    model.push_to_hub_merged("me/model", tokenizer, save_method = "lora", adapter_format = "peft")
+    assert (hub / "adapter_model.safetensors").is_file() and not (hub / "adapters.safetensors").exists()
+    assert json.loads((hub / "adapter_config.json").read_text())["peft_type"] == "LORA"
+    assert not [w for w in recwarn if "adapter_format" in str(w.message)]
+    shutil.rmtree(hub)
+    with pytest.raises(ValueError, match = "adapter_format"):
+        model.push_to_hub_merged("me/model", tokenizer, adapter_format = "bogus")
+    assert not hub.exists()
+    with pytest.warns(UserWarning, match = "no effect"):
+        model.push_to_hub_merged("me/model", tokenizer, adapter_format = "peft")
+    _sent_16bit(hub, model)
+
+
 def test_a_folder_by_position_still_works_and_is_used_again(base, hub, tmp_path):
     model, tokenizer = _model(base)
     model.push_to_hub_merged("me/model", tokenizer, "merged_model")
