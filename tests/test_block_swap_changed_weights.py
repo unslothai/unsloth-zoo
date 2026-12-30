@@ -10,6 +10,7 @@ import weakref
 import pytest
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint
 
 _HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _spec = importlib.util.spec_from_file_location(
@@ -195,3 +196,38 @@ def test_merge_and_unload_moves_the_layers_back_then_merges(monkeypatch):
     assert not _mod._swapped_blocks_of(merged.parameters())
     with torch.no_grad():
         assert torch.equal(merged(input_ids = ids).logits, ref)
+
+
+def test_a_follower_sees_the_weights_of_its_layer_at_every_visit():
+    seen, on_card = [], set()
+
+    class Follower:
+        def __init__(self, k, layer, want):
+            self.k, self.layer, self.want = k, layer, want
+
+        def arrived(self):
+            seen.append(self.k)
+            assert torch.equal(self.layer.w.weight, self.want)
+            on_card.add(self.k)
+
+        def left(self):
+            assert self.layer.w.weight.numel() == D * D   # told before the weights go
+            on_card.discard(self.k)
+
+    layers = _layers().train()
+    wants = [layer.w.weight.detach().clone() for layer in layers]
+    sw = _swap(layers)
+    followers = [Follower(k, layer, want) for k, (layer, want) in enumerate(zip(layers, wants))]
+    for k, f in enumerate(followers):
+        assert sw.follow(k, f) == torch.device("cpu")
+    assert sw.follow(N, followers[0]) is None
+    h = torch.randn(3, D, requires_grad = True)
+    for layer in layers:
+        h = torch.utils.checkpoint.checkpoint(layer, h, use_reentrant = False)
+    h.sum().backward()
+    assert seen == [*range(N), *reversed(range(N))]
+    assert all(layer.w.weight.numel() == D * D for k, layer in enumerate(layers) if k in on_card)
+    sw.follow(0, None)
+    sw.enter(0)
+    sw.enter(1)
+    assert seen[-1] == 1 and seen.count(0) == 2
