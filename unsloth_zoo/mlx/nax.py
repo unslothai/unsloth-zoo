@@ -406,12 +406,23 @@ _INT8_QMM_SOURCE = """
     for (int g = 0; g < G; ++g) {
         constexpr bool EARLY = BITS == 4 || BITS == 6;   // scales before the matmuls or after them: measured
         if (EARLY) load_scales(g);
+        constexpr bool RUN80 = BITS == 5 && AG == 64;
+        uint4 av[4];
+        if (RUN80) {
+            _Pragma("clang loop unroll(full)")
+            for (int i = 0; i < 4; ++i)
+                av[i] = ((const device uint4*)(qa + ulong(arow[i]) * K + g * AG))[cx];
+        }
         uint4 wv[4];
         _Pragma("clang loop unroll(full)")
         for (int q = 0; q < 4; ++q) {   // columns +0, +8, +16, +24
             const device uint* wr = wlane + ulong((q & 1) * 8 + (q >> 1) * 16) * (G * WORDS) + g * WORDS;
             wv[q] = uint4(0u);
-            if (STREAM) {   // 2-, 3-, 5- and 6-bit codes: the words holding the run, realigned to its first bit
+            if (RUN80) {
+                const device ushort* v = (const device ushort*)wr + 5 * cx;
+                wv[q].xyz = uint3(uint(v[0]) | (uint(v[1]) << 16), uint(v[2]) | (uint(v[3]) << 16), v[4]);
+            }
+            else if (STREAM) {   // 2-, 3-, 5- and 6-bit codes: the words holding the run, realigned to its first bit
                 const device uint* p = wr + (cx * RUN_BITS >> 5);
                 const uint s0 = cx * RUN_BITS & 31;
                 wv[q].x = p[0];
@@ -425,6 +436,7 @@ _INT8_QMM_SOURCE = """
             else wv[q].x = wr[cx];
             if (BITS == 8) wv[q] ^= uint4(0x80808080u);
         }
+        if (RUN80) load_scales(g);
         _Pragma("clang loop unroll(full)")
         for (int t = 0; t < AG / 16; ++t) {
             _Pragma("clang loop unroll(full)")
@@ -435,8 +447,10 @@ _INT8_QMM_SOURCE = """
                     const int o = t * 4 * BITS, i = o >> 5, sh = o & 31;
                     const uint f = sh ? (wv[q][i] >> sh) | (wv[q][i + 1] << (32 - sh)) : wv[q][i];
                     constexpr uint m = (1u << BITS) - 1;
-                    c = as_type<char4>((f & m) | ((f << (8 - BITS)) & (m << 8))
-                                       | ((f << (16 - 2 * BITS)) & (m << 16)) | ((f << (24 - 3 * BITS)) & (m << 24)));
+                    constexpr uint pair_mask = (1u << (2 * BITS)) - 1;
+                    const uint pairs = (f & pair_mask) | ((f >> (2 * BITS)) << 16);
+                    constexpr uint lo = m | (m << 16);
+                    c = as_type<char4>((pairs & lo) | ((pairs << (8 - BITS)) & (lo << 8)));
                 }
                 else c = BITS == 8 ? as_type<char4>(wv[q][t])
                                    : as_type<char4>(((t & 1) ? wv[q][t >> 1] >> 4 : wv[q][t >> 1]) & 0x0f0f0f0fu);
@@ -446,8 +460,9 @@ _INT8_QMM_SOURCE = """
             for (int h = 0; h < 2; ++h) {
                 _Pragma("clang loop unroll(full)")
                 for (int r = 0; r < 2; ++r) {
-                    const char4 c = as_type<char4>(*(const device uint*)(qa + ulong(arow[h * 2 + r]) * K
-                                                                        + g * AG + cx * (AG / 4) + t * 4));
+                    const int i = h * 2 + r;
+                    const char4 c = as_type<char4>(RUN80 ? av[i][t] : *(const device uint*)(
+                        qa + ulong(arow[i]) * K + g * AG + cx * (AG / 4) + t * 4));
                     ct_a[r * 4] = c.x; ct_a[r * 4 + 1] = c.y; ct_a[r * 4 + 2] = c.z; ct_a[r * 4 + 3] = c.w;
                 }
                 if (t == 0) { if (h == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
@@ -455,7 +470,7 @@ _INT8_QMM_SOURCE = """
                 else op.run(ct_a, ct_b, acc1);
             }
         }
-        if (!EARLY) load_scales(g);
+        if (!EARLY && !RUN80) load_scales(g);
         _Pragma("clang loop unroll(full)")
         for (int e = 0; e < 16; ++e) {
             const int j = (e & 3) + (e >> 3) * 4, r = (e >> 2) & 1;
@@ -477,14 +492,16 @@ _INT8_QMM_SOURCE = """
         for (int e = 0; e < 16; ++e) { bo0[e] = out[0][e]; bo1[e] = out[1][e]; }
         for (int g0 = 0; g0 < GP; g0 += 16) {
             const int k = g0 + cx * 4;
+            // Padded activation sums are zero, so an unused four-group run can reuse the last bias vector.
+            const int bk = GW % 4 == 0 ? min(k, GW - 4) : k;
             _Pragma("clang loop unroll(full)")
             for (int q = 0; q < 4; ++q) {
                 const int base = (q >> 1) * 8 + (q & 1) * 4;
-                const ulong at = ulong(col_base + fm + (q & 1) * 8 + (q >> 1) * 16) * GW + k;
+                const ulong at = ulong(col_base + fm + (q & 1) * 8 + (q >> 1) * 16) * GW + bk;
                 _Pragma("clang loop unroll(full)")
                 for (int i = 0; i < 4; ++i) {
-                    bt_b[base + i] = k + i < GW ? bp[at + i] : T(0);
-                    if (BITS == 8) bt_s[base + i] = k + i < GW ? T(128) * sp[at + i] : T(0);
+                    bt_b[base + i] = GW % 4 == 0 || k + i < GW ? bp[at + i] : T(0);
+                    if (BITS == 8) bt_s[base + i] = GW % 4 == 0 || k + i < GW ? T(128) * sp[at + i] : T(0);
                 }
             }
             _Pragma("clang loop unroll(full)")
@@ -1210,7 +1227,7 @@ _INT8_QMM_PACKED = (
     ("wlane + ulong((q & 1) * 8 + (q >> 1) * 16) * (G * WORDS) + g * WORDS;",
      "wlane + ulong((q & 1) * 8 + (q >> 1) * 16) * (GS / AG * WORDS) "
      "+ g / (GS / AG) * PT * sizeof(T) / 4 + g % (GS / AG) * WORDS;"),
-    ("ulong(col_base + fm + (q & 1) * 8 + (q >> 1) * 16) * GW + k;", "ulong(col_base / 32 * WG + k) * PT + fm + (q & 1) * 8 + (q >> 1) * 16;"),
+    ("ulong(col_base + fm + (q & 1) * 8 + (q >> 1) * 16) * GW + bk;", "ulong(col_base / 32 * WG + bk) * PT + fm + (q & 1) * 8 + (q >> 1) * 16;"),
     ("bp[at + i]", "bp[at + i * PT]"), ("T(128) * sp[at + i]", "T(128) * sp[CT + at + i * PT]"))
 assert all(old in _INT8_QMM_SOURCE for old, _ in _INT8_QMM_PACKED)
 
