@@ -296,7 +296,8 @@ class _State:
         if swapped > self.swap_low:
             KEPT_OUTPUT_STATS["swapped_most"] = max(KEPT_OUTPUT_STATS["swapped_most"], swapped - self.swap_low)
         room, limits = int(_DEVICE.free_ram()) - (swapped - self.swap_low), {}
-        quarter, taken = int(_DEVICE.spare_ram()) - (swapped - self.swap_low), 0
+        nf4 = any(kind in _NF4_KINDS for kind in self.kinds)
+        quarter, taken = int(_DEVICE.spare_ram()) - (swapped - self.swap_low) if nf4 else 0, 0
         for kind in self.kinds:
             # A longer batch may take a quarter more than the last; pooled blocks are at most an eighth larger.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
