@@ -59,7 +59,7 @@ def _tiny(architecture):
         import mlx.core  # noqa: F401
     except ImportError as error:
         pytest.skip(reason=f"MLX does not run here: {error}")
-    if mlx_is_simulated():  # an earlier test file of this process installed the torch stand-in
+    if mlx_is_simulated():  # an earlier test in this process installed the torch stand-in
         pytest.skip(reason="needs real MLX: the stand-in cannot load a model folder")
     if not hasattr(transformers, architecture):
         pytest.skip(reason=f"this transformers has no {architecture}")
