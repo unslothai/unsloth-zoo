@@ -1678,10 +1678,10 @@ def _follower_arrives(block):
 
 
 def _follower_leaves(block):
-    """Call before anything changes: one that raises then leaves the swap as it was, and a retry gets through."""
+    """Call before anything changes: one that raises then leaves the swap as it was, and is told again on a retry."""
     if getattr(block, "followed", False):
-        block.followed = False
         block.follower.left()
+        block.followed = False
 
 
 def _wait_fence(block, buf, stream):
@@ -3465,7 +3465,10 @@ class BlockSwap:
             return None
         b = self.blocks[i]
         if b.follower is not follower:
-            _follower_leaves(b)
+            old, told = b.follower, b.followed
+            b.follower, b.followed = None, False   # first: one that always raises can still be removed
+            if told:
+                old.left()
         b.follower = follower
         return b.home
 

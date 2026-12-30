@@ -357,6 +357,31 @@ def test_a_follower_never_keeps_tensors_of_replaced_weights(change):
     assert torch.equal(codes[0].codes, wants[0] * 3)
 
 
+def test_a_load_retried_after_a_follower_raised_still_drops_its_tensors():
+    layers, wants, sw, codes = _followed()
+    sw.enter(0)
+    codes[0].fail = "left"
+    for _ in range(2):
+        with pytest.raises(ValueError, match = "left"):
+            _load(sw, layers[0])
+        assert torch.equal(layers[0].w.weight * 2, wants[0])
+    codes[0].fail = None
+    _load(sw, layers[0])
+    sw.enter(0)
+    assert torch.equal(codes[0].codes, wants[0] * 3)
+
+
+def test_a_follower_that_always_raises_can_be_removed():
+    layers, wants, sw, codes = _followed()
+    sw.enter(0)
+    codes[0].fail = "left"
+    for end in (sw.remove, lambda: sw.follow(0, None)):
+        with pytest.raises(ValueError, match = "left"):
+            end()
+    sw.remove()
+    assert all(torch.equal(layer.w.weight * 2, want) for layer, want in zip(layers, wants))
+
+
 def _slots(sw):
     return sum(map(len, sw.free.values())) + sum(b.slot is not None for b in sw.blocks)
 
@@ -385,9 +410,10 @@ def test_a_follower_hears_of_every_end(end, fail):
         with pytest.raises(ValueError, match = "left"):
             end(sw)
         assert len(sw.blocks) == N and layers[1].w.weight.numel() == D * D and _slots(sw) == slots
+        codes[1].fail = None
     end(sw)
     assert codes[0].codes is None
-    assert fail or codes[1].codes is None
+    assert codes[1].codes is None or sw.blocks[1].follower is None
     if not sw.blocks and layers[0].w.weight.numel():
         assert all(torch.equal(layer.w.weight * 2, want) for layer, want in zip(layers, wants))
 
@@ -431,12 +457,12 @@ def test_a_follower_that_raises_leaves_a_working_swap(_late_copies, where, disk)
         with pytest.raises(ValueError, match = where):
             step(layers)
             step(layers)
-        sw.reset()
         codes[k].fail = None
+        sw.reset()
         assert all(torch.equal(a, b) for a, b in zip(step(layers), ref))
     assert _slots(sw) == slots and not sw._grew
     sw.reset()
-    assert all(f.codes is None for f in codes) or where == "left"
+    assert all(f.codes is None for f in codes)
 
 
 def test_a_dropped_model_takes_its_followers_with_it():
