@@ -2443,7 +2443,6 @@ def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatc
 
 @pytest.mark.parametrize("case", ["swapped", "no swapper", "observed"])
 def test_decoder_recompute_names_the_layer_whose_mlp_output_nothing_reads(monkeypatch, case):
-    """Without the layer the recompute asks for a graph no standard step built, and every window rolls back."""
     import types
     seen = []
 
@@ -2465,7 +2464,7 @@ def test_decoder_recompute_names_the_layer_whose_mlp_output_nothing_reads(monkey
     if case == "observed":
         inner = forward
 
-        @functools.wraps(inner)   # copies the mark, but may read the output
+        @functools.wraps(inner)
         def forward(self, *args, **kwargs):
             return inner(self, *args, **kwargs)
 

@@ -717,8 +717,6 @@ def _replay_rng(state):
 
 
 def _unread_forward(layer, orig_call):
-    # _checkpointing_off makes the standard checkpoint layer call delegate
-    # to Module.__call__. A custom call could still read the returned value.
     cls = getattr(sys.modules.get("transformers.modeling_layers"), "GradientCheckpointingLayer", None)
     if orig_call is not torch.nn.Module.__call__ and (cls is None or orig_call is not cls.__call__):
         return None
@@ -733,8 +731,7 @@ def _unread_forward(layer, orig_call):
         or getattr(layer, "_compiled_call_impl", None) is not None
     ):
         return None
-    # functools.wraps copies the unread flag even onto an output observer.
-    # Only the Core fast-path gate, checkpoint and block compile shims may surround it.
+    # functools.wraps copies the flag onto output observers too, so only known shims may be unwrapped.
     for _ in range(4):
         if not hasattr(fn, "__wrapped__"):
             return forward if getattr(fn, "_unsloth_mlp_output_unread", False) else None
@@ -1828,8 +1825,7 @@ class _Window:
                     x.requires_grad_(True)
                     for obj, items in states or ():
                         _set_state(obj, items)
-                    # Grad-mode replays compare output values below. Aux and state
-                    # replays may also have readers outside the decoder.
+                    # Grad-mode value checks read the output; aux and state replays may have outside readers.
                     unread = (
                         self.swapper is not None
                         and self.provider is None
