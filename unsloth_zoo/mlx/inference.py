@@ -7298,6 +7298,12 @@ def _centered_verified(dtype, width, natives):
 
 def _centered_route(native, fused, position, natives):
     def route(*args, **kwargs):
+        # The final layer's attention returned one row: narrow the residual to match.
+        if fused is _routed_mlp_input and (tail := _CACHE_ONLY_TAIL.get()) is not None and tail.sliced:
+            if (len(args) > 1 and isinstance(args[0], mx.array) and isinstance(args[1], mx.array)
+                    and args[0].ndim == 3 and args[1].ndim == 3 and args[0].shape[1] > args[1].shape[1] == 1):
+                args = (args[0][:, -1:, :], *args[1:])
+                tail.sliced = False
         x = args[position] if len(args) > position else None
         if (not kwargs and isinstance(x, mx.array) and x.ndim and x.shape[-1] and mx.default_device() == mx.gpu
                 and _centered_verified(x.dtype, x.shape[-1], natives)):
@@ -7615,6 +7621,19 @@ def _lane_bindings():
     return _LANE_BINDINGS
 
 
+def _int8_products(layer, names, x):
+    if not isinstance(_INT8_PREFILL_CHECKS.get(), list):
+        return {}
+    projections = {name: getattr(layer, name) for name in names}
+    if any(type(p) not in (repack.RepackedLinear, repack.RepackedRecordLinear) for p in projections.values()):
+        return {}
+    token = nax._INT8_FANOUT.set((x, {}))
+    try:
+        return {name: p(x) for name, p in projections.items()}
+    finally:
+        nax._INT8_FANOUT.reset(token)
+
+
 def _joined_products(layer, x):
     projections = [getattr(layer, name) for name in _GATED_PROJECTIONS]
     if any(vars(p).get("_unsloth_lane_qmm") for p in projections) and (products := _lane_projections(projections, x, _lane_bindings())):
@@ -7672,6 +7691,32 @@ def _gated_attention_class(base):
                                       and rope._frequencies.shape == (self.head_dim // 2,)))
                 and _gated_prologue_verified(self, dtype, rope))
 
+    def last_row(self, x, mask, tail, rope):
+        """The output of x's last row once every row is in the cache, or None before the cache changes."""
+        batch, length, _ = x.shape
+        head_dim, dtype, cache = self.head_dim, x.dtype, tail.entry
+        joined = _int8_products(self, ("k_proj", "v_proj"), x) if length > matmul.LANE_QMM_MAX_ROWS else {}
+        keys, values = (joined[name] if name in joined else getattr(self, name)(x) for name in ("k_proj", "v_proj"))
+        if keys.dtype != dtype or (keys := self.qk_norm(keys.reshape(batch, length, -1, head_dim))).dtype != dtype:
+            return None
+        cos, sin = (None, None) if rope is None else _rope_tables(
+            mx.array(cache.offset, dtype = mx.float32), rope._frequencies, rope._scale, length, _dtype_name(dtype), None)
+        keys = keys.transpose(0, 2, 1, 3) if cos is None else _scaled_rope(keys, cos, sin, None)
+        values = values.reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
+        keys, values = cache.update_and_fetch(keys, values)
+        _cache_only_attended(cache)
+        tail.sliced = True   # `_centered_route` narrows the residual to match
+        x, mask = x[:, -1:, :], None if mask is None or mask == "causal" else mask[..., -1:, :]
+        queries = self.qk_norm(self.q_proj(x).reshape(batch, 1, -1, head_dim))
+        queries = (_query_scale(queries, self.qk_scale_factor).transpose(0, 2, 1, 3) if cos is None
+                   else _scaled_rope(queries, cos[:, :, -1:, :, :], sin[:, :, -1:, :, :], self.qk_scale_factor))
+        output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
+        output, gate = output.transpose(0, 2, 1, 3).reshape(batch, 1, -1), self.gate_proj(x)
+        if output.dtype == gate.dtype == dtype:
+            y = _lane_product(self.o_proj, gate, output, mx.sigmoid)
+            return self.o_proj(_attention_gate(output, gate)) if y is None else y
+        return self.o_proj(output * mx.sigmoid(gate))
+
     def invoke(self, *args, **kwargs):
         if len(args) == 1 and kwargs.keys() <= keywords:
             x, mask, cache, verify = args[0], kwargs.get("mask"), kwargs.get("cache"), kwargs.get("verify_block")
@@ -7694,7 +7739,14 @@ def _gated_attention_class(base):
         rope = self.rope if self.use_rope else None
         head_dim, dtype = self.head_dim, x.dtype
         batch, length, _ = x.shape
+        tail = _CACHE_ONLY_TAIL.get()
+        if (tail is not None and tail.entry is cache and tail.keep == 1 and tail.declined is None and length > 1 and not split
+                and (mask is None or mask == "causal" or isinstance(mask, mx.array) and mask.ndim >= 2 and mask.shape[-2] == length)
+                and (y := last_row(self, x, mask, tail, rope)) is not None):
+            return y
         joined = _joined_products(self, x) if length <= 16 and (verifying or isinstance(cache, _AttentionTreeCache)) else {}
+        if length > matmul.LANE_QMM_MAX_ROWS:
+            joined = _int8_products(self, _GATED_PROJECTIONS, x)
         project = lambda name: joined[name] if name in joined else getattr(self, name)(x)
         queries, keys = project("q_proj"), project("k_proj")
         values = project("v_proj").reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
@@ -7703,7 +7755,9 @@ def _gated_attention_class(base):
         # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
         positions = cache.positions if isinstance(cache, _AttentionTreeCache) else None
-        if _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
+        # A joint launch would make a cache-only chunk evaluate the query projection.
+        separate = length > matmul.LANE_QMM_MAX_ROWS and _cache_only_attended(cache)
+        if not separate and _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
             queries, keys = _prepared_heads(self, queries, keys, rope, offset, positions)
         else:
             queries, keys = (self.qk_norm(a.reshape(batch, length, -1, head_dim)) for a in (queries, keys))
@@ -12333,6 +12387,47 @@ _NAX_INT8_QMM_VERIFIED = {}
 _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
 _CACHE_ONLY_TAIL = ContextVar("cache_only_tail", default = None)
+_CENTERED_FINAL_CONTRACT = {
+    "mlx_vlm.models.muse_glimmer.language": {"LanguageModel.__call__": "bda054cf73273a97", "TextModel.__call__": "6d226ed3f627a71c",
+                                             "DecoderLayer.__call__": "1b14705823897aa7"}}
+_CENTERED_CHUNK_CONTRACT = {**_CENTERED_FINAL_CONTRACT,
+                            "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "7a2fd221e76fbd67"}}
+
+
+def _centered_tail_entry(model, cache, kwargs, contract, *, gated_attn = False):
+    language = _loaded_module("mlx_vlm.models.muse_glimmer.language")
+    if language is None or type(model) is not language.LanguageModel or type(model.model) is not language.TextModel:
+        return None
+    layers = model.model.layers
+    captures = kwargs.get("capture_layer_ids")
+    tap = _live_tap_request()
+    if (kwargs.get("speculative_verify") or kwargs.get("verify_block")
+            or captures is not None and (type(captures) not in (list, tuple) or len(layers) - 1 in captures)
+            or tap is not None and tap.language() is model and len(layers) - 1 in tap.layer_ids
+            or type(cache) is not list or not layers or len(layers) != len(cache) or any(c is cache[-1] for c in cache[:-1])
+            or type(layers[-1]) is not _centered_routed_class(language.DecoderLayer)
+            or (gated_attn and type(layers[-1].self_attn) is not _gated_attention_class(language.Attention))
+            or _resolved_bindings(contract, report = False) is None):
+        return None
+    return cache[-1]
+
+
+def centered_chunk_tail(model, consumer, kwargs):
+    ar, utils = _loaded_module("mlx_vlm.generate.ar"), _loaded_module("mlx_vlm.speculative.utils")
+    if (ar is None or utils is None or type(consumer) is not ar.SpeculativePrefill
+            or vars(type(consumer)).get("unsloth_upstream", type(consumer)) is not utils.SpeculativePrefill
+            or "append" in vars(consumer)):
+        return None
+    return _centered_tail_entry(model, kwargs.get("cache"), kwargs, _CENTERED_CHUNK_CONTRACT)
+
+
+def last_token_tail_entry(model, cache, kwargs):
+    """Final layer cache entry when only row -1 of the forward's output is read."""
+    if kwargs.get("logits_to_keep") != 1 or kwargs.get("return_hidden") or kwargs.get("return_shared_kv"):
+        return None
+    return _centered_tail_entry(model, cache, kwargs, _CENTERED_FINAL_CONTRACT, gated_attn = True)
+
+
 # Second fingerprints: mlx-vlm 0.8.5, which only narrows hidden-state returns to calls without layer taps.
 _CACHE_ONLY_CONTRACT = {
     "mlx_vlm.models.qwen4_exp.language": {
@@ -12342,10 +12437,10 @@ _CACHE_ONLY_CONTRACT = {
 
 
 class _CacheOnlyTail:
-    __slots__ = ("entry", "declined")
+    __slots__ = ("entry", "declined", "keep", "sliced")
 
-    def __init__(self, entry):
-        self.entry, self.declined = entry, None
+    def __init__(self, entry, keep = 0):
+        self.entry, self.declined, self.keep, self.sliced = entry, None, keep, False
 
 
 def cache_only_tail_entry(model, cache):
@@ -12367,9 +12462,9 @@ def cache_only_tail_entry(model, cache):
 
 
 @contextmanager
-def cache_only_tail(entry):
-    """For int8 prefill whose output only feeds its cache: int8 is declined once `entry`'s QSA layer has attended."""
-    tail = None if entry is None else _CacheOnlyTail(entry)
+def cache_only_tail(entry, keep = 0):
+    """Decline eager work after the last required projections so MLX can prune unread rows."""
+    tail = None if entry is None else _CacheOnlyTail(entry, keep)
     token = _CACHE_ONLY_TAIL.set(tail)
     try:
         yield
@@ -12383,6 +12478,8 @@ def _cache_only_attended(cache):
     tail = _CACHE_ONLY_TAIL.get()
     if tail is not None and tail.entry is cache and tail.declined is None:
         tail.declined = _INT8_PREFILL_CHECKS.set(False)
+        return True
+    return False
 
 
 _ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)
@@ -19724,8 +19821,12 @@ def _lane_block_class(base):
         return None
 
     def invoke(self, x):
-        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings()) if _bindings_intact(pins) else {}
+        if not _bindings_intact(pins):
+            return base.__call__(self, x)
+        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings())
         if len(pair) != 2:
+            if products := _int8_products(self, ("gate_proj", "up_proj"), x):
+                return self.down_proj(swiglu(products["gate_proj"], products["up_proj"]))
             return base.__call__(self, x)
         y = _lane_product(self.down_proj, pair[0], pair[1], nn.silu)
         return self.down_proj(swiglu(pair[0], pair[1])) if y is None else y
