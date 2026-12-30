@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Transformers 5.4.0 to 5.5.4 saved Qwen3.5 under model.language_model: a merge writes the usual names again."""
-
 import json
 import os
 import shutil
@@ -36,7 +34,6 @@ def _tiny(family):
 
 
 def _nested(name, whole):
-    """`whole` = how many saves moved all parts (5.4.0 to 5.5.0); 0 = only the vision tower was moved."""
     if name.startswith("model.visual.") or (whole and name.startswith("model.language_model.")):
         return "model." + "language_model." * max(whole, 1) + name[len("model."):]
     return name

@@ -5470,8 +5470,7 @@ def _refuse_unreadable_names(names, model, where):
         )
 
 
-# Transformers 5.4.0 to 5.5.4 saved Qwen3.5 / 3.6 with its parts under language_model, one level more with every save.
-# No other version, vLLM or llama.cpp reads that. The merge keeps the names of the base, so bring the usual ones back.
+# Transformers 5.4.0 to 5.5.4 saved Qwen3.5 / 3.6 with nested names under language_model; no other reader takes them, so the merge renames them back.
 _NESTED_QWEN3_5_NAME = re.compile(r"^model\.(?:language_model\.)+(?=visual\.|language_model\.)")
 
 
@@ -5480,7 +5479,6 @@ def _usual_qwen3_5_name(name):
 
 
 def _has_nested_qwen3_5_names(paths, model):
-    # A text-only load has the type of its text part. No other model has its files read here.
     model_type = getattr(getattr(model, "config", None), "model_type", None)
     if model_type not in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
         return False
@@ -5488,7 +5486,6 @@ def _has_nested_qwen3_5_names(paths, model):
 
 
 def _write_usual_qwen3_5_names(save_directory, filenames, model):
-    """Rename in the written files' headers and index; no tensor moves. Returns whether it did."""
     paths = [os.path.join(save_directory, filename) for filename in filenames]
     if not _has_nested_qwen3_5_names(paths, model):
         return False
@@ -5497,15 +5494,13 @@ def _write_usual_qwen3_5_names(save_directory, filenames, model):
         length_of_header, header = _read_shard_header(path)
         names.update(header)
         header = {_usual_qwen3_5_name(name): value for name, value in header.items()}
-        # Shorter names: spaces keep every tensor at its place.
         header = json.dumps(header, ensure_ascii = False, separators = (",", ":")).encode("utf-8").ljust(length_of_header)
         if len(header) != length_of_header:
             raise RuntimeError(f"Unsloth: the header of `{path}` grew while its tensors were renamed.")
         headers[path] = header
     if len({_usual_qwen3_5_name(name) for name in names}) != len(names):
-        return False  # it has both names of a tensor, and Transformers reads the usual one
+        return False
     for path in paths:
-        # Never write through a link into the base model or the Hugging Face cache.
         _assert_shard_is_inside(path, save_directory)
         _ensure_shard_writable(path)
     # The index goes first: only a nested name left in a file makes the next run finish an interrupted one.
@@ -7858,7 +7853,6 @@ def merge_and_overwrite_lora(
     ) if save_method == "merged_16bit" else {}
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
-        # Stacks are made of several shards, and the index holds every name: upload after that.
         _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model) or _has_nested_qwen3_5_names(
             _merge_inputs, _merge_base_model)
         if not _defer_low_disk and not _is_quant_dequant:
@@ -9006,7 +9000,6 @@ def _convert_lora_keys_to_safetensor_format(
     if model_class_name.startswith("Qwen3_5"):
         nested = [m for m in map(_NESTED_QWEN3_5_NAME.match, safetensor_keys) if m]
         if nested:
-            # Match by the usual names: expert LoRAs find no prefix in a shard without another LoRA target.
             in_file = {f"model.{m.string[m.end():].partition('.')[0]}." : m[0] for m in nested}
             converted = _convert_lora_keys_to_safetensor_format(
                 lora_weights, [_usual_qwen3_5_name(key) for key in safetensor_keys], model_class_name,
