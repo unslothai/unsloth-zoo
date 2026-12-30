@@ -7759,7 +7759,7 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
             try:
                 model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                # transformers 5 can raise reverting leftover quantized-weight conversions; clearing them avoids MoE names mlx-lm cannot read.
+                # transformers 5 can raise reverting leftover quantized-weight conversions. Only then: without them it writes MoE names mlx-lm cannot read.
                 model._weight_conversions = []
                 model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.
