@@ -659,21 +659,21 @@ def test_compiled_grad_call_keeps_its_route(monkeypatch):
 
 
 # H100: torch's own kernel for the base alone, one GEMM for base + LoRA.
-_H100 = [  # experts, K, N, rows per expert, fold, input gradient in one GEMM
-    (128, 2048, 1536, 1024, True, True), (128, 2048, 1536, 1025, False, False),
-    (32, 2880, 5760, 64, True, True), (32, 2880, 5760, 65, True, False), (32, 2880, 5760, 257, False, False),
-    (8, 4096, 28672, 32, True, True), (8, 4096, 28672, 256, True, False), (8, 4096, 28672, 257, False, False),
+_H100 = [  # experts, K, N, rows per expert, input gradient in one GEMM
+    (128, 2048, 1536, 16, True), (128, 2048, 1536, 4096, True),
+    (32, 2880, 5760, 64, True), (32, 2880, 5760, 65, False), (32, 2880, 5760, 1024, False),
+    (8, 4096, 28672, 32, True), (8, 4096, 28672, 33, False), (8, 4096, 28672, 1024, False),
 ]
 
 
-@pytest.mark.parametrize("experts, k, n, rows, fold, dx", _H100)
-def test_h100_folds_the_lora_and_keeps_torch_for_the_base(sim, monkeypatch, experts, k, n, rows, fold, dx):
+@pytest.mark.parametrize("experts, k, n, rows, dx", _H100)
+def test_h100_folds_the_lora_and_keeps_torch_for_the_base(sim, monkeypatch, experts, k, n, rows, dx):
     monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (9, 0), 1: (8, 0), None: (9, 0)})
     monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT", raising = False)
     M = rows * experts
     assert not MU._triton_grouped_mm_rows_ok(_CUDA0, M, experts, k, n)
     for at_run in (False, True):
-        assert MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, k, n, at_run = at_run) is fold
+        assert MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, k, n, at_run = at_run)
         assert MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, n, k, "dx", at_run = at_run) is dx
     # Another card: the limits of its base GEMM, for both parts.
     a100 = torch.device("cuda", 1)
@@ -683,6 +683,18 @@ def test_h100_folds_the_lora_and_keeps_torch_for_the_base(sim, monkeypatch, expe
     monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")
     assert not MU._triton_lora_fold_rows_ok(_CUDA0, M, experts, k, n)
     assert MU._triton_lora_fold_rows_ok(a100, M, experts, k, n) is base
+
+
+@pytest.mark.parametrize("rank", [16, 32])
+def test_h100_gives_torch_the_wide_lora_products_with_many_rows(sim, monkeypatch, rank):
+    # From the rank to the full width; the other way round and other cards have no limit.
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: (9, 0), 1: (8, 0), None: (9, 0)})
+    rows = 128 * 256 * 16 // rank
+    ok = lambda d, M, K_, N_: MU._triton_grouped_mm_rows_ok(torch.device("cuda", d), M, 128, K_, N_)
+    assert ok(0, rows, rank, 2048) and not ok(0, rows + 1, rank, 2048)
+    assert ok(0, 128 * 4096, 2048, rank) and ok(1, 128 * 4096, rank, 2048)
+    monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
+    assert ok(0, 128 * 4096, rank, 2048)
 
 
 def test_a_few_decoded_experts_count_as_the_whole_layer(sim, monkeypatch):

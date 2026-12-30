@@ -675,8 +675,9 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 6):  {"lora": -1, "many": 2048, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
     # torch has a kernel of its own here: the base GEMM alone stays on it, base + LoRA in one GEMM is faster than two.
-    (9, 0):  {"lora": -1, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0,
-              "fold_many": 1024, "fold_mid": 256, "fold_few": 256, "dx_many": 1024, "dx_mid": 64, "dx_few": 32},
+    # "lora_up": a LoRA product from the rank to the full width, torch's kernel wins with many rows.
+    (9, 0):  {"lora": -1, "lora_up": 256, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0,
+              "fold_many": -1, "fold_mid": -1, "fold_few": -1, "dx_many": -1, "dx_mid": 64, "dx_few": 32},
 }
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # (12,) is every gfx12 card: LoRA only. Auto base GEMMs also need K-major weights; Triton loses on N-major.
@@ -902,7 +903,9 @@ def _triton_grouped_mm_rows_ok(device, M, E, K, N):
     if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
         return _triton_grouped_mm_class_on(device.index, K, N, E)
     kind = _triton_grouped_mm_kind(K, N, E, device.index)
-    limit = _triton_grouped_mm_max_rows(device.index, kind)
+    up = kind == "lora" and K < N and not is_rocm_torch(torch) \
+        and "lora_up" in _TRITON_GROUPED_MM_AUTO_ROWS.get(_triton_grouped_mm_capability(device.index), ())
+    limit = _triton_grouped_mm_max_rows(device.index, "lora_up" if up else kind)
     if kind == "lora" and limit > 0 and _triton_grouped_mm_lora_rank_scaled():
         # Triton's LoRA cost grows with the rank, the per-expert loop's does not; ceil so no row is over budget.
         M = (M * max(min(K, N), 16) + 15) // 16
