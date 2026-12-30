@@ -2584,14 +2584,13 @@ def _has_token_labels(rows):
     names = getattr(rows, "column_names", None)
     if names is None:
         names = next(iter(rows), ())
-    # An all-None or one-number column holds no label per token.
-    feature = (getattr(rows, "features", None) or {}).get("labels")
+    feature =(getattr(rows, "features", None) or {}).get("labels")
     return "input_ids" in names and "labels" in names and not isinstance(feature, Value)
 
 
 @contextlib.contextmanager
 def _select_columns_keeps_labels():
-    # TRL before 1.7 selects only the ids and its own masks for packing and Liger, and would train on every token.
+    # TRL < 1.7 drops labels in select_columns for packing and Liger, so every token gets trained on.
     from datasets import Dataset, IterableDataset
 
     def keeping(original):
@@ -2614,7 +2613,6 @@ def _select_columns_keeps_labels():
 
 
 def _check_label_length(row, name = "a row"):
-    """Packing cuts every column at the lengths of the ids, so other labels would shift onto the next rows."""
     ids, labels = (0 if row[key] is None else len(row[key]) for key in ("input_ids", "labels"))
     if ids != labels:
         raise ValueError(

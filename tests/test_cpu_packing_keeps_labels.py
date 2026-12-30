@@ -85,7 +85,6 @@ def test_packed_rows_keep_their_labels(res):
     for kind in ("labels", "stream"):
         assert res[kind]["scored"] == answers, kind
         assert res[kind]["rows"] < 4, "nothing was packed"
-    # Without labels every token but the first of an example is scored.
     assert set(everything) <= set(res["no labels"]["scored"])
     assert res["no labels"]["rows"] == res["labels"]["rows"]
     assert res["restored"]
