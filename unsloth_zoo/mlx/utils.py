@@ -7649,7 +7649,7 @@ def _bind_prompt_media(row, messages, *kinds):
 def _flat_media_column(column, kind):
     ndim, flat = 3 if kind == "image" else 4, []
     for entry in column:
-        if isinstance(entry, (list, tuple)):  # images or whole clips, not one picture's pixels or one clip's frames
+        if isinstance(entry, (list, tuple)):
             nested = not any(isinstance(x, (list, tuple)) or kind == "video" and getattr(x, "ndim", 0) != ndim for x in entry)
         else:
             nested = getattr(entry, "ndim", 0) == ndim + 1
@@ -7658,7 +7658,6 @@ def _flat_media_column(column, kind):
 
 
 def _bind_mixed_media(item, messages, processor, prompt_completion=False):
-    """Fill the empty parts of a prompt that also holds its own media; the extractor reads every other row."""
     if not isinstance(item, dict) or not isinstance(messages, list):
         return item
     parts = [
@@ -7674,7 +7673,7 @@ def _bind_mixed_media(item, messages, processor, prompt_completion=False):
         ):
             continue
         if kind == "image":
-            slots = image_places(messages, _vlm_image_markers(processor)) or len(filled)  # None: numbered in the text
+            slots = image_places(messages, _vlm_image_markers(processor)) or len(filled)
         else:
             marker = getattr(processor, "video_token", None)
             slots = len(filled) + (sum(str(part.get("text")).count(marker) for part in parts) if marker else 0)
@@ -7682,7 +7681,7 @@ def _bind_mixed_media(item, messages, processor, prompt_completion=False):
         if isinstance(column, (list, tuple)) or getattr(column, "ndim", 0) in (1, 4 if kind == "image" else 5):
             flat = _flat_media_column(column, kind)
             full = len(flat) == slots and not (kind == "image" and prompt_completion)
-            if full and isinstance(column, (list, tuple)):  # nested images stay nested: the extractor does not resize them
+            if full and isinstance(column, (list, tuple)):  # nested media stay nested: the extractor does not resize them
                 flat = type(column)(entry for entry in column if entry is not None)
             item = {**item, kind + "s": flat}
             if full:

@@ -345,7 +345,6 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
 
 
 def _collated_media(monkeypatch, kind, parts, form = "messages", **columns):
-    """What the collator hands the processor for one row: image widths, or the shade of each clip."""
     from unsloth_zoo.mlx import utils
 
     class Reached(Exception):
@@ -381,11 +380,9 @@ def test_collate_fills_empty_slots_beside_inline_media(monkeypatch, kind, form):
     assert seen(empty, own, empty, **{column: [media(31), media(32)]}) == [31, 30, 32]
     assert seen(empty, own, **{kind: media(31)}) == [31, 30]
     assert empty == {"type": kind}
-    # One item per slot replaces the inline media too.
     assert seen(own, empty, **{column: [media(31), media(32)]}) == [31, 32]
     with pytest.raises(ValueError, match = f"1 bare {kind} placeholders but 3 column items"):
         seen(own, empty, **{column: [media(31)] * 3})
-    # With nothing to fill it, an empty slot is left to the template, which may skip it.
     nothing = []
     assert seen(own, empty) == seen(own, empty, **{column: nothing}) == [30]
     assert nothing == []
@@ -417,11 +414,9 @@ def test_collate_reads_a_full_column_as_it_is(monkeypatch, kind):
         assert _collated_media(monkeypatch, kind, parts, **{column: [media[1], None, media[2]]}) == [31, 32]
     stack = np.full((2, 40, 31, 3) if kind == "image" else (2, 2, 4, 4, 3), 31, np.uint8)
     assert _collated_media(monkeypatch, kind, [own, {"type": kind}], **{column: stack}) == [31, 31]
-    # Nested media stay nested: the extractor does not resize them.
     for nested in (media[1:3], stack):
         messages = [{"role": "user", "content": [own, {"type": kind}]}]
         assert _bind_mixed_media({column: [nested, None]}, messages, _FakeVideoProcessor())[column][0] is nested
-    # A marker in the text is a slot as well.
     marked = [own, {"type": kind}, {"type": "text", "text": f"<{kind}>"}]
     assert _collated_media(monkeypatch, kind, marked, **{column: media[1:]}) == [31, 32, 33]
 
