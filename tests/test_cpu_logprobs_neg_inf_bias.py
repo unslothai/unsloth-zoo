@@ -98,3 +98,17 @@ def test_entropy_request_keeps_trainable_head_log_probs_bitwise():
     plain, with_entropy = (cpu_chunked_log_probs(hidden, weight, None, targets, 0.7, None, 30.0, 1.0, outputs, rows = 7)[0]
                            for outputs in ((), ("entropy",)))
     assert torch.equal(plain, with_entropy)
+
+
+@pytest.mark.parametrize("head_grad", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_entropy_survives_a_large_offset_shared_by_all_logits(head_grad, compiled):
+    hidden = torch.ones(2, 1, requires_grad = True)
+    weight = torch.zeros(4, 1, requires_grad = head_grad)
+    bias = torch.tensor([1e8, 1e8, 1e8, 0.0], requires_grad = head_grad)
+    targets = torch.tensor([0, 3])
+    score = torch.compile(cpu_chunked_log_probs, backend = "aot_eager", fullgraph = True) if compiled else cpu_chunked_log_probs
+    entropy = score(hidden, weight, bias, targets, 1.0, None, outputs = ("entropy",), rows = 2)[1]
+    torch.testing.assert_close(entropy, torch.full((2,), 3.0).log())
+    for grad in torch.autograd.grad(entropy.sum(), (hidden, weight, bias) if head_grad else (hidden,)):
+        torch.testing.assert_close(grad, torch.zeros_like(grad), atol = 1e-6, rtol = 0.0)

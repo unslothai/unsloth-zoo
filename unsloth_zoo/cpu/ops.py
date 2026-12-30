@@ -532,13 +532,16 @@ class _LogProbAndEntropy(torch.autograd.Function):
         total = p.sum(-1, keepdim = True)
         log_others = total.log()
         log_p = -F.softplus(log_others + top - target)
-        rest = -torch.expm1(log_p)
+        # The entropy needs top - target first: a large offset shared by all logits rounds log_others away.
+        log_p_t = -F.softplus(log_others + (top - target))
+        p_t = log_p_t.exp()
+        rest = -torch.expm1(log_p_t)
         log_z = torch.logaddexp(log_others, target - top)
-        p_log_p = log_p.exp() * log_p.clamp_min(-200.0)
+        p_log_p = p_t * log_p_t.clamp_min(-200.0)
         entropy = rest * (log_z - (p * z).sum(-1, keepdim = True) / total) - p_log_p
         scale = rest / total
         # log_z reaches 3e38 when only the target is unmasked: times scale = 0 here, before a loss scale overflows it.
-        ctx.save_for_backward(z, p, y, rest, scale, (log_z - entropy) * scale, p_log_p + log_p.exp() * entropy)
+        ctx.save_for_backward(z, p, y, rest, scale, (log_z - entropy) * scale, p_log_p + p_t * entropy)
         return log_p.squeeze(-1), entropy.squeeze(-1)
 
     @staticmethod
