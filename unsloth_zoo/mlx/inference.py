@@ -7718,7 +7718,9 @@ def _gated_attention_class(base):
         # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
         positions = cache.positions if isinstance(cache, _AttentionTreeCache) else None
-        if _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
+        # A joint launch would make a cache-only chunk evaluate the query projection.
+        separate = length > matmul.LANE_QMM_MAX_ROWS and _cache_only_attended(cache)
+        if not separate and _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
             queries, keys = _prepared_heads(self, queries, keys, rope, offset, positions)
         else:
             queries, keys = (self.qk_norm(a.reshape(batch, length, -1, head_dim)) for a in (queries, keys))
@@ -12348,6 +12350,30 @@ _NAX_INT8_QMM_VERIFIED = {}
 _NAX_SORTED_GATHER_VERIFIED = {}
 _INT8_PREFILL_CHECKS = ContextVar("int8_prefill_checks", default = None)
 _CACHE_ONLY_TAIL = ContextVar("cache_only_tail", default = None)
+_CENTERED_CHUNK_CONTRACT = {
+    "mlx_vlm.models.muse_glimmer.language": {"LanguageModel.__call__": "bda054cf73273a97", "TextModel.__call__": "6d226ed3f627a71c",
+                                             "DecoderLayer.__call__": "1b14705823897aa7"},
+    "mlx_vlm.speculative.utils": {"SpeculativePrefill.append": "7a2fd221e76fbd67"}}
+
+
+def centered_chunk_tail(model, consumer, kwargs):
+    language = _loaded_module("mlx_vlm.models.muse_glimmer.language")
+    if language is None or type(model) is not language.LanguageModel or type(model.model) is not language.TextModel:
+        return None
+    ar, utils = _loaded_module("mlx_vlm.generate.ar"), _loaded_module("mlx_vlm.speculative.utils")
+    layers, cache = model.model.layers, kwargs.get("cache")
+    captures = kwargs.get("capture_layer_ids")
+    if (ar is None or utils is None or type(consumer) is not ar.SpeculativePrefill
+            or vars(type(consumer)).get("unsloth_upstream", type(consumer)) is not utils.SpeculativePrefill
+            or "append" in vars(consumer) or kwargs.get("speculative_verify") or kwargs.get("verify_block")
+            or captures is not None and (type(captures) not in (list, tuple) or len(layers) - 1 in captures)
+            or type(cache) is not list or not layers or len(layers) != len(cache) or any(c is cache[-1] for c in cache[:-1])
+            or type(layers[-1]) is not _centered_routed_class(language.DecoderLayer)
+            or _resolved_bindings(_CENTERED_CHUNK_CONTRACT, report = False) is None):
+        return None
+    return cache[-1]
+
+
 # Second fingerprints: mlx-vlm 0.8.5, which only narrows hidden-state returns to calls without layer taps.
 _CACHE_ONLY_CONTRACT = {
     "mlx_vlm.models.qwen4_exp.language": {
@@ -12383,7 +12409,7 @@ def cache_only_tail_entry(model, cache):
 
 @contextmanager
 def cache_only_tail(entry):
-    """For int8 prefill whose output only feeds its cache: int8 is declined once `entry`'s QSA layer has attended."""
+    """Decline eager work after the last required projections so MLX can prune the suffix."""
     tail = None if entry is None else _CacheOnlyTail(entry)
     token = _CACHE_ONLY_TAIL.set(tail)
     try:
@@ -12398,6 +12424,8 @@ def _cache_only_attended(cache):
     tail = _CACHE_ONLY_TAIL.get()
     if tail is not None and tail.entry is cache and tail.declined is None:
         tail.declined = _INT8_PREFILL_CHECKS.set(False)
+        return True
+    return False
 
 
 _ONE_TOKEN_FORWARD = ContextVar("one_token_forward", default = False)

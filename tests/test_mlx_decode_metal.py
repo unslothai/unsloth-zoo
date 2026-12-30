@@ -4940,6 +4940,59 @@ def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64, hidden
     return glimmer, model
 
 
+def test_centered_chunk_keeps_cache_and_only_skips_unread_queries(monkeypatch):
+    from unsloth_zoo.mlx import generate
+    ar = importlib.import_module("mlx_vlm.generate.ar")
+    if decode._ast_fingerprint(ar.generate_step.__wrapped__) != "715fa5761fd6671e":
+        pytest.skip("requires the pinned chunk consumer")
+    glimmer, model = _glimmer()
+    last = model.model.layers[-1]
+    ids = mx.random.randint(0, 64, (1, 87), key = mx.random.key(8))
+    embeds = model.model.embed_norm(model.model.embed_tokens(ids))
+    events, joined = [], []
+    forward, heads = glimmer.MLP.__call__, decode._prepared_heads
+
+    def observe(self, x):
+        if self is last.mlp:
+            events.append((x.shape[1], decode._INT8_PREFILL_CHECKS.get()))
+        return forward(self, x)
+
+    def run(step, n):
+        joined.clear(), events.clear()
+        outer = SimpleNamespace(language_model = model, get_input_embeddings = lambda *a, **kw:
+                                SimpleNamespace(inputs_embeds = embeds[:, :n], to_dict = dict))
+        cache = model.make_cache()
+        token, scores = next(step(ids[:, :n], outer, None, None, prompt_cache = cache, prefill_step_size = 43, max_tokens = 1))
+        return token, scores, [c._temporal_order(x) if hasattr(c, "_temporal_order") else x for c in cache for x in c.state]
+
+    monkeypatch.setattr(glimmer.MLP, "__call__", observe)
+    monkeypatch.setattr(decode, "_prepared_heads", lambda layer, queries, *args: (
+        layer is last.self_attn and joined.append(queries.shape[1]), heads(layer, queries, *args))[1])
+    with decode.inference_scopes(model):
+        stock = ar.generate_step
+        overlapped = generate._overlapped_prefill(stock)
+        # 87 rows: two full chunks, whose output nobody reads, then the last token.
+        token, scores, expected = run(stock, 87)
+        assert 43 in joined
+        actual, merged, arrays = run(overlapped, 87)
+        assert set(joined) == {1} and events[:3] == [(43, False), (43, False), (1, None)] and token == actual
+        for a, b in zip((scores, *expected), (merged, *arrays), strict = True):
+            _equal(a, b)
+        for taps, skipped in (([0, 1], False), ([0, 2], None)):
+            args = dict(inputs_embeds = embeds, capture_layer_ids = taps, logits_to_keep = 1)
+            consumer = ar.SpeculativePrefill(None, None)
+            consumer.kwargs = {"capture_layer_ids": taps}
+            output = model(cache = model.make_cache(), **args)
+            for checked, seen in ((None, skipped), (True, False if skipped is False else [])):
+                with monkeypatch.context() as m:
+                    m.setattr(decode, "_INT8_PREFILL_CHECKS", ContextVar("checks", default = checked))
+                    result = generate._prefill_chunk(model, _consumer = consumer, cache = model.make_cache(), **args)
+                    assert events[-1] == (87, seen) and decode._INT8_PREFILL_CHECKS.get() is checked
+                for a, b in zip(output.hidden_states, result.hidden_states, strict = True):
+                    _equal(a, b)
+                checked or _equal(result.logits, output.logits)
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_centered_decoder_is_native_bitwise_and_writes_through_each_cache(dtype, monkeypatch):
     glimmer, model = _glimmer(dtype)
