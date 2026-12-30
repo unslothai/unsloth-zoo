@@ -94,6 +94,7 @@ from unsloth_zoo.temporary_patches.common import (
 )
 from .log import logger
 from unsloth_zoo_downloads import vllm_lora_add
+from .pickle_guard import require_safe_torch_load
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
 from unsloth_zoo.out_of_memory import out_of_memory_errors
@@ -9052,17 +9053,6 @@ def _is_moe_per_expert_lora_key(key):
     )
 
 
-def _require_safe_adapter_bin_load(bin_path):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True.
-    # All Unsloth Zoo code licensed under LGPLv3
-    from packaging.version import Version
-    if Version(str(torch.__version__)).release < (2, 6):
-        raise ValueError(
-            f"Unsloth: {bin_path} is a pickle, and torch {torch.__version__} cannot load one safely. "
-            "Upgrade torch to 2.6 or newer, or save the adapter as adapter_model.safetensors."
-        )
-
-
 def _saved_adapter_lora_keys(save_directory):
     """Adapter key names read from disk; [] when unreadable, since that error is vLLM's to raise."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -9077,7 +9067,7 @@ def _saved_adapter_lora_keys(save_directory):
         except Exception:
             return []
     elif os.path.isfile(bin_path):
-        _require_safe_adapter_bin_load(bin_path)
+        require_safe_torch_load(bin_path, "save the adapter as adapter_model.safetensors", torch)
         try:
             state_dict = torch.load(bin_path, map_location = "cpu", weights_only = True)
             keys = list(state_dict.keys())
@@ -9096,7 +9086,7 @@ def _saved_adapter_lora_tensors(save_directory):
         state_dict = load_file(safetensors_path, device = "cpu")
     else:
         bin_path = os.path.join(save_directory, "adapter_model.bin")
-        _require_safe_adapter_bin_load(bin_path)
+        require_safe_torch_load(bin_path, "save the adapter as adapter_model.safetensors", torch)
         state_dict = torch.load(bin_path, map_location = "cpu", weights_only = True)
     return state_dict
 
