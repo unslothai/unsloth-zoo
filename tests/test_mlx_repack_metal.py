@@ -66,15 +66,16 @@ def _qlinear(k, n, *, bits=4, group_size=64, bias=False, dtype=mx.bfloat16, free
 
 @nax_only
 @pytest.mark.parametrize("bits", [3, 5, 6])
-@pytest.mark.parametrize("n,k", [(3776, 1536), (6688, 3584), (16672, 5632), (2048, 4096)])
-def test_held_out_repack_record_operands(monkeypatch, tmp_path, bits, n, k):
+@pytest.mark.parametrize("n,k,few_on", [(3776, 1536, True), (3776, 1536, False), (6688, 3584, True), (16672, 5632, True), (2048, 4096, True)])
+def test_held_out_repack_record_operands(monkeypatch, tmp_path, bits, n, k, few_on):
     monkeypatch.setattr(repack, "_CACHE_PATH", tmp_path)
     monkeypatch.setattr(repack, "_READY", {})
+    if not few_on: monkeypatch.setattr(repack, "_few_rows_ready", lambda: False)
     assert repack.record_supported(n, k // 64, bits)
     w = mx.random.normal((n, k), key=mx.random.key(19)).astype(mx.bfloat16)
     stock = mx.quantize(w, group_size=64, bits=bits)
     selection = repack.prepare_record(stock, bits)
-    assert selection is not None
+    assert selection is not None and (selection[1].wide == repack._FEW_ROWS) is few_on
     record, profile = selection
     x = mx.random.normal((33, k), key=mx.random.key(29)).astype(mx.bfloat16)
     token = matmul.fast_lane_verify.set(True)
@@ -89,6 +90,11 @@ def test_held_out_repack_record_operands(monkeypatch, tmp_path, bits, n, k):
             else:
                 base = matmul.lane_qmm(x[:m], *stock, 64, bits)
             out = repack.record_project_rows(x[:m], record, n, bits, profile)
+            if m >= 5 and profile.wide == repack._FEW_ROWS:
+                parts = (x[:m],) if m <= 16 else (x[:(s := profile.extra[m - 17])], x[s:m])
+                want = mx.concatenate([mx.quantized_matmul(x[:6], *stock, transpose=True, group_size=64, bits=bits)[:5] if len(p) == 5 else mx.quantized_matmul(p, *stock, transpose=True, group_size=64, bits=bits) for p in parts])
+                assert mx.array_equal(out.view(mx.uint16), want.view(mx.uint16)).item(), m
+                continue
             if m <= 4:
                 assert mx.array_equal(out.view(mx.uint16), base.view(mx.uint16)).item(), m
             errors, stock_errors = _ulps(out, ref[:m]), _ulps(base, ref[:m])
@@ -655,6 +661,31 @@ def test_lone_projections_pack_by_launch_width_input_depth_and_head_rows(bits, n
     widths = repack.served_widths.set(tuple(range(low, low + 6)))
     assert repack._worth_alone(bits, n, k, head, bits in (4, 8)) is worth
     repack.served_widths.reset(widths)
+
+def _pack_for_test(monkeypatch, tmp_path, projs, *, worth=None, ready=None):
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    root = nn.Module()
+    dict.update(root, {f"p{i}": p for i, p in enumerate(projs)})
+    root.eval()
+    with monkeypatch.context() as mp:
+        for obj, attr, val in ((repack, "_CACHE_PATH", tmp_path), (repack, "_READY", {}), (repack, "worth_repacking", worth), (repack, "_few_rows_ready", ready), (inference, "_lane_coverage", lambda *_: (None, None, [root], list(projs)))):
+            if val is not None: mp.setattr(obj, attr, val)
+        repack.repack_target(root)
+    return root
+
+
+def test_few_rows_selection_and_record_fallback(monkeypatch):
+    for bits in (3, 4, 5, 6, 8):
+        low = 4 if bits == 4 else 5
+        assert all(repack.few_rows_supported(low, bits, gs, 512, 1024, nax_on=True) and repack.few_rows_supported(16, bits, gs, 512, 1024, nax_on=True)
+                   and not repack.few_rows_supported(low - 1, bits, gs, 512, 1024, nax_on=True) and not repack.few_rows_supported(17, bits, gs, 512, 1024, nax_on=True) for gs in (32, 64, 128))
+    assert repack._FEW_ROWS_PROBE_KEY in repack._route_config()
+    assert not any(repack.few_rows_supported(*a[:5], nax_on=a[5]) for a in ((8, 2, 64, 512, 1024, True), (8, 4, 16, 512, 1024, True), (8, 4, 64, 480, 1024, True), (8, 4, 64, 528, 1024, True), (8, 4, 64, 512, 512, True), (8, 4, 64, 512, 1088, True), (8, 4, 64, 512, 1024, False)))
+    seen, tried, prof = [], [], repack.RepackProfile(repack._ROW_QMV, repack._ROW_QMV, repack._FEW_ROWS, repack._FEW_ROWS, extra=tuple(m // 2 for m in range(17, 33)), exact=(repack._ROW_QMV,) * 3)
+    for attr, fn in (("few_rows", lambda x, w, b, *, group_size=64: seen.append((x.shape[0], b, group_size)) or x), ("_wide_rows", lambda *a: tried.append(a[5]) or mx.zeros((17, 4), mx.bfloat16)), ("_ulps", lambda *a: np.zeros((17, 4))), ("_accurate", lambda *a: True)):
+        monkeypatch.setattr(repack, attr, fn)
+    repack.record_project(mx.zeros((8, 1024), mx.bfloat16), None, 512, 5, repack._FEW_ROWS, group_size=32)
+    assert seen == [(8, 5, 32)] and repack._profile_few_widths(prof, 32) == set(range(5, 33)) and repack._wide_split(mx.zeros((17, 1024), mx.bfloat16), lambda v: v, None, np.zeros((17, 4)), 4, 5, prof) == 15 and 0 not in tried
 
 
 def test_repack_prefill_preparation_samples_past_the_batched_heights(monkeypatch):
