@@ -5,6 +5,7 @@ __all__ = ["install_cpu_training_defaults", "normalize_cpu_training_arguments", 
 
 import contextlib
 import functools
+import inspect
 import json
 import math
 import os
@@ -1119,7 +1120,7 @@ def _patch_cpu_num_items(trainer_cls):
         return False
 
     # loss_utils imports fused_losses, so import it at the first batch, not during `import unsloth`.
-    def causal_head(trainer, model):
+    def causal_head(trainer, model, evaluating = False):
         """Masked LM, classification, QA and encoder-decoder heads keep transformers' count."""
         from unsloth_zoo.loss_utils import (
             NON_CAUSAL_HEADS, _loss_shifts_labels, _unwrap_training_wrappers, counts_unshifted_labels,
@@ -1131,8 +1132,9 @@ def _patch_cpu_num_items(trainer_cls):
             m = m.get_base_model()
         if m is None or any(head in type(m).__name__ for head in NON_CAUSAL_HEADS):
             return False
-        if num_items_labels_convention(model) is not None or counts_unshifted_labels(m):
-            return True
+        convention = num_items_labels_convention(model)
+        if convention is not None or counts_unshifted_labels(m):
+            return not evaluating or convention == "shifted"
         return _loss_shifts_labels(trainer, m, bool(getattr(getattr(m, "config", None), "is_encoder_decoder", False)))
 
     @functools.wraps(original)
@@ -1145,6 +1147,29 @@ def _patch_cpu_num_items(trainer_cls):
 
     get_batch_samples._unsloth_cpu = True
     trainer_cls.get_batch_samples = get_batch_samples
+
+    counter = getattr(trainer_cls, "_get_num_items_in_batch", None)
+    if counter is None or "_loss_shifts_labels" in inspect.unwrap(counter).__code__.co_names:
+        return True
+
+    def predicted(batch):
+        if not hasattr(batch, "get"):
+            return batch
+        labels = batch.get("shift_labels")
+        if labels is None and getattr(batch.get("labels"), "ndim", 0) == 2:
+            # The first column is no target, but a batch without any other keeps it: 0 / 0 is nan.
+            labels = batch["labels"]
+            if (labels[:, 1:] != -100).any():
+                labels = labels[:, 1:]
+        return batch if labels is None else {"labels": labels}
+
+    @functools.wraps(counter)
+    def _get_num_items_in_batch(self, batch_samples, *args, **kwargs):
+        if causal_head(self, getattr(self, "model", None), evaluating = True):
+            batch_samples = [predicted(batch) for batch in batch_samples]
+        return counter(self, batch_samples, *args, **kwargs)
+
+    trainer_cls._get_num_items_in_batch = _get_num_items_in_batch
     return True
 
 
@@ -2579,22 +2604,84 @@ class _SingleBosPromptTokenizer:
         return self._tokenizer(text = text, **kwargs)
 
 
+def _has_token_labels(rows):
+    from datasets import Value
+    names = getattr(rows, "column_names", None)
+    if names is None:
+        names = next(iter(rows), ())
+    # An all-None or one-number column holds no label per token.
+    feature = (getattr(rows, "features", None) or {}).get("labels")
+    return "input_ids" in names and "labels" in names and not isinstance(feature, Value)
+
+
 @contextlib.contextmanager
-def _same_rows_for_any_num_proc():
+def _select_columns_keeps_labels():
+    # TRL < 1.7 drops labels in select_columns for packing and Liger, so every token gets trained on.
+    from datasets import Dataset, IterableDataset
+
+    def keeping(original):
+        @functools.wraps(original)
+        def select_columns(self, column_names, *args, **kwargs):
+            names = [column_names] if isinstance(column_names, str) else list(column_names)
+            if "input_ids" in names and "labels" not in names:
+                names.append("labels")
+            return original(self, names, *args, **kwargs)
+        return select_columns
+
+    originals = {cls: cls.select_columns for cls in (Dataset, IterableDataset)}
+    for cls, original in originals.items():
+        cls.select_columns = keeping(original)
+    try:
+        yield
+    finally:
+        for cls, original in originals.items():
+            cls.select_columns = original
+
+
+def _check_label_length(row, name = "a row"):
+    ids, labels = (0 if row[key] is None else len(row[key]) for key in ("input_ids", "labels"))
+    if ids != labels:
+        raise ValueError(
+            f"Unsloth: `labels` needs one entry per token of `input_ids` to be packed, but {name} has "
+            f"{ids} ids and {labels} labels."
+        )
+    return {}
+
+
+def _check_label_lengths(rows):
+    import pyarrow.compute as pc
+    rows = rows.with_format("arrow", columns = ["input_ids", "labels"])
+    for start in range(0, len(rows), 1000):
+        table = rows[start : start + 1000]
+        lengths = (pc.fill_null(pc.list_value_length(table[key]), 0) for key in ("input_ids", "labels"))
+        i = pc.index(pc.not_equal(*lengths), True).as_py()
+        if i >= 0:
+            _check_label_length({key: table[key][i].as_py() for key in ("input_ids", "labels")}, f"row {start + i}")
+
+
+@contextlib.contextmanager
+def _same_rows_for_any_num_proc(rows = None):
+    from datasets import Dataset
     from trl.trainer import sft_trainer
     from unsloth_zoo.dataset_utils import same_rows_when_packed
     original = getattr(sft_trainer, "pack_dataset", None)
     if original is None:
         yield
         return
+    labelled = rows is not None and _has_token_labels(rows)
 
     @functools.wraps(original)
     def pack_dataset(dataset, *args, **kwargs):
+        if labelled and isinstance(rows, Dataset):
+            _check_label_lengths(rows)  # before TRL shuffles, so the row number is the user's
+        elif labelled:
+            dataset = dataset.map(_check_label_length, features = getattr(dataset, "features", None))
         return original(same_rows_when_packed(dataset), *args, **kwargs)
 
     sft_trainer.pack_dataset = pack_dataset
     try:
-        yield
+        with _select_columns_keeps_labels() if labelled else contextlib.nullcontext():
+            yield
     finally:
         sft_trainer.pack_dataset = original
 
@@ -2748,7 +2835,7 @@ def _make_cpu_sft_trainer(base):
                                               trim_padding = self._trim_sft_padding)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
-            with _same_rows_for_any_num_proc():
+            with _same_rows_for_any_num_proc(dataset if packing or getattr(args, "use_liger_kernel", False) else None):
                 return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value fails on torch config modules when dataset_num_proc > 1.

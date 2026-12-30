@@ -51,6 +51,7 @@ from .pillow_gray16 import patch_pillow_gray16, scales_gray16
 patch_pillow_gray16()
 import base64
 import contextvars
+import copyreg
 from io import BytesIO
 import math
 import time
@@ -2078,6 +2079,31 @@ def _tell_image_column(message):
     logger.warning(f"Unsloth: {message}")
 
 
+def _collator_settings(collator):
+    return {
+        name: getattr(collator, name) for name in copyreg._slotnames(type(collator))
+        if name != "train_on_responses_only" and name[0] != "_" and hasattr(collator, name)
+    }
+
+
+def _same_setting(value, seen):
+    # Pickling breaks number identity: compare ints and floats by value.
+    return value is seen or (type(value) is type(seen) and type(value) in (int, float) and value == seen)
+
+
+def _own_collator(collator):
+    """Not copy.copy: a subclass may drop attributes in __copy__ or __getstate__."""
+    own = object.__new__(type(collator))
+    for name in copyreg._slotnames(type(collator)):
+        if hasattr(collator, name):
+            setattr(own, name, getattr(collator, name))
+    if hasattr(collator, "__dict__"):
+        own.__dict__ = collator.__dict__
+    if hasattr(type(own), "_followed") and getattr(own, "_followed", None) is None:
+        own._followed = (collator, _collator_settings(collator))
+    return own
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
@@ -2089,6 +2115,7 @@ class UnslothVisionDataCollator:
         "completion_only_loss", "pad_to_multiple_of", "size_func",
         "_seen_supervised", "_warned_unsupervised", "audio_call_kwarg",
         "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images", "_chat_stops",
+        "_followed",
     )
 
     def __init__(
@@ -2278,7 +2305,18 @@ class UnslothVisionDataCollator:
             if end is not None: text += end[0]
         return text
 
+    def _follow(self):
+        """A trainer's own copy takes over what is changed later on the collator it was made from."""
+        collator, seen = self._followed
+        settings = _collator_settings(collator)
+        for name, value in settings.items():
+            if name not in seen or not _same_setting(value, seen[name]):
+                setattr(self, name, value)
+        self._followed = (collator, settings)
+
     def __call__(self, examples):
+        if getattr(self, "_followed", None) is not None:
+            self._follow()
         batch = self._collate(examples)
         response_masker = getattr(self, "train_on_responses_only", None)
         if response_masker:
@@ -2303,7 +2341,7 @@ class UnslothVisionDataCollator:
         if getattr(self, "split_generation_prompt", False) and getattr(self, "train_on_responses_only", None):
             split = self._split_at_generation_prompt(examples)
             if split is not None:
-                return self._collate_prompt_completion(split)
+                return self._collate_prompt_completion(split, keep_earlier_answers = True)
 
         texts  = []
         images = []
@@ -2429,19 +2467,24 @@ class UnslothVisionDataCollator:
             logger.warning(msg)
 
     def _split_at_generation_prompt(self, examples):
-        """Single-answer chats as prompt / completion rows; None if any row has another shape."""
         split = []
         for example in examples:
             messages = self._select_messages_or_raw(example)
-            if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
-                return None
-            roles = [m.get("role") for m in messages]
-            if not roles or roles[-1] != "assistant" or roles.count("assistant") != 1:
+            if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
                 return None
             row = dict(example) if isinstance(example, dict) else {}
-            row["prompt"], row["completion"] = messages[:-1], messages[-1:]
+            end = len(messages) - (messages[-1].get("role") == "assistant")
+            row["prompt"], row["completion"] = messages[:end], messages[end:]
             split.append(row)
-        return split
+        # The split keeps the start of a long chat: truncation_side = "left" asks for its end.
+        cuts_start = self.max_seq_length is not None and \
+            getattr(getattr(self.processor, "tokenizer", self.processor), "truncation_side", "right") == "left"
+        if cuts_start and not all(self._has_one_answer(row) for row in split): return None
+        return split if any(row["completion"] for row in split) else None
+
+    @staticmethod
+    def _has_one_answer(row):
+        return bool(row["completion"]) and not any(m.get("role") == "assistant" for m in row["prompt"])
 
     def _select_messages_or_raw(self, example):
         if "messages" in example:
@@ -2566,6 +2609,13 @@ class UnslothVisionDataCollator:
         return messages
 
     def _call_processor(self, proc_kwargs, has_images):
+        # Newer transformers no longer refuse Mllama's mixed rows, but return too few aspect ratios for them.
+        if (
+            has_images and "text" in proc_kwargs and "videos" not in proc_kwargs and "audio" not in proc_kwargs
+            and any(len(row) == 0 for row in proc_kwargs["images"])
+            and any(cls.__name__ == "MllamaProcessor" for cls in type(self.processor).__mro__)
+        ):
+            return self._call_processor_mixed_rows(proc_kwargs)
         try:
             return self.processor(**proc_kwargs)
         except ValueError as e:
@@ -3067,13 +3117,22 @@ class UnslothVisionDataCollator:
                 token_type_ids = torch.cat((token_type_ids, pad_token_type_ids), dim=1)
         return [input_ids, attention_mask, completion_mask] + ([token_type_ids] if token_type_ids is not None else [])
 
-    def _collate_prompt_completion(self, examples):
+    def _count_final_space_tokens(self, text):
+        if not text[-1:].isspace(): return 0
+        tokenizer = getattr(self.processor, "tokenizer", self.processor)
+        line = text[text.rstrip().rfind("\n") + 1:]
+        count = lambda part: len(tokenizer(part, add_special_tokens = False)["input_ids"])
+        return max(count(line) - count(line.rstrip()), 0)
+
+    def _collate_prompt_completion(self, examples, keep_earlier_answers = False):
         prompt_texts, completion_texts, images, videos, audios = [], [], [], [], []
         video_kwargs = {'fps': []}
         prompt_ids, completion_ids = ([], []) if _renders_segment_ids(self.processor) else (None, None)
 
         for ex in examples:
             p, c = ex["prompt"], ex["completion"]
+            # Longer chats stop at a picture that cannot be read, as they do when they are not split.
+            long_chat = keep_earlier_answers and not self._has_one_answer(ex)
 
             is_p_msgs = isinstance(p, list) and (len(p) == 0 or isinstance(p[0], dict))
             is_c_msgs = isinstance(c, list) and (len(c) == 0 or isinstance(c[0], dict))
@@ -3081,7 +3140,7 @@ class UnslothVisionDataCollator:
             if is_p_msgs:
                 turns = p + c if is_c_msgs else p
                 ex = self._read_image_column(ex, turns)
-                ex = self._read_prompt_completion_images(ex, turns)
+                if not long_chat: ex = self._read_prompt_completion_images(ex, turns)
                 turns = self._place_column_images(ex, turns)
                 p, c = turns[:len(p)], turns[len(p):] if is_c_msgs else c
                 self._validate_and_normalize_first_message(p)
@@ -3095,7 +3154,8 @@ class UnslothVisionDataCollator:
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
-                self._validate_and_normalize_first_message(c)
+                if not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
+                    self._validate_and_normalize_first_message(c)
                 if self.assistant_single_content:
                     self._collapse_assistant_content(c)
                 c = self._clean_none_keys(c)
@@ -3121,7 +3181,10 @@ class UnslothVisionDataCollator:
             column = as_image_column(ex.get("images"))
             if column is not ex.get("images") and self._takes_one_image(p_txt):
                 ex = {**ex, "images": column}
-            imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
+            if long_chat:
+                imgs, vids, vids_kwarg = self._extract_images_videos_for_example(ex, p + c)
+            else:
+                imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
             imgs = self._resize_images_inplace(imgs)
 
             prompt_texts.append(p_txt)
@@ -3190,7 +3253,14 @@ class UnslothVisionDataCollator:
         input_ids = torch.cat((p_ids, c_ids), dim=1)
         untruncated_ids = input_ids
         attention_mask = torch.cat((p_m, c_m), dim=1)
-        completion_mask = torch.cat((torch.zeros_like(p_m), c_m), dim=1)
+        p_answers = torch.zeros_like(p_m)
+        if keep_earlier_answers:
+            # The response masker finds the earlier answers of a chat, but would also train the prompt's final space.
+            for i, ex in enumerate(examples):
+                if not self._has_one_answer(ex):
+                    spaces = self._count_final_space_tokens(prompt_texts[i]) if ex["completion"] else 0
+                    p_answers[i, :p_m.shape[1] - spaces] = 1
+        completion_mask = torch.cat((p_answers, c_m), dim=1)
         if p_tt is not None or c_tt is not None:
             # A side missing the key is text-only: type 0 in both vocabularies
             if p_tt is None: p_tt = torch.zeros_like(p_ids)

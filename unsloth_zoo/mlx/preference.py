@@ -19,6 +19,7 @@ import numpy as np
 # Absolute: transformers' remote-code walk misresolves `from .cce.runtime_cce` and dies on a missing file.
 from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _resolve_chunk_size
 from .utils import (
+    _bind_prompt_media,
     live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
@@ -30,7 +31,13 @@ from .utils import (
     _as_numpy_vlm_field,
     _config_get,
     _encode_mlx_prompt_completion,
+    _AudioClip,
+    _assert_audio_runs_intact,
+    _assert_text_carries_no_audio_delimiters,
+    _check_one_modality,
+    _extract_vlm_audio,
     _extract_vlm_media,
+    _split_audio_past_the_window,
     _finite_batch_schedule,
     _finite_row_schedule,
     _length_sorted_windows,
@@ -48,6 +55,8 @@ from .utils import (
     _preserved_preprocessing_rng,
     _processor_vlm_inputs,
     _render_vlm_messages,
+    _snapshot_formatted_vlm_row,
+    _raw_row_has_audio,
     _row_has_images,
     _to_mx_vlm_batch,
     _torch_randperm_order,
@@ -62,6 +71,8 @@ from .utils import (
     _vlm_pipeline_disposable_keys,
     _vlm_clip_frames,
     _vlm_size_factor,
+    _mlx_vlm_canonical_model_type,
+    _vlm_encodes_both_media,
     _vlm_token_aligned_sidecars,
     _vlm_vision_part_state,
     _vlm_width_survey,
@@ -103,9 +114,10 @@ class VisionPreferenceRow(TokenizedPreferenceRow):
 class PromptImages:
     """A row's prompt images, re-read from the dataset per batch when possible so no decode outlives it."""
 
-    __slots__ = ("read", "count", "prompt_ids", "digest")
+    __slots__ = ("read", "count", "prompt_ids", "digest", "has_audio")
 
-    def __init__(self, read, count, prompt_ids, digest):
+    def __init__(self, read, count, prompt_ids, digest, has_audio=False):
+        self.has_audio = has_audio
         self.read = read
         self.count = count
         self.prompt_ids = prompt_ids
@@ -159,9 +171,92 @@ class PromptVideo:
         return np.asarray(self.frames, dtype=dtype)
 
 
+def _prompt_audio(row, processor):
+    prompt = row["prompt"]
+    messages = _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else None
+    source = _bind_prompt_media(row, messages, "audio") if messages else row
+    clips = _extract_vlm_audio(source, messages or [], processor)
+    if not clips or messages is None:
+        return row, clips
+    messages, clips = _split_audio_past_the_window(messages, clips, processor)
+    return {**row, "prompt": messages}, clips
+
+
+def _phi_image_prompt(processor, inputs):
+    if inputs.get("pixel_attention_mask") is None:
+        return None
+    kind = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    if kind in ("phi4mm", "phi4-siglip", "phi4_siglip"):
+        return kind
+    return None
+
+
+def _prompt_inputs(processor, texts, media_rows, model_config=None):
+    audio = [[item for item in row if isinstance(item, _AudioClip)] for row in media_rows]
+    if _config_get(model_config, "_unsloth_switches_modality"):
+        _check_one_modality([len(row) > len(clips) for row, clips in zip(media_rows, audio)], audio)
+    if any(audio):
+        _assert_text_carries_no_audio_delimiters(texts, audio, processor)
+    inputs = _processor_vlm_inputs(
+        processor, texts, max_seq_length=None, truncation=False, padding_side="right",
+        all_audio=audio, **_media_inputs(media_rows),
+    )
+    if any(audio):
+        _assert_audio_runs_intact(inputs, list(map(len, audio)), processor, None, truncated=False, clips=audio)
+    kind = _phi_image_prompt(processor, inputs)
+    if kind:
+        from .compile import _PATCHED_ARCHES
+        if kind.replace("-", "_") not in _PATCHED_ARCHES:
+            raise ValueError(
+                "Unsloth MLX: Phi-4 image prompts require patch_mode='patched'. "
+                "The native embedder treats each expanded token as a separate image."
+            )
+        expanded = _prepare_vlm_batch_for_compile(
+            dict(inputs), {"model_type": kind}, phase="content",
+        )
+        inputs["input_ids"] = expanded["input_ids"]
+        inputs["attention_mask"] = expanded["attention_mask"]
+    return inputs
+
+
+def _generation_media(inputs):
+    media = {
+        key: value for key, value in inputs.items()
+        if key not in ("input_ids", "attention_mask", "labels") and not key.startswith("_unsloth_")
+    }
+    if timing := inputs.get("_unsloth_second_per_grid_ts"):
+        media["second_per_grid_ts"] = np.asarray(timing, dtype=np.float32)
+    return media
+
+
+def _prepare_scoring_batch(inputs, model_config, processor):
+    if (
+        "cross_attention_mask" in inputs and len(inputs["input_ids"]) > 1
+        and _config_get(model_config, "model_type") == "mllama"
+    ):
+        from .compile import _PATCHED_ARCHES
+        if "mllama" not in _PATCHED_ARCHES:
+            raise ValueError(
+                "Unsloth MLX: scoring multiple Mllama image rows requires patch_mode='patched'. "
+                "The native model takes only the first row of the vision output."
+            )
+    timing = inputs.pop("second_per_grid_ts", None)
+    if timing is not None:
+        inputs["_unsloth_second_per_grid_ts"] = tuple(timing)
+    batch = _to_mx_vlm_batch(inputs)
+    batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
+    if _phi_image_prompt(processor, batch):
+        ids = batch.pop("input_ids")
+        # Normalize the vision metadata without expanding already repeated placeholders.
+        batch = _prepare_vlm_batch_for_compile(batch, model_config, phase="content")
+        batch["input_ids"] = ids
+        return _prepare_vlm_batch_for_compile(batch, model_config, phase="positions")
+    return _prepare_vlm_batch_for_compile(batch, model_config)
+
+
 def _media_inputs(media_rows):
     """``_processor_vlm_inputs`` media keywords for each row's images and PromptVideo clips."""
-    images = [[item for item in row if not isinstance(item, PromptVideo)] for row in media_rows]
+    images = [[item for item in row if not isinstance(item, (PromptVideo, _AudioClip))] for row in media_rows]
     videos = [[item for item in row if isinstance(item, PromptVideo)] for row in media_rows]
     if not any(videos):
         return {"all_images": images}
@@ -428,6 +523,7 @@ def _maybe_extract_prompt(row):
         )
     if "prompt" in row and _is_messages(row["prompt"]) == _is_messages(row["chosen"]):
         return row, False
+    _require_text_turns(row.get("prompt"))
     prompt, chosen, rejected = _extract_prompt(row["chosen"], row["rejected"])
     return {**row, "prompt": prompt, "chosen": chosen, "rejected": rejected}, True
 
@@ -468,6 +564,11 @@ def _append_to_assistant(prompt, completion):
     return merged
 
 
+def _require_text_turns(*turns):
+    if any(_media_in(messages, kind) for messages in turns for kind in ("image", "audio")):
+        raise ValueError("Unsloth MLX: media requires a processor and matching chat formats.")
+
+
 def _render_completions(
     tokenizer, row, names, *, extracted=False, is_vlm=False, trl_vision=False,
 ):
@@ -495,6 +596,8 @@ def _render_completions(
             )
         return prompt, [prompt + completion for completion in completions]
 
+    if not is_vlm:
+        _require_text_turns(prompt, *completions)
     completions = [
         _normalize_mlx_messages(completion, is_vlm=is_vlm)
         for completion in completions
@@ -782,25 +885,36 @@ _VIDEO_KEYS = ("video", "videos", "video_url", "input_video", "pixel_values_vide
 _IMAGE_KEYS = ("image", "images", "image_url", "input_image", "pixel_values")
 
 
-def _vision_prompt_images(row, image_size, size_factor=None, clip_frames=None):
-    """The prompt's images and PromptVideo clips, refusing media the model would not condition on."""
+def _supports_joint_media(processor):
+    model_type = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    return _vlm_encodes_both_media(_mlx_vlm_canonical_model_type(model_type))
+
+
+def _prompt_has_part(prompt, types):
+    return _is_messages(prompt) and any(
+        isinstance(part, dict) and part.get("type") in types
+        for message in _normalize_mlx_messages(prompt, is_vlm=True) if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
+def _vision_prompt_media(row, image_size, processor):
+    row = dict(row)
+    if ("image" in row or "images" in row) and (
+        _raw_row_has_audio(row)
+        or (_prompt_has_part(row["prompt"], _VIDEO_PART_TYPES) and _supports_joint_media(processor))
+    ):
+        # A singular image fills missing slots; promoting it to images overrides inline pixels.
+        row["prompt"] = _with_trl_image_parts(row)["prompt"]
     filled = lambda item, *keys: any(
         item.get(key) is not None and (not isinstance(item[key], list) or item[key])
         for key in keys
     )
     completions = [key for key in ("chosen", "rejected", "completion") if key in row]
     fields = ("prompt", *completions)
-    if (
-        filled(row, "audio", "audios")
-        or any(_media_in(row[key], "audio") for key in fields)
-    ):
+    if any(_media_in(row[key], kind) for key in completions for kind in ("image", "audio")):
         raise ValueError(
-            "Unsloth MLX preference: audio rows are not supported for preference "
-            "training."
-        )
-    if any(_media_in(row[key], "image") for key in completions):
-        raise ValueError(
-            "Unsloth MLX preference: images and videos belong to the prompt. TRL "
+            "Unsloth MLX preference: images, audio and videos belong to the prompt. TRL "
             "tokenizes completions as plain text, so media in one would never "
             "reach the model."
         )
@@ -809,7 +923,8 @@ def _vision_prompt_images(row, image_size, size_factor=None, clip_frames=None):
         _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else []
     )
     images, videos, video_kwargs = _extract_vlm_media(
-        row, messages, image_size, size_factor=size_factor, clip_frames=clip_frames,
+        _bind_prompt_media(row, messages, "image", "video"), messages, image_size,
+        size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
     )
     rates = list(video_kwargs.get("fps") or ())
     media = (*images, *(
@@ -833,24 +948,47 @@ def _vision_prompt_images(row, image_size, size_factor=None, clip_frames=None):
             "does not place, so it would train as text. Pass images under `images` "
             "with an image part in the prompt, and clips in a video part."
         )
-    return media
+    row, clips = _prompt_audio(row, processor)
+    return row, (*media, *clips)
+
+
+def _generation_prompt_inputs(inputs, prompt_ids, arrays):
+    ids = _as_numpy_vlm_field(inputs, "input_ids")
+    if len(prompt_ids) == ids.shape[1]:
+        return inputs
+    # DPO inserted BOS. Only token-aligned fields move; patch counts can equal the prompt width.
+    result = dict(inputs, input_ids=np.asarray([prompt_ids], dtype=ids.dtype))
+    for key in _VLM_RELOCATABLE_SIDECAR_KEYS:
+        if key in arrays:
+            result[key] = np.asarray([arrays[key]], dtype=np.asarray(inputs[key]).dtype)
+    for key in ("attention_mask", "cross_attention_mask"):
+        if key in inputs:
+            result[key] = np.insert(np.asarray(inputs[key]), 0, int(key == "attention_mask"), axis=1)
+    for key in _VLM_TOKEN_SPAN_KEYS:
+        if key in inputs:
+            result[key] = [np.asarray(bounds) + 1 for bounds in inputs[key]]
+    if "position_ids" in inputs:
+        result["position_ids"] = np.insert(np.asarray(inputs["position_ids"]) + 1, 0, 0, axis=-1)
+    return result
 
 
 def tokenize_vision_preference_row(
     processor, row, *, length_policy, append_eos=True, image_size=None,
-    media_token_ids=(), rendered=None, image_reader=None,
+    media_token_ids=(), rendered=None, image_reader=None, prompt_sink=None,
 ):
     """media_token_ids are tokens truncation may not cut from an image prompt."""
     tokenizer = _get_processor_tokenizer(processor)
     _require_preference_fields(row)
     row, extracted = _maybe_extract_prompt(row)
-    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor), _vlm_clip_frames(processor))
+    row, images = _vision_prompt_media(row, image_size, processor)
     if rendered is None:
         rendered = _render_preference_row(
             processor, row, extracted=extracted, is_vlm=True,
         )
     prompt_text = _shared_prefix(*rendered)
     if not images:
+        if prompt_sink is not None:
+            prompt_sink(prompt_text)
         encoded = tokenize_preference_row(
             tokenizer, row, length_policy=length_policy, append_eos=append_eos,
             rendered=rendered,
@@ -860,37 +998,56 @@ def tokenize_vision_preference_row(
             encoded.rejected_prompt_ids, encoded.rejected_ids,
             prompt_text=prompt_text,
         )
-    if length_policy.kind != "dpo":
-        name = length_policy.kind.upper()
-        raise ValueError(
-            f"Unsloth MLX {name}: rows with images or videos are not supported. TRL's "
-            f"{name}Trainer has no vision path; train text-only rows, or use DPO."
-        )
-
     processed_ids = []
+    prompt_inputs = None
 
     def encode_prompt(text):
-        inputs = _processor_vlm_inputs(
-            processor, [text], max_seq_length=None,
-            truncation=False, padding_side="right", **_media_inputs([images]),
-        )
+        nonlocal prompt_inputs
+        inputs = _prompt_inputs(processor, [text], [images])
+        if prompt_sink is not None and not processed_ids:
+            prompt_inputs = inputs
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
+        if "cross_attention_mask" in inputs or any(key in inputs for key in _VLM_TOKEN_SPAN_KEYS):
+            arrays["_unsloth_prompt_positions"] = np.arange(1, ids.shape[1] + 1)[None, :]
+        if length_policy.kind == "orpo":
+            media = (ids < 0) | np.isin(ids, list(media_token_ids))
+            for key in _VLM_TOKEN_SPAN_KEYS:
+                for start, end in inputs.get(key, [[]])[0]:
+                    media[0, int(start):int(end)] = True
+            arrays["_unsloth_media_mask"] = media
         return (
             [int(token) for token in ids[0]],
             {name: [int(value) for value in values[0]] for name, values in arrays.items()},
         )
 
-    prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
-        tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
-    )
-    truncated = _truncate_preference_row(
-        list(prompt_ids), chosen, list(prompt_ids), rejected, length_policy,
+    if length_policy.kind == "dpo":
+        prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
+            tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
+        )
+        left = right = range(len(prompt_ids))
+        if prompt_sink is not None:
+            prompt_sink(prompt_text, _generation_prompt_inputs(prompt_inputs, prompt_ids, arrays))
+    else:
+        prompt_ids, arrays = encode_prompt(prompt_text)
+        if prompt_sink is not None:
+            prompt_sink(prompt_text, prompt_inputs)
+            prompt_inputs = None
+
+        def branch(text):
+            ids, _ = encode_prompt(text)
+            if append_eos and tokenizer.eos_token_id is not None and ids[-1:] != [tokenizer.eos_token_id]:
+                ids.append(tokenizer.eos_token_id)
+            boundary = _mlx_prompt_completion_boundary(prompt_ids, ids, strict=True)
+            return range(boundary), ids[boundary:]
+        left, chosen = branch(rendered[1])
+        right, rejected = branch(rendered[2])
+    chosen_positions, chosen, rejected_positions, rejected = _truncate_preference_row(
+        left, chosen, right, rejected, length_policy,
     )
     kept_arrays = []
-    for response in (chosen, rejected):
-        kept, _ = _truncate_dpo_branch(range(len(prompt_ids)), response, length_policy)
+    for kept in (chosen_positions, rejected_positions):
         if any(
             # Negative ids are image placeholders (Phi-3 Vision).
             token in media_token_ids or token < 0
@@ -898,7 +1055,7 @@ def tokenize_vision_preference_row(
         ):
             # A cut image run leaves features without positions; CUDA fails in the forward.
             raise ValueError(
-                "Unsloth MLX DPO: the length budget cuts into this row's image "
+                f"Unsloth MLX {length_policy.kind.upper()}: the length budget cuts into this row's audio, video or image "
                 "tokens. Raise max_length, max_prompt_length and max_seq_length, "
                 "or pass a smaller image_size."
             )
@@ -907,11 +1064,12 @@ def tokenize_vision_preference_row(
             for name, values in arrays.items()
         ))
     return VisionPreferenceRow(
-        *(tuple(ids) for ids in truncated),
+        tuple(prompt_ids[i] for i in chosen_positions), tuple(chosen),
+        tuple(prompt_ids[i] for i in rejected_positions), tuple(rejected),
         prompt_text=prompt_text,
         images=PromptImages(
             image_reader or partial(tuple, images),
-            len(images), processed_ids[0], _pixel_digest(images),
+            len(images), processed_ids[0], _pixel_digest(images), any(isinstance(x, _AudioClip) for x in images),
         ),
         chosen_prompt_arrays=kept_arrays[0], rejected_prompt_arrays=kept_arrays[1],
     )
@@ -932,7 +1090,10 @@ def _repeated_per_branch(value, branches):
 # Span keys hold positions into the prompt as the processor laid it out; BOS insertion, truncation and padding all move them.
 _VLM_TOKEN_SPAN_KEYS = ("image_bound", "audio_bounds")
 
-_VLM_PATCH_KEYS = frozenset((*_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask"))
+_VLM_PATCH_KEYS = frozenset((
+    *_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask",
+    "audio_attention_mask", "feature_attention_mask", "input_features_mask",
+))
 
 # Their pixels are a [crops, whole images] pair, each batched along its own axis.
 _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")
@@ -942,12 +1103,57 @@ _IMAGE_COPIES = "_unsloth_image_copies"
 
 
 def _follows_prompt_layout(key, value, text_shape):
-    if key in _VLM_PATCH_KEYS:
+    if key == "cross_attention_mask" or key in _VLM_PATCH_KEYS or key in _VLM_TOKEN_SPAN_KEYS:
         return False
     shape = getattr(value, "shape", None)
-    return key in _VLM_TOKEN_SPAN_KEYS or (
+    return (
         shape is not None and len(shape) >= 2 and tuple(shape[:2]) == text_shape
     )
+
+
+def _answer_cross_attention(value, mask, lengths, width, positions=None):
+    value = np.asarray(value)
+    out = np.zeros((len(lengths), width, *value.shape[2:]), dtype=value.dtype)
+    for i, (start, end) in enumerate(lengths):
+        row = i % len(value)
+        prompt = value[row]
+        if mask is not None:
+            prompt = prompt[np.asarray(mask[row]) > 0]
+        if positions is None:
+            out[i, :start] = prompt[:start]
+        else:
+            source = positions[i, :start]
+            placed = np.flatnonzero(source)
+            out[i, placed] = prompt[source[placed] - 1]
+        if start:
+            out[i, start:end] = out[i, start - 1]
+    return out
+
+
+def _branch_spans(value, positions, lengths, mask):
+    bounds = []
+    for index, limit in enumerate(lengths[:, 0]):
+        row = index % len(value)
+        spans = np.asarray(value[row], dtype=np.int32).reshape(-1, 2)
+        if spans.size:
+            offset = int(np.argmax(mask[row])) if mask is not None else 0
+            if positions is not None:
+                first = int(positions[index, 0] == 0)
+                offset += int(positions[index, first]) - first - 1 if limit > first else limit
+            spans = spans - offset
+            if np.any(spans[:, 0] < 0) or np.any(spans[:, 1] > limit):
+                raise ValueError("Unsloth MLX preference: truncation would cut a media span.")
+        bounds.append(spans)
+    return bounds
+
+
+def _vision_media_items(outputs, model_type):
+    rebuilt = _VLM_WIDTH_GENERATED_KEYS if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES else ()
+    for key, value in outputs.items():
+        if key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt:
+            continue
+        if key == "_unsloth_second_per_grid_ts" or not key.startswith("_unsloth_"):
+            yield key, value
 
 
 def _vision_batch(
@@ -958,10 +1164,9 @@ def _vision_batch(
     model_type = _config_get(model_config, "model_type")
     media = {}
     if any(row.images for row in rows):
-        outputs = _processor_vlm_inputs(
-            processor, [row.prompt_text for row in rows], max_seq_length=None,
-            truncation=False, padding_side="right",
-            **_media_inputs([row.images.load(same_pixels) if row.images else [] for row in rows]),
+        outputs = _prompt_inputs(
+            processor, [row.prompt_text for row in rows],
+            [row.images.load(same_pixels) if row.images else [] for row in rows], model_config,
         )
         text_shape = _as_numpy_vlm_field(outputs, "input_ids").shape
         encoded = _prompt_ids(outputs)
@@ -976,18 +1181,7 @@ def _vision_batch(
                 "same size for a row on every read; a random resize or crop "
                 "changes it."
             )
-        rebuilt = (
-            _VLM_WIDTH_GENERATED_KEYS
-            if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES
-            else ()
-        )
-        for key, value in outputs.items():
-            if (
-                key in ("input_ids", "attention_mask", "labels")
-                or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt
-                or key.startswith("_unsloth_")
-            ):
-                continue
+        for key, value in _vision_media_items(outputs, model_type):
             if _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "
@@ -1015,17 +1209,22 @@ def _vision_batch(
                         inputs[name] = np.zeros(part_ids.shape, dtype=np.int32)
                     values = values[:width]
                     inputs[name][output_row, :len(values)] = values
+        positions = inputs.pop("_unsloth_prompt_positions", None)
         for key, value in media.items():
-            if (
+            if key == "cross_attention_mask":
+                inputs[key] = _answer_cross_attention(
+                    value, outputs.get("attention_mask"), part_lengths, width, positions,
+                )
+            elif key in _VLM_TOKEN_SPAN_KEYS:
+                inputs[key] = _branch_spans(value, positions, part_lengths, outputs.get("attention_mask"))
+            elif (
                 key in ("images", "pixel_values") and isinstance(value, (list, tuple))
                 and model_type in _PIXEL_COMPONENT_MODEL_TYPES
             ):
                 inputs[key] = [_repeated_per_branch(piece, len(part)) for piece in value]
             else:
                 inputs[key] = _repeated_per_branch(value, len(part))
-        batch = _to_mx_vlm_batch(inputs)
-        batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
-        batch = _prepare_vlm_batch_for_compile(batch, model_config)
+        batch = _prepare_scoring_batch(inputs, model_config, processor)
         if tuple(batch["input_ids"].shape) != tuple(part_ids.shape):
             raise NotImplementedError(
                 "Unsloth MLX preference: this model expands its image tokens after "
@@ -1347,12 +1546,14 @@ class VisionPreferenceBatches:
 
         # A media token past shared would leave its features without a place in the prompt that runs once.
         tokens = _media_token_ids(self._model_config)
+        if any(isinstance(row.images, PromptImages) and row.images.has_audio for row in rows):
+            return "audio features need the full prompt"
         if any(row.images for row in rows) and not tokens:
             return "the model config names no image tokens to place inside the shared prompt"
         if any(
             token < 0 or token in tokens for row in rows for values in (row.chosen, row.rejected)
             for token in values[shared:]
-        ):
+        ) or any(any(dict(row.chosen_prompt_arrays).get("_unsloth_media_mask", ())[shared:]) for row in rows):
             return "an image's tokens reach past the shared prompt"
         if not all(
             tuple(values[:shared]) == tuple(other[:shared])
@@ -1484,7 +1685,8 @@ def _window_normalizers(rows, schedule, cycle_length, grad_accum, kind):
     def nll_tokens(row):
         # CPO's NLL masks the prompt; ORPO's spans the whole chosen sequence.
         start = max(1, len(row.chosen_prompt_ids)) if kind == "cpo" else 1
-        return max(0, len(row.chosen) - start)
+        media = dict(getattr(row, "chosen_prompt_arrays", ())).get("_unsloth_media_mask", ())
+        return max(0, len(row.chosen) - start - sum(media[start:]))
 
     for position in range(len(schedule)):
         epoch_start = (position // cycle_length) * cycle_length
@@ -1518,9 +1720,9 @@ def _dataset_image_reader(dataset, formatting_func, row_images):
     return lambda index: row_images(dataset[index])
 
 
-def _preference_row_images(row, image_size, size_factor=None, clip_frames=None):
+def _preference_row_images(row, image_size, processor):
     _require_preference_fields(row)
-    return _vision_prompt_images(_maybe_extract_prompt(row)[0], image_size, size_factor, clip_frames)
+    return _vision_prompt_media(_maybe_extract_prompt(row)[0], image_size, processor)[1]
 
 
 def create_preference_batch_plan(
@@ -1555,8 +1757,7 @@ def create_preference_batch_plan(
         image_reader = _dataset_image_reader(
             *(images_from or (dataset, formatting_func)),
             partial(
-                _preference_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor),
-                clip_frames=_vlm_clip_frames(processor),
+                _preference_row_images, image_size=image_size, processor=processor,
             ),
         )
     rows = []
@@ -1567,7 +1768,7 @@ def create_preference_batch_plan(
                 "Unsloth MLX preference: formatting_func must return a mapping."
             )
         rendered = None
-        if prompt_sink is not None:
+        if prompt_sink is not None and processor is None:
             # One rendering for sampler and tokenizer: a stateful template may differ.
             rendered = prepare_preference_row(
                 processor or tokenizer, row, is_vlm=processor is not None,
@@ -1581,7 +1782,7 @@ def create_preference_batch_plan(
                 ) if processor is None else tokenize_vision_preference_row(
                     processor, row, length_policy=length_policy,
                     append_eos=append_eos, image_size=image_size,
-                    media_token_ids=media_token_ids, rendered=rendered,
+                    media_token_ids=media_token_ids, rendered=rendered, prompt_sink=prompt_sink,
                     image_reader=image_reader and partial(image_reader, index),
                 )
             )
@@ -1777,7 +1978,7 @@ def _encode_kto_row(tokenizer, row, *, extracted, processor=None):
 
 def _with_trl_image_parts(row):
     """Mirrors TRL's vision KTO collator and prepare_multimodal_messages."""
-    if "image" in row:
+    if row.get("image") is not None:
         image = row["image"]
         row = {key: value for key, value in row.items() if key != "image"}
         row["images"] = [] if image is None else image if isinstance(image, list) else [image]
@@ -1789,35 +1990,37 @@ def _with_trl_image_parts(row):
         for message in messages:
             if isinstance(message.get("content"), str):
                 content = [{"type": "text", "text": message["content"]}]
-                if message.get("role") == "user" and not placed:
-                    content[:0], placed = [{"type": "image"} for _ in range(count)], True
                 message = {**message, "content": content}
+            if count and message.get("role") == "user" and not placed:
+                message = {**message, "content": [{"type": "image"}] * count + list(message["content"])}
+                placed = True
             out.append(message)
         return out
 
     row = dict(row)
     for key, places in (("prompt", count), ("completion", 0)):
         if _is_messages(row.get(key)):
-            places = 0 if _media_in(row[key], "image") else places
+            places = 0 if _prompt_has_part(row[key], ("image", "image_url", "input_image")) else places
             row[key] = structured(row[key], places)
     return row
 
 
-def _kto_row_images(row, image_size, size_factor=None, clip_frames=None):
+def _kto_row_images(row, image_size, processor):
     if "chosen" in row or "rejected" in row:
         row = _maybe_extract_prompt(row)[0]
-    return _vision_prompt_images(_with_trl_image_parts(row), image_size, size_factor, clip_frames)
+    return _vision_prompt_media(_with_trl_image_parts(row), image_size, processor)[1]
 
 
-def _kto_row_is_vision(row, image_size, size_factor=None, clip_frames=None):
-    return "image" in row or "images" in row or bool(_kto_row_images(row, image_size, size_factor, clip_frames))
+def _kto_row_is_vision(row):
+    media = {key: row.get(key) for key in ("prompt", "completion", "audio", "audios", *_VIDEO_KEYS, *_IMAGE_KEYS)}
+    return "image" in row or "images" in row or _row_has_images(media) or _raw_row_has_audio(media)
 
 
 def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reader):
     """Mirrors TRL's vision KTO collator: the prompt goes through the processor with its images and the completion as plain text, neither adding special tokens."""
     tokenizer = _get_processor_tokenizer(processor)
     row = _with_trl_image_parts(row)
-    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor), _vlm_clip_frames(processor))
+    row, images = _vision_prompt_media(row, image_size, processor)
     prompt_text, (full_text,) = _render_completions(
         processor, row, ("completion",), extracted=extracted, is_vlm=True, trl_vision=True,
     )
@@ -1831,11 +2034,8 @@ def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reade
 
     completion_ids = encode(full_text[len(prompt_text):])
     if not images:
-        return prompt_text, encode(prompt_text), completion_ids, (), ()
-    inputs = _processor_vlm_inputs(
-        processor, [prompt_text], max_seq_length=None,
-        truncation=False, padding_side="right", **_media_inputs([images]),
-    )
+        return prompt_text, encode(prompt_text), completion_ids, (), (), None
+    inputs = _prompt_inputs(processor, [prompt_text], [images])
     ids = _as_numpy_vlm_field(inputs, "input_ids")
     arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
     return (
@@ -1847,7 +2047,7 @@ def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reade
         tuple(
             (name, tuple(int(value) for value in values[0]))
             for name, values in arrays.items()
-        ),
+        ), inputs,
     )
 
 
@@ -1913,8 +2113,7 @@ def create_kto_batch_plan(
         image_reader = _dataset_image_reader(
             *(images_from or (dataset, formatting_func)),
             partial(
-                _kto_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor),
-                clip_frames=_vlm_clip_frames(processor),
+                _kto_row_images, image_size=image_size, processor=processor,
             ),
         )
     bos_id = getattr(tokenizer, "bos_token_id", None)
@@ -1932,36 +2131,36 @@ def create_kto_batch_plan(
                 "length policy with this tokenizer and append_eos."
             )
 
-    if processor is None:
+    rows = _unpaired_kto_rows(dataset, formatting_func)
+    vision = False
+    if processor is not None:
+        from itertools import chain
+        from collections import deque
+        pending = deque()
+        for index, row, extracted in rows:
+            vision = _kto_row_is_vision(row)
+            text = {k: row.get(k) for k in ("prompt", "completion", "label", "tools")}
+            text["chat_template_kwargs"] = dict(row.get("chat_template_kwargs") or {}) if not vision and _is_messages(row["completion"]) else None
+            pending.append((index, row if vision else _snapshot_formatted_vlm_row(text), extracted))
+            if vision:
+                break
+        rows = chain((pending.popleft() for _ in range(len(pending))), rows)
+    if not vision:
         require_carry_room()
-    vision = None
-    max_length = length_policy.max_length
+    max_length = (length_policy.vision_max_length if vision else None) or length_policy.max_length
     tokenized = []
-    for index, row, extracted in _unpaired_kto_rows(dataset, formatting_func):
+    for index, row, extracted in rows:
         fields = {}
         try:
             label = _kto_label(row)
-            if vision is None:
-                vision = processor is not None and _kto_row_is_vision(row, image_size)
-                if vision:
-                    max_length = length_policy.vision_max_length or max_length
-                else:
-                    require_carry_room()
             if vision:
-                prompt_text, prompt, answer_ids, images, arrays = _encode_vision_kto_row(
+                prompt_text, prompt, answer_ids, images, arrays, inputs = _encode_vision_kto_row(
                     processor, row, extracted=extracted, image_size=image_size,
                     image_reader=image_reader and partial(image_reader, index),
                 )
                 answer = answer_ids[:max(0, max_length - len(prompt))]
                 fields = dict(prompt_text=prompt_text, images=images, prompt_arrays=arrays)
             else:
-                if processor is not None and _kto_row_images(row, image_size):
-                    raise ValueError(
-                        "it carries images, but the first row has no `image` or "
-                        "`images` field, and TRL's KTOTrainer decides from the "
-                        "first row whether a dataset is text or vision. Give the "
-                        "first row an `images` field, empty if it has none."
-                    )
                 prompt_text, prompt_ids, answer_ids = _encode_kto_row(
                     tokenizer, row, extracted=extracted, processor=processor,
                 )
@@ -1982,7 +2181,7 @@ def create_kto_batch_plan(
                 f"{exc}"
             ) from exc
         if prompt_sink is not None and not label:
-            prompt_sink(prompt_text)
+            prompt_sink(prompt_text, inputs) if vision and inputs is not None else prompt_sink(prompt_text)
         tokenized.append((prompt, answer, answer_ids, label, fields))
     if not tokenized:
         raise ValueError("Unsloth MLX KTO: the dataset is empty.")
@@ -3302,7 +3501,10 @@ def _orpo_scores(model, batch, lengths, beta, *, scorer=None, cce_indices=None, 
     ).astype(mx.float32)
     logits = logit_totals = None
     mask = _response_mask(ids[:, 1:], lengths)
-    # The chosen NLL spans the whole sequence, not only the response.
+    source = prefix if prefix is not None else batch
+    if isinstance(source, Mapping) and "_unsloth_media_mask" in source:
+        media = source["_unsloth_media_mask"][:pairs, 1:]
+        nll_mask = nll_mask * (mx.pad(media, [(0, 0), (0, nll_mask.shape[1] - media.shape[1])]) == 0)
     supervised = mx.concatenate([nll_mask, mask[pairs:]]) > 0
     if scorer is None:
         logits, ce = _preference_forward(model, batch, supervised)

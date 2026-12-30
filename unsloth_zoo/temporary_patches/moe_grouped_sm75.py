@@ -8,6 +8,7 @@ import re
 import threading
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = ["sm75_on", "sm75_worth", "sm75_limits", "sm75_ready", "sm75_mm_or_none", "sm75_wgrad_or_none", "SM75_CALLS"]
 
@@ -845,7 +846,7 @@ def _guarded(fn, device, *args):
         if out is None:
             SM75_CALLS["fallback"] += 1
         return out
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception as err:
         SM75_CALLS["fallback"] += 1

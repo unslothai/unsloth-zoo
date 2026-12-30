@@ -18393,12 +18393,10 @@ def _draft_convolution_kernel(residual):
         input_names = ["hidden", "dynamic", "base", *(["residual"] if residual else [])], output_names = ["out"],
         ensure_row_contiguous = False, compile_options = {"math_mode": "safe"},
         source = r"""
-            uint i = thread_position_in_grid.x;
-            uint C = hidden_shape[2], L = hidden_shape[1];
-            if (i >= hidden_shape[0] * L * C) return;
-            uint c = i % C, r = (i / C) % L, b = i / (C * L);
+            uint c = thread_position_in_grid.x, r = thread_position_in_grid.y, b = thread_position_in_grid.z;
+            uint i = (b * hidden_shape[1] + r) * hidden_shape[2] + c;
             T sum = T(0);
-            for (uint t = 0; t < base_shape[0]; ++t) {
+            for (uint t = 0; t < TAPS; ++t) {
                 T v = r < t ? T(0) : hidden[b * hidden_strides[0] + (r - t) * hidden_strides[1] + c * hidden_strides[2]];
                 T k = T(float(base[t * base_strides[0] + c * base_strides[1]])
                       + float(dynamic[b * dynamic_strides[0] + r * dynamic_strides[1]
@@ -18420,7 +18418,8 @@ def _draft_convolution(hidden, dynamic, base, group_size, residual = None):
         return None
     return _draft_convolution_kernel(residual is not None)(
         inputs = [hidden, dynamic, base, *([] if residual is None else [residual])],
-        template = [("T", hidden.dtype), ("GROUP", group_size)], grid = (hidden.size, 1, 1),
+        template = [("T", hidden.dtype), ("GROUP", group_size), ("TAPS", base.shape[0])],
+        grid = (hidden.shape[2], hidden.shape[1], hidden.shape[0]),
         threadgroup = (256, 1, 1), output_shapes = [hidden.shape], output_dtypes = [hidden.dtype])[0]
 
 
@@ -18446,18 +18445,23 @@ def _draft_selector_kernel():
                 total = simd_sum(total);
                 if (lane == 0) scores[candidate] = float(T(float(unary[(b * LENGTH + p) * TOP + candidate]) + float(T(total))));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (thread_index_in_threadgroup == 0) {
-                    uint best = 0;
-                    for (uint j = 1; j < TOP; ++j) if (scores[j] > scores[best]) best = j;
-                    previous = ids[(b * LENGTH + p) * TOP + best];
-                    path[b * LENGTH + p] = previous;
+                if (candidate == 0) {
+                    float score = lane < TOP ? scores[lane] : -INFINITY;
+                    float peak = simd_max(isnan(score) ? -INFINITY : score);
+                    uint best = simd_min(score == peak ? lane : 32u);
+                    if (isnan(scores[0])) best = 0;  // No later score compares greater than an initial NaN.
                     if (SOFTCAP) {
                         const float cap = as_type<float>(uint(SOFTCAP));
-                        for (uint j = 0; j < TOP; ++j) scores[j] = cap * metal::precise::tanh(scores[j] / cap);
+                        score = cap * metal::precise::tanh(score / cap);
                     }
+                    float value = exp(score - simd_shuffle(score, best));
                     float denominator = 0.0f;
-                    for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - scores[best]);
-                    confidence[b * LENGTH + p] = 1.0f / denominator;
+                    for (uint j = 0; j < TOP; ++j) denominator += simd_shuffle(value, j);
+                    if (lane == 0) {
+                        previous = ids[(b * LENGTH + p) * TOP + best];
+                        path[b * LENGTH + p] = previous;
+                        confidence[b * LENGTH + p] = 1.0f / denominator;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -18668,11 +18672,8 @@ _DRAFT_TREE_KERNEL = r"""
     threadgroup uint entries[CAP * TOP];
     threadgroup int parents[CAP], tokens[CAP], depths[CAP];
     threadgroup float totals[CAP], logqs[CAP], frontier_logq[CAP * TOP];
-    threadgroup uint frontier_size, taken, expand;
+    uint size = 0;
     if (thread_index_in_threadgroup == 0) {
-        frontier_size = 0;
-        taken = 1;
-        expand = 0;
         parents[0] = -1;
         tokens[0] = anchor[0];
         depths[0] = 0;
@@ -18680,10 +18681,9 @@ _DRAFT_TREE_KERNEL = r"""
         logqs[0] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 0; step + 1 < CAP; ++step) {
-        const uint node = expand;
+    for (uint node = 0; node + 1 < CAP; ++node) {
         const int position = depths[node];
-        const bool grows = position < int(LENGTH) && node < CAP;
+        const bool grows = position < int(LENGTH);
         if (grows) {
             const uint previous = uint(tokens[node]);
             const uint token = ids[position * TOP + candidate];
@@ -18710,107 +18710,96 @@ _DRAFT_TREE_KERNEL = r"""
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (thread_index_in_threadgroup == 0) {
+        if (candidate == 0) {
             if (grows) {
-                float top = scores[0];
-                for (uint j = 1; j < TOP; ++j) top = max(top, scores[j]);
+                // Keep both sums in candidate order. Rounding can change the next node.
+                const float sc = lane < TOP ? scores[lane] : -INFINITY;
+                float top = simd_shuffle(sc, 0);
+                for (uint j = 1; j < TOP; ++j) top = max(top, simd_shuffle(sc, j));
+                const float weight = exp(sc - top);
                 float denominator = 0.0f;
-                for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - top);
-                const float log_denominator = log(denominator);
+                for (uint j = 0; j < TOP; ++j) denominator += simd_shuffle(weight, j);
+                const float logq = sc - top - log(denominator);
                 const uint depth = min(uint(position), uint(DEPTHS) - 1u);
-                const uint base = frontier_size;
+                const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
+                const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
+                const float neg_logp = log(1.0f + exp(-z));
+                const float prob = exp(-neg_logp);
                 float prob_sum = 0.0f;
-                for (uint j = 0; j < TOP; ++j) {
-                    const float logq = scores[j] - top - log_denominator;
-                    const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
-                    const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
-                    const float neg_logp = log(1.0f + exp(-z));
-                    prob_sum += exp(-neg_logp);
-                    frontier[frontier_size] = totals[node] - neg_logp;
-                    frontier_logq[frontier_size] = logq;
-                    entries[frontier_size] = node | (j << 8) | (uint(position) << 16);
-                    ++frontier_size;
+                for (uint j = 0; j < TOP; ++j) prob_sum += simd_shuffle(prob, j);
+                if (lane < TOP) {
+                    float total = totals[node] - neg_logp;
+                    if (prob_sum > 1.0f) total -= log(prob_sum);
+                    frontier[size + lane] = total;
+                    frontier_logq[size + lane] = logq;
+                    entries[size + lane] = node | (lane << 8) | (uint(position) << 16);
                 }
-                if (prob_sum > 1.0f) {
-                    const float log_norm = log(prob_sum);
-                    for (uint j = 0; j < TOP; ++j) frontier[base + j] -= log_norm;
+                size += TOP;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float local_best = -INFINITY;
+            uint first = 0;
+            for (uint i = lane; i < size; i += 32) {
+                if (frontier[i] > local_best) {
+                    local_best = frontier[i];
+                    first = i;
                 }
             }
-            float best = -INFINITY;
-            uint at = 0;
-            for (uint i = 0; i < frontier_size; ++i) if (frontier[i] > best) { best = frontier[i]; at = i; }
-            const uint entry = entries[at], from = entry & 255u, j = (entry >> 8) & 255u, p = entry >> 16;
-            frontier[at] = -INFINITY;
-            const uint row = taken++;
-            parents[row] = int(from);
-            tokens[row] = int(ids[p * TOP + j]);
-            depths[row] = depths[from] + 1;
-            totals[row] = best;
-            logqs[row] = frontier_logq[at];
-            expand = row;
+            const float peak = simd_max(local_best);
+            const uint at = simd_min(local_best == peak ? first : size);
+            const float best = simd_shuffle(local_best, at & 31u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                const uint entry = entries[at], from = entry & 255u, j = (entry >> 8) & 255u, p = entry >> 16;
+                frontier[at] = -INFINITY;
+                const uint row = node + 1;
+                parents[row] = int(from);
+                tokens[row] = int(ids[p * TOP + j]);
+                depths[row] = depths[from] + 1;
+                totals[row] = best;
+                logqs[row] = frontier_logq[at];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (TAKEN && thread_index_in_threadgroup == 0) {
-        // A row whose children are not all the row after it keeps its state for them, in a slot of its own.
-        int slots[CAP], kept = 0;
-        for (uint at = 0; at < CAP; ++at) {
-            const int up = parents[at];
-            tree_tokens[at] = tokens[at];
-            tree_rank[at] = int(at);
-            tree_score[at] = totals[at];
-            tree_logq[at] = logqs[at];
-            tree_depth[at] = depths[at];
-            tree_parent[at] = up;
-            for (int d = 0; d < int(A); ++d) tree_path[at * A + d] = d < depths[at] ? tree_path[uint(up) * A + d] : 0;
-            tree_path[at * A + depths[at]] = int(at);
-            slots[at] = -1;
-            for (uint child = at + 2; child < CAP; ++child) if (uint(parents[child]) == at) slots[at] = kept;
-            kept += slots[at] >= 0;
-            tree_fork[at] = slots[at];
-            tree_back[at] = at != 0 && up != int(at) - 1 ? slots[up] : -1;
+
+    // The frontier is retired. Each token can hold its fork slot once emitted.
+    threadgroup uint* rank = entries;
+    threadgroup int* slots = tokens;
+    if (candidate == 0) {
+        if (lane == 0) {
+            int kept = 0;
+            uint stack[CAP], top = 1;
+            stack[0] = 0;
+            for (uint out = 0; out < CAP; ++out) {
+                const uint at = TAKEN ? out : stack[--top];
+                rank[at] = out;
+                tree_tokens[out] = tokens[at];
+                if (TAKEN) {
+                    slots[at] = -1;
+                    for (uint child = at + 2; child < CAP; ++child) if (uint(parents[child]) == at) slots[at] = kept;
+                    kept += slots[at] >= 0;
+                } else {
+                    const uint first_child = top;
+                    for (int child = int(CAP) - 1; child > int(at); --child) {
+                        if (uint(parents[child]) == at) stack[top++] = child;
+                    }
+                    slots[at] = top - first_child > 1 ? kept++ : -1;
+                }
+            }
         }
-    } else if (thread_index_in_threadgroup == 0) {
-        // Preorder; a node's children are those with its index as parent, in taking order.
-        const uint n = CAP;
-        int stack[CAP], rank[CAP], slots[CAP];
-        uint top = 0, out = 0;
-        stack[top++] = 0;
-        int open_forks = 0;
-        for (uint i = 0; i < n; ++i) slots[i] = -1;
-        while (top > 0) {
-            const uint at = uint(stack[--top]);
-            rank[at] = int(out);
-            tree_tokens[out] = tokens[at];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint at = lane; at < CAP; at += 32) {
+            const int out = rank[at], p = parents[at], up = p < 0 ? -1 : int(rank[p]);
             tree_rank[out] = int(at);
             tree_score[out] = totals[at];
             tree_logq[out] = logqs[at];
             tree_depth[out] = depths[at];
-            tree_parent[out] = at == 0 ? -1 : rank[parents[at]];
-            for (uint d = 0; d < A; ++d) tree_path[out * A + d] = 0;
-            if (at != 0) {
-                const int up = rank[parents[at]];
-                for (int d = 0; d < depths[at]; ++d) tree_path[out * A + d] = tree_path[up * A + d];
-            }
-            tree_path[out * A + depths[at]] = int(out);
-            uint children = 0;
-            for (int child = int(n) - 1; child > int(at); --child) {
-                if (uint(parents[child]) == at) {
-                    stack[top++] = child;
-                    ++children;
-                }
-            }
-            tree_fork[out] = -1;
-            tree_back[out] = -1;
-            if (children > 1) {
-                // The slot stays this node's while its children run, so nested forks stack up.
-                slots[at] = open_forks++;
-                tree_fork[out] = slots[at];
-            }
-            if (at != 0 && out > 0 && tree_parent[out] != int(out) - 1) {
-                tree_back[out] = slots[parents[at]];
-            }
-            ++out;
+            tree_parent[out] = up;
+            tree_fork[out] = slots[at];
+            tree_back[out] = up < 0 || up + 1 == out ? -1 : slots[p];
+            for (int d = depths[at] + 1; d < int(A); ++d) tree_path[out * A + d] = 0;
+            for (int i = int(at); i >= 0; i = parents[i]) tree_path[out * A + depths[i]] = rank[i];
         }
     }
 """
@@ -18938,6 +18927,87 @@ def _normalized_tree_argmax(logits):
     return mx.take_along_axis(ids, mx.argmax(values, axis = -1, keepdims = True), axis = -1)[:, 0]
 
 
+_SAMPLED_TOPK_HEADER = r"""
+template <uint K>
+struct SampledTopK {
+    static constexpr constant uint slots = (K + 31) / 32;
+    static constexpr constant bool per_lane = K <= 4;
+    static constexpr constant uint capacity = per_lane ? K : slots;
+    float values[capacity];
+    uint tokens[capacity];
+    float kth_v = -INFINITY;
+    uint kth_i = 0xffffffffu;
+
+    SampledTopK() {
+        for (uint j = 0; j < capacity; ++j) {
+            values[j] = -INFINITY;
+            tokens[j] = 0xffffffffu;
+        }
+    }
+
+    void insert(float cv, uint ci) {
+        for (uint j = 0; j < capacity; ++j) {
+            float old_v = values[j];
+            uint old_i = tokens[j];
+            if (cv > old_v || (cv == old_v && ci < old_i)) {
+                values[j] = cv;
+                tokens[j] = ci;
+                cv = old_v;
+                ci = old_i;
+            }
+        }
+    }
+
+    void offer(float v, uint id, uint lane) {
+        if (per_lane) {
+            insert(v, id);
+            return;
+        }
+        bool hit = v > kth_v || (v == kth_v && id < kth_i);
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+        if (!mask) return;
+        while (mask) {
+            uint b = ctz(mask);
+            mask &= mask - 1;
+            float cv = simd_shuffle(v, b);
+            uint ci = simd_shuffle(id, b);
+            // Each lane owns consecutive ranks. If the new token went left, insert the displaced tail.
+            float prev_v = simd_shuffle_up(values[slots - 1], 1);
+            uint prev_i = simd_shuffle_up(tokens[slots - 1], 1);
+            if (lane && (cv > prev_v || (cv == prev_v && ci < prev_i))) {
+                cv = prev_v;
+                ci = prev_i;
+            }
+            insert(cv, ci);
+        }
+        kth_v = simd_shuffle(values[(K - 1) % slots], (K - 1) / slots);
+        kth_i = simd_shuffle(tokens[(K - 1) % slots], (K - 1) / slots);
+    }
+
+    void finish(uint lane) {
+        if (!per_lane) return;
+        // Merge the lane-local lists, consuming only the lane that supplied each winner.
+        for (uint j = 0; j < capacity; ++j) {
+            float peak = simd_max(values[0]);
+            uint token = simd_min(values[0] == peak ? tokens[0] : 0xffffffffu);
+            float v = simd_shuffle(values[0], simd_min(tokens[0] == token ? lane : 32u));
+            if (lane == j) {
+                kth_v = v;
+                kth_i = token;
+            }
+            if (tokens[0] == token) {
+                for (uint i = 1; i < capacity; ++i) {
+                    values[i - 1] = values[i];
+                    tokens[i - 1] = tokens[i];
+                }
+            }
+        }
+        values[0] = kth_v;
+        tokens[0] = kth_i;
+    }
+};
+"""
+
 _SAMPLED_TOPK_PASS1 = r"""
     constexpr uint K = TOP_K;
     constexpr uint STRIDE = TILE_ELEMS / 32;
@@ -18948,19 +19018,8 @@ _SAMPLED_TOPK_PASS1 = r"""
     const uint start = tile * TILE_ELEMS;
     const uint tiles = (n + TILE_ELEMS - 1) / TILE_ELEMS;
 
-    threadgroup float vals[K];
-    threadgroup uint ids[K];
-    threadgroup float lane_v[32];
-    threadgroup uint lane_i[32];
-    for (uint k = lane; k < K; k += 32) {
-        vals[k] = -INFINITY;
-        ids[k] = 0xffffffffu;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
+    SampledTopK<K> top;
     float mass = 0.0f;
-    float kth_v = -INFINITY;
-    uint kth_i = 0xffffffffu;
     const T nr = HAS_NORM ? norm[r] : T(0.0f);
 
     for (uint j = 0; j < STRIDE; ++j) {
@@ -18971,40 +19030,17 @@ _SAMPLED_TOPK_PASS1 = r"""
             v = float(lp);
             if (NEED_MASS) mass += metal::precise::exp(v);
         }
-        bool hit = (i < n) && (v > kth_v || (v == kth_v && i < kth_i));
-        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
-        if (mask != 0) {
-            lane_v[lane] = v;
-            lane_i[lane] = i;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0) {
-                while (mask != 0) {
-                    uint b = ctz(mask);
-                    mask &= mask - 1;
-                    float cv = lane_v[b];
-                    uint ci = lane_i[b];
-                    if (cv > vals[K - 1] || (cv == vals[K - 1] && ci < ids[K - 1])) {
-                        uint pos = K - 1;
-                        while (pos > 0 && (cv > vals[pos - 1] || (cv == vals[pos - 1] && ci < ids[pos - 1]))) {
-                            vals[pos] = vals[pos - 1];
-                            ids[pos] = ids[pos - 1];
-                            --pos;
-                        }
-                        vals[pos] = cv;
-                        ids[pos] = ci;
-                    }
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            kth_v = vals[K - 1];
-            kth_i = ids[K - 1];
-        }
+        top.offer(v, i < n ? i : 0xffffffffu, lane);
     }
     float tmass = NEED_MASS ? simd_sum(mass) : 0.0f;
-    for (uint k = lane; k < K; k += 32) {
-        size_t o = (size_t(r) * tiles + tile) * K + k;
-        out_v[o] = vals[k];
-        out_i[o] = ids[k];
+    top.finish(lane);
+    for (uint j = 0; j < top.slots; ++j) {
+        uint k = lane * top.slots + j;
+        if (k < K) {
+            size_t o = (size_t(r) * tiles + tile) * K + k;
+            out_v[o] = top.values[j];
+            out_i[o] = top.tokens[j];
+        }
     }
     if (lane == 0) {
         out_m[size_t(r) * tiles + tile] = tmass;
@@ -19018,58 +19054,31 @@ _SAMPLED_TOPK_PASS2 = r"""
     const uint tiles = in_m_shape[1];
     const uint total_in = tiles * K;
 
-    threadgroup float vals[K];
-    threadgroup uint ids[K];
-    threadgroup float lane_v[32];
-    threadgroup uint lane_i[32];
-    for (uint k = lane; k < K; k += 32) {
-        vals[k] = -INFINITY;
-        ids[k] = 0xffffffffu;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
+    SampledTopK<K> top;
     float mass = 0.0f;
     for (uint t = lane; t < tiles; t += 32) {
         mass += in_m[size_t(r) * tiles + t];
     }
     float total_mass = simd_sum(mass);
 
-    float kth_v = -INFINITY;
-    uint kth_i = 0xffffffffu;
     const size_t base = size_t(r) * total_in;
     for (uint off = 0; off < total_in; off += 32) {
         uint idx = off + lane;
         float v = idx < total_in ? in_v[base + idx] : -INFINITY;
         uint id = idx < total_in ? in_i[base + idx] : 0xffffffffu;
-        bool hit = (idx < total_in) && (v > kth_v || (v == kth_v && id < kth_i));
-        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
-        if (mask != 0) {
-            lane_v[lane] = v;
-            lane_i[lane] = id;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0) {
-                while (mask != 0) {
-                    uint b = ctz(mask);
-                    mask &= mask - 1;
-                    float cv = lane_v[b];
-                    uint ci = lane_i[b];
-                    if (cv > vals[K - 1] || (cv == vals[K - 1] && ci < ids[K - 1])) {
-                        uint pos = K - 1;
-                        while (pos > 0 && (cv > vals[pos - 1] || (cv == vals[pos - 1] && ci < ids[pos - 1]))) {
-                            vals[pos] = vals[pos - 1];
-                            ids[pos] = ids[pos - 1];
-                            --pos;
-                        }
-                        vals[pos] = cv;
-                        ids[pos] = ci;
-                    }
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            kth_v = vals[K - 1];
-            kth_i = ids[K - 1];
+        top.offer(v, id, lane);
+    }
+    top.finish(lane);
+    threadgroup float vals[K];
+    threadgroup uint ids[K];
+    for (uint j = 0; j < top.slots; ++j) {
+        uint k = lane * top.slots + j;
+        if (k < K) {
+            vals[k] = top.values[j];
+            ids[k] = top.tokens[j];
         }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) {
         float thresh_p = -INFINITY;
         const float top_p = params[0];
@@ -19114,10 +19123,10 @@ def _sampled_topk_kernels():
     return (
         mx.fast.metal_kernel(name = "unsloth_sampled_topk_p1", input_names = ["x", "norm"],
                              output_names = ["out_v", "out_i", "out_m"], compile_options = {"math_mode": "safe"},
-                             source = _SAMPLED_TOPK_PASS1),
+                             header = _SAMPLED_TOPK_HEADER, source = _SAMPLED_TOPK_PASS1),
         mx.fast.metal_kernel(name = "unsloth_sampled_topk_p2", input_names = ["in_v", "in_i", "in_m", "keys", "params", "typed"],
                              output_names = ["out_tok", "out_lp"], compile_options = {"math_mode": "safe"},
-                             source = _SAMPLED_TOPK_PASS2.replace("@GUMBEL@", _GUMBEL_SOURCE)),
+                             header = _SAMPLED_TOPK_HEADER, source = _SAMPLED_TOPK_PASS2.replace("@GUMBEL@", _GUMBEL_SOURCE)),
     )
 
 
@@ -24031,19 +24040,43 @@ _DEPTHWISE_CONV_SOURCE = """
 """
 
 
+_DEPTHWISE_CONV_TILED_SOURCE = """
+    constexpr uint TILE = 4;
+    uint c = thread_position_in_grid.x;
+    uint i = thread_position_in_grid.y;
+    size_t b = thread_position_in_grid.z;
+    size_t t = size_t(i / DIL) * TILE * DIL + i % DIL;
+    size_t rows = x_shape[1] - (K - 1) * DIL;
+    const device T* src = x + (b * x_shape[1] + t) * C + c;
+    float acc[TILE] = {};
+    #pragma unroll
+    for (int j = 0; j < K + TILE - 1; ++j) {
+        float v = t + j * DIL < x_shape[1] ? float(src[(size_t)j * DIL * C]) : 0.0f;
+        #pragma unroll
+        for (int r = 0; r < TILE; ++r)
+            if (j >= r && j < r + K) acc[r] += v * float(w[c * K + j - r]);
+    }
+    #pragma unroll
+    for (int r = 0; r < TILE; ++r)
+        if (t + r * DIL < rows) y[(b * rows + t + r * DIL) * C + c] = T(acc[r]);
+"""
+
+
 @functools.cache
-def _depthwise_conv_kernel():
+def _depthwise_conv_kernel(tiled):
     return mx.fast.metal_kernel(name = "unsloth_depthwise_conv1d", input_names = ["x", "w"],
-                                output_names = ["y"], source = _DEPTHWISE_CONV_SOURCE)
+                                output_names = ["y"], source = _DEPTHWISE_CONV_TILED_SOURCE if tiled else _DEPTHWISE_CONV_SOURCE)
 
 
 def _depthwise_conv(x, weight, dilation):
     batch, rows, channels = x.shape
     taps = weight.shape[1]
     rows -= (taps - 1) * dilation
-    return _depthwise_conv_kernel()(
+    tiled = taps == 4 and rows >= 4 * dilation and _gpu_generation() >= 15
+    groups = -(-rows // (4 * dilation)) * dilation if tiled else rows
+    return _depthwise_conv_kernel(tiled)(
         inputs = [x, weight], template = [("T", x.dtype), ("C", channels), ("K", taps), ("DIL", dilation)],
-        grid = (channels, rows, batch), threadgroup = (min(channels, 256), 1, 1),
+        grid = (channels, groups, batch), threadgroup = (min(channels, 256), 1, 1),
         output_shapes = [(batch, rows, channels)], output_dtypes = [x.dtype],
     )[0]
 
@@ -24053,7 +24086,7 @@ def _depthwise_conv_verified(dtype, channels, taps, dilation):
     _staged_ready()
     keys = mx.random.split(mx.random.key(channels), 3)
     weight = mx.random.normal((channels, taps, 1), key = keys[0]).astype(dtype)
-    for rows, scale, key in ((1, 1, keys[1]), (67, 64, keys[2])):
+    for rows, scale, key in ((1, 1, keys[1]), (max(67, 4 * dilation + 3), 64, keys[2])):
         x = (mx.random.normal((2, rows + (taps - 1) * dilation, channels), key = key) * scale).astype(dtype)
         native, fused = mx.conv1d(x, weight, dilation = dilation, groups = channels), _depthwise_conv(x, weight, dilation)
         if not _settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()):

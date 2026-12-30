@@ -1906,6 +1906,8 @@ class _RowSampler:
 
     def _keys(self, n: int, position: int | mx.array) -> mx.array:
         if isinstance(position, mx.array):
+            if position.ndim == 1 and position.size and position.dtype == mx.int32 and mx.metal.is_available():
+                return _ranked_position_keys(self.seed, position)
             return _position_keys(self.seed, position)
         return mx.stack([mx.random.key(_position_seed(self.seed, position + i)) for i in range(n)])
 

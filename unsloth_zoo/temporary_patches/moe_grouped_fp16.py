@@ -23,6 +23,7 @@ import os
 
 import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 try:
     import triton
@@ -269,7 +270,7 @@ def _mm(x, w, out_dtype):
                 y = torch.mm(x, w, out_dtype = torch.float32)
                 _MM_OUT_DTYPE[x.dtype] = True
                 return y
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 # Transient: caching it would drop the fp32-accumulate GEMM for the whole process.
                 raise
             except Exception:
@@ -713,7 +714,7 @@ def fp16_grouped_available(device) -> bool:
                 _self_check(device)
             ok = True
         except Exception as exc:
-            if isinstance(exc, torch.OutOfMemoryError):
+            if is_out_of_memory(exc):
                 raise
             _disable(exc)
             ok = False
@@ -882,7 +883,7 @@ def triton_grouped_available(device) -> bool:
                 _self_check_generic(device)
             ok = True
         except Exception as exc:
-            if isinstance(exc, torch.OutOfMemoryError):
+            if is_out_of_memory(exc):
                 raise
             _GENERIC_DISABLED_REASON = f"{type(exc).__name__}: {exc}"
             import logging

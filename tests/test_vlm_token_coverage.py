@@ -20,6 +20,7 @@ COVERED = set(IMAGE_TOKENS) | set(AUDIO_TOKENS)
 # Placeholders verified against the models' actual tokenizers and configs.
 EXPECTED = {
     "Llama 3.2 Vision / Phi 3.5": ["<|image|>"],
+    "Llama 4": ["<|image|>", "<|patch|>", "<|image_start|>", "<|image_end|>", "<|tile_x_separator|>", "<|tile_y_separator|>"],
     "Qwen2-VL / Qwen2.5-VL": ["<|vision_start|>", "<|vision_end|>", "<|vision_pad|>", "<|image_pad|>", "<|video_pad|>"],
     "Qwen2.5-Omni": ["<|IMAGE|>", "<|VIDEO|>", "<|AUDIO|>", "<|vision_bos|>", "<|vision_eos|>",
                      "<|vision_pad|>", "<|audio_bos|>", "<|audio_eos|>"],

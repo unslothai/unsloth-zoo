@@ -9,6 +9,7 @@ __all__ = [
 ]
 
 import os
+import shutil
 from dataclasses import dataclass, field
 
 import torch
@@ -249,9 +250,26 @@ class UnslothMTPTrainer(Trainer):
 
     def _save(self, output_dir = None, state_dict = None):
         from .stitch import save_mtp_head
+        # transformers >= 5.23 calls _save on every process.
+        if not self.args.should_save: return
         output_dir = output_dir or self.args.output_dir
         os.makedirs(output_dir, exist_ok = True)
         head = self.model
         state_dict = state_dict if state_dict is not None else head.state_dict()
         save_mtp_head(output_dir, state_dict, getattr(head, "_unsloth_mtp_info", {}))
         torch.save(self.args, os.path.join(output_dir, "training_args.bin"))
+
+    def _push_from_checkpoint(self, checkpoint_folder):
+        # Trainer copies a fixed list of files from the checkpoint to the upload; the head is not on it.
+        # Only the main process has push_in_progress.
+        if self.is_world_process_zero() and self.args.hub_strategy != "end":
+            running = self.push_in_progress is not None and not self.push_in_progress.is_done()
+            if running and not self.args.hub_always_push:
+                # Trainer asks again: an upload that ends in between would go out with the previous head.
+                return
+            from .stitch import MTP_HEAD_INFO_NAME, MTP_HEAD_WEIGHTS_NAME
+            for name in (MTP_HEAD_WEIGHTS_NAME, MTP_HEAD_INFO_NAME):
+                saved = os.path.join(checkpoint_folder, name)
+                if os.path.isfile(saved):
+                    shutil.copy(saved, os.path.join(self.args.output_dir, name))
+        return super()._push_from_checkpoint(checkpoint_folder)

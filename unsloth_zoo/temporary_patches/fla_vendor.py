@@ -356,7 +356,7 @@ def _withhold_kda_on_rocm():
 def _blackwell_import_device(torch_mod):
     """Device to make current during import, or None; fla.utils freezes IS_NVIDIA_BLACKWELL from it."""
     try:
-        if not torch_mod.cuda.is_available():
+        if not torch_mod.cuda.is_available() or is_rocm_torch(torch_mod):  # gfx10 / gfx12 read as (10, x) / (12, x)
             return None
         current = torch_mod.cuda.current_device()
         if torch_mod.cuda.get_device_capability(current)[0] in (10, 12):
@@ -1218,8 +1218,8 @@ def _make_flashqla_chunk_gated_delta_rule(original):
                 state_v_first = a.get("state_v_first", False),
             )
         except Exception as e:
-            import torch
-            if isinstance(e, getattr(torch.cuda, "OutOfMemoryError", ())):
+            from unsloth_zoo.out_of_memory import is_out_of_memory
+            if is_out_of_memory(e):
                 raise
             failed_calls.add(failed_key)
             # A build failure dumps the generated source: report its first compiler error.
@@ -1594,19 +1594,65 @@ def _on_cpu(args, kwargs):
     return getattr(getattr(q, "device", None), "type", None) == "cpu"
 
 
+_GDN_AUTOCAST = os.environ.get("UNSLOTH_GDN_AUTOCAST", "1") != "0"
+
+
+def _rocm_cards_without_bf16():
+    # gfx10* cards (RDNA 1 and 2): bf16 kernels end the process in LLVM (unslothai/unsloth issue 7922).
+    import torch
+    try:
+        if not is_rocm_torch(torch) or not torch.cuda.is_available():
+            return frozenset()
+        return frozenset(i for i in range(torch.cuda.device_count()) if _hip_gfx_arch(torch, i).startswith("gfx10"))
+    except Exception:
+        return frozenset()
+
+
+def _autocast_bf16(q, no_bf16 = frozenset()):
+    import torch
+    return (
+        getattr(q, "dtype", None) == torch.float32
+        and q.device.type == "cuda"
+        and torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        and _GDN_AUTOCAST
+        and q.device.index not in no_bf16
+        and _core_lowers_too()
+    )
+
+
+def _core_lowers_too():
+    # An older unsloth compares its compiled kernel in float32 with this one: bf16 here would switch the compiled one off.
+    core = sys.modules.get("unsloth.models._block_compile")
+    return core is None or hasattr(core, "_GDN_AUTOCAST")
+
+
+def _run_under_autocast(original, a):
+    """fla's kernels ignore autocast, and in float32 their backward is about 100 times slower than in bf16."""
+    import torch
+    lowered = {name: a[name].to(torch.bfloat16) for name in ("q", "k", "v", "beta") if a.get(name) is not None}
+    out, final_state = original(**{**a, **lowered})
+    return out.to(torch.float32), final_state
+
+
 def _make_cpu_gated_delta_rule(original, recurrent):
     """Plain Python so torch.compile traces it; updated=() avoids copying fla's disable marker."""
     names = [
         n for n, p in inspect.signature(original).parameters.items()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
     ]
+    no_bf16 = _rocm_cards_without_bf16()
 
     @functools.wraps(original, updated = ())
     def gated_delta_rule(*args, **kwargs):
+        a = {**dict(zip(names, args)), **kwargs}
         if not _on_cpu(args, kwargs):
+            if (
+                not recurrent and a.get("initial_state") is None and not a.get("output_final_state")
+                and _autocast_bf16(a.get("q"), no_bf16)
+            ):
+                return _run_under_autocast(original, a)
             return original(*args, **kwargs)
-        a = dict(zip(names, args))
-        a.update(kwargs)
         extra = {}
         if recurrent:
             if a.pop("gk", None) is not None or a.pop("gv", None) is not None or a.get("g") is None:

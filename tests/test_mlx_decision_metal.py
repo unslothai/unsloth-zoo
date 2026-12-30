@@ -1326,7 +1326,7 @@ def test_a_plain_omni_model_trains_as_a_clef_on_images_and_audio(clef, tmp_path,
     with pytest.raises(DecisionRequestError, match = "too many audio clips"):
         clef_training_item(pipeline, "s", questions, None, None, [clip] * 9)
 
-    stacks = ["q_proj", "up_proj"], ["mlp.switch_mlp.up_proj"], "switch_mlp", ["all-linear", "up_proj"]
+    stacks = ["q_proj", "up_proj"], ["mlp.switch_mlp.up_proj"], "switch_mlp", ["all-linear", "up_proj"], r".*\.(q|up)_proj"
     for refused, why in (({"full_finetuning": True}, "each expert of its mixture apart"), *(({"target_modules": names}, "stacked experts") for names in stacks)):
         with pytest.raises(ValueError, match = why):
             clef_training_network(pipeline, **refused)

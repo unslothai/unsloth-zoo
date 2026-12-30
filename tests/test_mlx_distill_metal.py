@@ -41,10 +41,10 @@ _TOKENIZER = SimpleNamespace(eos_token_id=2, pad_token_id=0, encode=lambda text,
                              save_pretrained=lambda *_: None)
 
 
-def _grpo_plan(model, distillation, temperature=1.0, rewards=(), **options):
+def _grpo_plan(model, distillation, temperature=1.0, rewards=(), suppressed=(), **options):
     plan = create_grpo_batch_plan(
         [{"prompt": "abc", **({} if rewards else {"answer": 1})}, {"prompt": "hello"}], _TOKENIZER, num_generations=2, batch_size=2, steps_per_generation=2,
-        num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=6, temperature=temperature), max_seq_length=32,
+        num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=6, temperature=temperature, suppressed=suppressed), max_seq_length=32,
         shuffle=False, num_batches=2, token_advantages=True, **options)
     plan.bind(model, list(rewards), trainer_state=SimpleNamespace(num_input_tokens_seen=0), distillation=distillation)
     return plan
@@ -54,7 +54,7 @@ def test_grpo_distillation_advantages_are_the_teacher_gap():
     model = _lora_llama(dropout=0.5)
     distillation = (0.5, grpo_distillation_teacher(teacher_policy=(policy := adapter_off_teacher(model, who="GRPO"))), None)
     # A fresh adapter samples from the teacher itself: every term is zero, whatever the plan's own scorer (CCE).
-    plan = _grpo_plan(model, distillation, sample_weighting=(True, False))
+    plan = _grpo_plan(model, distillation, sample_weighting=(True, False), suppressed=(4, 5))
     plan._logps = lambda *args, own=plan._logps: own(*args) + 1.0
     batch, _, _, advantages, *_, weights = plan.materialize(0)
     assert (weights > 0).all().item()
@@ -103,6 +103,21 @@ def test_grpo_trains_and_evaluates_on_a_teacher_alone(tmp_path, teacher):
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(trainer.model.trainable_parameters()))
 
 
+def test_grpo_terminal_scores_keep_media(monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    model = _lora_llama()
+    tokens = mx.array([[1, 2, 3], [1, 2, 3]])
+    pixels = mx.array([1., -1.])[:, None, None]
+    monkeypatch.setattr(utils, "_vlm_hidden_states", lambda model, batch:
+                        batch["pixel_values"] * utils._forward_text_hidden_states(model, batch["input_ids"]))
+    scored = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1.)
+    assert scored.shape == (2, 2)
+    assert mx.abs(scored[0] - scored[1]).max().item() > 1e-4
+    filtered = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1., suppressed=(4, 5))
+    assert (filtered > scored).all().item()
+
+
 def test_grpo_terminal_set_and_separate_teacher():
     model, teacher = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2)
     tokens = mx.array([[1, 5, 2, 7, 9, 2], [1, 9, 9, 3, 2, 4]])
@@ -131,3 +146,42 @@ def test_grpo_terminal_set_and_separate_teacher():
     separate = np.array(grpo_distillation_teacher(teacher_model=teacher)(model, tokens))
     assert np.abs(separate - np.array(grpo_terminal_logps(teacher, tokens, 1.0))).max() < 1e-5
     assert np.abs(separate - np.array(grpo_terminal_logps(model, tokens, 1.0))).max() > 1e-4
+
+
+@pytest.mark.parametrize("kind", ["sft", "gkd", "seq_kd", "distillation"])
+def test_sampled_distillation_trains_on_its_own_completions(tmp_path, monkeypatch, kind):
+    from unsloth_zoo.mlx import generate
+    from unsloth_zoo.mlx.trainer import (
+        MLXDistillationConfig, MLXDistillationTrainer, MLXGKDConfig, MLXGKDTrainer, MLXTrainer, MLXTrainingConfig,
+    )
+    student, teacher, writers = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2), []
+    sample = generate.generate_batch
+    monkeypatch.setattr(generate, "generate_batch", lambda model, *args, **kwargs: writers.append(model) or sample(model, *args, **kwargs))
+    common = dict(output_dir=str(tmp_path), per_device_train_batch_size=2, gradient_accumulation_steps=2, max_steps=2, logging_steps=1,
+                  max_seq_length=32, learning_rate=1e-2, weight_decay=0.0, save_steps=0, report_to="none")
+    rows = [{"input_ids": [5, 6, 7, 8, 9, 2], "labels": [-100, -100, -100, 8, 9, 2]}] * 4
+    if kind == "sft":
+        trainer = MLXTrainer(student, _TOKENIZER, rows, args=MLXTrainingConfig(
+            gkd_lmbda=1.0, gkd_max_new_tokens=6, teacher_model_name_or_path="base", **common))
+    elif kind == "distillation":
+        prompts = [{"prompt": "abc"}, {"prompt": "hello"}]
+        trainer = MLXDistillationTrainer(student, _TOKENIZER, prompts * 2, [{"prompt": "eval"}] * 2, teacher_model=teacher,
+                                         args=MLXDistillationConfig(max_completion_length=6, eval_steps=1, log_completions=True, **common))
+    else:
+        trainer = MLXGKDTrainer(student, _TOKENIZER, rows, teacher_model=teacher, args=MLXGKDConfig(
+            max_new_tokens=6, lmbda=float(kind == "gkd"), seq_kd=kind == "seq_kd", **common))
+    before = {name: mx.array(value) for name, value in tree_flatten(student.trainable_parameters())}
+    trainer.train()
+    assert len(writers) == (6 if kind == "distillation" else 4) and all(model is (teacher if kind == "seq_kd" else student) for model in writers)
+    if kind == "distillation":
+        import pandas as pd
+
+        folder = tmp_path / "completions"
+        for step in (1, 2):
+            train = pd.read_parquet(folder / f"completions_{step:05d}.parquet")
+            held = pd.read_parquet(folder / f"eval_completions_{step:05d}.parquet")
+            assert len(train) == 4 and len(held) == 2
+            assert set(train.prompt).isdisjoint(held.prompt)
+    assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(student.trainable_parameters()))
+    logs = {name for entry in trainer.state.log_history for name in entry}
+    assert (kind == "distillation") == ({"entropy", "eval_entropy", "completions/mean_length", "eval_completions/mean_length"} <= logs)

@@ -8,6 +8,8 @@ import types
 
 import pytest
 
+from mlx_simulation import mlx_is_simulated
+
 if importlib.util.find_spec("mlx") is None:
     from mlx_simulation import simulate_mlx_on_torch
     simulate_mlx_on_torch()
@@ -166,9 +168,14 @@ def test_untruncated_logprobs_report_the_row_before_the_filters(monkeypatch):
 
 def _tiny(seed, width=128, dtype="bfloat16"):
     import mlx.core as mx
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx-lm: the stand-in answers for mlx_lm.models.qwen3 without a model")
     qwen3 = pytest.importorskip("mlx_lm.models.qwen3")
     mx.random.seed(seed)
-    model = qwen3.Model(qwen3.ModelArgs("qwen3", 64, 2, width, 4, 1e-6, 128, 2, 128, 16, True, 1e4))
+    model = qwen3.Model(qwen3.ModelArgs(
+        model_type="qwen3", hidden_size=64, num_hidden_layers=2, intermediate_size=width, num_attention_heads=4,
+        rms_norm_eps=1e-6, vocab_size=128, num_key_value_heads=2, max_position_embeddings=128, head_dim=16,
+        tie_word_embeddings=True, rope_theta=1e4))
     return model.set_dtype(getattr(mx, dtype)) or model
 
 

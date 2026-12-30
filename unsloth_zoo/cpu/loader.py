@@ -139,6 +139,9 @@ _GPU_LOADER_KWARGS_REFUSED = {
 }
 
 
+_ROUTER_OPTIONS = ("output_router_logits", "router_aux_loss_coef")
+
+
 def _pop_gpu_loader_kwargs(kwargs):
     for key, reason in _GPU_LOADER_KWARGS_REFUSED.items():
         value = kwargs.pop(key, None)
@@ -149,6 +152,11 @@ def _pop_gpu_loader_kwargs(kwargs):
     # GPU loaders take rope_scaling = None as "unchanged"; transformers would apply it to the config.
     if "rope_scaling" in kwargs and kwargs["rope_scaling"] is None:
         kwargs.pop("rope_scaling")
+    for name in _ROUTER_OPTIONS:
+        if name in kwargs and kwargs[name] is None:
+            kwargs.pop(name)
+    if "router_aux_loss_coef" in kwargs:
+        kwargs["router_aux_loss_coef"] = float(kwargs["router_aux_loss_coef"])  # transformers 5 refuses an int 0
 
 
 # fp32 weights + fp32 grads + AdamW's two fp32 states, per parameter.
@@ -1710,6 +1718,8 @@ class FastCPUModel:
         if callable(rope_scaling_resolver):
             _apply_rope_overrides(rope_scaling_resolver, model_name, max_seq_length, kwargs, token, revision,
                                   trust_remote_code, probe_kwargs)
+        router_model_type = _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code,
+                                                             probe_kwargs)
         if head_config_built and "rope_scaling" in kwargs:
             # Beside config=, transformers would pass rope_scaling to the model, so set it on the config.
             with warnings.catch_warnings():
@@ -1746,6 +1756,11 @@ class FastCPUModel:
                 load_kwargs["key_mapping"] = {**packed_experts.key_mapping, **(kwargs.pop("key_mapping", None) or {})}
             try:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+            except TypeError as error:
+                explained = _explain_router_option_error(error, router_model_type)
+                if explained is None:
+                    raise
+                raise explained from error
             except RuntimeError as error:
                 # bitsandbytes' CPU packing rejects very narrow layers (hidden size < 64).
                 if quantization_config is None or not use_4bit:
@@ -2867,6 +2882,59 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
             setattr(target, key, value)
     kwargs.pop("rope_scaling", None)
     kwargs["config"] = config
+
+
+def _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
+    """transformers sets them on the top config only. With a nested text config, or beside config=, they would
+    reach the model's __init__, which refuses them."""
+    options = {name: kwargs[name] for name in _ROUTER_OPTIONS if name in kwargs}
+    if not options:
+        return
+    import copy
+    from transformers import AutoConfig, PretrainedConfig
+    given = kwargs.get("config")
+    others = {}
+    if isinstance(given, PretrainedConfig):
+        config = copy.deepcopy(given)
+    else:
+        # Beside config= the other config fields would reach __init__ too, so transformers applies them here.
+        held = {"config", "dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation",
+                "gguf_file", "code_revision", *_ROUTER_OPTIONS, *probe_kwargs}
+        if kwargs.get("num_labels") is not None:
+            held |= {"num_labels", "id2label", "label2id", "problem_type"}  # set by _causal_lm_from_pretrained
+        others = {k: v for k, v in kwargs.items() if k not in held}
+        files = {k: kwargs[k] for k in ("gguf_file", "code_revision") if kwargs.get(k)}
+        try:
+            config, unused = AutoConfig.from_pretrained(
+                given or model_name, token = token, revision = revision, trust_remote_code = trust_remote_code,
+                return_unused_kwargs = True, **probe_kwargs, **files, **others)
+        except Exception:
+            return
+        # Hub options such as force_download are consumed too, but the weights still need them.
+        others = [k for k in others if k not in unused and hasattr(config, k)]
+    try:
+        text = config.get_text_config()
+    except Exception:
+        text = getattr(config, "text_config", None)
+    # As in the GPU loader, an option no config has goes on to the model: its own code may accept it.
+    owners = {name: [c for c in (config, text) if hasattr(c, name)] for name in options}
+    moved = [name for name in options if owners[name]]
+    if moved and (text is not config or isinstance(given, PretrainedConfig)):
+        for name in moved:
+            for owner in owners[name]:
+                setattr(owner, name, options[name])
+        for key in (*moved, *others):
+            kwargs.pop(key)
+        kwargs["config"] = config
+    return getattr(config, "model_type", None)
+
+
+def _explain_router_option_error(error, model_type):
+    name = next((n for n in _ROUTER_OPTIONS if f"unexpected keyword argument '{n}'" in str(error)), None)
+    if name is None:
+        return None
+    return TypeError(f"Unsloth: `{name}` cannot be set for {model_type or 'this'} models: "
+                     f"their config has no such setting in this transformers version. Load without `{name}`.")
 
 
 def _is_sequence_classifier(model):
@@ -4889,14 +4957,22 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
     # create_repo(private=True, exist_ok=True) keeps an existing public repo public: refuse before uploading.
     if not private: return
     from huggingface_hub import HfApi
+    api, is_private, error = HfApi(token = token), None, None
     try:
-        api = HfApi(token = token)
-        url = api.create_repo(repo_id = repo_id, private = True, exist_ok = True)
-        is_private = getattr(api.repo_info(repo_id = getattr(url, "repo_id", None) or repo_id, repo_type = "model"), "private", None)
+        repo_id = getattr(api.create_repo(repo_id = repo_id, private = True, exist_ok = True), "repo_id", None) or repo_id
     except Exception as exc:
-        print(f"Unsloth: Could not confirm the visibility of {repo_id} ({exc}); continuing.")
-        return
-    if is_private is False:
+        error = exc  # a token without the right to create may still write to an existing repo
+    try:
+        is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
+    except Exception as exc:
+        error = error or exc
+    if is_private is None:
+        raise RuntimeError(
+            f"Unsloth: private=True was requested, but the Hugging Face Hub did not say whether {repo_id!r} is "
+            "private. Stopping the upload so private weights are not published. Check your connection and token, "
+            "then try again."
+        ) from error
+    if not is_private:
         raise RuntimeError(
             f"Unsloth: private=True was requested but the Hugging Face repo {repo_id!r} already exists and is "
             "public. Refusing to upload so private weights are not published. Make the repo private on the Hub, "
@@ -4905,7 +4981,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 
 @contextlib.contextmanager
-def _pushes_merged(model, save_method, token = None):
+def _pushes_merged(model, save_method, token = None, written = None):
     """Merged weights are streamed to disk first, so RAM holds no merged copy."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     if save_method == "lora" or not isinstance(base, torch.nn.Module) or "save_pretrained" in vars(base):
@@ -4915,6 +4991,8 @@ def _pushes_merged(model, save_method, token = None):
         return
     with tempfile.TemporaryDirectory() as merged:
         _save_merged(model, merged, save_method, token = token)
+        if written is not None:
+            written.extend(os.listdir(merged))
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
@@ -4937,6 +5015,29 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
+def _say_what_stays_on_the_hub(repo_id, written, token = None, revision = None):
+    try:
+        from huggingface_hub import HfApi
+        loaded, index = "model.safetensors", "model.safetensors.index.json"
+        # Transformers looks for the single file first, so only new shards can be hidden.
+        names = ["adapter_config.json"] + [loaded] * (index in written and loaded not in written)
+        found = {file.path for file in HfApi(token = token).get_paths_info(repo_id, names, revision = revision)}
+        if "adapter_config.json" in found:
+            print(
+                f"Unsloth: {repo_id} still holds a LoRA adapter (adapter_config.json) from an earlier upload. Nothing was "
+                "deleted, but loading this repo can apply that LoRA on top of the merged weights, or load the base "
+                "model instead of them. Delete that file on the Hub, or push to a new repo."
+            )
+        if loaded in found:
+            print(
+                f"Unsloth: {repo_id} still holds {loaded} from an earlier upload. Nothing was deleted, but "
+                f"Transformers loads that file instead of the new {index}, so this repo still gives the OLD "
+                "weights. Delete that file on the Hub, or push to a new repo."
+            )
+    except Exception:
+        pass
+
+
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
@@ -4944,23 +5045,26 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
         return
     _refuse_public_repo_for_private_push(repo_id, token, private)
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    with _pushes_merged(self, save_method, token) as model:
+    written = []
+    with _pushes_merged(self, save_method, token, written) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
+    target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
+    revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision")
     processor_files = _kept_processor_files(self)
     if processor_files:
         from huggingface_hub import HfApi
         api = HfApi(token = token)
-        target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
         for path in processor_files:
-            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target,
-                            revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision"))
+            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target, revision = revision)
     if tokenizer is not None:
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
         with _left_padding_side(tokenizer, self):
             tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
+    if save_method != "lora":
+        _say_what_stays_on_the_hub(target, written, token, revision)
     return repo_id
 
 

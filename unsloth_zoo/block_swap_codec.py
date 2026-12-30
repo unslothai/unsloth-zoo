@@ -7,6 +7,7 @@ import os
 import sys
 import threading
 import torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 __all__ = [
     "GROUP",
@@ -137,7 +138,7 @@ def encode_region(raw_u8, chunk = CHUNK, max_ratio = MAX_RATIO, device = None, o
             plan = _plan_bf16(raw_u8, chunk, max_ratio, dev, max_escape_fraction)
             if plan is not None:
                 return _encode_huff(raw_u8, "bf16", chunk, max_ratio, dev, out, plan = plan, written = written)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # Retry fixed-width on OOM, unless an in-place encode already overwrote raw_u8.
             if written and out.untyped_storage().data_ptr() == raw_u8.untyped_storage().data_ptr():
                 raise
@@ -891,7 +892,7 @@ class DeviceDecoder:
         try:
             return fast()
         except Exception as e:
-            if type(e).__module__.startswith("torch._dynamo") or isinstance(e, torch.cuda.OutOfMemoryError):
+            if type(e).__module__.startswith("torch._dynamo") or is_out_of_memory(e):
                 raise
             # A failed launch (JIT or driver): the torch decode writes the same bits.
             self.use_triton = False
@@ -934,7 +935,7 @@ def _self_check_huff(device, raw, chunk, use_triton):
                 return f"{mode} device round trip mismatch"
         return None
     except Exception as e:
-        if isinstance(e, torch.cuda.OutOfMemoryError):
+        if is_out_of_memory(e):
             return "out of memory"
         return repr(e)[:300]
 
@@ -974,6 +975,6 @@ def self_check(device, use_triton = True):
                 return True, dec.use_triton, None
         return False, False, "device round trip mismatch"
     except Exception as e:
-        if isinstance(e, torch.cuda.OutOfMemoryError):
+        if is_out_of_memory(e):
             return False, False, "out of memory"
         return False, False, repr(e)[:300]

@@ -31,7 +31,7 @@ import warnings
 import weakref
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
 from functools import lru_cache, wraps
@@ -46,6 +46,11 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 from .repack import holds_layouts, restore_model
 from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
+from unsloth_zoo.tokenizers_from_transformers_5 import (
+    coerce_list_extra_special_tokens as _coerce_list_extra_special_tokens,
+    patch_named_tokenizers_from_transformers_5,
+    patch_tokenizers_backend_class,
+)
 patch_pillow_gray16()
 
 _vlm_model_types_cache = None
@@ -571,10 +576,12 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
     if finetune_last_n_layers is not None and roots:
         start = len(roots) - max(1, min(int(finetune_last_n_layers), len(roots)))
     missing, matched = [], 0
+    root_paths = _decoder_layer_paths(model, roots)
     for index in range(start, len(roots)):
         wanted = set(layer_keys[index]) if layer_keys is not None else target_modules
         layer_missing, layer_matched = _uncovered_targets(
             [roots[index]], wanted, exact=layer_keys is not None, with_matched=True, selected_ids=selected_ids,
+            root_path=root_paths[index], decoder=True,
         )
         missing += layer_missing
         matched += layer_matched
@@ -585,7 +592,7 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
 
 
 def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False,
-                       include_convolutions=False, selected_ids=None):
+                       include_convolutions=False, selected_ids=None, root_path="", decoder=False):
     specs = _mlx_lora_type_specs(include_convolutions=include_convolutions)
     missing, matched = set(), 0
     for root in roots:
@@ -604,7 +611,7 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
                 # Older default adapters also sit on sparse attention indexers: keep them.
                 selected = path in target_modules or (kept and _in_token_selector(path))
             else:
-                selected = _lora_name_matches_target(path, target_modules)
+                selected = _lora_name_matches_target(path, target_modules, root_path, decoder)
             if not selected or not _adaptable(root, name):
                 continue
             matched += 1
@@ -791,6 +798,13 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
     return attached
 
 
+def _decoder_layer_paths(model, layers):
+    paths = {}
+    for name, module in model.named_modules() if hasattr(model, "named_modules") else ():
+        paths.setdefault(id(module), name)
+    return [paths.get(id(layer), f"layers.{index}") for index, layer in enumerate(layers)]
+
+
 def _in_token_selector(path):
     return "indexer" in str(path).split(".")
 
@@ -975,9 +989,27 @@ def _rope_backfills(config, parameters):
     return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
 
 
+def _renamed_backfills(config, parameters):
+    """num_experts is read from num_local_experts even when transformers' attribute_map does not list it."""
+    names = {}
+    try:
+        from transformers import CONFIG_MAPPING
+        names = {key: name for key, name in CONFIG_MAPPING[config["model_type"]].attribute_map.items()
+                 if key in parameters and parameters[key].default is inspect.Parameter.empty}
+    except Exception:
+        pass
+    names["num_experts"] = "num_local_experts"
+    return {key: config[name] for key, name in names.items() if key in parameters and name not in parameters
+            and config.get(key) is None and config.get(name) is not None}
+
+
+def _transformers_5_backfills(config, parameters):
+    return {**_renamed_backfills(config, parameters), **_rope_backfills(config, parameters)}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = _rope_backfills(config, parameters)
+    filled = _transformers_5_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -997,7 +1029,7 @@ def _mlx_lm_backfills(config, args_class):
 
 
 def _text_config_backfill(text_config, args_class):
-    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    filled = _transformers_5_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
     return {"text_config": {**text_config, **filled}} if filled else {}
 
 
@@ -1009,7 +1041,7 @@ def _mlx_vlm_rope_backfill(model_name, config):
         filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
     else:
         args_class = getattr(package, "ModelConfig", None)
-        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+        filled = _transformers_5_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
     return _with_backfills(model_name, config, config, filled)
 
 
@@ -5783,11 +5815,54 @@ _LORA_TARGET_ALIASES = {
 }
 
 
-def _lora_name_matches_target(name, target_modules):
+def _dotted_targets(target_modules):
+    return [str(target) for target in target_modules or () if "." in str(target)]
+
+
+def _expand_target_regex(model, target_modules):
+    """As in PEFT, a string with pattern characters selects the modules whose whole path it matches."""
+    if not isinstance(target_modules, str) or re.fullmatch(r"[\w.-]+", target_modules):
+        return target_modules
+    from .utils import describe_output_head
+
+    pattern, specs = re.compile(target_modules), _mlx_lora_type_specs()
+
+    def matches(path):
+        spellings = [path, path.replace("language_model.model.", "model.language_model.", 1), path.removeprefix("language_model.")]
+        tower = _tower_path(path)
+        if tower.startswith("vision_tower."):
+            spellings += [tower.replace("vision_tower", root, 1) for root in ("model.visual", "model.vision_tower", "model.vision_tower.vision_model")]
+        return any(pattern.fullmatch(name.removesuffix(end)) for name in spellings for end in ("", ".linear"))
+
+    paths = _read_without_kept_wrappers(model, lambda view: [
+        name for name, module in view.named_modules() if _is_mlx_lora_base(module, specs) and matches(name)])
+    head = describe_output_head(model)
+    head_path = head.path if head.status != "tied" else None
+    return ["lm_head" if path == head_path else path for path in paths if path == head_path or "." in path]
+
+
+def _decoder_path(path):
+    # model.language_model.layers.0 in checkpoints, language_model.model.layers.0 in MLX.
+    return ".".join(part for part in str(path).split(".") if part not in ("model", "language_model"))
+
+
+def _tower_path(path):
+    # model.visual.blocks.0 or model.vision_tower.vision_model.encoder.layers.0 in checkpoints, vision_tower.blocks.0 in MLX.
+    return re.sub(r"^(?:(?:model|thinker)\.)*(?:visual|vision_tower|vision_model)\.(?:vision_model\.)?", "vision_tower.", str(path))
+
+
+def _lora_name_matches_target(name, target_modules, root_path="", decoder=False):
     if target_modules is None:
         return True
     if not name:
         return False
+    dotted = _dotted_targets(target_modules)
+    if dotted:
+        spell = _decoder_path if decoder else _tower_path
+        path = spell(f"{root_path}.{name}" if root_path else name)
+        paths = (path, path.removesuffix(".linear"))
+        if any("." in target and any(p == target or p.endswith(f".{target}") for p in paths) for target in map(spell, dotted)):
+            return True
     parts = name.split(".")
     leaf = parts[-1]
     parent_leaf = parts[-2] if len(parts) >= 2 else ""
@@ -7571,6 +7646,73 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
         _forget_bitsandbytes_availability()
 
 
+@contextmanager
+def _one_weight_at_a_time_on_old_mps(device):
+    """transformers 5 copies weights from four threads; on MPS with torch 2.14 that crashes or hangs, with 2.16 not."""
+    import torch
+    from packaging.version import Version
+
+    if device != "mps" or Version(torch.__version__).release >= (2, 16):
+        yield
+        return
+    before = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
+        else:
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = before
+
+
+def _unpack_bnb_experts(source, folder, device):
+    """Write a 4-bit checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
+    import bitsandbytes as bnb
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    files = {path.name: safe_open(path, "pt") for path in sorted(Path(source).glob("model*.safetensors"))}
+    owner = {name: file for file in files.values() for name in file.keys()}
+    if not any(re.search(r"\.experts\.\d+\.", name) for name in owner):
+        return False
+    config = json.loads((Path(source) / "config.json").read_text(encoding="utf-8"))
+    if "auto_map" in config:
+        return False
+    states = {}
+    for name in owner:
+        weight, found, key = name.partition(".weight.")
+        if found:
+            states.setdefault(f"{weight}.weight", {})[key] = name
+    weight_map = {}
+    for path, file in files.items():
+        tensors = {}
+        for name in file.keys():
+            if ".weight." in name:
+                continue
+            tensor = file.get_tensor(name)
+            if name in states:
+                # A weight's state can sit in another shard.
+                state = {key: owner[part].get_tensor(part) for key, part in states[name].items()}
+                state = bnb.functional.QuantState.from_dict(state, device=torch.device(device))
+                tensor = bnb.functional.dequantize_4bit(tensor.to(device), state).cpu()
+            # transformers keeps the router's correction bias in 32 bit.
+            if tensor.is_floating_point() and not name.endswith("e_score_correction_bias"):
+                tensor = tensor.to(torch.float16)
+            tensors[name] = tensor.contiguous()
+            weight_map[name] = path
+        save_file(tensors, os.path.join(folder, path), metadata={"format": "pt"})
+    if len(files) > 1:
+        index = {"metadata": {}, "weight_map": weight_map}
+        (Path(folder) / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    config = {k: v for k, v in config.items() if k not in ("quantization_config", "dtype")}
+    (Path(folder) / "config.json").write_text(json.dumps({**config, "torch_dtype": "float16"}), encoding="utf-8")
+    if (generation := Path(source) / "generation_config.json").exists():
+        shutil.copy(generation, folder)
+    return True
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
@@ -7578,15 +7720,28 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         from transformers import AutoModelForCausalLM
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
+        tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
+        try:
+            if not load_in_8bit and _unpack_bnb_experts(source, tmpdir, device):
+                _load_mlx_tokenizer(
+                    source, token=token, trust_remote_code=trust_remote_code,
+                ).save_pretrained(tmpdir)
+                return tmpdir
+        except BaseException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        os.rmdir(tmpdir)
 
         # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
-        model = AutoModelForCausalLM.from_pretrained(
-            source,
-            torch_dtype=torch.float16,
-            device_map={"": device},
-            token=token,
-            trust_remote_code=trust_remote_code,
-        ).dequantize()
+        with _one_weight_at_a_time_on_old_mps(device):
+            model = AutoModelForCausalLM.from_pretrained(
+                source,
+                torch_dtype=torch.float16,
+                device_map={"": device},
+                token=token,
+                trust_remote_code=trust_remote_code,
+            )
+        model = model.dequantize()
         # _pre_quantization_dtype is a torch.dtype, which is not JSON-serializable and breaks save_pretrained.
         def _strip_quant_meta(cfg):
             if cfg is None:
@@ -7606,12 +7761,12 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         _strip_quant_meta(model.config)
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            # transformers 5.x save_pretrained raises reverting leftover quantized-weight conversions, so clear them.
             try:
-                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                pass
-            model.save_pretrained(tmpdir, safe_serialization=True)
+                # transformers 5 can raise reverting leftover quantized-weight conversions. Only then: without them it writes MoE names mlx-lm cannot read.
+                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.
             _load_mlx_tokenizer(
                 source, token=token, trust_remote_code=trust_remote_code,
@@ -8507,23 +8662,36 @@ def _ensure_vlm_processor_inputs_patched():
         vlm_utils.process_inputs = adapted
 
 
-def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, **kwargs):
+def _mlx_save_pretrained(self, save_directory, tokenizer=None, save_method=None, **kwargs):
+    """The LoRA adapter, or the whole model without one."""
+    if save_method is None:
+        from .utils import collect_mlx_lora_adapter_tensors
+        save_method = "lora" if collect_mlx_lora_adapter_tensors(self) else "merged_16bit"
+    _mlx_save_pretrained_merged(self, save_directory, tokenizer, save_method, **kwargs)
+
+
+def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_method=None, **kwargs):
     # A merged save refuses a released tower itself; an adapter save does not need it.
     _refuse_offloaded(self, "saving", needs_vision=False)
     from .utils import collect_mlx_lora_adapter_tensors, save_pretrained_merged
     tokenizer = tokenizer or self._tokenizer
-    if "save_method" not in kwargs and not collect_mlx_lora_adapter_tensors(self):
-        kwargs["save_method"] = "merged_16bit"
+    if save_method is None:
+        save_method = "merged_16bit"
+        if collect_mlx_lora_adapter_tensors(self):  # it saved only the adapter before
+            print(
+                "Unsloth: save_pretrained_merged merges the LoRA and saves the whole model in 16 bit. "
+                "For the adapter alone, use save_method = 'lora' or model.save_pretrained(...)."
+            )
     kwargs = _mlx_supported_kwargs(
         kwargs,
         (
-            "save_method", "push_to_hub", "token", "private", "tags",
+            "push_to_hub", "token", "private", "tags",
             "repo_id", "commit_message", "commit_description",
-            "create_pr", "revision",
+            "create_pr", "revision", "adapter_format",
         ),
         context="save_pretrained_merged",
     )
-    save_pretrained_merged(self, tokenizer, save_directory, **kwargs)
+    save_pretrained_merged(self, tokenizer, save_directory, save_method=save_method, **kwargs)
 
 
 def _mlx_supported_kwargs(kwargs, supported, context=None):
@@ -8548,12 +8716,12 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         kwargs,
         (
             "token", "private", "tags", "commit_message",
-            "commit_description", "create_pr", "revision",
+            "commit_description", "create_pr", "revision", "adapter_format",
         ),
         context="push_to_hub",
     )
     if save_directory is not None:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             save_directory,
             tokenizer=tokenizer,
@@ -8563,7 +8731,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         )
         return
     with tempfile.TemporaryDirectory() as tmp_dir:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             tmp_dir,
             tokenizer=tokenizer,
@@ -8587,15 +8755,37 @@ def _mlx_save_pretrained_gguf(self, save_directory, tokenizer=None,
                          quantization_method=quantization_method, **kwargs)
 
 
-def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, save_directory=None, **kwargs):
-    _refuse_offloaded(self, "saving")
-    from .utils import push_to_hub_merged
+def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=None, save_directory=None, **kwargs):
+    """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
+    from .utils import check_adapter_format, mlx_save_method, push_to_hub_merged
+    for value in args:
+        if value is None:
+            continue
+        if save_method is None and isinstance(value, str) and mlx_save_method(value, is_name=True):
+            save_method = value
+            if os.path.isdir(str(value)):
+                print(f"Unsloth: {value!r} is taken as save_method. For the folder of that name, use save_directory = {value!r}.")
+        elif save_directory is None and isinstance(value, (str, os.PathLike)):
+            save_directory = value
+        else:
+            raise TypeError(f"push_to_hub_merged() got an unexpected positional argument: {value!r}")
+    method = None if save_method is None else mlx_save_method(save_method)
+    _refuse_offloaded(self, "saving", needs_vision=method != "lora")
     tokenizer = tokenizer or self._tokenizer
+    kwargs = _mlx_supported_kwargs(
+        kwargs,
+        ("token", "private", "tags", "commit_message", "commit_description", "create_pr", "revision", "adapter_format"),
+        context="push_to_hub_merged",
+    )
+    if method == "lora":
+        with nullcontext(save_directory) if save_directory else tempfile.TemporaryDirectory() as folder:
+            _mlx_save_pretrained_merged(self, folder, tokenizer, "lora", push_to_hub=True, repo_id=repo_id, **kwargs)
+        return
+    check_adapter_format(kwargs.pop("adapter_format", "mlx"), method or "merged_16bit")
     # Without save_directory, save afresh: a save left in repo_id by an earlier push is an older model.
     if not save_directory:
         kwargs["_always_save"] = True
-    save_directory = save_directory or repo_id
-    push_to_hub_merged(self, tokenizer, save_directory, repo_id=repo_id, **kwargs)
+    push_to_hub_merged(self, tokenizer, save_directory or repo_id, repo_id=repo_id, save_method=method, **kwargs)
 
 
 def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
@@ -9201,7 +9391,7 @@ def _patch_mlx_saving(model, tokenizer):
     model.generate               = types.MethodType(_mlx_generate, model)
     from .generate import fast_generate
     model.fast_generate          = types.MethodType(fast_generate, model)
-    model.save_pretrained        = types.MethodType(_mlx_save_pretrained_merged, model)
+    model.save_pretrained        = types.MethodType(_mlx_save_pretrained, model)
     model.save_pretrained_merged = types.MethodType(_mlx_save_pretrained_merged, model)
     model.save_pretrained_gguf   = types.MethodType(_mlx_save_pretrained_gguf, model)
     model.push_to_hub            = types.MethodType(_mlx_push_to_hub, model)
@@ -9751,7 +9941,7 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
         else:
             vision_lora_count = _lora_walk_module(
                 tower_owner, vision_attr, lora_config, target_modules,
-                skip_subtrees=nested_projectors, dry_run=dry_run, found=found,
+                skip_subtrees=nested_projectors, dry_run=dry_run, found=found, root_path=vision_path,
             )
     projector_lora_count = 0
     if train_projector:
@@ -9787,6 +9977,7 @@ def _lora_walk_module(
     match_paths=None,
     dry_run=False,
     found=None,
+    root_path="",
 ):
     try:
         specs = _mlx_lora_type_specs(include_convolutions=match_paths is not None)
@@ -9812,7 +10003,7 @@ def _lora_walk_module(
         if match_paths is not None:
             if name not in match_paths:
                 continue
-        elif not match_all_linear and not _lora_name_matches_target(name, target_modules):
+        elif not match_all_linear and not _lora_name_matches_target(name, target_modules, root_path):
             continue
         _check_mlx_lora_base(child)
         spec = _mlx_lora_spec_for_module(child, specs)
@@ -9839,25 +10030,34 @@ def _lora_walk_module(
     return replacements
 
 
-def _resolve_lora_keys(model, target_modules):
-    """Resolve user-facing target module names to mlx-lm layer-local keys."""
+def _named_layer_keys(model, target_modules):
     target_modules = set(target_modules or ())
-    if not target_modules:
-        return None
-
     specs = _mlx_lora_type_specs()
-    keys = set()
-    for root in _mlx_language_layers(model):
-        for name, module in root.named_modules():
-            if not _is_mlx_lora_base(module, specs):
-                continue
-            if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
-                keys.add(name)
+    layers = list(_mlx_language_layers(model))
+    layer_keys = [
+        {
+            name for name, module in root.named_modules()
+            if _is_mlx_lora_base(module, specs)
+            and _lora_name_matches_target(name, target_modules, root_path, decoder=True)
+            and _adaptable(root, name)
+        }
+        for root, root_path in zip(layers, _decoder_layer_paths(model, layers))
+    ]
 
     # MiniMax-M3 and DeepSeek V4 reuse learning leaf names: unless a target names the indexer, keep leaves no learning key has.
     if not any("indexer" in str(target) for target in target_modules):
-        learning = {name.rsplit(".", 1)[-1] for name in keys if not _in_token_selector(name)}
-        keys = {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
+        learning = {name.rsplit(".", 1)[-1] for keys in layer_keys for name in keys if not _in_token_selector(name)}
+        layer_keys = [
+            {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
+            for keys in layer_keys
+        ]
+    return layer_keys
+
+
+def _resolve_lora_keys(model, target_modules):
+    if not target_modules:
+        return None
+    keys = set().union(*_named_layer_keys(model, target_modules))
     asked_for = sorted(name for name in keys if _in_token_selector(name))
     if asked_for:
         warnings.warn(f"Unsloth: target_modules selects sparse attention indexer projection(s) such as {asked_for[0]}; "
@@ -9881,13 +10081,26 @@ def _language_layer_keys(model, attention, mlp):
             for root in _mlx_language_layers(model)]
 
 
+def _selected_layer_keys(model, target_modules, targets_defaulted, attention, mlp):
+    if targets_defaulted:
+        return _language_layer_keys(model, attention, mlp)
+    return _named_layer_keys(model, target_modules) if _dotted_targets(target_modules) else None
+
+
 def _raise_no_lora_targets(target_modules, model=None, requested=None):
     supported = tuple(cls for spec in _mlx_lora_type_specs() for cls in spec.base_types)
     found = sorted({type(module).__name__ for _, module in model.named_modules()}) if model is not None else []
+    layers = list(_mlx_language_layers(model)) if model is not None else []
+    example = next((
+        f"{path}.{name}".removesuffix(".linear") for path, layer in zip(_decoder_layer_paths(model, layers), layers)
+        for name, module in layer.named_modules() if name and isinstance(module, supported)
+    ), None)
+    hint = (f"Name layers as this model does, for example {example.rpartition('.')[2]!r} for every layer or "
+            f"{example!r} for one. ") if example else ""
     raise ValueError(
         "Unsloth: No MLX LoRA target modules were found for "
         f"target_modules={requested if requested is not None else target_modules!r}. "
-        f"Searched names {target_modules!r} for supported types "
+        f"{hint}Searched names {target_modules!r} for supported types "
         f"{', '.join(cls.__name__ for cls in supported)}. "
         f"Found module types: {', '.join(found) or 'none'}. "
         "SparseLinear is not supported by MLX LoRA."
@@ -10195,32 +10408,6 @@ def _remap_unsloth_bnb_hub_id_for_mlx(model_name, revision):
         if model_name.endswith(_bnb_suffix):
             return model_name[: -len(_bnb_suffix)], None, model_name
     return model_name, revision, None
-
-
-def _coerce_list_extra_special_tokens():
-    # The MLX path skips unsloth's TEMPORARY_PATCHES; old transformers crash on a list extra_special_tokens, v5 accepts it, so coerce only on failure.
-    try:
-        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-    except Exception:
-        return
-    init = PreTrainedTokenizerBase.__init__
-    if getattr(init, "_unsloth_extra_special_tokens_patched", False):
-        return
-
-    def patched_init(*args, **kwargs):
-        if not isinstance(kwargs.get("extra_special_tokens"), list):
-            return init(*args, **kwargs)
-        try:
-            return init(*args, **kwargs)
-        except AttributeError as e:
-            if "keys" not in str(e):
-                raise
-            kwargs["extra_special_tokens"] = {}
-            return init(*args, **kwargs)
-
-    patched_init._unsloth_extra_special_tokens_patched = True
-    patched_init._unsloth_original_init = init
-    PreTrainedTokenizerBase.__init__ = patched_init
 
 
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
@@ -10575,6 +10762,8 @@ class FastMLXModel:
         """
         _warn_block_swap(kwargs)
         _coerce_list_extra_special_tokens()
+        patch_tokenizers_backend_class()
+        patch_named_tokenizers_from_transformers_5()
         _mlx_active_distributed_groups(pipeline_group, tensor_group)
         from .offload import offload_setting
         offload = _settle_offload(
@@ -10859,6 +11048,9 @@ class FastMLXModel:
                         else {}
                     ),
                 )
+                # For merged saves: the checkpoint's own shapes are packed. As an item it would be walked in every compiled step.
+                from .hub_names import source_shapes
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(_dequant_dir))
             finally:
                 # MLX has materialized its weights by now, so the fp16 scratch copy (several GB) is no longer needed.
                 shutil.rmtree(_dequant_dir, ignore_errors=True)
@@ -11955,7 +12147,8 @@ class FastMLXModel:
             if kwargs.get(name) is not False and kwargs.get(name) not in (None, [], {})
         ]
         if unsupported:
-            hint = (" To train only the last N layers, use finetune_last_n_layers."
+            hint = (" To train only the last N layers, use finetune_last_n_layers. To train chosen layers, "
+                    "name them by path in target_modules, for example 'layers.3.self_attn.q_proj'."
                     if {"layers_to_transform", "layers_pattern"} & set(unsupported) else "")
             raise NotImplementedError(
                 f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet.{hint}"
@@ -11987,6 +12180,9 @@ class FastMLXModel:
 
         # Expand `all-linear` inside mixed lists too, or every layer adapter is dropped.
         _requested_target_modules = target_modules
+        target_modules = _expand_target_regex(model, target_modules)
+        if isinstance(_requested_target_modules, str) and not target_modules:
+            _raise_no_lora_targets(target_modules, model, _requested_target_modules)
         if isinstance(target_modules, str):
             _expand_all_linear = target_modules == "all-linear"
             _kept_targets = []
@@ -12040,9 +12236,10 @@ class FastMLXModel:
             }
             filtered = []
             for m in target_modules:
-                if m in _ATTN and not finetune_attention_modules:
+                role = _linear_role(m) if "." in str(m) else None
+                if (m in _ATTN or role == "attention") and not finetune_attention_modules:
                     continue
-                if m in _MLP and not finetune_mlp_modules:
+                if (m in _MLP or role == "mlp") and not finetune_mlp_modules:
                     continue
                 filtered.append(m)
             target_modules = filtered
@@ -12217,7 +12414,7 @@ class FastMLXModel:
                     # The default tower walk also adapts pointwise convolutions.
                     vision_missing, vision_matched = _uncovered_targets(
                         [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
-                        include_convolutions=targets_defaulted, selected_ids=selected_ids,
+                        include_convolutions=targets_defaulted, selected_ids=selected_ids, root_path=vision_path,
                     )
                     scoped.append(vision_module)
                     # Each enabled tower must select something, as the fresh tower pass requires.
@@ -12356,9 +12553,9 @@ class FastMLXModel:
                     if finetune_language_layers else None
                 )
                 language_layer_keys = (
-                    _language_layer_keys(lm, finetune_attention_modules,
-                                         finetune_mlp_modules)
-                    if targets_defaulted and finetune_language_layers else None
+                    _selected_layer_keys(lm, target_modules, targets_defaulted,
+                                         finetune_attention_modules, finetune_mlp_modules)
+                    if finetune_language_layers else None
                 )
                 language_lora_keys = set(language_lora_keys or set()) | _vlm_lm_head_keys
                 linear_to_lora_layers(
@@ -12456,9 +12653,9 @@ class FastMLXModel:
                 if finetune_language_layers else None
             )
             language_layer_keys = (
-                _language_layer_keys(model, finetune_attention_modules,
-                                     finetune_mlp_modules)
-                if targets_defaulted and finetune_language_layers else None
+                _selected_layer_keys(model, target_modules, targets_defaulted,
+                                     finetune_attention_modules, finetune_mlp_modules)
+                if finetune_language_layers else None
             )
             if _cpt_lm_head_keys or _cpt_full_specs:
                 # Empty layer targets are valid here (full modules or an lm_head adapter still train); never fall through to auto-discovery.

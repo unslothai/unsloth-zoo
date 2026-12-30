@@ -80,11 +80,11 @@ def test_quantized_embeddings_keep_mllama_image_attention_dtype():
     model, _ = _apply_mlx_quantization(model, {}, spec, is_vlm = True)
     assert isinstance(model.language_model.model.embed_tokens, nn.QuantizedEmbedding)
     out = model(
-        mx.array([[511, 1, 2, 3]]),
-        pixel_values = mx.zeros((1, 1, 1, 3, 28, 28), dtype = mx.bfloat16),
-        aspect_ratio_ids = mx.array([[1]]),
-        aspect_ratio_mask = mx.ones((1, 1), dtype = mx.int32),
-        cross_attention_mask = mx.ones((1, 4, 1, 1), dtype = mx.int32),
+        mx.array([[511, 1, 2, 3]] * 2),
+        pixel_values = mx.zeros((2, 1, 1, 3, 28, 28), dtype = mx.bfloat16),
+        aspect_ratio_ids = mx.array([[1], [1]]),
+        aspect_ratio_mask = mx.ones((2, 1), dtype = mx.int32),
+        cross_attention_mask = mx.ones((2, 4, 1, 1), dtype = mx.int32),
     )
     logits = getattr(out, "logits", out)
     mx.eval(logits)

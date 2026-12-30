@@ -1935,6 +1935,10 @@ def _tiny_language_model(family):
 @pytest.mark.parametrize("family", ["inkling", "ernie5_5_moe"])
 def test_the_fast_losses_apply_what_the_model_does_after_its_head(family):
     nn = pytest.importorskip("mlx.nn")
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real MLX")
     from unsloth_zoo.mlx import distill, preference, utils as mlx_utils
 
     mx.random.seed(0)
@@ -2418,6 +2422,19 @@ def test_grad_norm_reporting_matrix(tmp_path, mode, report, compiled, accum, opt
         assert len(history) == 1 and callbacks[0][8] == history[0]
         if expect == "oracle":
             assert history[0] == pytest.approx(_oracle_norm(batches), abs=1e-6)
+
+
+@metal_only
+def test_report_to_sends_every_logged_metric(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    logged = []
+    run = types.SimpleNamespace(log=lambda data, step: logged.append(data), finish=lambda: None)
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=lambda **kwargs: run))
+    _norm_train(tmp_path, "none", overrides={"report_to": "wandb"})
+    assert any("train/loss" in entry for entry in logged) and any("train/epoch" in entry for entry in logged)
+    assert not any("train/loss" in entry and "train/epoch" in entry for entry in logged)
 
 
 @metal_only
@@ -5188,7 +5205,8 @@ def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_si
     trainer._distributed_initialized, trainer._distributed_world = True, None
     trainer._distributed_rank, trainer._distributed_world_size = (0 if main else 1), world_size
     trainer._distributed_is_main_process = main
-    args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.args = args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.model = model
     return trainer._configure_padding_free(args=args, model=model, batches=batches, loss_fn=loss, is_vlm=vlm,
                                            world_size=world_size, main_print=print if main else lambda *args: None)
 

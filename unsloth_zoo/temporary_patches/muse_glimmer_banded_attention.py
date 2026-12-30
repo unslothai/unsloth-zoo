@@ -138,7 +138,8 @@ def patch_muse_glimmer_banded_sliding_attention():
     except Exception as e:
         raise_error("ALL_ATTENTION_FUNCTIONS['sdpa']", e)
         return
-    if getattr(current, "_unsloth_muse_glimmer_banded", False):
+    # Under someone's own wrapper we are still installed: wrapping it too would call ourselves forever.
+    if getattr(current, "_unsloth_muse_glimmer_banded", False) or _ORIG_SDPA[0] not in (None, current):
         return
     global _PACK_MASKED_DECODE
     from transformers.integrations import sdpa_attention

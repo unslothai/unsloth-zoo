@@ -2,7 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Keeps frozen ops' outputs in host RAM for the checkpoint replay; training_step must call step_begin."""
 
-__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
+__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "nf4_kind", "replaying", "reset_kept_outputs", "step_begin", "take", "training_ended"]
 
 import collections
 import functools
@@ -13,16 +13,21 @@ import time
 import weakref
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 KEPT_OUTPUT_STATS = collections.Counter()
 # Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
-_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention")
+_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide")
+_NF4_KINDS = ("nf4_narrow", "nf4_wide")
+_LINK_FULL = 0.15                        # share of a step spent waiting for weights
+_SWAPS = weakref.WeakSet()
 LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
 _VRAM_MARGIN = 256 << 20
-_TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: the first differ by more than _QUIET
+_TIMED_STEPS, _NOISY_STEPS = 3, 8        # noisy: the first differ by more than _QUIET, or the lengths do
 _QUIET = 0.05
+_LOCKING_STEPS = 8                       # at most so many steps of a set are not timed because they page-locked blocks
 # Set by the trainer. The last micro-batch before an update also pays for the optimizer, so the trial times all of them together.
 MICRO_BATCHES = [1]
 
@@ -43,14 +48,68 @@ def _trimmed(seconds):
     return sorted(seconds)[:len(seconds) - len(seconds) // 4]
 
 
-def _enough(seconds):
-    if len(seconds) < _TIMED_STEPS:
+def _alike(samples):
+    """Whether these (seconds, tokens, sum of the micro-batches' squared tokens) are of about one length."""
+    tokens = [s[1] for s in samples]
+    return max(tokens) <= (1 + _QUIET) * min(tokens)
+
+
+def _enough(samples):
+    if len(samples) < _TIMED_STEPS:
         return False
-    return max(seconds) <= (1 + _QUIET) * min(seconds) or len(seconds) >= _NOISY_STEPS
+    seconds = [s[0] / s[1] for s in samples]
+    return _alike(samples) and max(seconds) <= (1 + _QUIET) * min(seconds) or len(samples) >= _NOISY_STEPS
+
+
+def _fitted_gain(before, after):
+    """_gain for steps of different lengths: one curve of the length for both sides, and what the second one saves.
+    The chance is infinite where their lengths cannot be compared."""
+    both = before + after
+    longest = max(s[1] for s in both)
+    distinct = shortest = 0   # groups of about one length, each counted from its shortest
+    for n in sorted(s[1] for s in both):
+        if n > (1 + _QUIET) * shortest:
+            distinct, shortest = distinct + 1, n
+    rows = []
+    for i, (_, tokens, squares) in enumerate(both):
+        n = tokens / longest
+        rows.append([1.0, n] + [squares / longest ** 2] * (distinct > 2) + [-1.0 * (i >= len(before)), -n * (i >= len(before))])
+    x, y = (torch.tensor(v, dtype = torch.float64, device = "cpu") for v in (rows, [s[0] for s in both]))
+    scaled = x / y[:, None]   # errors as shares of a step
+    ones = torch.ones_like(scaled[:, :1])
+    weight = ones
+    for _ in range(30):   # least absolute errors: a pause of the system does not bend the curve
+        fit = torch.linalg.lstsq(scaled * weight, ones * weight, driver = "gelsd").solution
+        off = scaled @ fit - ones
+        weight = off.abs().clamp(min = 1e-4).rsqrt()
+    usual = off.abs().median()
+    kept = (-off[:, 0] <= max(4 * float(usual), 0.02)).nonzero()[:, 0]   # `off` < 0: slower than the curve
+    a, b = scaled[kept], ones[kept]
+    inverse = torch.linalg.pinv(a.T @ a, hermitian = True)
+    fit = inverse @ (a.T @ b)
+    left = len(kept) - int(torch.linalg.matrix_rank(a))
+    if left < 2 or min(int((kept < len(before)).sum()), int((kept >= len(before)).sum())) < 2:
+        return 0.0, float("inf")
+    spread = float(((a @ fit - b) ** 2).sum()) / left
+    ran = [s[1] for s in before]
+    ours = [i for i, s in enumerate(both) if i >= len(before) and min(ran) <= 1.25 * s[1] and s[1] <= 1.25 * max(ran)]
+    if not ours:
+        return 0.0, float("inf")   # lengths the other side never ran
+    ours = x[ours]
+    whole, saved = ours.sum(0), -ours.sum(0)
+    whole[-2:] = 0
+    saved[:-2] = 0
+    saved = saved / float(whole @ fit[:, 0])
+    if float((saved - inverse @ (a.T @ (a @ saved))).norm()) > 1e-4 * float(saved.norm()):
+        return 0.0, float("inf")
+    return float(saved @ fit[:, 0]), 2.5 * (spread * float(saved @ inverse @ saved)) ** 0.5
 
 
 def _gain(before, after):
     """(share of a step saved, how much of that chance alone can explain)."""
+    if not _alike(before + after):
+        return _fitted_gain(before, after)
+    before, after = ([s[0] / s[1] for s in samples] for samples in (before, after))
     before, after = _trimmed(before), _trimmed(after)
     means, share = [], 0.0
     for seconds in (before, after):
@@ -66,6 +125,11 @@ def _setting():
     if value in ("1", "true", "yes", "on"):
         return "on"
     return "auto" if measured_platform() else "off"
+
+
+def _waited_ms():
+    from .block_swap_layer_major import swap_totals
+    return sum((swap_totals(swap) or {}).get("stall_ms", 0.0) for swap in list(_SWAPS))
 
 
 def _swap_used():
@@ -143,6 +207,17 @@ class _Cuda:
         from .saved_attention import host_pool_bytes
         return (_host_free()[1] - _RAM_MARGIN) // _local_world_size() + host_pool_bytes()
 
+    def spare_ram(self):
+        from .memory_budget import spare_host_ram_bytes
+        from .saved_attention import host_pool_bytes
+        return spare_host_ram_bytes(held = host_pool_bytes(self.block_bytes))
+
+    def block_bytes(self, nbytes):
+        """Bytes torch pins for an output: the next power of two, or exact above the allocator's threshold."""
+        from .gradient_checkpointing import _pinned_block_bytes
+        from .saved_attention import _bucket_bytes
+        return _pinned_block_bytes(_bucket_bytes(nbytes))
+
     def idle_pool(self):
         from .saved_attention import host_pool_bytes
         return host_pool_bytes()
@@ -194,9 +269,10 @@ class _Saved:
 
 
 class _Kept:
-    __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "__weakref__")
+    __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "layer", "asked", "__weakref__")
 
-    def __init__(self, previous):
+    def __init__(self, previous, layer = 0):
+        self.layer, self.asked = layer, collections.Counter()   # asked: not the cursor, which goes back per tile
         self.entries, self.cursor, self.pass_key = {}, collections.Counter(), None
         self.loaded, self.nbytes = False, collections.Counter()
         self.previous = previous if previous is not None else lambda: None
@@ -208,6 +284,12 @@ class _Kept:
         for saved in self.tensors():
             saved.retire()
 
+    def replayed(self):
+        unread = {(self.layer, kind, i) for kind, calls in self.entries.items() for i in range(self.asked[kind], len(calls))}
+        if not unread <= _STATE.unread:
+            _STATE.unread |= unread
+            _STATE.recount = True
+
     def load(self):
         if self.loaded:
             return
@@ -215,7 +297,7 @@ class _Kept:
         for saved in self.tensors():
             try:
                 saved.load()
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 # Speculative: read() loads what is missing.
                 KEPT_OUTPUT_STATS["load_oom"] += 1
                 _STATE.load_oom = True
@@ -228,31 +310,48 @@ def _frame():
     return (None, False) if frame is None else (frame, frame.replaying)
 
 
+class _Used(collections.Counter):
+    """Bytes of each kind in one forward of `tokens` tokens."""
+    tokens = 0
+
+
 class _State:
     def __init__(self):
         self.phase, self.steps, self.last = "off", 0, None
         self.plain_s, self.kept_s = [], []
+        self.waited, self.plain_wall = 0.0, 0.0
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
-        self.want, self.limit, self.used = {}, {}, collections.Counter()
+        self.want, self.limit, self.used = {}, {}, _Used()
+        self.locking, self.locked_steps = False, 0
+        self.plain_from, self.restarts = 0, 0
         self.layer = collections.Counter()   # most bytes of each kind in one layer
+        self.layers, self.unread, self.recount = 0, set(), False
         self.kinds = None                # those the card has room for, once sized
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
         self.fresh, self.load_oom = True, False
         self.swap_low = None
-        self.part = [0.0, 0, 0]          # seconds, tokens and micro-batches of the sample being timed
+        self.part = [0.0, 0, 0, 0]       # seconds, tokens, their squares and micro-batches of the sample being timed
         self.newest, self.pending = None, collections.deque()
 
     def forward_begins(self, device):
         self.fresh = False
-        self.want, self.used = dict(self.used), collections.Counter()
+        # Outputs grow with the tokens: a step after a shorter one needs more than that one did.
+        grows = max(self.tokens / self.used.tokens, 1) if self.used.tokens else 1
+        self.want, self.used = {k: int(n * grows) for k, n in self.used.items()}, _Used()
+        self.used.tokens = self.tokens
         self.newest = None
         self.pending.clear()
         self.limit = {}
         if self.tokens > 1.05 * self.sized_for:
             # Runs without kept outputs once: its peak then says what fits beside it.
+            if self.sized_for and any(self.layer[k] for k in _NF4_KINDS):
+                _free_pool()   # too small for this length, yet still page-locked: the RAM rule would count them as reusable
             self.sized_for, self.kinds = self.tokens, None
         elif self.phase in ("fill", "kept", "on"):
             self.limit = self._limits(device)
+        self.layers = 0
+        if self.recount:
+            self.layer, self.recount = collections.Counter(), False
 
     def _limits(self, device):
         if self.kinds is None:
@@ -270,10 +369,18 @@ class _State:
         if swapped > self.swap_low:
             KEPT_OUTPUT_STATS["swapped_most"] = max(KEPT_OUTPUT_STATS["swapped_most"], swapped - self.swap_low)
         room, limits = int(_DEVICE.free_ram()) - (swapped - self.swap_low), {}
+        nf4 = any(kind in _NF4_KINDS for kind in self.kinds)
+        quarter, taken = int(_DEVICE.spare_ram()) - (swapped - self.swap_low) if nf4 else 0, 0
         for kind in self.kinds:
-            # A longer batch may take a quarter more than the last; pooled blocks are at most an eighth larger.
+            # A batch may take a quarter more than the last did for its length; pooled blocks are at most an eighth larger.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
+            locked = limits[kind] * 9 // 8
+            if kind in _NF4_KINDS:
+                locked = max(locked, self.want.get((kind, "locked"), 0))
+                if locked > quarter - taken:
+                    limits[kind] = locked = 0
             room -= limits[kind] * 9 // 8
+            taken += locked
         if not any(limits.values()):
             self.kinds = ()   # the next step turns it off
             _free_pool()
@@ -285,19 +392,19 @@ class _State:
         return limits
 
     def _sample(self, last):
-        """Seconds per token over as many micro-batches as one update has, None until they have run."""
+        """(seconds, tokens, squared tokens) of as many micro-batches as one update has, None until they have run."""
         if last is None:
             return None
-        part = self.part = [a + b for a, b in zip(self.part, (*last, 1))]
-        if part[2] < MICRO_BATCHES[0]:
+        part = self.part = [a + b for a, b in zip(self.part, (*last, last[1] ** 2, 1))]
+        if part[3] < MICRO_BATCHES[0]:
             return None
-        self.part = [0.0, 0, 0]
-        return part[0] / part[1]
+        self.part = [0.0, 0, 0, 0]
+        return tuple(part[:3])
 
     def step_begins(self, last):
         """`last`: (seconds, tokens) of the step that has just run."""
         self.steps += 1
-        before, seconds = self.phase, self._sample(last)
+        before, sample = self.phase, self._sample(last)
         if self.swap_low is None:
             self.swap_low = _swap_used()
         forced = _setting() == "on"
@@ -306,42 +413,66 @@ class _State:
         elif self.phase == "warmup":
             if forced or self.steps >= (3 if MICRO_BATCHES[0] == 1 else 2 * MICRO_BATCHES[0] + 1):
                 self.phase = "fill" if forced else "plain"
+                self.waited = 0.0 if forced else _waited_ms()
         elif self.phase == "plain":
-            if seconds is not None:
-                self.plain_s.append(seconds)
+            if sample is not None:
+                self.plain_s.append(sample)
+            self.plain_wall += last[0] if last is not None else 0.0
             if _enough(self.plain_s):
                 self.phase = "fill"
-            elif self.steps > 12 * MICRO_BATCHES[0]:
+                if _waited_ms() - self.waited > _LINK_FULL * 1e3 * self.plain_wall:
+                    KEPT_OUTPUT_STATS["link_full"] += 1
+                    self.allowed = tuple(k for k in self.allowed if k not in _NF4_KINDS)
+            elif self.steps - self.plain_from > 12 * MICRO_BATCHES[0]:
                 self.phase = "off"   # no token counts to time steps by
         elif self.phase == "fill" and self.limit:
             self.phase = "on" if forced else "kept"   # the step before page-locked its blocks: not timed
         elif self.phase == "kept":
-            if seconds is not None and self.limit:
-                self.kept_s.append(seconds)
+            if self.locking and self.locked_steps < _LOCKING_STEPS:
+                # Its new blocks serve the later steps of this length.
+                self.locked_steps += sample is not None
+            elif sample is not None and self.limit:
+                self.kept_s.append(sample)
+            self.locking = self.locking and sample is None
             if _enough(self.kept_s):
                 self._timed()
         if self.kinds == () and self.phase != "off":
             self.phase = "off"
             _free_pool()
         if self.phase != before:
-            self.part = [0.0, 0, 0]
+            self.part = [0.0, 0, 0, 0]
+            self.locking = False
+
+    def _again(self):
+        """The lengths moved on during the trial: it starts again with them."""
+        self.restarts += 1
+        self.phase, self.plain_from = "plain", self.steps
+        self.plain_s, self.kept_s, self.best, self.kinds, self.locked_steps = [], [], None, None, 0
+        self.waited, self.plain_wall = _waited_ms(), 0.0
 
     def _timed(self):
+        others = [self.plain_s] + ([] if self.best is None else [self.best[0]])
+        if self.restarts < 2 and any(_gain(other, self.kept_s)[1] == float("inf") for other in others):
+            return self._again()
         better = self.best is None
         if not better:
             gain, chance = _gain(self.best[0], self.kept_s)
             better = gain > max(0.005, chance)
+        nf4 = self.kinds[-1] in _NF4_KINDS
+        if self.best is not None and self.best[1][-1] in _NF4_KINDS and not nf4:
+            # The 4-bit products stay only if they beat the set that runs without them.
+            gain, chance = _gain(self.kept_s, self.best[0])
+            better = gain <= max(0.005, chance)
         if better:
-            self.best, self.kept_s = (self.kept_s, self.kinds), []
-            if len(self.kinds) > 1:
-                self.kinds = self.kinds[:-1]
-                self.phase = "fill"
-                return
-        seconds, self.kinds = self.best
+            self.best = (self.kept_s, self.kinds)
+        if len(self.kinds) > 1 and (better or nf4):
+            self.kinds, self.kept_s, self.phase, self.locked_steps = self.kinds[:-1], [], "fill", 0
+            return
+        samples, self.kinds = self.best
         self.allowed = self.kinds
-        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(min(self.plain_s) * 1e9)
-        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(min(seconds) * 1e9)
-        gain, chance = _gain(self.plain_s, seconds)
+        KEPT_OUTPUT_STATS["ns_per_token_before"] = round(min(s[0] / s[1] for s in self.plain_s) * 1e9)
+        KEPT_OUTPUT_STATS["ns_per_token_kept"] = round(min(s[0] / s[1] for s in samples) * 1e9)
+        gain, chance = _gain(self.plain_s, samples)
         self.phase = "on" if gain > max(0.01, chance) else "off"
         if self.phase == "off":
             _free_pool()
@@ -367,6 +498,13 @@ def reset_kept_outputs():
     KEPT_OUTPUT_STATS.clear()
 
 
+def training_ended():
+    global _STATE
+    if _STATE.steps:
+        _STATE = _State()
+        _free_pool()
+
+
 def step_begin(tokens = None, clock = time.perf_counter):
     """Before each training step, with the tokens it will run."""
     if _setting() == "off":
@@ -383,8 +521,16 @@ def replaying():
     return _frame()[1]
 
 
-def layers_offloaded():
+def layers_offloaded(swap = None):
     LINEARS[0] = _setting() != "off"
+    if swap is not None:
+        _SWAPS.add(swap)
+
+
+def nf4_kind(outputs, inputs):
+    if not LINEARS[0] and _setting() != "on":
+        return None
+    return _NF4_KINDS[outputs > inputs]
 
 
 def linear_kind(outputs, inputs):
@@ -403,7 +549,8 @@ def keep(kind, tensors, returned = True):
         state.forward_begins(tensors[0].device)
     kept = frame.outputs
     if kept is None:
-        kept = frame.outputs = _Kept(state.newest)
+        kept = frame.outputs = _Kept(state.newest, state.layers)
+        state.layers += 1
         state.newest = weakref.ref(kept)
         # At most two layers' outputs wait on the card for their copy.
         while len(state.pending) >= 2:
@@ -411,8 +558,15 @@ def keep(kind, tensors, returned = True):
             if waiting is not None:
                 waiting.retire()
         state.pending.append(state.newest)
+    calls = kept.entries.setdefault(kind, [])
+    key = (tuple(tuple(t.shape) for t in tensors), tensors[0].dtype)
+    if (kept.layer, kind, len(calls)) in state.unread:
+        calls.append((key, None))
+        return
     nbytes = sum(t.numel() * t.element_size() for t in tensors)
     state.used[kind] += nbytes
+    if kind in _NF4_KINDS:   # as in _limits: the next batch may be a quarter longer
+        state.used[kind, "locked"] += sum(_DEVICE.block_bytes(t.numel() * t.element_size() * 5 // 4) for t in tensors)
     kept.nbytes[kind] += nbytes
     state.layer[kind] = max(state.layer[kind], kept.nbytes[kind])
     saved = None
@@ -422,6 +576,7 @@ def keep(kind, tensors, returned = True):
             block = _DEVICE.take(t)
             if block is None:
                 break
+            state.locking = state.locking or block[1] is None   # a new one: no copy to wait for
             taken.append(block)
         if len(taken) == len(tensors):
             saved = [_Saved(t.detach().clone() if returned else t.detach(), block) for t, block in zip(tensors, taken)]
@@ -433,7 +588,7 @@ def keep(kind, tensors, returned = True):
             taken = None
             state.limit[kind] = 0
             KEPT_OUTPUT_STATS["refused"] += 1
-    kept.entries.setdefault(kind, []).append(((tuple(tuple(t.shape) for t in tensors), tensors[0].dtype), saved))
+    calls.append((key, saved))
 
 
 def take(kind, shapes, dtype):
@@ -464,7 +619,9 @@ def take(kind, shapes, dtype):
         KEPT_OUTPUT_STATS["mismatch"] += 1
         calls.clear()   # not the call the first pass made: run the rest of this replay
         return None
+    _STATE.unread.discard((kept.layer, kind, kept.cursor[kind]))
     kept.cursor[kind] += 1
+    kept.asked[kind] = max(kept.asked[kind], kept.cursor[kind])
     kept.load()
     previous = kept.previous()
     if previous is not None:

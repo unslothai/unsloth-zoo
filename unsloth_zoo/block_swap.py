@@ -35,6 +35,17 @@ __all__ = [
 ]
 
 
+# Keep the imports inside the functions: Studio loads this file without the package.
+def is_out_of_memory(error):
+    from unsloth_zoo.out_of_memory import is_out_of_memory
+    return is_out_of_memory(error)
+
+
+def out_of_memory_errors():
+    from unsloth_zoo.out_of_memory import out_of_memory_errors
+    return out_of_memory_errors()
+
+
 @contextmanager
 def _no_inference_mode():
     # Inference tensors would make later copy_ and autograd saves raise.
@@ -257,6 +268,40 @@ def _host_free():
     """(total, free after the reserve); psutil alone would miss a container's cgroup limit."""
     total, available = _host_memory()
     return total, available - _host_reserve(total)
+
+
+_TRAINING_SHARE = 8         # this part of the RAM (1 / 8) is left to the products a training step keeps
+_SWAP_GROWTH = 512 << 20
+
+
+def _spare_ram():
+    """Host RAM for copies that only make rollouts faster: a quarter of the RAM stays free after them (memory_budget's
+    rule), and what training keeps comes first. 0 where it cannot be read or this file is loaded on its own."""
+    try:
+        from . import kept_outputs, memory_budget
+        from .saved_attention import host_pool_bytes
+        asked = sum(n for kind, n in kept_outputs._STATE.want.items() if isinstance(kind, tuple))
+        first = max(memory_budget.host_memory_bytes()[0] // _TRAINING_SHARE, asked - host_pool_bytes())
+        return max(0, memory_budget.spare_host_ram_bytes() - first)
+    except Exception:
+        return 0
+
+
+def _ram_is_short():
+    """Less than a quarter of the RAM is free: other programs need it."""
+    try:
+        from .memory_budget import spare_host_ram_bytes
+        return spare_host_ram_bytes() == 0
+    except Exception:
+        return True
+
+
+def _swap_used():
+    try:
+        import psutil
+        return psutil.swap_memory().used
+    except Exception:
+        return 0
 
 
 def host_offload_budget_bytes():
@@ -915,6 +960,25 @@ def _tensors(t):
     return [inner for name in t.__tensor_flatten__()[0] for inner in _tensors(getattr(t, name))]
 
 
+def _flat(stacks):
+    return [i for ks in stacks.values() for k in ks for i in (k if isinstance(k, tuple) else (k,))]
+
+
+def _device_of(p):
+    return p.data.device
+
+
+def _marks(block):
+    # The weak reference keeps the storage's identity from being reused, as an address is after a merge.
+    from torch.multiprocessing.reductions import StorageWeakRef
+    return [(StorageWeakRef(p.data.untyped_storage()), p.data_ptr(), p._version) for p in block.params]
+
+
+def _still_lends(block, layer):
+    return block is not None and block.modules[0] is layer and all(
+        m._parameters.get(name) is block.params[k] for m, name, k in block.where) and block.marks == _marks(block)
+
+
 def _own_bytes(p):
     """A wrapper's nbytes follows the dtype it stands for: twice the real size for FP8."""
     return sum(t.nbytes for t in _tensors(p)) if _wraps(p) else p.nbytes
@@ -1022,7 +1086,7 @@ def _own_slot_weights(b):
     """All copies first, then rebind; on OOM the weights keep viewing the slot."""
     try:
         out = [p.data.clone() for p in b.params]
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return
     for p, t in zip(b.params, out):
         p.data = t
@@ -1040,9 +1104,16 @@ _NF4_ROUTED = "_unsloth_routed_moe"
 
 
 def _evict_for_decode_switch(blocks):
-    dropped = False
+    for b in blocks:
+        _follower_leaves(b)
     for b in blocks:
         b.evict()
+    _forget_stack_views(blocks)
+
+
+def _forget_stack_views(blocks):
+    dropped = False
+    for b in blocks:
         for module in getattr(b, "modules", ()):
             for name in _STACK_VIEWS:
                 dropped |= bool(module.__dict__.pop(name, None))
@@ -1091,7 +1162,8 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt", "follower",
+                 "followed", "lent")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1140,6 +1212,7 @@ class _Block:
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
         self.ram_copy = None
+        self.follower, self.followed, self.lent = None, False, None
         if any(r is not None for r in refs):
             # The load-time spill keeps small 1-D weights in RAM; any other missing ref is a partly spilled layer.
             if any(r is None and (p.device.type == "meta" or not _stays_in_ram(p)) for p, r in zip(self.params, refs)):
@@ -1290,7 +1363,7 @@ class _Block:
         try:
             with _no_inference_mode():
                 enc = codec.encode_region(raw, device = encode_device, out = out, kind = self.codec_kind())
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             enc = None
         if enc is None:
             return False
@@ -1415,7 +1488,7 @@ class _Block:
                 dev = torch.device(d) if torch.device(d).type == "cuda" else encode_device
                 try:
                     enc = codec.encode_region(raw, device = dev, out = dst)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     # No room on the card to encode: store this region raw.
                     enc = None
                 if enc is None:
@@ -1473,7 +1546,7 @@ class _Block:
         with _no_inference_mode():
             try:
                 c, blob = self._pack_vram_on(codec, d, need, d)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 c = blob = None
             if blob is None:
                 torch.cuda.empty_cache()
@@ -1489,14 +1562,14 @@ class _Block:
                 c, host = self._pack_vram_on(codec, d, need, torch.device("cpu"))
                 try:
                     blob = host.to(d)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     # Room only once the originals are gone (the encoding is never larger than they are).
                     for p, e in zip(self.params, self.empties):
                         p.data = e
                     torch.cuda.empty_cache()
                     try:
                         blob = host.to(d)
-                    except torch.cuda.OutOfMemoryError:
+                    except out_of_memory_errors():
                         # The originals are gone: leave the host copy where the install's rollback (remove) restores weights from.
                         self.codec[d], self.host_buf = c, {d: host}
                         self.host = [None if c is not None else host[off:off + n].view(dt).view(shape)
@@ -1549,7 +1622,7 @@ class _Block:
                     dec.fetch(c, self.host_buf[d], out, stream, done)
                     torch.cuda.current_stream(d).wait_event(done)
                     return out if torch.device(target) == torch.device(d) else out.to(target)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 if not to_cpu:
                     raise
         out = _codec().decode_region_cpu(c, self.host_buf[d].cpu())
@@ -1569,6 +1642,7 @@ class _Block:
     def evict(self):
         if not self.resident:
             return
+        _follower_leaves(self)
         if self.disk_state:
             self.tier.cancel(self)
         for p, e in zip(self.params, self.empties):
@@ -1577,6 +1651,18 @@ class _Block:
         self.pending = False
         freed, self.slot = self.slot, None
         return freed
+
+    def come_back(self):
+        """Undoes evict with memory of its own on the card."""
+        if self.resident:
+            return
+        region = {d: torch.empty(src.numel(), dtype = torch.uint8, device = d) for d, src in self.host_buf.items()}
+        for d, src in self.host_buf.items():
+            region[d].copy_(src, non_blocking = True)
+        for p, (shape, dt, d, off) in zip(self.params, self.sig):
+            size = torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()
+            p.data = region[d][off:off + size].view(dt).view(shape)
+        self.resident = True
 
     def prefetch(self, slot):
         if self.resident:
@@ -1613,7 +1699,7 @@ class _Block:
                         _codec().decode_resident(c, blob, bufs[d], dec.stream, event)
                         dec.fetches += 1
                     except Exception as e:
-                        if type(e).__module__.startswith("torch._dynamo") or isinstance(e, torch.cuda.OutOfMemoryError):
+                        if type(e).__module__.startswith("torch._dynamo") or is_out_of_memory(e):
                             raise
                         dec.use_triton, dec.failed = False, repr(e)[:300]
                         dec.fetch(c, blob, bufs[d], stream, event)
@@ -1656,6 +1742,32 @@ class _Block:
             torch.cuda.current_stream(d).wait_event(event)
 
 
+def _follower_arrives(block):
+    block.followed = True   # first: one that raises midway is still told to let go
+    block.follower.arrived()
+
+
+def _follower_leaves(block, stays = False):
+    """Call before anything changes: one that raises then leaves the swap as it was, and is told again on a retry.
+    `stays`: the layer remains on the card, so what the follower overwrote there is copied again."""
+    if getattr(block, "followed", False):
+        block.follower.left()
+        block.followed = False
+    _give_back(block, stays)
+
+
+def _give_back(block, stays = True):
+    lent = getattr(block, "lent", None)
+    if not lent:
+        return
+    block.lent = None
+    if stays and block.resident:
+        with torch.no_grad(), _no_inference_mode():
+            for k, t in lent.items():
+                t.copy_(block.host[k])
+                block.params[k].data = t
+
+
 def _wait_fence(block, buf, stream):
     """Order `stream` after the last decode into slot buffer `buf` that a released block left behind."""
     fences = getattr(block, "fences", None)
@@ -1686,6 +1798,12 @@ def _opaque(hook):
     # Stream copies, event waits and `.data` swaps cannot be traced; compiled callers break around hooks.
     disable = getattr(getattr(torch, "compiler", None), "disable", None)
     return disable(hook) if disable is not None else hook
+
+
+def _reads_no_output(function, inner = None):
+    """Only for a hook, or a closure around `inner`, that never reads an output's values: a replay may leave them unset."""
+    function._unsloth_reads_no_output = (weakref.ref(function), inner)
+    return function
 
 
 def _output_logits(output):
@@ -1727,16 +1845,19 @@ def _swapped_blocks_of(params):
 
 
 @contextmanager
-def swapped_weights_resident(module):
+def swapped_weights_resident(module, *, wait_only = False):
     held = []
     try:
         for sw, b in _swapped_blocks_of(module.parameters()):
+            if wait_only and not b.resident:
+                continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
-            was = b.resident
+            if b.resident:
+                _follower_leaves(b, stays = True)
+            held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
-            held.append((sw, b, was))
         yield
     finally:
         for sw, b, was in reversed(held):
@@ -1890,6 +2011,42 @@ def _patch_peft_merge():
             setattr(cls, name, _wrap_peft_merge(original, name))
 
 
+def _patch_peft_adapter_init():
+    """DoRA and modules_to_save read the base weight: it can be evicted, or in a slot whose copy has not finished."""
+    try:
+        from peft.tuners.lora.dora import DoraLinearLayer
+        from peft.utils.other import ModulesToSaveWrapper
+    except ImportError:
+        return
+
+    dora = DoraLinearLayer.update_layer
+    if not getattr(dora, "_unsloth_block_swap", False):
+        @functools.wraps(dora)
+        def update_layer(self, *, base_layer, **kwargs):
+            if not _LIVE_SWAPS:
+                return dora(self, base_layer = base_layer, **kwargs)
+            with swapped_weights_resident(base_layer):
+                return dora(self, base_layer = base_layer, **kwargs)
+
+        update_layer._unsloth_block_swap = True
+        DoraLinearLayer.update_layer = update_layer
+
+    save = ModulesToSaveWrapper.update
+    if not getattr(save, "_unsloth_block_swap", False):
+        @functools.wraps(save)
+        def update(self, adapter_name, *args, **kwargs):
+            if not _LIVE_SWAPS or adapter_name in self.modules_to_save:
+                return save(self, adapter_name, *args, **kwargs)
+            # A reload may already have given the module its shape: then only a copy under way is waited for.
+            module = self.original_module
+            missing = any(t.numel() == 0 for p in module.parameters() for t in _tensors(_held(p)))
+            with swapped_weights_resident(module, wait_only = not missing):
+                return save(self, adapter_name, *args, **kwargs)
+
+        update._unsloth_block_swap = True
+        ModulesToSaveWrapper.update = update
+
+
 def _patch_peft_adapter_save():
     try:
         sl = importlib.import_module("peft.utils.save_and_load")
@@ -1984,7 +2141,7 @@ class BlockSwap:
             return
         try:
             from .kept_outputs import layers_offloaded
-            layers_offloaded()
+            layers_offloaded(self)
         except ImportError:   # this file loaded on its own
             pass
         swapped = [layers[i] for i in self.indices]
@@ -2183,6 +2340,7 @@ class BlockSwap:
                 self._optimizer_reserve = self._optimizer_bytes()
                 # Allocator high-water mark at install: only a rise past it is training.
                 self._hwm_base = {_cuda_index(dv): torch.cuda.max_memory_allocated(dv) for dv in self._peak_devs}
+            _patch_peft_adapter_init()
             _patch_peft_adapter_save()
             _patch_peft_merge()
             self._install_hooks(layers)
@@ -2260,6 +2418,7 @@ class BlockSwap:
                   "or lower offload_layers for full speed.")
 
     def _install_hooks(self, layers):
+        self._all_layers = [weakref.ref(layer) for layer in layers]
         owner = self._owner() if self._owner is not None else None
         if self._auto and owner is not None:
             # Logits and loss run after the last layer, so only the model's output sees the step's peak.
@@ -2304,6 +2463,8 @@ class BlockSwap:
         self.unlift()
         self._sync_copies()
         for b in self.blocks:
+            _follower_leaves(b)
+        for b in self.blocks:
             b.evict()
         self._remove_hooks()
         self.free, self._slab_views = {}, {}
@@ -2319,6 +2480,8 @@ class BlockSwap:
 
     def discard(self):
         """remove() for weights that go away with the swap: nothing is copied back to the card."""
+        for b in self.blocks:
+            _follower_leaves(b)
         self._sync_copies()
         experts = self.__dict__.pop("_experts", None)
         self.__dict__.pop("_lifted", None)
@@ -2490,7 +2653,7 @@ class BlockSwap:
                         return set()
                     self._vram_decoders[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2,
                                                                  codec.max_aux_nbytes(n), use_triton = True)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             self._vram_decoders = {}
             return set()
         return pick
@@ -2654,7 +2817,7 @@ class BlockSwap:
                     words = largest[d] // 2
                     self._decoders[d] = codec.DeviceDecoder(d, min(codec.CHUNK, words) * 3 // 2,
                                                             codec.max_aux_nbytes(largest[d]), use_triton = True)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 self._decoders = {}
                 self._compress_note = "no room for the decode buffers"
                 print(f"Unsloth: offload_layers compression is off ({self._compress_note}); copying raw weights.")
@@ -2704,7 +2867,7 @@ class BlockSwap:
                     words = n // 2
                     out[d] = codec.DeviceDecoder(d, min(codec.CHUNK, words) * 3 // 2, codec.max_aux_nbytes(n),
                                                  use_triton = True)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return {}
         return out
 
@@ -2812,7 +2975,7 @@ class BlockSwap:
             try:
                 with _no_inference_mode():
                     region = torch.empty(need, dtype = torch.uint8, device = d)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 break
             if undo is not None:
                 saved = {name: getattr(b, name) for name in _DEMOTE_FIELDS}
@@ -2883,6 +3046,8 @@ class BlockSwap:
                 torch.cuda.synchronize(dev)
             except Exception:
                 pass
+        for k in host:
+            _follower_leaves(self.blocks[k], stays = True)
         moved, nbytes = 0, 0
         for k in _promotion_order(host, len(self.blocks), self.depth):
             b = self.blocks[k]
@@ -2899,7 +3064,7 @@ class BlockSwap:
                     region.copy_(src.view(torch.uint8).reshape(-1))
                     views = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
                              .view(dt).view(shape) for shape, dt, _, off in b.sig]
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 break
             # Host copy stays: its arena is shared, and checkpoints and demote read it.
             b.ram_copy = (b.host_buf, b.host)
@@ -2998,7 +3163,7 @@ class BlockSwap:
             for dev in self.streams:
                 torch.cuda.synchronize(dev)
             done = True
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             pass
         finally:
             if not done:   # an interrupt too: streaming needs its pool back
@@ -3021,6 +3186,8 @@ class BlockSwap:
 
     def unlift(self):
         """Back to streamed layers; the frozen host copies never left, so nothing is copied."""
+        if self.__dict__.get("_experts") is not None:
+            self._experts.rest(scratch = False)   # before it is let go: after a stop in here the next call goes on
         experts = self.__dict__.pop("_experts", None)
         if not self.__dict__.pop("_lifted", False) and experts is None:
             return 0
@@ -3030,11 +3197,73 @@ class BlockSwap:
         if experts is not None:
             experts.close()
             torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
+        if self.lent_ram_is_needed():
+            self._return_lent_ram()
         self._refill_pool()
         return len(self.blocks)
 
-    def lift_experts(self, budgets):
-        """For one generate: all weights but expert stacks move to the card; returns 0 if it cannot. unlift() undoes it."""
+    def lent_ram_is_needed(self):
+        """Whether other programs need the RAM of the copies _lend_experts made. Asked before each rollout and before
+        the training after it; unlift then gives it back."""
+        if not self.__dict__.get("_lent"):
+            return False
+        if _swap_used() > self._swap_before + _SWAP_GROWTH:
+            self._lends_no_more = True   # the copies are page-locked, so memory of other programs went to the disk
+        return self.__dict__.get("_lends_no_more", False) or _ram_is_short()
+
+    def _return_lent_ram(self):
+        if not self.__dict__.pop("_lent", None):
+            return
+        try:
+            from . import gradient_checkpointing as gc
+            with gc._PINNED_LOCK:
+                gc._empty_host_cache()   # torch keeps released blocks page-locked
+            torch._C._host_emptyCache()
+        except Exception:
+            pass
+
+    def _lend_experts(self, stacks):
+        """Layers that stay on the card lend their expert stacks to the cache of a rollout: {layer: block of the stacks}.
+        Each has a copy in host RAM from its first rollout on, so nothing is copied off the card."""
+        layers = [ref() for ref in self.__dict__.get("_all_layers") or ()]
+        from .offloaded_experts import expert_stacks, shares_the_card
+        if not shares_the_card(self.blocks[0].home) or not all(
+                getattr(b.params[k], "quant_state", None) is not None for b, s in zip(self.blocks, stacks) for k in _flat(s)):
+            return {}   # only the 4-bit kernels read an expert wherever it lies
+        shapes = {tuple(tuple(b.sig[k][:2]) for k in ks) for b, s in zip(self.blocks, stacks) for ks in s.values() if not any(
+            isinstance(k, tuple) for k in ks)}
+        if self.lent_ram_is_needed():
+            self._return_lent_ram()
+        if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1:
+            return {}
+        home, lent = self.blocks[0].home, self.__dict__.setdefault("_lent", {})
+        for i in set(lent) & set(self.pos):
+            del lent[i]
+        if not lent:
+            self._swap_before = _swap_used()
+        for i in (i for i in range(len(layers)) if i not in self.pos):
+            b = lent.get(i)
+            if _still_lends(b, layers[i]):
+                continue
+            lent.pop(i, None)
+            probe = _Block(layers[i], self.streams, self.device)
+            own = {probe.params[k] for ks in expert_stacks(probe).values() for k in ks if not isinstance(k, tuple)}
+            if not own or any(_device_of(p) != home or p.requires_grad for p in own):
+                continue
+            b = _Block(layers[i], self.streams, self.device, {id(p) for p in probe.params if not any(p is q for q in own)})
+            if {tuple(tuple(b.sig[k][:2]) for k in ks) for ks in expert_stacks(b).values()} != shapes:
+                continue
+            if b.nbytes() > _spare_ram():
+                break
+            buf, pinned = _host_chunk(b.nbytes(), _pin_budget())
+            b.pack({home: buf})
+            b.marks = _marks(b)
+            lent[i] = b
+        return dict(lent)
+
+    def lift_experts(self, budgets, lend = False):
+        """For one generate: all weights but expert stacks move to the card; returns 0 if it cannot. unlift() undoes it.
+        `lend`: layers that stay on the card add their expert stacks; the caller calls the reader's `rest` after a generate."""
         if self._experts_declined or not self._can_lift(disk = True) or any(b.in_vram() for b in self.blocks):
             return 0
         from .offloaded_experts import OffloadedExperts, expert_stacks, plan_scratch
@@ -3047,6 +3276,7 @@ class BlockSwap:
         room = {b.home: room.get(_card(b.home), 0) for b in self.blocks}
         if plan_scratch(self.blocks, stacks, room) is None:
             return 0   # before the slots are given up: every GRPO rollout asks again
+        lend = lend and len(room) == 1 and all(b.disk is None for b in self.blocks)
         for dev in self.streams:
             torch.cuda.synchronize(dev)
         self._harvest()
@@ -3055,10 +3285,12 @@ class BlockSwap:
         experts = None
         try:
             with _no_inference_mode():
-                experts = OffloadedExperts(self.blocks, room, stacks)
+                lent = self._lend_experts(stacks) if lend else {}
+                experts = OffloadedExperts([*self.blocks, *lent.values()], room, stacks + [expert_stacks(b) for b in lent.values()],
+                                           len(lent), [*self.indices, *lent])
             for dev in self.streams:
                 torch.cuda.synchronize(dev)
-        except (torch.cuda.OutOfMemoryError, MemoryError):
+        except (*out_of_memory_errors(), MemoryError):
             pass
         finally:
             if experts is None:
@@ -3066,6 +3298,7 @@ class BlockSwap:
                 self._refill_pool()
         if experts is None:
             return 0
+        experts.lending(lend)
         for b, views in zip(self.blocks, experts.views):
             for p, t in zip(b.params, views):
                 p.data = t
@@ -3086,7 +3319,7 @@ class BlockSwap:
             for key, slots in self.free.items():
                 while len(slots) < min(self.depth + 1, keys.count(key)):
                     slots.append(self._new_slot(key))
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             pass   # _acquire makes a missing slot when a layer needs one
         self._arm(forward = True)
 
@@ -3336,6 +3569,7 @@ class BlockSwap:
                     f"{'on disk' if b.disk is not None or lent else 'compressed'}, so it cannot take the new weight a module "
                     "bound there. Set UNSLOTH_OFFLOAD_DISK=0 and UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep swapped layers "
                     "raw in host RAM, or turn offload_layers off for this model.")
+            _follower_leaves(b, stays = True)
             with torch.no_grad(), _no_inference_mode():
                 # No fetch may still be reading the host copy, nor writing the slot.
                 for event in (getattr(b, "events", None) or {}).values():
@@ -3378,6 +3612,38 @@ class BlockSwap:
             if self._auto_switched:
                 self._unencode_host_blocks()
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
+
+    def follow(self, idx, follower):
+        """`follower.arrived()` runs on the compute stream at each call of layer `idx`, once its weights are there, and
+        `left()` once before they go or change; neither while a generate keeps every layer on the card. None removes it.
+        Returns the layer's card, or None if it is not swapped."""
+        i = self.pos.get(idx, -1)
+        if not 0 <= i < len(self.blocks):
+            return None
+        b = self.blocks[i]
+        if b.follower is not follower:
+            old, told = b.follower, b.followed
+            b.follower, b.followed = None, False   # first: one that always raises can still be removed
+            if told:
+                old.left()
+            _give_back(b)
+        b.follower = follower
+        return b.home
+
+    def host_copy(self, idx, param):
+        """The weight of layer `idx` in host RAM, for a follower in `arrived()`. The copy on the card is then its own until
+        `left()`: it may overwrite it, with `param.data` set to this one, and a layer that stays gets its weight back.
+        None if the weight is not streamed from plain host RAM."""
+        i = self.pos.get(idx, -1)
+        b = self.blocks[i] if 0 <= i < len(self.blocks) else None
+        k = None if b is None else b.index.get(id(param))
+        if (k is None or not b.resident or b.slot is None or b.disk is not None or b.compressed() or b.in_vram()
+                or not b.host or b.host[k] is None or b.host[k].shape != param.shape):
+            return None
+        if b.lent is None:
+            b.lent = {}
+        b.lent.setdefault(k, param.data)
+        return b.host[k]
 
     def unhold(self, idx):
         """Stop holding layer `idx`; a release requested while it was held happens now."""
@@ -3581,7 +3847,7 @@ class BlockSwap:
             def run(*a, **k):
                 self._enter(i, a, {**(getattr(function, "keywords", None) or {}), **k})
                 return self._leave(i, module, function(*a, **k))
-            return inner(run, *args, **kw)
+            return inner(_reads_no_output(run, function), *args, **kw)
 
         run_in_checkpoint._unsloth_block_swap = self
         # Identity marker (functools.wraps copies attributes, not this self-reference's target).
@@ -3637,6 +3903,8 @@ class BlockSwap:
             b.wait()
         if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
             _rebuild_nf4_tables((b,))
+        if getattr(b, "follower", None) is not None:
+            _follower_arrives(b)
         # Weights kept for backward = recompute sweep, which walks layers in reverse.
         cut = self._backward_cut
         if i >= cut and _autograd_keeps_weights():
@@ -3683,7 +3951,7 @@ class BlockSwap:
                     getattr(module, "_gradient_checkpointing_func", None)):
                 return output
             return self._leave(i, module, output)
-        return _opaque(hook)
+        return _reads_no_output(_opaque(hook))
 
     @_opaque
     def _leave(self, i, module, output):
@@ -3952,6 +4220,7 @@ class BlockSwap:
                     error_msgs.append(bad)
                     state_dict[key] = whole
                     continue
+                _follower_leaves(b, stays = True)
                 errors = len(error_msgs)
                 news = _tensors(value) if _wraps(p) else [value]
                 if value.shape == shape and _wraps(p) and (
@@ -4011,6 +4280,8 @@ class BlockSwap:
             self._fetch(b, steal = True)
             b.wait()
             _rebuild_nf4_tables((b,))
+            if getattr(b, "follower", None) is not None:
+                _follower_arrives(b)
             if i + self.depth < len(self.blocks):
                 self._fetch(self.blocks[i + self.depth])
 
@@ -4032,6 +4303,8 @@ class BlockSwap:
         self._arm(forward = True)
 
     def remove(self):
+        for b in self.blocks:
+            _follower_leaves(b, stays = True)
         owner = self._owner() if getattr(self, "_owner", None) is not None else None
         if owner is not None and getattr(self, "_per_block_pack", False):
             owner.__dict__.pop("_unsloth_block_swap_per_block", None)
@@ -4059,6 +4332,7 @@ class BlockSwap:
                 pass
         # This list must not keep a decoder alive past _release_decoders below.
         del decs
+        BlockSwap._return_lent_ram(self)
         # Free the pool first, else the restore can OOM.
         self.free = {}
         self._slab_views = {}
@@ -4089,7 +4363,7 @@ class BlockSwap:
                             oom = False
                             try:
                                 restore(b._region_on(d, d))
-                            except torch.cuda.OutOfMemoryError:
+                            except out_of_memory_errors():
                                 oom = True
                             if oom:
                                 # Outside the except block, so its traceback no longer holds the decoded region.
@@ -4105,7 +4379,7 @@ class BlockSwap:
                         oom = False
                         try:
                             _restore_raw_weights(b)
-                        except torch.cuda.OutOfMemoryError:
+                        except out_of_memory_errors():
                             if getattr(b, "in_vram", None) is None or not b.in_vram():
                                 raise
                             oom = True
@@ -4307,10 +4581,12 @@ class BlockSwap:
                         return 0
                     decs[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2, codec.max_aux_nbytes(n),
                                                   use_triton = True)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return 0
         # No copy may still read a host region that is about to be rewritten.
         self._sync_copies()
+        for b in host:
+            _follower_leaves(b, stays = True)
         done = 0
         with torch.no_grad():
             for b in host:
@@ -4321,7 +4597,7 @@ class BlockSwap:
                     scratch = region.clone()
                     try:
                         enc = codec.encode_region(scratch, device = torch.device(d), out = region)
-                    except torch.cuda.OutOfMemoryError:
+                    except out_of_memory_errors():
                         enc = None
                     if enc is None:
                         region.copy_(scratch)
@@ -4385,7 +4661,7 @@ class BlockSwap:
                     dec.fetch(c, b.host_buf[d], tmp, stream, done)
                     done.synchronize()
                     raw = tmp
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     raw = codec.decode_region_cpu(c, b.host_buf[d])
                 # The region keeps the inference mode it was packed in.
                 with torch.inference_mode(region.is_inference()):
@@ -4528,7 +4804,7 @@ class BlockSwap:
                 return False
         try:
             slots = [(s, self._new_slot(s)) for s in want]
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return False
         for s, slot in slots:
             self.free[s].append(slot)

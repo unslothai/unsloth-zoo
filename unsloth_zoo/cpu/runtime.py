@@ -1499,7 +1499,7 @@ def apply_cpu_security_patches():
     root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "temporary_patches")
     applied = []
     # Module-gated guards load only once the module they patch, or import, is imported.
-    names = ["datasets_folder_metadata", "datasets_same_rows", "datasets_batched_tokenize", "datasets_token_columns", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
+    names = ["datasets_folder_metadata", "datasets_brotli_parquet", "datasets_map_jobs", "datasets_same_rows", "datasets_batched_tokenize", "datasets_token_columns", "deepseek_v41", "fp8_partial_block_dequant", "hybrid_sliding_masks"]
     if "transformers.modeling_utils" in sys.modules:
         names += ["fp8_unscaled_guard", "nvfp4_expert_global_scale"]
     if "transformers.models.gemma3.modeling_gemma3" in sys.modules:

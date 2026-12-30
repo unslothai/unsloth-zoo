@@ -11,6 +11,7 @@ __all__ = [
     "CALLS",
 ]
 
+from contextvars import ContextVar
 import functools
 import math
 import os
@@ -22,6 +23,7 @@ import torch
 from typing import Optional
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.rocm_gemm_ktail import spare_rows, token_parts
 
 try:
@@ -163,7 +165,7 @@ def _fp32_out_ok(device, dtype = torch.float16):
     try:
         a = torch.ones((8, 8), device = device, dtype = dtype)
         return torch.mm(a, a, out_dtype = torch.float32).dtype == torch.float32
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception:
         return False
@@ -1193,17 +1195,17 @@ def _torch_dz(x, bias, tgt, lse, lpt, inv_t, scale, cap, coef_row, smooth_keep, 
     p = torch.exp(z - lse.to(sd).unsqueeze(-1))
     n_total = z.shape[-1] if n_total is None else n_total
     valid = (tgt >= 0) & (tgt < n_total)
-    cols = torch.arange(col0, col0 + z.shape[-1], device = z.device)
-    onehot = (cols.unsqueeze(0) == tgt.unsqueeze(-1)).to(sd)
     coef = torch.where(valid, coef_row.to(sd), torch.zeros_like(coef_row, dtype = sd))
-    dz = coef.unsqueeze(-1) * (p - smooth_keep * onehot - smooth_each)
+    # The scatter below supplies the complete target gradient, including label smoothing.
+    dz = coef.unsqueeze(-1) * (p - smooth_each)
     lp = lpt.to(sd)
     dzt = coef * (torch.expm1(lp) + (1.0 - smooth_keep - smooth_each))
     if ge is not None:
         gev = torch.where(valid, ge.to(sd), torch.zeros_like(ge, dtype = sd))
         lpz = (z - lse.to(sd).unsqueeze(-1)).clamp(min = torch.finfo(sd).min)
         dz = dz - gev.unsqueeze(-1) * p * (lpz + ent.to(sd).unsqueeze(-1))
-        dzt = dzt - gev * torch.exp(lp) * (lp + ent.to(sd))
+        # A masked target has zero entropy gradient, including when gev is zero.
+        dzt = dzt - gev * torch.exp(lp) * (lp.clamp_min(torch.finfo(sd).min) + ent.to(sd))
     inside = valid & (tgt >= col0) & (tgt < col0 + z.shape[-1])
     lc = (tgt - col0).clamp(0, z.shape[-1] - 1).unsqueeze(-1)
     dz = dz.scatter_(-1, lc, torch.where(inside, dzt, dz.gather(-1, lc).squeeze(-1)).unsqueeze(-1))
@@ -1600,7 +1602,7 @@ def _guarded(fn):
         for _ in range(2):
             try:
                 return fn(hidden, *args, **kwargs)
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception as e:
                 if type(e).__module__.startswith("torch._dynamo"):
@@ -2148,6 +2150,9 @@ if _OPS is None:
         (hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
          want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy, *_) = inputs
         ctx.want_u = want_u
+        # Read the permission now: the ContextVar is reset before backward runs.
+        manual = _GRPO_MANUAL_DDP.get() if need_w and not torch.compiler.is_compiling() else None
+        ctx.manual_ddp = weakref.ref(manual[1]) if manual is not None and manual[0] is weight else None
         # Lazy entropy: its gradient is recomputed only when one arrives (a logged entropy costs nothing).
         ctx.ent_lazy = bool(want_u and ent_lazy and want_ent)
         ctx.need = (need_h, need_w, need_b)
@@ -2187,7 +2192,7 @@ if _OPS is None:
         g = g_logps.float() if g_logps is not None else torch.zeros_like(lse)
         ge = g_ent.float() if (g_ent is not None and ent.numel() > 0) else lse.new_empty(0)
         temperature, mul, div, cap, compute_dtype, rows = ctx.args
-        if need_w and _head_grad_ready(weight):
+        if need_w and _head_grad_ready(weight, ctx.manual_ddp):
             CALLS["lp_head_inplace"] += 1
             gh, _, gb = _OPS["lp_bwd_impl"](
                 hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul, div, cap,
@@ -2562,7 +2567,7 @@ def _scale_rows_impl(u, g, dtype, out = None):
             try:
                 _launch(u.device, run)
                 return out
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception as e:
                 if type(e).__module__.startswith("torch._dynamo"):
@@ -2974,7 +2979,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
                         row, dzc = fused(s_raw, t_raw, coef_dz, beta, inv_t, s_scale, s_cap, t_scale, t_cap, grad,
                                          compute_dtype)
                     except Exception as e:
-                        if type(e).__name__ == "OutOfMemoryError":
+                        if is_out_of_memory(e):
                             raise
                         if fused is _jsd_triton:
                             _TRITON_BROKEN.add(device)
@@ -3098,7 +3103,7 @@ def _bmm_fp32(a, b):
             try:
                 t = torch.ones((1, 8, 8), device = a.device, dtype = a.dtype)
                 ok = torch.bmm(t, t, out_dtype = torch.float32).dtype == torch.float32
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception:
                 ok = False
@@ -3296,7 +3301,10 @@ CALLS.setdefault("ce_head_repair", 0)
 CALLS.setdefault("ce_head_undo", 0)
 
 
-def _plain_head_leaf(weight):
+_GRPO_MANUAL_DDP = ContextVar("_GRPO_MANUAL_DDP", default = None)
+
+
+def _plain_head_leaf(weight, manual_ddp = None):
     if torch.compiler.is_compiling() or weight.device.type not in _HEAD_DEVICES:
         return False
     if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
@@ -3306,6 +3314,8 @@ def _plain_head_leaf(weight):
         return False
     if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
         return False
+    if manual_ddp is not None and getattr(manual_ddp(), "_unsloth_ddp_forward_with_grad", None) is False:
+        return True
     return not (torch.distributed.is_available() and torch.distributed.is_initialized())
 
 
@@ -3314,9 +3324,9 @@ def _plain_head_grad(weight, g):
             and g.device == weight.device and g.is_contiguous() and g._base is None and not g.requires_grad)
 
 
-def _head_grad_ready(weight):
+def _head_grad_ready(weight, manual_ddp = None):
     """The log-prob backward may add straight into weight.grad: accumulation steps after the first one."""
-    return (_HEAD_INPLACE and not torch.is_grad_enabled() and _plain_head_leaf(weight) and weight.grad is not None
+    return (_HEAD_INPLACE and not torch.is_grad_enabled() and _plain_head_leaf(weight, manual_ddp) and weight.grad is not None
             and _plain_head_grad(weight, weight.grad) and _head_accumulates(weight))
 
 

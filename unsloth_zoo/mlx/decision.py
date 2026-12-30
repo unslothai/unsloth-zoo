@@ -20,6 +20,7 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten, tree_map, tree_unflatten
 
+from unsloth_zoo.pickle_guard import require_safe_torch_load
 from unsloth_zoo.private_staging import copytree_keep_mode, keep_mode, precreate_private_temp
 
 __all__ = [
@@ -1321,17 +1322,6 @@ def _flatten(value, indent = 0):
     return json.dumps(value)
 
 
-def _require_safe_torch_load(torch, path):
-    # torch < 2.6 runs code from a crafted file even with weights_only=True.
-    from packaging.version import Version
-
-    if Version(str(torch.__version__)).release < (2, 6):
-        raise ValueError(
-            f"Unsloth: {path} is a pickle, and torch {torch.__version__} cannot load one safely. "
-            "Upgrade torch to 2.6 or newer, or ship the head as kev_head.safetensors with kev_config.json."
-        )
-
-
 def _plain(value):
     # Special-token text written in a request must not be tokenized as one.
     return re.sub(r"<\|([A-Za-z0-9_]+)\|>", r"<¦\1¦>", _flatten(value))
@@ -1358,7 +1348,9 @@ class _KevModel(_QwenModel):
         if (folder / "head.pt").is_file():
             import torch
 
-            _require_safe_torch_load(torch, folder / "head.pt")
+            require_safe_torch_load(
+                folder / "head.pt", "ship the head as kev_head.safetensors with kev_config.json", torch
+            )
             settings = torch.load(folder / "head.pt", map_location = "cpu", weights_only = True)
             tensors = {name: mx.array(tensor.float().numpy()) for name, tensor in settings["head"].items()}
         else:
@@ -2607,7 +2599,7 @@ def clef_training_network(
 
 
 def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modules, **lora):
-    from .loader import FastMLXModel, _freeze_integer_leaves, _lora_name_matches_target, _mlx_language_layers
+    from .loader import FastMLXModel, _decoder_layer_paths, _expand_target_regex, _freeze_integer_leaves, _lora_name_matches_target, _mlx_language_layers
     from .utils import _get_text_model, describe_output_head
 
     if full_finetuning and any(path.endswith(".scales") for path, _ in tree_flatten(pipeline.model.parameters())):
@@ -2616,10 +2608,12 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
         # Phi-4-multimodal sets its decoder weights for each input's modality, over what training changed.
         raise ValueError("Unsloth: this model swaps its decoder weights for each input's modality, so it trains through LoRA adapters only; pass full_finetuning = False.")
     # Layer-local names, as the LoRA resolver matches targets.
-    stacked = {name for layer in _mlx_language_layers(pipeline.model) for name, module in layer.named_modules() if "SwitchLinear" in type(module).__name__}
+    layers = list(_mlx_language_layers(pipeline.model))
+    stacked = [(path, name) for path, layer in zip(_decoder_layer_paths(pipeline.model, layers), layers)
+               for name, module in layer.named_modules() if "SwitchLinear" in type(module).__name__]
 
     def reaches(targets):
-        return sorted(name for name in stacked if _lora_name_matches_target(name, targets))
+        return sorted({name for path, name in stacked if _lora_name_matches_target(name, targets, path, decoder = True)})
 
     if full_finetuning and pipeline._experts_apart:
         raise ValueError("Unsloth: this checkpoint stores each expert of its mixture apart, so it trains through LoRA adapters only; pass full_finetuning = False.")
@@ -2637,7 +2631,8 @@ def _decoder_for_training(pipeline, full_finetuning, r, lora_alpha, target_modul
             # The head reads the output embedding without training it.
             output.module.freeze()
     else:
-        named = [target_modules] if isinstance(target_modules, str) else list(target_modules or ())
+        named = _expand_target_regex(pipeline.model, target_modules)
+        named = [named] if isinstance(named, str) else list(named or ())
         if target_modules is None or "all-linear" in named:
             # Expanded here as the loader would, without the stacked experts.
             defaults = [name for name in _CLEF_LORA_TARGETS if not reaches({name})]
