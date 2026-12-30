@@ -5,6 +5,7 @@
 
 __all__ = ["patch_qwen4_exp", "patch_qwen4_exp_frozen_table"]
 
+import importlib.util
 import inspect
 import os
 import sys
@@ -743,6 +744,14 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
             if _NGRAM_UNEXPECTED not in current:
                 obj._keys_to_ignore_on_load_unexpected = current + [_NGRAM_UNEXPECTED]
     return True
+
+
+def patch_frozen_table_load_hook():
+    """Changes every model's load, so it runs at start; patch_qwen4_exp waits for its models."""
+    if importlib.util.find_spec("transformers.models.qwen4_exp") is not None:
+        from unsloth_zoo.frozen_table_store import install_frozen_table_load_hook
+
+        install_frozen_table_load_hook()
 
 
 def patch_qwen4_exp():
@@ -1748,4 +1757,5 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
             logger.warning(f"Unsloth: Could not patch {prefix} MoE: {e}")
 
 
+TEMPORARY_PATCHES.append(patch_frozen_table_load_hook)
 TEMPORARY_PATCHES.append(patch_qwen4_exp)

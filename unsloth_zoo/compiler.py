@@ -6542,9 +6542,12 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
         [key for container, key in originals if container is None],
     )
     vars(modeling_file).pop("__UNSLOTH_PATCHED__", None)
+    from unsloth_zoo.model_patches_on_import import is_waiting
     from unsloth_zoo.temporary_patches import TEMPORARY_PATCHES
 
     for temporary_patch in TEMPORARY_PATCHES:
+        if is_waiting(temporary_patch):
+            continue
         try:
             if "phase" in inspect.signature(temporary_patch).parameters:
                 temporary_patch(phase="pre_compile")
