@@ -8678,6 +8678,8 @@ def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=No
     """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
     from .utils import mlx_save_method, push_to_hub_merged
     for value in args:
+        if value is None:
+            continue
         if save_method is None and isinstance(value, str) and mlx_save_method(value, is_name=True):
             save_method = value
             if os.path.isdir(str(value)):
@@ -10988,9 +10990,9 @@ class FastMLXModel:
                         else {}
                     ),
                 )
-                # A merged save finds its tensor names here: those of the checkpoint itself have packed shapes.
+                # For merged saves: the checkpoint's own shapes are packed. As an item it would be walked in every compiled step.
                 from .hub_names import source_shapes
-                model._unsloth_base_shapes = source_shapes(_dequant_dir)
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(_dequant_dir))
             finally:
                 # MLX has materialized its weights by now, so the fp16 scratch copy (several GB) is no longer needed.
                 shutil.rmtree(_dequant_dir, ignore_errors=True)

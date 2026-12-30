@@ -5,6 +5,7 @@
 
 import json
 import shutil
+import sys
 import types
 
 import pytest
@@ -110,12 +111,13 @@ def _sent_4bit(hub, model):
 
 @pytest.mark.parametrize("args, kwargs, check", [
     ((), {}, _sent_16bit),
+    ((None,), {}, _sent_16bit),
     ((), {"save_method": "merged_16bit", "max_shard_size": "5GB", "safe_serialization": True}, _sent_16bit),
     (("merged_16bit",), {}, _sent_16bit),
     ((), {"save_method": "merged_4bit"}, _sent_4bit),
     (("merged_4bit",), {}, _sent_4bit),
     (("merged_4bit_forced",), {}, _sent_4bit),
-], ids = ["default", "16bit", "16bit_by_position", "4bit", "4bit_by_position", "4bit_forced"])
+], ids = ["default", "none_by_position", "16bit", "16bit_by_position", "4bit", "4bit_by_position", "4bit_forced"])
 def test_a_4bit_model_goes_up_in_the_format_asked_for(base, hub, args, kwargs, check):
     model, tokenizer = _model(base)
     if len(kwargs) > 1:
@@ -199,6 +201,7 @@ def test_the_size_is_said_and_a_full_disk_stops_before_writing(base, hub, tmp_pa
     before = _logits(model)
     real = shutil.disk_usage(tmp_path)
     monkeypatch.setattr(utils.shutil, "disk_usage", lambda path: real._replace(free = 1000))
+    monkeypatch.setattr(utils, "_mac_free_with_purgeable", lambda path: 0)
     with pytest.raises(RuntimeError, match = "Not enough disk space"):
         model.push_to_hub_merged("me/model", tokenizer)
     out = capsys.readouterr().out
@@ -211,6 +214,17 @@ def test_the_size_is_said_and_a_full_disk_stops_before_writing(base, hub, tmp_pa
     # The space of a file that is replaced counts.
     monkeypatch.delenv("UNSLOTH_DISK_PREFLIGHT")
     model.push_to_hub_merged("me/model", tokenizer)
+    # So does what macOS can clear.
+    with pytest.raises(RuntimeError, match = "Not enough disk space"):
+        model.save_pretrained_merged(str(tmp_path / "other"), tokenizer)
+    monkeypatch.setattr(utils, "_mac_free_with_purgeable", lambda path: 10 ** 9)
+    model.save_pretrained_merged(str(tmp_path / "other"), tokenizer)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason = "asks macOS")
+def test_macos_says_how_much_it_can_clear(tmp_path):
+    assert utils._mac_free_with_purgeable(tmp_path) >= 0.9 * shutil.disk_usage(tmp_path).free
+    assert utils._mac_free_with_purgeable(tmp_path / "missing") == 0
 
 
 def test_a_moe_model_from_a_bitsandbytes_repo_gets_its_own_names_back(base, tmp_path, monkeypatch, capsys):
@@ -238,6 +252,7 @@ def test_a_moe_model_from_a_bitsandbytes_repo_gets_its_own_names_back(base, tmp_
     monkeypatch.setattr(loader, "_dequantize_bnb_to_tempdir", lambda *args, **kwargs: str(copy))
     model, tokenizer = _model(base)
     assert not copy.exists()
+    assert "_unsloth_base_shapes" not in model.state  # thousands of names, walked in every compiled step
     model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer)
     assert "keeps MLX's tensor names" not in capsys.readouterr().out
     assert set(mx.load(str(tmp_path / "merged" / "model.safetensors"))) == set(dense)

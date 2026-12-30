@@ -19618,6 +19618,22 @@ def _base_layout(model, blocks, trained):
     return layout, shapes
 
 
+def _mac_free_with_purgeable(path):
+    """macOS deletes caches and snapshots by itself when a program needs the room; disk_usage leaves them out. 0: unknown."""
+    if sys.platform != "darwin":
+        return 0
+    import subprocess
+    script = (
+        "ObjC.import('Foundation'); function run(args) { const value = Ref(); $.NSURL.fileURLWithPath(args[0])"
+        ".getResourceValueForKeyError(value, 'NSURLVolumeAvailableCapacityForImportantUsageKey', null); return ObjC.unwrap(value[0]) }"
+    )
+    command = ["/usr/bin/osascript", "-l", "JavaScript", "-e", script, os.path.realpath(path)]
+    try:
+        return int(float(subprocess.run(command, capture_output=True, text=True, timeout=20).stdout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
 def _check_disk_for_merge(path, size, replaced):
     print(f"Unsloth: Writing {size / 1e9:.2f} GB of weights to {path}.")
     if os.environ.get("UNSLOTH_DISK_PREFLIGHT", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -19628,7 +19644,10 @@ def _check_disk_for_merge(path, size, replaced):
         free_after = free + sum((path / name).stat().st_size for name in replaced if (path / name).is_file())
     except OSError:
         return
-    if 0 < free and free_after < size:  # a drive without usable numbers reports 0
+    if free <= 0 or free_after >= size:  # a drive without usable numbers reports 0
+        return
+    free_after += max(0, _mac_free_with_purgeable(path) - free)
+    if free_after < size:
         raise RuntimeError(
             f"Unsloth: Not enough disk space for the merged model in {path}: it needs {size / 1e9:.1f} GB, and "
             f"{free_after / 1e9:.1f} GB are free. No weights were written. Save the LoRA adapter (save_method = 'lora') "
