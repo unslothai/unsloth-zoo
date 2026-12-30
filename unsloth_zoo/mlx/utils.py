@@ -10109,18 +10109,25 @@ def _collate_vlm_prompt_completion_batch(
             render = partial(_render_vlm_messages, processor, **template_options)
             full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
             prompt_text, completion_text = full_text[:end], full_text[end:]
-            images, videos, video_kwargs = _extract_vlm_pc_media(
-                item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
-                image_markers=_vlm_image_markers(processor),
-            )
         else:
-            images, videos, video_kwargs = _extract_vlm_pc_media(
-                item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
-                image_markers=_vlm_image_markers(processor),
-            )
             completion_text = str(completion)
+        markers = _vlm_image_markers(processor)
+        images, videos, video_kwargs = _extract_vlm_pc_media(
+            item, prompt_messages, completion_messages, image_size,
+            size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+            image_markers=markers,
+        )
+        # Pictures beyond the prompt's places belong to the completion; a marker alone may be an answer quoting it.
+        prompt_places = image_places(prompt_messages or [{"content": str(prompt)}], markers)
+        bare, filled = _vlm_vision_part_state(completion_messages)
+        written = str(completion_messages)
+        if filled or bare and any(completion_text.count(marker) > written.count(marker) for marker in (*markers, "<|image_")) or (
+            prompt_places is not None and len(images) > prompt_places
+        ):
+            raise ValueError(
+                "Unsloth MLX: an image in the completion half is not supported; "
+                "put the image in the prompt so it conditions the response."
+            )
 
         prompt_texts.append(prompt_text)
         completion_texts.append(completion_text)
