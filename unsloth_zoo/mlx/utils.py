@@ -16847,6 +16847,8 @@ def _get_mlx_vlm_model_sanitize_pipelines(model):
     thinker = getattr(model, "thinker", None)
     for attr in ("vision_tower", "vision_model", "vision_encoder", "visual"):
         _add_mlx_vlm_sanitize_step(extra_steps, getattr(thinker, attr, None))
+    # Last, so it only adds to what the steps above already explain.
+    _add_mlx_vlm_sanitize_step(extra_steps, getattr(model, "language_model", None))
 
     for idx in range(len(extra_steps)):
         pipelines.append(model_step + extra_steps[: idx + 1])
@@ -16991,7 +16993,7 @@ def _vlm_gguf_layout_candidates(name, tensor):
         return [mx.transpose(tensor, (0, 4, 1, 2, 3))]
     if len(shape) == 4:
         return [mx.transpose(tensor, (0, 3, 1, 2))]
-    if len(shape) == 3 and "depthwise_conv1d.weight" in name:
+    if len(shape) == 3 and name.endswith(("depthwise_conv1d.weight", ".conv.conv.weight")):
         return [mx.transpose(tensor, (0, 2, 1))]
     return []
 
@@ -17010,7 +17012,7 @@ def _vlm_gguf_tensor_candidates(name, tensor, norm_offset=1.0):
 def _has_vlm_gguf_tensor_candidate(name, tensor):
     shape = getattr(tensor, "shape", ())
     if len(shape) in (4, 5) or (
-        len(shape) == 3 and "depthwise_conv1d.weight" in name
+        len(shape) == 3 and name.endswith(("depthwise_conv1d.weight", ".conv.conv.weight"))
     ):
         return True
     if len(shape) == 1:
@@ -17342,9 +17344,25 @@ def _inkling2_source_weights(weights):
     return out
 
 
+def _granite_hybrid_source_weights(weights):
+    """Invert the expert split of mlx-lm's granitemoehybrid sanitize; returns what _inkling2_source_weights does."""
+    out = {}
+    for key, value in weights.items():
+        block, _, projection = key.rpartition(".block_sparse_moe.switch_mlp.")
+        if projection == "gate_proj.weight":
+            up = weights[key.replace("gate_proj", "up_proj")]
+            out[f"{block}.block_sparse_moe.input_linear.weight"] = (key, mx.concatenate([value, up], axis=1))
+        elif projection == "down_proj.weight":
+            out[f"{block}.block_sparse_moe.output_linear.weight"] = (key, value)
+        elif projection != "up_proj.weight":
+            out[key] = (key, value)
+    return out
+
+
 _MLX_GGUF_SOURCE_LAYOUTS = {
     "inkling2": _inkling2_source_weights,
     "inkling2_loop": _inkling2_source_weights,
+    "granitemoehybrid": _granite_hybrid_source_weights,
 }
 
 
@@ -18835,6 +18853,9 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     # Nor move an axis the pass before this one already moved back.
     layouts = {name: layout for name, layout in layouts.items()
                if name not in (source_layouts or ())}
+    # LFM2's loader leaves an already moved kernel alone, so the replay above cannot tell that it moved one.
+    layouts.update((name, (1, 2)) for name, tensor in staged.items()
+                   if name.endswith(".conv.conv.weight") and len(tensor.shape) == 3 and tensor.shape[-1] == 1)
     # Never take away a name the converter already reads.
     plan = {name: names for name, names in plan.items()
             if not _kept_for_the_gguf_converter(name)}
