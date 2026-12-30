@@ -179,7 +179,7 @@ def _pin_routing(routing):
     if routing[0] is None:
         frame = getattr(tls, "frame", None)
         cursors = None if frame is None else (frame.replaying, frame.cursor, frame.selection_cursor)
-        kept = getattr(frame, "outputs", None)   # kept_outputs: its cursor says which product comes next
+        kept = getattr(frame, "outputs", None)
         routing[0] = [frame, getattr(tls, "suspended", False), cursors, None, None if kept is None else kept.cursor.copy()]
         entry = _note_takes(frame)
         return None if entry is None else (routing, entry)

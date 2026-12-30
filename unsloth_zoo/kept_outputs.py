@@ -18,10 +18,9 @@ from unsloth_zoo.out_of_memory import out_of_memory_errors
 KEPT_OUTPUT_STATS = collections.Counter()
 # Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
 _KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide")
-# The 4-bit experts' products: only beside offloaded layers, and all of one kind or none, with a quarter of the RAM left free.
 _NF4_KINDS = ("nf4_narrow", "nf4_wide")
-_LINK_FULL = 0.15                        # share of a step spent waiting for weights: the products would wait there too
-_SWAPS = weakref.WeakSet()               # whose layers are offloaded
+_LINK_FULL = 0.15
+_SWAPS = weakref.WeakSet()
 LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it
 _RAM_MARGIN = 2 << 30                    # left free beside block_swap's system reserve
@@ -74,7 +73,6 @@ def _setting():
 
 
 def _waited_ms():
-    """The card's waits for offloaded weights, all steps together."""
     from .block_swap_layer_major import swap_totals
     return sum((swap_totals(swap) or {}).get("stall_ms", 0.0) for swap in list(_SWAPS))
 
@@ -155,13 +153,12 @@ class _Cuda:
         return (_host_free()[1] - _RAM_MARGIN) // _local_world_size() + host_pool_bytes()
 
     def spare_ram(self):
-        """As free_ram, but with a quarter of the RAM left available."""
         from .memory_budget import spare_host_ram_bytes
         from .saved_attention import host_pool_bytes
         return spare_host_ram_bytes(held = host_pool_bytes(self.block_bytes))
 
     def block_bytes(self, nbytes):
-        """What is page-locked for an output: before torch 2.14 the next power of two."""
+        """Bytes torch pins for an output: the next power of two, or exact above the allocator's threshold."""
         from .gradient_checkpointing import _pinned_block_bytes
         from .saved_attention import _bucket_bytes
         return _pinned_block_bytes(_bucket_bytes(nbytes))
@@ -255,7 +252,7 @@ class _State:
     def __init__(self):
         self.phase, self.steps, self.last = "off", 0, None
         self.plain_s, self.kept_s = [], []
-        self.waited, self.plain_wall = 0.0, 0.0   # _waited_ms when the plain steps began, and their seconds
+        self.waited, self.plain_wall = 0.0, 0.0
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, collections.Counter()
         self.layer = collections.Counter()   # most bytes of each kind in one layer
@@ -411,7 +408,6 @@ def reset_kept_outputs():
 
 
 def training_ended():
-    """Gives the page-locked RAM back; the next training times its own steps."""
     global _STATE
     if _STATE.steps:
         _STATE = _State()
@@ -441,7 +437,6 @@ def layers_offloaded(swap = None):
 
 
 def nf4_kind(outputs, inputs):
-    """None where no layer is offloaded, unless UNSLOTH_GC_KEEP_OUTPUTS=1 asks for it."""
     if not LINEARS[0] and _setting() != "on":
         return None
     return _NF4_KINDS[outputs > inputs]

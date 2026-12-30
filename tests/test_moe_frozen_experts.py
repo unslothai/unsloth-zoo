@@ -71,7 +71,7 @@ class _Layer(torch.nn.Module):
 
 class _Host:
     ram = vram = 1 << 40
-    quarter = None   # a quarter of the RAM as free_ram, unless set
+    quarter = None
     pool = 0
     taken = given = 0
 
@@ -530,7 +530,7 @@ def test_freed_blocks_go_back_to_the_system(monkeypatch):
     assert calls == ["pool", "torch's cache"]
 
 
-# A step's products: 384 bytes narrow, 768 wide; a kind is kept whole, a quarter larger and in blocks an eighth larger.
+# Products: 384 bytes narrow, 768 wide; a kind is kept whole, a quarter larger, in blocks an eighth larger.
 @pytest.mark.parametrize("ram, quarter, hits, compiled, setting, offloaded", [
     (0, 1 << 20, 0, False, "1", True), (1 << 20, 0, 0, False, "1", True), (1 << 20, 500, 0, False, "1", True),
     (1 << 20, 600, 1, False, "1", True), (1 << 20, 1 << 20, 2, False, "1", True),
@@ -578,7 +578,7 @@ def test_offloaded_layers_reuse_the_nf4_products_that_fit(host, monkeypatch, ram
     y, dx = step()
     assert len(calls) == 6
     if setting == "auto":
-        KO._STATE.phase = "on"   # past the timing trial
+        KO._STATE.phase = "on"
     got, grad = step()
     assert torch.equal(got, y) and torch.equal(grad, dx)
     assert len(calls) == 6 - hits
@@ -629,14 +629,13 @@ def test_the_shared_ram_budget_leaves_a_quarter_free(monkeypatch):
     monkeypatch.setattr(mb, "host_memory_bytes", lambda: (64 << 30, 10 << 30))
     assert mb.spare_host_ram_bytes() == mb.spare_host_ram_bytes(held = 1 << 30) == 0
     monkeypatch.setattr("unsloth_zoo.saved_attention.host_pool_bytes", lambda *_: 8 << 30)
-    assert KO._Cuda().spare_ram() == 5 << 30   # what is held counts, less this rank's part of the 6 GiB missing
+    assert KO._Cuda().spare_ram() == 5 << 30
 
 
 def _nf4_layer(ends, seed = 1, between = lambda: None):
-    """Two products of one shape, then the wide one, as in a layer that runs its experts twice."""
     from unsloth_zoo.temporary_patches import moe_nf4_grouped as nf
     if nf._OP is None:
-        pytest.skip("needs NF4 ops")   # TODO: none without Triton
+        pytest.skip("needs NF4 ops")
     g = torch.Generator().manual_seed(seed)
 
     def stack(k, n):
@@ -723,7 +722,6 @@ def test_a_replay_that_failed_does_not_shift_the_next_one(host, monkeypatch):
 
 
 def _trial(monkeypatch, gains, steps = 40, tokens = lambda step: 1000):
-    """Runs a chain's trial on a fake clock; returns the kinds it ends with."""
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
     now, x, got = [0.0], torch.zeros(4, 8), ()
     for step in range(steps):
@@ -752,7 +750,7 @@ def test_nf4_products_never_leave_training_slower_than_without_them(host, monkey
 def test_the_ram_rule_counts_what_torch_page_locks(host, monkeypatch, rounded, kept):
     monkeypatch.setattr(KO, "LINEARS", [True])
     host.quarter = 1500
-    if rounded:   # torch before 2.14
+    if rounded:
         monkeypatch.setattr(host, "block_bytes", lambda n: 1 << (n - 1).bit_length())
     x = torch.zeros(1, 1040, dtype = torch.uint8)
     for _ in range(3):
@@ -780,7 +778,7 @@ def test_the_end_of_training_gives_the_ram_back_and_stops_keeping(host, monkeypa
     taken = host.taken
     assert taken
     reset_unsloth_gradient_checkpointing_buffers()
-    _run(layers, x)   # another model, without offloaded layers: no step_begin
+    _run(layers, x)
     assert freed == [1] and host.taken == taken
     reset_unsloth_gradient_checkpointing_buffers()
     assert freed == [1]
