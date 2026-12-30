@@ -1,5 +1,18 @@
-# SPDX-License-Identifier: AGPL-3.0-or-later
+# Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as published
+# by the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU Affero General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Runs the patches of a transformers model right after its module is imported, so that `import unsloth` need not import
 some fifty model families only to patch them. UNSLOTH_LAZY_MODEL_PATCHES=0 patches all of them at start."""
@@ -110,7 +123,6 @@ def run_with(run):
 
 
 def is_waiting(patch):
-    """True while no module of the patch is imported: there is nothing to patch yet."""
     modules = PATCHED_MODULES.get(getattr(patch, "__name__", None))
     return _run is not None and modules is not None and not any(module in sys.modules for module in modules)
 
@@ -125,7 +137,6 @@ def is_patching():
 
 
 def run_model_patches(name):
-    """Called right after transformers' module `name` was executed, before the import that asked for it returns."""
     if _run is None or name not in WATCHED:
         return
     _patched_at_import.add(name)

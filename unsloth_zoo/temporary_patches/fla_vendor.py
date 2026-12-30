@@ -2124,7 +2124,6 @@ TEMPORARY_PATCHES.append(patch_glm5_kda_safe_gate)
 
 
 def patch_gated_delta_l2norm():
-    """patch_vendor_fla only reaches models that are loaded already."""
     _patch_l2norm_fp32_on_torch_path(_REPAIR_MODELING)
 
 
