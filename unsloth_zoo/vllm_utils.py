@@ -7638,6 +7638,11 @@ def load_vllm(
     global _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS, _UNSLOTH_NVFP4_DROP_INPUT_SCALES
     _UNSLOTH_FLASHINFER_UNUSABLE = False
 
+    if len(_LIVE_VLLM_ENGINES) > 0:
+        # A dropped engine that gc has not seen yet keeps its memory and breaks this load's CUDA graph capture.
+        gc.unfreeze()
+        collect_garbage(after = _device_empty_cache)
+
     unsloth_vllm_standby = unsloth_vllm_standby or (os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0")
     # Standby corrupts the CuMemAllocator sleep/wake cycle for multimodal models (cudaErrorIllegalAddress).
     _gate_vision = is_vision_model or hasattr(config, "vision_config")
@@ -8768,6 +8773,9 @@ def load_vllm(
         pass
 
     collect_garbage(after = _device_empty_cache)
+    if len(_LIVE_VLLM_ENGINES) > 0:
+        # vLLM froze the heap: gc would never free this engine, nor its GPU memory, once the caller drops it.
+        gc.unfreeze()
     return llm
 pass
 
