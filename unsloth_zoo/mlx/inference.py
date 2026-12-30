@@ -18394,9 +18394,7 @@ def _draft_convolution_kernel(residual):
         ensure_row_contiguous = False, compile_options = {"math_mode": "safe"},
         source = r"""
             uint c = thread_position_in_grid.x, r = thread_position_in_grid.y, b = thread_position_in_grid.z;
-            uint C = hidden_shape[2], L = hidden_shape[1];
-            if (c >= C) return;
-            uint i = (b * L + r) * C + c;
+            uint i = (b * hidden_shape[1] + r) * hidden_shape[2] + c;
             T sum = T(0);
             for (uint t = 0; t < TAPS; ++t) {
                 T v = r < t ? T(0) : hidden[b * hidden_strides[0] + (r - t) * hidden_strides[1] + c * hidden_strides[2]];
