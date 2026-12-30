@@ -525,6 +525,8 @@ from .utils import (
     _model_carries_audio_modules,
     _vlm_batch_carries_audio,
     apply_gelu_approx_finite_grad,
+    load_trainable,
+    save_trainable,
     audio_merge_patch_needed,
     freeze_audio_modules,
     install_audio_merge_patch,
@@ -11871,8 +11873,8 @@ def _stack_ragged(arrays):
     return np.concatenate([np.pad(array, [(0, 0), (0, width - array.shape[1]), *rest], constant_values = -100) for array in arrays])
 
 
-class MLXDecisionTrainer:
-    """Trains a decision model on soft cross-entropy over each decision's option logits."""
+class _MLXStepTrainer:
+    """The loop for models with their own loss: subclasses build the `_step` it runs, and may change the batches, optimizer or reporting."""
 
     def __init__(
         self,
@@ -11884,36 +11886,23 @@ class MLXDecisionTrainer:
         head_learning_rate = None,
         callbacks = None,
         processing_class = None,
-        label_smoothing = 0.0,
-        brier_weight = 0.0,
-        ordinal_weight = 0.0,
-        kl_weight = 0.0,
-        permute_fields = False,
         compute_metrics = None,
         preprocess_logits_for_metrics = None,
     ):
         patch_datasets_missing_video_reader()
         self.compute_metrics, self.preprocess_logits_for_metrics = compute_metrics, preprocess_logits_for_metrics
         self.model = model
-        self._reference = None
-        if kl_weight:
-            if not hasattr(model, "kl_reference"):
-                raise NotImplementedError("Unsloth: kl_weight needs a Clef decision model.")
-            self._reference = (model.kl_reference(), float(kl_weight))
-        self._permute = getattr(model, "permuted_item", None) if permute_fields else None
-        objective = tuple(float(value or 0.0) for value in (label_smoothing, brier_weight, ordinal_weight))
-        self.objective = objective if any(objective) else None
         # A copy: callbacks read greater_is_better off the arguments as a real boolean.
         self.args = copy.copy(args) if args is not None else MLXTrainingConfig()
         self.args.greater_is_better = _resolve_greater_is_better(self.args)
         self.train_dataset = train_dataset
         self.eval_dataset = eval_dataset
         self.pad_token_id = pad_token_id
-        self.head_learning_rate = HEAD_LEARNING_RATE if head_learning_rate is None else head_learning_rate
+        self.head_learning_rate = head_learning_rate
         self.state = _MLXTrainerState()
         self.control = _MLXTrainerControl()
         self.callback_handler = _MLXCallbackHandler(callbacks or [], model, processing_class, None, None)
-        self._report_to = (None, None)
+        self._report_to = self._report_handles = (None, None)
 
     def _resolve_warmup_steps(self, total_steps):
         return MLXTrainer._resolve_warmup_steps(self, total_steps)
@@ -11942,6 +11931,18 @@ class MLXDecisionTrainer:
         return lambda step: float(MLXTrainer._schedule_value(schedule, step)) / base
 
     def _optimizers(self):
+        no_decay = _no_decay_names(self.model)
+        groups = {}
+        for name, _ in tree_flatten(self.model.trainable_parameters()):
+            groups.setdefault((not self._in_head(name), name not in no_decay), []).append(name)
+        decay = float(self.args.weight_decay or 0.0)
+        return {key: (set(names), self._new_optimizer(decay if key[1] else 0.0)) for key, names in groups.items()}
+
+    def _in_head(self, name):
+        """Whether a weight trains at `head_learning_rate`."""
+        return False
+
+    def _new_optimizer(self, weight_decay):
         args = self.args
         name = _normalize_mlx_optimizer_name(self.args.optim)
         if name == "adamw":
@@ -11950,7 +11951,7 @@ class MLXDecisionTrainer:
             from .optimizers_quantized import QuantizedMomentAdamW as cls
         else:
             raise NotImplementedError(
-                f"Unsloth: decision models train with AdamW on MLX (adamw or adamw_8bit), not {self.args.optim!r}."
+                f"Unsloth: {type(self).__name__} uses AdamW on MLX (adamw or adamw_8bit), not {self.args.optim!r}."
             )
         # MLX defaults bias_correction to False, unlike torch.
         kwargs = {"bias_correction": True}
@@ -11961,14 +11962,7 @@ class MLXDecisionTrainer:
             )
         if args.adam_epsilon is not None:
             kwargs["eps"] = _resolve_adam_epsilon(args.adam_epsilon)
-        no_decay = _no_decay_names(self.model)
-        groups = {}
-        for name, _ in tree_flatten(self.model.trainable_parameters()):
-            groups.setdefault((name.startswith("encoder."), name not in no_decay), []).append(name)
-        return {
-            key: (set(names), cls(learning_rate = 0.0, weight_decay = float(args.weight_decay or 0.0) if key[1] else 0.0, **kwargs))
-            for key, names in groups.items()
-        }
+        return cls(learning_rate = 0.0, weight_decay = weight_decay, **kwargs)
 
     def _event(self, name, **kwargs):
         self.control = self.callback_handler.call_event(name, self.args, self.state, self.control, **kwargs)
@@ -11976,20 +11970,19 @@ class MLXDecisionTrainer:
     def _log(self, logs):
         self.state.log_history.append({**logs, "step": self.state.global_step})
         self._event("on_log", logs = logs)
+        self._report(logs)
+
+    def _report(self, logs):
         on_step, on_eval = self._report_to
         if on_eval and "eval_loss" in logs:
             on_eval(self.state.global_step, logs["eval_loss"], None)
         elif on_step and "learning_rate" in logs:
-            # Decision training counts no tokens.
+            # This loop counts no tokens.
             on_step(self.state.global_step, self.state.max_steps, logs["loss"], logs["learning_rate"], 0.0, logs["peak_memory_gb"], 0.0, 0, logs.get("grad_norm"))
 
     def _step(self, compiled = False):
-        from .decision import _MarkerStep
-
-        build = getattr(self.model, "decision_step", None)
-        if build:
-            return build(compiled, self.objective, self._reference)
-        return _MarkerStep(self.model, self.pad_token_id, compiled, self.objective)
+        """`collate(rows)`, calling the result for a loss and gradients, and `losses(batch, outputs)`."""
+        raise NotImplementedError
 
     def _batches(self, order, size, grouped = None):
         batches = grouped or [order[i : i + size] for i in range(0, len(order), size)]
@@ -12010,14 +12003,15 @@ class MLXDecisionTrainer:
                 # As in transformers, a batch's loss is its mean, and batches weigh by their rows.
                 total, rows = total + loss.item() / count * len(batch), rows + len(batch)
                 if keep:
-                    logits, targets = (np.array(value.astype(mx.float32)) for value in arrays)
+                    logits, targets = (() if value is None else np.array(value.astype(mx.float32)) for value in arrays)
                     if self.preprocess_logits_for_metrics is not None:
                         logits = np.asarray(self.preprocess_logits_for_metrics(logits, targets))
                     outputs[0].append(logits)
                     outputs[1].append(targets)
         finally:
             model.train(was_training)
-        predictions, labels = (_stack_ragged(arrays) for arrays in outputs) if keep else (None, None)
+        predictions = _stack_ragged(outputs[0]) if keep else None
+        labels = (() if isinstance(outputs[1][0], tuple) else _stack_ragged(outputs[1])) if keep else None
         metrics = {}
         if self.compute_metrics is not None:
             for name, value in self.compute_metrics(_EvalPrediction(predictions, labels)).items():
@@ -12037,7 +12031,7 @@ class MLXDecisionTrainer:
         return metrics
 
     def predict(self, test_dataset, metric_key_prefix = "test"):
-        """Option logits and soft targets of `test_dataset`, one row per decision, with its metrics."""
+        """The predictions and labels of `test_dataset`, with its metrics."""
         metrics, predictions, labels = self._evaluation(test_dataset, metric_key_prefix, keep = True)
         self._event("on_predict", metrics = metrics)
         return _PredictionOutput(predictions, labels, metrics)
@@ -12045,8 +12039,6 @@ class MLXDecisionTrainer:
     def _save_checkpoint(self, optimizers):
         import shutil
         import tempfile
-
-        from .decision import save_trainable
 
         state, args = self.state, self.args
         folder = Path(args.output_dir) / f"checkpoint-{state.global_step}"
@@ -12072,8 +12064,6 @@ class MLXDecisionTrainer:
         self._event("on_save")
 
     def _load_model(self, folder):
-        from .decision import load_trainable
-
         getattr(self.model, "load_checkpoint", lambda folder: load_trainable(self.model, folder))(folder)
 
     def _resume(self, folder, optimizers):
@@ -12112,11 +12102,11 @@ class MLXDecisionTrainer:
             if self._cache_follows_peak:
                 prior = mx.set_cache_limit(mx.get_peak_memory())
             MLXTrainer._setup_report_to_callbacks(reporters)
-            self._report_to = reporters._report_to_callbacks
+            self._report_to, self._report_handles = reporters._report_to_callbacks, reporters._report_to_handles
             with getattr(self.model, "training_run", contextlib.nullcontext)(), whole_lora_sums():
                 return self._train(resume_from_checkpoint)
         finally:
-            self._report_to = (None, None)
+            self._report_to = self._report_handles = (None, None)
             for handle, close in zip(reporters._report_to_handles, ("finish", "close")):
                 if handle is not None:
                     with contextlib.suppress(Exception):
@@ -12126,24 +12116,20 @@ class MLXDecisionTrainer:
             MLXTrainer._restore_memory_limits(limits)
 
     def _epoch_batches(self, epoch):
-        args, lengths = self.args, [len(item["input_ids"]) for item in self.train_dataset]
-        rng = random.Random(args.seed + epoch)
-        size, accumulation = args.per_device_train_batch_size, max(1, args.gradient_accumulation_steps)
-        if accumulation > 1 and not hasattr(self.model, "decision_step"):
-            return self._batches(None, size, _length_grouped_batches(lengths, size, rng))
-        # With one micro-batch per step, length grouping would make each step one question type.
-        order = list(range(len(lengths)))
-        rng.shuffle(order)
-        if accumulation > 1:
-            order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
-        batches = self._batches(order, size)
-        # Clef and d1 run one record at a time: micro-batches would save no memory and skew a question's weight.
-        return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
+        order = list(range(len(self.train_dataset)))
+        random.Random(self.args.seed + epoch).shuffle(order)
+        return self._batches(order, self.args.per_device_train_batch_size)
+
+    def _accumulation(self):
+        return max(1, self.args.gradient_accumulation_steps)
+
+    def _rows(self, batch, epoch):
+        return [self.train_dataset[i] for i in batch]
 
     def _train(self, resume = None):
-        args, model, items = self.args, self.model, self.train_dataset
+        args, model = self.args, self.model
         batch_size = args.per_device_train_batch_size
-        accumulation = 1 if hasattr(model, "decision_step") else max(1, args.gradient_accumulation_steps)
+        accumulation = self._accumulation()
         steps_per_epoch = math.ceil(len(self._epoch_batches(0)) / accumulation)
         max_steps = args.max_steps if args.max_steps > 0 else math.ceil(args.num_train_epochs * steps_per_epoch)
         multiplier = self._schedule_multiplier(max_steps)
@@ -12155,7 +12141,7 @@ class MLXDecisionTrainer:
         save_steps = _resolve_interval_steps(getattr(args, "save_steps", 0), max_steps)
         save_strategy = self._strategy("save_strategy", "steps" if save_steps else "no")
         if save_strategy == "best":
-            raise NotImplementedError('Unsloth: decision training on MLX has no save_strategy = "best"; save on "steps" or "epoch" with load_best_model_at_end.')
+            raise NotImplementedError(f'Unsloth: {type(self).__name__} on MLX has no save_strategy = "best"; save on "steps" or "epoch" with load_best_model_at_end.')
         # As transformers requires: the best evaluation has to be of a state that was also saved.
         aligned = save_strategy == eval_strategy != "no" and (save_strategy != "steps" or eval_steps and save_steps % eval_steps == 0)
         if getattr(args, "load_best_model_at_end", False) and not aligned:
@@ -12201,11 +12187,7 @@ class MLXDecisionTrainer:
             for index, batch in enumerate(batches):
                 if index < skipped * accumulation:
                     continue
-                rows = [items[i] for i in batch]
-                if self._permute:
-                    # Seeded by epoch and record so a resumed run permutes each record identically.
-                    rows = [self._permute(row, random.Random(f"{args.seed}-{epoch}-{i}")) for row, i in zip(rows, batch)]
-                loss, grads = step(step.collate(rows))
+                loss, grads = step(step.collate(self._rows(batch, epoch)))
                 share = len(batch) / batch_size if accumulation > 1 else 1
                 if share != 1:
                     loss, grads = loss * share, tree_map(lambda g: g * share, grads)
@@ -12286,3 +12268,76 @@ class MLXDecisionTrainer:
         self._log(metrics)
         self._event("on_train_end")
         return MLXTrainOutput(metrics)
+
+
+class MLXDecisionTrainer(_MLXStepTrainer):
+    """Trains a decision model on soft cross-entropy over each decision's option logits."""
+
+    def __init__(
+        self,
+        model,
+        args = None,
+        train_dataset = None,
+        eval_dataset = None,
+        pad_token_id = 0,
+        head_learning_rate = None,
+        callbacks = None,
+        processing_class = None,
+        label_smoothing = 0.0,
+        brier_weight = 0.0,
+        ordinal_weight = 0.0,
+        kl_weight = 0.0,
+        permute_fields = False,
+        compute_metrics = None,
+        preprocess_logits_for_metrics = None,
+    ):
+        self._reference = None
+        if kl_weight:
+            if not hasattr(model, "kl_reference"):
+                raise NotImplementedError("Unsloth: kl_weight needs a Clef decision model.")
+            self._reference = (model.kl_reference(), float(kl_weight))
+        self._permute = getattr(model, "permuted_item", None) if permute_fields else None
+        objective = tuple(float(value or 0.0) for value in (label_smoothing, brier_weight, ordinal_weight))
+        self.objective = objective if any(objective) else None
+        super().__init__(
+            model, args, train_dataset, eval_dataset, pad_token_id = pad_token_id,
+            head_learning_rate = HEAD_LEARNING_RATE if head_learning_rate is None else head_learning_rate,
+            callbacks = callbacks, processing_class = processing_class,
+            compute_metrics = compute_metrics, preprocess_logits_for_metrics = preprocess_logits_for_metrics,
+        )
+
+    def _in_head(self, name):
+        return not name.startswith("encoder.")
+
+    def _step(self, compiled = False):
+        from .decision import _MarkerStep
+
+        build = getattr(self.model, "decision_step", None)
+        if build:
+            return build(compiled, self.objective, self._reference)
+        return _MarkerStep(self.model, self.pad_token_id, compiled, self.objective)
+
+    def _epoch_batches(self, epoch):
+        args, lengths = self.args, [len(item["input_ids"]) for item in self.train_dataset]
+        rng = random.Random(args.seed + epoch)
+        size, accumulation = args.per_device_train_batch_size, max(1, args.gradient_accumulation_steps)
+        if accumulation > 1 and not hasattr(self.model, "decision_step"):
+            return self._batches(None, size, _length_grouped_batches(lengths, size, rng))
+        # With one micro-batch per step, length grouping would make each step one question type.
+        order = list(range(len(lengths)))
+        rng.shuffle(order)
+        if accumulation > 1:
+            order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
+        batches = self._batches(order, size)
+        # Clef and d1 run one record at a time: micro-batches would save no memory and skew a question's weight.
+        return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
+
+    def _accumulation(self):
+        return 1 if hasattr(self.model, "decision_step") else super()._accumulation()
+
+    def _rows(self, batch, epoch):
+        rows = super()._rows(batch, epoch)
+        if self._permute:
+            # Seeded by epoch and record so a resumed run permutes each record identically.
+            rows = [self._permute(row, random.Random(f"{self.args.seed}-{epoch}-{i}")) for row, i in zip(rows, batch)]
+        return rows

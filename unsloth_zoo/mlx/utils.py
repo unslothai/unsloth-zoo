@@ -1082,6 +1082,50 @@ def remove_gradient_checkpointing(model):
         _unpatch_layer_class_gc(type(vt_layers[0]))
 
 
+@contextlib.contextmanager
+def decoder_training(model, gradient_checkpointing=True):
+    """Sets up what `MLXTrainer` does for a decoder: differentiable kernels in place of the fused inference ones."""
+    from unsloth_zoo.gated_delta_vjp import patch_gated_delta, patch_gated_delta_vlm, patch_gated_delta_vlm_shared
+    from .compile import model_has_gated_delta_layers, model_has_qwen35_attention_layers
+    from .loader import _disable_fused_input_projections, _disable_fused_mrope, _fix_qwen35_attention_cache
+
+    unfused = {"fused_apply": [], "fuse_in": []}
+    acquire_mlx_training_patches()
+    try:
+        if gradient_checkpointing:
+            apply_gradient_checkpointing(model)
+        if model_has_gated_delta_layers(model):
+            # mlx-vlm's copies first, or patch_gated_delta's sweep warns about them.
+            patch_gated_delta_vlm()
+            patch_gated_delta_vlm_shared()
+            patch_gated_delta()
+        if model_has_qwen35_attention_layers(model):
+            _fix_qwen35_attention_cache(model)
+            unfused["fused_apply"] = _disable_fused_mrope(model)
+        unfused["fuse_in"] = _disable_fused_input_projections(model)
+        yield
+    finally:
+        for flag, modules in unfused.items():
+            for module in modules:
+                setattr(module, flag, True)
+        if gradient_checkpointing:
+            remove_gradient_checkpointing(model)
+        release_mlx_training_patches()
+
+
+_TRAINABLE = "trainable.safetensors"
+
+
+def save_trainable(model, folder):
+    Path(folder).mkdir(parents=True, exist_ok=True)
+    mx.save_safetensors(str(Path(folder) / _TRAINABLE), dict(mlx.utils.tree_flatten(model.trainable_parameters())))
+
+
+def load_trainable(model, folder):
+    model.update(mlx.utils.tree_unflatten(list(mx.load(str(Path(folder) / _TRAINABLE)).items())))
+    mx.eval(model.parameters())
+
+
 @functools.lru_cache(maxsize=None)
 def _add_lora():
     return mx.compile(lambda y, z, scale: y + (scale * z).astype(y.dtype), shapeless=True)

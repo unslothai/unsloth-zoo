@@ -4,7 +4,6 @@
 """Decision models on MLX; requests are answered as llama.cpp's decision endpoint does, to match the GGUF."""
 
 import copy
-import contextlib
 import json
 import math
 import os
@@ -2464,51 +2463,6 @@ class _MarkerStep:
 _CLEF_LORA_TARGETS = ("q_proj", "k_proj", "v_proj", "o_proj", "in_proj_qkv", "in_proj_z", "out_proj", "gate_proj", "up_proj", "down_proj")
 
 
-@contextlib.contextmanager
-def _decoder_training(model, gradient_checkpointing = True):
-    """Sets up what `MLXTrainer` does for a decoder: differentiable kernels in place of the fused inference ones."""
-    from unsloth_zoo.gated_delta_vjp import patch_gated_delta, patch_gated_delta_vlm, patch_gated_delta_vlm_shared
-    from .compile import model_has_gated_delta_layers, model_has_qwen35_attention_layers
-    from .loader import _disable_fused_input_projections, _disable_fused_mrope, _fix_qwen35_attention_cache
-    from .utils import acquire_mlx_training_patches, apply_gradient_checkpointing, release_mlx_training_patches, remove_gradient_checkpointing
-
-    unfused = {"fused_apply": [], "fuse_in": []}
-    acquire_mlx_training_patches()
-    try:
-        if gradient_checkpointing:
-            apply_gradient_checkpointing(model)
-        if model_has_gated_delta_layers(model):
-            # mlx-vlm's copies first, or patch_gated_delta's sweep warns about them.
-            patch_gated_delta_vlm()
-            patch_gated_delta_vlm_shared()
-            patch_gated_delta()
-        if model_has_qwen35_attention_layers(model):
-            _fix_qwen35_attention_cache(model)
-            unfused["fused_apply"] = _disable_fused_mrope(model)
-        unfused["fuse_in"] = _disable_fused_input_projections(model)
-        yield
-    finally:
-        for flag, modules in unfused.items():
-            for module in modules:
-                setattr(module, flag, True)
-        if gradient_checkpointing:
-            remove_gradient_checkpointing(model)
-        release_mlx_training_patches()
-
-
-def save_trainable(model, folder):
-    Path(folder).mkdir(parents = True, exist_ok = True)
-    mx.save_safetensors(str(Path(folder) / _TRAINABLE), dict(tree_flatten(model.trainable_parameters())))
-
-
-def load_trainable(model, folder):
-    model.update(tree_unflatten(list(mx.load(str(Path(folder) / _TRAINABLE)).items())))
-    mx.eval(model.parameters())
-
-
-_TRAINABLE = "trainable.safetensors"
-
-
 class ClefNetwork(nn.Module):
     """The decoder and joint head as one trainable tree; `origin` is as save_clef_adapter takes it."""
 
@@ -2523,6 +2477,8 @@ class ClefNetwork(nn.Module):
     def save_checkpoint(self, folder):
         whole = [path for path, _ in tree_flatten(self.encoder.trainable_parameters()) if path.rsplit(".", 1)[-1] not in ("lora_a", "lora_b")]
         if self._origin is None or whole or not self._adapters():
+            from .utils import save_trainable
+
             return save_trainable(self, folder)
         source, base_model, revision, config = self._origin
         save_clef_adapter(self._pipeline, folder, source, base_model, revision, dict(config or {}), exact = True)
@@ -2530,6 +2486,8 @@ class ClefNetwork(nn.Module):
     def load_checkpoint(self, folder):
         folder = Path(folder)
         if not (folder / "adapter_model.safetensors").is_file():
+            from .utils import load_trainable
+
             return load_trainable(self, folder)
         if self._origin is None:
             raise ValueError(f"Unsloth: {folder} holds LoRA adapters, which resume on a Clef loaded with the checkpoint they were trained on.")
@@ -2542,7 +2500,9 @@ class ClefNetwork(nn.Module):
         mx.eval(self.parameters())
 
     def training_run(self):
-        return _decoder_training(self.encoder, self._gradient_checkpointing)
+        from .utils import decoder_training
+
+        return decoder_training(self.encoder, self._gradient_checkpointing)
 
     def decision_step(self, compiled = False, objective = None, reference = None):
         return _ClefStep(self, objective, reference)
@@ -2801,7 +2761,9 @@ class D1Network(nn.Module):
         self._pipeline, self._gradient_checkpointing = pipeline, bool(gradient_checkpointing)
 
     def training_run(self):
-        return _decoder_training(self.encoder, self._gradient_checkpointing)
+        from .utils import decoder_training
+
+        return decoder_training(self.encoder, self._gradient_checkpointing)
 
     def decision_step(self, compiled = False, objective = None, reference = None):
         return _ClefStep(self, objective, reference)
