@@ -792,7 +792,7 @@ def test_narrow_kv_projections_pack_and_preserve_decode_prefill_and_restore(monk
     specs = (("k4", 4, 256), ("k5", 5, 256), ("w4", 4, 2048), ("w5", 5, 2048), ("narrow", 5, 128))
     projs = {name: _qlinear(4096, n, bits=bits, freeze=True) for name, bits, n in specs}
     xs = {m: mx.random.normal((1, m, 4096), key=mx.random.key(60 + m)).astype(mx.bfloat16) for m in (1, 4, 16, 64, 71, 73)}
-    stock = {(k, m): projs[k](xs[m]) for k in ("k4", "k5") for m in (1, 4, 64, 71, 73)}
+    stock = {(k, m): projs[k](xs[m]) for k in ("k4", "k5", "w4", "w5") for m in (1, 4, 64, 71, 73)}
     ref16 = {name: mx.quantized_matmul(xs[16][0], *(mx.concatenate([projs[name][f]] * 2, axis=0) for f in repack.STOCK_FIELDS), transpose=True, group_size=64, bits=bits)[:, :n][None] for name, bits, n in specs[:2]}
     mx.eval(stock, ref16)
     root = _pack_for_test(monkeypatch, tmp_path, projs.values())
@@ -811,14 +811,28 @@ def test_narrow_kv_projections_pack_and_preserve_decode_prefill_and_restore(monk
                 templates.clear()
                 assert repack._same_bits(projs[k](xs[1]), stock[(k, 1)]) and repack._same_bits(projs[k](xs[16]), ref16[k]) and repack._same_bits(projs[k](xs[71]), stock[(k, 71)]) and repack._same_bits(projs[k](xs[73]), stock[(k, 73)])
                 assert len(templates) == 2 and templates[0] == templates[1] and not any(t[0] in ("M", "PARTS") for t in templates[0][1])
+            with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE=0):
+                for k in ("w4", "w5"):
+                    assert all(repack._same_bits(projs[k](xs[m]), stock[(k, m)]) for m in (64, 71, 73))
         with monkeypatch.context() as mp:
+            x_wide = mx.tile(xs[64], (1, 5, 1))[:, :257]
             mp.setattr(repack, "sliced_qmm", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("sliced_qmm")))
-            mx.eval(projs["w4"](xs[71]), projs["w5"](xs[71]))
+            mx.eval(projs["w4"](x_wide), projs["w5"](x_wide))
             mp.setattr(repack, "_REPACKED_QMM_VERIFIED", {(256, 4096, 64, mx.bfloat16, 4): False, (256, 4096, 64, mx.bfloat16, 5): False, (2048, 4096, 64, mx.bfloat16, 4): False})
             assert repack._same_bits(projs["k4"](xs[64]), stock[("k4", 64)]) and mx.eval(projs["k5"](xs[64]), projs["w4"](xs[64])) is None
             mp.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
             mp.setattr(repack, "_REPACKED_STAGED_VERIFIED", {(64, 256, 4096, 64, 4, mx.bfloat16): False})
             assert repack._same_bits(projs["k4"](xs[64]), stock[("k4", 64)])
+        for idx, (dt, bits, gs, n_out, k_in, rows) in enumerate(((mx.bfloat16, 4, 64, 4096, 6656, 109), (mx.float16, 4, 32, 4096, 6656, 88), (mx.bfloat16, 5, 128, 4096, 6656, 109), (mx.bfloat16, 8, 64, 8192, 6656, 33), (mx.bfloat16, 4, 64, 256, 2048, 2048))):
+            p = _qlinear(k_in, n_out, bits=bits, group_size=gs, dtype=dt, freeze=True)
+            xm = mx.random.normal((1, rows, k_in), key=mx.random.key(90 + idx)).astype(dt)
+            want = p(xm); mx.eval(want)
+            r2 = _pack_for_test(monkeypatch, tmp_path / f"mid{idx}", [p], worth=lambda *_: True)
+            try:
+                with mx.config.scoped_update(MLX_METAL_RUNTIME_COMPILE=0), patch.object(repack.RepackedAffineProjection, "borrow", side_effect=AssertionError("unpacked")):
+                    assert repack._same_bits(p(xm), want)
+            finally:
+                repack.restore_model(r2)
         with monkeypatch.context() as mp:
             verdicts, borrows, orig_borrow = {}, [], repack.RepackedAffineProjection.borrow
             mp.setattr(repack, "_REPACKED_QMM_VERIFIED", verdicts)
@@ -898,6 +912,21 @@ def test_repacked_swiglu_up_matches_stock_and_differentiates(monkeypatch, tmp_pa
     finally:
         repack.restore_model(root)
     assert type(mlp) is MLP and all(type(p) is nn.QuantizedLinear for p in projs)
+
+
+def test_sum_parts_scalar_zero_avoids_zeros_like_and_preserves_bits():
+    for dt in (mx.bfloat16, mx.float16):
+        x = mx.zeros((17, 32), dt)
+        for s in (2, 3, 4):
+            parts = mx.random.normal((s, 17, 32), key=mx.random.key(s)).astype(mx.float32)
+            parts = mx.where(parts > 1.5, mx.array(-0.0, mx.float32), parts)
+            want = mx.zeros_like(parts[0])
+            for term in parts:
+                want = want + term
+            want = want.astype(dt)
+            with patch.object(mx, "zeros_like", side_effect=AssertionError("zeros_like")):
+                got = repack._sum_parts(parts, x)
+            assert repack._same_bits(got, want)
 
 
 def test_repack_prefill_preparation_samples_past_the_batched_heights(monkeypatch):

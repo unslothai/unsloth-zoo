@@ -21866,7 +21866,7 @@ def _cache_methods_inherited(self, cls, attrs):
 def _wrap_rotating_make_mask(original, cls, bindings):
     def make_mask(self, N, window_size = None, return_array = False):
         result = original(self, N, window_size = window_size, return_array = return_array)
-        if (type(N) is int and 2 <= N <= attention._SPLIT_VERIFY_MAX_ROWS
+        if (type(N) is int and N >= 2
                 and isinstance(result, mx.array) and result.dtype == mx.bool_
                 and _bindings_intact(bindings) and _cache_methods_inherited(self, cls, _ROTATING_PINNED_ATTRS)
                 and getattr(self, "keep", 0) == 0
@@ -21887,7 +21887,7 @@ def _wrap_kv_make_mask(original, cls, bindings):
         result = original(self, *args, **kwargs)
         N = args[0] if args else kwargs.get("N")
         win = kwargs.get("window_size")
-        if (type(N) is int and 2 <= N <= attention._SPLIT_VERIFY_MAX_ROWS
+        if (type(N) is int and N >= 2
                 and isinstance(result, mx.array) and result.dtype == mx.bool_
                 and type(win) is int and win > 0 and type(self.offset) is int
                 and getattr(self, "left_padding", None) is None and getattr(self, "right_padding", None) is None

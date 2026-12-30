@@ -245,7 +245,8 @@ def fused_sdpa_over(stock):
         elif (isinstance(mask, mx.array) and mask.dtype == mx.bool_
                 and mask.shape == (q.shape[-2], k.shape[-2]) and sinks is None and not kwargs
                 and native_window_supported(q, k, v, (128, 256)) and not mlx_training_patches_active()):
-            window = _band_window(mask)
+            tag = mask._unsloth_window if isinstance(mask, _VerifyWindowMask) else None
+            window = tag[0] if tag is not None and mask.shape == (tag[2], tag[1] + tag[2]) and mask.shape[1] > tag[0] else _band_window(mask)
         if window is not None:
             try:
                 return stock(q, k, v, scale=scale, mask="causal", window_size=window, force_fused=True)

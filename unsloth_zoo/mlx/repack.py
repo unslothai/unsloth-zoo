@@ -1809,7 +1809,7 @@ def _record_prefill_kernel(dtype, bits, bm, aligned, group_size=64):
 
 def _narrow_prefill(x, tile, k, group_size, bits, encoding, borrow):
     m, n = x.shape[0], tile.shape[0]
-    if (n >= 2048 or m <= matmul.LANE_QMM_MAX_ROWS or n % 64 != 0 or k % 64 != 0
+    if (n > 8192 or m <= matmul.LANE_QMM_MAX_ROWS or n % 64 != 0 or k % 64 != 0
             or x.dtype != encoding or x.dtype not in (mx.bfloat16, mx.float16)
             or not nax.nax_available() or not nax.stock_qmm_mirrored()):
         return None
@@ -2259,7 +2259,7 @@ def _batched_product(x, flat, tile, n, k, bits, group_size = 64):
 
 @mx.compile
 def _sum_parts(parts, x):
-    acc = mx.zeros_like(parts[0])
+    acc = mx.array(0, parts.dtype)
     for term in parts:
         acc = acc + term
     return acc.astype(x.dtype)
@@ -4389,7 +4389,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                             return self._few_row_forward(x)
                         return self._small_row_forward(x, rows)
                     if (rows > matmul.LANE_QMM_MAX_ROWS and x.ndim >= 2 and rows == x.shape[-2]
-                            and self.logical_shape[0] < 2048
+                            and self.logical_shape[0] <= 8192
                             and (y := _narrow_prefill(mx.contiguous(mx.stop_gradient(x).reshape(-1, x.shape[-1])),
                                                       self.repacked, x.shape[-1], self.group_size, self.bits,
                                                       self._encoded_dtype, self.borrow)) is not None):
@@ -5728,7 +5728,7 @@ def _repack_one(projection, owners, *, head, grouped=False, verifier=None):
 def _warm_nax_prefill(roots):
     if not nax.nax_available() or not nax.stock_qmm_mirrored() or _repacked_staged_kernel(False, True) is None:
         return
-    modules = {}
+    modules, narrow = {}, {}
     formats = set()
     for root in roots:
         for _, m in root.named_modules():
@@ -5737,12 +5737,29 @@ def _warm_nax_prefill(roots):
                 if repacked_staged_supported(n, k, m.group_size, m.bits):
                     modules.setdefault((n, k, m.group_size, m.dtype, m.bits), m)
                     formats.add((m.bits, m.group_size, m.dtype))
+                if n <= 8192 and n % 64 == k % 64 == 0:
+                    narrow.setdefault((n, k, m.group_size, m.dtype, m.bits), m)
     for (n, k, gs, dt, _), m in modules.items():
         if (n, k, gs, dt, m.bits) not in _REPACKED_QMM_VERIFIED:
             rows = _repacked_qmm_staged_start(n, k, gs) or max(33, 64 * (128 // (n // 64)) + 1)
             if native_qmm_staged(rows, n, k, gs):
-                repacked_qmm_ready(m, mx.zeros((rows, k), dt))
+                repacked_qmm_ready(m, mx.random.normal((rows, k), key=mx.random.key(rows)).astype(dt))
     warms = []
+    for (n, k, gs, dt, _), m in narrow.items():
+        routes = {}   # stock splits K for few rows, and its limit follows the GPU's core count
+        for rows in range(33, 4097, 31):
+            parts = _native_qmm_splits(rows, n, k, gs)
+            if parts != -1 and not native_qmm_staged(rows, n, k, gs):
+                routes.setdefault((parts > 0) + (parts > 1), rows)
+        for rows in routes.values():
+            y = _narrow_prefill(mx.random.normal((rows, k), key=mx.random.key(rows)).astype(dt),
+                                m.repacked.reshape(n, -1), k, gs, m.bits, m._encoded_dtype, m.borrow)
+            if y is not None:
+                warms.append(y)
+    for dt in sorted({dt for *_, dt in formats} | {dt for _, _, _, dt, _ in narrow}, key=str):
+        for s in (2, 4):
+            for shape in ((2, 2), (257, 256)):   # MLX compiles another kernel above 65,535 elements
+                warms.append(_sum_parts(mx.zeros((s, *shape), mx.float32), mx.zeros(shape, dt)))
     for bits, gs, dt in sorted(formats, key=str):
         k0 = max(64, gs)
         tile = mx.zeros((64, (k0 // gs) * (gs * bits // 32 + 1)), mx.uint32)
