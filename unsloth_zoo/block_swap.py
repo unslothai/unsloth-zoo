@@ -1700,10 +1700,7 @@ def _opaque(hook):
 
 
 def _reads_no_output(function, inner = None):
-    """Marks a hook, or a closure around `inner`, that uses an output's autograd state but never its values.
-
-    A checkpoint replay may then leave the output of a layer's MLP out, as without offloading.
-    """
+    """Marks a hook, or a closure around `inner`, that uses an output's autograd state but never its values."""
     function._unsloth_reads_no_output = (weakref.ref(function), inner)
     return function
 

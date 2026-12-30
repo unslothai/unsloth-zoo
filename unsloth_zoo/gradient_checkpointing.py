@@ -970,7 +970,6 @@ pass
 
 
 def forward_hooks_read_output(module):
-    """Whether a forward hook may read what the module returns; block_swap's hooks never do."""
     return any(_no_output_mark(hook) is None for hook in module._forward_hooks.values())
 pass
 

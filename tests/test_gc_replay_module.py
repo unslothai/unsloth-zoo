@@ -129,7 +129,6 @@ def test_module_with_overridden_call_is_never_reported():
 
 
 def _swap(layer):
-    """A BlockSwap that only passes through: the hook and the closure around a checkpoint are the real ones."""
     from unsloth_zoo import block_swap as bs
 
     swap = bs.BlockSwap.__new__(bs.BlockSwap)
