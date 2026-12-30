@@ -160,13 +160,13 @@ def available():
 class Surface:
     """An IOSurface the Neural Engine reads or writes, mapped into this process."""
 
-    def __init__(self, nbytes):
+    def __init__(self, nbytes, *, layout = None):
         rt = _runtime()
         self.nbytes = -(-nbytes // 16384) * 16384
         with rt.pool():
             keys = ("kIOSurfaceWidth", "kIOSurfaceHeight", "kIOSurfaceBytesPerElement", "kIOSurfaceBytesPerRow",
                     "kIOSurfaceAllocSize", "kIOSurfacePixelFormat")
-            values = (self.nbytes, 1, 1, self.nbytes, self.nbytes, 0)
+            values = (*layout[:4], self.nbytes, layout[4]) if layout else (self.nbytes, 1, 1, self.nbytes, self.nbytes, 0)
             properties = rt.dictionary([(ctypes.c_void_p.in_dll(rt.surface, key).value, rt.number(value))
                                         for key, value in zip(keys, values)])
             self.ref = rt.surface.IOSurfaceCreate(properties)
@@ -639,28 +639,35 @@ def _bank_program(layers, tile, sources, short = False):
     return mil_program(procedures + halves), blob.bytes()
 
 
-def _slice(index, hidden, k, tile, top, bottom):
-    fn = Function(f"procedure{index:03d}", x = f"tensor<fp16, [1, {hidden}, 1, {tile}]>")
-    shape, per_token = (1, hidden, 1, tile), (1, 1, 1, tile)
-    peak = fn.op("reduce_max", per_token, x = fn.op("abs", shape, x = "x"),
-                 axes = fn.const("tensor<int32, [1]>", "[1]"), keep_dims = fn.const("bool", "true"))
+def _quantize_tokens(fn, x, shape, axis):
+    per_token = (1, 1, 1, shape[-1])
+    peak = fn.op("reduce_max", per_token, x = fn.op("abs", shape, x = x),
+                 axes = fn.const("tensor<int32, [1]>", f"[{axis}]"), keep_dims = fn.const("bool", "true"))
     peak = fn.op("maximum", per_token, x = peak, y = fn.const("fp16", "0.0001"))
-    unit = fn.op("real_div", shape, x = "x", y = peak)
+    unit = fn.op("real_div", shape, x = x, y = peak)
     scale = fn.const("fp16", repr(1 / 127))
     dtype = fn.const("string", '"int8"')
     codes = fn.value(f"tensor<int8, [{_shape(*shape)}]>",
                      f"quantize(input={unit}, scale={scale}, output_dtype={dtype})[{{name}}]")
-    x = fn.op("dequantize", shape, input = codes, scale = scale)
-    gate_up = fn.conv1x1(x, fn.int8_weight(*top), 2 * k, tile)
-    gate_up = fn.op("mul", (1, 2 * k, 1, tile), x = gate_up, y = peak)
-    g, u = fn.slice_channels(gate_up, 0, k, tile), fn.slice_channels(gate_up, k, k, tile)
-    shape = (1, k, 1, tile)
+    return fn.op("dequantize", shape, input = codes, scale = scale), peak
+
+
+def _scaled_swiglu(fn, g, u, shape):
     # silu(g) = g * (1 + tanh(g / 2)) / 2: the Neural Engine's tanh is more accurate than its sigmoid.
     half = fn.const("fp16", "0.5")
     sig = fn.op("add", shape, x = fn.op("mul", shape, x = fn.op("tanh", shape, x = fn.op("mul", shape, x = g, y = half)),
                                         y = half), y = half)
     scaled_up = fn.op("mul", shape, x = u, y = fn.const("fp16", repr(_ACT_SCALE)))
-    act = fn.op("mul", shape, x = fn.op("mul", shape, x = g, y = sig), y = scaled_up)
+    return fn.op("mul", shape, x = fn.op("mul", shape, x = g, y = sig), y = scaled_up)
+
+
+def _slice(index, hidden, k, tile, top, bottom):
+    fn = Function(f"procedure{index:03d}", x = f"tensor<fp16, [1, {hidden}, 1, {tile}]>")
+    x, peak = _quantize_tokens(fn, "x", (1, hidden, 1, tile), 1)
+    gate_up = fn.conv1x1(x, fn.int8_weight(*top), 2 * k, tile)
+    gate_up = fn.op("mul", (1, 2 * k, 1, tile), x = gate_up, y = peak)
+    g, u = fn.slice_channels(gate_up, 0, k, tile), fn.slice_channels(gate_up, k, k, tile)
+    act = _scaled_swiglu(fn, g, u, (1, k, 1, tile))
     width, total = k // len(bottom), None
     for i, slab in enumerate(bottom):
         weight = fn.int8_weight(*slab)
@@ -793,25 +800,28 @@ class _Surfaces:
 class _Bank:
     """One program per run of layers, since the system loads at most 127; unloads with its last split."""
 
-    def __init__(self, layers, tile, short = False):
+    def __init__(self, layers, tile, short = False, *, reserved = None):
         from .offload import _reserve_ane_memory
         from .repack import publication_lock
         with publication_lock:
             sources = [_sources(mlp) for mlp, _ in layers]
         self.sources = [tuple(_weak_source(*group) for group in layer) for layer in sources]
         self.source_ids = {id(group[0]) for layer in sources for group in layer}
-        self.bytes = sum(3 * k * source[2][1].arrays[0].shape[0] for (_, k), source in zip(layers, sources))
+        self.bytes = reserved or sum(3 * k * source[2][1].arrays[0].shape[0] for (_, k), source in zip(layers, sources))
         self.users = 0
         with _BANK_LOCK:
             _BANKS.add(self)
         try:
             _reserve_ane_memory()
-            source, before = _bank_program(layers, tile, sources, short), _wired_bytes()
-            self.program = Program(*source)
+            self._load(layers, tile, sources, short)
         except BaseException:
             with _BANK_LOCK:
                 _BANKS.discard(self)
             raise
+
+    def _load(self, layers, tile, sources, short):
+        source, before = _bank_program(layers, tile, sources, short), _wired_bytes()
+        self.program = Program(*source)
         after = _wired_bytes()
         self.wired = None if before is None or after is None else after - before
 
@@ -830,9 +840,12 @@ class _Bank:
     def release(self):
         self.users -= 1
         if not self.users and not any(split.bank is self for split in _ABANDONED):
-            self.program.close()
+            self._close()
             with _BANK_LOCK:
                 _BANKS.discard(self)
+
+    def _close(self):
+        self.program.close()
 
 
 @mx.compile
@@ -895,12 +908,15 @@ class _Split:
         self.rest = (_remainder(gate, rows = k), _remainder(up, rows = k), _remainder(down, columns = k))
         self.k, self.tile, self.hidden, self.surfaces = k, tile, down[1].arrays[0].shape[0], surfaces
         self.program = self.bank.program
-        self.request = self.program.request([surfaces.input], [surfaces.output], procedure)
+        self.request = self._request(surfaces, procedure)
         self.bank.users += 1
         self.packed_rest = any(isinstance(p, _PackedRemainder) for p in self.rest)
         mx.eval([p.parameters() for p in self.rest if not isinstance(p, _PackedRemainder)])
         self.failed, self.pad_from, self.group = False, tile, None
         self.route = self.short_request = self.short_from = self.pair_dtype = self.overlap = None
+
+    def _request(self, surfaces, procedure):
+        return self.program.request([surfaces.input], [surfaces.output], procedure)
 
     @property
     def sources(self):
@@ -921,7 +937,7 @@ class _Split:
         try:
             _worker().run(request.run)
         except concurrent.futures.TimeoutError:
-            for owner in (self.program, request, self.surfaces.input, self.surfaces.output):
+            for owner in (request.program, request, *request.surfaces[0], *request.surfaces[1]):
                 owner._finalizer.detach()
             _ABANDONED.append(self)
             raise
@@ -990,10 +1006,6 @@ def _split_call(base):
         if _INT8_PREFILL_CHECKS.get() is False:
             return fallback(self, x)
         split = self.__dict__.get(_STATE)
-        if split is not None and not split.serves(self):   # e.g. an adapter replaced a projection
-            self.__dict__.pop(_STATE, None)
-            split.close()
-            split = None
         rows = x.size // x.shape[-1]
         if split is None or split.failed or _ABANDONED or self.training:
             return fallback(self, x)
@@ -1005,6 +1017,10 @@ def _split_call(base):
             if split.short_from is None or rows < split.short_from:
                 return fallback(self, x)
             tile, pad_from = tile // 2, split.short_from
+        if not split.serves(self):   # e.g. an adapter replaced a projection
+            self.__dict__.pop(_STATE, None)
+            split.close()
+            return fallback(self, x)
         if _rerouted(route := _route(self, tile), split.route):
             if not split.group.rerouted:
                 split.group.rerouted = True
@@ -1276,14 +1292,335 @@ def _pair_policy_for_layer(split, key, pairs, proj):
     return dtype if paired else None, overlap
 
 
-def _attention_projections(model):
+_ONE_COMPONENT_8 = 0x4C303038
+_ONE_COMPONENT_HALF = 0x4C303068
+
+
+class _Matrix(Surface):
+    def __init__(self, rows, cols, codes = False):
+        self.rows, self.cols = rows, cols
+        self.kind = "int8" if codes else "fp16"
+        size = 1 if codes else 2
+        stride = -(-cols * size // 64) * 64
+        self.step = stride // size
+        plane = rows * self.step
+        self.shape = (1, 1, rows, cols)
+        self.strides = f"[{plane}, {plane}, {self.step}, 1]"
+        self.buffer = (f"tensor_buffer<{self.kind}, shape=[{_shape(*self.shape)}], strides={self.strides}, "
+                       "interleave_factors=[1, 1, 1, 1]>")
+        super().__init__(rows * stride, layout = (cols, rows, size, stride, _ONE_COMPONENT_8 if codes else _ONE_COMPONENT_HALF))
+
+    def write(self, source):
+        values = np.asarray(source)
+        self.array(values.dtype, (self.rows, self.step))[:, :self.cols] = values.reshape(self.rows, self.cols)
+
+
+def _stream_program(hidden, k, rows, weights):
+    inputs = dict(weights, x = _Matrix(hidden, rows))
+    out = _Matrix(hidden, rows)
+    fn = Function("main", **{name: s.buffer for name, s in inputs.items()})
+    values = {name: fn.value(f"tensor<{s.kind}, [{_shape(*s.shape)}]>",
+                             f"tensor_buffer_to_tensor<ios17>(input={name})[{{name}}]") for name, s in inputs.items()}
+    no = fn.const("bool", "false")
+    one = fn.const("fp16", "1.0")
+
+    def cut(v, i, j, height, width):
+        begin = fn.const("tensor<int32, [4]>", f"[0, 0, {i}, {j}]")
+        size = fn.const("tensor<int32, [4]>", f"[1, 1, {height}, {width}]")
+        return fn.op("slice_by_size", (1, 1, height, width), x = v, begin = begin, size = size)
+
+    def project(name, x):
+        matrix = inputs[name]
+        w = fn.op("dequantize", matrix.shape, input = values[name], scale = one)
+        height, width = matrix.rows, matrix.cols
+        shape = (1, 1, height, rows)
+        step = width if width <= _DOWN_SLAB else width // _down_slabs(width)
+        total = None
+        for j in range(0, width, step):
+            left = w if step == width else cut(w, 0, j, height, step)
+            right = x if step == width else cut(x, j, 0, step, rows)
+            part = fn.op("matmul", shape, x = left, y = right, transpose_x = no, transpose_y = no)
+            total = part if total is None else fn.op("add", shape, x = total, y = part)
+        return fn.op("mul", shape, x = total, y = values[name + "s"])
+
+    x, peak = _quantize_tokens(fn, values["x"], out.shape, 2)
+    shape = (1, 1, k, rows)
+    g, u = (fn.op("mul", shape, x = project(name, x), y = peak) for name in ("g", "u"))
+    act = _scaled_swiglu(fn, g, u, shape)
+    y = fn.op("mul", out.shape, x = project("d", act), y = fn.const("fp16", repr(1 / _ACT_SCALE)))
+    interleave = fn.const("tensor<uint8, [4]>", "[1, 1, 1, 1]")
+    strides = fn.const("tensor<int64, [4]>", out.strides)
+    buf = fn.value(out.buffer, f"tensor_to_tensor_buffer<ios17>(input={y}, interleave_factors={interleave}, "
+                               f"strides={strides})[{{name}}]")
+    program = Program(fn.program([buf]), Blob().bytes())
+    return program.request(list(inputs.values()), [out])
+
+
+@functools.cache
+def _pack_kernel():
+    # Loop unrolling alone still leaves expensive dynamic indices on some Metal compilers.
+    rotate = "".join(
+        f"{{ float a = v[{i}], b = v[{i + d}]; v[{i}] = a + b; v[{i + d}] = a - b; }}\n"
+        for d in (1, 2, 4, 8) for i in range(16) if not i & d
+    )
+    for d in (1, 2, 4, 8, 16):
+        rotate += f"""
+            _Pragma("unroll")
+            for (uint i = 0; i < 16; i++) {{
+                float a = v[i], b = simd_shuffle_xor(a, {d});
+                v[i] = (lane & {d}) ? b - a : a + b;
+            }}
+        """
+    # One SIMD group rotates 512 values, one threadgroup finds the row scale.
+    source = """
+        constexpr uint CB = GS * BITS / 8, BLOCK = 32 * CB + 64 * sizeof(E);
+        uint n = threadgroup_position_in_grid.x, t = thread_index_in_threadgroup;
+        uint col = t * 16, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
+        const auto block = (const device uchar*)w + (ulong(n / 32) * GROUPS + col / GS) * BLOCK;
+        const auto meta = (const device E*)(block + 32 * CB) + n % 32;
+        const auto codes = block + n % 32 * CB + col % GS * BITS / 8;
+        float v[16];
+        _Pragma("unroll")
+        for (uint i = 0; i < 16; i++) {
+            uint b = i * BITS / 8, sh = i * BITS % 8;
+            uint u = uint(codes[b]) >> sh;
+            if (sh + BITS > 8) u |= uint(codes[b + 1]) << (8 - sh);
+            uchar q = u & ((1u << BITS) - 1);
+            v[i] = float(E(meta[0] * q + meta[32]));
+        }
+        if constexpr (ROTATE) {
+    """ + rotate + """
+        }
+        threadgroup float peaks[32];
+        float p = 0;
+        for (uint i = 0; i < 16; i++) p = max(p, abs(v[i]));
+        p = simd_max(p);
+        if (!lane) peaks[sg] = p;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        p = simd_max(lane < K / 512 ? peaks[lane] : 0.f);
+        p = max(p, 1e-8f) / 127.f;
+        if (!t) sc[n] = half(p * (ROTATE ? 0.04419417382415922f : 1.f));
+        char4 r[4];
+        _Pragma("unroll")
+        for (uint i = 0; i < 16; i++) r[i / 4][i % 4] = char(rint(v[i] / p));
+        _Pragma("unroll")
+        for (uint i = 0; i < 4; i++) ((device char4*)out)[(n * K + col) / 4 + i] = r[i];
+    """
+    return mx.fast.metal_kernel(name = "unsloth_ane_pack", input_names = ["w"], output_names = ["out", "sc"], source = source)
+
+
+def _stream_pack(w, rows, cols, width, rotate):
+    if any(a is None for a in w.arrays):
+        raise AneError("the source of the prepared split changed")
+    if (w.simd or w.encoding is None or w.encoding != w.dtype or w.dtype not in (mx.float16, mx.bfloat16)
+            or w.group_size not in (32, 64, 128) or cols > 16384 or cols % 512 or (rotate and cols % 1024 != 512)):
+        values = _dequantized((None, w), slice(0, rows), slice(0, cols))
+        return _int8_rows(_rotate(values) if rotate else values)
+    return _pack_kernel()(
+        inputs = [w.arrays[0]], template = [("GROUPS", width // w.group_size), ("GS", w.group_size),
+            ("BITS", w.bits), ("E", w.encoding), ("ROTATE", rotate), ("K", cols)],
+        grid = (rows * (cols // 16), 1, 1), threadgroup = (cols // 16, 1, 1),
+        output_shapes = [(rows, cols), (rows,)], output_dtypes = [mx.int8, mx.float16])
+
+
+class _StreamBank(_Bank):
+    def _load(self, layers, tile, sources, short):
+        hidden, self.width = _mlp_shape(layers[0][0])
+        k = layers[0][1]
+        weights = {}
+        for name, height, width in (("d", hidden, k), ("g", k, hidden), ("u", k, hidden)):
+            weights[name] = _Matrix(height, width, True)
+            weights[name + "s"] = _Matrix(height, 1)
+        self.full = _stream_program(hidden, k, tile, weights)
+        self.half = _stream_program(hidden, k, tile // 2, weights)
+        self.program = self.full.program
+        self.wired = None
+
+    def _close(self):
+        self.half.program.close()
+        self.full.program.close()
+
+
+class _StreamSplit(_Split):
+    def _request(self, surfaces, procedure):
+        return self.bank.full
+
+    def __call__(self, x, route = None):
+        request = self.short_request if len(x) < self.tile else self.request
+        (d, ds, g, gs, u, us, inputs), (out,) = request.surfaces
+        (_, gate), (_, up), (_, down) = self.sources
+        h, k = self.hidden, self.k
+        weights = [*_stream_pack(down, h, k, self.bank.width, False), *_stream_pack(gate, k, h, h, True), *_stream_pack(up, k, h, h, True)]
+        # Submit packing first so the CPU copies overlap the lazy attention graph.
+        mx.async_eval(weights)
+        planes, finite = _surface_transpose(_rotate(x.astype(mx.float16)))
+        mx.async_eval(planes, finite)
+        mx.eval(weights)
+        for surface, value in zip((d, ds, g, gs, u, us), weights):
+            surface.write(value)
+        if not finite.item():
+            raise FloatingPointError("non-finite Neural Engine input after rotation")
+        inputs.write(planes)
+        y = self._packed_gpu(x)
+        mx.async_eval(y)
+        self.evaluate(request)
+        return _merge(y, mx.array(out.array(np.float16, (h, len(x)))))
+
+
+def _stream_savings(calls, repeats):
+    for call in calls:
+        mx.eval(call())
+    times = np.empty((repeats, len(calls)))
+    order = range(len(calls))
+    for row, sample in enumerate(times):
+        for i in order if row % 2 == 0 else reversed(order):
+            started = time.perf_counter()
+            mx.eval(calls[i]())
+            sample[i] = (time.perf_counter() - started) * 1e3
+    # Compare each alternative with the stream in the same round, before taking medians.
+    return np.median(times[:, 1:] - times[:, :1], axis = 0).tolist()
+
+
+def _stream_floors(tile, gpu, savings):
+    half = tile // 2
+    gpu_h, gpu_f = gpu
+    save_h, save_f = savings[0][0], savings[1][0]
+    short_from = min(half, max(1, math.ceil(half * (1 - save_h / gpu_h)))) if gpu_h > 0 else half
+    stream_h, stream_f = gpu_h - save_h, gpu_f - save_f
+    if save_f <= 0 or gpu_h <= 0 or gpu_f <= 0 or (short_from < half and stream_f >= 2 * stream_h):
+        return short_from, tile
+    full_from = min(tile, max(half + 1, math.ceil(half + half * (stream_f - stream_h) / gpu_h)))
+    return short_from, tile if full_from >= tile else full_from - (half - short_from)
+
+
+def _stream_times(mlp, split, resident, attention, key):
+    from copy import copy
+
+    from .inference import _CENTERED_NATIVE, forward_tokens
+
+    rows, dtype = split.tile // 2, _dtype(mlp.gate_proj)
+    with forward_tokens(None):
+        if (cached := _load_cache().get(key)) is not None:
+            mx.eval(split(mx.zeros((rows, split.hidden), dtype)))
+            return cached
+        costs, gpus = [], []
+        x = mx.random.normal((1, split.tile, split.hidden), key = mx.random.key(4)).astype(dtype)
+        if resident is not None:
+            owner, old = resident
+            baked = copy(owner)
+            baked.__class__ = _split_class(vars(type(owner)).get("_unsloth_lane_native") or type(owner))
+            vars(baked)[_STATE] = old = copy(old)
+            old.group, old.close = _Attached([]), lambda: None   # the original holds the bank
+        for n in (rows, split.tile):
+            def route(f, block = None):
+                def call():
+                    _CENTERED_NATIVE.block = block
+                    v = x[:, :n]
+                    return f(attention(v, mask = "causal") if attention is not None else v)
+                return call
+
+            calls = [route(lambda v: split(v[0])), route(mlp)]
+            if resident is not None:
+                calls.append(route(baked, baked if n == split.tile else None))
+            outer = getattr(_CENTERED_NATIVE, "block", None)
+            try:
+                costs.append(_stream_savings(calls, 9 if n == rows else 3))
+            finally:
+                _CENTERED_NATIVE.block = outer
+            if resident is not None and (old.failed or vars(baked).get(_STATE) is not old):
+                raise AneError("resident split failed during calibration")
+            gpus.append(_median_ms(lambda: mlp(x[:, :n]), repeats = 3, warm_seconds = 0))
+    result = {"savings": costs, "gpu": gpus}
+    _store_cache(key, result)
+    return result
+
+
+def _stream_refusal(costs, replaced):
+    for size, sample in zip(("short", "full"), zip(*costs)):
+        saved = sum(layer[1] for layer in sample[:replaced]) + sum(layer[0] for layer in sample[replaced:])
+        if saved <= 0:
+            return f"{size} tile loses {-saved:.2f} ms across {len(sample)} layers"
+
+
+def _stream_reserve(hidden, k, tile):
+    # Both requests share weights. Reserve twice the surfaces for staging and program overhead.
+    raw = 3 * hidden * k
+    surfaces = raw + 64 * (2 * k + hidden) + 6 * tile * hidden
+    return -(-(2 * surfaces) // raw)
+
+
+def _stream_layout(mlp, attention, route):
+    from .inference import _projection_format
+
+    proj = getattr(attention, "o_proj", None)
+    dtype = _dtype(mlp.gate_proj)
+    return route, tuple(w[1:] for _, w in _sources(mlp)), dtype, attention is not None, _projection_format(proj, dtype)
+
+
+def _attach_stream(mlps, count, k, tile, key, attention, attached, configure):
+    from .repack import publication_lock
+
+    routes = [_route(m, tile) for m in mlps]
+    for m, route in zip(mlps, routes):
+        short = _route(m, tile // 2)
+        if short != route or _int8(route):
+            return f"unsupported GPU routes {short} (short) and {route} (full)"
+    pending, times, costs = [], {}, []
+    try:
+        hidden = _mlp_shape(mlps[0])[0]
+        bank = _StreamBank([(m, k) for m in mlps], tile, reserved = count * 3 * hidden * k)
+        residents = {_stream_layout(m, attention.get(id(m)), vars(m)[_STATE].route): (m, vars(m)[_STATE])
+                     for m in attached}
+        for i, mlp in enumerate(mlps):
+            split = _StreamSplit(mlp, k, tile, None, bank, i)
+            pending.append(split)
+            split.short_request, split.short_from, split.route = bank.half, tile // 2, routes[i]
+            attn = attention.get(id(mlp))
+            layout = _stream_layout(mlp, attn, split.route)
+            if layout not in times:
+                resident = residents.get(layout) if i < count else None
+                temporary = None
+                try:
+                    if i < count and resident is None:
+                        temporary = configure(mlp, _Bank([(mlp, k)], tile, True), 0)
+                        resident = mlp, temporary
+                    policy = None
+                    if resident is not None:
+                        old = resident[1]
+                        policy = old.pad_from, old.short_from, old.pair_dtype, old.overlap
+                    times[layout] = _stream_times(mlp, split, resident, attn, f"{key}|stream-v5 {k} {layout} {policy}")
+                finally:
+                    if temporary is not None:
+                        temporary.close()
+            entry = times[layout]
+            costs.append(entry["savings"])
+            split.short_from, split.pad_from = _stream_floors(tile, entry["gpu"], entry["savings"])
+        if reason := _stream_refusal(costs, count):
+            return reason
+        # Outside the publication lock: a route takes the projection's storage lock, which writers take first.
+        if not all(s.route == _route(m, tile) == _route(m, tile // 2) for m, s in zip(mlps, pending)):
+            return "GPU routes changed during calibration"
+        with publication_lock:
+            if not all(s.serves(m) for m, s in zip(mlps, pending)):
+                return "weights changed during calibration"
+            for m, s in zip(mlps, pending):
+                vars(m)[_STATE] = s
+            pending.clear()
+    except (AneError, FloatingPointError) as error:
+        return f"calibration failed ({error})"
+    finally:
+        for split in pending:
+            split.close()
+
+
+def _attention_layers(model):
     from .inference import _gated_attention_class
 
     for _, layer in model.named_modules():
         attn = getattr(layer, "self_attn", None)
         if (attn is not None and hasattr(layer, "mlp")
                 and _gated_attention_class(getattr(type(attn), "_unsloth_centered_native", type(attn))) is not None):
-            yield id(layer.mlp), attn.o_proj
+            yield id(layer.mlp), attn
 
 
 def _candidates(model):
@@ -1367,9 +1704,7 @@ def _prepare(model, tile, share):
             admitted.append(mlp)
         if first is not None:   # the layers' banks hold their own copy of it
             first.close()
-        if len(admitted) < len(mlps):
-            logger.warning("Neural Engine prefill: free memory admits %d of %d layers", len(admitted), len(mlps))
-            mlps = admitted
+        spill, mlps = mlps[len(admitted):], admitted
         if not mlps:
             return AnePrefillStatus(0, share, gpu, split_ms, time.perf_counter() - started, "not enough free memory",
                                     code = "not_enough_memory")
@@ -1390,10 +1725,39 @@ def _prepare(model, tile, share):
                 return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         per_bank, attached = max(1, _BANK_BYTES // (3 * k * shape[0])), []
         pairs = {}
-        projections = dict(_attention_projections(model)) if short is not None and not _int8(route) else {}
+        attention = dict(_attention_layers(model)) if short is not None and not _int8(route) else {}
+
+        def configure(mlp, bank, procedure):
+            split = _Split(mlp, k, tile, surfaces, bank, procedure)
+            try:
+                split.pad_from, split.route = pad_from, _route(mlp, tile)
+                if short is not None and split.route == route == _route(mlp, tile // 2):
+                    with suppress(AneError):
+                        split.short_request = bank.program.request([surfaces.input], [surfaces.output], procedure + len(bank.sources))
+                        split.short_from = short
+                        split.pair_dtype, split.overlap = _pair_policy_for_layer(
+                            split, key, pairs, getattr(attention.get(id(mlp)), "o_proj", None))
+                return split
+            except BaseException:
+                split.close()
+                raise
+
+        total = len(mlps) + len(spill)
+        count = _stream_reserve(shape[0], k, tile)
+        boundary = len(mlps) - count
+        refusal = None
         try:
             for start in range(0, len(mlps), per_bank):
+                if len(spill) > 1 and short and start <= boundary < start + per_bank and not _int8(route):
+                    # MLX visits layers in reverse. Keep the first layer on the GPU for accuracy.
+                    candidates = mlps[boundary:] + spill[:-1]
+                    refusal = _attach_stream(candidates, count, k, tile, key, attention, attached, configure)
+                    if not refusal:
+                        attached.extend(candidates)
+                        mlps = mlps[:boundary]
                 layers = mlps[start:start + per_bank]
+                if not layers:
+                    break
                 specs = [(mlp, k) for mlp in layers]
                 try:
                     bank = _Bank(specs, tile, short is not None)
@@ -1405,15 +1769,7 @@ def _prepare(model, tile, share):
                 pending = []
                 try:
                     for procedure, mlp in enumerate(layers):
-                        split = _Split(mlp, k, tile, surfaces, bank, procedure)
-                        pending.append(split)
-                        split.pad_from, split.route = pad_from, _route(mlp, tile)
-                        if short is not None and split.route == route == _route(mlp, tile // 2):
-                            with suppress(AneError):
-                                split.short_request = bank.program.request([surfaces.input], [surfaces.output], procedure + len(layers))
-                                split.short_from = short
-                                split.pair_dtype, split.overlap = _pair_policy_for_layer(
-                                    split, key, pairs, projections.get(id(mlp)))
+                        pending.append(configure(mlp, bank, procedure))
                     from .repack import publication_lock
                     with publication_lock:
                         if all(split.serves(mlp) for mlp, split in zip(layers, pending)):
@@ -1429,7 +1785,10 @@ def _prepare(model, tile, share):
                 mlp.__dict__.pop(_STATE).close()
             return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         except AneError as error:
-            logger.warning("Neural Engine prefill stopped after %d of %d layers: %s", len(attached), len(mlps), error)
+            logger.warning("Neural Engine prefill stopped after %d of %d layers: %s", len(attached), total, error)
+        if spill and len(attached) <= len(mlps):
+            logger.warning("Neural Engine prefill: free memory admits %d of %d layers%s", len(mlps), total,
+                           f", streaming declined: {refusal}" if refusal else "")
         # One group per model, so a second prepare's layers and the earlier ones share one shortfall.
         group = _Attached({id(m): m for _, m in model.named_modules() if m.__dict__.get(_STATE) is not None}.values())
         for mlp in group.mlps:
