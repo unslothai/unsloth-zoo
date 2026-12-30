@@ -62,7 +62,8 @@ def _enough(samples):
 
 
 def _fitted_gain(before, after):
-    """_gain for steps of different lengths: one curve of the length for both sides, and what the second one saves."""
+    """_gain for steps of different lengths: one curve of the length for both sides, and what the second one saves.
+    The chance is infinite where their lengths cannot be compared."""
     both = before + after
     longest = max(s[1] for s in both)
     lengths, distinct = sorted(s[1] for s in both), 1
@@ -87,19 +88,19 @@ def _fitted_gain(before, after):
     fit = inverse @ (a.T @ b)
     left = len(kept) - int(torch.linalg.matrix_rank(a))
     if left < 2 or min(int((kept < len(before)).sum()), int((kept >= len(before)).sum())) < 2:
-        return 0.0, 1.0
+        return 0.0, float("inf")
     spread = float(((a @ fit - b) ** 2).sum()) / left
     ran = [s[1] for s in before]
     ours = [i for i, s in enumerate(both) if i >= len(before) and min(ran) <= 1.25 * s[1] and s[1] <= 1.25 * max(ran)]
     if not ours:
-        return 0.0, 1.0   # lengths the other side never ran
+        return 0.0, float("inf")   # lengths the other side never ran
     ours = x[ours]
     whole, saved = ours.sum(0), -ours.sum(0)
     whole[-2:] = 0
     saved[:-2] = 0
     saved = saved / float(whole @ fit[:, 0])
     if float((saved - inverse @ (a.T @ (a @ saved))).norm()) > 1e-4 * float(saved.norm()):
-        return 0.0, 1.0
+        return 0.0, float("inf")
     return float(saved @ fit[:, 0]), 2.5 * (spread * float(saved @ inverse @ saved)) ** 0.5
 
 
@@ -314,6 +315,7 @@ class _State:
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, _Used()
         self.locking, self.locked_steps = False, 0
+        self.plain_from, self.restarts = 0, 0
         self.layer = collections.Counter()   # most bytes of each kind in one layer
         self.kinds = None                # those the card has room for, once sized
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
@@ -409,7 +411,7 @@ class _State:
                 if _waited_ms() - self.waited > _LINK_FULL * 1e3 * self.plain_wall:
                     KEPT_OUTPUT_STATS["link_full"] += 1
                     self.allowed = tuple(k for k in self.allowed if k not in _NF4_KINDS)
-            elif self.steps > 12 * MICRO_BATCHES[0]:
+            elif self.steps - self.plain_from > 12 * MICRO_BATCHES[0]:
                 self.phase = "off"   # no token counts to time steps by
         elif self.phase == "fill" and self.limit:
             self.phase = "on" if forced else "kept"   # the step before page-locked its blocks: not timed
@@ -429,7 +431,17 @@ class _State:
             self.part = [0.0, 0, 0, 0]
             self.locking = False
 
+    def _again(self):
+        """The lengths moved on during the trial: it starts again with them."""
+        self.restarts += 1
+        self.phase, self.plain_from = "plain", self.steps
+        self.plain_s, self.kept_s, self.best, self.kinds, self.locked_steps = [], [], None, None, 0
+        self.waited, self.plain_wall = _waited_ms(), 0.0
+
     def _timed(self):
+        others = [self.plain_s] + ([] if self.best is None else [self.best[0]])
+        if self.restarts < 2 and any(_gain(other, self.kept_s)[1] == float("inf") for other in others):
+            return self._again()
         better = self.best is None
         if not better:
             gain, chance = _gain(self.best[0], self.kept_s)
