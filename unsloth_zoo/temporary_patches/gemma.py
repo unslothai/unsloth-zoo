@@ -406,7 +406,9 @@ def patch_Gemma3Processor():
             expanded_text = []
             # num_crops is per row, or flattened per image when rows hold different image counts: never drop a row.
             flat_crops = batch_num_crops if isinstance(batch_num_crops, (list, tuple)) else [batch_num_crops]
-            if len(flat_crops) != len(text):
+            # Per-image counts can match the row count by chance; the length check alone misreads them.
+            per_image = sum(map(len, batched_images)) == len(flat_crops) and all(isinstance(n, int) for n in flat_crops)
+            if per_image or len(flat_crops) != len(text):
                 row_crops, first = [], 0
                 for images_for_item in batched_images:
                     row_crops.append(list(flat_crops[first : first + len(images_for_item)]))
