@@ -85,7 +85,7 @@ def test_only_unmasked_target_has_zero_entropy_gradient():
     lp, entropy, *_ = cpu_chunked_log_probs(hidden, weight, bias, targets, 1.0, None, outputs = ("entropy",))
     torch.testing.assert_close(lp, torch.zeros_like(lp))
     torch.testing.assert_close(entropy, torch.zeros_like(entropy))
-    (lp + entropy).sum().backward()
+    (lp + 1000.0 * entropy).sum().backward()
     for param in (hidden, weight, bias):
         torch.testing.assert_close(param.grad, torch.zeros_like(param))
 

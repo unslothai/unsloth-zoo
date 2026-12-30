@@ -517,6 +517,39 @@ _HEAD_METRICS = {
 }
 
 
+class _LogProbAndEntropy(torch.autograd.Function):
+    """Trainable-head log p(target) and entropy from one exp; log p keeps the bits of the logsumexp in `_logprob_piece`."""
+
+    @staticmethod
+    def forward(ctx, logits, targets):
+        y = targets.unsqueeze(-1)
+        target = logits.gather(-1, y)
+        z = logits.scatter(-1, y, torch.finfo(logits.dtype).min)
+        top = z.amax(-1, keepdim = True)
+        # exp(-200) is 0 in fp32: masked logits add 0 to the entropy and get no gradient.
+        z.sub_(top).clamp_min_(-200.0)
+        p = z.exp()
+        total = p.sum(-1, keepdim = True)
+        log_others = total.log()
+        log_p = -F.softplus(log_others + top - target)
+        rest = -torch.expm1(log_p)
+        log_z = torch.logaddexp(log_others, target - top)
+        p_log_p = log_p.exp() * log_p.clamp_min(-200.0)
+        entropy = rest * (log_z - (p * z).sum(-1, keepdim = True) / total) - p_log_p
+        scale = rest / total
+        # log_z reaches 3e38 when only the target is unmasked: times scale = 0 here, before a loss scale overflows it.
+        ctx.save_for_backward(z, p, y, rest, scale, (log_z - entropy) * scale, p_log_p + log_p.exp() * entropy)
+        return log_p.squeeze(-1), entropy.squeeze(-1)
+
+    @staticmethod
+    def backward(ctx, d_log_p, d_entropy):
+        z, p, y, rest, scale, shift, target_slope = ctx.saved_tensors
+        d_log_p, d_entropy = d_log_p.unsqueeze(-1), d_entropy.unsqueeze(-1)
+        # dH/dz = -p (log p + H), d(log p_t)/dz = onehot - p.
+        grad = torch.addcmul(d_entropy * shift - d_log_p * scale, z, d_entropy * scale, value = -1).mul_(p)
+        return grad.scatter_(-1, y, d_log_p * rest - d_entropy * target_slope), None
+
+
 def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, want_entropy, metrics = None):
     logits = (hidden @ weight.t()).float()
     if bias is not None:
@@ -532,21 +565,14 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
             for name, values in metrics["parts"].items():
                 values.append(_HEAD_METRICS[name](z, targets))
         metrics["done"] = True
+    if want_entropy:
+        return _LogProbAndEntropy.apply(logits, targets)
     y = targets.unsqueeze(-1)
     target = logits.gather(-1, y).squeeze(-1)
     # Softplus form: keeps 1 - p_t past a ~16.6 lead (softmax collapse).
     # A finite floor, not -inf: logsumexp over -inf only has a NaN gradient.
     log_others = torch.logsumexp(logits.scatter(-1, y, torch.finfo(logits.dtype).min), dim = -1)
-    log_probs = -F.softplus(log_others - target)
-    if not want_entropy:
-        return log_probs, None
-    # Entropy relative to the row maximum. exp(-200) is 0 in fp32: masked logits add 0 and get no gradient.
-    top = logits.detach().amax(-1, keepdim = True)
-    z = logits.clamp_min(top - 200.0).sub_(top)
-    top = top.squeeze(-1)
-    log_z = torch.logaddexp(log_others - top, target - top)
-    entropy = log_z - ((z - log_z.unsqueeze(-1)).exp_() * z).sum(-1)
-    return log_probs, entropy
+    return -F.softplus(log_others - target), None
 
 
 def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
