@@ -8687,7 +8687,7 @@ def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_metho
         (
             "push_to_hub", "token", "private", "tags",
             "repo_id", "commit_message", "commit_description",
-            "create_pr", "revision",
+            "create_pr", "revision", "adapter_format",
         ),
         context="save_pretrained_merged",
     )
@@ -8716,7 +8716,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         kwargs,
         (
             "token", "private", "tags", "commit_message",
-            "commit_description", "create_pr", "revision",
+            "commit_description", "create_pr", "revision", "adapter_format",
         ),
         context="push_to_hub",
     )
@@ -8757,7 +8757,7 @@ def _mlx_save_pretrained_gguf(self, save_directory, tokenizer=None,
 
 def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=None, save_directory=None, **kwargs):
     """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
-    from .utils import mlx_save_method, push_to_hub_merged
+    from .utils import check_adapter_format, mlx_save_method, push_to_hub_merged
     for value in args:
         if value is None:
             continue
@@ -8774,13 +8774,14 @@ def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=No
     tokenizer = tokenizer or self._tokenizer
     kwargs = _mlx_supported_kwargs(
         kwargs,
-        ("token", "private", "tags", "commit_message", "commit_description", "create_pr", "revision"),
+        ("token", "private", "tags", "commit_message", "commit_description", "create_pr", "revision", "adapter_format"),
         context="push_to_hub_merged",
     )
     if method == "lora":
         with nullcontext(save_directory) if save_directory else tempfile.TemporaryDirectory() as folder:
             _mlx_save_pretrained_merged(self, folder, tokenizer, "lora", push_to_hub=True, repo_id=repo_id, **kwargs)
         return
+    check_adapter_format(kwargs.pop("adapter_format", "mlx"), method or "merged_16bit")
     # Without save_directory, save afresh: a save left in repo_id by an earlier push is an older model.
     if not save_directory:
         kwargs["_always_save"] = True
