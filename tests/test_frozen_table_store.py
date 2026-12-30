@@ -501,7 +501,7 @@ def test_tiny_qwen4_text_only_and_adapter_folder_load(tiny_qwen4, monkeypatch, t
     ids = torch.arange(50)[None]
     full = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path).model.language_model
     want = full.layers[1].ple.ple_embedding.ngram_embedding(ids)
-    native =modeling.Qwen4ExpForCausalLM.from_pretrained(path)
+    native = modeling.Qwen4ExpForCausalLM.from_pretrained(path)
     native.load_adapter(str(tmp_path))
     folder = modeling.Qwen4ExpForCausalLM.from_pretrained(str(tmp_path))
     for model in (text, again, native, folder):

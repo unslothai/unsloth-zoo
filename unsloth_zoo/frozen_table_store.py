@@ -2105,6 +2105,7 @@ def _missing_table_error(names, source):
 
 
 def copy_missing_tables(start: str, saved: str) -> List[str]:
+    """Adds the lookup tables that the local folder `saved` lacks from the local checkpoint `start`."""
     import re
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -2126,7 +2127,8 @@ def copy_missing_tables(start: str, saved: str) -> List[str]:
         return re.sub(r"layers\.(\d+)\.engram\.embed", r"engram_tables.\1", plain)
 
     source, names = tensors(start), tensors(saved)
-    present ={None} | {table(name) for name in names if name.endswith(".weight")}
+    # By table, not by tensor: the folder may name or shard its rows differently.
+    present = {None} | {table(name) for name in names if name.endswith(".weight")}
     released = any(name.startswith("layers.") for name in names)
     tables = {}
     for stored, file in source.items():
@@ -2302,10 +2304,12 @@ def _stop_on_missing_ngram_tables(model, checkpoint_files, missing_keys):
     lost = sorted(k for k in missing_keys if k.endswith("ple_embedding.ngram_embedding.weight"))
     if not lost or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
         return
+    # transformers 5 loads an adapter file through the same hook: the base model has its table already.
     if getattr(model, "_hf_peft_config_loaded", False):
         return
     keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
-    lost =[k for k in lost if not _match_plane(k[: -len(".weight")], keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)]
+    # In the files after all: another loader may fill it.
+    lost = [k for k in lost if not _match_plane(k[: -len(".weight")], keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)]
     if lost:
         raise _missing_table_error(lost, source)
 
