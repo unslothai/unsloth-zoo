@@ -416,7 +416,10 @@ def _folds_lora_or_offloads(module) -> bool:
 def _grouped_mm_writes_faster(module, hidden_states, top_k_index) -> bool:
     """transformers 5.0 to 5.26 write every token with batched_mm, which copies one expert per token and slot and reads
     it back. grouped_mm reads each expert once, but loops over them on the host. Same estimate as transformers 5.27."""
-    if torch.compiler.is_compiling() or hidden_states.shape[0] <= _FEW_ANSWERS:
+    if torch.compiler.is_compiling():
+        return False
+    # So few answers gain on a Radeon 8060S and not on a T4; bf16 NVIDIA cards are not timed.
+    if torch.version.cuda is not None and hidden_states.shape[0] <= _FEW_ANSWERS:
         return False
     weight = module._parameters.get("down_proj")
     if weight is None or weight.device.type != "cuda" or _folds_lora_or_offloads(module):

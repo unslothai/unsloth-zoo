@@ -499,7 +499,7 @@ def _writes_with(monkeypatch, card, answers, experts, top_k, hidden, intermediat
 
 
 _T4 = dict(memory_clock_rate = 5001000, memory_bus_width = 256, major = 7, minor = 5)
-_RADEON_8060S = dict(memory_clock_rate = 4000000, memory_bus_width = 256, major = 11, minor = 5, is_integrated = True)
+_RADEON_8060S = dict(memory_clock_rate = 1000000, memory_bus_width = 256, major = 11, minor = 5, is_integrated = True)
 _EXPERT_SIZES = {
     "glm": dict(experts = 64, top_k = 4, hidden = 2048, intermediate = 1536),
     "granite": dict(experts = 40, top_k = 8, hidden = 1536, intermediate = 512),
@@ -517,17 +517,20 @@ def test_many_answers_are_written_with_grouped_mm_before_transformers_5_27(monke
 
 
 def test_a_kernel_without_a_loop_takes_over_earlier_and_a_fast_card_later(monkeypatch):
+    # The Radeon choices are the faster ones as timed there.
     glm = _EXPERT_SIZES["glm"]
     radeon = dict(cuda = None, dtype = torch.bfloat16, **glm)
-    assert _writes_with(monkeypatch, _RADEON_8060S, 4, triton = True, **radeon) == "batched_mm"
-    assert _writes_with(monkeypatch, _RADEON_8060S, 5, triton = True, **radeon) == "grouped_mm"
+    assert _writes_with(monkeypatch, _RADEON_8060S, 1, triton = True, **radeon) == "grouped_mm"
+    granite = dict(cuda = None, dtype = torch.bfloat16, **_EXPERT_SIZES["granite"])
+    assert _writes_with(monkeypatch, _RADEON_8060S, 1, **granite) == "batched_mm"
+    assert _writes_with(monkeypatch, _RADEON_8060S, 4, **granite) == "grouped_mm"
     b200 = dict(memory_clock_rate = 3996000, memory_bus_width = 8192, major = 10, minor = 0)
     assert _writes_with(monkeypatch, b200, 16, triton = True, **glm) == "batched_mm"
     assert _writes_with(monkeypatch, b200, 128, triton = True, **glm) == "grouped_mm"
 
 
 @pytest.mark.parametrize("card, bandwidth", [
-    (_RADEON_8060S, 256e9),
+    (_RADEON_8060S, 64e9),   # what ROCm reports; 5.27 reads the same
     (dict(memory_clock_rate = 1258000, memory_bus_width = 256, major = 12, minor = 0, is_integrated = False), 644e9),
     (dict(memory_clock_rate = 1300000, memory_bus_width = 8192, major = 9, minor = 4), 5325e9),
 ])
@@ -545,6 +548,13 @@ def test_writing_keeps_batched_mm_where_the_estimate_has_no_facts(monkeypatch):
     assert _writes_with(monkeypatch, no_clock, **many) == "batched_mm"
     monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
     assert _writes_with(monkeypatch, _T4, **many) == "batched_mm"
+
+
+def test_up_to_four_answers_keep_batched_mm_on_nvidia_cards(monkeypatch):
+    l4 = dict(memory_clock_rate = 6251000, memory_bus_width = 192, major = 8, minor = 9)
+    route = lambda answers: _writes_with(monkeypatch, l4, answers, triton = True, dtype = torch.bfloat16, **_EXPERT_SIZES["glm"])
+    assert route(1) == route(4) == "batched_mm"
+    assert route(5) == "grouped_mm"
 
 
 def test_writing_keeps_batched_mm_for_expert_lora_and_offloaded_experts(monkeypatch):
