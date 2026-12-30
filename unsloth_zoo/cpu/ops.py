@@ -532,7 +532,7 @@ class _LogProbAndEntropy(torch.autograd.Function):
         total = p.sum(-1, keepdim = True)
         log_others = total.log()
         log_p = -F.softplus(log_others + top - target)
-        # The entropy needs top - target first: a large offset shared by all logits rounds log_others away.
+        # Group (top - target) first: a large shared top would round log_others away.
         log_p_t = -F.softplus(log_others + (top - target))
         p_t = log_p_t.exp()
         rest = -torch.expm1(log_p_t)
