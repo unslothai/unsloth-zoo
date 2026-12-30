@@ -8796,7 +8796,7 @@ def _lora_adapter_name(model):
     # All Unsloth Zoo code licensed under LGPLv3
     configs = getattr(model, "peft_config", None) or {}
     active = _active_lora_adapters(model)
-    name = active[0] if len(active) == 1 else getattr(model, "active_adapter", None)
+    name = active[0] if active else getattr(model, "active_adapter", None)
     if isinstance(name, (list, tuple)):
         name = name[0] if len(name) == 1 else None
     if isinstance(name, str) and name in configs: return name
@@ -11211,7 +11211,8 @@ pass
 
 
 _JOINED_LORA_FIELDS = (
-    "peft_type", "r", "lora_alpha", "use_rslora", "use_dora", "bias", "rank_pattern", "alpha_pattern", "modules_to_save",
+    "peft_type", "r", "lora_alpha", "use_rslora", "use_dora", "bias", "lora_bias", "rank_pattern", "alpha_pattern",
+    "modules_to_save",
 )
 
 
@@ -11220,15 +11221,13 @@ def _join_active_loras(model, names, peft_config, state_dict):
     # All Unsloth Zoo code licensed under LGPLv3
     parts = [_strip_lora_adapter_name(state_dict, name) for name in names]
     joined = {k: v for part in parts for k, v in part.items()}
-    same = all(
-        getattr(model.peft_config[name], field, None) == getattr(model.peft_config[names[0]], field, None)
-        for name in names[1:] for field in _JOINED_LORA_FIELDS
-    )
+    settings = [[getattr(model.peft_config[name], field, None) or None for field in _JOINED_LORA_FIELDS] for name in names]
+    same = all(x == settings[0] for x in settings)
     if not same or len(joined) != sum(len(part) for part in parts):
         raise NotImplementedError(
             f"Unsloth: vLLM (fast_inference = True) cannot sample with the active LoRAs {names} together, because they "
-            "train the same layers or have a different r or lora_alpha. Activate one of them with model.set_adapter, "
-            "or load the model with fast_inference = False."
+            "train the same layers or differ in r, lora_alpha or another LoRA setting. Activate one of them with "
+            "model.set_adapter, or load the model with fast_inference = False."
         )
     targets = {_LORA_KEY_RE.split(k)[0].rpartition(".")[2] for k in joined}
     return {**peft_config, "target_modules": sorted(targets)}, joined
