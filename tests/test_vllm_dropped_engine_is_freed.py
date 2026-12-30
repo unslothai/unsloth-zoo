@@ -54,6 +54,14 @@ def test_the_next_load_starts_without_the_dropped_engine(monkeypatch, cores, fro
     assert cores.alive_at_load == [0, 0, 0]
 
 
+def test_standby_keeps_the_heap_frozen_until_the_next_load(monkeypatch, cores):
+    for _ in range(2):
+        llm = _load(monkeypatch, "standby")
+        assert gc.get_freeze_count() > 2048   # sleep and wake collect in every step
+        del llm
+    assert cores.alive_at_load == [0, 0]
+
+
 def test_an_engine_still_in_use_stays(monkeypatch, cores):
     first = _load(monkeypatch, "llm")
     second = _load(monkeypatch, "llm")

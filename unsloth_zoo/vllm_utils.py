@@ -8773,8 +8773,9 @@ def load_vllm(
         pass
 
     collect_garbage(after = _device_empty_cache)
-    if len(_LIVE_VLLM_ENGINES) > 0:
+    if len(_LIVE_VLLM_ENGINES) > 0 and not unsloth_vllm_standby:
         # vLLM froze the heap: gc would never free this engine, nor its GPU memory, once the caller drops it.
+        # Standby stays frozen: each sleep and wake runs gc.collect(), about 1 s on the whole heap.
         gc.unfreeze()
     return llm
 pass
