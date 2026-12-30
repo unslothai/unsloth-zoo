@@ -5470,6 +5470,53 @@ def _refuse_unreadable_names(names, model, where):
         )
 
 
+# Transformers 5.4.0 to 5.5.4 saved Qwen3.5 / 3.6 with nested names under language_model; no other reader takes them, so the merge renames them back.
+_NESTED_QWEN3_5_NAME = re.compile(r"^model\.(?:language_model\.)+(?=visual\.|language_model\.)")
+
+
+def _usual_qwen3_5_name(name):
+    return _NESTED_QWEN3_5_NAME.sub("model.", name)
+
+
+def _has_nested_qwen3_5_names(paths, model):
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if model_type not in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
+        return False
+    return any(_usual_qwen3_5_name(name) != name for name in _names_in(paths))
+
+
+def _write_usual_qwen3_5_names(save_directory, filenames, model):
+    paths = [os.path.join(save_directory, filename) for filename in filenames]
+    if not _has_nested_qwen3_5_names(paths, model):
+        return False
+    headers, names = {}, set()
+    for path in paths:
+        length_of_header, header = _read_shard_header(path)
+        names.update(header)
+        header = {_usual_qwen3_5_name(name): value for name, value in header.items()}
+        header = json.dumps(header, ensure_ascii = False, separators = (",", ":")).encode("utf-8").ljust(length_of_header)
+        if len(header) != length_of_header:
+            raise RuntimeError(f"Unsloth: the header of `{path}` grew while its tensors were renamed.")
+        headers[path] = header
+    if len({_usual_qwen3_5_name(name) for name in names}) != len(names):
+        return False  # it has both names of a tensor, and Transformers reads the usual one
+    for path in paths:
+        _assert_shard_is_inside(path, save_directory)
+        _ensure_shard_writable(path)
+    # The index goes first: only a nested name left in a file makes the next run finish an interrupted one.
+    index_path = os.path.join(save_directory, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path, "r", encoding = "utf-8") as f:
+            index = json.load(f)
+        index["weight_map"] = {_usual_qwen3_5_name(name): file for name, file in index["weight_map"].items()}
+        _export_index_atomically(index_path, index_path, json.dumps(index, indent = 4).encode("utf-8"))
+    for path, header in headers.items():
+        with open(path, "r+b") as f:
+            f.seek(8)
+            f.write(header)
+    return True
+
+
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
     """Uploads only add files, and a leftover adapter or hf_quant_config.json changes how transformers loads the repo."""
     keep = set(filenames)
@@ -7806,8 +7853,9 @@ def merge_and_overwrite_lora(
     ) if save_method == "merged_16bit" else {}
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
-        # Stacks are made of several shards: upload after that.
-        _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model)
+        # Stacks are made of several shards, and the index holds every name: upload after that.
+        _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model) or _has_nested_qwen3_5_names(
+            _merge_inputs, _merge_base_model)
         if not _defer_low_disk and not _is_quant_dequant:
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
@@ -7888,6 +7936,10 @@ def merge_and_overwrite_lora(
         for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
             weight_map = {key: name for key, name in weight_map.items() if name != filename}
             weight_map.update(dict.fromkeys(_stacked_keys, filename))
+    if save_method == "merged_16bit" and not _uploaded_names and _write_usual_qwen3_5_names(
+        save_directory, final_safetensors_list, _merge_base_model,
+    ):
+        weight_map = {_usual_qwen3_5_name(key): name for key, name in weight_map.items()}
     if save_method == "merged_16bit":
         _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
         _refuse_unreadable_names(
@@ -8945,6 +8997,21 @@ def _convert_lora_keys_to_safetensor_format(
     model_class_name="PreTrainedModel"
 ):
     import re
+
+    if model_class_name.startswith("Qwen3_5"):
+        nested = [m for m in map(_NESTED_QWEN3_5_NAME.match, safetensor_keys) if m]
+        usual = [_usual_qwen3_5_name(key) for key in safetensor_keys]
+        # With both names of a tensor in the file, the LoRA belongs to the usual one.
+        if nested and len(set(usual)) == len(set(safetensor_keys)):
+            # Expert LoRAs find no prefix in a shard without another LoRA target, so match by the usual names.
+            in_file = {f"model.{m.string[m.end():].partition('.')[0]}." : m[0] for m in nested}
+            converted = _convert_lora_keys_to_safetensor_format(
+                lora_weights, usual, model_class_name,
+            )
+            def name_in_file(key):
+                prefix = next((p for p in in_file if isinstance(key, str) and key.startswith(p)), None)
+                return key if prefix is None else in_file[prefix] + key[len("model."):]
+            return defaultdict(converted.default_factory, {name_in_file(k): v for k, v in converted.items()})
 
     forward_mapping = (model_class_name.mapping if isinstance(model_class_name, _MergeModelName)
                        else _get_checkpoint_conversion_mapping(model_class_name))
