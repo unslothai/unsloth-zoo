@@ -2647,6 +2647,60 @@ def _keep_other_engines_graphs(cls):
 pass
 
 
+_LIVE_VLLM_ENGINES = weakref.WeakSet()
+_VLLM_GROUPS_STAY = [False]
+
+
+def patch_vllm_shared_process_groups():
+    """All engines of a process share vLLM's process groups and workspaces; only the shutdown of the last engine may
+    close them."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        from vllm.distributed import parallel_state
+        from vllm.v1.engine.core import EngineCore
+        start, stop = EngineCore.__init__, EngineCore.shutdown
+    except (ImportError, AttributeError) as e:
+        logger.info(f"Unsloth: vLLM's process groups are not kept for other engines: {e}")
+        return
+    if getattr(stop, "_unsloth_keeps_groups", False): return
+
+    def unless_shared(destroy):
+        @functools.wraps(destroy)
+        def wrapper(*args, **kwargs):
+            if not _VLLM_GROUPS_STAY[0]: return destroy(*args, **kwargs)
+        return wrapper
+    try:
+        from vllm.v1.worker import workspace
+    except ImportError:
+        workspace = None
+    for module, name in (
+        (parallel_state, "destroy_model_parallel"), (parallel_state, "destroy_distributed_environment"),
+        (workspace, "reset_workspace_manager"),
+    ):
+        if hasattr(module, name): setattr(module, name, unless_shared(getattr(module, name)))
+
+    @functools.wraps(start)
+    def __init__(self, *args, **kwargs):
+        _LIVE_VLLM_ENGINES.add(self)   # already while it loads: the garbage collector may shut an older one down then
+        try:
+            start(self, *args, **kwargs)
+        except BaseException:
+            _LIVE_VLLM_ENGINES.discard(self)
+            raise
+
+    @functools.wraps(stop)
+    def shutdown(self, *args, **kwargs):
+        _LIVE_VLLM_ENGINES.discard(self)
+        before, _VLLM_GROUPS_STAY[0] = _VLLM_GROUPS_STAY[0], len(_LIVE_VLLM_ENGINES) > 0
+        try:
+            return stop(self, *args, **kwargs)
+        finally:
+            _VLLM_GROUPS_STAY[0] = before
+    shutdown._unsloth_keeps_groups = True
+    EngineCore.__init__, EngineCore.shutdown = __init__, shutdown
+pass
+
+
 def patch_vllm_graph_capture():
     from contextlib import contextmanager
     import gc
@@ -3253,6 +3307,7 @@ def patch_vllm(debug = True):
         patch_vllm_reset_caches_on_sleep()
         patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
+    patch_vllm_shared_process_groups()
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
@@ -11353,19 +11408,27 @@ def delete_vllm(llm = None):
         destroy_model_parallel,
         destroy_distributed_environment,
     )
-    destroy_model_parallel()
-    destroy_distributed_environment()
+    if llm is not None:
+        client = getattr(llm.llm_engine, "engine_core", None)
+        _LIVE_VLLM_ENGINES.discard(getattr(client, "engine_core", None))
+    else:
+        gc.collect()   # an engine the caller dropped does not count
+    last = len(_LIVE_VLLM_ENGINES) == 0
+    if last:
+        destroy_model_parallel()
+        destroy_distributed_environment()
     if llm is not None:
         del llm.llm_engine.model_executor
         del llm
         llm = None
-    with contextlib.suppress(AssertionError):
-        torch.distributed.destroy_process_group()
+    if last:
+        with contextlib.suppress(AssertionError):
+            torch.distributed.destroy_process_group()
     gc.collect()
     _device_empty_cache()
     try:
         import ray
-        ray.shutdown()
+        if last: ray.shutdown()
     except:
         pass
     return llm
