@@ -27,6 +27,7 @@ import weakref
 
 import torch
 
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from .utils import decode_kernel_options
 
 try:
@@ -322,6 +323,9 @@ class FlexDecodeUnavailable(RuntimeError):
 
 # Dynamo suppress_errors would silently run slow eager flex, so a failed compile must raise.
 _FAILED_SHAPES = set()
+# shape: [calls left on the dense path, last wait]. A retry may compile for seconds, so a card that stays full waits longer.
+_FULL_CARD_SHAPES = {}
+_FULL_CARD_MAX_WAIT = 1024
 
 
 def _strict_compile():
@@ -373,6 +377,9 @@ def flex_decode_attention(query, key, value, block_mask, scale = None, *, sinks 
         out, lse = call()
     elif shape in _FAILED_SHAPES:
         raise FlexDecodeUnavailable("Unsloth: flex_decoding failed to compile for this layer shape.")
+    elif _FULL_CARD_SHAPES.get(shape, (0,))[0] > 0:
+        _FULL_CARD_SHAPES[shape][0] -= 1
+        raise FlexDecodeUnavailable("Unsloth: the GPU was full for flex_decoding, which is tried again later.")
     else:
         # Guard every call: a new specialisation that fails suppressed would silently run eager flex.
         try:
@@ -382,11 +389,16 @@ def flex_decode_attention(query, key, value, block_mask, scale = None, *, sinks 
             # A failure inside a CUDA graph capture is the caller's, not a shape verdict: re-raise.
             if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
                 raise
-            _FAILED_SHAPES.add(shape)
+            if is_out_of_memory(error):
+                wait = min(2 * _FULL_CARD_SHAPES.get(shape, (0, 0))[1] or 1, _FULL_CARD_MAX_WAIT)
+                _FULL_CARD_SHAPES[shape] = [wait, wait]
+            else:
+                _FAILED_SHAPES.add(shape)
             raise FlexDecodeUnavailable(
                 f"Unsloth: flex_decoding failed to compile for head_dim {query.shape[-1]}, {query.shape[1]} / "
                 f"{key.shape[1]} heads, {query.dtype}: {str(error)[:200]}"
             ) from error
+        _FULL_CARD_SHAPES.pop(shape, None)
     compute = torch.promote_types(out.dtype, torch.float32)
     lse = lse.to(compute)
     empty = torch.isneginf(lse).unsqueeze(-1)

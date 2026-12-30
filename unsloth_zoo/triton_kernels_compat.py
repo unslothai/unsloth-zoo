@@ -9,6 +9,7 @@ import os
 import sys
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "get_triton_kernels",
@@ -445,7 +446,7 @@ def matmul_ogs_available(device = None) -> bool:
         try:
             with torch.no_grad(), torch.autocast(device.type, enabled = False), on_cuda:
                 ok = bool(_self_check(device))
-        except torch.OutOfMemoryError:
+        except out_of_memory_errors():
             return False  # transient: not served this call, probed again on the next one
         except Exception:
             ok = False

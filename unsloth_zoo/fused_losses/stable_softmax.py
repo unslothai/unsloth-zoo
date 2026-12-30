@@ -4,6 +4,7 @@
 """Softplus target log-probs avoid float32 collapse past ~16.6 nats (arXiv 2610.31642)."""
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "target_logprob",
@@ -147,7 +148,7 @@ def _compile_disabled():
 def _run_rows(step, eager_step, *args):
     try:
         return step(*args)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception:
         if step is eager_step:

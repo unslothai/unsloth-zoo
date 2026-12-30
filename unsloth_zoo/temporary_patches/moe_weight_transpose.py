@@ -13,6 +13,7 @@ import os
 import torch
 from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 try:
     import triton
@@ -124,7 +125,7 @@ class _TransposeExpertBank(torch.autograd.Function):
 
 
 def _reraise(exc) -> bool:
-    if isinstance(exc, torch.cuda.OutOfMemoryError):
+    if is_out_of_memory(exc):
         return True
     module = type(exc).__module__ or ""
     return module.startswith("torch._dynamo") or module.startswith("torch._inductor")

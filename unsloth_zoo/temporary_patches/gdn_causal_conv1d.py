@@ -22,6 +22,7 @@ from .common import (
     UNSLOTH_ENABLE_LOGGING,
     logger,
 )
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 _KILL_SWITCH = "UNSLOTH_DISABLE_TRITON_CAUSAL_CONV1D"
 _MARK = "_unsloth_triton_causal_conv1d"
@@ -654,7 +655,7 @@ def _try_fast_update(x, conv_state, weight, bias, activation):
         return None
     try:
         out = _run_update(x, conv_state, weight, bias, activation)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception as e:
         _update_broken = True
@@ -772,7 +773,7 @@ def _try_fast(x, weight, bias, activation, seq_idx = None):
         return None
     try:
         return triton_causal_conv1d(x, weight, bias, activation, seq_idx)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         # A caught OOM (batch size finders) must not disable the kernel for good.
         raise
     except Exception as e:

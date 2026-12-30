@@ -13,6 +13,7 @@ import time
 import weakref
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 KEPT_OUTPUT_STATS = collections.Counter()
 # Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
@@ -215,7 +216,7 @@ class _Kept:
         for saved in self.tensors():
             try:
                 saved.load()
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 # Speculative: read() loads what is missing.
                 KEPT_OUTPUT_STATS["load_oom"] += 1
                 _STATE.load_oom = True
