@@ -16,8 +16,8 @@ def _wrapper(attribute):
     class Wrapper:
         _all_instances = weakref.WeakSet()
 
-        def __init__(self, runnable = None):
-            self.runnable = runnable
+        def __init__(self, compilation_config, runnable = None):
+            self.runnable, self.compilation_config = runnable, compilation_config
             setattr(self, attribute, {})
             type(self)._all_instances.add(self)
 
@@ -52,7 +52,8 @@ def _fake_vllm(monkeypatch, runner):
         fails = False
 
         def __init__(self):
-            self.graphs = [Piecewise(), Breakable()]
+            self.compilation_config = types.SimpleNamespace(static_forward_context = {"layers.0": object()})
+            self.graphs = [cls(self.compilation_config) for cls in (Piecewise, Breakable)]
 
         def profile_cudagraph_memory(self):
             for graph in self.graphs: graph.run(64)
@@ -70,9 +71,15 @@ def _fake_vllm(monkeypatch, runner):
 
         def start(self):
             self.estimate = self.profile_cudagraph_memory()
-            self.after_estimate = [len(vars(g).get("entries", vars(g).get("concrete_cudagraph_entries"))) for g in self.graphs]
+            self.after_estimate = self.captured()
             self.capture_model()
             return self
+
+        def captured(self):
+            return [len(vars(g).get("entries", vars(g).get("concrete_cudagraph_entries"))) for g in self.graphs]
+
+        def shutdown(self):
+            self.compilation_config.static_forward_context.clear()
 
         def answer(self, size = 32):
             return [graph.run(size) for graph in self.graphs]
@@ -133,6 +140,16 @@ def test_first_engine_survives_a_second_one_that_does_not_fit(monkeypatch):
     second.fails = True
     with pytest.raises(RuntimeError, match = "out of memory"): second.start()
     assert first.answer() == ["right", "right"]
+
+
+def test_a_shut_down_engine_that_is_still_referenced_gets_no_graphs_back(monkeypatch):
+    Runner = _fake_vllm(monkeypatch, "v2")
+    vllm_utils.patch_vllm_graph_capture()
+    first, second = Runner().start(), Runner().start()
+    first.shutdown()
+    Runner().start()
+    assert first.captured() == [0, 0]
+    assert second.captured() == [2, 2]
 
 
 def test_the_estimate_is_wrapped_once(monkeypatch):

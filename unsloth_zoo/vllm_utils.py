@@ -2620,7 +2620,9 @@ def _vllm_graph_entries():
         wrapper = getattr(sys.modules.get(module), name, None)
         for instance in list(getattr(wrapper, "_all_instances", None) or ()):
             # vars(): both wrappers forward unknown attributes to the model they wrap.
-            entries = vars(instance).get(attribute)
+            entries, config = vars(instance).get(attribute), vars(instance).get("compilation_config")
+            # Emptied at shutdown; torch's bytecode hooks can keep such a model alive, so its graphs must still go.
+            if getattr(config, "static_forward_context", None) == {}: continue
             if isinstance(entries, dict) and entries: found.append((entries, dict(entries)))
     return found
 pass
