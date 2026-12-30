@@ -4515,10 +4515,10 @@ def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
     cispo = grpo_objective(MLXGRPOConfig(loss_type="cispo"))
     assert grpo_metric_names(cispo) == ("kl", "completion_length", "cispo_clip_ratio")
     report = lambda objective, summed: make_grpo_loss_fn(objective)._unsloth_preference_report(summed)  # noqa: E731
-    # Without a reference (beta 0, the default) there is no KL to report.
-    assert report(cispo, [0.0, 3.0, 0.5, 2.0]) == {"completion_length": 1.5, "cispo_clip_ratio": 0.25}
-    anchored = grpo_objective(MLXGRPOConfig(loss_type="cispo", beta=0.1))
-    assert report(anchored, [0.1, 3.0, 0.5, 2.0]) == {"kl": 0.05, "completion_length": 1.5, "cispo_clip_ratio": 0.25}
+    assert report(cispo, [0.1, 3.0, 0.5, 2.0]) == {"kl": 0.05, "completion_length": 1.5, "cispo_clip_ratio": 0.25}
+    # Without a reference (beta 0) there is no KL to report.
+    free = grpo_objective(MLXGRPOConfig(loss_type="cispo", beta=0.0))
+    assert report(free, [0.0, 3.0, 0.5, 2.0]) == {"completion_length": 1.5, "cispo_clip_ratio": 0.25}
     clipped = grpo_objective(MLXGRPOConfig(loss_type="grpo"))
     assert report(clipped, [0.0, 2.0, 0.2, 0.4, 0.6, 2.0])["clip_ratio/high_max"] == 0.2
     new, A, M = mx.array([[-1.0, -2.0], [-0.5, -3.0]]), mx.array([1.0, -2.0]), mx.array([[1.0, 1.0], [1.0, 0.0]])
