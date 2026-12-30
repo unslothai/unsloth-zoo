@@ -169,3 +169,19 @@ def test_empty_batch_under_autocast_matches_eager(backend, dynamic):
             fn(torch.randn(5, 16), torch.tensor([2, 3, 5, 5], dtype = torch.int32))
         got, got_bf16 = fn(*empty)
     assert got.shape == want.shape and got.dtype == want.dtype and got_bf16 == want_bf16
+
+
+def test_float64_takes_the_loop_where_the_gpu_has_grouped_mm(monkeypatch):
+    """torch._grouped_mm refuses float64, on the CPU of a machine with a GPU too."""
+    monkeypatch.setattr(M, "_grouped_mm_supported_on", lambda device: True)
+    g = torch.Generator().manual_seed(0)
+    x = torch.randn(13, 16, generator = g, dtype = torch.float64, requires_grad = True)
+    w = torch.randn(4, 16, 8, generator = g, dtype = torch.float64, requires_grad = True)
+    offsets = torch.tensor([3, 3, 9, 13], dtype = torch.int32)
+    out = M._grouped_mm_with_backward_fix(x, w, offsets)
+    want = torch.cat([x[s:e] @ w[i] for i, (s, e) in enumerate(((0, 3), (3, 3), (3, 9), (9, 13)))])
+    assert out.dtype == torch.float64
+    torch.testing.assert_close(out, want, rtol = 1e-14, atol = 1e-14)
+    got = torch.autograd.grad(out.square().sum(), (x, w))
+    for a, b in zip(got, torch.autograd.grad(want.square().sum(), (x, w))):
+        torch.testing.assert_close(a, b, rtol = 1e-14, atol = 1e-14)
