@@ -20,6 +20,7 @@ import threading
 import weakref
 
 import torch
+from unsloth_zoo import kept_outputs
 
 # evicted: dropped for the cap; missing: replay found none (evicted, or a retain_graph second backward).
 KEEP_BASE_STATS = collections.Counter()
@@ -97,10 +98,12 @@ class KeepSlot:
         device = (tensor.device.type, tensor.device.index)
         budget = keep_base_budget_bytes(tensor.device)
         nbytes = tensor.numel() * tensor.element_size()
+        used = kept_base_bytes(device)
+        if used + nbytes > budget and self._store_in_ram(proj, tensor):
+            return
         if nbytes > budget:
             KEEP_BASE_STATS["over_budget"] += 1
             return
-        used = kept_base_bytes(device)
         if used + nbytes > budget:
             # Oldest first: the earliest layers, replayed last, give way to later ones.
             for entry, (dev, size) in list(_ORDER.items()):
@@ -121,6 +124,17 @@ class KeepSlot:
         KEEP_BASE_STATS["stored"] += 1
         KEEP_BASE_STATS["bytes_peak"] = max(KEEP_BASE_STATS["bytes_peak"], used + nbytes)
 
+    def _store_in_ram(self, proj, tensor):
+        """With offloaded layers, a product the card has no room to keep goes to host RAM if that is faster."""
+        if not kept_outputs.LINEARS[0] or kept_outputs._frame()[0] is not self.frame:
+            return False
+        saved = kept_outputs.keep("expert_lora", [tensor], returned = False)
+        if saved is None:
+            return False
+        self.frame.kept[self._key(proj)] = saved[0]
+        KEEP_BASE_STATS["stored_in_ram"] += 1
+        return True
+
     def take(self, proj, rows, dtype, device):
         """None means the caller recomputes the base."""
         if not self.replaying or not torch.is_grad_enabled():
@@ -132,6 +146,8 @@ class KeepSlot:
         if tensor is None:
             KEEP_BASE_STATS["missing"] += 1
             return None
+        if not isinstance(tensor, torch.Tensor):
+            tensor = kept_outputs.read("expert_lora", tensor)
         if tensor.dim() != 2 or tensor.shape[0] != rows or tensor.dtype != dtype or tensor.device != device:
             KEEP_BASE_STATS["mismatch"] += 1
             return None

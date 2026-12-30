@@ -839,3 +839,56 @@ def test_the_end_of_training_gives_the_ram_back_and_stops_keeping(host, monkeypa
     assert freed == [1] and host.taken == taken
     reset_unsloth_gradient_checkpointing_buffers()
     assert freed == [1]
+
+
+@pytest.mark.parametrize("offloaded, room, ram, computed, on_card", [
+    (True, 1, 1 << 40, 4, 1),    # one product stays on the card, three go to host RAM
+    (True, 4, 1 << 40, 4, 4),
+    (True, 0, 1 << 40, 4, 0),
+    (True, 1, 0, 7, 1),          # no RAM to spare: as without offloading
+    (False, 1, 1 << 40, 7, 1),
+])
+def test_products_of_experts_with_a_lora_go_to_ram_when_the_card_is_full(host, monkeypatch, offloaded, room, ram, computed, on_card):
+    from unsloth_zoo.temporary_patches import moe_gc_keep_base as KB
+    monkeypatch.setattr(KO, "LINEARS", [offloaded])
+    monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE_MB", str(room * 12 * H * 4 / 2 ** 20))
+    host.ram, KB._ORDER, runs = ram, type(KB._ORDER)(), [0]
+
+    class Layer(torch.nn.Module):
+        def __init__(self, seed):
+            super().__init__()
+            self.w = torch.randn(H, H, generator = torch.Generator().manual_seed(seed))
+
+        def forward(self, x):
+            moe_checkpoint_routing(self, torch.zeros(12, 1, dtype = torch.long), torch.ones(12, 1))
+            slot = KB.keep_base_slot(self)
+            y = None if slot is None else slot.take("down", x.shape[0], x.dtype, x.device)
+            if y is None:
+                runs[0] += 1
+                y = (x.detach() @ self.w).tanh()
+            if slot is not None:
+                slot.store("down", y)
+            return x + x * y
+
+    layers = [Layer(seed) for seed in range(4)]
+    x0 = torch.randn(12, H, generator = torch.Generator().manual_seed(9))
+
+    def step(ckpt = True):
+        KO.step_begin(12)
+        h = x = x0.clone().requires_grad_()
+        for layer in layers:
+            h = _reentrant("unsloth")(layer, h) if ckpt else layer(h)
+        h.square().sum().backward()
+        return h.detach(), x.grad
+
+    want = step(False)
+    for _ in range(5):
+        runs[0] = 0
+        got = step()
+        assert all(torch.equal(a, b) for a, b in zip(got, want))
+    assert runs[0] == computed
+    KB.KEEP_BASE_STATS.clear()
+    step()
+    assert KB.KEEP_BASE_STATS["stored"] - KB.KEEP_BASE_STATS["evicted"] == on_card
+    assert KB.KEEP_BASE_STATS["stored_in_ram"] == (4 - room if computed == 4 else 0)
+    assert not KB._ORDER or KB.kept_base_bytes() == 0

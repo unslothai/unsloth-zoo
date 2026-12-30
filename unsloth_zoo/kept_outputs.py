@@ -2,7 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Keeps frozen ops' outputs in host RAM for the checkpoint replay; training_step must call step_begin."""
 
-__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "nf4_kind", "replaying", "reset_kept_outputs", "step_begin", "take", "training_ended"]
+__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "nf4_kind", "read", "replaying", "reset_kept_outputs", "step_begin", "take", "training_ended"]
 
 import collections
 import functools
@@ -16,9 +16,10 @@ import torch
 from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 KEPT_OUTPUT_STATS = collections.Counter()
-# Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
-_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide")
-_NF4_KINDS = ("nf4_narrow", "nf4_wide")
+# Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs). expert_lora: products
+# of experts with a LoRA that the card has no room to keep (moe_gc_keep_base).
+_KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide", "expert_lora")
+_NF4_KINDS = ("nf4_narrow", "nf4_wide", "expert_lora")
 _LINK_FULL = 0.15                        # share of a step spent waiting for weights
 _SWAPS = weakref.WeakSet()
 LINEARS = [False]
@@ -526,7 +527,8 @@ def linear_kind(outputs, inputs):
 
 
 def keep(kind, tensors, returned = True):
-    """returned: the caller may write into the outputs before the side stream reads them, so a snapshot is copied."""
+    """What it saved, or None. returned: the caller may write into the outputs before the side stream reads them, so a
+    snapshot is copied."""
     state = _STATE
     if state.phase == "off" or _setting() == "off":
         return
@@ -571,6 +573,33 @@ def keep(kind, tensors, returned = True):
             state.limit[kind] = 0
             KEPT_OUTPUT_STATS["refused"] += 1
     kept.entries.setdefault(kind, []).append(((tuple(tuple(t.shape) for t in tensors), tensors[0].dtype), saved))
+    return saved
+
+
+def _backward_begins():
+    if not _STATE.fresh:
+        # Backward has begun: the next first pass is a new forward.
+        _STATE.fresh = True
+        while _STATE.pending:
+            waiting = _STATE.pending.popleft()()
+            if waiting is not None:
+                waiting.retire()
+
+
+def _load(kept):
+    kept.load()
+    previous = kept.previous()
+    if previous is not None:
+        previous.load()
+
+
+def read(kind, saved):
+    """In a replay, the output `keep` returned `saved` for, for a caller that finds its own calls."""
+    kept = _frame()[0].outputs
+    _backward_begins()
+    _load(kept)
+    KEPT_OUTPUT_STATS["taken_" + kind] += 1
+    return saved.read()
 
 
 def take(kind, shapes, dtype):
@@ -581,13 +610,7 @@ def take(kind, shapes, dtype):
     kept = frame.outputs if frame is not None and replaying else None
     if kept is None or _DEVICE.capturing():
         return None
-    if not _STATE.fresh:
-        # Backward has begun: the next first pass is a new forward.
-        _STATE.fresh = True
-        while _STATE.pending:
-            waiting = _STATE.pending.popleft()()
-            if waiting is not None:
-                waiting.retire()
+    _backward_begins()
     if frame.pass_key is not kept.pass_key:
         kept.pass_key = frame.pass_key
         kept.cursor.clear()
@@ -602,10 +625,7 @@ def take(kind, shapes, dtype):
         calls.clear()   # not the call the first pass made: run the rest of this replay
         return None
     kept.cursor[kind] += 1
-    kept.load()
-    previous = kept.previous()
-    if previous is not None:
-        previous.load()
+    _load(kept)
     if saved is not None:
         KEPT_OUTPUT_STATS["taken_" + kind] += 1
     return saved
