@@ -2694,16 +2694,15 @@ class SpeculativeEngine:
         compare_chain = getattr(budget, "compare_chain", False)
         yields = getattr(budget, "yields_to_controller", None)
         attention_only = getattr(self.drafter, "attention_tree", False)
-        if budget is not None and attention_only:
-            ready = not self._attention_tree_refused and attention_tree_fits(self.lm, self._cache)
+        ready = budget is not None and self._drafts_trees()
+        if ready and attention_only:
+            ready = attention_tree_fits(self.lm, self._cache)
             if ready and not self.drafter.fast_verify:
                 widths = tuple(budget.prior_work)
                 ready = split_tree_widths(self.lm, self._cache, widths) == widths
-        else:
+        elif ready:
             ready = self.lm.__dict__.get("_unsloth_tree_verify")
-        # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
-        if (budget is None or self.controller.fixed_depth or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0)
-                or not ready or plan.kind != "round" or len(plan.rows) != 1
+        if (not ready or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
                 or not self._rows[0].history_only or _packed_kv(self._cache)
                 or (states[0].remaining is not None and states[0].remaining <= 1)
@@ -2742,6 +2741,11 @@ class SpeculativeEngine:
             draft.tree_rows = 0
             return plan
         return replace(plan, tree = rows)
+
+    def _drafts_trees(self) -> bool:
+        # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
+        return not (self._attention_tree_refused or self.controller.fixed_depth
+                    or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0))
 
     def _attention_plain_seconds(self, budget: SizedTreeBudget) -> float | None:
         price, warm = self.controller.plain_cost.get(1), budget._plain_prior
@@ -3374,9 +3378,19 @@ class SpeculativeEngine:
             if early is not None and not rows[0].finished:
                 early(accepted[0])
             if hasattr(self.drafter, "prefetch"):
+                prefetch_rows = [None if row.finished else draft for row, draft in zip(rows, draft_rows)]
+                if (len(rows) == 1 and plan.rows[0].source == "copy" and not rows[0].finished
+                        and rows[0].draft is not None and rows[0].history_only
+                        and isinstance(budget := self._tree_budget(), SizedTreeBudget) and self._drafts_trees()
+                        and budget.compare_chain and not _tree_outgrows(budget, left := rows[0].remaining)
+                        and ((fallback := rows[0].attention_tree_fallback) is None or fallback.plain_end is None
+                             or (rows[0].emitted >= fallback.plain_end and (left is None or left >= budget.choose(left))))
+                        and not rows[0].proposer.propose(rows[0].tokens, self.controller.max_copy)):
+                    rows[0].draft.tree_rows = budget.choose(left)
+                    prefetch_rows = [rows[0].draft]
                 with mx.stream(self._stream):
                     # The next round's drafts run on the GPU while the host commits this one; a copying row is likely to copy again.
-                    self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
+                    self.drafter.prefetch(prefetch_rows)
             # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
             with mx.stream(self._stream), _defer_gdn_replay(deferred, retained):
                 prefix = list(map(len, emitted)) if self._ragged_batch_rounds else [count + 1 for count in accepted]

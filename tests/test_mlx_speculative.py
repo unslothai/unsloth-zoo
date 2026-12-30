@@ -3535,6 +3535,54 @@ def test_attention_tree_reply_ending_in_plain_steps_keeps_them(monkeypatch):
     assert engine._tree_plan(plan, [row.state]) == RoundPlan("plain", 6)
 
 
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+def test_copy_round_prefetches_next_tree_only_when_copy_run_ends(temperature):
+    from mlx_simulation import mlx_is_simulated
+
+    if temperature and mlx_is_simulated():
+        pytest.skip("the simulation holds no 64-bit sampling seed")
+    budget = SizedTreeBudget({3: 1.0, 8: 1.3}, frontier=True, compare_chain=True)
+    prefetched = []
+
+    class FakeDrafter:
+        tree_budget = budget
+
+        def push(self, draft, tokens, hidden):
+            pass
+
+        def prefetch(self, rows):
+            prefetched.append([(None if r is None else r.tree_rows) for r in rows])
+
+    for still_matches, plain_left, left, expected, no_trees in (
+        (True, None, 30, [None], ""), (False, None, 30, [8], ""), (False, 3, 30, [None], ""), (False, 2, 30, [8], ""),
+        (False, 2, 6, [8], ""), (False, None, 6, [8], ""),
+        (False, None, 30, [None], "refused"), (False, None, 30, [None], "fixed depth"),
+    ):
+        prefetched.clear()
+        engine = _attention_steps(FakeDrafter())
+        engine._cache = []
+        engine._attention_tree_refused = no_trees == "refused"
+        engine.controller.fixed_depth = no_trees == "fixed depth"
+        row = engine._rows[0]
+        row.sample = S._RowSampler(S.SamplingParams(temperature=temperature, seed=5))
+        if plain_left is not None:
+            row.attention_tree_fallback = S._AttentionTreeFallback()
+            row.attention_tree_fallback.plain_end = row.emitted + plain_left
+        row.draft = S.ContextRow([])
+        row.proposer = SimpleNamespace(propose=lambda toks, n, m=still_matches: [9] if (m or len(toks) == 1) else [])
+        row.tokens = [1]
+        row.pending = 1
+        row.max_tokens = row.emitted + 2 + left
+        txn = SimpleNamespace(validate=lambda p: None, commit=lambda p: None, abort=lambda: None)
+        logits = S.mx.full((1, 2, 16), -S.mx.inf)
+        logits[0, 0, 9] = 10.0
+        logits[0, 1, 7] = 10.0
+        engine._verify = lambda inp: (logits, S.mx.zeros((1, 2, 4)), txn)
+        plan = RoundPlan("round", rows=(RowPlan("copy", 1),))
+        assert engine._round(plan, engine._states()) == [[9, 7]]
+        assert prefetched == [expected]
+
+
 @pytest.mark.parametrize("fast_verify, ready, widths, remaining, expected, compare", [
     (False, True, (4, 8), 64, 8, True),
     (False, True, (8, 17), 64, 0, True),
