@@ -2880,18 +2880,10 @@ class SpeculativeEngine:
         if not getattr(self.drafter, "attention_tree", False):
             with tree_verify(block, size):
                 return self._verify(inputs)
-        if size is not None:
-            width = size()
-            if getattr(self._tree_budget(), "compare_chain", False):
-                from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
-
-                if width <= DECODE_BLOCK_SIZE and block.depth.tolist()[width - 1] == width - 1:
-                    return self._verify(inputs[:, :width])
-            inputs, block = inputs[:, :width], block.first(width)
         txn = None
         try:
             with self._verifying(inputs):
-                out, txn = verify_attention_tree(self.lm, inputs, self._cache, block,
+                out, txn = verify_attention_tree(self.lm, inputs, self._cache, block, size,
                                                  require_split = not self.drafter.fast_verify, **self._kwargs())
             return out.logits, self._hidden(out), txn
         except BaseException:
@@ -5021,8 +5013,7 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, widths:
         for turn, rows in enumerate((wide, narrow) * 4):
             trips += [_round_trip() for _ in range(8)]
             budget.pinned = rows
-            # A recurrent target's 8-row round, unlike a wide one cut to 8, starts no wide verify.
-            plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = wide if attention_only else rows)
+            plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = rows)
             started = time.perf_counter()
             if engine._round(plan, engine._states()) is None:
                 return False, None

@@ -7330,12 +7330,13 @@ def _centered_routed_class(base):
     pins = _pinned(_pins_of(base, call, _CENTERED_HELPERS))
     params = call.__code__.co_varnames[1:call.__code__.co_argcount]
     verify_at = params.index("verify_block") if "verify_block" in params else len(params)
+    has_cut = "_finish_mlp" in routes
 
     def invoke(self, *args, **kwargs):
         if (self.training or getattr(_CENTERED_NATIVE, "depth", 0) or kwargs.get("verify_block")
                 or len(args) > verify_at and args[verify_at] or not _holds(pins)):
             return _run_native(base, self, args, kwargs)
-        if "_finish_mlp" in routes:
+        if has_cut:
             _CENTERED_NATIVE.after = self.__dict__.get("_unsloth_next_norm")
         if "_prepare_mlp_input" not in routes:
             return routed(self, *args, **kwargs)
@@ -7349,7 +7350,16 @@ def _centered_routed_class(base):
             _CENTERED_NATIVE.block = outer_block
             _VERIFY_STATE.dense_simd_norm = outer_norm
 
-    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
+    if has_cut:
+        cache_at, inner = params.index("cache") if "cache" in params else len(params), invoke
+
+        def invoke(self, *args, **kwargs):
+            out = inner(self, *args, **kwargs)
+            cache = kwargs.get("cache") if len(args) <= cache_at else args[cache_at]
+            return cache.cut(out) if isinstance(cache, _AttentionTreeCache) and cache.cut is not None else out
+
+    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
+                                                       "_unsloth_centered_cut": has_cut})
 
 
 def _rope_tables_body(offset, frequencies, scale, length, dtype, positions = None):
@@ -7710,15 +7720,18 @@ def _gated_attention_class(base):
             if queries.dtype != dtype or keys.dtype != dtype:
                 return _run_native(base, self, args, kwargs)
             queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
-        if positions is not None:
+        tree_cache = isinstance(cache, _AttentionTreeCache)
+        if tree_cache:
+            mask = cache.mask   # the layers after a cut take a narrower one
             keys, values = cache.update_positioned(keys, values)
         elif cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
-        output = None
-        if positions is not None or split and mask.shape[-1] == keys.shape[2]:
-            output = _split_tree_attention(queries, keys, values, self.scale, mask.squeeze(1) if split else mask)
+        chain = tree_cache and cache.chain
+        output = (None if chain else
+                  _split_tree_attention(queries, keys, values, self.scale, mask.squeeze(1) if split else mask)
+                  if tree_cache or split and mask.shape[-1] == keys.shape[2] else None)
         if output is None:
-            if positions is not None and cache.require_split:
+            if tree_cache and cache.require_split and not (chain and _split_tree_admits(queries, keys, values)):
                 raise _AttentionTreeUnavailable("tree attention requires split verification")
             output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
@@ -15615,12 +15628,14 @@ class _AttentionTreeUnavailable(RuntimeError):
 
 
 class _AttentionTreeCache:
-    def __init__(self, entry, positions, mask, sliding, require_split):
+    def __init__(self, entry, positions, mask, submit, require_split):
         self.entry, self.positions, self.mask = entry, positions, mask
         self.require_split = require_split
         self.offset = entry.offset
-        self.write = _submitting_write(entry.update_and_fetch) if sliding else entry.update_and_fetch
+        self.write = _submitting_write(entry.update_and_fetch) if submit else entry.update_and_fetch
         self.rows = None
+        self.cut = None
+        self.chain = False
 
     def make_mask(self, *_args, **_kwargs):
         return self.mask
@@ -15641,6 +15656,9 @@ class _AttentionTreeCommit:
         self.transaction.abort()
 
     def commit_path(self, path):
+        width = self.transaction.length
+        if len(path) > width or any(not 0 <= row < width for row in path):
+            raise ValueError(f"Commit path rows must lie in 0..{width - 1}.")
         moved = {}
         if path != list(range(len(path))):
             indices = mx.array(path, mx.int32)
@@ -15654,6 +15672,23 @@ class _AttentionTreeCommit:
                     entry.keys[..., begin:end, :] = keys
                     entry.values[..., begin:end, :] = values
         commit_verified(self.transaction, [len(path)], moved)
+
+
+def _trim_head_cache(entry, transaction, width, wide):
+    cut = wide - width
+    rotation = transaction._rotating.get(id(entry))
+    if rotation is None:
+        entry.trim(cut)
+        return
+    keys, values = rotation.updates[-1]
+    end = entry._idx - cut
+    cache_mod = _loaded_module("mlx_vlm.models.cache")
+    if not (cache_mod is not None and type(entry) is cache_mod.RotatingKVCache
+            and not any(map(callable, rotation.original.values()))
+            and len(rotation.updates) == 1 and keys.shape[2] == wide and end >= width > 1):
+        raise _AttentionTreeUnavailable("cannot cut head rotating cache without replay")
+    entry.keys, entry.values, entry._idx, entry.offset = entry.keys[..., :end, :], entry.values[..., :end, :], end, entry.offset - cut
+    rotation.updates[:] = [(keys[..., :width, :], values[..., :width, :])]
 
 
 def _split_tree_cell(rows, heads, kv_heads, dim, dtype):
@@ -15677,35 +15712,99 @@ def split_tree_widths(language_model, caches, widths):
                  and (rows <= 8 or attention.split_tree_attention_ready(rows)))
 
 
-def _split_tree_attention(queries, keys, values, scale, mask):
+def _split_tree_admits(queries, keys, values):
     _, heads, rows, dim = queries.shape
-    if (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
+    return (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
             and attention.split_verify_attention_supported(queries, keys, values)
-            and attention.split_tree_attention_ready(rows)):
+            and attention.split_tree_attention_ready(rows))
+
+
+def _split_tree_attention(queries, keys, values, scale, mask):
+    if _split_tree_admits(queries, keys, values):
         return attention.split_tree_attention(queries, keys, values, scale, mask)
     return None
 
 
-def verify_attention_tree(language_model, inputs, caches, block, *, require_split = False, **kwargs):
+def verify_attention_tree(language_model, inputs, caches, block, size = None, *, require_split = False, **kwargs):
     from mlx_vlm.speculative.cache_state import start_speculative_cache
 
-    offset, width = caches[0].offset, inputs.shape[1]
+    offset, wide = caches[0].offset, inputs.shape[1]
+    layers = language_model.model.layers
+
+    def pick_width():
+        width = int(size())
+        if not 1 <= width <= wide:
+            raise ValueError(f"Tree verify size {width} outside 1..{wide}.")
+        return width
+
+    cut_at = min(_TREE_HEAD_LAYERS, len(layers)) - 1 if size is not None and layers else -1
+    if cut_at >= 0 and not getattr(type(layers[cut_at]), "_unsloth_centered_cut", False):
+        if (width := pick_width()) < wide:
+            inputs, block, wide = inputs[:, :width], block.first(width), width
+        cut_at = -1
     positions = offset + block.depth
     ancestors = _tree_ancestors(block)
-    full = mx.concatenate([mx.ones((width, offset), mx.bool_), ancestors], axis = 1)
+    full = mx.concatenate([mx.ones((wide, offset), mx.bool_), ancestors], axis = 1)
     window = language_model.model.sliding_window
     past = min(offset, window - 1)
     start = block.depth[:, None] - window
     sliding = mx.concatenate([mx.arange(-past, 0) > start, ancestors & (block.depth[None] > start)], axis = 1)
-    transaction = start_speculative_cache(caches, width)
+    transaction = start_speculative_cache(caches, wide)
+    chosen = wide
     try:
-        views = [_AttentionTreeCache(entry, positions, sliding if layer.is_sliding else full, layer.is_sliding, require_split)
-                 for layer, entry in zip(language_model.model.layers, caches)]
-        out = language_model(inputs, cache = views, **kwargs)
+        views = [_AttentionTreeCache(entry, positions, sliding if layer.is_sliding else full,
+                                     layer.is_sliding and idx != cut_at, require_split)
+                 for idx, (layer, entry) in enumerate(zip(layers, caches))]
+
+        def cut(hidden):
+            nonlocal chosen
+            if not getattr(_LANE_STATE, "native", False):
+                try:
+                    _submit(hidden)
+                except ValueError:  # not allowed inside a function transformation
+                    pass
+            chosen = width = pick_width()
+            chain = 2 <= width <= 8 and block.depth.tolist()[:width] == list(range(width))
+            if width < wide or chain:
+                narrow_positions = None if chain else positions[:width]
+                if chain:
+                    narrow_full = "causal"
+                    narrow_sliding = (attention._VerifyWindowMask(
+                        sliding if width == wide else mx.contiguous(sliding[:width, :past + width]),
+                        window, past, width) if past + width > window else "causal")
+                else:
+                    narrow_full = mx.contiguous(full[:width, :offset + width])
+                    narrow_sliding = mx.contiguous(sliding[:width, :past + width])
+                for view, layer in zip(views[cut_at + 1:], layers[cut_at + 1:]):
+                    view.positions = narrow_positions
+                    view.mask = narrow_sliding if layer.is_sliding else narrow_full
+                    view.chain = chain
+            if width < wide:
+                for view in views[:cut_at + 1]:
+                    if view.rows is None:
+                        raise _AttentionTreeUnavailable("tree attention skipped a positioned cache write")
+                    _trim_head_cache(view.entry, transaction, width, wide)
+                    view.rows = tuple(r[..., :width, :] for r in view.rows)
+                transaction.length = width
+                _CENTERED_NATIVE.normed = None
+                return hidden[:, :width]
+            return hidden
+
+        if cut_at >= 0:
+            views[cut_at].cut = cut
+        try:
+            out = language_model(inputs, cache = views, **kwargs)
+        finally:
+            for view in views:   # `cut` closes over the views; left in place, they hold the previous windows until a collection
+                view.cut = view.write = None
         if any(view.rows is None for view in views):
             raise _AttentionTreeUnavailable("tree attention skipped a positioned cache write")
+        if chosen < wide and getattr(out, "hidden_states", None):
+            out.hidden_states = [h[:, :chosen] if isinstance(h, mx.array) and h.ndim >= 2 and h.shape[1] > chosen else h
+                                 for h in out.hidden_states]
         return out, _AttentionTreeCommit(transaction, views)
     except BaseException:
+        _CENTERED_NATIVE.normed = None
         transaction.abort()
         raise
 

@@ -3,11 +3,13 @@
 import contextlib
 import copy
 import functools
+import gc
 import importlib
 import itertools
 import json
 import os
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -8371,7 +8373,7 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             engine._cache = prefill()
             with patch.object(engine, "_verify", wraps=engine._verify) as causal:
                 _, _, txn = engine._verify_tree(linear, block, lambda: 8)
-                causal.assert_called_once()
+                causal.assert_not_called()
             I.tree_commit(txn, engine._cache, [0, 1, 2])
             mx.eval(lm(linear[:, :3], cache=reference).logits)
             assert [entry.offset for entry in engine._cache] == [prefix + 3] * 2
@@ -8553,6 +8555,97 @@ def test_a_failed_window_commit_restores_the_transaction():
                 del second.validate
                 I.commit_verified(txn, [1]) if cur is got else txn.commit([1])
         _same_windows(got, want, ordered=fails_at == "validate")
+
+
+@pytest.mark.parametrize("prefix,window,split,first_type,head", [
+    (3, 8, False, "sliding_attention", 1),
+    (13, 8, False, "sliding_attention", 1),
+    (13, 8, True, "sliding_attention", 1),
+    (13, 8, False, "full_attention", 2),
+])
+def test_attention_tree_sizes_itself_after_its_first_layers(prefix, window, split, first_type, head, monkeypatch):
+    from mlx_vlm.models.muse_glimmer import language
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    monkeypatch.setattr(I, "_TREE_HEAD_LAYERS", head)
+    mx.random.seed(80 + split)
+    layer_types = [first_type, "sliding_attention", "sliding_attention", "full_attention"]
+    sliding = layer_types.count("sliding_attention")
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=4, sliding_window=window, layer_types=layer_types,
+        num_attention_heads=32 if split else 4, num_key_value_heads=2, head_dim=64 if split else 16))
+    lm.set_dtype(mx.float16 if split else mx.float32)
+    lm.eval()
+    paths = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 2, 4], [0, 2, 4, 5], [0, 1, 3, 6], [0, 2, 7]]
+    none, line = mx.full((8,), -1, mx.int32), mx.arange(8, dtype=mx.int32)
+    tree = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (4 - len(path)) for path in paths]), none, none)
+    chain = I.TreeBlock(line, mx.broadcast_to(line, (8, 8)), none, none)
+    inputs, follow, tol = mx.array([[19, 7, 31, 62, 54, 11, 45, 29]]), mx.array([[53, 23, 11]]), 0.02 if split else 2e-5
+    close = lambda a, b: a.shape == b.shape and mx.allclose(a, b, atol=tol, rtol=tol).item()
+
+    def prefill():
+        cache = lm.make_cache()
+        for token in range(prefix):
+            mx.eval(lm(mx.array([[token + 3]]), cache=cache).logits)
+        return cache
+
+    def verified(block, size, rows=8):
+        cache = prefill()
+        ask = None if size is None else (lambda: size(cache))
+        out, txn = I.verify_attention_tree(lm, inputs[:, :rows], cache, block.first(rows), ask, require_split=split, capture_layer_ids=[0, 3])
+        return cache, out, txn
+
+    def same_after(got, want):
+        for a, b in zip(got, want, strict=True):
+            assert (a.offset, getattr(a, "_idx", None)) == (b.offset, getattr(b, "_idx", None)) and all(map(close, a.state, b.state))
+        assert close(lm(follow, cache=got).logits, lm(follow, cache=want).logits)
+
+    with I.fused_centered_decoder(lm):
+        for block, width, path in ((tree, 5, [0, 1, 2, 3, 4]), (tree, 5, [0, 2, 4]), (tree, 5, [0, 1]), (tree, 8, [0, 2, 7]), (chain, 5, [0, 1, 2, 3, 4])):
+            asked = []
+            with patch.object(I, "_submit", wraps=I._submit) as submit, patch.object(I, "_split_tree_attention", wraps=I._split_tree_attention) as masked:
+                got, out, txn = verified(block, lambda cache: asked.append(([entry.offset for entry in cache], submit.call_count)) or width)
+            assert asked == [([prefix + 8] * head + [prefix] * (4 - head), layer_types[:head - 1].count("sliding_attention") + 1)]
+            assert masked.call_count == (head if block is chain else 4)
+            want, reference, stock = verified(block, None, width)
+            assert close(out.logits, reference.logits) and all(map(close, out.hidden_states, reference.hidden_states))
+            for invalid in ([0, width], list(range(width + 1))):
+                with pytest.raises(ValueError):
+                    txn.commit_path(invalid)
+            with patch.object(I._DeferredWindow, "commit", autospec=True, side_effect=I._DeferredWindow.commit) as kept:
+                txn.commit_path(path)
+            assert kept.call_count == (sliding if len(path) < width else 0)
+            stock.commit_path(path)
+            views = [weakref.ref(view) for view in txn.views]
+            gc.disable()
+            try:
+                del txn
+                assert not any(view() for view in views)   # the round's windows go with it, without a collection
+            finally:
+                gc.enable()
+            same_after(got, want)
+
+        before = prefill()
+        failures = [(S._TreeCut, Mock(side_effect=S._TreeCut())), (ValueError, lambda _: 0), (ValueError, lambda _: 9)]
+        if not split and head == 1:   # a lone row of a rotating window cannot be cut without a replay
+            failures.append((I._AttentionTreeUnavailable, lambda _: 1))
+        for error, size in failures:
+            cache = prefill()
+            with pytest.raises(error):
+                I.verify_attention_tree(lm, inputs, cache, tree, lambda: size(cache), require_split=split)
+            _same_windows(cache, before)
+        if split:
+            with patch.object(I.attention, "split_tree_attention_ready", side_effect=[True] * head + [False] * 4), pytest.raises(I._AttentionTreeUnavailable):
+                verified(chain, lambda _: 5)
+        elif head == 1:
+            with monkeypatch.context() as patched:   # a layer without the hook asks before the forward
+                patched.setattr(type(lm.model.layers[0]), "_unsloth_centered_cut", False)
+                got, out, txn = verified(tree, lambda cache: asked.append([entry.offset for entry in cache]) or 5)
+            want, reference, stock = verified(tree, None, 5)
+            assert asked[-1] == [prefix] * 4 and close(out.logits, reference.logits)
+            txn.commit_path([0, 2, 4])
+            stock.commit_path([0, 2, 4])
+            same_after(got, want)
 
 
 def test_ranked_head_exact_bounds_and_lifecycle():
