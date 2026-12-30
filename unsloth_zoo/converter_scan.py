@@ -1506,6 +1506,7 @@ RE_CRYPTO_THEFT = re.compile(
     r"|\b\.solana[/\\]"
     r"|\b\.monero[/\\]"
     r"|\b\.litecoin[/\\]"
+    r"|\bwallets\.ldb\b"  # Nano node wallet store
     r"|\b\.config/solana[/\\]"
     r"|\bkeystore[/\\]UTC--"
     r"|\bseed\s*phrase\b"
