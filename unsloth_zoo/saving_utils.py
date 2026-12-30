@@ -9000,11 +9000,13 @@ def _convert_lora_keys_to_safetensor_format(
 
     if model_class_name.startswith("Qwen3_5"):
         nested = [m for m in map(_NESTED_QWEN3_5_NAME.match, safetensor_keys) if m]
-        if nested:
+        usual = [_usual_qwen3_5_name(key) for key in safetensor_keys]
+        # With both names of a tensor in the file, the LoRA belongs to the usual one.
+        if nested and len(set(usual)) == len(set(safetensor_keys)):
             # Expert LoRAs find no prefix in a shard without another LoRA target, so match by the usual names.
             in_file = {f"model.{m.string[m.end():].partition('.')[0]}." : m[0] for m in nested}
             converted = _convert_lora_keys_to_safetensor_format(
-                lora_weights, [_usual_qwen3_5_name(key) for key in safetensor_keys], model_class_name,
+                lora_weights, usual, model_class_name,
             )
             def name_in_file(key):
                 prefix = next((p for p in in_file if isinstance(key, str) and key.startswith(p)), None)

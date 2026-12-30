@@ -254,6 +254,21 @@ def test_both_names_of_a_tensor_are_left_alone(files, tmp_path):
     assert _bytes(tmp_path) == before
 
 
+def test_the_lora_goes_into_the_usual_one_of_both_names(tmp_path):
+    model, base, tensors = _base_and_lora(tmp_path, target_modules = ["q_proj", "qkv"])
+    _write_base(str(base), tensors, 0, 1)
+    old = load_file(base / "model.safetensors")
+    save_file({**old, **tensors}, base / "model.safetensors", {"format": "pt"})
+    H.run_merge(model, str(base), str(tmp_path / "merged"), save_dtype = torch.float32)
+    found = H.read_safetensors_dir(str(tmp_path / "merged"))
+    assert set(found) == set(old) | set(tensors)
+    changed = {name for name in found if not torch.equal(found[name], {**old, **tensors}[name])}
+    assert changed == {
+        "model.language_model.layers.1.self_attn.q_proj.weight",
+        *(f"model.visual.blocks.{i}.attn.qkv.weight" for i in range(2)),
+    }
+
+
 def test_text_only_model_writes_the_usual_names(tmp_path):
     from peft import LoraConfig, get_peft_model
 
