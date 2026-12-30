@@ -15,13 +15,27 @@ pa = pytest.importorskip("pyarrow")
 pq = pytest.importorskip("pyarrow.parquet")
 
 ROOT = Path(__file__).resolve().parent.parent
-PROBE = """
-import sys
+CPU = """
 import datasets
-import pyarrow
-pyarrow.__version__ = sys.argv[1]
 from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
 assert apply_cpu_security_patches() == apply_cpu_security_patches()
+"""
+# MLX startup must not import PyArrow or datasets: the guard waits until datasets loads.
+MLX = f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("mlx_runtime_under_test", {str(ROOT / "unsloth_zoo" / "mlx" / "runtime.py")!r})
+runtime = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(runtime)
+runtime.install_mlx_security_patches()
+runtime.install_mlx_security_patches()
+assert not {{"datasets", "pyarrow.dataset", "pyarrow.parquet"}} & set(sys.modules)
+"""
+PROBE = """
+import sys
+import pyarrow
+pyarrow.__version__ = sys.argv[1]
+{install}
+import datasets
 import pyarrow.parquet as pq
 
 def show(label, read):
@@ -39,11 +53,11 @@ show("TABLE", lambda: pq.read_table(sys.argv[2]))
 """
 
 
-def _probe(tmp_path, version, compression):
+def _probe(tmp_path, install, version, compression):
     path = tmp_path / "rows.parquet"
     pq.write_table(pa.table({"text": ["one", "two"], "n": [1, 2]}), path, compression = compression)
     done = subprocess.run(
-        [sys.executable, "-c", PROBE, version, str(path), str(tmp_path / "cache")],
+        [sys.executable, "-c", PROBE.format(install = install), version, str(path), str(tmp_path / "cache")],
         env = {**os.environ, "PYTHONPATH": str(ROOT), "HF_HUB_OFFLINE": "1", "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": ""},
         capture_output = True, text = True, timeout = 600,
     )
@@ -51,6 +65,7 @@ def _probe(tmp_path, version, compression):
     return [line.split()[1] for line in done.stdout.splitlines() if line.startswith(("LOAD ", "STREAM ", "TABLE "))]
 
 
+@pytest.mark.parametrize("install", [CPU, MLX], ids = ["cpu", "mlx"])
 @pytest.mark.parametrize("version, compression, expected", [
     ("23.0.1", {"text": "snappy", "n": "brotli"}, "refused"),
     ("26.0.0", "brotli", "refused"),
@@ -58,5 +73,5 @@ def _probe(tmp_path, version, compression):
     ("23.0.1", "zstd", "2"),
     ("26.0.1", "brotli", "2"),
 ])
-def test_only_an_old_pyarrow_refuses_only_brotli(tmp_path, version, compression, expected):
-    assert _probe(tmp_path, version, compression) == [expected] * 3
+def test_only_an_old_pyarrow_refuses_only_brotli(tmp_path, install, version, compression, expected):
+    assert _probe(tmp_path, install, version, compression) == [expected] * 3
