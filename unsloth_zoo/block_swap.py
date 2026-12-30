@@ -1699,6 +1699,12 @@ def _opaque(hook):
     return disable(hook) if disable is not None else hook
 
 
+def _reads_no_output(function, inner = None):
+    """Only for a hook, or a closure around `inner`, that never reads an output's values: a replay may leave them unset."""
+    function._unsloth_reads_no_output = (weakref.ref(function), inner)
+    return function
+
+
 def _output_logits(output):
     out = getattr(output, "logits", None)
     if isinstance(out, torch.Tensor):
@@ -3630,7 +3636,7 @@ class BlockSwap:
             def run(*a, **k):
                 self._enter(i, a, {**(getattr(function, "keywords", None) or {}), **k})
                 return self._leave(i, module, function(*a, **k))
-            return inner(run, *args, **kw)
+            return inner(_reads_no_output(run, function), *args, **kw)
 
         run_in_checkpoint._unsloth_block_swap = self
         # Identity marker (functools.wraps copies attributes, not this self-reference's target).
@@ -3732,7 +3738,7 @@ class BlockSwap:
                     getattr(module, "_gradient_checkpointing_func", None)):
                 return output
             return self._leave(i, module, output)
-        return _opaque(hook)
+        return _reads_no_output(_opaque(hook))
 
     @_opaque
     def _leave(self, i, module, output):
