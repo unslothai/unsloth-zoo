@@ -1594,12 +1594,11 @@ def _on_cpu(args, kwargs):
     return getattr(getattr(q, "device", None), "type", None) == "cpu"
 
 
-# UNSLOTH_GDN_AUTOCAST=0 keeps float32 linear attention in float32 under bf16 autocast.
 _GDN_AUTOCAST = os.environ.get("UNSLOTH_GDN_AUTOCAST", "1") != "0"
 
 
 def _rocm_cards_without_bf16():
-    # RDNA 2: these kernels in bf16 end the process in LLVM (unslothai/unsloth issue 7922).
+    # gfx10* cards (RDNA 1 and 2): bf16 kernels end the process in LLVM (unslothai/unsloth issue 7922).
     import torch
     try:
         if not is_rocm_torch(torch) or not torch.cuda.is_available():
@@ -1631,7 +1630,6 @@ def _core_lowers_too():
 def _run_under_autocast(original, a):
     """fla's kernels ignore autocast, and in float32 their backward is about 100 times slower than in bf16."""
     import torch
-    # The gate g stays float32, as in a bf16 model.
     lowered = {name: a[name].to(torch.bfloat16) for name in ("q", "k", "v", "beta") if a.get(name) is not None}
     out, final_state = original(**{**a, **lowered})
     return out.to(torch.float32), final_state
@@ -1649,7 +1647,6 @@ def _make_cpu_gated_delta_rule(original, recurrent):
     def gated_delta_rule(*args, **kwargs):
         a = {**dict(zip(names, args)), **kwargs}
         if not _on_cpu(args, kwargs):
-            # A call that hands a recurrent state in or out is generation: it stays exact.
             if (
                 not recurrent and a.get("initial_state") is None and not a.get("output_final_state")
                 and _autocast_bf16(a.get("q"), no_bf16)

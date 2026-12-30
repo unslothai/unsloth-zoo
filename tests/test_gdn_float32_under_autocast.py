@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A 4-bit model loaded in float32 hands fla float32 q / k / v under bf16 autocast: about 100 times slower backward."""
-
 import contextlib
 import os
 import sys
@@ -21,8 +19,6 @@ except ImportError as _e:
 
 
 class _Cuda(torch.Tensor):
-    """A CPU tensor that says it is on a CUDA card."""
-
     device = property(lambda self: torch.device("cuda", 0))
 
 
@@ -112,7 +108,6 @@ def test_other_calls_stay_as_they_are(monkeypatch):
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("core, expected", [("none", bf16), ("older", fp32), ("new", bf16)])
 def test_an_older_unsloth_keeps_float32(monkeypatch, core, expected, compiled):
-    # Its self-check compares a float32 kernel with this one: in bf16 they differ and the compiled kernel is switched off.
     if core != "none":
         module = types.ModuleType(CORE)
         if core == "new":
