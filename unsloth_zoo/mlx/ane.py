@@ -1786,6 +1786,11 @@ def _prepare(model, tile, share):
             return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         except AneError as error:
             logger.warning("Neural Engine prefill stopped after %d of %d layers: %s", len(attached), total, error)
+        except Exception:
+            for mlp in attached:
+                if (split := mlp.__dict__.pop(_STATE, None)) is not None:
+                    split.close()
+            raise
         if spill and len(attached) <= len(mlps):
             logger.warning("Neural Engine prefill: free memory admits %d of %d layers%s", len(mlps), total,
                            f", streaming declined: {refusal}" if refusal else "")
@@ -1896,8 +1901,8 @@ def ane_prefill_mlp(model, ane_prefill = None, *, _modules = None):
             if ane_prefill and not getattr(model, "_unsloth_mlx_distributed_parallel_mode", None):
                 modules = _modules if _modules is not None else tuple(model.named_modules())
             if modules and not getattr(model, "_unsloth_ane_prepared", False):
-                model.__dict__["_unsloth_ane_prepared"] = True
                 status = prepare_ane_prefill(model)
+                model.__dict__["_unsloth_ane_prepared"] = True
                 if not status.layers:
                     logger.info("Neural Engine prefill is off: %s", status.reason)
             for _, module in modules:

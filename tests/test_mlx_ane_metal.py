@@ -8,7 +8,6 @@ import gc
 import os
 import time
 import weakref
-from unittest.mock import patch
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -1154,3 +1153,23 @@ def test_a_source_replaced_while_a_bank_is_built_attaches_none_of_it(monkeypatch
     assert status.layers == 0 and len(built) == 2
     assert all(ane._STATE not in vars(mlp) for mlp in model.layers)
     assert not built[0].bank.users and not built[0].program._finalizer.alive
+
+
+def test_prepare_cleans_up_on_unexpected_error(monkeypatch):
+    model, _ = _stream_model(monkeypatch, 10, 2, 6)
+    prepare, init, banks = ane.prepare_ane_prefill, ane._Bank.__init__, []
+    monkeypatch.setattr(ane, "prepare_ane_prefill", lambda m: prepare(m, tile = TILE))
+    monkeypatch.setattr(ane._Bank, "__init__", lambda self, *args, **kw: (init(self, *args, **kw), banks.append(self))[0])
+    monkeypatch.setattr(ane, "_stream_times", Mock(side_effect = [
+        RuntimeError("simulated metal failure"), *[{"savings": [[-1, -5], [-1, -5]], "gpu": [10, 20]}] * 20]))
+    try:
+        with pytest.raises(RuntimeError, match = "simulated metal failure"), ane.ane_prefill_mlp(model, True):
+            pass
+        assert any(type(b) is ane._Bank for b in banks) and not any(b.users or b.program._finalizer.alive for b in banks)
+        assert not any(ane._STATE in vars(m) for m in model.layers)
+        assert not getattr(model, "_unsloth_ane_prepared", False) and ane._PREPARED not in vars(model)
+        with ane.ane_prefill_mlp(model, True):
+            assert sum(ane._STATE in vars(m) for m in model.layers) == 6
+        assert model._unsloth_ane_prepared
+    finally:
+        ane.release_ane_prefill(model)
