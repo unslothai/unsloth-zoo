@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Markers that differ from the chat template only by a space must find every answer."""
-
 import pytest
 
 tokenizers = pytest.importorskip("tokenizers")
@@ -22,7 +20,6 @@ CHAT = [
 
 
 def make_tokenizer(kind):
-    """Byte-level: a space joins the next word. SentencePiece: the text also starts with a space of its own."""
     from transformers import PreTrainedTokenizerFast
 
     tok = tokenizers.Tokenizer(tokenizers.models.BPE(unk_token = "<unk>"))
@@ -132,7 +129,6 @@ def header_chat():
 
 
 def test_a_header_found_without_its_space_keeps_its_labels():
-    # The added token anchors the header, so its space was optional already.
     tok, ids = header_chat()
     labels = masked(tok, ids, "<|open|>user ", "<|open|>assistant ")
     assert tok.decode([t for t in labels if t != -100]) == "\nFour is right</s>\nYes</s>"
@@ -147,7 +143,6 @@ def test_a_space_the_template_does_not_write_labels_like_auto_detection(space):
 
 
 def test_a_newline_before_the_markers_still_ends_the_answer_there():
-    # The first turn has no newline before it, which is no reason to replace the marker.
     tok, ids = header_chat()
     newline = tok("\n", add_special_tokens = False).input_ids[0]
     labels = masked(tok, ids, "\n<|open|>user\n", "\n<|open|>assistant\n")

@@ -158,7 +158,6 @@ pass
 
 
 def _token_spaces(token, tokenizer):
-    """(leading spaces, nothing but spaces) of a token."""
     piece = str(tokenizer.convert_ids_to_tokens(token))
     count = len(piece) - len(piece.lstrip("\u0120\u2581 "))
     return count, count == len(piece)
@@ -183,7 +182,6 @@ pass
 
 
 def _find_marker(marker, ids, spaces, tokenizer):
-    """Where the marker's tokens stand in `ids`, and which of these lack the space the marker ends with."""
     core, found, unspaced, i = marker[0], [], [], -1
     while core:
         try: i = ids.index(core[0], i + 1)
@@ -542,7 +540,6 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         raise ValueError("Unsloth: Auto-detection produced an empty marker - pass instruction_part and response_part.")
 
     probe_ids = tok(full, add_special_tokens = False).input_ids
-    # The first turn may lack what stands before a marker ("\nUSER:").
     if _contextual is not None: _contextual[None] = full[full.find(A):]
     def count_matches(core):
         if not core: return 0
@@ -1120,7 +1117,6 @@ def train_on_responses_only(
             _detected = get_chat_template_parts(processor, _contextual = _seen)
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
             if _detected_parts and force_match and not native_tokens:
-                # Same text up to the spaces around it, but "ASSISTANT:" and " ASSISTANT:" can be other tokens.
                 _probe_text = _seen.pop(None)
                 _probe_ids = tokenizer(_probe_text, add_special_tokens = False).input_ids
                 _parts = []
@@ -1162,7 +1158,6 @@ def train_on_responses_only(
     Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
-    # The final spaces a marker needs behind its tokens. A marker taken from the template only skips them.
     spaced_markers = []
     skip_spaces = final_spaces.get(response_part, 0)
     if force_match and not native_tokens and not _auto_parts:
@@ -1898,7 +1893,6 @@ def train_on_responses_only(
                             visible -= 1
                 forged = _forged_positions(source_list, tool_ranges, visible)
             if spaced_markers and forged_filler is not None:
-                # "A:b" in a message is not the marker "A: ".
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer)[1] for m, s in spaced_markers))
             if forged:
