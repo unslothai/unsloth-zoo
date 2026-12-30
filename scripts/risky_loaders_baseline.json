@@ -128,6 +128,14 @@
     },
     {
       "file": "unsloth_zoo/llama_cpp.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "7451725286199b28",
+      "count": 1,
+      "reason": "Loads this package's own pickle_guard.py, located via __file__."
+    },
+    {
+      "file": "unsloth_zoo/llama_cpp.py",
       "rule": "unpinned-code-fetch",
       "sink": "branch-head-url",
       "digest": "80810a33aa75c309",
