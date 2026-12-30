@@ -7861,6 +7861,13 @@ def test_sampled_top_k_orders_ties_across_partial_simd_groups():
         assert values[:, 0].tolist() == [[row[i] for i in order] for row, order in zip(rows, expected)]
 
 
+def _lowest_ids_of_top_k(logprobs, top_k):
+    """apply_top_k, but of equal scores the lowest ids stay: which ones argpartition keeps depends on the MLX version."""
+    rows = [sorted(range(len(row)), key = row.__getitem__, reverse = True)[:top_k] for row in logprobs.tolist()]
+    kept = mx.array(rows)
+    return mx.put_along_axis(mx.full(logprobs.shape, -mx.inf, logprobs.dtype), kept, mx.take_along_axis(logprobs, kept, axis = -1), axis = -1)
+
+
 def test_sampled_top_k_logits_matches_stock_sampler():
     from mlx_lm import sample_utils
     from unsloth_zoo.mlx import inference, speculative as S
@@ -7895,7 +7902,7 @@ def test_sampled_top_k_logits_matches_stock_sampler():
                 filtered = sample_utils.apply_top_p(filtered, params.top_p)
             if params.min_p:
                 filtered = sample_utils.apply_min_p(filtered, params.min_p, 1)
-            filtered = sample_utils.apply_top_k(filtered, params.top_k)
+            filtered = _lowest_ids_of_top_k(filtered, params.top_k)
             ref_tok = mx.vmap(lambda r, k: mx.random.categorical(r * (1 / params.temperature), key = k))(filtered, ref_keys)
             ref_sc = mx.take_along_axis(lp, ref_tok[:, None], axis = -1)[:, 0]
             got_tok, got_sc = inference._sampled_top_k_logits(
