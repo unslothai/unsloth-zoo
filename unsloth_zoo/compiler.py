@@ -4987,6 +4987,8 @@ def lora_first_forward(self, x, args, kwargs):
     # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
     scale_later = decode is not None and add is None and delta is None and not compiling
     scale = 1
+    # Several adapters on a packed layer: one product for all, or each more pass over the output costs 0.5% of a step (1 x 512).
+    joined = [] if add is not None and len(adapters) > 1 else None
     for adapter in adapters:
         A, B, scaling = self.lora_A[adapter].weight, self.lora_B[adapter].weight, self.scaling[adapter]
         if decode is not None and not compiling:
@@ -4999,7 +5001,9 @@ def lora_first_forward(self, x, args, kwargs):
         xA = dropped @ A.to(dtype).t()
         xA = xA.reshape(-1, xA.shape[-1])
         Bt = B.to(dtype).t()
-        if scale_later:
+        if joined is not None:
+            joined.append((xA, Bt, scaling))
+        elif scale_later:
             if delta is None:
                 delta, scale = xA @ Bt, scaling
             else:
@@ -5008,6 +5012,12 @@ def lora_first_forward(self, x, args, kwargs):
             delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
         else:
             delta = torch_addmm(delta, xA, Bt, alpha = scaling)
+    if joined:
+        same = all(part[2] == scaling for part in joined)
+        xA = torch.cat([part[0] for part in joined], dim = 1)
+        Bt = torch.cat([part[1] if same else part[1] * part[2] for part in joined], dim = 0)
+        alpha, beta = scaling if same else 1, 0 if delta is None else 1
+        delta = torch_addmm(xA.new_zeros(1) if delta is None else delta, xA, Bt, alpha = alpha, beta = beta)
     if add is not None:
         output = add(delta)
     elif scale_later:

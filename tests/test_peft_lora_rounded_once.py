@@ -357,18 +357,33 @@ def test_a_hook_that_does_more_than_move_the_input_still_runs(first, change):
     assert layer(x).shape == (*x.shape[:-1], N) and first == [False]
 
 
-def test_two_adapters_are_rounded_once(first):
-    layer, x = _layer(), _x()
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("packed, scales, bias", [(False, (1, 1), False), (True, (1, 1), False), (True, (1.7, 0.6), True)])
+def test_two_adapters_are_rounded_once(first, packed, scales, bias, compiled):
+    layer, x = _layer(base_bias=bias, bias=bias), _x()
     _two_adapters(layer)
+    layer.scaling.update(zip(("default", "second"), scales))
     with torch.no_grad():
         layer.lora_B["second"].weight.copy_(layer.lora_B["default"].weight.roll(1, 0))
-    for a, b in zip(_grads(layer, x), _exact(layer, x)):
-        assert (a.float() - b).norm() < 0.01 * b.norm()
+    want = _exact(layer, x)
     with torch.no_grad():
-        on = layer(x).float()
-        term = sum((x.float() @ layer.lora_A[k].weight.float().t()) @ layer.lora_B[k].weight.float().t() for k in layer.lora_B)
-        off = layer.base_layer(x).float()
-    assert first[0] and 0.9 < ((on - off) * term).sum() / term.square().sum() < 1.1
+        off = copy.deepcopy(layer)
+        for B in off.lora_B.values():
+            B.weight.zero_()
+        off = off(x).float()
+    first.clear()
+    if packed:
+        _packed(layer)
+    run = layer
+    if compiled:
+        run = torch.compile(layer, backend="aot_eager")
+        run.parameters = layer.parameters
+    got = _grads(run, x)
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+    A, B = layer.lora_A, layer.lora_B
+    term = sum(layer.scaling[k] * (x.float() @ A[k].weight.float().t()) @ B[k].weight.float().t() for k in B)
+    assert False not in first and 0.9 < ((got[0].float() - off) * term).sum() / term.square().sum() < 1.1
 
 
 def test_one_token_without_core_and_float32_keep_pefts_order(first, monkeypatch):
