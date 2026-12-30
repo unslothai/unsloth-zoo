@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""The import-time hf_xet 429 log scan reads a bounded amount, however large the logs are."""
 import __future__, ast, builtins, os, pathlib
 import pytest
 
@@ -12,7 +11,6 @@ MIB = 1 << 20
 
 @pytest.fixture
 def scan(monkeypatch):
-    """The scanner, with `scan.read` counting the log bytes it reads."""
     tree = ast.parse(_INIT.read_text(encoding = "utf-8"))
     node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "has_429_exact_full_read")
     ns = {"Path": pathlib.Path}

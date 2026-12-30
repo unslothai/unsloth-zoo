@@ -115,7 +115,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     log_dir = Path(log_dir).expanduser()
     marker = b"429 Too Many Requests"
     keep = len(marker) - 1
-    # hf_xet keeps about 250 MB of logs. Files past the total are read by the next imports.
+    # hf_xet keeps about 250 MB of logs; unreached logs stay in the manifest for later imports.
     max_file, max_total, max_manifest = 64 << 20, 256 << 20, 4 << 20
     manifest_path = log_dir / ".unsloth_429_scan.json"
     try:
@@ -139,7 +139,6 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
             previous = {}
     except Exception:
         previous = {}
-    # Unchanged inode, size and mtime reuse the last answer; a log that only grew is read from its old end.
     seen, todo = {}, []
     for name, path in paths.items():
         try:
@@ -184,7 +183,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                     break
                 if size <= max_file:
                     found = scan(f, start, size)
-                else:  # both ends of an oversized log
+                else:
                     half = max_file // 2
                     found = scan(f, key[1] - half, half) or scan(f, start, half)
         except OSError:
@@ -192,11 +191,10 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
         seen[name] = key + [found]
         if found:
             break
-    # Files not reached keep their old entry, so a grown log still resumes.
     seen = {**{k: v for k, v in previous.items() if k in paths}, **seen}
     tmp = None
     try:
-        # mkstemp, not a fixed pid name: in a shared HF cache another account could pre-plant a symlink there.
+        # mkstemp, not a fixed name: in a shared HF cache another account could pre-plant a symlink.
         import tempfile
         fd, tmp = tempfile.mkstemp(prefix = f"{manifest_path.name}.", suffix = ".tmp", dir = str(log_dir))
         with os.fdopen(fd, "w", encoding = "utf-8") as f:
