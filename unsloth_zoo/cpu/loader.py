@@ -4960,12 +4960,12 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
     api, is_private, error = HfApi(token = token), None, None
     try:
         repo_id = getattr(api.create_repo(repo_id = repo_id, private = True, exist_ok = True), "repo_id", None) or repo_id
-    except Exception:
-        pass  # a token without the right to create may still write to an existing repo
+    except Exception as exc:
+        error = exc  # a token without the right to create may still write to an existing repo
     try:
         is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
     except Exception as exc:
-        error = exc
+        error = error or exc
     if is_private is None:
         raise RuntimeError(
             f"Unsloth: private=True was requested, but the Hugging Face Hub did not say whether {repo_id!r} is "
