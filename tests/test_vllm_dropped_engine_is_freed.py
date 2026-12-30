@@ -27,6 +27,8 @@ def cores(monkeypatch, engine_tokenizers):
         alive_at_load.append(sum(ref() is not None for ref in made))
         llm = SimpleNamespace(core = Core())
         llm.core.llm = llm
+        model_config = SimpleNamespace(enable_sleep_mode = kwargs.get("enable_sleep_mode", False))
+        llm.core.vllm_config = SimpleNamespace(model_config = model_config)
         vllm_utils._LIVE_VLLM_ENGINES.add(llm.core)
         made.append(weakref.ref(llm.core))
         gc.collect()
@@ -54,12 +56,14 @@ def test_the_next_load_starts_without_the_dropped_engine(monkeypatch, cores, fro
     assert cores.alive_at_load == [0, 0, 0]
 
 
-def test_standby_keeps_the_heap_frozen_until_the_next_load(monkeypatch, cores):
-    for _ in range(2):
-        llm = _load(monkeypatch, "standby")
-        assert gc.get_freeze_count() > 2048   # sleep and wake collect in every step
-        del llm
-    assert cores.alive_at_load == [0, 0]
+@pytest.mark.parametrize("next_route", ["standby", "llm"])
+def test_a_standby_engine_stays_frozen_and_is_not_collected(monkeypatch, cores, next_route):
+    llm = _load(monkeypatch, "standby")
+    assert gc.get_freeze_count() > 2048   # each sleep and wake collects
+    del llm
+    llm = _load(monkeypatch, next_route)
+    assert cores.alive_at_load == [0, 1]
+    assert gc.get_freeze_count() > 2048 and cores.made[0]() is not None
 
 
 def test_an_engine_still_in_use_stays(monkeypatch, cores):

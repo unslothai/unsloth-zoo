@@ -2652,6 +2652,15 @@ _LIVE_VLLM_ENGINES = weakref.WeakSet()
 _VLLM_ENGINE_AT_WORK = [None]
 
 
+def _dropped_vllm_engines_can_go():
+    """Not beside a standby engine: each sleep and wake collects the whole heap, about 1 s if it is not frozen, and
+    freeing an engine that sleeps unmaps its KV cache twice, an error vLLM's allocator keeps for the next load."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    models = [getattr(getattr(core, "vllm_config", None), "model_config", None) for core in _LIVE_VLLM_ENGINES]
+    return len(models) > 0 and not any(getattr(model, "enable_sleep_mode", False) for model in models)
+pass
+
+
 @contextlib.contextmanager
 def _vllm_groups_stay_for_other_engines(engine):
     """What vLLM closes while `engine` loads or shuts down waits for the other engines; it is dropped if any is left."""
@@ -7638,7 +7647,7 @@ def load_vllm(
     global _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS, _UNSLOTH_NVFP4_DROP_INPUT_SCALES
     _UNSLOTH_FLASHINFER_UNUSABLE = False
 
-    if len(_LIVE_VLLM_ENGINES) > 0:
+    if _dropped_vllm_engines_can_go():
         # A dropped engine that gc has not seen yet keeps its memory and breaks this load's CUDA graph capture.
         gc.unfreeze()
         collect_garbage(after = _device_empty_cache)
@@ -8773,9 +8782,8 @@ def load_vllm(
         pass
 
     collect_garbage(after = _device_empty_cache)
-    if len(_LIVE_VLLM_ENGINES) > 0 and not unsloth_vllm_standby:
+    if _dropped_vllm_engines_can_go():
         # vLLM froze the heap: gc would never free this engine, nor its GPU memory, once the caller drops it.
-        # Standby stays frozen: each sleep and wake runs gc.collect(), about 1 s on the whole heap.
         gc.unfreeze()
     return llm
 pass
