@@ -506,11 +506,16 @@ class _RealMlxKeeper:
 
     def exec_module(self, module):
         module.__spec__ = self.modules[module.__name__][1]
-        if module.__name__ in _REAL_MLX_PACKAGES:
-            # Importing a submodule again would replace mlx_lm.generate, a function, by the module.
-            for name, (kept, _) in self.modules.items():
-                if name.startswith(f"{module.__name__}."):
-                    sys.modules.setdefault(name, kept)
+        # The body does not run again, so register what it imported. Importing mlx_lm.generate again
+        # would also replace the function mlx_lm.generate by the module.
+        top, _, rest = module.__name__.partition(".")
+        if top in _REAL_MLX_PACKAGES:
+            package = None if rest else top
+        else:
+            package = module.__name__.rpartition(".")[0]
+        for name, (kept, _) in self.modules.items():
+            if package and name.startswith(f"{package}."):
+                sys.modules.setdefault(name, kept)
 
 
 class _MlxModuleWorlds:

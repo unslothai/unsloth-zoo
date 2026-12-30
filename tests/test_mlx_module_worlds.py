@@ -81,7 +81,7 @@ def test_a_function_named_like_its_submodule_survives_the_swap(tmp_path):
 
 
 def test_a_zoo_mlx_module_is_registered_when_a_test_imports_it(tmp_path):
-    """`from unsloth_zoo.mlx import x` must not find a leftover attribute whose module is not in sys.modules."""
+    """`from unsloth_zoo.mlx import x` must register x and the modules x holds in sys.modules."""
     script = textwrap.dedent("""
         import sys, types
         import conftest
@@ -94,9 +94,16 @@ def test_a_zoo_mlx_module_is_registered_when_a_test_imports_it(tmp_path):
         worlds._install(worlds.base)
         from unsloth_zoo.mlx import part as again
         assert again is part and sys.modules.get("unsloth_zoo.mlx.part") is part
+        worlds._install(worlds.base)
+        from unsloth_zoo.mlx import whole
+        assert whole.part is part and sys.modules.get("unsloth_zoo.mlx.part") is part
+        worlds._install(worlds.base)
+        from unsloth_zoo.mlx import whole as again
+        assert again is whole and sys.modules.get("unsloth_zoo.mlx.part") is part
         print("OK")
     """)
     (tmp_path / "part.py").write_text("")
+    (tmp_path / "whole.py").write_text("from . import part\n")
     out = subprocess.run(
         [sys.executable, "-c", script, str(tmp_path)], cwd = _TESTS, capture_output = True, text = True, timeout = 600,
     )
