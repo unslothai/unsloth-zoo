@@ -8779,11 +8779,24 @@ def get_peft_config(save_directory):
 pass
 
 
+def _active_lora_adapters(model):
+    """The adapters the forward applies; base_model.set_adapter changes only this list, not model.active_adapter."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if len(getattr(model, "peft_config", None) or {}) < 2: return []
+    try:
+        active = model.active_adapters
+    except Exception:
+        return []
+    return list(active) if isinstance(active, (list, tuple)) else []
+pass
+
+
 def _lora_adapter_name(model):
     """The adapter load_lora serves: the active one, which PEFT names "default" unless the caller renamed it."""
     # All Unsloth Zoo code licensed under LGPLv3
     configs = getattr(model, "peft_config", None) or {}
-    name = getattr(model, "active_adapter", None)
+    active = _active_lora_adapters(model)
+    name = active[0] if active else getattr(model, "active_adapter", None)
     if isinstance(name, (list, tuple)):
         name = name[0] if len(name) == 1 else None
     if isinstance(name, str) and name in configs: return name
@@ -11197,6 +11210,30 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
 pass
 
 
+_JOINED_LORA_FIELDS = (
+    "peft_type", "r", "lora_alpha", "use_rslora", "use_dora", "bias", "lora_bias", "rank_pattern", "alpha_pattern",
+    "modules_to_save",
+)
+
+
+def _join_active_loras(model, names, peft_config, state_dict):
+    """One vLLM LoRA holds several adapters when they train different layers with the same rank and scale."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    parts = [_strip_lora_adapter_name(state_dict, name) for name in names]
+    joined = {k: v for part in parts for k, v in part.items()}
+    settings = [[getattr(model.peft_config[name], field, None) or None for field in _JOINED_LORA_FIELDS] for name in names]
+    same = all(x == settings[0] for x in settings)
+    if not same or len(joined) != sum(len(part) for part in parts):
+        raise NotImplementedError(
+            f"Unsloth: vLLM (fast_inference = True) cannot sample with the active LoRAs {names} together, because they "
+            "train the same layers or differ in r, lora_alpha or another LoRA setting. Activate one of them with "
+            "model.set_adapter, or load the model with fast_inference = False."
+        )
+    targets = {_LORA_KEY_RE.split(k)[0].rpartition(".")[2] for k in joined}
+    return {**peft_config, "target_modules": sorted(targets)}, joined
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11206,7 +11243,12 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
     from vllm.lora.request import LoRARequest
     if load_tensors:
         peft_config = _live_lora_config(model, save_directory)
-        state_dict = _strip_lora_adapter_name(_lora_tensors_for_vllm(model, reuse_gathered), _lora_adapter_name(model))
+        state_dict = _lora_tensors_for_vllm(model, reuse_gathered)
+        active = _active_lora_adapters(model)
+        if len(active) > 1:
+            peft_config, state_dict = _join_active_loras(model, active, peft_config, state_dict)
+        else:
+            state_dict = _strip_lora_adapter_name(state_dict, _lora_adapter_name(model))
         if exclude:
             # Folded into the base weights already: sending them too would apply the delta twice.
             state_dict = {k: v for k, v in state_dict.items() if _LORA_KEY_RE.split(k)[0] not in exclude}

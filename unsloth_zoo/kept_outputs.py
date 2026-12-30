@@ -214,9 +214,10 @@ class _Saved:
 
 
 class _Kept:
-    __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "__weakref__")
+    __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "layer", "asked", "__weakref__")
 
-    def __init__(self, previous):
+    def __init__(self, previous, layer = 0):
+        self.layer, self.asked = layer, collections.Counter()   # asked: not the cursor, which goes back per tile
         self.entries, self.cursor, self.pass_key = {}, collections.Counter(), None
         self.loaded, self.nbytes = False, collections.Counter()
         self.previous = previous if previous is not None else lambda: None
@@ -227,6 +228,12 @@ class _Kept:
     def retire(self):
         for saved in self.tensors():
             saved.retire()
+
+    def replayed(self):
+        unread = {(self.layer, kind, i) for kind, calls in self.entries.items() for i in range(self.asked[kind], len(calls))}
+        if not unread <= _STATE.unread:
+            _STATE.unread |= unread
+            _STATE.recount = True
 
     def load(self):
         if self.loaded:
@@ -256,6 +263,7 @@ class _State:
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
         self.want, self.limit, self.used = {}, {}, collections.Counter()
         self.layer = collections.Counter()   # most bytes of each kind in one layer
+        self.layers, self.unread, self.recount = 0, set(), False
         self.kinds = None                # those the card has room for, once sized
         self.tokens, self.sized_for = 0, 0   # this step's, and the most a step ran without kept outputs
         self.fresh, self.load_oom = True, False
@@ -276,6 +284,9 @@ class _State:
             self.sized_for, self.kinds = self.tokens, None
         elif self.phase in ("fill", "kept", "on"):
             self.limit = self._limits(device)
+        self.layers = 0
+        if self.recount:
+            self.layer, self.recount = collections.Counter(), False
 
     def _limits(self, device):
         if self.kinds is None:
@@ -458,7 +469,8 @@ def keep(kind, tensors, returned = True):
         state.forward_begins(tensors[0].device)
     kept = frame.outputs
     if kept is None:
-        kept = frame.outputs = _Kept(state.newest)
+        kept = frame.outputs = _Kept(state.newest, state.layers)
+        state.layers += 1
         state.newest = weakref.ref(kept)
         # At most two layers' outputs wait on the card for their copy.
         while len(state.pending) >= 2:
@@ -466,6 +478,11 @@ def keep(kind, tensors, returned = True):
             if waiting is not None:
                 waiting.retire()
         state.pending.append(state.newest)
+    calls = kept.entries.setdefault(kind, [])
+    key = (tuple(tuple(t.shape) for t in tensors), tensors[0].dtype)
+    if (kept.layer, kind, len(calls)) in state.unread:
+        calls.append((key, None))
+        return
     nbytes = sum(t.numel() * t.element_size() for t in tensors)
     state.used[kind] += nbytes
     if kind in _NF4_KINDS:   # as in _limits: the next batch may be a quarter longer
@@ -490,7 +507,7 @@ def keep(kind, tensors, returned = True):
             taken = None
             state.limit[kind] = 0
             KEPT_OUTPUT_STATS["refused"] += 1
-    kept.entries.setdefault(kind, []).append(((tuple(tuple(t.shape) for t in tensors), tensors[0].dtype), saved))
+    calls.append((key, saved))
 
 
 def take(kind, shapes, dtype):
@@ -521,7 +538,9 @@ def take(kind, shapes, dtype):
         KEPT_OUTPUT_STATS["mismatch"] += 1
         calls.clear()   # not the call the first pass made: run the rest of this replay
         return None
+    _STATE.unread.discard((kept.layer, kind, kept.cursor[kind]))
     kept.cursor[kind] += 1
+    kept.asked[kind] = max(kept.asked[kind], kept.cursor[kind])
     kept.load()
     previous = kept.previous()
     if previous is not None:

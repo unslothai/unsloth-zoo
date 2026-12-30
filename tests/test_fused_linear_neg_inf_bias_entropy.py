@@ -180,3 +180,33 @@ def test_single_pass_forward_with_all_neg_inf_first_block(monkeypatch, train_hea
             assert torch.isfinite(w.grad).all(), f"{dtype}: head grad has NaN / inf"
             assert (w.grad[~keep[0]] == 0).all(), f"{dtype}: masked head rows got a gradient"
             _close(w.grad, wd.grad, 4 * _tol(dtype), f"head grad {dtype}")
+
+
+@pytest.mark.parametrize("train_head", [False, True])
+@pytest.mark.parametrize("entropy_only", [False, True])
+def test_torch_masked_target_entropy_backward(train_head, entropy_only):
+    g = torch.Generator().manual_seed(5)
+    h = torch.randn(5, 8, generator = g).requires_grad_()
+    w = (torch.randn(19, 8, generator = g) * 0.2).requires_grad_(train_head)
+    b = torch.zeros(19)
+    b[[0, 9, 18]] = NEG
+    b.requires_grad_(train_head)
+    t = torch.tensor([0, 5, 9, 2, 18])
+    valid = torch.isfinite(b[t])
+    logp, ent = fused_linear_logprobs(
+        h, w, t, bias = b, temperature = 0.7, return_entropy = True, rows_per_chunk = 2,
+    )
+    ref_logp, ref_ent, _ = _oracle(h, w, b, t, 0.7)
+    assert torch.isneginf(logp[~valid]).all()
+    torch.testing.assert_close(ent.double(), ref_ent, rtol = 1e-5, atol = 1e-6)
+
+    def objective(lp, entropy):
+        # Include a masked target with zero incoming entropy gradient.
+        loss = entropy[1:].sum()
+        return loss if entropy_only else loss + lp[valid].sum()
+
+    inputs = (h, w, b) if train_head else (h,)
+    actual = torch.autograd.grad(objective(logp, ent), inputs)
+    expected = torch.autograd.grad(objective(ref_logp, ref_ent), inputs)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol = 1e-5, atol = 1e-6)

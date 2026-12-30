@@ -303,6 +303,10 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_qat.py -v -rs
 
+      - name: tests/test_mlx_vllm.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_vllm.py -v -rs
+
       - name: Install PEFT and Unsloth for the last two files
         if: matrix.part == 2
         # Last: the files above must run without PEFT or accelerate, which pyproject omits on Apple Silicon.
