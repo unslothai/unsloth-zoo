@@ -1591,13 +1591,12 @@ def _decode_int8(weight, scale, dtype):
 
 
 def _bnb8bit_packed_expert_conversions(model_conversions, hf_quantizer):
-    """transformers 4 packed every expert Linear to int8; 5 merges them into a dense stack, so decode them first."""
     from transformers.core_model_loading import WeightConverter, WeightRenaming, ConversionOps
     from copy import deepcopy
 
     class _Int8ExpertDecode(ConversionOps):
         def __init__(self, sources, original_ops, hf_quantizer):
-            self.hf_quantizer = hf_quantizer  # transformers >= 5.21 then keeps SCB in its checkpoint dtype
+            self.hf_quantizer = hf_quantizer  # transformers >= 5.21 keeps SCB's checkpoint dtype only for ops that set hf_quantizer
             self.sources = sources
             self.original_ops = original_ops
 
@@ -1611,7 +1610,6 @@ def _bnb8bit_packed_expert_conversions(model_conversions, hf_quantizer):
                 weights = input_dict.get(source + "$")
                 if weights is None:
                     continue
-                # Experts can be left dense one by one, so only an int8 weight takes the next scale.
                 scales = iter(input_dict.get(source.removesuffix("weight") + "SCB", ()))
                 out[source] = [_decode_int8(w, next(scales), dtype) if w.dtype == torch.int8 else w for w in weights]
             kwargs["source_patterns"] = self.sources
@@ -1699,7 +1697,7 @@ def _cast_unquantized_passthrough(op, input_dict):
 
 
 def _unpack_for_plain_slot(out, model, full_layer_name):
-    """A router packed by transformers 4 is a plain weight on 5, and >= 5.27 refuses its packed shape: decode it here."""
+    """Decode transformers 4 packed weights in a plain (non-bnb) slot: transformers >= 5.27 refuses their packed shape."""
     if not HAS_BNB or model is None or not full_layer_name:
         return out
     if _is_bnb_module(model.get_submodule(full_layer_name.rpartition(".")[0])):
@@ -1717,7 +1715,6 @@ pass
 
 def _patch_prequantized_plain_weight_dtype(quantizer_cls, deserialize_cls):
     original_get_new_dtype = getattr(quantizer_cls, "get_new_dtype", None)
-    # transformers < 5.21 has no get_new_dtype and casts plain weights itself
     if original_get_new_dtype is not None and not getattr(original_get_new_dtype, "_unsloth_plain_dtype_patched", False):
 
         def patched_get_new_dtype(self, converter, param, dtype, *args, **kwargs):

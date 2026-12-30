@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""transformers 4 packed the router and every expert of a mixture-of-experts model; on 5 they are plain weights."""
 
 from __future__ import annotations
 
@@ -33,7 +32,6 @@ def _patched():
 
 
 def _pack(value, kind):
-    """The tensors a transformers 4 save holds for one Linear, and the float weight they stand for."""
     if kind == "8bit":
         scale = value.abs().amax(1)
         packed = (value / scale[:, None] * 127).round().to(torch.int8)
@@ -46,7 +44,6 @@ def _pack(value, kind):
 
 
 def _checkpoint(root, family, kind, dense_expert = None):
-    """The folder transformers 4 writes: every Linear packed, routers and experts included."""
     shape = dict(
         vocab_size = 128, hidden_size = 64, intermediate_size = 128, num_hidden_layers = 2, num_attention_heads = 4,
         num_key_value_heads = 2, num_experts_per_tok = 2, max_position_embeddings = 64, tie_word_embeddings = False,
@@ -96,12 +93,12 @@ def _assert_loaded(model, raw, want, family, kind, dtype):
                 torch.cat([want[f"{name}.{moe}.experts.{e}.{part}.weight"] for part in parts]) for e in range(8)
             ])
             torch.testing.assert_close(got.reshape(dense.shape).float(), dense, rtol = rtol, atol = 1e-7)
-        linear = layer.self_attn.q_proj.weight  # a real Linear stays packed
+        linear = layer.self_attn.q_proj.weight
         assert isinstance(linear, bnb.nn.Int8Params if kind == "8bit" else bnb.nn.Params4bit)
         assert torch.equal(linear.data, raw[f"{name}.self_attn.q_proj.weight"])
 
 
-@pytest.mark.parametrize("family", ["qwen3_moe", "phimoe"])  # phimoe renames the router and keeps it a Linear subclass
+@pytest.mark.parametrize("family", ["qwen3_moe", "phimoe"])
 @pytest.mark.parametrize("kind", ["4bit_double", "4bit", "8bit"])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32], ids = ["bf16", "fp32"])
 def test_a_transformers_4_save_loads(tmp_path, dtype, kind, family):
