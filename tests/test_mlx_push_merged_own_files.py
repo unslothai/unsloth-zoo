@@ -68,6 +68,7 @@ def _wire(monkeypatch, tmp_path):
     utils_mod = types.ModuleType("fakemlxpkg_own.utils")
     utils_mod.push_to_hub_merged = push
     utils_mod.mlx_save_method = None
+    utils_mod.check_adapter_format = lambda *args: None
     monkeypatch.setitem(sys.modules, "fakemlxpkg_own", pkg)
     monkeypatch.setitem(sys.modules, "fakemlxpkg_own.utils", utils_mod)
     loader_ns = {"__name__": "fakemlxpkg_own.loader", "__package__": "fakemlxpkg_own", "_refuse_offloaded": lambda *a, **k: None,

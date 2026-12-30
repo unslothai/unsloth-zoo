@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import re
 
+import pytest
 import torch
 
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator, _generation_prompt_fuses_answer
@@ -54,8 +55,11 @@ class _FakeProcessor:
         return out + (self.generation_prompt if add_generation_prompt else "")
 
     def __call__(self, text, padding = True, padding_side = "right", return_tensors = "pt",
-                 add_special_tokens = False, **kwargs):
+                 add_special_tokens = False, truncation = False, max_length = None, **kwargs):
         rows = [self.tokenizer.encode(t) for t in text]
+        if truncation and max_length:
+            left = getattr(self.tokenizer, "truncation_side", "right") == "left"
+            rows = [r[-max_length:] if left else r[:max_length] for r in rows]
         width = max(len(r) for r in rows)
 
         def pad(r, v):
@@ -126,11 +130,90 @@ def test_without_split_the_space_fuses():
     assert pieces[at:at + 3] == ["Assistant", ":", " Zuh"]
 
 
-def test_multi_turn_keeps_full_text_path():
+def answers_only(processor, batch):
+    ids, labels = batch["input_ids"], batch["labels"].clone()
+    start = processor.tokenizer.encode("Assistant:")
+    end = processor.tokenizer.encode("</s>")[0]
+    for row, label in zip(ids.tolist(), labels):
+        inside = False
+        for i, token in enumerate(row):
+            if not inside:
+                label[i] = -100
+            inside = (inside or row[max(i - len(start) + 1, 0):i + 1] == start) and token != end
+    return {"labels": labels}
+
+
+def make_answer_collator(processor, padding_side = "right"):
+    processor.tokenizer.padding_side = padding_side
+    collator = make_collator(processor, True)
+    collator.train_on_responses_only = lambda batch: answers_only(processor, batch)
+    return collator
+
+
+def valid(batch, row):
+    keep = batch["attention_mask"][row].bool()
+    return [batch[key][row][keep].tolist() for key in ("input_ids", "labels")]
+
+
+def trained(processor, batch, row = 0):
+    return [processor.tokenizer.decode([t]) for t in valid(batch, row)[1] if t != -100]
+
+
+def test_last_answer_of_a_long_chat_starts_where_generation_starts():
     processor = _FakeProcessor()
-    out = make_collator(processor, True)([chat("Zuh", "Hi")])
-    text = processor.apply_chat_template(chat("Zuh", "Hi")["messages"])
-    assert out["input_ids"][0].tolist() == processor.tokenizer.encode(text)
+    out = make_answer_collator(processor)([chat("Zuh", "Hi")])
+    messages = chat("Zuh", "Hi")["messages"]
+    prompt = processor.apply_chat_template(messages[:-1], add_generation_prompt = True)
+    assert valid(out, 0)[0] == processor.tokenizer.encode(prompt) + processor.tokenizer.encode("Hi</s>")
+    assert trained(processor, out) == [" Zuh", "</s>", "Hi", "</s>"]
+
+
+@pytest.mark.parametrize("padding_side", ["right", "left"])
+@pytest.mark.parametrize("neighbour", [
+    chat("Hello", "Again"),
+    {"messages": chat("Hello", "Again")["messages"][:-1]},
+])
+def test_a_row_does_not_depend_on_its_neighbours(neighbour, padding_side):
+    processor = _FakeProcessor()
+    collator = make_answer_collator(processor, padding_side)
+    row = chat("Zuh tee")
+    alone = valid(collator([row]), 0)
+    for batch in ([row, neighbour], [neighbour, row]):
+        out = collator(batch)
+        assert valid(out, batch.index(row)) == alone
+        assert trained(processor, out, batch.index(row)) == ["Zuh", " tee", "</s>"]
+        assert trained(processor, out, batch.index(neighbour)) == trained(processor, collator([neighbour]))
+
+
+def test_chats_that_end_with_a_question_keep_the_full_text_path():
+    processor = _FakeProcessor()
+    messages = chat("Hello", "Again")["messages"][:-1]
+    out = make_answer_collator(processor)([{"messages": messages}])
+    assert out["input_ids"][0].tolist() == processor.tokenizer.encode(processor.apply_chat_template(messages))
+    assert trained(processor, out) == [" Hello", "</s>"]
+
+
+def test_a_long_chat_may_end_in_an_empty_answer():
+    processor = _FakeProcessor()
+    messages = chat("Hello", "Again")["messages"][:-1] + [{"role": "assistant", "content": []}]
+    assert trained(processor, make_answer_collator(processor)([{"messages": messages}])) == [" Hello", "</s>", "</s>"]
+
+
+@pytest.mark.parametrize("turns", [4, 3])
+def test_an_unreadable_picture_stops_a_long_chat(turns):
+    messages = chat("Hello", "Again")["messages"][:turns]
+    messages[0]["content"].insert(0, {"type": "image", "image": "/no/such/picture.png"})
+    with pytest.raises(FileNotFoundError):
+        make_answer_collator(_FakeProcessor())([{"messages": messages}, chat("Zuh")])
+
+
+def test_left_truncation_keeps_the_end_of_a_long_chat():
+    processor = _FakeProcessor()
+    collator = make_answer_collator(processor)
+    processor.tokenizer.truncation_side = "left"
+    collator.max_seq_length, collator.truncation = 6, True
+    out = collator([chat("Hello", "Again")])
+    assert trained(processor, out)[-2:] == [" Again", "</s>"]
 
 
 def test_full_sequence_training_keeps_full_text_path():

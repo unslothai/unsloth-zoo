@@ -19914,6 +19914,7 @@ def _push_lora_adapters_to_hub(
     commit_description=None,
     create_pr=False,
     revision=None,
+    adapter_format="mlx",
 ):
     """No save_model fallback: it would overwrite adapters.safetensors with a full model."""
     from huggingface_hub import HfApi
@@ -19942,13 +19943,15 @@ def _push_lora_adapters_to_hub(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
-    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags, adapter_format)
 
     # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
+    weights, stale = "adapters.safetensors", "adapter_model.safetensors"
+    if adapter_format == "peft":
+        weights, stale = stale, weights
     _lora_allow_patterns = [
-        "adapters.safetensors",
+        weights,
         "adapter_config.json",
-        # `adapter_model.safetensors` is left out on purpose: MLX does not write it, so a PEFT file is stale.
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
@@ -19979,6 +19982,8 @@ def _push_lora_adapters_to_hub(
             create_pr=create_pr,
             revision=revision,
             allow_patterns=_lora_allow_patterns,
+            # A repo holding both formats does not load; the stale weights are deleted.
+            **({"delete_patterns": [stale]} if adapter_format == "peft" else {}),
         )
     except (AttributeError, TypeError) as exc:
         if _caller_wants_commit_metadata:
@@ -20001,6 +20006,35 @@ def _push_lora_adapters_to_hub(
     print(f"Unsloth: Pushed LoRA adapters to https://huggingface.co/{repo_id}")
 
 
+def _save_peft_adapter_into(model, save_directory):
+    """The PEFT writer needs a fresh folder; save_directory may already hold an earlier save."""
+    from .loader import _mlx_save_lora_adapters
+
+    folder = Path(save_directory)
+    if (folder / "adapters.safetensors").exists():
+        raise ValueError(
+            f"Unsloth MLX: {str(folder)!r} already holds an adapter in the MLX format, and a folder with both formats "
+            "does not load. Choose another folder for adapter_format='peft'."
+        )
+    with tempfile.TemporaryDirectory(prefix="unsloth_peft_adapter_") as scratch:
+        staged = Path(scratch) / "adapter"
+        _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
+        folder.mkdir(parents=True, exist_ok=True)
+        # Both files arrive before either replaces the earlier adapter: a disk can fill up halfway.
+        parts = {folder / f"{file.name}.tmp": file for file in staged.iterdir()}
+        try:
+            for part, file in parts.items():
+                precreate_private_temp(part, folder / file.name)
+                shutil.copyfile(file, part)
+            for part, file in parts.items():
+                target = folder / file.name
+                _inherit_target_permissions(part, target)
+                os.replace(part, target)
+        finally:
+            for part in parts:
+                part.unlink(missing_ok=True)
+
+
 _CUDA_SAVE_METHODS = ("fp8", "mxfp4", "nvfp4", "mxfp8", "lora_server")
 
 
@@ -20020,6 +20054,13 @@ def mlx_save_method(value, is_name=False):
     return name
 
 
+def check_adapter_format(adapter_format, method):
+    if adapter_format not in ("mlx", "peft"):
+        raise ValueError(f"Unsloth MLX: adapter_format={adapter_format!r}; expected 'mlx' or 'peft'.")
+    if adapter_format == "peft" and method != "lora":
+        warnings.warn(f"Unsloth: adapter_format='peft' has no effect with save_method={method!r}, which saves no adapter.")
+
+
 def save_pretrained_merged(
     model,
     tokenizer,
@@ -20034,9 +20075,12 @@ def save_pretrained_merged(
     commit_description=None,
     create_pr=False,
     revision=None,
+    adapter_format="mlx",
 ):
-    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision)."""
+    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
+    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read."""
     method = mlx_save_method(save_method or "lora")
+    check_adapter_format(adapter_format, method)
 
     if method == "lora":
         adapter_tensors = collect_mlx_lora_adapter_tensors(model)
@@ -20062,7 +20106,9 @@ def save_pretrained_merged(
             )
             for key in trainable
         )
-        if has_non_lora_trainable:
+        if adapter_format == "peft":
+            _save_peft_adapter_into(model, save_directory)
+        elif has_non_lora_trainable:
             save_trainable_adapters(model, save_directory)
         else:
             save_lora_adapters(model, save_directory)
@@ -20091,6 +20137,7 @@ def save_pretrained_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                adapter_format=adapter_format,
             )
         else:
             push_to_hub_merged(
