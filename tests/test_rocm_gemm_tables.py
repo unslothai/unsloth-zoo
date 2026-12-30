@@ -793,7 +793,6 @@ def test_products_before_the_import(install, monkeypatch, asked, used, bad):
 @pytest.mark.parametrize("before, after, runs", [(300 << 20, 300 << 20, 1), (60 << 20, 60 << 20, 0), (8 << 30, 60 << 20, 0),
                                                  (None, None, 0)])
 def test_no_test_product_on_a_full_card(install, monkeypatch, before, after, runs):
-    """It can be the first one of its thread, and hipBLASLt ends the process when its handle does not fit."""
     import torch.profiler
 
     fake, _, root = install
@@ -804,7 +803,7 @@ def test_no_test_product_on_a_full_card(install, monkeypatch, before, after, run
 
     @contextlib.contextmanager
     def profile(**_):
-        card.free = after  # another thread's work while the profiler starts
+        card.free = after
         yield types.SimpleNamespace(events = lambda: [])
 
     monkeypatch.setattr(torch.profiler, "profile", profile)
@@ -812,7 +811,6 @@ def test_no_test_product_on_a_full_card(install, monkeypatch, before, after, run
     tables = env[gt.LIBPATH]
     gt.check_late(card, env, say = said.append)
     assert len(card.made) == 2 * runs and gt.STATE["how"] == "tables"
-    # Without a product here nothing may have read the setting: the process's first one still has to find it.
     assert env == ({} if runs else {gt.LIBPATH: tables})
     assert len(said) == (after == 60 << 20) and all(gt.LIBPATH in text for text in said)
 
