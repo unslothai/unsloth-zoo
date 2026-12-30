@@ -612,6 +612,7 @@ from .preference import (
     FinitePreferenceBatchPlan,
     PreferenceRunContext,
     VisionPreferenceBatches,
+    _generation_media,
     build_reference_policy,
     create_kto_batch_plan,
     create_preference_batch_plan,
@@ -2957,12 +2958,33 @@ class MLXTrainer:
             notices.add(None)
         return None
 
+    def _switches_modality(self):
+        if _config_get(getattr(self.model, "_config", None), "model_type") != "phi4mm":
+            return False
+        reference = None if getattr(self.args, "reference_free", False) else getattr(self, "ref_model", None)
+        return any(getattr(scorer, "_base_weights", None) for scorer in (self.model, reference))
+
+    def _training_compile_decision(self, model, *, policy, **kwargs):
+        switching = self.preference_kind and self._switches_modality()
+        if switching and policy.mode == "eager":
+            policy = replace(policy, arch_overrides=(), backend_overrides=())
+        decision = resolve_training_compile(model, policy=policy, **kwargs)
+        if decision.enabled and switching:
+            reason = "Phi-4 switches decoder weights between batches"
+            if decision.strict_requested:
+                raise ValueError(f"Unsloth: strict mx.compile cannot be enabled because {reason}.")
+            return replace(decision, enabled=False, reason=reason, setting_recommendations=())
+        return decision
+
     def _preference_vision_options(self):
         if not self._is_vlm:
             return {}
+        config = getattr(self.model, "_config", {})
+        if self._switches_modality():
+            config = dict(config if isinstance(config, dict) else vars(config), _unsloth_switches_modality=True)
         return dict(
             processor=self._resolve_vlm_processor(),
-            model_config=getattr(self.model, "_config", {}),
+            model_config=config,
             image_size=getattr(self.args, "image_size", None),
         )
 
@@ -5399,12 +5421,12 @@ class MLXTrainer:
                 qual = getattr(model, "_unsloth_compile_qualification", None) or get_compile_qualification(model)
                 if qual is not None:
                     model._unsloth_compile_qualification = qual
-                self._compile_decision = resolve_training_compile(model, policy=compile_policy, args=args)
+                self._compile_decision = self._training_compile_decision(model, policy=compile_policy, args=args)
                 model._unsloth_compile_decision = self._compile_decision
                 if args.compile_trace:
-                    self._compile_trace = trace_compile_application(model, policy=compile_policy, args=args)
+                    self._compile_trace = trace_compile_application(model, decision=self._compile_decision)
                     model._unsloth_compile_trace = self._compile_trace
-                    model._unsloth_compile_explain = explain_compile_support(model, policy=compile_policy, args=args)
+                    model._unsloth_compile_explain = explain_compile_support(model, trace=self._compile_trace)
                 if args.compile_auto_tune:
                     self._compile_auto_tune_applied = self._apply_compile_recommendations(
                         args, self._compile_decision
@@ -6813,22 +6835,14 @@ class MLXTrainer:
             if _compile_decision is None or (
                 _compile_decision.enabled and args.use_cce and not use_cce
             ):
-                _compile_decision = resolve_training_compile(
+                _compile_decision = self._training_compile_decision(
                     model, policy=compile_policy, args=args, use_cce=bool(use_cce),
                 )
             model._unsloth_compile_decision = _compile_decision
             if getattr(args, "compile_trace", True):
-                self._compile_trace = getattr(self, "_compile_trace", None) or trace_compile_application(
-                    model,
-                    policy=compile_policy,
-                    args=args,
-                )
+                self._compile_trace = trace_compile_application(model, decision=_compile_decision)
                 model._unsloth_compile_trace = self._compile_trace
-                model._unsloth_compile_explain = explain_compile_support(
-                    model,
-                    policy=compile_policy,
-                    args=args,
-                )
+                model._unsloth_compile_explain = explain_compile_support(model, trace=self._compile_trace)
             if _compile_decision.should_raise:
                 raise ValueError(
                     f"Unsloth: strict mx.compile requested for VLM arch "
@@ -7065,15 +7079,22 @@ class MLXTrainer:
                     f"rows but declares {expected}."
                 )
 
-        def _capture_generation_prompt(split_name, prompt_text):
+        def _capture_generation_prompt(split_name, prompt_text, media=None):
             """Keep the scorer's rendered prompt, not the row: templates may carry state and iterables may reuse rows."""
             budget = _generation_budget.get(split_name)
             if budget is None or budget[0] >= budget[1]:
                 return
             budget[0] += 1
+            if media is not None:
+                ids = tuple(int(i) for i in media["input_ids"][0])
+                if len(ids) >= args.max_seq_length:
+                    budget[0] -= 1
+                    return
+                _generation_source.append((split_name, prompt_text, ids, _generation_media(media)))
+                return
             try:
                 encoded = encode_generation_prompt_text(
-                    self.tokenizer, prompt_text,
+                    _get_processor_tokenizer(self._resolve_vlm_processor()) if is_vlm else self.tokenizer, prompt_text,
                     max_seq_length=args.max_seq_length,
                     max_new_tokens=args.generation_max_tokens,
                 )
@@ -7081,7 +7102,7 @@ class MLXTrainer:
                 # An empty recovery still trains, so free the slot, do not fail.
                 budget[0] -= 1
                 return
-            _generation_source.append((split_name,) + encoded)
+            _generation_source.append((split_name, *encoded, None))
         text_completion_only_loss = _text_completion_only_loss_arg(args)
         text_assistant_only_loss = _text_assistant_only_loss_arg(args, self._distillation_spec())
 
@@ -7152,7 +7173,7 @@ class MLXTrainer:
                         )
                         return plan
                     prompt_sink = (
-                        (lambda text, _n=_split_name: _capture_generation_prompt(_n, text))
+                        (lambda text, media=None, _n=_split_name: _capture_generation_prompt(_n, text, media))
                         if _samples_prompts else None
                     )
                     if self.preference_kind == "kto":
@@ -7579,11 +7600,13 @@ class MLXTrainer:
             # the next steps draw. Rendering is not in here: the prompts were
             # built during the plan's pass, under the preservation that takes.
             with _preserved_preprocessing_rng():
-                labels = [name for name, _text, _ids in _generation_source]
-                prompts = [text for _name, text, _ids in _generation_source]
+                processor = self._resolve_vlm_processor() if is_vlm else self.tokenizer
+                labels = [row[0] for row in _generation_source]
+                prompts = [row[1] for row in _generation_source]
                 requests = [
-                    GenerationRequest(prompt_token_ids=ids)
-                    for _name, _text, ids in _generation_source
+                    GenerationRequest(prompt_token_ids=ids, vision_inputs=inputs,
+                                      max_tokens=None if inputs is None else min(args.generation_max_tokens, args.max_seq_length - len(ids)))
+                    for _, _, ids, inputs in _generation_source
                 ]
                 if not requests:
                     _main_print(
@@ -7600,7 +7623,7 @@ class MLXTrainer:
                     local_error = None
                     try:
                         result = generate_batch(
-                            decode_model, self.tokenizer, requests,
+                            decode_model, processor, requests,
                             defaults=defaults,
                         )
                     except BaseException as error:
@@ -9061,13 +9084,6 @@ class MLXTrainer:
                     "eval_dataset instead."
                 )
             if _sampling_eval:
-                if is_vlm:
-                    raise ValueError(
-                        "Unsloth MLX preference: generate_during_eval samples "
-                        "from token ids alone, so a vision-language model's "
-                        "prompts would lose their images. Turn it off for this "
-                        "model."
-                    )
                 if self.eval_dataset is None:
                     raise ValueError(
                         "Unsloth MLX preference: generate_during_eval needs an "
