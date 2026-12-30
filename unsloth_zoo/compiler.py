@@ -4864,6 +4864,9 @@ torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
 # Packed layers of a split model or with several adapters: for fewer rows (batch x tokens) this order was up to 0.8% slower
 # (1 x 512 tokens, RTX 3060). Compiled layers have no limit: it would add a guard on the shape.
 torch_lora_first_min_rows = 768
+# With fewer inputs, or few rows when not compiled, a bias is added before the LoRA: as one more pass after it the step took
+# up to 0.9% longer (Qwen2.5-0.5B and 1.5B, 1 x 512 tokens, RTX 3060).
+torch_lora_bias_last_min_width = 2048
 
 def lora_first_wanted():
     # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
@@ -4976,15 +4979,20 @@ def lora_first_forward(self, x, args, kwargs):
         ):
             return None
         W = W.to(dtype)
-    # The biases come last: a LoRA term added to a bias in bfloat16 is lost as it is on a rounded base output.
+    # A bias comes last: a LoRA term added to a bias in bfloat16 is lost as it is on a rounded base output.
     delta, bias = None, base.bias
     for adapter in adapters:
         lora_bias = self.lora_B[adapter].bias
         if lora_bias is not None:
             lora_bias = self.scaling[adapter] * lora_bias.float()
             bias = lora_bias if bias is None else bias.float() + lora_bias
+    if bias is not None and (
+        base.in_features < torch_lora_bias_last_min_width
+        or (not compiling and x2.shape[0] < torch_lora_first_min_rows)
+    ):
+        delta, bias = bias.to(dtype), None
     # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
-    scale_later = decode is not None and add is None and not compiling
+    scale_later = decode is not None and add is None and delta is None and not compiling
     scale = 1
     # Several adapters on a packed layer: one product for all, or each more pass over the output costs 0.5% of a step (1 x 512).
     joined = [] if add is not None and len(adapters) > 1 else None
@@ -5015,7 +5023,8 @@ def lora_first_forward(self, x, args, kwargs):
         same = all(part[2] == scaling for part in joined)
         xA = torch.cat([part[0] for part in joined], dim = 1)
         Bt = torch.cat([part[1] if same else part[1] * part[2] for part in joined], dim = 0)
-        delta = torch_addmm(xA.new_empty(1), xA, Bt, alpha = scaling if same else 1, beta = 0)
+        alpha, beta = scaling if same else 1, 0 if delta is None else 1
+        delta = torch_addmm(xA.new_empty(1) if delta is None else delta, xA, Bt, alpha = alpha, beta = beta)
     if add is not None:
         output = add(delta)
     elif scale_later:

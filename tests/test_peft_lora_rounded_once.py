@@ -208,8 +208,9 @@ def test_a_compiled_step_gives_the_padded_gradients(monkeypatch, bias):
 
 @pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("packed, lora_bias", [(False, False), (True, False), (False, True)])
-def test_a_bias_as_large_as_the_output_does_not_hide_a_small_lora(first, packed, lora_bias, compiled):
+def test_a_bias_as_large_as_the_output_does_not_hide_a_small_lora(first, packed, lora_bias, compiled, monkeypatch):
     # Vision towers, and the query, key and value layers of Qwen 2.5.
+    monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_bias_last_min_width", K)
     layer, x = _layer(base_bias=True, bias=lora_bias), _x()
     with torch.no_grad():
         layer.base_layer.bias.normal_(std=float((x.float() @ layer.base_layer.weight.float().t()).std()) * 3)
@@ -229,6 +230,22 @@ def test_a_bias_as_large_as_the_output_does_not_hide_a_small_lora(first, packed,
     if lora_bias:
         term, got[0] = term - term.mean((0, 1)), got[0].float() - (got[0].float() - base).mean((0, 1))
     assert 0.9 < ((got[0].float() - base) * term).sum() / term.square().sum() < 1.1
+
+
+def test_small_layers_and_batches_add_the_bias_first(first, monkeypatch):
+    # One more pass over the output costs them speed.
+    def share(rows=2048, width=2048):
+        monkeypatch.setitem(LoraLinear.forward.__globals__, "torch_lora_bias_last_min_width", width)
+        layer, x = _layer(base_bias=True), _x(rows)
+        with torch.no_grad():
+            layer.base_layer.bias.normal_(std=float((x.float() @ layer.base_layer.weight.float().t()).std()) * 3)
+            base = copy.deepcopy(layer).float().base_layer(x.float())
+        term = _exact(layer, x)[0] - base
+        return float(((_grads(layer, x)[0].float() - base) * term).sum() / term.square().sum())
+
+    assert share(width=K) > 0.9
+    assert share() < 0.6 and share(rows=256, width=K) < 0.6
+    assert first.count(True) == 3
 
 
 def test_dropout_draws_the_same_mask(first, monkeypatch):
