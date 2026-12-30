@@ -67,6 +67,13 @@ def test_the_template_markers_find_every_answer(kind, space):
     assert trained(tok, ">>> User:" + space, ">>> Assistant:" + space) == "Fourisright|Yes|"
 
 
+def test_a_marker_that_is_only_found_at_the_start_of_the_text_is_replaced():
+    tok = make_tokenizer("sentencepiece")
+    tok.chat_template = TEMPLATE.replace("'>>>", "'\\n>>>")
+    ids = tok(tok.apply_chat_template(CHAT, tokenize = False)[1:], add_special_tokens = False).input_ids
+    assert masked(tok, ids, " >>> User:", " >>> Assistant:") == masked(tok, ids, None, None)
+
+
 @pytest.mark.parametrize("chat_template", [None, TEMPLATE])
 def test_a_final_space_needs_no_chat_template(chat_template):
     tok = make_tokenizer("byte-level")

@@ -542,7 +542,8 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         raise ValueError("Unsloth: Auto-detection produced an empty marker - pass instruction_part and response_part.")
 
     probe_ids = tok(full, add_special_tokens = False).input_ids
-    if _contextual is not None: _contextual[None] = (probe_ids, full)
+    # The first turn may lack what stands before a marker ("\nUSER:").
+    if _contextual is not None: _contextual[None] = full[full.find(A):]
     def count_matches(core):
         if not core: return 0
         return sum(probe_ids[i : i + len(core)] == core for i in range(len(probe_ids) - len(core) + 1))
@@ -1120,16 +1121,14 @@ def train_on_responses_only(
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
             if _detected_parts and force_match and not native_tokens:
                 # Same text up to the spaces around it, but "ASSISTANT:" and " ASSISTANT:" can be other tokens.
-                _probe_ids, _probe_text = _seen.pop(None)
+                _probe_text = _seen.pop(None)
+                _probe_ids = tokenizer(_probe_text, add_special_tokens = False).input_ids
                 _parts = []
                 for given, found in zip((instruction_part, response_part), _detected):
                     marker, spaces = _free_final_spaces(_find_common_token_ids(given, tokenizer, True), given, tokenizer)
                     at, unspaced = _find_marker(marker, _probe_ids, spaces, tokenizer)
-                    hits = len(at) - len(unspaced)
                     core = _seen.get(found) or _find_common_token_ids(found, tokenizer, True)
-                    turns = len(_find_marker(core, _probe_ids, 0, tokenizer)[0])
-                    # The first turn may lack what stands before the marker ("\nUSER:").
-                    if hits < turns and (hits == 0 or hits < max(turns - 1, _probe_text.count(given))):
+                    if len(at) - len(unspaced) < len(_find_marker(core, _probe_ids, 0, tokenizer)[0]):
                         contextual[found] = core
                         tail = given[len(given.rstrip()):]
                         tail = tail[:len(tail) - len(tail.lstrip(" "))]
