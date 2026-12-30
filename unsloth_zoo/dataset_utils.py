@@ -89,8 +89,23 @@ def _without_dummy_prefix(ids, text, tokenizer):
 pass
 
 
+def _count_sublist(part, ids):
+    """How often `part` stands in `ids`; an empty part never does."""
+    if not part: return 0
+    return sum(ids[i : i + len(part)] == part for i in range(len(ids) - len(part) + 1))
+pass
+
+
 def _find_common_token_ids(component, tokenizer, force_match = False):
     """Returns (core, optional_left, optional_right); callers must treat an empty core as "no match"."""
+    if force_match and component.endswith(" ") and component.strip():
+        # "Assistant: " + "Yes" is "Assistant", ":", " Yes": the final space is a token of its own only before a digit.
+        ids = lambda text: tokenizer(text, add_special_tokens = False).input_ids
+        short = component.rstrip(" ")
+        head, whole = ids(short), ids(component)
+        if len(head) < len(whole) and whole[:len(head)] == head and ids(component + "a")[:len(whole)] != whole:
+            core, left, right = _find_common_token_ids(short, tokenizer, True)
+            return core, left, right + whole[len(head):]
     right_text = ""
     if   component.endswith (" "): right_text = " "
     elif component.endswith("\n"): right_text = "\n"
@@ -503,9 +518,8 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         raise ValueError("Unsloth: Auto-detection produced an empty marker - pass instruction_part and response_part.")
 
     probe_ids = tok(full, add_special_tokens = False).input_ids
-    def count_matches(core):
-        if not core: return 0
-        return sum(probe_ids[i : i + len(core)] == core for i in range(len(probe_ids) - len(core) + 1))
+    if _contextual is not None: _contextual[None] = probe_ids
+    count_matches = lambda core: _count_sublist(core, probe_ids)
     def validate(part, part_name):
         counts = []
         for cand in (part, " " + part, "\n" + part):
@@ -1074,8 +1088,16 @@ def train_on_responses_only(
     reasoning_header = []
     if not _auto_parts and not getattr(_validating_parts, "on", False):
         try:
-            _detected = get_chat_template_parts(processor)
+            _seen = {}
+            _detected = get_chat_template_parts(processor, _contextual = _seen)
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
+            if _detected_parts and force_match and not native_tokens:
+                # Same markers up to the spaces around them, but "ASSISTANT:" and " ASSISTANT:" can be other tokens.
+                hits = lambda ids: _count_sublist(ids[0], _seen[None])
+                for given, found in zip((instruction_part, response_part), _detected):
+                    core = _seen.get(found) or _find_common_token_ids(found, tokenizer, True)
+                    if hits(_find_common_token_ids(given, tokenizer, True)) < hits(core):
+                        contextual[given] = core
             if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
                 header = _detected[1].strip().removesuffix("<think>").rstrip()
                 # Without eos_token or get_added_vocab the detected header can include the previous turn's EOS.
