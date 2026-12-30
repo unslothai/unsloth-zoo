@@ -693,10 +693,15 @@ def test_few_rows_reader_and_target_packing(monkeypatch, tmp_path):
     for bits, gs, dtype in ((3, 64, mx.bfloat16), (4, 32, mx.bfloat16), (4, 64, mx.float16), (4, 128, mx.bfloat16), (5, 64, mx.bfloat16), (6, 64, mx.bfloat16), (8, 64, mx.float16)):
         w = mx.quantize(mx.random.normal((512, 1024), key=mx.random.key(bits * 31 + gs)).astype(dtype), group_size=gs, bits=bits)
         tile, x = matmul.lane_pack(*w, gs, bits=bits), mx.random.normal((16, 1024), key=mx.random.key(7)).astype(dtype)
-        shifted, full = mx.concatenate((mx.zeros((1,), dtype), x[:8].reshape(-1)))[1:].reshape(8, 1024), repack.few_rows(x, tile, bits, group_size=gs)
+        shifted = mx.concatenate((mx.zeros((1,), dtype), x[:8].reshape(-1)))[1:].reshape(8, 1024)
+        kernel = Mock(wraps=repack._few_rows_kernel())
+        with patch.object(repack, "_few_rows_kernel", return_value=kernel):
+            full = repack.few_rows(x, tile, bits, group_size=gs)
+            assert dict(kernel.call_args.kwargs["template"])["FULL_ROWS"]
+            assert repack._same_bits(repack.few_rows(x[:15], tile, bits, group_size=gs), full[:15])
+            assert not dict(kernel.call_args.kwargs["template"])["FULL_ROWS"]
         assert all(repack._same_bits(repack.few_rows(x[:m], tile, bits, group_size=gs), mx.quantized_matmul(x[:m], *w, transpose=True, group_size=gs, bits=bits)) for m in (4 if bits == 4 else 6, 8, 16))
         assert repack._same_bits(repack.few_rows(shifted, tile, bits, group_size=gs), full[:8]) and repack._same_bits(repack.few_rows(x[:5], tile, bits, group_size=gs), full[:5])
-
     recs, tiles = [_qlinear(2048, 512, bits=b, freeze=True) for b in (5, 5, 2)], [_qlinear(2048, 512, bits=b, freeze=True) for b in (4, 4, 8)]
     x = mx.random.normal((1, 24, 2048), key=mx.random.key(23)).astype(mx.bfloat16)
     stock = {"r5": {m: recs[0](x[:, :m]) for m in (8, 16)}, "t4": {m: tiles[0](x[:, :m]) for m in (4, 8, 16)}, "t8": {m: tiles[2](x[:, :m]) for m in (8, 16)}}

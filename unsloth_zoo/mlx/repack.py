@@ -312,7 +312,7 @@ _FEW_ROWS_SOURCE = """
     constexpr int BK = 128, WK = 8, BN = 32, LINE = GS * BITS / 32, RECORD = 32 * LINE + 32;
     constexpr short TK = BK / 16, TN = BN / 16;
     constexpr uint MASK = (1 << BITS) - 1;
-    const int M = x_shape[0], K = x_shape[1], G = K / GS, tile = threadgroup_position_in_grid.x;
+    const int M = FULL_ROWS ? 16 : x_shape[0], K = x_shape[1], G = K / GS, tile = threadgroup_position_in_grid.x;
     const uint simd = simdgroup_index_in_threadgroup;
     const short2 coord = Frag::get_coord();
     const short row = coord.y;
@@ -402,7 +402,7 @@ def few_rows(x, tile, bits, *, group_size=64):
     matmul.record_packed_launch(_few_rows_kernel, rows, bits, group_size)
     return _few_rows_kernel()(
         inputs=[tile, x],
-        template=[("T", x.dtype), ("GS", group_size), ("BITS", bits)],
+        template=[("T", x.dtype), ("GS", group_size), ("BITS", bits), ("FULL_ROWS", rows == _FEW_ROWS_MAX)],
         grid=(8 * n, 1, 1),
         threadgroup=(256, 1, 1),
         output_shapes=[(rows, n)],
