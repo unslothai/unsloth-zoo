@@ -85,10 +85,10 @@ NF4_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", -1)
 NF4_MAX_SLOTS = None if NF4_MAX_SLOTS < 0 else NF4_MAX_SLOTS
 NF4_SLOTS_PER_EXPERT = 1.0
 BF16_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", 32)
-# Slot cap for CUDA-graph steps below sm80 (no torch._grouped_mm) unless UNSLOTH_MOE_ROUTED_MAX_SLOTS is set.
+# Slot caps for CUDA-graph steps below sm80 (no torch._grouped_mm) unless UNSLOTH_MOE_ROUTED_MAX_SLOTS is set.
 GRAPH_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_GRAPH_MAX_SLOTS", 128)
-# The 16-bit kernel changes its tiles above 16 slots: on a T4 24 take twice as long as eager experts, 48 take 40 times.
-BF16_GRAPH_MAX_SLOTS = min(GRAPH_MAX_SLOTS, 16)
+# Above 16 slots _expert_config changes its tiles: on a T4 24 take twice as long as eager experts, 48 take 40 times.
+BF16_GRAPH_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_GRAPH_MAX_SLOTS", 16)
 _SLOTS_PINNED = "UNSLOTH_MOE_ROUTED_MAX_SLOTS" in os.environ
 
 

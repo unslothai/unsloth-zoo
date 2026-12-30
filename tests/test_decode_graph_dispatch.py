@@ -85,8 +85,21 @@ def test_prefill_and_training_never_read_the_graph_cap(R, monkeypatch):
         assert R.bf16_routes(True, 1, 8) and not R.bf16_routes(True, 2, 16) and not R.bf16_routes(False, 512, 4096)
     with S.graph_generate():   # the prefill of a recorded generate()
         assert not R._graph_decode_step()
-    x = torch.zeros(2, 8)
-    assert R.routed_moe_forward(torch.nn.Module(), x, torch.zeros(2, 4, dtype = torch.long), torch.zeros(2, 4)) is None
+    seen = []
+    monkeypatch.setattr(R, "triton", R.triton or object())
+    monkeypatch.setattr(R, "routed_mode", lambda: seen.append(1) or "0")
+    x, module = types.SimpleNamespace(is_cuda = True), torch.nn.Module()
+    with S.graph_generate(), S.graph_decode_step():
+        for grad, training, reads in ((True, False, []), (False, True, []), (False, False, [1])):
+            with torch.set_grad_enabled(grad):
+                assert R.routed_moe_forward(module.train(training), x, None, None) is None and seen == reads
+
+
+def test_the_graph_cap_is_read_per_card(R, monkeypatch):
+    monkeypatch.setattr(R, "_SLOTS_PINNED", False)
+    monkeypatch.setattr(R, "_SUB_SM80_DEVICES", frozenset({1}))   # a split model: cuda:1 is below sm80, cuda:0 is not
+    routes = [R.bf16_routes(not R.routed_16bit_supported(torch.device("cuda", i)), 8, 32, graph_step = True) for i in (0, 1)]
+    assert routes == [True, False]
 
 
 def test_nf4_gate(R, monkeypatch):
