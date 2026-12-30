@@ -2579,33 +2579,85 @@ class _SingleBosPromptTokenizer:
         return self._tokenizer(text = text, **kwargs)
 
 
-def _dataset_columns(dataset):
-    names = getattr(dataset, "column_names", None)
-    return names if names is not None else list(next(iter(dataset), ()))
+def _has_token_labels(rows):
+    from datasets import Value
+    names = getattr(rows, "column_names", None)
+    if names is None:
+        names = next(iter(rows), ())
+    # An all-None or one-number column holds no label per token.
+    feature = (getattr(rows, "features", None) or {}).get("labels")
+    return "input_ids" in names and "labels" in names and not isinstance(feature, Value)
+
+
+@contextlib.contextmanager
+def _select_columns_keeps_labels():
+    # TRL before 1.7 selects only the ids and its own masks for packing and Liger, and would train on every token.
+    from datasets import Dataset, IterableDataset
+
+    def keeping(original):
+        @functools.wraps(original)
+        def select_columns(self, column_names, *args, **kwargs):
+            names = [column_names] if isinstance(column_names, str) else list(column_names)
+            if "input_ids" in names and "labels" not in names:
+                names.append("labels")
+            return original(self, names, *args, **kwargs)
+        return select_columns
+
+    originals = {cls: cls.select_columns for cls in (Dataset, IterableDataset)}
+    for cls, original in originals.items():
+        cls.select_columns = keeping(original)
+    try:
+        yield
+    finally:
+        for cls, original in originals.items():
+            cls.select_columns = original
+
+
+def _check_label_length(row, name = "a row"):
+    """Packing cuts every column at the lengths of the ids, so other labels would shift onto the next rows."""
+    ids, labels = (0 if row[key] is None else len(row[key]) for key in ("input_ids", "labels"))
+    if ids != labels:
+        raise ValueError(
+            f"Unsloth: `labels` needs one entry per token of `input_ids` to be packed, but {name} has "
+            f"{ids} ids and {labels} labels."
+        )
+    return {}
+
+
+def _check_label_lengths(rows):
+    import pyarrow.compute as pc
+    rows = rows.with_format("arrow", columns = ["input_ids", "labels"])
+    for start in range(0, len(rows), 1000):
+        table = rows[start : start + 1000]
+        lengths = (pc.fill_null(pc.list_value_length(table[key]), 0) for key in ("input_ids", "labels"))
+        i = pc.index(pc.not_equal(*lengths), True).as_py()
+        if i >= 0:
+            _check_label_length({key: table[key][i].as_py() for key in ("input_ids", "labels")}, f"row {start + i}")
 
 
 @contextlib.contextmanager
 def _same_rows_for_any_num_proc(rows = None):
+    from datasets import Dataset
     from trl.trainer import sft_trainer
     from unsloth_zoo.dataset_utils import same_rows_when_packed
     original = getattr(sft_trainer, "pack_dataset", None)
     if original is None:
         yield
         return
-
-    # TRL before 1.0 drops the labels of tokenized rows when it packs, and would train on every token.
-    labelled = rows is not None and {"input_ids", "labels"} <= set(_dataset_columns(rows))
+    labelled = rows is not None and _has_token_labels(rows)
 
     @functools.wraps(original)
     def pack_dataset(dataset, *args, **kwargs):
-        columns = _dataset_columns(dataset) if labelled else ()
-        if labelled and "labels" not in columns:
-            dataset = rows.select_columns([*columns, "labels"])
+        if labelled and isinstance(rows, Dataset):
+            _check_label_lengths(rows)  # before TRL shuffles, so the row number is the user's
+        elif labelled:
+            dataset = dataset.map(_check_label_length, features = getattr(dataset, "features", None))
         return original(same_rows_when_packed(dataset), *args, **kwargs)
 
     sft_trainer.pack_dataset = pack_dataset
     try:
-        yield
+        with _select_columns_keeps_labels() if labelled else contextlib.nullcontext():
+            yield
     finally:
         sft_trainer.pack_dataset = original
 
@@ -2759,7 +2811,7 @@ def _make_cpu_sft_trainer(base):
                                               trim_padding = self._trim_sft_padding)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
-            with _same_rows_for_any_num_proc(dataset if packing else None):
+            with _same_rows_for_any_num_proc(dataset if packing or getattr(args, "use_liger_kernel", False) else None):
                 return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value fails on torch config modules when dataset_num_proc > 1.
