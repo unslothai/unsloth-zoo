@@ -4,6 +4,7 @@
 
 import contextlib
 import contextvars
+import functools
 import re
 import sys
 
@@ -36,6 +37,10 @@ def stored_with_transformers_matching(quantized_modules, patterns):
     return False
 
 
+# re keeps 512 patterns and compiles again on every match once a skip list needs more.
+_compiled = functools.lru_cache(maxsize = 1 << 14)(re.compile)
+
+
 def patch_should_convert_module(bnb_integration = None):
     try:
         import transformers.quantizers.quantizers_utils as quantizers_utils
@@ -53,14 +58,18 @@ def patch_should_convert_module(bnb_integration = None):
         if patterns is None or _TRANSFORMERS_MATCHING.get():
             return original(full_name, patterns)
         should_not_convert = any(
-            re.match(f"{key}\\.", full_name) or
-            re.match(f"{key}", full_name) or
+            _compiled(key).match(full_name) or
             full_name.endswith(key) or
             f".{key}." in f".{full_name}."
             for key in patterns
         )
+        if should_not_convert:
+            return False
+        # transformers' own rule skips nothing more than the one above and would fill re's cache again.
+        if len(patterns) > 200 and original.__module__ == quantizers_utils.__name__:
+            return True
         # original may be unsloth's wrapper, whose name aliases have to survive.
-        return not should_not_convert and original(full_name, patterns)
+        return original(full_name, patterns)
 
     quantizers_utils.should_convert_module = _unsloth_should_convert_module
     if bnb_integration is None:
