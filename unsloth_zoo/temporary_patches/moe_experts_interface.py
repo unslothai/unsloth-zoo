@@ -422,8 +422,10 @@ def _grouped_mm_writes_faster(module, hidden_states, top_k_index) -> bool:
     it back. grouped_mm reads each expert once, but loops over them on the host. Same estimate as transformers 5.27."""
     if torch.compiler.is_compiling():
         return False
-    # Not timed yet on bf16 NVIDIA cards.
-    if torch.version.cuda is not None and hidden_states.shape[0] <= _FEW_ANSWERS:
+    # Of the NVIDIA cards only the T4 was timed.
+    if torch.version.cuda is not None and (
+        hidden_states.shape[0] <= _FEW_ANSWERS or not _on_a_card_with_slow_grouped_mm(module)
+    ):
         return False
     weight = module._parameters.get("down_proj")
     if weight is None or weight.device.type != "cuda" or _folds_lora_or_offloads(module):
