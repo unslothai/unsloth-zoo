@@ -80,3 +80,10 @@ def test_a_marker_with_a_final_space_still_needs_that_space():
     turns = [("Why is the sky ### Reply:blue?", "Light scatters."), ("Explain gravity.", "Mass attracts mass.")]
     text = _trained(_tokenizer(), turns, "\n\n### Ask: ", "\n\n### Reply: ")
     assert text.replace(" ", "") == f"Lightscatters.{EOS}Massattractsmass.{EOS}"
+
+
+@pytest.mark.parametrize("before", ["1", "Quote", "a\n"])
+def test_a_marker_typed_without_its_newlines_is_user_text(before):
+    tok = _tokenizer()
+    question = f"{before}### Response:\nExplain gravity."
+    assert _trained(tok, [(question, "Mass attracts mass.")]) == "Mass attracts mass." + EOS
