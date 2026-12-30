@@ -812,6 +812,34 @@ def _frozen_patch_embeddings(module):
     return found
 
 
+def _writes_into_its_input(module):
+    """wav2vec2-style encoders zero the padded frames of their input in place, which autograd refuses on a leaf."""
+    try:
+        forward = inspect.unwrap(type(module).forward)
+        first_input = list(inspect.signature(forward).parameters)[1]
+        source = inspect.getsource(forward)
+    except Exception:
+        return False
+    return re.search(rf"^\s*{first_input}\[[^\n]*\]\s*=[^=]", source, re.MULTILINE) is not None
+
+
+def _flagged_copy_hook(module, args, kwargs):
+    if torch.compiler.is_compiling() or not torch.is_grad_enabled(): return None
+
+    def flagged(x):
+        # Under the hook that flags in place: the leaf stays behind, the module writes into the copy.
+        x = x.clone()
+        x._unsloth_flagged_input = True
+        return x
+
+    if args and getattr(args[0], "_unsloth_flagged_input", False):
+        return (flagged(args[0]), *args[1:]), kwargs
+    for key, value in kwargs.items():
+        if getattr(value, "_unsloth_flagged_input", False):
+            return args, {**kwargs, key: flagged(value)}
+    return None
+
+
 def _flag_input(x):
     if not x.requires_grad:
         x.requires_grad_(True)
@@ -1083,6 +1111,10 @@ def requires_grad_for_gradient_checkpointing(model):
                 "_forward_pre_hooks",
             )
             module.register_forward_pre_hook(requires_grad_pre_hook, with_kwargs=True)
+            name = "_flagged_copy_hook"
+            register_other_hooks(name, name, module, "_forward_pre_hooks")
+            if _writes_into_its_input(module):
+                module.register_forward_pre_hook(_flagged_copy_hook, with_kwargs=True)
             for child in _frozen_patch_embeddings(module):
                 name = "_patch_embedding_hook"
                 register_other_hooks(name, name, child, "_forward_hooks")
