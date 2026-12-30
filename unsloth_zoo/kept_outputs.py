@@ -217,7 +217,7 @@ class _Kept:
     __slots__ = ("entries", "cursor", "pass_key", "previous", "loaded", "nbytes", "layer", "asked", "__weakref__")
 
     def __init__(self, previous, layer = 0):
-        self.layer, self.asked = layer, collections.Counter()
+        self.layer, self.asked = layer, collections.Counter()   # asked: not the cursor, which goes back per tile
         self.entries, self.cursor, self.pass_key = {}, collections.Counter(), None
         self.loaded, self.nbytes = False, collections.Counter()
         self.previous = previous if previous is not None else lambda: None
