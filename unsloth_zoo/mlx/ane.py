@@ -840,9 +840,51 @@ def _all_finite(x):
     return mx.all(mx.isfinite(x))
 
 
-@mx.compile
+@functools.cache
+def _surface_kernel(merge):
+    source = """
+        threadgroup half tile[32][33];
+        uint i = thread_index_in_threadgroup, x = i % 32, y = i / 32;
+        uint col = threadgroup_position_in_grid.x * 32, row = threadgroup_position_in_grid.y * 32;
+        uint width = threadgroups_per_grid.x * 32, height = threadgroups_per_grid.y * 32;
+        bool ok = true;
+        for (uint j = y; j < 32; j += 8) {
+            half v = src[(row + j) * width + col + x];
+            ok &= (as_type<ushort>(v) & 0x7c00) != 0x7c00;
+            tile[j][x] = v;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = y; j < 32; j += 8) {
+            uint k = (col + j) * height + row + x;
+            dst[k] = VALUE;
+        }
+        bool good = simd_all(ok);
+        if (x == 0) valid[(row / 32 * (width / 32) + col / 32) * 8 + y] = good;
+    """
+    value = "T(float(gpu[k]) + float(tile[x][j]))" if merge else "tile[x][j]"
+    return mx.fast.metal_kernel(name = "unsloth_ane_merge" if merge else "unsloth_ane_transpose",
+                                input_names = ["src", "gpu"] if merge else ["src"], output_names = ["dst", "valid"],
+                                source = source.replace("VALUE", value))
+
+
+def _surface_transpose(src, gpu = None):
+    h, w = src.shape
+    dtype = src.dtype if gpu is None else gpu.dtype
+    if h % 32 or w % 32 or mx.default_device() != mx.gpu:
+        out = mx.contiguous(src.T) if gpu is None else (gpu.astype(mx.float32) + src.T.astype(mx.float32)).astype(dtype)
+        return out, _all_finite(src)
+    out, valid = _surface_kernel(gpu is not None)(
+        inputs = [src] if gpu is None else [src, gpu], template = [("T", dtype)],
+        grid = (w * 8, h // 32, 1), threadgroup = (256, 1, 1),
+        output_shapes = [(w, h), (src.size // 128,)], output_dtypes = [dtype, mx.bool_])
+    return out, mx.all(valid)
+
+
 def _merge(y, partial):
-    return (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(y.dtype)
+    result, finite = _surface_transpose(partial, y)
+    if not finite.item():
+        raise AneError("the Neural Engine produced a non-finite partial output")
+    return result
 
 
 class _Split:
@@ -899,8 +941,7 @@ class _Split:
         from .inference import _int8_checks_pass
 
         def prepare(rows):
-            planes = mx.contiguous(_rotate(rows.astype(mx.float16)).T)
-            return planes, _all_finite(planes)
+            return _surface_transpose(_rotate(rows.astype(mx.float16)))
 
         def write(planes, finite):
             if not finite.item():
@@ -931,8 +972,6 @@ class _Split:
             partial = mx.concatenate([first, run(len(halves[1]))], axis = 1)
         if checks and not _int8_checks_pass(checks):
             y = self._packed_gpu(x)
-        if not _all_finite(partial).item():
-            raise AneError("the Neural Engine produced a non-finite partial output")
         return _merge(y, partial)
 
 
@@ -1334,6 +1373,10 @@ def _prepare(model, tile, share):
         if not mlps:
             return AnePrefillStatus(0, share, gpu, split_ms, time.perf_counter() - started, "not enough free memory",
                                     code = "not_enough_memory")
+        # One threadgroup compiles each kernel even when calibration is cached.
+        sample = mx.zeros((32, 32), mx.float16)
+        mx.eval(_surface_transpose(sample),
+                [_surface_transpose(sample, sample.astype(t)) for t in (mx.float16, mx.bfloat16, mx.float32)])
         # A partial tile padded to a full one costs the split's time, so it pays once the GPU would take longer.
         pad_from = min(tile, math.ceil(tile * split_ms / gpu)) if gpu else tile
         k = _aligned(shape[1], share)

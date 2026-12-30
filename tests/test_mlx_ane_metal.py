@@ -146,11 +146,26 @@ def test_nonfinite_rotated_input_uses_gpu_for_this_call(prepared):
         run.assert_called_once()
 
 
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_split_merge_rounds_once(dtype):
-    y = _rows(TILE)[0].astype(dtype)
+def test_ane_surface_checks_the_transposed_half_values():
+    x = _rows(TILE)[0].astype(mx.float16)
+    x[-2, -3] = -0.0
+    with patch.object(ane, "_surface_kernel", wraps = ane._surface_kernel) as kernel:
+        planes, valid = ane._surface_transpose(x)
+        kernel.assert_called_once()
+    assert valid.item() and mx.array_equal(planes.view(mx.uint16), x.T.view(mx.uint16)).item()
+    x[-11, -10] = float("nan")
+    assert not ane._surface_transpose(x)[1].item()
+    assert not ane._surface_transpose(x.T, mx.zeros_like(x))[1].item()
+    with patch.object(ane, "_surface_kernel", side_effect = AssertionError):
+        assert not ane._surface_transpose(x[:, 1:])[1].item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("rows", [TILE, TILE - 1])
+def test_split_merge_rounds_once(dtype, rows):
+    y = _rows(rows)[0].astype(dtype)
     y[-1, 2] = 1e6 if dtype == mx.bfloat16 else -128
-    partial = mx.contiguous(mx.random.normal((HIDDEN, TILE), key = mx.random.key(2)).astype(mx.float16))
+    partial = mx.contiguous(mx.random.normal((HIDDEN, rows), key = mx.random.key(2)).astype(mx.float16))
     expected = (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(dtype)
     got = ane._merge(y, partial)
     assert got.dtype == dtype and mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
@@ -317,6 +332,12 @@ def test_packed_ane_pairs_only_equal_faster_tiles(monkeypatch, tmp_path):
         with patch.object(ane._Split, "__call__", signed_zero):
             assert ane._pair_policy(split, "different", x.dtype) == (False, False)
             assert ane._pair_policy(split, "slower", x.dtype) == (False, True)
+    ane.release_ane_prefill(model)
+    with (patch.object(ane._Split, "__call__", side_effect = AssertionError),
+          patch.object(ane, "_surface_transpose", wraps = ane._surface_transpose) as warm):
+        assert ane.prepare_ane_prefill(model).layers == 2
+        assert {c.args[1].dtype if len(c.args) == 2 else None for c in warm.call_args_list} == {
+            None, mx.float16, mx.bfloat16, mx.float32}
     ane.release_ane_prefill(model)
 
 
