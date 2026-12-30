@@ -5,6 +5,7 @@
 import os
 import subprocess
 import sys
+import random
 import threading
 import types
 import weakref
@@ -73,6 +74,7 @@ class _Host:
     ram = vram = 1 << 40
     quarter = None
     pool = 0
+    new = False      # whether take() had to page-lock a block
     taken = given = 0
 
     def usable(self, t):
@@ -83,7 +85,7 @@ class _Host:
 
     def take(self, t):
         self.taken += 1
-        return torch.empty(t.numel() * t.element_size(), dtype = torch.uint8), None, 0
+        return torch.empty(t.numel() * t.element_size(), dtype = torch.uint8), None if self.new else "free", 0
 
     def give(self, *a):
         self.given += 1
@@ -259,6 +261,61 @@ def test_the_optimizer_in_the_last_micro_batch_does_not_hide_a_gain(host, monkey
         ms = (187, 223, 222, 275)[step % 4] * (1 + 0.004 * (step % 3)) + 400 * (step == 3)
         now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
     assert KO._STATE.phase == phase
+
+
+def _seconds(tokens):
+    """RTX 3060, Qwen4-35B-A3B with 28 of 40 layers offloaded: below 512 tokens the weights' copies set the time."""
+    return 1.55 + 0.32e-3 * tokens + 0.24e-6 * tokens ** 2
+
+
+@pytest.mark.parametrize("micro_batches", [1, 2])
+@pytest.mark.parametrize("gain, phase", [(-0.05, "off"), (0.0, "off"), (0.05, "on")])
+def test_batches_of_mixed_lengths_are_compared_at_equal_length(host, monkeypatch, gain, phase, micro_batches):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [micro_batches])
+    layers, x = _model(2)
+    draw, now = random.Random(3), [0.0]
+    for step in range(32 * micro_batches):
+        tokens = 2048 if step == 0 else draw.randint(150, 2048)
+        KO.step_begin(tokens, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        kept = KO.KEPT_OUTPUT_STATS["taken_experts"] > taken
+        pause = 4 if step == 7 * micro_batches else 0
+        now[0] += _seconds(tokens) * (1 - gain * kept) * (1 + 0.004 * draw.random()) + pause
+    assert KO._STATE.phase == phase
+
+
+def test_lengths_one_side_never_ran_decide_nothing():
+    before = [(_seconds(n), n, n * n) for n in (400, 401, 402, 403)]
+    after = [(_seconds(n) / 2, n, n * n) for n in (2000, 2001, 2002, 2003)]
+    gain, chance = KO._gain(before, after)
+    assert gain <= chance
+
+
+def test_a_long_step_after_a_short_one_keeps_all_its_outputs(host):
+    layers, x = _model(2)
+    KO.step_begin(24)
+    _run(layers, x)
+    for rows in (6, 24, 6, 24):
+        KO.step_begin(rows)
+        before = KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"]
+        _run(layers, x[:rows])
+        assert KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"] == before + 2
+
+
+def test_a_step_that_page_locks_blocks_is_not_timed(host, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    now = [0.0]
+    for step in range(30):
+        KO.step_begin(1000, clock = lambda: now[0])
+        host.new = step in (6, 7, 8)
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        kept = KO.KEPT_OUTPUT_STATS["taken_experts"] > taken
+        now[0] += 9 if kept and host.new else 0.8 if kept else 1
+    assert KO._STATE.phase == "on" and KO._STATE.kinds == ("experts", "expert_gate_up")
 
 
 def test_little_vram_turns_it_off(host):
