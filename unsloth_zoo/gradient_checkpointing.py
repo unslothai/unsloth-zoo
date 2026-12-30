@@ -1064,6 +1064,8 @@ def _checkpoint_routing_scope(frame, replay):
         frame.cursor = 0
         frame.current = None
         frame.selection_cursor = 0
+        if frame.outputs is not None:
+            frame.outputs.cursor.clear()
     _GC_ROUTING_TLS.frame = frame
     try:
         yield
@@ -3586,6 +3588,9 @@ def reset_unsloth_gradient_checkpointing_buffers():
 
     # An empty CPU_BUFFERS is a valid initialized pool whose run state still has to be reset.
     release_saved_attention_host_pool()
+    kept_outputs = sys.modules.get("unsloth_zoo.kept_outputs")
+    if kept_outputs is not None:
+        kept_outputs.training_ended()
     if CPU_BUFFERS is None or GPU_BUFFERS is None:
         return
 

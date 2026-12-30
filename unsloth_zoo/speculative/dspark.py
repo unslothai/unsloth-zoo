@@ -593,6 +593,8 @@ class UnslothDSparkTrainer(Trainer):
         return super().log(logs, *args, **kwargs)
 
     def _save(self, output_dir = None, state_dict = None):
+        # transformers >= 5.23 calls _save on every process.
+        if not self.args.should_save: return
         output_dir = output_dir or self.args.output_dir
         # Checkpoints keep the training dtype so resuming does not round fp32 weights to bf16.
         self.model.save_pretrained(output_dir, dtype = next(self.model.parameters()).dtype)
