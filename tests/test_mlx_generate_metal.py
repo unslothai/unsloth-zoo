@@ -3954,6 +3954,27 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size, groups):
 
 
 @nax_only
+def test_int8_activation_quads():
+    import numpy as np
+    from unsloth_zoo.mlx import nax
+
+    rng = np.random.default_rng(94)
+    codes = rng.integers(-126, 127, (3, 67, 64), dtype=np.int8)
+    codes[:, :, -1] = -127
+    scales = rng.choice([1, 2, 4, 8], codes.shape[:2])
+    x = mx.array((codes * scales[:, :, None]).reshape(3, -1), mx.bfloat16)
+    for bits in (4, 5):
+        q, s, high, low, valid = nax._int8_quantize_activations(x, 64, bits, bounded=True)
+        order = [0, 2, 4, 6, 1, 3, 5, 7] if bits == 4 else list(range(8))
+        assert mx.all(valid).item() and np.array_equal(np.asarray(s), scales.T)
+        assert np.array_equal(np.asarray(q).reshape(-1, 8), codes.reshape(-1, 8)[:, order])
+        sums = high.astype(mx.float32) + low.astype(mx.float32)
+        assert np.array_equal(np.asarray(sums), np.pad(codes.sum(-1) * scales, ((0, 0), (0, 13))))
+    x[1, -1], x[2, 7 * 64 + 23] = mx.inf, mx.nan
+    assert mx.all(nax._int8_quantize_activations(x, 64, 4)[-1], axis=1).tolist() == [True, False, False]
+
+
+@nax_only
 def test_nax_w8a8_checked_output_catches_overflow():
     from unsloth_zoo.mlx import nax
 

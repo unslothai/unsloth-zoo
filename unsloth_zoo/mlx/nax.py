@@ -278,47 +278,53 @@ _INT8_ACTIVATION_QUANTIZE_SOURCE = """
     const uint M = x_shape[0];
     const device T* xr = x + ulong(row) * K;
     device int8_t* qr = qa + ulong(row) * K;
-    auto slot = [](uint k) {
-        if (BITS != 4) return k;
-        const uint r = k & 15;
-        return (k & ~15u) | (((r >> 3) * 2 + (r & 1)) * 4 + ((r & 7) >> 1));
-    };
+    constexpr int V = AG / 4;
+    const uint offset = (lane % 4) * V;
     bool in_range = true;
-    for (uint gw = simd; gw < GW; gw += 8) {
+    for (uint gw = simd * 8 + lane / 4; gw < GW; gw += 64) {
         float u = 0.0f;
         for (uint g = gw * (GS / AG); g < (gw + 1) * (GS / AG); ++g) {
-            float v[AG / 32];
+            float v[V];
             uint amax_bits = 0;
-            bool finite = true;
             _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < AG / 32; ++i) {
-                v[i] = float(xr[g * AG + lane + 32 * i]);
+            for (int i = 0; i < V; ++i) {
+                v[i] = float(xr[g * AG + offset + i]);
                 amax_bits = max(amax_bits, as_type<uint>(v[i]) & 0x7fffffffu);
-                finite = finite && isfinite(v[i]);
             }
             // Preserve a nonzero magnitude even when Metal arithmetic flushes subnormals.
-            amax_bits = simd_max(amax_bits);
+            amax_bits = quad_max(amax_bits);
             const float amax = as_type<float>(amax_bits);
-            finite = !simd_any(!finite);
-            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            const bool finite = amax_bits < 0x7f800000u;
+            const float inv = finite && amax > 0.0f ? 127.0f / amax : 0.0f;
             int sum = 0;
             _Pragma("clang loop unroll(full)")
-            for (int i = 0; i < AG / 32; ++i) {
-                const int q = int(clamp(rint(v[i] * inv), -127.0f, 127.0f));
-                qr[g * AG + slot(lane + 32 * i)] = int8_t(q);
-                sum += q;
+            for (int j = 0; j < V; j += 8) {
+                char codes[8];
+                _Pragma("clang loop unroll(full)")
+                for (int i = 0; i < 8; ++i) {
+                    const int q = finite ? int(clamp(rint(v[j + i] * inv), -127.0f, 127.0f)) : 0;
+                    codes[i] = char(q);
+                    sum += q;
+                }
+                char4 lo, hi;
+                for (int i = 0; i < 4; ++i) {
+                    lo[i] = codes[BITS == 4 ? 2 * i : i];
+                    hi[i] = codes[BITS == 4 ? 2 * i + 1 : 4 + i];
+                }
+                *(device uint2*)(qr + g * AG + offset + j) = uint2(as_type<uint>(lo), as_type<uint>(hi));
             }
             const float scale = finite ? amax / 127.0f : NAN;
             in_range &= finite && amax <= LIMIT &&
                 (amax_bits == 0 || (isfinite(scale) && scale > 0.0f && isfinite(inv) && inv > 0.0f));
-            u += scale * float(simd_sum(sum));
-            if (lane == 0) sa[ulong(g) * M + row] = scale;
+            u += scale * float(quad_sum(sum));
+            if (offset == 0) sa[ulong(g) * M + row] = scale;
         }
-        if (lane == 0) {
+        if (offset == 0) {
             uh[ulong(row) * GP + gw] = bfloat(u);
             ul[ulong(row) * GP + gw] = bfloat(u - float(bfloat(u)));
         }
     }
+    in_range = simd_all(in_range);
     if (simd == 0 && lane < GP - GW) {
         uh[ulong(row) * GP + GW + lane] = bfloat(0.0f);
         ul[ulong(row) * GP + GW + lane] = bfloat(0.0f);
