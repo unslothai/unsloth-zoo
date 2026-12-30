@@ -20008,6 +20008,8 @@ def save_pretrained_merged(
     revision=None,
     adapter_format="mlx",
 ):
+    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
+    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read."""
     if adapter_format not in ("mlx", "peft"):
         raise ValueError(f"Unsloth MLX: adapter_format={adapter_format!r}; expected 'mlx' or 'peft'.")
     method = (save_method or "lora").lower().replace(" ", "_")
