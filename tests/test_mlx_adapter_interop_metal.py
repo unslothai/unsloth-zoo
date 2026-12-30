@@ -694,18 +694,26 @@ def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, 
     first = model.model.layers[0].self_attn.q_proj
     first.lora_b, first.scale = first.lora_b * 2, first.scale * 2
 
-    moved, move = [], utils.shutil.move
+    for file in peft_dir.iterdir():
+        file.chmod(0o600)
+    copied, copy = [], utils.shutil.copyfile
 
     def disk_full(source, target):
-        if not moved:
-            return moved.append(move(source, target))
-        Path(target).write_bytes(b"half")
-        raise OSError("No space left on device")
+        if copied:
+            Path(target).write_bytes(b"half")
+            raise OSError("No space left on device")
+        copy(source, target)
+        copied.append(Path(target).stat().st_mode & 0o777)
 
-    monkeypatch.setattr(utils.shutil, "move", disk_full)
+    monkeypatch.setattr(utils.shutil, "copyfile", disk_full)
     with pytest.raises(OSError, match="No space"):
         model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
     assert {file.name: file.read_bytes() for file in peft_dir.iterdir()} == before
+    monkeypatch.setattr(utils.shutil, "copyfile", copy)
+    model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert (peft_dir / "adapter_model.safetensors").read_bytes() != before["adapter_model.safetensors"]
+    if os.name != "nt":
+        assert copied == [0o600] and (peft_dir / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o600
 
 
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):

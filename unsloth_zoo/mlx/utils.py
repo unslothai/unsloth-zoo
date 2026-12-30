@@ -20020,11 +20020,12 @@ def _save_peft_adapter_into(model, save_directory):
         staged = Path(scratch) / "adapter"
         _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
         folder.mkdir(parents=True, exist_ok=True)
-        # A move from another disk is a copy, so both files arrive before either replaces the earlier adapter.
+        # Both files arrive before either replaces the earlier adapter: a disk can fill up halfway.
         parts = {folder / f"{file.name}.tmp": file for file in staged.iterdir()}
         try:
             for part, file in parts.items():
-                shutil.move(str(file), str(part))
+                precreate_private_temp(part, folder / file.name)
+                shutil.copyfile(file, part)
             for part, file in parts.items():
                 target = folder / file.name
                 _inherit_target_permissions(part, target)
