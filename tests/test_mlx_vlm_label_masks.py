@@ -551,6 +551,11 @@ def test_vlm_prompt_completion_refuses_a_picture_in_the_completion():
         def apply_chat_template(self, messages, **kwargs):
             return super().apply_chat_template(messages, **kwargs).replace("<image>", "<|image_2|>")
 
+    class DropsAnswerImages(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            shown = [{**m, "content": [p for p in m["content"] if p["type"] == "text"]} if m["role"] == "assistant" else m for m in messages]
+            return super().apply_chat_template(shown, **kwargs)
+
     def collate(prompt, completion, processor = _RewritingTemplateProcessor, **columns):
         row = {"prompt": [{"role": "user", "content": prompt}], "completion": [{"role": "assistant", "content": completion}]}
         return _collate_vlm_batch([{**row, **columns}], processor(), 1024, 16)
@@ -571,6 +576,7 @@ def test_vlm_prompt_completion_refuses_a_picture_in_the_completion():
     with pytest.warns(UserWarning, match = "an image in the completion half is not supported"):
         collate([text], "<image>A", image = red)
     collate([own, text], "Write <image> or <|image_1|> there.")
+    collate([own, text], [empty, {"type": "text", "text": "Write <image> there."}], processor = DropsAnswerImages)
     collate([text], "Write <image> there.")
 
 

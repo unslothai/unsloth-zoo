@@ -10022,7 +10022,8 @@ def _collate_vlm_prompt_completion_batch(
         # Pictures beyond the prompt's places belong to the completion; a marker alone may be an answer quoting it.
         prompt_places = image_places(prompt_messages or [{"content": str(prompt)}], markers)
         bare, filled = _vlm_vision_part_state(completion_messages)
-        if filled or bare and any(marker in completion_text for marker in (*markers, "<|image_")) or (
+        written = str(completion_messages)
+        if filled or bare and any(completion_text.count(marker) > written.count(marker) for marker in (*markers, "<|image_")) or (
             prompt_places is not None and len(images) > prompt_places
         ):
             raise ValueError(
