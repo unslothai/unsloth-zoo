@@ -2579,8 +2579,13 @@ class _SingleBosPromptTokenizer:
         return self._tokenizer(text = text, **kwargs)
 
 
+def _dataset_columns(dataset):
+    names = getattr(dataset, "column_names", None)
+    return names if names is not None else list(next(iter(dataset), ()))
+
+
 @contextlib.contextmanager
-def _same_rows_for_any_num_proc():
+def _same_rows_for_any_num_proc(rows = None):
     from trl.trainer import sft_trainer
     from unsloth_zoo.dataset_utils import same_rows_when_packed
     original = getattr(sft_trainer, "pack_dataset", None)
@@ -2588,8 +2593,14 @@ def _same_rows_for_any_num_proc():
         yield
         return
 
+    # TRL before 1.0 drops the labels of tokenized rows when it packs, and would train on every token.
+    labelled = rows is not None and {"input_ids", "labels"} <= set(_dataset_columns(rows))
+
     @functools.wraps(original)
     def pack_dataset(dataset, *args, **kwargs):
+        columns = _dataset_columns(dataset) if labelled else ()
+        if labelled and "labels" not in columns:
+            dataset = rows.select_columns([*columns, "labels"])
         return original(same_rows_when_packed(dataset), *args, **kwargs)
 
     sft_trainer.pack_dataset = pack_dataset
@@ -2748,7 +2759,7 @@ def _make_cpu_sft_trainer(base):
                                               trim_padding = self._trim_sft_padding)
                 dataset, args = _completion_eos_beside_text(dataset, processing_class, args, formatting_func)
             processing_class = _prompt_tokenizer(dataset, processing_class, formatting_func)
-            with _same_rows_for_any_num_proc():
+            with _same_rows_for_any_num_proc(dataset if packing else None):
                 return super()._prepare_dataset(dataset, processing_class, args, packing, formatting_func, dataset_name)
 
     # Pickled by reference: by value fails on torch config modules when dataset_num_proc > 1.
