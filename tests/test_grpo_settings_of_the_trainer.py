@@ -121,14 +121,78 @@ def test_the_scoring_keeps_the_truncation_of_its_rollouts():
     assert rr.grpo_sampling_support(old) is None
 
 
+def _generation(**settings):
+    """What TRL >= 0.28 samples with."""
+    model = types.SimpleNamespace(config = types.SimpleNamespace(image_token_id = 7, vision_start_token_id = 6))
+    return types.SimpleNamespace(**{"model": model, "mode": "colocate", "generation_kwargs": {}, **SAMPLING, **settings})
+
+
+def test_a_callback_that_edits_the_trainer_does_not_reach_trls_vllm_generation():
+    trainer = _trainer(SAMPLING, vllm_generation = _generation())
+    vars(trainer).update(NEXT)
+    vars(trainer.args).update(NEXT)
+    assert rr.grpo_sampling_support(trainer) == (20, 0.9, 0.05)
+    # The loss divides by the edited temperature, vLLM still samples with the first one.
+    assert rr.grpo_truncated_support_blockers(trainer) == [
+        "repetition_penalty=1.1", "rollout temperature=0.7 != trainer temperature=0.3",
+    ]
+
+
 def test_the_overrides_of_the_rollouts_are_those_that_vllm_got():
     trainer = _trainer(SAMPLING)
     trainer.args.generation_kwargs = {"top_k": 5}
     assert rr.grpo_sampling_support(trainer) == (5, 0.9, 0.05)
-    # TRL >= 0.28 copies them; its own image-token bias is not the user's.
-    trainer.vllm_generation = types.SimpleNamespace(generation_kwargs = {"top_k": 5, "logit_bias": {7: -100}})
+    trainer.vllm_generation = _generation(generation_kwargs = {"top_k": 5})
     trainer.args.generation_kwargs = {"top_k": 9, "top_p": 0.5}
     assert rr.grpo_sampling_support(trainer) == (5, 0.9, 0.05)
-    assert rr._grpo_rollout_sampling_params(trainer, ("logit_bias",)) == {"logit_bias": None}
-    trainer.args.generation_kwargs = {"logit_bias": {3: 1.0}}
-    assert rr._grpo_rollout_sampling_params(trainer, ("logit_bias",)) == {"logit_bias": {3: 1.0}}
+
+
+def _bias(trainer):
+    return rr._grpo_rollout_sampling_params(trainer, ("logit_bias",))["logit_bias"]
+
+
+@pytest.mark.parametrize("trl_bias", [{7: -100}, {7: -100, 6: -100}])
+def test_trls_own_image_token_ban_is_not_a_setting_of_the_user(trl_bias):
+    trainer = _trainer(SAMPLING, vllm_generation = _generation(generation_kwargs = {"logit_bias": trl_bias}))
+    trainer.args.generation_kwargs = None
+    assert _bias(trainer) is None
+    trainer.args.generation_kwargs = {"logit_bias": {3: 1.0}}  # for the next trial
+    assert _bias(trainer) is None
+    trainer.args.generation_kwargs = {"logit_bias": trl_bias}
+    assert _bias(trainer) == trl_bias
+
+
+@pytest.mark.parametrize("user_bias", [{3: 1.0}, {3: -100}, {7: -50}])
+def test_the_bias_of_the_user_stays_when_the_next_trial_drops_it(user_bias):
+    trainer = _trainer(SAMPLING, vllm_generation = _generation(generation_kwargs = {"logit_bias": user_bias}))
+    trainer.args.generation_kwargs = {}
+    assert _bias(trainer) == user_bias
+
+
+@pytest.mark.parametrize("field, kept", [
+    ("vllm_guided_decoding_regex", "guided_decoding_regex"),
+    ("vllm_structured_outputs_regex", "structured_outputs_regex"),
+])
+@pytest.mark.parametrize("regex, edit", [("a+", None), (None, "a+")])
+def test_a_regex_that_trl_keeps_under_another_name(field, kept, regex, edit):
+    on_trainer = _trainer(SAMPLING, **{kept: regex})
+    on_generation = _trainer(SAMPLING, vllm_generation = _generation(**{kept: regex}))
+    for trainer in (on_trainer, on_generation):
+        setattr(trainer.args, field, edit)
+        assert rr._grpo_rollout_sampling_params(trainer, (field,)) == {field: regex}
+
+
+def test_the_sampling_params_are_those_of_the_generate_wrapper():
+    class Generation(types.SimpleNamespace):
+        def generate(self): pass
+    Generation.generate._unsloth_vllm_generation_lora_wrapped = True
+    first, second = (types.SimpleNamespace(_set_kwargs = {"top_k": k}) for k in (3, 4))
+    trainer = _trainer(SAMPLING, vllm_generation = Generation(
+        **vars(_generation()), llm = types.SimpleNamespace(shared_weights = True), _unsloth_vllm_sampling_params = first,
+    ))
+    trainer.args.vllm_sampling_params = second
+    trainer.args.vllm_mode = "server"
+    assert rr.grpo_sampling_support(trainer) == (3, 0.9, 0.05)
+    # Older Unsloth versions keep no copy.
+    del trainer.vllm_generation._unsloth_vllm_sampling_params
+    assert rr.grpo_sampling_support(trainer) == (4, 0.9, 0.05)

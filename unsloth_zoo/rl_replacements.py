@@ -2372,13 +2372,10 @@ def grpo_high_entropy_mask(trainer, entropies, mask, threshold, sample_weight = 
 pass
 
 
-_MISSING = object()
-
-
 def grpo_trainer_setting(trainer, name, default = None):
     """TRL's trainer keeps these settings from __init__: `args` can already hold the ones of the next trial."""
-    value = getattr(trainer, name, _MISSING)
-    return getattr(getattr(trainer, "args", None), name, default) if value is _MISSING else value
+    holder = trainer if hasattr(trainer, name) else getattr(trainer, "args", None)
+    return getattr(holder, name, default)
 pass
 RL_REPLACEMENTS["grpo_trainer_setting"] = grpo_trainer_setting
 
@@ -2428,10 +2425,9 @@ RL_REPLACEMENTS["_warn_unsupported_grpo_options"] = _warn_unsupported_grpo_optio
 
 def _grpo_vllm_sampling_params_reach_generation(trainer):
     """TRL >= 0.28: Unsloth's generate wrapper reroutes vllm_sampling_params only for a weight-sharing engine."""
-    args = getattr(trainer, "args", None)
-    if getattr(args, "vllm_mode", None) == "server" or getattr(trainer, "vllm_mode", None) == "server":
-        return False
     vllm_generation = getattr(trainer, "vllm_generation", None)
+    if getattr(vllm_generation, "mode", grpo_trainer_setting(trainer, "vllm_mode")) == "server":
+        return False
     if vllm_generation is None:
         return True
     generate = getattr(type(vllm_generation), "generate", None)
@@ -2444,11 +2440,40 @@ def _grpo_vllm_sampling_params_reach_generation(trainer):
 pass
 
 
+def _grpo_rollout_setting(trainer, name):
+    """TRL >= 0.28 samples with VLLMGeneration's copies, which a later edit of the trainer does not reach."""
+    kept = name.removeprefix("vllm_")
+    for holder in (getattr(trainer, "vllm_generation", None), trainer):
+        if hasattr(holder, kept):
+            return getattr(holder, kept)
+    return grpo_trainer_setting(trainer, name)
+pass
+
+
+def _grpo_rollout_generation_kwargs(trainer):
+    asked = getattr(getattr(trainer, "args", None), "generation_kwargs", None)
+    generation = getattr(trainer, "vllm_generation", None)
+    kept = getattr(generation, "generation_kwargs", None)
+    if not isinstance(kept, dict):
+        return asked
+    bias = kept.get("logit_bias", None)
+    image_token = getattr(getattr(getattr(generation, "model", None), "config", None), "image_token_id", None)
+    if isinstance(bias, dict) and image_token in bias and all(value == -100 for value in bias.values()) \
+            and not (isinstance(asked, dict) and asked.get("logit_bias", None) == bias):
+        # TRL's own ban on image tokens, not a setting of the user.
+        return {**kept, "logit_bias": None}
+    return kept
+pass
+
+
 def _grpo_rollout_sampling_params(trainer, keys):
     """Later sources override earlier ones, as they do for the SamplingParams."""
-    args = getattr(trainer, "args", None)
-    params = {key: grpo_trainer_setting(trainer, key) for key in keys}
-    vllm_sampling_params = getattr(args, "vllm_sampling_params", None)
+    params = {key: _grpo_rollout_setting(trainer, key) for key in keys}
+    # Unsloth's generate wrapper samples with the copy on the VLLMGeneration.
+    vllm_sampling_params = getattr(
+        getattr(trainer, "vllm_generation", None), "_unsloth_vllm_sampling_params",
+        getattr(getattr(trainer, "args", None), "vllm_sampling_params", None),
+    )
     if vllm_sampling_params is not None and not _grpo_vllm_sampling_params_reach_generation(trainer):
         vllm_sampling_params = None
     vllm_overrides = getattr(vllm_sampling_params, "_set_kwargs", None)
@@ -2464,14 +2489,8 @@ def _grpo_rollout_sampling_params(trainer, keys):
             vllm_overrides = update(type(vllm_sampling_params), {}, vllm_sampling_params)
         except Exception:
             vllm_overrides = grpo_update_SamplingParams(type(vllm_sampling_params), {}, vllm_sampling_params)
-    generation_kwargs = getattr(args, "generation_kwargs", None)
-    # TRL >= 0.28 copies them at __init__; its own logit_bias for image tokens is handled as excluded ids.
-    kept = getattr(getattr(trainer, "vllm_generation", None), "generation_kwargs", None)
-    if isinstance(kept, dict):
-        asked = generation_kwargs if isinstance(generation_kwargs, dict) else {}
-        generation_kwargs = {**kept, "logit_bias": asked.get("logit_bias")}
     for overrides in (
-        generation_kwargs,
+        _grpo_rollout_generation_kwargs(trainer),
         vllm_overrides,
     ):
         if isinstance(overrides, dict):
