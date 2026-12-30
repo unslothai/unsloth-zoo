@@ -3973,7 +3973,11 @@ _CAPTURE_SEEN = "_unsloth_capture_seen"
 _CAPTURE_UNSEEN = object()
 
 
+_WINDOW_RECOMPUTE = [0]   # block_swap_layer_major.py: threads recomputing a layer outside an autograd backward
+
 def _in_backward():
+    if _WINDOW_RECOMPUTE[0] > 0:
+        return True
     try:
         return torch._C._current_graph_task_id() != -1
     except Exception:

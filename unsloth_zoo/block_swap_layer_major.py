@@ -329,6 +329,21 @@ def _collector_mirror_scope():
         _MIRROR[0] = None
 
 
+@contextmanager
+def _collector_replayed():
+    """A compiled layer's recompute reads the collector its forward saw, as in standard training's backward: without it
+    layers with output recorders (Gemma 4) miss every graph standard steps built. The window recomputes outside autograd."""
+    flag = getattr(sys.modules.get("unsloth_zoo.temporary_patches.misc"), "_WINDOW_RECOMPUTE", None)
+    if flag is None:
+        yield
+        return
+    flag[0] += 1
+    try:
+        yield
+    finally:
+        flag[0] -= 1
+
+
 def _mirror_pin():
     """Compiled code must read this micro-batch's collector as if it were the only active one."""
     if _MIRROR[0] is None:
@@ -1632,7 +1647,8 @@ class _Window:
     def _capture(self, aux):
         records = aux["records"] if aux is not None else ()
         if not records:
-            yield None
+            with _collector_replayed():
+                yield None
             return
         keys = {}
         for ci, key, _, _ in records:

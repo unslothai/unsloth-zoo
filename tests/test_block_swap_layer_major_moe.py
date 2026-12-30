@@ -479,6 +479,49 @@ def test_a_window_with_the_mirror_pinned_leaves_it_ordered(monkeypatch):
     assert not var.__dict__.get("_unsloth_eager_unordered") and var.__dict__.get("_unsloth_eager_single", True)
 
 
+def test_a_compiled_layers_recompute_sees_the_collector_its_forward_saw(monkeypatch):
+    """Compiled code guards on the collector's mirror: another state in the recompute misses every graph."""
+    if lm._forward_swapping_capture():
+        pytest.skip("transformers 4.x has no output collector")
+    var = _unsloth_collector_mirror(monkeypatch)
+    from unsloth_zoo.temporary_patches.misc import output_capture_scratch
+    seen = []
+
+    class Layer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = torch.nn.Linear(8, 8)
+
+        def forward(self, x):
+            with output_capture_scratch(self):
+                state = var.__dict__
+                value = state.get("_unsloth_eager_value")
+                seen.append((None if value is None else {k: len(v) for k, v in value.items()},
+                             state.get("_unsloth_eager_single"), getattr(state.get("_unsloth_eager_tls"), "depth", 0)))
+                return torch.tanh(self.lin(x))
+    torch.manual_seed(0)
+    layers = torch.nn.ModuleList([Layer() for _ in range(3)])
+
+    def fn(m):
+        x = torch.randn(2, 5, 8, generator = torch.Generator().manual_seed(m)).requires_grad_(True)
+        token = var.set({"hidden_states": []})
+        try:
+            for layer in layers:
+                x = layer(x)
+        finally:
+            var.reset(token)
+        loss = x.square().sum()
+        loss.backward()
+        return loss.detach()
+
+    lm.layer_major_stats(reset = True)
+    results, why = lm.run_layer_major(layers, [functools.partial(fn, m) for m in range(2)], model = layers)
+    assert why is None, why
+    assert lm.layer_major_stats()["recomputes"] == 6 and len(seen) == 12
+    assert set(map(str, seen)) == {str(({"hidden_states": 0}, True, 1))}, seen
+    assert getattr(var.__dict__["_unsloth_eager_tls"], "depth", 0) == 0
+
+
 def _tile_mlps(model):
     from unsloth_zoo.tiled_mlp import patch_tiled_mlp
     patch_tiled_mlp(model, "rows:4")
