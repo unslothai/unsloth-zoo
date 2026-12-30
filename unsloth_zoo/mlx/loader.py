@@ -984,9 +984,24 @@ def _rope_backfills(config, parameters):
     return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
 
 
+def _renamed_backfills(config, parameters):
+    """Required keys that transformers 5 saves under another name: Qwen3 MoE's num_experts as num_local_experts."""
+    try:
+        from transformers import CONFIG_MAPPING
+        names = CONFIG_MAPPING[config["model_type"]].attribute_map
+    except Exception:
+        return {}
+    return {key: config[name] for key, name in names.items() if key in parameters and name not in parameters
+            and parameters[key].default is inspect.Parameter.empty and config.get(key) is None and config.get(name) is not None}
+
+
+def _transformers_5_backfills(config, parameters):
+    return {**_renamed_backfills(config, parameters), **_rope_backfills(config, parameters)}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = _rope_backfills(config, parameters)
+    filled = _transformers_5_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -1006,7 +1021,7 @@ def _mlx_lm_backfills(config, args_class):
 
 
 def _text_config_backfill(text_config, args_class):
-    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    filled = _transformers_5_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
     return {"text_config": {**text_config, **filled}} if filled else {}
 
 
@@ -1018,7 +1033,7 @@ def _mlx_vlm_rope_backfill(model_name, config):
         filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
     else:
         args_class = getattr(package, "ModelConfig", None)
-        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+        filled = _transformers_5_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
     return _with_backfills(model_name, config, config, filled)
 
 
@@ -7680,12 +7695,13 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         _strip_quant_meta(model.config)
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            # transformers 5.x save_pretrained raises reverting leftover quantized-weight conversions, so clear them.
             try:
-                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                pass
-            model.save_pretrained(tmpdir, safe_serialization=True)
+                # transformers 5.x can raise reverting leftover quantized-weight conversions. Without them it writes its
+                # own names, which mlx-lm cannot read for mixture-of-experts models.
+                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.
             _load_mlx_tokenizer(
                 source, token=token, trust_remote_code=trust_remote_code,
