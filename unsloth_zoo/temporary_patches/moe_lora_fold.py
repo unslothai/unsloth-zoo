@@ -104,15 +104,17 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
         mg.GENERIC_CALLS["fallback"] += 1
     # Separated fallback; autocast off keeps the inputs' dtype.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
+        joins = inputs.dtype == torch.bfloat16 and not mu._cuda_capturing(inputs.device) \
+            and mu._grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype)
+        base = None if joins else mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
         E, r, N = lora_w.shape
         if mu._triton_grouped_mm_class_on(inputs.device.index, r, N, E):
             delta = mu._grouped_mm_triton_op_impl(lora_in, lora_w, offsets)
         else:
             delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
-        if inputs.dtype == torch.bfloat16 and not mu._cuda_capturing(inputs.device) \
-                and mu._grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype):
+        if joins:
             return mu._grouped_addmm_impl(inputs, weight, offsets, delta.mul_(scale))   # rounds once
-        out = mu._grouped_mm_eager_all_rows(inputs, weight, offsets).add_(delta, alpha = scale)
+        out = base.add_(delta, alpha = scale)
         # The rank kernel and torch._grouped_mm leave rows past offsets[-1] unwritten: zero them (no host read).
         out.masked_fill_((offsets.new_ones(out.shape[0]).cumsum(0) > offsets[-1]).unsqueeze(-1), 0)
     return out.contiguous()

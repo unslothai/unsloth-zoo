@@ -180,7 +180,7 @@ class GroupedMMKeptBase(torch.autograd.Function):
     term that the kept output already has in it, for its gradient."""
 
     @staticmethod
-    def forward(ctx, inputs, offsets, weight_provider, box, addend = None):
+    def forward(ctx, inputs, offsets, weight_provider, box, addend):
         ctx.weight_provider = weight_provider
         ctx.save_for_backward(offsets)
         return box.pop()
@@ -237,11 +237,11 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
         if base is None:
             with torch.no_grad():
                 base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
-        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base]), lora
+        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base], None), lora
     with torch.no_grad():
         base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
     slot.store(proj, base)
     if grad_forward:
         # New tensor over the kept storage, so the kept one keeps no autograd history.
-        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()]), lora
+        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()], None), lora
     return base, lora

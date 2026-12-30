@@ -1847,7 +1847,10 @@ def _lora_starts_base_mm(inputs, source) -> bool:
         return False
     if inputs.device.type not in ("cpu", "cuda") or type(inputs) not in _PLAIN_TENSOR_TYPES:
         return False
-    if not _base_is_recomputable(source):
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if getattr(param, "requires_grad", True):
         return False   # a trained base needs its own gradient
     if torch.compiler.is_compiling():
         if _GROUPED_ADDMM_OP is None or _exporting():
