@@ -1586,11 +1586,62 @@ def _bnb4bit_split_fused_expert_conversions(hf_quantizer = None):
     return converters
 
 
+def _decode_int8(weight, scale, dtype):
+    return (weight.float() * (scale.to(weight.device).float() / 127).view(-1, 1)).to(dtype)
+
+
+def _bnb8bit_packed_expert_conversions(model_conversions, hf_quantizer):
+    """transformers 4 packed every expert Linear to int8; 5 merges them into a dense stack, so decode them first."""
+    from transformers.core_model_loading import WeightConverter, WeightRenaming, ConversionOps
+    from copy import deepcopy
+
+    class _Int8ExpertDecode(ConversionOps):
+        def __init__(self, sources, original_ops, hf_quantizer):
+            self.hf_quantizer = hf_quantizer  # transformers >= 5.21 then keeps SCB in its checkpoint dtype
+            self.sources = sources
+            self.original_ops = original_ops
+
+        def convert(self, input_dict, model = None, full_layer_name = None, **kwargs):
+            dtype = model.get_parameter(full_layer_name).dtype
+            out = {}
+            for source in self.sources:
+                weights = input_dict.get(source + "$")
+                if weights is None:
+                    continue
+                # Experts can be left dense one by one, so only an int8 weight takes the next scale.
+                scales = iter(input_dict.get(source.removesuffix("weight") + "SCB", ()))
+                out[source] = [_decode_int8(w, next(scales), dtype) if w.dtype == torch.int8 else w for w in weights]
+            kwargs["source_patterns"] = self.sources
+            for op in self.original_ops:
+                out = op.convert(out, model = model, full_layer_name = full_layer_name, **kwargs)
+            return _cast_dense_experts_to_param_dtype(out, model, full_layer_name)
+
+    twins = []
+    for conv in model_conversions:
+        sources, targets = list(conv.source_patterns), list(conv.target_patterns)
+        if len(targets) != 1 or not all(s.endswith(".weight") for s in sources):
+            continue
+        if isinstance(conv, WeightConverter) and targets[0].endswith(("gate_up_proj", "down_proj")):
+            stats = [s.removesuffix("weight") + k for s in sources for k in ("SCB", "weight_format")]
+            twins.append(WeightConverter(
+                source_patterns = stats + [s + "$" for s in sources],
+                target_patterns = targets[0],
+                operations = [_Int8ExpertDecode(sources, deepcopy(conv.operations), hf_quantizer)],
+            ))
+        elif isinstance(conv, WeightRenaming) and targets[0].endswith(".weight"):
+            twins += [
+                WeightRenaming([s.removesuffix("weight") + k for s in sources], targets[0].removesuffix("weight") + k)
+                for k in ("SCB", "weight_format")
+            ]
+    return twins
+
+
 def patch_bnb4bit_model_conversion_mapping():
     try:
         import transformers.conversion_mapping as conversion_mapping
         import transformers.modeling_utils as modeling_utils
         from transformers.quantizers.quantizer_bnb_4bit import Bnb4BitHfQuantizer
+        from transformers.quantizers.quantizer_bnb_8bit import Bnb8BitHfQuantizer
     except Exception as e:
         return raise_error("transformers.conversion_mapping", e)
 
@@ -1611,6 +1662,8 @@ def patch_bnb4bit_model_conversion_mapping():
             # Unguarded: a failure must surface, not fall back to initialising packed stacks.
             if _model_keeps_swappable_fused_experts(model):
                 conversions = _bnb4bit_split_fused_expert_conversions(hf_quantizer) + conversions
+        elif isinstance(hf_quantizer, Bnb8BitHfQuantizer) and hf_quantizer.pre_quantized:
+            conversions = _bnb8bit_packed_expert_conversions(conversions, hf_quantizer) + conversions
         return conversions
 
     patched_get_model_conversion_mapping._unsloth_moe_patched = True
@@ -1646,18 +1699,15 @@ def _unpack_for_plain_slot(out, model, full_layer_name):
     """A router packed by transformers 4 is a plain weight on 5, and >= 5.27 refuses its packed shape: decode it here."""
     if not HAS_BNB or model is None or not full_layer_name:
         return out
-    owner = model.get_submodule(full_layer_name.rpartition(".")[0])
-    if isinstance(owner, nn.Linear) or _is_bnb_module(owner):
+    if _is_bnb_module(model.get_submodule(full_layer_name.rpartition(".")[0])):
         return out
+    dtype = model.get_parameter(full_layer_name).dtype
     for name, value in out.items():
         quant_state, scale = getattr(value, "quant_state", None), getattr(value, "SCB", None)
         if isinstance(value, Params4bit) and quant_state is not None:
-            dense = bnb.functional.dequantize_4bit(value.data, quant_state).reshape(quant_state.shape)
+            out[name] = bnb.functional.dequantize_4bit(value.data, quant_state).reshape(quant_state.shape).to(dtype)
         elif isinstance(value, bnb.nn.Int8Params) and scale is not None:
-            dense = value.data.float() * (scale.to(value.device).float() / 127).view(-1, 1)
-        else:
-            continue
-        out[name] = dense.to(model.get_parameter(full_layer_name).dtype)
+            out[name] = _decode_int8(value.data, scale, dtype)
     return out
 pass
 
