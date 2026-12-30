@@ -5027,7 +5027,11 @@ def lora_first_forward(self, x, args, kwargs):
     else:
         output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
     if bias is not None:
-        output = (output + bias).to(dtype) if compiling else output.add_(bias)
+        if compiling:
+            output = (output + bias).to(dtype)
+        else:
+            # A frozen bias changes no gradient, so autograd need not see it.
+            (output.add_ if bias.requires_grad else output.detach().add_)(bias)
     return output.view(*x.shape[:-1], output.shape[-1])
 pass
 
