@@ -2601,8 +2601,8 @@ class ReferencePolicy:
             return mx.stop_gradient(scorer(reference, batch, lengths))
 
     def release(self):
-        """Drop a snapshot's arrays; a reference model is the caller's and stays."""
-        if self.model is None:
+        """Drop a snapshot's arrays, unless checkpoints save them; a reference model is the caller's and stays."""
+        if self.model is None and not self.paths:
             self.values.clear()
             self.targets = ()
         self.released = True
@@ -2648,8 +2648,8 @@ class ReferencePolicy:
         file = os.path.join(directory, "reference.safetensors")
         if not os.path.isfile(file):
             raise FileNotFoundError(
-                f"Unsloth MLX DPO: {directory!r} has no reference.safetensors; "
-                "a sync_ref_model run resumes its synced reference from it."
+                f"Unsloth MLX {self.objective_name}: {directory!r} has no reference.safetensors, "
+                "and this run resumes its reference from it."
             )
         self._require_synced()
         loaded = mx.load(file)
@@ -3997,7 +3997,7 @@ def build_reference_policy(
     ref_model=None, force_use_ref_model=False, sync_ref_model=False,
     objective_name="DPO",
 ):
-    """Validate the reference and build its policy in TRL's order: ref_model, adapters off, start weights."""
+    """Validate the reference and build its policy in TRL's order: ref_model, trained adapter, adapters off, start weights."""
     if reference_free:
         return None, {"kind": "reference_free"}
     if model_adapter_name not in (None, "default"):
@@ -4123,6 +4123,9 @@ def build_reference_policy(
     if ref_adapter_name is not None:
         provenance["kind"] = "reference_adapter"
         provenance["reference_adapter"] = os.path.normpath(str(ref_adapter_name))
+    follows_start = objective_name in ("DPO", "KTO") and ref_adapter_name is None and not sync_ref_model
+    if follows_start and (resume_provenance or {}).get("kind") == "starting_adapter":
+        provenance["kind"] = "starting_adapter"
     _check_provenance(resume_provenance, provenance, objective_name)
     # Held at its start value, as PEFT restores modules_to_save.
     extra = [name for name in trainable if name not in adapters]
@@ -4140,6 +4143,14 @@ def build_reference_policy(
     trained = reloaded + (
         [name for name in extra if name not in reloaded] if delta else []
     )
+    if follows_start and (
+        delta or (trained and resume_provenance is None) or provenance["kind"] == "starting_adapter"
+    ):
+        # As TRL >= 1.0, which copies the adapter to "ref"; with its paths, checkpoints carry it.
+        provenance["kind"] = "starting_adapter"
+        return _snapshot_policy(
+            by_name, trainable, neftune=neftune, synced=True, objective_name=objective_name,
+        ), provenance
     if ref_adapter_name is None:
         if sync_ref_model:
             if delta or trained:

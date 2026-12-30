@@ -952,7 +952,7 @@ def test_trainer_keeps_modules_to_save_norms_trainable(tmp_path, base_dir):
 
 
 def test_preference_reference_for_modules_to_save_norms(tmp_path, base_dir):
-    """The base cannot be recovered under a trained norm; the copy the error asks for works as the reference."""
+    """DPO starts from the loaded adapter and its norm. A teacher needs the base, which a trained norm hides."""
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.preference import build_reference_policy
     from unsloth_zoo.mlx.trainer import MLXTrainer
@@ -966,10 +966,11 @@ def test_preference_reference_for_modules_to_save_norms(tmp_path, base_dir):
     model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
     MLXTrainer._ensure_lora_frozen(model)
 
-    def _reference(path=None):
+    def _reference(path=None, objective="GKD"):
         return build_reference_policy(
-            model, reference_free=False, resume_provenance=None, ref_adapter_name=path,
+            model, reference_free=False, resume_provenance=None, ref_adapter_name=path, objective_name=objective,
         )[1]["kind"]
+    assert _reference(objective="DPO") == _reference(objective="KTO") == "starting_adapter"
     with pytest.raises(ValueError, match=r"'model\.norm\.weight'.*save_pretrained\(path\)"):
         _reference()
     with pytest.raises(ValueError, match=r"holds a PEFT adapter.*save_pretrained\(path\)"):

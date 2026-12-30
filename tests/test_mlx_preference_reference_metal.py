@@ -337,3 +337,85 @@ def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     sampler = GRPOObjective("dapo", 0.0, sampler_kl_coef=0.1)
     assert grad(sampler, sampling=mx.array([[19.0, -22.0]])) == grad(sampler, sampling=mx.array([[18.0, -21.0]]))
     assert grad(GRPOObjective("sapo", 0.0, rollout_logps_as_old=True), old=mx.array([[19.0, -2.0]]))[0][0] != 0.0
+
+
+def _trained():
+    model = _adapted()
+    for name in ("proj", "head"):
+        layer = getattr(model, name)
+        layer.lora_b = mx.random.normal(layer.lora_b.shape, key=mx.random.key(len(name)))
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("objective", ["DPO", "KTO", "GRPO"])
+def test_a_trained_adapter_is_the_reference_of_dpo_and_kto(objective):
+    model, tokens = _trained(), _batch()[0]
+    policy = _build(model, objective_name=objective)
+    expected = _tiny()(tokens) if objective == "GRPO" else model(tokens)
+    mx.eval(expected)
+    model.proj.lora_b = model.proj.lora_b + 1.0  # an optimizer step
+    with policy.activate(model):
+        scored = model(tokens)
+    assert mx.allclose(scored, expected, atol=1e-5).item()
+    assert not mx.allclose(model(tokens), expected, atol=1e-2).item()
+
+
+def _llama(trained):
+    from mlx_lm.models.llama import Model, ModelArgs
+    from mlx_lm.tuner.lora import LoRALinear
+
+    config = dict(model_type="llama", hidden_size=32, num_hidden_layers=1, intermediate_size=64, num_attention_heads=2,
+                  num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=64, rope_theta=1e4, tie_word_embeddings=False)
+    mx.random.seed(0)
+    model = Model(ModelArgs.from_dict(config))
+    model._config = config
+    attention = model.model.layers[0].self_attn
+    for name in ("q_proj", "v_proj"):
+        setattr(attention, name, LoRALinear.from_base(getattr(attention, name), r=2, scale=2.0))
+    model.freeze()
+    for name in ("q_proj", "v_proj"):
+        layer = getattr(attention, name)
+        layer.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
+        if trained:
+            layer.lora_b = mx.random.normal(layer.lora_b.shape) * 0.3
+    mx.eval(model.parameters())
+    return model
+
+
+class _Letters:
+    bos_token, eos_token_id, pad_token_id = None, 2, 0
+
+    def encode(self, text, add_special_tokens=True):
+        return [3 + (ord(letter) % 43) for letter in text]
+
+    def save_pretrained(self, folder):
+        pass
+
+
+def test_dpo_after_sft_keeps_its_reference_over_resume_and_a_second_train(tmp_path):
+    import math
+    from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
+
+    def run(model, trainer=None, output="run", **train):
+        rows = [{"prompt": f"question {i}: ", "chosen": f"yes{i}", "rejected": f"no{i}"} for i in range(2)]
+        trainer = trainer or MLXDPOTrainer(model, _Letters(), rows, args=MLXDPOConfig(
+            per_device_train_batch_size=2, gradient_accumulation_steps=1, max_steps=3, learning_rate=0.05, warmup_steps=0,
+            weight_decay=0.0, logging_steps=1, save_steps=1, output_dir=str(tmp_path / output), report_to="none",
+            dataset_order="sequential", gradient_checkpointing=False, disable_memory_limits=True))
+        trainer.train(**train)
+        return trainer, [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
+
+    trainer, losses = run(_llama(trained=True))
+    assert losses[0] == pytest.approx(math.log(2), abs=1e-4)  # the run starts at its reference
+    assert trainer._preference_reference_provenance["kind"] == "starting_adapter"
+    checkpoint = tmp_path / "run" / "checkpoint-1"
+    # A fresh adapter, as when the model is built from its base: the checkpoint brings policy and reference.
+    _, resumed = run(_llama(trained=False), output="resumed", resume_from_checkpoint=str(checkpoint))
+    assert resumed[-2:] == pytest.approx(losses[1:], abs=1e-4)
+    for trained in (True, False):
+        trainer, first = run(_llama(trained), output=f"twice{trained}")
+        kept = trainer._preference_reference_provenance["kind"]
+        assert kept == ("starting_adapter" if trained else "plain_lora_base")
+        _, again = run(None, trainer)
+        assert again[-3] < first[0] - 1e-3 and trainer._preference_reference_provenance["kind"] == kept

@@ -2992,7 +2992,14 @@ class MLXTrainer:
     def _build_reference(self, model, *, resume_provenance):
         args = self.args
         model_adapter_name, ref_adapter_name = self._reference_adapter_names(args)
-        return build_reference_policy(
+        earlier = getattr(self, "_reference_of_first_run", None)
+        if earlier is not None and resume_provenance is None:
+            # train() again: the reference stays where this trainer started, as TRL's, which is made with the trainer.
+            policy, resume_provenance = earlier
+            if policy is not None:
+                policy.released = False
+                return earlier
+        policy, provenance = build_reference_policy(
             model,
             reference_free=not self._uses_reference(args),
             resume_provenance=resume_provenance,
@@ -3007,6 +3014,10 @@ class MLXTrainer:
             sync_ref_model=self._syncs_reference(args),
             objective_name=self.preference_kind.upper(),
         )
+        kind = provenance["kind"]
+        if self.preference_kind != "grpo" and kind in ("plain_lora_base", "starting_adapter") and "synced" not in provenance:
+            self._reference_of_first_run = (policy if kind == "starting_adapter" else None, provenance)
+        return policy, provenance
 
     def __init__(
         self,
@@ -6229,7 +6240,7 @@ class MLXTrainer:
                     f"{_resume_from}/adapters.safetensors", strict=False,
                 )
                 load_optimizer_state(optimizer, _resume_from)
-                if _sync_reference:
+                if _reference is not None and getattr(_reference[0], "paths", ()):
                     _reference[0].load(_resume_from)
                 _resume_step = int(ts.get("global_step", 0))
                 _resume_loss_scale = ts.get("loss_scale")
@@ -7914,7 +7925,7 @@ class MLXTrainer:
                         # Best-effort: the adapter save already succeeded, so a resume-state failure is only logged.
                         try:
                             save_optimizer_state(optimizer, ckpt_dir)
-                            if _sync_reference:
+                            if getattr(_sampling_reference, "paths", ()):
                                 _sampling_reference.save(ckpt_dir)
                             save_trainer_state(
                                 {
