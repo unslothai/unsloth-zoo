@@ -511,6 +511,8 @@ def test_a_vision_student_distills_what_its_images_show(tiny_vision, tmp_path, m
     from unsloth_zoo.mlx import trainer as T
     from unsloth_zoo.mlx.loader import FastMLXModel
 
+    if kind == "tools":
+        pytest.importorskip("trl", minversion="1.18", reason="tools need TRL's parsers")
     encoded, encode = [], ImagePrompts.encode
     monkeypatch.setattr(ImagePrompts, "encode", lambda self, *a: encoded.append(len(a) < 3 or a[2] is None) or encode(self, *a))
 
