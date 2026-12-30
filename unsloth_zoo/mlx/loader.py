@@ -31,7 +31,7 @@ import warnings
 import weakref
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
 from functools import lru_cache, wraps
@@ -46,6 +46,7 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 from .repack import holds_layouts, restore_model
 from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
+from unsloth_zoo.tokenizers_from_transformers_5 import coerce_list_extra_special_tokens as _coerce_list_extra_special_tokens, patch_tokenizers_backend_class
 patch_pillow_gray16()
 
 _vlm_model_types_cache = None
@@ -8581,23 +8582,36 @@ def _ensure_vlm_processor_inputs_patched():
         vlm_utils.process_inputs = adapted
 
 
-def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, **kwargs):
+def _mlx_save_pretrained(self, save_directory, tokenizer=None, save_method=None, **kwargs):
+    """The LoRA adapter, or the whole model without one."""
+    if save_method is None:
+        from .utils import collect_mlx_lora_adapter_tensors
+        save_method = "lora" if collect_mlx_lora_adapter_tensors(self) else "merged_16bit"
+    _mlx_save_pretrained_merged(self, save_directory, tokenizer, save_method, **kwargs)
+
+
+def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_method=None, **kwargs):
     # A merged save refuses a released tower itself; an adapter save does not need it.
     _refuse_offloaded(self, "saving", needs_vision=False)
     from .utils import collect_mlx_lora_adapter_tensors, save_pretrained_merged
     tokenizer = tokenizer or self._tokenizer
-    if "save_method" not in kwargs and not collect_mlx_lora_adapter_tensors(self):
-        kwargs["save_method"] = "merged_16bit"
+    if save_method is None:
+        save_method = "merged_16bit"
+        if collect_mlx_lora_adapter_tensors(self):  # it saved only the adapter before
+            print(
+                "Unsloth: save_pretrained_merged merges the LoRA and saves the whole model in 16 bit. "
+                "For the adapter alone, use save_method = 'lora' or model.save_pretrained(...)."
+            )
     kwargs = _mlx_supported_kwargs(
         kwargs,
         (
-            "save_method", "push_to_hub", "token", "private", "tags",
+            "push_to_hub", "token", "private", "tags",
             "repo_id", "commit_message", "commit_description",
             "create_pr", "revision",
         ),
         context="save_pretrained_merged",
     )
-    save_pretrained_merged(self, tokenizer, save_directory, **kwargs)
+    save_pretrained_merged(self, tokenizer, save_directory, save_method=save_method, **kwargs)
 
 
 def _mlx_supported_kwargs(kwargs, supported, context=None):
@@ -8627,7 +8641,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         context="push_to_hub",
     )
     if save_directory is not None:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             save_directory,
             tokenizer=tokenizer,
@@ -8637,7 +8651,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         )
         return
     with tempfile.TemporaryDirectory() as tmp_dir:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             tmp_dir,
             tokenizer=tokenizer,
@@ -8661,15 +8675,36 @@ def _mlx_save_pretrained_gguf(self, save_directory, tokenizer=None,
                          quantization_method=quantization_method, **kwargs)
 
 
-def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, save_directory=None, **kwargs):
-    _refuse_offloaded(self, "saving")
-    from .utils import push_to_hub_merged
+def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=None, save_directory=None, **kwargs):
+    """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
+    from .utils import mlx_save_method, push_to_hub_merged
+    for value in args:
+        if value is None:
+            continue
+        if save_method is None and isinstance(value, str) and mlx_save_method(value, is_name=True):
+            save_method = value
+            if os.path.isdir(str(value)):
+                print(f"Unsloth: {value!r} is taken as save_method. For the folder of that name, use save_directory = {value!r}.")
+        elif save_directory is None and isinstance(value, (str, os.PathLike)):
+            save_directory = value
+        else:
+            raise TypeError(f"push_to_hub_merged() got an unexpected positional argument: {value!r}")
+    method = None if save_method is None else mlx_save_method(save_method)
+    _refuse_offloaded(self, "saving", needs_vision=method != "lora")
     tokenizer = tokenizer or self._tokenizer
+    kwargs = _mlx_supported_kwargs(
+        kwargs,
+        ("token", "private", "tags", "commit_message", "commit_description", "create_pr", "revision"),
+        context="push_to_hub_merged",
+    )
+    if method == "lora":
+        with nullcontext(save_directory) if save_directory else tempfile.TemporaryDirectory() as folder:
+            _mlx_save_pretrained_merged(self, folder, tokenizer, "lora", push_to_hub=True, repo_id=repo_id, **kwargs)
+        return
     # Without save_directory, save afresh: a save left in repo_id by an earlier push is an older model.
     if not save_directory:
         kwargs["_always_save"] = True
-    save_directory = save_directory or repo_id
-    push_to_hub_merged(self, tokenizer, save_directory, repo_id=repo_id, **kwargs)
+    push_to_hub_merged(self, tokenizer, save_directory or repo_id, repo_id=repo_id, save_method=method, **kwargs)
 
 
 def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
@@ -9275,7 +9310,7 @@ def _patch_mlx_saving(model, tokenizer):
     model.generate               = types.MethodType(_mlx_generate, model)
     from .generate import fast_generate
     model.fast_generate          = types.MethodType(fast_generate, model)
-    model.save_pretrained        = types.MethodType(_mlx_save_pretrained_merged, model)
+    model.save_pretrained        = types.MethodType(_mlx_save_pretrained, model)
     model.save_pretrained_merged = types.MethodType(_mlx_save_pretrained_merged, model)
     model.save_pretrained_gguf   = types.MethodType(_mlx_save_pretrained_gguf, model)
     model.push_to_hub            = types.MethodType(_mlx_push_to_hub, model)
@@ -10294,32 +10329,6 @@ def _remap_unsloth_bnb_hub_id_for_mlx(model_name, revision):
     return model_name, revision, None
 
 
-def _coerce_list_extra_special_tokens():
-    # The MLX path skips unsloth's TEMPORARY_PATCHES; old transformers crash on a list extra_special_tokens, v5 accepts it, so coerce only on failure.
-    try:
-        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-    except Exception:
-        return
-    init = PreTrainedTokenizerBase.__init__
-    if getattr(init, "_unsloth_extra_special_tokens_patched", False):
-        return
-
-    def patched_init(*args, **kwargs):
-        if not isinstance(kwargs.get("extra_special_tokens"), list):
-            return init(*args, **kwargs)
-        try:
-            return init(*args, **kwargs)
-        except AttributeError as e:
-            if "keys" not in str(e):
-                raise
-            kwargs["extra_special_tokens"] = {}
-            return init(*args, **kwargs)
-
-    patched_init._unsloth_extra_special_tokens_patched = True
-    patched_init._unsloth_original_init = init
-    PreTrainedTokenizerBase.__init__ = patched_init
-
-
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
 
 
@@ -10672,6 +10681,7 @@ class FastMLXModel:
         """
         _warn_block_swap(kwargs)
         _coerce_list_extra_special_tokens()
+        patch_tokenizers_backend_class()
         _mlx_active_distributed_groups(pipeline_group, tensor_group)
         from .offload import offload_setting
         offload = _settle_offload(
@@ -10956,6 +10966,9 @@ class FastMLXModel:
                         else {}
                     ),
                 )
+                # For merged saves: the checkpoint's own shapes are packed. As an item it would be walked in every compiled step.
+                from .hub_names import source_shapes
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(_dequant_dir))
             finally:
                 # MLX has materialized its weights by now, so the fp16 scratch copy (several GB) is no longer needed.
                 shutil.rmtree(_dequant_dir, ignore_errors=True)
