@@ -94,9 +94,17 @@ def test_a_bitsandbytes_moe_checkpoint_keeps_the_names_mlx_lm_reads(saved, tmp_p
     assert mx.isfinite(model(mx.array([[3, 17, 42]]))).all().item()
 
 
+def _nf4(value):
+    try:
+        with loader._BNB_IMPORT_LOCK, loader._lifted_bitsandbytes_stub(), loader._package_or_own_bitsandbytes():
+            from bitsandbytes.functional import quantize_4bit
+            return quantize_4bit(value, quant_type = "nf4", compress_statistics = True)
+    except ImportError:
+        pytest.skip("needs bitsandbytes or Unsloth's stand-in for it")
+
+
 @pytest.mark.parametrize("renamed, eight", [(False, False), (True, False), (False, True)])
 def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, renamed, eight):
-    functional = pytest.importorskip("bitsandbytes").functional
     folder, model = saved
     config = json.loads((folder / "config.json").read_text())
     experts = config.pop("num_experts", None) or config.pop("num_local_experts")
@@ -110,11 +118,13 @@ def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, r
             weights[name] = (weights[name] / scale[:, None] * 127).round().to(torch.int8)
             states.update({name.removesuffix("weight") + "SCB": scale, name + "_format": torch.tensor(0, dtype = torch.uint8)})
         elif ".experts." in name:
-            weights[name], state = functional.quantize_4bit(weights[name], quant_type = "nf4", compress_statistics = True)
+            weights[name], state = _nf4(weights[name])
             states.update({f"{name}.{key}": value for key, value in state.as_dict(packed = True).items()})
     hub = tmp_path / "hub"
     _tokenizer(hub)
     (hub / "config.json").write_text(json.dumps(config))
+    index = {**dict.fromkeys(weights, "model-00001-of-00002.safetensors"), **dict.fromkeys(states, "model-00002-of-00002.safetensors")}
+    (hub / "model.safetensors.index.json").write_text(json.dumps({"metadata": {}, "weight_map": index}))
     save_file(weights, hub / "model-00001-of-00002.safetensors", metadata = {"format": "pt"})
     save_file(states, hub / "model-00002-of-00002.safetensors", metadata = {"format": "pt"})
 

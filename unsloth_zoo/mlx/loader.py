@@ -7719,12 +7719,13 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, __version__ as transformers_version
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            if _unpack_bnb_experts(source, tmpdir, device):
+            # transformers 4 unpacks 8-bit experts itself.
+            if not (load_in_8bit and transformers_version.startswith("4.")) and _unpack_bnb_experts(source, tmpdir, device):
                 _load_mlx_tokenizer(
                     source, token=token, trust_remote_code=trust_remote_code,
                 ).save_pretrained(tmpdir)
