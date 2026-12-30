@@ -7418,7 +7418,6 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 
 _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
-# Keyed by id(), so only for pictures that the rows keep alive.
 _VLM_KEPT_PICTURES = contextvars.ContextVar("vlm_kept_pictures", default=None)
 
 
@@ -7497,7 +7496,7 @@ def _resize_vlm_images(images, image_size):
             if keep and pictures[source] is None:
                 pictures[source] = (image_size, image)
             elif keep:
-                del pictures[source]  # used in two sizes, so the row needs the original
+                del pictures[source]
         else:
             resized.append(image)
     return resized
@@ -11649,7 +11648,6 @@ def _map_vlm_row(item, change, _depth=0):
 
 
 def _release_vlm_row_image_handles(item):
-    """Swap lazy PIL handles for path references; never closes the payload, which the dataset may still own."""
     def release(value):
         path = _vlm_releasable_image_path(value)
         return value if path is None else _LazyVLMImage(path)
@@ -12206,8 +12204,6 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
 
 
 class VLMBatchAhead:
-    """Prepares the next vision batch on a thread, joined at the step's end; random draws or errors are redone inline."""
-
     MIN_SECONDS, MIN_SHARE = 0.005, 0.01
     SLOW_BATCHES = 3
     MAX_BYTES = 256 * 1024 ** 2
@@ -12250,7 +12246,6 @@ class VLMBatchAhead:
         return staged
 
     def _run(self, index):
-        # MLX's own random state stays with the main thread.
         try:
             with _preserved_preprocessing_rng(with_mlx=False):
                 staged = self._collate(index, on_thread=True)
@@ -12327,7 +12322,6 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
                 with _vlm_kept_pictures(self._pictures[index]):
                     return self._build_items(
                         index, [_restore_vlm_row_image_handles(self._rows[slot]) for slot in slots])
-            # First visits share one stream of random numbers, as when all rows were read at once.
             _restore_preprocessing_rng(self._draws[0])
             self._read(slots)
             batch = self._first_build(index, slots)

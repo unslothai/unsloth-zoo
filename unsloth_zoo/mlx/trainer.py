@@ -7163,7 +7163,7 @@ class MLXTrainer:
             if _labeled_eval is not None:
                 eval_batches = _labeled_eval
             else:
-                _eval_draws = []  # one stream of random numbers for every split
+                _eval_draws = []
 
                 def _create_eval_batches(eval_dataset, _split_name=None):
                     if self.preference_kind == "grpo":
