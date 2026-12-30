@@ -16,6 +16,7 @@ from unsloth_zoo.rocm_expert_tiles import _card as _rocm_card, rocm_expert_tile,
 
 from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from unsloth_zoo.triton_fast_launch import launch as _fast_launch
 
 # UNSLOTH_TRITON_FAST_LAUNCH=0 turns every cached launch off, this one included.
@@ -217,7 +218,7 @@ def _check(packed, ggml_type, shape, *others):
 
 def _launch_ok(err):
     """Re-raise what a fallback must not hide: compile-time tracing, OOM."""
-    if isinstance(err, torch.cuda.OutOfMemoryError):
+    if is_out_of_memory(err):
         return False
     mod = type(err).__module__ or ""
     return not mod.startswith("torch._dynamo")

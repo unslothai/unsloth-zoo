@@ -22,6 +22,7 @@ import torch
 from typing import Optional
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.rocm_gemm_ktail import spare_rows, token_parts
 
 try:
@@ -163,7 +164,7 @@ def _fp32_out_ok(device, dtype = torch.float16):
     try:
         a = torch.ones((8, 8), device = device, dtype = dtype)
         return torch.mm(a, a, out_dtype = torch.float32).dtype == torch.float32
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception:
         return False
@@ -1600,7 +1601,7 @@ def _guarded(fn):
         for _ in range(2):
             try:
                 return fn(hidden, *args, **kwargs)
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception as e:
                 if type(e).__module__.startswith("torch._dynamo"):
@@ -1890,8 +1891,9 @@ def _bwd_layout(n_keep, V, H, rows, bpl, budget, need_w, single, align):
 
 @_guarded
 def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul,
-                       div, cap, compute_dtype, need_h, need_w, need_b, rows, score = None, row_scale = None):
-    """row_scale [N] (hidden gradient only): g and score arrive divided by it; grad_h is multiplied back."""
+                       div, cap, compute_dtype, need_h, need_w, need_b, rows, score = None, row_scale = None, ext_w = None):
+    """row_scale [N] (hidden gradient only): g and score arrive divided by it; grad_h is multiplied back.
+    ext_w: the head gradient is added here, one vocabulary tile at a time, and not returned."""
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1911,7 +1913,8 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
     grad_h = (torch.empty if n_keep == N else torch.zeros)((N, H), device = device, dtype = hidden.dtype) \
         if need_h else hidden.new_empty(0)
     # Contiguous, as the fake kernel reports: empty_like would keep a transposed head's strides.
-    grad_w = torch.empty(weight.shape, device = device, dtype = weight.dtype) if need_w else hidden.new_empty(0)
+    grad_w = torch.empty(weight.shape, device = device, dtype = weight.dtype) if need_w and ext_w is None \
+        else hidden.new_empty(0)
     grad_b = torch.zeros(V, device = device, dtype = bias.dtype) if need_b else hidden.new_empty(0)
     fp32_logits, _ = _logits_mode(device, compute_dtype)
     if compute_dtype not in _HALF or not _RECOMPUTE_FP32:
@@ -1931,7 +1934,9 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
         exact_top = False
     if exact_top:
         fp32_logits = False
-    w = weight.to(compute_dtype)
+    # The tile loop is outermost: cast each tile once, not the whole head (a transposed head keeps its strides).
+    cast_tiles = need_w and not head_acc_mode and tile < V and weight.dtype != compute_dtype and weight.is_contiguous()
+    w = weight if cast_tiles else weight.to(compute_dtype)
     buf = _Buffers(R, tile, device, fp32_logits, compute_dtype)
     if n_keep == N:
         tk, lk, ek, gk, gek, topk, ptk = targets, lse, ent, g, ge, block_top, lpt
@@ -1947,9 +1952,9 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
         row_scale = row_scale.index_select(0, idx)
     acc_b = torch.zeros(V, **f32) if need_b else None
 
-    def tile_grad(h, a, b, first, last):
+    def tile_grad(h, a, b, first, last, wt):
         n = b - a
-        x = _logits_into(h, w[first:last], buf.buf[:n, : last - first], fp32_logits)
+        x = _logits_into(h, wt, buf.buf[:n, : last - first], fp32_logits)
         dz_out = buf.buf.view(compute_dtype)[:n, : last - first] if fp32_logits else x
         dz = _row_backward(
             device, x, dz_out, tk[a:b], bias[first:last] if bias is not None else None,
@@ -1970,6 +1975,9 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
         else:
             grad_h.index_copy_(0, idx[a:b], gh.to(grad_h.dtype))
 
+    def head_tile(first, last):
+        return w[first:last].to(compute_dtype) if cast_tiles else w[first:last]
+
     head_acc = torch.zeros((V, H), **f32) if head_acc_mode else None
     with torch.autocast(device.type, enabled = False):
         if single:
@@ -1978,26 +1986,41 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
             acc_h = torch.zeros((n_keep, H), **f32) if need_h else None
             for first in range(0, V, tile):
                 last = min(first + tile, V)
-                dz = tile_grad(hk, 0, n_keep, first, last)
+                wt = head_tile(first, last)
+                dz = tile_grad(hk, 0, n_keep, first, last, wt)
                 if acc_h is not None:
-                    _dz_w_acc(acc_h, dz, w[first:last])
-                _dz_t_h_into(grad_w[first:last], dz, hk)
+                    _dz_w_acc(acc_h, dz, wt)
+                del wt
+                if ext_w is None:
+                    _dz_t_h_into(grad_w[first:last], dz, hk)
+                    continue
+                cols = max(budget // (4 * H) // 256 * 256, 256)
+                for c in range(first, last, cols):
+                    d = min(c + cols, last)
+                    part = torch.empty((d - c, H), device = device, dtype = weight.dtype)
+                    _dz_t_h_into(part, dz[:, c - first : d - first], hk)
+                    ext_w[c:d].add_(part)
+                    del part
             if acc_h is not None:
                 put_h(0, n_keep, acc_h)
         elif need_w and head_acc is None:
             acc_h = torch.zeros((n_keep, H), **f32) if need_h else None
             for first in range(0, V, tile):
                 last = min(first + tile, V)
+                wt = head_tile(first, last)
                 acc_w = torch.zeros((last - first, H), **f32)
                 for a in range(0, n_keep, R):
                     b = min(a + R, n_keep)
                     h = _rows_of(hidden, idx, a, b, n_keep, N).to(compute_dtype)
-                    dz = tile_grad(h, a, b, first, last)
+                    dz = tile_grad(h, a, b, first, last, wt)
                     if acc_h is not None:
-                        _dz_w_acc(acc_h[a:b], dz, w[first:last])
+                        _dz_w_acc(acc_h[a:b], dz, wt)
                     _dz_t_h(acc_w, dz, h)
-                grad_w[first:last].copy_(acc_w)
-                del acc_w
+                if ext_w is None:
+                    grad_w[first:last].copy_(acc_w)
+                else:
+                    ext_w[first:last].add_(acc_w.to(weight.dtype))
+                del acc_w, wt
             if acc_h is not None:
                 put_h(0, n_keep, acc_h)
         else:
@@ -2009,7 +2032,7 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
                     acc_h[: b - a].zero_()
                 for first in range(0, V, tile):
                     last = min(first + tile, V)
-                    dz = tile_grad(h, a, b, first, last)
+                    dz = tile_grad(h, a, b, first, last, w[first:last])
                     if head_acc is not None:
                         _dz_t_h(head_acc[first:last], dz, h)
                     if not need_h:
@@ -2020,7 +2043,9 @@ def _logprobs_bwd_impl(hidden, weight, bias, targets, idx, n_keep, lse, ent, g, 
                         _dz_w_acc(acc_h[: b - a], dz, w[first:last])
                 if acc_h is not None:
                     put_h(a, b, acc_h[: b - a])
-            if head_acc is not None:
+            if head_acc is not None and ext_w is not None:
+                ext_w.add_(head_acc.to(weight.dtype))
+            elif head_acc is not None:
                 grad_w.copy_(head_acc)
     if acc_b is not None:
         grad_b.copy_(acc_b)
@@ -2163,6 +2188,13 @@ if _OPS is None:
         g = g_logps.float() if g_logps is not None else torch.zeros_like(lse)
         ge = g_ent.float() if (g_ent is not None and ent.numel() > 0) else lse.new_empty(0)
         temperature, mul, div, cap, compute_dtype, rows = ctx.args
+        if need_w and _head_grad_ready(weight):
+            CALLS["lp_head_inplace"] += 1
+            gh, _, gb = _OPS["lp_bwd_impl"](
+                hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul, div, cap,
+                compute_dtype, need_h, True, need_b, rows, ext_w = weight.grad,
+            )
+            return (gh if need_h else None, None, gb if need_b else None) + (None,) * 18
         gh, gw, gb = getattr(torch.ops.unsloth_zoo, _LP_BWD_OP)(
             hidden, weight, bias, targets, idx, n_keep, lse, ent, g, ge, block_top, lpt, temperature, mul, div, cap,
             compute_dtype, need_h, need_w, need_b, rows,
@@ -2531,7 +2563,7 @@ def _scale_rows_impl(u, g, dtype, out = None):
             try:
                 _launch(u.device, run)
                 return out
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception as e:
                 if type(e).__module__.startswith("torch._dynamo"):
@@ -2943,7 +2975,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
                         row, dzc = fused(s_raw, t_raw, coef_dz, beta, inv_t, s_scale, s_cap, t_scale, t_cap, grad,
                                          compute_dtype)
                     except Exception as e:
-                        if type(e).__name__ == "OutOfMemoryError":
+                        if is_out_of_memory(e):
                             raise
                         if fused is _jsd_triton:
                             _TRITON_BROKEN.add(device)
@@ -3067,7 +3099,7 @@ def _bmm_fp32(a, b):
             try:
                 t = torch.ones((1, 8, 8), device = a.device, dtype = a.dtype)
                 ok = torch.bmm(t, t, out_dtype = torch.float32).dtype == torch.float32
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception:
                 ok = False
@@ -3259,34 +3291,46 @@ def _head_bias(bias, weight):
 _HEAD_INPLACE = os.environ.get("UNSLOTH_FUSED_CE_HEAD_GRAD_INPLACE", "1") != "0"
 _HEAD_DEVICES = ("cuda",)
 _HEAD_S = {"last": None}
+CALLS.setdefault("lp_head_inplace", 0)
 CALLS.setdefault("ce_head_inplace", 0)
 CALLS.setdefault("ce_head_repair", 0)
 CALLS.setdefault("ce_head_undo", 0)
+
+
+def _plain_head_leaf(weight):
+    if torch.compiler.is_compiling() or weight.device.type not in _HEAD_DEVICES:
+        return False
+    if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
+        return False
+    # Hooks on the head (reducers, user hooks, a pending forward of this path) expect a gradient to arrive.
+    if not hasattr(weight, "register_post_accumulate_grad_hook"):
+        return False
+    if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
+        return False
+    return not (torch.distributed.is_available() and torch.distributed.is_initialized())
+
+
+def _plain_head_grad(weight, g):
+    return (type(g) is torch.Tensor and g.dtype == weight.dtype and g.shape == weight.shape
+            and g.device == weight.device and g.is_contiguous() and g._base is None and not g.requires_grad)
+
+
+def _head_grad_ready(weight):
+    """The log-prob backward may add straight into weight.grad: accumulation steps after the first one."""
+    return (_HEAD_INPLACE and not torch.is_grad_enabled() and _plain_head_leaf(weight) and weight.grad is not None
+            and _plain_head_grad(weight, weight.grad) and _head_accumulates(weight))
 
 
 def _head_inplace_s0(weight, need_w, fp32_head_grad, bias, logits_bias):
     if not (_HEAD_INPLACE and need_w) or fp32_head_grad:
         return None
     last = _HEAD_S["last"]
-    if last is None or torch.compiler.is_compiling() or weight.device.type not in _HEAD_DEVICES:
-        return None
-    if type(weight) not in (torch.nn.Parameter, torch.Tensor) or not weight.is_leaf:
-        return None
-    # Hooks on the head (reducers, user hooks, a pending forward of this path) expect a gradient to arrive.
-    if not hasattr(weight, "register_post_accumulate_grad_hook"):
-        return None
-    if weight._backward_hooks or getattr(weight, "_post_accumulate_grad_hooks", None):
-        return None
-    if torch.distributed.is_available() and torch.distributed.is_initialized():
+    if last is None or not _plain_head_leaf(weight):
         return None
     # Saved-tensor hooks (checkpoint, offload) break the recompute; old torch can't detect them, so stock.
     if _TOP_SAVED_HOOKS is None or _TOP_SAVED_HOOKS(True) is not None:
         return None
-    g = weight.grad
-    if g is not None and (
-        type(g) is not torch.Tensor or g.dtype != weight.dtype or g.shape != weight.shape
-        or g.device != weight.device or not g.is_contiguous() or g._base is not None or g.requires_grad
-    ):
+    if weight.grad is not None and not _plain_head_grad(weight, weight.grad):
         return None
     try:
         s0 = float(last)

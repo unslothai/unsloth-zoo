@@ -226,6 +226,27 @@ def test_plain_head_weight_disabled_adapters_and_hooks():
     assert _plain_head_weight(linear) is None
 
 
+@pytest.mark.parametrize("delete", [False, True])
+def test_plain_head_weight_of_an_adapter_without_a_saved_head(delete):
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.cpu.ops import _plain_head_weight
+    model = get_peft_model(_tiny_llama(), LoraConfig(r = 2, target_modules = ["q_proj"], modules_to_save = ["lm_head"]))
+    model.add_adapter("narrow", LoraConfig(r = 2, target_modules = ["q_proj"]))
+    head = model.get_output_embeddings()
+    with torch.no_grad():
+        head.modules_to_save["default"].weight.add_(1.0)
+    model.set_adapter("narrow")
+    if delete:
+        model.delete_adapter("default")
+    hidden = torch.randn(3, 16)
+    weight = _plain_head_weight(head)
+    assert weight is head.original_module.weight
+    torch.testing.assert_close(hidden @ weight.t(), head(hidden))
+    if not delete:
+        model.set_adapter("default")
+        assert _plain_head_weight(head) is head.modules_to_save["default"].weight
+
+
 def test_hooked_head_keeps_trl_scoring(tmp_path):
     trainer, model = _trainer(tmp_path, torch.float32, False)
     chunked = trainer.concatenated_forward

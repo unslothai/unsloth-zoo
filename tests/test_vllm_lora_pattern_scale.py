@@ -5,6 +5,7 @@ import types
 
 import pytest
 import torch
+from peft.utils.other import get_pattern_key
 
 import unsloth_zoo.vllm_utils as vu
 from unsloth_zoo.vllm_lora_worker_manager import _tensors_vllm_may_scale
@@ -13,7 +14,7 @@ PREFIX = "base_model.model.model.layers.0."
 MODULES = {"q_proj": "self_attn.q_proj", "v_proj": "self_attn.v_proj", "down_proj": "mlp.down_proj"}
 
 
-def _peft_model(**lora_kwargs):
+def _peft_model(targets = list(MODULES), **lora_kwargs):
     from peft import LoraConfig, get_peft_model
     from transformers import LlamaConfig, LlamaForCausalLM
 
@@ -23,7 +24,7 @@ def _peft_model(**lora_kwargs):
     )
     torch.manual_seed(0)
     model = get_peft_model(
-        LlamaForCausalLM(config), LoraConfig(target_modules = list(MODULES), init_lora_weights = False, **lora_kwargs),
+        LlamaForCausalLM(config), LoraConfig(target_modules = targets, init_lora_weights = False, **lora_kwargs),
     )
     return model
 
@@ -46,14 +47,21 @@ def _install_vllm(monkeypatch, per_module_scaling):
     vu._LIVE_LORA_CONFIGS.clear()
 
 
-def _served_deltas(request):
+def _served_deltas(request, per_module_scaling = False):
     # vLLM <= 0.31 reads only r / lora_alpha / use_rslora and scales every lora_B by that one number.
     config = request.lora_config
-    s = config["lora_alpha"] / (config["r"] ** 0.5 if config.get("use_rslora") else config["r"])
     t = _tensors_vllm_may_scale(request.lora_tensors, torch.float32, config.get(vu._LORA_B_FACTORS))
+    def scale(path):
+        r, alpha = config["r"], config["lora_alpha"]
+        if per_module_scaling:
+            ranks, alphas = config.get("rank_pattern") or {}, config.get("alpha_pattern") or {}
+            r = ranks.get(get_pattern_key(ranks, path), r)
+            alpha = alphas.get(get_pattern_key(alphas, path), alpha)
+        return alpha / (r ** 0.5 if config.get("use_rslora") else r)
     return {
-        name: s * t[f"{PREFIX}{path}.lora_B.weight"].float() @ t[f"{PREFIX}{path}.lora_A.weight"].float()
-        for name, path in MODULES.items()
+        name: scale(f"model.layers.0.{path}")
+              * t[f"{PREFIX}{path}.lora_B.weight"].float() @ t[f"{PREFIX}{path}.lora_A.weight"].float()
+        for name, path in MODULES.items() if f"{PREFIX}{path}.lora_B.weight" in t
     }
 
 
@@ -62,13 +70,17 @@ def _trained_deltas(model):
     out = {}
     for name, path in MODULES.items():
         module = layer.get_submodule(path)
-        out[name] = module.scaling["default"] * module.lora_B["default"].weight.float() @ module.lora_A["default"].weight.float()
+        for adapter in module.active_adapters:
+            if adapter not in module.lora_B: continue
+            assert name not in out
+            out[name] = module.scaling[adapter] * module.lora_B[adapter].weight.float() @ module.lora_A[adapter].weight.float()
     return out
 
 
 CONFIGS = {
     "alpha_pattern": dict(r = 16, lora_alpha = 32, alpha_pattern = {"q_proj": 16}),
     "rank_pattern": dict(r = 16, lora_alpha = 16, rank_pattern = {"down_proj": 8}),
+    "rslora": dict(r = 16, lora_alpha = 32, use_rslora = True, rank_pattern = {"down_proj": 4}, alpha_pattern = {"q_proj": 8}),
 }
 OVERLAP = dict(r = 16, lora_alpha = 32, alpha_pattern = {"self_attn.q_proj": 8, "q_proj": 16})
 
@@ -87,14 +99,58 @@ def test_old_vllm_serves_each_module_at_its_peft_scale(monkeypatch, tmp_path, co
         torch.testing.assert_close(served, trained[name], msg = lambda m: f"{name}: {m}")
 
 
-def test_overlapping_patterns_keep_their_live_order(monkeypatch, tmp_path):
-    _install_vllm(monkeypatch, per_module_scaling = False)
+@pytest.mark.parametrize("per_module_scaling", [False, True], ids = ["old_vllm", "new_vllm"])
+def test_overlapping_patterns_keep_their_live_order(monkeypatch, tmp_path, per_module_scaling):
+    _install_vllm(monkeypatch, per_module_scaling)
+    read = vu.get_peft_config
+    def sorted_by_older_peft(directory):
+        config = read(directory)
+        return {**config, "alpha_pattern": dict(sorted(config["alpha_pattern"].items()))}
+    monkeypatch.setattr(vu, "get_peft_config", sorted_by_older_peft)
     model = _peft_model(**OVERLAP)
-    reordered = dict(reversed(OVERLAP["alpha_pattern"].items()))
-    monkeypatch.setattr(vu, "_live_lora_config", lambda m, d: {**OVERLAP, "alpha_pattern": reordered})
     with torch.inference_mode():
         request = vu._build_lora_request(model, str(tmp_path), True, 1)
-    torch.testing.assert_close(_served_deltas(request)["q_proj"], _trained_deltas(model)["q_proj"])
+    served = _served_deltas(request, per_module_scaling)
+    torch.testing.assert_close(served["q_proj"], _trained_deltas(model)["q_proj"])
+
+
+@pytest.mark.parametrize("per_module_scaling", [False, True], ids = ["old_vllm", "new_vllm"])
+@pytest.mark.parametrize("config", [*CONFIGS, "plain"])
+def test_joined_adapters_keep_each_module_scale(monkeypatch, tmp_path, config, per_module_scaling):
+    from peft import LoraConfig
+
+    _install_vllm(monkeypatch, per_module_scaling)
+    settings = {**CONFIGS, "plain": dict(r = 16, lora_alpha = 32)}[config]
+    model = _peft_model(**settings, targets = ["q_proj"])
+    model.add_adapter("other", LoraConfig(target_modules = ["v_proj", "down_proj"], init_lora_weights = False, **settings))
+    model.base_model.set_adapter(["default", "other"])
+    with torch.inference_mode():
+        request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    trained, served = _trained_deltas(model), _served_deltas(request, per_module_scaling)
+    assert set(trained) == set(served) == set(MODULES)
+    for name in trained:
+        torch.testing.assert_close(served[name], trained[name], msg = lambda m: f"{name}: {m}")
+    assert (vu._LORA_B_FACTORS in request.lora_config) == (config != "plain" and not per_module_scaling)
+
+
+def test_folded_module_needs_no_rescale(monkeypatch, tmp_path):
+    _install_vllm(monkeypatch, per_module_scaling = False)
+    model = _peft_model(r = 16, lora_alpha = 0, alpha_pattern = {"q_proj": 16})
+    request = vu._build_lora_request(model, str(tmp_path), True, 1, exclude = {f"{PREFIX}self_attn.q_proj"})
+    assert vu._LORA_B_FACTORS not in request.lora_config and len(request.lora_tensors) == 4
+
+
+@pytest.mark.parametrize("per_module_scaling", [False, True], ids = ["old_vllm", "new_vllm"])
+def test_plain_lora_is_sent_as_it_is(monkeypatch, tmp_path, per_module_scaling):
+    _install_vllm(monkeypatch, per_module_scaling)
+    model = _peft_model(r = 16, lora_alpha = 32)
+    request = vu._build_lora_request(model, str(tmp_path), True, 1)
+    assert request.lora_config is vu._live_lora_config(model, str(tmp_path))
+    live = {p.data_ptr() for n, p in model.named_parameters() if ".lora_" in n}
+    assert {t.data_ptr() for t in request.lora_tensors.values()} == live
+    model.save_pretrained(str(tmp_path))
+    request = vu._build_lora_request(model, str(tmp_path), False, 2)
+    assert request.lora_path == str(tmp_path) and request.lora_tensors is None
 
 
 def test_rescale_leaves_training_tensors_alone(monkeypatch, tmp_path):
@@ -132,7 +188,8 @@ def test_factors_follow_the_expert_rename_and_padding(monkeypatch):
     })
     config = {"r": 2, "lora_alpha": 4, "target_modules": ["q_proj"], "target_parameters": ["gate_up_proj"],
               "alpha_pattern": {"gate_up_proj": 12}}
-    tensors, sent = vu._vllm_lora_payload(None, {f"{old}.lora_A.weight": A, f"{old}.lora_B.weight": B}, config, "test")
+    sd = {f"{old}.lora_A.weight": A, f"{old}.lora_B.weight": B}
+    tensors, sent = vu._vllm_lora_payload(None, sd, config, "test", vu._lora_pattern_rescales(config, sd))
     assert sent[vu._LORA_B_FACTORS] == {f"{new}.base_layer.lora_B.weight": 3.0}
     assert tensors[f"{new}.base_layer.lora_B.weight"] is B and vu._LORA_B_FACTORS not in config
 
@@ -143,7 +200,7 @@ def test_embedding_lora_is_scaled(monkeypatch):
     embed = "base_model.model.model.embed_tokens"
     keys = {f"{embed}.lora_embedding_A": torch.ones(2, 8), f"{embed}.lora_embedding_B": torch.ones(4, 2)}
     config = {"r": 2, "lora_alpha": 4, "target_modules": ["embed_tokens"], "alpha_pattern": {"embed_tokens": 2}}
-    _, sent = vu._vllm_lora_payload(None, keys, config, "test")
+    _, sent = vu._vllm_lora_payload(None, keys, config, "test", vu._lora_pattern_rescales(config, keys))
     assert sent[vu._LORA_B_FACTORS] == {f"{embed}.lora_embedding_B": 0.5}
 
 

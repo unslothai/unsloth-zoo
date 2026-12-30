@@ -769,6 +769,8 @@ class UnslothEagle3Trainer(Trainer):
         _load_eagle3_weights(self.model, checkpoint)
 
     def _save(self, output_dir = None, state_dict = None):
+        # transformers >= 5.23 calls _save on every process.
+        if not self.args.should_save: return
         output_dir = output_dir or self.args.output_dir
         verifier = getattr(getattr(self.target_model, "config", None), "_name_or_path", None)
         save_eagle3_drafter(output_dir, self.model, verifier, self.args.eagle3_ttt_steps,

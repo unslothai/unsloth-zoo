@@ -119,7 +119,9 @@ def test_jsd_matches_trl_fp64(beta, temperature, variant):
     import inspect
     if real is not None and (n_items is None or "num_items_in_batch" in inspect.signature(real).parameters):
         ref2 = _oracle(hs, ws, bs, ht, wt, bt, labels, beta, temperature, s_tf, t_tf, n_items, fn = real)[0]
-        torch.testing.assert_close(ref2, ref, rtol = 1e-12, atol = 1e-12)
+        # TRL 1.21 casts the logits to float32 first.
+        tol = 1e-12 if ref2.dtype == ref.dtype else 1e-6
+        torch.testing.assert_close(ref2.to(ref.dtype), ref, rtol = tol, atol = tol)
 
 
 @pytest.mark.parametrize("beta", [0.0, 0.5, 1.0])

@@ -19,6 +19,7 @@ import os
 from typing import Tuple
 
 import torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 SPARSE_ATTN_STATS = {"gather": 0, "triton": 0, "flex": 0, "torch": 0, "hd512": 0, "fallback": 0}
 QSA_TIE_STATS = {"chunks": 0, "tied_rows": 0}
@@ -529,7 +530,7 @@ def _latch(backend, q, k, error):
     from torch._dynamo.exc import BackendCompilerFailed
     from unsloth_zoo.block_swap_layer_major import compile_refused
     inner = getattr(error, "inner_exception", error) if isinstance(error, BackendCompilerFailed) else error
-    if isinstance(inner, torch.OutOfMemoryError) or compile_refused(error) or (inner is error and type(error).__module__.startswith("torch._dynamo")):
+    if is_out_of_memory(inner) or compile_refused(error) or (inner is error and type(error).__module__.startswith("torch._dynamo")):
         raise error
     if q.is_cuda and torch.cuda.is_current_stream_capturing():
         raise error

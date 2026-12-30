@@ -9,11 +9,13 @@ import torch
 
 @pytest.fixture(autouse=True, scope="module")
 def _install_shim():
-    import sys
-    if "mlx" in sys.modules:
-        return
-    from mlx_simulation import simulate_mlx_on_torch
+    from mlx_simulation import mlx_stub, simulate_mlx_on_torch
     simulate_mlx_on_torch()
+    from unsloth_zoo.mlx import utils
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(utils, "mx", mlx_stub)
+        yield
 
 
 class _MockDropoutKeepProb:
@@ -538,7 +540,7 @@ def test_save_pretrained_merged_merged_methods_skip_lora_collection(tmp_path, mo
         return {}
 
     def _stub_save_merged(model, tokenizer, path, dequantize=False,
-                          quantize_unquantized=False):
+                          quantize_unquantized=False, base_names=False):
         merged_calls.append((path, dequantize, quantize_unquantized))
 
     monkeypatch.setattr(mlx_utils, "collect_mlx_lora_adapter_tensors", _spy_collect)

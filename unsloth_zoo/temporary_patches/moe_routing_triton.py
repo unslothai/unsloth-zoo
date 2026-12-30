@@ -17,6 +17,7 @@ from typing import Tuple
 
 import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 try:
     import triton
@@ -276,7 +277,7 @@ def _routing_impl(top_k_index, num_experts):
                 ROUTING_CALLS["triton"] += 1
                 return result
         except Exception as exc:
-            if isinstance(exc, torch.OutOfMemoryError):
+            if is_out_of_memory(exc):
                 raise
             _disable(exc)
             ROUTING_CALLS["fallback"] += 1

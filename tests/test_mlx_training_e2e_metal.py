@@ -20,9 +20,6 @@ try:
 except Exception:
     _METAL = False
 
-if not _METAL:
-    print("NOTICE: Metal unavailable; all MLX e2e training tests will be skipped.")
-
 metal_only = pytest.mark.skipif(not _METAL, reason="requires Apple Silicon Metal")
 
 if _METAL:
@@ -1912,6 +1909,62 @@ def test_cce_reads_the_logit_softcap_from_the_text_config(monkeypatch, vlm, own_
     assert "model" not in calls
 
 
+def _tiny_language_model(family):
+    if family == "inkling":
+        config = dict(
+            num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=32, swa_num_attention_heads=2,
+            swa_num_key_value_heads=1, swa_head_dim=32, dense_mlp_idx=1, dense_intermediate_size=64, intermediate_size=32,
+            n_routed_experts=4, num_experts_per_tok=2, unpadded_vocab_size=500, logits_mup_width_multiplier=16.0,
+        )
+    else:
+        config = dict(
+            num_hidden_layers=2, compress_ratios=[128, -2], intermediate_size=64, num_attention_heads=2, head_dim=64,
+            q_lora_rank=16, kv_lora_rank=16, qk_rope_head_dim=32, o_groups=2, o_lora_rank=16, index_n_heads=2,
+            hybrid_mla_num_attention_heads=2, hybrid_mla_q_lora_rank=16, hybrid_mla_kv_lora_rank=16,
+            hybrid_mla_qk_nope_head_dim=16, hybrid_mla_qk_rope_head_dim=16, hybrid_mla_v_head_dim=16, index_head_dim=16,
+            moe_intermediate_size=32, moe_latent_size=32, n_routed_experts=4, num_experts_per_tok=2,
+        )
+    module = pytest.importorskip(f"mlx_vlm.models.{family}.language")
+    model = module.LanguageModel(module.ModelConfig(hidden_size=64, vocab_size=512, **config))
+    if family != "inkling":
+        model.multimax.multimax_ranges = mx.array([15.625, 15.9375, 8.75, 0.3671875])
+        model.multimax.multimax_ts = mx.array([-0.1337890625, 0.279296875, -0.09765625, -0.0301513671875])
+    return model
+
+
+@pytest.mark.parametrize("family", ["inkling", "ernie5_5_moe"])
+def test_the_fast_losses_apply_what_the_model_does_after_its_head(family):
+    nn = pytest.importorskip("mlx.nn")
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real MLX")
+    from unsloth_zoo.mlx import distill, preference, utils as mlx_utils
+
+    mx.random.seed(0)
+    model = _tiny_language_model(family)
+    ids = mx.random.randint(0, 500, (1, 33))
+    model.lm_head.weight *= 3 / mx.sqrt(mx.var(model(ids).logits))  # logits spread as a trained model's
+    logits = model(ids[:, :-1]).logits.astype(mx.float32)
+    dense = nn.losses.cross_entropy(logits, ids[:, 1:], reduction="none")
+    text_loss = mlx_utils.make_cce_loss_fn(model)
+    loss = text_loss(model, ids, mx.array([[0, 33]], dtype=mx.int32))[0]
+    assert loss.item() == pytest.approx(dense.mean().item(), rel=1e-4)
+    assert (text_loss._unsloth_cce_backend == "baseline-fallback") is (family != "inkling")
+    model.get_input_embeddings = lambda input_ids, *args, **kwargs: model.model.embed(input_ids)
+    vlm_loss = mlx_utils.make_vlm_cce_loss_fn(model)
+    score, spec = preference._make_preference_cce_scorer(model), distill._gkd_head_spec(model)
+    if family != "inkling":
+        assert vlm_loss._unsloth_cce_backend == "baseline-fallback" and score is None and spec is None
+        return
+    loss = vlm_loss(model, {"input_ids": ids, "attention_mask": mx.ones_like(ids)})[0]
+    assert vlm_loss._unsloth_cce_backend != "baseline-fallback" and loss.item() == pytest.approx(dense.mean().item(), rel=1e-4)
+    scored = score(model, ids, mx.ones(dense.shape, dtype=mx.bool_), differentiated=False)[0]
+    assert mx.allclose(scored, dense, rtol=1e-4, atol=1e-4).item()
+    rows, head = distill._head_inputs(model, spec, ids[:, :-1])
+    assert mx.allclose(distill._project(rows, head, spec)[0], logits, rtol=1e-4, atol=1e-4).item()
+
+
 @metal_only
 @pytest.mark.parametrize("head", ["dense", "quantized", "lora"])
 def test_cce_scores_only_the_head_rows_the_forward_keeps(monkeypatch, head):
@@ -2369,6 +2422,19 @@ def test_grad_norm_reporting_matrix(tmp_path, mode, report, compiled, accum, opt
         assert len(history) == 1 and callbacks[0][8] == history[0]
         if expect == "oracle":
             assert history[0] == pytest.approx(_oracle_norm(batches), abs=1e-6)
+
+
+@metal_only
+def test_report_to_sends_every_logged_metric(tmp_path, monkeypatch):
+    import sys
+    import types
+
+    logged = []
+    run = types.SimpleNamespace(log=lambda data, step: logged.append(data), finish=lambda: None)
+    monkeypatch.setitem(sys.modules, "wandb", types.SimpleNamespace(init=lambda **kwargs: run))
+    _norm_train(tmp_path, "none", overrides={"report_to": "wandb"})
+    assert any("train/loss" in entry for entry in logged) and any("train/epoch" in entry for entry in logged)
+    assert not any("train/loss" in entry and "train/epoch" in entry for entry in logged)
 
 
 @metal_only
@@ -3315,8 +3381,9 @@ def test_grpo_cce_scores_like_the_logits(monkeypatch, head):
     flat = lambda out: [*out[0], *(value for _, value in tree_flatten(out[1]))]
     assert all(mx.allclose(want, got, atol=1e-4, rtol=2e-4).item() for want, got in zip(flat(expected), flat(actual)))
     assert flags == [head == "quantized"] * (head != "softcap")
-    plan = object.__new__(g.GRPOBatchPlan)  # the real methods, so bind may call any of them
-    vars(plan).update(with_reference=False, score_temperature=0.7, _prefix=False, truncated_support=None, stop_ids_for=lambda _: ())
+    plan = object.__new__(g.GRPOBatchPlan)
+    vars(plan).update(with_reference=False, score_temperature=0.7, _prefix=False, truncated_support=None,
+                      token_advantages=False, stop_ids_for=lambda _: ())
     plan.bind(model, [], trainer_state=None, scorer=cce._unsloth_grpo_scorer)
     # Old-policy and eval scores, taken while training, keep the loss-only kernel.
     mx.eval(plan._logps(model, tokens, batch[1]), g.make_grpo_eval_fn(objective, scorer=cce._unsloth_grpo_scorer)(model, *batch))
@@ -5138,7 +5205,8 @@ def _pf_configure(trainer, model, batches, enabled, loss, teacher=None, world_si
     trainer._distributed_initialized, trainer._distributed_world = True, None
     trainer._distributed_rank, trainer._distributed_world_size = (0 if main else 1), world_size
     trainer._distributed_is_main_process = main
-    args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.args = args = types.SimpleNamespace(padding_free=enabled, teacher_model_name_or_path=teacher, neftune_noise_alpha=neftune)
+    trainer.model = model
     return trainer._configure_padding_free(args=args, model=model, batches=batches, loss_fn=loss, is_vlm=vlm,
                                            world_size=world_size, main_print=print if main else lambda *args: None)
 

@@ -22,6 +22,7 @@ from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.rocm_gemm_ktail import ktail_pad, spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
@@ -392,7 +393,7 @@ _GROUPED_MM_REFUSALS = ("not supported on your system", "is only supported on cu
 
 def _grouped_mm_refusal(exc):
     """The message when torch refuses grouped_mm for good, else None: an OOM or a shape error must not latch."""
-    if isinstance(exc, torch.OutOfMemoryError) or torch.compiler.is_compiling():
+    if is_out_of_memory(exc) or torch.compiler.is_compiling():
         return None
     message = str(exc).strip()
     lowered = message.lower()
@@ -584,7 +585,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
             return torch._grouped_mm(inputs.transpose(-2, -1), grad_output, offs = offsets).contiguous()
-    except torch.cuda.OutOfMemoryError:   # not torch.OutOfMemoryError: torch >= 2.5 only
+    except out_of_memory_errors():
         raise   # the dense loop below needs as much memory again
     except RuntimeError:
         pass
@@ -2690,15 +2691,6 @@ def _run_grouped_mm_crash_probe(device):
     return False
 
 
-def _is_out_of_memory(exc):
-    oom = getattr(torch, "OutOfMemoryError", None)
-    if isinstance(oom, type) and isinstance(exc, oom): return True
-    message = str(exc)
-    # cuBLAS / hipBLAS may report a failed allocation as a status code, not as an allocator OOM.
-    return "out of memory" in message.lower() or "CUBLAS_STATUS_ALLOC_FAILED" in message \
-        or "HIPBLAS_STATUS_ALLOC_FAILED" in message
-
-
 def _grouped_mm_runs_on(device):
     """None means the probe ran out of memory: callers must not cache it."""
     _GROUPED_MM_LAST_REFUSAL[0] = None
@@ -2712,7 +2704,7 @@ def _grouped_mm_runs_on(device):
         torch._grouped_mm(x, w, offs=offs)
         del x, w, offs
     except Exception as exc:
-        return None if _is_out_of_memory(exc) else False
+        return None if is_out_of_memory(exc) else False
     refusal = _grouped_mm_trains_on(device)
     if refusal is _PROBE_OUT_OF_MEMORY: return None
     _GROUPED_MM_LAST_REFUSAL[0] = refusal
@@ -2788,7 +2780,7 @@ def _grouped_mm_trains_on(device):
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
     except Exception as exc:
-        if _is_out_of_memory(exc): return _PROBE_OUT_OF_MEMORY
+        if is_out_of_memory(exc): return _PROBE_OUT_OF_MEMORY
         reason = f"{str(dtype).replace('torch.', '')}, {len(counts)} experts: {type(exc).__name__}: {exc}"
         return reason.splitlines()[0][:240]
 
@@ -2950,7 +2942,7 @@ def _transposed_view_probe(device):
                     ok = False; break
             safe = ok
     except Exception as exc:
-        safe = None if _is_out_of_memory(exc) else False
+        safe = None if is_out_of_memory(exc) else False
     return safe
 
 
@@ -3822,6 +3814,26 @@ def moe_lora_b_expert_columns(
     return slice(expert_idx * rank_per_expert, (expert_idx + 1) * rank_per_expert)
 
 
+# torch._grouped_mm wants a rank of whole 16 bytes, else the factor is padded, which copies it.
+_LORA_A_VIEW_RANKS = range(8, 65, 8)
+
+
+def _gguf_lora_a_view(wrapper, weight_A, rank):
+    """Without checkpointing a copy of each LoRA A would stay until the backward pass: 40 MiB per layer of Qwen4 35B."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    if (
+        not torch.is_grad_enabled() or is_rocm_torch(torch)   # not timed on AMD cards
+        or weight_A.dtype != torch.bfloat16 or rank not in _LORA_A_VIEW_RANKS
+        or type(weight_A) not in _PLAIN_TENSOR_TYPES or not weight_A.is_contiguous()
+        or not getattr(wrapper, "training", False) or not hasattr(wrapper, "get_base_layer")
+    ):
+        return False
+    params = getattr(wrapper.get_base_layer(), "_parameters", {})
+    param = params.get(getattr(wrapper, "parameter_name", None))
+    return getattr(param, "packed_format", None) == "gguf" and not param.requires_grad
+
+
 def _canonical_lora_weights_for_grouped_mm(
     weight_A: torch.Tensor,
     weight_B: torch.Tensor,
@@ -3829,9 +3841,11 @@ def _canonical_lora_weights_for_grouped_mm(
     rank_per_expert: int,
     dim_A: int,
     dim_B: int,
+    wrapper = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    first_weight = weight_A.view(num_experts, rank_per_expert, dim_A)
-    first_weight = first_weight.permute(0, 2, 1).contiguous()
+    first_weight = weight_A.view(num_experts, rank_per_expert, dim_A).permute(0, 2, 1)
+    if not _gguf_lora_a_view(wrapper, weight_A, rank_per_expert):
+        first_weight = first_weight.contiguous()
     # One copy only: an extra saved tensor breaks non-reentrant checkpointing, whose recompute must match.
     second_weight = _ExpertMajorGroupedOperand.apply(
         weight_B, num_experts, rank_per_expert, _resolve_moe_lora_b_layout(None),
@@ -3968,10 +3982,11 @@ def extract_moe_lora_weights_for_grouped_mm(
 
     order = _lora_a_takes_the_input(wrapper, dim_A, dim_B, input_dim, output_dim)
     if order is not None:
-        weights_for_grouped_mm = _canonical_lora_weights_for_grouped_mm if order else _reversed_lora_weights_for_grouped_mm
-        first_weight, second_weight = weights_for_grouped_mm(
-            weight_A, weight_B, num_experts, rank_per_expert, dim_A, dim_B,
-        )
+        args = (weight_A, weight_B, num_experts, rank_per_expert, dim_A, dim_B)
+        if order:
+            first_weight, second_weight = _canonical_lora_weights_for_grouped_mm(*args, wrapper = wrapper)
+        else:
+            first_weight, second_weight = _reversed_lora_weights_for_grouped_mm(*args)
         return first_weight, second_weight, scaling, num_experts
 
     if logger_obj is not None:
@@ -4463,7 +4478,13 @@ def _apply_lora_grouped_mm(
 def _separated_lora_delta(inputs, lora, offsets):
     """((inputs @ first) @ second) * scaling for rows sorted by expert."""
     first_weight, second_weight, scaling = lora
-    first_weight = first_weight.to(inputs.dtype).contiguous()
+    first_weight = first_weight.to(inputs.dtype)
+    # _GroupedMMTriton already reads both strides and writes dW in the parameter's layout.
+    if not first_weight.is_contiguous() and not (
+        first_weight.dtype == torch.bfloat16 and first_weight.shape[-1] in _LORA_A_VIEW_RANKS
+        and _is_transposed_stack(first_weight) and _triton_grouped_mm_wanted(inputs, first_weight)
+    ):
+        first_weight = first_weight.contiguous()
     second_weight = second_weight.to(inputs.dtype).contiguous()
     first_weight, second_weight = _pad_lora_rank_for_grouped_mm(first_weight, second_weight, inputs)
     lora_out = _grouped_mm_with_backward_fix(inputs, first_weight, offsets).contiguous()
@@ -6586,7 +6607,7 @@ def _inkling2_gate_probe(module, gate_up, caps) -> bool:
             got = module._apply_gate(x)
             want = _MOE_FUSED_SWIGLU.moe_swiglu_reference(x, _MOE_FUSED_SWIGLU.ACT_INKLING_SOFTCAP, False, *caps)
             ok = _MOE_FUSED_SWIGLU._bits_equal(got, want)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception:
         ok = False

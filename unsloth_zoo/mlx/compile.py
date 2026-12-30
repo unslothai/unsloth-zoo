@@ -2176,7 +2176,7 @@ def _collated_mixed_media(kwargs):
     return _holds_both_media(kwargs) and kwargs.get("position_ids") is not None
 
 
-def _explicit_position_embedding_adapter(original, replacement):
+def _explicit_position_embedding_adapter(original, replacement, *, mixed_rollout=False):
     """Use Zoo's explicit-position path while training, and for collated mixed-media batches."""
 
     @wraps(original)
@@ -2184,17 +2184,34 @@ def _explicit_position_embedding_adapter(original, replacement):
         use_replacement = (
             getattr(self, "training", False) and kwargs.get("position_ids") is not None
         ) or _collated_mixed_media(kwargs)
-        if not use_replacement:
-            return original(self, input_ids, pixel_values, **kwargs)
-        return replacement(self, input_ids, pixel_values, **kwargs)
+        if use_replacement:
+            return replacement(self, input_ids, pixel_values, **kwargs)
+        if mixed_rollout and _holds_both_media(kwargs):
+            # Native prefill selects just one tower input. Keep its decode offsets.
+            timing = {}
+            if kwargs.get("second_per_grid_ts") is not None and (
+                "second_per_grid_ts" in inspect.signature(self.language_model.get_rope_index).parameters
+            ):
+                timing["second_per_grid_ts"] = kwargs["second_per_grid_ts"]
+            positions, deltas = self.language_model.get_rope_index(
+                input_ids, kwargs["image_grid_thw"], kwargs["video_grid_thw"],
+                kwargs.get("mask"), **timing,
+            )
+            kwargs["position_ids"] = positions
+            features = replacement(self, input_ids, pixel_values, **kwargs)
+            features.rope_deltas = deltas
+            return features
+        return original(self, input_ids, pixel_values, **kwargs)
 
     patched._unsloth_static_vlm_metadata = ("image_grid_thw", "video_grid_thw")
     patched._unsloth_static_metadata_with_positions = True
     return patched
 
 
-def _patch_explicit_position_embeddings(model_cls, replacement, *, mixed_media=False):
-    adapted = _explicit_position_embedding_adapter(model_cls.get_input_embeddings, replacement)
+def _patch_explicit_position_embeddings(model_cls, replacement, *, mixed_media=False, mixed_rollout=False):
+    adapted = _explicit_position_embedding_adapter(
+        model_cls.get_input_embeddings, replacement, mixed_rollout=mixed_rollout,
+    )
     # Inherited methods and the legacy video adapter (@wraps) retain this flag.
     adapted._unsloth_mixed_media = mixed_media
     _patch_method(model_cls, "get_input_embeddings", adapted)
@@ -2620,6 +2637,8 @@ def _attach_qwen3_visual_state(features, visual_state, visual_positions):
     @wraps(original_to_dict)
     def to_dict():
         values = original_to_dict()
+        # Only here: the losses run the decoder themselves and read the attribute.
+        values["deepstack_visual_embeds"] = None
         values[_QWEN3_VISUAL_STATE_KEY] = visual_state
         values[_QWEN3_VISUAL_POSITIONS_KEY] = visual_positions
         values[_QWEN3_VISUAL_WIDTH_KEY] = mx.full(
@@ -2629,7 +2648,6 @@ def _attach_qwen3_visual_state(features, visual_state, visual_positions):
         )
         return values
 
-    features.deepstack_visual_embeds = None
     features.to_dict = to_dict
     return features
 
@@ -2813,14 +2831,13 @@ def _qwen3_batch_embedding_adapter(original, replacement=None):
     if getattr(original, "_unsloth_qwen3_batch_visual_state", False):
         return original
 
+    embedding_call = original if replacement is None else _explicit_position_embedding_adapter(
+        original, replacement, mixed_rollout=True,
+    )
+
     @wraps(original)
     def patched(self, input_ids=None, pixel_values=None, **kwargs):
         training = getattr(self, "training", False)
-        use_replacement = replacement is not None and (
-            (training and kwargs.get("position_ids") is not None)
-            or _collated_mixed_media(kwargs)
-        )
-        embedding_call = replacement if use_replacement else original
         features = embedding_call(self, input_ids, pixel_values, **kwargs)
         if training:
             return features
@@ -3174,7 +3191,7 @@ def _install_qwen2_5_compile_patches():
     _patch_method(vision_module.VisionModel, "rot_pos_emb", patched_qwen2_rot_pos_emb)
     _patch_method(vision_module.VisionModel, "get_window_index", patched_qwen2_get_window_index)
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
-    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True)
+    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True, mixed_rollout=True)
     _PATCHED_ARCHES.add("qwen2_5_vl")
 
 
@@ -3248,7 +3265,7 @@ def _install_qwen2_compile_patches():
     _patch_method(vision_module.Attention, "__call__", patched_qwen2_attention)
     _patch_method(vision_module.VisionModel, "rot_pos_emb", patched_qwen2_rot_pos_emb)
     _patch_method(vision_module.VisionModel, "__call__", patched_qwen2_vision_call)
-    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True)
+    _patch_explicit_position_embeddings(module.Model, patched_qwen2_get_input_embeddings, mixed_media=True, mixed_rollout=True)
     _PATCHED_ARCHES.add("qwen2_vl")
 
 
@@ -3677,7 +3694,7 @@ def _install_qwen3_family_compile_patches():
             patched_qwen3_get_input_embeddings,
         ),
     )
-    _patch_explicit_position_embeddings(qwen35_module.Model, patched_qwen35_get_input_embeddings, mixed_media=True)
+    _patch_explicit_position_embeddings(qwen35_module.Model, patched_qwen35_get_input_embeddings, mixed_media=True, mixed_rollout=True)
     if qwen3moe_module is not None:
         qwen3moe_module.masked_scatter = _masked_scatter_no_numpy
         _patch_staticmethod(qwen3moe_module.Model, "merge_input_ids_with_image_features", merge_qwen3)
@@ -5312,6 +5329,8 @@ def _install_llama_pixtral_mistral_compile_patches():
             cross_attention_mask = cross_attention_mask * full_text_row_masked_out_mask
             return cross_attention_mask, full_text_row_masked_out_mask
 
+        takes_first_output = "vision_outputs[0]" in _safe_getsource(mllama_module.Model.get_input_embeddings)
+
         def patched_mllama_vision_call(
             self,
             pixel_values,
@@ -5427,7 +5446,9 @@ def _install_llama_pixtral_mistral_compile_patches():
                 batch_size, num_concurrent_media, num_tiles, num_patches, -1
             )
 
-            return mx.concatenate([hidden_state, intermediate_hidden_states], axis=-1)
+            # Callers that take output[0] need the tuple; a bare array would drop all but row zero.
+            features = mx.concatenate([hidden_state, intermediate_hidden_states], axis=-1)
+            return (features,) if takes_first_output else features
 
         _patch_method(
             mllama_module.Model,
@@ -6753,13 +6774,6 @@ def _install_phi4_multimodal_patches():
                 )
                 image_features = self.apply_mm_projector(image_features)
 
-        audio_features = None
-        if has_audio:
-            encoded_audio, _ = self.audio_encoder(
-                input_audio_embeds, audio_attention_mask
-            )
-            audio_features = self.audio_projection(encoded_audio, mode="speech")
-
         safe_input_ids = input_ids
         if has_images:
             safe_input_ids = mx.where(
@@ -6785,16 +6799,24 @@ def _install_phi4_multimodal_patches():
                 outputs,
             )
         if has_audio:
-            audio_chunks = []
-            if audio_embed_sizes is not None:
-                for idx, embed_size in enumerate(audio_embed_sizes):
-                    audio_chunks.append(audio_features[idx, : int(embed_size)])
+            # Phi-4's Conformer attends to padding even with a mask.
+            lengths = () if audio_attention_mask is None else _lengths_to_tuple(
+                audio_attention_mask.sum(axis=1)
+            )
+            if lengths and min(lengths) < input_audio_embeds.shape[1]:
+                encoded = [
+                    self.audio_encoder(input_audio_embeds[i : i + 1, :length])[0][0]
+                    for i, length in enumerate(lengths)
+                ]
             else:
-                audio_chunks.append(audio_features.reshape((-1, audio_features.shape[-1])))
-            merged_audio = mx.concatenate(audio_chunks, axis=0)
+                encoded, _ = self.audio_encoder(input_audio_embeds, audio_attention_mask)
+            if audio_embed_sizes is not None:
+                encoded = [encoded[i][:size] for i, size in enumerate(audio_embed_sizes)]
+            if isinstance(encoded, list):
+                encoded = mx.concatenate(encoded, axis=0)
             outputs, _ = _merge_sequence_mask_features(
                 input_ids == self.config.audio_token_index,
-                merged_audio,
+                self.audio_projection(encoded, mode="speech"),
                 outputs,
             )
         return InputEmbeddingsFeatures(inputs_embeds=outputs)
@@ -7237,12 +7259,14 @@ def trace_compile_application(
     *,
     policy: MLXVLMCompilePolicy | None = None,
     args=None,
+    decision: ResolvedTrainingCompileDecision | None = None,
 ) -> CompileTraceReport:
     """Return a machine-readable trace of compile support and patch selection."""
 
     qualification = get_compile_qualification(model_or_arch)
     report = get_compile_trait_report(model_or_arch)
-    decision = resolve_training_compile(model_or_arch, policy=policy, args=args)
+    if decision is None:
+        decision = resolve_training_compile(model_or_arch, policy=policy, args=args)
     arch = decision.arch
     patch_mode = decision.patch_mode
     backend_arches = tuple(
@@ -7300,10 +7324,12 @@ def explain_compile_support(
     *,
     policy: MLXVLMCompilePolicy | None = None,
     args=None,
+    trace: CompileTraceReport | None = None,
 ) -> str:
     """Return a human-readable summary of compile support and patch selection."""
 
-    trace = trace_compile_application(model_or_arch, policy=policy, args=args)
+    if trace is None:
+        trace = trace_compile_application(model_or_arch, policy=policy, args=args)
     lines = [
         f"arch={trace.arch}",
         f"patch_mode={trace.patch_mode}",

@@ -10,6 +10,7 @@ import sys
 import time
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 from unsloth_zoo.temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
 
@@ -69,7 +70,7 @@ def _expert_copy_ready(device):
         pair = torch.tensor([[2, 0], [0, 1]], dtype = torch.int64, device = device)
         try:
             _launch_expert_copy(dst, src, pair)
-        except torch.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except Exception:
             return False
@@ -340,7 +341,7 @@ class OffloadedExperts:
                         made = [[_words(torch.empty((min(slots, e.experts), row), dtype = torch.uint8, device = d))
                                  for row in e.row_bytes] for e in mine]
                     break
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     made, slots = None, slots // 2
             self.slots[d] = slots
             if slots:
@@ -348,12 +349,12 @@ class OffloadedExperts:
                     e.cache, e.owner = cache, np.full(min(slots, e.experts), -1, dtype = np.int64)
 
     def drop_cache(self):
-        self.cached = False
         self.slots = dict.fromkeys(self.slots, 0)
         for entry in self.layers:
             for e in entry:
-                e.cache, e.owner = [], e.owner[:0]
                 e.slot[:] = -1
+                e.cache, e.owner = [], e.owner[:0]
+        self.cached = False   # last: make_cache must not replace a cache whose slots still count
 
     def close(self):
         for h in self.hooks:
@@ -477,8 +478,10 @@ class OffloadedExperts:
             return
         old = e.owner[slots]
         e.slot[old[old >= 0]] = -1
-        e.owner[slots], e.slot[miss] = miss, slots
+        # A generate stopped during the copy must not leave slots that promise weights they do not hold.
+        e.owner[slots] = -1
         self._copy(e.cache, slots, e.scratch, miss)
+        e.owner[slots], e.slot[miss] = miss, slots
         self.stats["admitted"] += len(miss)
 
     def _copy(self, dst, to, src, at):

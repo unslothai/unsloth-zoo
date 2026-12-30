@@ -16,6 +16,7 @@ from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten
 
 from .memory_budget import windows_spare_bytes
 from .rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 __all__ = [
     "SAVED_ATTENTION_STATS",
@@ -478,7 +479,7 @@ def saved_attention_scope(frame, replay):
                     _reload_frame(frame)
                 except RuntimeError as exception:
                     # Kept outputs are optional: on OOM, drop them and recompute attention.
-                    if not _is_oom(exception):
+                    if not is_out_of_memory(exception):
                         raise
                     frame.entries.clear()
                     SAVED_ATTENTION_STATS["reload_oom"] += 1
@@ -769,11 +770,11 @@ def release_saved_attention_host_pool():
         _drop_block(block)
 
 
-def host_pool_bytes():
+def host_pool_bytes(block_bytes = int):
     drops = []
     with _HOST_POOL_LOCK:
         _drain_returns_locked(drops)
-        idle = sum(block.numel() for free in _HOST_POOL.values() for block, _ in free)
+        idle = sum(block_bytes(block.numel()) for free in _HOST_POOL.values() for block, _ in free)
     for block in drops:
         _drop_block(block)
     return idle
@@ -1024,10 +1025,6 @@ def _reload_frame(frame):
     frame.loaded = True
 
 
-def _is_oom(exception):
-    return isinstance(exception, getattr(torch, "OutOfMemoryError", ())) or "out of memory" in str(exception).lower()
-
-
 def _prefetch_before(frame):
     previous = None
     for ref in _OFFLOADED_FRAMES:
@@ -1041,7 +1038,7 @@ def _prefetch_before(frame):
             _reload_frame(previous)
         except RuntimeError as exception:
             # Speculative: without room now, that layer reloads when its own replay asks for it.
-            if not _is_oom(exception):
+            if not is_out_of_memory(exception):
                 raise
             SAVED_ATTENTION_STATS["prefetch_oom"] += 1
             return

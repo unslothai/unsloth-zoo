@@ -8,6 +8,7 @@ os.environ.setdefault("UNSLOTH_IS_PRESENT", "1")
 
 import pytest
 import torch
+from _card_errors import FULL_CARD, full_card_errors
 from _torch_config_patch import patch_torch_config
 
 flex = pytest.importorskip("torch.nn.attention.flex_attention")
@@ -407,6 +408,43 @@ def test_a_new_specialisation_after_a_compiled_call_still_gets_failure_handling(
         else:
             D.flex_decode_attention(q, k, v, bm, scale)
     assert calls == [(1, 0.25), second]
+
+
+@FULL_CARD
+def test_a_full_card_does_not_turn_flex_decoding_off(monkeypatch, full_card):
+    full, calls = [True], []
+
+    def compiled_flex(query, *args, **kwargs):
+        calls.append(1)
+        if full[0]:
+            raise full_card_errors()[full_card]
+        return torch.zeros_like(query), torch.zeros(query.shape[:-1])
+
+    monkeypatch.setattr(D, "_flex_function", lambda device: (compiled_flex, True))
+    monkeypatch.setattr(D, "flex_decode_supported", lambda *args: True)
+    monkeypatch.setattr(D, "_FAILED_SHAPES", set())
+    monkeypatch.setattr(D, "_FULL_CARD_SHAPES", {})
+    monkeypatch.setattr(D, "_FULL_CARD_MAX_WAIT", 8)
+    monkeypatch.setattr(D, "_output_and_lse", lambda result: result)
+    _, q, k, v = _qkv(1, 4, 2, 64, 16, seed = 0)
+    bm = D.decode_block_mask(1, 64, torch.tensor(63), device = "cpu")
+    want = D._eager_attention(q, k, v, visible(_pads(64, 0), 0)[:, None, None, :], 0.25)
+
+    def layer():
+        return D.unsloth_flex_decode_attention(_Attn(), q, k, v, bm, scaling = 0.25)[0]
+
+    for _ in range(40):  # a card that stays full
+        out = layer()
+    _close(out, want.transpose(1, 2))
+    assert len(calls) == 7 and not D._FAILED_SHAPES
+
+    full[0] = False
+    for _ in range(D._FULL_CARD_MAX_WAIT):
+        layer()
+    calls.clear()
+    for _ in range(4):
+        assert not layer().any()
+    assert len(calls) == 4 and not D._FULL_CARD_SHAPES
 
 
 def test_block_starts_are_built_once_per_shape():

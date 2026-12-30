@@ -8,6 +8,7 @@ import logging
 
 import torch
 
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 from unsloth_zoo.temporary_patches.moe_triton_kernels import _autograd_control_flow_errors, moe_triton_kernels_available
 
 logger = logging.getLogger(__name__)
@@ -85,7 +86,7 @@ def _impl(*args):
     if triton is not None and _DISABLED_REASON is None and moe_triton_kernels_available(x.device):
         try:
             return _run(*args)
-        except (torch.cuda.OutOfMemoryError, *_autograd_control_flow_errors()):
+        except (*out_of_memory_errors(), *_autograd_control_flow_errors()):
             raise
         except Exception as exc:
             _DISABLED_REASON = f"{type(exc).__name__}: {exc}"

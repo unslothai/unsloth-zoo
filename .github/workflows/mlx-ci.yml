@@ -164,6 +164,10 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
 
+      - name: tests/test_mlx_distill_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_distill_metal.py -v -rs
+
       - name: tests/test_mlx_generate.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_generate.py -v -rs
@@ -253,6 +257,10 @@ jobs:
       - name: tests/test_mlx_vlm_label_masks.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_label_masks.py -v -rs
+
+      - name: tests/test_mlx_merged_base_names.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_merged_base_names.py -v -rs
 
       - name: tests/test_mlx_vlm_video_batch.py
         if: matrix.part == 2

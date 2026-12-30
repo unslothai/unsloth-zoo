@@ -305,7 +305,7 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
     """Gemma 4 takes 32 frames per clip: the file is read at that count, as on CUDA."""
     import unsloth_zoo.vision_utils as vu
     from transformers.video_processing_utils import BaseVideoProcessor
-    from unsloth_zoo.mlx.grpo import _grpo_videos
+    from unsloth_zoo.mlx.grpo import _grpo_media
     from unsloth_zoo.mlx.preference import _encode_vision_kto_row, tokenize_vision_preference_row
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
@@ -330,7 +330,7 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
     assert len(counts) == 2 and set(counts) == {frames}
 
     counts.clear()
-    _grpo_videos({"prompt": prompt}, processor)
+    _grpo_media({"prompt": prompt}, processor)
     for read in (
         lambda: tokenize_vision_preference_row(
             processor, {"prompt": prompt, "chosen": answer, "rejected": answer}, length_policy=None),
