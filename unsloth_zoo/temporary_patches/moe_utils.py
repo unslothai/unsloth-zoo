@@ -373,7 +373,7 @@ def _grouped_mm_eager(inputs, weight, offsets):
         inputs, weight = _match_grouped_mm_dtypes(inputs, weight)
     inputs = inputs.contiguous()
     # The separated LoRA delta also routes here, even where torch lacks or refuses _grouped_mm.
-    if not _grouped_mm_supported_on(inputs.device):
+    if inputs.dtype == torch.float64 or not _grouped_mm_supported_on(inputs.device):
         return _manual_grouped_mm(inputs, weight, offsets)
     try:
         return _grouped_mm_native(inputs, weight, offsets)
