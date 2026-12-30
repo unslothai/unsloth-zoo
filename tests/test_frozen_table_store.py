@@ -420,7 +420,8 @@ def test_tiny_qwen4_from_config_keeps_real_table(tiny_qwen4, monkeypatch):
 
 
 @needs_qwen4
-def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", ["disk", "gpu", "auto"])
+def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mode):
     path, shard_keys = tiny_qwen4
     from safetensors.torch import load_file
     index = json.loads((open(os.path.join(path, "model.safetensors.index.json")).read()))
@@ -433,9 +434,12 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path):
     for f in os.listdir(path):
         if f.endswith(".json") and "index" not in f:
             (tmp_path / f).write_text(open(os.path.join(path, f)).read())
-    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "disk")
-    with pytest.raises(RuntimeError, match="could not find frozen table"):
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+    with pytest.raises(RuntimeError, match="could not find frozen table") as stopped:
         modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
+    # The file it is missing from, and no advice that would start the table with random rows.
+    assert str(tmp_path / "model.safetensors") in str(stopped.value)
+    assert "UNSLOTH_FROZEN_TABLE" not in str(stopped.value)
 
 
 def test_lookup_compiles_fullgraph_without_recompiles(bf16_table):

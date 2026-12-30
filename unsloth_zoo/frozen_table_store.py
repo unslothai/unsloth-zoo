@@ -2084,6 +2084,17 @@ def _match_plane(module_name: str, keys: List[str], alternatives: Sequence[str],
     return []
 
 
+def _missing_table_error(name, plane, source):
+    """Never a random start: names the file, and what a folder saved without its tables needs."""
+    files = _checkpoint_files(source)[1]
+    where = files[0] if len(files) == 1 else f"the {len(files)} safetensors files in {os.path.dirname(files[0])}"
+    return RuntimeError(
+        f"Unsloth: could not find frozen table {name} (plane {plane!r}) in {where}. The table is not trained, so it "
+        "can be copied from the checkpoint this model was trained from. Loading stops here because the table would "
+        "otherwise start with random rows."
+    )
+
+
 def bind_frozen_tables(
     model: nn.Module,
     checkpoint: Union[str, Sequence[str]],
@@ -2115,10 +2126,7 @@ def bind_frozen_tables(
             if not found:
                 if not strict:
                     break
-                raise RuntimeError(
-                    f"Unsloth: could not find frozen table {name} (plane {plane!r}) in the checkpoint. "
-                    "Refusing to load it into memory; set UNSLOTH_FROZEN_TABLE=gpu for a normal load."
-                )
+                raise _missing_table_error(name, plane, source)
             planes[plane] = [k for k, _ in found]
             suffixes[plane] = [x for _, x in found]
         else:
@@ -2218,15 +2226,18 @@ def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> 
               if type(m) is nn.Embedding and getattr(m, SCALED_TABLE_MARK, False)]
     if not marked or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
         return []
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
+    tables = {}
+    for name, module in marked:
+        tables[name] = found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
+        if not found:
+            raise _missing_table_error(name, "weight", source)
     method = getattr(getattr(quantizer, "quantization_config", None), "quant_method", None)
     if str(getattr(method, "value", method)) == "fp8":
         return []  # FP8Embedding or the dequantizing load applied it
-    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
     done = []
     for name, module in marked:
-        found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
-        if not found:
-            continue
+        found = tables[name]
         planes, suffixes = {"weight": [k for k, _ in found]}, {"weight": [x for _, x in found]}
         try:
             _, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
