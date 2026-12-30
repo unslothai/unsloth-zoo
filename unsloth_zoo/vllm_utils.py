@@ -2648,11 +2648,25 @@ pass
 
 
 _LIVE_VLLM_ENGINES = weakref.WeakSet()
-_VLLM_GROUPS_STAY = [False]
+_VLLM_ENGINE_AT_WORK = [None]
+
+
+@contextlib.contextmanager
+def _vllm_groups_stay_for_other_engines(engine):
+    """What vLLM closes while `engine` loads or shuts down waits for the other engines; it is dropped if any is left."""
+    waiting = []
+    before, _VLLM_ENGINE_AT_WORK[0] = _VLLM_ENGINE_AT_WORK[0], (engine, waiting)
+    try:
+        yield
+    finally:
+        _VLLM_ENGINE_AT_WORK[0] = before
+        if len(_LIVE_VLLM_ENGINES) == 0:
+            for destroy in waiting: destroy()
+pass
 
 
 def patch_vllm_shared_process_groups():
-    """All engines of a process share vLLM's process groups and workspaces; only the shutdown of the last engine may
+    """All engines of a process share vLLM's process groups and workspaces; only the end of the last engine may
     close them."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
@@ -2667,7 +2681,12 @@ def patch_vllm_shared_process_groups():
     def unless_shared(destroy):
         @functools.wraps(destroy)
         def wrapper(*args, **kwargs):
-            if not _VLLM_GROUPS_STAY[0]: return destroy(*args, **kwargs)
+            if _VLLM_ENGINE_AT_WORK[0] is not None:
+                engine, waiting = _VLLM_ENGINE_AT_WORK[0]
+                if len(_LIVE_VLLM_ENGINES) > (engine in _LIVE_VLLM_ENGINES):
+                    if destroy not in waiting: waiting.append(destroy)
+                    return
+            return destroy(*args, **kwargs)
         return wrapper
     try:
         from vllm.v1.worker import workspace
@@ -2682,20 +2701,18 @@ def patch_vllm_shared_process_groups():
     @functools.wraps(start)
     def __init__(self, *args, **kwargs):
         _LIVE_VLLM_ENGINES.add(self)   # already while it loads: the garbage collector may shut an older one down then
-        try:
-            start(self, *args, **kwargs)
-        except BaseException:
-            _LIVE_VLLM_ENGINES.discard(self)
-            raise
+        with _vllm_groups_stay_for_other_engines(self):   # vLLM 0.35 shuts the executor of a failed load down
+            try:
+                start(self, *args, **kwargs)
+            except BaseException:
+                _LIVE_VLLM_ENGINES.discard(self)
+                raise
 
     @functools.wraps(stop)
     def shutdown(self, *args, **kwargs):
         _LIVE_VLLM_ENGINES.discard(self)
-        before, _VLLM_GROUPS_STAY[0] = _VLLM_GROUPS_STAY[0], len(_LIVE_VLLM_ENGINES) > 0
-        try:
+        with _vllm_groups_stay_for_other_engines(self):
             return stop(self, *args, **kwargs)
-        finally:
-            _VLLM_GROUPS_STAY[0] = before
     shutdown._unsloth_keeps_groups = True
     EngineCore.__init__, EngineCore.shutdown = __init__, shutdown
 pass
@@ -11411,8 +11428,9 @@ def delete_vllm(llm = None):
     if llm is not None:
         client = getattr(llm.llm_engine, "engine_core", None)
         _LIVE_VLLM_ENGINES.discard(getattr(client, "engine_core", None))
-    else:
-        gc.collect()   # an engine the caller dropped does not count
+    if len(_LIVE_VLLM_ENGINES) > 0:
+        gc.unfreeze()   # vLLM freezes the heap after a load, which hides an engine the caller dropped
+        gc.collect()
     last = len(_LIVE_VLLM_ENGINES) == 0
     if last:
         destroy_model_parallel()
