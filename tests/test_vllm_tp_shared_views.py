@@ -85,6 +85,41 @@ def test_tp_seed_is_shared_within_a_tp_group(tmp_path):
         assert args["seed"] == 3 and args["distributed_executor_backend"] == "external_launcher", args
 
 
+@pytest.mark.parametrize("settings, active, inside", [
+    ("expandable_segments:True", True, "expandable_segments:False"),
+    ("max_split_size_mb:512,expandable_segments:True", True, "max_split_size_mb:512,expandable_segments:False"),
+    ("expandable_segments:False", True, None),
+    ("max_split_size_mb:512", True, None),
+    ("", True, None),
+    ("expandable_segments:True", False, None),
+])
+def test_expandable_segments_are_off_only_while_a_tp_engine_starts(monkeypatch, settings, active, inside):
+    import torch
+    import unsloth_zoo.gradient_checkpointing as gc
+
+    calls = []
+    monkeypatch.setattr(gc, "_host_allocator_settings", lambda: settings)
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", calls.append, raising = False)
+    with pytest.raises(RuntimeError, match = "engine"):
+        with vu._scoped_no_expandable_segments(active):
+            assert calls == ([] if inside is None else [inside])
+            raise RuntimeError("engine")
+    assert calls == ([] if inside is None else [inside, settings])
+
+
+def test_the_engine_start_runs_without_expandable_segments():
+    import ast
+    import inspect
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(vu.load_vllm)))
+    scoped = [node for node in ast.walk(tree) if isinstance(node, ast.With)
+              and any("_scoped_no_expandable_segments(tensor_parallel_size > 1)" == ast.unparse(item.context_expr)
+                      for item in node.items)]
+    assert len(scoped) == 1
+    built = {ast.unparse(n.func) for n in ast.walk(scoped[0]) if isinstance(n, ast.Call)}
+    assert "LLM" in built
+
+
 _VIEWS_WORKER = """
     import json, os, sys, types
     import torch, torch.nn as nn
