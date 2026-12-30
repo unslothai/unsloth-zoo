@@ -723,6 +723,65 @@ def test_bind_reads_the_fp8_table_scale_and_refuses_a_missing_one(tmp_path):
     assert sorted(k for k in sd if k.startswith("tbl.shard_")) == sorted(names)
 
 
+def _block_scaled_shards(kind, rows=64, cols=64):
+    """Tensors of a table with a scale per block of each row, and the values by the formats' own definitions."""
+    g = torch.Generator().manual_seed(1)
+    size = 32 if kind == "mxfp8" else 16
+    if kind == "mxfp8":
+        codes = (torch.randn(rows, cols, generator=g) * 16).clamp(-448, 448).to(torch.float8_e4m3fn)
+        scales = torch.randint(110, 125, (rows, cols // size), generator=g).to(torch.uint8)
+        values, factor, extra = codes.double(), 2.0 ** (scales.double() - 127), {}
+    else:
+        codes = torch.randint(0, 256, (rows, cols // 2), generator=g).to(torch.uint8)
+        scales = (torch.randint(1, 60, (rows, cols // size), generator=g) / 16).to(torch.float8_e4m3fn)
+        level = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]
+        level += [-x for x in level]
+        values = torch.tensor([[v for b in row for v in (level[b & 15], level[b >> 4])] for row in codes.tolist()],
+                              dtype=torch.float64)
+        extra = {"tbl.weight_scale_2": torch.tensor([1 / 800.0])}
+        factor = scales.double() * extra["tbl.weight_scale_2"].double()
+    want = (values.view(rows, -1, size) * factor[..., None]).view(rows, cols)
+    tensors = dict(extra)
+    for i, (c, s) in enumerate(zip(codes.chunk(4), scales.chunk(4))):
+        tensors |= {f"tbl.shard_{i}.weight": c.contiguous(), f"tbl.shard_{i}.weight_scale": s.contiguous()}
+    return tensors, want
+
+
+@needs_fp8
+@pytest.mark.parametrize("mode", ["disk", "ram"])
+@pytest.mark.parametrize("kind", ["mxfp8", "nvfp4"])
+def test_tables_with_a_scale_per_block_are_decoded(tmp_path, kind, mode):
+    tensors, want = _block_scaled_shards(kind)
+    path = str(tmp_path / "model.safetensors")
+    save_file(tensors, path)
+    model = torch.nn.Module()
+    model.tbl = UnslothFrozenTableEmbedding(64, 64, dtype=torch.float32)
+    fts.bind_frozen_tables(model, path, mode=mode)
+    ids = torch.tensor([[0, 15, 16, 63], [31, 32, 48, 0]])
+    with torch.no_grad():
+        torch.testing.assert_close(model.tbl(ids), want[ids].float(), rtol=1e-6, atol=0)
+    # The stored planes keep their names; a full save writes the decoded rows, which any loader reads.
+    sd = model.state_dict()
+    assert set(sd) == set(tensors) and all(torch.equal(sd[k].view(-1), tensors[k].view(-1)) for k in sd)
+    with fts.full_table_export():
+        full = model.state_dict()
+    assert list(full) == ["tbl.weight"]
+    torch.testing.assert_close(full["tbl.weight"], want.float(), rtol=1e-6, atol=0)
+
+
+@needs_fp8
+def test_block_scales_that_do_not_fit_the_rows_stop(tmp_path):
+    tensors, _ = _block_scaled_shards("mxfp8")
+    for i in range(4):
+        tensors[f"tbl.shard_{i}.weight_scale"] = tensors[f"tbl.shard_{i}.weight_scale"][:, :1].contiguous()
+    path = str(tmp_path / "model.safetensors")
+    save_file(tensors, path)
+    model = torch.nn.Module()
+    model.tbl = UnslothFrozenTableEmbedding(64, 64)
+    with pytest.raises(RuntimeError, match="without a per-tensor weight_scale"):
+        fts.bind_frozen_tables(model, path, mode="disk")
+
+
 def _scaled_fp8_checkpoint(tmp_path, q, scale, sharded=True):
     if not sharded:
         save_file({"tbl.weight": q, "tbl.weight_scale": scale}, str(tmp_path / "model.safetensors"))
