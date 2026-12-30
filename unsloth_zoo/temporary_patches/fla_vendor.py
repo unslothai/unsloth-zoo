@@ -2117,9 +2117,16 @@ def patch_glm5_kda_safe_gate():
     """patch_vendor_fla leaves this to the import of glm5_next, unless the model is loaded already."""
     if not _gpu_lacks_dot_instructions():
         _install_glm5_kda_safe_gate()
+        _install_kda_cpu_torch_path()
 
 
 TEMPORARY_PATCHES.append(patch_glm5_kda_safe_gate)
+
+
+def patch_gated_delta_l2norm():
+    """patch_vendor_fla only reaches models that are loaded already."""
+    _patch_l2norm_fp32_on_torch_path(_REPAIR_MODELING)
+
 
 # Early import-time run; UNSLOTH_VENDORED_FLA_NO_AUTORUN=1 skips only this one.
 if not _flag("UNSLOTH_VENDORED_FLA_NO_AUTORUN"):

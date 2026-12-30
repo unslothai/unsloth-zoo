@@ -28,11 +28,16 @@ _STATE = _COMMON + r"""
 how = os.environ["_HOW"]
 if how != "start":
     on_import.run_with(lambda patch: patch())
-on_import._running.patches = {"import unsloth"}  # no patch may ask the GPU meanwhile
-for patch in TEMPORARY_PATCHES:
-    if not on_import.is_waiting(patch):
+def run_phase():
+    for patch in [x for x in TEMPORARY_PATCHES if not on_import.is_waiting(x)]:
         patch()
-on_import._running.patches.clear()
+on_import._running.importing = True  # no patch may ask the GPU meanwhile
+run_phase()
+if "_LOAD_PHASE" in os.environ:
+    # The load of a model on a float16 GPU: the forced float32 patches import Qwen3 MoE and Gemma 4 in between.
+    os.environ["UNSLOTH_FORCE_FLOAT32"] = "1"
+    run_phase()
+on_import._running.importing = False
 loaded = sorted(on_import.WATCHED & set(sys.modules))
 
 def load(name):
@@ -57,11 +62,15 @@ def state_of(names):
             elif isinstance(value, type) and value.__module__ == name:
                 state[f"{name}:{key}"] = [
                     (k, where(v) or (v if isinstance(v, (bool, int, str)) else type(v).__name__))
-                    for k, v in sorted(vars(value).items()) if where(v) or "unsloth" in k]
+                    for k, v in sorted(vars(value).items()) if (where(v) or "unsloth" in k)
+                    # What a second pass over a patched model saves as its original is the first patch.
+                    and not ("_LOAD_PHASE" in os.environ and k.startswith("_original_"))]
     return state
 
 names = sorted(on_import.WATCHED, reverse = how == "reversed")
-state = {}
+import peft
+# TRL's trainers capture it when they are imported, before any model is.
+state = {} if how == "alone" else {"peft:get_peft_model": where(peft.get_peft_model)}
 if how in ("alone", "start") and hasattr(os, "fork"):
     # One model per process: nothing else has to be imported for its patches to be complete.
     for name in names:
@@ -136,6 +145,29 @@ def test_the_models_are_patched_as_at_start(patched_at_start, how):
     assert wanted and not differ and set(late["state"]) == set(wanted), differ[:5]
 
 
+def test_a_model_imported_during_or_after_the_patches_of_a_load():
+    start, late = (_run(_STATE, _HOW = how, _LOAD_PHASE = "1", UNSLOTH_FORCE_FLOAT32 = "0")["state"]
+                   for how in ("start", "import"))
+    start = {k: v for k, v in start.items() if not k.startswith("alone:")}
+    differ = [k for k, v in start.items() if late.get(k) != v]
+    assert start and not differ and set(late) == set(start), differ[:5]
+
+
+def test_the_compiler_reads_the_forward_that_was_chosen_on_this_machine():
+    # At the import of the model the choice has to wait, and the source of a forward that waits cannot be compiled.
+    code = _COMMON + (
+        "import importlib\n"
+        "name = 'transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe'\n"
+        "on_import.run_with(lambda patch: patch())\n"
+        "experts = importlib.import_module(name).Qwen3VLMoeTextExperts\n"
+        "waits = lambda: '_resolved' in experts.forward.__code__.co_freevars\n"
+        "before = waits()\n"
+        "on_import.patch_before_compile(name)\n"
+        "print('RESULT ' + json.dumps([before, waits(), on_import.is_patching()]))\n"
+    )
+    assert _run(code) == [True, False, False]
+
+
 def test_every_patch_names_the_models_it_imports():
     from unsloth_zoo.model_patches_on_import import PATCHED_MODULES
 
@@ -151,7 +183,7 @@ def test_every_patch_names_the_models_it_imports():
     missing = {
         patch: sorted(set(modules) - set(PATCHED_MODULES.get(patch, ())))
         for patch, modules in asked.items()
-        if patch not in at_start 
+        if patch not in at_start
     }
     missing = {patch: modules for patch, modules in missing.items() if modules}
     assert not missing, f"add these to PATCHED_MODULES in model_patches_on_import.py: {missing}"

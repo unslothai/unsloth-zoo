@@ -8,7 +8,7 @@ import os
 import sys
 import threading
 
-__all__ = ["PATCHED_MODULES", "is_waiting", "is_patching", "run_with", "run_model_patches"]
+__all__ = ["PATCHED_MODULES", "is_waiting", "is_waiting_for", "is_patching", "run_with", "run_model_patches", "patch_before_compile"]
 
 # Patch in TEMPORARY_PATCHES: every transformers.models module it imports or changes; a bare family is its modeling file.
 # Not here, so that they run at start: patches that also change something outside their models, and those of Gemma 3 and
@@ -52,6 +52,7 @@ PATCHED_MODULES = {
     "patch_qwen3_5_moe": "qwen3_5_moe",
     "patch_qwen4_exp": "qwen4 qwen4_exp qwen4_moe",
     "patch_gated_norm_fp16": "qwen3_5 qwen3_5_moe qwen4 qwen4_exp qwen4_moe",
+    "patch_gated_delta_l2norm": "qwen3_next qwen3_5 qwen3_5_moe qwen4 qwen4_exp qwen4_moe",
     "patch_glm4_moe": "glm4_moe_lite",
     "patch_glm4_moe_standard": "glm4_moe",
     "patch_deepseek_v3": "deepseek_v3",
@@ -70,6 +71,7 @@ PATCHED_MODULES = {
     "patch_lfm2_moe": "lfm2_moe",
     "patch_step3p7_moe": "step3p7",
     "patch_mixtral_moe": "mixtral",
+    "patch_moe_legacy_router_replay": "qwen3_moe mixtral qwen2_moe qwen3_next olmoe ernie4_5_moe phimoe granitemoe granitemoehybrid granitemoeshared deepseek_v3 glm4_moe gpt_oss",
     "patch_llama4_moe": "llama4",
     "patch_inkling_text_config": "inkling.configuration_inkling",
     "patch_inkling_double_embed_norm": "inkling",
@@ -93,6 +95,7 @@ WATCHED = frozenset(module for modules in PATCHED_MODULES.values() for module in
 
 _run = None
 _running = threading.local()
+_patched_at_import = set()
 
 
 def run_with(run):
@@ -112,27 +115,48 @@ def is_waiting(patch):
     return _run is not None and modules is not None and not any(module in sys.modules for module in modules)
 
 
+def is_waiting_for(module):
+    """True if the import of `module` will run its patches, so a patch of many models need not import it."""
+    return _run is not None and module in WATCHED and module not in sys.modules
+
+
 def is_patching():
-    return bool(_running.__dict__.get("patches"))
+    return getattr(_running, "importing", False)
 
 
 def run_model_patches(name):
     """Called right after transformers' module `name` was executed, before the import that asked for it returns."""
     if _run is None or name not in WATCHED:
         return
+    _patched_at_import.add(name)
+    _run_patches(name, importing=True)
+
+
+def patch_before_compile(name):
+    """Patch a model again before its source is read: at its import the patches could not ask the GPU for a backend."""
+    if name in _patched_at_import:
+        _patched_at_import.discard(name)
+        _run_patches(name, importing=False)
+
+
+def _run_patches(name, importing):
     import torch
     from .temporary_patches.common import TEMPORARY_PATCHES
 
     active = _running.__dict__.setdefault("patches", set())
-    # A model may be imported while torch.device("meta") is on; some patches try their model's code on small tensors.
-    with torch.device("cpu"):
-        for patch in TEMPORARY_PATCHES:
-            patch_name = getattr(patch, "__name__", None)
-            # A patch of several models imports the others itself and patches each once its import returns.
-            if name not in PATCHED_MODULES.get(patch_name, ()) or patch_name in active:
-                continue
-            active.add(patch_name)
-            try:
-                _run(patch)
-            finally:
-                active.discard(patch_name)
+    before, _running.importing = is_patching(), importing
+    try:
+        # A model may be imported while torch.device("meta") is on; some patches try their model's code on small tensors.
+        with torch.device("cpu"):
+            for patch in TEMPORARY_PATCHES:
+                patch_name = getattr(patch, "__name__", None)
+                # A patch of several models imports the others itself and patches each once its import returns.
+                if name not in PATCHED_MODULES.get(patch_name, ()) or patch_name in active:
+                    continue
+                active.add(patch_name)
+                try:
+                    _run(patch)
+                finally:
+                    active.discard(patch_name)
+    finally:
+        _running.importing = before
