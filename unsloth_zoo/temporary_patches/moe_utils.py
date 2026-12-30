@@ -7265,7 +7265,7 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, X, W, weight_provider, m_sizes, gather_indices, topk, permute_x, permute_y,
-                config_fwd, config_dX, is_first_gemm):
+                config_fwd, config_dX, is_first_gemm, addend = None):
         from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
         ctx.weight_provider = weight_provider
         ctx.topk, ctx.permute_x, ctx.permute_y, ctx.config_dX = topk, permute_x, permute_y, config_dX
@@ -7276,12 +7276,18 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
                 X=X, W=W, m_sizes=m_sizes, topk=topk, gather_indices=gather_indices, permute_x=permute_x,
                 permute_y=permute_y, autotune=False, kernel_config_fwd=config_fwd, kernel_config_bwd_dX=config_dX,
                 kernel_config_bwd_dW=None, is_first_gemm=is_first_gemm, dX_only=True,
+                **({} if addend is None else {"addend": addend}),
             )
 
     @staticmethod
     def backward(ctx, dY):
         from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm_dX
         m_sizes, gather_indices = ctx.saved_tensors
+        to_addend = None
+        if len(ctx.needs_input_grad) > 11 and ctx.needs_input_grad[11]:
+            to_addend = dY.index_select(0, gather_indices.view(-1)) if ctx.permute_y else dY
+        if not ctx.needs_input_grad[0]:
+            return (None,) * 11 + (to_addend,)
         config = {}
         c = ctx.config_dX
         if c is not None:
@@ -7298,7 +7304,7 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
             )
         if ctx.topk > 1 and ctx.permute_x:
             dX = dX.view(ctx.rows, ctx.topk, -1).sum(dim=1)
-        return (dX,) + (None,) * 10
+        return (dX,) + (None,) * 10 + (to_addend,)
 
 
 def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
@@ -7308,7 +7314,24 @@ def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
     return _TritonGroupedGemmRecompute.apply(
         X, W, weight_provider, kwargs["m_sizes"], kwargs["gather_indices"], kwargs["topk"], kwargs["permute_x"],
         kwargs["permute_y"], kwargs["kernel_config_fwd"], kwargs["kernel_config_bwd_dX"], kwargs["is_first_gemm"],
+        *((kwargs["addend"],) if "addend" in kwargs else ()),
     )
+
+
+_GROUPED_GEMM_TAKES_ADDEND = {}
+
+
+@_assume_constant_result
+def _grouped_gemm_joins_lora():
+    """The kernel adds the LoRA term before it rounds (newer unsloth). UNSLOTH_LORA_FIRST_PEFT=0 adds it afterwards."""
+    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return False
+    from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
+    joins = _GROUPED_GEMM_TAKES_ADDEND.get(grouped_gemm)
+    if joins is None:
+        import inspect
+        joins = _GROUPED_GEMM_TAKES_ADDEND[grouped_gemm] = "addend" in inspect.signature(grouped_gemm).parameters
+    return joins
 
 
 def forward_triton_grouped_gemm(
@@ -7430,23 +7453,8 @@ def forward_triton_grouped_gemm(
     else:
         w1 = self.gate_up_proj
 
-    first_gemm_output = _triton_base_grouped_gemm(
-        X=gemm_hidden_states,
-        W=w1,
-        weight_provider=w1_provider,
-        m_sizes=token_counts_by_expert,
-        topk=top_k,
-        gather_indices=gather_indices,
-        permute_x=True,
-        permute_y=False,
-        autotune=False,
-        kernel_config_fwd=fwd_config_1,
-        kernel_config_bwd_dX=bwd_dX_config_1,
-        kernel_config_bwd_dW=bwd_dW_config_1,
-        is_first_gemm=True,
-    )
-
     # permute_x=True leaves first_gemm_output expert-sorted, so the LoRA input is gathered to match.
+    addend, gate_up_lora_delta = {}, None
     if gate_up_lora is not None:
         first_weight, second_weight, scaling = gate_up_lora
         # float32 operands make torch._grouped_mm raise, which compiled code cannot fall back from.
@@ -7461,6 +7469,28 @@ def forward_triton_grouped_gemm(
             scaling,
             grouped_mm_func=native_moe_grouped_mm,
         )
+        if gate_up_lora_delta.dtype == gemm_hidden_states.dtype and _grouped_gemm_joins_lora():
+            addend["addend"] = gate_up_lora_delta
+            gate_up_lora_delta = None
+
+    first_gemm_output = _triton_base_grouped_gemm(
+        X=gemm_hidden_states,
+        W=w1,
+        weight_provider=w1_provider,
+        m_sizes=token_counts_by_expert,
+        topk=top_k,
+        gather_indices=gather_indices,
+        permute_x=True,
+        permute_y=False,
+        autotune=False,
+        kernel_config_fwd=fwd_config_1,
+        kernel_config_bwd_dX=bwd_dX_config_1,
+        kernel_config_bwd_dW=bwd_dW_config_1,
+        is_first_gemm=True,
+        **addend,
+    )
+    del addend
+    if gate_up_lora_delta is not None:
         first_gemm_output = first_gemm_output + gate_up_lora_delta
 
     if first_gemm_output.dtype != compute_dtype:
@@ -7498,23 +7528,8 @@ def forward_triton_grouped_gemm(
     else:
         w2 = self.down_proj
 
-    second_gemm_output = _triton_base_grouped_gemm(
-        X=intermediate,
-        W=w2,
-        weight_provider=w2_provider,
-        m_sizes=token_counts_by_expert,
-        topk=top_k,
-        gather_indices=gather_indices,
-        permute_x=False,
-        permute_y=True,
-        autotune=False,
-        kernel_config_fwd=fwd_config_2,
-        kernel_config_bwd_dX=bwd_dX_config_2,
-        kernel_config_bwd_dW=bwd_dW_config_2,
-        is_first_gemm=False,
-    )
-
     # intermediate is already expert-sorted, so the down LoRA uses the same offsets.
+    addend, lora_delta = {}, None
     if down_lora is not None:
         first_weight, second_weight, scaling = down_lora
 
@@ -7529,7 +7544,29 @@ def forward_triton_grouped_gemm(
             scaling,
             grouped_mm_func=native_moe_grouped_mm
         )
+        if lora_delta.dtype == intermediate.dtype and _grouped_gemm_joins_lora():
+            addend["addend"] = lora_delta
+            lora_delta = None
 
+    second_gemm_output = _triton_base_grouped_gemm(
+        X=intermediate,
+        W=w2,
+        weight_provider=w2_provider,
+        m_sizes=token_counts_by_expert,
+        topk=top_k,
+        gather_indices=gather_indices,
+        permute_x=False,
+        permute_y=True,
+        autotune=False,
+        kernel_config_fwd=fwd_config_2,
+        kernel_config_bwd_dX=bwd_dX_config_2,
+        kernel_config_bwd_dW=bwd_dW_config_2,
+        is_first_gemm=False,
+        **addend,
+    )
+    del addend
+
+    if lora_delta is not None:
         # second_gemm_output is in token order but lora_delta is expert-sorted, so scatter it with index_add_.
         if lora_delta.dtype == second_gemm_output.dtype:
             second_gemm_output.index_add_(0, gather_indices, lora_delta)
