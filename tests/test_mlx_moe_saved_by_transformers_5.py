@@ -94,18 +94,22 @@ def test_a_bitsandbytes_moe_checkpoint_keeps_the_names_mlx_lm_reads(saved, tmp_p
     assert mx.isfinite(model(mx.array([[3, 17, 42]]))).all().item()
 
 
-@pytest.mark.parametrize("renamed", [False, True])
-def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, renamed):
+@pytest.mark.parametrize("renamed, eight", [(False, False), (True, False), (False, True)])
+def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, renamed, eight):
     functional = pytest.importorskip("bitsandbytes").functional
     folder, model = saved
     config = json.loads((folder / "config.json").read_text())
     experts = config.pop("num_experts", None) or config.pop("num_local_experts")
     config["num_local_experts" if renamed else "num_experts"] = experts
-    config["quantization_config"] = {"quant_method": "bitsandbytes", "load_in_4bit": True, "bnb_4bit_quant_type": "nf4"}
+    config["quantization_config"] = {"quant_method": "bitsandbytes", "load_in_8bit": eight, "load_in_4bit": not eight, "bnb_4bit_quant_type": "nf4"}
     weights, states = load_file(folder / "model.safetensors"), {}
     names = set(weights)
     for name in sorted(names):
-        if ".experts." in name:
+        if ".experts." in name and eight:
+            scale = weights[name].abs().amax(1)
+            weights[name] = (weights[name] / scale[:, None] * 127).round().to(torch.int8)
+            states.update({name.removesuffix("weight") + "SCB": scale, name + "_format": torch.tensor(0, dtype = torch.uint8)})
+        elif ".experts." in name:
             weights[name], state = functional.quantize_4bit(weights[name], quant_type = "nf4", compress_statistics = True)
             states.update({f"{name}.{key}": value for key, value in state.as_dict(packed = True).items()})
     hub = tmp_path / "hub"
@@ -114,7 +118,7 @@ def test_a_checkpoint_with_one_packed_tensor_per_expert_loads(saved, tmp_path, r
     save_file(weights, hub / "model-00001-of-00002.safetensors", metadata = {"format": "pt"})
     save_file(states, hub / "model-00002-of-00002.safetensors", metadata = {"format": "pt"})
 
-    copy = Path(loader._dequantize_bnb_to_tempdir(str(hub), token = None, trust_remote_code = False))
+    copy = Path(loader._dequantize_bnb_to_tempdir(str(hub), token = None, trust_remote_code = False, load_in_8bit = eight))
     written = {name: tensor for file in copy.glob("*.safetensors") for name, tensor in load_file(file).items()}
     shutil.rmtree(copy)
     assert set(written) == names and {tensor.dtype for tensor in written.values()} == {torch.float16}
