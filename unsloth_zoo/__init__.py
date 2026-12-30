@@ -115,7 +115,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
     log_dir = Path(log_dir).expanduser()
     marker = b"429 Too Many Requests"
     keep = len(marker) - 1
-    # hf_xet keeps about 250 MB of logs; unreached logs stay in the manifest for later imports.
+    # hf_xet keeps about 250 MB of logs; logs past the total are read by later imports.
     max_file, max_total, max_manifest = 64 << 20, 256 << 20, 4 << 20
     manifest_path = log_dir / ".unsloth_429_scan.json"
     try:
@@ -158,6 +158,7 @@ def has_429_exact_full_read(log_dir: str | Path) -> bool:
                 if not grown:
                     seen[name] = cached
                     continue
+                # Logs are append-only: resume at the old end, overlapping for a split marker.
                 start = max(0, cached[1] - keep)
         todo.append((st.st_mtime_ns, name, path, key, start))
     if not todo:

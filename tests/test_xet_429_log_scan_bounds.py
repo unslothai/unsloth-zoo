@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-import __future__, ast, builtins, os, pathlib
+import __future__, ast, builtins, os, pathlib, tracemalloc
 import pytest
 
 _INIT = pathlib.Path(__file__).resolve().parents[1] / "unsloth_zoo" / "__init__.py"
@@ -101,5 +101,10 @@ def test_marker_split_across_two_appends(tmp_path, scan, split):
 def test_oversized_manifest_is_ignored(tmp_path, scan):
     (tmp_path / "x.log").write_bytes(MARK)
     _sparse(tmp_path / ".unsloth_429_scan.json", 512 * MIB)
-    assert scan(tmp_path) is True
+    tracemalloc.start()
+    try:
+        assert scan(tmp_path) is True
+        assert tracemalloc.get_traced_memory()[1] < 16 * MIB, "the manifest was read whole"
+    finally:
+        tracemalloc.stop()
     assert (tmp_path / ".unsloth_429_scan.json").stat().st_size < 1000
