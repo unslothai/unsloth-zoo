@@ -1634,11 +1634,30 @@ def _cast_unquantized_passthrough(op, input_dict):
     }
 
 
+def _unpack_for_plain_slot(out, model, full_layer_name):
+    """A router packed by transformers 4 is a plain weight on 5, and >= 5.27 refuses its packed shape: decode it here."""
+    if not HAS_BNB or model is None or not full_layer_name:
+        return out
+    owner = model.get_submodule(full_layer_name.rpartition(".")[0])
+    if isinstance(owner, nn.Linear) or _is_bnb_module(owner):
+        return out
+    for name, value in out.items():
+        quant_state, scale = getattr(value, "quant_state", None), getattr(value, "SCB", None)
+        if isinstance(value, Params4bit) and quant_state is not None:
+            dense = bnb.functional.dequantize_4bit(value.data, quant_state).reshape(quant_state.shape)
+        elif isinstance(value, bnb.nn.Int8Params) and scale is not None:
+            dense = value.data.float() * (scale.to(value.device).float() / 127).view(-1, 1)
+        else:
+            continue
+        out[name] = dense.to(model.get_parameter(full_layer_name).dtype)
+    return out
+pass
+
+
 def _patch_prequantized_plain_weight_dtype(quantizer_cls, deserialize_cls):
     original_get_new_dtype = getattr(quantizer_cls, "get_new_dtype", None)
-    if original_get_new_dtype is None:
-        return  # transformers < 5.21 casts plain weights itself
-    if not getattr(original_get_new_dtype, "_unsloth_plain_dtype_patched", False):
+    # transformers < 5.21 has no get_new_dtype and casts plain weights itself
+    if original_get_new_dtype is not None and not getattr(original_get_new_dtype, "_unsloth_plain_dtype_patched", False):
 
         def patched_get_new_dtype(self, converter, param, dtype, *args, **kwargs):
             new_dtype = original_get_new_dtype(self, converter, param, dtype, *args, **kwargs)
@@ -1658,7 +1677,7 @@ def _patch_prequantized_plain_weight_dtype(quantizer_cls, deserialize_cls):
     def patched_convert(self, input_dict, model = None, full_layer_name = None, **kwargs):
         lone = len(input_dict) == 1
         out = original_convert(self, input_dict, model = model, full_layer_name = full_layer_name, **kwargs)
-        return _cast_unquantized_passthrough(self, out) if lone else out
+        return _cast_unquantized_passthrough(self, out) if lone else _unpack_for_plain_slot(out, model, full_layer_name)
 
     patched_convert._unsloth_plain_dtype_patched = True
     patch_function(deserialize_cls, "convert", patched_convert, match_level = "relaxed")
