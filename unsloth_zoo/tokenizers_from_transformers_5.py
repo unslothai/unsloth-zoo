@@ -17,6 +17,7 @@
 """No torch import: Apple Silicon installs have none."""
 
 import functools
+import inspect
 import json
 import re
 
@@ -130,14 +131,15 @@ def _added_around_text(tokenizer_file):
                     break
                 except ValueError:
                     pass  # it goes on in the next part
+    before, after = [], []
     for part in (found or {}).get("processors", [found]):
         kind = (part or {}).get("type")
         if kind == "TemplateProcessing":
             ids = [piece.get("SpecialToken", {}).get("id") for piece in part["single"]]
-            return ids[:ids.index(None)], ids[ids.index(None) + 1:]
-        if kind not in (None, "ByteLevel"):
+            before, after = ids[:ids.index(None)] + before, after + ids[ids.index(None) + 1:]
+        elif kind not in (None, "ByteLevel"):
             return None
-    return [], []
+    return before, after
 
 
 def patch_named_tokenizers_from_transformers_5():
@@ -169,8 +171,8 @@ def patch_named_tokenizers_from_transformers_5():
             tokens, named = None, {**tokens, **(named or {})}
         asked = "extra_special_tokens" in kwargs
         kwargs.setdefault("extra_special_tokens", {})
-        if hasattr(cls, "update_post_processor"):
-            # 5 adds what tokenizer.json says. The Llama and Gemma classes of 4 add a BOS unless told otherwise.
+        if hasattr(cls, "update_post_processor") or "add_bos_token" in inspect.signature(cls.__init__).parameters:
+            # 5 adds what tokenizer.json says. The Llama and Gemma classes of 4, fast and slow, add a BOS unless told otherwise.
             try:
                 around = _added_around_text(resolved_vocab_files["tokenizer_file"])
             except Exception:

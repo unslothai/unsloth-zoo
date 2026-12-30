@@ -73,6 +73,14 @@ def test_a_bos_and_an_eos_are_added_only_when_tokenizer_json_says_so(tmp_path, n
     assert AutoTokenizer.from_pretrained(str(tmp_path / "again"))("hello")["input_ids"] == ids
 
 
+@pytest.mark.parametrize("around, ids", [("$A", [8]), ("<s> $A", [1, 8])])
+def test_the_slow_class_adds_the_same_tokens(tmp_path, around, ids):
+    folder = _save(tmp_path / "saved", "GPT2Tokenizer", around)
+    (tmp_path / "saved" / "vocab.json").write_text(json.dumps({w: i for i, w in enumerate(WORDS)}))
+    (tmp_path / "saved" / "merges.txt").write_text("#version: 0.2\n")
+    assert AutoTokenizer.from_pretrained(folder, use_fast=False)("hello")["input_ids"] == ids
+
+
 def test_what_the_caller_asks_for_wins(tmp_path):
     folder = _save(tmp_path / "saved", "LlamaTokenizer")
     assert AutoTokenizer.from_pretrained(folder, add_bos_token=True)("hello")["input_ids"] == [1, 8]
@@ -101,6 +109,8 @@ def test_the_post_processor_is_found_anywhere_in_the_file(tmp_path, indent, word
         (around, (["<s>"], [])),
         ({"type": "Sequence", "processors": [{"type": "ByteLevel"}, around]}, (["<s>"], [])),
         ({"type": "Sequence", "processors": [{"type": "ByteLevel"}]}, ([], [])),
+        ({"type": "Sequence", "processors": [around, {"type": "TemplateProcessing", "single": [
+            {"Sequence": {"id": "A"}}, {"SpecialToken": {"id": "</s>"}}]}]}, (["<s>"], ["</s>"])),
         ({"type": "Other", "words": ["long"] * words}, None),
         (None, ([], [])),
     ):
