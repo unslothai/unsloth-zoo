@@ -19,7 +19,7 @@ KEPT_OUTPUT_STATS = collections.Counter()
 # Time saved per byte, best first. linear: a packed base layer (wide: more outputs than inputs).
 _KINDS = ("experts", "linear", "expert_gate_up", "linear_wide", "linear_attention", "nf4_narrow", "nf4_wide")
 _NF4_KINDS = ("nf4_narrow", "nf4_wide")
-_LINK_FULL = 0.15
+_LINK_FULL = 0.15                        # share of a step spent waiting for weights
 _SWAPS = weakref.WeakSet()
 LINEARS = [False]
 LINEAR_MIN_INPUTS = 1024                 # below, copying an output costs as much as computing it

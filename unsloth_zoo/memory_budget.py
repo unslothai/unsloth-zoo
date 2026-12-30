@@ -203,7 +203,7 @@ def host_memory_bytes():
 pass
 
 def spare_host_ram_bytes(keep_free = 0.25, held = 0):
-    """Host RAM this process may take for optional copies while keep_free of it stays free. Ask right before each allocation."""
+    """Host RAM this process may take for optional copies while keep_free of it stays free, plus the bytes `held` for them. Ask right before each allocation."""
     total, available = host_memory_bytes()
     try:
         ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or 1))
