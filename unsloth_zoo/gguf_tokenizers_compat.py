@@ -185,10 +185,10 @@ def _unsloth_sentencepiece_protobuf():
     # sentencepiece 0.2.3 refuses protobuf below 7.36.1 (Colab has 6.33.6), and the converters of XLM-RoBERTa, T5
     # and InternLM2 import its file. Transformers ships the same definition for older protobuf.
     import importlib, sys
-    from importlib.metadata import version
     name = "sentencepiece.sentencepiece_model_pb2"
     try:
-        if name in sys.modules or int(version("protobuf").split(".")[0]) >= 7: return False
+        # Windows policies may block sentencepiece, so only the models that need it load it there.
+        if sys.platform == "win32" or name in sys.modules: return False
         importlib.import_module("sentencepiece")
     except Exception: return False
     try: importlib.import_module(name)

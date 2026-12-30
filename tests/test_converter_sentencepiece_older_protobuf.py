@@ -33,10 +33,7 @@ sys.meta_path.insert(0, Older())
 """
 
 
-def _run(tmp_path, source, protobuf):
-    info = tmp_path / f"protobuf-{protobuf}.dist-info"
-    info.mkdir()
-    (info / "METADATA").write_text(f"Metadata-Version: 2.1\nName: protobuf\nVersion: {protobuf}\n")
+def _run(tmp_path, source):
     (tmp_path / "gguf.py").write_text("")
     script = tmp_path / "convert.py"
     script.write_bytes(source)
@@ -44,14 +41,17 @@ def _run(tmp_path, source, protobuf):
     return subprocess.run([sys.executable, str(script)], capture_output = True, text = True, env = env, timeout = 600)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason = "the converter leaves sentencepiece alone on Windows")
 def test_refused_file_is_replaced_by_the_one_of_transformers(tmp_path):
     patched = patch_converter_source_for_sentencepiece_protobuf(OLDER_PROTOBUF + CONVERTER)
-    out = _run(tmp_path, patched, "6.33.6")
+    out = _run(tmp_path, patched)
     assert out.returncode == 0 and "OK transformers.utils.sentencepiece_model_pb2" in out.stdout, out.stderr[-1500:]
 
 
 def test_working_pair_keeps_its_own_file(tmp_path):
-    out = _run(tmp_path, patch_converter_source_for_sentencepiece_protobuf(CONVERTER), "7.37.1")
+    if _run(tmp_path, CONVERTER).returncode != 0:
+        pytest.skip("this sentencepiece does not fit the installed protobuf")
+    out = _run(tmp_path, patch_converter_source_for_sentencepiece_protobuf(CONVERTER))
     assert out.returncode == 0 and "OK sentencepiece.sentencepiece_model_pb2" in out.stdout, out.stderr[-1500:]
 
 
