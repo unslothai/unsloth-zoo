@@ -1053,6 +1053,8 @@ _NF4_ROUTED = "_unsloth_routed_moe"
 def _evict_for_decode_switch(blocks):
     dropped = False
     for b in blocks:
+        _follower_leaves(b)
+    for b in blocks:
         b.evict()
         for module in getattr(b, "modules", ()):
             for name in _STACK_VIEWS:
@@ -1102,7 +1104,8 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt", "follower")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt", "follower",
+                 "followed", "lent")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1151,7 +1154,7 @@ class _Block:
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
         self.ram_copy = None
-        self.follower = None
+        self.follower, self.followed, self.lent = None, False, None
         if any(r is not None for r in refs):
             # The load-time spill keeps small 1-D weights in RAM; any other missing ref is a partly spilled layer.
             if any(r is None and (p.device.type == "meta" or not _stays_in_ram(p)) for p, r in zip(self.params, refs)):
@@ -1581,10 +1584,9 @@ class _Block:
     def evict(self):
         if not self.resident:
             return
+        _follower_leaves(self)
         if self.disk_state:
             self.tier.cancel(self)
-        if self.follower is not None:
-            self.follower.left()
         for p, e in zip(self.params, self.empties):
             p.data = e
         self.resident = False
@@ -1670,6 +1672,33 @@ class _Block:
             torch.cuda.current_stream(d).wait_event(event)
 
 
+def _follower_arrives(block):
+    block.followed = True   # first: one that raises midway is still told to let go
+    block.follower.arrived()
+
+
+def _follower_leaves(block, stays = False):
+    """Call before anything changes: one that raises then leaves the swap as it was, and is told again on a retry.
+    `stays`: the layer remains on the card, so what the follower overwrote there is copied again."""
+    if getattr(block, "followed", False):
+        block.follower.left()
+        block.followed = False
+    _give_back(block, stays)
+
+
+def _give_back(block, stays = True):
+    lent = getattr(block, "lent", None)
+    if not lent:
+        return
+    block.lent = None
+    if stays and block.resident:
+        with torch.no_grad(), _no_inference_mode():
+            for k, t in lent.items():
+                if block.params[k].data.data_ptr() != t.data_ptr():
+                    t.copy_(block.host[k])
+                    block.params[k].data = t
+
+
 def _wait_fence(block, buf, stream):
     """Order `stream` after the last decode into slot buffer `buf` that a released block left behind."""
     fences = getattr(block, "fences", None)
@@ -1700,6 +1729,12 @@ def _opaque(hook):
     # Stream copies, event waits and `.data` swaps cannot be traced; compiled callers break around hooks.
     disable = getattr(getattr(torch, "compiler", None), "disable", None)
     return disable(hook) if disable is not None else hook
+
+
+def _reads_no_output(function, inner = None):
+    """Only for a hook, or a closure around `inner`, that never reads an output's values: a replay may leave them unset."""
+    function._unsloth_reads_no_output = (weakref.ref(function), inner)
+    return function
 
 
 def _output_logits(output):
@@ -1749,8 +1784,8 @@ def swapped_weights_resident(module, *, wait_only = False):
                 continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
-            if b.resident and getattr(b, "follower", None) is not None:
-                sw._release(b)   # its follower may have used up the copy on the card
+            if b.resident:
+                _follower_leaves(b, stays = True)
             held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
@@ -2358,6 +2393,8 @@ class BlockSwap:
         self.unlift()
         self._sync_copies()
         for b in self.blocks:
+            _follower_leaves(b)
+        for b in self.blocks:
             b.evict()
         self._remove_hooks()
         self.free, self._slab_views = {}, {}
@@ -2373,6 +2410,8 @@ class BlockSwap:
 
     def discard(self):
         """remove() for weights that go away with the swap: nothing is copied back to the card."""
+        for b in self.blocks:
+            _follower_leaves(b)
         self._sync_copies()
         experts = self.__dict__.pop("_experts", None)
         self.__dict__.pop("_lifted", None)
@@ -3390,6 +3429,7 @@ class BlockSwap:
                     f"{'on disk' if b.disk is not None or lent else 'compressed'}, so it cannot take the new weight a module "
                     "bound there. Set UNSLOTH_OFFLOAD_DISK=0 and UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep swapped layers "
                     "raw in host RAM, or turn offload_layers off for this model.")
+            _follower_leaves(b, stays = True)
             with torch.no_grad(), _no_inference_mode():
                 # No fetch may still be reading the host copy, nor writing the slot.
                 for event in (getattr(b, "events", None) or {}).values():
@@ -3434,27 +3474,35 @@ class BlockSwap:
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
 
     def follow(self, idx, follower):
-        """Tensors made on the card from layer `idx`'s weights: `follower.arrived()` runs on the compute stream at each
-        layer call, once the weights are there, and `left()` before they go. None removes it. Returns the layer's card,
-        or None if the layer is not swapped."""
+        """`follower.arrived()` runs on the compute stream at each call of layer `idx`, once its weights are there, and
+        `left()` once before they go or change; neither while a generate keeps every layer on the card. None removes it.
+        Returns the layer's card, or None if it is not swapped."""
         i = self.pos.get(idx, -1)
         if not 0 <= i < len(self.blocks):
             return None
         b = self.blocks[i]
-        if b.follower is not None and b.follower is not follower:
-            b.follower.left()
+        if b.follower is not follower:
+            old, told = b.follower, b.followed
+            b.follower, b.followed = None, False   # first: one that always raises can still be removed
+            if told:
+                old.left()
+            _give_back(b)
         b.follower = follower
         return b.home
 
     def host_copy(self, idx, param):
-        """The weight of layer `idx` in host RAM. Its copy on the card then belongs to the follower until `left()`: it may
-        overwrite it, with `param.data` set to this one. None if the weight is not streamed from plain host RAM."""
+        """The weight of layer `idx` in host RAM, for a follower in `arrived()`. The copy on the card is then its own until
+        `left()`: it may overwrite it, with `param.data` set to this one, and a layer that stays gets its weight back.
+        None if the weight is not streamed from plain host RAM."""
         i = self.pos.get(idx, -1)
         b = self.blocks[i] if 0 <= i < len(self.blocks) else None
         k = None if b is None else b.index.get(id(param))
         if (k is None or not b.resident or b.slot is None or b.disk is not None or b.compressed() or b.in_vram()
                 or not b.host or b.host[k] is None or b.host[k].shape != param.shape):
             return None
+        if b.lent is None:
+            b.lent = {}
+        b.lent.setdefault(k, param.data)
         return b.host[k]
 
     def unhold(self, idx):
@@ -3659,7 +3707,7 @@ class BlockSwap:
             def run(*a, **k):
                 self._enter(i, a, {**(getattr(function, "keywords", None) or {}), **k})
                 return self._leave(i, module, function(*a, **k))
-            return inner(run, *args, **kw)
+            return inner(_reads_no_output(run, function), *args, **kw)
 
         run_in_checkpoint._unsloth_block_swap = self
         # Identity marker (functools.wraps copies attributes, not this self-reference's target).
@@ -3716,7 +3764,7 @@ class BlockSwap:
         if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
             _rebuild_nf4_tables((b,))
         if getattr(b, "follower", None) is not None:
-            b.follower.arrived()
+            _follower_arrives(b)
         # Weights kept for backward = recompute sweep, which walks layers in reverse.
         cut = self._backward_cut
         if i >= cut and _autograd_keeps_weights():
@@ -3763,7 +3811,7 @@ class BlockSwap:
                     getattr(module, "_gradient_checkpointing_func", None)):
                 return output
             return self._leave(i, module, output)
-        return _opaque(hook)
+        return _reads_no_output(_opaque(hook))
 
     @_opaque
     def _leave(self, i, module, output):
@@ -4032,6 +4080,7 @@ class BlockSwap:
                     error_msgs.append(bad)
                     state_dict[key] = whole
                     continue
+                _follower_leaves(b, stays = True)
                 errors = len(error_msgs)
                 news = _tensors(value) if _wraps(p) else [value]
                 if value.shape == shape and _wraps(p) and (
@@ -4092,7 +4141,7 @@ class BlockSwap:
             b.wait()
             _rebuild_nf4_tables((b,))
             if getattr(b, "follower", None) is not None:
-                b.follower.arrived()
+                _follower_arrives(b)
             if i + self.depth < len(self.blocks):
                 self._fetch(self.blocks[i + self.depth])
 
@@ -4114,6 +4163,8 @@ class BlockSwap:
         self._arm(forward = True)
 
     def remove(self):
+        for b in self.blocks:
+            _follower_leaves(b, stays = True)
         owner = self._owner() if getattr(self, "_owner", None) is not None else None
         if owner is not None and getattr(self, "_per_block_pack", False):
             owner.__dict__.pop("_unsloth_block_swap_per_block", None)
@@ -4146,8 +4197,6 @@ class BlockSwap:
         self._slab_views = {}
         with _no_inference_mode():
             for b in self.blocks:
-                if b.resident and getattr(b, "follower", None) is not None:
-                    b.evict()   # its follower may have used up the copy on the card
                 if b.resident and getattr(b, "slot", None) is not None:
                     # torch.save refuses weights of several dtypes viewing one uint8 slot arena.
                     _own_slot_weights(b)
