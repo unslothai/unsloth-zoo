@@ -40,6 +40,7 @@ from .device_type import (
     DEVICE_COUNT,
     ALLOW_PREQUANTIZED_MODELS,
 )
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "calculate_n_gradient_checkpoints",
@@ -961,6 +962,18 @@ def _calls_whole_module(function, module):
 pass
 
 
+def _no_output_mark(function):
+    """block_swap's mark, but None on an observer that only copied it (functools.wraps)."""
+    mark = getattr(function, "_unsloth_reads_no_output", None)
+    return mark if type(mark) is tuple and mark[0]() is function else None
+pass
+
+
+def forward_hooks_read_output(module):
+    return any(_no_output_mark(hook) is None for hook in module._forward_hooks.values())
+pass
+
+
 def _replayed_module(function):
     """Any shape that could add work after the module returns (lambdas, other methods) must resolve to None."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -981,6 +994,10 @@ def _replayed_module(function):
         if inspect.ismethod(function):
             owner = function.__self__
             return owner if _calls_whole_module(function.__func__, owner) else None
+        mark = _no_output_mark(function)
+        if mark is not None and mark[1] is not None:
+            function = mark[1]
+            continue
         module = getattr(function, "_unsloth_checkpoint_module", None)
         return module if isinstance(module, torch.nn.Module) else None
     return None
@@ -996,7 +1013,7 @@ def gradient_checkpoint_replay_module():
         return None
     module = _replayed_module(function)
     # Forward hooks may read the output.
-    if module is None or module._forward_hooks or torch.nn.modules.module._global_forward_hooks:
+    if module is None or torch.nn.modules.module._global_forward_hooks or forward_hooks_read_output(module):
         return None
     return module
 
@@ -1046,6 +1063,8 @@ def _checkpoint_routing_scope(frame, replay):
         frame.cursor = 0
         frame.current = None
         frame.selection_cursor = 0
+        if frame.outputs is not None:
+            frame.outputs.cursor.clear()
     _GC_ROUTING_TLS.frame = frame
     try:
         yield
@@ -1055,6 +1074,8 @@ def _checkpoint_routing_scope(frame, replay):
             MOE_GC_ROUTING_STATS["unmatched"] += len(frame.entries) - frame.cursor
         if frame is not None and replay and frame.selection_cursor < len(frame.selections):
             GC_SELECTION_STATS["unmatched"] += len(frame.selections) - frame.selection_cursor
+    if frame is not None and replay and frame.outputs is not None:
+        frame.outputs.replayed()   # not after an error
 
 
 def checkpoint_replayed_selection(key, compute):
@@ -2837,7 +2858,7 @@ class NonReentrantActivationOffloader:
         if not span: return x.expand(shape)
         try:
             buffer = x.new_empty(span)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # No dense fallback: a block branching on the layout would compute other grads in the recompute.
             self.stats["layout_oom"] += 1
             _empty_device_cache(x.device)
@@ -3009,7 +3030,7 @@ class NonReentrantActivationOffloader:
             self._record_stream(x, compute)
             try:
                 x = x.clone()
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 self.stats["snapshot_oom"] += 1
                 return self._to_pinned_in_order(record, x, nbytes)
             except BaseException:
@@ -3148,7 +3169,7 @@ class NonReentrantActivationOffloader:
             # An expanded input copies one repeat; unpack expands it again.
             snap = (x if layout is None or layout[3] == layout[0] else
                     x.as_strided(layout[3], layout[1], x.storage_offset())).clone()
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             self.stats["snapshot_oom"] += 1
             return False
         stream = self._current_stream(x.device.index)
@@ -3211,7 +3232,7 @@ class NonReentrantActivationOffloader:
         # Allocated on the compute stream, which consumes it; the side stream waits for the block's earlier users.
         try:
             x = self._empty_on_device(record.host, record.device)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return  # unpack reloads it in place instead
         side.wait_stream(compute)
         if record.copied is not None: side.wait_event(record.copied)
@@ -3568,6 +3589,9 @@ def reset_unsloth_gradient_checkpointing_buffers():
 
     # An empty CPU_BUFFERS is a valid initialized pool whose run state still has to be reset.
     release_saved_attention_host_pool()
+    kept_outputs = sys.modules.get("unsloth_zoo.kept_outputs")
+    if kept_outputs is not None:
+        kept_outputs.training_ended()
     if CPU_BUFFERS is None or GPU_BUFFERS is None:
         return
 

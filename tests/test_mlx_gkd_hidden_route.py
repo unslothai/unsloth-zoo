@@ -245,3 +245,40 @@ def test_hidden_route_head_transforms(monkeypatch, kind):
     for name, grad in base[2].items():
         scale = float(mx.abs(grad).max().item()) + 1e-12
         assert float(mx.abs(head[2][name] - grad).max().item()) / scale < 1e-4, name
+
+
+@pytest.mark.parametrize("route", [True, False])
+def test_reported_entropy_is_the_tempered_students(monkeypatch, route):
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1" if route else "0")
+    student, teacher = _model(256, False, 0), _model(256, False, 1)
+    batch, lengths = mx.random.randint(0, 256, (3, 40)), mx.array([[5, 40], [12, 27], [1, 9]])
+    spec = distill.gkd_spec(types.SimpleNamespace(
+        gkd_beta = 0.5, gkd_temperature = 2.0, gkd_chunk_size = 8, max_seq_length = 40, gkd_skip_memory_preflight = True,
+    ))._replace(report_entropy = True)
+    fn = distill.build_gkd_loss_fn(teacher, spec, 256, 1, 0, 1 << 50, student_model = student)
+    _, ntoks, stats = fn(student, batch, lengths)
+    log_p = nn.log_softmax(student(batch[:, :-1]).astype(mx.float32) / 2.0, axis = -1)
+    want = ((-(mx.exp(log_p) * log_p).sum(-1)) * (_labels(lengths, 40) != -100)).sum()
+    assert fn._unsloth_preference_metrics == ("entropy",) and stats[1].item() == ntoks.item()
+    assert stats[0].item() == pytest.approx(want.item(), rel = 1e-5)
+    candidate = distill.build_gkd_loss_fn(teacher, spec._replace(candidate_k = 16), 256, 1, 0, 1 << 50, student_model = student)
+    assert candidate(student, batch, lengths)[2][0].item() == pytest.approx(want.item(), rel = 1e-5)  # still full-vocab
+    # TRL logs the mean of micro-batch means: one token at 0.1 and nine at 0.9 log 0.5, not 0.82
+    from unsloth_zoo.mlx.trainer import _micro_batch_weighted
+    reduced = [_micro_batch_weighted(fn, None, None, mx.array(s), None)[2] for s in ([0.1, 1.0], [8.1, 9.0], [0.0, 0.0])]
+    assert sum(reduced).tolist() == pytest.approx([1.0, 2.0])
+
+
+def test_grpo_distillation_scoring_from_hidden_states_matches_logits(monkeypatch):
+    from unsloth_zoo.mlx import grpo
+    model, cases = _model(256, False, 3), ((None, False), ((0, 9), False), ((0, 9), True))
+    batch = mx.random.randint(0, 256, (2, 21), key = mx.random.key(1)).at[:, 6].multiply(0).at[:, 15].multiply(0)
+    monkeypatch.setattr(distill, "DEFAULT_CHUNK_SIZE", 8)
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "0")
+    want = [grpo.grpo_terminal_logps(model, batch, 0.7, *case) for case in cases]
+    monkeypatch.setenv(distill.HIDDEN_HEAD_ENV, "1")
+    monkeypatch.setattr(grpo, "_preference_logits", lambda *_: pytest.fail("built the full logits"))
+    widths, project = [], distill._project
+    monkeypatch.setattr(distill, "_project", lambda rows, *args: widths.append(rows.shape[1]) or project(rows, *args))
+    assert all(mx.allclose(grpo.grpo_terminal_logps(model, batch, 0.7, *case), logits, atol = 1e-4).item() for case, logits in zip(cases, want))  # noqa: E501
+    assert widths == [8, 8, 4] * len(cases)

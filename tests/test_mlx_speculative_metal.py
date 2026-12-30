@@ -102,9 +102,13 @@ def _pins_stay_in_their_test(monkeypatch):
     """Models here outlive a test, and a drafter built for one pins its Fast Verify decision."""
     from unsloth_zoo.mlx import inference
     pin, pinned = inference.pin_fast_verify, []
-    monkeypatch.setattr(inference, "pin_fast_verify", lambda model, *args: pinned.append(inference._fast_verify_state(model)) or pin(model, *args))
+    monkeypatch.setattr(inference, "pin_fast_verify", lambda model, *args: pinned.append(model) or pin(model, *args))
     yield
-    for state in pinned:
+    for model in pinned:
+        state = inference._fast_verify_state(model)
+        with inference.repack.conversion_lock:
+            inference.repack.restore_model(model)
+            state.pop("_unsloth_repack_done", None)
         state.pop(inference._FAST_VERIFY_PIN, None)
         state.pop(inference._FAST_VERIFY_RETIRED, None)
         state.pop(inference._FAST_VERIFY_CALLER, None)
@@ -682,15 +686,25 @@ def test_fp_verify_rows_match_native_and_keep_groups(monkeypatch, mode, group_si
     assert project(projections, hidden) is fallback
 
 
-def test_nvfp4_verify_rows_do_not_contract():
+@pytest.mark.parametrize("helper", ["dequantize_scale", "dequantize_fp8_scale"])
+def test_nvfp4_verify_rows_do_not_contract(monkeypatch, helper):
     from unsloth_zoo.mlx import inference, matmul
 
+    inline = inference._inline
+
+    def with_helper(path, *args):
+        text = inline(path, *args)
+        if path.endswith("/fp_quantized.h"):
+            return text.replace("dequantize_fp8_scale", helper).replace("dequantize_scale", helper)
+        return text
+
+    monkeypatch.setattr(inference, "_inline", with_helper)
     k, n = 1024, 16
     x = mx.array([1, 2**-23] + [0] * 510 + [-1, -2**-23] + [0] * 510, dtype = mx.bfloat16)
     x = x + (mx.arange(8, dtype = mx.bfloat16)[:, None] * (mx.arange(k) == 16))[None]
     w = mx.full((n, k // 8), 0x22222222, mx.uint32)
     scales = mx.full((n, k // 16), 0x39, mx.uint8)
-    y, = matmul.fp_qmv_rows(x, ((w, scales),), 16, 4, inference._fp_qmv_header(), tiled = True)
+    y, = matmul.fp_qmv_rows(x, ((w, scales),), 16, 4, inference._fp_qmv_header.__wrapped__(), tiled = True)
     ref = mx.concatenate([mx.quantized_matmul(row[None], w, scales, transpose = True, group_size = 16, bits = 4,
                                               mode = "nvfp4") for row in x[0]])[None]
     assert mx.all(ref[:, 0] == 0).item() and mx.all(ref[:, 1:] != 0).item()
@@ -1204,6 +1218,24 @@ def _flat_selector(vocabulary):
     return SimpleNamespace(hidden_projection = lambda x: x, predecessor_codebook = weight, successor_codebook = weight)
 
 
+def test_draft_tree_frontier_tracks_ties_and_entries_past_one_simd_group():
+    from unsloth_zoo.mlx import inference
+    candidates = mx.array([7, 4, 1, *range(10, 23)], mx.uint32)
+    hidden = mx.zeros((1, 15, 32), mx.bfloat16)
+    calibration = mx.array([[0.0], [1.25]])
+    for scores, winner in (([0, 0, 0], None), ([17, 0, 0], 7), ([0, 0, 17], 1), ([17] + [0] * 15, 7)):
+        ids = mx.broadcast_to(candidates[:len(scores)], (1, 15, len(scores)))
+        unary = mx.broadcast_to(mx.array(scores, mx.bfloat16), ids.shape)
+        tree = inference.draft_tree(_flat_selector(64), hidden, mx.array([9], mx.int32), ids, unary, 16, True,
+                                    calibration, attention_only = True)
+        assert tree.parent.tolist() == [-1] + [i if winner else i // 3 for i in range(15)]
+        assert tree.tokens.tolist() == [9] + ([winner] * 15 if winner else [7, 4, 1] * 5)
+        if winner:
+            # At both normalizations the two small terms survive only if added before the winner.
+            assert (tree.logq[1].item() == 0) == (winner == 7)
+            assert (tree.score[1].item() == 0) == (winner == 7)
+
+
 def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     import math
     from unsloth_zoo.mlx import inference
@@ -1215,6 +1247,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     tree = inference.draft_tree(_flat_selector(64), mx.zeros((1, L, 32), mx.bfloat16), mx.array([7], mx.int32), ids, unary, 16)
     tokens, depth, parent = tree.tokens.tolist(), tree.block.depth.tolist(), tree.parent.tolist()
     path, fork, back = tree.block.path.tolist(), tree.block.fork.tolist(), tree.block.back.tolist()
+    assert all(not any(row[d + 1:]) for row, d in zip(path, depth))
     assert tokens[0] == 7 and parent[0] == -1 and depth[0] == 0
     lq = (unary[0].astype(mx.float32) - mx.logsumexp(unary[0].astype(mx.float32), axis = -1, keepdims = True)).tolist()
     score = [0.0] * 16
@@ -1252,6 +1285,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     assert parents[1:] == [rank[parent[row]] for row in order[1:8]] and block.depth.tolist() == [depth[row] for row in order[:8]]
     assert mx.array_equal(taken.first(5).tokens, taken.tokens[:5]).item() and taken.first(5).block.path.shape[0] == 5
     slots, path, fork, back = [slot for slot in block.fork.tolist() if slot >= 0], *(x.tolist() for x in block[1:])
+    assert all(not any(row[d + 1:]) for row, d in zip(path, block.depth.tolist()))
     assert sorted(slots) == list(range(len(slots))) and all((fork[row] >= 0) == (row in parents[row + 2:]) for row in range(8))
     for row in range(1, 8):
         up, d = parents[row], block.depth[row].item()
@@ -1309,6 +1343,13 @@ def _tree_drafter(model):
     return drafter
 
 
+def _one_width(rows):
+    from unsloth_zoo.mlx import speculative as S
+    budget = S.SizedTreeBudget({rows: 1.0})
+    budget.yields_to_controller = lambda *_: False
+    return budget
+
+
 def _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("plain", 3), ("draft", 4), ("copy", 4))):
     """A scored engine whose trees hold the target's continuation on a later branch, and the paths it commits."""
     from unsloth_zoo.mlx import inference, speculative as S
@@ -1319,7 +1360,7 @@ def _tree_engine(model, monkeypatch, rows = 6, cycle = (("draft", 4), ("plain", 
     drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(
         drafter, anchor, reference[engine._rows[0].emitted:], width, context, cache)
     monkeypatch.setattr(inference, "tree_commit", lambda transaction, cache, path: commits.append(path) or commit(transaction, cache, path))
-    drafter.tree_budget = SimpleNamespace(choose = lambda: rows, observe = lambda *args: None)
+    drafter.tree_budget = _one_width(rows)
     return engine, reference, commits
 
 
@@ -1443,7 +1484,7 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
             sampled_expected = _solo(model, ids[0], 32, sample_params, shown)
             sampled, reference, commits = _tree_engine(model, monkeypatch)
             reference += sampled_expected
-            sampled.drafter.tree_budget = greedy = S._tree_budgets(S.TreeBudget, {6: 1.0}, chain_work = {5: 1.0})
+            sampled.drafter.tree_budget = greedy = S._tree_budgets(S.SizedTreeBudget, {6: 1.0})
             greedy.sampled.yields_to_controller = lambda *_: False
             sampled_chain, _, _ = _tree_engine(model, monkeypatch)
             sampled_chain.drafter.tree_budget = None
@@ -1451,7 +1492,7 @@ def test_a_lone_greedy_row_verifies_draft_trees_and_keeps_its_tokens_and_scores(
                                for run in (sampled_chain, sampled)]
         assert commits and sampled_replies[0][0] == sampled_expected == sampled_replies[1][0]
         assert mx.allclose(mx.array(sampled_replies[0][1]), mx.array(sampled_replies[1][1])).item()
-        assert greedy.sampled.trees[6].count == len(commits) and not greedy.trees[6].count
+        assert greedy.sampled.calibration._rounds == len(commits) and not greedy.calibration._rounds
     with _tree_mode(model, monkeypatch):   # so does one with a processor that is not history-only
         mixed, _, commits = _tree_engine(model, monkeypatch)
         _scored_reply(model, ids, mixed, 16, processors = [_presence(), _parity()])
@@ -1488,6 +1529,7 @@ def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_
             tokens, parents, depths, logq = (a.tolist() for a in (tree.tokens, tree.parent, tree.block.depth, tree.logq))
             first = next((i for i in range(1, 16) if parents[i] != i - 1), 16)
             assert tokens[0] == anchor and first > 2 and tokens[1:first] == chain[0, : first - 1].tolist()
+            assert set(tokens[1:]) <= set(tree.seed_tokens.tolist())   # vocabulary ids, not the lattice's slots
             pairs = [(a, b) for a in range(1, 16) for b in range(a + 1, 16) if parents[a] == parents[b]]
             assert any(depths[a] > 1 for a, _ in pairs)
             for a, b in pairs:
@@ -1500,7 +1542,7 @@ def test_dspark_drafts_trees_over_its_markov_lattice_and_keeps_its_replies(qwen_
         drafter.predraft_rows, rounds = 0, []
         engine = S.SpeculativeEngine(model, _script(("draft", 4), ("plain", 2)), drafter)
         engine.controller.max_depth = drafter.trained_depth
-        drafter.tree_budget = SimpleNamespace(choose = lambda: block, observe = lambda *args: None)
+        drafter.tree_budget = _one_width(block)
         tree_round = engine._tree_round
         monkeypatch.setattr(engine, "_tree_round", lambda *args: rounds.append(1) or tree_round(*args))
         assert _scored_reply(model, ids, engine, 48)[0] == _solo(model, ids[0], 48, SamplingParams()) and rounds
@@ -1752,7 +1794,8 @@ def test_load_warms_pending_and_empty_sliding_history(context_rows, contexts, mo
     assert seen[3:] == ([(n, pending) for n in range(1, 4) for pending in (True, False)] if context_rows else [])
 
 
-def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch):
+@pytest.mark.parametrize("limit, offered", [(0, [8]), (float("inf"), [8, 16])])
+def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwen_4bit, monkeypatch, limit, offered):
     from unsloth_zoo.mlx import inference, speculative as S
     model, _, _ = qwen_4bit
     gdn_qkv = [layer.linear_attn.in_proj_qkv for layer in model.language_model.layers if getattr(layer, "is_linear", False)]
@@ -1762,6 +1805,8 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
     _tree_mode(model, monkeypatch)
     drafter = _tree_drafter(model)
+    monkeypatch.setattr(S, "_WIDE_ROUND_LIMIT", limit)
+    monkeypatch.setattr(S, "_round_trip", lambda: 1.0)
     drafter.tree_widths, drafts, draft = (8,), [], drafter.draft
     drafter.draft = lambda *args: drafts.append(draft(*args)) or drafts[-1]
     fresh_depths, block = [], drafter._block
@@ -1777,15 +1822,16 @@ def test_load_warms_the_tree_widths_of_a_target_whose_rows_match_their_paths(qwe
     widths.clear()
     S.warm_speculative_rounds(model)
     assert fresh_depths[:7] == list(range(1, 8))
+    assert drafter.extended_depth == offered[-1] - 1
     assert 1 not in widths and set(range(2, drafter.extended_depth + 2)) <= set(widths)
     assert not any("_fused_decode_linears" in vars(qkv) for qkv in gdn_qkv)
     budget = drafter.tree_budget
     # A chain round after a block drafted ahead as a tree, as these are, still proposes.
     assert budget and drafts and all(mx.any(block != 0).item() for block in drafts)
-    assert list(budget.tree_work) == list(budget.chain_work) == [8] and min(budget.tree_work[8], budget.chain_work[8]) > 0
+    assert list(budget.prior_work) == offered and budget.compare_chain and budget._reply_widths is None and budget.prior_work[8] > 0 and budget._plain_prior > 0
     fit = budget.calibration
-    assert fit.parameters.shape == (2, 7) and fit._rounds == 0 and not any(fit._seen)
-    drafter.tree_budget, drafter.sized_trees, drafter.tree_widths = None, True, (4, 8)
+    assert fit.parameters.shape == (2, offered[-1] - 1) and fit._rounds == 0 and not any(fit._seen)
+    drafter.tree_budget, drafter.sized_trees, drafter.tree_widths, drafter.wide_rows = None, True, (4, 8), 0
     warmed, observe = [], S.SizedTreeBudget.observe
     monkeypatch.setattr(S.SizedTreeBudget, "observe", lambda self, rows, *args: warmed.append((self.pinned, rows)) or observe(self, rows, *args))
     monkeypatch.setattr(model, "_unsloth_speculates", True, raising = False)
@@ -2272,7 +2318,7 @@ def test_off_the_invariant_hold_warm_up_checks_each_tree_width(monkeypatch, held
     monkeypatch.setattr(I, "tree_verify_matches", lambda engine, width = 4: checked.append(width) or width != 16)
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
-    warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu))
+    warm = Mock(lm = lm, _rows = [Mock()], _stream = mx.default_stream(mx.gpu), _plain = lambda *_: [])
     S._warm_trees(warm, drafter, lambda _: 1.0)
     assert checked == ([4] if held else [3, 8, 16])
     transitions.assert_called_once_with(warm, (3, 8, 16) if held else (3, 8), False)
@@ -2289,14 +2335,13 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
         rows, scores = mx.arange(width), mx.full((width,), -float(width))
         return I.DraftTree(rows, mx.array(parents), _tree_block(parents)[0], rows, scores, scores)
     drafter._tree = Mock(side_effect = build)
-    drafter.tree_budget = S.SizedTreeBudget({8: 1, 16: 1}) if sized else S.TreeBudget({8: 1, 16: 1}, {8: 1})
+    drafter.tree_budget = S.SizedTreeBudget({8: 1, 16: 1}, compare_chain = not sized)
     pathsum_engine.drafter, row = drafter, pathsum_engine._rows[0]
     row.draft = draft = S.ContextRow([])
     draft.tree_rows, draft.features = drafter.tree_budget.choose(), [mx.ones((3, 8))]
     drafter.prefetch([draft])
     plan = S.RoundPlan("round", rows = (S.RowPlan("draft", 7),))
     scheduled = lambda: pathsum_engine._tree_plan(plan, pathsum_engine._states())
-    drafter.tree_budget.choose = lambda: 16 if sized else 8
     with monkeypatch.context() as patch:
         patch.setattr(row, "max_tokens", 32)
         assert scheduled().tree == 16 and drafter.tree(copy.copy(draft), 16) is draft.prefetched_tree
@@ -2305,12 +2350,12 @@ def test_pathsum_tree_budget_keeps_the_widths_that_match(pathsum_engine, monkeyp
     transitions = Mock()
     monkeypatch.setattr(S, "_warm_tree_transitions", transitions)
     monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
-    warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream)
+    warm = Mock(lm = pathsum_engine.lm, _rows = [row], _stream = pathsum_engine._stream, _plain = lambda *_: [])
     S._warm_trees(warm, drafter, lambda _: 1.0)
     transitions.assert_called_once_with(warm, (8,), sized)
     assert checked == ([4, 8, 16] if cutoff == 4 else [4, 16])
     assert {call.args[0].tree for call in warm._round.call_args_list} == {8}
-    assert list(drafter.tree_budget.prior_work if sized else drafter.tree_budget.tree_work) == [8]
+    assert list(drafter.tree_budget.prior_work) == [8] and drafter.tree_budget.compare_chain == (not sized)
     rows = list(range(8))
     _chain_verified(pathsum_engine.lm, pathsum_engine.cache, rows)
     def verified(inputs):
@@ -3891,7 +3936,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         S.warm_speculative_rounds(model)
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
-        assert (budget._plain_prior is not None) == drafter.fast_verify
+        assert (budget._plain_prior is not None) == drafter.fast_verify and not budget.compare_chain and budget._reply_widths is not None
     assert served and all(served) and selects
 
     def fail_plain(*args):
@@ -3900,6 +3945,50 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     monkeypatch.setattr(S.SpeculativeEngine, "_plain", fail_plain)
     S.warm_speculative_rounds(model)
     assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
+
+
+def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference as I, matmul, nax, speculative as S
+    if not nax.nax_available():
+        pytest.skip("the ranked head needs tensor units")
+    model, _ = _qwen4_model()
+    head = nn.QuantizedLinear(512, 1024, bias = False, group_size = 64, bits = 8)
+    head.set_dtype(mx.bfloat16)
+    model.language_model.lm_head = head.eval()
+    _tree_mode(model, monkeypatch)
+    monkeypatch.delenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", raising = False)
+    drafter = _tree_drafter(model)
+    drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
+    monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", lambda: drafter)
+    drawn, offered, draw, fits = [], [], matmul.ranked_head_draw, I.ranked_head_widths
+    monkeypatch.setattr(matmul, "ranked_head_draw", lambda x, *a, **kw: drawn.append((x.shape[0], kw["temperature"])) or draw(x, *a, **kw))
+
+    def served(lm, widths):
+        offered.append(fits(lm, (2, 3, 8, 9)))
+        if len(offered) > 1:
+            return fits(lm, widths)
+        with monkeypatch.context() as patch:
+            patch.setattr(matmul, "ranked_head_supported", lambda *a: False)
+            assert not fits(lm, widths)
+        with monkeypatch.context() as patch:
+            patch.setattr(I, "_LANE_LOW_ROWS", 6)
+            assert fits(lm, widths) == (7, 8)
+        return fits(lm, widths)
+    monkeypatch.setattr(I, "ranked_head_widths", served)
+    S.warm_speculative_rounds(model)
+    assert drawn == [(n, 1.0) for n in range(3, 9)] and offered == [(3, 8)]
+    assert "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.SizedTreeBudget)
+    drafter.sized_trees, drafter.tree_widths = False, (8,)
+    del vars(head)["_unsloth_ranked_head_copy"], drawn[:]
+    S.warm_speculative_rounds(model)
+    assert drawn == [(8, 1.0)] and "_unsloth_ranked_head_copy" in vars(head) and isinstance(drafter.tree_budget, S.SizedTreeBudget)
+    drafter.sized_trees, drafter.tree_widths = True, tuple(range(3, 9))
+    monkeypatch.setattr(matmul, "ranked_head_draw", Mock(side_effect = RuntimeError("no such kernel")))
+    for _ in range(2):   # greedy replies keep their trees, and no later round asks for the failed kernel
+        S.warm_speculative_rounds(model)
+        assert matmul.ranked_head_draw.call_count == 1 and isinstance(drafter.tree_budget, S.SizedTreeBudget)
+    assert offered[2:] == [(3, 8), ()] and "_unsloth_ranked_head_copy" not in vars(head)
 
 
 @pytest.mark.parametrize("prompt", [58, 2040])
@@ -3955,7 +4044,7 @@ def test_a_qwen4_tree_reaching_the_indexers_sparse_start_verifies_as_a_chain(qwe
         plan = RoundPlan("round", rows = (RowPlan("draft", 7),))
         assert inference.tree_verify_fits(lm, cache, 7) and not inference.tree_verify_fits(lm, cache, 8)
         assert not engine._tree_plan(plan, engine._states()).tree
-        engine.drafter.tree_budget.choose = lambda: 7
+        engine.drafter.tree_budget.choose = lambda room: 7
         assert engine._tree_plan(plan, engine._states()).tree == 7
         kept = _clone(cache)
         with pytest.raises(RuntimeError, match = "dense regime"):
@@ -4716,6 +4805,30 @@ def test_causal_chunk_rows_stay_under_the_split_sdpa_threshold(version, generati
     assert (inference._vector_launch(16, 1, 9000, 128)[0] == 3) == (expected[16] == 1)
 
 
+def test_causal_chunk_rows_avoid_split_reductions(monkeypatch):
+    from unsloth_zoo.mlx import inference
+
+    monkeypatch.setattr(mx, "__version__", "0.34.0.dev")
+    monkeypatch.setattr(inference, "_gpu_generation", lambda: 15)
+    monkeypatch.setattr(inference, "_exact_attention_kernels", lambda: None)
+    for flag in ("serving", "lane"):
+        monkeypatch.setattr(inference._VERIFY_STATE, flag, True, raising = False)
+    monkeypatch.setattr(inference.attention, "_stock_runs_nax", lambda: False)
+    monkeypatch.setattr(inference, "_gpu_class", lambda: "p")
+    calls = []
+    monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", lambda q, *a, **kw: calls.append(q.shape[2]) or q)
+    for batch, heads, gqa, length, expected in (
+        (1, 2, 8, 511, [2]), (1, 2, 8, 512, [1, 1]), (2, 2, 8, 256, [1, 1]),
+        (1, 2, 8, 512, [4, 3, 1]), (1, 1, 8, 1024, [4]), (1, 3, 8, 341, [2]), (1, 3, 8, 342, [1, 1]),
+        (1, 2, 2, 520, [7, 1]), (1, 2, 4, 520, [3, 1]), (1, 2, 16, 520, [1, 1]),
+    ):
+        calls.clear()
+        q = mx.zeros((batch, heads * gqa, sum(expected), 128), mx.bfloat16)
+        k = mx.zeros((batch, heads, length, 128), mx.bfloat16)
+        inference._native_causal_attention(q, k, k, 1.0, None, "causal", None)
+        assert calls == expected
+
+
 @pytest.mark.parametrize("heads", [(24, 4), (16, 2), (8, 2)])
 def test_a_block_read_in_one_pass_over_the_kv_prefix_matches_one_row_sdpa_calls_bit_for_bit(heads, monkeypatch):
     from unsloth_zoo.mlx import inference
@@ -5348,9 +5461,10 @@ def test_a_copies_only_draft_prefills_in_chunks_on_a_target_naming_no_chunking_p
 def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monkeypatch, path):
     import functools
     import importlib
+    from contextvars import ContextVar
     from mlx.utils import tree_flatten
     from mlx_vlm.models.cache import make_prompt_cache
-    from unsloth_zoo.mlx import generate, speculative
+    from unsloth_zoo.mlx import generate, inference, speculative
     from unsloth_zoo.mlx.speculative import EngineRow, SpeculativeDraft, install_speculative_seam
     ar, dispatch = importlib.import_module("mlx_vlm.generate.ar"), importlib.import_module("mlx_vlm.generate.dispatch")
     model, ids = request.getfixturevalue("qwen_mtp" if path == "mtp" else "qwen")[:2]
@@ -5385,8 +5499,13 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
         return tokens + marks, [a for _, a in tree_flatten(([entry.state for entry in cache], hidden, copies)) if isinstance(a, mx.array)], list(calls)
 
     chunks = -(-(len(ids[0]) - 2) // 16) + 1
-    stock, overlapped = run(False), run(True)
-    # The last chunk is only submitted, and released once the first-token step is.
+    with patch.object(generate, "_checked_int8_prefill", wraps=generate._checked_int8_prefill) as checked:
+        stock, overlapped = run(False), run(True)
+        assert not checked.called
+        with patch.object(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=True)):
+            assert run(True)[0] == stock[0]
+        assert checked.call_count == chunks and all(c.args == (model.language_model, False) for c in checked.call_args_list)
+    # Earlier chunks still wait and release; the last is submitted, and released once the first-token step is.
     assert chunks > 2 and stock[2][:2 * chunks] == ["eval", "clear_cache"] * chunks
     assert overlapped[2][:2 * chunks + 1] == ["eval", "clear_cache"] * (chunks - 1) + ["async_eval"] * 2 + ["clear_cache"]
     assert overlapped[0] == stock[0] and stock[0][-2:] == [len(ids[0]) - 2, len(ids[0]) - 1]
@@ -6651,12 +6770,14 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
     draft = inference._SparseDrafter.__new__(inference._SparseDrafter)
     draft.head = head
     draft.model = SimpleNamespace(config = SimpleNamespace(block_size = 5))
-    draft._head_seconds = None
+    draft._head_seconds = []
     first = draft.head_seconds()
     assert isinstance(first, float) and first > 0
     with monkeypatch.context() as patch:
         patch.setattr(inference, "_sparse_head_candidates", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("retimed")))
         assert draft.head_seconds() == first
+    record = S.DraftController(max_depth = 3).head_misses
+    assert draft.head_scan([1], record)._past is record
     def expected_budget(eng, head_s):
         lost, prob = 0.0, 1.0
         for k, ema in enumerate(eng.controller.draft_acceptance, 1):
@@ -6664,7 +6785,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
             lost += k * prob
         return head_s / (lost * eng.token_wall_cost.value)
     calibrations = []
-    fake_draft = SimpleNamespace(head_seconds = lambda: calibrations.append(1) or first)
+    fake_draft = SimpleNamespace(head_seconds = lambda retime: calibrations.append(1) or first)
     controller = S.DraftController(max_depth = 3)
     for ema, p in zip(controller.draft_acceptance, (0.5, 0.5, 0.5)):
         ema.value, ema.count = p, 5
@@ -6690,8 +6811,8 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         if hasattr(orig_draft, "tree"):
             wrapped.tree = orig_draft.tree
         base_tokens = [1, 2, 3, 8200] if seed is None else list(seed)
-        wrapped.head_scan = lambda tokens: inference._HeadScan(N, base_tokens)
-        wrapped.head_seconds = lambda: (on_head() if on_head is not None else first)
+        wrapped.head_scan = lambda tokens, past = None: inference._HeadScan(N, base_tokens, past = past)
+        wrapped.head_seconds = lambda retime: (on_head() if on_head is not None else first)
         drafter._draft = wrapped
         return drafter
     def add_row(eng, drafter, prompt_idx = 0, uid = 0, **kw):
@@ -6723,7 +6844,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
                 break
         assert eng1.token_wall_cost.value is not None and eng1.token_wall_cost.value > 0
         assert math.isclose(eng1._rows[0].draft.scan.miss_budget, expected_budget(eng1, first), rel_tol = 1e-9)
-        assert eng1._rows[0].draft.scan.runs(head) is not None
+        assert eng1._rows[0].draft.scan.runs(head) is not None and eng1._rows[0].draft.scan._past is shared_ctrl.head_misses
         eng1_before = eng1.token_wall_cost.value
         eng_fresh = S.SpeculativeEngine(model, shared_ctrl, drafter1)
         assert eng_fresh.token_wall_cost.value is None and eng_fresh._scan_miss_budget(cold) == 0.0
@@ -6735,7 +6856,7 @@ def test_head_scan_gates_row_skipping_on_measured_miss_budget(qwen_4bit, monkeyp
         assert_close_collects(h1)
     finish_cals = []
     with monkeypatch.context() as patch:
-        patch.setattr(drafter1._draft, "head_seconds", lambda: finish_cals.append(1) or first)
+        patch.setattr(drafter1._draft, "head_seconds", lambda retime: finish_cals.append(1) or first)
         eng_fin = S.SpeculativeEngine(model, _script(("draft", 3), ("draft", 3)), drafter1)
         add_row(eng_fin, drafter1, stop_tokens = frozenset(first_step_tokens))
         gen_fin = eng_fin.step()
@@ -7230,15 +7351,16 @@ def test_predraft_context_rows_append_in_place_and_wrap_once_the_window_fills():
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype):
+@pytest.mark.parametrize("width,taps", [(64, 3), (264, 2)])
+def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype, width, taps):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import _grouped_dynamic_convolve
     from unsloth_zoo.mlx import inference
-    hidden = mx.random.normal((4, 9, 128), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
-    base = mx.random.normal((2, 3, 128), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
-    dynamic = mx.random.normal((4, 9, 2, 3, 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
-    residual = mx.random.normal((4, 9, 128), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
-    for sign in (-1, 1):
-        changed = mx.concatenate([hidden[:1], hidden[1:] * sign])
+    hidden = mx.random.normal((4, 9, width * 2), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
+    base = mx.random.normal((2, taps, width * 2), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
+    dynamic = mx.random.normal((4, 9, 2, taps, width // 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
+    residual = mx.random.normal((4, 9, width * 2), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
+    for sign in (None, -1, 1):
+        changed = hidden if sign is None else mx.concatenate([hidden[:1], hidden[1:] * sign])
         expected = _grouped_dynamic_convolve(changed, dynamic, base, 8)
         for add in (None, residual):
             actual = inference._draft_convolution(changed, dynamic, base, 8, add)
@@ -7276,6 +7398,18 @@ def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
     selector.predecessor_codebook.weight = mx.zeros_like(selector.predecessor_codebook.weight)
     assert mx.array_equal(inference._draft_selector(selector, previous, hidden, candidates, mx.zeros_like(unary)), candidates[:, :, 0])
     assert mx.allclose(selector.__dict__["_unsloth_confidence"], mx.full((2, 7), 1 / 16))
+    ids = mx.arange(18, dtype = mx.uint32).reshape(2, 3, 3)
+    scores = mx.array([[[mx.nan, 1, 2], [0, mx.nan, 1], [-1, -1, -2]],
+                       [[1, 3, 3], [300, 500, 400], [-mx.inf, -mx.inf, -mx.inf]]], dtype)
+    path = inference._draft_selector(selector, previous[:, :3, :3], hidden[:, :3], ids, scores, softcap = 30.0)
+    assert path.tolist() == [[0, 5, 6], [10, 13, 15]]
+    confidence = selector.__dict__["_unsloth_confidence"]
+    assert mx.all(mx.isnan(confidence[0, :2])) and mx.allclose(confidence[1, 1:], mx.full((2,), 1 / 3))
+    # Each exp(-17) rounds away after 1.0, but fifteen of them added first contribute five float32 ulps.
+    scores = mx.full(unary.shape, -17, dtype)
+    scores[0, :, 0], scores[1, :, -1] = 0, 0
+    inference._draft_selector(selector, previous, hidden, candidates, scores)
+    assert selector.__dict__["_unsloth_confidence"].tolist() == [[1.0] * 7, [1.0 - 5 * 2**-23] * 7]
 
 
 def _contract_target():
@@ -7533,7 +7667,8 @@ def test_fast_verify_available_reports_what_the_lane_kernel_takes(qwen_4bit, mon
     checkpoint(dict(model_type = "qwen4", quantization = quantization), tensors)
     cold = subprocess.run([sys.executable, "-c", f"import sys; from unsloth_zoo.mlx import inference; print(inference.fast_verify_checkpoint_available({str(tmp_path)!r}).available, 'mlx_vlm' in sys.modules)"], capture_output = True, text = True, check = True)
     assert cold.stdout.split()[-2:] == [str(importlib.util.find_spec("mlx_vlm.models.qwen4") is not None), "False"]
-    assert checkpoint(dict(model_type = "inkling2_loop", quantization = quantization), tensors) == (True, "", 2)
+    for listed in ("inkling2_loop", "muse_glimmer"):
+        assert checkpoint(dict(model_type = listed, quantization = quantization), tensors) == (True, "", 2)
     for model_type in ("qwen4_exp", "qwen4_moe", "Qwen4_Moe", *[t for t in ("qwen4", "Qwen4_Text", "qwen4_moe_text") if importlib.util.find_spec(f"mlx_vlm.models.{t.lower()}")]):
         assert checkpoint(dict(model_type = model_type, quantization = quantization), tensors) == (True, "", 2)
     if importlib.util.find_spec("mlx_vlm.models.inkling2") is not None:
@@ -7688,6 +7823,44 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
 
 
+def test_row_sampler_expands_tree_positions_in_one_kernel(monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    seed = 2 ** 64 - 1
+    sampler = S._RowSampler(SamplingParams(temperature = 0.7, seed = seed))
+    kernel = Mock(wraps = S._ranked_position_keys_kernel())
+    monkeypatch.setattr(S, "_ranked_position_keys_kernel", lambda: kernel)
+    positions = mx.array([4, 0, -1, 1, 4, 2, 2 ** 31 - 1], mx.int32)[::2]
+    expected = mx.stack([mx.random.key(S._position_seed(seed, p)) for p in positions.tolist()])
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+    for other in (positions[None], positions.astype(mx.int64), positions[:0]):
+        assert mx.array_equal(sampler._keys(other.size, other), S._position_keys(seed, other)).item()
+    with mx.stream(mx.cpu):
+        assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+
+
+def test_sampled_top_k_orders_ties_across_partial_simd_groups():
+    from unsloth_zoo.mlx.inference import _sampled_topk_kernels
+
+    x = mx.stack([mx.arange(127) % 32, mx.arange(127, 0, -1) % 41]).astype(mx.float32)
+    rows = x.tolist()
+    for k in (1, 2, 3, 4, 5, 33, 63):
+        values, ids, _ = _sampled_topk_kernels()[0](
+            inputs = [x, mx.zeros((2,))],
+            template = [("T", x.dtype), ("TOP_K", k), ("TILE_ELEMS", 128), ("HAS_NORM", False), ("NEED_MASS", False)],
+            grid = (32, 2, 1), threadgroup = (32, 1, 1),
+            output_shapes = [(2, 1, k)] * 2 + [(2, 1)], output_dtypes = [mx.float32, mx.uint32, mx.float32],
+        )
+        expected = [sorted(range(len(row)), key = row.__getitem__, reverse = True)[:k] for row in rows]
+        assert ids[:, 0].tolist() == expected
+        assert values[:, 0].tolist() == [[row[i] for i in order] for row, order in zip(rows, expected)]
+
+
 def test_sampled_top_k_logits_matches_stock_sampler():
     from mlx_lm import sample_utils
     from unsloth_zoo.mlx import inference, speculative as S
@@ -7709,6 +7882,9 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             SamplingParams(temperature = 1.0, top_p = 1.0, min_p = 0.2, top_k = 20, seed = 8),   # min_p cuts first
             SamplingParams(temperature = 0.6, top_p = 1.0, min_p = 0.5, top_k = 10, seed = 9),
             SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 1, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 2, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 3, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 4, seed = 6),
         ):
             keys = S._position_keys(params.seed, positions)
             ref_keys = mx.stack([mx.random.key(S._position_seed(params.seed, int(p))) for p in positions.tolist()])
@@ -7735,6 +7911,50 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             assert inference._sampled_top_k_logits(logits, keys, 1, *extreme) is None
 
 
+def test_a_ranked_head_takes_the_kept_rows_keys_and_only_widths_the_full_head_serves(monkeypatch):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import inference as I, matmul
+
+    head = nn.QuantizedLinear(256, 2048, bias = False, group_size = 64, bits = 8)
+    head.set_dtype(mx.bfloat16)
+    head._unsloth_lane_qmm = True
+    target, taken = I._TargetHeadFP32(head.eval(), ()), []
+    monkeypatch.setattr(I, "_ranked_head_cache", lambda *a: ())
+    monkeypatch.setattr(matmul, "ranked_head_supported", lambda *a: serves)
+    monkeypatch.setattr(matmul, "ranked_head_draw", lambda x, *a, keys, **kw: taken.append((x.shape[0], keys.tolist())) or (None, None))
+    checks, check = [], I._nax_small_m_qmm
+    monkeypatch.setattr(I, "_nax_small_m_qmm", lambda head, x, *a: checks.append(x.shape[1]) or check(head, x, *a))
+    monkeypatch.setattr(I._VERIFY_STATE, "lane", True, raising = False)
+    monkeypatch.setenv("UNSLOTH_MLX_VERIFY_HEAD_SHORTLIST", "0")
+    verdicts = {}
+    monkeypatch.setattr(I, "_packing_cache", lambda cache: verdicts)
+    serves = False
+    monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(0, 0.0, 1.0, 0.0, None, None, []), raising = False)
+    assert target.verify_rows(mx.zeros((1, 3, 256), mx.bfloat16)) is None and not checks
+    serves = True
+    keys = mx.arange(16, dtype = mx.uint32).reshape(8, 2)
+    for cutoff, widths in ((4, [3, 5, 8]), (6, [8]), (8, [])):
+        monkeypatch.setattr(I, "_LANE_LOW_ROWS", cutoff)
+        taken.clear()
+        monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(20, 1.0, 0.95, 0.0, keys, None, []), raising = False)
+        for rows in (2, 3, 5, 8, 9):
+            target.verify_rows(mx.zeros((1, rows, 256), mx.bfloat16))
+        assert taken == [(rows, keys[:rows].tolist()) for rows in widths], cutoff
+    monkeypatch.setattr(I, "_LANE_LOW_ROWS", 4)
+    for top_k, top_p, compiles in ((20, 0.95, 0), (20, 1.0, 1), (20, 1.0, 0), (1, 1.0, 1)):
+        monkeypatch.setattr(I._VERIFY_STATE, "ranked_head", I._RankedHeadRequest(top_k, 1.0, top_p, 0.0, keys, None, []), raising = False)
+        work = I.first_use_work()
+        target.verify_rows(mx.zeros((1, 3, 256), mx.bfloat16))
+        assert I.first_use_work() - work == compiles
+    assert 0 < len(checks) == len(verdicts) and all(verdicts.values())
+    verdicts.update(dict.fromkeys(verdicts, False))
+    head.__dict__.pop("_unsloth_lane_qmm_ready")
+    taken.clear()
+    for rows in (3, 5, 8):
+        assert target.verify_rows(mx.zeros((1, rows, 256), mx.bfloat16)) is None
+    assert not taken
+
+
 def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch):
     from unsloth_zoo.mlx import inference, speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
@@ -7754,17 +7974,21 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
         [0.4, 0.9, 1.3, 0.1, -0.5, -0.2],
     ], mx.float32)
 
-    def run_round(seed, *, stop = frozenset(), max_tokens = None, logits = row_logits, check_sync = False):
+    discarded, ahead = [], ("prefetched", "prefetched_confidence", "prefetched_tree")
+
+    def run_round(seed, *, stop = frozenset(), max_tokens = None, logits = row_logits, check_sync = False, ranked = None):
         ctrl = S.DraftController(max_depth = 7)
         params = SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = seed)
-        row = S._Row(S.EngineRow([], 5, [9], sampling = params, max_tokens = max_tokens, emitted = 3, stop_tokens = stop), ctrl, scored = True)
+        row = S._Row(S.EngineRow([], 5, [9], sampling = params, max_tokens = max_tokens, emitted = 3, stop_tokens = stop), ctrl, scored = ranked is None)
         row.draft = S.ContextRow([])
         eval_before_predraft, predrafted = [], []
         real_eval = mx.eval
         drafter = SimpleNamespace(
-            trained_depth = 7, tree_budget = None,
+            trained_depth = 7, tree_budget = None, sized_trees = False,
             tree = lambda d, n: tree, push = lambda *a: None, prefetch = lambda *a: None,
-            predraft = lambda *a, **kw: predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
+            predraft = lambda draft, *a, **kw: (predrafted.append((len(eval_before_predraft), kw["emitted"].item())),
+                                                vars(draft).update(dict.fromkeys(ahead, "drafted from the round's picks"))),
+            discard = discarded.append,
         )
         engine = S.SpeculativeEngine.__new__(S.SpeculativeEngine)
         engine.__dict__.update(
@@ -7774,6 +7998,9 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
             _verify = lambda x: (logits[None], mx.zeros((1, 4, 2)), SimpleNamespace(abort = lambda: None)),
             _prepare_next_plan = lambda: None, _materialize_deferred = lambda: None,
         )
+        if ranked is not None:
+            hit = (*(mx.array(part, mx.uint32) for part in ranked), None, None, None)
+            engine._ranked_head_request = lambda *a: inference._RankedHeadRequest(4, 0.8, 0.9, 0.0, None, None, [hit])
         monkeypatch.setattr(inference, "tree_commit", lambda *a: None)
         if check_sync:
             monkeypatch.setattr(mx, "eval", lambda *a: (eval_before_predraft.append(a), real_eval(*a))[1])
@@ -7793,6 +8020,16 @@ def test_sampled_tree_round_uses_depth_keys_and_matches_categorical(monkeypatch)
     want_tok = S._RowSampler(SamplingParams(temperature = 0.8, top_p = 0.9, top_k = 4, seed = diff_seed))(lp3, 5).item()
     assert taken == [2, 3, want_tok]
     assert row.scores[-1] == pytest.approx(lp3[0, want_tok].item(), abs = 1e-5)
+
+    # A ranked head's round takes the full head when a row on the accepted path is uncertain, and only then.
+    monkeypatch.setattr(inference, "_ranked_head_fallback", lambda *a: mx.array([2, 0, 3, want_tok], mx.uint32))
+    other = (want_tok + 1) % 4
+    for picks, uncertain, fell_back in (([2, 0, 3, other], [0, 0, 0, 1], 1), ([4, 0, 3, want_tok], [1, 0, 0, 0], 1),
+                                        ([2, 0, 3, want_tok], [0, 1, 0, 0], 0)):
+        discarded.clear()
+        taken, row = run_round(diff_seed, ranked = (picks, uncertain))
+        assert taken == [2, 3, want_tok] and len(discarded) == fell_back, uncertain
+        assert [getattr(row.draft, name) is None for name in ahead] == [bool(fell_back)] * 3, uncertain
 
     # Stop token, reply end (max_tokens), and seed=None.
     stop_taken, stop_row = run_round(diff_seed, stop = frozenset({3}))
@@ -8170,8 +8407,192 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             follow = mx.array([[53, 23]])
             assert mx.allclose(lm(follow, cache=engine._cache).logits,
                                lm(follow, cache=reference).logits, atol=tol, rtol=tol).item()
-            for size, offered in ((5, (3, 4, 5)), (16, (3, 4, 5, 6, 7, 8, 16))):
-                companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
-                with patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())):
-                    loaded = S._built(S.ContextDrafter, companion, lm)
-                assert loaded.attention_tree and loaded.trained_depth == size - 1 and loaded.tree_widths == offered
+            for tensor, fast, covers, tile, wide in ((False, False, True, 16, False), (True, False, True, 8, True), (False, True, True, 16, True),
+                                                     (True, True, True, 8, False), (True, True, False, 0, True), (False, True, False, 0, False)):
+                for size, offered, tried in ((5, (3, 4, 5), 0), (16, (3, 4, 5, 6, 7, 8, *([16] if wide else [])), 16)):
+                    companion = D.DFlash2DraftModel(replace(model.config, block_size=size))
+                    with (patch.object(I, "sparse_drafter", lambda model, target, draft: I._SparseDrafter(model, target, draft, ())),
+                          patch.object(I.nax, "nax_available", lambda: tensor), patch.object(I, "fast_verify_requested", lambda _: fast),
+                          patch.object(I, "fast_verify_covers", lambda _: covers), patch.object(I, "lane_tile_rows", lambda _: tile)):
+                        loaded = S._built(S.ContextDrafter, companion, lm, lazy=True)
+                    assert loaded.attention_tree and loaded.trained_depth == size - 1 and (loaded.tree_widths, loaded.wide_rows) == (offered, tried)
+
+
+def test_ranked_head_exact_bounds_and_lifecycle():
+    import gc, weakref
+    import mlx.nn as nn
+    import numpy as np
+    from unsloth_zoo.mlx import inference as I, matmul, nax, speculative as S
+
+    assert matmul.ranked_head_supported(256, 256, 64, 8, "affine", mx.bfloat16) == nax.nax_available()
+    assert not matmul.ranked_head_supported(256, 256, 64, 4, "affine", mx.bfloat16)
+    assert not matmul.ranked_head_supported(256, 18 * 64, 64, 8, "affine", mx.bfloat16)   # its full head adds the bias otherwise
+    positions = mx.array([-1, 0, 1, 7, 2 ** 31 - 2], mx.int32)
+    for seed in (0, 37, 2 ** 64 - 1):
+        assert mx.array_equal(S._ranked_position_keys(seed, positions), S._position_keys(seed, positions)).item(), seed
+    if not nax.nax_available():
+        return
+
+    N, K = 4096, 256
+    key = mx.random.key(0)
+    dense = mx.random.normal((N, K), key=key).astype(mx.bfloat16) * 0.25
+    boost = mx.array(np.linspace(0.0, 1.5, 24, dtype=np.float32), mx.bfloat16)[:, None]
+    dense = mx.concatenate([dense[:-24], dense[-24:] + boost], axis=0)
+    w, scales, biases = mx.quantize(dense, group_size=64, bits=8)
+    mx.eval(w, scales, biases)
+    planes = matmul.ranked_head_build(w, scales, biases, group_size=64)
+
+    settled, compiled = {}, set()
+    I._RANKED_HEAD_SEEN.clear()
+
+    def check_case(x, *, top_k, temperature, top_p=1.0, min_p=0.0, seed=1, seeds=None, force_fallback=False):
+        keys = None if temperature == 0 else S._position_keys(seed, mx.arange(x.shape[0], dtype=mx.int32))
+        ref_logits = matmul.lane_qmm(x, w, scales, biases, 64, 8, output_dtype=mx.float32)
+        ref = (mx.argmax(ref_logits - mx.logsumexp(ref_logits, axis=-1, keepdims=True), axis=-1).astype(mx.uint32)
+               if temperature == 0
+               else I._sampled_top_k_logits(ref_logits, keys, top_k, temperature, top_p, min_p,
+                                            norm=mx.logsumexp(ref_logits, axis=-1))[0])
+        tok, unc = matmul.ranked_head_draw(x, *planes, top_k=top_k, temperature=temperature,
+                                           top_p=top_p, min_p=min_p, keys=keys, seed_tokens=seeds,
+                                           group_size=64, force_fallback=force_fallback)
+        mx.eval(ref, tok, unc)
+        got, u = tok.tolist(), unc.tolist()
+        settled[top_k] = settled.get(top_k, 0) + len(u) - sum(u)
+        if any(u):
+            req = I._RankedHeadRequest(top_k, temperature, top_p, min_p, keys, seeds, [], force_fallback)
+            fb_head = type("_H", (dict,), {"group_size": 64, "bits": 8})(weight=w, scales=scales, biases=biases)
+            I._ranked_head_first_use("draw", x, fb_head, req)   # the round's own kernels came first
+            work = I.first_use_work()
+            fb = I._ranked_head_fallback(fb_head, x, req, keys)
+            kernels = (x.shape[0], top_k, 0 < top_p < 1, min_p > 0)
+            assert I.first_use_work() - work == (kernels not in compiled)
+            compiled.add(kernels)
+            mx.eval(fb)
+            for idx, flag in enumerate(u):
+                if flag:
+                    got[idx] = fb[idx].item()
+        assert got == ref.tolist()
+        return u
+
+    for rows in (3, 5, 8):
+        x = mx.random.normal((rows, K), key=mx.random.key(10 + rows)).astype(mx.bfloat16)
+        hi_seeds = mx.arange(N - 24, N, dtype=mx.uint32)
+        for seeds in (hi_seeds, None):
+            assert not any(check_case(x, top_k=0, temperature=0.0, seeds=seeds))
+        for seed in (1, 17, 99):
+            for k, temp, tp, mp in ((20, 1.0, 0.95, 0.0), (20, 0.7, 0.80, 0.0), (64, 0.6, 0.95, 0.0), (20, 1.0, 0.95, 0.05),
+                                    (20, 1.0, 1.0, 0.0), (1, 1.0, 0.95, 0.0)):
+                check_case(x, top_k=k, temperature=temp, top_p=tp, min_p=mp, seed=seed, seeds=hi_seeds)
+    assert min(settled[20], settled[64]) > 0
+    x_zero = mx.zeros((3, K), mx.bfloat16)
+    check_case(x_zero, top_k=0, temperature=0.0)
+    check_case(x_zero, top_k=20, temperature=1.0, top_p=0.95, seed=7)
+    u_fb = check_case(mx.ones((5, K), mx.bfloat16), top_k=20, temperature=1.0, top_p=0.95, force_fallback=True)
+    for _ in range(2):
+        check_case(mx.ones((5, K), mx.bfloat16), top_k=20, temperature=1.0, top_p=0.95, min_p=0.05, force_fallback=True)
+    assert all(u_fb)
+
+    # Adversarial 1-ULP bound check: tile 0 unseeded, token 0 saturates Cauchy-Schwarz and ties token 32 (lower id wins).
+    Na, Ga = 2080, 4
+    codes = np.zeros((Na, K), dtype=np.uint8)
+    sc_a = np.zeros((Na, Ga), dtype=np.float32)
+    bi_a = np.zeros((Na, Ga), dtype=np.float32)
+    sc_a[[0, 32, 33]] = 2.0 ** -10
+    sa = mx.array(sc_a, mx.bfloat16)
+    xa = mx.ones((3, K), mx.bfloat16)
+    seeds = mx.arange(32, Na, 32, dtype=mx.uint32)
+    for step, code in enumerate((7, 3)):
+        codes[[0, 32, 33]] = code
+        wa = mx.array(codes).view(mx.uint32)
+        la, ta, norms, source = matmul.ranked_head_build(wa, sa, sa * (-code * 0.5))
+        tok, unc = matmul.ranked_head_draw(xa, la, ta, norms, source, top_k=0, temperature=0.0, seed_tokens=seeds)
+        assert tok.tolist() == [0] * 3 and unc.tolist() == [1] * 3
+        raw = np.float32(16.0 * code * 0.5 * (2.0 ** -10))
+        bad = np.array(norms)
+        bad[step, 0] = np.nextafter(raw, np.float32(0.0))
+        tok, _ = matmul.ranked_head_draw(xa, la, ta, mx.array(bad), source, top_k=0, temperature=0.0, seed_tokens=seeds)
+        assert tok.tolist() == [32] * 3
+
+    # Tokens 18 and 19 tie only once the normalizer is subtracted, right at the top_p cutoff: the full sampler decides.
+    bi_a[:] = 0
+    bi_a[:, 0] = -24
+    bi_a[:21, 0] = [0.5] * 18 + [2.0 ** -24, 0, -8]
+    planes = matmul.ranked_head_build(mx.zeros_like(wa), mx.full(sa.shape, 2.0 ** -20, mx.bfloat16), mx.array(bi_a, mx.bfloat16))
+    x_tie = mx.broadcast_to((mx.arange(K) == 0).astype(mx.bfloat16), (5, K))
+    keys = S._position_keys(37, mx.arange(5, dtype=mx.int32))
+    for tp, want in ((0.95, 1), (0.93, 0)):
+        _, unc = matmul.ranked_head_draw(x_tie, *planes, top_k=20, temperature=1.0, top_p=tp, keys=keys)
+        assert unc.tolist() == [want] * 5, tp
+
+    # Heads whose rounding picks the leader: group sums bf16 parts cannot hold (whole 16s, a tail), and cancelling code and bias terms.
+    def check_rounding(groups, codes, bias, x):
+        ws = mx.array(codes.reshape(2048, groups * 16, 4)).view(mx.uint32).reshape(2048, groups * 16)
+        ss, bs = mx.full((2048, groups), 2.0 ** -9, mx.bfloat16), mx.array(bias, mx.bfloat16)
+        packed = matmul.ranked_head_build(ws, ss, bs, group_size=64)
+        for rows in (3, 5, 8):
+            xs = mx.broadcast_to(mx.array(x.reshape(-1), mx.bfloat16), (rows, groups * 64))
+            full = mx.argmax(matmul.lane_qmm(xs, ws, ss, bs, 64, 8, output_dtype=mx.float32), axis=-1)
+            tok, unc = matmul.ranked_head_draw(xs, *packed, top_k=0, temperature=0.0)
+            assert all(u or t == want for t, u, want in zip(tok.tolist(), unc.tolist(), full.tolist())), (groups, rows, tok, unc, full)
+
+    for groups, held, lead in ((16, slice(0, 15), 2.0 ** -10), (20, slice(16, 19), 2.0 ** -13)):
+        codes, bias, group = np.zeros((2048, groups, 64), np.uint8), np.full((2048, groups), -0.25, np.float32), np.zeros((groups, 64), np.float32)
+        bias[:2] = 0
+        codes[0, held], bias[0, held], bias[1, -1] = 128, -0.25, lead
+        group[held], group[held, 0], group[held, 1], group[-1, 0] = 1, 2.125, 2.0 ** -11, 1
+        check_rounding(groups, codes, bias, group)
+    codes, bias, group = np.zeros((2048, 64, 64), np.uint8), np.full((2048, 64), -1.0, np.float32), np.zeros((64, 64), np.float32)
+    bias[:2] = 0
+    codes[:2, :32], bias[:2, :32], codes[1, 32:, 0] = 128, -0.25, 1
+    group[:32], group[32:, 0] = 1, 2.0 ** -9
+    check_rounding(64, codes, bias, group)
+
+    head = nn.QuantizedLinear(K, N, bias=False, group_size=64, bits=8)
+    head.weight, head.scales, head.biases = w, scales, biases
+    first_work = I.first_use_work()
+    held = I._ranked_head_cache(head, N, K)
+    assert held is not None and I.first_use_work() == first_work + 1
+    assert I._ranked_head_cache(head, N, K) is held and I.first_use_work() == first_work + 1
+    head.scales = mx.zeros_like(scales)
+    previous = weakref.ref(head.scales)
+    swapped = I._ranked_head_cache(head, N, K)
+    assert swapped is not held
+    swapped_lead = weakref.ref(swapped[0])
+    del swapped
+    head.scales = scales
+    gc.collect()
+    assert previous() is None and swapped_lead() is None
+    assert "_unsloth_ranked_head_copy" not in vars(head)
+    held = I._ranked_head_cache(head, N, K)
+    ref_lead = weakref.ref(held[0])
+    del held, head
+    gc.collect()
+    assert ref_lead() is None
+
+
+def test_ranked_head_extreme_operands_and_candidate_overflow(monkeypatch):
+    from unsloth_zoo.mlx import matmul, nax
+
+    if not nax.nax_available():
+        return
+    n, k = 4096, 256
+    assert not matmul.ranked_head_supported(n, 512 * 64, 64, 8, "affine", mx.bfloat16)
+    w = mx.full((n, k // 4), 0x08080808, mx.uint32)
+    w[37] = 0x10101010
+    bias = mx.zeros((n, 4), mx.bfloat16)
+    for power in (-40, 40):
+        scale = mx.full(bias.shape, 2.0 ** power, mx.bfloat16)
+        packed = matmul.ranked_head_build(w, scale, bias)
+        x = mx.full((3, k), 2.0 ** -power, mx.bfloat16)
+        tok, unc = matmul.ranked_head_draw(x, *packed, top_k=0, temperature=0.0)
+        assert tok.tolist() == [37] * 3 and not any(unc.tolist())
+        x[1, 3] = 2.0 ** -76
+        x[2, 7] = 2.0 ** 63
+        _, unc = matmul.ranked_head_draw(x, *packed, top_k=0, temperature=0.0)
+        assert unc.tolist() == [0, 1, 1]
+    assert matmul.ranked_head_build(w, mx.full(scale.shape, 2.0 ** -76, mx.bfloat16), bias) is None
+    assert matmul.ranked_head_build(w, scale, mx.full(bias.shape, 2.0 ** 63, mx.bfloat16)) is None
+    monkeypatch.setattr(matmul, "_RANKED_HEAD_MAX_TRIP", 1)
+    # Keep the unique winner even if the queue is silently truncated.
+    _, unc = matmul.ranked_head_draw(mx.ones_like(x), *packed, top_k=0, temperature=0.0, seed_tokens=mx.array([37]))
+    assert unc.tolist() == [1] * 3

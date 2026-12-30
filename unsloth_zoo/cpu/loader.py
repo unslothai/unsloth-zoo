@@ -34,6 +34,7 @@ from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
 )
+from .without_bitsandbytes import stand_in_replaces_package, use_16bit_without_package
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
 from unsloth_zoo.quantization_skip_names import (
     patch_should_convert_module, stored_with_transformers_matching, transformers_skip_matching,
@@ -138,6 +139,9 @@ _GPU_LOADER_KWARGS_REFUSED = {
 }
 
 
+_ROUTER_OPTIONS = ("output_router_logits", "router_aux_loss_coef")
+
+
 def _pop_gpu_loader_kwargs(kwargs):
     for key, reason in _GPU_LOADER_KWARGS_REFUSED.items():
         value = kwargs.pop(key, None)
@@ -148,6 +152,11 @@ def _pop_gpu_loader_kwargs(kwargs):
     # GPU loaders take rope_scaling = None as "unchanged"; transformers would apply it to the config.
     if "rope_scaling" in kwargs and kwargs["rope_scaling"] is None:
         kwargs.pop("rope_scaling")
+    for name in _ROUTER_OPTIONS:
+        if name in kwargs and kwargs[name] is None:
+            kwargs.pop(name)
+    if "router_aux_loss_coef" in kwargs:
+        kwargs["router_aux_loss_coef"] = float(kwargs["router_aux_loss_coef"])  # transformers 5 refuses an int 0
 
 
 # fp32 weights + fp32 grads + AdamW's two fp32 states, per parameter.
@@ -1550,6 +1559,17 @@ class FastCPUModel:
                 _print(f"{model_name} is already quantized with {quant_method}; loading it with that "
                        f"quantization config instead of bitsandbytes 4-bit.")
                 use_4bit, skipped_4bit = False, f"prequantized_{quant_method}"
+        if use_4bit and not user_quantization and stand_in_replaces_package() and cpu_bnb_4bit_supported():
+            use_16bit, size, available = use_16bit_without_package(
+                model_name, dtype, auto_dtype, quant_method, token, revision, trust_remote_code,
+                lambda repo: pinned(repo, asked_revision), architecture_skip_modules = architecture_skip_modules,
+                **{k: v for k, v in dict(probe_kwargs, config = kwargs.get("config")).items() if v is not None})
+            if use_16bit:
+                sizes = "" if size is None else \
+                    f": they fit in RAM ({size / 1024 ** 3:.2f} GB of {available / 1024 ** 3:.1f} GB free)"
+                _print(f"load_in_4bit = True without bitsandbytes, loading 16-bit weights instead{sizes}. "
+                       "Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit (NF4) weights.")
+                use_4bit, skipped_4bit = False, "fits_in_ram"
         if dtype == torch.bfloat16 and not cpu_bf16_supported():
             # Full finetuning stays in bf16 unless bf16 crashes: float32 would double its weights and AdamW states.
             if cpu_bf16_crashes():
@@ -1698,6 +1718,8 @@ class FastCPUModel:
         if callable(rope_scaling_resolver):
             _apply_rope_overrides(rope_scaling_resolver, model_name, max_seq_length, kwargs, token, revision,
                                   trust_remote_code, probe_kwargs)
+        router_model_type = _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code,
+                                                             probe_kwargs)
         if head_config_built and "rope_scaling" in kwargs:
             # Beside config=, transformers would pass rope_scaling to the model, so set it on the config.
             with warnings.catch_warnings():
@@ -1734,6 +1756,11 @@ class FastCPUModel:
                 load_kwargs["key_mapping"] = {**packed_experts.key_mapping, **(kwargs.pop("key_mapping", None) or {})}
             try:
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
+            except TypeError as error:
+                explained = _explain_router_option_error(error, router_model_type)
+                if explained is None:
+                    raise
+                raise explained from error
             except RuntimeError as error:
                 # bitsandbytes' CPU packing rejects very narrow layers (hidden size < 64).
                 if quantization_config is None or not use_4bit:
@@ -1812,6 +1839,9 @@ class FastCPUModel:
             {k: asked.get(id(source[k]), source[k]) if k == "revision" else source[k] for k in source_keys if k in source}
             for source in (own_kwargs, tokenizer_kwargs))
         model._unsloth_tokenizer_base_source = (model_name, base_source)
+        if getattr(model.config, "_commit_hash", None) is None:
+            # transformers >= 5.18 no longer records it; a merged GPTQ / AWQ export reads this commit again.
+            model.config._commit_hash = getattr(revision, "resolved", None)
         # A saved pad past the base vocab gets its row from the resize below, so repair after it.
         if adapter_name is None and resize_model_vocab is None:
             _fix_cpu_pad_token(model, tokenizer)
@@ -2852,6 +2882,59 @@ def _apply_rope_overrides(resolver, model_name, max_seq_length, kwargs, token, r
             setattr(target, key, value)
     kwargs.pop("rope_scaling", None)
     kwargs["config"] = config
+
+
+def _move_router_options_onto_config(model_name, kwargs, token, revision, trust_remote_code, probe_kwargs):
+    """transformers sets them on the top config only. With a nested text config, or beside config=, they would
+    reach the model's __init__, which refuses them."""
+    options = {name: kwargs[name] for name in _ROUTER_OPTIONS if name in kwargs}
+    if not options:
+        return
+    import copy
+    from transformers import AutoConfig, PretrainedConfig
+    given = kwargs.get("config")
+    others = {}
+    if isinstance(given, PretrainedConfig):
+        config = copy.deepcopy(given)
+    else:
+        # Beside config= the other config fields would reach __init__ too, so transformers applies them here.
+        held = {"config", "dtype", "torch_dtype", "quantization_config", "attn_implementation", "_attn_implementation",
+                "gguf_file", "code_revision", *_ROUTER_OPTIONS, *probe_kwargs}
+        if kwargs.get("num_labels") is not None:
+            held |= {"num_labels", "id2label", "label2id", "problem_type"}  # set by _causal_lm_from_pretrained
+        others = {k: v for k, v in kwargs.items() if k not in held}
+        files = {k: kwargs[k] for k in ("gguf_file", "code_revision") if kwargs.get(k)}
+        try:
+            config, unused = AutoConfig.from_pretrained(
+                given or model_name, token = token, revision = revision, trust_remote_code = trust_remote_code,
+                return_unused_kwargs = True, **probe_kwargs, **files, **others)
+        except Exception:
+            return
+        # Hub options such as force_download are consumed too, but the weights still need them.
+        others = [k for k in others if k not in unused and hasattr(config, k)]
+    try:
+        text = config.get_text_config()
+    except Exception:
+        text = getattr(config, "text_config", None)
+    # As in the GPU loader, an option no config has goes on to the model: its own code may accept it.
+    owners = {name: [c for c in (config, text) if hasattr(c, name)] for name in options}
+    moved = [name for name in options if owners[name]]
+    if moved and (text is not config or isinstance(given, PretrainedConfig)):
+        for name in moved:
+            for owner in owners[name]:
+                setattr(owner, name, options[name])
+        for key in (*moved, *others):
+            kwargs.pop(key)
+        kwargs["config"] = config
+    return getattr(config, "model_type", None)
+
+
+def _explain_router_option_error(error, model_type):
+    name = next((n for n in _ROUTER_OPTIONS if f"unexpected keyword argument '{n}'" in str(error)), None)
+    if name is None:
+        return None
+    return TypeError(f"Unsloth: `{name}` cannot be set for {model_type or 'this'} models: "
+                     f"their config has no such setting in this transformers version. Load without `{name}`.")
 
 
 def _is_sequence_classifier(model):

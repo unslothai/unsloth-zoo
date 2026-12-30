@@ -25,8 +25,9 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
+from .image_alpha import has_transparency, picture_to_rgb
 from .image_orientation import turn_upright
-from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, PictureRows, as_image_column, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
 import torch
 import numpy as np
@@ -50,6 +51,7 @@ from .pillow_gray16 import patch_pillow_gray16, scales_gray16
 patch_pillow_gray16()
 import base64
 import contextvars
+import copyreg
 from io import BytesIO
 import math
 import time
@@ -566,7 +568,7 @@ def _refuse_network_share_image(path):
     return path
 
 
-def _decode_image(image) -> Image.Image:
+def _decode_image(image, image_processor=None) -> Image.Image:
     # datasets Image(decode=False) rows are {"bytes": None, "path": <str>}; the path may be a URL.
     if isinstance(image, dict) and not image.get("bytes") and isinstance(image.get("path"), str):
         image = image["path"]
@@ -607,14 +609,13 @@ def _decode_image(image) -> Image.Image:
         raise ValueError(f"Unrecognized image input. We support local path, http url, base64 and PIL.Image, bytes and dict formats. Instead we got `{type(image).__name__}`")
     if image_obj is not image:
         image_obj = turn_upright(image_obj)
-    if image_obj.mode != "RGB":
-        return image_obj.convert("RGB")
-    return image_obj
+    return picture_to_rgb(image_obj, image_processor)
 
 
 def fetch_image(
     ele: dict,
     size_factor: int = IMAGE_FACTOR,
+    image_processor = None,
 ) -> Image.Image:
     if "image" in ele:
         image = ele["image"]
@@ -622,7 +623,7 @@ def fetch_image(
         image = ele["image_url"]
         if isinstance(image, dict) and "url" in image:
             image = image["url"]
-    image = _decode_image(image)
+    image = _decode_image(image, image_processor)
     if "resized_height" in ele and "resized_width" in ele:
         resized_height, resized_width = smart_resize(
             ele["resized_height"],
@@ -1174,7 +1175,7 @@ def _data_uri_head(source: str) -> bytes:
     return unquote_to_bytes(payload[:256])
 
 
-def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False, clip_frames: Optional[int] = None) -> Union[torch.Tensor, list[Image.Image]]:
+def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample_fps: bool = False, clip_frames: Optional[int] = None, image_processor = None) -> Union[torch.Tensor, list[Image.Image]]:
     """With `clip_frames`, read that many frames and keep the size, unless `ele` sets its own rate or size."""
     keep_size = bool(clip_frames) and all(ele.get(k) is None for k in (
         "min_pixels", "max_pixels", "total_pixels", "resized_height", "resized_width",
@@ -1270,7 +1271,10 @@ def fetch_video(ele: dict, image_factor: int = IMAGE_FACTOR, return_video_sample
         process_info.pop("type", None)
         process_info.pop("video", None)
         images = [
-            fetch_image({"image": video_element, **process_info}, size_factor=None if keep_size else image_factor)
+            fetch_image(
+                {"image": video_element, **process_info}, size_factor=None if keep_size else image_factor,
+                image_processor=image_processor,
+            )
             for video_element in ele["video"]
    ]
         nframes = len(images) if clip_frames else ceil_by_factor(len(images), FRAME_FACTOR)
@@ -1534,8 +1538,8 @@ def process_vision_info(
     return_video_kwargs: bool = False,
     keep_image_size: bool = False,
     clip_frames: Optional[int] = None,
+    image_processor = None,
 ) -> Tuple[Union[List[Image.Image], None], Union[List[Union[torch.Tensor, List[Image.Image]]], None]]:
-    
     vision_infos = extract_vision_info(conversations)
    
     image_inputs = []
@@ -1544,10 +1548,13 @@ def process_vision_info(
 
     for vision_info in vision_infos:
         if "image" in vision_info or "image_url" in vision_info:
-            image_inputs.append(fetch_image(vision_info, size_factor=None if keep_image_size else size_factor))
+            image_inputs.append(fetch_image(
+                vision_info, size_factor=None if keep_image_size else size_factor, image_processor=image_processor,
+            ))
         elif "video" in vision_info:
             video_input, video_sample_fps = fetch_video(
                 vision_info, image_factor=size_factor, return_video_sample_fps=True, clip_frames=clip_frames,
+                image_processor=image_processor,
             )
             video_sample_fps_list.append(video_sample_fps)
             video_inputs.append(video_input)
@@ -1562,7 +1569,7 @@ def process_vision_info(
     return image_inputs, video_inputs
 
 
-def _process_videos_only(messages, size_factor, clip_frames=None):
+def _process_videos_only(messages, size_factor, clip_frames=None, image_processor=None):
     parts = [
         part for message in messages if isinstance(message.get("content"), list)
         for part in message["content"]
@@ -1572,6 +1579,7 @@ def _process_videos_only(messages, size_factor, clip_frames=None):
         return [], None
     _, videos, video_kwargs = process_vision_info(
         [{"content": parts}], size_factor=size_factor, return_video_kwargs=True, clip_frames=clip_frames,
+        image_processor=image_processor,
     )
     return videos, video_kwargs
 
@@ -1629,6 +1637,7 @@ try:
     LANCZOS = Image.Resampling.LANCZOS
 except ImportError:
     LANCZOS = None  # no pillow: resize is never reached, every image path needs PIL first
+from .dataset_utils import _ChatStops, _response_tokenizer, _tell_chat_stops
 from .dataset_utils import train_on_responses_only as _train_on_responses_only
 
 
@@ -2066,17 +2075,47 @@ def _renders_segment_ids(processor):
         return False
 
 
+def _tell_image_column(message):
+    logger.warning(f"Unsloth: {message}")
+
+
+def _collator_settings(collator):
+    return {
+        name: getattr(collator, name) for name in copyreg._slotnames(type(collator))
+        if name != "train_on_responses_only" and name[0] != "_" and hasattr(collator, name)
+    }
+
+
+def _same_setting(value, seen):
+    # Pickling breaks number identity: compare ints and floats by value.
+    return value is seen or (type(value) is type(seen) and type(value) in (int, float) and value == seen)
+
+
+def _own_collator(collator):
+    """Not copy.copy: a subclass may drop attributes in __copy__ or __getstate__."""
+    own = object.__new__(type(collator))
+    for name in copyreg._slotnames(type(collator)):
+        if hasattr(collator, name):
+            setattr(own, name, getattr(collator, name))
+    if hasattr(collator, "__dict__"):
+        own.__dict__ = collator.__dict__
+    if hasattr(type(own), "_followed") and getattr(own, "_followed", None) is None:
+        own._followed = (collator, _collator_settings(collator))
+    return own
+
+
 class UnslothVisionDataCollator:
     # All Unsloth Zoo code licensed under LGPLv3
     __slots__ = (
-        "padding_token_ids", "_feature_token_ids", "dtype", "ignore_index",
+        "padding_token_ids", "_feature_token_ids", "_picture_rows", "dtype", "ignore_index",
         "processor", "formatting_func", "image_size",
         "max_seq_length", "truncation", "train_on_responses_only",
         "num_proc", "assistant_single_content", "patch_size",
         "resize_dimension", "snap_to_patch_size",
         "completion_only_loss", "pad_to_multiple_of", "size_func",
         "_seen_supervised", "_warned_unsupervised", "audio_call_kwarg",
-        "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images",
+        "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images", "_chat_stops",
+        "_followed",
     )
 
     def __init__(
@@ -2236,6 +2275,10 @@ class UnslothVisionDataCollator:
             processor, model, "image" if has_images else "audio",
         )
         self.split_generation_prompt = _generation_prompt_fuses_answer(processor, self.chat_template_kwargs)
+        self._chat_stops = _ChatStops(
+            _response_tokenizer(processor)[0], lambda messages: self._apply_chat_template(messages, tokenize = False), model,
+        )
+        _tell_chat_stops(self._chat_stops)
         return
 
     def _get_padding_token_ids_on_device(self, device):
@@ -2252,12 +2295,28 @@ class UnslothVisionDataCollator:
             import json
             tools = json.loads(tools) if tools.strip() else None
         tool_kwargs = {"tools": tools} if tools else {}  # never tools = []: some templates render an empty tool block
-        return self.processor.apply_chat_template(
-            messages,
-            **{**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs},
-        )
+        merged = {**(getattr(self, "chat_template_kwargs", None) or {}), **tool_kwargs, **(row_kwargs or {}), **kwargs}
+        text = self.processor.apply_chat_template(messages, **merged)
+        # getattr: subclasses may skip __init__.
+        stops = getattr(self, "_chat_stops", None)
+        if stops is not None and isinstance(text, str):
+            # The collator's own template is the one the stops were found with.
+            end = stops.end(messages, {**merged, "chat_template": (row_kwargs or {}).get("chat_template")})
+            if end is not None: text += end[0]
+        return text
+
+    def _follow(self):
+        """A trainer's own copy takes over what is changed later on the collator it was made from."""
+        collator, seen = self._followed
+        settings = _collator_settings(collator)
+        for name, value in settings.items():
+            if name not in seen or not _same_setting(value, seen[name]):
+                setattr(self, name, value)
+        self._followed = (collator, settings)
 
     def __call__(self, examples):
+        if getattr(self, "_followed", None) is not None:
+            self._follow()
         batch = self._collate(examples)
         response_masker = getattr(self, "train_on_responses_only", None)
         if response_masker:
@@ -2272,7 +2331,9 @@ class UnslothVisionDataCollator:
     def _collate(self, examples):
         if self.formatting_func is not None:
             examples = [self.formatting_func(example) for example in examples]
-        
+        return collate_image_column_rows(self._collate_rows, examples, self._known_picture_rows, _tell_image_column)
+
+    def _collate_rows(self, examples):
         if "prompt" in examples[0] and "completion" in examples[0]:
             return self._collate_prompt_completion(examples)
 
@@ -2290,6 +2351,8 @@ class UnslothVisionDataCollator:
         segment_ids = [] if _renders_segment_ids(self.processor) else None
         for example in examples:
             messages = self._select_messages_or_raw(example)
+            if messages is not example: example = self._read_image_column(example, messages)
+            messages = self._place_column_images(example, messages)
 
             if len(messages) != 0:
                 messages = self._validate_and_normalize_first_message(messages)
@@ -2298,7 +2361,7 @@ class UnslothVisionDataCollator:
                     messages = self._collapse_assistant_content(messages)
                 messages = self._clean_none_keys(messages)
 
-            message = self._apply_chat_template(
+            message = self._render_row(
                 messages,
                 example = example,
                 tokenize = False,
@@ -2426,6 +2489,96 @@ class UnslothVisionDataCollator:
         else:
             return example
 
+    def _image_markers(self):
+        """Not all of IMAGE_TOKENS: "<img>" is plain text to Gemma."""
+        tokenizer = getattr(self.processor, "tokenizer", None)
+        markers = {_media_placeholder(self.processor, "image")}
+        markers.update(getattr(owner, "boi_token", None) for owner in (self.processor, tokenizer))
+        ids = getattr(self, "_feature_token_ids", None)
+        if ids and hasattr(tokenizer, "convert_ids_to_tokens"):
+            markers.update(token for token in tokenizer.convert_ids_to_tokens(ids) if token in IMAGE_TOKENS)
+        markers.add("<|image_1|>")  # Phi's numbered images
+        return [marker for marker in markers if isinstance(marker, str) and marker]
+
+    def _place_column_images(self, example, messages):
+        images = example.get("images") if isinstance(example, Mapping) else None
+        if images is None or messages is example: return messages
+        images, markers = as_image_column(images), self._image_markers()
+        if getattr(images, "ndim", 0) in (2, 3) and image_places(messages, markers) not in (None, len(images)):
+            raise ValueError(
+                f"Unsloth: the `images` column of this row is one array of shape {tuple(images.shape)}, not a list of "
+                "pictures. Put it into a list: `images = [array]`."
+            )
+        count = column_image_count(images)
+        placed = place_column_images(messages, count, markers) if count else messages
+        if placed is not messages:
+            worker = torch.utils.data.get_worker_info()
+            if worker is None or worker.id == 0: tell_column_images_placed()
+        return placed
+
+    def _read_image_column(self, example, messages):
+        images = single_image_column(example, messages, self._image_markers)
+        if images is None or not self._trains_on_a_picture(example, messages): return example
+        images = self._known_picture_rows().read(images, self._load_column_images, _tell_image_column)
+        return example if images is None else {**example, "images": images}
+
+    def _known_picture_rows(self):
+        known = getattr(self, "_picture_rows", None)
+        if known is None: self._picture_rows = known = PictureRows()
+        return known
+
+    def _trains_on_a_picture(self, example, messages):
+        """Tried once per kind of row: Llama 3.2's template stops at a picture with a system turn, for example."""
+        row, key = short_row(example, messages, self._image_markers(), Image.new("RGB", (64, 64)))
+        def trial():
+            ids = getattr(self, "_feature_token_ids", None)
+            tokenizer = getattr(self.processor, "tokenizer", None)
+            if ids and hasattr(tokenizer, "convert_tokens_to_ids"):
+                token = tokenizer.convert_tokens_to_ids(_media_placeholder(self.processor, "image"))
+                if token != getattr(tokenizer, "unk_token_id", None): ids = [*ids, token]
+            batch = self._collate_rows([row])["input_ids"]
+            if ids and not any(token < 0 or token in ids for token in batch.flatten().tolist()):
+                raise ValueError("its processor leaves no token for the image in the text")
+
+        return self._known_picture_rows().takes(key, trial, _tell_image_column)
+
+    def _read_prompt_completion_images(self, example, messages):
+        images = example.get("images") if isinstance(example, Mapping) else None
+        if images is None: return example
+        images = as_image_column(images)
+        count = column_image_count(images)
+        if not count or place_column_images(messages, count, self._image_markers()) is messages: return example
+        try:
+            images = self._load_column_images(images)
+        except Exception as e:
+            logger.warning(f"Unsloth: could not read the images of a row, so it trains on its text only: {e}")
+            images = None
+        return {**example, "images": images}
+
+    def _takes_one_image(self, text):
+        if not any(marker in text for marker in self._image_markers()): return False
+        try:
+            self._call_processor(dict(text = [text], images = [[Image.new("RGB", (64, 64))]], return_tensors = "pt"), True)
+            return True
+        except Exception:
+            return False
+
+    def _render_row(self, messages, **kwargs):
+        try:
+            return self._apply_chat_template(messages, **kwargs)
+        except Exception:
+            # Pixtral's and Granite's templates only read lists of parts; as in TRL, plain turns become parts.
+            parts = text_turns_as_parts(messages, keep = ("assistant",) if getattr(self, "assistant_single_content", False) else ())
+            if all(new is old for new, old in zip(parts, messages)): raise
+            try:
+                rendered = self._apply_chat_template(parts, **kwargs)
+            except Exception:
+                rendered = ""
+            # Pixtral's skips a system turn that is a list: better the error than a lost image marker.
+            texts = str([part.get("content") for part in parts])
+            if not rendered or any(rendered.count(marker) < texts.count(marker) for marker in self._image_markers()): raise
+            return rendered
+
     def _validate_and_normalize_first_message(self, messages):
         if len(messages) == 0:
             return messages
@@ -2451,6 +2604,13 @@ class UnslothVisionDataCollator:
         return messages
 
     def _call_processor(self, proc_kwargs, has_images):
+        # Newer transformers no longer refuse Mllama's mixed rows, but return too few aspect ratios for them.
+        if (
+            has_images and "text" in proc_kwargs and "videos" not in proc_kwargs and "audio" not in proc_kwargs
+            and any(len(row) == 0 for row in proc_kwargs["images"])
+            and any(cls.__name__ == "MllamaProcessor" for cls in type(self.processor).__mro__)
+        ):
+            return self._call_processor_mixed_rows(proc_kwargs)
         try:
             return self.processor(**proc_kwargs)
         except ValueError as e:
@@ -2539,16 +2699,25 @@ class UnslothVisionDataCollator:
         return list(ids)
 
     def _render_chat(self, prompt_messages, completion_messages=None, add_generation_prompt=False, continue_final_message=False, example=None):
-        return self._apply_chat_template(
+        return self._render_row(
             prompt_messages + (completion_messages or []), example=example, tokenize=False, add_generation_prompt=add_generation_prompt, continue_final_message=continue_final_message
         )
 
     def _load_column_images(self, images):
         # Idefics2-style processors fetch URLs unguarded, so decode here with the SSRF guard.
-        return [
-            _decode_image(img) if isinstance(img, (str, bytes, bytearray, dict)) else img
-            for img in images if img is not None
-        ]
+        image_processor = self._image_processor()
+        loaded = []
+        for img in images:
+            if img is None: continue
+            if isinstance(img, (str, bytes, bytearray, dict)):
+                img = _decode_image(img, image_processor)
+            elif isinstance(img, Image.Image) and has_transparency(img):
+                img = picture_to_rgb(img, image_processor)
+            loaded.append(img)
+        return loaded
+
+    def _image_processor(self):
+        return getattr(getattr(self, "processor", None), "image_processor", None)
 
     def _clip_frames(self):
         return _fixed_frame_count(getattr(getattr(self, "processor", None), "video_processor", None))
@@ -2556,8 +2725,10 @@ class UnslothVisionDataCollator:
     def _extract_images_videos_for_example(self, example, messages):
         # images=None means no column value: fall back to images embedded in the messages.
         if example.get("images") is not None:
-            image = self._load_column_images(example["images"])
-            video, video_kwarg = _process_videos_only(messages, self.patch_size*2, self._clip_frames())
+            image = self._load_column_images(as_image_column(example["images"]))
+            video, video_kwarg = _process_videos_only(
+                messages, self.patch_size*2, self._clip_frames(), self._image_processor(),
+            )
         else:
             image, video, video_kwarg = process_vision_info(
                 messages,
@@ -2565,6 +2736,7 @@ class UnslothVisionDataCollator:
                 return_video_kwargs=True,
                 keep_image_size=True,
                 clip_frames=self._clip_frames(),
+                image_processor=self._image_processor(),
             )
             if image is None: image = []
             if video is None: video = []
@@ -2686,7 +2858,9 @@ class UnslothVisionDataCollator:
             # len(), not truthiness: bool() raises on a with_format("torch") column stacked as (N, C, H, W).
             if column is not None and len(column) > 0:
                 imgs = self._load_column_images(column)
-                vids, vids_kwarg = _process_videos_only(msg_list, self.patch_size*2, self._clip_frames())
+                vids, vids_kwarg = _process_videos_only(
+                    msg_list, self.patch_size*2, self._clip_frames(), self._image_processor(),
+                )
             elif msg_list:
                 imgs, vids, vids_kwarg = process_vision_info(
                     msg_list,
@@ -2694,6 +2868,7 @@ class UnslothVisionDataCollator:
                     return_video_kwargs=True,
                     keep_image_size=True,
                     clip_frames=self._clip_frames(),
+                    image_processor=self._image_processor(),
                 )
                 if imgs is None: imgs = []
                 if vids is None: vids = []
@@ -2723,7 +2898,7 @@ class UnslothVisionDataCollator:
 
         for i, img in enumerate(image):
             if isinstance(img, (np.ndarray, torch.Tensor)):
-                img = image[i] = _array_to_pil(img)
+                img = image[i] = self._array_to_rgb(img)
             if scales_gray16(img): img = image[i] = img.convert("RGB")  # scale a 16-bit scan before the resize
             if is_tuple:
                 image[i] = img.resize(image_size, LANCZOS)
@@ -2755,12 +2930,16 @@ class UnslothVisionDataCollator:
 
         return image
 
+    def _array_to_rgb(self, array):
+        image = _array_to_pil(array)
+        return picture_to_rgb(image, self._image_processor()) if has_transparency(image) else image
+
     def _shrink_to_processor_size(self, images):
         """Resize larger images early so a batch does not hold every photo at full size."""
         image_processor = self.processor.image_processor
         for i, img in enumerate(images):
             if isinstance(img, (np.ndarray, torch.Tensor)):
-                img = images[i] = _array_to_pil(img)
+                img = images[i] = self._array_to_rgb(img)
             if not hasattr(img, "resize"): continue
             images[i] = _shrink_to_processor_size(image_processor, img)
         return images
@@ -2945,6 +3124,11 @@ class UnslothVisionDataCollator:
             is_c_msgs = isinstance(c, list) and (len(c) == 0 or isinstance(c[0], dict))
 
             if is_p_msgs:
+                turns = p + c if is_c_msgs else p
+                ex = self._read_image_column(ex, turns)
+                ex = self._read_prompt_completion_images(ex, turns)
+                turns = self._place_column_images(ex, turns)
+                p, c = turns[:len(p)], turns[len(p):] if is_c_msgs else c
                 self._validate_and_normalize_first_message(p)
                 if self.assistant_single_content:
                     self._collapse_assistant_content(p)
@@ -2952,6 +3136,8 @@ class UnslothVisionDataCollator:
                 p_txt = self._render_chat(p, add_generation_prompt=True, continue_final_message=False, example=ex)
             else:
                 p_txt = str(p)
+                ex = self._read_image_column(ex, ({"content": p_txt},))
+                self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
                 self._validate_and_normalize_first_message(c)
@@ -2977,6 +3163,9 @@ class UnslothVisionDataCollator:
                 # A string prompt or completion has no segments; the whole batch takes the text path.
                 prompt_ids = completion_ids = None
 
+            column = as_image_column(ex.get("images"))
+            if column is not ex.get("images") and self._takes_one_image(p_txt):
+                ex = {**ex, "images": column}
             imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
             imgs = self._resize_images_inplace(imgs)
 

@@ -1100,6 +1100,24 @@ class _ForwardWidth(_Delegate):
         return value
 
 
+class _CrossAttentionForward(_ForwardWidth):
+    def __init__(self, target, prompt):
+        super().__init__(target)
+        self.states = prompt.pop("cross_attention_states")
+        self.masks = {
+            key: prompt.pop(key)
+            for key in ("cross_attention_mask", "full_text_row_masked_out_mask")
+            if key in prompt
+        }
+
+    def __call__(self, *args, **kwargs):
+        prefill = kwargs.get("inputs_embeds") is not None
+        kwargs["cross_attention_states"] = self.states
+        for key, value in self.masks.items():
+            kwargs[key] = value if prefill else value[:, :, -1:]
+        return super().__call__(*args, **kwargs)
+
+
 class _WarpedLogits(_Delegate):
     """The model as a batch generator calls it, its logits mapped by ``warp``."""
 
@@ -2701,9 +2719,17 @@ def vlm_prefill_progress(callback: Callable[[int, int], None]):
 _CHUNK_SETTLE = "mx.eval([c.state for c in prompt_cache])"
 
 
+def _prefill_chunk(model, /, *args, **kwargs):
+    from .inference import _INT8_PREFILL_CHECKS
+
+    if _INT8_PREFILL_CHECKS.get() is True:
+        return _checked_int8_prefill(model, False, *args, **kwargs)
+    return model(*args, **kwargs)
+
+
 @functools.cache
 def _overlapped_prefill(generate_step):
-    """Submits the last prefill chunk without awaiting it; None if the generate_step source differs."""
+    """Submit the last chunk before the first-token step and check int8 per chunk. Return None if the source differs."""
     from .inference import _function_from_ast
 
     body = getattr(generate_step, "__wrapped__", None)
@@ -2729,7 +2755,16 @@ def _overlapped_prefill(generate_step):
     loops[0].body[release] = ast.parse("if inputs_embeds.shape[1] > 1:\n    mx.clear_cache()\nelse:\n    _unsloth_release = True").body[0]
     # Released before this submit, the last chunk's in-flight buffers would return to the cache after the release.
     tree.body.insert(submits[0] + 1, ast.parse("if _unsloth_release:\n    mx.clear_cache()").body[0])
-    tree.body.insert(int(ast.get_docstring(tree) is not None), ast.parse("_unsloth_release = False").body[0])
+    start = int(ast.get_docstring(tree) is not None)
+    for stmt in loops[0].body[:settle]:
+        if (isinstance(stmt, ast.Assign) and isinstance(call := stmt.value, ast.Call)
+                and ast.unparse(call.func) == "model.language_model"
+                and any(ast.unparse(k) == "cache=prompt_cache" for k in call.keywords)):
+            call.args = [call.func, *call.args]
+            call.func = ast.Name("_unsloth_chunk", ast.Load())
+            tree.body.insert(start, ast.parse(f"from {__name__} import _prefill_chunk as _unsloth_chunk").body[0])
+            break
+    tree.body.insert(start, ast.parse("_unsloth_release = False").body[0])
     return functools.wraps(generate_step)(stream(_function_from_ast(body, tree)))
 
 
@@ -3097,13 +3132,14 @@ def _checked_int8_cache_state(cache):
     qsa_qkv = getattr(qwen4, "QSAQuantizedKVCache", None)
     qsa_batch = getattr(qwen4, "BatchQSAKVCache", None)
     kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv, *ragged) if t is not None)
+    overwriting = (ArraysCache, getattr(caches, "RotatingKVCache", None))
     copy = lambda value: mx.array(value) if isinstance(value, mx.array) else value
     state = []
     for entry in cache:
         if getattr(entry, "is_speculating", False):
             return None
         entry_type = type(entry)
-        if entry_type is ArraysCache:
+        if entry_type in overwriting:
             state.append((entry, tree_map(copy, vars(entry))))
         elif entry_type in kv_types:
             state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k not in ("keys", "values")})))
@@ -4029,7 +4065,8 @@ class _VLMBatchAdapter:
         groups: dict[Any, list[int]] = {}
         for index, request in enumerate(requests):
             if request.audio is None:
-                groups.setdefault(self._group_key(request), []).append(index)
+                separate = "cross_attention_mask" in (request.vision_inputs or {})
+                groups.setdefault(index if separate else self._group_key(request), []).append(index)
         for indices in groups.values():
             yield from self._run_chunk(requests, indices)
 
@@ -4225,8 +4262,15 @@ class _VLMBatchAdapter:
                     for key, value in options.items()
                     if key in self.constructor_params
                 }
+                language = self.model.language_model
+                if "cross_attention_mask" in (chunk[0].vision_inputs or {}) and "cross_attention_states" in gen_kwargs:
+                    language = _CrossAttentionForward(language, gen_kwargs)
+                    if "prefill_step_size" in self.constructor_params:
+                        options["prefill_step_size"] = None
+                else:
+                    language = _ForwardWidth(language)
                 generator = self.generator_type(
-                    _ForwardWidth(self.model.language_model),
+                    language,
                     _generation_processor(self),
                     **options,
                 )

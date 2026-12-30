@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import importlib.util
 import json
 import os
 import subprocess
@@ -10,6 +11,9 @@ import textwrap
 import pytest
 from _stale_torchao import with_prelude
 
+pytestmark = pytest.mark.skipif(
+    importlib.util.find_spec("unsloth") is None, reason = "unsloth_zoo needs an importable unsloth"
+)
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 COMMON = r'''
@@ -223,7 +227,8 @@ def _run(code, family, work, zoo, **extra):
     env.update(HF_HUB_OFFLINE = "1", OMP_NUM_THREADS = "4", REPO = REPO,
                UNSLOTH_COMPILE_LOCATION = os.path.join(work, "ucc"))
     if zoo:
-        env.update(PYTHONPATH = REPO, UNSLOTH_IS_PRESENT = "1", **extra)
+        path = os.pathsep.join(filter(None, (REPO, env.get("PYTHONPATH"))))
+        env.update(PYTHONPATH = path, UNSLOTH_IS_PRESENT = "1", **extra)
     else:
         env.pop("PYTHONPATH", None)
     code = with_prelude(textwrap.dedent(code))

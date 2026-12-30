@@ -1636,13 +1636,37 @@ def _dilated_conv(dtype = mx.bfloat16, channels = 320, dilation = 3, bias = Fals
 def test_dilated_depthwise_conv_matches_mx_conv1d_bitwise_and_restores(dtype, dilation, bias):
     conv = _dilated_conv(dtype, dilation = dilation, bias = bias)
     inputs = [(mx.random.normal((batch, rows + 3 * dilation, 320), key = mx.random.key(rows)) * 8).astype(dtype)
-              for batch, rows in ((1, 1), (2, 5), (1, 300))]
+              for batch, rows in ((1, 1), (2, 5), (2, 4 * dilation + 1), (1, 300))]
     expected = [conv(x) for x in inputs]
     with decode.exact_dilated_depthwise_conv(conv):
         assert type(conv) is not nn.Conv1d
         for x, reference in zip(inputs, expected):
             _equal(conv(x), reference)
     assert type(conv) is nn.Conv1d
+
+
+def test_dilated_depthwise_tiles_from_one_full_window_on_newer_gpus(monkeypatch):
+    launches = []
+    kernel = decode._depthwise_conv_kernel
+    monkeypatch.setattr(decode, "_depthwise_conv_kernel", lambda tiled: launches.append(tiled) or kernel(tiled))
+    for generation, taps, rows in ((14, 4, 12), (15, 3, 12), (15, 4, 11), (15, 4, 12), (15, 4, 13)):
+        monkeypatch.setattr(decode, "_gpu_generation", lambda: generation)
+        x = mx.random.normal((2, rows + (taps - 1) * 3, 33))
+        w = mx.random.normal((33, taps, 1))
+        _equal(decode._depthwise_conv(x, w, 3), mx.conv1d(x, w, dilation = 3, groups = 33))
+    assert launches == [False, False, False, True, True]
+
+
+def test_dilated_depthwise_checks_both_launches(monkeypatch):
+    monkeypatch.setattr(decode, "_gpu_generation", lambda: 15)
+    kernel = decode._depthwise_conv_kernel
+    for broken in (False, True):
+        def dispatch(tiled):
+            call = kernel(tiled)
+            return (lambda **kw: [mx.zeros_like(call(**kw)[0])]) if tiled == broken else call
+
+        monkeypatch.setattr(decode, "_depthwise_conv_kernel", dispatch)
+        assert not decode._depthwise_conv_verified.__wrapped__(mx.float16, 32, 4, 17)
 
 
 def test_dilated_depthwise_conv_scope_leaves_other_convs_and_a_differing_kernel(monkeypatch, caplog):
@@ -4900,12 +4924,12 @@ def test_fused_dynamic_conv_guards_ownership_and_operand_reads(monkeypatch, tmp_
         _check([st1], cache_over = lambda cf, cs: ((c, "is_speculating", AttributeError("no is_speculating")) for c in (cf, cs)))
 
 
-def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64):
+def _glimmer(dtype = mx.bfloat16, heads = 4, kv_heads = 2, head_dim = 64, hidden_size = 320, intermediate_size = 128):
     glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.language")
     from mlx_vlm.models.muse_glimmer.config import TextConfig
     mx.random.seed(0)
     model = glimmer.LanguageModel(TextConfig(
-        hidden_size = 320, intermediate_size = 128, num_hidden_layers = 3, num_attention_heads = heads,
+        hidden_size = hidden_size, intermediate_size = intermediate_size, num_hidden_layers = 3, num_attention_heads = heads,
         num_key_value_heads = kv_heads, head_dim = head_dim, vocab_size = 64, sliding_window = 8, layer_rope_theta = [10000.0, 0, 10000.0],
         layer_types = ["sliding_attention", "full_attention", "sliding_attention"]))
     model.set_dtype(dtype)
@@ -5122,10 +5146,10 @@ def test_centered_decoder_is_bitwise_on_quantized_16_to_1_attention(monkeypatch)
         _equal(a, b)
 
 
-def _joinable_attention(value_bits = 6, **quantization):
+def _joinable_attention(value_bits = 6, second = ("v_proj",), **quantization):
     glimmer, model = _glimmer(heads = 16, kv_heads = 1, head_dim = 128)
     nn.quantize(model, 64, 4, class_predicate = lambda path, module: isinstance(module, nn.Linear) and (
-        {"group_size": 64, "bits": value_bits} if path.endswith("v_proj") else quantization or True))
+        {"group_size": 64, "bits": value_bits} if path.endswith(second) else quantization or True))
     mx.eval(model.parameters())
     return model, model.model.layers[1].self_attn
 
@@ -5184,6 +5208,74 @@ def test_joined_stacks_go_with_the_arrays_they_were_built_from(replace):
     del new
     gc.collect()
     assert held - mx.get_active_memory() > (0.9 if replace == "arrays" else 1.9) * stack
+
+
+@pytest.mark.parametrize("rows", [4, 5, 8, 16])
+def test_fast_verify_joins_a_glimmers_projections_on_the_lane_kernel(rows, monkeypatch):
+    from mlx_vlm.models.activations import swiglu
+    from unsloth_zoo.mlx import matmul
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    model, layer = _joinable_attention(second = ("k_proj", "v_proj"))
+    model.eval()
+    mlp, training_mlp, joined = model.model.layers[1].mlp, model.model.layers[0].mlp, []
+    training_mlp.train()
+    native, x = type(mlp), mx.random.normal((1, rows, 320), key = mx.random.key(3)).astype(mx.bfloat16)
+    products, y = decode._joined_products(layer, x), mlp(x)
+    call = matmul.lane_qmms
+    monkeypatch.setattr(matmul, "lane_qmms", lambda x, weights, *args, **kwargs: joined.append(len(weights)) or call(x, weights, *args, **kwargs))
+    with decode.inference_scopes(model, ("speculative",)):
+        assert type(mlp) is native and "_unsloth_lane_qmm" not in vars(mlp.gate_proj)
+    with decode.inference_scopes(model, ("speculative",), fast_verify = True):
+        assert type(training_mlp) is native and "_unsloth_lane_block" not in vars(training_mlp)
+        if rows > 4:
+            products = {name: layer[name](x) for name in products}
+            y = mlp.down_proj(swiglu(mlp.gate_proj(x), mlp.up_proj(x)))
+        assert not joined
+        served = decode._joined_products(layer, x)
+        assert served.keys() == products.keys() == {"q_proj", "k_proj", "v_proj", "gate_proj"}
+        for name in products:
+            _equal(served[name], products[name])
+        _equal(mlp(x), y)
+        assert joined == ([2, 2, 2] if rows > 4 else [])
+    assert type(mlp) is native and not any(name.startswith("_unsloth_lane") for _, module in model.named_modules() for name in vars(module))
+
+
+@pytest.mark.parametrize("group_size,bits,product_bits,width", [
+    (64, 4, 5, 320), (64, 5, 4, 320), (64, 2, 4, 320), (32, 3, 8, 1024), (32, 6, 4, 320), (32, 2, 4, 320), (128, 4, 4, 1024),
+])
+def test_fast_verify_hands_a_glimmer_layer_its_lane_tables(group_size, bits, product_bits, width, monkeypatch):
+    from unsloth_zoo.mlx import matmul, nax
+    if not matmul.lane_qmm_available() or nax.nax_available():
+        pytest.skip("needs an Apple GPU whose lanes read tables")
+    _, model = _glimmer(hidden_size = width)
+    nn.quantize(model, group_size, bits, class_predicate = lambda path, module: isinstance(module, nn.Linear) and (
+        {"group_size": group_size, "bits": product_bits} if path.endswith(("o_proj", "down_proj")) else True))
+    model.eval()
+    layer, reads, call = model.model.layers[1], [], matmul._lane_simd_dense
+
+    def read(x, weights, *, operands = None, **kwargs):
+        if operands is not None:
+            reads.append((len(weights), kwargs["bits"]))
+        return call(x, weights, operands = operands, **kwargs)
+
+    monkeypatch.setattr(matmul, "_lane_simd_dense", read)
+    products, pair = [(1, product_bits)] * 2, [(2, bits)] * (decode._dense_simd_half(group_size, bits) is not None)
+    for rows in (4, 5, 8, 9):
+        x = mx.random.normal((1, rows, width), key = mx.random.key(rows)).astype(mx.bfloat16)
+        with decode.inference_scopes(model, ("speculative",)):
+            mx.eval(layer(x))
+        with decode.inference_scopes(model, ("speculative",), fast_verify = True):
+            with monkeypatch.context() as patch:
+                patch.setattr(decode, "_dense_simd_tables_available", lambda _: False)
+                for _ in range(2):   # the first call settles each projection's check
+                    expected = layer(x)
+                    mx.eval(expected)
+            assert not reads
+            _equal(layer(x), expected)
+            assert reads == ([products[0], *pair, products[1]] if rows in (5, 8) else [])
+            assert getattr(decode._VERIFY_STATE, "dense_simd_norm", None) is None
+            reads.clear()
 
 
 @pytest.mark.parametrize("axis", ["queries", "keys"])

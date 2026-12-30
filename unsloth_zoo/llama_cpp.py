@@ -211,6 +211,18 @@ except ImportError:
     scan_is_strict = _converter_scan.scan_is_strict
     warn_on_suspicious_converter = _converter_scan.warn_on_suspicious_converter
 
+try:
+    from .pickle_guard import require_safe_torch_load
+except ImportError:
+    import importlib.util as _importlib_util
+    _pickle_guard_spec = _importlib_util.spec_from_file_location(
+        "_unsloth_zoo_pickle_guard",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "pickle_guard.py"),
+    )
+    _pickle_guard = _importlib_util.module_from_spec(_pickle_guard_spec)
+    _pickle_guard_spec.loader.exec_module(_pickle_guard)
+    require_safe_torch_load = _pickle_guard.require_safe_torch_load
+
 IS_COLAB_ENVIRONMENT  = _is_colab_environment()
 IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
@@ -4978,21 +4990,11 @@ def _reinstall_converter_deps(python_exe, print_output = False):
 
 
 def _require_safe_bin_checkpoint_load(input_folder):
-    # torch < 2.6 can run code from a crafted pickle even with weights_only=True, and the converter loads it too.
+    # The converter loads the .bin too.
     input_folder = Path(input_folder)
     if any(input_folder.glob("model*.safetensors")) or not any(input_folder.glob("pytorch_model*.bin")):
         return
-    from importlib.metadata import version as _installed_version
-    from packaging.version import Version
-    try:
-        version = str(torch.__version__) if torch is not None else _installed_version("torch")
-    except Exception:
-        return
-    if Version(version).release < (2, 6):
-        raise ValueError(
-            f"Unsloth: {input_folder} holds only pytorch_model*.bin pickles, and torch {version} cannot load one "
-            "safely. Upgrade torch to 2.6 or newer, or save the model as safetensors."
-        )
+    require_safe_torch_load(f"{input_folder} (pytorch_model*.bin only)", "save the model as safetensors", torch)
 
 
 def _has_mtp_weight_tensors(input_folder, num_layers):

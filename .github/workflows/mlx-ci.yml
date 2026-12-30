@@ -110,6 +110,10 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_lean_lora.py -v -rs
 
+      - name: tests/test_mlx_whole_lora_sums.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_whole_lora_sums.py -v -rs
+
       - name: tests/test_mlx_keep_layers.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_keep_layers.py -v -rs
@@ -160,6 +164,14 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_gkd_hidden_route.py -v -rs
 
+      - name: tests/test_mlx_distill_metal.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_distill_metal.py -v -rs
+
+      - name: tests/test_mlx_on_policy_trainers.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_on_policy_trainers.py -v -rs
+
       - name: tests/test_mlx_generate.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_generate.py -v -rs
@@ -187,11 +199,11 @@ jobs:
       - name: tests/test_mlx_speculative_metal.py (qwen4_exp, FP verify rows, sparse drafter)
         if: matrix.part == 2
         # Deselected cases load bf16 checkpoints this runner cannot hold.
-        run: python -m pytest tests/test_mlx_speculative_metal.py -k "inkling2_dspark or qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys or resident_warmup" -v -rs
+        run: python -m pytest tests/test_mlx_speculative_metal.py -k "inkling2_dspark or qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys or resident_warmup or sampled_top_k or row_sampler or sampled_tree_round" -v -rs
 
-      - name: DFlash2 softcap order and selector precision
+      - name: DFlash2 softcap order, selector precision, draft trees and convolution
         if: matrix.part == 2
-        run: python -m pytest tests/test_mlx_speculative_metal.py -k "softcap_mode_says or corrected_dflash2_companion or draft_selector_walks_each_batch" -v -rs
+        run: python -m pytest tests/test_mlx_speculative_metal.py -k "softcap_mode_says or corrected_dflash2_companion or draft_selector_walks_each_batch or draft_tree_frontier or tree_builder_grows or draft_tree_noise or draft_convolution_reads" -v -rs
 
       - name: tests/test_mlx_speculative.py
         if: matrix.part == 2
@@ -250,6 +262,10 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_label_masks.py -v -rs
 
+      - name: tests/test_mlx_merged_base_names.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_merged_base_names.py -v -rs
+
       - name: tests/test_mlx_vlm_video_batch.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_video_batch.py -v -rs
@@ -283,6 +299,36 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_decision_metal.py -v -rs
 
+      - name: tests/test_mlx_deepseek_v4_overlap.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_deepseek_v4_overlap.py -v -rs
+
       - name: tests/test_mlx_qat.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_qat.py -v -rs
+
+      - name: tests/test_mlx_vllm.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_vllm.py -v -rs
+
+      - name: Install PEFT and Unsloth for the last two files
+        if: matrix.part == 2
+        # Last: the files above must run without PEFT or accelerate, which pyproject omits on Apple Silicon.
+        env:
+          GIT_HTTP_LOW_SPEED_LIMIT: '1000'
+          GIT_HTTP_LOW_SPEED_TIME: '60'
+        run: |
+          pip install "peft>=0.18.0" "accelerate>=0.34.1"
+          for attempt in 1 2 3; do
+            pip install --no-deps "unsloth @ git+https://github.com/unslothai/unsloth@main" && break
+            if [ "$attempt" = 3 ]; then echo "::error::installing unsloth@main failed 3 times"; exit 1; fi
+            sleep 15
+          done
+
+      - name: tests/test_mlx_bnb_checkpoint_without_package.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_bnb_checkpoint_without_package.py -v -rs
+
+      - name: tests/test_mlx_loads_vision_peft_lora.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_loads_vision_peft_lora.py -v -rs

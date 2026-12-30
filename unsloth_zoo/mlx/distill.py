@@ -1,18 +1,65 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Off-policy knowledge distillation (GKD) for the MLX trainer: a frozen teacher scores the student's batch and the student trains on TRL's generalized JSD."""
-
 # Bound at import: a deferred `import mlx.core` would resolve to the tests/mlx_simulation stub once that has replaced sys.modules["mlx.core"].
+import dataclasses
 import functools
+import importlib.util
+import inspect
+import itertools
 import os
-from contextlib import contextmanager
+from collections.abc import Mapping
+from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
-from .utils import _model_logits, _normalize_cce_label_dtype
+from .grpo import (
+    _encode_grpo_text,
+    _grpo_images,
+    _grpo_media,
+    _place_image_column,
+    _rollout_media_ids,
+    _grpo_vision_batch,
+    _is_conversational_prompt,
+    _trl_multimodal_messages,
+)
+from .preference import (
+    PromptVideo,
+    _VIDEO_KEYS,
+    _bind_prompt_media,
+    _chat_template,
+    _prompt_audio,
+    _prompt_has_part,
+    _VIDEO_PART_TYPES,
+    _VLM_TOKEN_SPAN_KEYS,
+)
+from .utils import (
+    _RAW_INPUT_IDS_FOR_LABELS,
+    _mask_image_tokens,
+    _mask_prompt_tokens,
+    _mlx_rng_key,
+    _restore_mlx_rng_key,
+    _model_logits,
+    _split_rendered_chat,
+    _normalize_cce_label_dtype,
+    _VLM_RELOCATABLE_SIDECAR_KEYS,
+    _config_get,
+    _AudioClip,
+    _vlm_row_template_options,
+    _vlm_image_markers,
+    _multimodal_config,
+    _get_processor_tokenizer,
+    _is_vlm_model,
+    _normalize_mlx_messages,
+    _raw_row_has_audio,
+    _resize_vlm_images,
+    _row_has_images,
+    encode_mlx_text,
+    _is_vlm_audio_part,
+)
 
 __all__ = [
     "generalized_jsd_loss",
@@ -53,7 +100,6 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
     # Kept in float32: the mixture is a logaddexp of two near-equal terms that the outer combination then subtracts, which bf16 cannot resolve.
     student_log_probs = nn.log_softmax(student_logits.astype(mx.float32) / temperature, axis=-1)
     teacher_log_probs = nn.log_softmax(teacher_logits.astype(mx.float32) / temperature, axis=-1)
-
     if beta == 0.0:
         per_token = _kl_divergence_log_target(student_log_probs, teacher_log_probs)
     elif beta == 1.0:
@@ -72,7 +118,7 @@ def _jsd_per_position(student_logits, teacher_logits, beta, temperature):
 
 
 @functools.lru_cache(maxsize = None)
-def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
+def _jsd_chunk_kernel(beta, temperature, candidate_k = None, entropy = False):
     @mx.compile
     def chunk_value_and_grad(student_logits, teacher_logits, weights):
         full = student_logits
@@ -104,13 +150,18 @@ def _jsd_chunk_kernel(beta, temperature, candidate_k = None):
             r = student_log_probs - mixture_log_probs
             grad = (1 - beta) * p * (r - (p * r).sum(axis=-1, keepdims=True))
         value = (per_token.sum(axis=-1) * weights).sum()
+        # The tempered student's entropy over the full vocabulary, summed over weighted positions (TRL's metric).
+        entropy_sum = mx.zeros(())
+        if entropy:
+            full_log_probs = nn.log_softmax(full.astype(mx.float32) / temperature, axis=-1) if candidate_k else student_log_probs
+            entropy_sum = (-(mx.exp(full_log_probs) * full_log_probs).sum(axis=-1) * (weights > 0)).sum()
         # In float16 this product can underflow, so _scale_grad applies it with the loss scale.
         if full.dtype != mx.float16:
             grad = grad * (weights.astype(mx.float32) / temperature)[..., None]
         grad = grad.astype(full.dtype)
         if candidate_k:
             grad = mx.put_along_axis(mx.zeros_like(full), ids, grad, axis = -1)
-        return value, grad
+        return value, grad, entropy_sum
 
     return chunk_value_and_grad
 
@@ -127,23 +178,23 @@ def _spans(chunk_size, sequence_length):
 
 
 @functools.lru_cache(maxsize = None)
-def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None):
+def _chunked_jsd_sum(beta, temperature, chunk_size, candidate_k = None, entropy = False):
     """Analytic gradient: autodiff would keep every chunk's log-probs alive."""
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k, entropy)
 
     @mx.custom_function
     def forward(student_logits, teacher_logits, weights):
-        # (loss, d loss / d student_logits as _scale_grad takes it); the gradient stays lazy unless backward asks.
-        total, grads = mx.zeros((), dtype=mx.float32), []
+        # (loss, d loss / d student_logits as _scale_grad takes it, entropy sum); the gradient stays lazy unless backward asks.
+        total, spread, grads = mx.zeros((), dtype=mx.float32), mx.zeros((), dtype=mx.float32), []
         for start, end in _spans(chunk_size, student_logits.shape[1]):
             chunk = student_logits[:, start:end]
             if grads:
                 # Serialise: independent chunks would otherwise all be live at once.
                 chunk = mx.depends(chunk, [total, grads[-1]])
-            value, grad = chunk_value_and_grad(chunk, teacher_logits[:, start:end], weights[:, start:end])
-            total = total + value
+            value, grad, part = chunk_value_and_grad(chunk, teacher_logits[:, start:end], weights[:, start:end])
+            total, spread = total + value, spread + part
             grads.append(grad)
-        return total, (grads[0] if len(grads) == 1 else mx.concatenate(grads, axis=1))
+        return total, (grads[0] if len(grads) == 1 else mx.concatenate(grads, axis=1)), spread
 
     @forward.vjp
     def backward(primals, cotangents, outputs):
@@ -175,6 +226,8 @@ def _gkd_head_spec(model):
     from . import utils
 
     try:
+        if utils._config_get(getattr(model, "_config", None), "model_type") in ("lfm3_audio", "lfm3_omni"):
+            return None
         if utils._get_text_backbone(model) is None and not utils._has_direct_hidden_stack(model):
             return None
         if utils._is_vlm_model(model) and not hasattr(model, "get_input_embeddings"):
@@ -208,10 +261,35 @@ def _gkd_head_spec(model):
         return None
 
 
+def _full_width(values, inputs):
+    if values.shape[1] != inputs["input_ids"].shape[1]:
+        raise NotImplementedError("Unsloth: this vision model expands its image tokens inside its forward, which moves the "
+                                  "completion. It is not supported for distillation on image prompts.")
+    return values
+
+
+def forward_logits(model, inputs):
+    from . import utils
+
+    if isinstance(inputs, Mapping):
+        logits = _full_width(utils._vlm_forward_logits(model, inputs), inputs)
+    elif utils._is_vlm_model(model):
+        logits = utils._vlm_forward_logits(model, {"input_ids": inputs})
+    else:
+        logits = _model_logits(model(inputs))
+    if isinstance(inputs, Mapping) or utils._is_vlm_model(model):
+        # -inf would NaN the KL; -1e4 gives masked speech slots zero mass.
+        logits = mx.where(logits == -mx.inf, -1e4, logits)
+    return logits
+
+
 def _head_inputs(model, spec, inputs):
     from . import utils
 
-    hidden = utils._forward_text_hidden_states(model, inputs)
+    if isinstance(inputs, Mapping):
+        hidden = _full_width(utils._vlm_hidden_states(model, inputs), inputs)
+    else:
+        hidden = utils._forward_text_hidden_states(model, inputs)
     head = utils._resolve_module_path(model, spec.path)
     shape = hidden.shape
     hidden = utils._rotate_head_input(head, hidden.reshape((-1, shape[-1]))).reshape(shape)
@@ -249,12 +327,12 @@ def _project_back(grad, head, spec):
 
 
 @functools.lru_cache(maxsize = None)
-def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, candidate_k = None):
-    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k)
+def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, candidate_k = None, entropy = False):
+    chunk_value_and_grad = _jsd_chunk_kernel(beta, temperature, candidate_k, entropy)
 
     @mx.custom_function
     def forward(student_hidden, teacher_hidden, weights, student_head, teacher_head):
-        total, grads, weight_grad = mx.zeros((), dtype = mx.float32), [], None
+        total, spread, grads, weight_grad = mx.zeros((), dtype = mx.float32), mx.zeros((), dtype = mx.float32), [], None
         for start, end in _spans(chunk_size, student_hidden.shape[1]):
             rows = student_hidden[:, start:end]
             if grads:
@@ -262,7 +340,8 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, can
                 rows = mx.depends(rows, [total, grads[-1]] + ([weight_grad] if weight_grad is not None else []))
             student_logits, cap = _project(rows, student_head, student)
             teacher_logits, _ = _project(teacher_hidden[:, start:end], teacher_head, teacher)
-            value, grad = chunk_value_and_grad(student_logits, teacher_logits, weights[:, start:end])
+            value, grad, part = chunk_value_and_grad(student_logits, teacher_logits, weights[:, start:end])
+            spread = spread + part
             if cap is not None:
                 grad = (grad.astype(mx.float32) * (1 - mx.square(cap.astype(mx.float32)))).astype(grad.dtype)
             grads.append(_project_back(grad, student_head, student))
@@ -274,7 +353,7 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, can
                 weight_grad = part if weight_grad is None else weight_grad + part
             total = total + value
         hidden_grad = grads[0] if len(grads) == 1 else mx.concatenate(grads, axis = 1)
-        return total, hidden_grad, (mx.zeros((), dtype = mx.float32) if weight_grad is None else weight_grad)
+        return total, hidden_grad, (mx.zeros((), dtype = mx.float32) if weight_grad is None else weight_grad), spread
 
     @forward.vjp
     def backward(primals, cotangents, outputs):
@@ -409,6 +488,122 @@ def _assert_vocab_mappings_match(student_tokenizer, teacher_tokenizer):
     return [f"added tokens at ids {differ[:5]}"] if differ else []
 
 
+def _backend(tokenizer):
+    return getattr(tokenizer, "backend_tokenizer", None)
+
+
+def backend_encoded(tokenizer, text):
+    """The whole encoding: the fast tokenizer keeps its last call's truncation and padding, so both are cleared."""
+    backend = _backend(tokenizer)
+    backend.no_truncation()
+    backend.no_padding()
+    return backend.encode(text, add_special_tokens = False)
+
+
+def _byte_level(backend):
+    return "ByteLevel" in repr(backend.pre_tokenizer) or "ByteLevel" in repr(backend.decoder)
+
+
+def supports_byte_offsets(tokenizer):
+    backend = _backend(tokenizer)
+    if backend is None:
+        return False
+    if _byte_level(backend):
+        return True
+    model = backend.model
+    return type(model).__name__ == "BPE" and bool(getattr(model, "byte_fallback", False)) \
+        and "Strip" not in repr(backend.decoder)
+
+
+def _piece_bytes(piece, byte_level):
+    if piece is None:
+        return 0
+    if byte_level:
+        return len(piece)
+    if len(piece) == 6 and piece.startswith("<0x") and piece.endswith(">"):
+        return 1
+    return len(piece.replace("\u2581", " ").encode("utf-8"))
+
+
+@functools.lru_cache(maxsize = 1)
+def _byte_level_decoder():
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(0xA1, 0xAD)) + list(range(0xAE, 0x100))
+    cs, n = bs[:], 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {chr(c): b for b, c in zip(bs, cs)}
+
+
+def _normalize_byte_offsets(offsets, tokens, text_bytes, byte_level):
+    # Port of TRL's normalization: split spans several pieces share, then trim a byte-level piece's leading space.
+    offsets, i = list(offsets), 0
+    while i < len(offsets):
+        j = i + 1
+        while j < len(offsets) and offsets[j] == offsets[i]:
+            j += 1
+        if j - i > 1:
+            start, end = offsets[i]
+            lengths = [_piece_bytes(t, byte_level) for t in tokens[i:j]]
+            if sum(lengths) == end - start:
+                for k, length in enumerate(lengths, start = i):
+                    offsets[k] = (start, start + length)
+                    start += length
+        i = j
+    decoder, out, cursor = _byte_level_decoder(), [], 0
+    for idx, (start, end) in enumerate(offsets):
+        if start == end:
+            out.append((cursor, cursor))
+            continue
+        piece_len = None
+        if byte_level and all(ch in decoder for ch in tokens[idx]):
+            piece = [decoder[ch] for ch in tokens[idx]]
+            if piece and piece[0] == ord(" ") and text_bytes[start:start + 1] != b" ":
+                piece = piece[1:]
+            piece_len = len(piece)
+        following = offsets[idx + 1][0] if idx + 1 < len(offsets) else None
+        if piece_len is not None and (start < cursor or (following is not None and following < end)
+                                      or piece_len == end - start):
+            if max(start, cursor) + piece_len <= end:
+                start = max(start, cursor)
+                end = start + piece_len
+        if start < cursor or end < start:
+            raise ValueError("Unsloth: the tokenizer produced overlapping byte offsets that could not be normalized.")
+        out.append((start, end))
+        cursor = end
+    return out
+
+
+def encode_with_byte_offsets(tokenizer, text):
+    enc = backend_encoded(tokenizer, text)
+    table = [0]
+    for ch in text:
+        table.append(table[-1] + len(ch.encode("utf-8")))
+    offsets = [(table[start], table[end]) for start, end in enc.offsets]
+    return enc.ids, _normalize_byte_offsets(offsets, enc.tokens, text.encode("utf-8"), _byte_level(_backend(tokenizer)))
+
+
+def chatml_row(tokenizer, messages, max_length = None, prompt_text = None, template_kwargs = None):
+    render = functools.partial(tokenizer.apply_chat_template, add_generation_prompt = False,
+                               tokenize = False, **(template_kwargs or {}))
+    if prompt_text is None:
+        prompt_text = render(messages[:-1], add_generation_prompt = True)
+    text, end = _split_rendered_chat(render, prompt_text, messages[:-1], messages[-1:])
+    prompt_text = text[:end]
+    if supports_byte_offsets(tokenizer):
+        ids, offsets = encode_with_byte_offsets(tokenizer, text)
+        bound = len(prompt_text.encode("utf-8"))
+        cut = next((i for i, (start, _) in enumerate(offsets) if start >= bound), len(ids))
+    else:
+        ids = list(tokenizer.encode(text, add_special_tokens = False))
+        cut = len(tokenizer.encode(prompt_text, add_special_tokens = False))
+    if max_length is not None and len(ids) > max_length:
+        cut, ids = max(0, cut - (len(ids) - max_length)), ids[-max_length:]
+    return [int(t) for t in ids], cut
+
+
 def estimate_distillation_peak_bytes(batch_size, sequence_length, vocab_size,
                                      resident_bytes, chunked = True,
                                      bytes_per_element = 4):
@@ -476,6 +671,23 @@ def preflight_memory(batch_size, sequence_length, vocab_size, resident_bytes,
     )
 
 
+def gkd_stop_ids(tokenizer, model = None):
+    from .generate import _eos_stop_tokens
+    from .grpo import _eos_ids
+    from .utils import _config_get
+
+    eos_id = getattr(tokenizer, "eos_token_id", None)
+    ids = {token for token, in _eos_stop_tokens(tokenizer)}
+    for config in (getattr(model, "config", None), getattr(model, "_config", None)):
+        ids.update(_eos_ids(_config_get(config, "eos_token_id")))
+    # Only as the checkpoint declares it: class defaults add EOS ids of their own.
+    ids.update(_eos_ids(_config_get(_config_get(getattr(model, "_config", None), "text_config"), "eos_token_id")))
+    criteria = getattr(getattr(tokenizer, "tokenizer", tokenizer), "stopping_criteria", None)
+    ids.update(_eos_ids(getattr(criteria, "eos_token_ids", None)))
+    primary = () if eos_id is None else (int(eos_id),)
+    return (*primary, *sorted(ids - {None, *primary}))
+
+
 def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
     if not (0.0 <= gkd_beta <= 1.0):
         raise ValueError(
@@ -486,15 +698,229 @@ def validate_gkd_config(gkd_beta, gkd_temperature, gkd_lmbda):
         raise ValueError(
             f"Unsloth: gkd_temperature must be finite and > 0, got {gkd_temperature}."
         )
-    if gkd_lmbda:
+    if not (0.0 <= gkd_lmbda <= 1.0):
         raise ValueError(
-            f"Unsloth: gkd_lmbda={gkd_lmbda} selects on-policy distillation, where "
-            "the student generates and the teacher scores its samples. That needs "
-            "generation inside the training loop, which the MLX trainer does not "
-            "have. Only off-policy KD (gkd_lmbda=0, teacher scores your dataset) "
-            "is supported."
+            f"Unsloth: gkd_lmbda must be in [0, 1], got {gkd_lmbda}. It is the chance a step trains on the "
+            "student's own completions instead of the dataset's."
         )
     return True
+
+
+class GKDSpec(NamedTuple):
+    beta: float
+    loss_temperature: float
+    lmbda: float
+    sampling: object
+    candidate_k: int | None = None
+    chunk_size: int = DEFAULT_CHUNK_SIZE
+    skip_memory_preflight: bool = False
+    max_seq_length: int = 512
+    seed: int = 0
+    seq_kd: bool = False
+    report_entropy: bool = False
+
+
+def gkd_spec(args):
+    if isinstance(args, GKDSpec):
+        return args
+    from .grpo import GRPOSampling
+
+    temperature = float(getattr(args, "gkd_temperature", 1.0))
+    max_new_tokens = getattr(args, "gkd_max_new_tokens", 128)
+    valid = not isinstance(max_new_tokens, bool) and isinstance(max_new_tokens, int) and max_new_tokens >= 1
+    if not valid and float(getattr(args, "gkd_lmbda", 0.0)) > 0:
+        raise ValueError(f"Unsloth: gkd_max_new_tokens must be a positive integer, got {max_new_tokens}.")
+    validate_gkd_config(float(getattr(args, "gkd_beta", 0.5)), temperature, float(getattr(args, "gkd_lmbda", 0.0)))
+    return GKDSpec(
+        beta=float(getattr(args, "gkd_beta", 0.5)), loss_temperature=temperature,
+        lmbda=float(getattr(args, "gkd_lmbda", 0.0)),
+        sampling=GRPOSampling(max_tokens=max_new_tokens if valid else 1, temperature=temperature),
+        candidate_k=getattr(args, "gkd_candidate_k", None),
+        chunk_size=max(0, int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))),
+        skip_memory_preflight=bool(getattr(args, "gkd_skip_memory_preflight", False)),
+        max_seq_length=int(getattr(args, "max_seq_length", 512)), seed=int(getattr(args, "seed", 0) or 0),
+    )
+
+
+def _last_supervised_start(labels, start, end):
+    position = end
+    while position > start and labels[position - 1] == -100:
+        position -= 1
+    if position == start:
+        return None
+    while position > start and labels[position - 1] != -100:
+        position -= 1
+    return position
+
+
+class RowNotes:
+
+    def __init__(self):
+        self._notes, self._keys = {}, itertools.count(1)  # next() is atomic: prefetch and evaluation both stage rows
+
+    def put(self, note, once = False, unanswered = False, *, negative = False):
+        key = next(self._keys)
+        key = -101 - key if negative else key
+        self._notes[key] = (note, once, unanswered)
+        return key
+
+    def drop(self, labels):
+        return [note for note, _ in self._pop(labels)]
+
+    def _pop(self, labels):
+        keys = [int(row[(row != -100).argmax()]) for row in map(np.asarray, labels)]
+        held = [self._notes.get(key, (None, False, False)) for key in keys]
+        for key, (_, once, _) in zip(keys, held):
+            if once:
+                self._notes.pop(key, None)
+        return [(note, unanswered) for note, _, unanswered in held]
+
+    def take(self, batch, marker = -100):
+        ids, _, labels = (np.array(a) for a in batch[:3])
+        notes, unanswered = zip(*self._pop(labels))
+        tokens = np.where(np.array(unanswered)[:, None], marker, ids)
+        return list(notes), (*batch[:2], mx.array(np.where(labels == -100, -100, tokens).astype(np.int32)))
+
+
+def teacher_context(teacher_model, teacher_policy):
+    @contextmanager
+    def teacher_of(model):
+        if teacher_policy is None:
+            yield teacher_model
+            return
+        with teacher_policy.activate(model) as teacher:
+            training = [m for m in teacher.modules() if m.training]
+            try:
+                for module in training:
+                    module._set_training_mode(False)
+                yield teacher
+            finally:
+                for module in training:
+                    module._set_training_mode(True)
+
+    return teacher_of
+
+
+def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcontext, teacher_of = None,
+                               vllm_params = None, tools = None, vision = None):
+    from . import generate as generate_module
+    from .generate import GenerationDefaults, GenerationRequest, SamplingParams
+    from .grpo import _derived_seed, _rollout_sampling
+
+    spec = gkd_spec(args)
+    lmbda, sampling, max_seq_length, seed = spec.lmbda, spec.sampling, spec.max_seq_length, spec.seed
+    max_new_tokens = sampling.max_tokens
+    eos_id = int(tokenizer.eos_token_id)
+    stop_ids = gkd_stop_ids(tokenizer, model)
+    pad_id = getattr(tokenizer, "pad_token_id", None)
+    fill_id = eos_id if pad_id is None else int(pad_id)
+    if vision is not None:
+        sampling = dataclasses.replace(sampling, suppressed = tuple(vision.unsampled()))
+
+    def complete(prompts, visit, writer, images = None, budgets = None, turn = 0):
+        if not prompts:
+            return {}
+        requests = [
+            GenerationRequest(
+                prompt_token_ids = prompt, max_tokens = min(
+                    max_new_tokens, max_seq_length - len(prompt), max_new_tokens if budgets is None else budgets[row]),
+                sampling = SamplingParams(temperature = 1.0, seed = _derived_seed(seed, visit, row, *([turn] if turn else []))),
+                logits_processors = _rollout_sampling(sampling, prompt)[0],
+                vision_inputs = images[row].inputs if images else None,
+            )
+            for row, prompt in prompts.items()
+        ]
+        if writer is None:
+            from vllm import SamplingParams as VLLMSamplingParams
+
+            from .vllm_utils import generate_with_live_adapter
+
+            extra = dict(vllm_params)
+            eos = () if extra.get("ignore_eos") else stop_ids
+            stops = list(dict.fromkeys([*eos, *(extra.pop("stop_token_ids", None) or ())]))
+            cap = extra.pop("max_tokens", None)
+            params = [VLLMSamplingParams(**{"seed": request.sampling.seed, **extra}, stop_token_ids=stops, max_tokens=(
+                request.max_tokens if cap is None else min(cap, max_seq_length - len(request.prompt_token_ids))))
+                for request in requests]
+            with rollout_context():  # an in-process engine runs its MLX layers on this thread
+                return dict(zip(prompts, generate_with_live_adapter(model, [r.prompt_token_ids for r in requests], params)))
+        with rollout_context(), writer() as writing_model:
+            from .utils import _is_vlm_model
+
+            reader = vision.processor if vision is not None and _is_vlm_model(writing_model) else tokenizer
+            stops = stop_ids
+            if writing_model is not model or spec.seq_kd:
+                own = gkd_stop_ids(getattr(writing_model, "_tokenizer", None), writing_model)
+                stops = tuple(dict.fromkeys((*stop_ids, *own)))
+            results = generate_module.generate_batch(writing_model, reader, requests, defaults=GenerationDefaults(
+                stop_token_ids=stops, token_ids_only=True, completion_batch_size=len(requests),
+                logits_warp=_rollout_sampling(sampling, ())[1],
+                prefill_batch_size=min(len(requests), GenerationDefaults.prefill_batch_size),  # mlx-vlm needs prefill <= completion batch
+            ))
+        return {row: list(result.token_ids) + ([] if result.finish_reason != "stop" else [
+            eos_id if result.stop_token_id is None else result.stop_token_id]) for row, result in zip(prompts, results)}
+
+    def student_writes(visit):
+        return np.random.default_rng([seed, int(visit), 0x6B6B64]).random() < lmbda
+
+    teacher_writes = spec.seq_kd and teacher_of is not None
+
+    def sample(batch, visit, images = None):
+        if student_writes(visit):
+            writer = (lambda: nullcontext(model)) if vllm_params is None else None
+        elif teacher_writes:
+            writer = lambda: teacher_of(model)  # noqa: E731
+        else:
+            return batch, False
+        ids, lengths, labels = batch
+        ids, lengths = np.array(ids), np.array(lengths)
+        labels = None if labels is None else np.array(labels)
+        prompts = []
+        for row in range(ids.shape[0]):
+            offset, length = int(lengths[row, 0]), int(lengths[row, 1])
+            if length == 0:
+                prompts.append(None)
+                continue
+            if labels is None:
+                boundary = offset if 0 < offset < length else None
+            else:
+                boundary = _last_supervised_start(labels[row], max(offset, 1), length)
+                if boundary == 1 and labels[row, 0] != -100:
+                    boundary = None  # supervised from its first token: there is no prompt
+            if boundary is None:
+                raise ValueError(
+                    "Unsloth: GKD's sampled completions (lmbda > 0 or seq_kd) come from each row's prompt, but a "
+                    "row has no prompt before its supervised tokens. Use a prompt/completion or conversational "
+                    "dataset trained on completions only."
+                )
+            prompts.append(ids[row, :boundary].tolist())
+        live = {row: prompt for row, prompt in enumerate(prompts) if prompt is not None and len(prompt) < max_seq_length}
+        completions, trained = complete(live, visit, writer, images), {}
+        if tools is not None:
+            completions, trained = tools.run(
+                live, completions, lambda asked, budgets, turn: complete(asked, visit, writer, images, budgets, turn),
+                max_seq_length, images)
+        rows = [
+            [] if prompt is None else prompt + completions.get(row, [])
+            for row, prompt in enumerate(prompts)
+        ]
+        width = max(2, max(len(row) for row in rows))
+        new_ids = np.full((len(rows), width), fill_id, dtype=np.int32)
+        new_labels = np.full((len(rows), width), -100, dtype=np.int32)
+        new_lengths = np.zeros((len(rows), 2), dtype=np.int32)
+        for row, (tokens, prompt) in enumerate(zip(rows, prompts)):
+            new_ids[row, :len(tokens)] = tokens
+            new_lengths[row, 1] = len(tokens)
+            if prompt is not None:  # TRL supervises the completion through its first EOS
+                new_labels[row, len(prompt):len(tokens)] = tokens[len(prompt):]
+                if row in trained:
+                    new_labels[row, len(prompt):len(tokens)][np.array(trained[row]) == 0] = -100
+        if not (new_labels != -100).any():
+            return batch, False
+        return (mx.array(new_ids), mx.array(new_lengths), mx.array(new_labels)), True
+
+    sample.writes = lambda visit: teacher_writes or student_writes(visit)
+    return sample
 
 
 ADAPTER_OFF_TEACHER = "base"
@@ -526,8 +952,30 @@ def adapter_off_teacher(model, neftune=(), who="GKD"):
     return policy
 
 
-def load_teacher(model_name_or_path):
-    """Load a teacher in eval mode (mlx_lm.load already sets it; explicit so dropout-bearing teachers stay deterministic) and freeze it."""
+_TEACHER_INIT_IGNORED = ("attn_implementation", "device_map", "low_cpu_mem_usage", "use_cache")
+
+
+def teacher_load_kwargs(init_kwargs = None, revision = None):
+    import warnings
+
+    init_kwargs = dict(init_kwargs or {})
+    revision = init_kwargs.pop("revision", None) or revision
+    dtype = init_kwargs.pop("dtype", init_kwargs.pop("torch_dtype", None))
+    ignored = sorted(key for key in init_kwargs if key in _TEACHER_INIT_IGNORED)
+    unsupported = sorted(set(init_kwargs) - set(ignored) - {"trust_remote_code"})
+    if unsupported or init_kwargs.get("trust_remote_code"):
+        raise ValueError(
+            f"Unsloth MLX: teacher_model_init_kwargs {unsupported or ['trust_remote_code']} have no MLX meaning; "
+            "MLX teachers take revision and dtype, and never run repository code."
+        )
+    if ignored:
+        warnings.warn(f"Unsloth MLX: teacher_model_init_kwargs {ignored} are torch placement options; ignored.", stacklevel=2)
+    if dtype not in (None, "auto", "float16", "bfloat16", "float32"):
+        raise ValueError(f"Unsloth MLX: teacher dtype {dtype!r} must be auto, float16, bfloat16 or float32.")
+    return {"revision": revision, "dtype": None if dtype in (None, "auto") else dtype}
+
+
+def load_teacher(model_name_or_path, revision = None, dtype = None, vision = False):
     from mlx.utils import tree_flatten
     from mlx_lm import load
 
@@ -544,10 +992,20 @@ def load_teacher(model_name_or_path):
     _ensure_qwen3_5_mtp_norm_sanitize()
     token = _MLX_MODEL_FILE_TRUST.set(False)
     try:
-        path = str(_mlx_download(model_name_or_path))
-        teacher, teacher_tokenizer = load(path, model_config=_mlx_lm_config_backfill(model_name_or_path, path, {}))
+        if vision:
+            from .loader import FastMLXModel
+
+            drawn = _mlx_rng_key()
+            teacher, teacher_tokenizer = FastMLXModel.from_pretrained(
+                model_name_or_path, revision = revision, dtype = dtype, load_in_4bit = False)
+            _restore_mlx_rng_key(drawn)  # the loader seeds it, which would restart the student's dropout
+        else:
+            path = str(_mlx_download(model_name_or_path, revision=revision))
+            teacher, teacher_tokenizer = load(path, model_config=_mlx_lm_config_backfill(model_name_or_path, path, {}))
     finally:
         _MLX_MODEL_FILE_TRUST.reset(token)
+    if dtype is not None and not vision:
+        teacher.set_dtype(getattr(mx, dtype))
     teacher.eval()
     teacher.freeze()
     trainable = tree_flatten(teacher.trainable_parameters())
@@ -561,28 +1019,33 @@ def load_teacher(model_name_or_path):
 
 
 def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
-                      resident_bytes, system_bytes, student_model = None, teacher_policy = None):
-    """``teacher_policy`` scores the teacher as the student under it (adapters off); ``teacher_model`` is then unused."""
-    beta = float(getattr(args, "gkd_beta", 0.5))
-    temperature = float(getattr(args, "gkd_temperature", 1.0))
-    chunk_size = int(getattr(args, "gkd_chunk_size", DEFAULT_CHUNK_SIZE))
-    validate_gkd_config(beta, temperature, getattr(args, "gkd_lmbda", 0.0))
-    candidate_k = _candidate_k(getattr(args, "gkd_candidate_k", None), vocab_size)
+                      resident_bytes, system_bytes, student_model = None, teacher_policy = None, vision_labels = None):
+    spec = gkd_spec(args)
+    beta, temperature, chunk_size = spec.beta, spec.loss_temperature, spec.chunk_size
+    candidate_k = _candidate_k(spec.candidate_k, vocab_size)
 
     # <= max_seq_length - 1 positions; a one-chunk batch runs unchunked: budget the costlier.
-    sequence_length = max(1, int(getattr(args, "max_seq_length", 512)) - 1)
+    sequence_length = max(1, spec.max_seq_length - 1)
     chunked = _is_chunked(chunk_size, sequence_length)
     if chunked and NAIVE_ACTIVATION_MULTIPLIER * chunk_size > CHUNKED_ACTIVATION_MULTIPLIER * sequence_length:
         sequence_length, chunked = chunk_size, False
-    preflight_memory(
+    from mlx.utils import tree_flatten
+    from .utils import _VLM_RAGGED_MEDIA_PAYLOAD_KEYS
+
+    deferred = sum(
+        p.nbytes for owner in (student_model, teacher_model)
+        for name in getattr(owner, "_unsloth_unread_modules", ())
+        for _, p in tree_flatten(owner[name].parameters())
+    )
+    budget = dict(
         batch_size = batch_size,
         sequence_length = sequence_length,
         vocab_size = vocab_size,
-        resident_bytes = resident_bytes,
         system_bytes = system_bytes,
         chunked = chunked,
-        skip = bool(getattr(args, "gkd_skip_memory_preflight", False)),
+        skip = spec.skip_memory_preflight,
     )
+    preflight_memory(resident_bytes = resident_bytes, **budget)
 
     hidden_route = None
     if student_model is not None:
@@ -591,48 +1054,400 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         if student_spec is not None and teacher_spec is not None:
             hidden_route = (student_spec, teacher_spec._replace(trainable = False))
 
-    @contextmanager
-    def teacher_of(model):
-        if teacher_policy is None:
-            yield teacher_model
-            return
-        with teacher_policy.activate(model) as teacher:
-            training = [m for m in teacher.modules() if m.training]
-            try:
-                for module in training:
-                    module._set_training_mode(False)
-                yield teacher
-            finally:
-                for module in training:
-                    module._set_training_mode(True)
+    teacher_of = teacher_context(teacher_model, teacher_policy)
 
-    def loss_fn(model, batch, lengths, labels=None):
-        # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
-        inputs = batch[:, :-1]
-        steps = mx.arange(1, inputs.shape[1] + 1)
-        mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
-        if labels is not None:
-            mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
+    def divergence(model, inputs, mask):
+        nonlocal deferred
+        if deferred and isinstance(inputs, Mapping) and any(inputs.get(k) is not None for k in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS):
+            preflight_memory(resident_bytes = resident_bytes + deferred, **budget)
+            deferred = 0
+        weights, width = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1), mask.shape[1]
         if hidden_route is not None:
-            weights = mask.astype(mx.float32) / mx.maximum(mask.sum(), 1)
             with teacher_of(model) as teacher:
                 teacher_hidden, teacher_head = _head_inputs(teacher, hidden_route[1], inputs)
             student_hidden, student_head = _head_inputs(model, hidden_route[0], inputs)
-            teacher_hidden = mx.stop_gradient(teacher_hidden)
+            teacher_hidden = mx.stop_gradient(teacher_hidden[:, :width])
             teacher_head = tuple(mx.stop_gradient(a) for a in teacher_head)
-            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k)
-            loss = loss_sum(student_hidden, teacher_hidden, weights, student_head, teacher_head)[0]
-            return loss, mask.sum()
-        shifted_labels = mx.where(mask, mx.zeros_like(inputs), mx.full(inputs.shape, -100))
+            loss_sum = _hidden_chunked_jsd_sum(beta, temperature, chunk_size, *hidden_route, candidate_k, entropy)
+            loss, *_, spread = loss_sum(student_hidden[:, :width], teacher_hidden, weights, student_head, teacher_head)
+            return finish(loss, mask.sum(), spread)
         with teacher_of(model) as teacher:
-            teacher_logits = mx.stop_gradient(_model_logits(teacher(inputs)))
-        student_logits = _model_logits(model(inputs))
-        loss = generalized_jsd_loss(
-            student_logits, teacher_logits, shifted_labels,
-            beta = beta, temperature = temperature, chunk_size = chunk_size, candidate_k = candidate_k,
-        )
-        return loss, mask.sum()
+            teacher_logits = mx.stop_gradient(forward_logits(teacher, inputs)[:, :width])
+        loss, _, spread = _chunked_jsd_sum(beta, temperature, int(chunk_size or 0), candidate_k, entropy)(
+            forward_logits(model, inputs)[:, :width], teacher_logits, weights)
+        return finish(loss, mask.sum(), spread)
 
+    def vision_loss_fn(model, batch):
+        labels, seen = batch.get("labels"), batch.get("attention_mask")
+        if labels is None:
+            labels = batch.get(_RAW_INPUT_IDS_FOR_LABELS, batch["input_ids"])
+        targets = _mask_image_tokens(_normalize_cce_label_dtype(labels[:, 1:]), vision_labels[0])
+        mask = _mask_prompt_tokens(targets, vision_labels[1]) != -100
+        return divergence(model, batch, mask if seen is None else mx.logical_and(mask, seen[:, 1:]))
+
+    def loss_fn(model, batch, lengths, labels=None, vision=None):
+        steps = mx.arange(1, batch.shape[1])
+        mask = mx.logical_and(steps >= lengths[:, 0:1], steps < lengths[:, 1:])
+        if labels is not None:
+            mask = mx.logical_and(mask, _normalize_cce_label_dtype(labels[:, 1:]) != -100)
+        return divergence(model, batch[:, :-1] if vision is None else vision, mask)
+
+    def finish(loss, count, spread):
+        if not entropy:
+            return loss, count
+        return loss, count, mx.stack([mx.stop_gradient(spread), count.astype(mx.float32)])
+
+    entropy = spec.report_entropy
+    if vision_labels is not None:
+        loss_fn = vision_loss_fn
+    if entropy:
+        loss_fn._unsloth_preference_metrics = ("entropy",)
+        loss_fn._unsloth_preference_denominators = (1,)
+        loss_fn._unsloth_preference_stats_width = 2
+        # TRL logs the mean of each micro-batch's token mean (evaluation pools the tokens, as for every MLX metric)
+        loss_fn._unsloth_micro_batch_stats = lambda toks, stats: mx.stack(
+            [mx.where(stats[1] > 0, stats[0] / mx.maximum(stats[1], 1), 0.0), (stats[1] > 0).astype(mx.float32)])
     loss_fn._unsloth_gkd = True
     loss_fn._unsloth_gkd_hidden_route = hidden_route is not None
     return loss_fn
+
+
+class ImagePrompt(NamedTuple):
+    ids: tuple
+    text: str
+    images: tuple
+    inputs: dict | None
+
+
+def place_column_images(row, processor = None):
+    from unsloth_zoo.vlm_tokens import image_places
+
+    if not isinstance(row, dict):
+        return row
+    images = _grpo_images(row)
+    if not images and not any(row.get(k) is not None for k in ("videos", "video", "audio", "audios")):
+        return row
+    key = "messages" if row.get("messages") is not None else "conversations"
+    if "prompt" in row and "completion" in row:
+        key = "prompt"
+    turns = row.get(key)
+    if key == "prompt" and isinstance(turns, str) and isinstance(row["completion"], list):
+        turns = [{"role": "user", "content": turns}]
+    if not isinstance(turns, list):
+        return row
+    turns = _normalize_mlx_messages(turns, is_vlm = True)
+    users = [turn for turn in turns if turn.get("role") == "user"]
+    if images and not users:
+        raise ValueError("Unsloth: a distillation row has images but no user turn to place them in.")
+    bound = _trl_multimodal_messages(turns, len(images), processor)
+    slots = [part for turn in bound for part in turn["content"] if part.get("type") == "image"]
+    literal = images and image_places(bound, _vlm_image_markers(processor)) != len(slots)
+    if literal and slots:
+        raise ValueError("Unsloth: use typed image parts to mix literal image markers with inline images.")
+    if images and not literal:
+        row = {**row, "images": list(images)}
+    result = _bind_prompt_media(row, bound, "image", "video", "audio")
+    if images and not literal:
+        _place_image_column(result, bound)
+    elif literal and result.keys() == row.keys():
+        return row
+    return {**result, key: [new if old["role"] == "user" or isinstance(old.get("content"), list) else old for old, new in zip(turns, bound)]}
+
+
+def row_images(row, processor = None):
+    completion = row.get("completion")
+    if _row_has_images(completion) or _raw_row_has_audio(completion):
+        raise NotImplementedError("Unsloth MLX: distillation does not generate media in completions.")
+    unused = ("image_url", "input_image", "pixel_values", "video_url", "input_video", "pixel_values_videos")
+    if _row_has_images({key: row.get(key) for key in unused}):
+        raise ValueError("Unsloth: media is not read there. Use a media part in the prompt.")
+    video = _prompt_has_part(row.get("prompt"), _VIDEO_PART_TYPES) or _row_has_images({name: row.get(name) for name in _VIDEO_KEYS})
+    if video or _raw_row_has_audio(row):
+        prompt = row.get("prompt")
+        if processor is None or not _is_conversational_prompt(prompt):
+            raise ValueError("Unsloth: audio or video is not read there. Use chat messages and a processor.")
+        turns = _normalize_mlx_messages(prompt, is_vlm = True)
+        _, audio = _prompt_audio(row, processor)
+        if not audio and _raw_row_has_audio(row):
+            raise ValueError("Unsloth: audio is not read there. Include it in the prompt.")
+        if not video:
+            return (*_grpo_media(row, processor)[0], *audio)
+        parts = [part for turn in turns if isinstance(turn.get("content"), list) for part in turn["content"]
+                 if part.get("type") in ("video", "video_url", "input_video")]
+        images, clips = _grpo_media(row, processor)
+        if not clips or len(clips) != len(parts):
+            raise ValueError("Unsloth: each video needs a video part in the prompt.")
+        return (*images, *clips, *audio)
+    prompt = row.get("prompt")
+    if not _grpo_images(row) and not _prompt_has_part(prompt, ("image", "image_url", "input_image")):
+        turns = [list(turn.values()) for turn in prompt if isinstance(turn, dict)] if isinstance(prompt, list) else []
+        if _row_has_images(turns):
+            raise ValueError("Unsloth: a row holds an image that is not read there: put it in 'image', 'images' or a chat message.")
+        return ()
+    return _grpo_media(row, processor)[0]
+
+
+class ImagePrompts:
+
+    def __init__(self, processor, config, options = None):
+        self.processor, self.tokenizer = processor, _get_processor_tokenizer(processor)
+        self.config = _multimodal_config(config)
+        self.options = dict(options or {})
+
+    def render(self, row, prompt, completion = None):
+        if isinstance(prompt, str):
+            if not isinstance(completion, list):
+                return prompt if completion is None else (prompt, completion)
+            prompt = [{"role": "user", "content": prompt}]
+        own = _vlm_row_template_options(row, prompt)
+        options = {**self.options, **(own or {})}
+        options.pop("add_generation_prompt", None)
+        options.pop("continue_final_message", None)
+        tools = options.pop("tools", None)
+        messages = _trl_multimodal_messages(prompt, len(_grpo_images(row)), self.processor)
+        if _raw_row_has_audio(row):
+            rendered, _ = _prompt_audio({**row, "prompt": messages}, self.processor)
+            messages = rendered["prompt"]
+
+        def text(turns, **mode):
+            return _chat_template(self.processor, _normalize_mlx_messages(turns, is_vlm = True), tools = tools,
+                                  kwargs = options, is_vlm = True, **mode)
+
+        if messages and messages[-1]["role"] == "assistant":
+            asked = text(messages, add_generation_prompt = False, continue_final_message = True)
+        else:
+            asked = text(messages, add_generation_prompt = True)
+        if completion is None:
+            return asked
+        if isinstance(completion, str):
+            return asked, completion
+        full = text(messages + _trl_multimodal_messages(completion, 0), add_generation_prompt = False)
+        split = next((i for i, (a, b) in enumerate(zip(asked, full)) if a != b), min(len(asked), len(full)))
+        return full[:split], full[split:]
+
+    def plain(self, text, images):
+        bare, ids = (list(encode_mlx_text(self.tokenizer, text, add_special_tokens = add)) for add in (False, None))
+        lead = ids[:len(ids) - len(bare)]
+        if lead and ids == lead + bare:
+            text = self.tokenizer.decode(lead, skip_special_tokens = False) + text
+        prompt = self.encode(text, images)
+        return prompt if images else prompt._replace(ids = tuple(ids))  # Llama's processor reads text after a BOS differently
+
+    image_size = None
+
+    def encode(self, text, images, ids = None):
+        if self.image_size is not None:
+            images = tuple(item if isinstance(item, (PromptVideo, _AudioClip)) else
+                           _resize_vlm_images([item], self.image_size)[0] for item in images)
+        if ids is not None:
+            return ImagePrompt(tuple(ids), text, tuple(images), None)
+        prompt = ImagePrompt(*_encode_grpo_text(self.tokenizer, text, tuple(images), self.processor))
+        # pixels with no image token here would land in another row
+        if any(not isinstance(item, (PromptVideo, _AudioClip)) for item in images) and self.image_token is not None and self.image_token not in prompt.ids \
+                and len(prompt.ids) <= len(encode_mlx_text(self.tokenizer, text)):
+            raise ValueError("Unsloth: a row has images, but its prompt has no image token: use chat messages, or write the token.")
+        return prompt
+
+    def extended(self, prompt, ids, text = "", images = ()):
+        original = prompt.ids
+        if images:
+            prompt = self.encode(prompt.text + text, (*prompt.images, *images))
+            if any(name in (prompt.inputs or ()) for name in ("cross_attention_mask", *_VLM_TOKEN_SPAN_KEYS)):
+                raise NotImplementedError("Unsloth: this model finds media by its position in the prompt, so a tool can only return text to it.")
+        if prompt.inputs is None:
+            return prompt
+        inputs, row = dict(prompt.inputs), np.array([ids])
+        for name, values in inputs.items():
+            shape = getattr(values, "shape", ())
+            kept = min(shape[1], len(original) if images else len(ids)) if len(shape) > 1 else 0
+            if name == "cross_attention_mask":  # Llama 3.2 Vision: later text reads what the prompt's last token does
+                inputs[name] = np.repeat(np.array(values)[:, -1:], len(ids), axis = 1)
+                inputs[name][:, :kept] = np.array(values)[:, :kept]
+            if name in _VLM_RELOCATABLE_SIDECAR_KEYS and len(shape) == 2:
+                marks = np.zeros(row.shape, dtype = np.array(values).dtype)
+                marks[row == self.image_token] = np.array(values).max()
+                for token in self.unsampled() if images else ():
+                    source = np.asarray(prompt.ids) == token
+                    if source.sum() and source.sum() == (row == token).sum():
+                        marks[row == token] = np.array(values)[0, source]
+                marks[:, :kept] = np.array(values)[:, :kept]
+                inputs[name] = marks
+        return prompt._replace(ids = original, inputs = inputs)
+
+    def batch(self, ids, lengths, prompts):
+        spans = np.array([(len(prompt.ids), end) for prompt, end in zip(prompts, np.array(lengths)[:, 1].tolist())])
+        return _grpo_vision_batch(self.processor, self.config, np.array(ids), spans,
+                                  [(prompt.text, prompt.images) for prompt in prompts], self.image_token)
+
+    @property
+    def image_token(self):
+        for key in ("image_token_id", "image_token_index"):
+            token = _config_get(self.config, key)
+            if isinstance(token, int):
+                return token
+        return None
+
+    def unsampled(self):
+        start = _config_get(self.config, "vision_start_token_id")
+        extra = () if start is None else (start,)
+        return sorted(_rollout_media_ids(self.processor, self.tokenizer, self.config, extra))
+
+
+def check_vision_teacher(student, teacher):
+    if teacher is None:
+        return
+    if not _is_vlm_model(teacher):
+        raise ValueError("VLM distillation requires both student and teacher to be vision-language models.")
+    kinds = [_config_get(getattr(model, "config", None), "model_type") for model in (student, teacher)]
+    if len({str(kind).removesuffix("_moe") for kind in kinds}) > 1:  # a family's dense and MoE models read alike
+        raise ValueError(
+            f"Unsloth: a {kinds[1]} teacher cannot read the images of a {kinds[0]} student through its processor. Use a "
+            "teacher of the student's model type.")
+
+
+def _chatml(example):
+    names, row = {"from": "role", "value": "content"}, dict(example)
+    for key in ("prompt", "completion", "messages", "conversations"):
+        if isinstance(row.get(key), list):
+            row[key] = [{names.get(name, name): held for name, held in turn.items()} if isinstance(turn, dict) else turn
+                        for turn in row[key]]
+    if row.get("conversations") is not None:
+        row["messages"] = row.pop("conversations")
+    return row
+
+
+def image_row(example):
+    example = _chatml(example)
+    if "prompt" in example:
+        return example
+    messages = _normalize_mlx_messages(example.get("messages") or [], is_vlm = True)
+    last = max((i for i, message in enumerate(messages) if message["role"] == "assistant"), default = None)
+    if last is None:
+        raise KeyError("Unsloth: a vision student needs 'prompt' and 'completion', or messages ending with an assistant turn.")
+    return {**example, "prompt": messages[:last], "completion": [messages[last]]}
+
+
+def image_completion_row(images, example, max_length):
+    text, answer = images.render(example, example["prompt"], example["completion"])
+    ids = list(images.encode(text, row_images(example, images.processor)).ids)
+    room = max(max_length - len(ids), 0)
+    if not room:
+        raise ValueError(f"Unsloth: an image prompt of {len(ids)} tokens leaves no completion under max_length={max_length}.")
+    return ids + list(images.tokenizer.encode(answer, add_special_tokens = False))[:room], len(ids), text
+
+
+class ToolLoop:
+
+    def __init__(self, tokenizer, tools, max_completion_length, max_iterations = None, template_kwargs = None):
+        try:
+            from trl.chat_template_utils import (
+                add_response_schema, get_training_chat_template, is_chat_template_prefix_preserving, parse_response,
+                supports_tool_calling,
+            )
+        except ImportError as error:
+            raise ImportError(
+                "Unsloth MLX: tools need TRL's tool-call parsers. Install them with `pip install 'trl>=1.18'`.") from error
+        if any(inspect.iscoroutinefunction(tool) for tool in tools):
+            raise ValueError("Async tools are not yet supported by `DistillationTrainer`. Pass synchronous tools.")
+        if not supports_tool_calling(tokenizer):
+            raise ValueError(
+                "The provided chat template does not support tool calling. The template must be able to render a full "
+                "tool-calling conversation (user -> assistant with tool_calls -> tool).")
+        if all(getattr(tokenizer, name, None) is None for name in ("response_template", "response_schema")):
+            tokenizer = add_response_schema(tokenizer)
+        if getattr(tokenizer, "response_template", None) is None and importlib.util.find_spec("jmespath") is None:
+            raise ImportError("Using tools with this transformers version requires jmespath: `pip install jmespath`.")
+        self.tokenizer, self.tools, self._parse = tokenizer, list(tools), parse_response
+        self.max_completion_length, self.max_iterations = max_completion_length, max_iterations
+        self.template_kwargs = dict(template_kwargs or {})
+        if not is_chat_template_prefix_preserving(tokenizer):
+            self.template_kwargs["chat_template"] = get_training_chat_template(tokenizer)
+        self._named = {tool.__name__: tool for tool in tools}
+        self.vision = None
+        self.calls = self.failures = 0
+
+    def _tool_calls(self, prompt, completion):
+        if not completion:
+            return None
+        return self._parse(self.tokenizer, completion, prefix = prompt, tools = self.tools).get("tool_calls")
+
+    def _message(self, call):
+        self.calls += 1
+        name = call.get("name", "unknown")
+        if call["type"] != "function":
+            self.failures += 1
+            result = {"error": f"Unsupported tool call type: {call['type']}"}
+        else:
+            name = call["function"]["name"]
+            try:
+                if name not in self._named:
+                    raise ValueError(f"Tool {name} not found.")
+                result = self._named[name](**call["function"]["arguments"])
+            except Exception as error:  # the model reads what its call raised
+                self.failures += 1
+                result = {"error": str(error)}
+        parts = isinstance(result, list) and all(isinstance(item, dict) and "type" in item for item in result)
+        message = {"role": "tool", "name": name, "content": result if parts else str(result)}
+        if call.get("id") is not None:
+            message["tool_call_id"] = call["id"]
+        return _normalize_mlx_messages([message], is_vlm = True)[0] if _row_has_images(message["content"]) else message
+
+    def _suffix(self, messages, images):
+        messages = [dict(message, tool_call_id=message.get("tool_call_id", f"{i:09d}")) for i, message in enumerate(messages)]
+        calls = [{"type": "function", "id": message["tool_call_id"], "function": {"name": message["name"], "arguments": {}}}
+                 for message in messages]
+        turn = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "", "tool_calls": calls}]
+        texts = [self.tokenizer.apply_chat_template(part, add_generation_prompt = more, tokenize = False, **self.template_kwargs)
+                 for part, more in ((turn, False), (turn + messages, True))]
+        before = list(self.tokenizer.encode(texts[0], add_special_tokens = False))
+        after = list(self.vision.encode(texts[1], images).ids if images
+                     else self.tokenizer.encode(texts[1], add_special_tokens = False))
+        eos = self.tokenizer.eos_token_id
+        if eos in before:
+            end = len(before) - before[::-1].index(eos)
+            if not self.tokenizer.decode(before[end:]).strip():  # else (Gemma 4) no EOS closes a tool call
+                before = before[:end]
+        if after[:len(before)] != before:
+            raise ValueError("Unexpected tokenization: the EOS-trimmed prefix IDs are not a prefix of the full IDs.")
+        return after[len(before):], texts[1][len(texts[0]):]
+
+    def run(self, prompts, completions, generate, max_length, images = None):
+        completions = {row: list(ids) for row, ids in completions.items()}
+        masks, turn = {row: [1] * len(ids) for row, ids in completions.items()}, 0
+        asked, pending = prompts, completions
+        while self.max_iterations is None or turn < self.max_iterations:
+            asked, called = {}, {row: self._tool_calls(asked[row], ids) for row, ids in pending.items()}
+            for row, calls in called.items():
+                if not calls:
+                    continue
+                messages = [self._message(call) for call in calls]
+                parts = [part for message in messages if isinstance(message["content"], list)
+                         for part in message["content"] if isinstance(part, dict)]
+                shown = []
+                if any(_is_vlm_audio_part(part) or "video" in str(part.get("type")) or part.get("type") == "image" for part in parts):
+                    if images is None:
+                        raise ValueError("Unsloth: a tool returned an image, audio or video, which takes a vision student.")
+                    processor = self.vision.processor
+                    messages = _normalize_mlx_messages(messages, is_vlm = True)
+                    shown = row_images({"prompt": messages}, processor)
+                    rendered, _ = _prompt_audio({"prompt": messages}, processor)
+                    messages = rendered["prompt"]
+                suffix, text = self._suffix(messages, shown)
+                if suffix[:1] == completions[row][-1:]:  # GLM opens a tool's result with the token its call stopped on
+                    suffix = suffix[1:]
+                full = completions[row] + suffix
+                if len(full) <= self.max_completion_length and len(prompts[row]) + len(full) < max_length:
+                    asked[row] = prompts[row] + full
+                    if images is not None:
+                        images[row] = self.vision.extended(images[row], asked[row], text, shown)
+            if not asked:
+                break
+            turn += 1
+            budgets = {row: self.max_completion_length - len(ids) + len(prompts[row]) for row, ids in asked.items()}
+            pending = generate({row: ids for row, ids in asked.items() if budgets[row]}, budgets, turn)
+            for row, ids in asked.items():
+                written, full = pending.setdefault(row, [])[:budgets[row]], ids[len(prompts[row]):]
+                pending[row] = written
+                masks[row] += [0] * (len(full) - len(completions[row])) + [1] * len(written)
+                completions[row] = full + written
+        return completions, masks

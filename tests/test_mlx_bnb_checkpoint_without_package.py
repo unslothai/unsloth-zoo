@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
-"""A bitsandbytes 4-bit folder is unpacked for MLX without the bitsandbytes package, on Unsloth's stand-in."""
+"""A bitsandbytes 4-bit or 8-bit folder is unpacked for MLX without the bitsandbytes package, on Unsloth's stand-in."""
 
 import json
 import os
@@ -31,6 +31,7 @@ import json, os, shutil, sys, torch
 os.environ["UNSLOTH_BNB_SHIM"] = "0"   # as on a Mac with MLX: `import unsloth` puts nothing in the package's place
 import unsloth
 os.environ["UNSLOTH_BNB_SHIM"] = "auto"
+EIGHT = False
 from unsloth_zoo.mlx import loader
 from unsloth_zoo.stubs import bitsandbytes_stub
 if not loader._bitsandbytes_is_stubbed(): bitsandbytes_stub.inject_into_sys_modules()
@@ -40,14 +41,15 @@ torch.manual_seed(0)
 LlamaForCausalLM(LlamaConfig(vocab_size = 64, hidden_size = 96, intermediate_size = 160, num_hidden_layers = 2, num_attention_heads = 4,
     num_key_value_heads = 2, max_position_embeddings = 64)).save_pretrained("dense")
 ids = (torch.arange(48).view(2, 24) * 7) % 64
-with loader._lifted_bitsandbytes_stub(), loader._package_or_own_bitsandbytes():
+with loader._lifted_bitsandbytes_stub(), loader._package_or_own_bitsandbytes(EIGHT):
     import bitsandbytes as bnb
     model = AutoModelForCausalLM.from_pretrained("dense", torch_dtype = torch.float32, device_map = {"": "cpu"},
-        quantization_config = BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4", bnb_4bit_use_double_quant = NESTED))
+        quantization_config = BitsAndBytesConfig(load_in_4bit = not EIGHT, load_in_8bit = EIGHT, bnb_4bit_quant_type = "nf4", bnb_4bit_use_double_quant = NESTED))
     kind = type(model.model.layers[0].mlp.up_proj).__name__
     model.save_pretrained("packed")
-    want = {n: bnb.functional.dequantize_4bit(p.data, p.quant_state).cpu().float() for n, p in model.named_parameters() if hasattr(p, "quant_state")}
-out = loader._dequantize_bnb_to_tempdir(os.path.abspath("packed"), token = None, trust_remote_code = False)
+    if EIGHT: want = {n: p.data.cpu().float() * p.SCB.cpu().float()[:, None] / 127 for n, p in model.named_parameters() if getattr(p, "SCB", None) is not None}
+    else: want = {n: bnb.functional.dequantize_4bit(p.data, p.quant_state).cpu().float() for n, p in model.named_parameters() if hasattr(p, "quant_state")}
+out = loader._dequantize_bnb_to_tempdir(os.path.abspath("packed"), token = None, trust_remote_code = False, load_in_8bit = EIGHT)
 from safetensors.torch import load_file
 got = load_file(os.path.join(out, "model.safetensors"))
 config = json.load(open(os.path.join(out, "config.json")))
@@ -57,11 +59,11 @@ print("OUT " + json.dumps([kind, len(want), far, "quantization_config" in config
 """
 
 
-@pytest.mark.parametrize("nested", [True, False])
-def test_checkpoint_is_unpacked(tmp_path, nested):
-    out = _run(tmp_path, BODY.replace("NESTED", str(nested)))
+@pytest.mark.parametrize("nested, eight", [(True, False), (False, False), (False, True)])
+def test_checkpoint_is_unpacked(tmp_path, nested, eight):
+    out = _run(tmp_path, BODY.replace("NESTED", str(nested)).replace("EIGHT = False", f"EIGHT = {eight}"))
     kind, packed, far, still_quantized, stub_is_back = out
-    assert kind == "Linear4bit" and packed == 14 and far < 1e-4
+    assert kind == ("Linear8bitLt" if eight else "Linear4bit") and packed == 14 and far < 1e-4
     assert not still_quantized and stub_is_back
 
 
@@ -104,7 +106,7 @@ print("OUT " + json.dumps([before, state(), loaded, len(errors), len(kept)]))
 
 
 @pytest.mark.parametrize("env, load_in_8bit", [("0", False), ("auto", True)])
-def test_switched_off_or_8bit_asks_for_the_package(tmp_path, env, load_in_8bit):
+def test_switched_off_asks_for_the_package(tmp_path, env, load_in_8bit):
     body = f"""
 import json, os, unsloth
 os.environ["UNSLOTH_BNB_SHIM"] = "{env}"
@@ -115,13 +117,41 @@ try: got = loader._dequantize_bnb_to_tempdir("x", token = None, trust_remote_cod
 except ImportError as error: got = str(error)
 print("OUT " + json.dumps(got))
 """
-    assert "bitsandbytes" in _run(tmp_path, body, UNSLOTH_BNB_SHIM = "0")
+    assert "bitsandbytes" in _run(tmp_path, body, UNSLOTH_BNB_SHIM = "0", UNSLOTH_BNB_SHIM_INT8 = "0")
+
+
+@pytest.mark.parametrize("version, mps, before, during", [
+    ("2.14.1", True, None, "1"), ("2.14.1", True, "0", "1"), ("2.14.1", False, None, None),
+    ("2.16.0", True, None, None), ("2.16.0", True, "0", "0"),
+])
+def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps, before, during):
+    import contextlib
+    import torch
+    import transformers
+    from unsloth_zoo.mlx import loader
+
+    seen = []
+    def from_pretrained(*args, device_map, **kwargs):
+        seen.append((device_map[""], os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")))
+        raise OSError("stop here")
+    monkeypatch.delenv("HF_DEACTIVATE_ASYNC_LOAD", raising = False)
+    if before is not None:
+        monkeypatch.setenv("HF_DEACTIVATE_ASYNC_LOAD", before)
+    monkeypatch.setattr(torch, "__version__", version)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+    monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
+    with pytest.raises(OSError, match = "stop here"):
+        loader._dequantize_bnb_to_tempdir("x", token = None, trust_remote_code = False)
+    assert seen == [("mps" if mps else "cpu", during)]
+    assert os.environ.get("HF_DEACTIVATE_ASYNC_LOAD") == before
 
 
 @pytest.mark.skipif(not (sys.platform == "darwin" and platform.machine() == "arm64"), reason = "needs MLX on a Mac")
-def test_mlx_loads_the_folder(tmp_path):
+@pytest.mark.parametrize("eight", [False, True])
+def test_mlx_loads_the_folder(tmp_path, eight):
     pytest.importorskip("mlx_lm")
-    make = BODY.replace("NESTED", "True").split("out = loader._deq")[0] + """
+    make = BODY.replace("NESTED", "True").replace("EIGHT = False", f"EIGHT = {eight}").split("out = loader._deq")[0] + """
 import numpy as np
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast

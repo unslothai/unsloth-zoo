@@ -128,6 +128,14 @@
     },
     {
       "file": "unsloth_zoo/llama_cpp.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "7451725286199b28",
+      "count": 1,
+      "reason": "Loads this package's own pickle_guard.py, located via __file__."
+    },
+    {
+      "file": "unsloth_zoo/llama_cpp.py",
       "rule": "unpinned-code-fetch",
       "sink": "branch-head-url",
       "digest": "80810a33aa75c309",
@@ -266,9 +274,9 @@
       "file": "unsloth_zoo/mlx/runtime.py",
       "rule": "dynamic-import",
       "sink": "spec_from_file_location",
-      "digest": "2873677cf12e8082",
+      "digest": "7e28e71786fdeb78",
       "count": 1,
-      "reason": "Loads unsloth_zoo's own temporary_patches/datasets_folder_metadata.py by a path built from this package's directory; no model, request or download chooses it."
+      "reason": "Loads unsloth_zoo's own temporary_patches guard files (datasets_folder_metadata.py, datasets_brotli_parquet.py) by names fixed in _DATASET_GUARDS and a path built from this package's directory; no model, request or download chooses them."
     },
     {
       "file": "unsloth_zoo/mlx/speculative.py",

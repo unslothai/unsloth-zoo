@@ -12,8 +12,10 @@ import weakref
 
 import torch
 
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import patch_function, logger
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 def _fast_qsa_enabled():
     return os.environ.get("UNSLOTH_QWEN4_EXP_FAST_QSA", "1") != "0"
@@ -1188,7 +1190,7 @@ def _qsa_topk_sparse_attend(query, key, value, topk_indices, scaling, backend=No
 def _free_device_bytes(device):
     """Free on the card plus cached blocks, capped by the per-process memory fraction; None if unknown."""
     try:
-        free, total = torch.cuda.mem_get_info(device)
+        free, total = cuda_free_bytes(device)
         allocated = int(torch.cuda.memory_allocated(device))
         usable = int(free) + int(torch.cuda.memory_reserved(device)) - allocated
     except Exception:
@@ -1518,7 +1520,7 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, car
         QWEN4_QSA_DOC_FLEX_STATS["flex"] += 1
     except Exception as error:
         from unsloth_zoo.block_swap_layer_major import compile_refused
-        if mode == "force" or isinstance(error, torch.OutOfMemoryError) or compile_refused(error) or (
+        if mode == "force" or is_out_of_memory(error) or compile_refused(error) or (
                 query.is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
         _DOC_FLEX_FAILED[(query.device.type, query.device.index, query.dtype, query.shape[-1])] = repr(error)[:500]

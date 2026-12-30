@@ -420,7 +420,8 @@ def test_tiny_qwen4_from_config_keeps_real_table(tiny_qwen4, monkeypatch):
 
 
 @needs_qwen4
-def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path):
+@pytest.mark.parametrize("mode", ["disk", "gpu", "auto"])
+def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mode):
     path, shard_keys = tiny_qwen4
     from safetensors.torch import load_file
     index = json.loads((open(os.path.join(path, "model.safetensors.index.json")).read()))
@@ -433,9 +434,78 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path):
     for f in os.listdir(path):
         if f.endswith(".json") and "index" not in f:
             (tmp_path / f).write_text(open(os.path.join(path, f)).read())
-    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", "disk")
-    with pytest.raises(RuntimeError, match="could not find frozen table"):
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+    with pytest.raises(RuntimeError, match="could not find frozen table") as stopped:
         modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
+    message = str(stopped.value)
+    assert str(tmp_path / "model.safetensors") in message and "ngram_embedding.weight" in message
+    assert "UNSLOTH_FROZEN_TABLE" not in message
+    exec(message[message.index("from unsloth_zoo"):].replace("path/to/the/start/checkpoint", path))
+    repaired = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
+    complete = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path)
+    ids = torch.arange(50)[None]
+    tables = [m.model.language_model.layers[1].ple.ple_embedding.ngram_embedding for m in (repaired, complete)]
+    assert torch.equal(tables[0](ids), tables[1](ids))
+    with pytest.raises(ValueError, match="has no lookup table"):
+        fts.copy_missing_tables(path, str(tmp_path))
+
+
+def test_copy_missing_tables_leaves_a_table_stored_in_another_layout(tmp_path):
+    name = "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding."
+    start, saved = tmp_path / "start", tmp_path / "saved"
+    start.mkdir(), saved.mkdir()
+    save_file({name.format(i) + f"shard_{j}.weight": torch.full((2, 4), 1.0) for i in (1, 2) for j in (0, 1)},
+              str(start / "model.safetensors"))
+    save_file({name.format(1) + "weight": torch.zeros(4, 4)}, str(saved / "model.safetensors"))
+    assert fts.copy_missing_tables(str(start), str(saved)) == [name.format(2) + f"shard_{j}.weight" for j in (0, 1)]
+    index = json.loads((saved / "model.safetensors.index.json").read_text())["weight_map"]
+    assert index[name.format(1) + "weight"] == "model-weights.safetensors" and len(index) == 3
+    with pytest.raises(ValueError, match="has no lookup table"):
+        fts.copy_missing_tables(str(start), str(saved))
+
+
+@needs_qwen4
+@pytest.mark.parametrize("mode", ["gpu", "auto"])
+def test_tiny_qwen4_table_under_another_name_still_loads(tiny_qwen4, monkeypatch, tmp_path, mode):
+    path, shard_keys = tiny_qwen4
+    from safetensors.torch import load_file
+    index = json.loads((open(os.path.join(path, "model.safetensors.index.json")).read()))
+    tensors = {}
+    for f in sorted(set(index["weight_map"].values())):
+        tensors.update(load_file(os.path.join(path, f)))
+    prefix = shard_keys[0].split("ngram_embedding.shard_")[0]
+    for k in shard_keys:
+        tensors[k.replace(prefix + "ngram_embedding.", "my_table.")] = tensors.pop(k)
+    save_file(tensors, str(tmp_path / "model.safetensors"), metadata={"format": "pt"})
+    for f in os.listdir(path):
+        if f.endswith(".json") and "index" not in f:
+            (tmp_path / f).write_text(open(os.path.join(path, f)).read())
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+    cls = modeling.Qwen4ExpForConditionalGeneration
+    model = cls.from_pretrained(str(tmp_path), key_mapping={r"^my_table\.": prefix + "ngram_embedding."})
+    complete = cls.from_pretrained(path)
+    tables = [m.model.language_model.layers[1].ple.ple_embedding.ngram_embedding.weight for m in (model, complete)]
+    assert torch.equal(*tables)
+
+
+@needs_qwen4
+@pytest.mark.parametrize("mode", ["disk", "gpu", "auto"])
+def test_tiny_qwen4_text_only_and_adapter_folder_load(tiny_qwen4, monkeypatch, tmp_path, mode):
+    pytest.importorskip("peft")
+    from peft import AutoPeftModelForCausalLM, LoraConfig, get_peft_model
+    path, _ = tiny_qwen4
+    monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
+    text = modeling.Qwen4ExpForCausalLM.from_pretrained(path)
+    get_peft_model(text, LoraConfig(target_modules=["q_proj"], task_type="CAUSAL_LM")).save_pretrained(str(tmp_path))
+    again = AutoPeftModelForCausalLM.from_pretrained(str(tmp_path)).get_base_model()
+    ids = torch.arange(50)[None]
+    full = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path).model.language_model
+    want = full.layers[1].ple.ple_embedding.ngram_embedding(ids)
+    native = modeling.Qwen4ExpForCausalLM.from_pretrained(path)
+    native.load_adapter(str(tmp_path))
+    folder = modeling.Qwen4ExpForCausalLM.from_pretrained(str(tmp_path))
+    for model in (text, again, native, folder):
+        assert torch.equal(model.model.layers[1].ple.ple_embedding.ngram_embedding(ids), want)
 
 
 def test_lookup_compiles_fullgraph_without_recompiles(bf16_table):

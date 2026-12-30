@@ -9,10 +9,12 @@ from collections.abc import Mapping
 import sys
 import threading
 import traceback
+import weakref
 from contextlib import ExitStack, contextmanager, nullcontext
 
 import torch
 import torch.utils.checkpoint
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 __all__ = [
     "LayerMajorAbort",
@@ -1733,14 +1735,17 @@ class _Window:
                 self.turn = nxt
                 self.cv.notify_all()
 
-    def backward(self, orig_calls):
+    def backward(self, orig_calls, first = 0):
         self.in_backward = True
+        if first:
+            for table in (self.saved, self.outs, self.aux, self.graphs, self.attention, self.routing, self.states):
+                table[:first] = [None] * first
         self.carried = self.consumed = None
         _provider_call(self.provider, "backward_start")
         g = [None] * self.n
         # Per-device flags, where standard runs in grad mode: a differing recompute would train another function.
         differs = {}
-        for l in range(self.L - 1, -1, -1):
+        for l in range(self.L - 1, first - 1, -1):
             layer = self.layers[l]
             orig_call = orig_calls[type(layer)]
             if self.swapper is not None:
@@ -1835,7 +1840,7 @@ class _Window:
         differs.clear()
         # Runs even after a local mismatch: other ranks run these backwards and their collectives before the vote.
         for m in range(self.n):
-            if self.h0[m] is not None and g[m] is not None:
+            if not first and self.h0[m] is not None and g[m] is not None:
                 torch.autograd.backward(self.h0[m], g[m])
                 _provider_call(self.provider, "input_backward_end", m)
         self.h0 = [None] * self.n
@@ -2130,8 +2135,8 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         # Saved-tensor hooks are thread-local: workers would run without them.
         return None, "saved-tensor hooks are active (activation offloading)"
     # Loss parts must not write decoder gradients: they would land before every recompute contribution.
-    decoder, seen_dec = [], set()
-    for layer in layers:
+    decoder, seen_dec, first = [], set(), 0
+    for index, layer in enumerate(layers):
         for p in layer.parameters():
             if not p.requires_grad:
                 continue
@@ -2139,6 +2144,8 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
                 # Standard accumulation adds contributions micro-batch by micro-batch, the window layer by layer.
                 return None, "decoder layers share a trainable weight"
             seen_dec.add(id(p))
+            if not decoder:
+                first = index
             decoder.append(p)
     # A loss part can also write gradients directly, so an abort restores them all.
     params, seen = [], set()
@@ -2149,7 +2156,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
                 params.append(p)
     try:
         outside = [(p, None if p.grad is None else p.grad.clone()) for p in params]
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         return None, "out of memory while saving the gradients a window would have to restore"
     if _compiles_unguarded():
         return None, "this torch has no torch.compiler.set_stance (2.6+) to keep a window from compiling"
@@ -2158,7 +2165,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         return None, f"over {_BUFFER_SNAPSHOT_MAX >> 20} MiB of decoder buffers to keep for a rollback"
     try:
         buffers.snapshot()
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         return None, "out of memory while saving the decoder buffers a window would have to restore"
     rng = _all_rng_state()
     watched = [(p, p.grad, None if p.grad is None else p.grad._version) for p in decoder]
@@ -2180,16 +2187,22 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         return None, reason
 
     scope = getattr(swapper, "layer_major_window", None)
+    if first and (scope is None or agreement.agree is not None or provider is not None or seen != seen_dec
+                  or getattr(model, "_unsloth_frozen_prefix", None) is None
+                  or getattr(layers, "_unsloth_block_swap", None) is not swapper
+                  or os.environ.get("UNSLOTH_FROZEN_PREFIX_SKIP", "1") == "0"):
+        first = 0
     try:
         with scope() if scope is not None else nullcontext():
             results, why = _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
-                                           rng_plan, rng_trace, buffer_guard = buffers, provider = provider)
+                                           rng_plan, rng_trace, buffer_guard = buffers, provider = provider,
+                                           first = first)
         if results is not None:
             _provider_call(provider, "finish")
             if scope is not None:
                 try:
                     swapper._end_step()
-                except torch.OutOfMemoryError:
+                except out_of_memory_errors():
                     # Only the optional prefetch for the next step ran out: the step's gradients are complete.
                     reset = getattr(swapper, "reset", None)
                     if reset is not None:
@@ -2204,11 +2217,16 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
 
 
 def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, rng_plan = None,
-                    rng_trace = None, buffer_guard = None, provider = None):
+                    rng_trace = None, buffer_guard = None, provider = None, first = 0):
     classes = _recorder_targets(model, layers) if _forward_swapping_capture() else set()
     # transformers 4.x capture wrappers on module.forward would stay installed when a micro-batch is unwound.
     owners = ([model] if model is not None else []) + list(layers)
     forwards_before = {id(m): (m, m.__dict__.get("forward", _MISSING)) for o in owners for m in o.modules()}
+    nn_module = torch.nn.modules.module
+    if first and (nn_module._global_backward_hooks or nn_module._global_backward_pre_hooks or any(
+            getattr(m, "_unsloth_pipeline_stand_in", False) or m._backward_hooks or m._backward_pre_hooks
+            for m, _ in forwards_before.values())):
+        first = 0
     try:
         swapped = [m for o in owners for m in o.modules() if type(m) in classes]
         forwards = list({id(m): m for m in swapped}.values())
@@ -2217,7 +2235,7 @@ def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, ag
             with _collector_mirror_scope():
                 return _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement,
                                             forwards, rng_plan, rng_trace, buffer_guard = buffer_guard,
-                                            holder = holder, provider = provider)
+                                            holder = holder, provider = provider, first = first)
         except BaseException:
             if holder:
                 holder[0].mappings.restore()
@@ -2237,7 +2255,8 @@ _MISSING = object()
 
 
 def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_back, agreement, forwards,
-                         rng_plan = None, rng_trace = None, buffer_guard = None, holder = None, provider = None):
+                         rng_plan = None, rng_trace = None, buffer_guard = None, holder = None, provider = None,
+                         first = 0):
     device, streams = None, ()
     if torch.cuda.is_available() and torch.cuda.is_initialized():
         device = torch.device("cuda", torch.cuda.current_device())
@@ -2274,6 +2293,21 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
     epoch = compile_epoch()
     _provider_call(provider, "begin")
     try:
+        if first:
+            # Only the checkpointed embedding output leaf may lose its grad, never inputs_embeds; weakly referenced.
+            leaves = []
+
+            def record(module, args, out):
+                if (isinstance(out, torch.Tensor) and out.requires_grad and out.is_leaf
+                        and not isinstance(out, torch.nn.Parameter)):
+                    leaves.append(weakref.ref(out))
+
+            try:
+                embedding = model.get_input_embeddings()
+            except (AttributeError, NotImplementedError):
+                embedding = None
+            if type(embedding) is torch.nn.Embedding and not embedding.weight.requires_grad:
+                w.input_hooks.append(embedding.register_forward_hook(record))
         with _intercept(w, layers) as orig_calls:
             events = []
             try:
@@ -2345,7 +2379,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         w.saved = w.outs = w.h0 = w.aux = w.routing = w.graphs = w.states = w.carried = w.consumed = None
         error, w.error = w.error, None
         if error is not None and (agreement.stage == 1 or
-                                  (not isinstance(error, torch.OutOfMemoryError) and not _recompile_limit(error))):
+                                  (not is_out_of_memory(error) and not _recompile_limit(error))):
             # Loss parts may have run collectives a rollback vote could pair with: raise as a standard step would.
             raise error
         if error is not None and _NO_COMPILE_MESSAGE in str(error):
@@ -2361,13 +2395,22 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
     _mirror_settle()   # the decoder backward sees the collector state standard training's backward sees
     try:
         with _no_compiles():
-            w.backward(orig_calls)
-    except (torch.OutOfMemoryError, _ReplayAbort, Exception) as error:
+            if first:
+                allowed = {id(t) for t in (ref() for ref in leaves) if t is not None and not t._backward_hooks}
+                cut = swapper.cut_for(first)
+                if (not cut or any(b.pending for b in swapper.blocks[:cut]) or len(allowed) != n
+                        or any(h is None or h._backward_hooks or (not h.is_leaf and h.retains_grad) for h in w.h0)
+                        or _grad_observable(w.h0, allowed)):
+                    first = 0
+                else:
+                    swapper._backward_cut = cut
+            w.backward(orig_calls, first = first)
+    except Exception as error:
         # With strict_backward, raise unless after_collectives is set: other ranks are still inside the backward.
-        if (not isinstance(error, (torch.OutOfMemoryError, _ReplayAbort)) and not _recompile_limit(error)) or \
+        if (not is_out_of_memory(error) and not isinstance(error, _ReplayAbort) and not _recompile_limit(error)) or \
                 (getattr(provider, "strict_backward", False) and not getattr(error, "after_collectives", False)):
             raise
-        reason = ("out of memory in the decoder backward" if isinstance(error, torch.OutOfMemoryError)
+        reason = ("out of memory in the decoder backward" if is_out_of_memory(error)
                   else str(error) if isinstance(error, _ReplayAbort)
                   else f"{COMPILED_IN_WINDOW} (decoder backward: {_first_line(error)})"
                   if _NO_COMPILE_MESSAGE in str(error)

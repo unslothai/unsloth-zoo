@@ -22,6 +22,7 @@ import operator
 import textwrap
 import numpy as np
 import os
+import pickle
 import random
 import re
 import sys
@@ -48,6 +49,7 @@ from packaging.version import Version as _Version
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
 from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
 
@@ -1144,6 +1146,50 @@ def _lora_launch_works(dtype, rank):
         return False
 
 
+def _is_stock_lora_call(call):
+    return (call.__module__, call.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__")
+
+
+_LORA_CALLS = []
+
+
+@contextlib.contextmanager
+def _lora_call(ours, stock):
+    """Contexts can exit out of order, so each removes only its own call and restores the newest left."""
+    from mlx_lm.tuner.lora import LoRALinear
+    ours._unsloth_stock_lora_call = stock
+    _LORA_CALLS.append(ours)
+    LoRALinear.__call__ = ours
+    try:
+        yield
+    finally:
+        _LORA_CALLS.remove(ours)
+        if hasattr(LoRALinear.__call__, "_unsloth_stock_lora_call"):
+            LoRALinear.__call__ = _LORA_CALLS[-1] if _LORA_CALLS else stock
+
+
+@contextlib.contextmanager
+def whole_lora_sums():
+    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step."""
+    from mlx_lm.tuner.lora import LoRALinear
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    if os.environ.get("UNSLOTH_MLX_WHOLE_LORA", "1") == "0" or not _is_stock_lora_call(stock):
+        yield
+        return
+
+    def whole(self, x):
+        linear = self.linear
+        if type(linear) is not nn.Linear or x.dtype not in (mx.bfloat16, mx.float16) or linear.weight.dtype != x.dtype:
+            return stock(self, x)
+        z = (self.dropout(x) @ self.lora_a) @ self.lora_b
+        y = mx.addmm((self.scale * z).astype(x.dtype), x, linear.weight.T)
+        return y + linear.bias if "bias" in linear else y
+
+    with _lora_call(whole, stock):
+        yield
+
+
 @contextlib.contextmanager
 def lean_lora_calls(call=None):
     """Run mlx-lm's LoRALinear with fewer Metal launches: each one waits for the one before, and on a few rows those
@@ -1154,16 +1200,19 @@ def lean_lora_calls(call=None):
     which draw dropout, run mlx-lm's own call. UNSLOTH_MLX_LEAN_LORA=0 turns all of this off. The caller holds the
     generation lock."""
     from mlx_lm.tuner.lora import LoRALinear
-    stock = LoRALinear.__call__
-    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0"
-               and (stock.__module__, stock.__qualname__) == ("mlx_lm.tuner.lora", "LoRALinear.__call__"))
+    outside = LoRALinear.__call__
+    stock = getattr(outside, "_unsloth_stock_lora_call", outside)
+    install = (os.environ.get("UNSLOTH_MLX_LEAN_LORA", "1") != "0" and _is_stock_lora_call(stock)
+               and getattr(outside, "__name__", None) != "lean")
     add, last = _add_lora() if install else None, [None, None]
     single = install and os.environ.get("UNSLOTH_MLX_LORA_KERNEL", "1") != "0" and mx.default_device().type == mx.gpu
     drafts = "speculative" in ((call,) if isinstance(call, str) else call or ())
 
     def lean(self, x):
+        if self.training:
+            return (outside if outside in _LORA_CALLS else stock)(self, x)
         # A 16-bit adapter (kept as saved) may promote with x to float32, so casting x to its dtype would round.
-        if self.training or self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
+        if self.lora_a.dtype != mx.float32 or x.dtype == mx.float32:
             return stock(self, x)
         y = self.linear(x)
         if (single and not _LORA_DRAFTING[0] and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] in _LORA_ROWS and y.dtype == x.dtype
@@ -1176,14 +1225,11 @@ def lean_lora_calls(call=None):
         return add(y, z, self.scale) if y.dtype == x.dtype else y + (self.scale * z).astype(x.dtype)
 
     _LORA_DRAFTING[0] += drafts
-    if install:
-        LoRALinear.__call__ = lean
     try:
-        yield
+        with _lora_call(lean, stock) if install else contextlib.nullcontext():
+            yield
     finally:
         _LORA_DRAFTING[0] -= drafts
-        if LoRALinear.__call__ is lean:
-            LoRALinear.__call__ = stock
         last[:] = None, None
 
 
@@ -2182,6 +2228,7 @@ _HEAD_TRANSFORM_KNOBS = {
     "logit_scale": ("args", "config"),          # Cohere: out * logit_scale
     "output_multiplier": ("attr", "args", "config"),  # Muse Glimmer: pre-softcap multiply
     "logits_scaling": ("attr", "args", "config"),  # Granite: out / logits_scaling
+    "logits_mup_width_multiplier": ("args", "config"),  # Inkling: divides the head's input
     "lm_head_multiplier": ("args", "config"),   # Falcon-H1 tied composite
     "dim_model_base": ("args", "config"),       # MiniCPM untied ratio divide
     "mup_width_multiplier": ("attr", "args", "config"),  # Phi3Small masked tail
@@ -2267,6 +2314,8 @@ def _aux_knob(tm, name):
 def _detect_head_transform(model, head_status):
     """Returns (scale, problem): a problem means fall back to eager, scale None is a no-op."""
     tm = _get_output_transform_owner(model)
+    if getattr(tm, "multimax", None) is not None:
+        return None, "MultiMax (ERNIE 5.5) reshapes logits after the output head, which fused CCE cannot reproduce"
     present = {}
     for name, sites in _HEAD_TRANSFORM_KNOBS.items():
         value, conflict = _knob_value(tm, name, sites)
@@ -2299,7 +2348,7 @@ def _detect_head_transform(model, head_status):
                           "supported range)")
         return scale, None
     # The remaining knobs are ratios num/den mirrored from their forwards.
-    if knob == "logits_scaling":
+    if knob in ("logits_scaling", "logits_mup_width_multiplier"):
         num, problem = 1.0, None
         den, p2 = _validated_knob(raw, knob)
     elif knob == "lm_head_multiplier":
@@ -2707,7 +2756,7 @@ def make_baseline_loss_fn(label_smoothing=0.0):
 
 
 # Shared with the CUDA collator so the two backends cannot drift apart.
-from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
+from unsloth_zoo.vlm_tokens import VLM_PLACEHOLDER_TOKENS, PictureRows, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 _IMAGE_TOKEN_STRINGS = tuple(VLM_PLACEHOLDER_TOKENS)
 
 
@@ -5350,6 +5399,84 @@ def _vlm_image_token(processor):
     return None
 
 
+def _vlm_image_markers(processor):
+    owners = (processor, _get_processor_tokenizer(processor))
+    markers = {_vlm_image_token(processor) or "<image>", *(getattr(owner, "boi_token", None) for owner in owners)}
+    if hasattr(processor, "_unsloth_legacy_image_spec"): markers.add("<image>")
+    markers.add("<|image_1|>")  # Phi's numbered images
+    return [marker for marker in markers if isinstance(marker, str) and marker]
+
+
+def _vlm_column_count(images):
+    if isinstance(images, (list, tuple)): return column_image_count(images)
+    shape = getattr(images, "shape", None)
+    if shape is None: return int(bool(images))
+    return int(len(shape) in (2, 3) or len(shape) == 4 and shape[0] == 1)
+
+
+def _place_vlm_column_images(processor, item, messages):
+    images = item.get("images") if isinstance(item, dict) else None
+    if images is None or not isinstance(messages, list): return messages
+    count = _vlm_column_count(images)
+    placed = place_column_images(messages, count, _vlm_image_markers(processor)) if count else messages
+    if placed is not messages: tell_column_images_placed()
+    return placed
+
+
+def _vlm_row_trains_on_a_picture(item, messages, processor, reject_mlx_valued=False):
+    from PIL import Image
+
+    row, key = short_row(item, messages, _vlm_image_markers(processor), Image.new("RGB", (64, 64)))
+    trial = partial(_collate_vlm_batch, [row], processor, None, None, reject_mlx_valued=reject_mlx_valued)
+    return _known_vlm_picture_rows(processor).takes(key, trial, _tell_vlm_image_column)
+
+
+def _known_vlm_picture_rows(processor):
+    known = getattr(processor, "_unsloth_picture_rows", None)
+    if not isinstance(known, PictureRows): processor._unsloth_picture_rows = known = PictureRows()
+    return known
+
+
+def _tell_vlm_image_column(message):
+    warnings.warn(f"Unsloth MLX: {message}", stacklevel=2)
+
+
+def _read_vlm_image_column(item, messages, processor, reject_mlx_valued=False):
+    if not isinstance(item, dict) or item.get("image") is None: return item
+    if _vlm_vision_part_state(messages)[0]: return item  # _extract_vlm_media fills image parts from this column
+    images = single_image_column(item, messages, partial(_vlm_image_markers, processor))
+    if images is None or not _vlm_row_trains_on_a_picture(item, messages, processor, reject_mlx_valued): return item
+    images = _known_vlm_picture_rows(processor).read(images, partial(_resize_vlm_images, image_size=None), _tell_vlm_image_column)
+    return item if images is None else {**item, "images": images}
+
+
+def _read_vlm_prompt_completion_images(item, processor):
+    images = item.get("images") if isinstance(item, dict) else None
+    if images is None or (isinstance(images, (str, bytes, list, tuple, dict)) and not images): return item
+    if isinstance(images, (list, tuple)) and all(image is None for image in images): return item
+    prompt, completion = item.get("prompt", ""), item.get("completion", "")
+    turns = prompt if isinstance(prompt, list) else [{"content": str(prompt)}]
+    if isinstance(prompt, list) and isinstance(completion, list): turns = turns + completion
+    keys = ("image", "image_url", "input_image")
+    parts = [part for turn in turns if isinstance(turn, dict) and isinstance(turn.get("content"), list) for part in turn["content"]]
+    if any(isinstance(part, dict) and part.get("type") in keys and any(part.get(key) is not None for key in keys) for part in parts):
+        return item
+    count, markers = _vlm_column_count(images), _vlm_image_markers(processor)
+    placed = isinstance(prompt, list) and place_column_images(turns, count, markers) is not turns
+    places = count if placed else image_places(turns, markers)
+    reason = None
+    if not count or places not in (None, count):
+        reason = f"{count} readable pictures for {places} places in the text"
+    else:
+        entries = [image for image in images if image is not None] if isinstance(images, (list, tuple)) else [images]
+        try:
+            return {**item, "images": _resize_vlm_images(entries, None)}
+        except Exception as error:
+            reason = error
+    warnings.warn(f"Unsloth MLX: could not use the images of a row, so it trains on its text only: {reason}", stacklevel=2)
+    return {key: value for key, value in item.items() if key != "images"}
+
+
 def _vlm_render_preserves_content(text, messages):
     if not isinstance(text, str) or not text.strip():
         return False
@@ -5458,6 +5585,7 @@ def _mark_vlm_image_parts(messages, image_token):
 def _render_vlm_messages(
     processor,
     messages,
+    /,
     *,
     add_generation_prompt=False,
     **template_options,
@@ -5496,6 +5624,7 @@ def _render_vlm_messages(
             yield messages
             yield _mark_vlm_image_parts(messages, image_token)
             yield _collapse_vlm_assistant_content(messages)
+            yield text_turns_as_parts(messages)
 
     error = None
     rendered = None
@@ -5542,13 +5671,41 @@ def _mlx_row_tools(row):
     # As in TRL's SFTTrainer; empty tools are dropped because Llama renders tool boilerplate for [].
     tools = row.get("tools") if isinstance(row, Mapping) else None
     if isinstance(tools, str):
-        tools = json.loads(tools)
+        tools = json.loads(tools) if tools.strip() else None
     return tools or None
+
+
+def _vlm_row_template_options(row, messages):
+    if not isinstance(row, Mapping) or not isinstance(messages, list):
+        return {}
+    tools = _mlx_row_tools(row)
+    options = {} if tools is None else {"tools": tools}
+    # Arrow fills absent struct fields with None, not a template override.
+    if kwargs := row.get("chat_template_kwargs"):
+        options.update((key, value) for key, value in kwargs.items() if value is not None)
+    for key in ("tokenize", "add_generation_prompt", "continue_final_message"):
+        options.pop(key, None)
+    return options
+
+
+def _vlm_prompt_completion(row, processor=None):
+    prompt, completion = row.get("prompt", ""), row.get("completion", "")
+    if processor is not None and isinstance(prompt, list):
+        turns = completion if isinstance(completion, list) else []
+        turns = _place_vlm_column_images(processor, row, prompt + turns)
+        prompt, turns = turns[:len(prompt)], turns[len(prompt):]
+        if isinstance(completion, list): completion = turns
+    prompt = _normalize_vlm_messages(prompt)
+    completion = _normalize_vlm_messages(completion)
+    if isinstance(completion, list) and isinstance(prompt, str):
+        prompt = [{"role": "user", "content": prompt}]
+    return prompt, completion
 
 
 def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
     if is_vlm:
-        return _render_vlm_messages(target, _normalize_mlx_messages(messages, is_vlm=True))
+        messages = _normalize_mlx_messages(messages, is_vlm=True)
+        return _render_vlm_messages(target, messages, **_vlm_row_template_options(row, messages))
 
     tokenizer = _get_processor_tokenizer(target)
     normalize_mlx_chat_template(tokenizer, is_vlm=False, strict=True)
@@ -5608,6 +5765,17 @@ def render_mlx_chat_example(
         return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
     if "prompt" in item and "completion" in item:
+        if is_vlm and all(
+            (allow_raw_text and isinstance(half, str)) or _looks_like_mlx_chat_value(half)
+            for half in (item["prompt"], item["completion"])
+        ):
+            prompt, completion = _vlm_prompt_completion(item)
+            if isinstance(prompt, str):
+                return prompt + completion
+            options = _vlm_row_template_options(item, prompt)
+            if isinstance(completion, str):
+                return _render_vlm_messages(target, prompt, add_generation_prompt=True, **options) + completion
+            return _render_vlm_messages(target, prompt + completion, **options)
         if (
             not is_vlm
             and _looks_like_mlx_chat_value(item["prompt"])
@@ -5649,7 +5817,8 @@ def collect_mlx_texts(target, item, *, dataset_text_field="text", is_vlm=False):
         dataset_text_field=dataset_text_field,
         is_vlm=is_vlm,
     )
-    return [text] if text else []
+    own = item.get("chat_template_kwargs") if isinstance(item, Mapping) else None
+    return [text + _mlx_chat_stops(target).end_of_text(text, own)] if text else []
 
 
 def _render_mlx_prompt_completion_texts(
@@ -5742,8 +5911,29 @@ def _apply_mlx_chat_template_dict(tokenizer, messages, _unsloth_state=None, /, *
     return value
 
 
-def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None):
-    labels = list(input_ids)
+_MLX_CHAT_STOPS = weakref.WeakKeyDictionary()
+
+
+def _mlx_chat_stops(tokenizer):
+    from unsloth_zoo.chat_stops import _ChatStops, _response_tokenizer, _tell_chat_stops, _trains_to_stop
+    key = str(getattr(tokenizer, "chat_template", None)), _trains_to_stop()
+    try:
+        known, stops = _MLX_CHAT_STOPS[tokenizer]
+        if known == key: return stops
+    except (KeyError, TypeError):
+        pass
+    stops = _ChatStops(
+        _response_tokenizer(tokenizer)[0],
+        lambda messages: tokenizer.apply_chat_template(messages, tokenize=False),
+    )
+    if stops.answer is not None: _tell_chat_stops(stops)
+    try: _MLX_CHAT_STOPS[tokenizer] = key, stops
+    except TypeError: pass
+    return stops
+
+
+def _apply_mlx_text_label_masks(input_ids, *, completion_mask=None, assistant_mask=None, stops=None):
+    labels = list(input_ids) if stops is None or not stops.harmony else stops.labels(input_ids)
     if completion_mask is not None:
         labels = [
             int(label) if int(mask) != 0 else -100
@@ -5858,13 +6048,30 @@ def _tokenize_mlx_conversational_prompt_completion(
         _validate_mlx_assistant_mask(
             input_ids, [0] * len(input_ids), source="conversational"
         )
+    prompt_length = len(prompt_ids)
+    if completion_only_loss is not False and input_ids[:prompt_length] != prompt_ids:
+        render = partial(tokenizer.apply_chat_template, tokenize=False, tools=tools, **template_kwargs)
+        prompt_text = render(prompt_messages, add_generation_prompt=True)
+        full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+        try:
+            prompt_length = _mlx_prompt_completion_boundary(
+                encode_mlx_text(tokenizer, full_text[:end], state=state, add_special_tokens=False), input_ids,
+            )
+        except ValueError:  # the text encodes to other ids than the template returned
+            prompt_length = _prompt_completion_boundary(prompt_ids, input_ids)
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(completion_messages, template_kwargs)
+    if end is not None:
+        input_ids = [*input_ids, end[1]]
+        if assistant_mask is not None: assistant_mask = [*assistant_mask, 1]
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        prompt_ids,
+        prompt_length,
         input_ids,
         append_eos=False,
         completion_only_loss=completion_only_loss,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
 
 
@@ -5882,7 +6089,7 @@ def _tokenize_mlx_prompt_completion(
     )
     return _mask_mlx_prompt_completion_labels(
         tokenizer,
-        list(encoded.input_ids[:encoded.prompt_length]),
+        encoded.prompt_length,
         list(encoded.input_ids),
         append_eos=append_eos,
         completion_only_loss=completion_only_loss,
@@ -5921,6 +6128,56 @@ def _mlx_prompt_completion_boundary(
     return prompt_length
 
 
+def _chats_with_a_changed_text(messages):
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+        changes, content, calls = [], message.get("content"), message.get("tool_calls")
+        # Calls go first: Gemma 4 moves content beside a call after its result. Names stay, as results may repeat them.
+        for i in reversed(range(len(calls) if isinstance(calls, list) else 0)):
+            if not isinstance(calls[i], Mapping):
+                continue
+            function = calls[i].get("function") or calls[i]
+            changed = {"\ue000": "\ue000"}
+            changed = {**function, "arguments": json.dumps(changed) if isinstance(function.get("arguments"), str) else changed}
+            changed = {**calls[i], "function": changed} if "function" in calls[i] else changed
+            changes.append({"tool_calls": [*calls[:i], changed, *calls[i + 1:]]})
+        changes.append({"content": [*content, {"type": "text", "text": "\ue000"}] if isinstance(content, list) else "\ue000"})
+        for change in changes:
+            yield [*messages[:index], {**message, **change}, *messages[index + 1:]]
+
+
+def _split_at_changed_text(text, changed):
+    start = len(_common_text_prefix(text, changed))
+    tail = len(_common_text_prefix(text[start:][::-1], changed[start:][::-1]))
+    return text[start:len(text) - tail], text[len(text) - tail:]
+
+
+def _split_rendered_chat(render, prompt_text, prompt, completion):
+    """The full chat's text and where the prompt ends in it; templates may rewrite the prompt once a completion follows."""
+    full_text, start = render(prompt + completion), 0
+    if full_text.startswith(prompt_text):
+        return full_text, len(prompt_text)
+    for changed in _chats_with_a_changed_text(prompt):
+        try:
+            others = render(changed, add_generation_prompt=True), render(changed + completion)
+        except Exception:  # noqa: BLE001
+            continue
+        (prompt_span, prompt_tail), (full_span, full_tail) = map(_split_at_changed_text, (prompt_text, full_text), others)
+        if others[0] != prompt_text and others[1] != full_text and full_span in prompt_span:
+            start = len(full_text) - len(full_tail)
+            end = start + len(_common_text_prefix(prompt_tail, full_tail))
+            break
+    else:
+        warnings.warn(
+            "Unsloth MLX: the chat template rewrites this prompt once its completion follows, and none of its texts shows "
+            "where it ends. The loss mask was matched instead and may be off; check the labels.",
+            stacklevel=2,
+        )
+        end = _prompt_completion_boundary(list(prompt_text), list(full_text))
+    # <think> and <tool_call> differ inside one token.
+    return full_text, start + len(re.sub(r"[<\[][^<>\[\]\s]*$", "", full_text[start:end]))
+
+
 def _encode_mlx_prompt_completion(
     tokenizer, prompt_text, full_text, *, append_eos=True, state=None,
     step_back=False,
@@ -5950,20 +6207,14 @@ def _encode_mlx_prompt_completion(
 
 def _mask_mlx_prompt_completion_labels(
     tokenizer,
-    prompt_ids,
+    prompt_length,
     input_ids,
     *,
     append_eos=True,
     completion_only_loss=None,
     assistant_mask=None,
+    stops=None,
 ):
-    if input_ids[:len(prompt_ids)] != prompt_ids:
-        warnings.warn(
-            "Mismatch between tokenized prompt and tokenized prompt+completion; "
-            "completion_only_loss masking will use the prompt token length.",
-            RuntimeWarning,
-            stacklevel=2,
-        )
     eos_id = getattr(tokenizer, "eos_token_id", None) if append_eos else None
     if eos_id is not None and (not input_ids or input_ids[-1] != eos_id):
         input_ids.append(int(eos_id))
@@ -5971,12 +6222,13 @@ def _mask_mlx_prompt_completion_labels(
             assistant_mask.append(0)
     completion_mask = None
     if completion_only_loss is not False:
-        completion_mask = [0] * min(len(prompt_ids), len(input_ids))
+        completion_mask = [0] * min(prompt_length, len(input_ids))
         completion_mask.extend([1] * (len(input_ids) - len(completion_mask)))
     labels = _apply_mlx_text_label_masks(
         input_ids,
         completion_mask=completion_mask,
         assistant_mask=assistant_mask,
+        stops=stops,
     )
     return input_ids, labels
 
@@ -6024,7 +6276,10 @@ def _tokenize_mlx_prompt_completion_row(
     )
 
 
-def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
+ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
+
+
+def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_generation_prompt=False):
     messages = (
         item if _looks_like_mlx_chat_messages(item)
         else _select_mlx_messages_or_raw(item)
@@ -6055,10 +6310,26 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None):
         _validate_mlx_assistant_mask(input_ids, assistant_mask, source="text")
     else:
         _validate_mlx_assistant_mask(input_ids, [0] * len(input_ids), source="text")
+    stops = _mlx_chat_stops(tokenizer)
+    end = stops.end(messages, template_kwargs)
+    if end is not None:
+        input_ids, assistant_mask = [*input_ids, end[1]], assistant_mask and [*assistant_mask, 1]
     labels = (
-        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask)
+        _apply_mlx_text_label_masks(input_ids, assistant_mask=assistant_mask, stops=stops)
         if assistant_mask is not None else None
     )
+    if after_generation_prompt and labels is not None and messages[-1].get("role") == "assistant":
+        from .distill import chatml_row, supports_byte_offsets
+
+        options = _vlm_row_template_options(item, messages)
+        if supports_byte_offsets(tokenizer) or callable(getattr(tokenizer, "encode", None)):
+            _, cut = chatml_row(tokenizer, messages, template_kwargs=options)
+        else:
+            prompt_ids = _apply_mlx_chat_template_ids(
+                tokenizer, messages[:-1], state, tokenize=True, add_generation_prompt=True, **options,
+            )
+            cut = len(prompt_ids) if input_ids[:max(len(prompt_ids) - 1, 0)] == prompt_ids[:-1] else 0
+        labels[:cut] = [-100] * min(cut, len(labels))
     return input_ids, labels
 
 
@@ -6088,7 +6359,10 @@ def _prepare_labeled_text_dataset(
                 assistant_only_loss=assistant_only_loss,
             )
             if tokenized is None and assistant_only_loss:
-                tokenized = _tokenize_mlx_assistant_messages_row(tokenizer, row)
+                tokenized = _tokenize_mlx_assistant_messages_row(
+                    tokenizer, row,
+                    after_generation_prompt=assistant_only_loss == ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
+                )
             if tokenized is None and assistant_only_loss:
                 raise ValueError(
                     "You set `assistant_only_loss=True`, but the dataset is not "
@@ -7143,10 +7417,25 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
     )
 
 
+_VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
+
+
+@contextlib.contextmanager
+def _vlm_sizes_only(library_code):
+    """Shapes and ids only: the cheap resize filter is for library processors; custom ones get real pixels."""
+    token = _VLM_SIZES_ONLY.set(library_code)
+    try:
+        yield
+    finally:
+        _VLM_SIZES_ONLY.reset(token)
+
+
 def _resize_vlm_images(images, image_size):
     from PIL import Image
 
     target = (image_size, image_size) if isinstance(image_size, int) else image_size
+    sizes_only = _VLM_SIZES_ONLY.get()
+    resample = Image.Resampling.NEAREST if sizes_only else Image.Resampling.LANCZOS
     resized = []
     for image in images:
         if isinstance(image, (bytes, dict, str, os.PathLike)):
@@ -7167,9 +7456,12 @@ def _resize_vlm_images(images, image_size):
             from unsloth_zoo.image_orientation import turn_upright
             image = turn_upright(Image.open(image))
         if isinstance(image, Image.Image):
-            image = image.convert("RGB")
+            if not (sizes_only and isinstance(image_size, int)):
+                image = image.convert("RGB")
             if _is_vlm_no_resize_image_size(image_size):
                 pass
+            elif sizes_only and getattr(image_size, "func", None) is _shrink_to_processor_size:
+                image = image_size(image, resample=resample)
             elif callable(image_size):
                 image = image_size(image)
             elif isinstance(image_size, int):
@@ -7179,9 +7471,11 @@ def _resize_vlm_images(images, image_size):
                 if side > image_size:
                     new_width = max(1, (width * image_size + side // 2) // side)
                     new_height = max(1, (height * image_size + side // 2) // side)
-                    image = image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+                    image = image.resize((new_width, new_height), resample)
+                if sizes_only:
+                    image = image.convert("RGB")
             else:
-                image = image.resize(target, Image.Resampling.LANCZOS)
+                image = image.resize(target, resample)
             resized.append(image)
         else:
             resized.append(image)
@@ -7301,6 +7595,101 @@ def _vlm_clip_frames(processor):
     return _fixed_frame_count(video_processor)
 
 
+def _bind_prompt_media(row, messages, *kinds):
+    row = dict(row)
+    for kind in kinds:
+        parts = [
+            part for message in messages if isinstance(message.get("content"), list)
+            for part in message["content"] if part.get("type") == kind
+        ]
+        if not parts:
+            continue
+        keys = (kind + "s", kind) if kind != "audio" else ("audio", "audios")
+        column = []
+        for key in keys:
+            value = row.get(key)
+            if value is not None:
+                column = value if isinstance(value, list) else [value]
+                column = [item for item in column if item is not None]
+                if kind == "video" and column:
+                    row[key] = column = [
+                        {k: v for k, v in item.items() if v is not None} if isinstance(item, dict) else item
+                        for item in column
+                    ]
+                if column:
+                    break
+        aliases = _AUDIO_PART_TYPES if kind == "audio" else (kind,)
+        inline = [next((part[k] for k in aliases if k in part), None) for part in parts]
+        bare = [part for part, value in zip(parts, inline) if value is None]
+        if kind == "image" and not bare and row.get("images") is None:
+            continue
+        if len(bare) in (0, len(parts)) and len(column) in (0, len(parts)):
+            if kind == "image" and bare and column:
+                row["images"] = column
+            continue
+        if len(column) == len(parts):
+            bare = parts
+        if len(column) != len(bare):
+            raise ValueError(
+                f"Unsloth MLX: {len(bare)} bare {kind} placeholders but {len(column)} column items. "
+                "Supply one item per bare placeholder in prompt order."
+            )
+        for part, item in zip(bare, column):
+            media = {kind: item}
+            if kind == "video":
+                media = _video_element_dict(list(item) if isinstance(item, tuple) else item)
+            if part.get(kind) is not None:
+                part.clear()
+            part.update(media, type=kind)
+        for key in keys:
+            row.pop(key, None)
+    return row
+
+
+def _flat_media_column(column, kind):
+    ndim, flat = 3 if kind == "image" else 4, []
+    for entry in column:
+        if isinstance(entry, (list, tuple)):
+            nested = not any(isinstance(x, (list, tuple)) or kind == "video" and getattr(x, "ndim", 0) != ndim for x in entry)
+        else:
+            nested = getattr(entry, "ndim", 0) == ndim + 1
+        flat.extend(entry if nested else [entry])
+    return [entry for entry in flat if entry is not None]
+
+
+def _bind_mixed_media(item, messages, processor, prompt_completion=False):
+    if not isinstance(item, dict) or not isinstance(messages, list):
+        return item
+    parts = [
+        part for message in messages
+        for part in (message["content"] if isinstance(message.get("content"), list) else [{"text": message.get("content")}])
+    ]
+    for kind in ("image", "video"):
+        filled = [part.get(kind) is not None for part in parts if part.get("type") == kind]
+        columns = (item.get(kind + "s"), item.get(kind))
+        if all(filled) or not any(filled) or all(
+            column is None or isinstance(column, (list, tuple)) and all(entry is None for entry in column)
+            for column in columns
+        ):
+            continue
+        if kind == "image":
+            slots = image_places(messages, _vlm_image_markers(processor)) or len(filled)
+        else:
+            marker = getattr(processor, "video_token", None)
+            slots = len(filled) + (sum(str(part.get("text")).count(marker) for part in parts) if marker else 0)
+        column = columns[0]
+        if isinstance(column, (list, tuple)) or getattr(column, "ndim", 0) in (1, 4 if kind == "image" else 5):
+            flat = _flat_media_column(column, kind)
+            full = len(flat) == slots and not (kind == "image" and prompt_completion)
+            if full and isinstance(column, (list, tuple)):  # nested media stay nested: the extractor does not resize them
+                flat = type(column)(entry for entry in column if entry is not None)
+            item = {**item, kind + "s": flat}
+            if full:
+                continue  # the extractor reads a full column itself, but hides a prompt/completion row's images
+        item = _bind_prompt_media(item, messages, kind)
+    return item
+
+
 def _extract_vlm_media(
     item,
     messages,
@@ -7309,6 +7698,7 @@ def _extract_vlm_media(
     suppress_process_errors=False,
     size_factor=None,
     clip_frames=None,
+    default_video_fps=None,
 ):
     """Returns (images, videos, video_kwargs); videos are decoded frame arrays, never paths."""
     factor_kwargs = {} if size_factor is None else {"size_factor": size_factor}
@@ -7327,14 +7717,15 @@ def _extract_vlm_media(
     if isinstance(item, dict):
         image = item.get("images")
         if image is not None:
-            images = image if isinstance(image, list) else [image]
+            images = list(image) if isinstance(image, list) else [image]  # a copy: the prompt's media join it below
+            if any(entry is None for entry in images): images = [entry for entry in images if entry is not None]
         elif "image" in item:
             image = item.get("image")
             if image is not None:
                 top_level_image = image if isinstance(image, list) else [image]
         video = item.get("videos")
         if video is not None:
-            videos = video if isinstance(video, list) else [video]
+            videos = list(video) if isinstance(video, list) else [video]
             videos_from_row = True
         elif "video" in item:
             video = item.get("video")
@@ -7360,7 +7751,7 @@ def _extract_vlm_media(
                             if any(key in part for key in ("resized_height", "resized_width", "min_pixels", "max_pixels")):
                                 from unsloth_zoo.vision_utils import fetch_image
                                 image = _resize_vlm_images([image], None)[0]
-                                image = fetch_image({**part, "image": image})
+                                image = fetch_image({**part, "image": image}, image_processor=False)
                             images.append(image)
                 elif part_type in ("video", "video_url", "input_video"):
                     has_video_parts = True
@@ -7411,7 +7802,9 @@ def _extract_vlm_media(
         try:
             from unsloth_zoo.vision_utils import process_vision_info
 
-            extracted = process_vision_info(messages, return_video_kwargs=True, keep_image_size=True, **factor_kwargs)
+            extracted = process_vision_info(
+                messages, return_video_kwargs=True, keep_image_size=True, image_processor=False, **factor_kwargs,
+            )  # False: mlx-vlm drops the alpha at inference too
         except Exception:
             if not suppress_process_errors:
                 raise
@@ -7437,13 +7830,14 @@ def _extract_vlm_media(
         for video in videos:
             if isinstance(video, _DecodedClip):
                 decoded.append(video.frames)
-                if video.fps is not None:
-                    sampled_fps.append(float(video.fps))
+                rate = video.fps if video.fps is not None else default_video_fps
+                if rate is not None:
+                    sampled_fps.append(float(rate))
             elif isinstance(video, (str, bytes, dict)):
                 element = _video_element_dict(video)
                 try:
                     frames, fps = fetch_video(
-                        element, return_video_sample_fps=True,
+                        element, return_video_sample_fps=True, image_processor=False,
                         **({"image_factor": size_factor} if size_factor is not None else {}),
                         **({"clip_frames": clip_frames} if clip_frames else {}),
                     )
@@ -7458,6 +7852,8 @@ def _extract_vlm_media(
                 sampled_fps.append(fps)
             else:
                 decoded.append(video)
+                if default_video_fps is not None:
+                    sampled_fps.append(float(default_video_fps))
         videos = decoded
         if len(sampled_fps) == len(videos) and "fps" not in video_kwargs:
             video_kwargs["fps"] = sampled_fps
@@ -7484,13 +7880,30 @@ def _extract_vlm_images(
     return images
 
 
+def _vlm_turns_wait_for_images(messages, markers):
+    waiting = False
+    for message in messages:
+        content = message.get("content") if isinstance(message, dict) else None
+        for part in content if isinstance(content, list) else (content,):
+            if isinstance(part, dict):
+                if part.get("type") in ("image", "image_url", "input_image"):
+                    if any(part.get(key) is not None for key in ("image", "image_url", "input_image")): return False
+                    waiting = True
+                part = part.get("text")
+            waiting = waiting or isinstance(part, str) and any(marker in part for marker in markers)
+    return waiting
+
+
 def _extract_vlm_pc_media(
     item, prompt_messages, completion_messages, image_size, size_factor=None, clip_frames=None,
+    image_markers=(),
 ):
     messages = (prompt_messages or []) + (completion_messages or [])
     if messages:
-        # Hide the row's images (embedded-first preference) but not its videos: no branch below recovers those.
-        if isinstance(item, dict) and item.get("images") is not None:
+        # Hide the images, but keep the videos: no branch below recovers them.
+        if isinstance(item, dict) and item.get("images") is not None and not (
+            _vlm_column_count(item["images"]) and _vlm_turns_wait_for_images(messages, image_markers)
+        ):
             item = {
                 key: value for key, value in item.items()
                 if key in ("video", "videos")
@@ -7511,8 +7924,11 @@ def _extract_vlm_pc_media(
             from unsloth_zoo.vision_utils import process_vision_info
 
             raw_images = item["images"]
-            vision_infos = [{"image": raw_images[i]} for i in range(len(raw_images))]
-            extracted = process_vision_info(vision_infos, return_video_kwargs=True, keep_image_size=True)
+            parts = [{"type": "image", "image": raw_images[i]} for i in range(len(raw_images)) if raw_images[i] is not None]
+            vision_infos = [{"role": "user", "content": parts}]
+            extracted = process_vision_info(
+                vision_infos, return_video_kwargs=True, keep_image_size=True, image_processor=False,
+            )
             images = extracted[0] if isinstance(extracted, tuple) and extracted else None
             if images is None:
                 images = []
@@ -9153,6 +9569,14 @@ def _validate_mlx_training_row(target, item):
         raise ValueError(error)
 
 
+def _check_one_modality(images, audio):
+    if len({(bool(row), bool(clips)) for row, clips in zip(images, audio)}) > 1:
+        raise ValueError(
+            "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
+            "Group rows with the same combination of images and audio."
+        )
+
+
 def _processor_vlm_inputs(
     processor,
     texts,
@@ -9167,6 +9591,17 @@ def _processor_vlm_inputs(
     all_video_kwargs=None,
 ):
     _validate_mlx_image_input(processor, any(all_images) or any(all_videos or ()))
+    if getattr(processor, "_unsloth_one_modality", False):
+        _check_one_modality(all_images, all_audio or [()] * len(texts))
+    model_type = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    marker = getattr(processor, "image_token", None)
+    if any(all_images) and marker and model_type in ("gemma4", "gemma4_unified"):
+        # Gemma 4 consumes a flat list of images across prompts.
+        for index, (text, row) in enumerate(zip(texts, _nest_vlm_images_by_sample(all_images))):
+            if text.count(marker) != len(row):
+                raise ValueError(
+                    f"Unsloth: row {index} has {len(row)} images and {text.count(marker)} image markers."
+                )
     legacy = legacy_image_inputs(
         processor, texts, all_images, max_seq_length, truncation, image_context_limit,
     )
@@ -9188,10 +9623,6 @@ def _processor_vlm_inputs(
                 f"Unsloth MLX: `{type(processor).__name__}` does not accept video "
                 "inputs. Video rows need a video-capable processor (Qwen-VL family)."
             )
-        # The loader stamps `_unsloth_model_type`; HF processors have no `model_type`.
-        model_type = getattr(processor, "_unsloth_model_type", None) or getattr(
-            processor, "model_type", None
-        )
         model_type = _mlx_vlm_canonical_model_type(model_type)
         if model_type in _VLM_TEXT_ONLY_EMBEDDER_MODEL_TYPES:
             raise ValueError(
@@ -9648,15 +10079,15 @@ def _collate_vlm_prompt_completion_batch(
     all_video_kwargs = []
 
     for item in items:
-        prompt_raw = item.get("prompt", "")
-        completion_raw = item.get("completion", "")
-        prompt = _normalize_vlm_messages(prompt_raw)
-        completion = _normalize_vlm_messages(completion_raw)
-        # If the completion is chat-style, wrap a raw prompt as a user message so both render through one template.
-        if isinstance(completion, list) and isinstance(prompt, str):
-            prompt = [{"role": "user", "content": prompt}]
+        if item.get("image") is not None:
+            turns, completion = item.get("prompt", ""), item.get("completion", "")
+            turns = turns + (completion if isinstance(completion, list) else []) if isinstance(turns, list) else [{"content": str(turns)}]
+            item = _read_vlm_image_column(item, turns, processor, reject_mlx_valued)
+        item = _read_vlm_prompt_completion_images(item, processor)
+        prompt, completion = _vlm_prompt_completion(item, processor)
         prompt_messages = prompt if isinstance(prompt, list) else None
         completion_messages = completion if isinstance(completion, list) else None
+        template_options = _vlm_row_template_options(item, prompt_messages)
         # Scan the completion too, so a misplaced clip cannot pass the gate.
         if any(_vlm_audio_part_state(completion_messages or [])):
             raise ValueError(
@@ -9679,33 +10110,43 @@ def _collate_vlm_prompt_completion_batch(
                 prompt_messages, audio, processor,
             )
         all_audio.append(audio)
+        item = _bind_mixed_media(
+            item, (prompt_messages or []) + (completion_messages or []), processor, prompt_completion=True,
+        )
 
         if prompt_messages is not None:
             prompt_text = _render_vlm_messages(
                 processor,
                 prompt_messages,
                 add_generation_prompt=True,
+                **template_options,
             )
         else:
             prompt_text = str(prompt)
 
         if completion_messages is not None:
-            combined = prompt_messages + completion_messages
-            prompt_completion_text = _render_vlm_messages(processor, combined)
-            images, videos, video_kwargs = _extract_vlm_pc_media(
-                item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
-            )
-            prompt_text = _common_text_prefix(
-                prompt_text, prompt_completion_text,
-            )
-            completion_text = prompt_completion_text[len(prompt_text):]
+            render = partial(_render_vlm_messages, processor, **template_options)
+            full_text, end = _split_rendered_chat(render, prompt_text, prompt_messages, completion_messages)
+            prompt_text, completion_text = full_text[:end], full_text[end:]
         else:
-            images, videos, video_kwargs = _extract_vlm_pc_media(
-                item, prompt_messages, completion_messages, image_size,
-                size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
-            )
             completion_text = str(completion)
+        markers = _vlm_image_markers(processor)
+        images, videos, video_kwargs = _extract_vlm_pc_media(
+            item, prompt_messages, completion_messages, image_size,
+            size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+            image_markers=markers,
+        )
+        # Pictures beyond the prompt's places belong to the completion; a marker alone may be an answer quoting it.
+        prompt_places = image_places(prompt_messages or [{"content": str(prompt)}], markers)
+        bare, filled = _vlm_vision_part_state(completion_messages)
+        written = str(completion_messages)
+        if filled or bare and any(completion_text.count(marker) > written.count(marker) for marker in (*markers, "<|image_")) or (
+            prompt_places is not None and len(images) > prompt_places
+        ):
+            raise ValueError(
+                "Unsloth MLX: an image in the completion half is not supported; "
+                "put the image in the prompt so it conditions the response."
+            )
 
         prompt_texts.append(prompt_text)
         completion_texts.append(completion_text)
@@ -9914,6 +10355,19 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
         _validate_mlx_training_row(processor, item)
         formatted_items.append(item)
 
+    collate = partial(
+        _collate_formatted_vlm_rows, processor=processor, max_seq_length=max_seq_length, image_size=image_size,
+        reject_mlx_valued=reject_mlx_valued, ignore_token_ids=ignore_token_ids,
+        completion_only_loss=completion_only_loss, return_prompt_completion=return_prompt_completion,
+        image_context_limit=image_context_limit,
+    )
+    return collate_image_column_rows(
+        collate, formatted_items, partial(_known_vlm_picture_rows, processor), _tell_vlm_image_column,
+    )
+
+
+def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, image_size, reject_mlx_valued,
+                                ignore_token_ids, completion_only_loss, return_prompt_completion, image_context_limit):
     if (
         formatted_items
         and isinstance(formatted_items[0], dict)
@@ -9938,6 +10392,9 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
 
     for item in formatted_items:
         raw = _select_vlm_messages_or_raw(item)
+        if raw is not item:
+            read = _read_vlm_image_column(item, raw, processor, reject_mlx_valued)
+            raw, item = _place_vlm_column_images(processor, read, raw), read
         if raw is item:
             text = render_mlx_chat_example(processor, item, is_vlm=True)
             # A bare message list still carries media parts.
@@ -9947,7 +10404,8 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             )
         else:
             messages = _normalize_vlm_messages(raw)
-            text = _render_vlm_messages(processor, messages)
+            item = _bind_mixed_media(item, messages, processor)
+            text = _render_vlm_messages(processor, messages, **_vlm_row_template_options(item, messages))
         if not text:
             raise ValueError(
                 "Unsloth MLX VLM: no text could be rendered for this dataset row. "
@@ -9963,7 +10421,7 @@ def _collate_vlm_batch(items, processor, max_seq_length, image_size,
             if split is not messages and raw is item:
                 text = render_mlx_chat_example(processor, split, is_vlm=True)
             elif split is not messages:
-                text = _render_vlm_messages(processor, split)
+                text = _render_vlm_messages(processor, split, **_vlm_row_template_options(item, split))
         all_texts.append(text)
         all_images.append(images)
         all_videos.append(videos)
@@ -10195,27 +10653,30 @@ def _filter_trainable_vlm_indices(
 ):
     """Filter VLM rows before batching, matching CUDA dataset.filter order."""
     kept_indices = []
-    formatted_items = {} if formatting_func is not None else None
+    cache_rows = formatting_func is not None and not getattr(formatting_func, "_unsloth_read_per_slot", False)
+    formatted_items = {} if cache_rows else None
     supervision = {}
     removed = 0
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
     media_pins = []
+    library_code = _vlm_pipeline_is_library_code(processor, response_mask_fn, image_size)
     for idx in indices:
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
         )
-        batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
-            [item],
-            processor,
-            config,
-            max_seq_length,
-            image_size,
-            response_mask_fn=response_mask_fn,
-            formatting_func=None,
-            ignore_token_ids=ignore_token_ids,
-            completion_only_loss=completion_only_loss,
-            return_prompt_completion=True,
-        )
+        with _vlm_sizes_only(library_code):
+            batch_dict, is_prompt_completion = _build_response_masked_vlm_batch(
+                [item],
+                processor,
+                config,
+                max_seq_length,
+                image_size,
+                response_mask_fn=response_mask_fn,
+                formatting_func=None,
+                ignore_token_ids=ignore_token_ids,
+                completion_only_loss=completion_only_loss,
+                return_prompt_completion=True,
+            )
         valid_rows = _vlm_trainable_label_rows(batch_dict)
         # Removal uses the causal-shift predicate, the checker flag the full row; a 1-token row can pass only one.
         labels = batch_dict.get("labels")
@@ -10369,6 +10830,68 @@ def _pinned_finite_vlm_row(item, checker_good=True, *, _all_pins=None, snapshot=
         checker_good,
         tuple(pins),
     )
+
+
+def _same_decoded_vlm_picture(first, second):
+    """Not Pillow's ==: it leaves out palette alpha and EXIF edits, and copies both pictures whole."""
+    if (first.mode, first.size, first.info) != (second.mode, second.size, second.info):
+        return False
+    if getattr(first, "_exif", None) != getattr(second, "_exif", None):
+        return False
+    if any(first.getpalette(raw) != second.getpalette(raw) for raw in ("RGB", None)):
+        return False
+    width, height = first.size
+    rows = max(1, (1 << 18) // max(1, width))
+    boxes = ((0, top, width, min(height, top + rows)) for top in range(0, height, rows))
+    return all(first.crop(box).tobytes() == second.crop(box).tobytes() for box in boxes)
+
+
+def _same_vlm_value(first, second, _depth=0):
+    """Exact equality of two reads of one row; anything unknown counts as different."""
+    if first is second:
+        return True
+    kind = type(first)
+    if kind is not type(second) or _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
+        return False
+    if kind is dict:
+        return list(first) == list(second) and all(
+            _same_vlm_value(first[key], second[key], _depth + 1) for key in first
+        )
+    if kind in (list, tuple):
+        return len(first) == len(second) and all(
+            _same_vlm_value(a, b, _depth + 1) for a, b in zip(first, second)
+        )
+    if kind is float:
+        return first.hex() == second.hex()
+    if kind in (str, int, bool, bytes, bytearray):
+        return first == second
+    if kind is _LazyVLMImage:
+        return first.path == second.path
+    if kind is np.ndarray:
+        return first.dtype == second.dtype and not first.dtype.hasobject and np.array_equal(first, second)
+    pil_image = sys.modules.get("PIL.Image")
+    if pil_image is not None and isinstance(first, pil_image.Image):
+        return (
+            _vlm_pil_image_is_decoded(first) and _vlm_pil_image_is_decoded(second)
+            and _same_decoded_vlm_picture(first, second)
+        )
+    return False
+
+
+def _shared_finite_vlm_row(kept, item, checker_good, all_pins):
+    """kept (an earlier read of the row) if this read equals it, so epochs do not each hold the pictures."""
+    pins = []
+    row = _pinned_finite_vlm_row(item, checker_good, _all_pins=pins)
+    if kept is not None:
+        try:
+            if [taken for _, taken in kept.pins] == [taken for _, taken in pins] and _same_vlm_value(
+                kept.item, row.item
+            ):
+                return kept
+        except Exception:
+            pass
+    all_pins.extend(pins)
+    return row
 
 
 # Descriptors are captured at import so later mx.array patches cannot forge shape or dtype.
@@ -10905,6 +11428,64 @@ def recompute_in_backward(fn, captured):
     return call
 
 
+def _preprocessing_rng_states():
+    """Comparable copies of the global generators a processor can draw from; an unreadable one equals nothing."""
+    states = []
+    torch_module = sys.modules.get("torch")
+    for read in (
+        random.getstate,
+        lambda: pickle.dumps(np.random.get_state(legacy=False)),
+        lambda: None if torch_module is None else torch_module.random.get_rng_state().numpy().tobytes(),
+        lambda: _mlx_rng_key() or object(),
+    ):
+        try:
+            states.append(read())
+        except Exception:
+            states.append(object())
+    return states
+
+
+_VLM_LIBRARY_PACKAGES = frozenset({"transformers", "mlx_vlm", "unsloth", "unsloth_zoo"})
+_VLM_DECORATOR_PACKAGES = _VLM_LIBRARY_PACKAGES | {"torch", "functools", "contextlib", "dataclasses"}
+
+
+def _vlm_pipeline_is_library_code(processor, *hooks):
+    def root(module):
+        return str(module).partition(".")[0]
+
+    pending = [processor, *hooks] + [
+        getattr(processor, name, None)
+        for name in ("tokenizer", "image_processor", "video_processor", "feature_extractor")
+    ]
+    seen = {}
+    while pending:
+        value = pending.pop()
+        if value is None or isinstance(value, (type, int, str, tuple, list)) or id(value) in seen:
+            continue
+        seen[id(value)] = value
+        if isinstance(value, partial):
+            pending += [value.func, *filter(callable, (*value.args, *value.keywords.values()))]
+        elif isinstance(value, types.MethodType):
+            pending += [value.__func__, value.__self__]
+        elif isinstance(value, (types.FunctionType, functools._lru_cache_wrapper)):
+            # functools.wraps copies __module__, so ask where the function was really defined.
+            if isinstance(value, types.FunctionType) and (
+                root(value.__globals__.get("__name__")) not in _VLM_DECORATOR_PACKAGES
+            ):
+                return False
+            pending.append(getattr(value, "__wrapped__", None))
+        elif root(type(value).__module__) not in _VLM_LIBRARY_PACKAGES:
+            return False
+        else:
+            pending += filter(callable, getattr(value, "__dict__", {}).values())
+            for klass in type(value).__mro__[:-1]:
+                for member in vars(klass).values():
+                    member = member.fget if isinstance(member, property) else getattr(member, "__func__", member)
+                    if callable(member):
+                        pending.append(member)
+    return True
+
+
 @contextlib.contextmanager
 def _preserved_preprocessing_rng():
     """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
@@ -11152,6 +11733,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         "_visit_epoch_cache",
         "_mru",
         "_descriptors",
+        "_survey_drew_nothing",
         "_audio_flags",
         "_widths",
         "_padable",
@@ -11208,6 +11790,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         self._visit_epoch_cache = None
         self._mru = None
         self._descriptors = None
+        self._survey_drew_nothing = False
         self._audio_flags = None
         self._widths = None
         self._padable = None
@@ -11435,10 +12018,15 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                     return seen_bad, seen_good
         return seen_bad, seen_good
 
+    def _is_library_code(self):
+        return _vlm_pipeline_is_library_code(self._processor, self._response_mask_fn, self._image_size)
+
     def advance_preprocessing(self, visits):
         """Replays the processor over the first visits so a resumed run's RNG draws match the killed run."""
         visits = min(operator.index(visits), len(self._schedule))
         if visits <= 0:
+            return
+        if self._survey_drew_nothing and self._is_library_code():
             return
         self._mru = None
         for visit in range(visits):
@@ -11457,9 +12045,13 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         forbidden_sets = []
         audio_flags = []
         real_tokens = []
-        with _preserved_preprocessing_rng():
+        with _preserved_preprocessing_rng(), _vlm_sizes_only(self._is_library_code()):
+            rng_before = _preprocessing_rng_states()
+            drew_nothing = True
             for index in range(len(self._schedule)):
                 batch = self._build_batch(index)
+                # After every batch: a processor that seeds itself can end on the state it started from.
+                drew_nothing = drew_nothing and _preprocessing_rng_states() == rng_before
                 real_tokens.append(_real_token_count(batch))
                 width, axes, padable, forbidden = _vlm_width_survey(
                     batch,
@@ -11477,6 +12069,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                 padable_flags.append(bool(padable))
                 forbidden_sets.append(forbidden)
         self._descriptors = tuple(families)
+        self._survey_drew_nothing = drew_nothing
         self._real_tokens = tuple(real_tokens)
         self._audio_flags = tuple(audio_flags)
         self._widths = tuple(widths)
@@ -11706,21 +12299,25 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
         )
 
     if formatted_items is None:
-        # Rows are read per scheduled slot so stochastic datasets refresh.
+        # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
-        rows = tuple(
-            # Release before pinning: a pin holds its payload and would keep each file open.
-            _pinned_finite_vlm_row(
-                _release_vlm_row_image_handles(
-                    _format_vlm_row_gating_audio(
-                        dataset[idx], formatting_func, processor,
-                    )
-                ),
-                True if _supervision is None else _supervision[idx],
-                _all_pins=media_pins,
-            )
-            for batch in schedule for idx in batch
-        )
+        first_reads = {}
+        rows = []
+        for batch in schedule:
+            for idx in batch:
+                # Release before pinning: a pin holds its payload and would keep each file open.
+                row = _shared_finite_vlm_row(
+                    first_reads.get(idx),
+                    _release_vlm_row_image_handles(
+                        _format_vlm_row_gating_audio(
+                            dataset[idx], formatting_func, processor,
+                        )
+                    ),
+                    True if _supervision is None else _supervision[idx],
+                    media_pins,
+                )
+                first_reads.setdefault(idx, row)
+                rows.append(row)
         _verify_vlm_media_pins(media_pins)
         remapped = []
         offset = 0
@@ -13373,7 +13970,10 @@ def _iter_lazy_tokenized_text_rows(
                     state=state,
                 )
                 if labeled is None and assistant_only_loss:
-                    labeled = _tokenize_mlx_assistant_messages_row(tokenizer, row, state=state)
+                    labeled = _tokenize_mlx_assistant_messages_row(
+                        tokenizer, row, state=state,
+                        after_generation_prompt=assistant_only_loss == ASSISTANT_ONLY_AFTER_GENERATION_PROMPT,
+                    )
             if labeled is not None:
                 ids, labels = labeled
                 if max_seq_length is not None:
@@ -13553,7 +14153,8 @@ class _LazyTextPrefetcher:
     _QUIESCE_TIMEOUT = 30.0
 
     def __init__(self, make_iterator, depth, skip_batches=0,
-                 finalize=None, include_epoch=False):
+                 finalize=None, include_epoch=False, on_skipped=None):
+        self._on_skipped = on_skipped
         self._make_iterator = make_iterator
         self._depth = int(depth)
         self._skip_batches = int(skip_batches)
@@ -13580,7 +14181,9 @@ class _LazyTextPrefetcher:
                 if self._stop.is_set():
                     return
                 try:
-                    next(iterator)
+                    skipped = next(iterator)
+                    if self._on_skipped is not None and skipped.labels is not None:
+                        self._on_skipped(skipped.labels)
                 except StopIteration:
                     if self._stop.is_set():
                         return  # cooperative stop during skip, not exhaustion
@@ -14444,8 +15047,8 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_batches=0,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
-                             width_policy=None):
-    """Yields (batch, lengths, labels); labels is None unless prompt/completion masking applies."""
+                             width_policy=None, on_skipped=None):
+    """Yields (batch, lengths, labels)."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):
@@ -14478,6 +15081,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                 None,
                 prefetch_depth,
                 skip_batches=prefetch_skip_batches,
+                on_skipped=on_skipped,
             )
             prefetcher._make_iterator = (
                 lambda pf=prefetcher: _iterate_lazy_text_training_batches(
@@ -18349,8 +18953,8 @@ _MODEL_WEIGHT_SUFFIXES = (
     ".pth",
 )
 _MODEL_SIDECAR_SUFFIXES = (".json", ".jinja", ".model", ".txt", ".py")
-# Merged saves emit MLX weights: a copied GPTQ/AWQ descriptor would mis-detect the export as packed.
-_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json"})
+# A copied GPTQ/AWQ or ModelOpt descriptor would make this MLX export look packed.
+_PACKED_QUANT_SIDECARS = frozenset({"quantize_config.json", "quant_config.json", "hf_quant_config.json"})
 
 
 def _asset_link_stays_in_the_model(file, source):
@@ -18511,7 +19115,7 @@ def _copy_source_sidecars(src_path, path):
         if not source.is_file():
             continue
         name = source.name
-        if name in _CORE_SAVE_FILENAMES:
+        if name in _CORE_SAVE_FILENAMES or name == "adapter_config.json":
             continue
         if name in _PACKED_QUANT_SIDECARS:
             continue
@@ -18913,11 +19517,11 @@ def refuse_released_vision(model, action, *, whole_model=True) -> None:
 _SAVED_AT_ONCE = 128 << 20  # bytes
 
 
-def _write_safetensors(path, tensors, blocks=None):
+def _write_safetensors(path, tensors, blocks=None, form="mlx"):
     """Empties `tensors`, evaluating a few at a time. `blocks`: name to a function that yields its rows or bytes in pieces."""
     names = {mx.bool_: "BOOL", mx.float16: "F16", mx.bfloat16: "BF16", mx.float32: "F32", mx.uint8: "U8", mx.uint16: "U16",
              mx.uint32: "U32", mx.uint64: "U64", mx.int8: "I8", mx.int16: "I16", mx.int32: "I32", mx.int64: "I64", mx.complex64: "C64"}
-    header, end, batch, blocks = {"__metadata__": {"format": "mlx"}}, 0, [], blocks or {}
+    header, end, batch, blocks = {"__metadata__": {"format": form}}, 0, [], blocks or {}
     for name, value in tensors.items():
         header[name] = {"dtype": names[value.dtype], "shape": list(value.shape), "data_offsets": [end, end := end + value.nbytes]}
     text = json.dumps(header).encode()
@@ -18985,11 +19589,44 @@ def _copied_tensors(path, names):
     return {name: copy(header[name]) for name in names}
 
 
-def _save_model_files(path, model, blocks=None):
+def _base_layout(model, blocks, trained):
+    from .hub_names import base_layout, source_shapes
+
+    parameters, shapes, layout, why = dict(mlx.utils.tree_flatten(model.parameters())), {}, None, ""
+    try:
+        folder = Path(_get_src_path(model))
+        base = json.loads((folder / "config.json").read_text(encoding="utf-8"))
+        if base.get("model_type") != (_get_model_config(model) or {}).get("model_type"):
+            return None  # the text half of a multimodal model: its own class reads MLX's names
+        owners = [model]
+        vlm = type(model).__module__.startswith("mlx_vlm.")
+        if vlm:
+            towers = ("vision_tower", "vision_model", "vision_encoder", "visual", "language_model", "audio_tower", "audio_model")
+            owners += [getattr(model, name, None) for name in towers]
+        owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
+        shapes = source_shapes(folder, vlm=vlm)
+        layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
+    except Exception as error:
+        why = f" ({type(error).__name__}: {error})"
+    moved = {piece[0] for pieces in (layout or {}).values() for piece in pieces if piece[1:4] != (None, None, None)}
+    if layout and not moved and all(source == pieces[0][0] for source, pieces in layout.items()):
+        return None
+    if not layout or not moved.isdisjoint(blocks):
+        if any(shapes.get(name) != tuple(value.shape) for name, value in parameters.items()):
+            print(f"Unsloth: The merged model keeps MLX's tensor names: MLX can load it, but transformers and vLLM may not{why}.")
+        return None
+    return layout, shapes
+
+
+def _save_model_files(path, model, blocks=None, layout=None):
     """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
     path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
+    if layout:
+        from .hub_names import to_base
+        weights = to_base(weights, *layout)
+        blocks = {name: blocks[pieces[0][0]] for name, pieces in layout[0].items() if pieces[0][0] in (blocks or {})}
     size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
     model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
@@ -19016,7 +19653,7 @@ def _save_model_files(path, model, blocks=None):
             _inherit_target_permissions(target, earlier[0])
             keep_mode(target, earlier[0], add=stat.S_IWUSR)
         try:
-            _write_safetensors(target, shard, blocks)
+            _write_safetensors(target, shard, blocks, **({"form": "pt"} if layout else {}))
         except BaseException:
             for tmp_file in replaced.values():
                 tmp_file.unlink(missing_ok=True)
@@ -19026,10 +19663,55 @@ def _save_model_files(path, model, blocks=None):
         os.replace(tmp_file, target)
     index = {"metadata": {"total_size": size, "total_parameters": count}, "weight_map": dict(sorted(weight_map.items()))}
     (path / "model.safetensors.index.json").write_text(json.dumps(index, indent=4))
+    return set(weight_map.values())
+
+
+_LORA_ADAPTER_FILES = (
+    "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
+    "unsloth_gguf.json", "mtp_head.safetensors",
+)
+
+
+def _move_aside_lora_adapter(directory):
+    """Move an earlier adapter aside rather than delete it: it may be the only copy."""
+    if not (directory / "adapter_config.json").is_file():
+        return
+    target, suffix = directory / "lora_adapter_before_merge", 1
+    while os.path.lexists(target):
+        suffix += 1
+        target = directory / f"lora_adapter_before_merge_{suffix}"
+    target.mkdir(mode=0o700)
+    moved = [directory / name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
+    # Resolve the entire chain before moving any of its targets.
+    links = {p: p.resolve(strict=True) for p in moved if p.is_symlink()}
+    for source, dest in links.items():
+        if dest.parent == directory.resolve() and directory / dest.name in moved:
+            link = dest.name
+        else:
+            link = dest if source.readlink().is_absolute() else os.path.relpath(dest, target.resolve())
+        (target / source.name).symlink_to(link)
+    for source in moved:
+        if source in links:
+            source.unlink()
+        else:
+            os.replace(source, target / source.name)
+    print(f"Unsloth: Moved the earlier LoRA adapter to {target}.")
+
+
+def _remove_earlier_weights(directory, keep):
+    from .push_files import MLX_WEIGHT
+
+    for name in os.listdir(directory):
+        if name in keep or not (name == "hf_quant_config.json" or MLX_WEIGHT.fullmatch(name)):
+            continue
+        try:
+            (directory / name).unlink()
+        except OSError as error:
+            print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
-                      quantize_unquantized=False):
+                      quantize_unquantized=False, base_names=False):
     """quantize_unquantized is only set by merged_4bit, never inferred from dequantize=False."""
     from . import repack
 
@@ -19039,7 +19721,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
         model.eval()
         try:
             with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
-                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized)
+                _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized, base_names)
         finally:
             if getattr(model, "_unsloth_tables_read_to_save", ()) or getattr(model, "_unsloth_unread_tables", ()):
                 from .batch_rows import forget_ngram_tables
@@ -19047,7 +19729,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             mx.clear_cache()
 
 
-def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized):
+def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized, base_names=False):
     from mlx_lm.utils import create_model_card, dequantize_model
     from mlx.utils import tree_unflatten
 
@@ -19061,6 +19743,9 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         for n, m in model.named_modules()
         if hasattr(m, "fuse")
     ]
+    if base_names:
+        trained = {name for name, _ in mlx.utils.tree_flatten(model.trainable_parameters())}
+        trained.update(f"{name}.weight" for name, _ in fused_linears)
     if fused_linears:
         model.update_modules(tree_unflatten(fused_linears))
 
@@ -19101,7 +19786,8 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    _save_model_files(path, model, blocks)
+    layout = _base_layout(model, blocks, trained) if base_names and not _model_has_quantized_module(model) else None
+    written = _save_model_files(path, model, blocks, **({"layout": layout} if layout else {}))
     config = _get_model_config(model)
 
     if config:
@@ -19129,6 +19815,9 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if not readme.exists():
             readme.write_text("---\nlibrary_name: mlx\ntags:\n- mlx\n- unsloth\n---\n")
 
+    if written:
+        _move_aside_lora_adapter(path)
+        _remove_earlier_weights(path, written)
     print(f"Unsloth: Merged model saved to {path}")
 
 
@@ -19333,6 +20022,7 @@ def save_pretrained_merged(
             model, tokenizer, save_directory,
             dequantize=(method == "merged_16bit"),
             quantize_unquantized=(method == "merged_4bit"),
+            base_names=(method == "merged_16bit"),
         )
 
     if push_to_hub:
@@ -19933,7 +20623,7 @@ def push_to_hub_merged(
 
     before_save = _stamps() if _always_save else None
     if _always_save or not (save_directory / "model.safetensors.index.json").exists():
-        save_merged_model(model, tokenizer, save_directory)
+        save_merged_model(model, tokenizer, save_directory, base_names=True)
 
     if repo_id is None:
         repo_id = save_directory.name
@@ -19959,70 +20649,61 @@ def push_to_hub_merged(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
+    from unsloth_zoo.mlx.push_files import (
+        files_not_to_push, forget_earlier_upload, merged_weight_files, remove_stale_remote_files,
+    )
     keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
 
+    weight_files, index = merged_weight_files(save_directory)
     upload_filter = {} if keep_card is False else {"ignore_patterns": ["README.md"]}
     if before_save is not None:
         import glob
         # Keep top-level sidecars: _copy_source_sidecars skips existing targets, so they can be old copies.
         upload_filter["allow_patterns"] = sorted(
             glob.escape(rel) for rel, stamp in _stamps().items()
-            if before_save.get(rel) != stamp
+            if rel in weight_files or before_save.get(rel) != stamp
             or ("/" not in rel and os.path.splitext(rel)[1] in _MODEL_SIDECAR_SUFFIXES)
         )
 
+    upload_filter["ignore_patterns"] = [
+        *upload_filter.get("ignore_patterns", ()), *files_not_to_push(save_directory, weight_files),
+    ]
+    upload = dict(folder_path=str(save_directory), repo_id=repo_id, repo_type="model", revision=revision, **upload_filter)
     commit = None
-    if _caller_wants_commit_metadata:
+    use_folder = _caller_wants_commit_metadata or not hasattr(api, "upload_large_folder")
+    if not use_folder:
+        try:
+            forget_earlier_upload(save_directory)
+        except OSError:
+            use_folder = True
+        else:
+            try:
+                api.upload_large_folder(**upload)
+            except (AttributeError, TypeError):
+                use_folder = True
+    if use_folder:
         try:
             commit = api.upload_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                commit_message=commit_message,
-                commit_description=commit_description,
-                create_pr=create_pr,
-                revision=revision,
-                **upload_filter,
+                **upload, commit_message=commit_message, commit_description=commit_description, create_pr=create_pr,
             )
         except (AttributeError, TypeError) as exc:
-            if _caller_wants_commit_metadata:
-                raise RuntimeError(
-                    "Unsloth: upload_folder() failed but commit metadata "
-                    "or create_pr=True was requested; upload_large_folder() "
-                    "cannot preserve commit_message, commit_description, or "
-                    "create a PR. Upgrade huggingface_hub or retry without "
-                    "those kwargs."
-                ) from exc
-            api.upload_large_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                revision=revision,
-                **upload_filter,
-            )
-    else:
-        try:
-            api.upload_large_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                revision=revision,
-                **upload_filter,
-            )
-        except (AttributeError, TypeError):
-            api.upload_folder(
-                folder_path=str(save_directory),
-                repo_id=repo_id,
-                repo_type="model",
-                commit_message=commit_message,
-                commit_description=commit_description,
-                create_pr=create_pr,
-                revision=revision,
-                **upload_filter,
-            )
+            if not _caller_wants_commit_metadata:
+                raise
+            raise RuntimeError(
+                "Unsloth: upload_folder() failed but commit metadata or create_pr=True was requested; "
+                "upload_large_folder() cannot preserve commit_message, commit_description, or create a PR. "
+                "Upgrade huggingface_hub or retry without those kwargs."
+            ) from exc
     if keep_card:
         add_tags_to_hub_model_card(api, repo_id, tags, revision, create_pr, commit)
     print(f"Unsloth: Pushed to https://huggingface.co/{repo_id}")
+
+    if weight_files:
+        # upload_folder opens no pull request when nothing changed, so the deletions need their own.
+        pull_request = getattr(commit, "pr_revision", None)
+        remove_stale_remote_files(
+            api, repo_id, weight_files, index, pull_request or revision, create_pr=bool(create_pr and not pull_request),
+        )
 
 
 def push_to_hub_gguf(
@@ -20103,6 +20784,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
         _raise_rejected,
         _reject_dora_dropout,
         group_peft_lora_pairs,
+        peft_spellings,
+        rename_to_mlx_tree,
     )
     import mlx.core as mx
     import mlx.nn as nn
@@ -20125,6 +20808,9 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"Unsloth MLX: {adapter_dir!r} has no LoRA tensor pairs."
         )
     by_name = dict(model.named_modules())
+    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name)
+    full_state, full_state_paths = rename_to_mlx_tree(full_state, by_name)
+    renamed = any(mlx != name for mlx, name in (peft_paths | full_state_paths).items())
     linear_types = (nn.Linear, nn.QuantizedLinear)
     dropout = float(cfg.get("lora_dropout") or 0.0)
     unmatched = []
@@ -20151,7 +20837,8 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
                 "unsupported linear variant)"
             )
             continue
-        scale = _effective_scale(cfg, path, rank)
+        # alpha_pattern is written for the names in the adapter file.
+        scale = _effective_scale(cfg, peft_paths[path], rank)
         mag = pairs[path].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")
@@ -20289,7 +20976,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
     for _name in sorted(set(cfg.get("modules_to_save") or [])):
         for _parent_path, _parent in by_name.items():
             # Raw endswith, matching peft's selection (["head"] wraps lm_head).
-            if not _parent_path.endswith(_name):
+            if not any(p.endswith(_name) for p in (peft_spellings(_parent_path) if renamed else (_parent_path,))):
                 continue
             for _k, _v in _tree_flatten(_parent.parameters()):
                 _tname = _k.rsplit(".", 1)[-1]

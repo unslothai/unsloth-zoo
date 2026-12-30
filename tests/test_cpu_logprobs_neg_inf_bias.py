@@ -53,3 +53,48 @@ def test_masked_vocab_rows_give_finite_entropy_and_grad(head_grad):
     if head_grad:
         assert torch.isfinite(weight.grad).all()
         assert (weight.grad[torch.isneginf(bias)] == 0).all()
+
+
+@pytest.mark.parametrize("head_grad", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("mask_value", [-1e9, NEG])
+def test_entropy_is_independent_of_target_with_masked_logits(head_grad, compiled, mask_value):
+    g = torch.Generator().manual_seed(2026)
+    hidden = torch.randn(1, 8, generator = g).repeat(5, 1).requires_grad_()
+    weight = (torch.randn(17, 8, generator = g) / 4).requires_grad_(head_grad)
+    bias = torch.zeros(17)
+    bias[0] = mask_value
+    bias.requires_grad_(head_grad)
+    targets = torch.tensor([0, 1, 2, 3, 0])
+    score = torch.compile(cpu_chunked_log_probs, backend = "aot_eager", fullgraph = True) if compiled else cpu_chunked_log_probs
+    lp, entropy, *_ = score(hidden, weight, bias, targets, 1.0, None, outputs = ("entropy",), rows = 2)
+    ref_lp = torch.log_softmax(hidden.double() @ weight.double().t() + bias.double(), dim = -1)
+    ref_entropy = -(ref_lp.exp() * ref_lp.masked_fill(ref_lp.isneginf(), 0.0)).sum(-1)
+    torch.testing.assert_close(lp, ref_lp.gather(1, targets[:, None]).squeeze(1).float())
+    torch.testing.assert_close(entropy, ref_entropy.float())
+    params = (hidden, weight, bias) if head_grad else (hidden,)
+    torch.testing.assert_close(torch.autograd.grad(2.0 * entropy.sum(), params),
+                               torch.autograd.grad(2.0 * ref_entropy.sum(), params))
+
+
+def test_only_unmasked_target_has_zero_entropy_gradient():
+    hidden = torch.ones(2, 4, requires_grad = True)
+    weight = torch.ones(5, 4, requires_grad = True)
+    bias = torch.tensor([NEG, NEG, 0.0, NEG, NEG], requires_grad = True)
+    targets = torch.tensor([2, 2])
+    lp, entropy, *_ = cpu_chunked_log_probs(hidden, weight, bias, targets, 1.0, None, outputs = ("entropy",))
+    torch.testing.assert_close(lp, torch.zeros_like(lp))
+    torch.testing.assert_close(entropy, torch.zeros_like(entropy))
+    (lp + 1000.0 * entropy).sum().backward()
+    for param in (hidden, weight, bias):
+        torch.testing.assert_close(param.grad, torch.zeros_like(param))
+
+
+def test_entropy_request_keeps_trainable_head_log_probs_bitwise():
+    g = torch.Generator().manual_seed(7)
+    hidden = torch.randn(40, 16, generator = g).requires_grad_()
+    weight = torch.randn(500, 16, generator = g).requires_grad_()
+    targets = torch.randint(0, 500, (40,), generator = g)
+    plain, with_entropy = (cpu_chunked_log_probs(hidden, weight, None, targets, 0.7, None, 30.0, 1.0, outputs, rows = 7)[0]
+                           for outputs in ((), ("entropy",)))
+    assert torch.equal(plain, with_entropy)

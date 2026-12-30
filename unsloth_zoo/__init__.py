@@ -4,7 +4,7 @@
 # Evaluating `str | Path` annotations is a TypeError on Python 3.9.
 from __future__ import annotations
 
-__version__ = "2026.12.14"
+__version__ = "2026.12.15"
 
 import os
 import multiprocessing
@@ -109,71 +109,104 @@ del _OFFLINE_TRUE, _offline_env
 # A 429 is an account limit, so it lowers the stream ceiling, not the memory caps.
 from pathlib import Path
 def has_429_exact_full_read(log_dir: str | Path) -> bool:
-    log_dir = Path(log_dir).expanduser()
-    if not log_dir.is_dir():
-        return False
-    # Logs are append-only and can be huge: unchanged inode, size and mtime reuse the last answer.
-    marker = b"429 Too Many Requests"
-    keep = len(marker) - 1
-    manifest_path = log_dir / ".unsloth_429_scan.json"
     import json
     import os
     import stat
+    log_dir = Path(log_dir).expanduser()
+    marker = b"429 Too Many Requests"
+    keep = len(marker) - 1
+    # hf_xet keeps about 250 MB of logs; logs past the total are read by later imports.
+    max_file, max_total, max_manifest = 64 << 20, 256 << 20, 4 << 20
+    manifest_path = log_dir / ".unsloth_429_scan.json"
+    try:
+        with os.scandir(log_dir) as entries:
+            paths = {e.name: e.path for e in entries if e.name.endswith(".log")}
+    except OSError:
+        return False
     # In a shared HF cache another account can plant a FIFO here, and open() would hang every import.
     def open_regular(path):
-        f = open(path, "rb", opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
+        f = open(path, "rb", buffering = 0, opener = lambda p, fl: os.open(p, fl | getattr(os, "O_NONBLOCK", 0)))
         if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
             f.close()
             raise OSError(f"{path} is not a regular file")
         return f
     try:
         with open_regular(manifest_path) as f:
-            previous = json.loads(f.read().decode("utf-8"))
+            if os.fstat(f.fileno()).st_size > max_manifest:
+                raise ValueError("oversized manifest")
+            previous = json.loads(f.read(max_manifest).decode("utf-8"))
         if not isinstance(previous, dict):
             previous = {}
     except Exception:
         previous = {}
-    seen = {}
-    found = dirty = False
-    for log_file in log_dir.glob("*.log"):
+    seen, todo = {}, []
+    for name, path in paths.items():
         try:
-            st = log_file.stat()
-            key = [st.st_ino, st.st_size, st.st_mtime_ns]
-            cached = previous.get(log_file.name)
-            if isinstance(cached, list) and len(cached) == 4 and cached[:3] == key:
-                hit = bool(cached[3])
-            else:
-                hit, dirty = False, True
-                with open_regular(log_file) as f:
-                    tail = b""
-                    while block := f.read(1 << 20):
-                        if marker in block or marker in tail + block[:keep]:
-                            hit = True
-                            break
-                        tail = block[-keep:]
-            seen[log_file.name] = key + [hit]
+            st = os.stat(path)
         except OSError:
             continue
-        if hit:
-            found = True
-            break
-    if dirty:
-        tmp = None
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        key = [st.st_ino, st.st_size, st.st_mtime_ns]
+        cached = previous.get(name)
+        start = 0
+        if isinstance(cached, list) and len(cached) == 4:
+            grown = cached[0] == key[0] and type(cached[1]) is int and 0 < cached[1] < key[1]
+            if cached[:3] == key or grown:
+                if cached[3]:
+                    return True
+                if not grown:
+                    seen[name] = cached
+                    continue
+                # Logs are append-only: resume at the old end, overlapping for a split marker.
+                start = max(0, cached[1] - keep)
+        todo.append((st.st_mtime_ns, name, path, key, start))
+    if not todo:
+        return False
+    buf = bytearray(keep + (1 << 18))
+    view = memoryview(buf)
+    def scan(f, start, size):
+        buf[:keep] = bytes(keep)
+        f.seek(start)
+        while size > 0 and (n := f.readinto(view[keep : keep + min(size, len(buf) - keep)])):
+            if buf.find(marker, 0, keep + n) >= 0:
+                return True
+            buf[:keep] = buf[n : n + keep]
+            size -= n
+        return False
+    found = False
+    for _, name, path, key, start in sorted(todo, reverse = True):
+        size = key[1] - start
         try:
-            if found:  # stopped early: keep what is still known about the files not reached
-                seen = {**{k: v for k, v in previous.items() if (log_dir / k).exists()}, **seen}
-            # mkstemp, not a fixed pid name: in a shared HF cache another account could pre-plant a symlink there.
-            import tempfile
-            fd, tmp = tempfile.mkstemp(prefix = f"{manifest_path.name}.", suffix = ".tmp", dir = str(log_dir))
-            with os.fdopen(fd, "w", encoding = "utf-8") as f:
-                f.write(json.dumps(seen))
-            os.replace(tmp, manifest_path)
+            with open_regular(path) as f:
+                max_total -= min(size, max_file)
+                if max_total < 0:
+                    break
+                if size <= max_file:
+                    found = scan(f, start, size)
+                else:
+                    half = max_file // 2
+                    found = scan(f, key[1] - half, half) or scan(f, start, half)
+        except OSError:
+            continue
+        seen[name] = key + [found]
+        if found:
+            break
+    seen = {**{k: v for k, v in previous.items() if k in paths}, **seen}
+    tmp = None
+    try:
+        # mkstemp, not a fixed name: in a shared HF cache another account could pre-plant a symlink.
+        import tempfile
+        fd, tmp = tempfile.mkstemp(prefix = f"{manifest_path.name}.", suffix = ".tmp", dir = str(log_dir))
+        with os.fdopen(fd, "w", encoding = "utf-8") as f:
+            f.write(json.dumps(seen))
+        os.replace(tmp, manifest_path)
+    except Exception:
+        try:
+            if tmp is not None:
+                os.unlink(tmp)
         except Exception:
-            try:
-                if tmp is not None:
-                    os.unlink(tmp)
-            except Exception:
-                pass
+            pass
     return found
 
 # Must run before any huggingface_hub import.
@@ -590,6 +623,12 @@ if not _SKIP_GPU_INIT and not _IS_CPU_BACKEND:
         from .triton_autotune_lock import install_autotune_lock as _install_autotune_lock
         _install_autotune_lock()
         del _install_autotune_lock
+    except Exception:
+        pass
+    try:
+        from .triton_kernel_load import install_kernel_load_retry as _install_kernel_load_retry
+        _install_kernel_load_retry()
+        del _install_kernel_load_retry
     except Exception:
         pass
 

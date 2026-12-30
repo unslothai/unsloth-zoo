@@ -8,6 +8,7 @@ import os
 
 import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "mxfp4_dequantize",
@@ -292,7 +293,7 @@ def _kernel_verified(device, dtype, transpose):
         return True
     try:
         verified = _probe_kernel(device, dtype, transpose)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise  # a full GPU says nothing about the kernel: decide on a later call
     except Exception as exception:
         _kernel_fail(exception)
@@ -315,7 +316,7 @@ def mxfp4_kernel_available(device = None, dtype = torch.bfloat16) -> bool:
         return False
     try:
         return _kernel_verified(device, dtype, True)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return False  # no room for the probe: nothing is cached, a later call decides
 
 
@@ -340,7 +341,7 @@ def _mxfp4_dequantize(blocks, scales, dtype, transpose, experts, token_counts, o
         return mxfp4_dequantize_torch(blocks, scales, dtype = dtype, transpose = transpose, out = out)
     try:
         return _kernel_dequantize(blocks, scales, dtype, transpose, experts, token_counts, out)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise  # not a kernel failure: keep the kernel, let the caller shrink its chunk
     except Exception as exception:
         _kernel_fail(exception)

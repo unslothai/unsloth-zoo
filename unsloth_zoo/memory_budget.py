@@ -4,6 +4,7 @@
 import functools
 import math
 import os
+import sys
 
 import torch
 
@@ -13,9 +14,12 @@ __all__ = [
     "get_max_flat_qlen",
     "_default_target_gb",
     "_host_target_gb",
+    "windows_spare_bytes",
+    "cuda_free_bytes",
     "cuda_usable_bytes",
     "cuda_reusable_bytes",
     "host_memory_bytes",
+    "spare_host_ram_bytes",
 ]
 
 def _max_flat_qlen(
@@ -63,9 +67,24 @@ def _default_target_gb(device = None):
     return _host_target_gb()
 pass
 
+# Below Unsloth's 4 GiB reserve for Windows: at 0 the fused loss raises and chunks fall back to their full size.
+_SMALLEST_WINDOWS_BUDGET = 1 << 30
+
+def windows_spare_bytes(free, index = None):
+    """Caps `free` where Windows charges card memory to its own limit (RTX Spark); Unsloth knows that limit."""
+    limit = sys.modules.get("unsloth._windows_commit")
+    return free if limit is None else limit.spare_gpu_bytes(free, index)
+pass
+
+def cuda_free_bytes(index = None):
+    """(free, total) as torch.cuda.mem_get_info gives them, with `free` capped at what Windows can still give."""
+    free, total = torch.cuda.mem_get_info(index)
+    return min(free, max(windows_spare_bytes(free, index), _SMALLEST_WINDOWS_BUDGET)), total
+pass
+
 def cuda_usable_bytes(index = None):
     """Free bytes on the device, capped by set_per_process_memory_fraction when it is set."""
-    free, total = torch.cuda.mem_get_info(index)
+    free, total = cuda_free_bytes(index)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
     if get_fraction is None:
         return free
@@ -79,9 +98,10 @@ def cuda_usable_bytes(index = None):
         return free
 pass
 
-def cuda_reusable_bytes(index = None):
+def cuda_reusable_bytes(index = None, windows_limit = False):
     """(usable, total) bytes: free plus cached unallocated blocks, capped by set_per_process_memory_fraction."""
-    free, total = torch.cuda.mem_get_info(index)
+    # Without windows_limit for offloading decisions: on a shared-memory card host copies count against it too.
+    free, total = cuda_free_bytes(index) if windows_limit else torch.cuda.mem_get_info(index)
     allocated = int(torch.cuda.memory_allocated(index))
     usable = int(free) + max(int(torch.cuda.memory_reserved(index)) - allocated, 0)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
@@ -180,4 +200,14 @@ def host_memory_bytes():
     if commit is not None:
         available = min(available, commit)
     return total, available
+pass
+
+def spare_host_ram_bytes(keep_free = 0.25, held = 0):
+    """Host RAM this process may take for optional copies while keep_free of it stays free, plus the bytes `held` for them. Ask right before each allocation."""
+    total, available = host_memory_bytes()
+    try:
+        ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or 1))
+    except ValueError:
+        ranks = 1
+    return max(0, int(available - total * keep_free) // ranks + held)
 pass

@@ -17,6 +17,7 @@ from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
 from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import has_single_experts, shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
@@ -79,6 +80,7 @@ except:
 pass
 from transformers.modeling_utils import PushToHubMixin
 from transformers.pytorch_utils import Conv1D
+import copy
 import json
 import ntpath
 import os
@@ -515,13 +517,17 @@ def _swapped_resident(module):
 
 def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if lora_stats.lora_A is None or lora_stats.lora_B is None: return W
-    # A Conv2d can share a target name with a linear (e.g. `proj`); addmm_ would fail with an opaque error.
+    if (W.ndim > 2 and lora_stats.lora_A.shape[1:] == W.shape[1:] and lora_stats.lora_B.shape[0] == W.shape[0]
+            and getattr(getattr(lora_stats, "module", None), "groups", 1) == 1):
+        flat = copy.copy(lora_stats)
+        flat.lora_A, flat.lora_B = lora_stats.lora_A.flatten(1), lora_stats.lora_B.flatten(1)
+        return _merge_lora(W.flatten(1), flat, name).unflatten(1, W.shape[1:])
     if W.ndim != 2:
         raise ValueError(
             f"Unsloth: cannot merge a LoRA adapter into `{name}`, whose weight has shape "
-            f"{tuple(W.shape)}. A LoRA delta is a matrix, so only 2-D weights can take "
-            "one, and this target is not one (a convolution, most likely, sharing its "
-            "name with a linear layer that is a legitimate target).\n"
+            f"{tuple(W.shape)}. Only linear layers and convolutions without groups can be "
+            "merged, and this target is neither (a convolution with groups, most likely, "
+            "sharing its name with a layer that is a legitimate target).\n"
             "Exclude it from `target_modules` with a more specific pattern, for example a "
             "regex that anchors on the parent module, then merge again.\n"
             "If you believe this target should be mergeable, please report it at "
@@ -1779,7 +1785,7 @@ def _merge_and_overwrite_lora(
     return count, safetensor_keys_seen
 pass
 
-# PEFT 0.18 is swapped, 0.19+ standard (huggingface/peft 3165); the layout is matched by shape.
+# PEFT below 0.19.1 is swapped, later ones standard; the layout is matched by shape.
 
 _MOE_MERGE_STATE = {
     "attempted":   0,
@@ -1970,11 +1976,11 @@ def _merge_moe_expert_quant_aware(
 
 
 def _peft_paramwrapper_swaps_in_out():
-    """True if PEFT's ParamWrapper.update_layer swaps in/out features for 3D non-transposed MoE params (0.19+)."""
+    """True if PEFT's ParamWrapper.update_layer swaps in/out features for 3D non-transposed MoE params (0.19.1+)."""
     try:
         from peft import __version__ as _peft_version
-        major, minor = _peft_version.split(".")[:2]
-        return (int(major), int(minor)) >= (0, 19)
+        # 0.19.0 swaps only the transposed ones.
+        return tuple(int(x) for x in re.findall(r"\d+", _peft_version)[:3]) >= (0, 19, 1)
     except Exception:
         pass
     try:
@@ -2652,7 +2658,7 @@ def _apply_fused_expert_lora_delta(merged, lora_A_dev, lora_B_dev, num_experts, 
         merged.add_(delta.transpose(1, 2) if use_transpose else delta, alpha=alpha)
         return merged
     except RuntimeError as exc:
-        if "out of memory" not in str(exc).lower():
+        if not is_out_of_memory(exc):
             raise
     # Drop the partial allocations before the memory-light per-expert loop.
     B_exp = A_exp = delta = None
@@ -5499,13 +5505,104 @@ def _remove_previous_remote_weights(hf_api, repo_id, filenames):
 pass
 
 
-def _resolve_hub_commit(repo_id, token):
+def _resolve_hub_commit(repo_id, token, commit = None):
     # One commit for every file, so a mid-export push cannot mix shards; None means unpinned.
+    from huggingface_hub import HfApi
+    if commit is not None:
+        from huggingface_hub.errors import RevisionNotFoundError
+        try:
+            return HfApi(token = token).model_info(repo_id, revision = commit).sha
+        except RevisionNotFoundError:
+            print(
+                f"Unsloth: Warning: {repo_id} no longer has the revision {commit} this model was loaded from, "
+                f"so the LoRA is merged into the latest weights."
+            )
+        except Exception:
+            return commit
     try:
-        from huggingface_hub import HfApi
         return HfApi(token = token).model_info(repo_id).sha
     except Exception:
         return None
+pass
+
+
+def _loaded_hub_commit(model_name, model):
+    """The commit the base was loaded from, when the merge reads the same repo: the LoRA fits those weights."""
+    config = getattr(model, "config", None)
+    # Transformers 4.57's Qwen2-VL configs answer attribute reads from text_config, which has no commit.
+    commit = getattr(config, "__dict__", {}).get("_commit_hash") or getattr(config, "_commit_hash", None)
+    if model_name != getattr(config, "_name_or_path", None) or getattr(model, "_unsloth_modelscope_snapshot", None): return None
+    return commit if isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit) else None
+pass
+
+
+def _offline_loaded_snapshot(model_name, model, hub_is_down = False, any_format = False):
+    """Offline: the cached snapshot the base was loaded from. `main` may be absent or hold other weights."""
+    from huggingface_hub import constants, try_to_load_from_cache
+    commit = _loaded_hub_commit(model_name, model)
+    if not _is_hub_repo_id(model_name): return None
+    if not hub_is_down and (commit is None or not constants.HF_HUB_OFFLINE): return None
+    folder = getattr(model, "_unsloth_hub_cache_dir", None)
+    for cache_dir in dict.fromkeys((folder, None)):
+        config_path = try_to_load_from_cache(model_name, "config.json", cache_dir = cache_dir, revision = commit)
+        if isinstance(config_path, str) and _local_snapshot_is_complete(os.path.dirname(config_path)):
+            snapshot = os.path.dirname(config_path)
+            return snapshot if any_format or check_model_quantization_status(snapshot)[1] in (None, "fp8", "mxfp4") else None
+    if hub_is_down: return None
+    other = _offline_cached_snapshot(model_name)
+    if other and os.path.basename(other) != commit and _local_snapshot_is_complete(other):
+        raise RuntimeError(
+            f"Unsloth: this model was loaded from {model_name} at revision {commit}, but the offline cache has "
+            f"safetensors weights only for revision {os.path.basename(other)}. Nothing was written, because the LoRA "
+            f"was not trained on those. Run `hf download {model_name} --revision {commit}` online, then save again."
+        )
+    return None
+pass
+
+
+def _safetensors_are_readable(folder):
+    names = [f for f in os.listdir(folder) if f.endswith(".safetensors")] or _local_index_subfolder_shards(folder)
+    try:
+        for name in names:
+            with safe_open(os.path.join(folder, name), framework = "pt", device = "cpu"): pass
+    except Exception:
+        return False
+    return True
+pass
+
+
+def _cached_base_while_hub_is_down(model_name, model, save_method, error):
+    if not _is_hub_outage(error): raise error
+    uses_loaded_weights = save_method in _MERGES_FROM_LOADED_WEIGHTS
+    loaded_name = getattr(model.config, "_name_or_path", None)
+    snapshot = _offline_loaded_snapshot(model_name, model, hub_is_down = True)
+    if snapshot is None and uses_loaded_weights and loaded_name:
+        model_name = loaded_name
+        snapshot = _offline_loaded_snapshot(model_name, model, hub_is_down = True, any_format = True)
+    if snapshot is None or not _safetensors_are_readable(snapshot): raise error
+    revision = os.path.basename(snapshot)
+    if uses_loaded_weights:
+        what = f"the LoRA is merged into the loaded weights, with the cached files of {model_name} (revision {revision}) as reference"
+    elif _loaded_hub_commit(model_name, model) == revision:
+        what = f"the LoRA is merged into the cached copy of the revision the model was loaded from: {model_name} (revision {revision})"
+    else:
+        loaded = "an unknown revision of it" if loaded_name == model_name else loaded_name
+        what = (
+            f"the LoRA is merged into the cached `main` of {model_name} (revision {revision}), which can be older than the "
+            f"one on the Hub. The model was loaded from {loaded}"
+        )
+    print(f"Unsloth: Warning: the Hugging Face Hub cannot be reached, so {what}.")
+    return snapshot
+pass
+
+
+def _merge_base_source(model_name, model, token, save_method):
+    try:
+        return determine_base_model_source(model_name, token, save_method)
+    except HubUnreachableError as error:
+        return determine_base_model_source(
+            _cached_base_while_hub_is_down(model_name, model, save_method, error), token, save_method,
+        )
 pass
 
 
@@ -6623,20 +6720,23 @@ def merge_and_overwrite_lora(
                 model_name = model.config._name_or_path
             pass
             model_name = _merge_source_name(model_name, save_method)
+            _repo_name = model_name
+            if save_method not in _MERGES_FROM_LOADED_WEIGHTS:
+                model_name = _offline_loaded_snapshot(model_name, model) or model_name
         pass
 
         # `save_method` goes in so an unreachable Hub cannot veto a 4bit merge, which never needs it.
-        final_model_name, is_local_path, source_info, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
+        final_model_name, is_local_path, source_info, base_model_is_quantized, quant_type = _merge_base_source(model_name, model, token, save_method)
         # For a 16bit merge of an FP8 base, prefer an existing 16bit sibling (e.g.
         # unsloth/GLM-5.2-FP8 -> unsloth/GLM-5.2) and merge LoRA onto full-precision
         # weights, mirroring the 4bit flow. Only dequantize the FP8 if no sibling exists.
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" and not without_adapter:
-            _sibling = _resolve_fp8_16bit_sibling(model_name, token)
+            _sibling = _resolve_fp8_16bit_sibling(_repo_name, token)
             if _sibling is not None:
                 if UNSLOTH_ENABLE_LOGGING:
                     logger.info(f"Unsloth: FP8 base detected; merging onto 16bit sibling `{_sibling}`.")
                 model_name = _sibling
-                final_model_name, is_local_path, source_info, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
+                final_model_name, is_local_path, source_info, base_model_is_quantized, quant_type = _merge_base_source(model_name, model, token, save_method)
         if base_model_is_quantized and (quant_type == "nf4" or quant_type == "fp4") and save_method == "merged_16bit":
             raise RuntimeError(
                 f"Unsloth: base model should be a 16bit or mxfp4 base model for a 16bit "
@@ -6667,6 +6767,39 @@ def merge_and_overwrite_lora(
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
         _absent = []
+
+        if not os.path.isdir(model_name):
+            # Pin the listing to the fetch commit so shard names and sizes match the files.
+            try:
+                _loaded = _loaded_hub_commit(model_name, model)
+                if _loaded is not None:
+                    _loaded_status = check_model_quantization_status(f"{model_name}@{_loaded}", token)
+                    # A 4-bit revision merges into main's 16-bit weights, like a `-bnb-4bit` repo into its base.
+                    if _loaded_status[1] not in (None, "fp8", "mxfp4"): _loaded = None
+                _hub_revision = _resolve_hub_commit(model_name, token, _loaded)
+                if _loaded is not None and _hub_revision == _loaded:
+                    base_model_is_quantized, quant_type = _loaded_status
+                file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
+            except _HUB_ABSENT_ERRORS:
+                original_model_id = get_original_model_id(model_name)
+                if original_model_id is None:
+                    raise ValueError(f"Could not determine original model ID from {model_name}. "
+                                    "If using a local model, ensure the path exists and contains safetensors files.")
+                model_name = original_model_id
+                _hub_revision = _resolve_hub_commit(model_name, token)
+                file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
+            except Exception as e:
+                error = _hub_unreachable_error(model_name, e, action = f"listing the shards of `{model_name}`")
+                error.__cause__ = e
+                model_name = _cached_base_while_hub_is_down(model_name, model, save_method, error)
+                _hub_revision = None
+                _, _, _, base_model_is_quantized, quant_type = determine_base_model_source(model_name, token, save_method)
+
+        # transformers loads this file before an index, which can be of an earlier save. vLLM follows the index.
+        _named_file = getattr(config, "transformers_weights", None)
+        _single_file = "model.safetensors"
+        if _named_file or getattr(model, "vllm_engine", None) is not None or getattr(model, "_unsloth_hub_variant", None): _single_file = None
+        _indexed = set()
 
         # config._name_or_path can be a local path: https://github.com/unslothai/unsloth/issues/2140
         is_local_path = False
@@ -6708,46 +6841,28 @@ def merge_and_overwrite_lora(
                                         max_size_in_bytes = max(max_size_in_bytes, file_size)
                                         total_size_in_bytes += file_size
                             else:
-                                # Drop shards the index does not reference: stale ones with other shapes raise "Bad in-place call".
                                 _indexed = {os.path.split(v)[-1] for v in index_data["weight_map"].values()}
-                                if _indexed and not set(safetensors_list).issubset(_indexed):
-                                    _kept = [s for s in safetensors_list if s in _indexed]
-                                    if _kept and len(_kept) != len(safetensors_list):
-                                        safetensors_list    = _kept
-                                        max_size_in_bytes   = 0
-                                        total_size_in_bytes = 0
-                                        for _s in safetensors_list:
-                                            _sp = os.path.join(model_name, _s)
-                                            if os.path.exists(_sp):
-                                                _sz = os.path.getsize(_sp)
-                                                max_size_in_bytes   = max(max_size_in_bytes, _sz)
-                                                total_size_in_bytes += _sz
                 except Exception as e:
                     print(f"Warning: Could not process index file: {e}")
+            _kept = _files_of_one_save(safetensors_list, _indexed, _single_file)
+            if len(_kept) != len(safetensors_list):
+                if (
+                    _single_file in _kept and _single_file not in _indexed and not push_to_hub and save_method not in _MERGES_FROM_LOADED_WEIGHTS
+                    and os.path.isdir(save_directory) and os.path.samefile(model_name, save_directory)
+                ):
+                    raise RuntimeError(
+                        f"Unsloth: `{model_name}` holds two saves of the model: `{_single_file}`, which was loaded, and "
+                        f"{', '.join(sorted(set(safetensors_list) - set(_kept))[:3])}. A merge into the same folder would leave those "
+                        "unmerged, and vLLM and llama.cpp read them. Nothing was written. Save to another folder."
+                    )
+                safetensors_list = _kept
+                _sizes = [os.path.getsize(os.path.join(model_name, _s)) for _s in _kept]
+                max_size_in_bytes, total_size_in_bytes = max(_sizes), sum(_sizes)
             tokenizer_model_path = os.path.join(model_name, "tokenizer.model")
             if os.path.exists(tokenizer_model_path):
                 # Copied after the previous export snapshot below, so a rollback restores it too.
                 _local_tokenizer_model = tokenizer_model_path
         else:
-            # Pin the listing to the commit of the fetches below, so shard names and sizes match the files.
-            try:
-                _hub_revision = _resolve_hub_commit(model_name, token)
-                file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
-            except _HUB_ABSENT_ERRORS:
-                original_model_id = get_original_model_id(model_name)
-                if original_model_id is None:
-                    raise ValueError(f"Could not determine original model ID from {model_name}. "
-                                    "If using a local model, ensure the path exists and contains safetensors files.")
-                # Assigned after the check so the error above names the failing input.
-                model_name = original_model_id
-                _hub_revision = _resolve_hub_commit(model_name, token)
-                file_list = HfFileSystem(token = token).ls(model_name, detail = True, revision = _hub_revision)
-            except Exception as e:
-                raise _hub_unreachable_error(
-                    model_name, e,
-                    action = f"listing the shards of `{model_name}`",
-                ) from e
-
             # Files in the pinned commit; None when the listing could be of another commit than the files.
             if _hub_revision is not None:
                 _hub_files = {os.path.split(x["name"])[-1] for x in file_list}
@@ -6779,7 +6894,6 @@ def merge_and_overwrite_lora(
                     max_size_in_bytes = max(_hub_shard_sizes.values())
                     total_size_in_bytes = sum(_hub_shard_sizes.values())
 
-            # Drop shards the index does not reference: stale ones with other shapes raise "Bad in-place call".
             try:
                 _weight_map = {}
                 if _hub_files is None or "model.safetensors.index.json" in _hub_files:
@@ -6796,20 +6910,25 @@ def merge_and_overwrite_lora(
                     _root_files = {os.path.split(x["name"])[-1] for x in file_list}
                     _absent = _absent_shards({v for v in _weight_map.values() if "/" not in v}, _root_files.__contains__)
                 _indexed = {os.path.split(v)[-1] for v in _weight_map.values()}
-                if _indexed and not set(safetensors_list).issubset(_indexed):
-                    _kept = [s for s in safetensors_list if s in _indexed]
-                    if _kept and len(_kept) != len(safetensors_list):
-                        _sizes = {os.path.split(x["name"])[-1] : x["size"] for x in _hf_entries}
-                        safetensors_list      = _kept
-                        max_size_in_bytes     = 0
-                        total_size_in_bytes   = 0
-                        for _s in safetensors_list:
-                            _sz = _sizes.get(_s, 0)
-                            max_size_in_bytes   = max(max_size_in_bytes, _sz)
-                            total_size_in_bytes += _sz
             except Exception:
                 # Best-effort: without a readable index, keep the full shard list.
                 pass
+            _kept = _files_of_one_save(safetensors_list, _indexed, _single_file)
+            if len(_kept) != len(safetensors_list):
+                safetensors_list = _kept
+                _sizes = [_hub_shard_sizes[_s] for _s in _kept]
+                max_size_in_bytes, total_size_in_bytes = max(_sizes), sum(_sizes)
+
+        if (
+            str(_named_file).endswith(".safetensors") and safetensors_list != [_named_file]
+            and model_name == getattr(config, "_name_or_path", None) and save_method not in _MERGES_FROM_LOADED_WEIGHTS
+        ):
+            raise RuntimeError(
+                f"Unsloth: the model was loaded from `{_named_file}`, which the config of `{model_name}` names, but the merge would "
+                f"read {', '.join(sorted(safetensors_list)[:3])}. Nothing was written. Keep only `{_named_file}` in a local copy, "
+                "named `model.safetensors`, remove `transformers_weights` from its config and load that copy."
+            )
+        if _single_file in safetensors_list and _single_file not in _indexed: _absent = []
 
         if not safetensors_list:
              raise RuntimeError(f"No '.safetensors' files found for the base model: {model_name}")
@@ -7004,7 +7123,7 @@ def merge_and_overwrite_lora(
 
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
     _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
-        _fp8_quant_config_on_disk(model_name, token)
+        _fp8_quant_config_on_disk(f"{model_name}@{_config_commit}" if _config_commit else model_name, token)
         if base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit" else {}
     )
     _fp8_disk_block_size = _fp8_block_size_of(_fp8_disk_quant)
@@ -7096,17 +7215,18 @@ def merge_and_overwrite_lora(
         except Exception as e:
             raise RuntimeError(f"Failed to merge LoRA weights for 4-bit save: {e}")
 
+        loaded_config = merged_model.config.quantization_config
         skipped_modules, _ = find_skipped_quantized_modules(merged_model)
         if len(skipped_modules) > 0:
             print(f"Unsloth: Found skipped modules: {skipped_modules}. Updating config.")
-            if not hasattr(merged_model.config, "quantization_config"):
-                merged_model.config.quantization_config = {}
+            # A load without load_in_4bit keeps the config object.
+            quantization_config = dict(loaded_config if isinstance(loaded_config, dict) else loaded_config.to_dict())
             # vLLM only sees the fused modules, so without their aliases it fails with a shape mismatch on load.
-            merged_model.config.quantization_config["llm_int8_skip_modules"] = \
-                vllm_compatible_skip_modules(
-                    skipped_modules,
-                    module_names = [name for name, _ in merged_model.named_modules()],
-                )
+            quantization_config["llm_int8_skip_modules"] = vllm_compatible_skip_modules(
+                skipped_modules,
+                module_names = [name for name, _ in merged_model.named_modules()],
+            )
+            merged_model.config.quantization_config = quantization_config
 
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
         try:
@@ -7114,6 +7234,7 @@ def merge_and_overwrite_lora(
             add_transformers_4_config_keys(Path(save_directory) / "config.json")
             print(f"Unsloth: Merged 4bit model saved.")
         except Exception as e:
+             merged_model.config.quantization_config = loaded_config
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
         fix_tokenizer_config_json(tokenizer, save_directory)
 
@@ -9491,6 +9612,13 @@ def _carry_over_trained_head_config(save_directory, model, model_class_name = No
             value = {str(k) : v for k, v in value.items()}
             data.pop("num_labels", None)  # id2label sets the count
         data[field] = value
+    if _has_trained_classifier(model):
+        # The head scores the last token that is not this ID, so the base model's ID would score padding.
+        pad = getattr(trained_config, "pad_token_id", None)
+        text_pads = (getattr(holder, "pad_token_id", None) for holder in _text_configs(trained_config))
+        text_pad = next((value for value in text_pads if value is not None), pad)
+        for section, value in ((data, text_pad if pad is None else pad), (data.get("text_config"), text_pad)):
+            if isinstance(section, dict) and value is not None: section["pad_token_id"] = value
     config_path.write_text(json.dumps(data, indent = 2), encoding = "utf-8")
 pass
 
@@ -9652,9 +9780,28 @@ def _warn_gated_repo(model_name, e):
     )
 pass
 
+class HubUnreachableError(RuntimeError):
+    pass
+
+
+# By name: huggingface_hub 0.x, 1.x and 2.x raise requests, httpx and httpx2 errors.
+_CONNECTION_ERROR_NAMES = frozenset((
+    "ConnectionError", "TimeoutError", "gaierror", "Timeout", "ChunkedEncodingError", "TransportError",
+))
+
+
+def _is_hub_outage(e):
+    while isinstance(e, (HubUnreachableError,) + _HUB_DOWNLOAD_UNREACHABLE_ERRORS) and e.__cause__ is not None:
+        e = e.__cause__
+    status = getattr(getattr(e, "response", None), "status_code", None)
+    if status is not None: return status == 429 or status >= 500
+    return any(cls.__name__ in _CONNECTION_ERROR_NAMES for cls in type(e).__mro__)
+pass
+
+
 def _hub_unreachable_error(model_name, e, action = None, mistaken_for = "a missing model"):
     action = action or f"checking whether `{model_name}` exists"
-    return RuntimeError(
+    return HubUnreachableError(
         f"Unsloth: could not reach the Hugging Face Hub while {action} "
         f"({type(e).__name__}: {e}). This is a connectivity "
         f"or rate limiting problem, not {mistaken_for}. Retry, or pass a local path."
@@ -10131,6 +10278,15 @@ def _absent_shards(names, is_there):
     return absent if len(absent) < len(names) else []
 
 
+_ONE_SAVE = re.compile(r"model(\.[^.]+)?(-\d{5}-of-\d{5})?\.safetensors")
+
+def _files_of_one_save(names, indexed, single_file = "model.safetensors"):
+    """The files that were loaded: a stale second save would give wrong tensors or "Bad in-place call"."""
+    if single_file in names and single_file not in indexed:
+        return [n for n in names if n == single_file or not (indexed or _ONE_SAVE.fullmatch(n))]
+    return [n for n in names if n in indexed] or names
+
+
 def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
     """An interrupted download can miss shards, and merging it would export a model with missing layers."""
     # Every subfolder shard the root index names is on disk (Cosmos3).
@@ -10145,6 +10301,7 @@ def _local_snapshot_is_complete(local_path, *, allow_zero_based = False):
         except Exception:
             return False
         if not indexed: return False
+        if "model.safetensors" not in indexed and os.path.isfile(os.path.join(local_path, "model.safetensors")): return True
         if not all(os.path.isfile(os.path.join(local_path, name)) for name in indexed):
             return False
 
@@ -10170,11 +10327,7 @@ def _safetensors_the_merge_would_read(entries, indexed = None):
     files = [entry for entry in entries if entry.endswith(".safetensors")]
     if any(name != _CONSOLIDATED for name in files):
         files = [name for name in files if name != _CONSOLIDATED]
-    if indexed and not set(files).issubset(indexed):
-        kept = [name for name in files if name in indexed]
-        if kept and len(kept) != len(files):
-            files = kept
-    return files
+    return _files_of_one_save(files, indexed or ())
 
 def _one_snapshot_on_disk(files):
     """The merge reads every file here, so a stale second snapshot could silently replace tensors."""
@@ -11052,7 +11205,8 @@ def _write_tensor_direct_torch(mm, header_metadata, length_of_header, output_key
         in_parts = tensor_formatted.is_cuda and isinstance(mm, _SinglePassShardWriter)
         if not in_parts: tensor_formatted = to_ram(tensor_formatted)
 
-        tensor_bytes = tensor_formatted.nbytes if in_parts else tensor_formatted.untyped_storage().nbytes()
+        # Not its storage: a table gathered from uneven FSDP2 shards is a view of a buffer with padding rows.
+        tensor_bytes = tensor_formatted.nbytes
 
         if tensor_bytes != expected_size:
             if UNSLOTH_ENABLE_LOGGING:

@@ -39,9 +39,12 @@ def _softmax_without_collapse(z, y, keep_logits = False, out = None):
     target = z.gather(-1, y)
     p = torch.exp(z, out = out) if keep_logits else z.exp_()
     others = p.scatter_(-1, y, 0.0).sum(-1, keepdim = True)
-    log_p_target = -F.softplus(torch.log(others) - target)
+    log_others = torch.log(others)
+    log_p_target = -F.softplus(log_others - target)
     p.div_(others + torch.exp(target))
-    return p, log_p_target, target
+    # target - log_p_target loses the normalizer when the target has a large negative mask.
+    log_z = torch.logaddexp(log_others, target) if keep_logits else None
+    return p, log_p_target, log_z
 
 
 def _chunked_ce_forward_impl(hidden: torch.Tensor, weight: torch.Tensor, labels: torch.Tensor,
@@ -514,6 +517,39 @@ _HEAD_METRICS = {
 }
 
 
+class _LogProbAndEntropy(torch.autograd.Function):
+    """Trainable-head log p(target) and entropy from one exp; log p keeps the bits of the logsumexp in `_logprob_piece`."""
+
+    @staticmethod
+    def forward(ctx, logits, targets):
+        y = targets.unsqueeze(-1)
+        target = logits.gather(-1, y)
+        z = logits.scatter(-1, y, torch.finfo(logits.dtype).min)
+        top = z.amax(-1, keepdim = True)
+        # exp(-200) is 0 in fp32: masked logits add 0 to the entropy and get no gradient.
+        z.sub_(top).clamp_min_(-200.0)
+        p = z.exp()
+        total = p.sum(-1, keepdim = True)
+        log_others = total.log()
+        log_p = -F.softplus(log_others + top - target)
+        rest = -torch.expm1(log_p)
+        log_z = torch.logaddexp(log_others, target - top)
+        p_log_p = log_p.exp() * log_p.clamp_min(-200.0)
+        entropy = rest * (log_z - (p * z).sum(-1, keepdim = True) / total) - p_log_p
+        scale = rest / total
+        # log_z reaches 3e38 when only the target is unmasked: times scale = 0 here, before a loss scale overflows it.
+        ctx.save_for_backward(z, p, y, rest, scale, (log_z - entropy) * scale, p_log_p + log_p.exp() * entropy)
+        return log_p.squeeze(-1), entropy.squeeze(-1)
+
+    @staticmethod
+    def backward(ctx, d_log_p, d_entropy):
+        z, p, y, rest, scale, shift, target_slope = ctx.saved_tensors
+        d_log_p, d_entropy = d_log_p.unsqueeze(-1), d_entropy.unsqueeze(-1)
+        # dH/dz = -p (log p + H), d(log p_t)/dz = onehot - p.
+        grad = torch.addcmul(d_entropy * shift - d_log_p * scale, z, d_entropy * scale, value = -1).mul_(p)
+        return grad.scatter_(-1, y, d_log_p * rest - d_entropy * target_slope), None
+
+
 def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, want_entropy, metrics = None):
     logits = (hidden @ weight.t()).float()
     if bias is not None:
@@ -529,19 +565,14 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
             for name, values in metrics["parts"].items():
                 values.append(_HEAD_METRICS[name](z, targets))
         metrics["done"] = True
+    if want_entropy:
+        return _LogProbAndEntropy.apply(logits, targets)
     y = targets.unsqueeze(-1)
     target = logits.gather(-1, y).squeeze(-1)
     # Softplus form: keeps 1 - p_t past a ~16.6 lead (softmax collapse).
-    log_others = torch.logsumexp(logits.scatter(-1, y, float("-inf")), dim = -1)
-    log_probs = -F.softplus(log_others - target)
-    log_z = target - log_probs
-    if not want_entropy:
-        return log_probs, log_z
-    # A -inf logit has p = 0: clamped to the lowest finite value, p * z and its gradient are 0, not NaN.
-    log_z = torch.where(target == float("-inf"), log_others, log_z)
-    clamped = logits.clamp_min(torch.finfo(logits.dtype).min)
-    entropy = log_z - (torch.softmax(logits, dim = -1) * clamped).sum(-1)
-    return log_probs, entropy
+    # A finite floor, not -inf: logsumexp over -inf only has a NaN gradient.
+    log_others = torch.logsumexp(logits.scatter(-1, y, torch.finfo(logits.dtype).min), dim = -1)
+    return -F.softplus(log_others - target), None
 
 
 def _transformed_logits(hidden, weight, bias, inv_t, softcap, logit_scale):
@@ -651,20 +682,15 @@ class _ChunkedLogProbs(torch.autograd.Function):
                 mean[start:end] = z.mean(-1)
             if top1 is not None:
                 top1[start:end] = z.argmax(-1) == targets[start:end]
-            p, log_p, target = _softmax_without_collapse(z, y, keep_logits = entropy is not None,
-                                                         out = p_buffer[:end - start] if p_buffer is not None else None)
+            p, log_p, log_z = _softmax_without_collapse(z, y, keep_logits = entropy is not None,
+                                                        out = p_buffer[:end - start] if p_buffer is not None else None)
             log_probs[start:end] = log_p.squeeze(-1)
             p_target = torch.exp(log_p).squeeze(-1)  # p's target column is zero
             if entropy is not None:
                 # H = log(total) - sum p * z, the target term apart; clamped -inf logits (p = 0) add 0, not NaN.
                 z.clamp_min_(torch.finfo(z.dtype).min)
-                ent = (target - log_p).squeeze(-1) - rowdot(p, z) - p_target * target.squeeze(-1)
-                masked = torch.isneginf(target.squeeze(-1))
-                if torch.compiler.is_compiling():  # no data-dependent branch (fullgraph)
-                    ent = torch.where(masked, torch.logsumexp(z, -1) - rowdot(p, z), ent)
-                elif bool(masked.any()):
-                    ent[masked] = torch.logsumexp(z[masked], -1) - rowdot(p[masked], z[masked])
-                entropy[start:end] = ent
+                target = z.gather(-1, y).squeeze(-1)
+                entropy[start:end] = log_z.squeeze(-1) - rowdot(p, z) - p_target * target
             if sq is not None:
                 sq[start:end] = torch.log(rowdot(p, p) + p_target * p_target)
             if need_grad:
@@ -704,7 +730,9 @@ class _ChunkedLogProbs(torch.autograd.Function):
         dh = torch.zeros(hidden.shape, dtype = grad_lp.dtype)
         if d_log_probs is not None:
             dh += grad_lp * d_log_probs.to(grad_lp.dtype).unsqueeze(-1)
-        if d_entropy is not None and ctx.entropy_grad and bool(torch.any(d_entropy != 0)):
+        if d_entropy is not None and ctx.entropy_grad and (
+            torch.compiler.is_compiling() or bool(torch.any(d_entropy != 0))
+        ):
             # dH/dz = -p (z - E_p[z]), recomputed only when entropy gets a gradient.
             inv_t, softcap, logit_scale, rows = ctx.args
             for start in range(0, hidden.shape[0], rows):
@@ -2078,7 +2106,8 @@ def _plain_head_weight(head):
         if getattr(head, "disable_adapters", False):
             return _plain_head_weight(original)  # PEFT's disable_adapter(): the wrapper runs the base head
         adapter = getattr(head, "active_adapter", None)
-        adapter = adapter[0] if isinstance(adapter, (list, tuple)) else adapter
+        if isinstance(adapter, (list, tuple)):
+            adapter = adapter[0] if adapter else None  # PEFT keeps [] when the active adapter saves no head
         copies = getattr(head, "modules_to_save", None)
         active = copies[adapter] if copies is not None and adapter in copies else None
         return _plain_head_weight(active if active is not None else original)

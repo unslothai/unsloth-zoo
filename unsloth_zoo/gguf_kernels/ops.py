@@ -16,6 +16,7 @@ from unsloth_zoo.rocm_expert_tiles import _card as _rocm_card, rocm_expert_tile,
 
 from .formats import GGML_BLOCK, GGML_TYPE_NAMES, GGMLType as T, TABLE_OFFSETS, ggml_packed_bytes, ggml_row_bytes, ggml_type_id, table_values
 from .reference import dequantize_reference
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from unsloth_zoo.triton_fast_launch import launch as _fast_launch
 
 # UNSLOTH_TRITON_FAST_LAUNCH=0 turns every cached launch off, this one included.
@@ -217,7 +218,7 @@ def _check(packed, ggml_type, shape, *others):
 
 def _launch_ok(err):
     """Re-raise what a fallback must not hide: compile-time tracing, OOM."""
-    if isinstance(err, torch.cuda.OutOfMemoryError):
+    if is_out_of_memory(err):
         return False
     mod = type(err).__module__ or ""
     return not mod.startswith("torch._dynamo")
@@ -1277,11 +1278,11 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     if fused and _fma_dot(x.device):
         fused = _no_host_sync(x.device)
         # On Turing tl.dot lowers to FMA. Read the GGUF blocks in the tensor-core kernel instead.
-        if (not fused and addend is None and x.dtype == torch.float16
+        if (not fused and x.dtype == torch.float16
                 and M <= _SM75_ROWS_PER_EXPERT.get(ggml_type, 0) * E and E >= 64 and 0 < N <= 8192 and 0 < K <= 8192 and N % 8 == 0
                 and x.data_ptr() % 16 == 0 and packed.data_ptr() % 8 == 0
                 and _sm75_packed(x, packed, ggml_type, out, counts, trans_b)):
-            return out
+            return _add_after(out, addend)  # as after a decode
     elif fused and not _no_host_sync(x.device):
         cap = _grouped_row_cap(x.device, ggml_type)
         device_cap = _device_chunk_row_cap(x.device, ggml_type, trans_b)

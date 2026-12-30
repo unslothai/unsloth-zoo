@@ -409,6 +409,35 @@ def test_tp_outputs_agree_frames_requests_and_stop_reasons(tmp_path):
         assert all(v[1] == ["all_gather"] for v in report.values()), report
 
 
+_LORA_IDS_WORKER = """
+    import types
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank = dist.get_rank()
+    group = types.SimpleNamespace(world_size = 2, rank_in_group = rank, ranks = [0, 1], cpu_group = None)
+    vu._vllm_tp_group = lambda: group
+    for name in [n for n in vars(vu) if n.startswith("patch_") and n != "patch_vllm"]:
+        setattr(vu, name, lambda *a, **k: None)
+    vu.vllm_lora_add = types.SimpleNamespace(install = lambda: None)
+    if rank == 0:
+        vu.LORA_REQUEST_ID = 4
+        vu._RESERVED_LORA_IDS.add(4)
+    vu.patch_vllm()
+    llm = types.SimpleNamespace(generate = lambda prompts, params = None, **kwargs: [])
+    vu._install_tp_group_generate(llm)
+    request = types.SimpleNamespace(lora_int_id = vu._next_auto_lora_id())
+    llm.generate(["a"], None, lora_request = request)
+    assert request.lora_int_id == 5
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_ranks_with_different_earlier_adapters_agree_on_the_next_id(tmp_path):
+    r = _torchrun(tmp_path, _LORA_IDS_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+
+
 def test_tp_group_generate_concatenates_per_prompt_lora_requests(monkeypatch):
     class Group:
         world_size, rank_in_group, cpu_group = 2, 1, None

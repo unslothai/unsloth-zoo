@@ -94,9 +94,10 @@ from unsloth_zoo.temporary_patches.common import (
 )
 from .log import logger
 from unsloth_zoo_downloads import vllm_lora_add
+from .pickle_guard import require_safe_torch_load
 from .private_staging import keep_mode
 from .device_type import DEVICE_TYPE, is_hip, device_is_bf16_supported
-global LORA_REQUEST_ID
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 # Must be absolute: FlashInfer symlinks trtllm-gen MoE headers here; a relative one breaks sm100 builds.
 def _maybe_set_flashinfer_workspace_base():
@@ -847,6 +848,7 @@ def _install_tp_group_generate(llm):
     # All Unsloth Zoo code licensed under LGPLv3
     group = _vllm_tp_group()
     if group is None or getattr(llm.generate, "_unsloth_tp_group", False): return
+    _align_lora_ids(group)
     original = llm.generate
 
     @functools.wraps(original)
@@ -2610,6 +2612,122 @@ def _vllm_cublas_workspace_held(enabled = True):
 pass
 
 
+def _vllm_graph_entries():
+    # All Unsloth Zoo code licensed under LGPLv3
+    found = []
+    for module, name, attribute in (
+        ("vllm.compilation.cuda_graph", "CUDAGraphWrapper", "concrete_cudagraph_entries"),
+        ("vllm.compilation.breakable_cudagraph", "BreakableCUDAGraphWrapper", "entries"),
+    ):
+        wrapper = getattr(sys.modules.get(module), name, None)
+        for instance in list(getattr(wrapper, "_all_instances", None) or ()):
+            # vars(): both wrappers forward unknown attributes to the model they wrap.
+            entries, config = vars(instance).get(attribute), vars(instance).get("compilation_config")
+            # Emptied at shutdown; torch's bytecode hooks can keep such a model alive, so its graphs must still go.
+            if getattr(config, "static_forward_context", None) == {}: continue
+            if isinstance(entries, dict) and entries: found.append((entries, dict(entries)))
+    return found
+pass
+
+
+def _keep_other_engines_graphs(cls):
+    """vLLM's memory estimate clears the other engines' graphs; re-capturing one mid-request computes nothing."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    original = getattr(cls, "profile_cudagraph_memory", None)
+    if original is None or getattr(original, "_unsloth_keeps_graphs", False): return
+
+    @functools.wraps(original)
+    def profile_cudagraph_memory(self, *args, **kwargs):
+        others = _vllm_graph_entries()
+        try:
+            return original(self, *args, **kwargs)
+        finally:
+            for entries, kept in others: entries.update(kept)
+    profile_cudagraph_memory._unsloth_keeps_graphs = True
+    cls.profile_cudagraph_memory = profile_cudagraph_memory
+pass
+
+
+_LIVE_VLLM_ENGINES = weakref.WeakSet()
+_VLLM_ENGINE_AT_WORK = [None]
+
+
+def _dropped_vllm_engines_can_go():
+    """Not beside a standby engine: each sleep and wake collects the whole heap, about 1 s if it is not frozen, and
+    freeing an engine that sleeps unmaps its KV cache twice, an error vLLM's allocator keeps for the next load."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    models = [getattr(getattr(core, "vllm_config", None), "model_config", None) for core in _LIVE_VLLM_ENGINES]
+    return len(models) > 0 and not any(getattr(model, "enable_sleep_mode", False) for model in models)
+pass
+
+
+@contextlib.contextmanager
+def _vllm_groups_stay_for_other_engines(engine):
+    """What vLLM closes while `engine` loads or shuts down waits for the other engines; it is dropped if any is left."""
+    waiting = []
+    before, _VLLM_ENGINE_AT_WORK[0] = _VLLM_ENGINE_AT_WORK[0], (engine, waiting)
+    try:
+        yield
+    finally:
+        _VLLM_ENGINE_AT_WORK[0] = before
+        if len(_LIVE_VLLM_ENGINES) == 0:
+            for destroy in waiting: destroy()
+pass
+
+
+def patch_vllm_shared_process_groups():
+    """All engines of a process share vLLM's process groups and workspaces; only the end of the last engine may
+    close them."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        from vllm.distributed import parallel_state
+        from vllm.v1.engine.core import EngineCore
+        start, stop = EngineCore.__init__, EngineCore.shutdown
+    except (ImportError, AttributeError) as e:
+        logger.info(f"Unsloth: vLLM's process groups are not kept for other engines: {e}")
+        return
+    if getattr(stop, "_unsloth_keeps_groups", False): return
+
+    def unless_shared(destroy):
+        @functools.wraps(destroy)
+        def wrapper(*args, **kwargs):
+            if _VLLM_ENGINE_AT_WORK[0] is not None:
+                engine, waiting = _VLLM_ENGINE_AT_WORK[0]
+                if len(_LIVE_VLLM_ENGINES) > (engine in _LIVE_VLLM_ENGINES):
+                    if destroy not in waiting: waiting.append(destroy)
+                    return
+            return destroy(*args, **kwargs)
+        return wrapper
+    try:
+        from vllm.v1.worker import workspace
+    except ImportError:
+        workspace = None
+    for module, name in (
+        (parallel_state, "destroy_model_parallel"), (parallel_state, "destroy_distributed_environment"),
+        (workspace, "reset_workspace_manager"),
+    ):
+        if hasattr(module, name): setattr(module, name, unless_shared(getattr(module, name)))
+
+    @functools.wraps(start)
+    def __init__(self, *args, **kwargs):
+        _LIVE_VLLM_ENGINES.add(self)   # already while it loads: the garbage collector may shut an older one down then
+        with _vllm_groups_stay_for_other_engines(self):   # vLLM 0.35 shuts the executor of a failed load down
+            try:
+                start(self, *args, **kwargs)
+            except BaseException:
+                _LIVE_VLLM_ENGINES.discard(self)
+                raise
+
+    @functools.wraps(stop)
+    def shutdown(self, *args, **kwargs):
+        _LIVE_VLLM_ENGINES.discard(self)
+        with _vllm_groups_stay_for_other_engines(self):
+            return stop(self, *args, **kwargs)
+    shutdown._unsloth_keeps_groups = True
+    EngineCore.__init__, EngineCore.shutdown = __init__, shutdown
+pass
+
+
 def patch_vllm_graph_capture():
     from contextlib import contextmanager
     import gc
@@ -2635,6 +2753,7 @@ def patch_vllm_graph_capture():
     def wrap(load, tag, gc_cleanup = True, absent_ok = None):
         try:
             cls, log = load()
+            _keep_other_engines_graphs(cls)
             original = cls.capture_model
             # patch_vllm() runs on every fast_inference load: nesting would repeat the cleanup per load.
             if getattr(original, "_unsloth_graph_capture", False): return
@@ -2743,7 +2862,7 @@ def _dense_lora_mm_fp32(a, b):
     if a.is_cuda and _DENSE_LORA_MM_FP32[0]:
         try:
             return torch.mm(a, b, out_dtype = torch.float32)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # OOM says nothing about out_dtype support; the fp32 copies below need more memory.
             raise
         except (TypeError, RuntimeError, NotImplementedError):
@@ -3215,12 +3334,10 @@ def patch_vllm(debug = True):
         patch_vllm_reset_caches_on_sleep()
         patch_vllm_standby_keep_awake()
     patch_vllm_graph_capture()
+    patch_vllm_shared_process_groups()
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
-    global LORA_REQUEST_ID
-    LORA_REQUEST_ID = 1
-    _RESERVED_LORA_IDS.clear()
 pass
 
 
@@ -4370,9 +4487,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     if quantization_config != {} or bnb_config is not None:
         if quantization_config != {}:
             if quant_method == 'bitsandbytes':
-                kwargs["compress_statistics"] = quantization_config["bnb_4bit_use_double_quant"]
-                kwargs["quant_type"] = quantization_config["bnb_4bit_quant_type"]
-                kwargs["quant_storage"] = _get_dtype(quantization_config["bnb_4bit_quant_storage"])
+                # Older merged_4bit saves have no storage field: use BitsAndBytesConfig's defaults.
+                kwargs["compress_statistics"] = quantization_config.get("bnb_4bit_use_double_quant", False)
+                kwargs["quant_type"] = quantization_config.get("bnb_4bit_quant_type", "fp4")
+                kwargs["quant_storage"] = _get_dtype(quantization_config.get("bnb_4bit_quant_storage") or "uint8")
             elif quant_method == 'fp8':
                 kwargs['activation_scheme'] = quantization_config.get('activation_scheme', 'dynamic')
                 kwargs['block_size'] = quantization_config.get('weight_block_size')
@@ -7508,6 +7626,7 @@ def load_vllm(
     speculative_config     : Optional[dict] = None,
     expert_parallel        : bool = False,
     tensor_parallel_size   : int = 1, # > 1: one engine sharded over tp torchrun ranks (16-bit only)
+    tokenizer_path         : Optional[str] = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     assert(config is not None)
@@ -7527,6 +7646,11 @@ def load_vllm(
     global _UNSLOTH_FLASHINFER_UNUSABLE, _UNSLOTH_FLASHINFER_BLOCK_OWNERS, _UNSLOTH_SET_V1_RUNNER
     global _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS, _UNSLOTH_NVFP4_DROP_INPUT_SCALES
     _UNSLOTH_FLASHINFER_UNUSABLE = False
+
+    if _dropped_vllm_engines_can_go():
+        # A dropped engine that gc has not seen yet keeps its memory and breaks this load's CUDA graph capture.
+        gc.unfreeze()
+        collect_garbage(after = _device_empty_cache)
 
     unsloth_vllm_standby = unsloth_vllm_standby or (os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0")
     # Standby corrupts the CuMemAllocator sleep/wake cycle for multimodal models (cudaErrorIllegalAddress).
@@ -8167,6 +8291,8 @@ def load_vllm(
             device                 = device,
             enable_sleep_mode      = unsloth_vllm_standby,
         )
+        if tokenizer_path is not None:
+            engine_args["tokenizer"] = tokenizer_path
         engine_args.update(_get_multimodal_engine_args(config, is_vision_model))
         # Not for return_args (`vllm serve`): its CLI drops False values such as async_scheduling.
         replay_moe_pin = False
@@ -8656,6 +8782,9 @@ def load_vllm(
         pass
 
     collect_garbage(after = _device_empty_cache)
+    if _dropped_vllm_engines_can_go():
+        # vLLM froze the heap: gc would never free this engine, nor its GPU memory, once the caller drops it.
+        gc.unfreeze()
     return llm
 pass
 
@@ -8740,11 +8869,24 @@ def get_peft_config(save_directory):
 pass
 
 
+def _active_lora_adapters(model):
+    """The adapters the forward applies; base_model.set_adapter changes only this list, not model.active_adapter."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if len(getattr(model, "peft_config", None) or {}) < 2: return []
+    try:
+        active = model.active_adapters
+    except Exception:
+        return []
+    return list(active) if isinstance(active, (list, tuple)) else []
+pass
+
+
 def _lora_adapter_name(model):
     """The adapter load_lora serves: the active one, which PEFT names "default" unless the caller renamed it."""
     # All Unsloth Zoo code licensed under LGPLv3
     configs = getattr(model, "peft_config", None) or {}
-    name = getattr(model, "active_adapter", None)
+    active = _active_lora_adapters(model)
+    name = active[0] if active else getattr(model, "active_adapter", None)
     if isinstance(name, (list, tuple)):
         name = name[0] if len(name) == 1 else None
     if isinstance(name, str) and name in configs: return name
@@ -8754,6 +8896,8 @@ pass
 
 
 _LORA_KEY_RE = re.compile(r"\.lora_(?:embedding_)?[AB](?:\.|$)")
+_LORA_B_KEY_RE = re.compile(r"\.lora_(?:embedding_)?B(?:\.|$)")
+_LORA_B_FACTORS = "unsloth_lora_B_factors"
 _SAVE_LORA_KEY_RE = re.compile(
     r"\.(?:lora_(?:embedding_)?[AB]|lora_magnitude_vector|modules_to_save|trainable_tokens_delta)(?:\.|$)"
 )
@@ -8782,7 +8926,11 @@ def _live_lora_config(model, save_directory):
         else:
             # Every DDP rank writes this file and another rank's vLLM may be reading it.
             _save_dir_atomically(config.save_pretrained, save_directory, rank)
-        cached = (config, get_peft_config(save_directory))
+        saved = get_peft_config(save_directory)
+        # Older PEFT sorts these when saving, but its first matching pattern wins.
+        for field in ("rank_pattern", "alpha_pattern"):
+            if getattr(config, field, None): saved[field] = dict(getattr(config, field))
+        cached = (config, saved)
         _LIVE_LORA_CONFIGS[save_directory] = cached
     return cached[1]
 pass
@@ -9000,17 +9148,6 @@ def _is_moe_per_expert_lora_key(key):
     )
 
 
-def _require_safe_adapter_bin_load(bin_path):
-    # torch < 2.6 runs code from a crafted pickle even with weights_only=True.
-    # All Unsloth Zoo code licensed under LGPLv3
-    from packaging.version import Version
-    if Version(str(torch.__version__)).release < (2, 6):
-        raise ValueError(
-            f"Unsloth: {bin_path} is a pickle, and torch {torch.__version__} cannot load one safely. "
-            "Upgrade torch to 2.6 or newer, or save the adapter as adapter_model.safetensors."
-        )
-
-
 def _saved_adapter_lora_keys(save_directory):
     """Adapter key names read from disk; [] when unreadable, since that error is vLLM's to raise."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -9025,7 +9162,7 @@ def _saved_adapter_lora_keys(save_directory):
         except Exception:
             return []
     elif os.path.isfile(bin_path):
-        _require_safe_adapter_bin_load(bin_path)
+        require_safe_torch_load(bin_path, "save the adapter as adapter_model.safetensors", torch)
         try:
             state_dict = torch.load(bin_path, map_location = "cpu", weights_only = True)
             keys = list(state_dict.keys())
@@ -9044,7 +9181,7 @@ def _saved_adapter_lora_tensors(save_directory):
         state_dict = load_file(safetensors_path, device = "cpu")
     else:
         bin_path = os.path.join(save_directory, "adapter_model.bin")
-        _require_safe_adapter_bin_load(bin_path)
+        require_safe_torch_load(bin_path, "save the adapter as adapter_model.safetensors", torch)
         state_dict = torch.load(bin_path, map_location = "cpu", weights_only = True)
     return state_dict
 
@@ -9251,6 +9388,69 @@ def _peft_max_rank(peft_config):
     if isinstance(rank_pattern, dict):
         r = max([r] + [v for v in rank_pattern.values() if isinstance(v, int)])
     return r
+pass
+
+
+def _vllm_lora_scales_per_module():
+    """vLLM < 0.32 ignores rank_pattern / alpha_pattern and scales every module by lora_alpha / r."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        from vllm.lora.peft_helper import PEFTHelper
+    except Exception:
+        return True
+    return hasattr(PEFTHelper, "get_rank_and_scaling")
+pass
+
+
+def _target_parameter_pattern_name(name, targets, target_modules):
+    # All Unsloth Zoo code licensed under LGPLv3
+    # A bare `gate_up_proj` (PEFT's Transformers 5 MoE form) would otherwise fit every module.
+    if isinstance(target_modules, str):
+        if re.fullmatch(target_modules, name): return name
+    elif any(f".{name}".endswith(f".{m}") for m in target_modules or ()): return name
+    stem = name[:-len(".base_layer")] if name.endswith(".base_layer") else name
+    params = sorted({p for p, t in ((t.rpartition(".")[2], t) for t in targets) if f".{stem}.{p}".endswith(f".{t}")})
+    if not params: return name
+    if len(params) == 1: return f"{stem}.{params[0]}"
+    # A gate_up / down_proj pair nests gate_up_proj under `<experts>.base_layer`.
+    if params == ["down_proj", "gate_up_proj"]:
+        return f"{stem}.{'gate_up_proj' if name.endswith('.base_layer') else 'down_proj'}"
+    return name
+pass
+
+
+def _lora_pattern_rescales(peft_config, keys, exclude = None):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if peft_config is None: return {}
+    get = peft_config.get if isinstance(peft_config, dict) else \
+          (lambda k, d = None: getattr(peft_config, k, d))
+    rank_pattern, alpha_pattern = get("rank_pattern", None) or {}, get("alpha_pattern", None) or {}
+    if not rank_pattern and not alpha_pattern: return {}
+    if _vllm_lora_scales_per_module(): return {}
+    from peft.utils.other import get_pattern_key
+    r, alpha, rslora = get("r", None), get("lora_alpha", None), bool(get("use_rslora", False))
+    scale = lambda r, a: a / math.sqrt(r) if rslora else a / r
+    base = scale(r, alpha)
+    targets = tuple(get("target_parameters", None) or ())
+    factors = {}
+    for key in keys:
+        module = _LORA_KEY_RE.split(key)[0]
+        if module in factors or (exclude and module in exclude): continue
+        name = module.removeprefix("base_model.model.")
+        if targets: name = _target_parameter_pattern_name(name, targets, get("target_modules", None))
+        m_r = rank_pattern.get(get_pattern_key(rank_pattern.keys(), name), r)
+        m_alpha = alpha_pattern.get(get_pattern_key(alpha_pattern.keys(), name), alpha)
+        m_scale = scale(m_r, m_alpha)
+        if base == 0:
+            if m_scale != 0:
+                raise ValueError(
+                    f"Unsloth: {name} needs LoRA scaling {m_scale}, but vLLM before 0.32 applies "
+                    "lora_alpha / r = 0 to every module. Upgrade vLLM to 0.32 or newer or use fast_inference=False."
+                )
+            factors[module] = 1.0
+            continue
+        factors[module] = m_scale / base
+    return {m: f for m, f in factors.items() if not math.isclose(f, 1.0, rel_tol = 1e-9)}
 pass
 
 
@@ -10559,7 +10759,7 @@ def _merged_rollout_restore(state):
                 retry = False
                 try:
                     exact_unfold(targets, stream = state.stream)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     # OOM before any in-place write (no target restoring): safe to retry once.
                     if any(t.restoring for t in targets): raise
                     retry = True
@@ -10677,7 +10877,9 @@ pass
 
 
 # vLLM caches LoRA by id: an automatic request reusing an explicit id would get that adapter's weights.
-_RESERVED_LORA_IDS = set()
+# Never restarted, also not by importlib.reload: an earlier engine still holds its adapters.
+LORA_REQUEST_ID = globals().get("LORA_REQUEST_ID", 1)
+_RESERVED_LORA_IDS = globals().get("_RESERVED_LORA_IDS", set())
 
 def _reserve_lora_id(lora_request_id):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -10693,6 +10895,18 @@ def _next_auto_lora_id():
         _RESERVED_LORA_IDS.discard(LORA_REQUEST_ID)
         LORA_REQUEST_ID += 1
     return LORA_REQUEST_ID
+pass
+
+def _align_lora_ids(group):
+    """tp ranks must name an adapter alike, but may have loaded different numbers of adapters before."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    global LORA_REQUEST_ID
+    import torch.distributed as dist
+    if not dist.is_initialized(): return
+    ranks = [None] * group.world_size
+    dist.all_gather_object(ranks, (LORA_REQUEST_ID or 1, _RESERVED_LORA_IDS), group = group.cpu_group)
+    LORA_REQUEST_ID = max(x[0] for x in ranks)
+    _RESERVED_LORA_IDS.update(*(x[1] for x in ranks))
 pass
 
 
@@ -11144,6 +11358,62 @@ def _lora_tensors_for_vllm(model, reuse_gathered = False):
 pass
 
 
+def _vllm_lora_payload(model, state_dict, peft_config, source, rescales):
+    # All Unsloth Zoo code licensed under LGPLv3
+    # By identity: the expert rename and padding below change key names, not tensors.
+    factors = {
+        id(v): rescales[m] for k, v in state_dict.items()
+        if _LORA_B_KEY_RE.search(k) and (m := _LORA_KEY_RE.split(k)[0]) in rescales
+    } if rescales else None
+    state_dict = _remap_moe_expert_lora_keys(model, state_dict)
+    _check_lora_is_servable(model, list(state_dict), source, peft_config)
+    state_dict = _pad_lone_moe_expert_lora(model, state_dict)
+    if factors:
+        peft_config = {**peft_config, _LORA_B_FACTORS: {k: factors[id(v)] for k, v in state_dict.items() if id(v) in factors}}
+    return state_dict, peft_config
+pass
+
+
+_JOINED_LORA_FIELDS = (
+    "peft_type", "r", "lora_alpha", "use_rslora", "use_dora", "bias", "lora_bias", "rank_pattern", "alpha_pattern",
+    "modules_to_save",
+)
+
+
+def _patterns_match_alike(first, config, part):
+    """vLLM gets the first adapter's patterns: equal ones in another order can match another key."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    pairs = [(getattr(first, f, None) or {}, getattr(config, f, None) or {}) for f in ("rank_pattern", "alpha_pattern")]
+    if all(list(a) == list(b) for a, b in pairs) or not _vllm_lora_scales_per_module(): return True
+    from peft.utils.other import get_pattern_key
+    targets = getattr(config, "target_parameters", None) or ()
+    for name in {_LORA_KEY_RE.split(k)[0].removeprefix("base_model.model.") for k in part}:
+        if targets: name = _target_parameter_pattern_name(name, targets, config.target_modules)
+        if any(a.get(get_pattern_key(a, name)) != b.get(get_pattern_key(b, name)) for a, b in pairs): return False
+    return True
+pass
+
+
+def _join_active_loras(model, names, peft_config, state_dict):
+    """One vLLM LoRA holds several adapters when they train different layers with the same rank and scale."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    parts = [_strip_lora_adapter_name(state_dict, name) for name in names]
+    joined = {k: v for part in parts for k, v in part.items()}
+    settings = [[getattr(model.peft_config[name], field, None) or None for field in _JOINED_LORA_FIELDS] for name in names]
+    same = all(x == settings[0] for x in settings) and all(
+        _patterns_match_alike(model.peft_config[names[0]], model.peft_config[name], part) for name, part in zip(names, parts)
+    )
+    if not same or len(joined) != sum(len(part) for part in parts):
+        raise NotImplementedError(
+            f"Unsloth: vLLM (fast_inference = True) cannot sample with the active LoRAs {names} together, because they "
+            "train the same layers or differ in r, lora_alpha or another LoRA setting. Activate one of them with "
+            "model.set_adapter, or load the model with fast_inference = False."
+        )
+    targets = {_LORA_KEY_RE.split(k)[0].rpartition(".")[2] for k in joined}
+    return {**peft_config, "target_modules": sorted(targets)}, joined, parts
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11153,7 +11423,14 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
     from vllm.lora.request import LoRARequest
     if load_tensors:
         peft_config = _live_lora_config(model, save_directory)
-        state_dict = _strip_lora_adapter_name(_lora_tensors_for_vllm(model, reuse_gathered), _lora_adapter_name(model))
+        state_dict = _lora_tensors_for_vllm(model, reuse_gathered)
+        active = _active_lora_adapters(model)
+        if len(active) > 1:
+            peft_config, state_dict, parts = _join_active_loras(model, active, peft_config, state_dict)
+        else:
+            active = [_lora_adapter_name(model)]
+            state_dict = _strip_lora_adapter_name(state_dict, active[0])
+            parts = [state_dict]
         if exclude:
             # Folded into the base weights already: sending them too would apply the delta twice.
             state_dict = {k: v for k, v in state_dict.items() if _LORA_KEY_RE.split(k)[0] not in exclude}
@@ -11161,10 +11438,11 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         if getattr(getattr(model, "vllm_engine", None), "_unsloth_lora_without_attention", False):
             _merged_rollout_require_attention_folded(state_dict)
 
-        state_dict = _remap_moe_expert_lora_keys(model, state_dict)
-        _check_lora_is_servable(model, list(state_dict), "the training model", peft_config)
-        state_dict = _pad_lone_moe_expert_lora(model, state_dict)
-
+        # Each adapter by its own config: target_parameters may differ between joined ones.
+        rescales = {}
+        for name, part in zip(active, parts):
+            rescales.update(_lora_pattern_rescales(model.peft_config[name], part, exclude))
+        state_dict, peft_config = _vllm_lora_payload(model, state_dict, peft_config, "the training model", rescales)
         lora_request = LoRARequest(str(lora_request_id), lora_request_id, lora_tensors = state_dict, lora_config = peft_config)
     else:
         _check_lora_rank_fits(model, save_directory)
@@ -11175,13 +11453,14 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
-        # Path loading skips the expert rename and lone-pair padding: pass tensors when either applies.
+        # Path loading skips the expert rename, lone-pair padding and rescale: send tensors when any applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0
-        if _saved_peft_config is not None and (_remapped_keys != _saved_keys or _lone_expert_pairs):
-            state_dict = _remap_moe_expert_lora_keys(model, _saved_adapter_lora_tensors(save_directory))
-            _check_lora_is_servable(model, list(state_dict), save_directory, _saved_peft_config)
-            state_dict = _pad_lone_moe_expert_lora(model, state_dict)
+        _rescales = _lora_pattern_rescales(_saved_peft_config, _saved_keys)
+        if _saved_peft_config is not None and (_remapped_keys != _saved_keys or _lone_expert_pairs or _rescales):
+            state_dict, _saved_peft_config = _vllm_lora_payload(
+                model, _saved_adapter_lora_tensors(save_directory), _saved_peft_config, save_directory, _rescales,
+            )
             lora_request = LoRARequest(
                 str(lora_request_id), lora_request_id,
                 lora_tensors = state_dict, lora_config = _saved_peft_config,
@@ -11258,19 +11537,28 @@ def delete_vllm(llm = None):
         destroy_model_parallel,
         destroy_distributed_environment,
     )
-    destroy_model_parallel()
-    destroy_distributed_environment()
+    if llm is not None:
+        core = getattr(getattr(llm.llm_engine, "engine_core", None), "engine_core", None)
+        if core is not None: _LIVE_VLLM_ENGINES.discard(core)
+    if len(_LIVE_VLLM_ENGINES) > 0:
+        gc.unfreeze()   # vLLM freezes the heap after a load, which hides an engine the caller dropped
+        gc.collect()
+    last = len(_LIVE_VLLM_ENGINES) == 0
+    if last:
+        destroy_model_parallel()
+        destroy_distributed_environment()
     if llm is not None:
         del llm.llm_engine.model_executor
         del llm
         llm = None
-    with contextlib.suppress(AssertionError):
-        torch.distributed.destroy_process_group()
+    if last:
+        with contextlib.suppress(AssertionError):
+            torch.distributed.destroy_process_group()
     gc.collect()
     _device_empty_cache()
     try:
         import ray
-        ray.shutdown()
+        if last: ray.shutdown()
     except:
         pass
     return llm

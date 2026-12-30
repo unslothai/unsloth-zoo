@@ -650,7 +650,7 @@ def _trl_mirror_grpo_loss(
         per_token_loss = per_token_loss * vllm_is_ratio
     per_token_loss = per_token_loss + beta * per_token_kl
     loss = ((per_token_loss * mask).sum(-1) / mask.sum(-1).clamp(min=1.0)).mean()
-    mean_kl = ((per_token_kl * mask).sum(-1) / mask.sum(-1)).mean()
+    mean_kl = (per_token_kl * mask).sum() / mask.sum().clamp(min=1.0)
     return loss, mean_kl
 
 
@@ -1383,7 +1383,7 @@ def test_sampling_logps_gated_on_actual_consumer():
     flat = src.replace(" ", "")
     assert "_sampling_logps_used" in src
     assert "vllm_importance_sampling_correction" in src
-    assert 'getattr(trainer.args,"off_policy_mask_threshold",None)isnotNone' in flat
+    assert 'grpo_trainer_setting(trainer,"off_policy_mask_threshold")isnotNone' in flat
     assert 'kwargs.get("sampling_per_token_logps",None)if_sampling_logps_usedelseNone' in flat
 
 

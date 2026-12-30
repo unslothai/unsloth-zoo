@@ -2622,6 +2622,52 @@ def test_deepseek_v41_experts_keep_a_longer_routing_history(tmp_path, v41):
     assert (slots.slot_of[0] >= 0) == v41 and (slots.slot_of[1] >= 0) != v41
 
 
+@pytest.mark.parametrize("cast", [None, mx.float16])
+def test_a_call_stopped_at_any_line_leaves_no_wrong_expert_in_the_slots(tmp_path, cast):
+    def moe():
+        return _moe("lm", dims = 64, scales = mx.float32, experts = 16)
+
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), dict(tree_flatten(moe().parameters())))
+    stock = moe()
+    if cast is not None:
+        _convert_mlx_dtype(stock, cast)
+    x = mx.random.normal((1, 2, 64), key = mx.random.key(1))
+    routes = [np.random.default_rng(i).permutation(16)[:8] for i in range(9)]
+    routes = [mx.array(r.astype(np.uint32)).reshape(1, 2, 4) for r in routes]
+    want = [_bits(stock.layers[0].switch_mlp(x, r)) for r in routes]
+    codes = {getattr(zoo_offload._ExpertSlots, name).__code__ for name in ("ensure", "_reserve")}
+    codes |= {zoo_offload.read_ranges.__code__, zoo_offload._read_all.__code__}
+    left = [0]
+
+    def stop(frame, event, arg):
+        if frame.f_code in codes and event == "line":
+            left[0] -= 1
+            if left[0] < 0:
+                raise KeyboardInterrupt
+        return stop
+
+    stops, wrong = 0, []
+    while True:
+        model = moe()
+        offload_experts(model, str(tmp_path), 0.5, cast_dtype = cast)
+        glu = model.layers[0].switch_mlp
+        assert glu._slots.capacity == 8 and (glu._slots.views is None) == (cast is not None)
+        left[0], tracing = stops, sys.gettrace()
+        sys.settrace(stop)
+        try:
+            for r in routes[:3]:
+                mx.eval(glu(x, r))
+        except KeyboardInterrupt:
+            stops += 1
+        else:
+            break
+        finally:
+            sys.settrace(tracing)
+        if any(not np.array_equal(_bits(glu(x, r)), y) for r, y in zip(routes[3:], want[3:])):
+            wrong.append(stops)
+    assert stops > 60 and not wrong, (stops, wrong)
+
+
 def test_concurrent_offloaded_loads_restore_the_cache_limit(monkeypatch):
     # Concurrent loads must not save the capped cache limit as the one to restore.
     import unsloth_zoo.mlx.loader as zoo_loader

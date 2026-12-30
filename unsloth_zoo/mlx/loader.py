@@ -571,10 +571,12 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
     if finetune_last_n_layers is not None and roots:
         start = len(roots) - max(1, min(int(finetune_last_n_layers), len(roots)))
     missing, matched = [], 0
+    root_paths = _decoder_layer_paths(model, roots)
     for index in range(start, len(roots)):
         wanted = set(layer_keys[index]) if layer_keys is not None else target_modules
         layer_missing, layer_matched = _uncovered_targets(
             [roots[index]], wanted, exact=layer_keys is not None, with_matched=True, selected_ids=selected_ids,
+            root_path=root_paths[index], decoder=True,
         )
         missing += layer_missing
         matched += layer_matched
@@ -585,7 +587,7 @@ def _uncovered_language_targets(model, target_modules, finetune_last_n_layers=No
 
 
 def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, with_matched=False,
-                       include_convolutions=False, selected_ids=None):
+                       include_convolutions=False, selected_ids=None, root_path="", decoder=False):
     specs = _mlx_lora_type_specs(include_convolutions=include_convolutions)
     missing, matched = set(), 0
     for root in roots:
@@ -604,7 +606,7 @@ def _uncovered_targets(roots, target_modules, skip_subtrees=(), *, exact=False, 
                 # Older default adapters also sit on sparse attention indexers: keep them.
                 selected = path in target_modules or (kept and _in_token_selector(path))
             else:
-                selected = _lora_name_matches_target(path, target_modules)
+                selected = _lora_name_matches_target(path, target_modules, root_path, decoder)
             if not selected or not _adaptable(root, name):
                 continue
             matched += 1
@@ -789,6 +791,13 @@ def linear_to_lora_layers(model, num_layers, config, *, dry_run=False):
         attached += len(root_replacements)
 
     return attached
+
+
+def _decoder_layer_paths(model, layers):
+    paths = {}
+    for name, module in model.named_modules() if hasattr(model, "named_modules") else ():
+        paths.setdefault(id(module), name)
+    return [paths.get(id(layer), f"layers.{index}") for index, layer in enumerate(layers)]
 
 
 def _in_token_selector(path):
@@ -5025,14 +5034,14 @@ def _wrap_deepseek_v4_caches(language, wrap):
             stock = attention._attend
 
             def _attend(self, x, q, kv, q_residual, mask, cache, offset):
-                return stock(self, x, q, kv, q_residual, mask, wrap(self, cache), offset)
+                return stock(self, x, q, kv, q_residual, mask, wrap(self, x, cache), offset)
 
             attention._attend = _attend
         else:  # mlx-vlm up to 0.7.0
             stock_call = attention.__call__
 
             def __call__(self, x, mask = None, cache = None, position_offset = None):
-                return stock_call(self, x, mask, wrap(self, cache), position_offset)
+                return stock_call(self, x, mask, wrap(self, x, cache), position_offset)
 
             attention.__call__ = __call__
 
@@ -5072,7 +5081,7 @@ def _ensure_deepseek_v4_causal_pools(model_type) -> None:
         def make_mask(self, length, offset = 0):
             return mx.arange(length // self.ratio) < mx.arange(1, length + 1)[:, None] // self.ratio
 
-    def causal(attention, cache):
+    def causal(attention, x, cache):
         pools = RowPools(attention.compress_ratio)
         return (None, pools, pools) if cache is None else cache
 
@@ -5301,6 +5310,85 @@ def _minicpmo_mlx_sanitize_adapter(original):
 
     patched._unsloth_minicpmo_mlx_weights = True
     return patched
+
+
+def _ensure_deepseek_v4_pool_overlap(model_type) -> None:
+    """V4 blends each pool of 4 tokens with the 4 before; mlx-vlm's cache forgets those between calls, so for every pool of a reply."""
+    if model_type != "deepseek_v4":
+        return
+    try:
+        from mlx_vlm.models.cache import CacheList, PoolingCache, RotatingKVCache
+        from mlx_vlm.models.deepseek_v4 import language
+    except ImportError:
+        return
+    if getattr(language, "_unsloth_pool_overlap", False):
+        return
+    import mlx.core as mx
+    import numpy as np
+
+    def forgets():
+        compressor, cache = _deepseek_v4_tiny_attention(language).compressor, PoolingCache(4)
+        row = mx.arange(64.0).reshape(1, 8, 8) / 64
+        compressor(row[:, :4], cache, 0)
+        return not mx.allclose(compressor(row[:, 4:], cache, 4), compressor(row, None, 0), atol = 1e-3)
+
+    class Overlap:
+        """Pools that only count. ``compressor`` reads the tokens of a finished pool, and the 4 before them, from ``tokens``."""
+
+        def __init__(self, compressor, pools, tokens, end):
+            self.compressor, self.pools, self.tokens, self.end, self.make_mask = compressor, pools, tokens, end, pools.make_mask
+
+        def accumulate_windows(self, kv, gate, offset):
+            pools, tokens, ratio = self.pools, self.tokens, self.pools.ratio
+            behind = kv.shape[1] + ratio + np.array(pools.remainder) - np.array(getattr(pools, "left_padding", 0))
+            made = getattr(pools, "_pool_lengths", [pools.offset])
+            # A slice of ``kv`` would have mlx compute it for every token.
+            nothing = mx.zeros((*kv.shape[:2], 0), dtype = kv.dtype)
+            ready, _, base = pools.accumulate_windows(nothing, nothing, offset)
+            if not ready.shape[1]:
+                return nothing, nothing, base
+            at = self.end - behind.reshape(-1, 1) + np.arange(ratio + ready.shape[1])
+            x = mx.take_along_axis(tokens, mx.array(at % tokens.shape[1])[..., None], axis = 1)
+            kv, gate = self.compressor.wkv(x), self.compressor.wgate(x)
+            if not all(made):
+                alone = mx.array(made)[:, None, None] == 0
+                gate = mx.where(alone & (mx.arange(gate.shape[1])[:, None] < ratio), -mx.inf, gate)
+            return kv, gate, base - ratio
+
+        def update_and_fetch(self, pooled):
+            return self.pools.update_and_fetch(pooled[:, 1:])
+
+    def overlapping(attention, x, cache):
+        if not isinstance(cache, CacheList) or len(cache.caches) != 4:
+            return cache
+        local, pools, index, before = cache.caches
+        if before.keys is None and not pools.empty():
+            return cache  # state from plain mlx-vlm, without the tokens
+        before.update_and_fetch(x[:, None], mx.zeros((x.shape[0], 1, x.shape[1], 0)))
+        tokens, end = before.keys[:, 0], before._idx
+        extra = before.keys.shape[2] - before.max_size - 1
+        if extra > 0 and x.shape[1] > 1 and getattr(before, "_lengths", None) is None:
+            # Else the whole prompt chunk stays until the next token. That token writes in place at ``max_size`` rows, also into a snapshot: keep one more.
+            before.keys, before.values = (mx.contiguous(held[:, :, extra:]) for held in (before.keys, before.values))
+            before._idx = before.max_size + 1
+            if hasattr(before, "left_padding"):
+                before.left_padding -= extra
+        return local, Overlap(attention.compressor, pools, tokens, end), Overlap(attention.indexer.compressor, index, tokens, end)
+
+    if forgets():
+        _wrap_deepseek_v4_caches(language, overlapping)
+        stock_make_cache = language.LanguageModel.make_cache
+
+        def make_cache(self):
+            caches = stock_make_cache(self)
+            for entry in caches:
+                pools = entry.caches[1:] if isinstance(entry, CacheList) else ()
+                if [pool.ratio for pool in pools] == [4, 4]:
+                    entry.caches = (*entry.caches, RotatingKVCache(max_size = 8))
+            return caches
+
+        language.LanguageModel.make_cache = make_cache
+    language._unsloth_pool_overlap = True
 
 
 def _ensure_minicpmo_mlx_sanitize(model_type: str) -> None:
@@ -5704,11 +5792,54 @@ _LORA_TARGET_ALIASES = {
 }
 
 
-def _lora_name_matches_target(name, target_modules):
+def _dotted_targets(target_modules):
+    return [str(target) for target in target_modules or () if "." in str(target)]
+
+
+def _expand_target_regex(model, target_modules):
+    """As in PEFT, a string with pattern characters selects the modules whose whole path it matches."""
+    if not isinstance(target_modules, str) or re.fullmatch(r"[\w.-]+", target_modules):
+        return target_modules
+    from .utils import describe_output_head
+
+    pattern, specs = re.compile(target_modules), _mlx_lora_type_specs()
+
+    def matches(path):
+        spellings = [path, path.replace("language_model.model.", "model.language_model.", 1), path.removeprefix("language_model.")]
+        tower = _tower_path(path)
+        if tower.startswith("vision_tower."):
+            spellings += [tower.replace("vision_tower", root, 1) for root in ("model.visual", "model.vision_tower", "model.vision_tower.vision_model")]
+        return any(pattern.fullmatch(name.removesuffix(end)) for name in spellings for end in ("", ".linear"))
+
+    paths = _read_without_kept_wrappers(model, lambda view: [
+        name for name, module in view.named_modules() if _is_mlx_lora_base(module, specs) and matches(name)])
+    head = describe_output_head(model)
+    head_path = head.path if head.status != "tied" else None
+    return ["lm_head" if path == head_path else path for path in paths if path == head_path or "." in path]
+
+
+def _decoder_path(path):
+    # model.language_model.layers.0 in checkpoints, language_model.model.layers.0 in MLX.
+    return ".".join(part for part in str(path).split(".") if part not in ("model", "language_model"))
+
+
+def _tower_path(path):
+    # model.visual.blocks.0 or model.vision_tower.vision_model.encoder.layers.0 in checkpoints, vision_tower.blocks.0 in MLX.
+    return re.sub(r"^(?:(?:model|thinker)\.)*(?:visual|vision_tower|vision_model)\.(?:vision_model\.)?", "vision_tower.", str(path))
+
+
+def _lora_name_matches_target(name, target_modules, root_path="", decoder=False):
     if target_modules is None:
         return True
     if not name:
         return False
+    dotted = _dotted_targets(target_modules)
+    if dotted:
+        spell = _decoder_path if decoder else _tower_path
+        path = spell(f"{root_path}.{name}" if root_path else name)
+        paths = (path, path.removesuffix(".linear"))
+        if any("." in target and any(p == target or p.endswith(f".{target}") for p in paths) for target in map(spell, dotted)):
+            return True
     parts = name.split(".")
     leaf = parts[-1]
     parent_leaf = parts[-2] if len(parts) >= 2 else ""
@@ -7492,6 +7623,26 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
         _forget_bitsandbytes_availability()
 
 
+@contextmanager
+def _one_weight_at_a_time_on_old_mps(device):
+    """transformers 5 copies weights from four threads; on MPS with torch 2.14 that crashes or hangs, with 2.16 not."""
+    import torch
+    from packaging.version import Version
+
+    if device != "mps" or Version(torch.__version__).release >= (2, 16):
+        yield
+        return
+    before = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
+        else:
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = before
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
@@ -7501,13 +7652,15 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         device = "mps" if torch.backends.mps.is_available() else "cpu"
 
         # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
-        model = AutoModelForCausalLM.from_pretrained(
-            source,
-            torch_dtype=torch.float16,
-            device_map={"": device},
-            token=token,
-            trust_remote_code=trust_remote_code,
-        ).dequantize()
+        with _one_weight_at_a_time_on_old_mps(device):
+            model = AutoModelForCausalLM.from_pretrained(
+                source,
+                torch_dtype=torch.float16,
+                device_map={"": device},
+                token=token,
+                trust_remote_code=trust_remote_code,
+            )
+        model = model.dequantize()
         # _pre_quantization_dtype is a torch.dtype, which is not JSON-serializable and breaks save_pretrained.
         def _strip_quant_meta(cfg):
             if cfg is None:
@@ -9672,7 +9825,7 @@ def _vlm_group_lora(model, lora_config, target_modules, *, vision_flag,
         else:
             vision_lora_count = _lora_walk_module(
                 tower_owner, vision_attr, lora_config, target_modules,
-                skip_subtrees=nested_projectors, dry_run=dry_run, found=found,
+                skip_subtrees=nested_projectors, dry_run=dry_run, found=found, root_path=vision_path,
             )
     projector_lora_count = 0
     if train_projector:
@@ -9708,6 +9861,7 @@ def _lora_walk_module(
     match_paths=None,
     dry_run=False,
     found=None,
+    root_path="",
 ):
     try:
         specs = _mlx_lora_type_specs(include_convolutions=match_paths is not None)
@@ -9733,7 +9887,7 @@ def _lora_walk_module(
         if match_paths is not None:
             if name not in match_paths:
                 continue
-        elif not match_all_linear and not _lora_name_matches_target(name, target_modules):
+        elif not match_all_linear and not _lora_name_matches_target(name, target_modules, root_path):
             continue
         _check_mlx_lora_base(child)
         spec = _mlx_lora_spec_for_module(child, specs)
@@ -9760,25 +9914,34 @@ def _lora_walk_module(
     return replacements
 
 
-def _resolve_lora_keys(model, target_modules):
-    """Resolve user-facing target module names to mlx-lm layer-local keys."""
+def _named_layer_keys(model, target_modules):
     target_modules = set(target_modules or ())
-    if not target_modules:
-        return None
-
     specs = _mlx_lora_type_specs()
-    keys = set()
-    for root in _mlx_language_layers(model):
-        for name, module in root.named_modules():
-            if not _is_mlx_lora_base(module, specs):
-                continue
-            if _lora_name_matches_target(name, target_modules) and _adaptable(root, name):
-                keys.add(name)
+    layers = list(_mlx_language_layers(model))
+    layer_keys = [
+        {
+            name for name, module in root.named_modules()
+            if _is_mlx_lora_base(module, specs)
+            and _lora_name_matches_target(name, target_modules, root_path, decoder=True)
+            and _adaptable(root, name)
+        }
+        for root, root_path in zip(layers, _decoder_layer_paths(model, layers))
+    ]
 
     # MiniMax-M3 and DeepSeek V4 reuse learning leaf names: unless a target names the indexer, keep leaves no learning key has.
     if not any("indexer" in str(target) for target in target_modules):
-        learning = {name.rsplit(".", 1)[-1] for name in keys if not _in_token_selector(name)}
-        keys = {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
+        learning = {name.rsplit(".", 1)[-1] for keys in layer_keys for name in keys if not _in_token_selector(name)}
+        layer_keys = [
+            {name for name in keys if not _in_token_selector(name) or name.rsplit(".", 1)[-1] not in learning}
+            for keys in layer_keys
+        ]
+    return layer_keys
+
+
+def _resolve_lora_keys(model, target_modules):
+    if not target_modules:
+        return None
+    keys = set().union(*_named_layer_keys(model, target_modules))
     asked_for = sorted(name for name in keys if _in_token_selector(name))
     if asked_for:
         warnings.warn(f"Unsloth: target_modules selects sparse attention indexer projection(s) such as {asked_for[0]}; "
@@ -9802,13 +9965,26 @@ def _language_layer_keys(model, attention, mlp):
             for root in _mlx_language_layers(model)]
 
 
+def _selected_layer_keys(model, target_modules, targets_defaulted, attention, mlp):
+    if targets_defaulted:
+        return _language_layer_keys(model, attention, mlp)
+    return _named_layer_keys(model, target_modules) if _dotted_targets(target_modules) else None
+
+
 def _raise_no_lora_targets(target_modules, model=None, requested=None):
     supported = tuple(cls for spec in _mlx_lora_type_specs() for cls in spec.base_types)
     found = sorted({type(module).__name__ for _, module in model.named_modules()}) if model is not None else []
+    layers = list(_mlx_language_layers(model)) if model is not None else []
+    example = next((
+        f"{path}.{name}".removesuffix(".linear") for path, layer in zip(_decoder_layer_paths(model, layers), layers)
+        for name, module in layer.named_modules() if name and isinstance(module, supported)
+    ), None)
+    hint = (f"Name layers as this model does, for example {example.rpartition('.')[2]!r} for every layer or "
+            f"{example!r} for one. ") if example else ""
     raise ValueError(
         "Unsloth: No MLX LoRA target modules were found for "
         f"target_modules={requested if requested is not None else target_modules!r}. "
-        f"Searched names {target_modules!r} for supported types "
+        f"{hint}Searched names {target_modules!r} for supported types "
         f"{', '.join(cls.__name__ for cls in supported)}. "
         f"Found module types: {', '.join(found) or 'none'}. "
         "SparseLinear is not supported by MLX LoRA."
@@ -11411,6 +11587,7 @@ class FastMLXModel:
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
             _ensure_qwen3_omni_audio_per_clip(model_type)
+            _ensure_deepseek_v4_pool_overlap(model_type)
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
             _ensure_vlm_checkpoint_quantization()
@@ -11875,7 +12052,8 @@ class FastMLXModel:
             if kwargs.get(name) is not False and kwargs.get(name) not in (None, [], {})
         ]
         if unsupported:
-            hint = (" To train only the last N layers, use finetune_last_n_layers."
+            hint = (" To train only the last N layers, use finetune_last_n_layers. To train chosen layers, "
+                    "name them by path in target_modules, for example 'layers.3.self_attn.q_proj'."
                     if {"layers_to_transform", "layers_pattern"} & set(unsupported) else "")
             raise NotImplementedError(
                 f"Unsloth: {', '.join(unsupported)} not supported for MLX LoRA yet.{hint}"
@@ -11907,6 +12085,9 @@ class FastMLXModel:
 
         # Expand `all-linear` inside mixed lists too, or every layer adapter is dropped.
         _requested_target_modules = target_modules
+        target_modules = _expand_target_regex(model, target_modules)
+        if isinstance(_requested_target_modules, str) and not target_modules:
+            _raise_no_lora_targets(target_modules, model, _requested_target_modules)
         if isinstance(target_modules, str):
             _expand_all_linear = target_modules == "all-linear"
             _kept_targets = []
@@ -11960,9 +12141,10 @@ class FastMLXModel:
             }
             filtered = []
             for m in target_modules:
-                if m in _ATTN and not finetune_attention_modules:
+                role = _linear_role(m) if "." in str(m) else None
+                if (m in _ATTN or role == "attention") and not finetune_attention_modules:
                     continue
-                if m in _MLP and not finetune_mlp_modules:
+                if (m in _MLP or role == "mlp") and not finetune_mlp_modules:
                     continue
                 filtered.append(m)
             target_modules = filtered
@@ -12137,7 +12319,7 @@ class FastMLXModel:
                     # The default tower walk also adapts pointwise convolutions.
                     vision_missing, vision_matched = _uncovered_targets(
                         [vision_module], wanted, nested, exact=targets_defaulted, with_matched=True,
-                        include_convolutions=targets_defaulted, selected_ids=selected_ids,
+                        include_convolutions=targets_defaulted, selected_ids=selected_ids, root_path=vision_path,
                     )
                     scoped.append(vision_module)
                     # Each enabled tower must select something, as the fresh tower pass requires.
@@ -12276,9 +12458,9 @@ class FastMLXModel:
                     if finetune_language_layers else None
                 )
                 language_layer_keys = (
-                    _language_layer_keys(lm, finetune_attention_modules,
-                                         finetune_mlp_modules)
-                    if targets_defaulted and finetune_language_layers else None
+                    _selected_layer_keys(lm, target_modules, targets_defaulted,
+                                         finetune_attention_modules, finetune_mlp_modules)
+                    if finetune_language_layers else None
                 )
                 language_lora_keys = set(language_lora_keys or set()) | _vlm_lm_head_keys
                 linear_to_lora_layers(
@@ -12376,9 +12558,9 @@ class FastMLXModel:
                 if finetune_language_layers else None
             )
             language_layer_keys = (
-                _language_layer_keys(model, finetune_attention_modules,
-                                     finetune_mlp_modules)
-                if targets_defaulted and finetune_language_layers else None
+                _selected_layer_keys(model, target_modules, targets_defaulted,
+                                     finetune_attention_modules, finetune_mlp_modules)
+                if finetune_language_layers else None
             )
             if _cpt_lm_head_keys or _cpt_full_specs:
                 # Empty layer targets are valid here (full modules or an lm_head adapter still train); never fall through to auto-discovery.

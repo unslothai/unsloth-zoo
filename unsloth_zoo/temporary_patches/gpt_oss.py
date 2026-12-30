@@ -31,6 +31,7 @@ from .common import (
 )
 from importlib.metadata import version as importlib_version
 from unsloth_zoo.decode_graph_state import in_graph_generate as _in_graph_generate
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.utils import Version
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param
@@ -73,6 +74,7 @@ from .utils import (
     output_cache,
     _renamed_cache_param,
 )
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.hf_utils import dtype_from_config
 torch_cuda_device = torch.cuda.device
 
@@ -1481,7 +1483,7 @@ class GptOssExpertsBnb4bit(nn.Module):
                     c for c in (getattr(_ckpt, "_StopRecomputationError", None), getattr(_ckpt, "CheckpointError", None))
                     if c is not None
                 )
-                if isinstance(exc, control) or isinstance(exc, torch.OutOfMemoryError):
+                if isinstance(exc, control) or is_out_of_memory(exc):
                     raise
                 import os as _os
                 if _os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
@@ -2475,7 +2477,7 @@ def _ogs_dense_chunks(weight, precision_config, dtype):
                 blocks[first:last].contiguous().view(last - first, N, K // 32, 16),
                 scales[first:last].contiguous(), dtype = dtype, transpose = True,
             )
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # mxfp4_dequantize re-raises OOM so the caller shrinks the chunk: a 2 GiB stack does not fit a T4.
             if step == 1:
                 raise
@@ -2565,7 +2567,7 @@ def _ogs_mm_fp32(a, b, bias = None):
         try:
             y = torch.mm(a, b, out_dtype = torch.float32)  # torch >= 2.8: bf16 inputs, fp32 output
             _OGS_MM_OUT_DTYPE[key] = True
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except (TypeError, RuntimeError, NotImplementedError):
             _OGS_MM_OUT_DTYPE[key] = False
@@ -2987,7 +2989,7 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
         )
         if isinstance(exc, control):
             raise
-        if isinstance(exc, torch.cuda.OutOfMemoryError):
+        if is_out_of_memory(exc):
             # Adapter-free no-grad passes retry on the loop, which dequantizes one expert at a time.
             if torch.is_grad_enabled() or getattr(self, "_unsloth_grouped_lora", None) is not None:
                 raise
@@ -3133,11 +3135,67 @@ def _gpt_oss_attention_input(attention, hidden_states):
     return hidden_states
 
 
+def _eager_attention_chunk_rows(module, query, key, value, kvlen, bytes_per_score):
+    bsz, n_heads, qlen, _ = query.shape
+    per_row = bsz * n_heads * (kvlen + 1) * bytes_per_score
+    budget = _EAGER_ATTENTION_CHUNK_BYTES
+    if getattr(module, "layer_idx", 0) == 0:
+        _EAGER_ATTENTION_FREE[0] = None  # New forward; sliding layer 0 may skip the free-memory query below
+    if budget is None and query.is_cuda and per_row * qlen > _EAGER_ATTENTION_CHECK_BYTES:
+        key_id = (query.device, bsz, qlen)
+        if _EAGER_ATTENTION_FREE[0] != key_id:
+            free, _ = cuda_free_bytes(query.device)
+            cached = torch.cuda.memory_reserved(query.device) - torch.cuda.memory_allocated(query.device)
+            # Later layers still append this prefill's qlen K/V rows to the cache.
+            kv_cache = (key.numel() + value.numel()) // key.shape[-2] * qlen * key.element_size() * getattr(module.config, "num_hidden_layers", 1)
+            _EAGER_ATTENTION_FREE[:] = [key_id, max(0, free + cached - kv_cache)]
+        budget = _EAGER_ATTENTION_FREE[1] // 2
+    return qlen if budget is None else max(1, min(qlen, budget // per_row))
+
+
+def _split_stock_eager_attention():
+    try:
+        import transformers.models.gpt_oss.modeling_gpt_oss as modeling
+        # The rewritten model file has its own copy; patch the one the forward calls.
+        names = inspect.unwrap(modeling.GptOssAttention.forward).__globals__
+        stock = names["eager_attention_forward"]
+    except Exception as e:
+        return raise_error("transformers.models.gpt_oss.modeling_gpt_oss.eager_attention_forward", e)
+    if getattr(stock, "_unsloth_splits", False): return
+
+    @functools.wraps(stock)
+    def eager_attention_forward(module, query, key, value, attention_mask, *args, **kwargs):
+        qlen = rows = query.shape[-2]
+        if (
+            qlen > 1 and not module.training and not torch.compiler.is_compiling()
+            and not (torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value, module.sinks)))
+            and not kwargs.get("output_attentions", getattr(module.config, "output_attentions", False))
+            and (not isinstance(attention_mask, dict) or getattr(module, "layer_type", None) in attention_mask)
+        ):
+            # The stock function holds the scores three times, and once more in float32.
+            bytes_per_score = 3 * query.element_size() + 4
+            rows = _eager_attention_chunk_rows(module, query, key, value, key.shape[-2], bytes_per_score)
+        if rows >= qlen:
+            return stock(module, query, key, value, attention_mask, *args, **kwargs)
+        mask = attention_mask
+        if isinstance(mask, dict):
+            mask = mask[module.layer_type]
+        by_row = mask is not None and mask.shape[-2] != 1
+        out = []
+        for start in range(0, qlen, rows):
+            part = mask[:, :, start:start + rows] if by_row else mask
+            out.append(stock(module, query[:, :, start:start + rows], key, value, part, *args, **kwargs)[0])
+        return torch.cat(out, dim = 1), None
+
+    eager_attention_forward._unsloth_splits = True
+    names["eager_attention_forward"] = eager_attention_forward
+
+
 def patch_GptOssAttention():
-    if os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0": return
-    # Uncompiled flex_attention backward has a dtype bug in PyTorch (expected Float got BFloat16).
-    if UNSLOTH_COMPILE_DISABLE: return
     if "gpt_oss" not in _normalized_unsloth_model_name(): return
+    # Uncompiled flex_attention backward has a dtype bug in PyTorch (expected Float got BFloat16).
+    if UNSLOTH_COMPILE_DISABLE or os.environ.get("UNSLOTH_ENABLE_FLEX_ATTENTION", "1") == "0":
+        return _split_stock_eager_attention()
     try:
         from unsloth_zoo.flex_attention import (
             flex_attention_with_sink,
@@ -3238,22 +3296,9 @@ def patch_GptOssAttention():
         # Softmax is per row, so chunking the query rows is exact.
         rows = qlen
         if qlen > 1 and not module.training and not torch.compiler.is_compiling():
-            per_row = bsz * n_heads * (kvlen + 1) * (query.element_size() + 4)
-            budget = _EAGER_ATTENTION_CHUNK_BYTES
-            if getattr(module, "layer_idx", 0) == 0:
-                _EAGER_ATTENTION_FREE[0] = None  # a new forward; sliding layer 0 may skip the query below
-            if budget is None and query.is_cuda and per_row * qlen > _EAGER_ATTENTION_CHECK_BYTES:
-                # Chunking costs prefill speed, so split only when one shot would not fit; query memory once per forward.
-                key_id = (query.device, bsz, qlen)
-                if _EAGER_ATTENTION_FREE[0] != key_id:
-                    free, _ = torch.cuda.mem_get_info(query.device)
-                    cached = torch.cuda.memory_reserved(query.device) - torch.cuda.memory_allocated(query.device)
-                    # Later layers still append this prefill's qlen K/V rows to the cache.
-                    kv_cache = (key.numel() + value.numel()) // key.shape[-2] * qlen * key.element_size() * getattr(module.config, "num_hidden_layers", 1)
-                    _EAGER_ATTENTION_FREE[:] = [key_id, max(0, free + cached - kv_cache)]
-                budget = _EAGER_ATTENTION_FREE[1] // 2
-            if budget is not None:
-                rows = max(1, min(qlen, budget // per_row))
+            # Softmax holds a float32 result, and a float32 copy of scores in another dtype.
+            softmax_bytes = 4 if query.dtype == torch.float32 else 8
+            rows = _eager_attention_chunk_rows(module, query, key, value, kvlen, query.element_size() + softmax_bytes)
         if rows >= qlen:
             attn_output = _eager_attention_rows(module, query, key_states, value_states, attention_mask, scaling, dropout)
         else:

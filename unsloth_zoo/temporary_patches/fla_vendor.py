@@ -356,7 +356,7 @@ def _withhold_kda_on_rocm():
 def _blackwell_import_device(torch_mod):
     """Device to make current during import, or None; fla.utils freezes IS_NVIDIA_BLACKWELL from it."""
     try:
-        if not torch_mod.cuda.is_available():
+        if not torch_mod.cuda.is_available() or is_rocm_torch(torch_mod):  # gfx10 / gfx12 read as (10, x) / (12, x)
             return None
         current = torch_mod.cuda.current_device()
         if torch_mod.cuda.get_device_capability(current)[0] in (10, 12):
@@ -1218,8 +1218,8 @@ def _make_flashqla_chunk_gated_delta_rule(original):
                 state_v_first = a.get("state_v_first", False),
             )
         except Exception as e:
-            import torch
-            if isinstance(e, getattr(torch.cuda, "OutOfMemoryError", ())):
+            from unsloth_zoo.out_of_memory import is_out_of_memory
+            if is_out_of_memory(e):
                 raise
             failed_calls.add(failed_key)
             # A build failure dumps the generated source: report its first compiler error.

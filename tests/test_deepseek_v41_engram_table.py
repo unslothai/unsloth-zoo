@@ -5,6 +5,7 @@
 
 import json
 import os
+import re
 
 import pytest
 import torch
@@ -231,6 +232,99 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
         monkeypatch.setattr(UnslothFrozenTableEmbedding, "_decode_all", lambda self, *a, **k: calls.append(1))
         monkeypatch.setattr(model, "_hf_peft_config_loaded", True, raising=False)
         assert not fts._prepare_full_table_save(model, (), {"state_dict": {}}) and calls == []
+
+
+@needs_impl
+@pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
+def test_a_save_from_a_collected_state_dict_keeps_the_tables(tiny_dsv41, tmp_path, monkeypatch, kind):
+    model = _load(tiny_dsv41[kind], "disk", monkeypatch)
+    collected = {k: v for k, v in model.state_dict().items() if "engram_tables" not in k}
+    model.save_pretrained(str(tmp_path / "alone"))
+    model.save_pretrained(str(tmp_path / "given"), state_dict=collected)
+    alone, given = ({k: v for f in sorted((tmp_path / d).glob("*.safetensors")) for k, v in load_file(str(f)).items()}
+                    for d in ("alone", "given"))
+    assert set(alone) == set(given)
+    assert sum(k.endswith(("engram_tables.1.weight", "engram_tables.2.weight", "engram.embed.weight")) for k in given) == 2
+    assert all(torch.equal(alone[k], given[k]) for k in alone)
+    again = _load(str(tmp_path / "given"), "disk", monkeypatch)
+    for key, table in model.model.engram_tables.items():
+        ids = torch.arange(table.num_embeddings)[None]
+        assert torch.equal(again.model.engram_tables[key](ids), table(ids)), key
+
+
+@needs_impl
+@pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
+@pytest.mark.parametrize("shard_size", ["50KB", "5GB"])
+def test_the_stop_names_every_missing_table_and_its_lines_repair_the_folder(
+    tiny_dsv41, tmp_path, monkeypatch, kind, shard_size
+):
+    model = _load(tiny_dsv41["bf16"], "disk", monkeypatch)
+    collected = {k: v for k, v in model.state_dict().items() if "engram_tables" not in k}
+    trained = {k: v.clone() for k, v in collected.items()}
+    monkeypatch.setattr(fts, "_prepare_full_table_save", lambda *a: False)
+    monkeypatch.setattr(sys.modules[type(model).__module__], "_engram_table_entries", lambda m: {}, raising=False)
+    model.save_pretrained(str(tmp_path), state_dict=collected, max_shard_size=shard_size)
+    with pytest.raises(RuntimeError, match="could not find frozen tables") as stopped:
+        _load(str(tmp_path), "disk", monkeypatch)
+    message = str(stopped.value)
+    assert all(f"{t}.weight" in message for t in TABLES) and str(tmp_path) in message
+    exec(message[message.index("from unsloth_zoo"):].replace("path/to/the/start/checkpoint", tiny_dsv41[kind]))
+    again, start = _load(str(tmp_path), "disk", monkeypatch), _load(tiny_dsv41[kind], "disk", monkeypatch)
+    for key, table in start.model.engram_tables.items():
+        ids = torch.arange(table.num_embeddings)[None]
+        assert torch.equal(again.model.engram_tables[key](ids).float(), table(ids).float()), key
+    kept = again.state_dict()
+    assert all(torch.equal(kept[k], v) for k, v in trained.items())
+
+
+def _tensors(folder):
+    return {k: v for f in sorted(os.listdir(folder)) if f.endswith(".safetensors")
+            for k, v in load_file(os.path.join(folder, f)).items()}
+
+
+def _write(folder, tensors, source, shards=1):
+    names = sorted(tensors)
+    os.makedirs(folder)
+    files = [f"model-{i + 1:05d}-of-{shards:05d}.safetensors" for i in range(shards)] if shards > 1 else ["model.safetensors"]
+    for i, file in enumerate(files):
+        save_file({k: tensors[k] for k in names[i::shards]}, os.path.join(folder, file), metadata={"format": "pt"})
+    if shards > 1:
+        index = {"metadata": {}, "weight_map": {k: files[i % shards] for i, k in enumerate(names)}}
+        open(os.path.join(folder, "model.safetensors.index.json"), "w").write(json.dumps(index))
+    for f in os.listdir(source):
+        if f.endswith(".json") and "index" not in f:
+            open(os.path.join(folder, f), "w").write(open(os.path.join(source, f)).read())
+    return str(folder)
+
+
+def _layer_of_table(name):
+    found = re.search(r"(?:engram_tables\.(\d+)|layers\.(\d+)\.engram\.embed)\.", name)
+    return found and (found[1] or found[2])
+
+
+@needs_impl
+@pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
+@pytest.mark.parametrize("shards", [1, 3])
+def test_a_second_repair_from_another_start_keeps_the_tables_of_the_first(tiny_dsv41, tmp_path, monkeypatch, kind, shards):
+    full = _tensors(tiny_dsv41["bf16"])
+    table = {k: _layer_of_table(k) for k in full if _layer_of_table(k)}
+    saved = _write(tmp_path / "saved", {k: v for k, v in full.items() if k not in table}, tiny_dsv41["bf16"], shards)
+    first = _write(tmp_path / "first", {k: v for k, v in full.items() if table.get(k) != "2"}, tiny_dsv41["bf16"])
+    released = {f"layers.{_layer_of_table(k)}.engram.embed.{'weight' if k.endswith('.weight') else 'scale'}": v
+                for k, v in _tensors(tiny_dsv41[kind]).items() if _layer_of_table(k)}
+    second = _write(tmp_path / "second", released, tiny_dsv41[kind])
+    assert {table[k] for k in fts.copy_missing_tables(first, saved)} == {"1"}
+    before = {f: open(os.path.join(saved, f), "rb").read() for f in os.listdir(saved) if f.endswith(".safetensors")}
+    added = fts.copy_missing_tables(second, saved)
+    assert "model.engram_tables.2.weight" in added and all(k.startswith("model.engram_tables.2.") for k in added)
+    assert all(open(os.path.join(saved, f), "rb").read() == data for f, data in before.items())
+    with pytest.raises(ValueError, match="has no lookup table"):
+        fts.copy_missing_tables(second, saved)
+    again = _load(saved, "disk", monkeypatch)
+    for key, start in (("1", "bf16"), ("2", kind)):
+        rows = _load(tiny_dsv41[start], "disk", monkeypatch).model.engram_tables[key]
+        ids = torch.arange(rows.num_embeddings)[None]
+        assert torch.equal(again.model.engram_tables[key](ids).float(), rows(ids).float()), key
 
 
 @needs_impl

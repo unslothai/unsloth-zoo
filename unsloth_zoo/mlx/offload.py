@@ -4,7 +4,6 @@
 import contextlib
 import copy
 import ctypes
-import fcntl
 import glob
 import inspect
 import json
@@ -23,6 +22,11 @@ import types
 import weakref
 from concurrent.futures import ThreadPoolExecutor, wait
 from time import monotonic, sleep
+
+try:
+    import fcntl
+except ModuleNotFoundError:
+    fcntl = None
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -348,12 +352,16 @@ def read_ranges(jobs, alongside = ()):
         return
     parts = min(_READ_THREADS, len(jobs))
     pool = _reader_pool()
-    futures = [pool.submit(run, jobs[i::parts]) for i in range(parts)]
+    futures = []
     try:
+        for i in range(parts):
+            futures.append(pool.submit(run, jobs[i::parts]))
         beside()
-    finally:
-        # Every worker is done with the views before a failure is raised: their caller may then reuse them.
         wait(futures)
+    except BaseException:
+        # Every worker is done with the views before a failure or a stop is raised: their caller may then reuse them.
+        wait(futures)
+        raise
     for future in futures:
         future.result()
 
@@ -1813,10 +1821,12 @@ class _ExpertSlots:
                 rows = field.to_mx(buffer)
                 for part, rows in enumerate(field.split(rows) if field.parts > 1 else [rows]):
                     self.arrays[projection, name][at + part * self.capacity] = rows
-        self.slot_of[missing] = slots
+        slot_of = self.slot_of.copy()
+        slot_of[missing] = slots
         self.expert_of[slots] = missing
         # Rebuilt from the host copy, not scattered: a lazy update would tie the next call to this thread's stream.
-        self.map = mx.array(np.maximum(self.slot_of, 0).astype(np.int32))
+        self.map = mx.array(np.maximum(slot_of, 0).astype(np.int32))
+        self.slot_of = slot_of   # last: a call stopped before this reads these experts again
 
     def slot_indices(self, indices):
         return self.map[indices].astype(indices.dtype)
@@ -1840,10 +1850,12 @@ class _ExpertSlots:
         self.readers.clear()
 
     def _reserve(self, count, protected):
-        free = np.flatnonzero(self.expert_of < 0)
+        # A stopped call leaves slots under experts that no longer count on them: those are free.
+        held = (self.expert_of >= 0) & (self.slot_of[self.expert_of] == np.arange(self.capacity))
+        free = np.flatnonzero(~held)
         if free.size >= count:
             return free[:count]
-        held = np.flatnonzero((self.expert_of >= 0) & ~np.isin(self.expert_of, protected))
+        held = np.flatnonzero(held & ~np.isin(self.expert_of, protected))
         victims = held[np.argsort(self.score[self.expert_of[held]], kind = "stable")[:count - free.size]]
         self.slot_of[self.expert_of[victims]] = -1
         return np.concatenate([free, victims])

@@ -87,10 +87,12 @@ def _check(repo, ins, res):
                                     train_dataset=None, eval_dataset=None,
                                     args=types.SimpleNamespace(packing=False, max_length=2048))
     train_on_responses_only(trainer, instruction_part=ins, response_part=res)
-    if not callable(getattr(cB, "train_on_responses_only", None)):
+    if cB.train_on_responses_only is not None:
+        return "FAIL", "the user's own collator was changed"
+    if not callable(getattr(trainer.data_collator, "train_on_responses_only", None)):
         return "FAIL", "train_on_responses_only(trainer) did not configure the collator"
-    if not _content_exact(cB, proc):
-        return "FAIL", "in-place masking wrong"
+    if not _content_exact(trainer.data_collator, proc):
+        return "FAIL", "masking of the trainer's collator wrong"
     return "PASS", ""
 
 

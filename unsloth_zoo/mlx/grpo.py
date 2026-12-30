@@ -3,13 +3,18 @@
 
 """Mirrors TRL 0.24's GRPOTrainer as Unsloth patches it on CUDA (rl_replacements.grpo_compute_loss)."""
 
+import asyncio
 import copy
 import dataclasses
+import functools
 import hashlib
+import inspect
+import json
 import math
 import os
 import re
 import sys
+import threading
 import warnings
 from collections.abc import Mapping
 from contextlib import nullcontext
@@ -23,16 +28,16 @@ from mlx.utils import tree_flatten
 from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
-    PromptVideo, _chat_template, _follows_prompt_layout, _make_preference_cce_scorer, _media_inputs, _preference_ids,
-    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
+    PromptVideo, _answer_cross_attention, _bind_prompt_media, _chat_template, _follows_prompt_layout,
+    _generation_media, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
+    _prepare_scoring_batch, _prompt_has_part, _require_text_turns, _supports_joint_media,
+    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, _vision_media_items, shared_prompt_rung,
 )
 from .batch_rows import reads_batch_rows
 from .utils import (
     compile_step,
     live_state,
-    _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
-    _VLM_POSITION_GENERATING_MODEL_TYPES,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
     _as_numpy_vlm_field,
@@ -46,12 +51,15 @@ from .utils import (
     _length_dependent_ropes,
     _normalize_mlx_messages,
     _normalize_seed,
-    _prepare_vlm_batch_for_compile,
     _preserved_preprocessing_rng,
     _restore_mlx_rng_key,
-    _processor_vlm_inputs,
+    _AudioClip,
+    _get_vlm_audio_soft_token_ids,
+    _multimodal_config,
+    _raw_row_has_audio,
+    _row_has_images,
     _right_pad_vlm_rows,
-    _to_mx_vlm_batch,
+    _vlm_batch_carries_audio,
     _vlm_batch_family,
     _vlm_clip_frames,
     _vlm_family_divergence,
@@ -60,6 +68,7 @@ from .utils import (
     _vlm_image_features,
     _vlm_pipeline_disposable_keys,
     _vlm_size_factor,
+    _vlm_image_markers,
     _vlm_token_aligned_sidecars,
     _vlm_width_survey,
     encode_mlx_text,
@@ -634,8 +643,6 @@ def grpo_vllm_bans_tokens(config):
 
 def _vllm_overrides(vllm_sampling_params):
     """The fields a SamplingParams sets (``_set_kwargs``, else what differs from vLLM's defaults) but GRPOConfig's."""
-    import inspect
-
     if vllm_sampling_params is None:
         return {}
     kind = type(vllm_sampling_params)
@@ -691,16 +698,44 @@ def cut_completion(token_ids, finish_reason, *, eos_id, pad_id, stop_id=None, wh
     return ids, truncated
 
 
+def chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs=None):
+    renders = callable(getattr(processor, "apply_chat_template", None))
+    plain = [{"role": "user", "content": "dummy"}, {"role": "assistant", "content": "dummy reply"}]
+    parts = [{**message, "content": [{"type": "text", "text": message["content"]}]} for message in plain]
+    render = lambda turns, opened: (processor if renders else tokenizer).apply_chat_template(  # noqa: E731
+        turns, tokenize=False, **{**(chat_template_kwargs or {}), "add_generation_prompt": opened})
+
+    def last_token(text):
+        ids = [int(token) for token in encode_mlx_text(tokenizer, text, add_special_tokens=False)]
+        return next((token for token in reversed(ids) if tokenizer.decode([token]).strip()), None)
+
+    for messages in (parts, plain) if renders else (plain,):  # Phi-3-vision's template takes only strings
+        try:
+            text = render(messages, False)
+            token = last_token(text[text.rindex("dummy reply") + len("dummy reply"):])
+            # A token that also opens a turn (Llama 3, ERNIE 4.5 Thinking) ends no turn.
+            opener = last_token(render(messages[:1], True))
+            return token if token != opener and token in set(tokenizer.get_added_vocab().values()) else None
+        except Exception:
+            continue
+    return None
+
+
 def reward_prompts_and_completions(prompts, completion_texts):
     """As in TRL, a prompt's trailing assistant turn becomes the opening of the completion."""
-    if not prompts or not _is_conversational_prompt(prompts[0]):
-        return list(prompts), list(completion_texts)
     reward_prompts, completions = [], []
     for prompt, text in zip(prompts, completion_texts):
+        if not _is_conversational_prompt(prompt):
+            reward_prompts.append(prompt)
+            completions.append(text)
+            continue
         prompt = copy.deepcopy(prompt)
         bootstrap = prompt.pop()["content"] if prompt[-1]["role"] == "assistant" else ""
         if isinstance(bootstrap, list):  # an image prompt's text parts; TRL 0.24 fails concatenating them
-            bootstrap = "".join(part.get("text", "") for part in bootstrap if part.get("type") == "text")
+            bootstrap = "".join(
+                part if isinstance(part, str) else part.get("text", "")
+                for part in bootstrap if isinstance(part, str) or part.get("type") == "text"
+            )
         reward_prompts.append(prompt)
         completions.append([{"role": "assistant", "content": bootstrap + text}])
     return reward_prompts, completions
@@ -710,29 +745,78 @@ def reward_function_name(reward_func):
     return getattr(reward_func, "__name__", type(reward_func).__name__)
 
 
+_REWARD_LOOP, _REWARD_LOOP_LOCK = None, threading.Lock()
+
+
+def _run_reward_coroutines(coroutines):
+    """Await coroutines together on a daemon event loop, since the caller may be inside one (a notebook)."""
+    global _REWARD_LOOP
+    with _REWARD_LOOP_LOCK:
+        if _REWARD_LOOP is None:
+            _REWARD_LOOP = asyncio.new_event_loop()
+            threading.Thread(target=_REWARD_LOOP.run_forever, name="UnslothMLXRewardLoop", daemon=True).start()
+
+    async def gather():
+        return await asyncio.gather(*coroutines)
+    return asyncio.run_coroutine_threadsafe(gather(), _REWARD_LOOP).result()
+
+
+def _is_async_callable(func):
+    while isinstance(func, functools.partial):  # iscoroutinefunction unwraps partial, not an async __call__
+        func = func.func
+    return inspect.iscoroutinefunction(func) or inspect.iscoroutinefunction(getattr(func, "__call__", None))
+
+
+def _reward_callbacks(func, callbacks):
+    if not callbacks:
+        return {}
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return callbacks
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values()):
+        return callbacks
+    return {key: value for key, value in callbacks.items() if key in parameters}
+
+
 def calculate_rewards(
     reward_funcs, rows, *, prompts, completions, completion_ids, trainer_state,
+    log_extra=None, log_metric=None,
 ):
     """(len(rows), len(reward_funcs)) float32 rewards, NaN where a function returned None; functions are called as TRL calls them."""
-    columns = [
-        key for key in rows[0] if key not in ("prompt", "completion", "completion_ids")
-    ]
-    kwargs = {key: [row[key] for row in rows] for key in columns}
-    kwargs["trainer_state"] = trainer_state
     rewards = np.full((len(rows), len(reward_funcs)), np.nan, dtype=np.float32)
-    for index, reward_func in enumerate(reward_funcs):
-        output = reward_func(
-            prompts=prompts, completions=completions,
-            completion_ids=completion_ids, **kwargs,
-        )
+    if not reward_funcs:
+        return rewards
+    columns = dict.fromkeys(
+        key for row in rows for key in row if key not in ("prompt", "completion", "completion_ids")
+    )
+    kwargs = {key: [row.get(key) for row in rows] for key in columns}
+    kwargs["trainer_state"] = trainer_state
+    logging = {name: value for name, value in (("log_extra", log_extra), ("log_metric", log_metric)) if value}
+    call = dict(prompts=prompts, completions=completions, completion_ids=completion_ids, **kwargs)
+    calls = [{**call, **_reward_callbacks(func, logging)} for func in reward_funcs]
+
+    def store(index, output):
         output = list(output)
         if len(output) != len(rows):
             raise ValueError(
                 f"Unsloth MLX GRPO: reward function "
-                f"{reward_function_name(reward_func)!r} returned {len(output)} "
+                f"{reward_function_name(reward_funcs[index])!r} returned {len(output)} "
                 f"rewards for {len(rows)} completions."
             )
         rewards[:, index] = [np.nan if value is None else value for value in output]
+
+    async def score(index):
+        store(index, await reward_funcs[index](**calls[index]))
+
+    pending = []
+    for index, func in enumerate(reward_funcs):
+        if _is_async_callable(func):
+            pending.append(index)
+        else:  # store now: a later sync call may overwrite the buffer returned here
+            store(index, func(**calls[index]))
+    if pending:
+        _run_reward_coroutines([score(index) for index in pending])
     for row in np.flatnonzero(np.isnan(rewards).all(axis=1)):
         details = {key: values[row] for key, values in kwargs.items() if key != "trainer_state"}
         warnings.warn(
@@ -759,6 +843,8 @@ def scored_mean(values):
 
 def group_statistics(groups):
     """Constant rows take their exact value, not a mean with rounding residue: residue over 1e-4 would become a real advantage."""
+    if groups.shape[1] == 1:
+        return groups[:, 0], np.zeros(len(groups), np.float32)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
         mean, std = np.nanmean(groups, axis=1), np.nanstd(groups, axis=1, ddof=1)
@@ -769,6 +855,8 @@ def group_statistics(groups):
 
 def group_advantages(rewards_per_func, reward_weights, num_generations, scale_rewards):
     """As in TRL 1.6+, an unscored completion stays out and gets no advantage."""
+    if not rewards_per_func.shape[1]:
+        return np.zeros(len(rewards_per_func), dtype=np.float32), {}
     rewards = weighted_rewards(rewards_per_func, reward_weights)
     mean, std = (np.repeat(value, num_generations) for value in group_statistics(rewards.reshape(-1, num_generations)))
     if scale_rewards == "batch":
@@ -796,7 +884,9 @@ def scalerl_sample_weights(rewards, num_generations, lengths, exclude, prompt_le
     rows = np.repeat(keep, num_generations).astype(np.float64)
     tokens = (lengths * rows).reshape(-1, num_generations).sum(axis=1)
     if prompt_level:
-        weights = rows / (np.repeat(np.maximum(tokens, 1.0), num_generations) * max(int(keep.sum()), 1))
+        # As CUDA: groups with no loss tokens are not averaged in.
+        scored = tokens > 0
+        weights = np.repeat(scored / np.maximum(tokens, 1.0), num_generations) / max(int(scored.sum()), 1)
     else:
         weights = rows / max(float(tokens.sum()), 1.0)
     return weights.astype(np.float32), float(1.0 - keep.mean())
@@ -932,6 +1022,10 @@ def _masked_mean(values, mask):
     return (values * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
 
 
+def _per_token(advantages):
+    return advantages if advantages.ndim == 2 else advantages[:, None]
+
+
 def grpo_rollout_rs_keep(objective, new, mask, old=None, sampling=None):
     """CUDA Unsloth's rollout rejection keep mask: on pi_theta / pi_rollout under the bypass, else pi_old / sampler."""
     if objective.rollout_rs is None:
@@ -960,7 +1054,7 @@ def grpo_terms(
         old = mx.where(old[1], old[0], mx.stop_gradient(new))
     old = None if old is None else mx.where(keep, old, zero)
     ref = None if ref is None else mx.where(keep, ref, zero)
-    advantages = advantages[:, None]
+    advantages = _per_token(advantages)
     token_log_ratio = log_ratio = new - (mx.stop_gradient(new) if old is None else old)
     bypass = objective.rollout_logps_as_old and old is not None
     if bypass:  # pi_theta / pi_rollout can pass float32 exp's range
@@ -1070,15 +1164,11 @@ def grpo_rollout_stats(objective, rollout, mask, entropies=None):
 def grpo_stats(objective, kl, coef_1, advantages, mask, entropies=None):
     """Metric values over the loss's own mask: a truncated row TRL masked counts no tokens."""
     rows = mask.sum(-1)
-    if kl.shape[1] == 1 and mask.shape[1] != 1:
-        mean_kl = kl.mean()
-    else:
-        row_kl = (kl * mask).sum(-1) / mx.maximum(rows, mx.array(1.0))
-        mean_kl = row_kl.sum() / mx.maximum((rows > 0).sum(), mx.array(1))
+    mean_kl = (kl * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0))
     values = [
         mean_kl,
         rows.mean(),
-        *loss_metric_values(objective, coef_1, advantages[:, None], mask, _masked_mean),
+        *loss_metric_values(objective, coef_1, _per_token(advantages), mask, _masked_mean),
         *(() if entropies is None else ((entropies * mask).sum() / mx.maximum(mask.sum(), mx.array(1.0)),)),
         mx.array(1.0, mx.float32),
     ]
@@ -1203,58 +1293,131 @@ _TEMPLATE_RESERVED_COLUMNS = frozenset((
 ))
 
 
+def _rollout_media_ids(processor, tokenizer, model_config, suppressed=()):
+    suppressed = set(suppressed)
+    config = _multimodal_config(model_config)
+    vocab = _config_get(_config_get(config, "text_config") or config, "vocab_size")
+    for source in (config, processor, tokenizer):
+        suppressed.update(generate_module._media_token_ids(source))
+        for key in ("img_context_token_id", "video_context_token_id", "sound_context_token_id", "audio_token_id", "audio_token_index"):
+            token = _config_get(source, key)
+            if token is not None:
+                suppressed.add(int(token))
+    suppressed.update(_get_vlm_audio_soft_token_ids(processor, config))
+    return {token for token in suppressed if token >= 0 and (not vocab or token < vocab)}
+
+
 def _grpo_images(row):
     """A row's images as TRL 0.24 reads them; an image cell may hold one image or a list, as Unsloth allows."""
-    cell = row.get("images") if "images" in row else row.get("image")
-    if cell is None:
-        return ()
-    return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
+    for key in ("images", "image"):
+        cell = row.get(key)
+        values = cell if isinstance(cell, (tuple, list)) else (cell,)
+        images = tuple(item for item in values if item is not None)
+        if images:
+            return images
+    return ()
 
 
-def _grpo_prompt_has_parts(row, part_types=_VIDEO_PART_TYPES):
-    prompt = row.get("prompt")
-    return _is_conversational_prompt(prompt) and any(
-        isinstance(part, dict) and part.get("type") in part_types
-        for message in _normalize_mlx_messages(prompt, is_vlm=True) if isinstance(message.get("content"), list)
-        for part in message["content"]
+def _grpo_has_media(item):
+    row = {key: item.get(key) for key in ("prompt", "image", "images", "video", "videos", "audio", "audios")}
+    return _row_has_images(row) or _raw_row_has_audio(row)
+
+
+def _place_image_column(row, messages):
+    # clear a placeholder that holds an image; an empty one keeps its resize options
+    images = _grpo_images(row)
+    if not images:
+        return
+    slots = (part for turn in messages for part in turn["content"] if part.get("type") == "image")
+    for part, image in zip(slots, images, strict=True):
+        if part.get("image") is not None:
+            part.clear()
+        part.update(type="image", image=image)
+    row.pop("image", None)
+    row.pop("images", None)
+
+
+def _grpo_media(row, processor):
+    images = _grpo_images(row)
+    video = _prompt_has_part(row["prompt"], _VIDEO_PART_TYPES)
+    image = _prompt_has_part(row["prompt"], ("image", "image_url", "input_image"))
+    if video and (images or image) and not _supports_joint_media(processor):
+        raise ValueError("Unsloth MLX GRPO: this model cannot encode both images and clips in one prompt.")
+    clips = row.get("videos")
+    if clips is None or isinstance(clips, (tuple, list)) and not clips:
+        clips = row.get("video")
+    if not video and _row_has_images({"video": clips}):
+        raise ValueError("Unsloth MLX GRPO: include a video part in the prompt for each clip.")
+    if not video and not image:
+        return images, ()
+    messages = _normalize_mlx_messages(row["prompt"], is_vlm=True) if _is_conversational_prompt(row["prompt"]) else []
+    if image:
+        from unsloth_zoo.vlm_tokens import image_places
+
+        messages = _trl_multimodal_messages(messages, len(images), processor)
+        for turn in messages:
+            parts = []
+            for part in turn["content"]:
+                if part.get("type") == "text" and images:
+                    count = image_places([{"content": part.get("text")}], _vlm_image_markers(processor))
+                    parts.extend({"type": "image"} for _ in range(count or 0))
+                parts.append(part)
+            turn["content"] = parts
+        if not images and any(
+            part.get("type") == "image" and part.get("image") is None
+            for turn in messages for part in turn["content"]
+        ):
+            raise ValueError("Unsloth: a prompt marks more images than its row provides.")
+    item = {"video": clips, "images": list(images)}
+    source = _bind_prompt_media(item, messages, "image", "video")
+    if image:
+        _place_image_column(source, messages)
+    images, videos, video_kwargs = _extract_vlm_media(
+        source, messages, None,
+        size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+        default_video_fps=getattr(processor, "fps", None) or getattr(getattr(processor, "video_processor", None), "fps", None),
     )
-
-
-def _grpo_videos(row, processor):
-    """The prompt's clips, decoded: as CUDA Unsloth's video GRPO, they come from the prompt's video parts."""
-    if not _grpo_prompt_has_parts(row):
-        return ()
-    messages = _normalize_mlx_messages(row["prompt"], is_vlm=True)
-    _, videos, video_kwargs = _extract_vlm_media(
-        {}, messages, None, size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
-    )
+    if not (images or videos) or videos and not video:
+        raise ValueError("Unsloth MLX GRPO: place each image or video in the prompt with its matching media part.")
     rates = list(video_kwargs.get("fps") or ())
-    return tuple(
+    return tuple(images), tuple(
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None) for i, frames in enumerate(videos)
     )
 
 
-def _trl_multimodal_messages(messages, num_images):
+def _trl_multimodal_messages(messages, num_images, processor=None):
     """TRL 0.24's ``prepare_multimodal_messages``, on a copy."""
-    structured, placed = [], False
+    structured = []
+    from unsloth_zoo.vlm_tokens import image_places
+
+    normalized = _normalize_mlx_messages(messages, is_vlm=True) if num_images else []
+    placed_turns = [turn for turn in normalized if turn.get("role") != "tool"]
+    placed = image_places(placed_turns, _vlm_image_markers(processor)) != 0
+    if num_images and not placed:
+        bare = [
+            part.get("image") is None
+            for turn in normalized if turn.get("role") == "tool" and isinstance(turn.get("content"), list)
+            for part in turn["content"] if part.get("type") == "image"
+        ]
+        placed = any(bare) and not all(bare)
+        num_images = max(0, num_images - sum(bare))
     for message in messages:
         message = dict(message)
-        if message["role"] not in ("system", "user", "assistant"):
+        if message["role"] not in ("system", "user", "assistant", "tool"):
             raise ValueError(
                 f"Unsloth MLX GRPO: invalid role in message: {message['role']}. "
-                "Expected 'user', 'assistant', or 'system'."
+                "Expected 'user', 'assistant', 'system', or 'tool'."
             )
-        if isinstance(message["content"], str):
-            parts = [{"type": "text", "text": message["content"]}]
-            if message["role"] == "user" and not placed:
-                parts, placed = [{"type": "image"}] * num_images + parts, True
-            message["content"] = parts
+        if isinstance(message.get("content"), str):
+            message["content"] = [{"type": "text", "text": message["content"]}]
+        if num_images and message["role"] == "user" and not placed:
+            message["content"] = [{"type": "image"} for _ in range(num_images)] + list(message["content"])
+            placed = True
         structured.append(message)
     return structured
 
 
-def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None):
-    """TRL's prompt text; a string column the chat template names is passed to it as a keyword; a vision dataset supplies num_images, and a VLM's processor renders."""
+def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_template_kwargs=None):
     prompt = row["prompt"]
     if not _is_conversational_prompt(prompt):
         if not isinstance(prompt, str):
@@ -1262,6 +1425,8 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None):
                 "Unsloth MLX GRPO: a prompt must be a string or a list of chat messages."
             )
         return prompt
+    if processor is None:
+        _require_text_turns(prompt)
     renderer = tokenizer if processor is None else processor
     template = getattr(renderer, "chat_template", None)
     kwargs = {
@@ -1269,8 +1434,9 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None):
         if isinstance(value, str) and key not in _TEMPLATE_RESERVED_COLUMNS
         and isinstance(template, str) and key in template
     }
+    kwargs.update(chat_template_kwargs or {})
     if num_images is not None:
-        prompt = _trl_multimodal_messages(prompt, num_images)
+        prompt = _trl_multimodal_messages(prompt, num_images, processor)
     messages = _normalize_mlx_messages(prompt, is_vlm=processor is not None)
     role = messages[-1].get("role")
     if role == "user":
@@ -1287,40 +1453,41 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None):
     )
 
 
-def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False):
-    """``(ids, text, media, vision inputs)``: a prompt with images or clips through the processor."""
-    images = _grpo_images(row) if vision else ()
+def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_template_kwargs=None):
+    if vision:
+        row = dict(row)
+    images, videos = _grpo_media(row, processor) if vision else ((), ())
+    row, audio = _prompt_audio(row, processor) if vision else (row, ())
     text = render_grpo_prompt(
-        tokenizer, row, num_images=len(images) if vision else None, processor=processor,
+        tokenizer, row, num_images=len(_grpo_images(row)) if vision else None, processor=processor,
+        chat_template_kwargs=chat_template_kwargs,
     )
-    videos = _grpo_videos(row, processor) if vision else ()
-    if videos and (images or _grpo_prompt_has_parts(row, ("image", "image_url", "input_image"))):
-        # Rollouts embed without explicit positions, so the Qwen embedders would encode only the images.
-        raise ValueError("Unsloth MLX GRPO: a prompt cannot hold both images and clips yet, as on CUDA.")
-    images = (*images, *videos)
+    images = (*images, *videos, *audio)
+    return _encode_grpo_text(tokenizer, text, images, processor)
+
+
+def _encode_grpo_text(tokenizer, text, images, processor):
     if not images:
         ids = encode_mlx_text(tokenizer, text, add_special_tokens=False)
         return tuple(int(token) for token in ids), text, images, None
-    inputs = _processor_vlm_inputs(
-        processor, [text], max_seq_length=None, truncation=False, padding_side="right",
-        **_media_inputs([images]),
-    )
+    inputs = _prompt_inputs(processor, [text], [images])
     ids = tuple(int(token) for token in _as_numpy_vlm_field(inputs, "input_ids")[0])
-    return ids, text, images, {
-        key: value for key, value in inputs.items()
-        if key not in ("input_ids", "attention_mask") and not key.startswith("_unsloth_")
-    }
+    return ids, text, images, _generation_media(inputs)
 
 
-def _grpo_vision_batch(processor, model_config, batch, lengths, media):
+def _grpo_vision_batch(processor, model_config, batch, lengths, media, image_token=None):
     """Image-less rows still form a dict since some vision models take no bare ids."""
     outputs = {"input_ids": batch}
     if media is not None and any(images for _, images in media):
         # Some processors (falcon, deepseek_vl_v2) left-pad whatever side is asked for.
-        outputs = _right_pad_vlm_rows(_processor_vlm_inputs(
-            processor, [text for text, _ in media], max_seq_length=None,
-            truncation=False, padding_side="right", **_media_inputs([images for _, images in media]),
-        ), processor)
+        outputs = _prompt_inputs(
+            processor, [text for text, _ in media], [images for _, images in media], model_config,
+        )
+        if "cross_attention_mask" in outputs:
+            outputs["cross_attention_mask"] = _answer_cross_attention(
+                outputs["cross_attention_mask"], outputs.get("attention_mask"), lengths, batch.shape[1],
+            )
+        outputs = _right_pad_vlm_rows(outputs, processor)
     ids = _as_numpy_vlm_field(outputs, "input_ids")
     width = batch.shape[1]
     if any(
@@ -1336,19 +1503,17 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
         "attention_mask": (np.arange(width)[None, :] < lengths[:, 1:]).astype(np.int32),
     }
     for name, values in _vlm_token_aligned_sidecars(outputs, ids.shape).items():
-        inputs[name] = np.zeros(batch.shape, dtype=values.dtype)
+        causal = name == "token_type_ids" and _config_get(model_config, "model_type") == "paligemma"  # its 0 reads ahead
+        inputs[name] = np.full(batch.shape, int(causal), dtype=values.dtype)
+        if image_token is not None and (ids == image_token).any():
+            inputs[name][batch == image_token] = values[ids == image_token][0]
+        for key in ("video_token_id", "video_token_index", "audio_token_id", "audio_token_index"):
+            token = _config_get(model_config, key)
+            if isinstance(token, int) and (ids == token).any() and (batch == token).sum() == (ids == token).sum():
+                inputs[name][batch == token] = values[ids == token]
         for row, (prompt_length, _) in enumerate(lengths):
             inputs[name][row, :prompt_length] = values[row, :prompt_length]
-    rebuilt = (
-        _VLM_WIDTH_GENERATED_KEYS
-        if _config_get(model_config, "model_type") in _VLM_POSITION_GENERATING_MODEL_TYPES else ()
-    )
-    for key, value in outputs.items():
-        if (
-            key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS
-            or key in rebuilt or key.startswith("_unsloth_")
-        ):
-            continue
+    for key, value in _vision_media_items(outputs, _config_get(model_config, "model_type")):
         if _follows_prompt_layout(key, value, ids.shape):
             raise NotImplementedError(
                 f"Unsloth MLX GRPO: {type(processor).__name__} returns {key!r} aligned "
@@ -1356,9 +1521,7 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
                 "model is not supported for GRPO on image prompts."
             )
         inputs[key] = value
-    vision = _to_mx_vlm_batch(inputs)
-    vision.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
-    vision = _prepare_vlm_batch_for_compile(vision, model_config)
+    vision = _prepare_scoring_batch(inputs, model_config, processor)
     if tuple(vision["input_ids"].shape) != tuple(batch.shape):
         raise NotImplementedError(
             "Unsloth MLX GRPO: this model expands its image tokens after the "
@@ -1382,6 +1545,8 @@ class GRPOSampling:
     suppressed: tuple = ()
 
     def __post_init__(self):
+        if self.top_k == -1:
+            object.__setattr__(self, "top_k", None)
         valid = {
             "max_tokens": self.max_tokens >= 1,
             "temperature": self.temperature > 0,
@@ -1695,6 +1860,7 @@ class _Generation:
     vision_inputs: dict | None = None  # (first row, width) -> that micro-batch's vision inputs
     sampling: list | None = None  # the rollout's own log-probs, laid out as old ones
     heads: list | None = None  # the rollout's top-k (ids, log-probs) per row, laid out as old log-probs
+    token_advantages: list | None = None
 
 
 class GRPOBatchPlan:
@@ -1706,14 +1872,17 @@ class GRPOBatchPlan:
         self, dataset, tokenizer, prompt_ids, max_tokens, schedule, *, cycle_length,
         num_generations, batch_size, steps_per_generation, num_iterations,
         sampling, score_temperature, scale_rewards, mask_truncated_completions,
-        with_old_logps, with_reference, max_seq_length, seed, counts_tokens=True,
+        with_old_logps, with_reference, max_seq_length, seed, has_chat, counts_tokens=True,
         processor=None, model_config=None, vision=False, rollout_old=False, group_by_length=False, layout_block=1,
         skip_zero_advantage=False, forward_zero_advantage=False, sample_weighting=None, media_signatures=None,
         prefix_grouping=False,
         first_pass_slots=0, sampler_logps=False, sampler_head=0, untruncated_logps=False, truncated_support=None,
-        retained_rs=None, vllm_placeholders=None, no_positive_resampling=None,
+        retained_rs=None, vllm_placeholders=None, no_positive_resampling=None, token_advantages=False,
+        chat_template_kwargs=None,
     ):
+        self.chat_template_kwargs = chat_template_kwargs
         self._dataset = dataset
+        self.token_advantages = token_advantages
         # (pass reward, pass rate, sampler order, prompts per generation)
         self._npr = no_positive_resampling
         if no_positive_resampling is not None:
@@ -1746,9 +1915,13 @@ class GRPOBatchPlan:
         self.sampler_logps = sampler_logps
         self.sampler_head = sampler_head
         self.untruncated_logps = untruncated_logps
-        if vllm_placeholders:  # whichever engine samples and whatever the split holds: a run has one loss
-            self.sampling = dataclasses.replace(sampling, suppressed=vllm_placeholders)
-            truncated_support = truncated_support and dataclasses.replace(truncated_support, suppressed=vllm_placeholders)
+        # Scoring embeds the whole sequence. A sampled placeholder would steal the next prompt's features.
+        suppressed = set(vllm_placeholders or sampling.suppressed)
+        if processor is not None:
+            suppressed = _rollout_media_ids(processor, tokenizer, model_config, suppressed)
+            blocked = tuple(sorted(suppressed))
+            self.sampling = dataclasses.replace(sampling, suppressed=blocked)
+            truncated_support = truncated_support and dataclasses.replace(truncated_support, suppressed=blocked)
         self.truncated_support = truncated_support
         self.retained_rs = retained_rs
         self._vllm_placeholders = vllm_placeholders  # None: vLLM takes no image prompts
@@ -1759,13 +1932,17 @@ class GRPOBatchPlan:
         self.seed = seed
         self.counts_tokens = counts_tokens
         self.group_by_length = group_by_length
-        self.skip_zero_advantage = skip_zero_advantage
+        # A zero row advantage still leaves the teacher's per-token term.
+        self.skip_zero_advantage = skip_zero_advantage and not token_advantages
         self.forward_zero_advantage = forward_zero_advantage
         self.sample_weighting = sample_weighting
-        self._prefix, self._prefix_shapes = prefix_grouping, set()
+        self._prefix, self._prefix_shapes = prefix_grouping and not (vision and token_advantages), set()
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
+        self._end_of_turn = None
+        if has_chat and os.environ.get("UNSLOTH_RL_END_OF_TURN_STOP", "1") != "0":
+            self._end_of_turn = chat_template_end_of_turn_id(processor, tokenizer, chat_template_kwargs)
         pad_id = getattr(tokenizer, "pad_token_id", None)
         self.pad_id = self.eos_id if pad_id is None else int(pad_id)
         self._anchor = 0
@@ -1800,13 +1977,24 @@ class GRPOBatchPlan:
         ids = {token for token, in generate_module._eos_stop_tokens(self._tokenizer)}
         for config in (getattr(model, "config", None), getattr(model, "_config", None)):
             ids.update(_eos_ids(_config_get(config, "eos_token_id")))
+        # Checkpoint's own config only: class defaults add EOS ids it never declared.
+        text = _config_get(getattr(model, "_config", None), "text_config")
+        ids.update(_eos_ids(_config_get(text, "eos_token_id")))
+        ids.update(_eos_ids(getattr(self._processor, "additional_eos_token_ids", None)))
+        if self._end_of_turn not in ids | {None}:
+            ids.add(self._end_of_turn)
+            warnings.warn(
+                f"Unsloth MLX: rollouts also stop on the chat template's end-of-turn token "
+                f"{self._tokenizer.decode([self._end_of_turn])!r} (id {self._end_of_turn}); "
+                "UNSLOTH_RL_END_OF_TURN_STOP=0 turns this off.", stacklevel=2,
+            )
         # Older generators omit the sampled ID, so keep the tokenizer's default first.
-        return (self.eos_id, *sorted(ids - {self.eos_id}))
+        return (self.eos_id, *sorted(ids - {self.eos_id, None}))
 
     def bind(
         self, model, reward_funcs, *, trainer_state, reward_weights=None,
         reference_policy=None, rollout_context=None, keep_completions=False, scorer=None,
-        step_compiled=None, vllm_params=None, loss_metrics=None,
+        step_compiled=None, vllm_params=None, loss_metrics=None, distillation=None,
     ):
         """scorer must be the loss's runtime CCE, so old and reference log-probs are scored as the loss scores."""
         if self.with_reference and reference_policy is None:
@@ -1820,6 +2008,9 @@ class GRPOBatchPlan:
             [1.0] * len(self._reward_funcs) if reward_weights is None
             else [float(weight) for weight in reward_weights]
         )
+        if self.token_advantages != (distillation is not None):
+            raise ValueError("Unsloth MLX GRPO: distillation must be given exactly when the plan has token_advantages.")
+        self._distillation = distillation
         self._reference_policy = reference_policy
         self._trainer_state = trainer_state
         self._rollout_context = rollout_context or nullcontext
@@ -2073,7 +2264,7 @@ class GRPOBatchPlan:
 
     def _prefix_ids(self, batch, lengths, media=None, features=None):
         """The shared prefix stops short of the last prompt token, which predicts the completion."""
-        if not self._prefix:
+        if not self._prefix or any(isinstance(item, _AudioClip) for _, items in media or () for item in items):
             return None
         size = self.num_generations
         rows, width = batch.shape
@@ -2317,15 +2508,20 @@ class GRPOBatchPlan:
         # TRL's placeholders reach the reward functions: it structures the prompts in place.
         reward_prompts, completions = reward_prompts_and_completions([
             _trl_multimodal_messages(
-                read[prompt]["prompt"], sum(not isinstance(item, PromptVideo) for item in encoded[prompt][2]),
+                read[prompt]["prompt"], len(_grpo_images(read[prompt])), self._processor,
             )
             if encoded and _is_conversational_prompt(read[prompt]["prompt"]) else read[prompt]["prompt"]
             for prompt in prompts
         ], texts)
+        extra, logged = {}, {}
         rewards = calculate_rewards(
             self._reward_funcs, rows, prompts=reward_prompts, completions=completions,
             completion_ids=completion_ids, trainer_state=self._trainer_state,
+            log_extra=lambda column, values: extra.setdefault(column, []).extend(values),
+            log_metric=lambda name, value: logged.setdefault(name, []).append(float(value)),
         )
+        for name, values in logged.items():
+            self._record(name, sum(values) / len(values))
         advantages, reward_stats = group_advantages(
             rewards, self._reward_weights, self.num_generations, self.scale_rewards,
         )
@@ -2335,8 +2531,10 @@ class GRPOBatchPlan:
         kept = ~truncated if self.mask_truncated_completions else np.ones_like(truncated)
         weights = None
         if self.sample_weighting is not None:
+            exclude, prompt_level = self.sample_weighting
             weights, excluded = scalerl_sample_weights(
-                weighted_rewards(rewards, self._reward_weights), self.num_generations, lengths * kept, *self.sample_weighting,
+                weighted_rewards(rewards, self._reward_weights), self.num_generations, lengths * kept,
+                exclude and bool(self._reward_funcs), prompt_level,  # a teacher alone has no reward variance
             )
             self._record("frac_reward_zero_std_excluded", excluded)
         if self._keep_completions:
@@ -2349,6 +2547,7 @@ class GRPOBatchPlan:
                     for column, reward_func in enumerate(self._reward_funcs)
                 },
                 "advantage": advantages.tolist(),
+                "extra": extra,
             }
         # Shuffled before scoring so each old/reference chunk is one micro-batch at its own width, and a first iteration's ratio is exactly 1 when eager.
         order = self._shuffled(visit, len(prompts))
@@ -2389,7 +2588,8 @@ class GRPOBatchPlan:
         ]
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
-        self._features = self._shared_image_features(prompts, encoded, order)
+        eager = eager or any(_vlm_batch_carries_audio(inputs) for *_, inputs in encoded.values())
+        self._features = None if self.token_advantages else self._shared_image_features(prompts, encoded, order)
         if self._families is not None:
             # A family that left its survey trains eagerly, so its old and reference log-probs are scored eagerly too.
             if not eager and self._step_compiled() and (self.with_old_logps or self.with_reference):
@@ -2420,6 +2620,10 @@ class GRPOBatchPlan:
                     ),
                     visit, sequences, prompt_lengths, media, held=held,
                 )
+            token_advantages = None
+            if self._distillation is not None:
+                sampler = None if rollout is None else [rollout[row] for row in order]
+                token_advantages = self._distillation_advantages(visit, sequences, prompt_lengths, sampler, kept[order], media)
         finally:
             self._eager_generation = False
         sampling = [rollout[row] for row in order] if self.sampler_logps else None
@@ -2432,7 +2636,38 @@ class GRPOBatchPlan:
             weights=None if weights is None else weights[order], eager=eager, features=self._features, vision_inputs=held,
             sampling=sampling,
             heads=None if heads is None else [heads[row] for row in order],
+            token_advantages=token_advantages,
         )
+
+    def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None, media=None):
+        """-coef * (log q - log p_teacher) per completion token, zero where either is not finite; q is sampler, else the policy rescored."""
+        coef, teacher_logps, terminal = self._distillation
+        score = lambda scorer: self._score(  # noqa: E731
+            lambda batch, *_: scorer(batch), visit, sequences, prompt_lengths, media,
+        )
+        # Rollouts sample in eval mode, and one scorer for both sides makes an identical teacher's gap exactly zero.
+        flags = generate_module._snapshot_training_flags([module for _, module in self._model.named_modules()])
+        try:
+            self._model.eval()
+            if sampler is None or terminal is not None:
+                scored = score(lambda batch: grpo_terminal_logps(
+                    self._model, batch, self.score_temperature, terminal, excess=sampler is not None,
+                    suppressed=self.sampling.suppressed))
+                sampler = scored if sampler is None else [q + e for q, e in zip(sampler, scored)]
+            teacher = score(lambda batch: teacher_logps(self._model, batch, terminal, self.sampling.suppressed))
+        finally:
+            generate_module._restore_training_flags(flags)
+        rows, gap, count = [], 0.0, 0
+        for row, (q, p, prompt) in enumerate(zip(sampler, teacher, prompt_lengths)):
+            with np.errstate(invalid="ignore"):  # a withheld media token is -inf on both sides
+                diff = np.asarray(q, np.float32) - np.asarray(p, np.float32)
+            diff[:int(prompt) - 1] = 0.0
+            diff[~np.isfinite(diff)] = 0.0
+            if kept is None or kept[row]:
+                gap, count = gap + float(diff.sum()), count + len(diff) - int(prompt) + 1
+            rows.append(-float(coef) * diff)
+        self._record("distillation/teacher_kl", gap / max(count, 1))
+        return rows
 
     def _retained_tokens(self, old, sampling, prompt_lengths, kept):
         width = max(map(len, old))
@@ -2472,7 +2707,9 @@ class GRPOBatchPlan:
         return rows
 
     def _reencode(self, prompt, row):
-        encoded = _encode_grpo_prompt(self._tokenizer, row, self._processor, vision=True)
+        encoded = _encode_grpo_prompt(
+            self._tokenizer, row, self._processor, vision=True, chat_template_kwargs=self.chat_template_kwargs,
+        )
         if encoded[0] != self._prompt_ids[prompt]:
             raise ValueError(
                 f"Unsloth MLX GRPO: dataset row {prompt} encodes to a different prompt "
@@ -2541,7 +2778,7 @@ class GRPOBatchPlan:
         # CCE indices are a function of the width, so they name no family of their own.
         family = (
             "grpo_tuple", ((rows, "sequence"), "int32"), ((rows, 2), "int32"),
-            ((2,), "float32"), ((rows,), "float32"), ((rows,), "int32"),
+            ((2,), "float32"), held if self.token_advantages else ((rows,), "float32"), ((rows,), "int32"),
             ((held, ((), "bool")) if self._first_pass_slots else held) if self.with_old_logps else None,
             held if self.with_reference else None,
         )
@@ -2592,6 +2829,9 @@ class GRPOBatchPlan:
                     raise RuntimeError("Unsloth MLX GRPO: a first pass's log-probs were not kept as the old ones.")
             return mx.array(table)
 
+        advantages = mx.array(generation.advantages[position:position + self.batch_size])
+        if generation.token_advantages is not None:
+            advantages = advantages[:, None] + held(generation.token_advantages)
         old = held(generation.old)
         if old is not None and self._first_pass_slots:
             old = (old, mx.array(generation.old[position] is not None))
@@ -2607,8 +2847,7 @@ class GRPOBatchPlan:
             self._inputs(batch, lengths, media, ids_only=prefix is not None, features=features,
                          held=generation.vision_inputs, key=(position, width)), mx.array(lengths),
             mx.array(normalizers, dtype=mx.float32),
-            mx.array(generation.advantages[position:position + self.batch_size]),
-            mx.array(generation.kept[position:position + self.batch_size]),
+            advantages, mx.array(generation.kept[position:position + self.batch_size]),
             old, held(generation.ref),
         )
         if self._families is not None and phase is not None and self._family_drift is None and not generation.eager:
@@ -2657,33 +2896,26 @@ class GRPOBatchPlan:
 
 def _encode_grpo_prompts(
     dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor=None, vision=None,
+    chat_template_kwargs=None,
 ):
-    """Prompt ids, completion budgets and whether this is a vision dataset: as TRL reads it, an image column in the first row, here also holding an image."""
     if getattr(tokenizer, "eos_token_id", None) is None:
         raise ValueError("Unsloth MLX GRPO: the tokenizer needs an eos_token_id to stop on.")
     if vision is None:
-        first = dataset[0] if len(dataset) else None
-        vision = processor is not None and isinstance(first, Mapping) and (
-            bool({"image", "images"} & set(first)) or _grpo_prompt_has_parts(first)
-        )
+        rows = (dataset[index] for index in range(len(dataset)))
+        vision = processor is not None and any(_grpo_has_media(row) for row in rows if isinstance(row, Mapping))
     prompt_ids, max_tokens, signatures = [], [], []
     long_prompts = capped = 0
-    holds_images = False
+    has_chat = holds_images = False
     for index in range(len(dataset)):
         row = dataset[index]
         if not isinstance(row, Mapping) or "prompt" not in row:
             raise ValueError(
                 f"Unsloth MLX GRPO: dataset row {index} has no prompt column."
             )
-        if processor is not None and not vision and (_grpo_images(row) or _grpo_prompt_has_parts(row)):
-            raise ValueError(
-                f"Unsloth MLX GRPO: dataset row {index} carries images or clips, but the first row has "
-                "neither an `image` or `images` field nor a video part, which decides whether a dataset "
-                "is text or vision. Give the first row an `images` field, empty if it has none."
-            )
         # TRL tokenizes prompts with add_special_tokens=False: a chat template supplies its own BOS.
-        ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision)
+        ids, _, images, inputs = _encode_grpo_prompt(tokenizer, row, processor, vision, chat_template_kwargs)
         signatures.append(None if inputs is None else _media_signature(inputs, len(ids)))
+        has_chat = has_chat or _is_conversational_prompt(row["prompt"])
         holds_images = holds_images or bool(images)
         if not ids or len(ids) >= max_seq_length:
             raise ValueError(
@@ -2698,7 +2930,7 @@ def _encode_grpo_prompts(
         max_tokens.append(min(sampling.max_tokens, room))
     if vision and not holds_images:  # an empty image column: TRL trains such batches as text
         return _encode_grpo_prompts(
-            dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor, False,
+            dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor, False, chat_template_kwargs,
         )
     if long_prompts:
         warnings.warn(
@@ -2714,7 +2946,7 @@ def _encode_grpo_prompts(
             "their completions are capped to the room left.",
             stacklevel=3,
         )
-    return prompt_ids, max_tokens, vision, signatures
+    return prompt_ids, max_tokens, vision, signatures, has_chat
 
 
 def create_grpo_batch_plan(
@@ -2726,13 +2958,15 @@ def create_grpo_batch_plan(
     prefix_grouping=False,
     first_pass_old_logps=False,
     rollout_logprobs_as_old=False, sampler_logprobs=False, score_old_logps=False, sampler_head=0,
-    untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None,
+    untruncated_logprobs=False, truncated_support=None, retained_rs=None, vllm_placeholders=None, token_advantages=False,
+    chat_template_kwargs=None,
 ):
     """batch_size counts completions, not prompts."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
-    prompt_ids, max_tokens, vision, signatures = _encode_grpo_prompts(
+    prompt_ids, max_tokens, vision, signatures, has_chat = _encode_grpo_prompts(
         dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
+        chat_template_kwargs=chat_template_kwargs,
     )
     if batch_size * steps_per_generation % num_generations:
         raise ValueError(
@@ -2777,14 +3011,15 @@ def create_grpo_batch_plan(
         mask_truncated_completions=mask_truncated_completions,
         with_old_logps=with_old_logps, with_reference=with_reference,
         max_seq_length=max_seq_length, seed=_normalize_seed(seed),
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat,
         group_by_length=group_by_length, layout_block=math.gcd(steps_per_generation, grad_accum),
         skip_zero_advantage=skip_zero_advantage, forward_zero_advantage=forward_zero_advantage,
         sample_weighting=sample_weighting, media_signatures=signatures,
         prefix_grouping=prefix_grouping, first_pass_slots=first_pass,
         sampler_logps=sampler_logps, sampler_head=sampler_head, untruncated_logps=untruncated_logprobs,
         truncated_support=truncated_support, retained_rs=retained_rs, vllm_placeholders=vllm_placeholders,
-        no_positive_resampling=None if npr is None else (*npr, order, chunk),
+        no_positive_resampling=None if npr is None else (*npr, order, chunk), token_advantages=token_advantages,
+        chat_template_kwargs=chat_template_kwargs,
     )
 
 
@@ -2794,13 +3029,15 @@ def create_grpo_eval_plan(
     score_temperature=None, scale_rewards="group", mask_truncated_completions=False,
     with_reference=False, max_prompt_length=None, seed=None, processor=None, model_config=None, sample_weighting=None,
     rollout_logprobs_as_old=False, sampler_logprobs=False, sampler_head=0, untruncated_logprobs=False,
-    truncated_support=None, vllm_placeholders=None,
+    truncated_support=None, vllm_placeholders=None, token_advantages=False,
+    chat_template_kwargs=None,
 ):
     """Uses its own seed stream and does not advance num_input_tokens_seen."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
-    prompt_ids, max_tokens, vision, _ = _encode_grpo_prompts(
+    prompt_ids, max_tokens, vision, _, has_chat = _encode_grpo_prompts(
         dataset, tokenizer, sampling, max_seq_length, max_prompt_length, processor,
+        chat_template_kwargs=chat_template_kwargs,
     )
     seed = _normalize_seed(seed)
     order = _RepeatSamplerOrder(len(prompt_ids), seed, True)(0)
@@ -2816,10 +3053,11 @@ def create_grpo_eval_plan(
         scale_rewards=scale_rewards, mask_truncated_completions=mask_truncated_completions,
         with_old_logps=rollout_old, with_reference=with_reference, max_seq_length=max_seq_length,
         seed=_derived_seed(seed, 1), counts_tokens=False, sample_weighting=sample_weighting,
-        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old,
+        processor=processor, model_config=model_config, vision=vision, rollout_old=rollout_old, has_chat=has_chat,
         sampler_logps=bool(sampler_logprobs) and not rollout_old, sampler_head=sampler_head,
         untruncated_logps=untruncated_logprobs,
-        truncated_support=truncated_support, vllm_placeholders=vllm_placeholders,
+        truncated_support=truncated_support, vllm_placeholders=vllm_placeholders, token_advantages=token_advantages,
+        chat_template_kwargs=chat_template_kwargs,
     )
 
 _GENERATION_KWARGS = (
@@ -2834,7 +3072,7 @@ def grpo_sampling(config, vllm=False):
     unsupported = sorted(set(kwargs) - set(_GENERATION_KWARGS))
     if unsupported:
         raise ValueError(
-            f"Unsloth MLX GRPO: generation_kwargs {unsupported} are not supported; "
+            f"Unsloth MLX: generation_kwargs {unsupported} are not supported; "
             f"MLX rollouts take {', '.join(_GENERATION_KWARGS)}."
         )
     if kwargs.pop("do_sample", True) is not True:
@@ -3183,29 +3421,42 @@ def _is_torch_module(func):
     return torch is not None and isinstance(func, torch.nn.Module)
 
 
-class _RewardModel:
-    """A Hugging Face sequence-classification reward model scored as TRL scores one: logit 0 of each rendered prompt + completion, on the device it was given."""
+def _torch_accelerator():
+    import torch
+    return torch.device("mps") if torch.backends.mps.is_available() else None
 
-    def __init__(self, model, tokenizer):
+
+class _RewardModel:
+    def __init__(self, model, tokenizer, trust_remote_code=False, place=False, model_init_kwargs=None):
+        model.eval()
+        device = _torch_accelerator() if place else None
+        if device is not None and getattr(model, "hf_device_map", None) is None:
+            model.to(device)
         if tokenizer is None:
             from transformers import AutoTokenizer
-            tokenizer = AutoTokenizer.from_pretrained(model.config._name_or_path)
+            keys = ("token", "cache_dir", "local_files_only", "force_download", "subfolder", "trust_remote_code")
+            options = {k: v for k, v in (model_init_kwargs or {}).items() if k in keys}
+            options.setdefault("trust_remote_code", trust_remote_code)
+            tokenizer = AutoTokenizer.from_pretrained(model.config._name_or_path, **options)
         if tokenizer.pad_token_id is None:
             tokenizer.pad_token = tokenizer.eos_token
         model.config.pad_token_id = tokenizer.pad_token_id
+        if hasattr(model.config, "get_text_config"):  # Gemma 3 pools by the nested text config's pad_token_id
+            model.config.get_text_config().pad_token_id = tokenizer.pad_token_id
         self.model, self.tokenizer = model, tokenizer
+        self.chat_template_kwargs = {}
         self.__name__ = model.config._name_or_path.split("/")[-1]
 
     def __call__(self, prompts, completions, **_):
         import torch
         # The completion, not the prompt: an assistant-only prompt is empty once its turn moves into the completion.
-        if _is_conversational_prompt(completions[0]):
-            texts = [
-                self.tokenizer.apply_chat_template(prompt + completion, tools=None, tokenize=False)
-                for prompt, completion in zip(prompts, completions)
-            ]
-        else:
-            texts = [prompt + completion for prompt, completion in zip(prompts, completions)]
+        texts = [
+            self.tokenizer.apply_chat_template(
+                prompt + completion, tokenize=False, **{"tools": None, **self.chat_template_kwargs},
+            )
+            if _is_conversational_prompt(completion) else prompt + completion
+            for prompt, completion in zip(prompts, completions)
+        ]
         inputs = self.tokenizer(
             text=texts, return_tensors="pt", padding=True, padding_side="right",
             add_special_tokens=False,
@@ -3216,10 +3467,14 @@ class _RewardModel:
         return logits[:, 0].float().tolist()
 
 
-def _load_reward_model(name):
+def _load_reward_model(name, model_init_kwargs=None, trust_remote_code=False):
+    # TRL drops the policy's revision: it names a commit in the policy's own repo.
+    kwargs = {key: value for key, value in (model_init_kwargs or {}).items() if key != "revision"}
+    kwargs.setdefault("trust_remote_code", trust_remote_code)
+    kwargs["num_labels"] = 1
     try:
         from transformers import AutoModelForSequenceClassification
-        return AutoModelForSequenceClassification.from_pretrained(name, num_labels=1)
+        return AutoModelForSequenceClassification.from_pretrained(name, **kwargs)
     except ImportError as error:
         raise ImportError(
             f"Unsloth MLX GRPO: reward function {name!r} names a Hugging Face "
@@ -3227,8 +3482,15 @@ def _load_reward_model(name):
         ) from error
 
 
-def grpo_reward_funcs(reward_funcs, reward_processing_classes=None):
+def grpo_reward_funcs(reward_funcs, reward_processing_classes=None, *, model_init_kwargs=None, trust_remote_code=False):
     """TRL's reward_funcs: callables, torch reward models, or their ids, each model paired with its entry of reward_processing_classes."""
+    if model_init_kwargs and "use_auth_token" in model_init_kwargs:
+        model_init_kwargs = dict(model_init_kwargs)
+        legacy = model_init_kwargs.pop("use_auth_token")
+        if legacy is not None:
+            if model_init_kwargs.get("token") is not None:
+                raise ValueError("Set only one of token and use_auth_token for the reward model.")
+            model_init_kwargs["token"] = legacy
     funcs = list(reward_funcs) if isinstance(reward_funcs, (list, tuple)) else [reward_funcs]
     if not funcs:
         raise ValueError("Unsloth MLX GRPO: reward_funcs needs at least one reward function.")
@@ -3244,10 +3506,12 @@ def grpo_reward_funcs(reward_funcs, reward_processing_classes=None):
             f"{len(funcs)} reward functions."
         )
     for index, func in enumerate(funcs):
-        if isinstance(func, str):
-            func = _load_reward_model(func)
+        by_id = isinstance(func, str)
+        if by_id:
+            func = _load_reward_model(func, model_init_kwargs, trust_remote_code)
         if _is_torch_module(func):
-            funcs[index] = _RewardModel(func, tokenizers[index])
+            funcs[index] = _RewardModel(func, tokenizers[index], trust_remote_code, place=by_id,
+                                        model_init_kwargs=model_init_kwargs if by_id else None)
         elif not callable(func) or hasattr(func, "parameters"):
             raise ValueError(
                 f"Unsloth MLX GRPO: reward function {func!r} is neither a callable nor a "
@@ -3338,6 +3602,10 @@ def grpo_scores_old_apart():
 
 def resolve_grpo_config(config):
     """CUDA Unsloth's GRPOConfig rewrites, then TRL 0.24's ``__post_init__``."""
+    for name in ("chat_template_kwargs", "model_init_kwargs"):
+        value = getattr(config, name)
+        if isinstance(value, str):
+            setattr(config, name, json.loads(value))
     if config.use_liger_loss:
         raise ValueError("Unsloth MLX GRPO: use_liger_loss selects a CUDA kernel.")
     default_loss_type = config.loss_type is None
@@ -3457,21 +3725,139 @@ def resolve_grpo_config(config):
             "Unsloth MLX GRPO: num_generations must be at least 2, since advantages "
             "compare completions within a group."
         )
+    count = config.num_generations_eval
+    if count is not None and (not isinstance(count, (int, np.integer)) or isinstance(count, bool) or count < 1):
+        raise ValueError("Unsloth MLX GRPO: num_generations_eval must be a positive integer.")
     _resolve_scalerl_options(config)
     _resolve_prefix_grouper(config)
+    grpo_distillation_coef(config)
     grpo_objective(config)
     grpo_sampling(config)
 
 
 def format_completions(sample, step, limit=None):
     """Plain-text take on TRL's print_prompt_completions_sample table: the first limit rows, where TRL draws them at random."""
-    names = list(sample["rewards"])
+    names, extra = list(sample["rewards"]), sample.get("extra") or {}
     count = len(sample["prompt"]) if limit is None else min(int(limit), len(sample["prompt"]))
-    lines = [f"Step {step}", " | ".join(("Prompt", "Completion", *names, "Advantage"))]
+    lines = [f"Step {step}", " | ".join(("Prompt", "Completion", *extra, *names, "Advantage"))]
     for row in range(count):
         lines.append(" | ".join((
             repr(sample["prompt"][row]), repr(sample["completion"][row]),
+            *(repr(values[row]) if row < len(values) else "None" for values in extra.values()),
             *(f"{sample['rewards'][name][row]:.2f}" for name in names),
             f"{sample['advantage'][row]:.2f}",
         )))
     return "\n".join(lines)
+
+
+def grpo_distillation_coef(config):
+    """unsloth_distillation_coef, validated as on CUDA Unsloth; 0 switches on-policy distillation off."""
+    coef = float(getattr(config, "unsloth_distillation_coef", 0.0) or 0.0)
+    if not (0.0 <= coef < float("inf")):
+        raise ValueError(f"Unsloth: unsloth_distillation_coef must be a finite float >= 0, not {coef!r}.")
+    return coef
+
+
+def grpo_distillation_sampler_problem(config, plan, *, vllm=False, terminal=None):
+    """Why the run cannot recover its sampler's log q, or None. A terminal set always rescores the policy."""
+    sampling, recorded = plan.sampling, plan.rollout_old or plan.sampler_logps
+    if recorded and plan.untruncated_logps and _filtered(sampling):
+        return (
+            "Unsloth: unsloth_distillation_coef needs the sampler's own log-probs, but these rollouts record them from "
+            "before top_k / top_p / min_p. Set UNSLOTH_VLLM_UNTRUNCATED_LOGPROBS=0 or sample without those filters."
+        )
+    if recorded and terminal is None:
+        return None
+    filters = {"top_k": sampling.top_k, "top_p": sampling.top_p < 1.0, "min_p": sampling.min_p}
+    used = [name for name, on in filters.items() if on] + _replay_blockers(config, sampling, vllm)
+    if not used:
+        return None
+    return (
+        "Unsloth: unsloth_distillation_coef rescores the sampled tokens over the full vocabulary at args.temperature "
+        f"{'for unsloth_distillation_terminal_tokens' if recorded else 'when the rollout keeps no log-probs'}, which does "
+        f"not reproduce the sampler under {', '.join(used)}. Leave those at their defaults"
+        f"{'' if terminal else ' or set rollout_logprobs_as_old=True'}."
+    )
+
+
+def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False, suppressed=()):
+    """Next-token log-probs where a terminal target scores the log of the set's summed probability; with excess, that minus its own log-prob (zero off the set)."""
+    from .distill import DEFAULT_CHUNK_SIZE, _gkd_head_spec, _head_inputs, _project
+
+    targets, spec = _preference_ids(batch)[:, 1:], _gkd_head_spec(model)
+    if spec is None:
+        chunks = [(_preference_logits(model, batch), targets)]
+    else:
+        hidden, head = _head_inputs(model, spec, batch if isinstance(batch, Mapping) else batch[:, :-1])
+        hidden = hidden[:, :targets.shape[1]]
+        spans = (slice(start, start + DEFAULT_CHUNK_SIZE) for start in range(0, targets.shape[1], DEFAULT_CHUNK_SIZE))
+        chunks = ((_project(hidden[:, span], head, spec)[0], targets[:, span]) for span in spans)
+    if terminal is not None:
+        ids = mx.array(terminal, dtype=mx.int32)
+        last_id = max(terminal)
+    scored = []
+    for logits, chunk in chunks:
+        if terminal is not None and last_id >= logits.shape[-1]:
+            raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens id {last_id} is past the model's "
+                             f"{logits.shape[-1]} logits.")
+        logits = logits.astype(mx.float32)
+        if temperature != 1.0:
+            logits = logits / temperature
+        if suppressed:
+            banned = (mx.arange(logits.shape[-1])[:, None] == mx.array(suppressed)).any(-1)
+            logits = mx.where(banned, -mx.inf, logits)
+        chunk = mx.where((chunk >= 0) & (chunk < logits.shape[-1]), chunk, 0)
+        total = mx.logsumexp(logits, axis=-1)
+        token = mx.take_along_axis(logits, chunk[..., None], axis=-1)[..., 0] - total
+        if terminal is not None:
+            stop = mx.logsumexp(logits[..., ids], axis=-1) - total
+            in_set = (chunk[..., None] == ids).any(axis=-1)
+            token = mx.where(in_set, stop - token, 0.0) if excess else mx.where(in_set, stop, token)
+        scored.append(mx.stop_gradient(token))
+        mx.eval(scored[-1])  # frees this chunk's logits
+    return scored[0] if len(scored) == 1 else mx.concatenate(scored, axis=1)
+
+
+def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
+
+    def logps(model, batch, terminal=None, suppressed=()):
+        if teacher_policy is None:
+            return grpo_terminal_logps(teacher_model, batch, 1.0, terminal, suppressed=suppressed)
+        with teacher_policy.activate(model) as teacher:
+            return grpo_terminal_logps(teacher, batch, 1.0, terminal, suppressed=suppressed)
+
+    return logps
+
+
+def grpo_distillation_terminal_ids(config, tokenizer):
+    """unsloth_distillation_terminal_tokens (comma separated tokens, or a list of tokens or ids) as a tuple of ids."""
+    terminal = getattr(config, "unsloth_distillation_terminal_tokens", None)
+    if not terminal:
+        return None
+    if not grpo_distillation_coef(config):
+        raise ValueError("Unsloth: unsloth_distillation_terminal_tokens is set but unsloth_distillation_coef is 0.")
+    tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
+    ids = []
+    for item in terminal.split(",") if isinstance(terminal, str) else list(terminal):
+        if isinstance(item, str):
+            item = item.strip()
+            if not item:
+                continue
+            token_id = tokenizer.convert_tokens_to_ids(item)
+            unk = getattr(tokenizer, "unk_token_id", None)
+            if not isinstance(token_id, int) or (
+                unk is not None and token_id == unk and item != getattr(tokenizer, "unk_token", None)
+            ):
+                raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens: {item!r} is not a single token of this tokenizer.")
+        else:
+            token_id = item
+        if isinstance(token_id, bool) or not isinstance(token_id, int) or token_id < 0:
+            raise ValueError(f"Unsloth: unsloth_distillation_terminal_tokens: {item!r} is not a token id of this model.")
+        if token_id not in ids:
+            ids.append(token_id)
+    if len(ids) < 2:
+        raise ValueError(
+            "Unsloth: unsloth_distillation_terminal_tokens needs at least two distinct tokens, for example "
+            "'<|im_end|>,<|endoftext|>'."
+        )
+    return tuple(ids)

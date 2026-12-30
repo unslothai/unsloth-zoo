@@ -481,6 +481,179 @@ def test_vlm_prompt_completion_conversational_uses_cuda_prompt_split():
     assert batch["labels"].tolist() == [[-100, -100, 103]]
 
 
+class _RewritingTemplateProcessor:
+    tokenizer = _FakeTokenizer()
+    image_processor = object()
+    chat_template = "{{ messages }}"
+
+    def __init__(self):
+        self.images_seen = []
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None):
+        last = max(index for index, message in enumerate(messages) if message["role"] == "user")
+        text = tools[0]["name"] if tools else ""
+        for index, message in enumerate(messages):
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join("<image>" if part["type"] == "image" else part["text"] for part in content)
+            think, _, answer = content.rpartition("</think>")
+            shown = message["role"] == "assistant" and index > last
+            text += f"<|{message['role']}|>" + (f"<think>{think}</think>" if shown else "") + answer + "<|end|>"
+        return text + "<|assistant|><think></think>" if add_generation_prompt else text
+
+    def __call__(self, text, images=None, **_kwargs):
+        self.images_seen.append((text, images))
+        width = max(map(len, text))
+        return {
+            "input_ids": np.array([[ord(c) for c in t] + [0] * (width - len(t)) for t in text], dtype=np.int32),
+            "attention_mask": np.array([[1] * len(t) + [0] * (width - len(t)) for t in text], dtype=np.int32),
+        }
+
+
+@pytest.mark.parametrize("tools", [None, [{"name": "weather"}]])
+def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites(tools):
+    processor = _RewritingTemplateProcessor()
+    image = Image.new("RGB", (8, 8))
+    batch = _finalized_collate([{
+        "tools": tools,
+        "prompt": [
+            {"role": "user", "content": [{"type": "text", "text": "What is the weather in Paris today?"}]},
+            {"role": "assistant", "content": "I should look it up.</think>lookup(city = 'Paris')"},
+            {"role": "tool", "content": [{"type": "image", "image": image}, {"type": "text", "text": "It is 42 degrees."}]},
+        ],
+        "completion": [
+            {"role": "assistant", "content": "It is hot."},
+            {"role": "user", "content": "And in Rome?"},
+            {"role": "assistant", "content": "I do not know."},
+        ],
+    }], processor, 1024, 16)
+
+    full, trained = ("".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels"))
+    assert full.startswith("weather") == bool(tools)
+    assert "I should look it up." not in full and "lookup(city = 'Paris')" in full
+    assert trained == "It is hot.<|end|><|user|>And in Rome?<|end|><|assistant|><think></think>I do not know.<|end|>"
+    (prompts, images), (completions, _) = processor.images_seen
+    assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
+
+
+def test_vlm_prompt_completion_refuses_a_picture_in_the_completion():
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    red, text, empty = Image.new("RGB", (8, 8), "red"), {"type": "text", "text": "Q"}, {"type": "image"}
+    own = {"type": "image", "image": red}
+
+    class SilentAnswers(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            shown = [{**m, "content": "A"} if m["role"] == "assistant" else m for m in messages]
+            return super().apply_chat_template(shown, **kwargs)
+
+    class NumbersImages(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            return super().apply_chat_template(messages, **kwargs).replace("<image>", "<|image_2|>")
+
+    class DropsAnswerImages(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            shown = [{**m, "content": [p for p in m["content"] if p["type"] == "text"]} if m["role"] == "assistant" else m for m in messages]
+            return super().apply_chat_template(shown, **kwargs)
+
+    def collate(prompt, completion, processor = _RewritingTemplateProcessor, **columns):
+        row = {"prompt": [{"role": "user", "content": prompt}], "completion": [{"role": "assistant", "content": completion}]}
+        return _collate_vlm_batch([{**row, **columns}], processor(), 1024, 16)
+
+    for row in (
+        dict(prompt = [text], completion = [own, text]),
+        dict(prompt = [text], completion = [own, text], processor = SilentAnswers),
+        dict(prompt = [{"type": "text", "text": "<|image_1|>Q"}], completion = [own, text], processor = SilentAnswers),
+        dict(prompt = [own, text], completion = [empty, text], processor = NumbersImages),
+        dict(prompt = [own, text], completion = [text, own]),
+        dict(prompt = [own, text], completion = [empty, text]),
+        dict(prompt = [empty, text], completion = [empty, text], images = [red, red]),
+        dict(prompt = [empty, text], completion = "<image>A", images = [red, red]),
+    ):
+        with pytest.raises(ValueError, match = "an image in the completion half is not supported"):
+            collate(**row)
+    collate([own, text], [text])
+    with pytest.warns(UserWarning, match = "an image in the completion half is not supported"):
+        collate([text], "<image>A", image = red)
+    collate([own, text], "Write <image> or <|image_1|> there.")
+    collate([own, text], [empty, {"type": "text", "text": "Write <image> there."}], processor = DropsAnswerImages)
+    collate([text], "Write <image> there.")
+
+
+class _TemplateOptionsProcessor(_RewritingTemplateProcessor):
+    openings = set()
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, tools=None, mode="", enable_thinking=True):
+        assert tokenize is False
+        if not enable_thinking:
+            mode = "-"
+        if tools is not None and not all(isinstance(tool, dict) for tool in tools):
+            raise ValueError("Tools should either be a JSON schema, or a callable function")
+        text = "" if tools is None else "T" + "".join(tool["name"] for tool in tools) + ";"
+        for message in messages:
+            content = message["content"]
+            if isinstance(content, list):
+                content = "".join(part.get("text", "") for part in content)
+            text += message["role"][0].upper() + mode + content + ";"
+        if "Q" in text:
+            self.openings.add(text.partition("Q")[0])
+        return text + "A" + mode if add_generation_prompt else text
+
+
+def _vlm_row_texts(row, **kwargs):
+    batch = _finalized_collate([row], _TemplateOptionsProcessor(), 256, 16, **kwargs)
+    return tuple(
+        "".join(chr(token) for token in batch[key].tolist()[0] if token > 0) for key in ("input_ids", "labels")
+    )
+
+
+@pytest.mark.parametrize(("options", "expected"), [
+    ({"tools": [{"name": "look"}, {"name": "up"}], "chat_template_kwargs": {"mode": "+"}}, "Tlookup;U+Q;A+R;"),
+    ({"tools": '[{"name": "look"}]'}, "Tlook;UQ;AR;"),
+    ({"tools": []}, "UQ;AR;"),
+    ({"tools": ""}, "UQ;AR;"),
+    ({"tools": None, "chat_template_kwargs": None}, "UQ;AR;"),
+    # As CUDA's collator: row kwargs beat the tools column, and the collator's own flags beat kwargs.
+    ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": [{"name": "y"}]}}, "Ty;UQ;AR;"),
+    ({"chat_template_kwargs": {"tokenize": True, "add_generation_prompt": True, "continue_final_message": True}}, "UQ;AR;"),
+    ({"tools": [{"name": "x"}], "chat_template_kwargs": {"tools": None, "enable_thinking": None}}, "Tx;UQ;AR;"),
+    ({"chat_template_kwargs": {"enable_thinking": False}}, "U-Q;A-R;"),
+])
+@pytest.mark.parametrize("columns", ["messages", "text", "prompt_completion"])
+def test_vlm_rows_render_with_their_tools_and_chat_template_kwargs(columns, options, expected):
+    from unsloth_zoo.mlx.utils import render_mlx_chat_example
+
+    turns = [{"role": "user", "content": "Q"}, {"role": "assistant", "content": "R"}]
+    row = {"prompt": turns[:1], "completion": turns[1:]} if columns == "prompt_completion" else {columns: turns}
+
+    _TemplateOptionsProcessor.openings.clear()
+    text, trained = _vlm_row_texts({**row, **options})
+
+    assert _TemplateOptionsProcessor.openings == {expected.partition("Q")[0]}
+    assert text == expected == render_mlx_chat_example(_TemplateOptionsProcessor(), {**row, **options}, is_vlm=True)
+    assert trained == ("R;" if columns == "prompt_completion" else expected)
+
+
+@pytest.mark.parametrize("raw_prompt", [True, False])
+def test_vlm_mixed_chat_and_text_keep_row_options(raw_prompt):
+    from unsloth_zoo.mlx.utils import render_mlx_chat_example
+
+    row = {
+        "prompt": "Q" if raw_prompt else [{"role": "user", "content": "Q"}],
+        "completion": [{"role": "assistant", "content": "R"}] if raw_prompt else "R",
+        "tools": [{"name": "lookup"}], "chat_template_kwargs": {"mode": "+"},
+    }
+    text = render_mlx_chat_example(_TemplateOptionsProcessor(), row, is_vlm=True)
+    answer = "R;" if raw_prompt else "R"
+    assert text == "Tlookup;U+Q;A+" + answer
+    assert _vlm_row_texts(row) == (text, answer)
+
+
+@pytest.mark.parametrize(("row", "trained"), [({"prompt": "Q", "completion": "R"}, "R"), ({"messages": "QR"}, "QR")])
+def test_vlm_rendered_rows_need_no_readable_tools(row, trained):
+    assert _vlm_row_texts({**row, "tools": "N/A"}) == ("QR", trained)
+
+
 def test_vlm_prompt_completion_prefers_embedded_images_like_cuda():
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
@@ -512,6 +685,148 @@ def test_vlm_prompt_completion_uses_top_level_image_for_bare_placeholder():
     assert _extract_vlm_pc_images(
         {"image": Image.new("RGB", (8, 8), "red")}, messages, [], image_size=16,
     ) == [Image.new("RGB", (8, 8), "red")]
+
+
+@pytest.mark.parametrize("prompt", [
+    [{"role": "user", "content": "Q"}],
+    [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]}],
+    "<image>Q",
+], ids = ["plain turns", "image part", "plain prompt"])
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_rows_keep_the_images_of_their_column(prompt, as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    if as_messages and isinstance(prompt, str): prompt = [{"role": "user", "content": prompt}]
+    red, answer = Image.new("RGB", (8, 8), "red"), [{"role": "assistant", "content": "A"}]
+    row = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer if isinstance(prompt, list) else "A"}
+    processor = _ConversationalPromptCompletionProcessor()
+    _collate_vlm_batch([{**row, "images": [red, None]}], processor, max_seq_length = 64, image_size = 16)
+    assert processor.images_seen[0] == [red]
+
+
+def test_vlm_column_count_takes_one_bare_picture_and_nothing_unreadable():
+    from unsloth_zoo.mlx.utils import _vlm_column_count
+
+    red, pixels = Image.new("RGB", (8, 8), "red"), np.zeros((8, 8, 3), np.uint8)
+    for images in ([red], (red,), [None, red], red, pixels, pixels[None], "a.png", {"path": "a.png"}):
+        assert _vlm_column_count(images) == 1, images
+    for images in ([], "", {}, np.zeros((0,)), np.stack([pixels, pixels]), np.empty(2, dtype = object)):
+        assert _vlm_column_count(images) == 0, images
+
+
+_COLUMN_PROMPTS = {
+    "plain turns": [{"role": "user", "content": "Q"}],
+    "image part": [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Q"}]}],
+    "plain prompt": "<image>Q",
+}
+
+
+def _pictures_of(prompt, images):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    processor = _ConversationalPromptCompletionProcessor()
+    completion = "A" if isinstance(prompt, str) else [{"role": "assistant", "content": "A"}]
+    _collate_vlm_batch([{"prompt": prompt, "completion": completion, "images": images}], processor, max_seq_length = 64, image_size = 16)
+    return [image for seen in processor.images_seen for image in (seen or ())]
+
+
+@pytest.mark.parametrize("kind", ["picture", "path", "dict"])
+@pytest.mark.parametrize("prompt", _COLUMN_PROMPTS.values(), ids = _COLUMN_PROMPTS)
+def test_vlm_prompt_completion_trains_on_one_bare_picture(tmp_path, prompt, kind):
+    red, path = Image.new("RGB", (8, 8), "red"), tmp_path / "red.png"
+    red.save(path)
+    images = {"picture": red, "path": str(path), "dict": {"bytes": path.read_bytes(), "path": None}}[kind]
+    assert _pictures_of(prompt, images) == [red]
+
+
+@pytest.mark.parametrize("images", ["no_such.png", ["no_such.png"], np.zeros((2, 8, 8, 3), np.uint8)], ids = ["path", "list", "stack"])
+@pytest.mark.parametrize("prompt", _COLUMN_PROMPTS.values(), ids = _COLUMN_PROMPTS)
+def test_vlm_prompt_completion_warns_about_pictures_it_cannot_use(prompt, images):
+    with pytest.warns(UserWarning, match = "trains on its text only"):
+        assert not _pictures_of(prompt, images)
+
+
+def test_vlm_prompt_completion_warns_when_the_text_has_no_place():
+    red = Image.new("RGB", (8, 8), "red")
+    with pytest.warns(UserWarning, match = "1 readable pictures for 0 places"):
+        assert not _pictures_of("Q", [red])
+    with pytest.warns(UserWarning, match = "2 readable pictures for 1 places"):
+        assert not _pictures_of("<image>Q", [red, red])
+
+
+@pytest.mark.parametrize("images", ["", [], np.zeros((0,))], ids = ["path", "list", "array"])
+def test_vlm_prompt_completion_with_an_empty_column(images):
+    assert not _pictures_of(_COLUMN_PROMPTS["plain turns"], images)
+
+
+def test_vlm_prompt_completion_with_only_none_entries_does_not_warn():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assert not _pictures_of(_COLUMN_PROMPTS["plain turns"], [None])
+
+
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+@pytest.mark.parametrize("kind", ["picture", "path", "dict", "array", "missing file", "words", "none", "own picture"])
+def test_vlm_rows_read_a_single_image_column(tmp_path, kind, as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    red, blue, path = Image.new("RGB", (8, 8), "red"), Image.new("RGB", (8, 8), "blue"), tmp_path / "red.png"
+    red.save(path)
+    value = {
+        "path": str(path), "dict": {"bytes": path.read_bytes(), "path": None}, "array": np.asarray(red),
+        "missing file": "no_such.png", "words": "a red cat", "none": None,
+    }.get(kind, red)
+    content = [{"type": "image", "image": blue}, {"type": "text", "text": "Q"}] if kind == "own picture" else "Q"
+    prompt, answer = [{"role": "user", "content": content}], [{"role": "assistant", "content": "A"}]
+    row = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    processor = _ConversationalPromptCompletionProcessor()
+    with warnings.catch_warnings(record = True) as told:
+        warnings.simplefilter("always")
+        _collate_vlm_batch([{**row, "image": value}], processor, max_seq_length = 64, image_size = 16)
+    assert any("is left out" in str(warning.message) for warning in told) == (kind in ("missing file", "words"))
+    tried, *seen = [np.asarray(image) for pictures in processor.images_seen for image in (pictures or ())] or [None]
+    if kind == "own picture": seen = [tried]
+    else: assert (tried is None) == (kind == "none") and (tried is None or tried.shape[0] == 64), "the model is asked once with a small picture"
+    expected = {"missing file": [], "words": [], "none": [], "own picture": [blue]}.get(kind, [red])
+    assert len(seen) == len(expected) and all(np.array_equal(a, np.asarray(b)) for a, b in zip(seen, expected))
+
+
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_picture_that_stops_the_batch_is_left_out(as_messages):
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    def widths(images):
+        rows = [row if isinstance(row, (list, tuple)) else [row] for row in images or () if row is not None]
+        return [np.asarray(image).shape[1] for row in rows for image in row]
+
+    class Refuses(_ConversationalPromptCompletionProcessor):
+        def __call__(self, text, images=None, **kwargs):
+            if 300 in widths(images):
+                raise ValueError("aspect ratio")
+            return super().__call__(text, images=images, **kwargs)
+
+    prompt, answer = [{"role": "user", "content": "Q"}], [{"role": "assistant", "content": "A"}]
+    turns = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    rows = [{**turns, "image": Image.new("RGB", (width, 8))} for width in (8, 300)]
+    processor = Refuses()
+    with pytest.warns(UserWarning, match = "trains on its text only: aspect ratio"):
+        _collate_vlm_batch(rows, processor, max_seq_length = 64, image_size = None)
+    assert next(filter(None, map(widths, reversed(processor.images_seen)))) == [8]
+
+
+@pytest.mark.parametrize("off_thread", [False, True])
+@pytest.mark.parametrize("as_messages", [False, True], ids = ["prompt and completion", "messages"])
+def test_vlm_picture_trial_stages_as_its_batch_does(monkeypatch, as_messages, off_thread):
+    from unsloth_zoo.mlx import utils
+
+    seen, collate = [], utils._collate_formatted_vlm_rows
+    monkeypatch.setattr(utils, "_collate_formatted_vlm_rows", lambda rows, **kwargs: seen.append(kwargs["reject_mlx_valued"]) or collate(rows, **kwargs))
+    prompt, answer = [{"role": "user", "content": "Q"}], [{"role": "assistant", "content": "A"}]
+    turns = {"messages": prompt + answer} if as_messages else {"prompt": prompt, "completion": answer}
+    utils._collate_vlm_batch(
+        [{**turns, "image": Image.new("RGB", (8, 8))}], _ConversationalPromptCompletionProcessor(), 64, None, reject_mlx_valued = off_thread,
+    )
+    assert seen == [off_thread] * 2
 
 
 def test_vlm_collate_passes_studio_top_level_image_to_processor():
@@ -625,8 +940,8 @@ def test_vlm_prompt_completion_top_level_images_use_cuda_process_shape(monkeypat
 
     assert _extract_vlm_pc_images({"images": [Image.new("RGB", (8, 8), "red")]}, [], [], image_size=16) == [Image.new("RGB", (8, 8), "blue")]
     assert seen == {
-        "conversations": [{"image": Image.new("RGB", (8, 8), "red")}],
-        "kwargs": {"return_video_kwargs": True, "keep_image_size": True},
+        "conversations": [{"role": "user", "content": [{"type": "image", "image": Image.new("RGB", (8, 8), "red")}]}],
+        "kwargs": {"return_video_kwargs": True, "keep_image_size": True, "image_processor": False},
     }
 
 
@@ -4107,6 +4422,46 @@ def test_phi4mm_switches_to_its_speech_weights_under_lora_adapters():
     assert [layer(mx.ones((1, 2))).tolist() for layer in model.layers] == [[[2.0, 2.0]]] * 2
 
 
+def test_phi4mm_encodes_a_short_clip_the_same_beside_a_longer_one():
+    from unsloth_zoo.mlx import compile as patches
+
+    phi4mm = pytest.importorskip("mlx_vlm.models.phi4mm.phi4mm").Model
+    audio = pytest.importorskip("mlx_vlm.models.phi4mm.audio")
+    config = pytest.importorskip("mlx_vlm.models.phi4mm.config").AudioConfig(
+        attention_dim=16, attention_heads=2, num_blocks=2, linear_units=16,
+        ext_pw_out_channel=16, depthwise_seperable_out_channel=16, conv_channels=8)
+    extract = pytest.importorskip("mlx_vlm.models.phi4mm.processing_phi4mm").Phi4MMAudioFeatureExtractor()
+    patches._install_phi4_multimodal_patches()
+
+    class Tiny(nn.Module):
+        get_input_embeddings = phi4mm.get_input_embeddings
+
+        def set_modality(self, **kwargs):
+            pass
+
+    mx.random.seed(0)
+    model = Tiny()
+    model.config = types.SimpleNamespace(image_token_index=8, audio_token_index=9)
+    model.audio_encoder = audio.ConformerEncoder(config)
+    model.audio_projection = audio.AudioProjection(16, 16)
+    model.language_model = nn.Module()
+    model.language_model.model = types.SimpleNamespace(embed_tokens=nn.Embedding(16, 16))
+    model.eval()
+    noise = np.random.default_rng(0).normal(size=3 * 16000).astype(np.float32)
+
+    def embed(*clips):
+        features = extract([(clip, 16000) for clip in clips])
+        sizes = features["audio_embed_sizes"].tolist()
+        ids = mx.array([[9] * size + [1] * (max(sizes) - size) for size in sizes])
+        rows = model.get_input_embeddings(ids, **features).inputs_embeds
+        return [np.array(row[:size]) for row, size in zip(rows, sizes)]
+
+    clips = noise[:16000], noise, noise[8000:32000]
+    batched = embed(*clips)
+    for i, clip in enumerate(clips):
+        np.testing.assert_allclose(batched[i], embed(clip)[0], atol=1e-5, equal_nan=False)
+
+
 @pytest.mark.parametrize("full_finetuning", [True, False])
 def test_phi4mm_full_finetuning_keeps_one_set_of_decoder_weights(full_finetuning):
     from types import SimpleNamespace
@@ -5263,6 +5618,10 @@ def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row)
             seen["audio"] = audio or seen.get("audio")
             return super().__call__(text, audio, max_length, **kwargs)
 
+        def apply_chat_template(self, messages, tools=None, **kwargs):
+            seen["tools"] = tools
+            return super().apply_chat_template(messages, **kwargs)
+
     processor = _Capped()
     _qualify(monkeypatch, processor=processor)
     wave = np.arange(32, dtype=np.float32)
@@ -5271,9 +5630,12 @@ def test_collation_gives_each_piece_of_a_long_clip_its_own_run(monkeypatch, row)
         item = {"prompt": item["messages"][:1], "completion": item["messages"][1:]}
     if row == "bare_list":
         item = item["messages"]
+    else:
+        item["tools"] = [{"name": "look"}]
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         batch = _finalized_collate([item], processor, 64, None)
+    assert seen["tools"] == (None if row == "bare_list" else item["tools"])
     batch = batch[0] if isinstance(batch, tuple) else batch
     assert [np.asarray(piece).tolist() for piece in seen["audio"]] == [
         wave[:16].tolist(), wave[16:].tolist()]

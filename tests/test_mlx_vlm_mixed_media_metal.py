@@ -101,6 +101,14 @@ def test_mixed_batch_rows_embed_as_they_do_alone(build, training):
     ids = mx.array(both_row)
     expected = mx.where(mx.expand_dims(ids == VIDEO, -1), second, first)
     assert mx.allclose(both, expected, atol=1e-5).item()
+    import inspect
+    timed = "second_per_grid_ts" in inspect.signature(model.language_model.get_rope_index).parameters
+    timing = {"second_per_grid_ts": mx.array([2.0])} if timed else {}
+    rollout = model.get_input_embeddings(ids[None], **image_kw, **video_kw, **timing)
+    assert mx.allclose(rollout.inputs_embeds[0], expected, atol=1e-5).item()
+    positions, deltas = model.language_model.get_rope_index(
+        ids[None], image_kw["image_grid_thw"], video_kw["video_grid_thw"], **timing)
+    assert mx.array_equal(rollout.position_ids, positions) and mx.array_equal(rollout.rope_deltas, deltas)
 
 
 def test_mixed_batch_trains_the_vision_tower_from_both_streams():
@@ -126,15 +134,14 @@ def test_mixed_batch_trains_the_vision_tower_from_both_streams():
     assert float(mx.abs(image_grad).max()) > 0 and float(mx.abs(video_grad).max()) > 0
 
 
-def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
-    # Logits, not embeddings: Qwen3-VL also adds each stream's deepstack rows at the decoder's visual positions.
+def _qwen3_vl():
     from mlx_vlm.models.qwen3_vl import config, qwen3_vl
     from unsloth_zoo.mlx import compile as mc
 
     mc.install_mlx_compile_patches()
     assert _vlm_encodes_both_media("qwen3_vl")
     mx.random.seed(0)
-    model = qwen3_vl.Model(config.ModelConfig(
+    return qwen3_vl.Model(config.ModelConfig(
         model_type="qwen3_vl", vocab_size=64, image_token_id=IMAGE, video_token_id=VIDEO, image_token_index=IMAGE,
         video_token_index=VIDEO, vision_start_token_id=START, vision_end_token_id=END,
         text_config=config.TextConfig(model_type="qwen3_vl", num_hidden_layers=2, hidden_size=32, intermediate_size=64,
@@ -143,6 +150,28 @@ def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
                                       rope_scaling={"type": "mrope", "mrope_section": [4, 2, 2]}),
         vision_config=config.VisionConfig(depth=2, hidden_size=32, intermediate_size=64, out_hidden_size=32, num_heads=2,
                                           patch_size=16, num_position_embeddings=64, deepstack_visual_indexes=[0])))
+
+
+def test_qwen3_vl_losses_read_deepstack_in_eval_too():
+    from unsloth_zoo.mlx.utils import _vlm_hidden_states
+
+    model = _qwen3_vl()
+    ids, pixels, grid = mx.array([_row((IMAGE, 4)), _row((5, 4))]), _pixels(IMAGE_GRID, 16), mx.array([IMAGE_GRID])
+    positions, _ = model.language_model.get_rope_index(ids, grid, None, None)
+    batch = dict(input_ids=ids, position_ids=positions, _unsloth_collated_position_ids=True, pixel_values=pixels,
+                 image_grid_thw=grid)
+    for training in (True, False):
+        model.train(training)
+        want = model(ids, pixels, position_ids=positions, image_grid_thw=grid).logits
+        got = model.language_model.lm_head(_vlm_hidden_states(model, batch))
+        assert mx.allclose(got, want, atol=1e-5).item(), training
+    features = model.get_input_embeddings(ids, pixels, image_grid_thw=grid)
+    assert features.deepstack_visual_embeds and features.to_dict()["deepstack_visual_embeds"] is None
+
+
+def test_qwen3_vl_mixed_batch_rows_score_as_they_do_alone():
+    # Logits, not embeddings: Qwen3-VL adds deepstack rows inside the decoder.
+    model = _qwen3_vl()
     image, video = _pixels(IMAGE_GRID, 16), _pixels(VIDEO_GRID, 16)
     image_row, video_row = _row((IMAGE, 4)), _row((VIDEO, 8))
     image_kw = {"image_grid_thw": mx.array([IMAGE_GRID])}

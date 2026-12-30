@@ -16,6 +16,7 @@ import os
 
 import torch
 from unsloth_zoo.fake_tensors import is_cpp_fake_tensor
+from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.rocm_build import is_rocm_torch
 
 from . import moe_ready_epoch as _ready_epoch
@@ -24,6 +25,7 @@ from .moe_grouped_modulelist import (
 )
 # Read as module attributes so monkeypatches reach them.
 from . import moe_utils as _moe_utils
+from unsloth_zoo.out_of_memory import is_out_of_memory
 _GPT_OSS = None   # gpt_oss imports this module lazily: resolved on first use
 
 
@@ -142,7 +144,7 @@ def nf4_dequant_expert_stack(tb, dtype, out = None):
         if isinstance(exc, tuple(c for c in (getattr(checkpoint, "_StopRecomputationError", None),
                                              getattr(checkpoint, "CheckpointError", None)) if c is not None)):
             raise
-        if isinstance(exc, torch.OutOfMemoryError):
+        if is_out_of_memory(exc):
             raise
         _disable(exc)
         return None
@@ -676,7 +678,7 @@ def _expert_window(E, bytes_per_expert, device, cap_bytes = None):
     if pinned:
         return max(1, min(E, int(pinned)))
     try:
-        free, _ = torch.cuda.mem_get_info(device)
+        free, _ = cuda_free_bytes(device)
         free += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
     except Exception:
         free = None
