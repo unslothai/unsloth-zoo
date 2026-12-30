@@ -55,7 +55,8 @@ def test_masked_vocab_rows_give_finite_entropy_and_grad(head_grad):
         assert (weight.grad[torch.isneginf(bias)] == 0).all()
 
 
-@pytest.mark.parametrize("head_grad,compiled", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("head_grad", [False, True])
+@pytest.mark.parametrize("compiled", [False, True])
 @pytest.mark.parametrize("mask_value", [-1e9, NEG])
 def test_entropy_is_independent_of_target_with_masked_logits(head_grad, compiled, mask_value):
     g = torch.Generator().manual_seed(2026)
@@ -87,3 +88,13 @@ def test_only_unmasked_target_has_zero_entropy_gradient():
     (lp + entropy).sum().backward()
     for param in (hidden, weight, bias):
         torch.testing.assert_close(param.grad, torch.zeros_like(param))
+
+
+def test_entropy_request_keeps_trainable_head_log_probs_bitwise():
+    g = torch.Generator().manual_seed(7)
+    hidden = torch.randn(40, 16, generator = g).requires_grad_()
+    weight = torch.randn(500, 16, generator = g).requires_grad_()
+    targets = torch.randint(0, 500, (40,), generator = g)
+    plain, with_entropy = (cpu_chunked_log_probs(hidden, weight, None, targets, 0.7, None, 30.0, 1.0, outputs, rows = 7)[0]
+                           for outputs in ((), ("entropy",)))
+    assert torch.equal(plain, with_entropy)

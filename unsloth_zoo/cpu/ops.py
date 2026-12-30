@@ -532,21 +532,20 @@ def _logprob_piece(hidden, weight, bias, targets, inv_t, softcap, logit_scale, w
             for name, values in metrics["parts"].items():
                 values.append(_HEAD_METRICS[name](z, targets))
         metrics["done"] = True
-    if want_entropy:
-        # Accumulate entropy in row-relative coordinates, after recording any raw-logit metrics.
-        logits.sub_(logits.detach().amax(-1, keepdim = True))
     y = targets.unsqueeze(-1)
     target = logits.gather(-1, y).squeeze(-1)
     # Softplus form: keeps 1 - p_t past a ~16.6 lead (softmax collapse).
-    # A finite floor keeps logsumexp backward defined when only the target is unmasked.
+    # A finite floor, not -inf: logsumexp over -inf only has a NaN gradient.
     log_others = torch.logsumexp(logits.scatter(-1, y, torch.finfo(logits.dtype).min), dim = -1)
     log_probs = -F.softplus(log_others - target)
-    log_z = torch.logaddexp(log_others, target)
     if not want_entropy:
-        return log_probs, log_z
-    probs = (logits - log_z.unsqueeze(-1)).exp_()
-    # A scaled upstream gradient can overflow even finfo.min before exp backward multiplies by zero.
-    entropy = log_z - (probs * logits.masked_fill(probs == 0, 0.0)).sum(-1)
+        return log_probs, None
+    # Entropy relative to the row maximum. exp(-200) is 0 in fp32: masked logits add 0 and get no gradient.
+    top = logits.detach().amax(-1, keepdim = True)
+    z = logits.clamp_min(top - 200.0).sub_(top)
+    top = top.squeeze(-1)
+    log_z = torch.logaddexp(log_others - top, target - top)
+    entropy = log_z - ((z - log_z.unsqueeze(-1)).exp_() * z).sum(-1)
     return log_probs, entropy
 
 
@@ -658,7 +657,7 @@ class _ChunkedLogProbs(torch.autograd.Function):
             if top1 is not None:
                 top1[start:end] = z.argmax(-1) == targets[start:end]
             p, log_p, log_z = _softmax_without_collapse(z, y, keep_logits = entropy is not None,
-                                                         out = p_buffer[:end - start] if p_buffer is not None else None)
+                                                        out = p_buffer[:end - start] if p_buffer is not None else None)
             log_probs[start:end] = log_p.squeeze(-1)
             p_target = torch.exp(log_p).squeeze(-1)  # p's target column is zero
             if entropy is not None:
