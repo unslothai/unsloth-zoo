@@ -349,12 +349,12 @@ class OffloadedExperts:
                     e.cache, e.owner = cache, np.full(min(slots, e.experts), -1, dtype = np.int64)
 
     def drop_cache(self):
-        self.cached = False
         self.slots = dict.fromkeys(self.slots, 0)
         for entry in self.layers:
             for e in entry:
-                e.cache, e.owner = [], e.owner[:0]
                 e.slot[:] = -1
+                e.cache, e.owner = [], e.owner[:0]
+        self.cached = False   # last: make_cache must not replace a cache whose slots still count
 
     def close(self):
         for h in self.hooks:
