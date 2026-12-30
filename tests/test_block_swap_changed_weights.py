@@ -357,6 +357,10 @@ def test_a_follower_never_keeps_tensors_of_replaced_weights(change):
     assert torch.equal(codes[0].codes, wants[0] * 3)
 
 
+def _slots(sw):
+    return sum(map(len, sw.free.values())) + sum(b.slot is not None for b in sw.blocks)
+
+
 def _pause(sw):
     sw._compress = sw._auto_switched = sw._vram = sw._to_spill = False
     sw._disk_tier = None
@@ -366,7 +370,8 @@ def _pause(sw):
 @pytest.mark.parametrize("end", [
     lambda sw: sw.remove(), lambda sw: sw.discard(), lambda sw: sw.reset(), _pause,
     lambda sw: [sw.follow(k, None) for k in range(N)],
-], ids = ["remove", "discard", "reset", "pause", "unfollow"])
+    lambda sw: _mod._evict_for_decode_switch(sw.blocks),
+], ids = ["remove", "discard", "reset", "pause", "unfollow", "decode_switch"])
 @pytest.mark.parametrize("fail", [False, True])
 def test_a_follower_hears_of_every_end(end, fail):
     layers, wants, sw, codes = _followed()
@@ -374,11 +379,12 @@ def test_a_follower_hears_of_every_end(end, fail):
     sw.enter(0)
     sw.enter(1)
     assert codes[0].codes is not None and codes[1].codes is not None
+    slots = _slots(sw)
     if fail:
         codes[1].fail = "left"
         with pytest.raises(ValueError, match = "left"):
             end(sw)
-        assert len(sw.blocks) == N and layers[1].w.weight.numel() == D * D
+        assert len(sw.blocks) == N and layers[1].w.weight.numel() == D * D and _slots(sw) == slots
     end(sw)
     assert codes[0].codes is None
     assert fail or codes[1].codes is None
@@ -419,7 +425,7 @@ def test_a_follower_that_raises_leaves_a_working_swap(_late_copies, where, disk)
 
     ref = step(_layers().train())
     layers, wants, sw, codes = _followed(2, 3, disk)
-    slots = sum(map(len, sw.free.values())) + sum(b.resident for b in sw.blocks)
+    slots = _slots(sw)
     for k in range(N):
         codes[k].fail = where
         with pytest.raises(ValueError, match = where):
@@ -428,7 +434,7 @@ def test_a_follower_that_raises_leaves_a_working_swap(_late_copies, where, disk)
         sw.reset()
         codes[k].fail = None
         assert all(torch.equal(a, b) for a, b in zip(step(layers), ref))
-    assert sum(map(len, sw.free.values())) + sum(b.resident for b in sw.blocks) == slots and not sw._grew
+    assert _slots(sw) == slots and not sw._grew
     sw.reset()
     assert all(f.codes is None for f in codes) or where == "left"
 
