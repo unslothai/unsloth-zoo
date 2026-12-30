@@ -3621,6 +3621,17 @@ def test_media_bounds_move_with_cropped_prompts():
     with pytest.raises(ValueError, match="cut"):
         bounds(4)
 
+    from unsloth_zoo.mlx.preference import _generation_prompt_inputs
+    pixels = np.ones((1, 3, 4))
+    raw = dict(input_ids=np.array([[9, 60, 61]]), image_bound=[[[1, 3]]], pixel_values=pixels,
+               cross_attention_mask=np.ones((1, 3, 1, 1)), position_ids=np.arange(3)[None, :])
+    shifted = _generation_prompt_inputs(raw, [1, 9, 60, 61], {})
+    assert shifted["image_bound"][0].tolist() == [[2, 4]]
+    assert shifted["cross_attention_mask"].ravel().tolist() == [0, 1, 1, 1]
+    assert shifted["position_ids"].tolist() == [[0, 1, 2, 3]]
+    assert shifted["pixel_values"] is pixels
+    assert _generation_prompt_inputs(raw, [9, 60, 61], {}) is raw
+
 
 def test_a_vision_plan_reads_its_images_back_instead_of_holding_them(tmp_path):
     import io
@@ -3859,12 +3870,18 @@ def test_dpo_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypa
                         lambda *args: readers.append(read_from(*args)) or readers[-1])
     data = [vision_row(), rows(1)[0]]
     split = Dataset.from_list([vision_row()])  # read back by eval; the train list is held
-    run = MLXDPOTrainer(Model(), Tokenizer(), data, eval_dataset=split, processor=VisionProcessor(),
+    processor = VisionProcessor()
+    processor.tokenizer = SpecialTokenizer()
+    processor.tokenizer.image_token_id = 60
+    run = MLXDPOTrainer(Model(), Tokenizer(), data, eval_dataset=split, processor=processor,
                         args=MLXDPOConfig(**_generation_common(tmp_path, reference_free=True)))
     run.args.include_num_input_tokens_seen = "non_padding"
     calls = []
     assert _run_generation_trainer(run, monkeypatch, calls)["train_steps"] == 1 and sum(Model.pixels) == 2
-    assert calls[0]["requests"][-1].vision_inputs["pixel_values"].tolist() == [[4.0]]
+    request = calls[0]["requests"][-1]
+    assert request.vision_inputs["pixel_values"].tolist() == [[4.0]]
+    assert request.prompt_token_ids[0] == processor.tokenizer.bos_token_id
+    assert request.vision_inputs["token_type_ids"].tolist() == [[int(i in (60, 61)) for i in request.prompt_token_ids]]
     assert [reader is not None for reader in readers] == [False, True]
     guard, tokens = run._compile_shape_guard_report, run.state.num_input_tokens_seen
     assert (guard.action, guard.reason) == ("not_applicable", "vlm_compile_unqualified")

@@ -1011,6 +1011,26 @@ def _vision_prompt_media(row, image_size, processor):
     return row, (*media, *clips)
 
 
+def _generation_prompt_inputs(inputs, prompt_ids, arrays):
+    ids = _as_numpy_vlm_field(inputs, "input_ids")
+    if len(prompt_ids) == ids.shape[1]:
+        return inputs
+    # DPO inserted BOS. Only token-aligned fields move; patch counts can equal the prompt width.
+    result = dict(inputs, input_ids=np.asarray([prompt_ids], dtype=ids.dtype))
+    for key in _VLM_RELOCATABLE_SIDECAR_KEYS:
+        if key in arrays:
+            result[key] = np.asarray([arrays[key]], dtype=np.asarray(inputs[key]).dtype)
+    for key in ("attention_mask", "cross_attention_mask"):
+        if key in inputs:
+            result[key] = np.insert(np.asarray(inputs[key]), 0, int(key == "attention_mask"), axis=1)
+    for key in _VLM_TOKEN_SPAN_KEYS:
+        if key in inputs:
+            result[key] = [np.asarray(bounds) + 1 for bounds in inputs[key]]
+    if "position_ids" in inputs:
+        result["position_ids"] = np.insert(np.asarray(inputs["position_ids"]) + 1, 0, 0, axis=-1)
+    return result
+
+
 def tokenize_vision_preference_row(
     processor, row, *, length_policy, append_eos=True, image_size=None,
     media_token_ids=(), rendered=None, image_reader=None, prompt_sink=None,
@@ -1038,11 +1058,13 @@ def tokenize_vision_preference_row(
             prompt_text=prompt_text,
         )
     processed_ids = []
+    prompt_inputs = None
 
     def encode_prompt(text):
+        nonlocal prompt_inputs
         inputs = _prompt_inputs(processor, [text], [images])
         if prompt_sink is not None and not processed_ids:
-            prompt_sink(text, inputs)
+            prompt_inputs = inputs
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
@@ -1064,8 +1086,14 @@ def tokenize_vision_preference_row(
             tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
         )
         left = right = range(len(prompt_ids))
+        if prompt_sink is not None:
+            prompt_sink(prompt_text, _generation_prompt_inputs(prompt_inputs, prompt_ids, arrays))
     else:
         prompt_ids, arrays = encode_prompt(prompt_text)
+        if prompt_sink is not None:
+            prompt_sink(prompt_text, prompt_inputs)
+            prompt_inputs = None
+
         def branch(text):
             ids, _ = encode_prompt(text)
             if append_eos and tokenizer.eos_token_id is not None and ids[-1:] != [tokenizer.eos_token_id]:
