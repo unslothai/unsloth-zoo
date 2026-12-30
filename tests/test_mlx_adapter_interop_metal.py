@@ -636,7 +636,7 @@ def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monk
         return _peft_logits(peft.PeftModel.from_pretrained(base, str(folder)))
 
     out = tmp_path / "exported"
-    for _ in range(2):  # a notebook cell that runs again
+    for _ in range(2):
         model.save_pretrained(str(out), _Tokenizer(), adapter_format="peft")
     assert (out / "tokenizer.json").exists()
     np.testing.assert_allclose(in_peft(out), _mlx_logits(model), atol=5e-3)

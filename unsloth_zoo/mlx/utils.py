@@ -19911,7 +19911,6 @@ def _push_lora_adapters_to_hub(
     if adapter_format == "peft":
         weights, stale = stale, weights
     _lora_allow_patterns = [
-        # The other format's weights are left out on purpose: this save did not write them, so they are stale.
         weights,
         "adapter_config.json",
         "tokenizer.json",
@@ -19944,7 +19943,7 @@ def _push_lora_adapters_to_hub(
             create_pr=create_pr,
             revision=revision,
             allow_patterns=_lora_allow_patterns,
-            # The new adapter_config.json no longer describes MLX weights, and a repo with both does not load.
+            # A repo holding both formats does not load; the stale weights are deleted.
             **({"delete_patterns": [stale]} if adapter_format == "peft" else {}),
         )
     except (AttributeError, TypeError) as exc:
@@ -19969,7 +19968,7 @@ def _push_lora_adapters_to_hub(
 
 
 def _save_peft_adapter_into(model, save_directory):
-    """The PEFT writer needs a new folder; this one may exist, from an earlier save or push_to_hub's own."""
+    """The PEFT writer needs a fresh folder; save_directory may already hold an earlier save."""
     from .loader import _mlx_save_lora_adapters
 
     folder = Path(save_directory)
@@ -20009,9 +20008,6 @@ def save_pretrained_merged(
     revision=None,
     adapter_format="mlx",
 ):
-    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
-
-    adapter_format: with lora, mlx or peft (the layout PEFT, Transformers and vLLM read)."""
     if adapter_format not in ("mlx", "peft"):
         raise ValueError(f"Unsloth MLX: adapter_format={adapter_format!r}; expected 'mlx' or 'peft'.")
     method = (save_method or "lora").lower().replace(" ", "_")
