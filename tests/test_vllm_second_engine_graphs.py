@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A second vLLM engine must leave the captured CUDA graphs of the first one alone."""
-
 import importlib.machinery
 import importlib.util
 import sys
@@ -24,11 +22,9 @@ def _wrapper(attribute):
             type(self)._all_instances.add(self)
 
         def __getattr__(self, key):
-            # Like vLLM: unknown names come from the wrapped model.
             return getattr(self.__dict__["runnable"], key)
 
         def run(self, size):
-            """vLLM's rule: a size without a graph is captured, and a capture computes nothing."""
             entries = getattr(self, attribute)
             if size not in entries:
                 entries[size] = f"graph {size}"
@@ -111,7 +107,7 @@ def test_first_engine_still_answers_after_a_second_one_starts(monkeypatch, runne
     vllm_utils.patch_vllm_graph_capture()
     first = Runner().start()
     assert first.answer() == ["right", "right"]
-    vllm_utils.patch_vllm_graph_capture()  # patch_vllm() runs again for every load
+    vllm_utils.patch_vllm_graph_capture()
     second = Runner().start()
     assert first.answer() == ["right", "right"]
     assert second.answer() == ["right", "right"]
