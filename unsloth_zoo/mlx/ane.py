@@ -857,7 +857,7 @@ class _Split:
         self.packed_rest = any(isinstance(p, _PackedRemainder) for p in self.rest)
         mx.eval([p.parameters() for p in self.rest if not isinstance(p, _PackedRemainder)])
         self.failed, self.pad_from, self.group = False, tile, None
-        self.route = self.short_request = self.short_from = None
+        self.route = self.short_request = self.short_from = self.pair_dtype = None
 
     @property
     def sources(self):
@@ -958,6 +958,9 @@ def _split_call(base):
             _relieve(split.group)
             if self.__dict__.get(_STATE) is not split:
                 return fallback(self, x)
+        if (rows == split.tile and split.short_from is not None and split.pair_dtype is not None and x.dtype == split.pair_dtype
+                and route == split.route == _route(self, tile // 2)):
+            tile //= 2
         flat, tiles = x.reshape(rows, x.shape[-1]), rows // tile
         tail = rows - tiles * tile
         padded = tail >= pad_from
@@ -1144,6 +1147,39 @@ def _short_tile(model, mlp, k, tile, surfaces, key):
     return pad_from
 
 
+def _prefer_pair(split, key, dtype):
+    from .inference import forward_tokens
+
+    if (entry := _load_cache().get(key)) is not None:
+        return entry["paired"]
+    x = mx.random.normal((split.tile, split.hidden), key = mx.random.key(2)).astype(dtype)
+    halves = mx.split(x, 2)
+
+    def pair():
+        return mx.concatenate([split(part) for part in halves])
+
+    paired = False
+    with forward_tokens(None):
+        if mx.array_equal(split(x).view(mx.uint8), pair().view(mx.uint8)).item():
+            full = _median_ms(lambda: split(x), repeats = 5, warm_seconds = 0.1)
+            paired = _median_ms(pair, repeats = 5, warm_seconds = 0.1) < full * (1 - _MIN_GAIN)
+    _store_cache(key, {"paired": paired})
+    return paired
+
+
+def _pair_dtype(split, key, pairs):
+    if not all(isinstance(p, _PackedRemainder) for p in split.rest):
+        return None
+    layout = tuple(w[1:] for _, w in split.sources)
+    if layout not in pairs:
+        pairs[layout] = None
+        dtype = split.rest[0].dtype
+        with suppress(FloatingPointError):
+            if _prefer_pair(split, f"{key}|pair {split.k}|{layout}", dtype):
+                pairs[layout] = dtype
+    return pairs[layout]
+
+
 def _candidates(model):
     """Unattached eligible SwiGLU MLPs of the most common shape, which share one calibration (a vision tower's stay native)."""
     mlps = []
@@ -1243,6 +1279,7 @@ def _prepare(model, tile, share):
             except concurrent.futures.TimeoutError:
                 return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         per_bank, attached = max(1, _BANK_BYTES // (3 * k * shape[0])), []
+        pairs = {}
         try:
             for start in range(0, len(mlps), per_bank):
                 layers = mlps[start:start + per_bank]
@@ -1264,6 +1301,7 @@ def _prepare(model, tile, share):
                             with suppress(AneError):
                                 split.short_request = bank.program.request([surfaces.input], [surfaces.output], procedure + len(layers))
                                 split.short_from = short
+                                split.pair_dtype = _pair_dtype(split, key, pairs)
                     from .repack import publication_lock
                     with publication_lock:
                         if all(split.serves(mlp) for mlp, split in zip(layers, pending)):
@@ -1274,6 +1312,10 @@ def _prepare(model, tile, share):
                 finally:
                     for split in pending:
                         split.close()
+        except concurrent.futures.TimeoutError:
+            for mlp in attached:
+                mlp.__dict__.pop(_STATE).close()
+            return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         except AneError as error:
             logger.warning("Neural Engine prefill stopped after %d of %d layers: %s", len(attached), len(mlps), error)
         # One group per model, so a second prepare's layers and the earlier ones share one shortfall.

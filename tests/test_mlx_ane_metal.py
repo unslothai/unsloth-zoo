@@ -284,6 +284,41 @@ def test_short_tile_shares_the_bank_and_keeps_full_tiles(monkeypatch, tmp_path):
     ane.release_ane_prefill(model)
 
 
+def test_packed_ane_pairs_only_equal_faster_tiles(monkeypatch, tmp_path):
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "0")
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
+    model = _wide_model(packed = True)
+    times = iter([10, 5, 8, 20, 18, 8, 6])
+    monkeypatch.setattr(ane, "_median_ms", lambda f, **kw: (mx.eval(f()), next(times))[1])
+    x = mx.random.normal((1, ane._TILE, 2 * HIDDEN)).astype(mx.bfloat16)
+    with ane.ane_prefill_mlp(model, True):
+        for mlp in model.layers:
+            split = vars(mlp)[ane._STATE]
+            expected = split(x[0])
+            with patch.object(split.short_request, "run", wraps = split.short_request.run) as run:
+                assert mx.array_equal(mlp(x)[0].view(mx.uint16), expected.view(mx.uint16)).item()
+                assert run.call_count == 2
+                with patch.object(ane, "_route", lambda m, n: split.route if n == ane._TILE else "other"):
+                    mlp(x)
+                assert run.call_count == 2
+        times = iter([100, 96, 6, 8])
+        assert not ane._prefer_pair(split, "below_margin", x.dtype)
+        assert not ane._prefer_pair(split, "slower", x.dtype)
+        times = iter([8, 6])
+        def signed_zero(self, rows):
+            out = mx.zeros_like(rows)
+            if len(rows) < ane._TILE:
+                out[-1, 1] = -0.0
+            return out
+
+        with patch.object(ane._Split, "__call__", signed_zero):
+            assert not ane._prefer_pair(split, "different", x.dtype)
+    ane.release_ane_prefill(model)
+
+
 def test_each_split_reads_its_own_layer(prepared):
     x = _rows(TILE)
     natives = [layer(x) for layer in prepared.layers]
