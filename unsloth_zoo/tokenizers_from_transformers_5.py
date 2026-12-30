@@ -118,8 +118,7 @@ def patch_tokenizers_backend_class():
 
 def _added_around_text(tokenizer_file):
     """The special tokens that tokenizer.json puts before and after a text, None when it does not say."""
-    # Only the start of the file is read, the whole one can take a second. Quotes inside a JSON string are escaped,
-    # so nothing else matches.
+    # Reads only up to the field. Quotes inside a JSON string are escaped, so nothing else matches it.
     text, found = "", None
     with open(tokenizer_file, encoding="utf-8") as file:
         while chunk := file.read(1 << 20):
@@ -130,7 +129,7 @@ def _added_around_text(tokenizer_file):
                     found = json.JSONDecoder().raw_decode(text, field.end())[0]
                     break
                 except ValueError:
-                    pass  # it goes on in the next part
+                    pass
     before, after = [], []
     for part in (found or {}).get("processors", [found]):
         kind = (part or {}).get("type")
@@ -172,7 +171,7 @@ def patch_named_tokenizers_from_transformers_5():
         asked = "extra_special_tokens" in kwargs
         kwargs.setdefault("extra_special_tokens", {})
         if hasattr(cls, "update_post_processor") or "add_bos_token" in inspect.signature(cls.__init__).parameters:
-            # 5 adds what tokenizer.json says. The Llama and Gemma classes of 4, fast and slow, add a BOS unless told otherwise.
+            # 5 adds what tokenizer.json says, 4's Llama and Gemma classes a BOS unless told otherwise.
             try:
                 around = _added_around_text(resolved_vocab_files["tokenizer_file"])
             except Exception:
