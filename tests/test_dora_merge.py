@@ -150,3 +150,36 @@ def test_dora_on_mxfp4_packed_moe_is_refused(monkeypatch, tmp_path):
             torch.float32, "GptOssForCausalLM",
             base_model_is_quantized=True, quant_type="mxfp4",
         )
+
+
+@pytest.mark.parametrize("use_dora", [False, True])
+@pytest.mark.parametrize("kernel", [1, 3])
+def test_a_convolution_merges_as_in_peft(kernel, use_dora):
+    """Gemma 3n's vision attention is made of 1x1 convolutions."""
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.saving_utils import LoraStats, _merge_lora
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(torch.nn.Conv2d(6, 10, kernel, bias = False))
+    base = model[0].weight.detach().clone()
+    model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["0"], use_dora = use_dora))
+    layer = model.base_model.model[0]
+    torch.nn.init.normal_(layer.lora_B["default"].weight, std = 0.1)
+    magnitude = layer.lora_magnitude_vector["default"].weight if use_dora else None
+    stats = LoraStats(
+        layer.base_layer, layer.lora_A["default"].weight.detach(), layer.lora_B["default"].weight.detach(),
+        layer.scaling["default"], magnitude = magnitude,
+    )
+    merged = _merge_lora(base.clone(), stats, "conv").cpu()
+    layer.merge()
+    assert merged.shape == base.shape and not torch.equal(merged, base)
+    torch.testing.assert_close(merged, layer.base_layer.weight.detach(), atol = 1e-5, rtol = 1e-5)
+
+
+def test_a_grouped_convolution_is_still_refused():
+    from unsloth_zoo.saving_utils import LoraStats, _merge_lora
+
+    conv = torch.nn.Conv2d(8, 8, 3, groups = 8, bias = False)
+    stats = LoraStats(conv, torch.randn(2, 1, 3, 3), torch.randn(8, 2, 1, 1), 1.0)
+    with pytest.raises(ValueError, match = "cannot merge a LoRA adapter"):
+        _merge_lora(conv.weight.detach().clone(), stats, "conv")

@@ -482,5 +482,39 @@ def test_full_path_is_literal_and_never_selects_a_longer_index_or_a_codec():
     assert matched(pattern, linear_names(codec)) == {"model.depth_decoder.layers.0.self_attn.q_proj"}
 
 
+def _gemma3n_with_vision_attention():
+    model = _gemma3n()
+    block = "vision_tower.timm_model.blocks.2.9.attn."
+    paths = [block + name + ".proj" for name in ("query", "key", "value", "output")]
+    for path in paths:
+        _add(model.model, path, nn.Conv2d(8, 8, 1))
+    _add(model.model, block + "key.down_conv", nn.Conv2d(8, 8, 3, groups = 8))
+    return model, ["model." + path for path in paths]
+
+
+@pytest.mark.parametrize("mlp", [False, True])
+def test_gemma3n_vision_only_trains_the_vision_attention(mlp):
+    model, paths = _gemma3n_with_vision_attention()
+    flags = dict(finetune_language_layers = False, finetune_mlp_modules = mlp)
+    names = all_module_names(model)
+    projector = {"model.embed_vision.embedding_projection"} if mlp else set()
+    assert matched(get_peft_regex(model, **flags), names) == set(paths) | projector
+    query = get_peft_regex(model, target_modules = ["attn.query.proj"], **flags)
+    assert matched(query, names) == {paths[0]}
+
+
+def test_gemma3n_vision_only_never_falls_back_to_audio():
+    model, _ = _gemma3n_with_vision_attention()
+    regex = get_peft_regex(
+        model, target_modules = ["q_proj"], finetune_language_layers = False, finetune_mlp_modules = False
+    )
+    assert not matched(regex, all_module_names(model))
+
+
+def test_gemma3n_defaults_stay_on_linear_layers():
+    model, paths = _gemma3n_with_vision_attention()
+    assert not matched(get_peft_regex(model), paths)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

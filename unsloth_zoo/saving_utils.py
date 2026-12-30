@@ -80,6 +80,7 @@ except:
 pass
 from transformers.modeling_utils import PushToHubMixin
 from transformers.pytorch_utils import Conv1D
+import copy
 import json
 import ntpath
 import os
@@ -516,7 +517,13 @@ def _swapped_resident(module):
 
 def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if lora_stats.lora_A is None or lora_stats.lora_B is None: return W
-    # A Conv2d can share a target name with a linear (e.g. `proj`); addmm_ would fail with an opaque error.
+    if (W.ndim > 2 and lora_stats.lora_A.shape[1:] == W.shape[1:] and lora_stats.lora_B.shape[0] == W.shape[0]
+            and getattr(getattr(lora_stats, "module", None), "groups", 1) == 1):
+        # A convolution without groups: the delta is the matrix product of the flattened factors, as in PEFT.
+        flat = copy.copy(lora_stats)
+        flat.lora_A, flat.lora_B = lora_stats.lora_A.flatten(1), lora_stats.lora_B.flatten(1)
+        return _merge_lora(W.flatten(1), flat, name).unflatten(1, W.shape[1:])
+    # A grouped Conv2d can share a target name with a linear (e.g. `proj`); addmm_ would fail with an opaque error.
     if W.ndim != 2:
         raise ValueError(
             f"Unsloth: cannot merge a LoRA adapter into `{name}`, whose weight has shape "

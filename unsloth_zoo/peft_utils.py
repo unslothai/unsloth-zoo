@@ -465,6 +465,17 @@ def get_peft_regex(
         if _scoped(["patch_dense"]):          vision_cores.append(r"\b(?:vision_embedder|embed_vision)\.patch_dense")
         if _scoped(["input_proj"]):           vision_cores.append(r"\bvision_tower\.patch_embedder\.input_proj")
         candidate_branches += _linear_aware_branches(vision_cores)
+    if _is_gemma_mm and finetune_vision_layers and finetune_attention_modules and not finetune_language_layers:
+        # Gemma 3n's vision tower builds its attention from 1x1 convolutions, so no Linear stands for it.
+        vision_core = r".*?\bvision_tower\.timm_model\.(?:.*\.)?attn\.(?:query|key|value|output)\.proj"
+        vision_convs = [
+            name for name, module in model.named_modules()
+            if isinstance(module, torch.nn.Conv2d) and module.kernel_size == (1, 1)
+            and re.fullmatch(vision_core, name, flags = re.DOTALL)
+        ]
+        if vision_convs and (target_modules is None or "proj" in only_linear_modules):
+            linear_modules += vision_convs
+            candidate_branches.append(r"(?:" + vision_core + r")")
     _is_qwen4_exp = bool(_config_model_types(model) & QWEN4_EXP_MODEL_TYPES)
     if _is_qwen4_exp and finetune_language_layers:
         qwen4_cores = []
@@ -504,6 +515,9 @@ def get_peft_regex(
             disabled_tags = []
             if not finetune_vision_layers:   disabled_tags += vision_tags
             if not finetune_language_layers: disabled_tags += language_tags
+            # Vision only: an audio encoder never runs on images, so LoRA there would not train.
+            if not finetune_language_layers and not finetune_audio_layers and any("audio" in x for x in linear_modules):
+                disabled_tags += ["audio"]
             disabled_parts = r"(?!.*(?:" + "|".join(disabled_tags) + r"))" if disabled_tags else ""
             # Frozen audio codecs (CSM / Kyutai Mimi) run under no_grad, so LoRA there never trains.
             regex_matcher = \
