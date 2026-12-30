@@ -2469,7 +2469,6 @@ pass
 def _grpo_rollout_sampling_params(trainer, keys):
     """Later sources override earlier ones, as they do for the SamplingParams."""
     params = {key: _grpo_rollout_setting(trainer, key) for key in keys}
-    # Unsloth's generate wrapper samples with the copy on the VLLMGeneration.
     vllm_sampling_params = getattr(
         getattr(trainer, "vllm_generation", None), "_unsloth_vllm_sampling_params",
         getattr(getattr(trainer, "args", None), "vllm_sampling_params", None),

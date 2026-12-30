@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""One GRPOConfig can serve several trials: what is written into it later must not reach the first trainer's loss."""
-
 import collections
 import os
 import types
@@ -47,13 +45,11 @@ class _Model(torch.nn.Module):
     def forward(self, input_ids, attention_mask = None, logits_to_keep = 0, **kwargs):
         hidden = self.emb(input_ids)
         if logits_to_keep: hidden = hidden[:, -logits_to_keep:]
-        # As Unsloth's models do for the GRPO loss.
         wants_hidden = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
         return types.SimpleNamespace(logits = hidden if wants_hidden else self.lm_head(hidden))
 
 
 def _trainer(settings, own = True, model = None, **extra):
-    """own = False: a trainer that keeps none of them, as TRL versions before these fields."""
     trainer = types.SimpleNamespace(
         args = types.SimpleNamespace(
             unsloth_grpo_mini_batch = 1, unsloth_logit_chunk_multiplier = 1, **settings,
@@ -105,7 +101,6 @@ def test_the_loss_keeps_the_settings_of_its_trainer(monkeypatch, setting):
 
     (loss, grad), (edited_loss, edited_grad), (_, config_grad) = run(False), run(True), run(True, own = False)
     assert torch.equal(edited_loss, loss) and torch.equal(edited_grad, grad)
-    # The setting does matter, and a trainer that keeps none still reads the config.
     assert not torch.equal(config_grad, grad)
 
 
@@ -115,14 +110,12 @@ def test_the_scoring_keeps_the_truncation_of_its_rollouts():
     assert rr.grpo_sampling_support(trainer) == (20, 0.9, 0.05)
     assert rr._grpo_rollout_sampling_params(trainer, tuple(SAMPLING)) == SAMPLING
     assert rr.grpo_truncated_support_blockers(trainer) == ["repetition_penalty=1.1"]
-    # The config still decides for a trainer that keeps nothing.
-    old = _trainer(SAMPLING, own = False)
+    old =_trainer(SAMPLING, own = False)
     vars(old.args).update(NEXT)
     assert rr.grpo_sampling_support(old) is None
 
 
 def _generation(**settings):
-    """What TRL >= 0.28 samples with."""
     model = types.SimpleNamespace(config = types.SimpleNamespace(image_token_id = 7, vision_start_token_id = 6))
     return types.SimpleNamespace(**{"model": model, "mode": "colocate", "generation_kwargs": {}, **SAMPLING, **settings})
 
@@ -132,7 +125,6 @@ def test_a_callback_that_edits_the_trainer_does_not_reach_trls_vllm_generation()
     vars(trainer).update(NEXT)
     vars(trainer.args).update(NEXT)
     assert rr.grpo_sampling_support(trainer) == (20, 0.9, 0.05)
-    # The loss divides by the edited temperature, vLLM still samples with the first one.
     assert rr.grpo_truncated_support_blockers(trainer) == [
         "repetition_penalty=1.1", "rollout temperature=0.7 != trainer temperature=0.3",
     ]
@@ -156,7 +148,7 @@ def test_trls_own_image_token_ban_is_not_a_setting_of_the_user(trl_bias):
     trainer = _trainer(SAMPLING, vllm_generation = _generation(generation_kwargs = {"logit_bias": trl_bias}))
     trainer.args.generation_kwargs = None
     assert _bias(trainer) is None
-    trainer.args.generation_kwargs = {"logit_bias": {3: 1.0}}  # for the next trial
+    trainer.args.generation_kwargs = {"logit_bias": {3: 1.0}}
     assert _bias(trainer) is None
     trainer.args.generation_kwargs = {"logit_bias": trl_bias}
     assert _bias(trainer) == trl_bias
@@ -193,6 +185,5 @@ def test_the_sampling_params_are_those_of_the_generate_wrapper():
     trainer.args.vllm_sampling_params = second
     trainer.args.vllm_mode = "server"
     assert rr.grpo_sampling_support(trainer) == (3, 0.9, 0.05)
-    # Older Unsloth versions keep no copy.
     del trainer.vllm_generation._unsloth_vllm_sampling_params
     assert rr.grpo_sampling_support(trainer) == (4, 0.9, 0.05)
