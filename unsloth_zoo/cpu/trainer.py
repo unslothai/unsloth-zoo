@@ -1193,7 +1193,7 @@ def _patch_cpu_own_mean_loss(trainer_cls):
         finally:
             self.model_accepts_loss_kwargs = False
         if tokens is not None:
-            self._cpu_step_tokens = tokens / (len(batches) * world)
+            self._cpu_step_tokens = tokens.clamp(min = 1) / (len(batches) * world)  # 0 / 0 would give a router loss NaN gradients
         return batches, None
 
     @functools.wraps(original)

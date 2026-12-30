@@ -31,6 +31,8 @@ class OwnMeanForCausalLM(LlamaForCausalLM):
         if labels is not None:
             loss_fct = torch.nn.CrossEntropyLoss()
             out["loss"] = loss_fct(out.logits[:, :-1].flatten(0, 1).float(), labels[:, 1:].flatten())
+            if kind == "no labels":
+                out["loss"] = out["loss"] + out.logits.float().square().mean()  # like a router loss
         return out
 
 class NotShiftedForMaskedLM(OwnMeanForCausalLM):
@@ -47,13 +49,15 @@ else:
     model = (NotShiftedForMaskedLM if kind == "masked" else OwnMeanForCausalLM)(LlamaConfig(**small))
 rows = [{"input_ids": torch.randint(4, 60, (n,)).tolist()} for n in (4, 30, 9, 17)]
 
+no_labels = {"row without labels": (30,), "no labels": (4, 30, 9, 17)}.get(kind, ())
+
 def collate(rows):
     width = max(len(r["input_ids"]) for r in rows)
     pad = lambda x, value: x + [value] * (width - len(x))
     ids = [r["input_ids"] for r in rows]
     extra = {"token_type_ids": torch.zeros(len(rows), width, dtype = torch.long)} if kind == "gemma3" else {}
     return {**extra, "input_ids": torch.tensor([pad(i, 0) for i in ids]), "attention_mask": torch.tensor([pad([1] * len(i), 0) for i in ids]),
-            "labels": torch.tensor([pad([-100] * len(i) if kind == "row without labels" and len(i) == 30 else [-100] + i[1:], -100) for i in ids])}
+            "labels": torch.tensor([pad([-100] * len(i) if len(i) in no_labels else [-100] + i[1:], -100) for i in ids])}
 
 grads = []
 class Grads(transformers.TrainerCallback):
@@ -98,6 +102,11 @@ def test_micro_batches_give_the_gradients_of_one_batch(tmp_path, kind):
     whole = _run(tmp_path, kind, 4, 1)
     assert _same(_run(tmp_path, kind, 1, 4), whole)
     assert _same(_run(tmp_path, kind, 2, 2), whole)
+
+
+def test_a_step_without_labels_gives_no_nan_gradients(tmp_path):
+    step = _run(tmp_path, "no labels", 1, 4)
+    assert step["loss"] == 0 and not any(step["grads"])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason = "gloo over torchrun variables")
