@@ -12,6 +12,7 @@ import torch
 import torch.nn.functional as F
 
 from . import moe_ready_epoch as _ready_epoch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 __all__ = [
     "enable_grouped_moe",
@@ -62,8 +63,7 @@ def _grouped_mm_supported() -> bool:
                 torch._grouped_mm(x, w, offs=torch.tensor([1], device=dev, dtype=torch.int32))
                 ok = True
         except Exception as exc:
-            oom = getattr(torch, "OutOfMemoryError", None)
-            if (isinstance(oom, type) and isinstance(exc, oom)) or "out of memory" in str(exc).lower():
+            if is_out_of_memory(exc):
                 return False
             ok = False
     _GROUPED_MM_SUPPORTED = ok

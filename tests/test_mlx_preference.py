@@ -3736,6 +3736,49 @@ def test_dpo_rows_carry_their_own_clips(video_prompt):
     assert dpo[0][0]["pixel_values_videos"].tolist() == [[1.0], [2.0]] * 2
 
 
+@pytest.mark.parametrize("task", ["dpo", "kto", "grpo"])
+def test_qwen25_clips_keep_their_own_speed(monkeypatch, video_prompt, task):
+    import numpy as np
+    import unsloth_zoo.mlx.utils as mlx_utils
+    from unsloth_zoo.mlx.generate import GenerationRequest, _prepared_vlm_inputs
+    from unsloth_zoo.mlx.grpo import _encode_grpo_prompt, _grpo_vision_batch
+    from unsloth_zoo.mlx.preference import create_kto_batch_plan, create_preference_batch_plan
+
+    monkeypatch.setattr(mlx_utils, "_qwen2_5_vl_spaces_video_by_time", lambda: True)
+
+    class Processor(VisionProcessor):
+        def __call__(self, videos=None, **kwargs):
+            out = super().__call__(videos=videos, **kwargs)
+            out["video_grid_thw"] = np.array([[3, 2, 2]] * len(videos))
+            out["second_per_grid_ts"] = [float(np.asarray(clip).flat[0]) for clip in videos]
+            return out
+
+    config = {"model_type": "qwen2_5_vl", "image_token_id": 60, "video_token_id": 62,
+              "vision_config": {"spatial_merge_size": 2, "tokens_per_second": 2}}
+    processor = Processor()
+    prompts = [video_prompt(f"{n}.mp4") for n in (1, 5)]
+    answer = [{"role": "assistant", "content": "yes"}]
+    options = dict(batch_size=2, grad_accum=1, processor=processor, model_config=config, dataset_order="sequential")
+    if task == "grpo":
+        encoded = [_encode_grpo_prompt(None, {"prompt": prompt}, processor, vision=True) for prompt in prompts]
+        rollout = _prepared_vlm_inputs([
+            GenerationRequest(prompt_token_ids=ids, vision_inputs=media) for ids, _, _, media in encoded
+        ])
+        assert rollout["second_per_grid_ts"].tolist() == [1.0, 5.0]
+        ids = np.array([(*row[0], 7) for row in encoded], np.int32)
+        lengths = np.array([[ids.shape[1] - 1, ids.shape[1]]] * 2)
+        batch = _grpo_vision_batch(processor, config, ids, lengths, [row[1:3] for row in encoded])
+    elif task == "dpo":
+        rows = [{"prompt": prompt, "chosen": answer, "rejected": answer} for prompt in prompts]
+        batch = create_preference_batch_plan(rows, None, length_policy=policy(), **options)[0][0]
+    else:
+        rows = [{"prompt": prompt, "completion": answer, "label": label} for prompt, label in zip(prompts, (True, False))]
+        batch = create_kto_batch_plan(rows, None, kl_batch_size=2, num_epochs=1, length_policy=policy("kto"), **options)[0][0]
+    assert "_unsloth_second_per_grid_ts" not in batch
+    times = np.asarray(batch["position_ids"][0])[np.asarray(batch["input_ids"]) == 62].reshape(-1, 3)
+    assert (times - times[:, :1]).tolist() == [[0, 2, 4], [0, 10, 20]] * (2 if task == "dpo" else 1)
+
+
 def test_dpo_trains_and_evaluates_image_rows_on_a_vision_language_model(monkeypatch, tmp_path):
     from mlx_vlm import prompt_utils
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer

@@ -22,6 +22,7 @@ import torch
 from typing import Optional
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.rocm_gemm_ktail import spare_rows, token_parts
 
 try:
@@ -163,7 +164,7 @@ def _fp32_out_ok(device, dtype = torch.float16):
     try:
         a = torch.ones((8, 8), device = device, dtype = dtype)
         return torch.mm(a, a, out_dtype = torch.float32).dtype == torch.float32
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception:
         return False
@@ -1600,7 +1601,7 @@ def _guarded(fn):
         for _ in range(2):
             try:
                 return fn(hidden, *args, **kwargs)
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception as e:
                 if type(e).__module__.startswith("torch._dynamo"):
@@ -2562,7 +2563,7 @@ def _scale_rows_impl(u, g, dtype, out = None):
             try:
                 _launch(u.device, run)
                 return out
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception as e:
                 if type(e).__module__.startswith("torch._dynamo"):
@@ -2974,7 +2975,7 @@ def _jsd_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divisor, s
                         row, dzc = fused(s_raw, t_raw, coef_dz, beta, inv_t, s_scale, s_cap, t_scale, t_cap, grad,
                                          compute_dtype)
                     except Exception as e:
-                        if type(e).__name__ == "OutOfMemoryError":
+                        if is_out_of_memory(e):
                             raise
                         if fused is _jsd_triton:
                             _TRITON_BROKEN.add(device)
@@ -3098,7 +3099,7 @@ def _bmm_fp32(a, b):
             try:
                 t = torch.ones((1, 8, 8), device = a.device, dtype = a.dtype)
                 ok = torch.bmm(t, t, out_dtype = torch.float32).dtype == torch.float32
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 raise
             except Exception:
                 ok = False

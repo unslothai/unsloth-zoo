@@ -35,6 +35,17 @@ __all__ = [
 ]
 
 
+# Keep the imports inside the functions: Studio loads this file without the package.
+def is_out_of_memory(error):
+    from unsloth_zoo.out_of_memory import is_out_of_memory
+    return is_out_of_memory(error)
+
+
+def out_of_memory_errors():
+    from unsloth_zoo.out_of_memory import out_of_memory_errors
+    return out_of_memory_errors()
+
+
 @contextmanager
 def _no_inference_mode():
     # Inference tensors would make later copy_ and autograd saves raise.
@@ -1022,7 +1033,7 @@ def _own_slot_weights(b):
     """All copies first, then rebind; on OOM the weights keep viewing the slot."""
     try:
         out = [p.data.clone() for p in b.params]
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return
     for p, t in zip(b.params, out):
         p.data = t
@@ -1290,7 +1301,7 @@ class _Block:
         try:
             with _no_inference_mode():
                 enc = codec.encode_region(raw, device = encode_device, out = out, kind = self.codec_kind())
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             enc = None
         if enc is None:
             return False
@@ -1415,7 +1426,7 @@ class _Block:
                 dev = torch.device(d) if torch.device(d).type == "cuda" else encode_device
                 try:
                     enc = codec.encode_region(raw, device = dev, out = dst)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     # No room on the card to encode: store this region raw.
                     enc = None
                 if enc is None:
@@ -1473,7 +1484,7 @@ class _Block:
         with _no_inference_mode():
             try:
                 c, blob = self._pack_vram_on(codec, d, need, d)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 c = blob = None
             if blob is None:
                 torch.cuda.empty_cache()
@@ -1489,14 +1500,14 @@ class _Block:
                 c, host = self._pack_vram_on(codec, d, need, torch.device("cpu"))
                 try:
                     blob = host.to(d)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     # Room only once the originals are gone (the encoding is never larger than they are).
                     for p, e in zip(self.params, self.empties):
                         p.data = e
                     torch.cuda.empty_cache()
                     try:
                         blob = host.to(d)
-                    except torch.cuda.OutOfMemoryError:
+                    except out_of_memory_errors():
                         # The originals are gone: leave the host copy where the install's rollback (remove) restores weights from.
                         self.codec[d], self.host_buf = c, {d: host}
                         self.host = [None if c is not None else host[off:off + n].view(dt).view(shape)
@@ -1549,7 +1560,7 @@ class _Block:
                     dec.fetch(c, self.host_buf[d], out, stream, done)
                     torch.cuda.current_stream(d).wait_event(done)
                     return out if torch.device(target) == torch.device(d) else out.to(target)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 if not to_cpu:
                     raise
         out = _codec().decode_region_cpu(c, self.host_buf[d].cpu())
@@ -1613,7 +1624,7 @@ class _Block:
                         _codec().decode_resident(c, blob, bufs[d], dec.stream, event)
                         dec.fetches += 1
                     except Exception as e:
-                        if type(e).__module__.startswith("torch._dynamo") or isinstance(e, torch.cuda.OutOfMemoryError):
+                        if type(e).__module__.startswith("torch._dynamo") or is_out_of_memory(e):
                             raise
                         dec.use_triton, dec.failed = False, repr(e)[:300]
                         dec.fetch(c, blob, bufs[d], stream, event)
@@ -2528,7 +2539,7 @@ class BlockSwap:
                         return set()
                     self._vram_decoders[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2,
                                                                  codec.max_aux_nbytes(n), use_triton = True)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             self._vram_decoders = {}
             return set()
         return pick
@@ -2692,7 +2703,7 @@ class BlockSwap:
                     words = largest[d] // 2
                     self._decoders[d] = codec.DeviceDecoder(d, min(codec.CHUNK, words) * 3 // 2,
                                                             codec.max_aux_nbytes(largest[d]), use_triton = True)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 self._decoders = {}
                 self._compress_note = "no room for the decode buffers"
                 print(f"Unsloth: offload_layers compression is off ({self._compress_note}); copying raw weights.")
@@ -2742,7 +2753,7 @@ class BlockSwap:
                     words = n // 2
                     out[d] = codec.DeviceDecoder(d, min(codec.CHUNK, words) * 3 // 2, codec.max_aux_nbytes(n),
                                                  use_triton = True)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return {}
         return out
 
@@ -2850,7 +2861,7 @@ class BlockSwap:
             try:
                 with _no_inference_mode():
                     region = torch.empty(need, dtype = torch.uint8, device = d)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 break
             if undo is not None:
                 saved = {name: getattr(b, name) for name in _DEMOTE_FIELDS}
@@ -2937,7 +2948,7 @@ class BlockSwap:
                     region.copy_(src.view(torch.uint8).reshape(-1))
                     views = [region[off:off + torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()]
                              .view(dt).view(shape) for shape, dt, _, off in b.sig]
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 break
             # Host copy stays: its arena is shared, and checkpoints and demote read it.
             b.ram_copy = (b.host_buf, b.host)
@@ -3036,7 +3047,7 @@ class BlockSwap:
             for dev in self.streams:
                 torch.cuda.synchronize(dev)
             done = True
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             pass
         finally:
             if not done:   # an interrupt too: streaming needs its pool back
@@ -3096,7 +3107,7 @@ class BlockSwap:
                 experts = OffloadedExperts(self.blocks, room, stacks)
             for dev in self.streams:
                 torch.cuda.synchronize(dev)
-        except (torch.cuda.OutOfMemoryError, MemoryError):
+        except (*out_of_memory_errors(), MemoryError):
             pass
         finally:
             if experts is None:
@@ -3124,7 +3135,7 @@ class BlockSwap:
             for key, slots in self.free.items():
                 while len(slots) < min(self.depth + 1, keys.count(key)):
                     slots.append(self._new_slot(key))
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             pass   # _acquire makes a missing slot when a layer needs one
         self._arm(forward = True)
 
@@ -4127,7 +4138,7 @@ class BlockSwap:
                             oom = False
                             try:
                                 restore(b._region_on(d, d))
-                            except torch.cuda.OutOfMemoryError:
+                            except out_of_memory_errors():
                                 oom = True
                             if oom:
                                 # Outside the except block, so its traceback no longer holds the decoded region.
@@ -4143,7 +4154,7 @@ class BlockSwap:
                         oom = False
                         try:
                             _restore_raw_weights(b)
-                        except torch.cuda.OutOfMemoryError:
+                        except out_of_memory_errors():
                             if getattr(b, "in_vram", None) is None or not b.in_vram():
                                 raise
                             oom = True
@@ -4345,7 +4356,7 @@ class BlockSwap:
                         return 0
                     decs[d] = codec.DeviceDecoder(d, min(codec.CHUNK, n // 2) * 3 // 2, codec.max_aux_nbytes(n),
                                                   use_triton = True)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return 0
         # No copy may still read a host region that is about to be rewritten.
         self._sync_copies()
@@ -4359,7 +4370,7 @@ class BlockSwap:
                     scratch = region.clone()
                     try:
                         enc = codec.encode_region(scratch, device = torch.device(d), out = region)
-                    except torch.cuda.OutOfMemoryError:
+                    except out_of_memory_errors():
                         enc = None
                     if enc is None:
                         region.copy_(scratch)
@@ -4423,7 +4434,7 @@ class BlockSwap:
                     dec.fetch(c, b.host_buf[d], tmp, stream, done)
                     done.synchronize()
                     raw = tmp
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     raw = codec.decode_region_cpu(c, b.host_buf[d])
                 # The region keeps the inference mode it was packed in.
                 with torch.inference_mode(region.is_inference()):
@@ -4566,7 +4577,7 @@ class BlockSwap:
                 return False
         try:
             slots = [(s, self._new_slot(s)) for s in want]
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return False
         for s, slot in slots:
             self.free[s].append(slot)

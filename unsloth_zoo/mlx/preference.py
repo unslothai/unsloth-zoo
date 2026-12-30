@@ -950,6 +950,15 @@ def _follows_prompt_layout(key, value, text_shape):
     )
 
 
+def _vision_media_items(outputs, model_type):
+    rebuilt = _VLM_WIDTH_GENERATED_KEYS if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES else ()
+    for key, value in outputs.items():
+        if key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt:
+            continue
+        if key == "_unsloth_second_per_grid_ts" or not key.startswith("_unsloth_"):
+            yield key, value
+
+
 def _vision_batch(
     processor, model_config, rows, prompt_arrays, ids, lengths, *, same_pixels=False, split=False,
 ):
@@ -976,18 +985,7 @@ def _vision_batch(
                 "same size for a row on every read; a random resize or crop "
                 "changes it."
             )
-        rebuilt = (
-            _VLM_WIDTH_GENERATED_KEYS
-            if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES
-            else ()
-        )
-        for key, value in outputs.items():
-            if (
-                key in ("input_ids", "attention_mask", "labels")
-                or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt
-                or key.startswith("_unsloth_")
-            ):
-                continue
+        for key, value in _vision_media_items(outputs, model_type):
             if _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "

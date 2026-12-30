@@ -329,9 +329,9 @@ def test_foreign_card_warmup_retries_view_after_oom(foreign):
 
 def test_cublas_alloc_failure_is_out_of_memory(flaky):
     alloc = RuntimeError("CUDA error: CUBLAS_STATUS_ALLOC_FAILED when calling `cublasCreate(handle)`")
-    assert M._is_out_of_memory(alloc)
-    assert M._is_out_of_memory(RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED when calling `hipblasCreate(handle)`"))
-    assert not M._is_out_of_memory(RuntimeError("CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasLtMatmul`"))
+    assert M.is_out_of_memory(alloc)
+    assert M.is_out_of_memory(RuntimeError("HIPBLAS_STATUS_ALLOC_FAILED when calling `hipblasCreate(handle)`"))
+    assert not M.is_out_of_memory(RuntimeError("CUDA error: CUBLAS_STATUS_NOT_SUPPORTED when calling `cublasLtMatmul`"))
     flaky["arm"](1, alloc)
     assert M._transposed_view_probe(_CPU) is None
     flaky["arm"](1, alloc)

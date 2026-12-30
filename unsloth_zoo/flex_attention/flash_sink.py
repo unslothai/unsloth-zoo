@@ -14,6 +14,7 @@ import weakref
 import torch
 from packaging.version import Version
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 aten = torch.ops.aten
 
@@ -84,7 +85,7 @@ def _sdpa_flash_gate(device):
 def _probe_flash_runs_on(index):
     try:
         ok = _sdpa_flash_gate(torch.device("cuda", index))
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return False   # transient: decline this call, probe again on the next
     except Exception:
         ok = False
