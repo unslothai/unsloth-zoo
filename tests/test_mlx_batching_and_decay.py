@@ -3487,18 +3487,20 @@ def test_vlm_evaluation_with_random_pictures_draws_the_numbers_of_the_list(monke
                 row["images"] = [row["images"][0].rotate(random.randrange(360))]
             return row
 
-    def batches(create):
+    def batches(create, **options):
         random.seed(7)
         np.random.seed(7)
-        made = create(Rows(), _tiny_qwen_processor(draws=source == "processor"),
-                      {"image_token_id": _QWEN_IDS["<|image_pad|>"]}, 1, 128, image_size=100)
+        splits = [create(Rows(), _tiny_qwen_processor(draws=source == "processor"),
+                         {"image_token_id": _QWEN_IDS["<|image_pad|>"]}, 1, 128, image_size=100, **options)
+                  for _ in range(2)]
         random.seed(8)
-        return made, _batch_values(made)
+        return splits, [_batch_values(split) for split in splits]
 
     batches(utils_mod.create_vlm_batches)
-    wanted, (made, first) = batches(utils_mod.create_vlm_batches)[1], batches(utils_mod.create_vlm_eval_batches)
-    assert isinstance(made, list) == (source == "processor")
-    assert first == wanted == _batch_values(made)
+    wanted, (made, first) = batches(utils_mod.create_vlm_batches)[1], batches(utils_mod.create_vlm_eval_batches, draws=[])
+    assert [isinstance(split, list) for split in made] == [source == "processor"] * 2
+    assert wanted[0] != wanted[1]
+    assert first == wanted == [_batch_values(split) for split in made]
 
 
 def test_vlm_evaluation_prepares_a_batch_when_it_is_scored_and_holds_small_pictures(monkeypatch, tmp_path):

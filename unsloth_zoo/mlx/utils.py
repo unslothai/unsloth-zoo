@@ -12306,7 +12306,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         self._kept = {}
         self._room = _vlm_eval_room()
         self._pictures = {}
-        self._draws = (), None
+        self._draws = [((), None)]
 
     def _read(self, slots):
         before = _preprocessing_rng_states()
@@ -12328,10 +12328,10 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
                     return self._build_items(
                         index, [_restore_vlm_row_image_handles(self._rows[slot]) for slot in slots])
             # First visits share one stream of random numbers, as when all rows were read at once.
-            _restore_preprocessing_rng(self._draws)
+            _restore_preprocessing_rng(self._draws[0])
             self._read(slots)
             batch = self._first_build(index, slots)
-            self._draws = _preprocessing_rng_snapshot()
+            self._draws[0] = _preprocessing_rng_snapshot()
             return batch
 
     def _first_build(self, index, slots):
@@ -12400,7 +12400,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         ]
 
 
-def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_length, **options):
+def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_length, draws=None, **options):
     image_size = _resolve_vlm_image_size(options.get("image_size"), config, processor)
     if not _vlm_pipeline_is_library_code(processor, options.get("response_mask_fn"), image_size):
         return create_vlm_batches(dataset, processor, config, batch_size, max_seq_length, **options)
@@ -12413,8 +12413,11 @@ def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_leng
         before = _preprocessing_rng_states()
         plan._first_build(0, plan.schedule[0])
         drew = _preprocessing_rng_states() != before
-    plan._draws = _preprocessing_rng_snapshot()
-    return plan.materialize_all() if drew else plan
+    batches = plan.materialize_all() if drew else plan
+    if draws is not None:
+        plan._draws = draws
+    plan._draws[:] = [_preprocessing_rng_snapshot()]
+    return batches
 
 
 def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_length,
