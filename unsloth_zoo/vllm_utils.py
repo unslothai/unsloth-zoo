@@ -2678,6 +2678,15 @@ _LIVE_VLLM_ENGINES = weakref.WeakSet()
 _VLLM_ENGINE_AT_WORK = [None]
 
 
+def _dropped_vllm_engines_can_go():
+    """Not beside a standby engine: each sleep and wake collects the whole heap, about 1 s if it is not frozen, and
+    freeing an engine that sleeps unmaps its KV cache twice, an error vLLM's allocator keeps for the next load."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    models = [getattr(getattr(core, "vllm_config", None), "model_config", None) for core in _LIVE_VLLM_ENGINES]
+    return len(models) > 0 and not any(getattr(model, "enable_sleep_mode", False) for model in models)
+pass
+
+
 @contextlib.contextmanager
 def _vllm_groups_stay_for_other_engines(engine):
     """What vLLM closes while `engine` loads or shuts down waits for the other engines; it is dropped if any is left."""
@@ -7664,6 +7673,11 @@ def load_vllm(
     global _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS, _UNSLOTH_NVFP4_DROP_INPUT_SCALES
     _UNSLOTH_FLASHINFER_UNUSABLE = False
 
+    if _dropped_vllm_engines_can_go():
+        # A dropped engine that gc has not seen yet keeps its memory and breaks this load's CUDA graph capture.
+        gc.unfreeze()
+        collect_garbage(after = _device_empty_cache)
+
     unsloth_vllm_standby = unsloth_vllm_standby or (os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0")
     # Standby corrupts the CuMemAllocator sleep/wake cycle for multimodal models (cudaErrorIllegalAddress).
     _gate_vision = is_vision_model or hasattr(config, "vision_config")
@@ -8795,6 +8809,9 @@ def load_vllm(
         pass
 
     collect_garbage(after = _device_empty_cache)
+    if _dropped_vllm_engines_can_go():
+        # vLLM froze the heap: gc would never free this engine, nor its GPU memory, once the caller drops it.
+        gc.unfreeze()
     return llm
 pass
 
