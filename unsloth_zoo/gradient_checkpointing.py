@@ -1074,6 +1074,8 @@ def _checkpoint_routing_scope(frame, replay):
             MOE_GC_ROUTING_STATS["unmatched"] += len(frame.entries) - frame.cursor
         if frame is not None and replay and frame.selection_cursor < len(frame.selections):
             GC_SELECTION_STATS["unmatched"] += len(frame.selections) - frame.selection_cursor
+    if frame is not None and replay and frame.outputs is not None:
+        frame.outputs.replayed()   # not after an error
 
 
 def checkpoint_replayed_selection(key, compute):
