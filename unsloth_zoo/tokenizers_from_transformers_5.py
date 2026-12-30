@@ -17,11 +17,14 @@
 """No torch import: Apple Silicon installs have none."""
 
 import functools
+import json
+import re
 
 __all__ = [
     "before_transformers_5",
     "coerce_list_extra_special_tokens",
     "patch_tokenizers_backend_class",
+    "patch_named_tokenizers_from_transformers_5",
 ]
 
 
@@ -58,6 +61,16 @@ def coerce_list_extra_special_tokens():
     PreTrainedTokenizerBase.__init__ = patched_init
 
 
+def _name_special_tokens(tokenizer, tokens, named):
+    # Name only tokens that tokenizer.json marks special: any other would be dropped by skip_special_tokens (e.g. <think>).
+    special = {str(token) for token in tokenizer.added_tokens_decoder.values() if token.special}
+    tokenizer.extra_special_tokens = {key: token for key, token in (named or {}).items() if str(token) in special}
+    tokenizer._set_model_specific_special_tokens(tokenizer.extra_special_tokens)
+    tokens = [token for token in tokens or [] if str(token) in special]
+    if tokens and not tokenizer.additional_special_tokens:
+        tokenizer._special_tokens_map["additional_special_tokens"] = tokens
+
+
 def patch_tokenizers_backend_class():
     """The model type's tokenizer class is no replacement: Llama's pads left, and Llama's and Qwen2's each add a token, growing the vocabulary."""
     if not before_transformers_5():
@@ -81,13 +94,7 @@ def patch_tokenizers_backend_class():
             if isinstance(tokens, dict):
                 tokens, named = None, {**tokens, **(named or {})}
             super().__init__(*args, **kwargs)
-            # Name only tokens that tokenizer.json marks special: any other would be dropped by skip_special_tokens (e.g. <think>).
-            special = {str(token) for token in self.added_tokens_decoder.values() if token.special}
-            self.extra_special_tokens = {key: token for key, token in (named or {}).items() if str(token) in special}
-            self._set_model_specific_special_tokens(self.extra_special_tokens)
-            tokens = [token for token in tokens or [] if str(token) in special]
-            if tokens and not self.additional_special_tokens:
-                self._special_tokens_map["additional_special_tokens"] = tokens
+            _name_special_tokens(self, tokens, named)
 
         @classmethod
         def _from_pretrained(cls, *args, **kwargs):
@@ -106,3 +113,79 @@ def patch_tokenizers_backend_class():
         return from_name(class_name)
 
     tokenization_auto.tokenizer_class_from_name = tokenizer_class_from_name
+
+
+def _added_around_text(tokenizer_file):
+    """The special tokens that tokenizer.json puts before and after a text, None when it does not say."""
+    # Only the start of the file is read, the whole one can take a second. Quotes inside a JSON string are escaped,
+    # so nothing else matches.
+    text, found = "", None
+    with open(tokenizer_file, encoding="utf-8") as file:
+        while chunk := file.read(1 << 20):
+            text += chunk
+            field = re.search(r'"post_processor"\s*:\s*', text)
+            if field:
+                try:
+                    found = json.JSONDecoder().raw_decode(text, field.end())[0]
+                    break
+                except ValueError:
+                    pass  # it goes on in the next part
+    for part in (found or {}).get("processors", [found]):
+        kind = (part or {}).get("type")
+        if kind == "TemplateProcessing":
+            ids = [piece.get("SpecialToken", {}).get("id") for piece in part["single"]]
+            return ids[:ids.index(None)], ids[ids.index(None) + 1:]
+        if kind not in (None, "ByteLevel"):
+            return None
+    return [], []
+
+
+def patch_named_tokenizers_from_transformers_5():
+    """The same for a tokenizer that kept the name of its class (GemmaTokenizer, Qwen2Tokenizer, WhisperTokenizer, ...)."""
+    if not before_transformers_5():
+        return
+    try:
+        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+        original = PreTrainedTokenizerBase.__dict__["_from_pretrained"].__func__
+        if hasattr(original, "_unsloth_original"):
+            return
+    except Exception:
+        return
+
+    @functools.wraps(original)
+    def _from_pretrained(cls, resolved_vocab_files, *args, **kwargs):
+        config = {}
+        try:
+            with open(resolved_vocab_files["tokenizer_config_file"], encoding="utf-8") as file:
+                config = json.load(file)
+        except Exception:
+            pass
+        # Only Transformers 5 writes "backend".
+        if "backend" not in config or cls.__name__ == "TokenizersBackend":
+            return original(cls, resolved_vocab_files, *args, **kwargs)
+
+        tokens, named = config.get("extra_special_tokens"), config.get("model_specific_special_tokens")
+        if isinstance(tokens, dict):
+            tokens, named = None, {**tokens, **(named or {})}
+        asked = "extra_special_tokens" in kwargs
+        kwargs.setdefault("extra_special_tokens", {})
+        if hasattr(cls, "update_post_processor"):
+            # 5 adds what tokenizer.json says. The Llama and Gemma classes of 4 add a BOS unless told otherwise.
+            try:
+                around = _added_around_text(resolved_vocab_files["tokenizer_file"])
+            except Exception:
+                around = None
+            for name, side in (("bos_token", 0), ("eos_token", 1)):
+                if around is not None and f"add_{name}" not in config:
+                    token = kwargs.get(name, config.get(name))
+                    token = token.get("content") if isinstance(token, dict) else str(token)
+                    kwargs.setdefault(f"add_{name}", token in around[side])
+        tokenizer = original(cls, resolved_vocab_files, *args, **kwargs)
+        if not asked:
+            _name_special_tokens(tokenizer, tokens, named)
+        for key in ("backend", "is_local", "local_files_only", "model_specific_special_tokens"):
+            tokenizer.init_kwargs.pop(key, None)
+        return tokenizer
+
+    _from_pretrained._unsloth_original = original
+    PreTrainedTokenizerBase._from_pretrained = classmethod(_from_pretrained)
