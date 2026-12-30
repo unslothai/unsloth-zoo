@@ -103,8 +103,8 @@ def test_grpo_allows_it_for_its_own_head_only(monkeypatch, gloo, forward_with_gr
     trainer = types.SimpleNamespace(
         args = types.SimpleNamespace(unsloth_grpo_mini_batch = ROWS, unsloth_logit_chunk_multiplier = 1),
         processing_class = types.SimpleNamespace(pad_token_id = 0),
-        model = ddp, model_wrapped = ddp, training_step = training_step,
-        accelerator = types.SimpleNamespace(unwrap_model = lambda m, keep_fp32_wrapper = False: m.module, scaler = None),
+        model = ddp.module, model_wrapped = ddp, training_step = training_step,
+        accelerator = types.SimpleNamespace(unwrap_model = lambda m, keep_fp32_wrapper = False: m, scaler = None),
         use_vllm = False, beta = 0.0, _autocast_dtype = torch.float32,
     )
     ids = torch.randint(1, VOCAB, (ROWS, 6), generator = torch.Generator().manual_seed(0))
