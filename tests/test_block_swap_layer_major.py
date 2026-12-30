@@ -2441,7 +2441,7 @@ def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatc
     assert lm.layer_major_stats()["recomputes"] == 12
 
 
-@pytest.mark.parametrize("case", ["swapped", "no swapper", "observed"])
+@pytest.mark.parametrize("case", ["swapped", "no swapper", "observed", "aux output"])
 def test_decoder_recompute_names_the_layer_whose_mlp_output_nothing_reads(monkeypatch, case):
     import types
     seen = []
@@ -2458,7 +2458,9 @@ def test_decoder_recompute_names_the_layer_whose_mlp_output_nothing_reads(monkey
     cls, stock = type(layers[0]), type(layers[0]).forward
 
     def forward(self, *args, **kwargs):
-        return stock(self, *args, **kwargs)
+        out = stock(self, *args, **kwargs)
+        h = out[0] if isinstance(out, tuple) else out
+        return (h, h * 2) if case == "aux output" else out
 
     forward._unsloth_mlp_output_unread = True
     if case == "observed":
@@ -2468,7 +2470,13 @@ def test_decoder_recompute_names_the_layer_whose_mlp_output_nothing_reads(monkey
         def forward(self, *args, **kwargs):
             return inner(self, *args, **kwargs)
 
+    def step(model, batch, items):
+        loss = _manual_forward(model, batch)
+        loss.backward()
+        return loss.detach()
+
     monkeypatch.setattr(cls, "forward", forward)
+    monkeypatch.setitem(globals(), "_step", step)
     batches, items = _batches(2)
     base_losses, base_grads = _standard(model, batches, items)
     seen.clear()
