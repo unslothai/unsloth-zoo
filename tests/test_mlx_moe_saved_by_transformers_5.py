@@ -49,14 +49,12 @@ def saved(tmp_path):
     return folder, model
 
 
-def _knows_the_new_name():
-    return Qwen3MoeConfig.attribute_map.get("num_experts") == "num_local_experts"
-
-
-@pytest.mark.skipif(not _knows_the_new_name(), reason = "this transformers saves num_experts")
 def test_a_moe_model_saved_by_transformers_5_answers_the_same(saved, capsys):
     folder, model = saved
-    assert "num_experts" not in json.loads((folder / "config.json").read_text())
+    config = json.loads((folder / "config.json").read_text())
+    if "num_experts" in config:  # what transformers 5 writes, when an older one runs this test
+        config["num_local_experts"] = config.pop("num_experts")
+        (folder / "config.json").write_text(json.dumps(config))
     ours, _ = loader.FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, load_in_4bit = False, dtype = mx.float32)
     assert "num_experts=4" in capsys.readouterr().out
     ids = [[3, 17, 42, 9, 7, 21]]
@@ -65,19 +63,18 @@ def test_a_moe_model_saved_by_transformers_5_answers_the_same(saved, capsys):
     assert mx.abs(ours(mx.array(ids)) - mx.array(want)).max().item() < 1e-3
 
 
-@pytest.mark.skipif(not _knows_the_new_name(), reason = "this transformers saves num_experts")
-def test_only_required_keys_are_filled_in(saved):
+def test_only_missing_keys_are_filled_in():
     def args(num_experts, num_experts_per_tok, other = 1): ...
     parameters = inspect.signature(args).parameters
     config = {"model_type": "qwen3_moe", "num_local_experts": 4}
     assert loader._renamed_backfills(config, parameters) == {"num_experts": 4}
     assert loader._renamed_backfills({**config, "num_experts": 8}, parameters) == {}
     assert loader._renamed_backfills({"model_type": "qwen3_moe"}, parameters) == {}
-    assert loader._renamed_backfills({**config, "model_type": "not_a_model"}, parameters) == {}
-    assert loader._renamed_backfills(config, inspect.signature(lambda num_experts = 2: None).parameters) == {}
+    assert loader._renamed_backfills({**config, "model_type": "not_a_model"}, parameters) == {"num_experts": 4}
+    assert loader._renamed_backfills(config, inspect.signature(lambda num_experts, num_local_experts: None).parameters) == {}
+    assert loader._renamed_backfills(config, inspect.signature(lambda other: None).parameters) == {}
 
 
-@pytest.mark.skipif(not _knows_the_new_name(), reason = "this transformers saves num_experts")
 def test_the_text_half_of_a_vision_moe_model_too():
     config = pytest.importorskip("mlx_vlm.models.qwen3_vl_moe.config")
     filled = loader._text_config_backfill({"model_type": "qwen3_vl_moe_text", "num_local_experts": 4}, config.TextConfig)

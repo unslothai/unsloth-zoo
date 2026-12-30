@@ -985,14 +985,17 @@ def _rope_backfills(config, parameters):
 
 
 def _renamed_backfills(config, parameters):
-    """Required keys that transformers 5 saves under another name: Qwen3 MoE's num_experts as num_local_experts."""
+    """Keys that transformers 5 saves under another name. num_experts needs no transformers 5 to be read back."""
+    names = {}
     try:
         from transformers import CONFIG_MAPPING
-        names = CONFIG_MAPPING[config["model_type"]].attribute_map
+        names = {key: name for key, name in CONFIG_MAPPING[config["model_type"]].attribute_map.items()
+                 if key in parameters and parameters[key].default is inspect.Parameter.empty}
     except Exception:
-        return {}
+        pass
+    names["num_experts"] = "num_local_experts"
     return {key: config[name] for key, name in names.items() if key in parameters and name not in parameters
-            and parameters[key].default is inspect.Parameter.empty and config.get(key) is None and config.get(name) is not None}
+            and config.get(key) is None and config.get(name) is not None}
 
 
 def _transformers_5_backfills(config, parameters):
