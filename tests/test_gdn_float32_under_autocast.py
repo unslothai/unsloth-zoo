@@ -151,16 +151,16 @@ def test_every_layer_of_a_compiled_chain_takes_the_same_kernel(monkeypatch, arch
     graphs = []
 
     def chunk_gated_delta_rule(q, k, v, g, beta, initial_state = None, output_final_state = False):
-        return torch.sin(q * k * v * g[..., None].to(q.dtype) * beta[..., None]), None
+        return torch.sin(q * k * v * g.unsqueeze(-1).to(q.dtype) * beta.unsqueeze(-1)), None
 
     run = fla_vendor._make_cpu_gated_delta_rule(chunk_gated_delta_rule, recurrent = False)
     monkeypatch.undo()
     monkeypatch.delitem(sys.modules, CORE, raising = False)
 
-    def block(x, g):
+    def block(x, g, beta):
         for _ in range(3):
             q = x.view(1, 6, 2, 4)
-            x = x + run(q, q + 1, q * 2, g = g, beta = x[..., :2])[0].flatten(2)
+            x = x + run(q, q + 1, q * 2, g = g, beta = beta)[0].flatten(2)
         return x
 
     def backend(module, example_inputs):
@@ -170,9 +170,11 @@ def test_every_layer_of_a_compiled_chain_takes_the_same_kernel(monkeypatch, arch
     torch._dynamo.reset()
     compiled = torch.compile(block, backend = backend, fullgraph = True)
     with FakeTensorMode(), _autocast(bf16):
-        x, g = torch.empty(1, 6, 8, device = "cuda:0"), torch.empty(1, 6, 2, device = "cuda:0")
+        x = torch.empty(1, 6, 8, device = "cuda:0")
+        # Not a slice of x: a CPU build of torch cannot slice a fake CUDA tensor.
+        g, beta = (torch.empty(1, 6, 2, device = "cuda:0") for _ in range(2))
         for _ in range(2):
-            assert compiled(x, g).dtype == fp32
+            assert compiled(x, g, beta).dtype == fp32
     torch._dynamo.reset()
     assert len(graphs) == 1
     kernels = [n.meta["example_value"].dtype for n in graphs[0].graph.nodes if n.target is torch.sin]
