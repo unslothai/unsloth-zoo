@@ -450,7 +450,7 @@ class OffloadedExperts:
     def _borrow(self, placed):
         """The whole stacks go, those of the lent layers and the scratch stacks: the cache gets their memory."""
         from . import block_swap
-        from .temporary_patches.moe_routed import PLACED_EXPERTS
+        from unsloth_zoo.temporary_patches.moe_routed import PLACED_EXPERTS
         for d in self.streams:
             torch.cuda.synchronize(d)
         self.borrowed, self.serial = True, next(_SERIAL)
@@ -473,7 +473,7 @@ class OffloadedExperts:
 
     def _give_back(self, scratch):
         from . import block_swap
-        from .temporary_patches.moe_routed import PLACED_EXPERTS
+        from unsloth_zoo.temporary_patches.moe_routed import PLACED_EXPERTS
         for d in self.streams:
             torch.cuda.synchronize(d)
         self.serial = next(_SERIAL)
@@ -675,7 +675,7 @@ class OffloadedExperts:
                 rows = e.cache
             to[x] = [t.view(torch.uint8)[slot:slot + 1] for t in rows]
         self._read(e, miss, to)
-        from .temporary_patches.moe_routed import place_nf4
+        from unsloth_zoo.temporary_patches.moe_routed import place_nf4
         table, kinds, rows = e.table
         for x, parts in to.items():
             for tb, row, part in zip(kinds, rows, parts):
