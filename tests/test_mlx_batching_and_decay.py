@@ -3528,3 +3528,93 @@ def test_vlm_evaluation_prepares_a_batch_when_it_is_scored_and_holds_small_pictu
     assert max(small[3]) <= 1
     stopped = train("stopped", 0, stop=True)
     assert stopped[2].count("score") == 1 and stopped[2].count("prepare") <= 1
+
+
+def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume=None):
+    import threading
+    import unsloth_zoo.mlx.trainer as trainer_mod
+    import unsloth_zoo.mlx.utils as utils_mod
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    monkeypatch.setenv("UNSLOTH_BATCH_PREFETCH", "auto" if ahead else "0")
+    monkeypatch.setattr(utils_mod.VLMBatchAhead, "MIN_SECONDS", 0)
+    monkeypatch.setattr(utils_mod.VLMBatchAhead, "MIN_SHARE", 0)
+    made, built_on, busy = [], [], []
+
+    class Ahead(utils_mod.VLMBatchAhead):
+        def __init__(self, plan):
+            super().__init__(plan)
+            made.append(self)
+
+    monkeypatch.setattr(trainer_mod, "VLMBatchAhead", Ahead)
+    collate = utils_mod._collate_vlm_batch
+
+    def spied(*args, **kwargs):
+        built_on.append(threading.current_thread() is threading.main_thread())
+        return collate(*args, **kwargs)
+
+    monkeypatch.setattr(utils_mod, "_collate_vlm_batch", spied)
+
+    class Watch:
+        def __getattr__(self, name):
+            if not name.startswith("on_"):
+                raise AttributeError(name)
+            return lambda *args, **kwargs: busy.extend(
+                t.name for t in threading.enumerate() if t.name == "unsloth-mlx-vision-batch")
+
+    mx.random.seed(0)
+    np.random.seed(0)
+    rows = _picture_rows(10)
+    if case == "broken row":
+        rows[7]["images"] = [str(tmp_path / "gone.png")]
+    proc = _tiny_qwen_processor(draws=case == "draws")
+    model = _tiny_qwen_model()
+    name = ("ahead" if ahead else "inline") + ("-resumed" if resume else "")
+    trainer = MLXTrainer(
+        model=model, tokenizer=proc, processor=proc, train_dataset=rows, callbacks=[Watch()],
+        eval_dataset=_picture_rows(3) if case == "evaluation" else None,
+        args=MLXTrainingConfig(
+            per_device_train_batch_size=1, gradient_accumulation_steps=2 if case == "accumulation" else 1, max_steps=12,
+            save_steps=6, eval_steps=4, logging_steps=1, learning_rate=1e-2, max_seq_length=128, image_size=112,
+            compile=case == "compiled", use_cce=False, seed=3407, report_to="none", output_dir=str(tmp_path / name)))
+    if case == "responses only":
+        trainer = train_on_responses_only(
+            trainer, instruction_part="<|im_start|> user", response_part="<|im_start|> assistant")
+    del built_on[:]
+    error = None
+    try:
+        trainer.train(resume_from_checkpoint=resume)
+    except Exception as raised:
+        error = type(raised), str(raised)
+    assert not busy
+    weights = {key: value.tolist() for key, value in tree_flatten(model.trainable_parameters())}
+    return (trainer._train_loss_history, weights, error), made[0].used, len(built_on), built_on.count(False)
+
+
+@pytest.mark.parametrize("case", ["plain", "compiled", "accumulation", "evaluation", "responses only", "draws",
+                                  "broken row"])
+def test_vlm_batches_prepared_during_the_step_train_the_same(monkeypatch, tmp_path, case):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+
+    inline, used, calls, threaded = _train_with_batches_ahead(monkeypatch, tmp_path, False, case)
+    assert (used, threaded) == (0, 0)
+    ahead, used, calls_ahead, threaded = _train_with_batches_ahead(monkeypatch, tmp_path, True, case)
+    assert ahead == inline
+    assert (inline[2] is not None) == (case == "broken row")
+    if case == "draws":
+        assert (used, threaded) == (0, 0)
+    elif case != "broken row":
+        # The first four batches are prepared by the main thread, and nothing is prepared for a step after the last.
+        assert used == threaded == (24 if case == "accumulation" else 12) - 4
+        assert calls_ahead == calls
+
+
+def test_vlm_batches_prepared_during_the_step_resume_at_the_same_step(monkeypatch, tmp_path):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+
+    full = _train_with_batches_ahead(monkeypatch, tmp_path, True)
+    resumed = _train_with_batches_ahead(monkeypatch, tmp_path, True, resume=str(tmp_path / "ahead" / "checkpoint-6"))
+    assert resumed[0] == full[0] and resumed[1] == 2

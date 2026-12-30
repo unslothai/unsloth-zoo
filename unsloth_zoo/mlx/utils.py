@@ -10582,9 +10582,10 @@ def _build_response_masked_vlm_batch(
     reject_mlx_valued=False,
     target_width=None,
     width_policy=None,
+    collated=None,
 ):
-    """target_width pads after expansion and masking so tails stay inert."""
-    staged, is_prompt_completion = _collate_vlm_batch(
+    """target_width pads after expansion and masking so tails stay inert; collated is _collate_vlm_batch's result."""
+    staged, is_prompt_completion = collated or _collate_vlm_batch(
         items, processor, max_seq_length, image_size,
         reject_mlx_valued=reject_mlx_valued,
         formatting_func=formatting_func,
@@ -11735,6 +11736,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         "_real_tokens",
         "_padding_free_capacities",
         "_padding_free_dense",
+        "_ahead",
     )
 
     def __init__(
@@ -11779,6 +11781,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         self._mru = None
         self._descriptors = None
         self._survey_drew_nothing = False
+        self._ahead = None
         self._audio_flags = None
         self._widths = None
         self._padable = None
@@ -11820,16 +11823,28 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         """Micro-batches in one dataset pass."""
         return self._cycle_length
 
-    def _build_batch(self, index, target_width=None):
+    def _items(self, index):
         # Rows are still the caller's objects, so verify media again before payloads reach the processor.
         for i in self._schedule[index]:
             _verify_vlm_media_pins(self._rows[i].pins, since_construction=True)
-        return self._build_items(index, [
-            _restore_vlm_row_image_handles(self._rows[i].item)
-            for i in self._schedule[index]
-        ], target_width)
+        return [_restore_vlm_row_image_handles(self._rows[i].item) for i in self._schedule[index]]
 
-    def _build_items(self, index, batch_items, target_width=None):
+    def _build_batch(self, index, target_width=None):
+        if self._ahead is not None:
+            return self._build_items(index, None, target_width, self._ahead.take(index))
+        return self._build_items(index, self._items(index), target_width)
+
+    def _collate(self, index):
+        """The part of a batch that needs no GPU."""
+        return _collate_vlm_batch(
+            self._items(index), self._processor, self.max_seq_length, self._image_size,
+            ignore_token_ids=self._ignore_token_ids,
+            completion_only_loss=self._completion_only_loss,
+            return_prompt_completion=True,
+            image_context_limit=_vlm_image_context_limit(self._config),
+        )
+
+    def _build_items(self, index, batch_items, target_width=None, collated=None):
         batch_dict = _build_response_masked_vlm_batch(
             batch_items,
             self._processor,
@@ -11841,6 +11856,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
             ignore_token_ids=self._ignore_token_ids,
             completion_only_loss=self._completion_only_loss,
             target_width=target_width,
+            collated=collated,
         )
         empty = (
             self._empty_masks[index] if self._empty_masks is not None else None
@@ -12176,6 +12192,86 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
                 f"disabled."
             )
 
+
+
+class VLMBatchAhead:
+    """Prepares the next vision batch on a thread, but only while the main thread waits for the GPU.
+
+    The thread ends with the step, so callbacks, evaluation, saves and the end of training never run beside it. What
+    it cannot do like the main thread (random draws, MLX arrays, errors) is dropped and done there at its turn.
+    """
+
+    MIN_SECONDS, MIN_SHARE = 0.005, 0.01  # of a step, before a thread is worth it
+    SLOW_BATCHES = 3  # in a row: one slow read is no reason
+    MAX_BYTES = 256 * 1024 ** 2
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.usable = (
+            os.environ.get("UNSLOTH_BATCH_PREFETCH", "auto").strip().lower() not in ("0", "false", "off")
+            and plan._is_library_code()
+        )
+        self.slow = self.used = 0
+        self.seconds = 0.0
+        self.ready = None
+        plan._ahead = self if self.usable else None
+
+    def _collate(self, index):
+        drawn = _preprocessing_rng_states()
+        staged = self.plan._collate(index)
+        batch = staged[0]
+        if (
+            not batch.host_valued
+            or _preprocessing_rng_states() != drawn
+            or sum(getattr(value, "nbytes", 0) for value in batch.inputs.values()) > self.MAX_BYTES
+        ):
+            self.usable = False
+        return staged
+
+    def take(self, index):
+        ready, self.ready = self.ready, None
+        if ready is not None and ready[0] == index:
+            self.used += 1
+            return ready[1]
+        began = time.perf_counter()
+        staged = self._collate(index) if self.usable else self.plan._collate(index)
+        self.seconds += time.perf_counter() - began
+        return staged
+
+    def _run(self, index):
+        try:
+            with _preserved_preprocessing_rng():
+                staged = self._collate(index)
+            if self.usable:
+                self.ready = index, staged
+        except BaseException:
+            self.usable = False
+
+    @contextlib.contextmanager
+    def during_step(self, visit):
+        """visit: the next one, or None when training ends with this step."""
+        if not self.usable:
+            yield
+            return
+        thread = None
+        if self.slow >= self.SLOW_BATCHES and visit is not None:
+            index, built = self.plan.batch_index_for_visit(visit), self.plan._mru
+            if built is None or built[0][0] != index:
+                thread = threading.Thread(
+                    target=contextvars.copy_context().run, args=(self._run, index),
+                    name="unsloth-mlx-vision-batch", daemon=True,
+                )
+                thread.start()
+        began = time.perf_counter()
+        try:
+            yield
+        finally:
+            if thread is not None:
+                thread.join()
+            else:
+                worth = self.seconds >= max(self.MIN_SECONDS, self.MIN_SHARE * (time.perf_counter() - began))
+                self.slow = min(self.slow + 1, self.SLOW_BATCHES) if worth or self.slow >= self.SLOW_BATCHES else 0
+            self.seconds = 0.0
 
 
 # Prepared evaluation batches held between two evaluations; the others are built again from the resized pictures.
