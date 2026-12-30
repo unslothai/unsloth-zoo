@@ -636,11 +636,43 @@ if tl is not None:
 
         @triton.jit(do_not_specialize = ["n", "nl", "n_iter"])
         def _bswap_huff_kernel(lut, offs, stream, plane, out, n, nl, n_iter,
-                               BF16: tl.constexpr, BLOCK: tl.constexpr):  # bf16 / bytes mode, lanes per program
+                               BF16: tl.constexpr, BLOCK: tl.constexpr,  # bf16 / bytes mode, lanes per program
+                               PAIR: tl.constexpr = False):  # fixed decode schedule, independent of chunk size
             # One lane per thread: lane l decodes symbols l, l + nl, ... from its own bit stream, so each step
             # reads the plane and writes the output at consecutive addresses across the lanes.
             lane = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK).to(tl.int64)
             live = lane < nl
+            if PAIR:
+                wi = tl.load(offs + lane, mask = live, other = 0).to(tl.int64)
+                shift = tl.full((BLOCK,), 0, tl.int32)
+                lo = tl.load(stream + wi, mask = live, other = 0)
+                hi = tl.load(stream + wi + 1, mask = live, other = 0)
+                for i in range(0, n_iter, 2):
+                    # Even at bit 31 two 12-bit lookups fit. Keep the next word until this lane crosses 32 bits.
+                    v = lo.to(tl.uint32).to(tl.uint64) | (hi.to(tl.uint32).to(tl.uint64) << 32)
+                    bits = (v >> shift.to(tl.uint64)).to(tl.uint32)
+                    for j in tl.static_range(2):
+                        t = lane + (i + j) * nl
+                        m = live & (t < n)
+                        e = tl.load(lut + (bits & 4095).to(tl.int32), mask = m, other = 0).to(tl.int32)
+                        shift += e >> 8
+                        bits = bits >> (e >> 8).to(tl.uint32)
+                        sym = e & 255
+                        if BF16:
+                            sm = tl.load(plane + t, mask = m, other = 0).to(tl.int32)
+                            w = ((sm & 0x80) << 8) | (sym << 7) | (sm & 0x7F)
+                            tl.store(out + t, w.to(tl.int16), mask = m)
+                        else:
+                            tl.store(out + t, sym.to(tl.uint8), mask = m)
+                    carry = shift >= 32
+                    wi += carry.to(tl.int64)
+                    shift = shift & 31
+                    lo = tl.where(carry, hi, lo)
+                    # There is just one guard word. A finished lane must not refill after its last carry.
+                    more = live & (lane + (i + 2) * nl < n)
+                    hi = tl.load(stream + wi + 1, mask = carry & more, other = hi)
+                return
+
             pos = tl.load(offs + lane, mask = live, other = 0).to(tl.int64) * 32
             for i in range(n_iter):
                 t = lane + i * nl
@@ -716,6 +748,7 @@ def _decode_chunk(src, tables, first_word, k, out_u8, use_triton):
 
 
 _HUFF_BLOCK = 128
+_HUFF_PAIR = _env_int("UNSLOTH_BLOCK_SWAP_HUFF_PAIR", 1) != 0 and not torch.version.hip
 
 
 def _decode_huff_chunk(ch, staged, mode, out_u8, use_triton):
@@ -725,7 +758,7 @@ def _decode_huff_chunk(ch, staged, mode, out_u8, use_triton):
     out = out_u8[:2 * ch.n].view(torch.int16) if mode == "bf16" else out_u8[:ch.n]
     _triton_kernels()[3][(-(-ch.nl // _HUFF_BLOCK),)](
         lut, offs, stream, plane, out, ch.n, ch.nl, ch.n_iter, BF16 = mode == "bf16", BLOCK = _HUFF_BLOCK,
-        num_warps = 4, enable_fp_fusion = True)
+        PAIR = _HUFF_PAIR, num_warps = 4, enable_fp_fusion = True)
 
 
 def _patch(pos, vals, out_u8, use_triton):
