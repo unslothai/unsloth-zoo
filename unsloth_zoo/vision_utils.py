@@ -2477,7 +2477,15 @@ class UnslothVisionDataCollator:
             end = len(messages) - (messages[-1].get("role") == "assistant")
             row["prompt"], row["completion"] = messages[:end], messages[end:]
             split.append(row)
+        # The split keeps the start of a long chat: truncation_side = "left" asks for its end.
+        cuts_start = self.max_seq_length is not None and \
+            getattr(getattr(self.processor, "tokenizer", self.processor), "truncation_side", "right") == "left"
+        if cuts_start and not all(self._has_one_answer(row) for row in split): return None
         return split if any(row["completion"] for row in split) else None
+
+    @staticmethod
+    def _has_one_answer(row):
+        return bool(row["completion"]) and not any(m.get("role") == "assistant" for m in row["prompt"])
 
     def _select_messages_or_raw(self, example):
         if "messages" in example:
@@ -3112,6 +3120,7 @@ class UnslothVisionDataCollator:
 
     def _count_final_space_tokens(self, text):
         """Tokens after the last visible character of the generation prompt, as "Assistant: " ends in."""
+        if not text[-1:].isspace(): return 0
         tokenizer = getattr(self.processor, "tokenizer", self.processor)
         line = text[text.rstrip().rfind("\n") + 1:]
         count = lambda part: len(tokenizer(part, add_special_tokens = False)["input_ids"])
@@ -3124,6 +3133,8 @@ class UnslothVisionDataCollator:
 
         for ex in examples:
             p, c = ex["prompt"], ex["completion"]
+            # Longer chats stop at a picture that cannot be read, as they do when they are not split.
+            long_chat = keep_earlier_answers and not self._has_one_answer(ex)
 
             is_p_msgs = isinstance(p, list) and (len(p) == 0 or isinstance(p[0], dict))
             is_c_msgs = isinstance(c, list) and (len(c) == 0 or isinstance(c[0], dict))
@@ -3131,7 +3142,7 @@ class UnslothVisionDataCollator:
             if is_p_msgs:
                 turns = p + c if is_c_msgs else p
                 ex = self._read_image_column(ex, turns)
-                ex = self._read_prompt_completion_images(ex, turns)
+                if not long_chat: ex = self._read_prompt_completion_images(ex, turns)
                 turns = self._place_column_images(ex, turns)
                 p, c = turns[:len(p)], turns[len(p):] if is_c_msgs else c
                 self._validate_and_normalize_first_message(p)
@@ -3145,7 +3156,8 @@ class UnslothVisionDataCollator:
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
-                self._validate_and_normalize_first_message(c)
+                if not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
+                    self._validate_and_normalize_first_message(c)
                 if self.assistant_single_content:
                     self._collapse_assistant_content(c)
                 c = self._clean_none_keys(c)
@@ -3171,7 +3183,10 @@ class UnslothVisionDataCollator:
             column = as_image_column(ex.get("images"))
             if column is not ex.get("images") and self._takes_one_image(p_txt):
                 ex = {**ex, "images": column}
-            imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
+            if long_chat:
+                imgs, vids, vids_kwarg = self._extract_images_videos_for_example(ex, p + c)
+            else:
+                imgs, vids, vids_kwarg = self._extract_images_for_pc(ex, p if is_p_msgs else None, c if is_c_msgs else None)
             imgs = self._resize_images_inplace(imgs)
 
             prompt_texts.append(p_txt)
@@ -3244,8 +3259,9 @@ class UnslothVisionDataCollator:
         if keep_earlier_answers:
             # The response masker finds the earlier answers of a chat, but would also train the prompt's final space.
             for i, ex in enumerate(examples):
-                if any(m.get("role") == "assistant" for m in ex["prompt"]):
-                    p_answers[i, :p_m.shape[1] - self._count_final_space_tokens(prompt_texts[i])] = 1
+                if not self._has_one_answer(ex):
+                    spaces = self._count_final_space_tokens(prompt_texts[i]) if ex["completion"] else 0
+                    p_answers[i, :p_m.shape[1] - spaces] = 1
         completion_mask = torch.cat((p_answers, c_m), dim=1)
         if p_tt is not None or c_tt is not None:
             # A side missing the key is text-only: type 0 in both vocabularies
