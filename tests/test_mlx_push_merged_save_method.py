@@ -182,13 +182,15 @@ def test_what_a_mac_cannot_do_is_refused_before_the_merge(base, hub, tmp_path):
     assert not hub.exists() and not (tmp_path / "me").exists()
 
 
-def test_save_pretrained_merged_merges_and_save_pretrained_keeps_the_adapter(base, tmp_path):
+def test_save_pretrained_merged_merges_and_save_pretrained_keeps_the_adapter(base, tmp_path, capsys):
     model, tokenizer = _model(base)
     model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer)
+    assert capsys.readouterr().out.count("For the adapter alone") == 1
     _sent_16bit(tmp_path / "merged", model)
     model.save_pretrained_merged(str(tmp_path / "four"), tokenizer, "merged_4bit")
     _sent_4bit(tmp_path / "four", model)
     model.save_pretrained(str(tmp_path / "lora"))
+    assert "For the adapter alone" not in capsys.readouterr().out
     assert (tmp_path / "lora" / "adapters.safetensors").is_file() and not (tmp_path / "lora" / "model.safetensors").exists()
 
 

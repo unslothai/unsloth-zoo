@@ -8589,11 +8589,18 @@ def _mlx_save_pretrained(self, save_directory, tokenizer=None, save_method=None,
     _mlx_save_pretrained_merged(self, save_directory, tokenizer, save_method, **kwargs)
 
 
-def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_method="merged_16bit", **kwargs):
+def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_method=None, **kwargs):
     # A merged save refuses a released tower itself; an adapter save does not need it.
     _refuse_offloaded(self, "saving", needs_vision=False)
-    from .utils import save_pretrained_merged
+    from .utils import collect_mlx_lora_adapter_tensors, save_pretrained_merged
     tokenizer = tokenizer or self._tokenizer
+    if save_method is None:
+        save_method = "merged_16bit"
+        if collect_mlx_lora_adapter_tensors(self):  # it saved only the adapter before
+            print(
+                "Unsloth: save_pretrained_merged merges the LoRA and saves the whole model in 16 bit. "
+                "For the adapter alone, use save_method = 'lora' or model.save_pretrained(...)."
+            )
     kwargs = _mlx_supported_kwargs(
         kwargs,
         (
@@ -8603,7 +8610,7 @@ def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_metho
         ),
         context="save_pretrained_merged",
     )
-    save_pretrained_merged(self, tokenizer, save_directory, save_method=save_method or "merged_16bit", **kwargs)
+    save_pretrained_merged(self, tokenizer, save_directory, save_method=save_method, **kwargs)
 
 
 def _mlx_supported_kwargs(kwargs, supported, context=None):
