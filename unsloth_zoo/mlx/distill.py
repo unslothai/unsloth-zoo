@@ -276,7 +276,7 @@ def forward_logits(model, inputs):
     else:
         logits = _model_logits(model(inputs))
     if isinstance(inputs, Mapping) or utils._is_vlm_model(model):
-        # -inf (masked speech slots) would NaN the KL; -1e4 gives them zero mass.
+        # -inf would NaN the KL; -1e4 gives masked speech slots zero mass.
         logits = mx.where(logits == -mx.inf, -1e4, logits)
     return logits
 
@@ -752,10 +752,9 @@ def _last_supervised_start(labels, start, end):
 
 
 class RowNotes:
-    """A staged row's note key is its first supervised label."""
 
     def __init__(self):
-        self._notes, self._keys = {}, itertools.count(1)  # next() is atomic: a prefetch thread and evaluation both stage rows
+        self._notes, self._keys = {}, itertools.count(1)  # next() is atomic: prefetch and evaluation both stage rows
 
     def put(self, note, once = False, unanswered = False, *, negative = False):
         key = next(self._keys)
@@ -975,7 +974,6 @@ def teacher_load_kwargs(init_kwargs = None, revision = None):
 
 
 def load_teacher(model_name_or_path, revision = None, dtype = None, vision = False):
-    """Load and freeze a teacher in eval mode, set explicitly so dropout-bearing teachers stay deterministic."""
     from mlx.utils import tree_flatten
     from mlx_lm import load
 
@@ -1231,7 +1229,7 @@ class ImagePrompts:
         if lead and ids == lead + bare:
             text = self.tokenizer.decode(lead, skip_special_tokens = False) + text
         prompt = self.encode(text, images)
-        return prompt if images else prompt._replace(ids = tuple(ids))  # Llama's reads the text after a BOS differently
+        return prompt if images else prompt._replace(ids = tuple(ids))  # Llama's processor reads text after a BOS differently
 
     image_size = None
 
@@ -1242,7 +1240,7 @@ class ImagePrompts:
         if ids is not None:
             return ImagePrompt(tuple(ids), text, tuple(images), None)
         prompt = ImagePrompt(*_encode_grpo_text(self.tokenizer, text, tuple(images), self.processor))
-        # pixels without an image token here would land in another row of the batch
+        # pixels with no image token here would land in another row
         if any(not isinstance(item, (PromptVideo, _AudioClip)) for item in images) and self.image_token is not None and self.image_token not in prompt.ids \
                 and len(prompt.ids) <= len(encode_mlx_text(self.tokenizer, text)):
             raise ValueError("Unsloth: a row has images, but its prompt has no image token: use chat messages, or write the token.")
@@ -1403,7 +1401,7 @@ class ToolLoop:
         after = list(self.vision.encode(texts[1], images).ids if images
                      else self.tokenizer.encode(texts[1], add_special_tokens = False))
         eos = self.tokenizer.eos_token_id
-        if eos in before:  # a completion ends at its EOS, not at the newline a template writes after it
+        if eos in before:
             end = len(before) - before[::-1].index(eos)
             if not self.tokenizer.decode(before[end:]).strip():  # else (Gemma 4) no EOS closes a tool call
                 before = before[:end]

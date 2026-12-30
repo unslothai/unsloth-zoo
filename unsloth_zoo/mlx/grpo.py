@@ -1324,7 +1324,7 @@ def _grpo_has_media(item):
 
 
 def _place_image_column(row, messages):
-    # a placeholder already holding an image is cleared; otherwise its resize options stay
+    # clear a placeholder that holds an image; an empty one keeps its resize options
     images = _grpo_images(row)
     if not images:
         return
@@ -3780,9 +3780,7 @@ def grpo_distillation_sampler_problem(config, plan, *, vllm=False, terminal=None
 
 
 def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False, suppressed=()):
-    """Next-token log-probs, except that a target in terminal (token ids) scores the log of the set's summed
-    probability; with excess, only what that adds over the target's own log-prob (zero off the set). A head GKD's hidden
-    route supports is projected a chunk of positions at a time, never as [rows, T, V] logits."""
+    """Next-token log-probs where a terminal target scores the log of the set's summed probability; with excess, that minus its own log-prob (zero off the set)."""
     from .distill import DEFAULT_CHUNK_SIZE, _gkd_head_spec, _head_inputs, _project
 
     targets, spec = _preference_ids(batch)[:, 1:], _gkd_head_spec(model)

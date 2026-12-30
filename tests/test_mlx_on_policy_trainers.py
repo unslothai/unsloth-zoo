@@ -332,7 +332,7 @@ def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
     embed = mc._qwen3_batch_embedding_adapter(lambda *_, **__: InputEmbeddingsFeatures(mx.zeros((1, 3, 4)), None, seen, levels))
     features = embed(SimpleNamespace(training=False))
     assert utils._unpack_embed_result(features, None)[1]["deepstack_visual_embeds"] is levels
-    assert features.to_dict()["deepstack_visual_embeds"] is None  # a generation prompt carries the compact state instead
+    assert features.to_dict()["deepstack_visual_embeds"] is None  # generation prompts carry the compact state instead
 
 
 def test_a_vision_students_plain_prompt_keeps_its_bos():
