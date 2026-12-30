@@ -10,6 +10,7 @@ import sys
 import time
 
 import torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 from unsloth_zoo.temporary_patches.moe_grouped_modulelist import FILL_EXPERTS
 
@@ -69,7 +70,7 @@ def _expert_copy_ready(device):
         pair = torch.tensor([[2, 0], [0, 1]], dtype = torch.int64, device = device)
         try:
             _launch_expert_copy(dst, src, pair)
-        except torch.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except Exception:
             return False
@@ -340,7 +341,7 @@ class OffloadedExperts:
                         made = [[_words(torch.empty((min(slots, e.experts), row), dtype = torch.uint8, device = d))
                                  for row in e.row_bytes] for e in mine]
                     break
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     made, slots = None, slots // 2
             self.slots[d] = slots
             if slots:

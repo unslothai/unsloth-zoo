@@ -4,6 +4,7 @@
 import os
 import logging
 import torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 # Absolute: this module is also loaded by path, outside the package.
 from unsloth_zoo.triton_specialize import jit_any_alignment as _jit_any_alignment
 
@@ -61,7 +62,7 @@ def _autograd_control_flow_errors():
 def _disable(where, exc):
     global _DISABLED_REASON
     # Checkpoint early stop and OOM must propagate: they are not kernel faults.
-    if isinstance(exc, _autograd_control_flow_errors() + (torch.cuda.OutOfMemoryError,)):
+    if is_out_of_memory(exc) or isinstance(exc, _autograd_control_flow_errors()):
         try:
             raise exc
         finally:

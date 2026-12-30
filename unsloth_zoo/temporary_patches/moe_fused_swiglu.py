@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 try:
     import triton
@@ -429,7 +430,7 @@ def _launch_bwd(grad, gate_up, act, interleaved, alpha, limit, eager_rounding):
 
 def _launch_failed(err):
     # Never swallow OOM / Dynamo errors: that would disable the kernel process-wide.
-    if isinstance(err, torch.cuda.OutOfMemoryError) or type(err).__module__.startswith("torch._dynamo"):
+    if is_out_of_memory(err) or type(err).__module__.startswith("torch._dynamo"):
         return False
     if not _STATE["failed"]:
         _STATE["failed"] = True
@@ -610,7 +611,7 @@ def fused_swiglu_self_check(device, dtype, act, interleaved, alpha = 1.702, limi
                 f"interleaved={interleaved}; keeping the eager activation there."
             )
     except Exception as err:
-        if isinstance(err, torch.cuda.OutOfMemoryError):
+        if is_out_of_memory(err):
             raise
         ok = False
     finally:

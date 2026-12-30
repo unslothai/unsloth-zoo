@@ -22,6 +22,7 @@ from unsloth_zoo.mlx import is_mlx_available
 from unsloth_zoo.fake_tensors import dispatch_modes_active, is_cpp_fake_tensor
 from unsloth_zoo.memory_budget import cuda_free_bytes
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.rocm_gemm_ktail import ktail_pad, spare_rows
 from unsloth_zoo.mxfp4_dequant import is_mxfp4_expert_param
 from unsloth_zoo.packed_experts import is_new_packed_expert_param, is_packed_expert_param, packed_param_transposed
@@ -392,7 +393,7 @@ _GROUPED_MM_REFUSALS = ("not supported on your system", "is only supported on cu
 
 def _grouped_mm_refusal(exc):
     """The message when torch refuses grouped_mm for good, else None: an OOM or a shape error must not latch."""
-    if isinstance(exc, torch.OutOfMemoryError) or torch.compiler.is_compiling():
+    if is_out_of_memory(exc) or torch.compiler.is_compiling():
         return None
     message = str(exc).strip()
     lowered = message.lower()
@@ -584,7 +585,7 @@ def _grouped_mm_fp16_wgrad_eager(inputs, grad_output, offsets):
         if _grouped_mm_supported_on(inputs.device):
             _count_grouped_mm_sync("torch_fallback", inputs, grad_output, offsets.shape[0])
             return torch._grouped_mm(inputs.transpose(-2, -1), grad_output, offs = offsets).contiguous()
-    except torch.cuda.OutOfMemoryError:   # not torch.OutOfMemoryError: torch >= 2.5 only
+    except out_of_memory_errors():
         raise   # the dense loop below needs as much memory again
     except RuntimeError:
         pass
@@ -2690,15 +2691,6 @@ def _run_grouped_mm_crash_probe(device):
     return False
 
 
-def _is_out_of_memory(exc):
-    oom = getattr(torch, "OutOfMemoryError", None)
-    if isinstance(oom, type) and isinstance(exc, oom): return True
-    message = str(exc)
-    # cuBLAS / hipBLAS may report a failed allocation as a status code, not as an allocator OOM.
-    return "out of memory" in message.lower() or "CUBLAS_STATUS_ALLOC_FAILED" in message \
-        or "HIPBLAS_STATUS_ALLOC_FAILED" in message
-
-
 def _grouped_mm_runs_on(device):
     """None means the probe ran out of memory: callers must not cache it."""
     _GROUPED_MM_LAST_REFUSAL[0] = None
@@ -2712,7 +2704,7 @@ def _grouped_mm_runs_on(device):
         torch._grouped_mm(x, w, offs=offs)
         del x, w, offs
     except Exception as exc:
-        return None if _is_out_of_memory(exc) else False
+        return None if is_out_of_memory(exc) else False
     refusal = _grouped_mm_trains_on(device)
     if refusal is _PROBE_OUT_OF_MEMORY: return None
     _GROUPED_MM_LAST_REFUSAL[0] = refusal
@@ -2788,7 +2780,7 @@ def _grouped_mm_trains_on(device):
                     raise RuntimeError(f"{name} differs from per-expert matmuls")
         return None
     except Exception as exc:
-        if _is_out_of_memory(exc): return _PROBE_OUT_OF_MEMORY
+        if is_out_of_memory(exc): return _PROBE_OUT_OF_MEMORY
         reason = f"{str(dtype).replace('torch.', '')}, {len(counts)} experts: {type(exc).__name__}: {exc}"
         return reason.splitlines()[0][:240]
 
@@ -2950,7 +2942,7 @@ def _transposed_view_probe(device):
                     ok = False; break
             safe = ok
     except Exception as exc:
-        safe = None if _is_out_of_memory(exc) else False
+        safe = None if is_out_of_memory(exc) else False
     return safe
 
 
@@ -6615,7 +6607,7 @@ def _inkling2_gate_probe(module, gate_up, caps) -> bool:
             got = module._apply_gate(x)
             want = _MOE_FUSED_SWIGLU.moe_swiglu_reference(x, _MOE_FUSED_SWIGLU.ACT_INKLING_SOFTCAP, False, *caps)
             ok = _MOE_FUSED_SWIGLU._bits_equal(got, want)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception:
         ok = False

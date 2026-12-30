@@ -18,6 +18,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 
 from .log import logger
 from .triton_fast_launch import launch as _fast_launch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 try:
     import torch._dynamo.eval_frame as _eval_frame
@@ -50,7 +51,7 @@ _NO_FMA = {} if _INTERPRET else {"enable_fp_fusion": False}
 def _disable(error):
     """A failed launch wrote nothing, so the caller can go eager; an out-of-memory error keeps the kernels on."""
     global _ENABLED
-    if isinstance(error, torch.cuda.OutOfMemoryError):
+    if is_out_of_memory(error):
         return None
     if _ENABLED:
         _ENABLED = False

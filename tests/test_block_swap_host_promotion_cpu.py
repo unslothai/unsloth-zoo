@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from _card_errors import driver_error
 from unsloth_zoo import block_swap as mod
 
 _CARD = torch.device("cuda:0")
@@ -162,7 +163,7 @@ def test_evaluation_gives_both_kinds_back():
 
 def _lift(sw, budget, oom = False):
     def full(*args, **kwargs):
-        raise torch.cuda.OutOfMemoryError("card full")
+        raise driver_error("out of memory")
 
     with torch.inference_mode(), _card_on_cpu(), patch.object(torch.cuda, "synchronize"), \
             patch.object(torch.cuda, "empty_cache"), patch.object(mod.BlockSwap, "_arm"):

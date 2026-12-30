@@ -15,6 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 from unsloth_zoo.rocm_gemm_ktail import spare_rows
 
 from unsloth_zoo.fused_losses.stable_softmax import target_grad, target_logprob_
@@ -67,7 +68,7 @@ def _linear_float32(hidden, weight, bias):
             logits = torch.mm(hidden, weight.t(), out_dtype = torch.float32)
             _MM_OUT_DTYPE_OK[key] = True
             return logits if bias is None else logits + bias.float()
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except (TypeError, RuntimeError, NotImplementedError):
             _MM_OUT_DTYPE_OK[key] = False
@@ -83,7 +84,7 @@ def _mm_float32(a, b):
             out = torch.mm(a, b, out_dtype = torch.float32)
             _MM_OUT_DTYPE_OK[key] = True
             return out
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except (TypeError, RuntimeError, NotImplementedError):
             _MM_OUT_DTYPE_OK[key] = False

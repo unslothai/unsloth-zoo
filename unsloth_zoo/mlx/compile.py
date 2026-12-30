@@ -2620,6 +2620,8 @@ def _attach_qwen3_visual_state(features, visual_state, visual_positions):
     @wraps(original_to_dict)
     def to_dict():
         values = original_to_dict()
+        # Only here: the losses run the decoder themselves and read the attribute.
+        values["deepstack_visual_embeds"] = None
         values[_QWEN3_VISUAL_STATE_KEY] = visual_state
         values[_QWEN3_VISUAL_POSITIONS_KEY] = visual_positions
         values[_QWEN3_VISUAL_WIDTH_KEY] = mx.full(
@@ -2629,7 +2631,6 @@ def _attach_qwen3_visual_state(features, visual_state, visual_positions):
         )
         return values
 
-    features.deepstack_visual_embeds = None
     features.to_dict = to_dict
     return features
 

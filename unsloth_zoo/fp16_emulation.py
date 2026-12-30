@@ -8,6 +8,7 @@ import os
 import torch
 
 from .utils import device_guard
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "fp16_emulation_enabled",
@@ -37,7 +38,7 @@ def _has_out_dtype() -> bool:
                 zero = torch.zeros(1, 1, dtype = torch.float16, device = "cuda")
                 torch.mm(zero, zero, out_dtype = torch.float32)
                 _HAS_OUT_DTYPE = True
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 return False  # Transient, so it is not cached.
             except (TypeError, RuntimeError):
                 _HAS_OUT_DTYPE = False
