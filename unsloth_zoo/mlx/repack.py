@@ -187,9 +187,11 @@ def restore_model(model):
                 if not (draft and vars(module).get("_unsloth_repacked_target")):
                     _restore(module)
             if not draft:
-                for item in list(inference._fast_verify_state(model).pop("_unsloth_repacked_drafters", ())):
-                    if (packed := item()) is not None:
+                drafters = inference._fast_verify_state(model).get("_unsloth_repacked_drafters", [])
+                while drafters:   # one that runs out of memory stays listed for the next call
+                    if (packed := drafters[0]()) is not None:
                         restore_draft(packed)
+                    del drafters[0]
 
 _SMALL_ROWS_COMMON = """
     constexpr int WORDS = GS * BITS / 32, BLOCK = 32 * (WORDS + 1);

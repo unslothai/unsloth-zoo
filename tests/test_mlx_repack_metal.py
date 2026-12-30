@@ -2564,8 +2564,12 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
     repack.repack_draft(draft, target)
     assert repack.simd_record(target.lm_head) and all(repack.simd_record(p) for p in projs)
     vars(target).pop(inference._FAST_VERIFY_PIN, None)
+    # A restore that runs out of memory keeps the drafter listed, so the next one finishes it.
+    with patch.object(repack, "restore_draft", side_effect=RuntimeError("metal out of memory")), pytest.raises(RuntimeError, match="out of memory"):
+        repack.restore_model(target)
+    assert all(repack.simd_record(p) for p in projs)
     assert not inference.pin_fast_verify(target, False)
-    assert type(target.lm_head) is nn.QuantizedLinear
+    assert type(target.lm_head) is nn.QuantizedLinear and not inference._fast_verify_state(target).get("_unsloth_repacked_drafters")
     for p, expected in zip(projs, copies, strict=True):
         assert type(p) is nn.QuantizedLinear and np.array_equal(np.array(p.weight), expected)
 
