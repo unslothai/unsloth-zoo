@@ -5479,33 +5479,46 @@ def _usual_qwen3_5_name(name):
     return _NESTED_QWEN3_5_NAME.sub("model.", name)
 
 
-def _has_nested_qwen3_5_names(names, model):
-    if getattr(getattr(model, "config", None), "model_type", None) not in ("qwen3_5", "qwen3_5_moe"):
+def _has_nested_qwen3_5_names(paths, model):
+    # A text-only load has the type of its text part. No other model has its files read here.
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if model_type not in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
         return False
-    return any(_usual_qwen3_5_name(name) != name for name in names)
+    return any(_usual_qwen3_5_name(name) != name for name in _names_in(paths))
 
 
 def _write_usual_qwen3_5_names(save_directory, filenames, model):
-    """Rename in the written files' headers and index; no tensor moves. Returns whether there was anything to do."""
+    """Rename in the written files' headers and index; no tensor moves. Returns whether it did."""
     paths = [os.path.join(save_directory, filename) for filename in filenames]
-    if not _has_nested_qwen3_5_names(_names_in(paths), model):
+    if not _has_nested_qwen3_5_names(paths, model):
         return False
+    headers, names = {}, set()
     for path in paths:
         length_of_header, header = _read_shard_header(path)
+        names.update(header)
         header = {_usual_qwen3_5_name(name): value for name, value in header.items()}
         # Shorter names: spaces keep every tensor at its place.
         header = json.dumps(header, ensure_ascii = False, separators = (",", ":")).encode("utf-8").ljust(length_of_header)
         if len(header) != length_of_header:
             raise RuntimeError(f"Unsloth: the header of `{path}` grew while its tensors were renamed.")
-        with open(path, "r+b") as f:
-            f.seek(8)
-            f.write(header)
+        headers[path] = header
+    if len({_usual_qwen3_5_name(name) for name in names}) != len(names):
+        return False  # it has both names of a tensor, and Transformers reads the usual one
+    for path in paths:
+        # Never write through a link into the base model or the Hugging Face cache.
+        _assert_shard_is_inside(path, save_directory)
+        _ensure_shard_writable(path)
+    # The index goes first: only a nested name left in a file makes the next run finish an interrupted one.
     index_path = os.path.join(save_directory, "model.safetensors.index.json")
     if os.path.isfile(index_path):
         with open(index_path, "r", encoding = "utf-8") as f:
             index = json.load(f)
         index["weight_map"] = {_usual_qwen3_5_name(name): file for name, file in index["weight_map"].items()}
         _export_index_atomically(index_path, index_path, json.dumps(index, indent = 4).encode("utf-8"))
+    for path, header in headers.items():
+        with open(path, "r+b") as f:
+            f.seek(8)
+            f.write(header)
     return True
 
 
@@ -7847,7 +7860,7 @@ def merge_and_overwrite_lora(
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
         # Stacks are made of several shards, and the index holds every name: upload after that.
         _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model) or _has_nested_qwen3_5_names(
-            _names_in(_merge_inputs), _merge_base_model)
+            _merge_inputs, _merge_base_model)
         if not _defer_low_disk and not _is_quant_dequant:
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
@@ -8989,6 +9002,19 @@ def _convert_lora_keys_to_safetensor_format(
     model_class_name="PreTrainedModel"
 ):
     import re
+
+    if model_class_name.startswith("Qwen3_5"):
+        nested = [m for m in map(_NESTED_QWEN3_5_NAME.match, safetensor_keys) if m]
+        if nested:
+            # Match by the usual names: expert LoRAs find no prefix in a shard without another LoRA target.
+            in_file = {f"model.{m.string[m.end():].partition('.')[0]}." : m[0] for m in nested}
+            converted = _convert_lora_keys_to_safetensor_format(
+                lora_weights, [_usual_qwen3_5_name(key) for key in safetensor_keys], model_class_name,
+            )
+            def name_in_file(key):
+                prefix = next((p for p in in_file if isinstance(key, str) and key.startswith(p)), None)
+                return key if prefix is None else in_file[prefix] + key[len("model."):]
+            return defaultdict(converted.default_factory, {name_in_file(k): v for k, v in converted.items()})
 
     forward_mapping = (model_class_name.mapping if isinstance(model_class_name, _MergeModelName)
                        else _get_checkpoint_conversion_mapping(model_class_name))

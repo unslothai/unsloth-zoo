@@ -5,6 +5,7 @@
 
 import json
 import os
+import shutil
 
 import pytest
 import torch
@@ -146,7 +147,152 @@ def test_low_disk_upload_sends_the_usual_names(tmp_path, monkeypatch):
     assert json.loads(sent["model.safetensors.index.json"])["weight_map"] == names
 
 
-def test_usual_names_stay_as_they_are(tmp_path):
+def _base_and_lora(tmp_path, family = None, **lora):
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    model = _tiny(family or FAMILIES[0])
+    base = tmp_path / "base"
+    model.save_pretrained(base)
+    model.config._name_or_path = str(base)
+    names = H.read_safetensors_dir(str(base))
+    model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, **{"target_modules": ["q_proj"], **lora}))
+    H.seed_lora(model)
+    return model, base, names
+
+
+def _bytes(folder):
+    return {f: (folder / f).read_bytes() for f in os.listdir(folder) if "safetensors" in f}
+
+
+@pytest.mark.parametrize("single_pass", ["1", "0"])
+@pytest.mark.parametrize("route", ["local", "low_disk", "linked_base", "hard_linked_output", "linked_output", "cached"])
+def test_no_name_is_written_into_the_base(route, single_pass, tmp_path, monkeypatch):
+    model, base, tensors = _base_and_lora(tmp_path)
+    _write_base(str(base), tensors, 1, 3)
+    source, name, out = base, str(base), tmp_path / "merged"
+    monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", single_pass)
+    monkeypatch.setattr(saving_utils, "_active_merge_device", lambda: "cpu")
+    if route in ("linked_base", "cached"):
+        from huggingface_hub import constants
+
+        repo = tmp_path / "hub" / "models--ns--tiny"
+        source, snapshot = repo / "blobs", repo / "snapshots" / ("0" * 40)
+        shutil.copytree(base, source)
+        snapshot.mkdir(parents = True)
+        (repo / "refs").mkdir()
+        (repo / "refs" / "main").write_text("0" * 40)
+        for file in os.listdir(source):
+            (snapshot / file).symlink_to(source / file)
+        name = str(snapshot)
+        if route == "cached":
+            name = model.config._name_or_path = "ns/tiny"
+            monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path / "hub"))
+            monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+            monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    elif route.endswith("output"):
+        out.mkdir()
+        for file in _bytes(base):
+            (os.link if route == "hard_linked_output" else os.symlink)(base / file, out / file)
+    before = _bytes(source)
+    H.run_merge(model, name, str(out), save_dtype = torch.float32, low_disk_space_usage = route == "low_disk")
+    assert _bytes(source) == before
+    assert set(H.read_safetensors_dir(str(out))) == set(H.read_index(str(out))["weight_map"]) == set(tensors)
+    for file in before:
+        assert not (out / file).is_symlink() and not os.path.samefile(out / file, source / file)
+
+
+def test_a_linked_file_is_never_renamed_in_place(tmp_path):
+    model, base, tensors = _base_and_lora(tmp_path)
+    _write_base(str(base), tensors, 1, 1)
+    before, file = _bytes(base), "model.safetensors"
+    out = tmp_path / "out"
+    out.mkdir()
+    os.link(base / file, out / file)
+    assert saving_utils._write_usual_qwen3_5_names(str(out), [file], model)
+    assert set(H.read_safetensors_dir(str(out))) == set(tensors) and _bytes(base) == before
+    os.remove(out / file)
+    os.symlink(base / file, out / file)
+    with pytest.raises(RuntimeError, match = "outside the output directory"):
+        saving_utils._write_usual_qwen3_5_names(str(out), [file], model)
+    assert _bytes(base) == before
+
+
+@pytest.mark.parametrize("stop_at", ["index", 0, 1, 2])
+def test_the_next_run_finishes_an_interrupted_one(stop_at, tmp_path, monkeypatch):
+    model, base, tensors = _base_and_lora(tmp_path)
+    _write_base(str(base), tensors, 2, 3)
+    files, left = sorted(f for f in _bytes(base) if not f.endswith(".json")), [3 if stop_at == "index" else stop_at]
+
+    def no_index(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    def stop(path, mode = "r", **kwargs):
+        if mode == "r+b":
+            left[0] -= 1
+            if left[0] < 0:
+                raise KeyboardInterrupt
+        return open(path, mode, **kwargs)
+
+    monkeypatch.setattr(saving_utils, "open", stop, raising = False)
+    if stop_at == "index":
+        monkeypatch.setattr(saving_utils, "_export_index_atomically", no_index)
+    with pytest.raises(KeyboardInterrupt):
+        saving_utils._write_usual_qwen3_5_names(str(base), files, model)
+    monkeypatch.undo()
+    assert saving_utils._write_usual_qwen3_5_names(str(base), files, model)
+    found = H.read_safetensors_dir(str(base))
+    assert set(found) == set(H.read_index(str(base))["weight_map"]) == set(tensors)
+    assert all(torch.equal(found[name], tensors[name]) for name in tensors)
+
+
+@pytest.mark.parametrize("files", [1, 2])
+def test_both_names_of_a_tensor_are_left_alone(files, tmp_path):
+    model = _tiny(FAMILIES[0])
+    both = {"model.visual.a": torch.ones(2), "model.language_model.visual.a": torch.zeros(2)}
+    for i in range(files):
+        save_file(dict(list(both.items())[i::files]), tmp_path / f"{i}.safetensors")
+    before = _bytes(tmp_path)
+    assert not saving_utils._write_usual_qwen3_5_names(str(tmp_path), sorted(before), model)
+    assert _bytes(tmp_path) == before
+
+
+def test_text_only_model_writes_the_usual_names(tmp_path):
+    from peft import LoraConfig, get_peft_model
+
+    model, base, tensors = _base_and_lora(tmp_path)
+    _write_base(str(base), tensors, 1, 3)
+    text = transformers.AutoModelForCausalLM.from_config(model.config.text_config).to(torch.float32)
+    text.model.load_state_dict(model.base_model.model.model.language_model.state_dict(), strict = False)
+    text.config._name_or_path = str(base)
+    text = get_peft_model(text, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"]))
+    H.seed_lora(text)
+    merged = str(tmp_path / "merged")
+    H.run_merge(text, str(base), merged, save_dtype = torch.float32)
+    found = H.read_safetensors_dir(merged)
+    assert set(found) == set(H.read_index(merged)["weight_map"]) == set(tensors)
+    key = "model.language_model.layers.1.self_attn.q_proj.weight"
+    assert not torch.allclose(found[key], tensors[key])
+
+
+@pytest.mark.skipif("qwen3_5_moe" not in FAMILIES, reason = "this Transformers has no Qwen3.5 MoE")
+def test_expert_lora_finds_its_tensors_in_every_shard(tmp_path):
+    model, base, tensors = _base_and_lora(
+        tmp_path, "qwen3_5_moe", target_parameters = ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"])
+    if not any(".experts.0." in name for name in tensors):
+        pytest.skip(reason = "this Transformers saves stacked experts")
+    found = []
+    for whole in (0, 1):
+        _write_base(str(base), tensors, whole, 3)
+        merged = str(tmp_path / f"merged{whole}")
+        H.run_merge(model, str(base), merged, save_dtype = torch.float32)
+        found.append(H.read_safetensors_dir(merged))
+    assert set(found[0]) == set(found[1]) == set(tensors)
+    assert all(torch.equal(found[0][name], found[1][name]) for name in tensors)
+    assert any(".experts." in name and not torch.equal(found[0][name], tensors[name]) for name in tensors)
+
+
+def test_usual_names_stay_as_they_are(tmp_path, monkeypatch):
     family = FAMILIES[0]
     model = _tiny(family)
     path = tmp_path / "model.safetensors"
@@ -154,7 +300,7 @@ def test_usual_names_stay_as_they_are(tmp_path):
     before = path.read_bytes()
     assert not saving_utils._write_usual_qwen3_5_names(str(tmp_path), [path.name], model)
     assert path.read_bytes() == before
-    # Only Qwen3.5 / 3.6 was saved like this.
     save_file({"model.language_model.visual.a": torch.ones(2)}, path)
     model.config.model_type = "another"
+    monkeypatch.setattr(saving_utils, "_names_in", lambda paths: pytest.fail("read the files of another model"))
     assert not saving_utils._write_usual_qwen3_5_names(str(tmp_path), [path.name], model)
