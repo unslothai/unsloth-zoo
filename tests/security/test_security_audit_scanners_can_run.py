@@ -44,3 +44,7 @@ def test_dependency_audit_gets_pinned_versions_and_shows_its_errors():
     run = _step("name", "pip-audit (")["run"]
     assert "|| true" not in run
     assert "uv pip compile" in run and "--no-deps --disable-pip" in run
+
+
+def test_secret_scan_logs_how_many_commits_it_scanned():
+    assert "--log-level=2" in _step("uses", "trufflesecurity/trufflehog")["with"]["extra_args"].split()

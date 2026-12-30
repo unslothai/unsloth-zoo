@@ -93,7 +93,8 @@ jobs:
           # The action's SHA does not pin its image; bump both together.
           version: 3.101.0@sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf
           # Egress is blocked, so most checks end as `unknown`; --only-verified would hide those leaks.
-          extra_args: --results=verified,unknown
+          # Level 2 logs `commits_scanned`, the proof that the scan covered something.
+          extra_args: --results=verified,unknown --log-level=2
 
   pip-scan-packages:
     name: pip scan-packages (zoo transitive closure)
