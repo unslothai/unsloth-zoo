@@ -206,6 +206,31 @@ def test_a_compiled_step_gives_the_padded_gradients(monkeypatch, bias):
         assert (a.float() - b.float()).norm() <= 0.01 * b.float().norm()
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("packed, lora_bias", [(False, False), (True, False), (False, True)])
+def test_a_bias_as_large_as_the_output_does_not_hide_a_small_lora(first, packed, lora_bias, compiled):
+    # Vision towers, and the query, key and value layers of Qwen 2.5.
+    layer, x = _layer(base_bias=True, bias=lora_bias), _x()
+    with torch.no_grad():
+        layer.base_layer.bias.normal_(std=float((x.float() @ layer.base_layer.weight.float().t()).std()) * 3)
+    if packed:
+        _packed(layer)
+    want, base = _exact(layer, x), copy.deepcopy(layer).float().base_layer(x.float()).detach()
+    first.clear()
+    run = layer
+    if compiled:
+        run = torch.compile(layer, backend="aot_eager", fullgraph=True)
+        run.parameters = layer.parameters
+    got = _grads(run, x)
+    assert False not in first and got[0].dtype == BF16
+    for a, b in zip(got, want):
+        assert (a.float() - b).norm() < 0.01 * b.norm()
+    term = want[0] - base
+    if lora_bias:
+        term, got[0] = term - term.mean((0, 1)), got[0].float() - (got[0].float() - base).mean((0, 1))
+    assert 0.9 < ((got[0].float() - base) * term).sum() / term.square().sum() < 1.1
+
+
 def test_dropout_draws_the_same_mask(first, monkeypatch):
     layer, x = _layer(size=0.1, dropout=0.5), _x()
     torch.manual_seed(3)

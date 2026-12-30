@@ -4976,16 +4976,15 @@ def lora_first_forward(self, x, args, kwargs):
         ):
             return None
         W = W.to(dtype)
-    delta = base.bias
+    # The biases come last: a LoRA term added to a bias in bfloat16 is lost as it is on a rounded base output.
+    delta, bias = None, base.bias
     for adapter in adapters:
         lora_bias = self.lora_B[adapter].bias
         if lora_bias is not None:
-            lora_bias = self.scaling[adapter] * lora_bias.to(dtype)
-            delta = lora_bias if delta is None else delta.to(dtype) + lora_bias
-    if delta is not None:
-        delta = delta.to(dtype)
+            lora_bias = self.scaling[adapter] * lora_bias.float()
+            bias = lora_bias if bias is None else bias.float() + lora_bias
     # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
-    scale_later = decode is not None and add is None and delta is None and not compiling
+    scale_later = decode is not None and add is None and not compiling
     scale = 1
     # Several adapters on a packed layer: one product for all, or each more pass over the output costs 0.5% of a step (1 x 512).
     joined = [] if add is not None and len(adapters) > 1 else None
@@ -5016,8 +5015,7 @@ def lora_first_forward(self, x, args, kwargs):
         same = all(part[2] == scaling for part in joined)
         xA = torch.cat([part[0] for part in joined], dim = 1)
         Bt = torch.cat([part[1] if same else part[1] * part[2] for part in joined], dim = 0)
-        alpha, beta = scaling if same else 1, 0 if delta is None else 1
-        delta = torch_addmm(xA.new_zeros(1) if delta is None else delta, xA, Bt, alpha = alpha, beta = beta)
+        delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling if same else 1, beta = 0)
     if add is not None:
         output = add(delta)
     elif scale_later:
@@ -5028,6 +5026,8 @@ def lora_first_forward(self, x, args, kwargs):
             output = delta.addmm_(x2, W.t(), beta = scale)
     else:
         output = torch_addmm(delta, x2, W.t()) if compiling else delta.addmm_(x2, W.t())
+    if bias is not None:
+        output = (output + bias).to(dtype) if compiling else output.add_(bias)
     return output.view(*x.shape[:-1], output.shape[-1])
 pass
 
