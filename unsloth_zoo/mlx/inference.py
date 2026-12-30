@@ -18938,6 +18938,87 @@ def _normalized_tree_argmax(logits):
     return mx.take_along_axis(ids, mx.argmax(values, axis = -1, keepdims = True), axis = -1)[:, 0]
 
 
+_SAMPLED_TOPK_HEADER = r"""
+template <uint K>
+struct SampledTopK {
+    static constexpr constant uint slots = (K + 31) / 32;
+    static constexpr constant bool per_lane = K <= 4;
+    static constexpr constant uint capacity = per_lane ? K : slots;
+    float values[capacity];
+    uint tokens[capacity];
+    float kth_v = -INFINITY;
+    uint kth_i = 0xffffffffu;
+
+    SampledTopK() {
+        for (uint j = 0; j < capacity; ++j) {
+            values[j] = -INFINITY;
+            tokens[j] = 0xffffffffu;
+        }
+    }
+
+    void insert(float cv, uint ci) {
+        for (uint j = 0; j < capacity; ++j) {
+            float old_v = values[j];
+            uint old_i = tokens[j];
+            if (cv > old_v || (cv == old_v && ci < old_i)) {
+                values[j] = cv;
+                tokens[j] = ci;
+                cv = old_v;
+                ci = old_i;
+            }
+        }
+    }
+
+    void offer(float v, uint id, uint lane) {
+        if (per_lane) {
+            insert(v, id);
+            return;
+        }
+        bool hit = v > kth_v || (v == kth_v && id < kth_i);
+        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
+        if (!mask) return;
+        while (mask) {
+            uint b = ctz(mask);
+            mask &= mask - 1;
+            float cv = simd_shuffle(v, b);
+            uint ci = simd_shuffle(id, b);
+            // Each lane owns consecutive ranks. If the new token went left, insert the displaced tail.
+            float prev_v = simd_shuffle_up(values[slots - 1], 1);
+            uint prev_i = simd_shuffle_up(tokens[slots - 1], 1);
+            if (lane && (cv > prev_v || (cv == prev_v && ci < prev_i))) {
+                cv = prev_v;
+                ci = prev_i;
+            }
+            insert(cv, ci);
+        }
+        kth_v = simd_shuffle(values[(K - 1) % slots], (K - 1) / slots);
+        kth_i = simd_shuffle(tokens[(K - 1) % slots], (K - 1) / slots);
+    }
+
+    void finish(uint lane) {
+        if (!per_lane) return;
+        // Merge the lane-local lists, consuming only the lane that supplied each winner.
+        for (uint j = 0; j < capacity; ++j) {
+            float peak = simd_max(values[0]);
+            uint token = simd_min(values[0] == peak ? tokens[0] : 0xffffffffu);
+            float v = simd_shuffle(values[0], simd_min(tokens[0] == token ? lane : 32u));
+            if (lane == j) {
+                kth_v = v;
+                kth_i = token;
+            }
+            if (tokens[0] == token) {
+                for (uint i = 1; i < capacity; ++i) {
+                    values[i - 1] = values[i];
+                    tokens[i - 1] = tokens[i];
+                }
+            }
+        }
+        values[0] = kth_v;
+        tokens[0] = kth_i;
+    }
+};
+"""
+
 _SAMPLED_TOPK_PASS1 = r"""
     constexpr uint K = TOP_K;
     constexpr uint STRIDE = TILE_ELEMS / 32;
@@ -18948,19 +19029,8 @@ _SAMPLED_TOPK_PASS1 = r"""
     const uint start = tile * TILE_ELEMS;
     const uint tiles = (n + TILE_ELEMS - 1) / TILE_ELEMS;
 
-    threadgroup float vals[K];
-    threadgroup uint ids[K];
-    threadgroup float lane_v[32];
-    threadgroup uint lane_i[32];
-    for (uint k = lane; k < K; k += 32) {
-        vals[k] = -INFINITY;
-        ids[k] = 0xffffffffu;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
+    SampledTopK<K> top;
     float mass = 0.0f;
-    float kth_v = -INFINITY;
-    uint kth_i = 0xffffffffu;
     const T nr = HAS_NORM ? norm[r] : T(0.0f);
 
     for (uint j = 0; j < STRIDE; ++j) {
@@ -18971,40 +19041,17 @@ _SAMPLED_TOPK_PASS1 = r"""
             v = float(lp);
             if (NEED_MASS) mass += metal::precise::exp(v);
         }
-        bool hit = (i < n) && (v > kth_v || (v == kth_v && i < kth_i));
-        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
-        if (mask != 0) {
-            lane_v[lane] = v;
-            lane_i[lane] = i;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0) {
-                while (mask != 0) {
-                    uint b = ctz(mask);
-                    mask &= mask - 1;
-                    float cv = lane_v[b];
-                    uint ci = lane_i[b];
-                    if (cv > vals[K - 1] || (cv == vals[K - 1] && ci < ids[K - 1])) {
-                        uint pos = K - 1;
-                        while (pos > 0 && (cv > vals[pos - 1] || (cv == vals[pos - 1] && ci < ids[pos - 1]))) {
-                            vals[pos] = vals[pos - 1];
-                            ids[pos] = ids[pos - 1];
-                            --pos;
-                        }
-                        vals[pos] = cv;
-                        ids[pos] = ci;
-                    }
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            kth_v = vals[K - 1];
-            kth_i = ids[K - 1];
-        }
+        top.offer(v, i < n ? i : 0xffffffffu, lane);
     }
     float tmass = NEED_MASS ? simd_sum(mass) : 0.0f;
-    for (uint k = lane; k < K; k += 32) {
-        size_t o = (size_t(r) * tiles + tile) * K + k;
-        out_v[o] = vals[k];
-        out_i[o] = ids[k];
+    top.finish(lane);
+    for (uint j = 0; j < top.slots; ++j) {
+        uint k = lane * top.slots + j;
+        if (k < K) {
+            size_t o = (size_t(r) * tiles + tile) * K + k;
+            out_v[o] = top.values[j];
+            out_i[o] = top.tokens[j];
+        }
     }
     if (lane == 0) {
         out_m[size_t(r) * tiles + tile] = tmass;
@@ -19018,58 +19065,31 @@ _SAMPLED_TOPK_PASS2 = r"""
     const uint tiles = in_m_shape[1];
     const uint total_in = tiles * K;
 
-    threadgroup float vals[K];
-    threadgroup uint ids[K];
-    threadgroup float lane_v[32];
-    threadgroup uint lane_i[32];
-    for (uint k = lane; k < K; k += 32) {
-        vals[k] = -INFINITY;
-        ids[k] = 0xffffffffu;
-    }
-    simdgroup_barrier(mem_flags::mem_threadgroup);
-
+    SampledTopK<K> top;
     float mass = 0.0f;
     for (uint t = lane; t < tiles; t += 32) {
         mass += in_m[size_t(r) * tiles + t];
     }
     float total_mass = simd_sum(mass);
 
-    float kth_v = -INFINITY;
-    uint kth_i = 0xffffffffu;
     const size_t base = size_t(r) * total_in;
     for (uint off = 0; off < total_in; off += 32) {
         uint idx = off + lane;
         float v = idx < total_in ? in_v[base + idx] : -INFINITY;
         uint id = idx < total_in ? in_i[base + idx] : 0xffffffffu;
-        bool hit = (idx < total_in) && (v > kth_v || (v == kth_v && id < kth_i));
-        uint mask = uint(simd_vote::vote_t(simd_ballot(hit)));
-        if (mask != 0) {
-            lane_v[lane] = v;
-            lane_i[lane] = id;
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            if (lane == 0) {
-                while (mask != 0) {
-                    uint b = ctz(mask);
-                    mask &= mask - 1;
-                    float cv = lane_v[b];
-                    uint ci = lane_i[b];
-                    if (cv > vals[K - 1] || (cv == vals[K - 1] && ci < ids[K - 1])) {
-                        uint pos = K - 1;
-                        while (pos > 0 && (cv > vals[pos - 1] || (cv == vals[pos - 1] && ci < ids[pos - 1]))) {
-                            vals[pos] = vals[pos - 1];
-                            ids[pos] = ids[pos - 1];
-                            --pos;
-                        }
-                        vals[pos] = cv;
-                        ids[pos] = ci;
-                    }
-                }
-            }
-            simdgroup_barrier(mem_flags::mem_threadgroup);
-            kth_v = vals[K - 1];
-            kth_i = ids[K - 1];
+        top.offer(v, id, lane);
+    }
+    top.finish(lane);
+    threadgroup float vals[K];
+    threadgroup uint ids[K];
+    for (uint j = 0; j < top.slots; ++j) {
+        uint k = lane * top.slots + j;
+        if (k < K) {
+            vals[k] = top.values[j];
+            ids[k] = top.tokens[j];
         }
     }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
     if (lane == 0) {
         float thresh_p = -INFINITY;
         const float top_p = params[0];
@@ -19114,10 +19134,10 @@ def _sampled_topk_kernels():
     return (
         mx.fast.metal_kernel(name = "unsloth_sampled_topk_p1", input_names = ["x", "norm"],
                              output_names = ["out_v", "out_i", "out_m"], compile_options = {"math_mode": "safe"},
-                             source = _SAMPLED_TOPK_PASS1),
+                             header = _SAMPLED_TOPK_HEADER, source = _SAMPLED_TOPK_PASS1),
         mx.fast.metal_kernel(name = "unsloth_sampled_topk_p2", input_names = ["in_v", "in_i", "in_m", "keys", "params", "typed"],
                              output_names = ["out_tok", "out_lp"], compile_options = {"math_mode": "safe"},
-                             source = _SAMPLED_TOPK_PASS2.replace("@GUMBEL@", _GUMBEL_SOURCE)),
+                             header = _SAMPLED_TOPK_HEADER, source = _SAMPLED_TOPK_PASS2.replace("@GUMBEL@", _GUMBEL_SOURCE)),
     )
 
 

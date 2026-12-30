@@ -778,6 +778,72 @@ def test_a_replay_that_failed_does_not_shift_the_next_one(host, monkeypatch):
     assert torch.equal(step(True), want) and KO.KEPT_OUTPUT_STATS["taken_nf4_narrow"] == 2 + 1 + 2
 
 
+class _TanhMLP(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, up, down, leave_out):
+        def product(kind, x, w):
+            saved = KO.take(kind, [(x.shape[0], w.shape[1])], x.dtype)
+            if saved is not None:
+                return saved[0].read()
+            y = x @ w
+            KO.keep(kind, [y])
+            return y
+        h = torch.tanh(product("linear_wide", x, up))
+        ctx.save_for_backward(h, up, down)
+        return x.new_full(x.shape, float("nan")) if leave_out else product("linear", h, down)
+
+    @staticmethod
+    def backward(ctx, dy):
+        h, up, down = ctx.saved_tensors
+        return (dy @ down.t() * (1 - h * h)) @ up.t(), None, None, None
+
+
+class _OffloadedLayer(torch.nn.Module):
+    def __init__(self, seed):
+        from unsloth_zoo import block_swap as bs
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        self.up, self.down = torch.randn(16, 32, generator = g), torch.randn(32, 16, generator = g)
+        swap = bs.BlockSwap.__new__(bs.BlockSwap)
+        swap._leave = lambda i, module, output: output
+        self.register_forward_hook(swap._post(0))
+
+    def forward(self, x):
+        from unsloth_zoo.gradient_checkpointing import gradient_checkpoint_replay_module
+        return x + _TanhMLP.apply(x, self.up, self.down, gradient_checkpoint_replay_module() is self)
+
+
+def test_an_mlp_output_the_replay_leaves_out_is_not_kept(host, monkeypatch):
+    layers, x0 = [_OffloadedLayer(seed) for seed in range(4)], torch.randn(12, 16)
+
+    def step():
+        KO.step_begin(12)
+        KO.KEPT_OUTPUT_STATS.clear()
+        h = x = x0.clone().requires_grad_()
+        for layer in layers:
+            h = _reentrant("unsloth")(layer.__call__, h)
+        h.square().sum().backward()
+        s = KO.KEPT_OUTPUT_STATS
+        assert torch.equal(h, want[0]) and torch.equal(x.grad, want[1])
+        return [s[k] for k in ("kept_linear_wide", "taken_linear_wide", "kept_linear", "taken_linear")]
+
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "0")
+    h = x = x0.clone().requires_grad_()
+    for layer in layers:
+        h = layer(h)
+    h.square().sum().backward()
+    want = h.detach(), x.grad
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    assert [step() for _ in range(4)][1:] == [[4, 4, 0, 0]] * 3
+    assert not KO._STATE.used["linear"] and not KO._STATE.layer["linear"]
+    seen = []
+    observer = layers[2].register_forward_hook(lambda module, args, output: seen.append(output))
+    assert [step() for _ in range(4)][2:] == [[4, 4, 1, 1]] * 2
+    assert len(seen) == 8 and all(torch.isfinite(output).all() for output in seen)
+    observer.remove()
+    assert [step() for _ in range(3)][1:] == [[4, 4, 0, 0]] * 2
+
+
 def _trial(monkeypatch, gains, steps = 40, tokens = lambda step: 1000):
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
     now, x, got = [0.0], torch.zeros(4, 8), ()

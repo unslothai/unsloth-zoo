@@ -80,6 +80,7 @@ except:
 pass
 from transformers.modeling_utils import PushToHubMixin
 from transformers.pytorch_utils import Conv1D
+import copy
 import json
 import ntpath
 import os
@@ -516,13 +517,17 @@ def _swapped_resident(module):
 
 def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if lora_stats.lora_A is None or lora_stats.lora_B is None: return W
-    # A Conv2d can share a target name with a linear (e.g. `proj`); addmm_ would fail with an opaque error.
+    if (W.ndim > 2 and lora_stats.lora_A.shape[1:] == W.shape[1:] and lora_stats.lora_B.shape[0] == W.shape[0]
+            and getattr(getattr(lora_stats, "module", None), "groups", 1) == 1):
+        flat = copy.copy(lora_stats)
+        flat.lora_A, flat.lora_B = lora_stats.lora_A.flatten(1), lora_stats.lora_B.flatten(1)
+        return _merge_lora(W.flatten(1), flat, name).unflatten(1, W.shape[1:])
     if W.ndim != 2:
         raise ValueError(
             f"Unsloth: cannot merge a LoRA adapter into `{name}`, whose weight has shape "
-            f"{tuple(W.shape)}. A LoRA delta is a matrix, so only 2-D weights can take "
-            "one, and this target is not one (a convolution, most likely, sharing its "
-            "name with a linear layer that is a legitimate target).\n"
+            f"{tuple(W.shape)}. Only linear layers and convolutions without groups can be "
+            "merged, and this target is neither (a convolution with groups, most likely, "
+            "sharing its name with a layer that is a legitimate target).\n"
             "Exclude it from `target_modules` with a more specific pattern, for example a "
             "regex that anchors on the parent module, then merge again.\n"
             "If you believe this target should be mergeable, please report it at "
