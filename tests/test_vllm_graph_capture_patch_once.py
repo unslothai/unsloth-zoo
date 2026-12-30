@@ -128,6 +128,7 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
 
 def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
     import importlib.machinery
+    import importlib.util
 
     class GPUModelRunner:
         def capture_model(self, *args, **kwargs):
@@ -155,15 +156,20 @@ def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
         modules["vllm.v1.worker.gpu"] = modules["vllm.v1.worker.gpu.model_runner"] = None
     for name, value in modules.items():
         monkeypatch.setitem(sys.modules, name, value)
+    # Where the installed vLLM cannot start, Unsloth's find_spec hides every vllm name, these fakes too.
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name, package = None: getattr(modules.get(name), "__spec__", None),
+    )
     return GPUModelRunner
 
 
 def test_runner_v2_only_is_patched_without_v1_warning(monkeypatch, capsys):
     v2 = _fake_vllm_v2_only(monkeypatch)
     vllm_utils.patch_vllm_graph_capture()
-    assert getattr(v2.capture_model, "_unsloth_graph_capture", False)
+    out = capsys.readouterr().out
+    assert getattr(v2.capture_model, "_unsloth_graph_capture", False), out
     assert v2().capture_model() == "captured_v2"
-    assert "Could not patch" not in capsys.readouterr().out
+    assert "Could not patch" not in out
 
 
 def test_missing_v1_without_v2_still_warns(monkeypatch, capsys):

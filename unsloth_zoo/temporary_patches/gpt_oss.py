@@ -74,6 +74,7 @@ from .utils import (
     output_cache,
     _renamed_cache_param,
 )
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from unsloth_zoo.hf_utils import dtype_from_config
 torch_cuda_device = torch.cuda.device
 
@@ -1482,7 +1483,7 @@ class GptOssExpertsBnb4bit(nn.Module):
                     c for c in (getattr(_ckpt, "_StopRecomputationError", None), getattr(_ckpt, "CheckpointError", None))
                     if c is not None
                 )
-                if isinstance(exc, control) or isinstance(exc, torch.OutOfMemoryError):
+                if isinstance(exc, control) or is_out_of_memory(exc):
                     raise
                 import os as _os
                 if _os.environ.get("UNSLOTH_ENABLE_LOGGING", "0") == "1":
@@ -2476,7 +2477,7 @@ def _ogs_dense_chunks(weight, precision_config, dtype):
                 blocks[first:last].contiguous().view(last - first, N, K // 32, 16),
                 scales[first:last].contiguous(), dtype = dtype, transpose = True,
             )
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # mxfp4_dequantize re-raises OOM so the caller shrinks the chunk: a 2 GiB stack does not fit a T4.
             if step == 1:
                 raise
@@ -2566,7 +2567,7 @@ def _ogs_mm_fp32(a, b, bias = None):
         try:
             y = torch.mm(a, b, out_dtype = torch.float32)  # torch >= 2.8: bf16 inputs, fp32 output
             _OGS_MM_OUT_DTYPE[key] = True
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except (TypeError, RuntimeError, NotImplementedError):
             _OGS_MM_OUT_DTYPE[key] = False
@@ -2988,7 +2989,7 @@ def _try_grouped_bnb4bit(self, hidden_states, router_indices, routing_weights,
         )
         if isinstance(exc, control):
             raise
-        if isinstance(exc, torch.cuda.OutOfMemoryError):
+        if is_out_of_memory(exc):
             # Adapter-free no-grad passes retry on the loop, which dequantizes one expert at a time.
             if torch.is_grad_enabled() or getattr(self, "_unsloth_grouped_lora", None) is not None:
                 raise

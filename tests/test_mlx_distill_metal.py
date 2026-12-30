@@ -131,3 +131,42 @@ def test_grpo_terminal_set_and_separate_teacher():
     separate = np.array(grpo_distillation_teacher(teacher_model=teacher)(model, tokens))
     assert np.abs(separate - np.array(grpo_terminal_logps(teacher, tokens, 1.0))).max() < 1e-5
     assert np.abs(separate - np.array(grpo_terminal_logps(model, tokens, 1.0))).max() > 1e-4
+
+
+@pytest.mark.parametrize("kind", ["sft", "gkd", "seq_kd", "distillation"])
+def test_sampled_distillation_trains_on_its_own_completions(tmp_path, monkeypatch, kind):
+    from unsloth_zoo.mlx import generate
+    from unsloth_zoo.mlx.trainer import (
+        MLXDistillationConfig, MLXDistillationTrainer, MLXGKDConfig, MLXGKDTrainer, MLXTrainer, MLXTrainingConfig,
+    )
+    student, teacher, writers = _perturb(_lora_llama()), _perturb(_lora_llama(), seed=2), []
+    sample = generate.generate_batch
+    monkeypatch.setattr(generate, "generate_batch", lambda model, *args, **kwargs: writers.append(model) or sample(model, *args, **kwargs))
+    common = dict(output_dir=str(tmp_path), per_device_train_batch_size=2, gradient_accumulation_steps=2, max_steps=2, logging_steps=1,
+                  max_seq_length=32, learning_rate=1e-2, weight_decay=0.0, save_steps=0, report_to="none")
+    rows = [{"input_ids": [5, 6, 7, 8, 9, 2], "labels": [-100, -100, -100, 8, 9, 2]}] * 4
+    if kind == "sft":
+        trainer = MLXTrainer(student, _TOKENIZER, rows, args=MLXTrainingConfig(
+            gkd_lmbda=1.0, gkd_max_new_tokens=6, teacher_model_name_or_path="base", **common))
+    elif kind == "distillation":
+        prompts = [{"prompt": "abc"}, {"prompt": "hello"}]
+        trainer = MLXDistillationTrainer(student, _TOKENIZER, prompts * 2, [{"prompt": "eval"}] * 2, teacher_model=teacher,
+                                         args=MLXDistillationConfig(max_completion_length=6, eval_steps=1, log_completions=True, **common))
+    else:
+        trainer = MLXGKDTrainer(student, _TOKENIZER, rows, teacher_model=teacher, args=MLXGKDConfig(
+            max_new_tokens=6, lmbda=float(kind == "gkd"), seq_kd=kind == "seq_kd", **common))
+    before = {name: mx.array(value) for name, value in tree_flatten(student.trainable_parameters())}
+    trainer.train()
+    assert len(writers) == (6 if kind == "distillation" else 4) and all(model is (teacher if kind == "seq_kd" else student) for model in writers)
+    if kind == "distillation":
+        import pandas as pd
+
+        folder = tmp_path / "completions"
+        for step in (1, 2):
+            train = pd.read_parquet(folder / f"completions_{step:05d}.parquet")
+            held = pd.read_parquet(folder / f"eval_completions_{step:05d}.parquet")
+            assert len(train) == 4 and len(held) == 2
+            assert set(train.prompt).isdisjoint(held.prompt)
+    assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(student.trainable_parameters()))
+    logs = {name for entry in trainer.state.log_history for name in entry}
+    assert (kind == "distillation") == ({"entropy", "eval_entropy", "completions/mean_length", "eval_completions/mean_length"} <= logs)

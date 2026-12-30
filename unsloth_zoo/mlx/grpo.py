@@ -29,16 +29,15 @@ from . import generate as generate_module
 from .generate import GenerationDefaults, GenerationRequest, SamplingParams
 from .preference import (
     PromptVideo, _answer_cross_attention, _bind_prompt_media, _chat_template, _follows_prompt_layout,
-    _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
+    _generation_media, _make_preference_cce_scorer, _prompt_audio, _prompt_inputs, _preference_ids,
     _prepare_scoring_batch, _prompt_has_part, _require_text_turns, _supports_joint_media,
-    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, shared_prompt_rung,
+    _preference_logits, _reference_scorer, _response_mask, _supervised_tokens, _vision_media_items, shared_prompt_rung,
 )
 from .batch_rows import reads_batch_rows
 from .utils import (
     compile_step,
     live_state,
     _VIDEO_PART_TYPES,
-    _VLM_POSITION_GENERATING_MODEL_TYPES,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
     _as_numpy_vlm_field,
@@ -1406,10 +1405,7 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_templ
         return tuple(int(token) for token in ids), text, images, None
     inputs = _prompt_inputs(processor, [text], [images])
     ids = tuple(int(token) for token in _as_numpy_vlm_field(inputs, "input_ids")[0])
-    return ids, text, images, {
-        key: value for key, value in inputs.items()
-        if key not in ("input_ids", "attention_mask") and not key.startswith("_unsloth_")
-    }
+    return ids, text, images, _generation_media(inputs)
 
 
 def _grpo_vision_batch(processor, model_config, batch, lengths, media):
@@ -1443,17 +1439,8 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
         inputs[name] = np.zeros(batch.shape, dtype=values.dtype)
         for row, (prompt_length, _) in enumerate(lengths):
             inputs[name][row, :prompt_length] = values[row, :prompt_length]
-    rebuilt = (
-        _VLM_WIDTH_GENERATED_KEYS
-        if _config_get(model_config, "model_type") in _VLM_POSITION_GENERATING_MODEL_TYPES else ()
-    )
-    for key, value in outputs.items():
-        if (
-            key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS
-            or key in rebuilt or key.startswith("_unsloth_")
-        ):
-            continue
-        if key != "cross_attention_mask" and _follows_prompt_layout(key, value, ids.shape):
+    for key, value in _vision_media_items(outputs, _config_get(model_config, "model_type")):
+        if _follows_prompt_layout(key, value, ids.shape):
             raise NotImplementedError(
                 f"Unsloth MLX GRPO: {type(processor).__name__} returns {key!r} aligned "
                 "with the prompt as it laid it out, which a rollout re-lays. This "
@@ -3019,7 +3006,7 @@ def grpo_sampling(config, vllm=False):
     unsupported = sorted(set(kwargs) - set(_GENERATION_KWARGS))
     if unsupported:
         raise ValueError(
-            f"Unsloth MLX GRPO: generation_kwargs {unsupported} are not supported; "
+            f"Unsloth MLX: generation_kwargs {unsupported} are not supported; "
             f"MLX rollouts take {', '.join(_GENERATION_KWARGS)}."
         )
     if kwargs.pop("do_sample", True) is not True:

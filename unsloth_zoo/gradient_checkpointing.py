@@ -40,6 +40,7 @@ from .device_type import (
     DEVICE_COUNT,
     ALLOW_PREQUANTIZED_MODELS,
 )
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "calculate_n_gradient_checkpoints",
@@ -2837,7 +2838,7 @@ class NonReentrantActivationOffloader:
         if not span: return x.expand(shape)
         try:
             buffer = x.new_empty(span)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             # No dense fallback: a block branching on the layout would compute other grads in the recompute.
             self.stats["layout_oom"] += 1
             _empty_device_cache(x.device)
@@ -3009,7 +3010,7 @@ class NonReentrantActivationOffloader:
             self._record_stream(x, compute)
             try:
                 x = x.clone()
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 self.stats["snapshot_oom"] += 1
                 return self._to_pinned_in_order(record, x, nbytes)
             except BaseException:
@@ -3148,7 +3149,7 @@ class NonReentrantActivationOffloader:
             # An expanded input copies one repeat; unpack expands it again.
             snap = (x if layout is None or layout[3] == layout[0] else
                     x.as_strided(layout[3], layout[1], x.storage_offset())).clone()
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             self.stats["snapshot_oom"] += 1
             return False
         stream = self._current_stream(x.device.index)
@@ -3211,7 +3212,7 @@ class NonReentrantActivationOffloader:
         # Allocated on the compute stream, which consumes it; the side stream waits for the block's earlier users.
         try:
             x = self._empty_on_device(record.host, record.device)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return  # unpack reloads it in place instead
         side.wait_stream(compute)
         if record.copied is not None: side.wait_event(record.copied)

@@ -13,6 +13,7 @@ from .mxfp4_dequant import Mxfp4ExpertParam, is_mxfp4_expert_param, mxfp4_dequan
 from .mxfp4_gemm import _gemv_rows, mxfp4_gemm_available, mxfp4_grouped_gemv_available, mxfp4_grouped_matmul
 from .rocm_build import is_rocm_torch
 from .rocm_expert_tiles import KERNEL_MAX_ROWS
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 try:
     # Bit-identical to the eager combine; returns None off CUDA or without Triton.
@@ -170,7 +171,7 @@ def _active_grouped_mm(inputs, param, counts, dtype, transpose, out_dim, budget 
             out = _add_after(_masked_grouped_mm(inputs, weight, ends, 0, inputs.new_zeros((M, out_dim))), addend)
         else:
             out = _grouped_mm(inputs, weight, ends, addend)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         if _tracing_or_capturing(inputs.device):
             raise
         _CHUNK_BUDGET[inputs.device.index] = [max(1, M // 2) * dense, _CHUNK_RETRY_CALLS, M * dense]
@@ -274,7 +275,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
                     out = _masked_grouped_mm(inputs, weight, ends_device, 0, inputs.new_zeros((inputs.shape[0], out_dim)))
                     return _add_after(out, addend)
                 return _grouped_mm(inputs, weight, ends_device, addend)
-            except torch.cuda.OutOfMemoryError:
+            except out_of_memory_errors():
                 if not adaptive:
                     raise
                 weight = None
@@ -310,7 +311,7 @@ def _chunked_grouped_mm(inputs, param, counts, ends, dtype, transpose, host_ends
                 return result
             out[row_start:row_end] = result
             del result
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             if not adaptive:
                 raise
             weight = None
@@ -405,7 +406,7 @@ def _chunked_grouped_mm_on_device(inputs, param, counts, dtype, transpose, step,
                 lo = ends[first - 1] if first > 0 else ends.new_zeros(())
                 keep = (row >= lo) & (row < ends[last - 1])
                 out = torch.where(keep, part, out)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             if capturing:
                 raise
             weight = part = None

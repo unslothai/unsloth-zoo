@@ -271,10 +271,17 @@ def _prompt_inputs(processor, texts, media_rows, model_config=None):
         )
         inputs["input_ids"] = expanded["input_ids"]
         inputs["attention_mask"] = expanded["attention_mask"]
-    timing = inputs.pop("_unsloth_second_per_grid_ts", None)
-    if timing:
-        inputs["second_per_grid_ts"] = np.asarray(timing, dtype=np.float32)
     return inputs
+
+
+def _generation_media(inputs):
+    media = {
+        key: value for key, value in inputs.items()
+        if key not in ("input_ids", "attention_mask", "labels") and not key.startswith("_unsloth_")
+    }
+    if timing := inputs.get("_unsloth_second_per_grid_ts"):
+        media["second_per_grid_ts"] = np.asarray(timing, dtype=np.float32)
+    return media
 
 
 def _prepare_scoring_batch(inputs, model_config, processor):
@@ -1122,7 +1129,7 @@ _IMAGE_COPIES = "_unsloth_image_copies"
 
 
 def _follows_prompt_layout(key, value, text_shape):
-    if key in _VLM_PATCH_KEYS or key in _VLM_TOKEN_SPAN_KEYS:
+    if key == "cross_attention_mask" or key in _VLM_PATCH_KEYS or key in _VLM_TOKEN_SPAN_KEYS:
         return False
     shape = getattr(value, "shape", None)
     return (
@@ -1166,6 +1173,15 @@ def _branch_spans(value, positions, lengths, mask):
     return bounds
 
 
+def _vision_media_items(outputs, model_type):
+    rebuilt = _VLM_WIDTH_GENERATED_KEYS if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES else ()
+    for key, value in outputs.items():
+        if key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt:
+            continue
+        if key == "_unsloth_second_per_grid_ts" or not key.startswith("_unsloth_"):
+            yield key, value
+
+
 def _vision_batch(
     processor, model_config, rows, prompt_arrays, ids, lengths, *, same_pixels=False, split=False,
 ):
@@ -1191,19 +1207,8 @@ def _vision_batch(
                 "same size for a row on every read; a random resize or crop "
                 "changes it."
             )
-        rebuilt = (
-            _VLM_WIDTH_GENERATED_KEYS
-            if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES
-            else ()
-        )
-        for key, value in outputs.items():
-            if (
-                key in ("input_ids", "attention_mask", "labels")
-                or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt
-                or key.startswith("_unsloth_")
-            ):
-                continue
-            if key != "cross_attention_mask" and _follows_prompt_layout(key, value, text_shape):
+        for key, value in _vision_media_items(outputs, model_type):
+            if _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "
                     f"{key!r} aligned with the prompt as it laid it out, which "

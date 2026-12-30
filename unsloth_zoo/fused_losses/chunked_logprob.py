@@ -21,6 +21,7 @@ from unsloth_zoo.rocm_build import is_rocm_torch
 from unsloth_zoo.rocm_gemm_ktail import spare_rows, token_parts
 from unsloth_zoo.utils import _is_out_of_memory
 from unsloth_zoo.temporary_patches.common import CHUNK_ALIGN_ROWS, torch_compile_options
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 
 def _env_float(name, default):
@@ -214,7 +215,7 @@ def _mm_fp32(a, b):
     if _FP32_OUT_GEMM and a.dtype in (torch.float16, torch.bfloat16) and a.is_cuda:
         try:
             return torch.mm(a, b, out_dtype = torch.float32)
-        except torch.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except (TypeError, RuntimeError):
             pass
@@ -232,7 +233,7 @@ def _project(hidden, weight, bias, compute_dtype, fp32_out = False):
         try:
             out = torch.mm(h, w.t(), out_dtype = torch.float32)
             return out if bias is None else out + bias.float()
-        except torch.OutOfMemoryError:
+        except out_of_memory_errors():
             raise
         except (TypeError, RuntimeError):
             pass
