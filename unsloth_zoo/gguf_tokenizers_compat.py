@@ -184,7 +184,7 @@ SENTENCEPIECE_PROTOBUF_MARKER = "# unsloth: sentencepiece built for a newer prot
 def _unsloth_sentencepiece_protobuf():
     # sentencepiece 0.2.3 refuses protobuf below 7.36.1 (Colab has 6.33.6); Transformers ships its file for older ones.
     # Acts only when the file is imported: llama.cpp picks the protobuf backend right before, for XLM-RoBERTa and T5.
-    import importlib, sys
+    import sys
     if sys.platform == "win32": return False
 
     class Finder:
@@ -199,11 +199,12 @@ def _unsloth_sentencepiece_protobuf():
             def exec_module(module):
                 try: run(module)
                 except Exception:
-                    for older in ("sentencepiece_model_pb2_new", "sentencepiece_model_pb2"):
-                        try: sys.modules[name] = importlib.import_module("transformers.utils." + older)
-                        except Exception: continue
-                        return
-                    raise
+                    try: from transformers.utils import sentencepiece_model_pb2_new as older
+                    except Exception:
+                        try: from transformers.utils import sentencepiece_model_pb2 as older
+                        except Exception: older = None
+                    if older is None: raise
+                    sys.modules[name] = older
             spec.loader.exec_module = exec_module
             return spec
     sys.meta_path.insert(0, Finder)
