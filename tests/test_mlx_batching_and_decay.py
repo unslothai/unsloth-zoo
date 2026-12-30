@@ -3348,7 +3348,6 @@ def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch
 
 
 def _eval_rows(kind, tmp_path):
-    """Rows as a dataset that opens its pictures on each read returns them."""
     import base64
     import io
     from PIL import Image
@@ -3572,7 +3571,6 @@ def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume
         rows[7]["images"] = [str(tmp_path / "gone.png")]
     proc = _tiny_qwen_processor(draws=case == "draws")
     if case.startswith("mlx arrays"):
-        # What mlx-vlm's own processors return.
         def call(self, *args, _call=type(proc).__call__, **kwargs):
             return {key: mx.array(np.asarray(value)) for key, value in _call(self, *args, **kwargs).items()}
 
@@ -3615,7 +3613,6 @@ def test_vlm_batches_prepared_during_the_step_train_the_same(monkeypatch, tmp_pa
     if case == "draws":
         assert (used, threaded) == (0, 0)
     elif case != "broken row":
-        # The first four batches are prepared by the main thread, and nothing is prepared for a step after the last.
         assert used == threaded == (24 if case == "accumulation" else 12) - 4
         assert calls_ahead == calls
 

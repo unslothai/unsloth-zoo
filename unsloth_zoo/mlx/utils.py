@@ -7418,7 +7418,6 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 
 _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
-# id(picture as the row holds it) -> None, or (image size, resized picture). Only for objects that the rows keep alive.
 _VLM_KEPT_PICTURES = contextvars.ContextVar("vlm_kept_pictures", default=None)
 
 
@@ -10590,7 +10589,7 @@ def _build_response_masked_vlm_batch(
     width_policy=None,
     collated=None,
 ):
-    """target_width pads after expansion and masking so tails stay inert; collated is _collate_vlm_batch's result."""
+    """target_width pads after expansion and masking so tails stay inert."""
     staged, is_prompt_completion = collated or _collate_vlm_batch(
         items, processor, max_seq_length, image_size,
         reject_mlx_valued=reject_mlx_valued,
@@ -11455,7 +11454,6 @@ def recompute_in_backward(fn, captured):
 
 
 def _preprocessing_rng_states(with_mlx=True):
-    """Comparable copies of the global generators a processor can draw from; an unreadable one equals nothing."""
     states = []
     torch_module = sys.modules.get("torch")
     for read in (
@@ -11514,7 +11512,6 @@ def _vlm_pipeline_is_library_code(processor, *hooks):
 
 @contextlib.contextmanager
 def _preserved_preprocessing_rng(with_mlx=True):
-    """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
     states = []
     try:
         states.append((random.setstate, random.getstate()))
@@ -11612,7 +11609,6 @@ def _vlm_releasable_image_path(value):
 
 
 def _map_vlm_row(item, change, _depth=0):
-    """Puts change(value) in place of each value it changes; containers are copied only where something changed."""
     if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
         return item
     changed = change(item)
@@ -11635,7 +11631,6 @@ def _map_vlm_row(item, change, _depth=0):
             return walked
         if type(item) is tuple:
             return tuple(walked)
-        # Rebuild with the concrete type so namedtuples are not flattened.
         try:
             return type(item)(*walked)
         except TypeError:
@@ -11841,7 +11836,6 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         return self._build_items(index, self._items(index), target_width)
 
     def _collate(self, index, on_thread=False):
-        """The part of a batch that needs no GPU."""
         return _collate_vlm_batch(
             self._items(index), self._processor, self.max_seq_length, self._image_size,
             reject_mlx_valued=on_thread,
@@ -12202,14 +12196,10 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
 
 
 class VLMBatchAhead:
-    """Prepares the next vision batch on a thread, but only while the main thread waits for the GPU.
+    """Prepares the next vision batch on a thread, joined at the step's end; random draws or errors are redone inline."""
 
-    The thread ends with the step, so callbacks, evaluation, saves and the end of training never run beside it. What
-    it cannot do like the main thread (random draws, errors) is dropped and done there at its turn.
-    """
-
-    MIN_SECONDS, MIN_SHARE = 0.005, 0.01  # of a step, before a thread is worth it
-    SLOW_BATCHES = 3  # in a row: one slow read is no reason
+    MIN_SECONDS, MIN_SHARE = 0.005, 0.01
+    SLOW_BATCHES = 3
     MAX_BYTES = 256 * 1024 ** 2
 
     def __init__(self, plan):
@@ -12261,7 +12251,6 @@ class VLMBatchAhead:
 
     @contextlib.contextmanager
     def during_step(self, visit):
-        """visit: the next one, or None when training ends with this step."""
         if not self.usable:
             yield
             return
@@ -12290,7 +12279,6 @@ _VLM_EVAL_KEPT_BYTES = 256 * 1024 ** 2
 
 
 def _vlm_eval_room():
-    """Prepared evaluation batches held between evaluations; the others are built again from the resized pictures."""
     try:
         memory = int(mx.device_info(mx.gpu).get("memory_size") or 0) if mx.metal.is_available() else 0
     except Exception:
@@ -12299,8 +12287,6 @@ def _vlm_eval_room():
 
 
 class VLMEvalBatchPlan(FiniteVLMBatchPlan):
-    """Reads and prepares each batch when the first evaluation reaches it, so a stop is seen between batches."""
-
     __slots__ = ("_read_row", "_kept", "_room", "_pictures")
 
     def __init__(self, read_row, schedule, *args, **kwargs):
@@ -12312,7 +12298,6 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         self._pictures = {}
 
     def _read(self, slots):
-        """The library's own code draws no random numbers, but a dataset can."""
         before = _preprocessing_rng_states()
         for slot in slots:
             if self._rows[slot] is None:
@@ -12398,7 +12383,6 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
 
 
 def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_length, **options):
-    """The batches of create_vlm_batches, without all prepared pictures in memory where that gives the same values."""
     image_size = _resolve_vlm_image_size(options.get("image_size"), config, processor)
     if not _vlm_pipeline_is_library_code(processor, options.get("response_mask_fn"), image_size):
         return create_vlm_batches(dataset, processor, config, batch_size, max_seq_length, **options)
