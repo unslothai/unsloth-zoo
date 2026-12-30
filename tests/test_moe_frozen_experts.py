@@ -107,7 +107,7 @@ class _Host:
     def free_ram(self):
         return self.ram
 
-    def quarter_free_ram(self):
+    def spare_ram(self):
         return self.ram if self.quarter is None else self.quarter
 
     def idle_pool(self):
@@ -614,3 +614,16 @@ def test_no_nf4_product_is_tried_where_the_link_is_full(host, monkeypatch, share
         now[0] += 2
     assert KO.KEPT_OUTPUT_STATS["kept_linear_attention"]
     assert bool(KO.KEPT_OUTPUT_STATS["kept_nf4_wide"]) == tried and KO.KEPT_OUTPUT_STATS["link_full"] == (not tried)
+
+
+def test_the_shared_ram_budget_leaves_a_quarter_free(monkeypatch):
+    from unsloth_zoo import memory_budget as mb
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr(mb, "host_memory_bytes", lambda: (64 << 30, 40 << 30))
+    assert mb.spare_host_ram_bytes() == 24 << 30 and mb.spare_host_ram_bytes(0.5) == 8 << 30
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    assert mb.spare_host_ram_bytes() == 12 << 30
+    monkeypatch.setattr(mb, "host_memory_bytes", lambda: (64 << 30, 10 << 30))
+    assert mb.spare_host_ram_bytes() == mb.spare_host_ram_bytes(held = 1 << 30) == 0
+    monkeypatch.setattr("unsloth_zoo.saved_attention.host_pool_bytes", lambda: 8 << 30)
+    assert KO._Cuda().spare_ram() == 5 << 30   # what is held counts, less this rank's part of the 6 GiB missing

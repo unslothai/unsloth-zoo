@@ -153,12 +153,11 @@ class _Cuda:
         from .saved_attention import host_pool_bytes
         return (_host_free()[1] - _RAM_MARGIN) // _local_world_size() + host_pool_bytes()
 
-    def quarter_free_ram(self):
-        """Host RAM to take while a quarter of it stays available."""
-        from .block_swap import _host_memory, _local_world_size
+    def spare_ram(self):
+        """As free_ram, but with a quarter of the RAM left available."""
+        from .memory_budget import spare_host_ram_bytes
         from .saved_attention import host_pool_bytes
-        total, available = _host_memory()
-        return (available - total // 4) // _local_world_size() + host_pool_bytes()
+        return spare_host_ram_bytes(held = host_pool_bytes())
 
     def idle_pool(self):
         from .saved_attention import host_pool_bytes
@@ -290,7 +289,7 @@ class _State:
         if swapped > self.swap_low:
             KEPT_OUTPUT_STATS["swapped_most"] = max(KEPT_OUTPUT_STATS["swapped_most"], swapped - self.swap_low)
         room, limits = int(_DEVICE.free_ram()) - (swapped - self.swap_low), {}
-        quarter, taken = int(_DEVICE.quarter_free_ram()) - (swapped - self.swap_low), 0
+        quarter, taken = int(_DEVICE.spare_ram()) - (swapped - self.swap_low), 0
         for kind in self.kinds:
             # A longer batch may take a quarter more than the last; pooled blocks are at most an eighth larger.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))

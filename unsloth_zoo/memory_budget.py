@@ -19,6 +19,7 @@ __all__ = [
     "cuda_usable_bytes",
     "cuda_reusable_bytes",
     "host_memory_bytes",
+    "spare_host_ram_bytes",
 ]
 
 def _max_flat_qlen(
@@ -199,4 +200,16 @@ def host_memory_bytes():
     if commit is not None:
         available = min(available, commit)
     return total, available
+pass
+
+def spare_host_ram_bytes(keep_free = 0.25, held = 0):
+    """The one budget for optional copies in host RAM: what this process may use for them while `keep_free` of the RAM
+    stays available. `held`: bytes it already has for the same purpose. Ask right before each allocation: a copy counts
+    for the others once its pages are in use."""
+    total, available = host_memory_bytes()
+    try:
+        ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or 1))
+    except ValueError:
+        ranks = 1
+    return max(0, int(available - total * keep_free) // ranks + held)
 pass
