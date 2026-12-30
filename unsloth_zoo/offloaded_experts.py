@@ -477,8 +477,10 @@ class OffloadedExperts:
             return
         old = e.owner[slots]
         e.slot[old[old >= 0]] = -1
-        e.owner[slots], e.slot[miss] = miss, slots
+        # A generate stopped during the copy must not leave slots that promise weights they do not hold.
+        e.owner[slots] = -1
         self._copy(e.cache, slots, e.scratch, miss)
+        e.owner[slots], e.slot[miss] = miss, slots
         self.stats["admitted"] += len(miss)
 
     def _copy(self, dst, to, src, at):

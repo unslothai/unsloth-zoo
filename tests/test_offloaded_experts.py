@@ -434,6 +434,47 @@ def test_a_stack_asked_for_by_an_interrupted_prompt_is_read_again(card):
             assert torch.equal(row, want)
 
 
+@pytest.mark.parametrize("experts", [Experts, ListedExperts, BlockExperts])
+def test_a_generate_stopped_at_any_copy_leaves_no_wrong_expert_in_the_cache(card, monkeypatch, experts):
+    layers = [Layer(s, experts) for s in range(3)]
+    xs = [torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s in range(12)]
+    copy, left = torch.Tensor.index_copy_, [None]
+
+    def index_copy_(self, *args):
+        if left[0] is not None:
+            left[0] -= 1
+            if left[0] < 0:
+                left[0] = None
+                raise KeyboardInterrupt
+        return copy(self, *args)
+
+    with torch.no_grad():
+        want = []
+        for x in xs:
+            for layer in layers:
+                x = layer(x)
+            want.append(x)
+        monkeypatch.setattr(torch.Tensor, "index_copy_", index_copy_)
+        stops = wrong = 0
+        while True:
+            layers = [Layer(s, experts) for s in range(3)]
+            sw = _swap(layers)
+            sw.lift_experts({_CARD: _room(sw, 3)})
+            _run(sw, layers, xs[0])
+            left[0] = stops
+            try:
+                for x in xs[1:4]:
+                    _run(sw, layers, x)
+            except KeyboardInterrupt:
+                stops += 1
+            else:
+                break   # ran through: every copy of these steps was stopped once
+            finally:
+                left[0] = None
+            wrong += any(not torch.equal(_run(sw, layers, x), y) for x, y in zip(xs, want))
+    assert stops > 12 and wrong == 0, (stops, wrong)
+
+
 def test_an_interrupted_prompts_copy_is_waited_for(card, monkeypatch):
     layers = [Layer(s) for s in range(3)]
     sw = _swap(layers)
