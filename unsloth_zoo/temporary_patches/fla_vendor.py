@@ -1606,7 +1606,14 @@ def _autocast_bf16(q):
         and torch.is_autocast_enabled("cuda")
         and torch.get_autocast_dtype("cuda") == torch.bfloat16
         and _GDN_AUTOCAST
+        and _core_lowers_too()
     )
+
+
+def _core_lowers_too():
+    # An older unsloth compares its compiled kernel in float32 with this one: bf16 here would switch the compiled one off.
+    core = sys.modules.get("unsloth.models._block_compile")
+    return core is None or hasattr(core, "_GDN_AUTOCAST")
 
 
 def _run_under_autocast(original, a):

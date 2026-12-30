@@ -5,6 +5,8 @@
 
 import contextlib
 import os
+import sys
+import types
 
 import pytest
 
@@ -56,6 +58,14 @@ def _kernel(seen):
 bf16, fp32 = torch.bfloat16, torch.float32
 
 
+CORE = "unsloth.models._block_compile"
+
+
+@pytest.fixture(autouse = True)
+def _no_core(monkeypatch):
+    monkeypatch.delitem(sys.modules, CORE, raising = False)
+
+
 @pytest.mark.parametrize("packed", [False, True])
 def test_float32_inputs_run_in_bf16_under_bf16_autocast(packed):
     seen = []
@@ -94,3 +104,22 @@ def test_other_calls_stay_as_they_are(monkeypatch):
         monkeypatch.setattr(fla_vendor, "_GDN_AUTOCAST", False)
         run(*_inputs())
     assert seen[-1:] == exact, "UNSLOTH_GDN_AUTOCAST=0"
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+@pytest.mark.parametrize("core, expected", [("none", bf16), ("older", fp32), ("new", bf16)])
+def test_an_older_unsloth_keeps_float32(monkeypatch, core, expected, compiled):
+    # Its self-check compares a float32 kernel with this one: in bf16 they differ and the compiled kernel is switched off.
+    if core != "none":
+        module = types.ModuleType(CORE)
+        if core == "new":
+            module._GDN_AUTOCAST = [True]
+        monkeypatch.setitem(sys.modules, CORE, module)
+    if compiled:
+        lowers = torch.compile(lambda x: x + fla_vendor._core_lowers_too(), backend = "eager", fullgraph = True)
+        assert bool(lowers(torch.zeros(1))) == (expected == bf16)
+        return
+    seen = []
+    with _autocast(bf16):
+        out = fla_vendor._make_cpu_gated_delta_rule(_kernel(seen), recurrent = False)(*_inputs())[0]
+    assert seen == [(expected, expected, expected, fp32, expected)] and out.dtype == fp32
