@@ -5013,6 +5013,34 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
+# In the order in which Transformers looks for them.
+_HUB_WEIGHT_FILES = ("model.safetensors", "model.safetensors.index.json", "pytorch_model.bin", "pytorch_model.bin.index.json")
+
+
+def _say_what_stays_on_the_hub(repo_id, token = None, revision = None):
+    """Called after merged weights were uploaded. Files of the user on the Hub are never deleted."""
+    try:
+        from huggingface_hub import HfApi
+        api = HfApi(token = token)
+        if api.file_exists(repo_id, "adapter_config.json", revision = revision):
+            print(
+                f"Unsloth: {repo_id} still holds a LoRA adapter (adapter_config.json) from an earlier upload. Nothing was "
+                "deleted, but loading this repo can apply that LoRA on top of the merged weights, or load the base "
+                "model instead of them. Delete that file on the Hub, or push to a new repo."
+            )
+        info = api.get_paths_info(repo_id, list(_HUB_WEIGHT_FILES), expand = True, revision = revision)
+        dates = {file.path: file.last_commit.date for file in info}
+        loaded, newest = next(name for name in _HUB_WEIGHT_FILES if name in dates), max(dates, key = dates.get)
+        if dates[loaded] < dates[newest]:
+            print(
+                f"Unsloth: {repo_id} still holds {loaded} from an earlier upload. Nothing was deleted, but "
+                f"Transformers loads that file instead of the new {newest}, so this repo still gives the OLD "
+                "weights. Delete that file on the Hub, or push to a new repo."
+            )
+    except Exception:
+        pass  # Only a hint: the upload itself is done.
+
+
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
@@ -5023,20 +5051,22 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
     with _pushes_merged(self, save_method, token) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
+    target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
+    revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision")
     processor_files = _kept_processor_files(self)
     if processor_files:
         from huggingface_hub import HfApi
         api = HfApi(token = token)
-        target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
         for path in processor_files:
-            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target,
-                            revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision"))
+            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target, revision = revision)
     if tokenizer is not None:
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
         with _left_padding_side(tokenizer, self):
             tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
+    if save_method != "lora":
+        _say_what_stays_on_the_hub(target, token, revision)
     return repo_id
 
 
