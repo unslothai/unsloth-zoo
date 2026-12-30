@@ -124,6 +124,17 @@ def test_phi4_distillation_takes_one_kind_of_media_per_batch():
         utils._processor_vlm_inputs(processor, ["a", "b"], [[], [object()]], None)
 
 
+def test_staged_media_counts_the_towers_it_is_first_to_read(monkeypatch):
+    checks, teacher = [], _Table(8, 2)
+    teacher.tower, teacher._unsloth_unread_modules = nn.Linear(2, 2, bias=False), ("tower",)
+    monkeypatch.setattr(distill, "preflight_memory", lambda resident_bytes, **_: checks.append(resident_bytes))
+    monkeypatch.setattr(distill, "forward_logits", lambda *_: mx.zeros((1, 3, 8)))
+    loss = _gkd_loss(teacher, _spec(), 8)
+    for vision, seen in ((None, [0]), ({"pixel_values": None}, [0]), ({"pixel_values": 1}, [0, 16]), ({"pixel_values": 1}, [0, 16])):
+        loss(_Table(8, 1), mx.zeros((1, 3), mx.int32), mx.array([[1, 3]]), None, vision)
+        assert checks == seen
+
+
 def _image(color):
     return Image.new("RGB", (8, 8), color)
 

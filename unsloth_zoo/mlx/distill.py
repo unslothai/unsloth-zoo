@@ -1135,11 +1135,14 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         last = mx.zeros((len(mask), 1))  # the batch runs whole, and its last position predicts nothing
         return mixed_loss(model, batch, *(mx.concatenate([a, last.astype(a.dtype)], axis = 1) for a in (targets, mask)))
 
-    def mixed_loss(model, inputs, targets, mask):
+    def count_media_towers(inputs):
         nonlocal deferred
         if deferred and isinstance(inputs, dict) and any(inputs.get(k) is not None for k in _VLM_RAGGED_MEDIA_PAYLOAD_KEYS):
             preflight_memory(resident_bytes = resident_bytes + deferred, **budget)
             deferred = 0
+
+    def mixed_loss(model, inputs, targets, mask):
+        count_media_towers(inputs)
         (student, teacher), step = hidden_route or (None, None), chunk_size * len(mask)
         with teacher_of(model) as scored:
             teacher_rows, teacher_head = score_rows(scored, teacher, inputs)
@@ -1160,6 +1163,7 @@ def build_gkd_loss_fn(teacher_model, args, vocab_size, batch_size,
         return (losses * mask).sum() / mx.maximum(mask.sum(), 1), mask.sum()
 
     def loss_fn(model, batch, lengths, labels=None, vision=None):
+        count_media_towers(vision)
         # Same positions as make_baseline_loss_fn: lengths window AND labels != -100.
         inputs = batch[:, :-1] if vision is None else vision  # a vision batch runs whole: its last position is dropped
         steps = mx.arange(1, batch.shape[1])
