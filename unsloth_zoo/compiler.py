@@ -4880,11 +4880,17 @@ def lora_input_already_there(module, x):
         and type(hook).__module__ == "accelerate.hooks"
         and not (hook.offload or hook.no_grad)
         and hook.execution_device in (x.device, str(x.device), x.device.index)
-        and getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
-        # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
-        and "_old_forward" in state
-        and isinstance(module._old_forward, torch_types.MethodType)
-        and module._old_forward.__func__ is type(module).forward
+        # An int8 or FP8 base gets its own forward together with this method, inside or in place of accelerate's.
+        and (
+            "_unsloth_lora_add" in state
+            or (
+                getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
+                # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
+                and "_old_forward" in state
+                and isinstance(module._old_forward, torch_types.MethodType)
+                and module._old_forward.__func__ is type(module).forward
+            )
+        )
     )
 
 def lora_plain_module(module, x):

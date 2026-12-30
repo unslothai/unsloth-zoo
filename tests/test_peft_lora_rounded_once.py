@@ -300,6 +300,23 @@ def test_a_packed_layer_of_a_split_model_or_with_two_adapters_keeps_a_small_lora
     assert all(torch.equal(a, b) for a, b in zip(*grads))
 
 
+@pytest.mark.parametrize("slot", ["forward", "_old_forward"])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_an_int8_or_fp8_base_of_a_split_model_keeps_a_small_lora(first, slot, compiled):
+    layer, x = _layer(), _x()
+    want = _grads(layer, x)
+    _placed(layer)
+    _packed(layer)
+    # int8 bases replace accelerate's forward, torchao's FP8 bases the one inside it.
+    setattr(layer.base_layer, slot, types.MethodType(lambda self, x: pytest.fail("rounded before the LoRA"), layer.base_layer))
+    run = layer
+    if compiled:
+        run = torch.compile(layer, backend="aot_eager")
+        run.parameters = layer.parameters
+    assert all(torch.equal(a, b) for a, b in zip(_grads(run, x), want))
+    assert False not in first
+
+
 @pytest.mark.parametrize("change", [None, _placed, _two_adapters])
 def test_few_rows_through_a_packed_layer_of_a_split_model_keep_pefts_order(first, change):
     layer = _layer()
