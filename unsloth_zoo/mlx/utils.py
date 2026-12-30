@@ -17085,6 +17085,8 @@ def _rewrite_mlx_vlm_tensor_for_gguf(name, tensor, sanitize_steps, norm_offset=1
             return new_name, tensor, True
 
     for candidate_name in _vlm_gguf_name_candidates(name):
+        if candidate_name == name and name.endswith(".conv.conv.weight"):
+            continue  # The MoE pass moves it; after a move here its replay would find no names to restore.
         for candidate_tensor in _vlm_gguf_tensor_candidates(
             name, tensor, norm_offset
         ):
@@ -17346,6 +17348,8 @@ def _inkling2_source_weights(weights):
 
 def _granite_hybrid_source_weights(weights):
     """Invert the expert split of mlx-lm's granitemoehybrid sanitize; returns what _inkling2_source_weights does."""
+    if not any(".block_sparse_moe.switch_mlp." in key for key in weights):
+        return None
     out = {}
     for key, value in weights.items():
         block, _, projection = key.rpartition(".block_sparse_moe.switch_mlp.")
@@ -17367,7 +17371,7 @@ _MLX_GGUF_SOURCE_LAYOUTS = {
 
 
 def _restore_mlx_gguf_source_layout(path):
-    """Returns the tensor count, or None when the model type is unregistered and the generic passes apply."""
+    """Returns the tensor count, or None when nothing here undoes the layout and the generic passes apply."""
     path = Path(path)
     config_path = path / "config.json"
     if not config_path.exists():
@@ -17382,6 +17386,8 @@ def _restore_mlx_gguf_source_layout(path):
             weights[name], shard_of[name] = tensor, file.name
     shards = {file.name: {} for file in files}
     restored = restore(weights)
+    if restored is None:
+        return None
     for name, (source, tensor) in restored.items():
         shards[shard_of[source]][name] = tensor
     del weights, restored, tensor

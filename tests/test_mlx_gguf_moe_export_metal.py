@@ -395,13 +395,12 @@ def _exported_for_llama_cpp(folder, model, config):
 
 
 @metal_only
-@pytest.mark.parametrize("model_type", list(_HYBRIDS))
-def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, model_type):
-    import importlib
-
-    module = importlib.import_module(f"mlx_lm.models.{model_type}")
+@pytest.mark.parametrize("package,model_type", [*(("mlx_lm", name) for name in _HYBRIDS), ("mlx_vlm", "lfm2_moe")])
+def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, model_type):
+    module = pytest.importorskip(f"{package}.models.{model_type}")
     config = dict(_HYBRIDS[model_type], model_type=model_type)
-    model = module.Model(module.ModelArgs.from_dict(config))
+    model = module.Model(getattr(module, "ModelArgs" if package == "mlx_lm" else "ModelConfig").from_dict(config))
+    model._is_vlm_model = package == "mlx_vlm"  # as the loader marks it
     params, exported = _exported_for_llama_cpp(tmp_path, model, config)
     assert not [name for name in exported if "switch_mlp" in name]
     if model_type == "granitemoehybrid":
