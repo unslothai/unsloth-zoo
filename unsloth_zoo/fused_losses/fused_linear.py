@@ -2242,22 +2242,32 @@ def _score_ids(targets, mask, score_ids, V, device):
     return torch.where(valid, ids, torch.zeros_like(ids)), valid
 
 
+def _score_dupes_block(ids, valid, gall):
+    same = valid.unsqueeze(2) & valid.unsqueeze(1) & (ids.unsqueeze(2) == ids.unsqueeze(1))
+    g_id = (same.to(gall.dtype) * gall.unsqueeze(1)).sum(-1) if gall is not None else None
+    scored = same[:, :, 1:].any(-1)
+    # After checking every score column, only earlier matches matter for the first write.
+    write = valid & ~same.tril_(-1).any(-1)
+    return g_id, write, scored
+
+
 def _score_dupes(ids, valid, gall = None):
     """write: first occurrence of each valid id per row; scored: id is in a score column; g_id: summed grad per id."""
     N, K = ids.shape
-    earlier = torch.ones((K, K), device = ids.device, dtype = torch.bool).tril(-1)
+    step = max(1, (1 << 22) // (K * K))
+    if N <= step:
+        return _score_dupes_block(ids, valid, gall)
     g_id = torch.empty_like(gall) if gall is not None else None
     write = torch.empty_like(valid)
     scored = torch.empty_like(valid)
-    step = max(1, (1 << 22) // (K * K))
     for a in range(0, N, step):
         b = min(a + step, N)
-        v = valid[a:b]
-        same = v.unsqueeze(2) & v.unsqueeze(1) & (ids[a:b].unsqueeze(2) == ids[a:b].unsqueeze(1))
+        grad, write[a:b], scored[a:b] = _score_dupes_block(
+            ids[a:b], valid[a:b], gall[a:b] if gall is not None else None,
+        )
         if gall is not None:
-            g_id[a:b] = (same.to(gall.dtype) * gall[a:b].unsqueeze(1)).sum(-1)
-        write[a:b] = v & ~(same & earlier).any(-1)
-        scored[a:b] = same[:, :, 1:].any(-1)
+            g_id[a:b] = grad
+            del grad
     return g_id, write, scored
 
 
@@ -2266,8 +2276,11 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     """log(1 - sum p) over the distinct score ids (inset), without cancellation; 0 for rows without ids."""
     N = hidden.shape[0]
     V = weight.shape[0]
-    out = torch.zeros(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
     n_keep = N if idx is None else idx.numel()
+    out = torch.empty(N, device = weight.device, dtype = _stat_dtype(compute_dtype))
+    if n_keep < N:
+        # Match -softplus(-inf) on rows without any valid ids.
+        out.fill_(-0.0)
     if n_keep == 0:
         return out
     w = weight.to(compute_dtype).t()
@@ -2278,9 +2291,15 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
     with torch.autocast(weight.device.type, enabled = False):
         for a in range(0, n_keep, step):
             b = min(a + step, n_keep)
-            rid = _rows_of(ids, idx, a, b, n_keep, N)
-            inc = _rows_of(inset, idx, a, b, n_keep, N)
-            x = _mm_fp32(_rows_of(hidden, idx, a, b, n_keep, N).to(compute_dtype), w)
+            if n_keep == N:
+                h, rid, inc = hidden[a:b], ids[a:b], inset[a:b]
+            else:
+                take = idx[a:b]
+                h = hidden.index_select(0, take)
+                rid = ids.index_select(0, take)
+                inc = inset.index_select(0, take)
+            x = _mm_fp32(h.to(compute_dtype), w)
+            del h
             if half_logits:
                 x = x.to(compute_dtype).to(out.dtype)
             # Safe to mutate: x is private here and no transform derivative consumes it.
@@ -2290,21 +2309,21 @@ def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dty
                 x.mul_(scale)
             if cap != 0.0:
                 x.div_(cap).tanh_().mul_(cap)
-            z = x.mul_(inv_t)
+            z = x if inv_t == 1.0 else x.mul_(inv_t)
             lse_in = torch.where(inc, z.gather(1, rid), -math.inf).logsumexp(-1)
             hit = torch.where(inc, -math.inf, math.inf).to(z.dtype)
             z.scatter_reduce_(1, rid, hit, "amin")
             # logsumexp in place on the dead tile (no second fp32 tile); inf maxima zeroed as torch does.
             maximum = z.amax(-1)
-            maximum.masked_fill_(maximum.abs() == math.inf, 0.0)
+            maximum.nan_to_num_(posinf = 0.0, neginf = 0.0)
             lse_out = z.sub_(maximum[:, None]).exp_().sum(-1).log_().add_(maximum)
             tail = -torch.nn.functional.softplus(lse_in - lse_out)
             if n_keep == N:
                 out[a:b] = tail
             else:
-                out.index_copy_(0, idx[a:b], tail)
+                out.index_copy_(0, take, tail)
             del z, x
-    return out.clamp_min(math.log(torch.finfo(torch.float32).tiny))
+    return out.clamp_min_(math.log(torch.finfo(torch.float32).tiny))
 
 
 def _score_logits(hidden, weight, bias, ids, compute_dtype, half_logits):
@@ -2358,9 +2377,17 @@ def _score_impl(hidden, weight, bias, targets, mask, score_ids, temperature, mul
     lp = torch.where(valid, logps.to(z.dtype).unsqueeze(1) + (z - z.gather(1, pick)), torch.zeros_like(z))
     if want_tail:
         _, write, scored = _score_dupes(ids, valid)
-        # The log-prob pass already selected rows with a valid reference and returned its count on the host.
+        # Reuse the log-prob selection. For almost dense, contiguous inputs, the hidden gather
+        # can copy more bytes than the logits it saves. Keep the dense projection in that case.
+        n = n_keep.item()
+        skipped = hidden.shape[0] - n
+        dense = (0 < skipped < n and hidden.is_contiguous()
+                 and n * hidden.stride(0) * hidden.element_size() >= skipped * V * _stat_dtype(compute_dtype).itemsize)
         tail = _score_tail(hidden, weight, bias, ids, write & scored, inv_t, scale, cap, compute_dtype, half_logits,
-                           rows, idx[:int(n_keep[0])]).float()
+                           rows, None if dense else idx[:n]).float()
+        if dense:
+            # A masked row can contain nonfinite hidden values.
+            tail.masked_fill_(ref < 0, -0.0)
     else:
         tail = torch.zeros_like(lse)
     lp = lp.float()

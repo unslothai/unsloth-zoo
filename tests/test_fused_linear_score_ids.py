@@ -490,6 +490,33 @@ def test_score_tail_only_projects_active_rows(empty):
     torch.testing.assert_close(h.grad.double(), ref_h.grad, atol = 3e-6, rtol = 2e-5)
 
 
+@pytest.mark.parametrize("layout", ["contiguous", "transpose"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_score_tail_preserves_skipped_rows_near_dense(layout, bad):
+    g = torch.Generator().manual_seed(13)
+    h = torch.randn(9, 8, generator = g).to(DEV)
+    w = torch.randn(29, 8, generator = g).to(DEV)
+    ids = torch.randint(0, 29, (9, 3), generator = g).to(DEV)
+    ids[:, -1] = ids[:, 0]
+    mask = torch.arange(9, device = DEV) != 4
+
+    def run(x):
+        if layout == "transpose":
+            x = x.t().contiguous().t()
+        x = x.requires_grad_()
+        tail = fl.fused_linear_logprobs(x, w, ids[:, 0], mask = mask, score_ids = ids,
+                                         return_score_tail = True, rows_per_chunk = 3)[2]
+        return tail, torch.autograd.grad(tail.sum(), x)[0]
+
+    clean = run(h.clone())
+    h[~mask] = bad
+    tail, grad = run(h)
+    torch.testing.assert_close(tail, clean[0], rtol = 0, atol = 0)
+    torch.testing.assert_close(grad, clean[1], rtol = 0, atol = 0)
+    assert tail[~mask].signbit().all() and not tail[~mask].count_nonzero()
+    assert torch.isfinite(grad).all() and not grad[~mask].count_nonzero()
+
+
 def _score_tail_reference(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits):
     x = fl._mm_fp32(hidden.to(compute_dtype), weight.to(compute_dtype).t())
     if half_logits:
