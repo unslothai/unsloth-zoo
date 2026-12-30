@@ -7623,6 +7623,26 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
         _forget_bitsandbytes_availability()
 
 
+@contextmanager
+def _one_weight_at_a_time_on_old_mps(device):
+    """transformers 5 copies weights from four threads; on MPS with torch 2.14 that crashes or hangs, with 2.16 not."""
+    import torch
+    from packaging.version import Version
+
+    if device != "mps" or Version(torch.__version__).release >= (2, 16):
+        yield
+        return
+    before = os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")
+    os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = "1"
+    try:
+        yield
+    finally:
+        if before is None:
+            os.environ.pop("HF_DEACTIVATE_ASYNC_LOAD", None)
+        else:
+            os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = before
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
@@ -7632,13 +7652,15 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         device = "mps" if torch.backends.mps.is_available() else "cpu"
 
         # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
-        model = AutoModelForCausalLM.from_pretrained(
-            source,
-            torch_dtype=torch.float16,
-            device_map={"": device},
-            token=token,
-            trust_remote_code=trust_remote_code,
-        ).dequantize()
+        with _one_weight_at_a_time_on_old_mps(device):
+            model = AutoModelForCausalLM.from_pretrained(
+                source,
+                torch_dtype=torch.float16,
+                device_map={"": device},
+                token=token,
+                trust_remote_code=trust_remote_code,
+            )
+        model = model.dequantize()
         # _pre_quantization_dtype is a torch.dtype, which is not JSON-serializable and breaks save_pretrained.
         def _strip_quant_meta(cfg):
             if cfg is None:
