@@ -5,12 +5,13 @@
 import contextlib
 import copy
 import functools
+import os
 import re
 
 import torch
 
 __all__ = ["load_4bit_experts", "is_4bit_stack", "decode_expert", "per_expert_targets", "fuse_per_expert_entries",
-           "FusedExpertsSource"]
+           "FusedExpertsSource", "use_rows_for_16bit_experts"]
 
 _STACKS = ("gate_up_proj", "down_proj")
 _AUX_SUFFIXES = (".nested_absmax", ".nested_quant_map", ".quant_map", ".absmax",
@@ -41,6 +42,8 @@ def _scales(state, start, stop):
 
 def decode_expert(weight, expert, dtype = None):
     """One expert as a dense (rows, columns) tensor, bit-identical to decoding the whole stack."""
+    if not is_4bit_stack(weight):
+        return weight[expert] if dtype is None else weight[expert].to(dtype)
     from bitsandbytes.functional import QuantState, dequantize_4bit
     state = weight.quant_state
     shape = tuple(weight._original_shape)
@@ -70,6 +73,11 @@ def decode_expert(weight, expert, dtype = None):
     return out if dtype is None else out.to(dtype)
 
 
+def _stack_shape(weight):
+    """(experts, rows, columns)"""
+    return tuple(weight._original_shape) if is_4bit_stack(weight) else tuple(weight.shape)
+
+
 def _spans(counts):
     start = 0
     for expert, count in enumerate(counts):
@@ -79,24 +87,29 @@ def _spans(counts):
 
 
 class _FrozenExperts(torch.autograd.Function):
-    """rows @ expert.T for rows sorted by expert. Only the 4-bit weight is kept for the backward."""
+    """rows @ expert.T (+ addend) for rows sorted by expert. Only the frozen weight is kept for the backward."""
 
     @staticmethod
-    def forward(ctx, rows, weight, counts):
+    def forward(ctx, rows, weight, counts, addend = None):
         ctx.weight, ctx.counts = weight, counts
-        out = rows.new_empty(rows.shape[0], weight._original_shape[1])
+        out = rows.new_empty(rows.shape[0], _stack_shape(weight)[1])
         for expert, start, stop in _spans(counts):
-            torch.mm(rows[start:stop], decode_expert(weight, expert, rows.dtype).t(), out = out[start:stop])
+            dense = decode_expert(weight, expert, rows.dtype).t()
+            if addend is None:
+                torch.mm(rows[start:stop], dense, out = out[start:stop])
+            else:
+                torch.addmm(addend[start:stop], rows[start:stop], dense, out = out[start:stop])
         return out
 
     @staticmethod
     def backward(ctx, grad):
+        to_addend = grad if ctx.needs_input_grad[3] else None
         if not ctx.needs_input_grad[0]:
-            return None, None, None
-        out = grad.new_empty(grad.shape[0], ctx.weight._original_shape[2])
+            return None, None, None, to_addend
+        out = grad.new_empty(grad.shape[0], _stack_shape(ctx.weight)[2])
         for expert, start, stop in _spans(ctx.counts):
             torch.mm(grad[start:stop], decode_expert(ctx.weight, expert, grad.dtype), out = out[start:stop])
-        return out, None, None
+        return out, None, None, to_addend
 
 
 class _TrainedExperts(torch.autograd.Function):
@@ -125,19 +138,24 @@ class _TrainedExperts(torch.autograd.Function):
 
 
 def expert_linear(rows, weight, counts, lora = ()):
-    """rows @ (weight[expert] + scaling * left[expert] @ right[expert]).T, rows sorted by expert."""
-    out = _FrozenExperts.apply(rows, weight, counts)
+    """rows @ (weight[expert] + scaling * left[expert] @ right[expert]).T, rows sorted by expert. The base product
+    starts from the LoRA term: added to the rounded product, a small LoRA is rounded away in bf16."""
+    total = None
     for left, right, scaling in lora:
         x = _TrainedExperts.apply(rows.to(right.dtype), right.transpose(1, 2), counts)
-        x = _TrainedExperts.apply(x, left.transpose(1, 2), counts)
-        out = out + (x * scaling).to(out.dtype)
-    return out
+        x = _TrainedExperts.apply(x, left.transpose(1, 2), counts) * scaling
+        total = x if total is None else total + x
+    if total is None:
+        return _FrozenExperts.apply(rows, weight, counts)
+    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return _FrozenExperts.apply(rows, weight, counts) + total.to(rows.dtype)
+    return _FrozenExperts.apply(rows, weight, counts, total.to(rows.dtype))
 
 
 def _stacked_forward(self, hidden_states, top_k_index, top_k_weights, *args, **kwargs):
     tokens, top_k = hidden_states.shape[0], top_k_index.shape[-1]
     experts, order = torch.sort(top_k_index.reshape(-1), stable = True)
-    counts = torch.bincount(experts, minlength = self.gate_up_proj._original_shape[0]).tolist()
+    counts = torch.bincount(experts, minlength = _stack_shape(self.gate_up_proj)[0]).tolist()
     lora = self.__dict__.get("_unsloth_expert_lora") or {}
     rows = expert_linear(hidden_states[order // top_k], self.gate_up_proj, counts, lora.get("gate_up_proj", ()))
     apply_gate = getattr(self, "_apply_gate", None)
@@ -160,8 +178,8 @@ def _standard_layout(module):
         return False
     if not hasattr(module, "_apply_gate") and not callable(getattr(module, "act_fn", None)):
         return False
-    up, down = module.gate_up_proj._original_shape, module.down_proj._original_shape
-    return up[1] % 2 == 0 and tuple(down) == (up[0], up[2], up[1] // 2)
+    up, down = _stack_shape(module.gate_up_proj), _stack_shape(module.down_proj)
+    return up[1] % 2 == 0 and down == (up[0], up[2], up[1] // 2)
 
 
 def _packed_class(cls):
@@ -531,6 +549,37 @@ class _LogicalStack:
         return getattr(self._param, name)
 
 
+def _takes_rows(experts):
+    return getattr(type(experts), "forward", None) is _stacked_forward
+
+
+def use_rows_for_16bit_experts(model):
+    """PEFT adds the delta to a copy of the whole bf16 stack, which rounds a small LoRA away and also builds a dense
+    gradient of the stack. The forward of the 4-bit experts takes the factors instead."""
+    from peft.tuners.lora.layer import ParamWrapper
+    experts = {id(b): b for b in (m.get_base_layer() for m in model.modules() if isinstance(m, ParamWrapper))}
+    if sum(_use_rows_for_16bit(base) for base in experts.values()):
+        _patch_param_wrapper()
+    return model
+
+
+def _use_rows_for_16bit(experts):
+    if _takes_rows(experts):
+        return True
+    stacks = [getattr(experts, name, None) for name in _STACKS]
+    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0" or not all(
+        type(p) is torch.nn.Parameter and p.dim() == 3 and p.dtype == torch.bfloat16 and not p.requires_grad
+        and p.device.type == "cpu" for p in stacks
+    ):
+        return False
+    if "forward" in vars(experts) or not type(experts).__module__.startswith("transformers.models."):
+        return False
+    if not _standard_layout(experts):
+        return False
+    experts.__class__ = _packed_class(type(experts))
+    return True
+
+
 def _lora_factors(wrapper, adapter):
     """(left (experts, rows, rank), right (experts, rank, columns), scaling) of a ParamWrapper's adapter."""
     experts, rank = wrapper.num_experts, wrapper.r[adapter]
@@ -556,7 +605,9 @@ def _patch_param_wrapper():
     @contextlib.contextmanager
     def packed_activate(self, active_adapters):
         base = self.get_base_layer()
-        if not is_4bit_stack(getattr(base, self.parameter_name, None)):
+        if not is_4bit_stack(getattr(base, self.parameter_name, None)) and not (
+            self.parameter_name in _STACKS and _takes_rows(base)
+        ):
             with activate(self, active_adapters):
                 yield
             return

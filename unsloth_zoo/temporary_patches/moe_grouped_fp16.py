@@ -781,6 +781,17 @@ def generic_lora_accumulate_(out, lora_in, lora_w, offsets, scale, base = None):
                                    out = out, acc_in = True, acc_src = base)
 
 
+def generic_grouped_addmm(inputs, weight, offsets, addend):
+    """addend + inputs @ weight[e], with one rounding."""
+    M, K = inputs.shape
+    E, _, N = weight.shape
+    config = generic_gemm_config(M, E, N, K, inputs.device, inputs.dtype)
+    out = grouped_gemm(inputs, weight, offsets, inputs.dtype, b_trans = False, num_experts = E, config = config,
+                       backend = "triton", ends = True, out = torch.empty_like(addend), acc_in = True, acc_src = addend)
+    LORA_CALLS["accumulate"] += 1
+    return out
+
+
 def generic_grouped_wgrad(inputs, grad, offsets, num_experts):
     """dW[e] = inputs[rows of e].T @ grad[rows of e] -> [E, K, N]; zeros for an empty expert."""
     inputs = inputs if inputs.stride(-1) == 1 else inputs.contiguous()
