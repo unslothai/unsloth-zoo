@@ -244,7 +244,6 @@ def test_a_save_from_a_collected_state_dict_keeps_the_tables(tiny_dsv41, tmp_pat
     alone, given = ({k: v for f in sorted((tmp_path / d).glob("*.safetensors")) for k, v in load_file(str(f)).items()}
                     for d in ("alone", "given"))
     assert set(alone) == set(given)
-    # Transformers 5 writes the released names back.
     assert sum(k.endswith(("engram_tables.1.weight", "engram_tables.2.weight", "engram.embed.weight")) for k in given) == 2
     assert all(torch.equal(alone[k], given[k]) for k in alone)
     again = _load(str(tmp_path / "given"), "disk", monkeypatch)

@@ -439,7 +439,6 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mod
         modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
     message = str(stopped.value)
     assert str(tmp_path / "model.safetensors") in message and "ngram_embedding.weight" in message
-    # Never advise UNSLOTH_FROZEN_TABLE: the table would start with random rows.
     assert "UNSLOTH_FROZEN_TABLE" not in message
     exec(message[message.index("from unsloth_zoo"):].replace("path/to/the/start/checkpoint", path))
     repaired = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
@@ -502,8 +501,7 @@ def test_tiny_qwen4_text_only_and_adapter_folder_load(tiny_qwen4, monkeypatch, t
     ids = torch.arange(50)[None]
     full = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path).model.language_model
     want = full.layers[1].ple.ple_embedding.ngram_embedding(ids)
-    # transformers' own adapter loading reads the adapter file with the hooked loader.
-    native = modeling.Qwen4ExpForCausalLM.from_pretrained(path)
+    native =modeling.Qwen4ExpForCausalLM.from_pretrained(path)
     native.load_adapter(str(tmp_path))
     folder = modeling.Qwen4ExpForCausalLM.from_pretrained(str(tmp_path))
     for model in (text, again, native, folder):
