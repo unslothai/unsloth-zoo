@@ -258,6 +258,10 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_label_masks.py -v -rs
 
+      - name: tests/test_mlx_merged_base_names.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_merged_base_names.py -v -rs
+
       - name: tests/test_mlx_vlm_video_batch.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vlm_video_batch.py -v -rs
