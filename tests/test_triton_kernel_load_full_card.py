@@ -37,7 +37,7 @@ def card(monkeypatch):
 
     class Kernel(triton_compiler.CompiledKernel):
         def __init__(self):
-            self.metadata = types.SimpleNamespace(shared = 0, num_warps = 1, tmem_size = None)
+            self.metadata = types.SimpleNamespace(shared = 0, num_warps = 1, warp_size = 32, tmem_size = None)
             self.module = self.function = self._run = None
             self.src = self.kernel = self.metadata_group = self.hash = None
             self.name = "kernel"
