@@ -5297,7 +5297,6 @@ def grpo_accumulated_loss(
 
         unwrapped_model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper = False)
         # Core's GRPO wrapper averages .grad itself after backward when the loss bypasses DDP.forward.
-        # Only then may the log-prob backward add to an existing .grad without feeding the reducer.
         if _training and not _collective_forwards and getattr(lm_head, "requires_grad", False):
             _ddp = getattr(trainer, "model_wrapped", None)
             if (type(_ddp) is torch.nn.parallel.DistributedDataParallel and _ddp.module is unwrapped_model

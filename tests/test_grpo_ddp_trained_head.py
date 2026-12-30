@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""GRPO on several GPUs with a trained lm_head: its gradient is added in place where Unsloth averages the gradients itself."""
-
 import contextlib
 import dataclasses
 import datetime
@@ -52,7 +50,6 @@ class _Model(torch.nn.Module):
 
 def _wrapped(forward_with_grad = False):
     ddp = torch.nn.parallel.DistributedDataParallel(_Model())
-    # Set by Unsloth's GRPO training step: False = the loss did not go through DDP's forward.
     ddp._unsloth_ddp_forward_with_grad = forward_with_grad
     return ddp
 
@@ -118,11 +115,9 @@ def test_tied_head_with_a_second_loss_and_no_sync(monkeypatch, gloo, ddp_args):
             else:
                 loss(step).backward()
         grad, added = weight.grad.clone(), fl.CALLS["lp_head_inplace"] - before
-        # The flag is read again in the backward, so a permission given earlier no longer counts.
         late = loss(3)
         ddp._unsloth_ddp_forward_with_grad = True
         late.backward()
-        # DDP's own reducer still works afterwards.
         ddp(ids[None]).logits.sum().backward()
         assert fl.CALLS["lp_head_inplace"] - before == added
         return grad, weight.grad, added

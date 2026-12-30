@@ -2150,7 +2150,7 @@ if _OPS is None:
         (hidden, weight, bias, targets, mask, temperature, mul, div, cap, compute_dtype,
          want_ent, want_mean, want_lssp, want_top1, want_u, need_h, need_w, need_b, rows, ent_lazy, *_) = inputs
         ctx.want_u = want_u
-        # Capture permission for this head and this graph only. Check the DDP forward flag again in backward.
+        # Check the DDP forward flag again in backward.
         manual = _GRPO_MANUAL_DDP.get() if need_w and not torch.compiler.is_compiling() else None
         ctx.manual_ddp = weakref.ref(manual[1]) if manual is not None and manual[0] is weight else None
         # Lazy entropy: its gradient is recomputed only when one arrives (a logged entropy costs nothing).
