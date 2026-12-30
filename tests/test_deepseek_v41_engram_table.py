@@ -234,6 +234,26 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
 
 
 @needs_impl
+@pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
+def test_a_save_from_a_collected_state_dict_keeps_the_tables(tiny_dsv41, tmp_path, monkeypatch, kind):
+    """Expert / pipeline parallel and FSDP saves hand save_pretrained the state dict they gathered."""
+    model = _load(tiny_dsv41[kind], "disk", monkeypatch)
+    collected = {k: v for k, v in model.state_dict().items() if "engram_tables" not in k}
+    model.save_pretrained(str(tmp_path / "alone"))
+    model.save_pretrained(str(tmp_path / "given"), state_dict=collected)
+    alone, given = ({k: v for f in sorted((tmp_path / d).glob("*.safetensors")) for k, v in load_file(str(f)).items()}
+                    for d in ("alone", "given"))
+    assert set(alone) == set(given)
+    # Transformers 5 writes the released names back.
+    assert sum(k.endswith(("engram_tables.1.weight", "engram_tables.2.weight", "engram.embed.weight")) for k in given) == 2
+    assert all(torch.equal(alone[k], given[k]) for k in alone)
+    again = _load(str(tmp_path / "given"), "disk", monkeypatch)
+    for key, table in model.model.engram_tables.items():
+        ids = torch.arange(table.num_embeddings)[None]
+        assert torch.equal(again.model.engram_tables[key](ids), table(ids)), key
+
+
+@needs_impl
 @needs_fp8
 @pytest.mark.parametrize("rows", ["fp8", "fp4"])
 def test_native_engram_names_bind_and_decode_like_the_port(tmp_path, rows):

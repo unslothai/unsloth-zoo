@@ -2358,15 +2358,23 @@ def _stored_export_suffixes(module) -> List[str]:
 
 
 def _prepare_full_table_save(model, args, kwargs) -> bool:
-    """A pre-collected state_dict (Trainer / FSDP) gets the missing decoded tables added here."""
-    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m, full_save=True))]
+    """A pre-collected state_dict (Trainer / FSDP / expert or pipeline parallel) gets the missing tables added here."""
+    tables = [(n, m, _decoded_export_name(m, full_save=True)) for n, m in iter_frozen_table_modules(model)]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only waste RAM.
-    if not decoded or getattr(model, "_hf_peft_config_loaded", False):
+    if not tables or getattr(model, "_hf_peft_config_loaded", False):
         return False
+    decoded = [table for table in tables if table[2]]
     supplied = kwargs.get("state_dict")
     if supplied is None and len(args) >= 2 and isinstance(args[1], dict):
         supplied = args[1]
     if supplied is not None:
+        for name, module, suffix in tables:
+            if suffix or module.frozen_table_store is None:
+                continue
+            # Rows stored as they are (bf16, kept fp8): DeepSeek-V4.1's state_dict() leaves them out before a save.
+            prefix = f"{name}." if name else ""
+            if not any(k.startswith(prefix) for k in supplied):
+                module._save_to_state_dict(supplied, prefix, False)
         for name, module, suffix in decoded:
             store = module.frozen_table_store
             if store is None:
@@ -2383,7 +2391,7 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
             for k in stored:
                 supplied.pop(k, None)
             supplied[key] = module._decode_all()
-    return True
+    return bool(decoded)
 
 
 def _install_save_guard(PreTrainedModel):
