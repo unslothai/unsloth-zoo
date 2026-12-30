@@ -716,11 +716,40 @@ def _replay_rng(state):
         yield
 
 
-def _recompute_marker():
+def _unread_forward(layer, orig_call):
+    cls = getattr(sys.modules.get("transformers.modeling_layers"), "GradientCheckpointingLayer", None)
+    if orig_call is not torch.nn.Module.__call__ and (cls is None or orig_call is not cls.__call__):
+        return None
+    forward = layer.forward
+    fn = getattr(forward, "__func__", None)
+    if (
+        getattr(forward, "__self__", None) is not layer
+        or fn is not type(layer).forward
+        or not getattr(fn, "_unsloth_mlp_output_unread", False)
+        or (getattr(fn, "_unsloth_gated", False) and not getattr(layer, "_unsloth_fast_path", False))
+        or getattr(layer._call_impl, "__func__", None) is not torch.nn.Module._call_impl
+        or getattr(layer, "_compiled_call_impl", None) is not None
+    ):
+        return None
+    # functools.wraps copies the flag onto output observers too, so only known shims may be unwrapped.
+    for _ in range(4):
+        if not hasattr(fn, "__wrapped__"):
+            return forward if getattr(fn, "_unsloth_mlp_output_unread", False) else None
+        if getattr(fn, "__globals__", {}).get("__name__") not in (
+            "transformers.modeling_layers", "unsloth.models._block_compile", "unsloth.models.llama",
+        ):
+            return None
+        fn = fn.__wrapped__
+    return None
+
+
+def _recompute_marker(layer, orig_call, unread):
     """Without this marker the window's recompute misses every compiled graph standard steps built."""
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     marker = getattr(gc, "_gradient_checkpoint_recompute_marker", None)
-    return marker(None) if marker is not None else nullcontext()
+    if marker is None:
+        return nullcontext()
+    return marker(_unread_forward(layer, orig_call) if unread else None)
 
 
 @contextmanager
@@ -1796,9 +1825,17 @@ class _Window:
                     x.requires_grad_(True)
                     for obj, items in states or ():
                         _set_state(obj, items)
+                    # Grad-mode value checks read the output; aux and state replays may have outside readers.
+                    unread = (
+                        self.swapper is not None
+                        and self.provider is None
+                        and not self.check_values[l]
+                        and aux is None
+                        and not states
+                    )
                     with torch.enable_grad(), _autocast(ac), \
                             (nullcontext() if self.through_checkpoint[l] else _checkpointing_off(layer)), _replay_rng(rng), \
-                            (nullcontext() if self.through_checkpoint[l] else _recompute_marker()), \
+                            (nullcontext() if self.through_checkpoint[l] else _recompute_marker(layer, orig_call, unread)), \
                             (attention[0](attention[1], True) if attention is not None else nullcontext()), \
                             _routing_replay(routing), self._capture(aux) as sinks:
                         out = orig_call(layer, *args2, **kwargs2)
