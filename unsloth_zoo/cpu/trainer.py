@@ -1175,7 +1175,6 @@ def _patch_cpu_num_items(trainer_cls):
 
 @functools.lru_cache(maxsize = None)
 def _forward_returns_token_mean(head):
-    """Whether a causal head's loss averages over its shifted labels when given no token count."""
     if not head.__name__.endswith(("ForCausalLM", "ForConditionalGeneration")):
         return False
     try:
