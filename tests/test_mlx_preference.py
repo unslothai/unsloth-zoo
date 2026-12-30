@@ -5882,6 +5882,7 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
         rows, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1,
         sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=9, processor=processor, model_config={},
         chat_template_kwargs={"thinking": False}, **options)
+    assert not build(data, prefix_grouping=True, token_advantages=True)._prefix
     plan, model = build(data), _VisionLanguageModel()
     model.language_model, model.config = types.SimpleNamespace(named_modules=lambda: []), {"model_type": "gemma4"}
     assert plan._prompt_ids[:2] == [tuple(encode("<user>") + [60, 61] + encode("hi<assistant>")), tuple(encode("<user>yo<assistant>"))]
@@ -6014,6 +6015,9 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     assert batch["token_type_ids"].tolist() == (np.array(batch["input_ids"]) >= 60).astype(int).tolist()
     index = next(index for index, micro in enumerate(micros) if micro[0].get("pixel_values") is not None)
     shifted = np.array(micros[index][0]["input_ids"])
+    monkeypatch.setattr("unsloth_zoo.mlx.grpo._right_pad_vlm_rows", lambda out, _: {**out, "pixel_values": np.ones((*np.shape(out["input_ids"]), 3))})
+    typed = _grpo_vision_batch(processor, {"model_type": "paligemma"}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
+    assert typed["token_type_ids"][0, micros[index][1][0, 0].item()].item() == 1
     shifted[1] += 1
     with pytest.raises(ValueError, match="differently beside others"):
         _grpo_vision_batch(processor, {}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
@@ -6795,4 +6799,3 @@ def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, 
     assert evaluated["eval_a_num_tokens"] == evaluated["eval_b_num_tokens"] == trainer.state.num_input_tokens_seen
     assert [entry["kl"] for entry in trainer.state.log_history if "kl" in entry] == [0.0] * 4 == [evaluated[f"eval_{s}_kl"] for s in "aabb"]
     assert "| a_Reward: 1.0000 | b_Reward: 1.0000" in printed and printed.count("Prompt | Completion | <lambda> | Advantage") == 4 + 4
-

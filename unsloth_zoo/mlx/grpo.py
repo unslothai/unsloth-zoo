@@ -68,6 +68,7 @@ from .utils import (
     _vlm_image_features,
     _vlm_pipeline_disposable_keys,
     _vlm_size_factor,
+    _vlm_image_markers,
     _vlm_token_aligned_sidecars,
     _vlm_width_survey,
     encode_mlx_text,
@@ -1292,19 +1293,48 @@ _TEMPLATE_RESERVED_COLUMNS = frozenset((
 ))
 
 
+def _rollout_media_ids(processor, tokenizer, model_config, suppressed=()):
+    suppressed = set(suppressed)
+    config = _multimodal_config(model_config)
+    vocab = _config_get(_config_get(config, "text_config") or config, "vocab_size")
+    for source in (config, processor, tokenizer):
+        suppressed.update(generate_module._media_token_ids(source))
+        for key in ("img_context_token_id", "video_context_token_id", "sound_context_token_id", "audio_token_id", "audio_token_index"):
+            token = _config_get(source, key)
+            if token is not None:
+                suppressed.add(int(token))
+    suppressed.update(_get_vlm_audio_soft_token_ids(processor, config))
+    return {token for token in suppressed if token >= 0 and (not vocab or token < vocab)}
+
+
 def _grpo_images(row):
     """A row's images as TRL 0.24 reads them; an image cell may hold one image or a list, as Unsloth allows."""
-    cell = row.get("images")
-    if cell is None or isinstance(cell, (tuple, list)) and not cell:
-        cell = row.get("image")
-    if cell is None:
-        return ()
-    return tuple(cell) if isinstance(cell, (list, tuple)) else (cell,)
+    for key in ("images", "image"):
+        cell = row.get(key)
+        values = cell if isinstance(cell, (tuple, list)) else (cell,)
+        images = tuple(item for item in values if item is not None)
+        if images:
+            return images
+    return ()
 
 
 def _grpo_has_media(item):
     row = {key: item.get(key) for key in ("prompt", "image", "images", "video", "videos", "audio", "audios")}
     return _row_has_images(row) or _raw_row_has_audio(row)
+
+
+def _place_image_column(row, messages):
+    # clear a placeholder that holds an image; an empty one keeps its resize options
+    images = _grpo_images(row)
+    if not images:
+        return
+    slots = (part for turn in messages for part in turn["content"] if part.get("type") == "image")
+    for part, image in zip(slots, images, strict=True):
+        if part.get("image") is not None:
+            part.clear()
+        part.update(type="image", image=image)
+    row.pop("image", None)
+    row.pop("images", None)
 
 
 def _grpo_media(row, processor):
@@ -1321,10 +1351,31 @@ def _grpo_media(row, processor):
     if not video and not image:
         return images, ()
     messages = _normalize_mlx_messages(row["prompt"], is_vlm=True) if _is_conversational_prompt(row["prompt"]) else []
+    if image:
+        from unsloth_zoo.vlm_tokens import image_places
+
+        messages = _trl_multimodal_messages(messages, len(images), processor)
+        for turn in messages:
+            parts = []
+            for part in turn["content"]:
+                if part.get("type") == "text" and images:
+                    count = image_places([{"content": part.get("text")}], _vlm_image_markers(processor))
+                    parts.extend({"type": "image"} for _ in range(count or 0))
+                parts.append(part)
+            turn["content"] = parts
+        if not images and any(
+            part.get("type") == "image" and part.get("image") is None
+            for turn in messages for part in turn["content"]
+        ):
+            raise ValueError("Unsloth: a prompt marks more images than its row provides.")
     item = {"video": clips, "images": list(images)}
+    source = _bind_prompt_media(item, messages, "image", "video")
+    if image:
+        _place_image_column(source, messages)
     images, videos, video_kwargs = _extract_vlm_media(
-        _bind_prompt_media(item, messages, "image", "video"), messages, None,
+        source, messages, None,
         size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+        default_video_fps=getattr(processor, "fps", None) or getattr(getattr(processor, "video_processor", None), "fps", None),
     )
     if not (images or videos) or videos and not video:
         raise ValueError("Unsloth MLX GRPO: place each image or video in the prompt with its matching media part.")
@@ -1334,21 +1385,33 @@ def _grpo_media(row, processor):
     )
 
 
-def _trl_multimodal_messages(messages, num_images):
+def _trl_multimodal_messages(messages, num_images, processor=None):
     """TRL 0.24's ``prepare_multimodal_messages``, on a copy."""
     structured = []
-    placed = _prompt_has_part(messages, ("image", "image_url", "input_image"))
+    from unsloth_zoo.vlm_tokens import image_places
+
+    normalized = _normalize_mlx_messages(messages, is_vlm=True) if num_images else []
+    placed_turns = [turn for turn in normalized if turn.get("role") != "tool"]
+    placed = image_places(placed_turns, _vlm_image_markers(processor)) != 0
+    if num_images and not placed:
+        bare = [
+            part.get("image") is None
+            for turn in normalized if turn.get("role") == "tool" and isinstance(turn.get("content"), list)
+            for part in turn["content"] if part.get("type") == "image"
+        ]
+        placed = any(bare) and not all(bare)
+        num_images = max(0, num_images - sum(bare))
     for message in messages:
         message = dict(message)
-        if message["role"] not in ("system", "user", "assistant"):
+        if message["role"] not in ("system", "user", "assistant", "tool"):
             raise ValueError(
                 f"Unsloth MLX GRPO: invalid role in message: {message['role']}. "
-                "Expected 'user', 'assistant', or 'system'."
+                "Expected 'user', 'assistant', 'system', or 'tool'."
             )
-        if isinstance(message["content"], str):
+        if isinstance(message.get("content"), str):
             message["content"] = [{"type": "text", "text": message["content"]}]
         if num_images and message["role"] == "user" and not placed:
-            message["content"] = [{"type": "image"}] * num_images + list(message["content"])
+            message["content"] = [{"type": "image"} for _ in range(num_images)] + list(message["content"])
             placed = True
         structured.append(message)
     return structured
@@ -1373,7 +1436,7 @@ def render_grpo_prompt(tokenizer, row, *, num_images=None, processor=None, chat_
     }
     kwargs.update(chat_template_kwargs or {})
     if num_images is not None:
-        prompt = _trl_multimodal_messages(prompt, num_images)
+        prompt = _trl_multimodal_messages(prompt, num_images, processor)
     messages = _normalize_mlx_messages(prompt, is_vlm=processor is not None)
     role = messages[-1].get("role")
     if role == "user":
@@ -1396,10 +1459,14 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_templ
     images, videos = _grpo_media(row, processor) if vision else ((), ())
     row, audio = _prompt_audio(row, processor) if vision else (row, ())
     text = render_grpo_prompt(
-        tokenizer, row, num_images=len(images) if vision else None, processor=processor,
+        tokenizer, row, num_images=len(_grpo_images(row)) if vision else None, processor=processor,
         chat_template_kwargs=chat_template_kwargs,
     )
     images = (*images, *videos, *audio)
+    return _encode_grpo_text(tokenizer, text, images, processor)
+
+
+def _encode_grpo_text(tokenizer, text, images, processor):
     if not images:
         ids = encode_mlx_text(tokenizer, text, add_special_tokens=False)
         return tuple(int(token) for token in ids), text, images, None
@@ -1408,7 +1475,7 @@ def _encode_grpo_prompt(tokenizer, row, processor=None, vision=False, chat_templ
     return ids, text, images, _generation_media(inputs)
 
 
-def _grpo_vision_batch(processor, model_config, batch, lengths, media):
+def _grpo_vision_batch(processor, model_config, batch, lengths, media, image_token=None):
     """Image-less rows still form a dict since some vision models take no bare ids."""
     outputs = {"input_ids": batch}
     if media is not None and any(images for _, images in media):
@@ -1436,7 +1503,14 @@ def _grpo_vision_batch(processor, model_config, batch, lengths, media):
         "attention_mask": (np.arange(width)[None, :] < lengths[:, 1:]).astype(np.int32),
     }
     for name, values in _vlm_token_aligned_sidecars(outputs, ids.shape).items():
-        inputs[name] = np.zeros(batch.shape, dtype=values.dtype)
+        causal = name == "token_type_ids" and _config_get(model_config, "model_type") == "paligemma"  # its 0 reads ahead
+        inputs[name] = np.full(batch.shape, int(causal), dtype=values.dtype)
+        if image_token is not None and (ids == image_token).any():
+            inputs[name][batch == image_token] = values[ids == image_token][0]
+        for key in ("video_token_id", "video_token_index", "audio_token_id", "audio_token_index"):
+            token = _config_get(model_config, key)
+            if isinstance(token, int) and (ids == token).any() and (batch == token).sum() == (ids == token).sum():
+                inputs[name][batch == token] = values[ids == token]
         for row, (prompt_length, _) in enumerate(lengths):
             inputs[name][row, :prompt_length] = values[row, :prompt_length]
     for key, value in _vision_media_items(outputs, _config_get(model_config, "model_type")):
@@ -1844,17 +1918,7 @@ class GRPOBatchPlan:
         # Scoring embeds the whole sequence. A sampled placeholder would steal the next prompt's features.
         suppressed = set(vllm_placeholders or sampling.suppressed)
         if processor is not None:
-            config = _multimodal_config(model_config)
-            vocab = _config_get(_config_get(config, "text_config") or config, "vocab_size")
-            for source in (config, processor, tokenizer):
-                suppressed.update(generate_module._media_token_ids(source))
-                for key in ("img_context_token_id", "video_context_token_id", "sound_context_token_id"):
-                    token = _config_get(source, key)
-                    if token is not None:
-                        suppressed.add(int(token))
-            suppressed.update(_get_vlm_audio_soft_token_ids(processor, config))
-            suppressed = {token for token in suppressed if token >= 0 and (not vocab or token < vocab)}
-        if suppressed:
+            suppressed = _rollout_media_ids(processor, tokenizer, model_config, suppressed)
             blocked = tuple(sorted(suppressed))
             self.sampling = dataclasses.replace(sampling, suppressed=blocked)
             truncated_support = truncated_support and dataclasses.replace(truncated_support, suppressed=blocked)
@@ -1872,7 +1936,7 @@ class GRPOBatchPlan:
         self.skip_zero_advantage = skip_zero_advantage and not token_advantages
         self.forward_zero_advantage = forward_zero_advantage
         self.sample_weighting = sample_weighting
-        self._prefix, self._prefix_shapes = prefix_grouping, set()
+        self._prefix, self._prefix_shapes = prefix_grouping and not (vision and token_advantages), set()
         self._prefix_tokr = float(os.environ.get("UNSLOTH_GRPO_PREFIX_GROUPER_TOKR", "1.3"))
         self._layout_rows = batch_size * layout_block
         self.eos_id = int(tokenizer.eos_token_id)
@@ -2444,7 +2508,7 @@ class GRPOBatchPlan:
         # TRL's placeholders reach the reward functions: it structures the prompts in place.
         reward_prompts, completions = reward_prompts_and_completions([
             _trl_multimodal_messages(
-                read[prompt]["prompt"], sum(not isinstance(item, (PromptVideo, _AudioClip)) for item in encoded[prompt][2]),
+                read[prompt]["prompt"], len(_grpo_images(read[prompt])), self._processor,
             )
             if encoded and _is_conversational_prompt(read[prompt]["prompt"]) else read[prompt]["prompt"]
             for prompt in prompts
@@ -2525,7 +2589,7 @@ class GRPOBatchPlan:
         prompt_lengths = prompt_lengths[order]
         media = [encoded[prompts[row]][1:3] for row in order] if encoded else None
         eager = eager or any(_vlm_batch_carries_audio(inputs) for *_, inputs in encoded.values())
-        self._features = self._shared_image_features(prompts, encoded, order)
+        self._features = None if self.token_advantages else self._shared_image_features(prompts, encoded, order)
         if self._families is not None:
             # A family that left its survey trains eagerly, so its old and reference log-probs are scored eagerly too.
             if not eager and self._step_compiled() and (self.with_old_logps or self.with_reference):
@@ -2559,7 +2623,7 @@ class GRPOBatchPlan:
             token_advantages = None
             if self._distillation is not None:
                 sampler = None if rollout is None else [rollout[row] for row in order]
-                token_advantages = self._distillation_advantages(visit, sequences, prompt_lengths, sampler, kept[order])
+                token_advantages = self._distillation_advantages(visit, sequences, prompt_lengths, sampler, kept[order], media)
         finally:
             self._eager_generation = False
         sampling = [rollout[row] for row in order] if self.sampler_logps else None
@@ -2575,11 +2639,11 @@ class GRPOBatchPlan:
             token_advantages=token_advantages,
         )
 
-    def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None):
+    def _distillation_advantages(self, visit, sequences, prompt_lengths, sampler=None, kept=None, media=None):
         """-coef * (log q - log p_teacher) per completion token, zero where either is not finite; q is sampler, else the policy rescored."""
         coef, teacher_logps, terminal = self._distillation
         score = lambda scorer: self._score(  # noqa: E731
-            lambda batch, *_: scorer(batch), visit, sequences, prompt_lengths, None,
+            lambda batch, *_: scorer(batch), visit, sequences, prompt_lengths, media,
         )
         # Rollouts sample in eval mode, and one scorer for both sides makes an identical teacher's gap exactly zero.
         flags = generate_module._snapshot_training_flags([module for _, module in self._model.named_modules()])
@@ -2587,14 +2651,16 @@ class GRPOBatchPlan:
             self._model.eval()
             if sampler is None or terminal is not None:
                 scored = score(lambda batch: grpo_terminal_logps(
-                    self._model, batch, self.score_temperature, terminal, excess=sampler is not None))
+                    self._model, batch, self.score_temperature, terminal, excess=sampler is not None,
+                    suppressed=self.sampling.suppressed))
                 sampler = scored if sampler is None else [q + e for q, e in zip(sampler, scored)]
-            teacher = score(lambda batch: teacher_logps(self._model, batch, terminal))
+            teacher = score(lambda batch: teacher_logps(self._model, batch, terminal, self.sampling.suppressed))
         finally:
             generate_module._restore_training_flags(flags)
         rows, gap, count = [], 0.0, 0
         for row, (q, p, prompt) in enumerate(zip(sampler, teacher, prompt_lengths)):
-            diff = np.asarray(q, np.float32) - np.asarray(p, np.float32)
+            with np.errstate(invalid="ignore"):  # a withheld media token is -inf on both sides
+                diff = np.asarray(q, np.float32) - np.asarray(p, np.float32)
             diff[:int(prompt) - 1] = 0.0
             diff[~np.isfinite(diff)] = 0.0
             if kept is None or kept[row]:
@@ -3714,17 +3780,16 @@ def grpo_distillation_sampler_problem(config, plan, *, vllm=False, terminal=None
     )
 
 
-def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
-    """Text next-token log-probs, except that a target in terminal (token ids) scores the log of the set's summed
-    probability; with excess, only what that adds over the target's own log-prob (zero off the set). A head GKD's hidden
-    route supports is projected a chunk of positions at a time, never as [rows, T, V] logits."""
+def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False, suppressed=()):
+    """Next-token log-probs where a terminal target scores the log of the set's summed probability; with excess, that minus its own log-prob (zero off the set)."""
     from .distill import DEFAULT_CHUNK_SIZE, _gkd_head_spec, _head_inputs, _project
 
-    targets, spec = batch[:, 1:], _gkd_head_spec(model)
+    targets, spec = _preference_ids(batch)[:, 1:], _gkd_head_spec(model)
     if spec is None:
         chunks = [(_preference_logits(model, batch), targets)]
     else:
-        hidden, head = _head_inputs(model, spec, batch[:, :-1])
+        hidden, head = _head_inputs(model, spec, batch if isinstance(batch, Mapping) else batch[:, :-1])
+        hidden = hidden[:, :targets.shape[1]]
         spans = (slice(start, start + DEFAULT_CHUNK_SIZE) for start in range(0, targets.shape[1], DEFAULT_CHUNK_SIZE))
         chunks = ((_project(hidden[:, span], head, spec)[0], targets[:, span]) for span in spans)
     if terminal is not None:
@@ -3738,6 +3803,9 @@ def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
         logits = logits.astype(mx.float32)
         if temperature != 1.0:
             logits = logits / temperature
+        if suppressed:
+            banned = (mx.arange(logits.shape[-1])[:, None] == mx.array(suppressed)).any(-1)
+            logits = mx.where(banned, -mx.inf, logits)
         chunk = mx.where((chunk >= 0) & (chunk < logits.shape[-1]), chunk, 0)
         total = mx.logsumexp(logits, axis=-1)
         token = mx.take_along_axis(logits, chunk[..., None], axis=-1)[..., 0] - total
@@ -3751,14 +3819,12 @@ def grpo_terminal_logps(model, batch, temperature, terminal=None, excess=False):
 
 
 def grpo_distillation_teacher(teacher_model=None, teacher_policy=None):
-    """(model, batch, terminal) -> the teacher's untempered log-prob of each next token: teacher_model's, or the
-    policy's own under teacher_policy (the adapter-off base)."""
 
-    def logps(model, batch, terminal=None):
+    def logps(model, batch, terminal=None, suppressed=()):
         if teacher_policy is None:
-            return grpo_terminal_logps(teacher_model, batch, 1.0, terminal)
+            return grpo_terminal_logps(teacher_model, batch, 1.0, terminal, suppressed=suppressed)
         with teacher_policy.activate(model) as teacher:
-            return grpo_terminal_logps(teacher, batch, 1.0, terminal)
+            return grpo_terminal_logps(teacher, batch, 1.0, terminal, suppressed=suppressed)
 
     return logps
 

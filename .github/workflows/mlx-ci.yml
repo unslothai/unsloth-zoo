@@ -168,6 +168,10 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_distill_metal.py -v -rs
 
+      - name: tests/test_mlx_on_policy_trainers.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_on_policy_trainers.py -v -rs
+
       - name: tests/test_mlx_generate.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_generate.py -v -rs
@@ -197,9 +201,9 @@ jobs:
         # Deselected cases load bf16 checkpoints this runner cannot hold.
         run: python -m pytest tests/test_mlx_speculative_metal.py -k "inkling2_dspark or qwen4 or fp_verify_rows or nvfp4_verify_rows or one_pass_over_the_kv_prefix or causal_chunk_rows or one_row_sdpa_bits_where_the_vector_kernel_changes or top_candidates_chunks or sparse_drafter_engages or draft_mlp_shares or grouped_draft_head_rescore or sixteen_row_draft or attention_only_tree or attention_tree or glimmer_round or sliding_draft_prompt_capture or drops_unread_features or sized_trees_verify_a_replys or resident_warmup or sampled_top_k or row_sampler or sampled_tree_round" -v -rs
 
-      - name: DFlash2 softcap order and selector precision
+      - name: DFlash2 softcap order, selector precision, draft trees and convolution
         if: matrix.part == 2
-        run: python -m pytest tests/test_mlx_speculative_metal.py -k "softcap_mode_says or corrected_dflash2_companion or draft_selector_walks_each_batch" -v -rs
+        run: python -m pytest tests/test_mlx_speculative_metal.py -k "softcap_mode_says or corrected_dflash2_companion or draft_selector_walks_each_batch or draft_tree_frontier or tree_builder_grows or draft_tree_noise or draft_convolution_reads" -v -rs
 
       - name: tests/test_mlx_speculative.py
         if: matrix.part == 2

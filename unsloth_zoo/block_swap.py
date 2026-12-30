@@ -1105,7 +1105,7 @@ class _Block:
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
                  "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt", "follower",
-                 "followed")
+                 "followed", "lent")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1154,7 +1154,7 @@ class _Block:
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
         self.ram_copy = None
-        self.follower, self.followed = None, False
+        self.follower, self.followed, self.lent = None, False, None
         if any(r is not None for r in refs):
             # The load-time spill keeps small 1-D weights in RAM; any other missing ref is a partly spilled layer.
             if any(r is None and (p.device.type == "meta" or not _stays_in_ram(p)) for p, r in zip(self.params, refs)):
@@ -1677,11 +1677,25 @@ def _follower_arrives(block):
     block.follower.arrived()
 
 
-def _follower_leaves(block):
-    """Call before anything changes: one that raises then leaves the swap as it was, and is told again on a retry."""
+def _follower_leaves(block, stays = False):
+    """Call before anything changes: one that raises then leaves the swap as it was, and is told again on a retry.
+    `stays`: the layer remains on the card, so what the follower overwrote there is copied again."""
     if getattr(block, "followed", False):
         block.follower.left()
         block.followed = False
+    _give_back(block, stays)
+
+
+def _give_back(block, stays = True):
+    lent = getattr(block, "lent", None)
+    if not lent:
+        return
+    block.lent = None
+    if stays and block.resident:
+        with torch.no_grad(), _no_inference_mode():
+            for k, t in lent.items():
+                t.copy_(block.host[k])
+                block.params[k].data = t
 
 
 def _wait_fence(block, buf, stream):
@@ -1769,6 +1783,8 @@ def swapped_weights_resident(module, *, wait_only = False):
                 continue
             if getattr(sw, "_experts", None) is not None:
                 sw.unlift()   # a generate left scratch in the stacks: only its routed experts are current
+            if b.resident:
+                _follower_leaves(b, stays = True)
             held.append((sw, b, b.resident))   # first: a failed read gives its slot back too
             sw._fetch(b, steal = True)
             b.wait()
@@ -2959,6 +2975,8 @@ class BlockSwap:
                 torch.cuda.synchronize(dev)
             except Exception:
                 pass
+        for k in host:
+            _follower_leaves(self.blocks[k], stays = True)
         moved, nbytes = 0, 0
         for k in _promotion_order(host, len(self.blocks), self.depth):
             b = self.blocks[k]
@@ -3412,7 +3430,7 @@ class BlockSwap:
                     f"{'on disk' if b.disk is not None or lent else 'compressed'}, so it cannot take the new weight a module "
                     "bound there. Set UNSLOTH_OFFLOAD_DISK=0 and UNSLOTH_BLOCK_SWAP_COMPRESS=0 to keep swapped layers "
                     "raw in host RAM, or turn offload_layers off for this model.")
-            _follower_leaves(b)
+            _follower_leaves(b, stays = True)
             with torch.no_grad(), _no_inference_mode():
                 # No fetch may still be reading the host copy, nor writing the slot.
                 for event in (getattr(b, "events", None) or {}).values():
@@ -3469,8 +3487,24 @@ class BlockSwap:
             b.follower, b.followed = None, False   # first: one that always raises can still be removed
             if told:
                 old.left()
+            _give_back(b)
         b.follower = follower
         return b.home
+
+    def host_copy(self, idx, param):
+        """The weight of layer `idx` in host RAM, for a follower in `arrived()`. The copy on the card is then its own until
+        `left()`: it may overwrite it, with `param.data` set to this one, and a layer that stays gets its weight back.
+        None if the weight is not streamed from plain host RAM."""
+        i = self.pos.get(idx, -1)
+        b = self.blocks[i] if 0 <= i < len(self.blocks) else None
+        k = None if b is None else b.index.get(id(param))
+        if (k is None or not b.resident or b.slot is None or b.disk is not None or b.compressed() or b.in_vram()
+                or not b.host or b.host[k] is None or b.host[k].shape != param.shape):
+            return None
+        if b.lent is None:
+            b.lent = {}
+        b.lent.setdefault(k, param.data)
+        return b.host[k]
 
     def unhold(self, idx):
         """Stop holding layer `idx`; a release requested while it was held happens now."""
@@ -4047,7 +4081,7 @@ class BlockSwap:
                     error_msgs.append(bad)
                     state_dict[key] = whole
                     continue
-                _follower_leaves(b)
+                _follower_leaves(b, stays = True)
                 errors = len(error_msgs)
                 news = _tensors(value) if _wraps(p) else [value]
                 if value.shape == shape and _wraps(p) and (
@@ -4131,7 +4165,7 @@ class BlockSwap:
 
     def remove(self):
         for b in self.blocks:
-            _follower_leaves(b)
+            _follower_leaves(b, stays = True)
         owner = self._owner() if getattr(self, "_owner", None) is not None else None
         if owner is not None and getattr(self, "_per_block_pack", False):
             owner.__dict__.pop("_unsloth_block_swap_per_block", None)
@@ -4411,6 +4445,8 @@ class BlockSwap:
             return 0
         # No copy may still read a host region that is about to be rewritten.
         self._sync_copies()
+        for b in host:
+            _follower_leaves(b, stays = True)
         done = 0
         with torch.no_grad():
             for b in host:
