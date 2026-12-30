@@ -506,6 +506,32 @@ def _keep_loras_in_ep_dummy_batches(llm):
     llm._unsloth_ep_select_lora = select_lora
 pass
 
+@contextlib.contextmanager
+def _scoped_no_expandable_segments(active):
+    """PyTorch's expandable segments off while a tensor parallel vLLM starts, then the settings as they were.
+
+    vLLM's own all reduce shares the CUDA graph buffers through cudaIpcGetMemHandle, which refuses such memory.
+    """
+    setter = settings = None
+    if active:
+        from .gradient_checkpointing import _host_allocator_settings
+        settings = _host_allocator_settings()
+        setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+        if setter is None: setter = getattr(torch.cuda.memory, "_set_allocator_settings", None)
+    parts = [x.strip() for x in (settings or "").split(",") if x.strip()]
+    off = [x for x in parts if x.replace(" ", "").lower() != "expandable_segments:true"]
+    if setter is None or len(off) == len(parts):
+        yield
+        return
+    # Each call resets the settings it does not name, so pass all of them.
+    setter(",".join(off + ["expandable_segments:False"]))
+    try:
+        yield
+    finally:
+        setter(settings)
+pass
+
+
 def _setup_vllm_external_launcher(engine_args, launch_info):
     """vLLM's own world_size = 1 group hangs under torchrun or becomes the default WORLD, silently breaking DDP."""
     import torch.distributed as dist
@@ -8623,7 +8649,8 @@ def load_vllm(
                             if use_engine:
                                 llm = LLMEngine.from_engine_args(EngineArgs(**engine_args))
                             else:
-                                llm = LLM(**engine_args)
+                                with _scoped_no_expandable_segments(tensor_parallel_size > 1):
+                                    llm = LLM(**engine_args)
                 pass
                 loaded = True
                 break
