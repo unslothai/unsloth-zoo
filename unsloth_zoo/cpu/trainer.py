@@ -5,6 +5,7 @@ __all__ = ["install_cpu_training_defaults", "normalize_cpu_training_arguments", 
 
 import contextlib
 import functools
+import inspect
 import json
 import math
 import os
@@ -1119,7 +1120,7 @@ def _patch_cpu_num_items(trainer_cls):
         return False
 
     # loss_utils imports fused_losses, so import it at the first batch, not during `import unsloth`.
-    def causal_head(trainer, model):
+    def causal_head(trainer, model, evaluating = False):
         """Masked LM, classification, QA and encoder-decoder heads keep transformers' count."""
         from unsloth_zoo.loss_utils import (
             NON_CAUSAL_HEADS, _loss_shifts_labels, _unwrap_training_wrappers, counts_unshifted_labels,
@@ -1131,8 +1132,9 @@ def _patch_cpu_num_items(trainer_cls):
             m = m.get_base_model()
         if m is None or any(head in type(m).__name__ for head in NON_CAUSAL_HEADS):
             return False
-        if num_items_labels_convention(model) is not None or counts_unshifted_labels(m):
-            return True
+        convention = num_items_labels_convention(model)
+        if convention is not None or counts_unshifted_labels(m):
+            return not evaluating or convention == "shifted"
         return _loss_shifts_labels(trainer, m, bool(getattr(getattr(m, "config", None), "is_encoder_decoder", False)))
 
     @functools.wraps(original)
@@ -1145,6 +1147,29 @@ def _patch_cpu_num_items(trainer_cls):
 
     get_batch_samples._unsloth_cpu = True
     trainer_cls.get_batch_samples = get_batch_samples
+
+    counter = getattr(trainer_cls, "_get_num_items_in_batch", None)
+    if counter is None or "_loss_shifts_labels" in inspect.unwrap(counter).__code__.co_names:
+        return True
+
+    def predicted(batch):
+        if not hasattr(batch, "get"):
+            return batch
+        labels = batch.get("shift_labels")
+        if labels is None and getattr(batch.get("labels"), "ndim", 0) == 2:
+            # The first column is no target, but a batch without any other keeps it: 0 / 0 is nan.
+            labels = batch["labels"]
+            if (labels[:, 1:] != -100).any():
+                labels = labels[:, 1:]
+        return batch if labels is None else {"labels": labels}
+
+    @functools.wraps(counter)
+    def _get_num_items_in_batch(self, batch_samples, *args, **kwargs):
+        if causal_head(self, getattr(self, "model", None), evaluating = True):
+            batch_samples = [predicted(batch) for batch in batch_samples]
+        return counter(self, batch_samples, *args, **kwargs)
+
+    trainer_cls._get_num_items_in_batch = _get_num_items_in_batch
     return True
 
 
