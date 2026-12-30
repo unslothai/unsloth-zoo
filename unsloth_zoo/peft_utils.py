@@ -23,6 +23,7 @@ from collections import OrderedDict
 import re
 from .log import logger
 from .empty_model import _get_module_attribute
+from .pickle_guard import UnsafePickleError, require_safe_torch_load
 
 # Kept out of auto LoRA targets; `gate` is decided by position, not name.
 MOE_ROUTER_MODULES = frozenset((
@@ -1189,6 +1190,7 @@ def _saved_adapter_keys(adapter_name, subfolder = None, **hub_kwargs):
             except EntryNotFoundError:
                 continue
         if filename.endswith(".bin"):
+            require_safe_torch_load(path, "save the adapter as adapter_model.safetensors", torch)
             keys = list(torch.load(path, map_location = "cpu", mmap = True, weights_only = True))
         else:
             from safetensors import safe_open
@@ -1214,6 +1216,8 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
     """PeftModel.from_pretrained kwargs when the saved LoRA names differ (vision vs text decoder); {} otherwise."""
     try:
         keys = _saved_adapter_keys(adapter_name, **hub_kwargs)
+    except UnsafePickleError:
+        raise  # PEFT would load the same file next
     except Exception:
         return {}
     paths = {key.split(".lora_", 1)[0].split(".base_layer", 1)[0] for key in keys if ".lora_" in key}

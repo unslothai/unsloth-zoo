@@ -28,7 +28,7 @@ jobs:
   advisory-audit:
     name: advisory audit (pip + secrets)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Harden runner (egress block)
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
@@ -42,6 +42,8 @@ jobs:
             objects.githubusercontent.com:443
             pypi.org:443
             files.pythonhosted.org:443
+            ghcr.io:443
+            pkg-containers.githubusercontent.com:443
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -53,7 +55,7 @@ jobs:
           python-version: '3.12'
 
       - name: Install pip-audit
-        run: python -m pip install --upgrade pip pip-audit
+        run: python -m pip install --upgrade pip pip-audit uv
 
       - name: Build filtered requirements set
         run: |
@@ -77,15 +79,22 @@ jobs:
 
       - name: pip-audit (advisory DB lookup)
         continue-on-error: true
-        run: pip-audit --requirement audit-reqs/zoo-deps.txt --disable-pip --strict || true
+        # pip-audit refuses version ranges with --disable-pip, so uv pins them first.
+        run: |
+          uv pip compile --quiet --no-header --no-annotate audit-reqs/zoo-deps.txt -o audit-reqs/zoo-pinned.txt
+          pip-audit --requirement audit-reqs/zoo-pinned.txt --no-deps --disable-pip --strict
 
       - name: Trufflehog secret scan
         continue-on-error: true
-        uses: trufflesecurity/trufflehog@1b6c76a75e7c73c7b84fab503cc15fe4d3b1a821  # v3.100.2
+        uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47  # v3.101.0
         with:
-          base: ${{ github.event.repository.default_branch }}
-          head: HEAD
-          extra_args: --only-verified
+          base: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          # The action's SHA does not pin its image; bump both together.
+          version: 3.101.0@sha256:690ced359cf0dbb746e191ec3e418e0624aeb7af919944128137ce5220e0bdbf
+          # Egress is blocked, so most checks end as `unknown`; --only-verified would hide those leaks.
+          # Level 2 logs `commits_scanned`, the proof that the scan covered something.
+          extra_args: --results=verified,unknown --log-level=2
 
   pip-scan-packages:
     name: pip scan-packages (zoo transitive closure)
