@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""A 4-bit config that names hundreds of 16-bit modules must not compile its patterns again for every module."""
 
 import functools
 import re
