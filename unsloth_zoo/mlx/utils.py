@@ -19604,7 +19604,7 @@ def _base_layout(model, blocks, trained):
             towers = ("vision_tower", "vision_model", "vision_encoder", "visual", "language_model", "audio_tower", "audio_model")
             owners += [getattr(model, name, None) for name in towers]
         owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
-        shapes = source_shapes(folder, vlm=vlm)
+        shapes = getattr(model, "_unsloth_base_shapes", None) or source_shapes(folder, vlm=vlm)
         layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
     except Exception as error:
         why = f" ({type(error).__name__}: {error})"
@@ -19618,6 +19618,43 @@ def _base_layout(model, blocks, trained):
     return layout, shapes
 
 
+def _mac_free_with_purgeable(path):
+    """macOS deletes caches and snapshots by itself when a program needs the room; disk_usage leaves them out. 0: unknown."""
+    if sys.platform != "darwin":
+        return 0
+    import subprocess
+    script = (
+        "ObjC.import('Foundation'); function run(args) { const value = Ref(); $.NSURL.fileURLWithPath(args[0])"
+        ".getResourceValueForKeyError(value, 'NSURLVolumeAvailableCapacityForImportantUsageKey', null); return ObjC.unwrap(value[0]) }"
+    )
+    command = ["/usr/bin/osascript", "-l", "JavaScript", "-e", script, os.path.realpath(path)]
+    try:
+        return int(float(subprocess.run(command, capture_output=True, text=True, timeout=20).stdout))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def _check_disk_for_merge(path, size, replaced):
+    print(f"Unsloth: Writing {size / 1e9:.2f} GB of weights to {path}.")
+    if os.environ.get("UNSLOTH_DISK_PREFLIGHT", "1").strip().lower() in ("0", "false", "no", "off"):
+        return
+    try:
+        free = shutil.disk_usage(path).free
+        # Written over in place, so their space comes back.
+        free_after = free + sum((path / name).stat().st_size for name in replaced if (path / name).is_file())
+    except OSError:
+        return
+    if free <= 0 or free_after >= size:  # a drive without usable numbers reports 0
+        return
+    free_after += max(0, _mac_free_with_purgeable(path) - free)
+    if free_after < size:
+        raise RuntimeError(
+            f"Unsloth: Not enough disk space for the merged model in {path}: it needs {size / 1e9:.1f} GB, and "
+            f"{free_after / 1e9:.1f} GB are free. No weights were written. Save the LoRA adapter (save_method = 'lora') "
+            "or to a larger disk. UNSLOTH_DISK_PREFLIGHT=0 skips this check."
+        )
+
+
 def _save_model_files(path, model, blocks=None, layout=None):
     """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
@@ -19628,8 +19665,10 @@ def _save_model_files(path, model, blocks=None, layout=None):
         weights = to_base(weights, *layout)
         blocks = {name: blocks[pieces[0][0]] for name, pieces in layout[0].items() if pieces[0][0] in (blocks or {})}
     size, count = sum(value.nbytes for value in weights.values()), get_total_parameters(model)
-    model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     shards, weight_map = make_shards(weights), {}
+    files = [f"model-{i + 1:05d}-of-{len(shards):05d}.safetensors" for i in range(len(shards))] if len(shards) > 1 else ["model.safetensors"]
+    _check_disk_for_merge(path, size, () if getattr(model, "_unsloth_unread_tables", ()) else files)
+    model.update(mlx.utils.tree_map(lambda _: mx.array([]), model.parameters()))
     weights.clear()
     # A table still read from the checkpoint may be read from the very file this writes: that one is replaced at the end.
     unread, replaced = bool(getattr(model, "_unsloth_unread_tables", ())), {}
@@ -19641,7 +19680,7 @@ def _save_model_files(path, model, blocks=None, layout=None):
     earlier = sorted([*path.glob("model.safetensors"), *path.glob("model-*-of-*.safetensors")],
                      key=lambda file: (file.name not in current, file.name))
     for index, shard in enumerate(shards):
-        file = f"model-{index + 1:05d}-of-{len(shards):05d}.safetensors" if len(shards) > 1 else "model.safetensors"
+        file = files[index]
         weight_map.update(dict.fromkeys(shard, file))
         target = path / file
         if unread and target.exists():
@@ -19968,6 +20007,25 @@ def _push_lora_adapters_to_hub(
     print(f"Unsloth: Pushed LoRA adapters to https://huggingface.co/{repo_id}")
 
 
+_CUDA_SAVE_METHODS = ("fp8", "mxfp4", "nvfp4", "mxfp8", "lora_server")
+
+
+def mlx_save_method(value, is_name=False):
+    """"lora", "merged_16bit" or "merged_4bit"; else ValueError. is_name: only whether it names a method anywhere."""
+    name = str(value).lower().replace(" ", "_")
+    if name in ("merged_4bit_forced", "forced_merged_4bit"):  # what CUDA wants for "merged_4bit"
+        name = "merged_4bit"
+    known = name in ("lora", "merged_16bit", "merged_4bit")
+    if is_name:
+        return known or name in _CUDA_SAVE_METHODS
+    if not known:
+        raise ValueError(
+            f"Unsloth: Unknown save_method {value!r}. "
+            f"Use 'lora', 'merged_16bit', or 'merged_4bit'."
+        )
+    return name
+
+
 def save_pretrained_merged(
     model,
     tokenizer,
@@ -19984,12 +20042,7 @@ def save_pretrained_merged(
     revision=None,
 ):
     """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision)."""
-    method = (save_method or "lora").lower().replace(" ", "_")
-    if method not in ("lora", "merged_16bit", "merged_4bit"):
-        raise ValueError(
-            f"Unsloth: Unknown save_method {save_method!r}. "
-            f"Use 'lora', 'merged_16bit', or 'merged_4bit'."
-        )
+    method = mlx_save_method(save_method or "lora")
 
     if method == "lora":
         adapter_tensors = collect_mlx_lora_adapter_tensors(model)
@@ -20596,6 +20649,13 @@ _PUSH_MERGED_DEFAULT_COMMIT_MESSAGE = "Trained with Unsloth"
 _PUSH_MERGED_DEFAULT_COMMIT_DESCRIPTION = "Upload model trained with Unsloth 2x faster"
 
 
+def _saved_in_mlx_bits(folder):
+    try:
+        return bool(json.loads((folder / "config.json").read_text(encoding="utf-8")).get("quantization"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def push_to_hub_merged(
     model,
     tokenizer,
@@ -20609,11 +20669,18 @@ def push_to_hub_merged(
     create_pr=False,
     revision=None,
     _always_save=False,
+    save_method=None,
 ):
-    """Push the merged model to the Hub; repo_id defaults to the save_directory name."""
+    """Push the merged model to the Hub; repo_id defaults to the save_directory name. An existing save_directory goes
+    up as it is, unless it holds another format than save_method."""
     from huggingface_hub import HfApi
 
     save_directory = Path(save_directory)
+    save = _always_save or not (save_directory / "model.safetensors.index.json").exists()
+    if not save and save_method is not None:
+        save = (save_method == "merged_4bit") != _saved_in_mlx_bits(save_directory)
+    if save and save_method is None and _model_has_quantized_module(model):
+        print("Unsloth: Merging to 16 bit for the upload. save_method = 'merged_4bit' uploads the 4-bit model instead.")
 
     def _stamps():
         out = {}
@@ -20628,8 +20695,11 @@ def push_to_hub_merged(
         return out
 
     before_save = _stamps() if _always_save else None
-    if _always_save or not (save_directory / "model.safetensors.index.json").exists():
-        save_merged_model(model, tokenizer, save_directory, base_names=True)
+    if save:
+        four_bit = save_method == "merged_4bit"
+        save_merged_model(
+            model, tokenizer, save_directory, dequantize=not four_bit, quantize_unquantized=four_bit, base_names=not four_bit,
+        )
 
     if repo_id is None:
         repo_id = save_directory.name

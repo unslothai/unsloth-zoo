@@ -4516,6 +4516,9 @@ def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
     assert grpo_metric_names(cispo) == ("kl", "completion_length", "cispo_clip_ratio")
     report = lambda objective, summed: make_grpo_loss_fn(objective)._unsloth_preference_report(summed)  # noqa: E731
     assert report(cispo, [0.1, 3.0, 0.5, 2.0]) == {"kl": 0.05, "completion_length": 1.5, "cispo_clip_ratio": 0.25}
+    # Without a reference (beta 0) there is no KL to report.
+    free = grpo_objective(MLXGRPOConfig(loss_type="cispo", beta=0.0))
+    assert report(free, [0.0, 3.0, 0.5, 2.0]) == {"completion_length": 1.5, "cispo_clip_ratio": 0.25}
     clipped = grpo_objective(MLXGRPOConfig(loss_type="grpo"))
     assert report(clipped, [0.0, 2.0, 0.2, 0.4, 0.6, 2.0])["clip_ratio/high_max"] == 0.2
     new, A, M = mx.array([[-1.0, -2.0], [-0.5, -3.0]]), mx.array([1.0, -2.0]), mx.array([[1.0, 1.0], [1.0, 0.0]])
@@ -6659,9 +6662,10 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     assert [entry["num_tokens"] for entry in logged] == [tokens for _, _, tokens, _ in seen] == [
         16, 32, 48, trainer.state.num_input_tokens_seen]
     for name in ("reward", "reward_std", "frac_reward_zero_std", "rewards/length/mean",
-                 "completions/mean_length", "completions/clipped_ratio", "clip_ratio/region_mean", "kl",
+                 "completions/mean_length", "completions/clipped_ratio", "clip_ratio/region_mean",
                  "completion_length"):
         assert name in logged[0], name
+    assert all(("kl" in entry) is (beta != 0) for entry in logged)
     printed = capsys.readouterr().out
     assert printed.count("Prompt | Completion | length | Advantage") == 4
     assert re.search(r"Step 1\nPrompt \| Completion \| length \| Advantage\n'[^\n]+' \| 'b' \| 1\.00 \| 0\.00\n  Step 2/", printed)
