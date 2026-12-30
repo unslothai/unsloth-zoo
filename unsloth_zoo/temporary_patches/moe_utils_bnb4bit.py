@@ -319,7 +319,7 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
         _replay_pin_default,
         moe_compute_dtype,
     )
-    from .moe_routed import routed_moe_forward
+    from .moe_routed import PLACED_EXPERTS, routed_moe_forward
 
     _tag_expert_cache_default(self)
 
@@ -327,6 +327,14 @@ def forward_moe_backend_bnb4bit(self, hidden_states, top_k_index, top_k_weights)
     routed = routed_moe_forward(self, hidden_states, top_k_index, top_k_weights)
     if routed is not None:
         return routed
+    if PLACED_EXPERTS in self.__dict__:
+        # offloaded_experts.py: there is no whole stack to fall back to, so the generate runs again without the cache.
+        from unsloth_zoo.offloaded_experts import IN_PLACE_REFUSED
+        IN_PLACE_REFUSED[0] = True
+        error = RuntimeError("Unsloth: the kernels for routed 4-bit experts refused a step. Set "
+                             "UNSLOTH_DECODE_EXPERTS_SHARE=0 to gather the experts of each token first.")
+        error._unsloth_needs_whole_layers = True
+        raise error
 
     target_dtype = moe_compute_dtype(hidden_states)
 
@@ -500,10 +508,10 @@ def replace_expert_params_with_bnb_params(
     has_been_replaced = False
 
     for module_name, module in model.named_modules():
-        if not should_convert_module(module_name, modules_to_not_convert):
-            continue
-
+        # First: matching a name against a long skip list is slow, and most modules hold no experts.
         if not _is_expert_module(module):
+            continue
+        if not should_convert_module(module_name, modules_to_not_convert):
             continue
         if not _expert_forward_is_handled(module):
             _log_unhandled_expert_module_once(module_name, module)
