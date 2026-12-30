@@ -46,6 +46,7 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 from .repack import holds_layouts, restore_model
 from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
+from unsloth_zoo.tokenizers_from_transformers_5 import coerce_list_extra_special_tokens as _coerce_list_extra_special_tokens, patch_tokenizers_backend_class
 patch_pillow_gray16()
 
 _vlm_model_types_cache = None
@@ -10294,32 +10295,6 @@ def _remap_unsloth_bnb_hub_id_for_mlx(model_name, revision):
     return model_name, revision, None
 
 
-def _coerce_list_extra_special_tokens():
-    # The MLX path skips unsloth's TEMPORARY_PATCHES; old transformers crash on a list extra_special_tokens, v5 accepts it, so coerce only on failure.
-    try:
-        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-    except Exception:
-        return
-    init = PreTrainedTokenizerBase.__init__
-    if getattr(init, "_unsloth_extra_special_tokens_patched", False):
-        return
-
-    def patched_init(*args, **kwargs):
-        if not isinstance(kwargs.get("extra_special_tokens"), list):
-            return init(*args, **kwargs)
-        try:
-            return init(*args, **kwargs)
-        except AttributeError as e:
-            if "keys" not in str(e):
-                raise
-            kwargs["extra_special_tokens"] = {}
-            return init(*args, **kwargs)
-
-    patched_init._unsloth_extra_special_tokens_patched = True
-    patched_init._unsloth_original_init = init
-    PreTrainedTokenizerBase.__init__ = patched_init
-
-
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
 
 
@@ -10672,6 +10647,7 @@ class FastMLXModel:
         """
         _warn_block_swap(kwargs)
         _coerce_list_extra_special_tokens()
+        patch_tokenizers_backend_class()
         _mlx_active_distributed_groups(pipeline_group, tensor_group)
         from .offload import offload_setting
         offload = _settle_offload(

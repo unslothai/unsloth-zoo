@@ -16,6 +16,7 @@ try:
 except (ImportError, ValueError):
     import logging
     logger = logging.getLogger("unsloth_zoo.log")
+from unsloth_zoo.tokenizers_from_transformers_5 import patch_tokenizers_backend_class
 from .common import TEMPORARY_PATCHES, torch_compile, _torch_compile, compile_mask_builder
 from .utils import (
     patch_function,
@@ -114,6 +115,7 @@ def patch_tokenizer_extra_special_tokens():
     PreTrainedTokenizerBase.__init__ = patched_init
 pass
 TEMPORARY_PATCHES.append(patch_tokenizer_extra_special_tokens)
+TEMPORARY_PATCHES.append(patch_tokenizers_backend_class)
 
 
 def patch_merge_quantization_configs():
