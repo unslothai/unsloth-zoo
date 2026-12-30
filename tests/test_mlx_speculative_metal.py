@@ -7095,7 +7095,7 @@ def test_dflash_family_drafts_from_every_committed_feature_alone_batched_and_thr
     drafter.predraft_rows = 0
     block, start = drafter._block, drafter.start
     drafter._block = lambda row, depth: blocks.append((row, row.pending, mx.concatenate(row.features), got := block(row, depth))) or got
-    drafter.start = lambda prompt, hidden, pending: rows.append((started := start(prompt, hidden, pending))[0]) or started
+    drafter.start = lambda prompt, hidden, pending, **kwargs: rows.append((started := start(prompt, hidden, pending, **kwargs))[0]) or started
     for prompts, script in cases:
         out, drafted, _ = _run(model, prompts, 48, _script(*script), SamplingParams(), drafter = drafter)
         assert out == [_solo(model, prompt, 48, SamplingParams()) for prompt in prompts] and all(n for n, _ in drafted.values())
@@ -7230,10 +7230,14 @@ def test_sliding_draft_prompt_capture(installed):
     context = S.ContextDrafter.__new__(S.ContextDrafter)
     context.model, context.target_language = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1])), lambda: None
     draft, x = S.SpeculativeDraft(None, context), mx.arange(40).reshape(1, 20, 2)
-    for context.context_rows, context.max_lag, served, last, kept in (
-            (8, 8, True, 19, [7, 8, 8, 8]), (6, 6, True, 14, [6, 6, 6]), (4, 4, True, 14, [4, 4, None]), (19, 4, True, 19, [7, 14, 19, 19]),
-            (8, 9, True, 19, [7, 14, 19, 20]), (None, 8, True, 19, [7, 14, 19, 20]), (8, 8, False, 19, [7, 14, 19, 20])):
-        draft._request = S.EngineRow([], 0, range(20)) if served else (range(20), None, [])
+    batch = S.EngineRow([], 0, range(20))
+    draft.prepare(range(20), S.SamplingParams())
+    for context.context_rows, context.max_lag, request, last, kept in (
+            (8, 8, batch, 19, [7, 8, 8, 8]), (6, 6, batch, 14, [6, 6, 6]), (4, 4, batch, 14, [4, 4, None]), (19, 4, batch, 19, [7, 14, 19, 19]),
+            (8, 9, batch, 19, [7, 14, 19, 20]), (None, 8, batch, 19, [7, 14, 19, 20]),
+            (8, 9, draft._request, 19, [7, 14, 19, 20]),
+            (8, 8, draft._request, 19, [7, 8, 8, 8]), (8, 8, None, 19, [7, 14, 19, 20])):
+        draft._request = request
         prefill = S._prompt_tail_prefill(SpeculativePrefill if installed else _KeepsEveryChunk)("dflash", draft)
         held, borders = [], [n for n in (0, 7, 14, 19) if n <= last]
         for part in (x[:, start:end] for start, end in zip(borders, borders[1:])):
@@ -7243,7 +7247,7 @@ def test_sliding_draft_prompt_capture(installed):
         rows = out.hidden_states[0].shape[1]
         assert [*held, rows if kept[-1] else None] == kept and rows >= min(context.context_rows or 20, 20)
         assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -rows:]).item()
-        assert getattr(out, "prompt_rows", 0) == (20 if served and (context.context_rows or 0) >= context.max_lag else 0)
+        assert getattr(out, "prompt_rows", 0) == (20 if request is not None and (context.context_rows or 0) >= context.max_lag else 0)
     context.context_rows, context.max_lag, draft._request = 8, 8, S.EngineRow([], 0, range(20))
     full = [x, -x]
     for chunks, last in (([], full), ([], None), ([full], None), ([full], []), ([[]], full), ([full, []], full), ([full, [], full], full)):

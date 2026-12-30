@@ -3675,7 +3675,7 @@ def _prompt_tail_prefill(upstream: type) -> type:
                 self.kwargs = {"return_hidden": True}
             context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
             self.window = self.rows = 0
-            if (isinstance(context, ContextDrafter) and context.context_rows and isinstance(drafter._request, EngineRow)
+            if (isinstance(context, ContextDrafter) and context.context_rows and drafter._request is not None
                     and context.context_rows >= context.max_lag):
                 # Keeping a whole window preserves the initial prefetch trigger.
                 self.window = context.context_rows
