@@ -5,6 +5,7 @@
 
 import json
 import os
+import re
 
 import pytest
 import torch
@@ -276,6 +277,58 @@ def test_the_stop_names_every_missing_table_and_its_lines_repair_the_folder(
         assert torch.equal(again.model.engram_tables[key](ids).float(), table(ids).float()), key
     kept = again.state_dict()
     assert all(torch.equal(kept[k], v) for k, v in trained.items())
+
+
+def _tensors(folder):
+    return {k: v for f in sorted(os.listdir(folder)) if f.endswith(".safetensors")
+            for k, v in load_file(os.path.join(folder, f)).items()}
+
+
+def _write(folder, tensors, source, shards=1):
+    names = sorted(tensors)
+    os.makedirs(folder)
+    files = [f"model-{i + 1:05d}-of-{shards:05d}.safetensors" for i in range(shards)] if shards > 1 else ["model.safetensors"]
+    for i, file in enumerate(files):
+        save_file({k: tensors[k] for k in names[i::shards]}, os.path.join(folder, file), metadata={"format": "pt"})
+    if shards > 1:
+        index = {"metadata": {}, "weight_map": {k: files[i % shards] for i, k in enumerate(names)}}
+        open(os.path.join(folder, "model.safetensors.index.json"), "w").write(json.dumps(index))
+    for f in os.listdir(source):
+        if f.endswith(".json") and "index" not in f:
+            open(os.path.join(folder, f), "w").write(open(os.path.join(source, f)).read())
+    return str(folder)
+
+
+def _layer_of_table(name):
+    found = re.search(r"(?:engram_tables\.(\d+)|layers\.(\d+)\.engram\.embed)\.", name)
+    return found and (found[1] or found[2])
+
+
+@needs_impl
+@pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
+@pytest.mark.parametrize("shards", [1, 3])
+def test_a_second_repair_from_another_start_keeps_the_tables_of_the_first(tiny_dsv41, tmp_path, monkeypatch, kind, shards):
+    full = _tensors(tiny_dsv41["bf16"])
+    table = {k: _layer_of_table(k) for k in full if _layer_of_table(k)}
+    saved = _write(tmp_path / "saved", {k: v for k, v in full.items() if k not in table}, tiny_dsv41["bf16"], shards)
+    first = _write(tmp_path / "first", {k: v for k, v in full.items() if table.get(k) != "2"}, tiny_dsv41["bf16"])
+    # The other start is a released checkpoint: its names must not make the repaired folder look like a release.
+    released = {f"layers.{_layer_of_table(k)}.engram.embed.{'weight' if k.endswith('.weight') else 'scale'}": v
+                for k, v in _tensors(tiny_dsv41[kind]).items() if _layer_of_table(k)}
+    second = _write(tmp_path / "second", released, tiny_dsv41[kind])
+    assert {table[k] for k in fts.copy_missing_tables(first, saved)} == {"1"}
+    before = {f: open(os.path.join(saved, f), "rb").read() for f in os.listdir(saved) if f.endswith(".safetensors")}
+    added = fts.copy_missing_tables(second, saved)
+    assert [k for k in added if k.endswith(".weight")] == ["model.engram_tables.2.weight"]
+    assert not any(k.startswith("layers.") for k in added)
+    assert all(open(os.path.join(saved, f), "rb").read() == data for f, data in before.items())
+    with pytest.raises(ValueError, match="has no lookup table"):
+        fts.copy_missing_tables(second, saved)
+    again = _load(saved, "disk", monkeypatch)
+    for key, start in (("1", "bf16"), ("2", kind)):
+        rows = _load(tiny_dsv41[start], "disk", monkeypatch).model.engram_tables[key]
+        ids = torch.arange(rows.num_embeddings)[None]
+        assert torch.equal(again.model.engram_tables[key](ids).float(), rows(ids).float()), key
 
 
 @needs_impl

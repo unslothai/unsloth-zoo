@@ -2112,33 +2112,57 @@ def copy_missing_tables(start: str, saved: str) -> List[str]:
     from safetensors import safe_open
     from safetensors.torch import save_file
 
+    single = os.path.join(saved, "model.safetensors")
+
     def tensors(folder):
-        weight_map, files = _checkpoint_files(str(folder))
+        one = os.path.join(folder, "model.safetensors")
+        weight_map, files = _checkpoint_files(one if os.path.exists(one) else str(folder))  # as transformers reads it
         if weight_map is not None:
             return dict(weight_map)
         return {k: f for f in files for k in read_safetensors_header(f)[0] if k != "__metadata__"}
 
+    def table(name):
+        found = re.search(_TABLE_TENSORS, name)
+        if found is None:
+            return None, None
+        prefix = name[: found.end()]
+        plain = re.sub(r"^((model|language_model)\.)+", "", prefix)
+        return re.sub(r"layers\.(\d+)\.engram\.embed", r"engram_tables.\1", plain), prefix
+
     source, names = tensors(start), tensors(saved)
-    tables = {k: f for k, f in source.items() if re.search(_TABLE_TENSORS, k) and k not in names}
+    present = dict(map(table, names))
+    released = any(name.startswith("layers.") for name in names)
+    tables = {}
+    for stored, file in source.items():
+        name = stored
+        if not released:  # one released name would make the DeepSeek-V4.1 loader convert the whole folder
+            name = re.sub(r"^layers\.(\d+)\.engram\.embed\.", r"model.engram_tables.\1.", name)
+            if name != stored:
+                name = re.sub(r"\.scale$", ".weight_scale_inv", name)
+        which, prefix = table(name)
+        if which is not None and name not in names and present.get(which, prefix) == prefix:
+            tables[name] = (stored, file)
     if not tables:
         raise ValueError(f"Unsloth: {start} has no lookup table that {saved} lacks.")
     rows = {}
-    for name, file in tables.items():
+    for name, (stored, file) in tables.items():
         with safe_open(file, "pt") as f:
-            rows[name] = f.get_tensor(name)
-    added = "model-lookup-tables.safetensors"
+            rows[name] = f.get_tensor(stored)
+    used, added, n = {os.path.basename(f) for f in names.values()}, "model-lookup-tables.safetensors", 1
+    while added in used:
+        n += 1
+        added = f"model-lookup-tables-{n}.safetensors"
     save_file(rows, os.path.join(saved, added), metadata={"format": "pt"})
     weight_map = {k: os.path.basename(f) for k, f in names.items()}
-    single = os.path.join(saved, "model.safetensors")
     if os.path.exists(single):  # read before any index, so the weights need another name
         weight_map = dict.fromkeys(weight_map, "model-weights.safetensors")
     weight_map.update(dict.fromkeys(tables, added))
     index = os.path.join(saved, "model.safetensors.index.json")
     with open(index + ".tmp", "w", encoding="utf-8") as f:
         json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    os.replace(index + ".tmp", index)
     if os.path.exists(single):
         os.replace(single, os.path.join(saved, "model-weights.safetensors"))
-    os.replace(index + ".tmp", index)
     return sorted(tables)
 
 
