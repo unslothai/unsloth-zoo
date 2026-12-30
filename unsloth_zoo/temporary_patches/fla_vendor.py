@@ -1598,7 +1598,18 @@ def _on_cpu(args, kwargs):
 _GDN_AUTOCAST = os.environ.get("UNSLOTH_GDN_AUTOCAST", "1") != "0"
 
 
-def _autocast_bf16(q):
+def _rocm_cards_without_bf16():
+    # RDNA 2: these kernels in bf16 end the process in LLVM (unslothai/unsloth issue 7922).
+    import torch
+    try:
+        if not is_rocm_torch(torch) or not torch.cuda.is_available():
+            return frozenset()
+        return frozenset(i for i in range(torch.cuda.device_count()) if _hip_gfx_arch(torch, i).startswith("gfx10"))
+    except Exception:
+        return frozenset()
+
+
+def _autocast_bf16(q, no_bf16 = frozenset()):
     import torch
     return (
         getattr(q, "dtype", None) == torch.float32
@@ -1606,6 +1617,7 @@ def _autocast_bf16(q):
         and torch.is_autocast_enabled("cuda")
         and torch.get_autocast_dtype("cuda") == torch.bfloat16
         and _GDN_AUTOCAST
+        and q.device.index not in no_bf16
         and _core_lowers_too()
     )
 
@@ -1631,6 +1643,7 @@ def _make_cpu_gated_delta_rule(original, recurrent):
         n for n, p in inspect.signature(original).parameters.items()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
     ]
+    no_bf16 = _rocm_cards_without_bf16()
 
     @functools.wraps(original, updated = ())
     def gated_delta_rule(*args, **kwargs):
@@ -1639,7 +1652,7 @@ def _make_cpu_gated_delta_rule(original, recurrent):
             # A call that hands a recurrent state in or out is generation: it stays exact.
             if (
                 not recurrent and a.get("initial_state") is None and not a.get("output_final_state")
-                and _autocast_bf16(a.get("q"))
+                and _autocast_bf16(a.get("q"), no_bf16)
             ):
                 return _run_under_autocast(original, a)
             return original(*args, **kwargs)
