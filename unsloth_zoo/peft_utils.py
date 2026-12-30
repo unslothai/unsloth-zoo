@@ -507,6 +507,7 @@ def get_peft_regex(
         regex_matcher = r"(?:" + regex_matcher + r")|" + extra
     pass
 
+    skipped_audio = False
     # Fallback, never for audio-only (pulls in the language stack); re.search would hit CSM's depth_decoder.
     if regex_model_parts != "":
         check = any(re.fullmatch(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
@@ -516,8 +517,13 @@ def get_peft_regex(
             if not finetune_vision_layers:   disabled_tags += vision_tags
             if not finetune_language_layers: disabled_tags += language_tags
             # Vision only: an audio encoder never runs on images, so LoRA there would not train.
-            if not finetune_language_layers and not finetune_audio_layers and any("audio" in x for x in linear_modules):
-                disabled_tags += ["audio"]
+            # A speech model has no vision part: there the vision flag is just the default.
+            skipped_audio = (
+                not finetune_language_layers and not finetune_audio_layers
+                and any("audio" in x for x in linear_modules)
+                and any("audio" not in x and re.search("|".join(vision_tags), x) for x, _ in model.named_modules())
+            )
+            if skipped_audio: disabled_tags += ["audio"]
             disabled_parts = r"(?!.*(?:" + "|".join(disabled_tags) + r"))" if disabled_tags else ""
             # Frozen audio codecs (CSM / Kyutai Mimi) run under no_grad, so LoRA there never trains.
             regex_matcher = \
@@ -578,8 +584,21 @@ def get_peft_regex(
         )
     pass
 
-    check = any(re.search(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
-    if not check and target_modules is not None:
+    if skipped_audio:
+        # re.search would start behind the word "audio" and find the layers left out above.
+        check = any(re.fullmatch(regex_matcher, name, flags = re.DOTALL) for name, _ in model.named_modules())
+    else:
+        check = any(re.search(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
+    if not check and skipped_audio:
+        ways = ["finetune_language_layers = True", "finetune_audio_layers = True"]
+        if not finetune_attention_modules: ways.insert(0, "finetune_attention_modules = True")
+        if not finetune_mlp_modules:       ways.insert(0, "finetune_mlp_modules = True")
+        if target_modules is not None:     ways.insert(0, f"target_modules = None instead of {target_modules}")
+        raise RuntimeError(
+            "Unsloth: No layers to finetune? Only the vision layers are switched on and none of them matches. "
+            f"Please set {', '.join(ways[:-1])} or {ways[-1]}."
+        )
+    elif not check and target_modules is not None:
         raise RuntimeError(
             f"Unsloth: No layers to finetune? You most likely specified target_modules = {target_modules} incorrectly!"
         )

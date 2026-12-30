@@ -503,12 +503,20 @@ def test_gemma3n_vision_only_trains_the_vision_attention(mlp):
     assert matched(query, names) == {paths[0]}
 
 
-def test_gemma3n_vision_only_never_falls_back_to_audio():
+@pytest.mark.parametrize("mlp", [False, True])
+def test_gemma3n_vision_only_never_falls_back_to_audio(mlp):
     model, _ = _gemma3n_with_vision_attention()
-    regex = get_peft_regex(
-        model, target_modules = ["q_proj"], finetune_language_layers = False, finetune_mlp_modules = False
-    )
-    assert not matched(regex, all_module_names(model))
+    flags = dict(target_modules = ["q_proj"], finetune_language_layers = False, finetune_mlp_modules = mlp)
+    with pytest.raises(RuntimeError, match = "Only the vision layers.*target_modules = None.*finetune_audio_layers = True"):
+        get_peft_regex(model, **flags)
+    audio = matched(get_peft_regex(model, finetune_audio_layers = True, **flags), all_module_names(model))
+    assert audio and all("audio_tower" in name for name in audio)
+
+
+def test_a_speech_model_without_vision_still_trains_its_audio_encoder():
+    model = FakeModel(QWEN2_AUDIO, name = "qwen2_audio", model_type = "qwen2_audio")
+    names = matched(get_peft_regex(model, finetune_language_layers = False), linear_names(model))
+    assert names and all("audio_tower" in name for name in names)
 
 
 def test_gemma3n_defaults_stay_on_linear_layers():

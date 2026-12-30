@@ -527,9 +527,9 @@ def _merge_lora(W, lora_stats, name, use_dequant_base = False):
     if W.ndim != 2:
         raise ValueError(
             f"Unsloth: cannot merge a LoRA adapter into `{name}`, whose weight has shape "
-            f"{tuple(W.shape)}. A LoRA delta is a matrix, so only 2-D weights can take "
-            "one, and this target is not one (a convolution, most likely, sharing its "
-            "name with a linear layer that is a legitimate target).\n"
+            f"{tuple(W.shape)}. Only linear layers and convolutions without groups can be "
+            "merged, and this target is neither (a convolution with groups, most likely, "
+            "sharing its name with a layer that is a legitimate target).\n"
             "Exclude it from `target_modules` with a more specific pattern, for example a "
             "regex that anchors on the parent module, then merge again.\n"
             "If you believe this target should be mergeable, please report it at "
