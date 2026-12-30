@@ -516,7 +516,7 @@ def get_peft_regex(
             disabled_tags = []
             if not finetune_vision_layers:   disabled_tags += vision_tags
             if not finetune_language_layers: disabled_tags += language_tags
-            # Images never reach an audio encoder. A model without a vision part keeps it: there the vision flag is just the default.
+            # Images never reach audio encoders. Without a vision part, the vision flag is only a default, so audio stays on.
             skipped_audio = (
                 not finetune_language_layers and not finetune_audio_layers
                 and any("audio" in x for x in linear_modules)
