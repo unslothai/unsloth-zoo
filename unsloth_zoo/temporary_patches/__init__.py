@@ -9,6 +9,7 @@ from .gdn_causal_conv1d import *
 from .gemma import *
 from .gemma3_text_rows import *
 from .misc import *
+from .tokenizers_backend_class import *
 from .t5 import *
 from .granitemoehybrid import *
 from .gemma3n import *
