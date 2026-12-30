@@ -962,6 +962,19 @@ def _calls_whole_module(function, module):
 pass
 
 
+def _no_output_mark(function):
+    """block_swap's mark on its own hooks and closures, void on an observer that copied it (functools.wraps)."""
+    mark = getattr(function, "_unsloth_reads_no_output", None)
+    return mark if type(mark) is tuple and mark[0]() is function else None
+pass
+
+
+def forward_hooks_read_output(module):
+    """Whether a forward hook may read what the module returns; block_swap's hooks never do."""
+    return any(_no_output_mark(hook) is None for hook in module._forward_hooks.values())
+pass
+
+
 def _replayed_module(function):
     """Any shape that could add work after the module returns (lambdas, other methods) must resolve to None."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -982,6 +995,10 @@ def _replayed_module(function):
         if inspect.ismethod(function):
             owner = function.__self__
             return owner if _calls_whole_module(function.__func__, owner) else None
+        mark = _no_output_mark(function)
+        if mark is not None and mark[1] is not None:
+            function = mark[1]
+            continue
         module = getattr(function, "_unsloth_checkpoint_module", None)
         return module if isinstance(module, torch.nn.Module) else None
     return None
@@ -997,7 +1014,7 @@ def gradient_checkpoint_replay_module():
         return None
     module = _replayed_module(function)
     # Forward hooks may read the output.
-    if module is None or module._forward_hooks or torch.nn.modules.module._global_forward_hooks:
+    if module is None or torch.nn.modules.module._global_forward_hooks or forward_hooks_read_output(module):
         return None
     return module
 
