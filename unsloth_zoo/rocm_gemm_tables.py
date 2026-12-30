@@ -27,6 +27,7 @@ GOOD = ("MT64x64x32_MI16x16x1", "MT64x64x64_MI16x16x1", "MT128x128x16_MI16x16x1"
 _TRUE, _OFF = ("1", "on", "true", "yes"), ("0", "off", "false", "no")
 _HIPBLASLT_WANTED = {"TORCH_BLAS_PREFER_HIPBLASLT": _TRUE, "TORCH_BLAS_PREFER_CUBLASLT": _TRUE,
                      "UNSLOTH_ROCM_PREFER_ROCBLAS": _OFF}
+ROOM = 256 << 20  # a thread's first product needs 25 MiB for its library handle, or hipBLASLt ends the process
 RIGHT_SINCE = (7, 14)  # HIP of the first ROCm without a wrong product in our tests (ROCm 10.2 has HIP 7.17)
 # x @ W with exactly SLOW_LINE rows or columns gets kernels with tiny tiles, 3 to 16 times slower than those of the sizes
 # beside it. Inner sizes below SLOW_FROM stay: there the tiny tiles are about as fast.
@@ -531,12 +532,18 @@ def _products_may_have_run(torch_module):
         return False
 
 
+def _need_room(torch_module, device = None):
+    if torch_module.cuda.mem_get_info(device)[0] < ROOM:
+        raise MemoryError("the card is full")
+
+
 def _runs_bad_kernel(torch_module):
     """Runs one product whose size had a bad kernel in every version we know; None if no name is found."""
     from torch.profiler import ProfilerActivity, profile
 
-    a, b = (torch_module.ones(*size, device = "cuda", dtype = torch_module.bfloat16) for size in ((1024, 64), (64, 1024)))
     with profile(activities = [ProfilerActivity.CPU, ProfilerActivity.CUDA]) as p:
+        _need_room(torch_module)  # last: another thread can fill the card while the profiler starts
+        a, b = (torch_module.ones(*size, device = "cuda", dtype = torch_module.bfloat16) for size in ((1024, 64), (64, 1024)))
         a @ b
         torch_module.cuda.synchronize()
     names = [e.name for e in p.events() if "Cijk_" in e.name]
@@ -570,15 +577,20 @@ def check_late(torch_module, environ = None, say = _say):
         STATE["how"] = "too late"
         del environ[ours[0]]
         return
+    advice = f"Import unsloth first, or start Python with {ours[0]}={ours[1]}"
     try:
         bad = _runs_bad_kernel(torch_module)
+    except MemoryError:  # The setting stays: perhaps no product has read it yet.
+        say(f"Unsloth: this Radeon's memory is too full to check whether matmuls that ran before `import unsloth` have loaded "
+            f"ROCm kernels that can return wrong numbers. {advice}")
+        return
     except Exception:
         return
     del environ[ours[0]]
     if bad:
         STATE["how"] = "too late"
         say(f"Unsloth: some of ROCm's matmul kernels can return wrong numbers on this Radeon, and matmuls that ran before "
-            f"`import unsloth` have loaded them. Import unsloth first, or start Python with {ours[0]}={ours[1]}")
+            f"`import unsloth` have loaded them. {advice}")
 
 
 def settle(torch_module, model, environ = None):
@@ -589,6 +601,7 @@ def settle(torch_module, model, environ = None):
         return False
     try:
         device = next(p.device for p in model.parameters() if p.device.type == "cuda")
+        _need_room(torch_module, device)
         x = torch_module.ones(8, 8, device = device, dtype = torch_module.bfloat16)
         (x @ x).sum().item()
     except Exception:  # The setting stays, and the first product that works reads it.
