@@ -302,3 +302,14 @@ jobs:
       - name: tests/test_mlx_qat.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_qat.py -v -rs
+
+      - name: tests/test_mlx_bnb_checkpoint_without_package.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_bnb_checkpoint_without_package.py -v -rs
+
+      - name: tests/test_mlx_loads_vision_peft_lora.py
+        if: matrix.part == 2
+        # Last: it compares with PEFT, which pyproject leaves out on Apple Silicon.
+        run: |
+          pip install "peft>=0.18.0"
+          python -m pytest tests/test_mlx_loads_vision_peft_lora.py -v -rs
