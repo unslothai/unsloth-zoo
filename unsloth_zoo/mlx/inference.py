@@ -292,6 +292,41 @@ def _decode_submit(*arrays):
         return _submit(*arrays)
 
 
+_PREFILL_SUBMIT_THRESHOLDS = (256 << 20, 1536 << 20)
+_PREFILL_SUBMIT_BUDGET = ContextVar("prefill_submit_budget", default = None)
+
+
+@contextmanager
+def _early_prefill_submit(enabled = True):
+    if not enabled or not _PREFILL_SUBMIT_THRESHOLDS or _INT8_PREFILL_CHECKS.get() is not None:
+        yield
+        return
+    token = _PREFILL_SUBMIT_BUDGET.set([0, 0])
+    try:
+        yield
+    finally:
+        _PREFILL_SUBMIT_BUDGET.reset(token)
+
+
+def _maybe_submit_prefill(y, nbytes):
+    budget = _PREFILL_SUBMIT_BUDGET.get()
+    if budget is not None:
+        if _INT8_PREFILL_CHECKS.get() is not None:
+            _PREFILL_SUBMIT_BUDGET.set(None)
+            return y
+        budget[0] += nbytes
+        if budget[0] >= _PREFILL_SUBMIT_THRESHOLDS[budget[1]]:
+            try:
+                _submit(y)
+            except ValueError as error:
+                if "inside a graph transformation" not in str(error):
+                    raise
+            budget[1] += 1
+            if budget[1] >= len(_PREFILL_SUBMIT_THRESHOLDS):
+                _PREFILL_SUBMIT_BUDGET.set(None)
+    return y
+
+
 class _HeldMx(ModuleType):
     def __getattr__(self, name):
         return getattr(mx, name)
@@ -13820,8 +13855,13 @@ def prefill_route(module, rows):
 def _dense_linear(module, x, bindings, native):
     routed = _dense_prefill_qmm(module, x, bindings)
     if routed is None:
-        return native(module, x)
-    return routed + module["bias"] if "bias" in module else routed
+        out = native(module, x)
+        if (dict.__contains__(module, "weight") and isinstance(x, mx.array) and x.ndim >= 2 and x.shape[-1]
+                and x.size // x.shape[-1] > matmul.LANE_QMM_MAX_ROWS):
+            return _maybe_submit_prefill(out, dict.__getitem__(module, "weight").nbytes)
+        return out
+    out = routed + module["bias"] if "bias" in module else routed
+    return _maybe_submit_prefill(out, dict.__getitem__(module, "weight").nbytes) if dict.__contains__(module, "weight") else out
 
 
 @functools.cache

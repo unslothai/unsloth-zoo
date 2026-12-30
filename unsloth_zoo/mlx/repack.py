@@ -1687,11 +1687,12 @@ def repacked_staged_qmm(x, tile, group_size, bits, *, gate = None, record = True
     kernel = _repacked_staged_kernel(False, True) if gate is not None else _repacked_staged_kernel(False)
     inputs = ([tile, x, gate, mx.array(K, mx.int32), mx.array(N, mx.int32), mx.array(M, mx.int32)]
               if gate is not None else [tile, x, mx.array(K, mx.int32), mx.array(N, mx.int32), mx.array(M, mx.int32)])
-    return kernel(
+    out = kernel(
         inputs = inputs,
         template = [("T", x.dtype), ("GS", group_size), ("BITS", bits)],
         grid = (128 * (N // 64) * -(-M // 64), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(M, N)], output_dtypes = [x.dtype])[0]
+    return inference._maybe_submit_prefill(out, tile.nbytes) if record else out
 
 
 def _float_qmm(probe):
@@ -1842,7 +1843,8 @@ def _narrow_prefill(x, tile, k, group_size, bits, encoding, borrow):
             return None
         verdicts[key] = verified
         return routed if verified else None
-    return sliced_qmm(x, tile, k, group_size, bits, encoding)
+    out = sliced_qmm(x, tile, k, group_size, bits, encoding)
+    return None if out is None else inference._maybe_submit_prefill(out, tile.nbytes)
 
 
 def record_prefill(x, w, n, bits, *, group_size=64):
@@ -5285,7 +5287,8 @@ class _RecordSnapshot(NamedTuple):
                     prepared = tuple(map(mx.stop_gradient, prepared))
                 out, = matmul.simd_record_products(flat, [self.weight], self.bits, prepared, group_size=self.group_size)
             else:
-                out = matmul.simd_record_prefill(flat, self.weight, self.bits, self.group_size)
+                out = inference._maybe_submit_prefill(
+                    matmul.simd_record_prefill(flat, self.weight, self.bits, self.group_size), self.weight.nbytes)
             y = repacked_input_derivative(self.group_size, bits=self.bits, simd=True)(x, out.reshape(*x.shape[:-1], n), self.weight)
             return y if self.bias is None else y + self.bias
         if not x.size or not self.accepts(x.shape[-1], x.dtype):

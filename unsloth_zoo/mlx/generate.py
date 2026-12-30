@@ -2767,6 +2767,12 @@ def _can_merge_checkpoints(cache, checkpoint_lengths, total: int) -> bool:
     return not checkpoint_lengths or (len(checkpoint_lengths) == 1 and checkpoint_lengths[0] == total - 1 and _can_checkpoint_previous(cache))
 
 
+def _prefill_loop_continues(remaining: int, step: int, merge: bool, cache, checkpoint_lengths, total: int,
+                            at_checkpoint: bool = False) -> bool:
+    ckpts = checkpoint_lengths[1:] if at_checkpoint else checkpoint_lengths
+    return remaining > (step if merge and _can_merge_checkpoints(cache, ckpts, total) else 1)
+
+
 def _cache_cursor(entry):
     return tuple(_cache_cursor(c) for c in entry.caches) if _cache_kind(entry) == "list" else getattr(entry, "offset", 0)
 
@@ -2826,7 +2832,7 @@ def _trim_rotating_tail(cache) -> None:
 
 
 def _prefill_chunk(model, /, *args, _consumer=None, **kwargs):
-    from .inference import _INT8_PREFILL_CHECKS, cache_only_tail, centered_chunk_tail
+    from .inference import _INT8_PREFILL_CHECKS, _early_prefill_submit, cache_only_tail, centered_chunk_tail
 
     checks = _INT8_PREFILL_CHECKS.get()
     entry = None
@@ -2834,16 +2840,16 @@ def _prefill_chunk(model, /, *args, _consumer=None, **kwargs):
         entry = centered_chunk_tail(model._target if type(model) is _ForwardWidth else model, _consumer, kwargs)
     if checks is True:
         return _int8_prefill(model, False, None, args, kwargs.pop("cache"), kwargs, tail = entry)
-    with cache_only_tail(entry) if entry is not None and checks is None else nullcontext():
+    with _early_prefill_submit(), cache_only_tail(entry) if entry is not None and checks is None else nullcontext():
         return model(*args, **kwargs)
 
 
-def _prefill_final_step(model, inputs, /, *, inputs_embeds=None, cache=None, _tail_checkpoint=None, **kwargs):
+def _prefill_final_step(model, inputs, /, *, inputs_embeds=None, cache=None, _tail_checkpoint=None, _gpu_busy=False, **kwargs):
     rows = inputs_embeds.shape[1] if inputs_embeds is not None else (inputs.shape[1] if getattr(inputs, "ndim", 0) >= 2 else 1)
     if rows <= 1:
         return model(inputs, inputs_embeds=inputs_embeds, cache=cache, **kwargs)
     import mlx.core as mx
-    from .inference import _INT8_PREFILL_CHECKS, cache_only_tail, last_token_tail_entry
+    from .inference import _INT8_PREFILL_CHECKS, _early_prefill_submit, cache_only_tail, last_token_tail_entry
 
     pending = _tail_checkpoint if _tail_checkpoint and _tail_checkpoint[0] is not None and _tail_checkpoint[1] else None
     before = [_cache_cursor(e) for e in cache] if pending is not None and cache is not None else None
@@ -2851,7 +2857,7 @@ def _prefill_final_step(model, inputs, /, *, inputs_embeds=None, cache=None, _ta
     if _INT8_PREFILL_CHECKS.get() is True:
         out = _int8_prefill(model, False, None, (inputs,), cache, {"inputs_embeds": inputs_embeds, **kwargs}, tail=entry, keep=1)
     else:
-        with cache_only_tail(entry, keep=1):
+        with _early_prefill_submit(not _gpu_busy), cache_only_tail(entry, keep=1):
             out = model(inputs, inputs_embeds=inputs_embeds, cache=cache, **kwargs)
     # Rewind for the penultimate checkpoint after int8 checks/rollback and before _trim_rotating_tail drops row 0.
     if pending is not None and before is not None:
@@ -2883,11 +2889,12 @@ def _patch_merge_last_token(tree, loop) -> bool:
             <= {n.id for n in ast.walk(loop) if isinstance(n, ast.Name)}):
         return False
     loop.test = ast.parse(
-        "inputs_embeds.shape[1] > (prefill_step_size if _unsloth_merge and _unsloth_merge_ckpts(prompt_cache, checkpoint_lengths, processed_tokens + inputs_embeds.shape[1]) else 1)"
+        "_unsloth_more(inputs_embeds.shape[1], prefill_step_size, _unsloth_merge, prompt_cache, checkpoint_lengths, processed_tokens + inputs_embeds.shape[1])"
     ).body[0].value
     trim_ifs[0].test = ast.parse("not checkpoint_only and inputs_embeds.shape[1] == 1").body[0].value
     call = step_calls[0].value
     call.args, call.func = [call.func, *call.args], ast.Name("_unsloth_final_step", ast.Load())
+    call.keywords.insert(0, ast.keyword("_gpu_busy", ast.Name("_unsloth_release", ast.Load())))
     call.keywords.insert(0, ast.keyword("_tail_checkpoint", ast.parse("(prompt_cache_checkpoint, checkpoint_lengths, quantize_cache_fn) if _unsloth_merge else None").body[0].value))
     parent_block.insert(parent_block.index(loop), ast.parse(
         "_unsloth_merge = _unsloth_can_merge(model.language_model, prompt_cache, draft_model, draft_kind, prefill_step_size, kwargs)"
@@ -2935,9 +2942,13 @@ def _overlapped_prefill(generate_step):
             tree.body.insert(start, ast.parse(f"from {__name__} import _prefill_chunk as _unsloth_chunk").body[0])
             break
     if _patch_merge_last_token(tree, loops[0]):
+        loops[0].body[settle] = ast.parse(
+            f"(mx.eval if _unsloth_more(inputs_embeds.shape[1] - n_to_process, prefill_step_size, _unsloth_merge, prompt_cache, checkpoint_lengths, processed_tokens + inputs_embeds.shape[1], bool(checkpoint_lengths and processed_tokens + n_to_process == checkpoint_lengths[0])) else mx.async_eval)({_CHUNK_SETTLE[8:-1]})"
+        ).body[0]
+        loops[0].body[release] = ast.If(copy.deepcopy(loops[0].test), ast.parse("mx.clear_cache()").body, ast.parse("_unsloth_release = True").body)
         tree.body.insert(start, ast.parse("_unsloth_merge = False").body[0])
         tree.body.insert(start, ast.parse(
-            f"from {__name__} import _can_merge_last_token as _unsloth_can_merge, _can_merge_checkpoints as _unsloth_merge_ckpts, _prefill_final_step as _unsloth_final_step"
+            f"from {__name__} import _can_merge_last_token as _unsloth_can_merge, _prefill_loop_continues as _unsloth_more, _prefill_final_step as _unsloth_final_step"
         ).body[0])
     tree.body.insert(start, ast.parse("_unsloth_release = False").body[0])
     return functools.wraps(generate_step)(stream(_function_from_ast(body, tree)))

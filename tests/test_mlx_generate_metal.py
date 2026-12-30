@@ -7083,6 +7083,73 @@ def test_merged_last_token_rotating_buffers_and_fallbacks():
 
 
 @metal_only
+def test_penultimate_chunk_before_merged_tail_submits_async_and_defers_clear_cache(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache, KVCache
+    ar = pytest.importorskip("mlx_vlm.generate.ar")
+    generate._overlapped_prefill.cache_clear()
+    step_fn = generate._overlapped_prefill(ar.generate_step)
+    events, waits = [], [False]
+
+    class _Recorder:
+        def __getattr__(self, name):
+            fn = getattr(mx, name)
+            if name not in ("eval", "async_eval", "clear_cache"):
+                return fn
+            return lambda *a: (events.append(name), (mx.eval if name == "async_eval" and waits[0] else fn)(*a))[1]
+
+    def run(wait, dtype, at):
+        waits[0] = wait
+        events.clear()
+        return _run_merge_step(step_fn, _merge_lm(), 20, 8, dtype=dtype, at=at)
+
+    same = lambda a, b: a.dtype == b.dtype and mx.array_equal(a, b).item()
+    monkeypatch.setattr(ar, "mx", _Recorder())
+    for dtype, at in ((d, at) for d in ("bfloat16", "float16") for at in (None, [8, 16, 19])):
+        token, scores, cache, rows, marks = run(False, dtype, at)
+        assert rows[:3] == [8, 8, 4] and events[:5] == ["eval", "clear_cache", "async_eval", "async_eval", "clear_cache"]
+        waited, waited_scores, waited_cache, _, waited_marks = run(True, dtype, at)
+        assert token == waited and same(scores, waited_scores) and [n for n, _ in marks] == (at or [])
+        for got, want in zip([cache, *(c for _, c in marks)], [waited_cache, *(c for _, c in waited_marks)], strict=True):
+            assert all(a.offset == b.offset and same(a.keys, b.keys) and same(a.values, b.values) for a, b in zip(got, want, strict=True))
+    waits[0] = False
+    events.clear()
+    rows = _run_merge_step(step_fn, _merge_lm(lambda: [KVCache(), ArraysCache(1)]), 20, 8, at=[8, 16, 19])[3]
+    assert rows[:4] == [8, 8, 3, 1]
+    assert events[:7] == ["eval", "clear_cache", "eval", "clear_cache", "async_eval", "async_eval", "clear_cache"]
+
+@metal_only
+def test_early_prefill_submit_flushes_milestones_and_skips_busy_or_int8(monkeypatch):
+    from mlx_vlm.models.base import LanguageModelOutput
+    from mlx_vlm.models.cache import KVCache
+    submits, orig_submit = [], inference._submit
+    done = []
+    monkeypatch.setattr(inference, "_submit", lambda *a: (submits.append(len(done)), orig_submit(*a))[1])
+    monkeypatch.setattr(inference, "_PREFILL_SUBMIT_THRESHOLDS", (2 * 2048, 5 * 2048))   # weight bytes of 2 and 5 layers
+    for dt in (mx.bfloat16, mx.float16):
+        layers = [nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=4) for _ in range(7)]
+        [l.set_dtype(dt) or l.eval().freeze() for l in layers]
+        stack = nn.Sequential(*layers).eval()
+        x, ids = mx.random.normal((1, 40, 64), key=mx.random.key(5)).astype(dt), mx.arange(40, dtype=mx.int32)[None]
+        def fwd(inp=None, inputs_embeds=None, cache=None, **kw):
+            h = inputs_embeds if inputs_embeds is not None else x
+            done.clear()
+            with inference.dense_prefill_linear(stack):
+                for l in layers: h = l(h); done.append(l)
+            return LanguageModelOutput(logits=h[:, -1:, :] if kw.get("logits_to_keep") else h)
+        want = fwd(inputs_embeds=x).logits; mx.eval(want); submits.clear()
+        got = generate._prefill_chunk(fwd, inputs_embeds=x).logits
+        assert submits == [1, 4] and mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item(); submits.clear()
+        got_f = generate._prefill_final_step(fwd, ids, inputs_embeds=x, cache=[KVCache()], _gpu_busy=False, logits_to_keep=1).logits
+        assert submits == [1, 4] and mx.array_equal(got_f.view(mx.uint16), want[:, -1:, :].view(mx.uint16)).item(); submits.clear()
+        generate._prefill_final_step(fwd, ids, inputs_embeds=x, cache=[KVCache()], _gpu_busy=True, logits_to_keep=1); assert not submits
+    with inference._early_prefill_submit():
+        tok = inference._INT8_PREFILL_CHECKS.set([])
+        try: inference._maybe_submit_prefill(x, 300 << 20)
+        finally: inference._INT8_PREFILL_CHECKS.reset(tok)
+        assert not submits and inference._PREFILL_SUBMIT_BUDGET.get() is None
+
+
+@metal_only
 def test_merged_last_token_batch_held_int8_and_step_growth(monkeypatch):
     from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
 
