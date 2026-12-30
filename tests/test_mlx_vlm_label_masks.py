@@ -536,6 +536,44 @@ def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites(tools):
     assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
 
 
+def test_vlm_prompt_completion_refuses_a_picture_in_the_completion():
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    red, text, empty = Image.new("RGB", (8, 8), "red"), {"type": "text", "text": "Q"}, {"type": "image"}
+    own = {"type": "image", "image": red}
+
+    class SilentAnswers(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            shown = [{**m, "content": "A"} if m["role"] == "assistant" else m for m in messages]
+            return super().apply_chat_template(shown, **kwargs)
+
+    class NumbersImages(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            return super().apply_chat_template(messages, **kwargs).replace("<image>", "<|image_2|>")
+
+    def collate(prompt, completion, processor = _RewritingTemplateProcessor, **columns):
+        row = {"prompt": [{"role": "user", "content": prompt}], "completion": [{"role": "assistant", "content": completion}]}
+        return _collate_vlm_batch([{**row, **columns}], processor(), 1024, 16)
+
+    for row in (
+        dict(prompt = [text], completion = [own, text]),
+        dict(prompt = [text], completion = [own, text], processor = SilentAnswers),
+        dict(prompt = [{"type": "text", "text": "<|image_1|>Q"}], completion = [own, text], processor = SilentAnswers),
+        dict(prompt = [own, text], completion = [empty, text], processor = NumbersImages),
+        dict(prompt = [own, text], completion = [text, own]),
+        dict(prompt = [own, text], completion = [empty, text]),
+        dict(prompt = [empty, text], completion = [empty, text], images = [red, red]),
+        dict(prompt = [empty, text], completion = "<image>A", images = [red, red]),
+    ):
+        with pytest.raises(ValueError, match = "an image in the completion half is not supported"):
+            collate(**row)
+    collate([own, text], [text])
+    with pytest.warns(UserWarning, match = "an image in the completion half is not supported"):
+        collate([text], "<image>A", image = red)  # a row's `image` column is left out where it cannot be used
+    collate([own, text], "Write <image> or <|image_1|> there.")
+    collate([text], "Write <image> there.")
+
+
 class _TemplateOptionsProcessor(_RewritingTemplateProcessor):
     openings = set()
 

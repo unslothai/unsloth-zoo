@@ -10023,6 +10023,17 @@ def _collate_vlm_prompt_completion_batch(
                 image_markers=_vlm_image_markers(processor),
             )
             completion_text = str(completion)
+        # Pictures beyond the prompt's places belong to the completion. A marker alone proves nothing: an answer may quote it.
+        markers = _vlm_image_markers(processor)
+        prompt_places = image_places(prompt_messages or [{"content": str(prompt)}], markers)
+        bare, filled = _vlm_vision_part_state(completion_messages)
+        if filled or bare and any(marker in completion_text for marker in (*markers, "<|image_")) or (
+            prompt_places is not None and len(images) > prompt_places
+        ):
+            raise ValueError(
+                "Unsloth MLX: an image in the completion half is not supported; "
+                "put the image in the prompt so it conditions the response."
+            )
 
         prompt_texts.append(prompt_text)
         completion_texts.append(completion_text)
