@@ -2292,6 +2292,7 @@ SCALED_TABLE_MARK = "_unsloth_maybe_scaled_fp8"
 
 
 def _loader_missing_keys(result):
+    """Parameters transformers found no tensor for: result[0].missing_keys in 5.x, result[1] in 4.5x."""
     if not isinstance(result, tuple):
         return ()
     found = getattr(result[0], "missing_keys", None)
