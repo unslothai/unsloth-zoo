@@ -301,14 +301,18 @@ def _frame():
     return (None, False) if frame is None else (frame, frame.replaying)
 
 
+class _Used(collections.Counter):
+    """Bytes of each kind in one forward of `tokens` tokens."""
+    tokens = 0
+
+
 class _State:
     def __init__(self):
         self.phase, self.steps, self.last = "off", 0, None
         self.plain_s, self.kept_s = [], []
         self.waited, self.plain_wall = 0.0, 0.0
         self.allowed, self.best = _KINDS, None   # best: (its timed steps, kinds)
-        self.want, self.limit, self.used = {}, {}, collections.Counter()
-        self.used_tokens = 0             # those of the step `used` counts
+        self.want, self.limit, self.used = {}, {}, _Used()
         self.locking, self.locked_steps = False, 0
         self.layer = collections.Counter()   # most bytes of each kind in one layer
         self.kinds = None                # those the card has room for, once sized
@@ -321,9 +325,9 @@ class _State:
     def forward_begins(self, device):
         self.fresh = False
         # Outputs grow with the tokens: a step after a shorter one needs more than that one did.
-        grows = self.tokens / self.used_tokens if self.tokens and self.used_tokens else 1
-        self.want, self.used = {k: int(n * grows) for k, n in self.used.items()}, collections.Counter()
-        self.used_tokens = self.tokens
+        grows = max(self.tokens / self.used.tokens, 1) if self.used.tokens else 1
+        self.want, self.used = {k: int(n * grows) for k, n in self.used.items()}, _Used()
+        self.used.tokens = self.tokens
         self.newest = None
         self.pending.clear()
         self.limit = {}
