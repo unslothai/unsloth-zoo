@@ -341,7 +341,17 @@ _INT8_QMM_SOURCE = """
     const int N = GATHER ? w_shape[1] : w_shape[0];
     const uint simd = simdgroup_index_in_threadgroup;
     const ushort lane = thread_index_in_simdgroup;
-    const int tile = int(threadgroup_position_in_grid.y);
+    int tile = int(threadgroup_position_in_grid.y);
+    int column = int(threadgroup_position_in_grid.x);
+    if (BITS == 4 && !GATHER && threadgroups_per_grid.y == 1 && M > BM) {
+        // Walk a band of row tiles per column, including a shorter final band.
+        const int span = 8 * (N / BN);
+        const int first = 8 * (column / span);
+        const int height = min(8, (M - 1) / BM + 1 - first);
+        const int offset = column % span;
+        tile = first + offset % height;
+        column = offset / height;
+    }
 
     int row_lo = tile * BM, row_hi = min(row_lo + BM, M);
     const device uint* wp = w;
@@ -368,7 +378,7 @@ _INT8_QMM_SOURCE = """
     const short fn = ((qid & 2) | (lane & 1)) * 4;
     const int cx = fn >> 2;
     const int row_base = row_lo + int(simd % WM) * 32 + fm;
-    const int col_base = int(threadgroup_position_in_grid.x) * BN + int(simd / WM) * 32;
+    const int col_base = column * BN + int(simd / WM) * 32;
 
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(16, 32, 16, false, true, false,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
@@ -542,7 +552,7 @@ _INT8_QMM_SOURCE = """
 #ifdef UNSLOTH_CHECK_INT8_OUTPUT
     finite = simd_all(finite);
     if (lane == 0)
-        valid[ulong(tile) * (N / 32) * WM + threadgroup_position_in_grid.x * (WM * WN) + simd] = finite;
+        valid[ulong(tile) * (N / 32) * WM + column * (WM * WN) + simd] = finite;
 #endif
 """
 
@@ -1395,12 +1405,14 @@ def _int8_qmm(x, w, scales, biases, group_size, bits, simdgroups, starts = None,
         outputs.append((row_tiles, N // 32 * rows_per_simdgroup))
         dtypes.append(mx.bool_)
         layout.append(("EXPONENT", 0x7F80))
+    width = N // (32 * columns) * 32 * rows_per_simdgroup * columns
+    linear = (packed or K > N) and not gather and bits == 4 and row_tiles >= 8 and width * row_tiles < 2**31
     result = _int8_qmm_kernels(packed, check_finite)[1](
         inputs = [qa, sa, uh, ul, w, *(() if packed else (scales, biases)), starts, tiles, token_rows if mapped else starts],
         template = [("T", x.dtype), ("K", K), ("BITS", bits), ("GS", group_size),
                     ("AG", _int8_qmm_activation_group(group_size)), ("WM", rows_per_simdgroup), ("WN", columns),
                     ("GATHER", gather), ("MAP", mapped), *layout],
-        grid = (N // (32 * columns) * 32 * rows_per_simdgroup * columns, row_tiles, 1),
+        grid = (width * row_tiles, 1, 1) if linear else (width, row_tiles, 1),
         threadgroup = (32 * rows_per_simdgroup * columns, 1, 1),
         output_shapes = outputs, output_dtypes = dtypes)
     return result[0], (valid, *result[1:])

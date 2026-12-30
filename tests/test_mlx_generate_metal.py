@@ -3912,14 +3912,15 @@ def _packed_codes(codes, bits):   # MLX's layout: a little-endian bitstream of `
 
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("groups", [17, 20])
 @nax_only
-def test_nax_int8_prefill_partial_is_exact(bits, group_size):
+def test_nax_int8_prefill_partial_is_exact(bits, group_size, groups):
     import numpy as np
     from unsloth_zoo.mlx import nax
 
-    # Integer activations peak at 127 per activation group (or per row for rowwise W8A8) and quantize exactly in bf16; 17 quant groups span a full and a partial block.
+    # Exact integer activations. The final bias block ends within or between four-group runs.
     rng = np.random.default_rng(bits)
-    E, N, K, G, span = 3, 320, 17 * group_size, 17, min(group_size, 64)
+    E, N, K, G, span = 3, 320, groups * group_size, groups, min(group_size, 64)
     assert nax.int8_qmm_supported(N, K, group_size, bits, "affine") and nax.int8_prefill_expert_min_rows(E, bits)
     peaks = (np.arange(0, K, span)[:, None] + [0, 11, 22]).ravel()
     codes = rng.integers(0, 1 << bits, (E, N, K), dtype = np.uint8)
