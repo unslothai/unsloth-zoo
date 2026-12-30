@@ -1148,13 +1148,12 @@ def _patch_cpu_num_items(trainer_cls):
     get_batch_samples._unsloth_cpu = True
     trainer_cls.get_batch_samples = get_batch_samples
 
-    # An evaluation batch is counted by this instead.
     counter = getattr(trainer_cls, "_get_num_items_in_batch", None)
     if counter is None or "_loss_shifts_labels" in inspect.unwrap(counter).__code__.co_names:
         return True
 
     def predicted(batch):
-        if not hasattr(batch, "get"):  # GRPO batches are lists of rows
+        if not hasattr(batch, "get"):
             return batch
         labels = batch.get("shift_labels")
         if labels is None and getattr(batch.get("labels"), "ndim", 0) == 2:
