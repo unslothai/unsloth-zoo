@@ -6754,13 +6754,6 @@ def _install_phi4_multimodal_patches():
                 )
                 image_features = self.apply_mm_projector(image_features)
 
-        audio_features = None
-        if has_audio:
-            encoded_audio, _ = self.audio_encoder(
-                input_audio_embeds, audio_attention_mask
-            )
-            audio_features = self.audio_projection(encoded_audio, mode="speech")
-
         safe_input_ids = input_ids
         if has_images:
             safe_input_ids = mx.where(
@@ -6786,16 +6779,24 @@ def _install_phi4_multimodal_patches():
                 outputs,
             )
         if has_audio:
-            audio_chunks = []
-            if audio_embed_sizes is not None:
-                for idx, embed_size in enumerate(audio_embed_sizes):
-                    audio_chunks.append(audio_features[idx, : int(embed_size)])
+            # Phi-4's Conformer attends to padding even with a mask.
+            lengths = () if audio_attention_mask is None else _lengths_to_tuple(
+                audio_attention_mask.sum(axis=1)
+            )
+            if lengths and min(lengths) < input_audio_embeds.shape[1]:
+                encoded = [
+                    self.audio_encoder(input_audio_embeds[i : i + 1, :length])[0][0]
+                    for i, length in enumerate(lengths)
+                ]
             else:
-                audio_chunks.append(audio_features.reshape((-1, audio_features.shape[-1])))
-            merged_audio = mx.concatenate(audio_chunks, axis=0)
+                encoded, _ = self.audio_encoder(input_audio_embeds, audio_attention_mask)
+            if audio_embed_sizes is not None:
+                encoded = [encoded[i][:size] for i, size in enumerate(audio_embed_sizes)]
+            if isinstance(encoded, list):
+                encoded = mx.concatenate(encoded, axis=0)
             outputs, _ = _merge_sequence_mask_features(
                 input_ids == self.config.audio_token_index,
-                merged_audio,
+                self.audio_projection(encoded, mode="speech"),
                 outputs,
             )
         return InputEmbeddingsFeatures(inputs_embeds=outputs)

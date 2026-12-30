@@ -7,7 +7,6 @@ import os
 import sys
 import numpy as np
 import torch
-from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 from contextlib import contextmanager, nullcontext
 import functools
 import gc
@@ -34,6 +33,17 @@ __all__ = [
     "host_offload_budget_bytes",
     "residual_streams",
 ]
+
+
+# Keep the imports inside the functions: Studio loads this file without the package.
+def is_out_of_memory(error):
+    from unsloth_zoo.out_of_memory import is_out_of_memory
+    return is_out_of_memory(error)
+
+
+def out_of_memory_errors():
+    from unsloth_zoo.out_of_memory import out_of_memory_errors
+    return out_of_memory_errors()
 
 
 @contextmanager
@@ -2025,7 +2035,7 @@ class BlockSwap:
             return
         try:
             from .kept_outputs import layers_offloaded
-            layers_offloaded()
+            layers_offloaded(self)
         except ImportError:   # this file loaded on its own
             pass
         swapped = [layers[i] for i in self.indices]
