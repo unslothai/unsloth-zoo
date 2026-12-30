@@ -19786,7 +19786,13 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    layout = _base_layout(model, blocks, trained) if base_names and not _model_has_quantized_module(model) else None
+    layout = None
+    if not _model_has_quantized_module(model):
+        if (_get_model_config(model) or {}).get("model_type") == "gpt_oss":
+            from .hub_names import gpt_oss_layout
+            layout = gpt_oss_layout(dict(mlx.utils.tree_flatten(model.parameters())))  # llama.cpp needs these names too
+        elif base_names:
+            layout = _base_layout(model, blocks, trained)
     written = _save_model_files(path, model, blocks, **({"layout": layout} if layout else {}))
     config = _get_model_config(model)
 

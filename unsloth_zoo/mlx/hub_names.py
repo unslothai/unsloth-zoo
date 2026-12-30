@@ -155,6 +155,25 @@ def base_layout(shapes, sanitize, parameters, trained=()):
     return layout
 
 
+def gpt_oss_layout(parameters):
+    """transformers keeps gate and up of the experts in one tensor, a row of each in turn; mlx-lm splits them."""
+    layout, shapes = {}, {}
+    for name in sorted(parameters):
+        shape, order, turns = tuple(parameters[name].shape), None, None
+        head, experts, leaf = name.partition(".mlp.experts.")
+        source = name
+        if experts:
+            projection, _, kind = leaf.partition(".")
+            if projection in ("gate_proj", "up_proj"):
+                projection, turns, shape = "gate_up_proj", len(shape), (shape[0], 2 * shape[1], *shape[2:])
+            if kind == "weight":
+                order, shape = [0, 2, 1], (shape[0], shape[2], shape[1])
+            source = f"{head}{experts}{projection}" + ("_bias" if kind == "bias" else "")
+        layout.setdefault(source, []).append((name, None, order, turns, 0, 1, 1, 0.0))
+        shapes[source] = shape
+    return layout, shapes
+
+
 def to_base(weights, layout, shapes):
     restored = {}
     for source, pieces in layout.items():
@@ -168,7 +187,8 @@ def to_base(weights, layout, shapes):
             if abs(added) > 1e-3:
                 value = (value.astype(mx.float32) - added).astype(value.dtype)
             parts.append(value)
-        value = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=pieces[0][3])
+        join = pieces[0][3]
+        value = parts[0] if len(parts) == 1 else (mx.stack if join == parts[0].ndim else mx.concatenate)(parts, axis=join)
         restored[source] = value if tuple(value.shape) == shapes[source] else value.reshape(shapes[source])
     weights.clear()
     return restored

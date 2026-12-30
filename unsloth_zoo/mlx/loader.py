@@ -4522,6 +4522,38 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
     cls.sanitize = patched_sanitize
 
 
+def _ensure_gpt_oss_16bit_sanitize() -> None:
+    """mlx-lm reads only MXFP4 experts. In 16 bit they are [expert, in, out], with gate and up rows in turns."""
+    try:
+        module = importlib.import_module("mlx_lm.models.gpt_oss")
+    except (Exception, SystemExit):
+        return
+    cls = getattr(module, "Model", None)
+    sanitize = getattr(cls, "sanitize", None)
+    if sanitize is None or hasattr(sanitize, "__wrapped__"):
+        return
+
+    @wraps(sanitize)
+    def patched_sanitize(self, weights):
+        dense = {k: v for k, v in weights.items() if k.endswith((".experts.gate_up_proj", ".experts.down_proj"))}
+        if not dense:
+            return sanitize(self, weights)
+        import mlx.core as mx
+
+        weights = sanitize(self, {k: v for k, v in weights.items() if k not in dense})
+        for name, value in dense.items():
+            head, _, projection = name.rpartition(".")
+            rows = value.swapaxes(-1, -2)
+            if projection == "down_proj":
+                weights[f"{name}.weight"] = rows
+            else:
+                weights[f"{head}.gate_proj.weight"] = mx.contiguous(rows[..., ::2, :])
+                weights[f"{head}.up_proj.weight"] = mx.contiguous(rows[..., 1::2, :])
+        return weights
+
+    cls.sanitize = patched_sanitize
+
+
 # No installed mlx-vlm wrapper demands more than two.
 _MODALITY_ARGUMENT_LIMIT = 3
 
@@ -11873,6 +11905,7 @@ class FastMLXModel:
                     )
             _ensure_safe_text_wrapper_sanitize(model_type)
             _ensure_qwen3_5_mtp_norm_sanitize()
+            _ensure_gpt_oss_16bit_sanitize()
 
             mlx_load_kwargs = dict(
                 tokenizer_config=extra_kwargs if extra_kwargs else None,
