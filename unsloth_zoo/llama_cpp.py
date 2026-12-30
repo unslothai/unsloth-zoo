@@ -4548,6 +4548,13 @@ def _download_convert_hf_to_gguf_cached(
             logger.warning(f"Unsloth: tokenizers 1.x gguf-py compat patch skipped: {e}")
         _patch_stages.append(("tokenizers 1.x gguf-py compat", patched_content))
 
+        try:
+            from .gguf_tokenizers_compat import patch_converter_source_for_sentencepiece_protobuf
+            patched_content = patch_converter_source_for_sentencepiece_protobuf(patched_content)
+        except Exception as e:
+            logger.warning(f"Unsloth: sentencepiece protobuf patch skipped: {e}")
+        _patch_stages.append(("sentencepiece protobuf", patched_content))
+
 
 
         # In the package layout the branding target lives in conversion/base.py, so that file is patched in place.

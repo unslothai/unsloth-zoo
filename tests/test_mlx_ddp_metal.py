@@ -33,12 +33,9 @@ class TinyTokenizer:
     def encode(self, text): return [int(part) for part in str(text).split()]
     def __call__(self, text, **_kwargs): return {"input_ids": self.encode(text)}
 
-class TinyVLMTokenizer(TinyTokenizer):
-    # Rows without media are tokenized by the tokenizer, not by the processor.
-    def __call__(self, text, **_kwargs): return TinyProcessor()(text) if isinstance(text, list) else super().__call__(text)
-
 class TinyProcessor:
-    tokenizer = TinyVLMTokenizer()
+    # Not callable: rows without media go to a callable tokenizer instead of the processor.
+    tokenizer = type("PadOnly", (), {"pad_token_id": 2, "eos_token_id": 2})()
     image_processor = object()
     def __call__(self, text, **_kwargs):
         raw_rows = []
