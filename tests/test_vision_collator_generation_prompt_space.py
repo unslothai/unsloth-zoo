@@ -131,7 +131,6 @@ def test_without_split_the_space_fuses():
 
 
 def answers_only(processor, batch):
-    """What train_on_responses_only keeps: all that follows "Assistant:" up to the end of the turn."""
     ids, labels = batch["input_ids"], batch["labels"].clone()
     start = processor.tokenizer.encode("Assistant:")
     end = processor.tokenizer.encode("</s>")[0]
@@ -166,14 +165,13 @@ def test_last_answer_of_a_long_chat_starts_where_generation_starts():
     messages = chat("Zuh", "Hi")["messages"]
     prompt = processor.apply_chat_template(messages[:-1], add_generation_prompt = True)
     assert valid(out, 0)[0] == processor.tokenizer.encode(prompt) + processor.tokenizer.encode("Hi</s>")
-    # The earlier answer is part of the history, which generation also reads as one text.
     assert trained(processor, out) == [" Zuh", "</s>", "Hi", "</s>"]
 
 
 @pytest.mark.parametrize("padding_side", ["right", "left"])
 @pytest.mark.parametrize("neighbour", [
     chat("Hello", "Again"),
-    {"messages": chat("Hello", "Again")["messages"][:-1]},  # ends with a question
+    {"messages": chat("Hello", "Again")["messages"][:-1]},
 ])
 def test_a_row_does_not_depend_on_its_neighbours(neighbour, padding_side):
     processor = _FakeProcessor()

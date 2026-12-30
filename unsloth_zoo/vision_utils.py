@@ -2467,7 +2467,6 @@ class UnslothVisionDataCollator:
             logger.warning(msg)
 
     def _split_at_generation_prompt(self, examples):
-        """Chats split before their last answer, which is what generation sees; None if no row ends in an answer."""
         split = []
         for example in examples:
             messages = self._select_messages_or_raw(example)
@@ -3119,7 +3118,6 @@ class UnslothVisionDataCollator:
         return [input_ids, attention_mask, completion_mask] + ([token_type_ids] if token_type_ids is not None else [])
 
     def _count_final_space_tokens(self, text):
-        """Tokens after the last visible character of the generation prompt, as "Assistant: " ends in."""
         if not text[-1:].isspace(): return 0
         tokenizer = getattr(self.processor, "tokenizer", self.processor)
         line = text[text.rstrip().rfind("\n") + 1:]
