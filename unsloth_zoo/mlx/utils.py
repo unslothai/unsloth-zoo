@@ -19981,14 +19981,17 @@ def _save_peft_adapter_into(model, save_directory):
         staged = Path(scratch) / "adapter"
         _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
         folder.mkdir(parents=True, exist_ok=True)
-        for file in staged.iterdir():
-            # A move from another disk is a copy: one that stops halfway must not cost the earlier adapter.
-            target, part = folder / file.name, folder / f"{file.name}.tmp"
-            try:
+        # A move from another disk is a copy, so both files arrive before either replaces the earlier adapter.
+        parts = {folder / f"{file.name}.tmp": file for file in staged.iterdir()}
+        try:
+            for part, file in parts.items():
                 shutil.move(str(file), str(part))
+            for part, file in parts.items():
+                target = folder / file.name
                 _inherit_target_permissions(part, target)
                 os.replace(part, target)
-            finally:
+        finally:
+            for part in parts:
                 part.unlink(missing_ok=True)
 
 

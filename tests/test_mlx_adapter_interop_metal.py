@@ -691,8 +691,14 @@ def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, 
     _make_peft_adapter(base_dir, str(peft_dir))
     model, _ = FastMLXModel.from_pretrained(str(peft_dir), load_in_4bit=False, max_seq_length=64)
     before = {file.name: file.read_bytes() for file in peft_dir.iterdir()}
+    first = model.model.layers[0].self_attn.q_proj
+    first.lora_b, first.scale = first.lora_b * 2, first.scale * 2
+
+    moved, move = [], utils.shutil.move
 
     def disk_full(source, target):
+        if not moved:
+            return moved.append(move(source, target))
         Path(target).write_bytes(b"half")
         raise OSError("No space left on device")
 
