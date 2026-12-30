@@ -560,6 +560,8 @@ def test_helpers_import_without_torch(tmp_path):
     out = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        # The variable switches MLX mode off, and only MLX mode does without torch.
+        env={k: v for k, v in os.environ.items() if k != "UNSLOTH_FORCE_GPU_PATH"},
     )
     assert out.returncode == 0 and "OK" in out.stdout, out.stderr[-2000:]
 
