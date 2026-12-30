@@ -639,6 +639,7 @@ def test_vlm_prefill_reports_each_chunk_past_the_reused_prefix():
     rules = " ".join(f"Rule {i}: answer tersely." for i in range(150))
     prompt = apply_chat_template(processor, model.config, f"Name a colour. {rules}", num_images=0)
     chunks = lambda total, *cached: [(n, total, *cached) for n in [*range(256, total - 1, 256), total - 1]]
+    merged = lambda total, *cached: [(n, total, *cached) for n in range(256, total, 256)]
 
     def batched(request):
         heard, order = [], []
@@ -657,11 +658,11 @@ def test_vlm_prefill_reports_each_chunk_past_the_reused_prefix():
 
     heard, cold = batched(None)
     length = cold.prompt_token_count
-    assert length > 1024 and heard == chunks(length, 0)
+    assert length > 1024 and heard == merged(length, 0)
     single = []
     with vlm_prefill_progress(lambda *progress: single.append(progress)):
         list(stream_generate(model, processor, prompt, None, max_tokens=1, prefill_step_size=256))
-    assert single == chunks(length)
+    assert single in (chunks(length), merged(length))
     # A row resuming its own cache counts only the columns past it.
     banked = _RowCacheState(make_prompt_cache(model.language_model), {512})
     batched(banked)
@@ -705,7 +706,7 @@ def test_batched_generation_rows_hear_their_prompt_chunks_and_decode_unchanged()
     colour, fruit = (apply_chat_template(processor, model.config, f"{rules} Name a {thing}.", num_images=0) for thing in ("colour", "fruit"))
     plain, _, total = run(model, processor, [colour, fruit], (), prefill_batch_size=1)
     tokens, heard, _ = run(model, processor, [colour, fruit], (1,), prefill_batch_size=1)
-    assert tokens == plain and heard[1] == chunks(total)  # the last token runs with the first decode step
+    assert tokens == plain and heard[1] == [(n, total, 0) for n in range(128, total, 128)]
     assert speculative_prompt_progress_unavailable_reason() is None
     with BatchStream(model, processor, defaults=GenerationDefaults(max_tokens=2, prefill_step_size=128),
                      speculative=SpeculativeDraft(DraftController(max_depth=0, max_copy=16))) as stream:
@@ -6939,4 +6940,213 @@ def test_prompt_step_contracts_match_the_supported_mlx_vlm():
     for name in ("mlx_vlm.generate.ar", "mlx_vlm.models.qwen3_5.language", "mlx_vlm.models.qwen4_exp.language"):
         pytest.importorskip(name)
     assert inference._resolved_bindings(generate._CACHE_ONLY_STEP_CONTRACT, report = False) is not None
+    assert inference._resolved_bindings(generate._MERGE_LAST_BATCH_CONTRACT, report = False) is not None
     assert inference._resolved_bindings(inference._CACHE_ONLY_CONTRACT, report = False) is not None
+
+
+def _merge_lm(caches=None, record=lambda _: None, fail=()):
+    """A model whose caches and scores show the rows of every forward; int8 checks of the forwards in `fail` fail."""
+    from mlx_vlm.models.base import LanguageModelOutput
+    from mlx_vlm.models.cache import ArraysCache, KVCache, QuantizedKVCache, RotatingKVCache
+
+    class _LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls, self.seen_ids = [], []
+            self.make_cache = caches or (lambda: [KVCache(), RotatingKVCache(8, keep=2)])
+
+        def __call__(self, inputs=None, inputs_embeds=None, cache=None, **kw):
+            x = inputs_embeds if inputs_embeds is not None else mx.ones((*inputs.shape, 64), mx.float32)
+            checks = inference._INT8_PREFILL_CHECKS.get()
+            record("fwd"), self.calls.append(x.shape[1])
+            if inputs is not None and inputs.ndim == 2:
+                self.seen_ids.append(inputs.tolist()[0])
+            bad = isinstance(checks, list) and len(self.calls) in fail
+            if isinstance(checks, list):
+                checks.append(mx.array([not bad]))
+            rows = (x + (mx.arange(64, dtype=mx.float32) if bad else 0.0))[:, None]
+            context = mx.zeros((x.shape[0], 1, 64), mx.float32)
+            for c in cache or ():
+                if isinstance(c, ArraysCache):
+                    c[0] = rows[:, 0, -1:]
+                    continue
+                fetched = c.update_and_fetch(rows, 2 * rows + 0.5)
+                keys, values = c.dequantize_for_apc() if isinstance(c, QuantizedKVCache) else fetched
+                if (size := getattr(c, "max_size", None)) and keys.shape[2] > size:
+                    keys, values = (c._trim(a.shape[2] - size, a) for a in (keys, values))
+                context = context + (keys + values).mean(axis=(1, 2))[:, None]
+            keep = kw.get("logits_to_keep")
+            return LanguageModelOutput(logits=(x[:, -keep:] if keep else x) + context)
+
+    return _LM()
+
+
+def _run_merge_step(fn, lm, n, step, cache=None, off=0, dtype="float32", at=None, **kw):
+    """(token, scores, cache, rows of each forward, checkpoints taken `at` these lengths)"""
+    lm.calls.clear(), lm.seen_ids.clear()
+    marks = []
+    embeds = ((mx.arange(off * 64, (off + n) * 64, dtype=mx.float32).reshape(1, n, 64) % 97) / 100.0).astype(getattr(mx, dtype))
+    outer = types.SimpleNamespace(language_model=lm, get_input_embeddings=lambda *a, **k: types.SimpleNamespace(inputs_embeds=embeds, to_dict=dict))
+    if at is not None:
+        kw.update(prompt_cache_checkpoint=lambda p, e: marks.append((p, _snap_cache(e))), prompt_cache_checkpoint_lengths=list(at))
+    cache = lm.make_cache() if cache is None else cache
+    token, scores = next(fn(mx.arange(off + 1, off + n + 1, dtype=mx.int32)[None], outer, None, None, prompt_cache=cache,
+                            prefill_step_size=step, max_tokens=1, temperature=0.0, **kw))
+    return token, scores, cache, list(lm.calls), marks
+
+
+def _snap_cache(entries):
+    import copy
+
+    out = [copy.copy(e) for e in entries]
+    for e in (e for e in out if getattr(e, "keys", None) is not None):
+        e.keys, e.values = (type(x)(map(mx.contiguous, x)) if isinstance(x, (list, tuple)) else mx.contiguous(x) for x in (e.keys, e.values))
+    return out
+
+
+@metal_only
+def test_merged_last_token_tail_checkpoints_and_quantized_resume():
+    from mlx_vlm.models.cache import KVCache, QuantizedKVCache
+    ar = pytest.importorskip("mlx_vlm.generate.ar")
+    same = lambda a, b: mx.array_equal(a, b).item()
+    ordered = lambda rot, name: rot._temporal_order(getattr(rot, name))
+    window = lambda rot, name: rot._trim(max(0, ordered(rot, name).shape[2] - 8), ordered(rot, name))
+
+    def both(lms, caches, n, step, atol=1e-8, **kw):
+        runs = [_run_merge_step(fn, lm, n, step, cache=cache, at=[n - 1], **kw)
+                for fn, lm, cache in zip((generate._overlapped_prefill(ar.generate_step), ar.generate_step), lms, caches)]
+        assert runs[0][0] == runs[1][0] and mx.allclose(runs[0][1], runs[1][1], atol=atol).item()
+        assert [p for p, _ in runs[0][4]] == [n - 1]
+        return runs, [run[4][0][1] for run in runs]
+
+    for n, step, expected in ((7, 12, [7]), (9, 12, [9]), (10, 12, [10]), (13, 8, [8, 5]), (17, 8, [8, 8, 1])):
+        lms = _merge_lm(), _merge_lm()
+        (got, want), marks = both(lms, (None, None), n, step)
+        (kv, rot), (stock_kv, stock_rot) = marks
+        assert got[3][:len(expected)] == expected and kv.offset == rot.offset == n - 1 and rot.is_trimmable() is (n - 1 < 8)
+        assert all(map(same, kv.state, stock_kv.state)) and (expected[-1] == 1 or rot.keys.shape[2] <= 8)
+        for name in ("keys", "values"):
+            assert same(window(rot, name), window(stock_rot, name)) and same(ordered(got[2][1], name), ordered(want[2][1], name))
+        (got, want), _ = both(lms, marks, 4, 8, off=n - 1)
+        assert got[3][0] == 4 and same(ordered(got[2][1], "values"), ordered(want[2][1], "values"))
+
+    lms, marks = [_merge_lm(lambda: [KVCache()]) for _ in range(2)], (None, None)
+    for n, off in ((10, 0), (4, 9)):
+        (got, _), marks = both(lms, marks, n, 12, atol=1e-2, off=off, kv_bits=8, quantized_kv_start=0)
+        (kv,), (stock_kv,) = marks
+        assert got[3][0] == n and isinstance(kv, QuantizedKVCache) and kv.offset == off + n - 1
+        assert all(same(a, b) for x, y in zip(kv.state, stock_kv.state) for a, b in zip(x, y))
+
+
+@metal_only
+def test_merged_last_token_rotating_buffers_and_fallbacks():
+    import ast
+    from mlx_vlm.models.cache import ArraysCache, BatchRotatingKVCache, BufferedRotatingKVCache, CacheList, KVCache
+    from unsloth_zoo.mlx import offload
+
+    rows, buffered = mx.arange(8 * 64, dtype=mx.float32).reshape(1, 1, 8, 64), BufferedRotatingKVCache(max_size=6, keep=0, buffer_size=4)
+    buffered.update_and_fetch(rows, rows)
+    buffered._idx = buffered.keys.shape[2]
+    generate._trim_rotating_tail([buffered])
+    assert buffered.start_position == 0 and not generate._can_checkpoint_previous([buffered])
+    mask, (keys, _) = buffered.make_mask(1), buffered.update_and_fetch(rows[:, :, :1], rows[:, :, :1])
+    assert mask is None or mask.shape[-1] == keys.shape[2]
+
+    mx.synchronize(), mx.clear_cache()
+    before, batched = mx.get_active_memory(), BatchRotatingKVCache(4, [0])
+    big = mx.arange(2048 * 64, dtype=mx.bfloat16).reshape(1, 1, 2048, 64)
+    batched.update_and_fetch(big, big + 1)
+    del big
+    generate._trim_rotating_tail([CacheList(batched)])
+    mx.eval(batched.keys, batched.values), mx.synchronize()
+    assert batched.keys.shape[2] == batched.values.shape[2] == 4 and batched.left_padding.tolist() == [-2044]
+    assert mx.array_equal(batched.values, batched.keys + 1).item()
+    assert mx.get_active_memory() - before <= 4 * (batched.keys.nbytes + batched.values.nbytes)
+
+    ignores = _merge_lm()   # a forward that does not name logits_to_keep
+    forward = type(ignores).__call__
+    type(ignores).__call__ = lambda self, *args, **kw: forward(self, *args, **kw)
+    run = functools.partial(_run_merge_step, generate._overlapped_prefill(pytest.importorskip("mlx_vlm.generate.ar").generate_step))
+    *_, calls, marks = run(_merge_lm(), 13, 8, at=[5, 9, 12])
+    assert calls[:3] == [5, 4, 4] and [(p, e[0].offset) for p, e in marks] == [(5, 5), (9, 9), (12, 12)]
+    assert run(_merge_lm(lambda: [KVCache(), ArraysCache(1)]), 13, 8, at=[12])[3][:3] == [8, 4, 1]
+    assert run(ignores, 13, 8)[3][:3] == [8, 4, 1] and run(_merge_lm(), 13, 0)[3][:2] == [12, 1]
+    with offload.capture_prefill_rows(4, lambda e: e):
+        assert not generate._can_checkpoint_previous([KVCache()])
+    qwen4 = _tiny_qwen4()
+    assert not generate._can_merge_last_token(qwen4, qwen4.make_cache(), None, None, 8, {})
+
+    step = "y = model.language_model(y, inputs_embeds=inputs_embeds, cache=prompt_cache, **step_kwargs)"
+    trim = "if not checkpoint_only: input_ids = input_ids[:, -1:]"
+    loop = "while x: checkpoint_lengths, processed_tokens, prompt_cache_checkpoint, quantize_cache_fn"
+    for first, rest, find in ((f"s={{'logits_to_keep': 1}}; {step}", f" try:\n  {trim}\n finally:\n  {loop}", lambda t: t.body[-1].finalbody[0]),
+                              (step, f" {trim}\n {loop}", lambda t: t.body[-1])):
+        tree = ast.parse(f"def f(draft_model, draft_kind, prefill_step_size, **kwargs):\n def _step(): {first}\n{rest}").body[0]
+        assert not generate._patch_merge_last_token(tree, find(tree)) and ast.unparse(find(tree).test) == "x"
+
+
+@metal_only
+def test_merged_last_token_batch_held_int8_and_step_growth(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+
+    Batch = generate._row_prefill_batch_class(pytest.importorskip("mlx_vlm.generate.ar").PromptProcessingBatch)
+    events, marks, broken = [], [], False
+    decode_first = lambda b: b.generate(lambda x: mx.argmax(x, axis=-1), lambda *_: False)
+    two = lambda: [KVCache(), RotatingKVCache(6)]
+
+    def batch(n, step, row_step=None, caches=two, fail=(), kwargs=None, **options):
+        events.clear(), marks.clear()
+        lm = _merge_lm(caches, events.append, fail)
+        note = lambda p, c: (events.append("checkpoint"), marks.append((p, _snap_cache(c))))
+        kwargs = kwargs or {generate._ROW_PREFILL_KEY: generate._RowPrefill(caches(), 0, note, frozenset({n - 1}), step=row_step)}
+        embeds = (mx.arange(n * 64, dtype=mx.float32).reshape(1, n, 64) % 97) / 100.0
+        return lm, Batch(lm, uids=[0], input_ids=[list(range(n))], max_tokens=[1], inputs_embeds=embeds, prompt_kwargs=kwargs,
+                         prefill_step_size=step, **options)
+
+    def passed(checks):
+        events.append("read")
+        if broken:
+            raise RuntimeError("boom")
+        return all(mx.all(c).item() for c in checks)
+
+    monkeypatch.setattr(generate, "_qsa_prefill_verified", lambda: True)
+    monkeypatch.setattr(inference, "_int8_checks_pass", passed)
+    assert batch(10, 12, kwargs={"decoder_input_ids": mx.array([[1]])}, warm_cache=two())[1].needs_processing()
+    unrecoverable, whole = batch(10, 6, 6, lambda: [KVCache(), ArraysCache(1)])[1], batch(10, None, 12)[1]
+    assert unrecoverable.prompt_step() == 6 and unrecoverable.needs_processing()
+    assert whole._unsloth_merge_plan() == (False, None)
+    decode_first(whole)
+    assert not marks
+
+    def run(n, first, grown, int8, fail=()):
+        lm, b = batch(n, first, fail=fail)
+        with monkeypatch.context() as m:
+            m.setattr(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=int8))
+            assert b.prompt_step() == first and ("_unsloth_int8_held" in vars(b)) is int8
+            b.prefill_step_size = grown
+            while not fail and b.needs_processing():
+                b.prompt_step()
+            if broken:
+                assert not b.needs_processing()
+                with pytest.raises(RuntimeError, match="boom"):
+                    decode_first(b)
+                return b
+            out = decode_first(b)
+        assert out.model is lm and [p for p, _ in marks] == [n - 1]
+        ordered = lambda c: [c._temporal_order(a) if hasattr(c, "_temporal_order") else a for a in c.state]
+        return lm.seen_ids, list(events), [out._next_tokens, *(a for c in (*out.prompt_cache, *marks[0][1]) for a in ordered(c))]
+
+    # A first chunk that fails its check is replayed with the grown step: 4 rows, then 5 and 3.
+    for n, first, grown, fail, order in (
+            (10, 5, 8, (), ["fwd", "read", "fwd", "read", "checkpoint"]),
+            (12, 4, 5, (1,), ["fwd", "read", "fwd", "fwd", "read", "fwd", "read", "checkpoint"])):
+        ids, _, want = run(n, first, grown, False)
+        seen, happened, got = run(n, first, grown, True, fail)
+        assert happened == order and seen[len(fail):] == ids
+        assert all(mx.array_equal(a, b).item() for a, b in zip(got, want, strict=True))
+
+    broken = True
+    b = run(10, 5, 8, True, (1,))
+    kv, rotating = b.prompt_cache
+    assert not marks and "_unsloth_int8_held" not in vars(b) and (b._unsloth_done, b.prefill_step_size, b._inputs_embeds.shape[1]) == (0, 5, 10)
+    assert kv.offset == rotating.offset == kv.state[0].shape[2] == 0 and rotating.keys is None
