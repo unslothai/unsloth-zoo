@@ -5014,6 +5014,7 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
+# In the order in which Transformers looks for them.
 _HUB_WEIGHT_FILES = {
     "model.safetensors": None,
     "model.safetensors.index.json": "model*-of-*.safetensors",
