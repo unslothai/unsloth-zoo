@@ -144,7 +144,6 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         return [], [], []
     optional_left  = original[:where]
     optional_right = original[where+len(substring):]
-    # Edges may BPE-merge (aya-vision-32b): optional if an added token anchors the core, or for leading whitespace.
     start, end = _stable_marker_edges(component, original, tokenizer)
     new_start, new_end = max(where, start), min(where + len(substring), end)
     if new_end > new_start and (new_start, new_end) != (where, where + len(substring)):
@@ -203,7 +202,6 @@ pass
 
 
 def _follows(lead, tokenizer):
-    """Whether the text of the tokens before a marker ends in `lead` (".\\n\\n" can be one token)."""
     ends = _functools.lru_cache(maxsize = 1 << 16)(
         lambda before: tokenizer.decode(list(before), clean_up_tokenization_spaces = False).endswith(lead))
     return lambda ids, i: i > 0 and (ends((ids[i - 1],)) or ends(tuple(ids[max(0, i - len(lead)) : i])))

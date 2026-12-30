@@ -2,9 +2,6 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 
-# Llama-3 style BPE merges ".\n\n" into one token, hiding the leading "\n\n" of a plain-text marker
-# such as the "\n\n### Response:\n" that unsloth's apply_chat_template stores for an Alpaca template.
-
 import pytest
 
 tokenizers = pytest.importorskip("tokenizers")
@@ -97,7 +94,6 @@ def test_a_marker_typed_without_its_final_newline_is_user_text():
 
 
 def test_a_marker_that_drops_one_of_its_two_newlines_finds_every_answer():
-    # GPT-2 and SmolLM2 write "\n\n###" as "\n", "\n", "###", but "\n\n\n###" as "\n\n", "\n", "###".
     tok = _tokenizer(GPT2_SPLIT)
     turns = [("Explain gravity.", "Mass attracts mass."), ("Name a color", "Red.")]
     assert _trained(tok, turns) == "Mass attracts mass." + EOS + "Red." + EOS
