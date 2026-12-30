@@ -11450,7 +11450,7 @@ def recompute_in_backward(fn, captured):
     return call
 
 
-def _preprocessing_rng_states():
+def _preprocessing_rng_states(with_mlx=True):
     """Comparable copies of the global generators a processor can draw from; an unreadable one equals nothing."""
     states = []
     torch_module = sys.modules.get("torch")
@@ -11458,7 +11458,7 @@ def _preprocessing_rng_states():
         random.getstate,
         lambda: pickle.dumps(np.random.get_state(legacy=False)),
         lambda: None if torch_module is None else torch_module.random.get_rng_state().numpy().tobytes(),
-        lambda: _mlx_rng_key() or object(),
+        lambda: (_mlx_rng_key() or object()) if with_mlx else None,
     ):
         try:
             states.append(read())
@@ -11509,7 +11509,7 @@ def _vlm_pipeline_is_library_code(processor, *hooks):
 
 
 @contextlib.contextmanager
-def _preserved_preprocessing_rng():
+def _preserved_preprocessing_rng(with_mlx=True):
     """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
     states = []
     try:
@@ -11529,7 +11529,7 @@ def _preserved_preprocessing_rng():
             ))
         except Exception:
             pass
-    mx_state = _mlx_rng_key()
+    mx_state = _mlx_rng_key() if with_mlx else None
     try:
         yield
     finally:
@@ -12218,13 +12218,13 @@ class VLMBatchAhead:
         self.ready = None
         plan._ahead = self if self.usable else None
 
-    def _collate(self, index):
-        drawn = _preprocessing_rng_states()
+    def _collate(self, index, with_mlx=True):
+        drawn = _preprocessing_rng_states(with_mlx)
         staged = self.plan._collate(index)
         batch = staged[0]
         if (
             not batch.host_valued
-            or _preprocessing_rng_states() != drawn
+            or _preprocessing_rng_states(with_mlx) != drawn
             or sum(getattr(value, "nbytes", 0) for value in batch.inputs.values()) > self.MAX_BYTES
         ):
             self.usable = False
@@ -12241,9 +12241,10 @@ class VLMBatchAhead:
         return staged
 
     def _run(self, index):
+        # Only the main thread may touch MLX: on a Mac its random state cannot even be read from here.
         try:
-            with _preserved_preprocessing_rng():
-                staged = self._collate(index)
+            with _preserved_preprocessing_rng(with_mlx=False):
+                staged = self._collate(index, with_mlx=False)
             if self.usable:
                 self.ready = index, staged
         except BaseException:
@@ -12276,8 +12277,16 @@ class VLMBatchAhead:
             self.seconds = 0.0
 
 
-# Prepared evaluation batches held between two evaluations; the others are built again from the resized pictures.
 _VLM_EVAL_KEPT_BYTES = 256 * 1024 ** 2
+
+
+def _vlm_eval_room():
+    """Prepared evaluation batches held between evaluations; the others are built again from the resized pictures."""
+    try:
+        memory = int(mx.device_info(mx.gpu).get("memory_size") or 0) if mx.metal.is_available() else 0
+    except Exception:
+        memory = 0
+    return max(_VLM_EVAL_KEPT_BYTES, memory // 50)
 
 
 class VLMEvalBatchPlan(FiniteVLMBatchPlan):
@@ -12290,7 +12299,7 @@ class VLMEvalBatchPlan(FiniteVLMBatchPlan):
         self._read_row = read_row
         self._rows = list(self._rows)
         self._kept = {}
-        self._room = _VLM_EVAL_KEPT_BYTES
+        self._room = _vlm_eval_room()
         self._pictures = {}
 
     def _read(self, slots):

@@ -3425,7 +3425,7 @@ def test_vlm_evaluation_batches_equal_the_prepared_list_on_every_visit(monkeypat
 
     wanted = _batch_values(batches(utils_mod.create_vlm_batches))
     for room in (0, 1 << 30):
-        monkeypatch.setattr(utils_mod, "_VLM_EVAL_KEPT_BYTES", room)
+        monkeypatch.setattr(utils_mod, "_vlm_eval_room", lambda: room)
         plan = batches(utils_mod.create_vlm_eval_batches)
         assert isinstance(plan, utils_mod.VLMEvalBatchPlan)
         for _ in range(3):
@@ -3490,7 +3490,7 @@ def test_vlm_evaluation_prepares_a_batch_when_it_is_scored_and_holds_small_pictu
                         lambda *a, **kw: events.append("prepare") or built(*a, **kw))
 
     def train(name, room, stop=False):
-        monkeypatch.setattr(utils_mod, "_VLM_EVAL_KEPT_BYTES", room, raising=False)
+        monkeypatch.setattr(utils_mod, "_vlm_eval_room", lambda: room, raising=False)
         mx.random.seed(0)
         np.random.seed(0)
         proc = _tiny_qwen_processor()
@@ -3555,6 +3555,10 @@ def _train_with_batches_ahead(monkeypatch, tmp_path, ahead, case="plain", resume
         return collate(*args, **kwargs)
 
     monkeypatch.setattr(utils_mod, "_collate_vlm_batch", spied)
+    key = utils_mod._mlx_rng_key
+    # What a Mac does: the random state belongs to the main thread's stream.
+    monkeypatch.setattr(utils_mod, "_mlx_rng_key",
+                        lambda: key() if threading.current_thread() is threading.main_thread() else None)
 
     class Watch:
         def __getattr__(self, name):
