@@ -548,6 +548,7 @@ _INT8_QMM_SOURCE = """
 
 _W8A8_ACT_CACHE = ContextVar("w8a8_act_cache", default = None)
 _W8A8_CALL_OPTS = ContextVar("w8a8_call_opts", default = (None, None))
+_INT8_FANOUT = ContextVar("int8_fanout", default = None)
 
 
 def _int8_rowwise_default(gather, bits, group_size, swiglu = False):
@@ -1374,7 +1375,16 @@ def _int8_qmm(x, w, scales, biases, group_size, bits, simdgroups, starts = None,
             threadgroup = (32 * rows_per_simdgroup * columns, 1, 1),
             output_shapes = outputs, output_dtypes = dtypes)
         return result[0], (valid, *result[1:])
-    qa, sa, uh, ul, valid = _int8_quantize_activations(x, group_size, bits, bounded)
+    shared = _INT8_FANOUT.get()
+    if shared is not None and not gather and shared[0] is _W8A8_CALL_OPTS.get()[1]:
+        # Only 4-bit readers permute the activation bytes.
+        activations = shared[1]
+        layout = group_size, bits == 4, bounded
+        if layout not in activations:
+            activations[layout] = _int8_quantize_activations(x, group_size, bits, bounded)
+        qa, sa, uh, ul, valid = activations[layout]
+    else:
+        qa, sa, uh, ul, valid = _int8_quantize_activations(x, group_size, bits, bounded)
     if not gather:
         starts = tiles = mx.zeros((1,), mx.int32)
         row_tiles = -(-M // (32 * rows_per_simdgroup))

@@ -7615,6 +7615,19 @@ def _lane_bindings():
     return _LANE_BINDINGS
 
 
+def _int8_products(layer, names, x):
+    if not isinstance(_INT8_PREFILL_CHECKS.get(), list):
+        return {}
+    projections = {name: getattr(layer, name) for name in names}
+    if any(type(p) not in (repack.RepackedLinear, repack.RepackedRecordLinear) for p in projections.values()):
+        return {}
+    token = nax._INT8_FANOUT.set((x, {}))
+    try:
+        return {name: p(x) for name, p in projections.items()}
+    finally:
+        nax._INT8_FANOUT.reset(token)
+
+
 def _joined_products(layer, x):
     projections = [getattr(layer, name) for name in _GATED_PROJECTIONS]
     if any(vars(p).get("_unsloth_lane_qmm") for p in projections) and (products := _lane_projections(projections, x, _lane_bindings())):
@@ -7695,6 +7708,8 @@ def _gated_attention_class(base):
         head_dim, dtype = self.head_dim, x.dtype
         batch, length, _ = x.shape
         joined = _joined_products(self, x) if length <= 16 and (verifying or isinstance(cache, _AttentionTreeCache)) else {}
+        if length > matmul.LANE_QMM_MAX_ROWS:
+            joined = _int8_products(self, _GATED_PROJECTIONS, x)
         project = lambda name: joined[name] if name in joined else getattr(self, name)(x)
         queries, keys = project("q_proj"), project("k_proj")
         values = project("v_proj").reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
@@ -19713,8 +19728,12 @@ def _lane_block_class(base):
         return None
 
     def invoke(self, x):
-        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings()) if _bindings_intact(pins) else {}
+        if not _bindings_intact(pins):
+            return base.__call__(self, x)
+        pair = _lane_projections((self.gate_proj, self.up_proj), x, _lane_bindings())
         if len(pair) != 2:
+            if products := _int8_products(self, ("gate_proj", "up_proj"), x):
+                return self.down_proj(swiglu(products["gate_proj"], products["up_proj"]))
             return base.__call__(self, x)
         y = _lane_product(self.down_proj, pair[0], pair[1], nn.silu)
         return self.down_proj(swiglu(pair[0], pair[1])) if y is None else y

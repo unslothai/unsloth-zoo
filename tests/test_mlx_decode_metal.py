@@ -5210,6 +5210,37 @@ def test_joined_stacks_go_with_the_arrays_they_were_built_from(replace):
     assert held - mx.get_active_memory() > (0.9 if replace == "arrays" else 1.9) * stack
 
 
+def test_packed_int8_prefill_shares_only_within_one_projection_group(monkeypatch):
+    from unsloth_zoo.mlx import matmul, nax, repack
+    if not matmul.lane_qmm_available() or not nax.nax_available():
+        pytest.skip("needs an Apple GPU with tensor units")
+    _, model = _glimmer(heads = 16, kv_heads = 16, hidden_size = 1024, intermediate_size = 1024)
+    layer = model.model.layers[1]
+    for block, names, widths in ((layer.self_attn, decode._GATED_PROJECTIONS, (4, 5, 6, 4)),
+                                 (layer.mlp, ("gate_proj", "up_proj"), (4, 4))):
+        for name, bits in zip(names, widths):
+            source = mx.quantize(block[name].weight, group_size = 64, bits = bits)
+            p = repack.RepackedLinear(matmul.lane_pack(*source, 64, bits = bits), mx.bfloat16, bits = bits)
+            repack.prepare_repacked_int8(p, source)
+            setattr(block, name, p)
+    x = mx.random.normal((1, 64, 1024), key = mx.random.key(12)).astype(mx.bfloat16)
+    calls, quantize = [], nax._int8_quantize_activations
+    monkeypatch.setattr(nax, "_int8_quantize_activations", lambda *a: calls.append(a[2]) or quantize(*a))
+    with decode.fused_centered_decoder(model), decode.nax_quantized_linear(model, True), decode.row_invariant_lane_projections(model):
+        for row in (0, 17):
+            x[:, row] = -x[:, row]
+            expected = layer.self_attn(x), layer.mlp(x)
+            calls.clear()
+            token = decode._INT8_PREFILL_CHECKS.set(checks := [])
+            try:
+                _equal(layer.self_attn(x), expected[0])
+                _equal(layer.mlp(x), expected[1])
+            finally:
+                decode._INT8_PREFILL_CHECKS.reset(token)
+            assert calls == [4, 5, 4] and len(checks) == 6 and decode._int8_checks_pass(checks)
+            assert nax._INT8_FANOUT.get() is None
+
+
 @pytest.mark.parametrize("rows", [4, 5, 8, 16])
 def test_fast_verify_joins_a_glimmers_projections_on_the_lane_kernel(rows, monkeypatch):
     from mlx_vlm.models.activations import swiglu
