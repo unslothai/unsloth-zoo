@@ -1092,7 +1092,7 @@ class _Block:
                  "pending", "layout", "sizes", "src", "empties", "host_buf", "home",
                  "t_copy", "copy_open", "copy_pending", "marks", "mark_open", "codec", "decoders",
                  "disk", "disk_store", "disk_runs", "disk_state", "disk_ready", "disk_futs", "stage", "tier",
-                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt")
+                 "fences", "auto_region", "pkey", "where", "wrapped", "ram_copy", "modules", "unbuilt", "follower")
 
     def __init__(self, layer, streams, device, shared = ()):
         self.params, self.host, self.devices = [], [], []
@@ -1141,6 +1141,7 @@ class _Block:
         self.disk_ready, self.disk_futs, self.stage, self.tier = {}, None, None, None
         self.fences = None
         self.ram_copy = None
+        self.follower = None
         if any(r is not None for r in refs):
             # The load-time spill keeps small 1-D weights in RAM; any other missing ref is a partly spilled layer.
             if any(r is None and (p.device.type == "meta" or not _stays_in_ram(p)) for p, r in zip(self.params, refs)):
@@ -1572,6 +1573,8 @@ class _Block:
             return
         if self.disk_state:
             self.tier.cancel(self)
+        if self.follower is not None:
+            self.follower.left()
         for p, e in zip(self.params, self.empties):
             p.data = e
         self.resident = False
@@ -3418,6 +3421,19 @@ class BlockSwap:
                 self._unencode_host_blocks()
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
 
+    def follow(self, idx, follower):
+        """Tensors made on the card from layer `idx`'s weights: `follower.arrived()` runs on the compute stream at each
+        layer call, once the weights are there, and `left()` before they go. None removes it. Returns the layer's card,
+        or None if the layer is not swapped."""
+        i = self.pos.get(idx, -1)
+        if not 0 <= i < len(self.blocks):
+            return None
+        b = self.blocks[i]
+        if b.follower is not None and b.follower is not follower:
+            b.follower.left()
+        b.follower = follower
+        return b.home
+
     def unhold(self, idx):
         """Stop holding layer `idx`; a release requested while it was held happens now."""
         i = self.pos.get(idx, -1)
@@ -3676,6 +3692,8 @@ class BlockSwap:
             b.wait()
         if getattr(b, "unbuilt", False) and not torch.is_grad_enabled() and not b.modules[0].training:
             _rebuild_nf4_tables((b,))
+        if getattr(b, "follower", None) is not None:
+            b.follower.arrived()
         # Weights kept for backward = recompute sweep, which walks layers in reverse.
         cut = self._backward_cut
         if i >= cut and _autograd_keeps_weights():
@@ -4050,6 +4068,8 @@ class BlockSwap:
             self._fetch(b, steal = True)
             b.wait()
             _rebuild_nf4_tables((b,))
+            if getattr(b, "follower", None) is not None:
+                b.follower.arrived()
             if i + self.depth < len(self.blocks):
                 self._fetch(self.blocks[i + self.depth])
 
