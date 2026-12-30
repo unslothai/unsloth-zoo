@@ -212,7 +212,7 @@ def test_a_model_with_its_base_names_is_saved_as_before(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("packed", [True, False], ids = ["mxfp4", "16bit"])
-def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed):
+def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkeypatch):
     import numpy as np
     import torch
     from safetensors.torch import load_file, save_file
@@ -265,3 +265,9 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed):
         assert set(load_file(folder / "model.safetensors")) == set(reference.state_dict())
     again, _ = loader.from_pretrained(str(tmp_path / "merged"), max_seq_length = 64, load_in_4bit = False)
     assert np.allclose(np.array(again(mx.array(ids)).astype(mx.float32)), live, atol = 0.05)
+    # A distillation teacher loads without FastMLXModel, which patched mlx-lm above.
+    from mlx_lm.models import gpt_oss
+    from unsloth_zoo.mlx.distill import load_teacher
+    monkeypatch.setattr(gpt_oss.Model, "sanitize", gpt_oss.Model.sanitize.__wrapped__)
+    teacher, _ = load_teacher(str(tmp_path / "merged"))
+    assert np.allclose(np.array(teacher(mx.array(ids)).astype(mx.float32)), live, atol = 0.05)
