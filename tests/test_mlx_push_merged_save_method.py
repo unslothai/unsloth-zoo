@@ -194,3 +194,35 @@ def test_the_size_is_said_and_a_full_disk_stops_before_writing(base, hub, tmp_pa
     # The space of a file that is replaced counts.
     monkeypatch.delenv("UNSLOTH_DISK_PREFLIGHT")
     model.push_to_hub_merged("me/model", tokenizer)
+
+
+def test_a_moe_model_from_a_bitsandbytes_repo_gets_its_own_names_back(base, tmp_path, monkeypatch, capsys):
+    """The packed shapes of such a repo say nothing: the names come from the 16-bit copy it is loaded through."""
+    from mlx_lm.models import qwen3_moe
+    from transformers import AutoModelForCausalLM
+
+    from unsloth_zoo.mlx import loader
+
+    config = {
+        **CONFIG, "model_type": "qwen3_moe", "architectures": ["Qwen3MoeForCausalLM"], "head_dim": 16, "num_experts": 4, "num_experts_per_tok": 2,
+        "decoder_sparse_step": 1, "mlp_only_layers": [], "moe_intermediate_size": 64, "rope_theta": 10000.0, "norm_topk_prob": True,
+    }
+    dense = {}
+    for name, value in tree_flatten(qwen3_moe.Model(qwen3_moe.ModelArgs.from_dict(config)).parameters()):
+        value = value.astype(mx.bfloat16)
+        dense.update({name.replace("switch_mlp", f"experts.{e}"): value[e] for e in range(4)} if ".switch_mlp." in name else {name: value})
+    copy = tmp_path / "copy"
+    shutil.copytree(base, copy)
+    (copy / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(copy / "model.safetensors"), dense)
+    packed = {"quantization_config": {"quant_method": "bitsandbytes", "load_in_4bit": True}}
+    (base / "config.json").write_text(json.dumps({**config, **packed}))
+    mx.save_safetensors(str(base / "model.safetensors"), {name: mx.zeros((4, 1), mx.uint8) for name in dense})
+    monkeypatch.setattr(loader, "_dequantize_bnb_to_tempdir", lambda *args, **kwargs: str(copy))
+    model, tokenizer = _model(base)
+    assert not copy.exists()
+    model.save_pretrained_merged(str(tmp_path / "merged"), tokenizer)
+    assert "keeps MLX's tensor names" not in capsys.readouterr().out
+    assert set(mx.load(str(tmp_path / "merged" / "model.safetensors"))) == set(dense)
+    _, info = AutoModelForCausalLM.from_pretrained(tmp_path / "merged", output_loading_info = True)
+    assert not info["missing_keys"] and not info["unexpected_keys"]

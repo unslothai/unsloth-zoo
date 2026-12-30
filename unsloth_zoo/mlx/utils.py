@@ -19604,7 +19604,7 @@ def _base_layout(model, blocks, trained):
             towers = ("vision_tower", "vision_model", "vision_encoder", "visual", "language_model", "audio_tower", "audio_model")
             owners += [getattr(model, name, None) for name in towers]
         owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
-        shapes = source_shapes(folder, vlm=vlm)
+        shapes = getattr(model, "_unsloth_base_shapes", None) or source_shapes(folder, vlm=vlm)
         layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
     except Exception as error:
         why = f" ({type(error).__name__}: {error})"

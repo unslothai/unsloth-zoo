@@ -10979,6 +10979,9 @@ class FastMLXModel:
                         else {}
                     ),
                 )
+                # A merged save finds its tensor names here: those of the checkpoint itself have packed shapes.
+                from .hub_names import source_shapes
+                model._unsloth_base_shapes = source_shapes(_dequant_dir)
             finally:
                 # MLX has materialized its weights by now, so the fp16 scratch copy (several GB) is no longer needed.
                 shutil.rmtree(_dequant_dir, ignore_errors=True)
