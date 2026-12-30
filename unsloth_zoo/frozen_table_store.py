@@ -28,6 +28,7 @@ __all__ = [
     "make_fp4_block_decode",
     "reset_frozen_table_stats",
     "bind_frozen_tables",
+    "copy_missing_tables",
     "install_frozen_table_load_hook",
     "iter_frozen_table_modules",
     "frozen_table_read_ahead",
@@ -2084,15 +2085,61 @@ def _match_plane(module_name: str, keys: List[str], alternatives: Sequence[str],
     return []
 
 
-def _missing_table_error(name, plane, source):
-    """Never a random start: names the file, and what a folder saved without its tables needs."""
-    files = _checkpoint_files(source)[1]
-    where = files[0] if len(files) == 1 else f"the {len(files)} safetensors files in {os.path.dirname(files[0])}"
+# Tensors of a lookup table under every name it is saved with (DeepSeek-V4.1 engrams, Qwen4 n-grams).
+_TABLE_TENSORS = r"(^|\.)(engram_tables\.\d+|layers\.\d+\.engram\.embed|ngram_embedding)\."
+
+
+def missing_tables_error(names, folder, files=()):
+    """Never a random start: every missing tensor, the file it is missing from and the lines that bring it back."""
+    where = files[0] if len(files) == 1 else f"{folder} ({len(files)} safetensors files)" if files else str(folder)
     return RuntimeError(
-        f"Unsloth: could not find frozen table {name} (plane {plane!r}) in {where}. The table is not trained, so it "
-        "can be copied from the checkpoint this model was trained from. Loading stops here because the table would "
-        "otherwise start with random rows."
+        f"Unsloth: could not find frozen table{'s' if len(names) > 1 else ''} {', '.join(names)} in {where}. Loading "
+        "stops here, or the table would start with random rows. These tables are not trained: copy them from the "
+        "checkpoint this model was trained from (a local folder), then load again:\n\n"
+        "from unsloth_zoo.frozen_table_store import copy_missing_tables\n"
+        f"copy_missing_tables(\"path/to/the/start/checkpoint\", {json.dumps(str(folder))})\n"
     )
+
+
+def _missing_table_error(names, source):
+    files = _checkpoint_files(source)[1]
+    return missing_tables_error(names, os.path.dirname(files[0]) if files else source, files)
+
+
+def copy_missing_tables(start: str, saved: str) -> List[str]:
+    """Adds the lookup tables that the local folder `saved` lacks from the local checkpoint `start`; returns their names."""
+    import re
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    def tensors(folder):
+        weight_map, files = _checkpoint_files(str(folder))
+        if weight_map is not None:
+            return dict(weight_map)
+        return {k: f for f in files for k in read_safetensors_header(f)[0] if k != "__metadata__"}
+
+    source, names = tensors(start), tensors(saved)
+    tables = {k: f for k, f in source.items() if re.search(_TABLE_TENSORS, k) and k not in names}
+    if not tables:
+        raise ValueError(f"Unsloth: {start} has no lookup table that {saved} lacks.")
+    rows = {}
+    for name, file in tables.items():
+        with safe_open(file, "pt") as f:
+            rows[name] = f.get_tensor(name)
+    added = "model-lookup-tables.safetensors"
+    save_file(rows, os.path.join(saved, added), metadata={"format": "pt"})
+    weight_map = {k: os.path.basename(f) for k, f in names.items()}
+    single = os.path.join(saved, "model.safetensors")
+    if os.path.exists(single):  # read before any index, so the weights need another name
+        weight_map = dict.fromkeys(weight_map, "model-weights.safetensors")
+    weight_map.update(dict.fromkeys(tables, added))
+    index = os.path.join(saved, "model.safetensors.index.json")
+    with open(index + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    if os.path.exists(single):
+        os.replace(single, os.path.join(saved, "model-weights.safetensors"))
+    os.replace(index + ".tmp", index)
+    return sorted(tables)
 
 
 def bind_frozen_tables(
@@ -2113,7 +2160,7 @@ def bind_frozen_tables(
         if p.device.type not in ("meta", "cpu"):
             device = p.device
             break
-    bound = {}
+    bound, missing = {}, []
     for name, module in modules:
         spec = getattr(module, "checkpoint_planes", None) or DEFAULT_CHECKPOINT_PLANES
         planes, suffixes = {}, {}
@@ -2126,7 +2173,8 @@ def bind_frozen_tables(
             if not found:
                 if not strict:
                     break
-                raise _missing_table_error(name, plane, source)
+                missing.append(f"{name}.{plane}")
+                break
             planes[plane] = [k for k, _ in found]
             suffixes[plane] = [x for _, x in found]
         else:
@@ -2169,6 +2217,8 @@ def bind_frozen_tables(
             if after_bind is not None:
                 after_bind(model, set(planes), load_quantizer)
             bound[name] = store
+    if missing:
+        raise _missing_table_error(missing, source)
     return bound
 
 
@@ -2227,11 +2277,10 @@ def scale_fp8_embeddings(model: nn.Module, checkpoint_files, quantizer=None) -> 
     if not marked or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
         return []
     keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
-    tables = {}
-    for name, module in marked:
-        tables[name] = found = _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)
-        if not found:
-            raise _missing_table_error(name, "weight", source)
+    tables = {name: _match_plane(name, keys, DEFAULT_CHECKPOINT_PLANES["weight"], None) for name, _ in marked}
+    missing = [f"{name}.weight" for name, found in tables.items() if not found]
+    if missing:
+        raise _missing_table_error(missing, source)
     method = getattr(getattr(quantizer, "quantization_config", None), "quant_method", None)
     if str(getattr(method, "value", method)) == "fp8":
         return []  # FP8Embedding or the dequantizing load applied it

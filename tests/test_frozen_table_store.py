@@ -437,9 +437,19 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mod
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE", mode)
     with pytest.raises(RuntimeError, match="could not find frozen table") as stopped:
         modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
+    message = str(stopped.value)
     # The file it is missing from, and no advice that would start the table with random rows.
-    assert str(tmp_path / "model.safetensors") in str(stopped.value)
-    assert "UNSLOTH_FROZEN_TABLE" not in str(stopped.value)
+    assert str(tmp_path / "model.safetensors") in message and "ngram_embedding.weight" in message
+    assert "UNSLOTH_FROZEN_TABLE" not in message
+    # The lines of the message repair the folder.
+    exec(message[message.index("from unsloth_zoo"):].replace("path/to/the/start/checkpoint", path))
+    repaired = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
+    complete = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path)
+    ids = torch.arange(50)[None]
+    tables = [m.model.language_model.layers[1].ple.ple_embedding.ngram_embedding for m in (repaired, complete)]
+    assert torch.equal(tables[0](ids), tables[1](ids))
+    with pytest.raises(ValueError, match="has no lookup table"):
+        fts.copy_missing_tables(path, str(tmp_path))
 
 
 def test_lookup_compiles_fullgraph_without_recompiles(bf16_table):

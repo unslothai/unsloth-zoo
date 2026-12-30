@@ -254,6 +254,31 @@ def test_a_save_from_a_collected_state_dict_keeps_the_tables(tiny_dsv41, tmp_pat
 
 
 @needs_impl
+@pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
+@pytest.mark.parametrize("shard_size", ["50KB", "5GB"])
+def test_the_stop_names_every_missing_table_and_its_lines_repair_the_folder(
+    tiny_dsv41, tmp_path, monkeypatch, kind, shard_size
+):
+    model = _load(tiny_dsv41["bf16"], "disk", monkeypatch)
+    collected = {k: v for k, v in model.state_dict().items() if "engram_tables" not in k}
+    trained = {k: v.clone() for k, v in collected.items()}
+    monkeypatch.setattr(fts, "_prepare_full_table_save", lambda *a: False)   # as saved before
+    monkeypatch.setattr(sys.modules[type(model).__module__], "_engram_table_entries", lambda m: {}, raising=False)
+    model.save_pretrained(str(tmp_path), state_dict=collected, max_shard_size=shard_size)
+    with pytest.raises(RuntimeError, match="could not find frozen tables") as stopped:
+        _load(str(tmp_path), "disk", monkeypatch)
+    message = str(stopped.value)
+    assert all(f"{t}.weight" in message for t in TABLES) and str(tmp_path) in message
+    exec(message[message.index("from unsloth_zoo"):].replace("path/to/the/start/checkpoint", tiny_dsv41[kind]))
+    again, start = _load(str(tmp_path), "disk", monkeypatch), _load(tiny_dsv41[kind], "disk", monkeypatch)
+    for key, table in start.model.engram_tables.items():
+        ids = torch.arange(table.num_embeddings)[None]
+        assert torch.equal(again.model.engram_tables[key](ids).float(), table(ids).float()), key
+    kept = again.state_dict()
+    assert all(torch.equal(kept[k], v) for k, v in trained.items())
+
+
+@needs_impl
 @needs_fp8
 @pytest.mark.parametrize("rows", ["fp8", "fp4"])
 def test_native_engram_names_bind_and_decode_like_the_port(tmp_path, rows):
