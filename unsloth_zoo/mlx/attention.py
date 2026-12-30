@@ -2500,6 +2500,19 @@ _INVARIANT_SOURCE = """
         o.store(tensor(partials + base * D + s * PD, dextents<int, 2>{PD, min(FM, rows - f0)}, array<int, 2>{1, splits * D}));
     }
 """
+_INVARIANT_TREE_SOURCE = (_INVARIANT_SOURCE
+    .replace("const int L = q_shape[2];", "constexpr int L = TREE_ROWS;")
+    .replace("""    int bound = 0;
+    for (int f = f0; f < min(f0 + FM, rows); ++f) bound = max(bound, _invariant_bound(N - L + depth[f % L]));
+    if (k0 >= bound) return;""", """    const bool full = k0 + S <= _invariant_bound(N - L);
+    if (!full) {
+        int bound = 0;
+        for (int f = f0; f < f0 + FM; ++f) bound = max(bound, _invariant_bound(N - L + depth[f % L]));
+        if (k0 >= bound) return;
+    }""")
+    .replace("f < rows ? _invariant_bound(N - L + depth[f % L]) - k0 : 0",
+             "full ? S : _invariant_bound(N - L + depth[f % L]) - k0"))
+
 # Scaling by 2^15 keeps weights down to 2^-29 normal; unscaled partial sums near 2^113 can then overflow FP32.
 _INVARIANT_HALF_SOURCE = (_INVARIANT_SOURCE
     .replace("threadgroup float sp[FM * S];", "threadgroup float sp[FM * S];\n    threadgroup half weights[FM * S];")
@@ -2537,6 +2550,13 @@ _INVARIANT_REDUCE = """
     den += w * tail_stats[row * 2 + 1];
     out[ulong(row) * D + d] = T(num / den);
 """
+_INVARIANT_TREE_REDUCE = (_INVARIANT_REDUCE
+    .replace("    float num = 0.0f, den = 0.0f;", "    float4 num = 0.0f;\n    float den = 0.0f;")
+    .replace("partials[(base + s) * D + d]", "((const device float4*)partials)[(base + s) * (D / 4) + d]")
+    .replace("tail[ulong(row) * D + d]", "((const device float4*)tail)[ulong(row) * (D / 4) + d]")
+    .replace("out[ulong(row) * D + d] = T(num / den);",
+             "((device vec<T, 4>*)out)[ulong(row) * (D / 4) + d] = vec<T, 4>(num / den);"))
+
 # Row r's key at depth d is block row path[r * A + d] when TREE; keys are summed in position order.
 _INVARIANT_TAIL = """
     constexpr int QK = D / 32;
@@ -2577,26 +2597,31 @@ _INVARIANT_HEADER = """
 """
 INVARIANT_KEYS = 256
 INVARIANT_PROBE_KEY = "invariant_attention:" + hashlib.sha256(
-    (_INVARIANT_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
+    (_INVARIANT_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE
+     + _INVARIANT_TREE_SOURCE + _INVARIANT_TREE_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
     (_INVARIANT_HALF_SOURCE + _INVARIANT_HALF_WIDE_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER
      + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 
 
 @functools.cache
-def _invariant_kernels(half_weights = False, wide = False):
+def _invariant_kernels(half_weights = False, wide = False, tree_rows = 0):
     from .nax import _QMM_HEADER
     source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_SOURCE
-    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide,
+    suffix = f"_tree{tree_rows}" if tree_rows else ""
+    if tree_rows:
+        source = _INVARIANT_TREE_SOURCE.replace("TREE_ROWS", str(tree_rows))
+    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide + suffix,
                                  input_names = ["q", "k", "v", "scale", "depth"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _INVARIANT_HEADER,
                                  source = source, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail", input_names = ["q", "k", "v", "scale", "depth", "path"],
                                  output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _INVARIANT_TAIL,
                                  ensure_row_contiguous = False),
-            mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce",
+            mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce" + ("_tree" if tree_rows else ""),
                                  input_names = ["partials", "stats", "tail", "tail_stats", "depth", "L", "N"],
-                                 output_names = ["out"], header = _INVARIANT_HEADER, source = _INVARIANT_REDUCE))
+                                 output_names = ["out"], header = _INVARIANT_HEADER,
+                                 source = _INVARIANT_TREE_REDUCE if tree_rows else _INVARIANT_REDUCE))
 
 
 def invariant_attention_available():
@@ -2631,7 +2656,7 @@ def _invariant_depths(rows):
 _INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
 
 
-def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False):
+def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False, tree_rows = None):
     """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
@@ -2640,7 +2665,18 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
     if half_weights and tree and L == 16 and frag == 16:
         frag = 32
     rows, splits = L * G, -(-N // INVARIANT_KEYS)
-    first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
+    if tree_rows is None:
+        tree_rows = 0
+        if (tree and path is not None and frag == 8 and not half_weights and rows % frag == 0
+                and type(scale) is float and depth.shape == (L,) and depth.dtype == mx.int32
+                and queries.dtype == keys.dtype == values.dtype):
+            signature = (str(queries.dtype).rsplit(".", 1)[-1], L, D, G)
+            if _tree_pipeline_ready(probe_invariant_tree, INVARIANT_PROBE_KEY, signature):
+                tree_rows = L
+    if tree_rows:
+        first, tail, second = _invariant_kernels(tree_rows = tree_rows)
+    else:
+        first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
     depth = depth if tree else _invariant_depths(L)
     partials, stats = first(
         inputs = [mx.contiguous(queries), keys, values, scale, depth],
@@ -2653,9 +2689,27 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
         template = [("T", queries.dtype), ("D", D), ("G", G), ("TREE", tree)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
+    features = D // 4 if tree_rows else D
     return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
-                  grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
+                  grid = (features, B * kv_heads * rows, 1), threadgroup = (features, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+
+
+def probe_invariant_tree(signatures, *, compare = True):
+    for dtype, rows, dim, group in signatures:
+        dtype = getattr(mx, dtype)
+        q = mx.ones((1, group, rows, dim), dtype)
+        k = mx.ones((1, 1, 2 * INVARIANT_KEYS + rows + 17, dim), dtype)
+        # The kernels index values and path as dense arrays.
+        v = mx.contiguous(mx.broadcast_to(mx.arange(k.shape[2]).astype(dtype)[None, None, :, None], k.shape))
+        depth = mx.arange(rows, dtype = mx.int32)
+        path = mx.contiguous(mx.broadcast_to(depth, (rows, rows)))
+        args = q, k, v, dim ** -0.5, depth, path
+        out = invariant_attention(*args, tree_rows = rows)
+        mx.eval(out)
+        if compare:
+            base = invariant_attention(*args, tree_rows = 0)
+            assert mx.array_equal(out.view(mx.uint16), base.view(mx.uint16)).item()
 
 
 invariant_half_attention = functools.partial(invariant_attention, half_weights = True)
