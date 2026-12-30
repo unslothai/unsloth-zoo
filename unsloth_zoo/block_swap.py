@@ -3457,9 +3457,7 @@ class BlockSwap:
             self.__dict__.setdefault("_held", {}).setdefault(id(self.blocks[i]), False)
 
     def follow(self, idx, follower):
-        """Tensors made on the card from layer `idx`'s weights: `follower.arrived()` runs on the compute stream at each
-        layer call, once the weights are there, and `left()` once before they go or change. Neither runs while a
-        generate keeps the layers on the card. None removes it. Returns the layer's card, or None if not swapped."""
+        """arrived() on each layer call once `idx`'s weights are on the card; left() before they go. Neither runs during generate."""
         i = self.pos.get(idx, -1)
         if not 0 <= i < len(self.blocks):
             return None

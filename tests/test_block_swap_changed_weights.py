@@ -212,7 +212,7 @@ def test_a_follower_sees_the_weights_of_its_layer_at_every_visit():
             on_card.add(self.k)
 
         def left(self):
-            assert self.layer.w.weight.numel() == D * D   # told before the weights go
+            assert self.layer.w.weight.numel() == D * D
             on_card.discard(self.k)
 
     layers = _layers().train()
@@ -235,8 +235,6 @@ def test_a_follower_sees_the_weights_of_its_layer_at_every_visit():
 
 
 class _Codes:
-    """Keeps a tensor made from its layer's weight until told that the weight leaves."""
-
     def __init__(self, layer):
         self.layer, self.codes, self.visits, self.fail = layer, None, 0, None
 
@@ -257,8 +255,6 @@ class _Codes:
 
 
 class _LateDisk:
-    """A disk tier whose read lands only when a layer waits for it."""
-
     def pump(self): pass
     def drain(self): pass
     def close(self): pass
@@ -293,7 +289,6 @@ def _followed(depth = 1, slots = 2, disk = False):
 
 @pytest.fixture
 def _late_copies(monkeypatch):
-    """As on a card: a slot holds its layer only for work queued after the wait on the copy."""
     prefetch, wait, landing = _mod._Block.prefetch, _mod._Block.wait, {}
 
     def late(self, slot):
@@ -331,7 +326,7 @@ def test_a_follower_runs_after_the_copy(_late_copies, depth, disk):
         sw.enter(1)
         sw.leave(1)
         assert torch.equal(codes[1].codes, wants[1])
-    for k in (3, 4, 0, 2):   # never left: each fetch has to steal a slot, but not the held one
+    for k in (3, 4, 0, 2):
         sw.enter(k)
         assert torch.equal(codes[k].codes, wants[k]) and torch.equal(codes[1].codes, wants[1])
         assert all(f.codes is None or b.resident for f, b in zip(codes, sw.blocks))
