@@ -1933,7 +1933,7 @@ class MLXDPOConfig(MLXTrainingConfig):
     max_prompt_length: int | None = field(default=512, kw_only=True)
     max_completion_length: int | None = field(default=None, kw_only=True)
     truncation_mode: str = field(default="keep_end", kw_only=True)
-    # A referenced run also samples the frozen base policy.
+    # A referenced run also samples the frozen reference policy.
     generate_during_eval: bool = field(default=False, kw_only=True)
     num_generation_prompts: int = field(default=8, kw_only=True)
     generation_max_tokens: int = field(default=128, kw_only=True)
@@ -2992,13 +2992,6 @@ class MLXTrainer:
     def _build_reference(self, model, *, resume_provenance):
         args = self.args
         model_adapter_name, ref_adapter_name = self._reference_adapter_names(args)
-        earlier = getattr(self, "_reference_of_first_run", None)
-        if earlier is not None and resume_provenance is None:
-            # train() again: the reference stays where this trainer started, as TRL's, which is made with the trainer.
-            policy, resume_provenance = earlier
-            if policy is not None:
-                policy.released = False
-                return earlier
         policy, provenance = build_reference_policy(
             model,
             reference_free=not self._uses_reference(args),
@@ -3013,11 +3006,16 @@ class MLXTrainer:
             force_use_ref_model=bool(getattr(args, "force_use_ref_model", False)),
             sync_ref_model=self._syncs_reference(args),
             objective_name=self.preference_kind.upper(),
+            start=getattr(self, "_reference_start", None) if resume_provenance is None else None,
         )
-        kind = provenance["kind"]
-        if self.preference_kind != "grpo" and kind in ("plain_lora_base", "starting_adapter") and "synced" not in provenance:
-            self._reference_of_first_run = (policy if kind == "starting_adapter" else None, provenance)
+        if resume_provenance is None and not hasattr(self, "_reference_start"):
+            self._keep_reference_start(policy, provenance)
         return policy, provenance
+
+    def _keep_reference_start(self, policy, provenance):
+        """train() again scores against the start of the first run, as TRL's reference, which is made with the trainer."""
+        trained = provenance["kind"] == "starting_adapter"
+        self._reference_start = dict(zip(policy.paths, policy.values)) if trained else {}
 
     def __init__(
         self,
@@ -6242,6 +6240,8 @@ class MLXTrainer:
                 load_optimizer_state(optimizer, _resume_from)
                 if _reference is not None and getattr(_reference[0], "paths", ()):
                     _reference[0].load(_resume_from)
+                if _reference is not None:
+                    self._keep_reference_start(*_reference)
                 _resume_step = int(ts.get("global_step", 0))
                 _resume_loss_scale = ts.get("loss_scale")
                 # A no-op resume never runs the loop body, so seed the reached step here.
