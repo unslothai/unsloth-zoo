@@ -100,7 +100,6 @@ def _normalize_dict_dtypes(obj):
 def _transformers_model_module_names() -> tuple:
     """Order matters: the caller takes the first name whose normalized form matches."""
     import transformers.models as models
-    # dir() of a lazy transformers package looks every name up in a list of thousands (0.25 s); same names, same order.
     names = getattr(models, "__all__", None) if type(models).__name__ == "_LazyModule" else None
     if names is None:
         return tuple(dir(models))

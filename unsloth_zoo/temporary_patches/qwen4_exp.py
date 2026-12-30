@@ -747,7 +747,6 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
 
 
 def patch_frozen_table_load_hook():
-    """Changes every model's load, so it runs at start; patch_qwen4_exp waits for its models."""
     if importlib.util.find_spec("transformers.models.qwen4_exp") is not None:
         from unsloth_zoo.frozen_table_store import install_frozen_table_load_hook
 
@@ -755,7 +754,6 @@ def patch_frozen_table_load_hook():
 
 
 def patch_qwen4_exp():
-    # qwen4_moe and dense qwen4 copy qwen4_exp's QSA attention under their own names, not as subclasses.
     for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()

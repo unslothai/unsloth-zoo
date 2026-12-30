@@ -384,5 +384,5 @@ def patch_gated_norm_fp16():
 
 
 TEMPORARY_PATCHES.append(patch_gated_norm_fp16)
-# Here, not in fla_vendor: when all models are patched at start, the patches above have imported them.
+# Here, not in fla_vendor: at start, the patches above have already imported their models.
 TEMPORARY_PATCHES.append(patch_gated_delta_l2norm)

@@ -14,8 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Runs the patches of a transformers model right after its module is imported, so that `import unsloth` need not import
-some fifty model families only to patch them. UNSLOTH_LAZY_MODEL_PATCHES=0 patches all of them at start."""
+"""Runs each model's patches on its import, so `import unsloth` need not import some fifty families; UNSLOTH_LAZY_MODEL_PATCHES=0 patches all at start."""
 
 import os
 import sys
@@ -23,9 +22,7 @@ import threading
 
 __all__ = ["PATCHED_MODULES", "is_waiting", "is_waiting_for", "is_patching", "run_with", "run_model_patches", "patch_before_compile"]
 
-# Patch in TEMPORARY_PATCHES: every transformers.models module it imports or changes; a bare family is its modeling file.
-# Not here, so that they run at start: patches that also change something outside their models, and those of Gemma 3 and
-# CSM, which have to import their models before patch_transformers_masks changes the mask builders.
+# Modules a patch imports or changes. Patches that change more than their models, and Gemma 3 and CSM ones (they import models before patch_transformers_masks), stay out and run at start.
 PATCHED_MODULES = {
     "patch_modernbert_attention_mask": "modernbert",
     "patch_GraniteMoeHybridMambaLayer_cuda_kernels_forward": "granitemoehybrid",
@@ -112,7 +109,6 @@ _patched_at_import = set()
 
 
 def run_with(run):
-    """run(patch) applies one patch when its model is imported. Until this is called, no patch waits."""
     global _run
     from .fused_losses.forward_install import _ModelingFinder
 
@@ -128,7 +124,6 @@ def is_waiting(patch):
 
 
 def is_waiting_for(module):
-    """True if the import of `module` will run its patches, so a patch of many models need not import it."""
     return _run is not None and module in WATCHED and module not in sys.modules
 
 
@@ -157,11 +152,10 @@ def _run_patches(name, importing):
     active = _running.__dict__.setdefault("patches", set())
     before, _running.importing = is_patching(), importing
     try:
-        # A model may be imported while torch.device("meta") is on; some patches try their model's code on small tensors.
+        # Imports may run under torch.device("meta"); some patches run the model's code on small tensors, so use cpu.
         with torch.device("cpu"):
             for patch in TEMPORARY_PATCHES:
                 patch_name = getattr(patch, "__name__", None)
-                # A patch of several models imports the others itself and patches each once its import returns.
                 if name not in PATCHED_MODULES.get(patch_name, ()) or patch_name in active:
                     continue
                 active.add(patch_name)

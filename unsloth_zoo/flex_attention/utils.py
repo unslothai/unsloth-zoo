@@ -588,7 +588,7 @@ def _triton_block_ptr_removed():
             fn = fn.__wrapped__
             continue
         try:
-            # inspect.getsource(code), which first resolves the path of every imported module.
+            # Not inspect.getsource(code): it first resolves the path of every imported module.
             lines = linecache.getlines(code.co_filename)[code.co_firstlineno - 1 :]
             return _raises_removed_error("".join(inspect.getblock(lines)))
         except Exception:

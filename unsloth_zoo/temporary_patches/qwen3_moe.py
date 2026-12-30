@@ -361,5 +361,5 @@ def patch_moe_backend_selection():
     warm_moe_backend_selection()
 pass
 TEMPORARY_PATCHES.append(patch_moe_backend_selection)
-# At start for every model: patch_qwen3_moe waits for its model, and TRL's trainers capture get_peft_model when imported.
+# At start, not lazily: TRL's trainers capture get_peft_model when they are imported.
 TEMPORARY_PATCHES.append(patch_param_wrapper_for_moe)

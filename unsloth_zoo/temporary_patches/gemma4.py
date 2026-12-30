@@ -802,7 +802,6 @@ TEMPORARY_PATCHES.append(patch_Gemma4AudioModel_eager_mask)
 
 def patch_Gemma4ClippableLinear_peft_reload():
     try:
-        # It changes PEFT, so it runs at start and must not import the model: by name, as for compiled models below.
         if "transformers.models.gemma4.modeling_gemma4" not in sys.modules and (
             importlib.util.find_spec("transformers.models.gemma4") is None
         ):
@@ -827,7 +826,7 @@ def patch_Gemma4ClippableLinear_peft_reload():
         current_key=None,
         **kwargs,
     ):
-        # Match by name: the compiler emits a duplicate class, so isinstance fails on compiled models. #6089
+        # Match by name: compiled models carry a duplicate class, so isinstance fails. #6089
         if any(x.__name__ == "Gemma4ClippableLinear" for x in type(target).__mro__) and hasattr(target, "linear"):
             return original_create_and_replace(
                 self,

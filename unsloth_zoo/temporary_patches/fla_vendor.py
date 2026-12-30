@@ -2114,7 +2114,6 @@ TEMPORARY_PATCHES.append(patch_vendor_fla)
 
 
 def patch_glm5_kda_safe_gate():
-    """patch_vendor_fla leaves this to the import of glm5_next, unless the model is loaded already."""
     if not _gpu_lacks_dot_instructions():
         _install_glm5_kda_safe_gate()
         _install_kda_cpu_torch_path()
