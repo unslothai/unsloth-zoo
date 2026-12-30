@@ -120,6 +120,33 @@ print("OUT " + json.dumps(got))
     assert "bitsandbytes" in _run(tmp_path, body, UNSLOTH_BNB_SHIM = "0", UNSLOTH_BNB_SHIM_INT8 = "0")
 
 
+@pytest.mark.parametrize("version, mps, before, during", [
+    ("2.14.1", True, None, "1"), ("2.14.1", True, "0", "1"), ("2.14.1", False, None, None),
+    ("2.16.0", True, None, None), ("2.16.0", True, "0", "0"),
+])
+def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps, before, during):
+    import contextlib
+    import torch
+    import transformers
+    from unsloth_zoo.mlx import loader
+
+    seen = []
+    def from_pretrained(*args, device_map, **kwargs):
+        seen.append((device_map[""], os.environ.get("HF_DEACTIVATE_ASYNC_LOAD")))
+        raise OSError("stop here")
+    monkeypatch.delenv("HF_DEACTIVATE_ASYNC_LOAD", raising = False)
+    if before is not None:
+        monkeypatch.setenv("HF_DEACTIVATE_ASYNC_LOAD", before)
+    monkeypatch.setattr(torch, "__version__", version)
+    monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
+    monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: contextlib.nullcontext())
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
+    with pytest.raises(OSError, match = "stop here"):
+        loader._dequantize_bnb_to_tempdir("x", token = None, trust_remote_code = False)
+    assert seen == [("mps" if mps else "cpu", during)]
+    assert os.environ.get("HF_DEACTIVATE_ASYNC_LOAD") == before
+
+
 @pytest.mark.skipif(not (sys.platform == "darwin" and platform.machine() == "arm64"), reason = "needs MLX on a Mac")
 @pytest.mark.parametrize("eight", [False, True])
 def test_mlx_loads_the_folder(tmp_path, eight):
