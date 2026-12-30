@@ -42,6 +42,7 @@ def test_a_full_card_is_recognized(full_card):
     "Triton Error [HIP]:  Code: 2, Messsage: out of memory",
     "backend='inductor' raised:\nAcceleratorError: CUDA error: out of memory",
     "backend='inductor' raised:\ntorch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 MiB",
+    "No valid triton configs. OutOfMemoryError: CUDA out of memory. Triton could not load the kernel f (out of memory)",
     "radix_sort: failed on 1st step: cudaErrorMemoryAllocation: out of memory",
     "cuDNN error: CUDNN_STATUS_ALLOC_FAILED",
     "cuFFT error: CUFFT_ALLOC_FAILED",
@@ -64,6 +65,7 @@ def test_other_errors_are_not():
         "out of resource: shared memory, Required: 172032, Hardware limit: 101376",
         "DefaultCPUAllocator: can't allocate memory: you tried to allocate 8 bytes. Error code 12 (Cannot allocate memory)",
         "custom ALLOC_FAILED",
+        "No valid triton configs. OutOfMemoryError: out of resource",
     )]
     errors += [ValueError("CUDA error: out of memory"), KeyError("x"), MemoryError("CUDA error: out of memory")]
     for error in errors:

@@ -26,7 +26,7 @@ _OUT_OF_MEMORY = getattr(torch, "OutOfMemoryError", torch.cuda.OutOfMemoryError)
 
 # What a full card says, not any text with these words: a user's message or a host limit must not start a retry.
 _FULL_CARD = re.compile(
-    r"^(?:[\w.]+: )*(?:Triton Error \[)?(?:CUDA|HIP|XPU|NPU|MPS)(?: backend| driver)?(?: error)?\]?:?(?: +Code: \d+, \w+:)? "
+    r"^(?:No valid triton configs\. )?(?:[\w.]+: )*(?:Triton Error \[)?(?:CUDA|HIP|XPU|NPU|MPS)(?: backend| driver)?(?: error)?\]?:?(?: +Code: \d+, \w+:)? "
     r"[Oo]ut of memory\b"
     r"|\A\s*out of memory\s*\Z"  # cudaGetErrorString alone
     r"|\b(?:cudaErrorMemoryAllocation|hipErrorOutOfMemory|CUDA_ERROR_OUT_OF_MEMORY)\b"
