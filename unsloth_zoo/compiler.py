@@ -4887,11 +4887,12 @@ def lora_input_already_there(module, x):
         if "_old_forward" not in state:
             return False
         forward = module._old_forward
-    # Unsloth binds an int8 or FP8 base's own forward, inside or in place of accelerate's. Another tool's is a function.
     if not isinstance(forward, torch_types.MethodType):
         return False
+    if "_unsloth_lora_add" in state and str(forward.__func__.__module__).startswith("unsloth."):
+        return True  # an int8 or FP8 base: Unsloth binds its own forward, inside or in place of accelerate's
     # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
-    return "_unsloth_lora_add" in state or (inside and module._old_forward.__func__ is type(module).forward)
+    return inside and module._old_forward.__func__ is type(module).forward
 
 def lora_plain_module(module, x):
     # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.

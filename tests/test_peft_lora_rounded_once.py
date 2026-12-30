@@ -287,6 +287,11 @@ def _packed(layer):
     base._unsloth_lora_add = lambda rows: lambda delta: torch.addmm(delta, rows, base.weight.t())
 
 
+def _unsloths(base, forward, slot="forward"):
+    forward.__module__ = "unsloth.kernels.int8_lora"
+    setattr(base, slot, types.MethodType(forward, base))
+
+
 def test_a_packed_layer_of_a_split_model_keeps_a_small_lora(first):
     grads, x = [], _x()
     for packed in (False, True):
@@ -310,7 +315,7 @@ def test_an_int8_or_fp8_base_of_a_split_model_keeps_a_small_lora(first, slot, co
     _placed(layer)
     _packed(layer)
     # int8 bases replace accelerate's forward, torchao's FP8 bases the one inside it.
-    setattr(layer.base_layer, slot, types.MethodType(lambda self, x: pytest.fail("rounded before the LoRA"), layer.base_layer))
+    _unsloths(layer.base_layer, lambda self, x: pytest.fail("rounded before the LoRA"), slot)
     run = layer
     if compiled:
         run = torch.compile(layer, backend="aot_eager")
@@ -319,15 +324,29 @@ def test_an_int8_or_fp8_base_of_a_split_model_keeps_a_small_lora(first, slot, co
     assert False not in first
 
 
-@pytest.mark.parametrize("change", [_replaced_before_the_split, _replaced_after_the_split])
+def _bound_after_the_split(layer):
+    _placed(layer)
+    moved = layer.base_layer.forward
+    layer.base_layer.forward = types.MethodType(lambda self, x: moved(x), layer.base_layer)
+
+
+@pytest.mark.parametrize("change", [_replaced_before_the_split, _replaced_after_the_split, _bound_after_the_split])
 def test_another_tools_forward_on_an_int8_or_fp8_base_of_a_split_model_still_runs(first, change):
-    layer, ran = _layer(), []
+    layer = _layer()
     _packed(layer)
-    own = layer.base_layer.forward
-    layer.base_layer.forward = types.MethodType(lambda self, x: ran.append(1) or own(x), layer.base_layer)
+    _unsloths(layer.base_layer, lambda self, x: nn.functional.linear(x, self.weight))
     change(layer)
     layer(_x())
-    assert first == [False] and ran == [1]
+    assert first == [False]
+
+
+def test_an_int8_base_split_after_it_was_made_keeps_a_small_lora(first):
+    layer = _layer()
+    _packed(layer)
+    _unsloths(layer.base_layer, lambda self, x: pytest.fail("rounded before the LoRA"))
+    _placed(layer)
+    layer(_x())
+    assert first == [True]
 
 
 @pytest.mark.parametrize("compiled", [False, True])
@@ -347,7 +366,7 @@ def test_every_packed_layer_of_a_split_chain_takes_the_fast_path(first, adapters
             base.__class__ = type("Packed", (nn.Linear,), {"_unsloth_lora_add": add, "forward": fail})
         _placed(layer)
         if kind != "4-bit":
-            setattr(base, kind, types.MethodType(fail, base))
+            _unsloths(base, fail, kind)
     back = [nn.Linear(N, K, bias=False, dtype=BF16) for _ in range(2)]
     chain = nn.Sequential(layers[0], back[0], layers[1], back[1], layers[2])
     run = chain
