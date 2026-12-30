@@ -284,12 +284,18 @@ def create_huggingface_repo(
     )
     # create_repo with exist_ok=True keeps an existing public repo public: refuse before the first upload.
     if private:
+        _is_private = _error = None
         try:
             _is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
         except Exception as exc:
-            _is_private = None
-            print(f"Unsloth: Could not confirm the visibility of {repo_id} ({exc}); continuing.")
-        if _is_private is False:
+            _error = exc
+        if _is_private is None:
+            raise RuntimeError(
+                f"Unsloth: private=True was requested, but the Hugging Face Hub did not say whether {repo_id!r} is "
+                "private. Stopping the upload so private weights are not published. Check your connection and token, "
+                "then try again."
+            ) from _error
+        if not _is_private:
             raise RuntimeError(
                 f"Unsloth: private=True was requested but the Hugging Face repo {repo_id!r} already exists and is "
                 "public. Refusing to upload so private weights are not published. Make the repo private on the Hub, "
