@@ -15,6 +15,8 @@ from datasets import Dataset
 from transformers import Glm4MoeConfig, Glm4MoeForCausalLM, Trainer
 
 from unsloth_zoo.speculative.capture import resolve_text_parts
+from unsloth_zoo.speculative.dspark import UnslothDSparkTrainer
+from unsloth_zoo.speculative.eagle3 import UnslothEagle3Trainer
 from unsloth_zoo.speculative.mtp import build_mtp_head
 from unsloth_zoo.speculative.stitch import load_saved_mtp_head
 from unsloth_zoo.speculative.trainer import MTPDataCollator, MTPTrainingArguments, UnslothMTPTrainer
@@ -126,3 +128,11 @@ def test_hub_save_never_puts_a_new_head_beside_an_older_upload(
     monkeypatch.setattr(Trainer, "_push_from_checkpoint", lambda self, folder: reached.append(folder))
     trainer._push_from_checkpoint(str(tmp_path / "checkpoint"))
     assert (tmp_path / "run" / "mtp_head.safetensors").exists() == copied and bool(reached) == passed
+
+
+@pytest.mark.parametrize("trainer_class", [UnslothMTPTrainer, UnslothEagle3Trainer, UnslothDSparkTrainer])
+def test_only_the_saving_process_writes(tmp_path, trainer_class):
+    trainer = trainer_class.__new__(trainer_class)
+    trainer.args = types.SimpleNamespace(should_save = False, output_dir = str(tmp_path / "run"))
+    trainer._save(str(tmp_path / "run"))
+    assert not (tmp_path / "run").exists()
