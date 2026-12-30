@@ -14075,7 +14075,7 @@ class _LazyTextPrefetcher:
                 if self._stop.is_set():
                     return
                 try:
-                    skipped = next(iterator)  # resume fast-forward on the producer thread
+                    skipped = next(iterator)
                     if self._on_skipped is not None and skipped.labels is not None:
                         self._on_skipped(skipped.labels)
                 except StopIteration:
@@ -14261,8 +14261,6 @@ def _iterate_lazy_text_training_batches(
     reject_mlx_valued=False,
     should_stop=None,
     width_policy=None,
-    whole_windows=0,
-    on_dropped=None,
 ):
     """Length-groups each window unless sequential or window 1; replay needs a fresh iter(source) per pass."""
     if dataset_order == "torch_randperm":
@@ -14943,8 +14941,9 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                              prefetch_batches=0,
                              prefetch_skip_batches=0,
                              prefetch_control=None,
-                             width_policy=None, on_dropped=None):
-    """Yield (batch, lengths, labels). on_dropped receives the labels of skipped or dropped streaming rows."""
+                             width_policy=None, on_skipped=None):
+    """Yields (batch, lengths, labels); labels is None unless prompt/completion masking applies. ``on_skipped`` takes the
+    labels of batches the prefetcher skips on resume."""
     from mlx_lm.tuner.trainer import iterate_batches
 
     if _is_mlx_lazy_text_source(dataset):
@@ -14970,7 +14969,6 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
             length_window_batches=length_window_batches,
             window_seed=seed,
             width_policy=width_policy,
-            on_dropped=on_dropped,
         )
         prefetch_depth = _validate_streaming_prefetch(prefetch_batches)
         if prefetch_depth and _distributed_rank_size(comm_group)[1] == 1:
@@ -14978,7 +14976,7 @@ def iterate_training_batches(dataset, tokenizer, batch_size, max_seq_length,
                 None,
                 prefetch_depth,
                 skip_batches=prefetch_skip_batches,
-                on_skipped=on_dropped,
+                on_skipped=on_skipped,
             )
             prefetcher._make_iterator = (
                 lambda pf=prefetcher: _iterate_lazy_text_training_batches(

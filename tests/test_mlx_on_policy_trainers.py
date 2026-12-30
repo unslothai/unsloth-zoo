@@ -35,25 +35,6 @@ class _Table(nn.Module):
         return self.table[ids] + self.places[:ids.shape[1]]
 
 
-def _agree(loss_fn, reference, model, *batch):
-    """Value and gradient of a loss against a reference taking the student's logits."""
-    got, grads = nn.value_and_grad(model, lambda m: loss_fn(m, *batch)[0])(model)
-    want, expected = nn.value_and_grad(model, lambda m: reference(m(batch[0])))(model)
-    assert abs(got.item() - want.item()) < 1e-5 * max(1, abs(want.item())), (got, want)
-    assert mx.abs(expected["table"]).max().item() > 1e-4
-    for name in grads:
-        assert mx.abs(grads[name] - expected[name]).max().item() < 1e-5
-
-
-def _batch(*rows):
-    """(ids, lengths, labels) of (ids, completion start) rows, right-padded with 0."""
-    ids, labels = np.zeros((len(rows), max(len(r) for r, _ in rows)), np.int32), None
-    labels = np.full_like(ids, -100)
-    for i, (row, cut) in enumerate(rows):
-        ids[i, :len(row)], labels[i, cut:len(row)] = row, row[cut:]
-    return mx.array(ids), mx.array([[0, len(r)] for r, _ in rows]), mx.array(labels)
-
-
 def _tokenizer(corpus, size):
     from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
     from transformers import PreTrainedTokenizerFast
@@ -86,7 +67,7 @@ def test_sft_distillation_stages_eval_like_train(monkeypatch):
     instance.args = trainer.MLXTrainingConfig(output_dir="o", teacher_model_name_or_path="base", gkd_lmbda=1.)
     instance.train_dataset, instance.eval_dataset = data, {"held": held}
     instance.model = instance.tokenizer = instance.processor = instance.formatting_func = None
-    monkeypatch.setattr(trainer.MLXGKDTrainer, "_take_processor", lambda *a: None)
+    monkeypatch.setattr(trainer.MLXGKDTrainer, "_take_processor", lambda *a: (None, None))
     monkeypatch.setattr(trainer, "_vision_distillation_rows", lambda _, rows, *a: tuple(rows))
     instance._stage_sampled_vision_rows(None)
     assert instance.train_dataset == instance._mlx_train_dataset_for_batches == tuple(data)
@@ -132,7 +113,7 @@ def test_vision_distillation_labels_follow_drawn_rows():
     tokenizer = _tokenizer("the cat sat", 280)
     prompts = SimpleNamespace(
         tokenizer=tokenizer, processor=None, render=lambda row, prompt, *answer: ("abc", "the cat sat") if answer else "xyz",
-        encode=lambda text, media: SimpleNamespace(ids=(1, 2, 3), images=(), text=text),
+        encode=lambda text, media, *_: SimpleNamespace(ids=(1, 2, 3), images=(), text=text),
         batch=lambda ids, lengths, rows: [r.text for r in rows])
     trainer = SimpleNamespace(_image_prompts=prompts, _row_notes=distill.RowNotes())
     turns = [{"role": "user", "content": "the"}, {"role": "assistant", "content": "cat"}]
@@ -335,16 +316,15 @@ def test_image_prompts_keep_their_token_marks_over_a_longer_row(monkeypatch):
     model = lambda kind, **more: SimpleNamespace(config={"model_type": kind}, **more)  # noqa: E731
     for teacher, match in ((model("a"), "both student and teacher"), (model("b", _is_vlm_model=True), "cannot read the images")):
         with pytest.raises(ValueError, match=match):
-            check_vision_teacher(model("a", _is_vlm_model=True), teacher, False)
-    for kind, crosses in (("b", True), ("a_moe", False)):
-        check_vision_teacher(model("a", _is_vlm_model=True), model(kind, _is_vlm_model=True), crosses)
+            check_vision_teacher(model("a", _is_vlm_model=True), teacher)
+    check_vision_teacher(model("a", _is_vlm_model=True), model("a_moe", _is_vlm_model=True))
     (trainer := object.__new__(MLXDistillationTrainer)).__dict__.update(model=model("a", _is_vlm_model=True), _image_prompts=prompts)
     with pytest.raises(ValueError, match="both student and teacher"):  # an image a tool returned to a text teacher
         trainer._vision_batch(model("a"), (None, None), [prompt])
-    own, given = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), {"processor": lambda: None}  # a tokenizer
+    own, given = SimpleNamespace(image_processor=1, tokenizer=lambda: None, chat_template="t"), lambda: None  # a tokenizer
     student = SimpleNamespace(_processor=own, _config={"model_type": "phi4mm"}, _base_weights={"w": 1})
-    trainer._take_processor(student, None, SimpleNamespace(vlm_chat_template=None, compile_mode="auto", image_size=64), (), given)
-    assert given["processor"] is own and trainer._image_prompts.processor is own and trainer._image_prompts.image_size == 64
+    _, used = trainer._take_processor(student, None, SimpleNamespace(vlm_chat_template=None, compile_mode="auto", image_size=64), given)
+    assert used is own and trainer._image_prompts.processor is own and trainer._image_prompts.image_size == 64
 
 
 def test_hidden_state_scoring_keeps_qwen3s_deepstack_features_in_eval_mode():
@@ -508,3 +488,68 @@ def test_collated_distillation_places_column_images():
     assert held["messages"][1]["content"][0]["image"] == "tool"
     empty = place_column_images({"messages": [{"role": "user", "content": None}], "image": "x"})
     assert empty["messages"][0]["content"][0]["image"] == "x"
+
+
+@pytest.fixture(scope="module")
+def tiny_vision():
+    huggingface_hub = pytest.importorskip("huggingface_hub")
+    pytest.importorskip("mlx_vlm")
+    try:
+        return huggingface_hub.snapshot_download("trl-internal-testing/tiny-Qwen3VLForConditionalGeneration")
+    except Exception as error:
+        pytest.skip(reason=f"the tiny model cannot be downloaded: {error}")
+
+
+@pytest.mark.parametrize("kind", ["sft", "gkd", "gkd_sampled", "tools", "grpo"])
+def test_a_vision_student_distills_what_its_images_show(tiny_vision, tmp_path, monkeypatch, kind):
+    from mlx.utils import tree_flatten, tree_unflatten
+    from unsloth_zoo.mlx import trainer as T
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    encoded, encode = [], ImagePrompts.encode
+    monkeypatch.setattr(ImagePrompts, "encode", lambda self, *a: encoded.append(len(a) < 3 or a[2] is None) or encode(self, *a))
+
+    def look():
+        """Look again."""
+        return [{"type": "image", "image": _image("green").resize((64, 64))}, {"type": "text", "text": "seen"}]
+
+    def losses(color):
+        model, processor = FastMLXModel.from_pretrained(tiny_vision, load_in_4bit=False, text_only=False)
+        model = FastMLXModel.get_peft_model(model, r=4, target_modules=["q_proj", "v_proj"], random_state=0)
+        mx.random.seed(1)
+        model.update(tree_unflatten([(name, 0.05 * mx.random.normal(value.shape)) for name, value in
+                                     tree_flatten(model.trainable_parameters()) if name.endswith("lora_b")]))
+        parts = [{"type": "image", "image": _image(color).resize((64, 64))}, {"type": "text", "text": "What is it?"}]
+        turns = [{"role": "user", "content": parts}, {"role": "assistant", "content": [{"type": "text", "text": "A cat."}]}]
+        options = dict(output_dir=str(tmp_path), per_device_train_batch_size=1, gradient_accumulation_steps=1, max_steps=2,
+                       logging_steps=1, max_seq_length=512, learning_rate=1e-2, save_steps=0, report_to="none")
+        if kind == "sft":
+            trainer = T.MLXTrainer(model, processor, [{"messages": turns}], processor=processor, args=T.MLXTrainingConfig(
+                teacher_model_name_or_path="base", **options))
+        elif kind == "grpo":
+            trainer = T.MLXGRPOTrainer(model, processor, [{"prompt": turns[:1]}], args=T.MLXGRPOConfig(
+                unsloth_distillation_coef=1.0, num_generations=2, max_completion_length=4, **{**options, "per_device_train_batch_size": 2}))
+        elif kind == "tools":
+            call = {"type": "function", "function": {"name": "look", "arguments": {}}}
+            monkeypatch.setattr(ToolLoop, "_tool_calls", lambda self, prompt, ids: [call] if ids else None)
+            trainer = T.MLXDistillationTrainer(
+                model, processor, [{"prompt": turns[:1]}], tools=[look], teacher_model="base",
+                args=T.MLXDistillationConfig(max_completion_length=200, max_tool_calling_iterations=1, **options))
+            run = trainer._tool_loop.run
+            trainer._tool_loop.run = lambda prompts, written, *a: run(prompts, {row: ids[:4] for row, ids in written.items()}, *a)
+        else:
+            trainer = T.MLXGKDTrainer(model, processor, [{"messages": turns}], teacher_model="base", args=T.MLXGKDConfig(
+                lmbda=float(kind == "gkd_sampled"), max_new_tokens=4, **options))
+        encoded.clear()
+        before = {name: mx.array(value) for name, value in tree_flatten(model.trainable_parameters())}
+        trainer.train()
+        assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(model.trainable_parameters()))
+        if kind == "tools":
+            logged = [entry["tools/call_frequency"] for entry in trainer.state.log_history if "tools/call_frequency" in entry]
+            assert logged == [1.0, 1.0] and trainer._tool_loop.failures == 0
+        if kind.startswith("gkd"):  # only a step that samples reads the images twice
+            assert encoded == [kind == "gkd_sampled"] * 2
+        return [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
+
+    red, blue = losses("red"), losses("blue")
+    assert len(red) == 2 and np.isfinite([red, blue]).all() and red[0] != blue[0]

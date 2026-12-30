@@ -168,6 +168,10 @@ jobs:
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_distill_metal.py -v -rs
 
+      - name: tests/test_mlx_on_policy_trainers.py
+        if: matrix.part == 1
+        run: python -m pytest tests/test_mlx_on_policy_trainers.py -v -rs
+
       - name: tests/test_mlx_generate.py
         if: matrix.part == 1
         run: python -m pytest tests/test_mlx_generate.py -v -rs
