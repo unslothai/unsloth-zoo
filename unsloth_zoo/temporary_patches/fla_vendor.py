@@ -1594,6 +1594,30 @@ def _on_cpu(args, kwargs):
     return getattr(getattr(q, "device", None), "type", None) == "cpu"
 
 
+# UNSLOTH_GDN_AUTOCAST=0 keeps float32 linear attention in float32 under bf16 autocast.
+_GDN_AUTOCAST = os.environ.get("UNSLOTH_GDN_AUTOCAST", "1") != "0"
+
+
+def _autocast_bf16(q):
+    import torch
+    return (
+        getattr(q, "dtype", None) == torch.float32
+        and q.device.type == "cuda"
+        and torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        and _GDN_AUTOCAST
+    )
+
+
+def _run_under_autocast(original, a):
+    """fla's kernels ignore autocast, and in float32 their backward is about 100 times slower than in bf16."""
+    import torch
+    # The gate g stays float32, as in a bf16 model.
+    lowered = {name: a[name].to(torch.bfloat16) for name in ("q", "k", "v", "beta") if a.get(name) is not None}
+    out, final_state = original(**{**a, **lowered})
+    return out.to(torch.float32), final_state
+
+
 def _make_cpu_gated_delta_rule(original, recurrent):
     """Plain Python so torch.compile traces it; updated=() avoids copying fla's disable marker."""
     names = [
@@ -1603,10 +1627,15 @@ def _make_cpu_gated_delta_rule(original, recurrent):
 
     @functools.wraps(original, updated = ())
     def gated_delta_rule(*args, **kwargs):
+        a = {**dict(zip(names, args)), **kwargs}
         if not _on_cpu(args, kwargs):
+            # A call that hands a recurrent state in or out is generation: it stays exact.
+            if (
+                not recurrent and a.get("initial_state") is None and not a.get("output_final_state")
+                and _autocast_bf16(a.get("q"))
+            ):
+                return _run_under_autocast(original, a)
             return original(*args, **kwargs)
-        a = dict(zip(names, args))
-        a.update(kwargs)
         extra = {}
         if recurrent:
             if a.pop("gk", None) is not None or a.pop("gv", None) is not None or a.get("g") is None:
