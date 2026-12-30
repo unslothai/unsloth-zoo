@@ -547,7 +547,7 @@ from .utils import (
     _is_mlx_lazy_text_source,
     _vlm_has_sized_index_space,
     _MLXIterableTokenizedDatasetView,
-    create_vlm_batches,
+    create_vlm_eval_batches,
     _create_vlm_batch_plan,
     _vlm_batch_family,
     _vlm_family_is_plannable,
@@ -7240,7 +7240,7 @@ class MLXTrainer:
                         processor = self._resolve_vlm_processor()
                         config = getattr(self.model, "_config", {})
                         _vlm_mask_fn = getattr(self, '_vlm_response_mask_fn', None)
-                        return create_vlm_batches(
+                        return create_vlm_eval_batches(
                             dataset=eval_dataset,
                             processor=processor,
                             config=config,

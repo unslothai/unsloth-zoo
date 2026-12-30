@@ -7418,6 +7418,8 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 
 _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
+# id(picture as the row holds it) -> None, or (image size, resized picture). Only for objects that the rows keep alive.
+_VLM_KEPT_PICTURES = contextvars.ContextVar("vlm_kept_pictures", default=None)
 
 
 @contextlib.contextmanager
@@ -7430,14 +7432,29 @@ def _vlm_sizes_only(library_code):
         _VLM_SIZES_ONLY.reset(token)
 
 
+@contextlib.contextmanager
+def _vlm_kept_pictures(pictures):
+    token = _VLM_KEPT_PICTURES.set(pictures)
+    try:
+        yield
+    finally:
+        _VLM_KEPT_PICTURES.reset(token)
+
+
 def _resize_vlm_images(images, image_size):
     from PIL import Image
 
     target = (image_size, image_size) if isinstance(image_size, int) else image_size
     sizes_only = _VLM_SIZES_ONLY.get()
     resample = Image.Resampling.NEAREST if sizes_only else Image.Resampling.LANCZOS
+    pictures = _VLM_KEPT_PICTURES.get()
     resized = []
     for image in images:
+        source = id(image)
+        keep = pictures is not None and source in pictures
+        if keep and pictures[source] is not None and pictures[source][0] is image_size:
+            resized.append(pictures[source][1])
+            continue
         if isinstance(image, (bytes, dict, str, os.PathLike)):
             from io import BytesIO
             if isinstance(image, dict):
@@ -7477,6 +7494,8 @@ def _resize_vlm_images(images, image_size):
             else:
                 image = image.resize(target, resample)
             resized.append(image)
+            if keep:
+                pictures[source] = (image_size, image)
         else:
             resized.append(image)
     return resized
@@ -11585,80 +11604,49 @@ def _vlm_releasable_image_path(value):
     return path
 
 
-def _release_vlm_row_image_handles(item, _depth=0):
+def _map_vlm_row(item, change, _depth=0):
+    """Puts change(value) in place of each value it changes; containers are copied only where something changed."""
+    if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
+        return item
+    changed = change(item)
+    if changed is not item:
+        return changed
+    if isinstance(item, dict):
+        mapped = None
+        for key, value in item.items():
+            new_value = _map_vlm_row(value, change, _depth + 1)
+            if new_value is not value:
+                if mapped is None:
+                    mapped = copy.copy(item)
+                mapped[key] = new_value
+        return item if mapped is None else mapped
+    if isinstance(item, (list, tuple)):
+        walked = [_map_vlm_row(value, change, _depth + 1) for value in item]
+        if all(new is old for new, old in zip(walked, item)):
+            return item
+        if isinstance(item, list):
+            return walked
+        if type(item) is tuple:
+            return tuple(walked)
+        # Rebuild with the concrete type so namedtuples are not flattened.
+        try:
+            return type(item)(*walked)
+        except TypeError:
+            return tuple(walked)
+    return item
+
+
+def _release_vlm_row_image_handles(item):
     """Swap lazy PIL handles for path references; never closes the payload, which the dataset may still own."""
-    if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
-        return item
-    path = _vlm_releasable_image_path(item)
-    if path is not None:
-        return _LazyVLMImage(path)
-    if isinstance(item, dict):
-        released = None
-        for key, value in item.items():
-            new_value = _release_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if released is None:
-                    released = copy.copy(item)
-                released[key] = new_value
-        return item if released is None else released
-    if isinstance(item, tuple):
-        # Rebuild with the concrete type so namedtuples are not flattened.
-        walked = [_release_vlm_row_image_handles(value, _depth + 1) for value in item]
-        if all(new is old for new, old in zip(walked, item)):
-            return item
-        if type(item) is tuple:
-            return tuple(walked)
-        try:
-            return type(item)(*walked)
-        except TypeError:
-            return tuple(walked)
-    if isinstance(item, list):
-        released = None
-        for position, value in enumerate(item):
-            new_value = _release_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if released is None:
-                    released = list(item)
-                released[position] = new_value
-        return item if released is None else released
-    return item
+    def release(value):
+        path = _vlm_releasable_image_path(value)
+        return value if path is None else _LazyVLMImage(path)
+
+    return _map_vlm_row(item, release)
 
 
-def _restore_vlm_row_image_handles(item, _depth=0):
-    if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
-        return item
-    if isinstance(item, _LazyVLMImage):
-        return item.open()
-    if isinstance(item, dict):
-        restored = None
-        for key, value in item.items():
-            new_value = _restore_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if restored is None:
-                    restored = copy.copy(item)
-                restored[key] = new_value
-        return item if restored is None else restored
-    if isinstance(item, tuple):
-        # Rebuild with the concrete type so namedtuples are not flattened.
-        walked = [_restore_vlm_row_image_handles(value, _depth + 1) for value in item]
-        if all(new is old for new, old in zip(walked, item)):
-            return item
-        if type(item) is tuple:
-            return tuple(walked)
-        try:
-            return type(item)(*walked)
-        except TypeError:
-            return tuple(walked)
-    if isinstance(item, list):
-        restored = None
-        for position, value in enumerate(item):
-            new_value = _restore_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if restored is None:
-                    restored = list(item)
-                restored[position] = new_value
-        return item if restored is None else restored
-    return item
+def _restore_vlm_row_image_handles(item):
+    return _map_vlm_row(item, lambda value: value.open() if isinstance(value, _LazyVLMImage) else value)
 
 
 def _vlm_cce_indices(selected, tokens, small_capacity_limit):
@@ -11836,10 +11824,12 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         # Rows are still the caller's objects, so verify media again before payloads reach the processor.
         for i in self._schedule[index]:
             _verify_vlm_media_pins(self._rows[i].pins, since_construction=True)
-        batch_items = [
+        return self._build_items(index, [
             _restore_vlm_row_image_handles(self._rows[i].item)
             for i in self._schedule[index]
-        ]
+        ], target_width)
+
+    def _build_items(self, index, batch_items, target_width=None):
         batch_dict = _build_response_masked_vlm_batch(
             batch_items,
             self._processor,
@@ -12188,12 +12178,138 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
 
 
 
+# Prepared evaluation batches held between two evaluations; the others are built again from the resized pictures.
+_VLM_EVAL_KEPT_BYTES = 256 * 1024 ** 2
+
+
+class VLMEvalBatchPlan(FiniteVLMBatchPlan):
+    """Reads and prepares each batch when the first evaluation reaches it, so a stop is seen between batches."""
+
+    __slots__ = ("_read_row", "_kept", "_room", "_pictures")
+
+    def __init__(self, read_row, schedule, *args, **kwargs):
+        super().__init__([None] * sum(map(len, schedule)), schedule, *args, **kwargs)
+        self._read_row = read_row
+        self._rows = list(self._rows)
+        self._kept = {}
+        self._room = _VLM_EVAL_KEPT_BYTES
+        self._pictures = {}
+
+    def _read(self, slots):
+        """The library's own code draws no random numbers, but a dataset can."""
+        before = _preprocessing_rng_states()
+        for slot in slots:
+            if self._rows[slot] is None:
+                self._rows[slot] = self._read_row(slot)
+        _verify_vlm_media_pins([pin for slot in slots for pin in self._rows[slot].pins])
+        return _preprocessing_rng_states() != before
+
+    def materialize(self, index, target_width=None, *, phase=None):
+        index = range(len(self))[operator.index(index)]
+        batch = self._kept.get(index)
+        if batch is not None:
+            return batch
+        slots = self._schedule[index]
+        with _preserved_preprocessing_rng():
+            if index in self._pictures:
+                with _vlm_kept_pictures(self._pictures[index]):
+                    return self._build_items(index, [self._rows[slot] for slot in slots])
+            self._read(slots)
+            return self._first_build(index, slots)
+
+    def _first_build(self, index, slots):
+        from PIL import Image
+
+        items = [_restore_vlm_row_image_handles(self._rows[slot].item) for slot in slots]
+        pictures = {}
+
+        def note(value):
+            if not isinstance(value, (list, tuple)):
+                pictures[id(value)] = None
+            return value
+
+        for item in items:
+            _map_vlm_row(item, note)
+        with _vlm_kept_pictures(pictures):
+            batch = self._build_items(index, items)
+        arrays = [value for value in batch.values() if isinstance(value, _MX_ARRAY_TYPE)]
+        mx.eval(arrays)
+        size = sum(array.nbytes for array in arrays)
+        found = {source: kept for source, kept in pictures.items() if kept is not None}
+        originals = set()
+
+        def shrink(value):
+            if isinstance(value, Image.Image) and id(value) in found:
+                originals.add(id(value))
+                return found[id(value)][1]
+            return value
+
+        items = [_map_vlm_row(item, shrink) for item in items]
+        # An id can come back once its picture is gone, so the originals leave the table with their rows.
+        found = {
+            **{source: kept for source, kept in found.items() if source not in originals},
+            **{id(kept[1]): kept for kept in found.values()},
+        }
+        held = {id(kept[1]): kept[1] for kept in found.values()}
+
+        def hold(value):
+            if isinstance(value, Image.Image):
+                held[id(value)] = value
+            return value
+
+        for item in items:
+            _map_vlm_row(item, hold)
+        if (
+            size <= self._room
+            or not found
+            or batch.get("pixel_values_videos") is not None
+            or _vlm_batch_carries_audio(batch)
+            or 2 * sum(picture.width * picture.height * 4 for picture in held.values()) > size
+        ):
+            self._kept[index] = batch
+            self._room -= size
+            items = [None] * len(slots)
+        else:
+            self._pictures[index] = found
+        for slot, item in zip(slots, items):
+            self._rows[slot] = item
+        return batch
+
+    def materialize_all(self):
+        self._read([
+            slot for index, slots in enumerate(self._schedule)
+            if index not in self._kept and index not in self._pictures for slot in slots
+        ])
+        return [
+            self.materialize(index) if index in self._kept or index in self._pictures
+            else self._first_build(index, self._schedule[index])
+            for index in range(len(self))
+        ]
+
+
+def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_length, **options):
+    """The batches of create_vlm_batches, without all prepared pictures in memory where that gives the same values."""
+    image_size = _resolve_vlm_image_size(options.get("image_size"), config, processor)
+    if not _vlm_pipeline_is_library_code(processor, options.get("response_mask_fn"), image_size):
+        return create_vlm_batches(dataset, processor, config, batch_size, max_seq_length, **options)
+    plan = _create_vlm_batch_plan(
+        dataset, processor, config, batch_size, max_seq_length, rows_on_visit=True, **options)
+    if plan is None:
+        return []
+    drew = plan._read(plan.schedule[0])
+    if not drew:
+        before = _preprocessing_rng_states()
+        plan._first_build(0, plan.schedule[0])
+        drew = _preprocessing_rng_states() != before
+    return plan.materialize_all() if drew else plan
+
+
 def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_length,
                        num_batches=None, seed=42, response_mask_fn=None,
                        formatting_func=None, dataset_order="default",
                        num_epochs=None, completion_only_loss=None,
                        image_size=None, comm_group=None,
-                       distributed_pad_mode="cycle"):
+                       distributed_pad_mode="cycle", rows_on_visit=False):
     """Returns None for an empty dataset."""
     import numpy as np
 
@@ -12298,7 +12414,25 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
             f"were -100 after train_on_responses_only masking."
         )
 
-    if formatted_items is None:
+    if rows_on_visit:
+        slots = [idx for batch in schedule for idx in batch]
+        formatted = None if formatted_items is None else {
+            slot: formatted_items[idx] for slot, idx in enumerate(slots)}
+
+        def rows(slot):
+            idx = slots[slot]
+            item = formatted.pop(slot) if formatted is not None else _format_vlm_row_gating_audio(
+                dataset[idx], formatting_func, processor,
+            )
+            return _pinned_finite_vlm_row(
+                _release_vlm_row_image_handles(item),
+                True if _supervision is None else _supervision[idx],
+                snapshot=formatted is None,
+            )
+
+        numbered = iter(range(len(slots)))
+        schedule = [tuple(itertools.islice(numbered, len(batch))) for batch in schedule]
+    elif formatted_items is None:
         # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
         first_reads = {}
@@ -12355,7 +12489,7 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
             pad_mode=distributed_pad_mode,
         )
     )
-    return FiniteVLMBatchPlan(
+    return (VLMEvalBatchPlan if rows_on_visit else FiniteVLMBatchPlan)(
         rows,
         schedule,
         empty_masks if any_empty else None,

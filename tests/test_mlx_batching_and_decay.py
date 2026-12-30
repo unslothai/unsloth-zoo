@@ -3245,56 +3245,84 @@ def test_vlm_sizes_only_shrinks_to_the_processor_size_without_the_slow_filter():
         assert shrunk.tobytes() == picture.resize((16, 16), filter_).tobytes()
 
 
-@pytest.mark.parametrize("draws", [False, True])
-def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch, tmp_path, draws):
-    _skip_if_mlx_core_was_replaced()
-    pytest.importorskip("torchvision")
-    from mlx.utils import tree_flatten
-    from mlx_vlm.models.qwen2_5_vl import config as configs, qwen2_5_vl
-    from PIL import Image
+_QWEN_WORDS = ["<pad>", "<unk>", "<|im_start|>", "<|im_end|>", "<|image_pad|>", "<|video_pad|>", "<|vision_start|>",
+               "<|vision_end|>", "user", "assistant", "look", *map(str, range(8))]
+_QWEN_IDS = {word: i for i, word in enumerate(_QWEN_WORDS)}
+
+
+def _tiny_qwen_processor(draws=False):
     from tokenizers import Tokenizer, models, pre_tokenizers
     from transformers import PreTrainedTokenizerFast, Qwen2_5_VLProcessor, Qwen2VLImageProcessor, Qwen2VLVideoProcessor
-    import unsloth_zoo.mlx.utils as utils_mod
-    from unsloth_zoo.mlx.compile import install_mlx_compile_patches
-    from unsloth_zoo.mlx.loader import FastMLXModel
-    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
 
-    install_mlx_compile_patches()
-    words = ["<pad>", "<unk>", "<|im_start|>", "<|im_end|>", "<|image_pad|>", "<|video_pad|>", "<|vision_start|>",
-             "<|vision_end|>", "user", "assistant", "look", *map(str, range(8))]
-    ids = {word: i for i, word in enumerate(words)}
     template = (
         "{% for m in messages %}<|im_start|> {{ m['role'] }} {% for c in m['content'] %}{% if c['type'] == 'image' %}"
         "<|vision_start|><|image_pad|><|vision_end|>{% else %} {{ c['text'] }} {% endif %}{% endfor %}<|im_end|> "
         "{% endfor %}")
+    backend = Tokenizer(models.WordLevel(_QWEN_IDS, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>", eos_token="<|im_end|>",
+        additional_special_tokens=[w for w in _QWEN_WORDS if w.startswith("<|")])
+    pixels = {"min_pixels": 28 * 28, "max_pixels": 112 * 112}
+    built = Qwen2_5_VLProcessor(Qwen2VLImageProcessor(**pixels), tokenizer, Qwen2VLVideoProcessor(**pixels),
+                                chat_template=template)
+    if draws:
+        inner = built.image_processor.preprocess
 
-    def processor():
-        backend = Tokenizer(models.WordLevel(ids, unk_token="<unk>"))
-        backend.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
-        tokenizer = PreTrainedTokenizerFast(
-            tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>", eos_token="<|im_end|>",
-            additional_special_tokens=[w for w in words if w.startswith("<|")])
-        pixels = {"min_pixels": 28 * 28, "max_pixels": 112 * 112}
-        built = Qwen2_5_VLProcessor(Qwen2VLImageProcessor(**pixels), tokenizer, Qwen2VLVideoProcessor(**pixels),
-                                    chat_template=template)
-        if draws:
-            inner = built.image_processor.preprocess
+        def brighten(*args, **kwargs):
+            out = inner(*args, **kwargs)
+            out["pixel_values"] = out["pixel_values"] * (1 + np.random.rand())
+            return out
+        built.image_processor.preprocess = brighten
+    return built
 
-            def brighten(*args, **kwargs):
-                out = inner(*args, **kwargs)
-                out["pixel_values"] = out["pixel_values"] * (1 + np.random.rand())
-                return out
-            built.image_processor.preprocess = brighten
-        return built
+
+def _tiny_qwen_model():
+    from mlx_vlm.models.qwen2_5_vl import config as configs, qwen2_5_vl
+    from unsloth_zoo.mlx.compile import install_mlx_compile_patches
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    install_mlx_compile_patches()
+    config = {
+        "model_type": "qwen2_5_vl", "vocab_size": len(_QWEN_WORDS), "image_token_id": _QWEN_IDS["<|image_pad|>"],
+        "video_token_id": _QWEN_IDS["<|video_pad|>"], "vision_start_token_id": _QWEN_IDS["<|vision_start|>"],
+        "vision_end_token_id": _QWEN_IDS["<|vision_end|>"],
+    }
+    model = qwen2_5_vl.Model(configs.ModelConfig(
+        **config,
+        text_config=configs.TextConfig(
+            model_type="qwen2_5_vl", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
+            num_attention_heads=2, rms_norm_eps=1e-6, vocab_size=len(_QWEN_WORDS), num_key_value_heads=1,
+            max_position_embeddings=256, rope_scaling={"type": "mrope", "mrope_section": [4, 2, 2]}),
+        vision_config=configs.VisionConfig(
+            depth=2, hidden_size=32, intermediate_size=64, out_hidden_size=32, num_heads=2, patch_size=14,
+            window_size=56, fullatt_block_indexes=[1])))
+    model._config = config
+    return FastMLXModel.get_peft_model(model, r=4, lora_alpha=4, random_state=3407)
+
+
+def _picture_rows(count):
+    from PIL import Image
 
     noise = np.random.RandomState(0)
-    dataset = [{
+    return [{
         "messages": [
             {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "look"}]},
             {"role": "assistant", "content": [{"type": "text", "text": str(i)}]},
         ],
         "images": [Image.fromarray(noise.randint(0, 255, (200 + 90 * (i % 3), 240, 3), dtype=np.uint8))],
-    } for i in range(6)]
+    } for i in range(count)]
+
+
+@pytest.mark.parametrize("draws", [False, True])
+def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch, tmp_path, draws):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    from mlx.utils import tree_flatten
+    import unsloth_zoo.mlx.utils as utils_mod
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    dataset = _picture_rows(6)
     built, visits = utils_mod.FiniteVLMBatchPlan._build_batch, []
     monkeypatch.setattr(utils_mod.FiniteVLMBatchPlan, "_build_batch",
                         lambda self, index, **kw: visits.append(index) or built(self, index, **kw))
@@ -3302,23 +3330,7 @@ def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch
     def train(name, resume=None):
         mx.random.seed(0)
         np.random.seed(0)
-        config = {
-            "model_type": "qwen2_5_vl", "vocab_size": len(words), "image_token_id": ids["<|image_pad|>"],
-            "video_token_id": ids["<|video_pad|>"], "vision_start_token_id": ids["<|vision_start|>"],
-            "vision_end_token_id": ids["<|vision_end|>"],
-        }
-        model = qwen2_5_vl.Model(configs.ModelConfig(
-            **config,
-            text_config=configs.TextConfig(
-                model_type="qwen2_5_vl", hidden_size=32, num_hidden_layers=2, intermediate_size=64,
-                num_attention_heads=2, rms_norm_eps=1e-6, vocab_size=len(words), num_key_value_heads=1,
-                max_position_embeddings=256, rope_scaling={"type": "mrope", "mrope_section": [4, 2, 2]}),
-            vision_config=configs.VisionConfig(
-                depth=2, hidden_size=32, intermediate_size=64, out_hidden_size=32, num_heads=2, patch_size=14,
-                window_size=56, fullatt_block_indexes=[1])))
-        model._config = config
-        model = FastMLXModel.get_peft_model(model, r=4, lora_alpha=4, random_state=3407)
-        proc = processor()
+        model, proc = _tiny_qwen_model(), _tiny_qwen_processor(draws)
         trainer = MLXTrainer(model=model, tokenizer=proc, processor=proc, train_dataset=dataset, args=MLXTrainingConfig(
             per_device_train_batch_size=1, gradient_accumulation_steps=2, max_steps=6, save_steps=3, logging_steps=1,
             learning_rate=1e-2, max_seq_length=128, image_size=112, compile=True, compile_mode="strict",
@@ -3332,3 +3344,187 @@ def test_vlm_training_stopped_and_resumed_ends_with_the_same_weights(monkeypatch
     assert len(set(losses)) == 6 and resumed_losses == losses
     assert all(mx.array_equal(weights[name], resumed_weights[name]).item() for name in weights)
     assert (built_full, built_resumed) == (24, 24 if draws else 18)
+
+
+def _eval_rows(kind, tmp_path):
+    """Rows as a dataset that opens its pictures on each read returns them."""
+    import base64
+    import io
+    from PIL import Image
+
+    def given(picture, name):
+        if kind == "pil":
+            return picture
+        if kind == "transparent":
+            return picture.convert("RGBA")
+        if kind == "palette":
+            return picture.convert("P")
+        data = io.BytesIO()
+        picture.save(data, "PNG")
+        if kind == "bytes":
+            return {"bytes": data.getvalue(), "path": None}
+        if kind == "data uri":
+            return "data:image/png;base64," + base64.b64encode(data.getvalue()).decode()
+        path = tmp_path / f"{name}.png"
+        if not path.exists():
+            path.write_bytes(data.getvalue())
+        return str(path) if kind == "path" else Image.open(path)
+
+    rows = _picture_rows(5)
+    if kind == "text only":
+        for row in rows:
+            row["messages"][0]["content"].pop(0)
+            del row["images"]
+        return rows
+    for number, row in enumerate(rows):
+        parts = row["messages"][0]["content"]
+        pictures = row.pop("images")
+        if number == 3:
+            pictures = pictures * 2
+            parts.insert(0, {"type": "image"})
+        pictures = [given(picture, f"{number}-{i}") for i, picture in enumerate(pictures)]
+        if kind == "pil" and number % 2:
+            row["images"] = pictures
+        else:
+            for part, picture in zip(parts, pictures):
+                part["image"] = picture
+        if kind == "prompt and completion":
+            row["images"] = pictures
+            row["prompt"], row["completion"] = [[turn] for turn in row.pop("messages")]
+    return rows
+
+
+def _batch_values(batches):
+    return [{key: (value.dtype, value.tolist()) if hasattr(value, "tolist") else value for key, value in batch.items()}
+            for batch in batches]
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("kind", ["pil", "transparent", "palette", "open file", "path", "bytes", "data uri",
+                                  "text only", "prompt and completion"])
+def test_vlm_evaluation_batches_equal_the_prepared_list_on_every_visit(monkeypatch, tmp_path, kind, masked):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    _count_this_file_as_library_code(monkeypatch)
+
+    def mask_fn(batch):
+        return {"labels": [[-100] * len(r) if _QWEN_IDS["2"] in r else list(r) for r in batch["input_ids"]]}
+
+    class Rows:
+        def __len__(self):
+            return 5
+
+        def __getitem__(self, index):
+            return _eval_rows(kind, tmp_path)[index]
+
+    def batches(create):
+        return create(Rows(), _tiny_qwen_processor(), {"image_token_id": _QWEN_IDS["<|image_pad|>"]}, 2, 128,
+                      image_size=100, response_mask_fn=mask_fn if masked else None)
+
+    wanted = _batch_values(batches(utils_mod.create_vlm_batches))
+    for room in (0, 1 << 30):
+        monkeypatch.setattr(utils_mod, "_VLM_EVAL_KEPT_BYTES", room)
+        plan = batches(utils_mod.create_vlm_eval_batches)
+        assert isinstance(plan, utils_mod.VLMEvalBatchPlan)
+        for _ in range(3):
+            assert _batch_values(plan) == wanted
+        from_pictures = room == 0 and kind not in ("bytes", "text only", "prompt and completion")
+        assert len(plan._pictures) == (len(plan) if from_pictures else 0)
+        assert len(plan._kept) == len(plan) - len(plan._pictures)
+
+
+@pytest.mark.parametrize("source", ["processor", "dataset", "custom processor"])
+def test_vlm_evaluation_keeps_the_list_when_random_numbers_are_drawn(monkeypatch, source):
+    _skip_if_mlx_core_was_replaced()
+    import random
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    class Processor(_ContentProcessor if source == "dataset" else _RandomAugmentingProcessor):
+        log = None
+        tokenizer = _TinyTokenizer()
+        image_processor = None
+
+    if source != "custom processor":
+        _count_this_file_as_library_code(monkeypatch)
+
+    class Rows:
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            return {"text": str(random.randrange(100) if source == "dataset" else index)}
+
+    def batches(create):
+        random.seed(7)
+        made = create(Rows(), Processor(), {"image_size": 16, "image_token_id": 200}, 2, 8)
+        return made, _batch_values(made), random.random()
+
+    listed, drawn = batches(utils_mod.create_vlm_batches), batches(utils_mod.create_vlm_eval_batches)
+    assert isinstance(drawn[0], list)
+    assert drawn[1:] == listed[1:]
+
+
+def test_vlm_evaluation_prepares_a_batch_when_it_is_scored_and_holds_small_pictures(monkeypatch, tmp_path):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    import weakref
+    import unsloth_zoo.mlx.utils as utils_mod
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    opened = []
+
+    class Rows:
+        def __len__(self):
+            return 6
+
+        def __getitem__(self, index):
+            row = _picture_rows(6)[index]
+            opened.append(weakref.ref(row["images"][0]))
+            return row
+
+    events = []
+    built = utils_mod._build_response_masked_vlm_batch
+    monkeypatch.setattr(utils_mod, "_build_response_masked_vlm_batch",
+                        lambda *a, **kw: events.append("prepare") or built(*a, **kw))
+
+    def train(name, room, stop=False):
+        monkeypatch.setattr(utils_mod, "_VLM_EVAL_KEPT_BYTES", room, raising=False)
+        mx.random.seed(0)
+        np.random.seed(0)
+        proc = _tiny_qwen_processor()
+        trainer = MLXTrainer(
+            model=_tiny_qwen_model(), tokenizer=proc, processor=proc, train_dataset=_picture_rows(4),
+            eval_dataset=Rows(), args=MLXTrainingConfig(
+                per_device_train_batch_size=1, per_device_eval_batch_size=1, max_steps=4, eval_steps=2, logging_steps=1,
+                learning_rate=1e-2, max_seq_length=128, image_size=112, compile=False, use_cce=False, seed=3407,
+                report_to="none", output_dir=str(tmp_path / name)))
+        scored, losses = [], []
+        fire, evaluate = trainer._fire_prediction_step, trainer._evaluate
+
+        def note():
+            events.append("score")
+            scored.append(sum(ref() is not None for ref in opened))
+            trainer.stop_requested = stop
+            fire()
+
+        def evaluation(*args, **kwargs):
+            del events[:]
+            losses.append(evaluate(*args, **kwargs))
+            return losses[-1]
+
+        trainer._fire_prediction_step, trainer._evaluate = note, evaluation
+        del opened[:]
+        trainer.train()
+        return losses, trainer._train_loss_history, list(events), scored
+
+    kept = train("kept", 1 << 30)
+    small = train("small", 0)
+    assert kept[:2] == small[:2]
+    assert len(small[0]) == 2 and small[0][0] != small[0][1]
+    assert kept[2] == ["score"] * 6
+    assert small[2] == ["prepare", "score"] * 6
+    assert max(small[3]) <= 1
+    stopped = train("stopped", 0, stop=True)
+    assert stopped[2].count("score") == 1 and stopped[2].count("prepare") <= 1
