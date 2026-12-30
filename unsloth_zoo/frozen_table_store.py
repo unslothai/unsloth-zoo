@@ -2085,12 +2085,10 @@ def _match_plane(module_name: str, keys: List[str], alternatives: Sequence[str],
     return []
 
 
-# Tensors of a lookup table under every name it is saved with (DeepSeek-V4.1 engrams, Qwen4 n-grams).
 _TABLE_TENSORS = r"(^|\.)(engram_tables\.\d+|layers\.\d+\.engram\.embed|ngram_embedding)\."
 
 
 def missing_tables_error(names, folder, files=()):
-    """Never a random start: every missing tensor, the file it is missing from and the lines that bring it back."""
     where = files[0] if len(files) == 1 else f"{folder} ({len(files)} safetensors files)" if files else str(folder)
     return RuntimeError(
         f"Unsloth: could not find frozen table{'s' if len(names) > 1 else ''} {', '.join(names)} in {where}. Loading "
@@ -2107,7 +2105,6 @@ def _missing_table_error(names, source):
 
 
 def copy_missing_tables(start: str, saved: str) -> List[str]:
-    """Adds the lookup tables that the local folder `saved` lacks from the local checkpoint `start`; returns their names."""
     import re
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -2304,12 +2301,11 @@ def _loader_missing_keys(result):
 
 
 def _stop_on_missing_ngram_tables(checkpoint_files, missing_keys):
-    """An n-gram table kept as a parameter would start with random rows. Reads no file unless one is missing."""
     lost = sorted(k for k in missing_keys if k.endswith("ple_embedding.ngram_embedding.weight"))
     if not lost or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
         return
     keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
-    # In the files after all: some other loader may fill it, so this is no reason to stop.
+    # Found in the files after all, so bind_frozen_tables binds it: not lost.
     lost = [k for k in lost if not _match_plane(k[: -len(".weight")], keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)]
     if lost:
         raise _missing_table_error(lost, source)
@@ -2463,7 +2459,6 @@ def _stored_export_suffixes(module) -> List[str]:
 
 
 def _prepare_full_table_save(model, args, kwargs) -> bool:
-    """A pre-collected state_dict (Trainer / FSDP / expert or pipeline parallel) gets the missing tables added here."""
     tables = [(n, m, _decoded_export_name(m, full_save=True)) for n, m in iter_frozen_table_modules(model)]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only waste RAM.
     if not tables or getattr(model, "_hf_peft_config_loaded", False):
@@ -2476,7 +2471,7 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
         for name, module, suffix in tables:
             if suffix or module.frozen_table_store is None:
                 continue
-            # Rows stored as they are (bf16, kept fp8): DeepSeek-V4.1's state_dict() leaves them out before a save.
+            # DeepSeek-V4.1's state_dict() can leave stored rows out: add them when absent.
             prefix = f"{name}." if name else ""
             if not any(k.startswith(prefix) for k in supplied):
                 module._save_to_state_dict(supplied, prefix, False)

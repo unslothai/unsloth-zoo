@@ -438,10 +438,9 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mod
     with pytest.raises(RuntimeError, match="could not find frozen table") as stopped:
         modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
     message = str(stopped.value)
-    # The file it is missing from, and no advice that would start the table with random rows.
     assert str(tmp_path / "model.safetensors") in message and "ngram_embedding.weight" in message
+    # Never advise UNSLOTH_FROZEN_TABLE: the table would start with random rows.
     assert "UNSLOTH_FROZEN_TABLE" not in message
-    # The lines of the message repair the folder.
     exec(message[message.index("from unsloth_zoo"):].replace("path/to/the/start/checkpoint", path))
     repaired = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(str(tmp_path))
     complete = modeling.Qwen4ExpForConditionalGeneration.from_pretrained(path)
@@ -455,7 +454,6 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mod
 @needs_qwen4
 @pytest.mark.parametrize("mode", ["gpu", "auto"])
 def test_tiny_qwen4_table_under_another_name_still_loads(tiny_qwen4, monkeypatch, tmp_path, mode):
-    # key_mapping: transformers finds the table, a match by its usual name does not.
     path, shard_keys = tiny_qwen4
     from safetensors.torch import load_file
     index = json.loads((open(os.path.join(path, "model.safetensors.index.json")).read()))

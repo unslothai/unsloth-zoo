@@ -237,7 +237,6 @@ def test_disk_engram_matches_the_ports_table(tiny_dsv41, monkeypatch, kind):
 @needs_impl
 @pytest.mark.parametrize("kind", ["bf16", pytest.param("fp8", marks=needs_fp8)])
 def test_a_save_from_a_collected_state_dict_keeps_the_tables(tiny_dsv41, tmp_path, monkeypatch, kind):
-    """Expert / pipeline parallel and FSDP saves hand save_pretrained the state dict they gathered."""
     model = _load(tiny_dsv41[kind], "disk", monkeypatch)
     collected = {k: v for k, v in model.state_dict().items() if "engram_tables" not in k}
     model.save_pretrained(str(tmp_path / "alone"))
@@ -263,7 +262,7 @@ def test_the_stop_names_every_missing_table_and_its_lines_repair_the_folder(
     model = _load(tiny_dsv41["bf16"], "disk", monkeypatch)
     collected = {k: v for k, v in model.state_dict().items() if "engram_tables" not in k}
     trained = {k: v.clone() for k, v in collected.items()}
-    monkeypatch.setattr(fts, "_prepare_full_table_save", lambda *a: False)   # as saved before
+    monkeypatch.setattr(fts, "_prepare_full_table_save", lambda *a: False)
     monkeypatch.setattr(sys.modules[type(model).__module__], "_engram_table_entries", lambda m: {}, raising=False)
     model.save_pretrained(str(tmp_path), state_dict=collected, max_shard_size=shard_size)
     with pytest.raises(RuntimeError, match="could not find frozen tables") as stopped:
@@ -312,7 +311,6 @@ def test_a_second_repair_from_another_start_keeps_the_tables_of_the_first(tiny_d
     table = {k: _layer_of_table(k) for k in full if _layer_of_table(k)}
     saved = _write(tmp_path / "saved", {k: v for k, v in full.items() if k not in table}, tiny_dsv41["bf16"], shards)
     first = _write(tmp_path / "first", {k: v for k, v in full.items() if table.get(k) != "2"}, tiny_dsv41["bf16"])
-    # The other start is a released checkpoint: its names must not make the repaired folder look like a release.
     released = {f"layers.{_layer_of_table(k)}.engram.embed.{'weight' if k.endswith('.weight') else 'scale'}": v
                 for k, v in _tensors(tiny_dsv41[kind]).items() if _layer_of_table(k)}
     second = _write(tmp_path / "second", released, tiny_dsv41[kind])
