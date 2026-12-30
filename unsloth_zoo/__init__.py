@@ -529,20 +529,42 @@ if not _SKIP_GPU_INIT:
         delete_key("PYTORCH_HIP_ALLOC_CONF")
         delete_key("PYTORCH_ALLOC_CONF")
 
-    # Windows and WSL lack expandable_segments; this limits fragmentation (unslothai/unsloth#7203).
+    # torch has started the driver by now, so ask it (unslothai/unsloth issue 1446: NVIDIA vGPU).
+    _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
+    _CUDA_VMM_REFUSED = False
     if (
-        IS_WSL_OR_WINDOWS
+        DEVICE_TYPE == "cuda" and not IS_HIP_RUNTIME and not IS_WSL_OR_WINDOWS
+        and "expandable_segments:True" in os.environ.get(_alloc_key, "")
+    ):
+        from .integrated_device import cuda_vmm_refused
+        _CUDA_VMM_REFUSED = cuda_vmm_refused()
+        del cuda_vmm_refused
+        if _CUDA_VMM_REFUSED:
+            remove_expandable_segments(_alloc_key)
+
+    # Windows, WSL and vGPU lack expandable_segments; this limits fragmentation (unslothai/unsloth#7203).
+    if (
+        (IS_WSL_OR_WINDOWS or _CUDA_VMM_REFUSED)
         and DEVICE_TYPE == "cuda" and not IS_HIP_RUNTIME
         and os.environ.get("UNSLOTH_VLLM_STANDBY", "0") == "0"
         and os.environ.get("UNSLOTH_DISABLE_ALLOC_FALLBACK", "0") == "0"
         and not (major_torch == 2 and minor_torch < 2)
     ):
-        _alloc_key = "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF"
         remove_expandable_segments(_alloc_key)
         # An explicit empty value opts out, as gradient_checkpointing.py advises.
         if _alloc_key not in os.environ:
             os.environ[_alloc_key] = "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"
-        del _alloc_key
+
+    if _CUDA_VMM_REFUSED:
+        # torch may have read the variable already.
+        import torch as _torch
+        _setter = getattr(_torch._C, "_accelerator_setAllocatorSettings", None) or getattr(
+            _torch._C, "_cuda_cudaCachingAllocator_set_allocator_settings", None
+        )
+        if _setter is not None:
+            _setter(",".join(x for x in (os.environ.get(_alloc_key), "expandable_segments:False") if x))
+        del _torch, _setter
+    del _alloc_key, _CUDA_VMM_REFUSED
 
     # CCE fails on torch 2.8 and above with OutOfResources on shared memory.
     if (major_torch >= 2 and minor_torch >= 8) or (major_torch > 2):

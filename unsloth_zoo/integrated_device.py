@@ -3,6 +3,7 @@
 
 """Must not import torch at import: the allocator reads its configuration during torch initialization."""
 
+import ctypes
 import os
 import platform
 import sys
@@ -12,6 +13,7 @@ __all__ = [
     "read_board_identity",
     "is_tegra_board",
     "expandable_segments_unsupported",
+    "cuda_vmm_refused",
     "cuda_props_are_integrated",
     "cuda_total_memory",
     "device_is_integrated_part",
@@ -336,3 +338,65 @@ def expandable_segments_unsupported():
     if is_tegra_board():
         return True
     return _tegra_device_visible_for_free()
+
+
+class _VMMProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("handle_types", ctypes.c_int),
+        ("location_type", ctypes.c_int), ("location_id", ctypes.c_int),
+        ("win32_metadata", ctypes.c_void_p), ("flags", ctypes.c_ubyte * 8),
+    ]
+
+
+class _VMMAccess(ctypes.Structure):
+    _fields_ = [("location_type", ctypes.c_int), ("location_id", ctypes.c_int), ("flags", ctypes.c_int)]
+
+
+_CUDA_NOT_SUPPORTED = 801
+_VMM_SUPPORTED_ATTRIBUTE = 102
+_VMM_PAGE = 2 << 20 # the page torch maps for its small pool
+
+
+def _vmm_refused_on(lib, index):
+    device, flag = ctypes.c_int(), ctypes.c_int(1)
+    if lib.cuDeviceGet(ctypes.byref(device), ctypes.c_int(index)) != 0:
+        return False
+    if lib.cuDeviceGetAttribute(ctypes.byref(flag), ctypes.c_int(_VMM_SUPPORTED_ATTRIBUTE), device) == 0 and not flag.value:
+        return True
+    size, zero = ctypes.c_size_t(_VMM_PAGE), ctypes.c_ulonglong(0)
+    address, handle = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    code = lib.cuMemAddressReserve(ctypes.byref(address), size, ctypes.c_size_t(0), zero, zero)
+    if code != 0:
+        return code == _CUDA_NOT_SUPPORTED
+    try:
+        prop = _VMMProp(type = 1, location_type = 1, location_id = index)
+        code = lib.cuMemCreate(ctypes.byref(handle), size, ctypes.byref(prop), zero)
+        if code != 0:
+            return code == _CUDA_NOT_SUPPORTED
+        try:
+            code = lib.cuMemMap(address, size, ctypes.c_size_t(0), handle, zero)
+            if code != 0:
+                return code == _CUDA_NOT_SUPPORTED
+            access = _VMMAccess(location_type = 1, location_id = index, flags = 3)
+            code = lib.cuMemSetAccess(address, size, ctypes.byref(access), ctypes.c_size_t(1))
+            lib.cuMemUnmap(address, size)
+            return code == _CUDA_NOT_SUPPORTED
+        finally:
+            lib.cuMemRelease(handle)
+    finally:
+        lib.cuMemAddressFree(address, size)
+
+
+def cuda_vmm_refused():
+    """True when a GPU's driver refuses the calls behind expandable segments, as vGPU guests do
+    (unslothai/unsloth issue 1446). Any other failure is False. Makes no CUDA context and never runs cuInit."""
+    if _env_tristate(FORCE_ENV) is not None:
+        return False
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        count = ctypes.c_int()
+        if lib.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            return False
+        return any(_vmm_refused_on(lib, i) for i in range(count.value))
+    except Exception:
+        return False
