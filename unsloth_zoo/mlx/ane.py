@@ -690,6 +690,7 @@ class _Attached:
 
     def __init__(self, mlps):
         self.mlps, self.warned, self.rerouted = [weakref.ref(m) for m in mlps], False, False
+        self.projections = {}
 
 
 def _relieve(group):
@@ -857,7 +858,7 @@ class _Split:
         self.packed_rest = any(isinstance(p, _PackedRemainder) for p in self.rest)
         mx.eval([p.parameters() for p in self.rest if not isinstance(p, _PackedRemainder)])
         self.failed, self.pad_from, self.group = False, tile, None
-        self.route = self.short_request = self.short_from = self.pair_dtype = None
+        self.route = self.short_request = self.short_from = self.pair_dtype = self.overlap = None
 
     @property
     def sources(self):
@@ -894,13 +895,26 @@ class _Split:
 
         return project(2, nn.silu(project(0, x)) * project(1, x))
 
-    def __call__(self, x, route = None):
+    def __call__(self, x, route = None, halves = None):
         from .inference import _int8_checks_pass
 
-        planes = mx.contiguous(_rotate(x.astype(mx.float16)).T)
-        if not _all_finite(planes).item():
-            raise FloatingPointError("non-finite Neural Engine input after rotation")
-        self.surfaces.input.write(planes)
+        def prepare(rows):
+            planes = mx.contiguous(_rotate(rows.astype(mx.float16)).T)
+            return planes, _all_finite(planes)
+
+        def write(planes, finite):
+            if not finite.item():
+                raise FloatingPointError("non-finite Neural Engine input after rotation")
+            self.surfaces.input.write(planes)
+
+        def run(rows):
+            self.evaluate(self.short_request if rows < self.tile else self.request)
+            return mx.array(self.surfaces.output.array(np.float16, (self.hidden, rows)))
+
+        write(*prepare(x if halves is None else halves[0]))
+        if halves is not None:
+            second = prepare(halves[1])
+            mx.async_eval(*second)
         routes = (route or self.route or "").split("/")
         checks = [] if self.packed_rest and "int8" in routes else None
         if self.packed_rest:
@@ -909,10 +923,14 @@ class _Split:
             gate, up, down = self.rest
             y = down(nn.silu(gate(x)) * up(x))
         mx.async_eval(y, *(checks or ()))
-        self.evaluate(self.short_request if len(x) < self.tile else self.request)
+        if halves is None:
+            partial = run(len(x))
+        else:
+            first = run(len(halves[0]))
+            write(*second)
+            partial = mx.concatenate([first, run(len(halves[1]))], axis = 1)
         if checks and not _int8_checks_pass(checks):
             y = self._packed_gpu(x)
-        partial = mx.array(self.surfaces.output.array(np.float16, (self.hidden, len(x))))
         if not _all_finite(partial).item():
             raise AneError("the Neural Engine produced a non-finite partial output")
         return _merge(y, partial)
@@ -928,7 +946,7 @@ def _split_call(base):
         return (base if lane is None else lane).__call__(self, x)
 
     def routed(self, x):
-        from .inference import _INT8_PREFILL_CHECKS
+        from .inference import _INT8_PREFILL_CHECKS, _CENTERED_NATIVE, _ProjectedHalves
 
         if _INT8_PREFILL_CHECKS.get() is False:
             return fallback(self, x)
@@ -965,6 +983,10 @@ def _split_call(base):
         tail = rows - tiles * tile
         padded = tail >= pad_from
         try:
+            if rows == split.tile and route == split.route:
+                pair = getattr(_CENTERED_NATIVE, "block", None)
+                if isinstance(pair, _ProjectedHalves) and pair.split is split and pair.joined is x:
+                    return split(flat, route, tuple(p[0] for p in pair.parts)).reshape(x.shape)
             parts = [split(flat[i * tile:(i + 1) * tile], route) for i in range(tiles)]
             if rows > split.tile and split.short_from is not None and tail >= split.short_from:
                 return mx.concatenate(parts + [routed(self, flat[-tail:][None])[0]]).reshape(x.shape)
@@ -1147,11 +1169,11 @@ def _short_tile(model, mlp, k, tile, surfaces, key):
     return pad_from
 
 
-def _prefer_pair(split, key, dtype):
+def _pair_policy(split, key, dtype):
     from .inference import forward_tokens
 
     if (entry := _load_cache().get(key)) is not None:
-        return entry["paired"]
+        return entry["paired"], entry["equal"]
     x = mx.random.normal((split.tile, split.hidden), key = mx.random.key(2)).astype(dtype)
     halves = mx.split(x, 2)
 
@@ -1160,24 +1182,69 @@ def _prefer_pair(split, key, dtype):
 
     paired = False
     with forward_tokens(None):
-        if mx.array_equal(split(x).view(mx.uint8), pair().view(mx.uint8)).item():
+        equal = mx.array_equal(split(x).view(mx.uint8), pair().view(mx.uint8)).item()
+        if equal:
             full = _median_ms(lambda: split(x), repeats = 5, warm_seconds = 0.1)
             paired = _median_ms(pair, repeats = 5, warm_seconds = 0.1) < full * (1 - _MIN_GAIN)
-    _store_cache(key, {"paired": paired})
-    return paired
+    _store_cache(key, {"paired": paired, "equal": equal})
+    return paired, equal
 
 
-def _pair_dtype(split, key, pairs):
+def _overlap_wins(split, proj, paired, key):
+    from .inference import forward_tokens
+
+    if (entry := _load_cache().get(key)) is not None:
+        return entry["overlap"]
+    x = mx.random.normal((split.tile, _logical_shape(proj)[1]), key = mx.random.key(3)).astype(split.rest[0].dtype)
+    halves = mx.split(x, 2)
+
+    def separate():
+        y = proj(x)
+        return mx.concatenate([split(h) for h in mx.split(y, 2)]) if paired else split(y)
+
+    def overlap():
+        parts = tuple(proj(h) for h in halves)
+        return split(mx.concatenate(parts), halves = parts)
+
+    with forward_tokens(None):
+        full = _median_ms(separate, repeats = 3, warm_seconds = 0.01)
+        faster = _median_ms(overlap, repeats = 3, warm_seconds = 0.01) < full
+    _store_cache(key, {"overlap": faster})
+    return faster
+
+
+def _pair_policy_for_layer(split, key, pairs, proj):
+    from .inference import _projection_format
+
     if not all(isinstance(p, _PackedRemainder) for p in split.rest):
-        return None
+        return None, None
     layout = tuple(w[1:] for _, w in split.sources)
+    dtype = split.rest[0].dtype
+    key = f"{key}|pair-v2 {split.k}|{layout}"
     if layout not in pairs:
-        pairs[layout] = None
-        dtype = split.rest[0].dtype
+        pairs[layout] = False, False
         with suppress(FloatingPointError):
-            if _prefer_pair(split, f"{key}|pair {split.k}|{layout}", dtype):
-                pairs[layout] = dtype
-    return pairs[layout]
+            pairs[layout] = _pair_policy(split, key, dtype)
+    paired, equal = pairs[layout]
+    overlap = None
+    if equal and not _int8(split.route) and (fmt := _projection_format(proj, dtype)) is not None:
+        if (layout, fmt) not in pairs:
+            pairs[layout, fmt] = False
+            with suppress(FloatingPointError):
+                pairs[layout, fmt] = _overlap_wins(split, proj, paired, f"{key}|overlap {paired} {fmt}")
+        if pairs[layout, fmt]:
+            overlap = fmt
+    return dtype if paired else None, overlap
+
+
+def _attention_projections(model):
+    from .inference import _gated_attention_class
+
+    for _, layer in model.named_modules():
+        attn = getattr(layer, "self_attn", None)
+        if (attn is not None and hasattr(layer, "mlp")
+                and _gated_attention_class(getattr(type(attn), "_unsloth_centered_native", type(attn))) is not None):
+            yield id(layer.mlp), attn.o_proj
 
 
 def _candidates(model):
@@ -1280,6 +1347,7 @@ def _prepare(model, tile, share):
                 return AnePrefillStatus(0, seconds = time.perf_counter() - started, code = "timed_out")
         per_bank, attached = max(1, _BANK_BYTES // (3 * k * shape[0])), []
         pairs = {}
+        projections = dict(_attention_projections(model)) if short is not None and not _int8(route) else {}
         try:
             for start in range(0, len(mlps), per_bank):
                 layers = mlps[start:start + per_bank]
@@ -1301,7 +1369,8 @@ def _prepare(model, tile, share):
                             with suppress(AneError):
                                 split.short_request = bank.program.request([surfaces.input], [surfaces.output], procedure + len(layers))
                                 split.short_from = short
-                                split.pair_dtype = _pair_dtype(split, key, pairs)
+                                split.pair_dtype, split.overlap = _pair_policy_for_layer(
+                                    split, key, pairs, projections.get(id(mlp)))
                     from .repack import publication_lock
                     with publication_lock:
                         if all(split.serves(mlp) for mlp, split in zip(layers, pending)):
