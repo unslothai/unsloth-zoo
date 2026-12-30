@@ -8673,6 +8673,8 @@ def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=No
     for value in args:
         if save_method is None and mlx_save_method(value, is_name=True):
             save_method = value
+            if os.path.isdir(str(value)):
+                print(f"Unsloth: {value!r} is taken as save_method. For the folder of that name, use save_directory = {value!r}.")
         elif save_directory is None and isinstance(value, (str, os.PathLike)):
             save_directory = value
         else:

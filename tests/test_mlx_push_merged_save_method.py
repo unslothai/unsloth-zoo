@@ -157,6 +157,21 @@ def test_a_folder_by_position_still_works_and_is_used_again(base, hub, tmp_path)
     _sent_4bit(hub, model)
 
 
+def test_a_method_name_wins_over_a_folder_of_that_name_and_says_so(base, hub, tmp_path, capsys):
+    model, tokenizer = _model(base)
+    model.push_to_hub_merged("me/model", tokenizer, "merged_4bit")
+    assert "taken as save_method" not in capsys.readouterr().out
+    (tmp_path / "merged_4bit").mkdir()
+    model.push_to_hub_merged("me/model", tokenizer, "merged_4bit")
+    assert capsys.readouterr().out.count("'merged_4bit' is taken as save_method") == 1
+    _sent_4bit(hub, model)
+    assert not list((tmp_path / "merged_4bit").iterdir())
+    # A path is always a folder.
+    model.push_to_hub_merged("me/model", tokenizer, "./merged_4bit")
+    _sent_16bit(hub, model)
+    assert (tmp_path / "merged_4bit" / "model.safetensors").is_file()
+
+
 def test_what_a_mac_cannot_do_is_refused_before_the_merge(base, hub, tmp_path):
     model, tokenizer = _model(base)
     for args, kwargs in [(("fp8",), {}), ((), {"save_method": "mxfp4"}), ((), {"save_method": "merged"})]:
