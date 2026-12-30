@@ -295,13 +295,13 @@ if triton is not None:
         tl.store(OUT + t.to(tl.int64) * N + rows, out.to(OUT.dtype.element_ty), mask = rmask)
 
     @triton.jit
-    def _lora_h_kernel(X, IDX, A_PTRS, OUT, K, ROW_DIV, R: tl.constexpr, LORA_KIND: tl.constexpr,  # LoRA rank / LoRA weight kind
+    def _lora_h_kernel(X, IDX, A_PTRS, OUT, K, ROW_DIV, stride_x, R: tl.constexpr, LORA_KIND: tl.constexpr,  # LoRA rank / LoRA weight kind
                        BLOCK_K: tl.constexpr):  # tile along K (in features)
         p = tl.program_id(0)
         j = tl.program_id(1)
         e = tl.load(IDX + p).to(tl.int64)
         a_row = _lora_ptr(A_PTRS, e, LORA_KIND) + j.to(tl.int64) * K
-        x_row = X + (p // ROW_DIV).to(tl.int64) * K
+        x_row = X + (p // ROW_DIV).to(tl.int64) * stride_x
         ks = tl.arange(0, BLOCK_K)
         acc = tl.zeros([BLOCK_K], dtype = tl.float32)
         for k0 in range(0, K, BLOCK_K):
@@ -712,7 +712,7 @@ def _lora_h_launch(x, idx, a_ptrs, kind, r, row_div, out):
     K = x.shape[-1]
     with torch.cuda.device(x.device):
         _lora_h_kernel[(idx.numel(), r)](
-            x, idx, a_ptrs, out, K, row_div, R = r, LORA_KIND = kind,
+            x, idx, a_ptrs, out, K, row_div, x.stride(0), R = r, LORA_KIND = kind,
             BLOCK_K = max(16, min(1024, triton.next_power_of_2(K))), num_warps = 4,
             enable_fp_fusion = True,
         )
@@ -727,7 +727,7 @@ def _lora_h_eager(x, idx, a_list, row_div):
         A = torch.stack(a_list)
         return torch.bmm(A[idx].float(), x_slots.float().unsqueeze(-1)).squeeze(-1)
     out = torch.empty((idx.numel(), r), dtype = torch.float32, device = x.device)
-    return _lora_h_launch(x, idx, got[0], got[1], r, row_div, out)
+    return _lora_h_launch(_lora_x(x), idx, got[0], got[1], r, row_div, out)
 
 
 if triton is not None:
