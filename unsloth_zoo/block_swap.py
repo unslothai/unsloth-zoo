@@ -270,6 +270,40 @@ def _host_free():
     return total, available - _host_reserve(total)
 
 
+_TRAINING_SHARE = 8         # this part of the RAM (1 / 8) is left to the products a training step keeps
+_SWAP_GROWTH = 512 << 20
+
+
+def _spare_ram():
+    """Host RAM for copies that only make rollouts faster: a quarter of the RAM stays free after them (memory_budget's
+    rule), and what training keeps comes first. 0 where it cannot be read or this file is loaded on its own."""
+    try:
+        from . import kept_outputs, memory_budget
+        from .saved_attention import host_pool_bytes
+        asked = sum(n for kind, n in kept_outputs._STATE.want.items() if isinstance(kind, tuple))
+        first = max(memory_budget.host_memory_bytes()[0] // _TRAINING_SHARE, asked - host_pool_bytes())
+        return max(0, memory_budget.spare_host_ram_bytes() - first)
+    except Exception:
+        return 0
+
+
+def _ram_is_short():
+    """Less than a quarter of the RAM is free: other programs need it."""
+    try:
+        from .memory_budget import spare_host_ram_bytes
+        return spare_host_ram_bytes() == 0
+    except Exception:
+        return True
+
+
+def _swap_used():
+    try:
+        import psutil
+        return psutil.swap_memory().used
+    except Exception:
+        return 0
+
+
 def host_offload_budget_bytes():
     """Host RAM this rank may still use for swapped layers without the disk tier; None when unreadable."""
     try:
@@ -926,6 +960,14 @@ def _tensors(t):
     return [inner for name in t.__tensor_flatten__()[0] for inner in _tensors(getattr(t, name))]
 
 
+def _flat(stacks):
+    return [i for ks in stacks.values() for k in ks for i in (k if isinstance(k, tuple) else (k,))]
+
+
+def _device_of(p):
+    return p.data.device
+
+
 def _own_bytes(p):
     """A wrapper's nbytes follows the dtype it stands for: twice the real size for FP8."""
     return sum(t.nbytes for t in _tensors(p)) if _wraps(p) else p.nbytes
@@ -1051,11 +1093,16 @@ _NF4_ROUTED = "_unsloth_routed_moe"
 
 
 def _evict_for_decode_switch(blocks):
-    dropped = False
     for b in blocks:
         _follower_leaves(b)
     for b in blocks:
         b.evict()
+    _forget_stack_views(blocks)
+
+
+def _forget_stack_views(blocks):
+    dropped = False
+    for b in blocks:
         for module in getattr(b, "modules", ()):
             for name in _STACK_VIEWS:
                 dropped |= bool(module.__dict__.pop(name, None))
@@ -1593,6 +1640,18 @@ class _Block:
         self.pending = False
         freed, self.slot = self.slot, None
         return freed
+
+    def come_back(self):
+        """Undoes evict with memory of its own on the card."""
+        if self.resident:
+            return
+        region = {d: torch.empty(src.numel(), dtype = torch.uint8, device = d) for d, src in self.host_buf.items()}
+        for d, src in self.host_buf.items():
+            region[d].copy_(src, non_blocking = True)
+        for p, (shape, dt, d, off) in zip(self.params, self.sig):
+            size = torch.Size(shape).numel() * torch.empty(0, dtype = dt).element_size()
+            p.data = region[d][off:off + size].view(dt).view(shape)
+        self.resident = True
 
     def prefetch(self, slot):
         if self.resident:
@@ -2348,6 +2407,7 @@ class BlockSwap:
                   "or lower offload_layers for full speed.")
 
     def _install_hooks(self, layers):
+        self._all_layers = [weakref.ref(layer) for layer in layers]
         owner = self._owner() if self._owner is not None else None
         if self._auto and owner is not None:
             # Logits and loss run after the last layer, so only the model's output sees the step's peak.
@@ -3124,11 +3184,73 @@ class BlockSwap:
         if experts is not None:
             experts.close()
             torch.cuda.empty_cache()   # its cache took all the free memory, in blocks no training step asks for
+        if self.lent_ram_is_needed():
+            self._return_lent_ram()
         self._refill_pool()
         return len(self.blocks)
 
-    def lift_experts(self, budgets):
-        """For one generate: all weights but expert stacks move to the card; returns 0 if it cannot. unlift() undoes it."""
+    def lent_ram_is_needed(self):
+        """Whether other programs need the RAM of the copies _lend_experts made. Asked before each rollout and before
+        the training after it; unlift then gives it back."""
+        if not self.__dict__.get("_lent"):
+            return False
+        if _swap_used() > self._swap_before + _SWAP_GROWTH:
+            self._lends_no_more = True   # the copies are page-locked, so memory of other programs went to the disk
+        return self.__dict__.get("_lends_no_more", False) or _ram_is_short()
+
+    def _return_lent_ram(self):
+        if not self.__dict__.pop("_lent", None):
+            return
+        try:
+            from . import gradient_checkpointing as gc
+            with gc._PINNED_LOCK:
+                gc._empty_host_cache()   # torch keeps released blocks page-locked
+            torch._C._host_emptyCache()
+        except Exception:
+            pass
+
+    def _lend_experts(self, stacks):
+        """Layers that stay on the card lend their expert stacks to the cache of a rollout: {layer: block of the stacks}.
+        Each has a copy in host RAM from its first rollout on, so nothing is copied off the card."""
+        layers = [ref() for ref in self.__dict__.get("_all_layers") or ()]
+        from .offloaded_experts import expert_stacks, shares_the_card
+        if not shares_the_card(self.blocks[0].home) or not all(
+                getattr(b.params[k], "quant_state", None) is not None for b, s in zip(self.blocks, stacks) for k in _flat(s)):
+            return {}   # only the 4-bit kernels read an expert wherever it lies
+        shapes = {tuple(tuple(b.sig[k][:2]) for k in ks) for b, s in zip(self.blocks, stacks) for ks in s.values() if not any(
+            isinstance(k, tuple) for k in ks)}
+        if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1 or getattr(self, "_disk_tier", None) is not None or len({b.home for b in self.blocks}) != 1:
+            return {}
+        if self.lent_ram_is_needed():
+            self._return_lent_ram()
+        home, lent = self.blocks[0].home, self.__dict__.setdefault("_lent", {})
+        for i in set(lent) & set(self.pos):
+            del lent[i]
+        if not lent:
+            self._swap_before = _swap_used()
+        for i in (i for i in range(len(layers)) if i not in self.pos):
+            b = lent.get(i)
+            if b is not None and b.marks == [(p.data_ptr(), p._version) for p in b.params]:
+                continue
+            lent.pop(i, None)
+            probe = _Block(layers[i], self.streams, self.device)
+            own = {probe.params[k] for ks in expert_stacks(probe).values() for k in ks if not isinstance(k, tuple)}
+            if not own or any(_device_of(p) != home or p.requires_grad for p in own):
+                continue
+            b = _Block(layers[i], self.streams, self.device, {id(p) for p in probe.params if not any(p is q for q in own)})
+            if {tuple(tuple(b.sig[k][:2]) for k in ks) for ks in expert_stacks(b).values()} != shapes:
+                continue
+            if b.nbytes() > _spare_ram():
+                break
+            buf, pinned = _host_chunk(b.nbytes(), _pin_budget())
+            b.pack({home: buf})
+            b.marks = [(p.data_ptr(), p._version) for p in b.params]
+            lent[i] = b
+        return dict(lent)
+
+    def lift_experts(self, budgets, lend = False):
+        """For one generate: all weights but expert stacks move to the card; returns 0 if it cannot. unlift() undoes it.
+        `lend`: layers that stay on the card add their expert stacks; the caller calls the reader's `rest` after a generate."""
         if self._experts_declined or not self._can_lift(disk = True) or any(b.in_vram() for b in self.blocks):
             return 0
         from .offloaded_experts import OffloadedExperts, expert_stacks, plan_scratch
@@ -3149,7 +3271,9 @@ class BlockSwap:
         experts = None
         try:
             with _no_inference_mode():
-                experts = OffloadedExperts(self.blocks, room, stacks)
+                lent = self._lend_experts(stacks) if lend else {}
+                experts = OffloadedExperts([*self.blocks, *lent.values()], room, stacks + [expert_stacks(b) for b in lent.values()],
+                                           len(lent), [*self.indices, *lent])
             for dev in self.streams:
                 torch.cuda.synchronize(dev)
         except (*out_of_memory_errors(), MemoryError):
@@ -3160,6 +3284,7 @@ class BlockSwap:
                 self._refill_pool()
         if experts is None:
             return 0
+        experts.lending(lend)
         for b, views in zip(self.blocks, experts.views):
             for p, t in zip(b.params, views):
                 p.data = t
@@ -4193,6 +4318,7 @@ class BlockSwap:
                 pass
         # This list must not keep a decoder alive past _release_decoders below.
         del decs
+        BlockSwap._return_lent_ram(self)
         # Free the pool first, else the restore can OOM.
         self.free = {}
         self._slab_views = {}
