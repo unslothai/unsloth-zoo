@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+"""A notebook with an older PyArrow refuses Brotli Parquet; every other file reads as before."""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+pytest.importorskip("datasets")
+pa = pytest.importorskip("pyarrow")
+pq = pytest.importorskip("pyarrow.parquet")
+
+ROOT = Path(__file__).resolve().parent.parent
+PROBE = """
+import sys
+import datasets
+import pyarrow
+pyarrow.__version__ = sys.argv[1]
+from unsloth_zoo.cpu.runtime import apply_cpu_security_patches
+assert apply_cpu_security_patches() == apply_cpu_security_patches()
+import pyarrow.parquet as pq
+
+def show(label, read):
+    try:
+        print(label, len(read()))
+    except Exception as exc:
+        while exc is not None and "Brotli" not in str(exc):
+            exc = exc.__cause__
+        print(label, "refused" if exc else "other error")
+
+options = dict(data_files = sys.argv[2], split = "train", cache_dir = sys.argv[3])
+show("LOAD", lambda: datasets.load_dataset("parquet", **options))
+show("STREAM", lambda: list(datasets.load_dataset("parquet", streaming = True, **options)))
+show("TABLE", lambda: pq.read_table(sys.argv[2]))
+"""
+
+
+def _probe(tmp_path, version, compression):
+    path = tmp_path / "rows.parquet"
+    pq.write_table(pa.table({"text": ["one", "two"], "n": [1, 2]}), path, compression = compression)
+    done = subprocess.run(
+        [sys.executable, "-c", PROBE, version, str(path), str(tmp_path / "cache")],
+        env = {**os.environ, "PYTHONPATH": str(ROOT), "HF_HUB_OFFLINE": "1", "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": ""},
+        capture_output = True, text = True, timeout = 600,
+    )
+    assert done.returncode == 0, done.stderr[-3000:]
+    return [line.split()[1] for line in done.stdout.splitlines() if line.startswith(("LOAD ", "STREAM ", "TABLE "))]
+
+
+@pytest.mark.parametrize("version, compression, expected", [
+    ("23.0.1", {"text": "snappy", "n": "brotli"}, "refused"),
+    ("26.0.0", "brotli", "refused"),
+    ("23.0.1", "snappy", "2"),
+    ("23.0.1", "zstd", "2"),
+    ("26.0.1", "brotli", "2"),
+])
+def test_only_an_old_pyarrow_refuses_only_brotli(tmp_path, version, compression, expected):
+    assert _probe(tmp_path, version, compression) == [expected] * 3
