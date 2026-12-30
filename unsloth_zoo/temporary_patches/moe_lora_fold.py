@@ -113,7 +113,7 @@ def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
         else:
             delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
         if joins:
-            return mu._grouped_addmm_impl(inputs, weight, offsets, delta.mul_(scale))   # rounds once
+            return mu._grouped_addmm_impl(inputs, weight, offsets, delta.mul_(scale), True)   # rounds once
         out = base.add_(delta, alpha = scale)
         # The rank kernel and torch._grouped_mm leave rows past offsets[-1] unwritten: zero them (no host read).
         out.masked_fill_((offsets.new_ones(out.shape[0]).cumsum(0) > offsets[-1]).unsqueeze(-1), 0)

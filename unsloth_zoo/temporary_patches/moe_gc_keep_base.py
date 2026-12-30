@@ -225,7 +225,7 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
         out = slot.take(name, inputs.shape[0], inputs.dtype, inputs.device) if slot.replaying else None
         if out is None:
             with torch.no_grad():
-                out = mu._grouped_addmm_plan(inputs, offsets, weight_provider, None, addend)
+                out = mu._grouped_addmm_plan(inputs, offsets, weight_provider, None, addend).detach()   # the addend's memory
         if not slot.replaying:
             slot.store(name, out)
         if not grad:

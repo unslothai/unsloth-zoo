@@ -140,7 +140,9 @@ def test_chunks_of_experts_give_the_same_product():
     x, addend = _rand(T, H, seed = 7), _rand(T, 2 * I, seed = 8, scale = 1e-3)
     chunks = [(torch.tensor([0, 1, 2]), 0, 50, torch.tensor([20, 20, 50])),
               (torch.tensor([3, 4, 5]), 50, T, torch.tensor([20, 40, T - 50]))]
-    whole = MU._grouped_addmm_plan(x, offsets, lambda: weight, None, addend)
+    given = addend.clone()
+    whole = MU._grouped_addmm_plan(x, offsets, lambda: weight, None, given)
+    assert whole is given   # no second output beside the weight
     parts = MU._grouped_addmm_plan(x, offsets, lambda experts: weight[experts], SimpleNamespace(chunks = chunks), addend)
     assert torch.equal(whole, parts)
 

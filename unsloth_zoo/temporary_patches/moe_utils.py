@@ -1730,16 +1730,16 @@ def _triton_takes_addend(inputs, weight):
     )
 
 
-def _grouped_addmm_impl(inputs, weight, offsets, addend):
-    """addend + inputs @ weight[expert] for rows sorted by expert, rounded once."""
+def _grouped_addmm_impl(inputs, weight, offsets, addend, in_place = False):
+    """addend + inputs @ weight[expert] for rows sorted by expert, rounded once. in_place: into the addend's memory."""
     weight = weight.to(inputs.dtype)
     addend = addend.to(inputs.dtype).contiguous()
     if _triton_takes_addend(inputs, weight):
         from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
         if mg.triton_grouped_available(inputs.device):
-            return mg.generic_grouped_addmm(inputs.contiguous(), weight, offsets, addend)
+            return mg.generic_grouped_addmm(inputs.contiguous(), weight, offsets, addend, in_place)
     _count_grouped_mm_sync("loop")
-    out = torch.empty_like(addend)
+    out = addend if in_place else torch.empty_like(addend)
     start = 0
     with torch.no_grad(), torch.autocast(device_type = inputs.device.type, enabled = False):
         for expert, end in enumerate(offsets.tolist()):
@@ -1783,27 +1783,27 @@ _GROUPED_ADDMM_OP = _register_grouped_addmm_op()
 
 
 def _grouped_addmm(inputs, weight, offsets, addend):
+    """Outside torch.compile the result takes the addend's place, so that no second output is held beside the weight."""
     if torch.compiler.is_compiling():
         return _GROUPED_ADDMM_OP(inputs, weight, offsets, addend)
-    return _grouped_addmm_impl(inputs, weight, offsets, addend)
+    return _grouped_addmm_impl(inputs, weight, offsets, addend, True)
 
 
 def _grouped_addmm_plan(inputs, offsets, weight_provider, plan, addend):
     if plan is None:
         return _grouped_addmm(inputs, weight_provider(), offsets, addend)
-    out = None
-    for experts, lo, hi, ends in plan.chunks:
-        part = _grouped_addmm(inputs[lo:hi], weight_provider(experts), ends, addend[lo:hi])
-        if len(plan.chunks) == 1:
-            return part
-        if out is None:
-            out = torch.empty_like(addend)
-        out[lo:hi] = part
-    return out
+    if not torch.compiler.is_compiling():
+        addend = addend.to(inputs.dtype).contiguous()
+        for experts, lo, hi, ends in plan.chunks:
+            _grouped_addmm(inputs[lo:hi], weight_provider(experts), ends, addend[lo:hi])
+        return addend
+    parts = [_grouped_addmm(inputs[lo:hi], weight_provider(experts), ends, addend[lo:hi])
+             for experts, lo, hi, ends in plan.chunks]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
 class _GroupedAddMM(torch.autograd.Function):
-    """addend + inputs @ frozen weight[expert]; backward is dX and the gradient of the addend."""
+    """addend + inputs @ frozen weight[expert]; backward is dX and the gradient of the addend, which is overwritten."""
 
     @staticmethod
     def forward(ctx, inputs, addend, offsets, weight_provider, recompute, plan):
@@ -1812,6 +1812,8 @@ class _GroupedAddMM(torch.autograd.Function):
             out = _grouped_addmm_plan(
                 inputs, offsets, weight_provider if weight is None else lambda: weight, plan if recompute else None, addend,
             )
+        if out is addend:
+            ctx.mark_dirty(addend)
         ctx.save_for_backward(offsets, weight if ctx.needs_input_grad[0] else None)
         ctx.weight_provider, ctx.plan = weight_provider if weight is None else None, plan if recompute else None
         return out

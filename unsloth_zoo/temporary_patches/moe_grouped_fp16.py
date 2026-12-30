@@ -781,13 +781,13 @@ def generic_lora_accumulate_(out, lora_in, lora_w, offsets, scale, base = None):
                                    out = out, acc_in = True, acc_src = base)
 
 
-def generic_grouped_addmm(inputs, weight, offsets, addend):
-    """addend + inputs @ weight[e], with one rounding."""
+def generic_grouped_addmm(inputs, weight, offsets, addend, in_place = False):
+    """addend + inputs @ weight[e], with one rounding. in_place: into the addend's memory."""
     M, K = inputs.shape
     E, _, N = weight.shape
     config = generic_gemm_config(M, E, N, K, inputs.device, inputs.dtype)
     out = grouped_gemm(inputs, weight, offsets, inputs.dtype, b_trans = False, num_experts = E, config = config,
-                       backend = "triton", ends = True, out = torch.empty_like(addend), acc_in = True, acc_src = addend)
+                       backend = "triton", ends = True, out = addend if in_place else torch.empty_like(addend), acc_in = True, acc_src = addend)
     LORA_CALLS["accumulate"] += 1
     return out
 
