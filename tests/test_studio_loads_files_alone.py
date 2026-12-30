@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Studio's server loads these files by path for its memory estimate, without importing the package."""
-
 import pathlib
 import subprocess
 import sys

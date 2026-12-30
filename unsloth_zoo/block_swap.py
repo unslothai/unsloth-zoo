@@ -35,7 +35,7 @@ __all__ = [
 ]
 
 
-# Studio loads this file on its own for the memory estimate: a package import up here would load the whole zoo there.
+# Keep the imports inside the functions: Studio loads this file without the package.
 def is_out_of_memory(error):
     from unsloth_zoo.out_of_memory import is_out_of_memory
     return is_out_of_memory(error)
