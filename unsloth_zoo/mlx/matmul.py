@@ -2372,25 +2372,35 @@ def _record_tile(layout):
     const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W;
     const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
     uint col=threadgroup_position_in_grid.x,row=threadgroup_position_in_grid.y;
+    const uint M=x_shape[0], tiles=(M+BM-1)/BM;
+    const bool short_tail=BM==64 && BN==64 && M%BM && M%BM<=32;
     if(threadgroups_per_grid.y==1){
         const uint width=N/BN,start=col/(4*width)*4,pos=col%(4*width);
-        const uint height=min(4u,(uint(x_shape[0])+BM-1)/BM-start);
-        row=start+pos%height;
-        col=pos/height;
+        const uint height=min(4u,tiles-start);
+        // Run the short blocks together so they don't wait on full blocks.
+        if(short_tail && start+height==tiles){
+            row=col/width;
+            col%=width;
+        }else{
+            row=start+pos%height;
+            col=pos/height;
+        }
     }
     const uint n0=BN*col,m0=BM*row;
     const uint n=n0+tid/(BK/V);
-    mlx::steel::BlockMMA<X,U,BM,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
     const uint part=threadgroup_position_in_grid.z, span=K/threadgroups_per_grid.z;
-    const short rows=min(uint(BM),uint(x_shape[0])-m0);
-    mlx::steel::BlockLoader<X,BM,BK,LD,1,128> load(x+ulong(m0)*K+part*span,K,xa,sg,lane);
+    const short rows=min(uint(BM),M-m0);
+    """
+    block = """
+    mlx::steel::BlockMMA<X,U,H,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
+    mlx::steel::BlockLoader<X,H,BK,LD,1,128> load(x+ulong(m0)*K+part*span,K,xa,sg,lane);
     for(uint k=part*span;k<(part+1)*span;k+=BK){
         const uint g=G-K/S+k/S,chunk=(k%S)/V+tid%(BK/V);
         """ + layout.read() + """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup X *v=wa+LD*(tid/(BK/V))+V*(tid%(BK/V));
         """ + layout.expand("X") + """
-        if(rows==BM)load.load_unsafe();
+        if(rows==H)load.load_unsafe();
         else load.load_safe(short2(BK,rows));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mma.mma(xa,wa);
@@ -2398,9 +2408,11 @@ def _record_tile(layout):
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     device U *dst=y+(ulong(part)*x_shape[0]+m0)*N+n0;
-    if(rows==BM)mma.store_result(dst,N);
+    if(rows==H)mma.store_result(dst,N);
     else mma.store_result_safe(dst,N,short2(BN,rows));
     """
+    src += ("if(short_tail && rows<=32){constexpr int H=32;" + block
+            + "}else{constexpr int H=BM;" + block + "}")
     return mx.fast.metal_kernel(name=f"lane_record_prefill_{layout.bits}_{layout.group}", input_names=["x", "w"], output_names=["y"],
                                 header=header, source=src)
 
@@ -2412,6 +2424,14 @@ def record_prefill_grid(m, n, group_size):
         threads = 128 * (n // 64) * -(-m // 64)
         if threads < 1 << 31:
             return (threads, 1, 1)
+
+
+@functools.cache
+def compile_simd_record_tail(bits, group_size, dtype):
+    # One group along K prevents split-K and 32 columns select the tail's 32x32 pipeline.
+    words = _LaneRecord(bits, group_size).words
+    w = mx.zeros((32, words) if dtype == mx.bfloat16 else (32, 1, words), mx.uint32)
+    mx.eval(simd_record_prefill(mx.zeros((1, group_size), dtype), w, bits, group_size))
 
 
 def simd_record_prefill(x, w, b, group_size=64):
@@ -2426,6 +2446,13 @@ def simd_record_prefill(x, w, b, group_size=64):
     grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
     bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
     bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64
+    # Small grids leave cores idle. Use the same 512 small-tile budget as split-K.
+    if grid and grid[0] <= 128 * 128:
+        bm = bn = 32
+        grid = (128 * (n // 32) * -(-m // 32), 1, 1)
+    elif bn == 64 and 64 < m <= 96 and (threads := 128 * (n // 32) * 3) < 1 << 31:
+        bn = 32
+        grid = (threads, 1, 1)
     out = x.dtype if parts == 1 else mx.float32
     y, = _record_tile(layout)(
         inputs=[x, w.reshape(n, -1)], template=[("T", dtype), ("X", x.dtype), ("U", out), ("BM", bm), ("BN", bn)],

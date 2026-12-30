@@ -1904,6 +1904,14 @@ def test_simd_record_readers(bits, dtype, gs, monkeypatch):
     wide = bits == 3 and gs == 32
     copies = 96 if wide else 48
     tiled = mx.tile(tile, (copies,) + (1,) * (tile.ndim - 1))
+    if gs >= 64 and matmul.lane_qmm_available():
+        expected = matmul.simd_record_prefill(x[:128], tiled, bits, gs)
+        launch = Mock(wraps=matmul._record_tile(matmul._LaneRecord(bits, gs)))
+        with patch.object(matmul, "_record_tile", return_value=launch):
+            for m in (65, 96):
+                actual = matmul.simd_record_prefill(x[:m], tiled, bits, gs)
+                assert launch.call_args.kwargs["grid"] == (128 * (len(tiled) // 32) * 3, 1, 1)
+                assert mx.array_equal(actual.view(mx.uint16), expected[:m].view(mx.uint16)).item()
     for m in ((3, 4, 8, 19) if wide else (8, 19)):
         with patch.object(matmul, "_lane_simd_kernel", wraps=matmul._lane_simd_kernel) as launch:
             actual, = matmul.simd_record_products(x[:m], [tiled], bits, group_size=gs)
@@ -2163,3 +2171,55 @@ def test_packed_target_never_unpacks_at_one_to_eight_rows(bits, group_size):
         assert mx.allclose(outs[4], stock4, atol=0.05, rtol=0.02).item()
     finally:
         repack._restore(p)
+
+
+def test_simd_record_small_prefill_grid(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    dtype = mx.bfloat16
+    x = mx.random.normal((2049, 1024), key=mx.random.key(1)).astype(dtype)
+    w = mx.random.normal((256, 1024), key=mx.random.key(2)).astype(dtype)
+    source = mx.quantize(w, group_size=64, bits=5)
+    tile = matmul.simd_record_pack(source, 5)
+    kernel = matmul._record_tile(matmul._LaneRecord(5, 64))
+    for rows, size, groups in ((1115, 32, 8 * 35), (2048, 32, 8 * 64), (2049, 64, 4 * 33)):
+        def checked(**args):
+            assert args["grid"] == (128 * groups, 1, 1)
+            assert dict(args["template"])["BM"] == dict(args["template"])["BN"] == size
+            return kernel(**args)
+
+        with patch.object(matmul, "_record_tile", return_value=checked):
+            actual = matmul.simd_record_prefill(x[:rows], tile, 5)
+        with patch.object(matmul, "record_prefill_grid", return_value=None):
+            expected = matmul.simd_record_prefill(x[:rows], tile, 5)
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("bits,gs,dtype", [(4, 64, mx.bfloat16), (5, 128, mx.float16)])
+def test_simd_record_partial_row_tiles(bits, gs, dtype):
+    if not matmul.lane_qmm_available():
+        pytest.skip("the lane kernel needs an Apple GPU")
+    x = mx.random.normal((1280, 512), key=mx.random.key(3)).astype(dtype)
+    w = mx.random.normal((576, 512), key=mx.random.key(4)).astype(dtype)
+    tile = matmul.simd_record_pack(mx.quantize(w, group_size=gs, bits=bits), bits, gs)
+    full = matmul.simd_record_prefill(x, tile, bits, gs)
+    for rows in (1025, 1056, 1057, 1115, 1183, 1248, 1279):
+        partial = matmul.simd_record_prefill(x[:rows], tile, bits, gs)
+        assert mx.array_equal(partial.view(mx.uint16), full[:rows].view(mx.uint16)).item()
+
+
+def test_simd_record_tail_compiles_at_packing(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    if not matmul.lane_qmm_available():
+        pytest.skip("requires the lane kernel")
+    matmul.compile_simd_record_tail.cache_clear()
+    for dtype, bits in ((mx.float16, 5), (mx.bfloat16, 4)):
+        p = _qlinear(512, 4096, bits=bits, dtype=dtype, freeze=True)
+        owners = Counter(map(id, p.values()))
+        launch = Mock(wraps=matmul._record_tile(matmul._LaneRecord(bits, 64)))
+        with patch.object(matmul, "_record_tile", return_value=launch):
+            _, record = repack._prepare_one(p, owners, head=False)
+            warm = launch.call_args.kwargs["template"]
+            matmul.simd_record_prefill(mx.zeros((87, 512), dtype), record.repacked, bits)
+            assert launch.call_count == 2 and warm == launch.call_args.kwargs["template"]
