@@ -656,6 +656,7 @@ def _gemv_rows(M, E, transpose_b):
 def _launch_gemv(x, blocks, scales, counts, out, launcher, addend = None):
     E, R, G, _ = blocks.shape
     BN, BK = 32, 256
+    blocks, scales, counts = blocks.contiguous(), scales.contiguous(), counts.contiguous()
     launcher(_mxfp4_grouped_gemv_kernel)[(x.shape[0], -(-R // BN))](
         x, blocks, scales, out, counts, x if addend is None else addend, E, R, G, x.stride(0), out.stride(0),
         0 if addend is None else addend.stride(0),
@@ -695,6 +696,9 @@ def _launch(x, blocks, scales, counts, out, transpose_b, config, launcher, bias 
     grouped = counts is not None
     if config is None and grouped and bias is None and _gemv_rows(M, E, transpose_b):
         return _launch_gemv(x, blocks, scales, counts, out, launcher, addend)
+    blocks, scales = blocks.contiguous(), scales.contiguous()
+    if grouped:
+        counts = counts.contiguous()
     columns_first = False
     if config is None and grouped:
         config, columns_first = _rocm_config(x.device, "mxfp4", M, E, transpose_b)

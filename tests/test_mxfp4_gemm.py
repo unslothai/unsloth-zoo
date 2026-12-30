@@ -53,6 +53,30 @@ def test_grouped_mm_matches_dequantize_then_matmul(transpose_b, counts):
         torch.testing.assert_close(got.float(), want, rtol = 1e-2, atol = 1e-2 * want.abs().max().item())
 
 
+@pytest.mark.parametrize("strided", ["blocks_scales", "counts"])
+@pytest.mark.parametrize("transpose_b", [True, False])
+@pytest.mark.parametrize("counts", [[1, 0, 1, 1, 0, 0, 0, 0], [9, 0, 30, 5, 0, 0, 17, 2]])
+def test_grouped_mm_reads_strided_blocks_scales_and_counts(strided, transpose_b, counts):
+    from unsloth_zoo.mxfp4_gemm import mxfp4_grouped_mm
+    E, R, C = 8, 128, 256
+    wide_blocks, wide_scales = _stack(E, 2 * R, C, seed = sum(counts) + transpose_b)
+    blocks, scales = wide_blocks[:, R:], wide_scales[:, R:]
+    counts = torch.tensor([[c, 0] for c in counts], dtype = torch.int32, device = "cuda")[:, 0]
+    if strided == "counts":
+        blocks, scales = blocks.contiguous(), scales.contiguous()
+        assert not counts.is_contiguous()
+    else:
+        counts = counts.contiguous()
+        assert not blocks.is_contiguous() and not scales.is_contiguous()
+    M = int(counts.sum())
+    x = torch.randn(M, C if transpose_b else R, dtype = torch.bfloat16, device = "cuda")
+    got = mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = transpose_b)
+    same = mxfp4_grouped_mm(x, blocks.contiguous(), scales.contiguous(), counts.contiguous(), transpose_b = transpose_b)
+    assert torch.equal(got, same)
+    want = _reference(x, mxfp4_dequantize_torch(blocks, scales), counts, transpose_b)
+    torch.testing.assert_close(got.float(), want, rtol = 1e-2, atol = 1e-2 * want.abs().max().item())
+
+
 def _cvt_supported():
     import unsloth_zoo.mxfp4_gemm as mg
     import os
