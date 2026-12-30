@@ -2,7 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """Keeps frozen ops' outputs in host RAM for the checkpoint replay; training_step must call step_begin."""
 
-__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "nf4_kind", "replaying", "reset_kept_outputs", "step_begin", "take"]
+__all__ = ["KEPT_OUTPUT_STATS", "LINEARS", "LINEAR_MIN_INPUTS", "MICRO_BATCHES", "keep", "layers_offloaded", "linear_kind", "nf4_kind", "replaying", "reset_kept_outputs", "step_begin", "take", "training_ended"]
 
 import collections
 import functools
@@ -158,7 +158,13 @@ class _Cuda:
         """As free_ram, but with a quarter of the RAM left available."""
         from .memory_budget import spare_host_ram_bytes
         from .saved_attention import host_pool_bytes
-        return spare_host_ram_bytes(held = host_pool_bytes())
+        return spare_host_ram_bytes(held = host_pool_bytes(self.block_bytes))
+
+    def block_bytes(self, nbytes):
+        """What is page-locked for an output: before torch 2.14 the next power of two."""
+        from .gradient_checkpointing import _pinned_block_bytes
+        from .saved_attention import _bucket_bytes
+        return _pinned_block_bytes(_bucket_bytes(nbytes))
 
     def idle_pool(self):
         from .saved_attention import host_pool_bytes
@@ -294,10 +300,13 @@ class _State:
         for kind in self.kinds:
             # A longer batch may take a quarter more than the last; pooled blocks are at most an eighth larger.
             limits[kind] = max(0, min(room * 8 // 9, self.want.get(kind, 0) * 5 // 4))
-            if kind in _NF4_KINDS and limits[kind] * 9 // 8 > quarter - taken:
-                limits[kind] = 0
+            locked = limits[kind] * 9 // 8
+            if kind in _NF4_KINDS:
+                locked = max(locked, self.want.get((kind, "locked"), 0))
+                if locked > quarter - taken:
+                    limits[kind] = locked = 0
             room -= limits[kind] * 9 // 8
-            taken += limits[kind] * 9 // 8
+            taken += locked
         if not any(limits.values()):
             self.kinds = ()   # the next step turns it off
             _free_pool()
@@ -360,12 +369,16 @@ class _State:
         if not better:
             gain, chance = _gain(self.best[0], self.kept_s)
             better = gain > max(0.005, chance)
+        nf4 = self.kinds[-1] in _NF4_KINDS
+        if self.best is not None and self.best[1][-1] in _NF4_KINDS and not nf4:
+            # The 4-bit products stay only if they beat the set that runs without them.
+            gain, chance = _gain(self.kept_s, self.best[0])
+            better = gain <= max(0.005, chance)
         if better:
-            self.best, self.kept_s = (self.kept_s, self.kinds), []
-            if len(self.kinds) > 1:
-                self.kinds = self.kinds[:-1]
-                self.phase = "fill"
-                return
+            self.best = (self.kept_s, self.kinds)
+        if len(self.kinds) > 1 and (better or nf4):
+            self.kinds, self.kept_s, self.phase = self.kinds[:-1], [], "fill"
+            return
         seconds, self.kinds = self.best
         self.allowed = self.kinds
         KEPT_OUTPUT_STATS["ns_per_token_before"] = round(min(self.plain_s) * 1e9)
@@ -394,6 +407,14 @@ def reset_kept_outputs():
     global _STATE
     _STATE = _State()
     KEPT_OUTPUT_STATS.clear()
+
+
+def training_ended():
+    """Gives the page-locked RAM back; the next training times its own steps."""
+    global _STATE
+    if _STATE.steps:
+        _STATE = _State()
+        _free_pool()
 
 
 def step_begin(tokens = None, clock = time.perf_counter):
@@ -451,6 +472,8 @@ def keep(kind, tensors, returned = True):
         state.pending.append(state.newest)
     nbytes = sum(t.numel() * t.element_size() for t in tensors)
     state.used[kind] += nbytes
+    if kind in _NF4_KINDS:   # as in _limits: the next batch may be a quarter longer
+        state.used[kind, "locked"] += sum(_DEVICE.block_bytes(t.numel() * t.element_size() * 5 // 4) for t in tensors)
     kept.nbytes[kind] += nbytes
     state.layer[kind] = max(state.layer[kind], kept.nbytes[kind])
     saved = None
