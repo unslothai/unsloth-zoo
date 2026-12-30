@@ -5499,7 +5499,7 @@ def _write_usual_qwen3_5_names(save_directory, filenames, model):
             raise RuntimeError(f"Unsloth: the header of `{path}` grew while its tensors were renamed.")
         headers[path] = header
     if len({_usual_qwen3_5_name(name) for name in names}) != len(names):
-        return False
+        return False  # it has both names of a tensor, and Transformers reads the usual one
     for path in paths:
         _assert_shard_is_inside(path, save_directory)
         _ensure_shard_writable(path)
@@ -7853,6 +7853,7 @@ def merge_and_overwrite_lora(
     ) if save_method == "merged_16bit" else {}
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
+        # Stacks are made of several shards, and the index holds every name: upload after that.
         _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model) or _has_nested_qwen3_5_names(
             _merge_inputs, _merge_base_model)
         if not _defer_low_disk and not _is_quant_dequant:
@@ -9000,6 +9001,7 @@ def _convert_lora_keys_to_safetensor_format(
     if model_class_name.startswith("Qwen3_5"):
         nested = [m for m in map(_NESTED_QWEN3_5_NAME.match, safetensor_keys) if m]
         if nested:
+            # Expert LoRAs find no prefix in a shard without another LoRA target, so match by the usual names.
             in_file = {f"model.{m.string[m.end():].partition('.')[0]}." : m[0] for m in nested}
             converted = _convert_lora_keys_to_safetensor_format(
                 lora_weights, [_usual_qwen3_5_name(key) for key in safetensor_keys], model_class_name,
