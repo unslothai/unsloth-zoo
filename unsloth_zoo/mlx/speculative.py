@@ -4920,6 +4920,8 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
             weight_bytes += drafter._draft._scan_bytes
         if not lazy and (drafter.attention_tree or covered):
             language.__dict__["_unsloth_warm_drafter"] = weakref.ref(drafter)  # for `warm_speculative_rounds`
+    elif not lazy and isinstance(drafter, _Qwen4HeadDrafter):
+        language.__dict__["_unsloth_warm_drafter"] = weakref.ref(drafter)
     drafter.weight_bytes = weight_bytes + getattr(getattr(drafter, "_shortlist", None), "nbytes", 0)
     target._unsloth_speculates = True  # so `warm_inference` runs the verify path's first-use checks at load
     return drafter
@@ -4951,6 +4953,8 @@ def _warm_batched_verify(model, batch_size: int, max_width: int | None, fast_ver
 
 _WARM_ROUNDS_PROMPT = 64
 _WARM_DRAFT_CONTEXT_MAX = 4096
+_WARM_HEAD_DEPTH = 8   # the deepest draft a server asks of a head, which has no block size of its own
+_WARM_HEAD_PAIRS = *range(1, 11), 16, 17, 25, 32   # counts between these share the kernels of the one below
 _MIN_SIZED_TREE = 3   # two rows cannot fork
 
 
@@ -5219,12 +5223,49 @@ def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.ar
         mx.eval(drafter._block(scratch, depth))
 
 
+def _warm_head_rounds(model, drafter: _Qwen4HeadDrafter) -> None:
+    """A head replays however many pairs a round accepted, and each few-row count has its own kernels and checks."""
+    from mlx_vlm.models.cache import make_prompt_cache
+
+    from .generate import generation_mode
+
+    engine = SpeculativeEngine(model, DraftController(max_depth = _WARM_HEAD_DEPTH), drafter)
+    if not engine._invariant:
+        return
+    prompt, cache = list(range(1, _WARM_ROUNDS_PROMPT + 1)), make_prompt_cache(engine.lm)
+    with generation_mode(model, call = ("batch", "speculative")):
+        with mx.stream(engine._stream):
+            out = engine.lm(mx.array([prompt]), cache = cache, **_capture(drafter))
+            hidden, pending = _features(drafter, out), int(mx.argmax(out.logits[0, -1]).item())
+            # The head selects blocks only once its cache holds more than it keeps.
+            selected = max((indexer.block_topk * indexer.compress_ratio for _, indexer in drafter.model.named_modules()
+                            if hasattr(indexer, "block_topk")), default = 0)
+            rows, last = selected + drafter.max_lag, hidden[:, -1:]
+            replayed, _ = drafter.start([pending] * rows, mx.broadcast_to(last, (1, rows, last.shape[-1])), pending)
+            for pairs in _WARM_HEAD_PAIRS:
+                mx.eval(drafter.draft([], [replayed], 2, []))
+                drafter.settle([], [replayed], 1, [0])
+                drafter.push(replayed, [pending] * pairs, mx.broadcast_to(last[0], (pairs, last.shape[-1])))
+                drafter.catch_up([], [replayed])
+        engine.add(EngineRow(cache, pending, prompt, SamplingParams(temperature = 1.0, top_p = 0.95, top_k = 20, seed = 0),
+                             hidden = hidden, logprobs = False))
+        for depth in range(1, _WARM_HEAD_DEPTH + 1):
+            if engine._round(RoundPlan("round", rows = (RowPlan("draft", depth),)), engine._states()) is None:
+                return
+        mx.synchronize(engine._stream)
+
+
 def warm_speculative_rounds(model) -> None:
     from .attention import warm_tree_attention
     from .inference import _unless_failed_buffer, fast_verify_enabled, lane_tile_rows
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")
     drafter = reference() if reference is not None else None
+    if isinstance(drafter, _Qwen4HeadDrafter):
+        try:
+            return _warm_head_rounds(model, drafter)
+        except RuntimeError as error:   # replies then build what is missing, as without a warm-up
+            return _unless_failed_buffer(error)
     if drafter is None or not (getattr(drafter, "attention_tree", False) or fast_verify_enabled(model)):
         return
     drafter.tree_budget = drafter.copy_work = drafter.deepened_work = None
