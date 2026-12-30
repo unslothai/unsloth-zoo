@@ -317,8 +317,7 @@ def test_a_second_repair_from_another_start_keeps_the_tables_of_the_first(tiny_d
     assert {table[k] for k in fts.copy_missing_tables(first, saved)} == {"1"}
     before = {f: open(os.path.join(saved, f), "rb").read() for f in os.listdir(saved) if f.endswith(".safetensors")}
     added = fts.copy_missing_tables(second, saved)
-    assert [k for k in added if k.endswith(".weight")] == ["model.engram_tables.2.weight"]
-    assert not any(k.startswith("layers.") for k in added)
+    assert "model.engram_tables.2.weight" in added and all(k.startswith("model.engram_tables.2.") for k in added)
     assert all(open(os.path.join(saved, f), "rb").read() == data for f, data in before.items())
     with pytest.raises(ValueError, match="has no lookup table"):
         fts.copy_missing_tables(second, saved)

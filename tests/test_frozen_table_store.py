@@ -451,6 +451,20 @@ def test_tiny_qwen4_missing_table_is_loud(tiny_qwen4, monkeypatch, tmp_path, mod
         fts.copy_missing_tables(path, str(tmp_path))
 
 
+def test_copy_missing_tables_leaves_a_table_stored_in_another_layout(tmp_path):
+    name = "model.language_model.layers.{}.ple.ple_embedding.ngram_embedding."
+    start, saved = tmp_path / "start", tmp_path / "saved"
+    start.mkdir(), saved.mkdir()
+    save_file({name.format(i) + f"shard_{j}.weight": torch.full((2, 4), 1.0) for i in (1, 2) for j in (0, 1)},
+              str(start / "model.safetensors"))
+    save_file({name.format(1) + "weight": torch.zeros(4, 4)}, str(saved / "model.safetensors"))
+    assert fts.copy_missing_tables(str(start), str(saved)) == [name.format(2) + f"shard_{j}.weight" for j in (0, 1)]
+    index = json.loads((saved / "model.safetensors.index.json").read_text())["weight_map"]
+    assert index[name.format(1) + "weight"] == "model-weights.safetensors" and len(index) == 3
+    with pytest.raises(ValueError, match="has no lookup table"):
+        fts.copy_missing_tables(str(start), str(saved))
+
+
 @needs_qwen4
 @pytest.mark.parametrize("mode", ["gpu", "auto"])
 def test_tiny_qwen4_table_under_another_name_still_loads(tiny_qwen4, monkeypatch, tmp_path, mode):

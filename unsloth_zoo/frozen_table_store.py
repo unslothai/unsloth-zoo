@@ -2105,6 +2105,7 @@ def _missing_table_error(names, source):
 
 
 def copy_missing_tables(start: str, saved: str) -> List[str]:
+    """Adds the lookup tables that the local folder `saved` lacks from the local checkpoint `start`."""
     import re
     from safetensors import safe_open
     from safetensors.torch import save_file
@@ -2121,24 +2122,24 @@ def copy_missing_tables(start: str, saved: str) -> List[str]:
     def table(name):
         found = re.search(_TABLE_TENSORS, name)
         if found is None:
-            return None, None
-        prefix = name[: found.end()]
-        plain = re.sub(r"^((model|language_model)\.)+", "", prefix)
-        return re.sub(r"layers\.(\d+)\.engram\.embed", r"engram_tables.\1", plain), prefix
+            return None
+        plain = re.sub(r"^((model|language_model)\.)+", "", name[: found.end()])
+        return re.sub(r"layers\.(\d+)\.engram\.embed", r"engram_tables.\1", plain)
 
     source, names = tensors(start), tensors(saved)
-    present = dict(map(table, names))
+    # By table, not by tensor: the folder may name or shard its rows differently.
+    present = {None} | {table(name) for name in names if name.endswith(".weight")}
     released = any(name.startswith("layers.") for name in names)
     tables = {}
     for stored, file in source.items():
+        if table(stored) in present:
+            continue
         name = stored
         if not released:  # one released name would make the DeepSeek-V4.1 loader convert the whole folder
             name = re.sub(r"^layers\.(\d+)\.engram\.embed\.", r"model.engram_tables.\1.", name)
             if name != stored:
                 name = re.sub(r"\.scale$", ".weight_scale_inv", name)
-        which, prefix = table(name)
-        if which is not None and name not in names and present.get(which, prefix) == prefix:
-            tables[name] = (stored, file)
+        tables[name] = (stored, file)
     if not tables:
         raise ValueError(f"Unsloth: {start} has no lookup table that {saved} lacks.")
     rows = {}
@@ -2308,7 +2309,7 @@ def _stop_on_missing_ngram_tables(model, checkpoint_files, missing_keys):
     if getattr(model, "_hf_peft_config_loaded", False):
         return
     keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
-    # Found in the files after all, so bind_frozen_tables binds it: not lost.
+    # In the files after all: another loader may fill it.
     lost = [k for k in lost if not _match_plane(k[: -len(".weight")], keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)]
     if lost:
         raise _missing_table_error(lost, source)
