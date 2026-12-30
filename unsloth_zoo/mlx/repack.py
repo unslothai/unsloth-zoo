@@ -390,7 +390,7 @@ def few_rows_supported(rows, bits, group_size, n=None, k=None, *, nax_on=None):
         (4 if bits == 4 else 5) <= rows <= _FEW_ROWS_MAX
         and bits in _FEW_ROWS_BITS
         and group_size in matmul._LANE_GROUP_SIZES
-        and (n is None or (n >= 512 and n % 32 == 0))
+        and (n is None or (n >= 256 and n % 32 == 0))
         and (k is None or (k >= 1024 and k % 128 == 0))
         and (nax.nax_available() if nax_on is None else bool(nax_on))
     )
@@ -442,15 +442,17 @@ def _sample_few_rows(source):
 
 def _few_rows_check_exprs(source, packed, bits, group_size, x):
     sample = _sample_few_rows(source)
+    n = sample[0].shape[0]
     tile = packed if sample is source else matmul.lane_pack(*sample, group_size, bits=bits)
+    # Stock affine_qmv_nax starts at N=512; repeat narrow matrices to compare the same per-tile arithmetic.
+    ref_src = tuple(mx.concatenate([a] * -(-512 // n), axis=0) for a in sample) if n < 512 else sample
+    ref = lambda m: mx.quantized_matmul(x[:m], *ref_src, transpose=True, group_size=group_size, bits=bits)[:, :n]
     full = few_rows(x[:_FEW_ROWS_MAX], tile, bits, group_size=group_size)
     first = 4 if bits == 4 else 6
     exprs = [
-        _equal_bits(full, mx.quantized_matmul(x[:_FEW_ROWS_MAX], *sample, transpose=True, group_size=group_size, bits=bits)),
-        _equal_bits(few_rows(x[:8], tile, bits, group_size=group_size),
-                    mx.quantized_matmul(x[:8], *sample, transpose=True, group_size=group_size, bits=bits)),
-        _equal_bits(few_rows(x[:first], tile, bits, group_size=group_size),
-                    mx.quantized_matmul(x[:first], *sample, transpose=True, group_size=group_size, bits=bits)),
+        _equal_bits(full, ref(_FEW_ROWS_MAX)),
+        _equal_bits(few_rows(x[:8], tile, bits, group_size=group_size), ref(8)),
+        _equal_bits(few_rows(x[:first], tile, bits, group_size=group_size), ref(first)),
     ]
     if first > 4:
         exprs.append(_equal_bits(few_rows(x[:5], tile, bits, group_size=group_size), full[:5]))
@@ -1750,9 +1752,50 @@ def _record_prefill_kernel(dtype, bits, bm, aligned, group_size=64):
     )
 
 
+def _narrow_prefill(x, tile, k, group_size, bits, encoding, borrow):
+    m, n = x.shape[0], tile.shape[0]
+    if (n >= 2048 or m <= matmul.LANE_QMM_MAX_ROWS or n % 64 != 0 or k % 64 != 0
+            or x.dtype != encoding or x.dtype not in (mx.bfloat16, mx.float16)
+            or not nax.nax_available() or not nax.stock_qmm_mirrored()):
+        return None
+    if inference._packing_cache(_REPACKED_STAGED_VERIFIED).get((m, n, k, group_size, bits, x.dtype)) is False:
+        return None
+    parts = _native_qmm_splits(m, n, k, group_size)
+    if parts == -1:
+        return None
+    shape_key = (n, k, group_size, x.dtype, bits)
+    key = (*shape_key, abs(parts) > 1)
+    verdicts = inference._packing_cache(_REPACKED_QMM_VERIFIED)
+    if verdicts.get(shape_key) is False or (verified := verdicts.get(key)) is False:
+        return None
+    if verified is None:
+        routed = sliced_qmm(x, tile, k, group_size, bits, encoding)
+        if routed is None:
+            return None
+        stock = borrow()
+        ref = lambda v: mx.quantized_matmul(v, *stock, transpose = True, group_size = group_size, bits = bits)
+        shifted = mx.concatenate((mx.zeros((1,), x.dtype), x.reshape(-1)))[1:].reshape(m, k)
+        alt = sliced_qmm(shifted, tile, k, group_size, bits, encoding)
+        if alt is None:
+            return None
+        equal = _equal_bits(routed, ref(x)) & _equal_bits(alt, ref(shifted))
+        inference._staged_ready()
+        try:
+            verified = inference._settled(bool(equal.item()))
+        except (RuntimeError, ValueError) as error:
+            matmul._unless_failed_buffer(error)
+            return None
+        verdicts[key] = verified
+        return routed if verified else None
+    return sliced_qmm(x, tile, k, group_size, bits, encoding)
+
+
 def record_prefill(x, w, n, bits, *, group_size=64):
     m, k = x.shape
     assert k % 64 == k % group_size == 0 and n % 32 == 0 and w.size == n * (k * bits // 32 + k // group_size)
+    if (y := _narrow_prefill(x, w.reshape(n, -1), k, group_size, bits, x.dtype,
+                             lambda: record_unpack(w, n, k, x.dtype, bits, group_size=group_size))) is not None:
+        return y
     bm = 32 if m <= 32 else 64
     return _record_prefill_kernel(x.dtype, bits, bm, n % 64 == 0, group_size)(
         inputs=[x, w.reshape(-1)],
@@ -2440,7 +2483,8 @@ def _sliced_qmm_kernel(kind):
     {input_scratch}
     threadgroup T ws[{2 if staged else 1} * BN * (BK + 16 / sizeof(T))];
     uint3 pos = threadgroup_position_in_grid;
-    constexpr int SPAN = K / PARTS, BLOCK = 32 * GS * BITS / 8 + 64 * sizeof(E);
+    const int M = x_shape[0], PARTS = int(threadgroups_per_grid.z), SPAN = K / PARTS;
+    constexpr int BLOCK = 32 * GS * BITS / 8 + 64 * sizeof(E);
     const auto codes = (const device uint*)((const device uchar*)w + ulong((WK - K + pos.z * SPAN) / GS) * BLOCK);
     sliced_qmm{args}(codes, (const device T*)codes, (const device T*)codes, x + pos.z * SPAN,
         y + ulong(pos.z) * M * N, {sources}, K, N, M, SPAN, WK, pos, {threads}
@@ -2523,9 +2567,10 @@ def sliced_qmm(x, tile, weight_k, group_size, bits, encoding):
         kind, bm, bk, bn = "simd", 32, 32, 32
     out = x.dtype if parts == 1 else mx.float32
     threads = (128, 1, 1) if kind == "staged" else (32, 2, 2)
+    matmul.record_packed_launch(_sliced_qmm_kernel, kind, x.dtype, encoding, out, group_size, bits, weight_k, k, n, bm, bk, bn)
     y, = _sliced_qmm_kernel(kind)(inputs = [x, tile], template = [
         ("T", x.dtype), ("E", encoding), ("U", out), ("GS", group_size), ("BITS", bits), ("WK", weight_k),
-        ("K", k), ("N", n), ("M", m), ("PARTS", parts), ("BM", bm), ("BK", bk), ("BN", bn), ("ALIGNED", n % bn == 0)],
+        ("K", k), ("N", n), ("BM", bm), ("BK", bk), ("BN", bn), ("ALIGNED", n % bn == 0)],
         grid = (threads[0] * -(-n // bn), threads[1] * -(-m // bm), threads[2] * parts),
         threadgroup = threads, output_shapes = [(m, n) if parts == 1 else (parts, m, n)], output_dtypes = [out])
     return y if parts == 1 else _sum_parts(y, x)
@@ -4220,15 +4265,23 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 exact = _exact_forward(native, short)
                 if exact is not None and inference._bindings_intact(exact[1]):
                     return exact[0](self, x)
-            if (vars(self).get("_unsloth_repacked_target") and not vars(self).get("_unsloth_singleton_scopes")
-                    and 2 <= (rows := x.size // x.shape[-1]) <= 8):
+            if vars(self).get("_unsloth_repacked_target") and not vars(self).get("_unsloth_singleton_scopes"):
+                rows = x.size // x.shape[-1]
                 exact = _exact_forward(native, False)
                 if exact is not None and inference._bindings_intact(exact[1]):
-                    if (vars(self).get("_repack_few_rows") and rows >= (4 if self.bits == 4 else 6)
-                            and self.logical_shape[0] >= 512
-                            and few_rows_supported(rows, self.bits, self.group_size, *self.logical_shape)):
-                        return self._few_row_forward(x)
-                    return self._small_row_forward(x, rows)
+                    if 2 <= rows <= 8:
+                        if (vars(self).get("_repack_few_rows") and rows >= (4 if self.bits == 4 else 6)
+                                and self.logical_shape[0] >= 512
+                                and few_rows_supported(rows, self.bits, self.group_size, *self.logical_shape)):
+                            return self._few_row_forward(x)
+                        return self._small_row_forward(x, rows)
+                    if (rows > matmul.LANE_QMM_MAX_ROWS and x.ndim >= 2 and rows == x.shape[-2]
+                            and self.logical_shape[0] < 2048
+                            and (y := _narrow_prefill(mx.contiguous(mx.stop_gradient(x).reshape(-1, x.shape[-1])),
+                                                      self.repacked, x.shape[-1], self.group_size, self.bits,
+                                                      self._encoded_dtype, self.borrow)) is not None):
+                        y = repacked_input_derivative(self.group_size, bits = self.bits)(x, y.reshape(*x.shape[:-1], -1), self.repacked)
+                        return y + self["bias"] if "bias" in self else y
         return native(self, x)
 
     def _direct(self, x):
@@ -5206,7 +5259,7 @@ def _plan_batched_member(projection, owners, session, *, grouped, verifier):
     k = groups * gs
     if (any(owners[id(value)] != 1 for value in source)
             or not _exclusive(source) or inference.ane.prepared_source(projection)
-            or not grouped and not _worth_alone(bits, n, k, False, is_tile)):
+            or not grouped and not _worth_alone(bits, n, k, False, is_tile, gs)):
         return None
     if is_tile:
         bias_sig = _bias_signature(projection)
@@ -5562,7 +5615,7 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
     tile = layout == "tile"
     if (any(owners[id(value)] != 1 for value in source)
             or not _exclusive(source) or inference.ane.prepared_source(projection)
-            or not grouped and not simd and not _worth_alone(projection.bits, n, groups * projection.group_size, head, tile)):
+            or not grouped and not simd and not _worth_alone(projection.bits, n, groups * projection.group_size, head, tile, projection.group_size)):
         return None
     if layout == _SIMD_PROFILE:
         if head:
@@ -5616,9 +5669,16 @@ def _publication_groups(language, verifier, eligible):
         yield calls
 
 
-def _worth_alone(bits, n, k, head, tile):
+def _worth_packing(bits, n, k, group_size=64):
+    return worth_repacking(bits, n, k) or (
+        k >= _ALIGNED_MIN_SIDE and n % 64 == 0
+        and few_rows_supported(8, bits, group_size, n, k) and _few_rows_ready()
+    )
+
+
+def _worth_alone(bits, n, k, head, tile, group_size=64):
     # A tile's exact-width (2-4 row) head reader is several times slower than stock's.
-    return worth_repacking(bits, n, k) and not (
+    return _worth_packing(bits, n, k, group_size) and not (
         head and tile and any(inference._lane_exact_width(m) for m in served_widths.get()))
 
 
@@ -5628,9 +5688,9 @@ def _group_worth(calls, eligible):
         launches = {}
         for p in call:
             if id(p) in eligible and (operand := _stock_operand(p)) is not None:
-                launch = launches.setdefault((p.bits, p.group_size, operand[2] * p.group_size), [0])
-                launch[0] += operand[1]
-        if not all(worth_repacking(bits, outputs, k) for (bits, _, k), (outputs,) in launches.items()):
+                launches.setdefault((p.bits, p.group_size, operand[2] * p.group_size), []).append(operand[1])
+        if not all(worth_repacking(bits, sum(ns), k) or all(_worth_packing(bits, n, k, gs) for n in ns)
+                   for (bits, gs, k), ns in launches.items()):
             return False
     return True
 

@@ -758,6 +758,54 @@ def test_few_rows_reader_and_target_packing(monkeypatch, tmp_path):
     assert all("_repack_few_rows" not in vars(p) for p in tiles)
 
 
+@nax_only
+def test_narrow_kv_projections_pack_and_preserve_decode_prefill_and_restore(monkeypatch, tmp_path):
+    specs = (("k4", 4, 256), ("k5", 5, 256), ("w4", 4, 2048), ("w5", 5, 2048), ("narrow", 5, 128))
+    projs = {name: _qlinear(4096, n, bits=bits, freeze=True) for name, bits, n in specs}
+    xs = {m: mx.random.normal((1, m, 4096), key=mx.random.key(60 + m)).astype(mx.bfloat16) for m in (1, 4, 16, 64, 71, 73)}
+    stock = {(k, m): projs[k](xs[m]) for k in ("k4", "k5") for m in (1, 4, 64, 71, 73)}
+    ref16 = {name: mx.quantized_matmul(xs[16][0], *(mx.concatenate([projs[name][f]] * 2, axis=0) for f in repack.STOCK_FIELDS), transpose=True, group_size=64, bits=bits)[:, :n][None] for name, bits, n in specs[:2]}
+    mx.eval(stock, ref16)
+    root = _pack_for_test(monkeypatch, tmp_path, projs.values())
+    assert type(projs["narrow"]) is nn.QuantizedLinear and all(type(projs[k]) is repack.RepackedLinear and vars(projs[k]).get("_repack_few_rows") for k in ("k4", "w4")) and all(type(projs[k]) is repack.RepackedRecordLinear and vars(projs[k])["_repack_profile"].wide == repack._FEW_ROWS for k in ("k5", "w5"))
+    for k in ("k4", "w4"):
+        projs[k]._unsloth_lane_qmm, projs[k]._unsloth_lane_verify_scopes = True, 1
+    try:
+        for flag in (0, 1):
+            with mx.config.scoped_update(MLX_ENABLE_INT8_QMM=flag):
+                assert repack._same_bits(projs["k4"](xs[4]), stock[("k4", 4)]), flag
+        mx.eval(projs["k4"](xs[64]), projs["k5"](xs[64]))
+        templates, orig_kernel = [], repack._sliced_qmm_kernel
+        with monkeypatch.context() as mp, patch.object(repack.RepackedAffineProjection, "borrow", side_effect=AssertionError("unpacked")), patch.object(matmul, "lane_unpack", side_effect=AssertionError("unpacked")):
+            mp.setattr(repack, "_sliced_qmm_kernel", lambda kind: (lambda fn: (lambda *a, **kw: (templates.append((kind, tuple(kw["template"]))), fn(*a, **kw))[1]))(orig_kernel(kind)))
+            for k in ("k4", "k5"):
+                templates.clear()
+                assert repack._same_bits(projs[k](xs[1]), stock[(k, 1)]) and repack._same_bits(projs[k](xs[16]), ref16[k]) and repack._same_bits(projs[k](xs[71]), stock[(k, 71)]) and repack._same_bits(projs[k](xs[73]), stock[(k, 73)])
+                assert len(templates) == 2 and templates[0] == templates[1] and not any(t[0] in ("M", "PARTS") for t in templates[0][1])
+        with monkeypatch.context() as mp:
+            mp.setattr(repack, "sliced_qmm", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("sliced_qmm")))
+            mx.eval(projs["w4"](xs[71]), projs["w5"](xs[71]))
+            mp.setattr(repack, "_REPACKED_QMM_VERIFIED", {(256, 4096, 64, mx.bfloat16, 4): False, (256, 4096, 64, mx.bfloat16, 5): False, (2048, 4096, 64, mx.bfloat16, 4): False})
+            assert repack._same_bits(projs["k4"](xs[64]), stock[("k4", 64)]) and mx.eval(projs["k5"](xs[64]), projs["w4"](xs[64])) is None
+            mp.setattr(repack, "_REPACKED_QMM_VERIFIED", {})
+            mp.setattr(repack, "_REPACKED_STAGED_VERIFIED", {(64, 256, 4096, 64, 4, mx.bfloat16): False})
+            assert repack._same_bits(projs["k4"](xs[64]), stock[("k4", 64)])
+        with monkeypatch.context() as mp:
+            verdicts, borrows, orig_borrow = {}, [], repack.RepackedAffineProjection.borrow
+            mp.setattr(repack, "_REPACKED_QMM_VERIFIED", verdicts)
+            mp.setattr(repack.RepackedAffineProjection, "borrow", lambda self, *a: borrows.append(1) or orig_borrow(self, *a))
+            x_unsplit = mx.tile(xs[64], (1, 33, 1))
+            mx.eval(projs["k4"](xs[64]), projs["k4"](xs[71]))
+            assert len(borrows) == 1 and repack._same_bits(projs["k4"](x_unsplit), mx.quantized_matmul(x_unsplit, *orig_borrow(projs["k4"]), transpose=True, group_size=64, bits=4)) and len(borrows) == 2
+            mx.eval(projs["k4"](x_unsplit))
+            assert len(borrows) == 2 and len(verdicts) == 2
+        q_w, k_n, v_n, k128, v128 = (_qlinear(4096, n, bits=b, freeze=True) for b, n in ((4, 2048), (5, 256), (5, 256), (5, 128), (5, 128)))
+        assert repack._group_worth(((q_w, k_n, v_n),), {id(q_w), id(k_n), id(v_n)}) and not repack._group_worth(((q_w, k128, v128),), {id(q_w), id(k128), id(v128)})
+    finally:
+        repack.restore_model(root)
+    assert all(type(p) is nn.QuantizedLinear for p in projs.values()) and repack._same_bits(projs["k4"](xs[64]), stock[("k4", 64)])
+
+
 def test_repack_prefill_preparation_samples_past_the_batched_heights(monkeypatch):
     for bias in (True, False):
         p = _qlinear(1536, 512, bits=3, bias=bias, freeze=True)
