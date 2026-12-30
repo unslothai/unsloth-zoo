@@ -347,6 +347,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
     # All Unsloth Zoo code licensed under AGPL3
     # Body-local: this source is copied into the generated trainer without its imports.
     from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
+    from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
     fp32_lm_head = fp32_lm_head or (fp32_lm_head_cuda and _chunked_logprob.fp32_lm_head_auto_ok(lm_head))
     # hidden_states None is the import-time build call below: it only sets up the recompute function.
     if (hidden_states is not None and fused_linear and _chunked_logprob._FUSED_LINEAR
@@ -443,8 +444,8 @@ def chunked_hidden_states_selective_log_softmax_recompute(
                         raise
                     # An OOM is transient: run eager for this call only.
                     if not (
-                        isinstance(error, torch.OutOfMemoryError)
-                        or isinstance(getattr(error, "inner_exception", None), torch.OutOfMemoryError)
+                        is_out_of_memory(error)
+                        or is_out_of_memory(getattr(error, "inner_exception", None))
                     ):
                         self_fn._use_compiled = False
             return eager(*args)
@@ -457,7 +458,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             if mm_out_dtype.get(a.device.type, False):
                 try:
                     return torch.mm(a, b, out_dtype = torch.float32)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     raise
                 except (TypeError, RuntimeError, NotImplementedError):
                     mm_out_dtype[a.device.type] = False
@@ -908,6 +909,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
         grad_bias = torch.zeros(lm_head_bias.shape, dtype = torch.float32, device = device) if need_bias else None
         head = None
         mm_out_dtype = hasattr(torch.ops.aten.mm, "dtype") and device.type == "cuda"
+        from unsloth_zoo.out_of_memory import out_of_memory_errors
         from unsloth_zoo.rocm_build import is_rocm_torch
         from unsloth_zoo.rocm_gemm_ktail import token_parts
 
@@ -916,7 +918,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
             if mm_out_dtype:
                 try:
                     return torch.mm(a, b, out_dtype = torch.float32)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     raise
                 except (TypeError, RuntimeError, NotImplementedError):
                     mm_out_dtype = False
@@ -5457,10 +5459,11 @@ def grpo_accumulated_loss(
                         _pg_trusted = True
                         _pg_skip_pack = True
             except Exception as _pg_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 _pg_layout = None
                 _pg_trusted = False
                 _pg_skip_pack = False
-                if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pg_err):
                     torch.cuda.empty_cache()
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 if UNSLOTH_ENABLE_LOGGING:
@@ -5499,9 +5502,10 @@ def grpo_accumulated_loss(
                     if UNSLOTH_ENABLE_LOGGING:
                         print(f"[Unsloth] GRPO PrefixGrouper (grad) first-use kernels compiled early (T={_pg_warm_T})", flush = True)
             except Exception as _pg_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 unwrapped_model._unsloth_prefix_grouper_warmed = True
                 # A compile failure already turned PG off in its kernel module.
-                if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pg_err):
                     torch.cuda.empty_cache()
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) early compile skipped: {_pg_err!r}", flush = True)
@@ -5835,6 +5839,7 @@ def grpo_accumulated_loss(
                             if UNSLOTH_ENABLE_LOGGING:
                                 print(f"[Unsloth] GRPO seq-packing (grad) fell back at T={_pack_T} (diff={_pack_diff:.3f})", flush = True)
             except Exception as _pack_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 # Drop every finished bin's graph too, before the padded loop runs.
                 _pack_hidden = _pack_h = None
                 _pack_sel = _pack_ent = None
@@ -5843,9 +5848,9 @@ def grpo_accumulated_loss(
                 _fused_pack = None
                 _pack_result = None
                 _pack_use = False
-                if isinstance(_pack_err, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pack_err):
                     torch.cuda.empty_cache()
-                if isinstance(_pack_err, torch.cuda.OutOfMemoryError) and _pack_in_packed and _pack_T is not None:
+                if is_out_of_memory(_pack_err) and _pack_in_packed and _pack_T is not None:
                     # an OOM in the packed forward means this length does not fit, not that packing is wrong
                     _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
                     _pack_unsafe = _pack_T if _pack_unsafe is None else min(_pack_unsafe, _pack_T)
@@ -5992,6 +5997,7 @@ def grpo_accumulated_loss(
                         _pg_second = None
                     _pg_use = True
             except Exception as _pg_err2:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 _pg_use = False
                 _pg_result = _pg_entropies = None
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
@@ -5999,7 +6005,7 @@ def grpo_accumulated_loss(
                 _pg_v = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_verified", None)
                 if isinstance(_pg_v, dict):
                     _pg_v.pop(_pg_layout.signature, None)
-                if isinstance(_pg_err2, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pg_err2):
                     # Only a PrefixGrouper-alone OOM marks it unsafe; a verify-phase OOM had the packed graph resident too.
                     if not _pg_phase_verify:
                         _pg_u = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_unsafe", None)
@@ -6412,7 +6418,10 @@ def grpo_accumulated_loss(
                         return_entropies = True,
                     )
                 _fused_done = True
-            except torch.cuda.OutOfMemoryError:
+            except RuntimeError as _fused_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
+                if not is_out_of_memory(_fused_err):
+                    raise
                 # Rescore after the handler, so the failed call's traceback and its buffers are freed first.
                 _fused_stats["oom"] += 1
             if not _fused_done:

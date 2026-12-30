@@ -17,6 +17,7 @@ from .peft_utils import get_lora_layer_modules
 from .utils import _get_dtype, Version
 from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
+from unsloth_zoo.out_of_memory import is_out_of_memory
 from .private_staging import keep_mode, precreate_private_temp
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import has_single_experts, shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
@@ -2652,7 +2653,7 @@ def _apply_fused_expert_lora_delta(merged, lora_A_dev, lora_B_dev, num_experts, 
         merged.add_(delta.transpose(1, 2) if use_transpose else delta, alpha=alpha)
         return merged
     except RuntimeError as exc:
-        if "out of memory" not in str(exc).lower():
+        if not is_out_of_memory(exc):
             raise
     # Drop the partial allocations before the memory-light per-expert loop.
     B_exp = A_exp = delta = None

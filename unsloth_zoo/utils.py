@@ -18,6 +18,7 @@ from packaging.version import Version as TrueVersion
 from importlib.metadata import version as importlib_version, PackageNotFoundError
 import torch
 import torch.distributed as dist
+from unsloth_zoo.out_of_memory import is_out_of_memory
 import os
 import time
 import contextlib
@@ -342,13 +343,10 @@ def get_quant_type(config):
 
 def _is_out_of_memory(error):
     """An out-of-memory capability probe says nothing about the capability: record no verdict."""
-    oom = getattr(torch, "OutOfMemoryError", None)
     seen = set()
     while error is not None and id(error) not in seen:
         seen.add(id(error))
-        if isinstance(error, MemoryError) or (isinstance(oom, type) and isinstance(error, oom)):
-            return True
-        if "out of memory" in str(error).lower():
+        if isinstance(error, MemoryError) or is_out_of_memory(error):
             return True
         error = getattr(error, "inner_exception", None) or error.__cause__
     return False

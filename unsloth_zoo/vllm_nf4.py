@@ -10,6 +10,7 @@ import sys
 import torch
 
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 __all__ = ["apply_nf4", "serves_without_bitsandbytes", "STATS"]
 
@@ -246,7 +247,7 @@ def _apply_nf4(x: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, out
                 if not _run_kernel(kind, kernels, x, W, qs, out[:, current : current + size], M, size):
                     kind = None
             except Exception as error:
-                if isinstance(error, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(error):
                     raise
                 # A kernel that cannot launch here: bitsandbytes for the rest of this process on this device.
                 _DEVICE_ROUTES[x.device.index] = None

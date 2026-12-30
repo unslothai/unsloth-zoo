@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT))
 torch = pytest.importorskip("torch")
 
 import unsloth_zoo.rl_replacements as rr
+from _card_errors import FULL_CARD, full_card_errors
 
 
 VOCAB, HIDDEN = 17, 8
@@ -112,9 +113,10 @@ def _run(model, input_ids, **overrides):
     return ns
 
 
-def test_oom_keeps_packing_for_batches_that_fit(monkeypatch):
+@FULL_CARD
+def test_oom_keeps_packing_for_batches_that_fit(monkeypatch, full_card):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
-    model = _Model(torch.cuda.OutOfMemoryError("CUDA out of memory"))
+    model = _Model(full_card_errors()[full_card])
     ns = _run(model, LONG)
     assert ns["_pack_use"] is False
     assert getattr(model, "_unsloth_seq_packing_grad_ok", None) is not False
