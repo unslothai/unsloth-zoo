@@ -8683,7 +8683,7 @@ class MLXTrainer:
                             *_extra_compile_state,
                         ]
                         lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
-                            functools.partial(step_fn, batch_data, grad_accum_state, do_update, *_kept),
+                            lambda: step_fn(batch_data, grad_accum_state, do_update, *_kept),
                             do_update, state, compile_state_before,
                         )
                     else:
