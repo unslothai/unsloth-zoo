@@ -110,6 +110,19 @@ def test_a_second_ctrl_c_does_not_cut_the_abort_short():
     assert signal.getsignal(signal.SIGINT) is handler
 
 
+@pytest.mark.parametrize("deferred", [False, True])
+def test_a_forward_without_its_sampling_is_forgotten(deferred):
+    LLM = _llm(True)
+    vllm_utils.patch_vllm_stopped_generate(LLM)
+    llm = LLM()
+    runner, core = types.SimpleNamespace(execute_model_state = "forward"), llm.llm_engine.engine_core.engine_core
+    core.model_executor = types.SimpleNamespace(driver_worker = types.SimpleNamespace(model_runner = runner))
+    if deferred: core.deferred_step = "still needs it"
+    llm.stop = KeyboardInterrupt()
+    with pytest.raises(KeyboardInterrupt): llm.generate(["a"])
+    assert runner.execute_model_state == ("forward" if deferred else None)
+
+
 @pytest.mark.parametrize("broken", [False, True])
 def test_the_error_of_the_user_stays(broken):
     LLM = _llm(True, core = False)

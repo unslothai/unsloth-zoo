@@ -3352,6 +3352,12 @@ def _abort_vllm_requests(engine, kept):
         # n > 1: aborting every child keeps the entry of its parent.
         parents = getattr(engine.output_processor, "parent_requests", {})
         for name in [k for k, parent in parents.items() if kept.isdisjoint(parent.child_requests)]: del parents[name]
+        # Stopped between a forward and its sampling: vLLM before 0.34 then fails every later step ("State error").
+        core = getattr(engine.engine_core, "engine_core", None)
+        worker = getattr(getattr(core, "model_executor", None), "driver_worker", None)
+        runner = getattr(worker, "model_runner", None)
+        if getattr(runner, "execute_model_state", None) is not None and not hasattr(core, "deferred_step"):
+            runner.execute_model_state = None
     except Exception as error:
         logger.warning(f"Unsloth: vLLM kept the requests of a stopped call: {error}")
     finally:
