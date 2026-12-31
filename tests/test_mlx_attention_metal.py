@@ -1810,6 +1810,29 @@ def test_invariant_attention_rows_are_their_one_row_calls_and_near_fp32():
     if not invariant_attention_available():
         pytest.skip("needs an Apple GPU")
     probe_invariant_attention()
+    attention.probe_batch_attention()
+
+
+def test_batch_attention_keeps_each_span_inside_the_sliced_cache(monkeypatch):
+    q = mx.zeros((3, 8, 1, 64), mx.float16)
+    k = mx.broadcast_to(mx.arange(600).astype(q.dtype)[None, None, :, None], (3, 1, 600, 64))
+    pads, lag = (300, 100, 137), (200, 50, 12)
+    calls = []
+
+    def launch(*, inputs, **kwargs):
+        calls.append(inputs)
+        return (q, q)
+
+    monkeypatch.setattr(attention, "_invariant_kernels", lambda *a, **kw: (launch,) * 3)
+    attention.invariant_attention(q, k, k, 0.125, pads=pads, lag=lag)
+    prefix, tail, reduce = calls
+    view = prefix[1]
+    assert tail[1] is view and reduce[-1] == view.shape[2]
+    for i, (pad, shift) in enumerate(zip(pads, lag)):
+        first = prefix[-1][i].item()
+        end = first + view.shape[2] - prefix[-2][i].item()
+        assert 0 <= first < end <= view.shape[2]
+        assert mx.array_equal(view[i, :, first:end], k[i, :, pad-shift:600-shift]).item()
 
 
 def test_wide_half_attention_preserves_every_tree_row(monkeypatch):

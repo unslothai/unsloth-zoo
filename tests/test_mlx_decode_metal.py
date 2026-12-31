@@ -6457,3 +6457,199 @@ def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
                     _equal(model(t_after, cache = c_fail), ref_after)
                     _assert_inkling2_caches_equal(c_fail, c_ref_after)
                     assert len(bad_calls) == before
+
+
+@pytest.mark.parametrize("mode,window,total,pads,dtype", [
+    ("sdpa", None, 664, [0, 16, 53, 8], mx.bfloat16), ("sdpa", None, 664, [0, 7, 0, 40], mx.float16), ("sdpa", 644, 664, [0, 7, 0, 40], mx.bfloat16),
+    ("qwen", None, 664, [0, 16, 53, 8], mx.bfloat16), ("qwen", None, 664, [7, 4, 0, 9], mx.float16), ("sdpa", None, 664, [0] * 4, mx.bfloat16),
+    ("ring", 1024, 664, [0, 8, 33, 2], mx.float16), ("ring", 664, 702, [0, 664], mx.bfloat16),
+])
+def test_batch_decode_attention_matches_fp32(monkeypatch, mode, window, total, pads, dtype):
+    from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention, generate
+    if not attention.invariant_attention_available() or (mode == "qwen" and not hasattr(native, "_qwen3_5_left_padded_attention")):
+        pytest.skip(reason="needs invariant attention and runtime helper")
+    mx.random.seed(22); B, H, K, D, scale = len(pads), 24, 4, 256, 256 ** -0.5
+    noise = lambda h, n: mx.random.normal((B, h, n, D)).astype(dtype)
+    cache = BatchRotatingKVCache(window, pads) if mode == "ring" else BatchKVCache(pads)
+    prefix = min(window or total, total - 2) if mode == "ring" else total - 2
+    for n in (prefix, *([1] * (total - 2 - prefix))): cache.update_and_fetch(noise(K, n), noise(K, n))
+    q, calls, fused, wkw = noise(H, 1), [], attention.invariant_attention, ({"window_size": window} if mode == "sdpa" and window else {})
+    monkeypatch.setattr(attention, "invariant_attention", lambda *a, **kw: calls.append(kw["pads"]) or fused(*a, **kw)); attention.install_fused_attention()
+    class Decoder(native.Qwen3_5Attention if mode == "qwen" else nn.Module):
+        def __init__(self): nn.Module.__init__(self); self.k_proj = type("_T", (nn.Module,), {"weight": property(lambda s: pytest.fail("read weight"))})()
+        def __call__(self, ids, cache):
+            c = getattr(cache[0], "kv_cache", cache[0]); mask, (k, v) = c.make_mask(1, **wkw), c.update_and_fetch(noise(K, 1), noise(K, 1))
+            if mode == "qwen":
+                if not pads[0]: c._qwen3_5_decode_left_padding = pads
+                return native._qwen3_5_left_padded_attention(q, k, v, scale = scale, cache = c, mask = None), k, v, mask
+            if mode == "sdpa" and not window and any(pads): mask = mask[..., :k.shape[2]]
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale = scale, mask = mask if (any(pads) or window) else None), k, v, mask
+    model = Decoder().eval(); wrapped = SimpleNamespace(kv_cache = cache) if mode == "sdpa" and not window and any(pads) else cache
+    forward, batch = generate._ForwardWidth(model, batch_attention = True), SimpleNamespace(uids = range(B), prompt_cache = [wrapped])
+    def _check(got, kk, vv, mm):
+        kf, vf = (mx.repeat(x.astype(mx.float32), H // K, axis = 1) for x in (kk, vv))
+        want = mx.softmax(mx.where(mm, q.astype(mx.float32) @ kf.swapaxes(-1, -2) * scale, -mx.inf), axis = -1) @ vf
+        assert mx.abs(got.astype(mx.float32) - want).max().item() <= 0.02 * mx.abs(want).max().item()
+    with (decode.exact_padded_row_decode(model) if mode == "qwen" else contextlib.nullcontext()):
+        forward._batch_attention.prepare(batch); _check(*forward(mx.ones((B, 1), mx.int32), cache = [wrapped]))
+        assert not calls and forward._batch_attention.layers == {0: (H // K, mode == "qwen")}
+        stock = cache.make_mask(1, **wkw); forward._batch_attention.prepare(batch)
+        out = forward(mx.ones((B, 1), mx.int32), cache = [wrapped]); _check(*out)
+    turn = max(0, total - (window or total)) if mode == "ring" else 0
+    want_pads = tuple(max(total - window if mode == "sdpa" and window else 0, max(0, p - turn)) for p in pads)
+    assert mx.array_equal(out[3], stock) and calls == [want_pads] and "update_and_fetch" not in vars(cache)
+
+
+def test_batch_decode_attention_tracks_rotations_between_membership_changes(monkeypatch):
+    from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention
+    if not attention.invariant_attention_available():
+        pytest.skip(reason="the kernel needs an Apple GPU")
+    model, route, x, q = nn.Module().eval(), decode._BatchDecode(), mx.zeros((4, 2, 512, 128), mx.float16), mx.zeros((4, 16, 1, 128), mx.float16)
+    rings = [BatchRotatingKVCache(512, [0, 3, 4, 0]) for _ in range(2)]; batch = SimpleNamespace(uids = range(4), prompt_cache = rings)
+    for ring in rings: ring.update_and_fetch(x[:, :, :-2], x[:, :, :-2])
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "eval", lambda *_: pytest.fail("evaluated during probe")); route.prepare(batch)
+        with decode.batch_decode_attention(model, rings, route):
+            for ring in rings: m, (k, v) = ring.make_mask(1), ring.update_and_fetch(x[:, :, :1], x[:, :, :1]); assert route(q, k, v, 1.0, m) is None
+    waits, evaluate = [], mx.eval
+    for turn in range(6):
+        with monkeypatch.context() as mp:
+            mp.setattr(attention._BatchArray, "tolist", lambda *_: pytest.fail("read pending padding")); mp.setattr(np, "asarray", lambda *_: pytest.fail("copied pending padding"))
+            mp.setattr(mx, "eval", lambda pads: waits.append((turn, len(pads))) or evaluate(pads)); route.prepare(batch)
+            with decode.batch_decode_attention(model, rings, route):
+                for ring in rings:
+                    assert ("update_and_fetch" in vars(ring)) == ("make_mask" in vars(ring)) == (turn == 0 or turn >= 4)
+                    mask, token = ring.make_mask(1), mx.full((4, 2, 1, 128), turn + 1, mx.float16)
+                    split, (k, v) = (ring.make_mask(1, window_size = 256) if turn == 4 else None), ring.update_and_fetch(token, token)
+                    assert mx.array_equal(mask[2, 0, 0], mx.roll(mx.arange(512) >= 4 - turn, turn)) and k[2, 0, turn - 1, 0].item() == turn + 1
+                    if (turn == 0 or turn >= 4) and attention.invariant_attention_available():
+                        mp.undo(); out = route(q, k, v, 1.0, mask)
+                        assert out[2, 0, 0, 0].item() == pytest.approx(sum(range(1, turn + 2)) / (508 if not turn else 512), rel = 0.002) and (split is None or route(q, k, v, 1.0, split) is None)
+    extra = BatchRotatingKVCache(512, [512])
+    for n in (512, 1, 1, 1, 1, 1): extra.update_and_fetch(x[:1, :, :n], x[:1, :, :n])
+    mx.eval(ring.state, extra.state); ring.extend(extra); batch.uids, batch.prompt_cache = range(5), [ring]
+    route.prepare(batch); assert waits == [(0, 2), (4, 2)] and route.span(ring)[1] == (0, 0, 0, 0, 506)
+    mx.eval(ring.state); ring.filter(mx.array([0, 1, 2])); batch.uids = range(3); route.prepare(batch); assert route.span(ring)[1] == (0, 0, 0)
+    ring.trim(1); route.prepare(batch); assert not route.state
+    full = BatchKVCache([0, 12, 20]); full.update_and_fetch(x[:3], x[:3]); mx.eval(full.state); full.filter(mx.array([1, 2]))
+    batch.uids, batch.prompt_cache = (1, 2), [full]; route.prepare(batch); assert route.span(full)[1] == (0, 8)
+    late, resumed = BatchRotatingKVCache(512, [0, 260, 265, 270, 275]), decode._BatchDecode(); resumed.layers[0] = (8, False)
+    late.update_and_fetch(mx.zeros((5, 2, 500, 128), mx.float16), mx.zeros((5, 2, 500, 128), mx.float16)); mx.eval(late.state); late.filter(mx.array([1, 2, 3, 4])); batch = SimpleNamespace(uids = range(4), prompt_cache = [late])
+    for n in range(501, 800):
+        if resumed.prepare(batch) or late in resumed.state: break
+        late.update_and_fetch(x[:, :, :1], x[:, :, :1])
+    assert n < 799 and resumed.span(late)[1] == (0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("kv,share,width,start,pads,window,old,refused,hooks", [
+    (4, 6, 128, 253, [0, 7], None, False, 0, 2), (2, 8, 128, 254, [0, 7], 512, False, 0, 2), (2, 8, 128, 256, [0, 0], 257, False, 0, 4),
+    (1, 16, 256, 511, [0, 7], 512, False, 0, 0), (2, 8, 512, 511, [0, 0], None, False, 0, 0), (4, 6, 128, 664, [0, 7], None, True, 0, 0),
+    (4, 6, 128, 2048, [0, 0], None, False, 0, 0), (4, 6, 128, 2048, [0, 7], None, False, 0, 4), (4, 4, 128, 1023, [0, 7], None, False, 0, 1),
+    (4, 4, 128, 1040, [20, 30], None, False, 0, 4), (4, 6, 128, 270, [18, 22], None, False, 0, 1), (4, 6, 128, 253, [0, 7], None, False, 2, 0),
+])
+def test_batch_decode_attention_schedules_interception(monkeypatch, kv, share, width, start, pads, window, old, refused, hooks):
+    from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention
+    model, b, probes = nn.Module().eval(), len(pads), []
+    monkeypatch.setattr(decode.nax, "kernel_probe_passed", lambda key, *_: probes.append(key) or not refused); monkeypatch.setattr(attention, "invariant_attention", lambda q, *a, **kw: q)
+    c, x, q = (BatchRotatingKVCache(window, pads) if window else BatchKVCache(pads)), mx.ones((b, kv, start - 1, width), mx.bfloat16), mx.ones((b, kv * share, 1, width), mx.bfloat16)
+    c.update_and_fetch(x, x); batch, route, count = SimpleNamespace(uids = range(b), prompt_cache = [c]), decode._BatchDecode(), 0
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "eval", lambda *_: pytest.fail("evaluated during probe")); route.prepare(batch)
+        with decode.batch_decode_attention(model, [c], route):
+            m, (k, v) = c.make_mask(1), c.update_and_fetch(x[:, :, :1], x[:, :, :1])
+            route(q, k, v, 0.125, None if old else (m if any(pads) else None), True if old else None)
+    if window and not hooks: monkeypatch.setattr(mx, "eval", lambda *_: pytest.fail("settled an impossible window"))
+    for t in range(4):
+        batch.uids = range(t + 1, t + 1 + b) if refused else range(b); route.prepare(batch); assert not refused or not route.pending
+        with decode.batch_decode_attention(model, [c], route):
+            armed = "update_and_fetch" in vars(c) or "make_mask" in vars(c); count += armed
+            m, (k, v) = c.make_mask(1), c.update_and_fetch(x[:, :, :1], x[:, :, :1])
+            if armed: assert route(q, k, v, 0.125, m if any(pads) else None) is q
+    assert count == hooks and probes == ([attention.BATCH_PROBE_KEY] if hooks or refused else [])
+    if hooks == 2 and window is None:
+        other = BatchKVCache(pads); other.update_and_fetch(x, x); other.left_padding, batch.prompt_cache[0] = c.left_padding, other
+        route.prepare(batch); assert not route.state and route.pending
+        for _ in range(3): other.update_and_fetch(x[:, :, :1], x[:, :, :1]); route.prepare(batch)
+        assert other in route.state; other.left_padding = mx.array([0, 9]); route.prepare(batch)
+    batch.prompt_cache.clear(); del c; assert not route.state and not route.pending
+
+
+def test_batch_decode_attention_discovers_runtime_eligibility_and_declines_unproven_scopes(monkeypatch):
+    from mlx_vlm.models import cache as runtime; from unsloth_zoo.mlx import attention, generate, utils as mlx_utils
+    if not attention.invariant_attention_available():
+        monkeypatch.setattr(decode.nax, "kernel_probe_passed", lambda key, *_: key == attention.BATCH_PROBE_KEY)
+    attention.install_fused_attention(); locked = []
+    _Lock = type("_L", (), {"__enter__": lambda s: locked.append(1), "__exit__": lambda s, *a: locked.append(0)})
+    with monkeypatch.context() as mp: mp.setattr(decode, "_PADDED_ROW_LOCK", _Lock()); assert decode._padded_row_active() is False and locked == [1, 0]
+    k, q, m0 = mx.ones((4, 2, 664, 128), mx.bfloat16), mx.ones((4, 32, 1, 128), mx.bfloat16), nn.Module().eval()
+    for kind, fn in (("sinks", lambda r, kk, vv, mk: attention.fused_sdpa_over(attention._NATIVE_SDPA)(q, kk, vv, scale = 0.125, mask = mk, sinks = mx.ones(32, q.dtype))), ("float", lambda r, kk, vv, mk: r(q, kk, vv, 0.125, mk.astype(mx.float32))),
+                     ("custom", lambda r, kk, vv, mk: r(q, kk, vv, 0.125, mx.ones(mk.shape, mx.bool_))), ("low", lambda r, kk, vv, mk: r(q[:, :4], kk, vv, 0.125, mk)), ("none", lambda *_: None)):
+        c, r = runtime.BatchKVCache([0, 7, 0, 13]), decode._BatchDecode(); c.update_and_fetch(k, k)
+        with monkeypatch.context() as mp:
+            mp.setattr(mx, "eval", lambda *_: pytest.fail(f"evaluated {kind}"))
+            for step in range(3):
+                r.prepare(SimpleNamespace(uids = range(step, step + 4) if step == 2 else range(4), prompt_cache = [c]))
+                with decode.batch_decode_attention(m0, [c], r):
+                    assert (step == 0) == ("update_and_fetch" in vars(c))
+                    mk, (kk, vv) = c.make_mask(1), c.update_and_fetch(k[:, :, :1], k[:, :, :1]); fn(r, kk, vv, mk)
+        assert r.layers == {0: False} and not r.state and not r.probe and not r.pending
+    mk_k, cs, mr = mx.ones((2, 4, 1024, 128), mx.bfloat16), [runtime.BatchKVCache([0, 7]) for _ in range(3)], decode._BatchDecode()
+    for c in cs: c.update_and_fetch(mk_k, mk_k)
+    mb = SimpleNamespace(uids = (0, 1), prompt_cache = cs); mr.prepare(mb)
+    with decode.batch_decode_attention(m0, cs, mr):
+        m, (k0, v0) = cs[0].make_mask(1), cs[0].update_and_fetch(mk_k[:, :, :1], mk_k[:, :, :1]); attention.fused_sdpa_over(attention._NATIVE_SDPA)(mx.ones((2, 32, 1, 128), mx.bfloat16), k0, v0, scale = 0.125, mask = m, sinks = mx.ones(32, mx.bfloat16))
+        for ci, nh in ((1, 16), (2, 32)): m, (kk, vv) = cs[ci].make_mask(1), cs[ci].update_and_fetch(mk_k[:, :, :1], mk_k[:, :, :1]); mr(mx.ones((2, nh, 1, 128), mx.bfloat16), kk, vv, 0.125, m)
+    mr.prepare(mb); assert mr.layers == {0: False, 1: (4, False), 2: (8, False)} and list(mr.state) == [cs[2]]
+    c_tr, r_tr = runtime.BatchKVCache([0, 7, 0, 13]), decode._BatchDecode(); c_tr.update_and_fetch(k, k); b_tr = SimpleNamespace(uids = range(4), prompt_cache = [c_tr]); r_tr.prepare(b_tr)
+    with decode.batch_decode_attention(m0, [c_tr], r_tr): pass
+    with decode.batch_decode_attention(m0, [c_tr], r_tr): mk, (kk, vv) = c_tr.make_mask(1), c_tr.update_and_fetch(k[:, :, :1], k[:, :, :1]); mx.eval(mx.compile(lambda x: (r_tr(x, kk, vv, 0.125, mk), x.sum())[1])(q))
+    with decode.batch_decode_attention(m0, [c_tr], r_tr): mk, (kk, vv) = c_tr.make_mask(1), c_tr.update_and_fetch(k[:, :, :1], k[:, :, :1]); r_tr(q, kk, vv, 0.125, mk)
+    r_tr.prepare(b_tr); assert r_tr.layers == {0: (16, False)} and c_tr in r_tr.state
+    c_nc, r_nc = runtime.BatchKVCache([0, 7, 0, 13]), decode._BatchDecode(); c_nc.update_and_fetch(k, k); r_nc.prepare(SimpleNamespace(uids = range(4), prompt_cache = [c_nc]))
+    for _ in range(4):
+        with decode.batch_decode_attention(m0, [c_nc], r_nc): pass
+    assert r_nc.layers == {0: False} and not r_nc.probe
+    Decoder = type("D", (nn.Module,), {"__call__": lambda s, ids, cache, inputs_embeds = None: (None if "make_mask" not in vars(cache[0]) else pytest.fail("hooked")) or ids.sum()})
+    model, cache = Decoder().eval(), runtime.BatchKVCache([0, 7, 0, 13]); cache.update_and_fetch(k, k)
+    with monkeypatch.context() as mp: mp.setattr(model, "named_modules", lambda: pytest.fail("walked modules")); assert generate._ForwardWidth(model)._batch_attention is None; forward = generate._ForwardWidth(model, batch_attention = True)
+    route, ids, prepared = forward._batch_attention, mx.ones((4, 1), mx.int32), []
+    monkeypatch.setattr(route, "prepare", lambda b: prepared.append(b) or decode._BatchDecode.prepare(route, b))
+    for spec in (True, False): generate._next_vlm_batch(SimpleNamespace(_generation_batch = SimpleNamespace(is_speculative = spec, _language_model = forward, uids = range(4), prompt_cache = [cache]), model = None, next = lambda: ((), ())))
+    assert len(prepared) == 1
+    mx.eval(forward(ids[:1], cache = [cache]), forward(mx.ones((4, 2), mx.int32), cache = [cache]), forward(ids, inputs_embeds = mx.ones((4, 1)), cache = [cache]), mx.compile(lambda x: forward(x, cache = [cache]))(ids))
+    with decode.batch_decode_attention(model, [cache], route): mk, (kk, vv) = cache.make_mask(1), cache.update_and_fetch(k[:, :, :1], k[:, :, :1]); route(q, kk, vv, 0.125, mk)
+    route.prepare(SimpleNamespace(uids = range(4), prompt_cache = [cache])); assert cache in route.state
+    cache._right_padding = mx.array([0, 0, 0, 1]); assert not decode._batch_cache_aligned(cache); del cache._right_padding
+    if hasattr(runtime, "RaggedBatchKVCache"):
+        ragged, other = runtime.RaggedBatchKVCache([0, 3]), decode._BatchDecode(); ragged.update_and_fetch(k[:2], k[:2]); other.layers[0] = (16, False); other.prepare(SimpleNamespace(uids = range(2), prompt_cache = [ragged]))
+        with decode.batch_decode_attention(model, [ragged], other):
+            ragged.trim_right([0, 1]); assert mx.array_equal(ragged.make_mask(1), type(ragged).make_mask(ragged, 1)); ragged.update_and_fetch(k[:2, :, :1], k[:2, :, :1]); assert attention._BATCH_DECODE.get().current is None
+        assert decode._batch_cache_update(ragged) is None
+    with decode.batch_decode_attention(model, [cache], route):
+        append = lambda **kw: (cache.make_mask(1, **kw), cache.update_and_fetch(k[:, :, :1], k[:, :, :1]))
+        mask, pair = append(); active = attention._BATCH_DECODE.get(); call = lambda m: active(q, *pair, 0.125, m); monkeypatch.setattr(attention, "invariant_attention", lambda *a, **kw: q)
+        assert call(mask) is q and call(mask[..., :pair[0].shape[2]]) is q and call(mask[..., -pair[0].shape[2]:]) is q and call(mask[..., ::-1]) is None
+        assert active(mx.ones((4, 128, 1, 128), mx.bfloat16), *pair, 0.125, mask) is q and attention.fused_sdpa_over(lambda *a, **kw: k)(q, *pair, scale = 0.125, mask = mask) is k
+        assert attention.fused_sdpa_over(attention._NATIVE_SDPA)(q, *pair, scale = 0.125, mask = mask, sinks = mx.ones(32, q.dtype)) is not q
+        with monkeypatch.context() as mp: mp.setattr(attention, "_NATIVE_SDPA", lambda *a, **kw: k); assert attention.fused_sdpa_over(attention._NATIVE_SDPA)(q, *pair, scale = 0.125, mask = mask) is k
+        for obj, name, val in ((mlx_utils, "mlx_training_patches_active", lambda: True), (decode._VERIFY_STATE, "attention", True)):
+            with monkeypatch.context() as mp: mp.setattr(obj, name, val, raising = False); assert call(mask) is None
+        def traced(x): assert active(x, *pair, 0.125, mask) is None; return x.sum()
+        mx.eval(mx.compile(traced)(q), mx.grad(traced)(q)); other_m, pair = append(right_padding = mx.array([0, 0, 0, 1])); assert call(other_m) is None
+        for mut in (lambda m: m.__setitem__((3, slice(None), slice(None), 0), False), lambda m: m.__setitem__((3, slice(None), slice(None), slice(None)), False)):
+            mask, pair = append(); sl = mask[..., :pair[0].shape[2]]; assert call(mx.array(mask)) is None; mut(sl); assert call(sl) is None and call(mask) is q; mut(mask); assert call(mask) is None
+        assert call(None) is call(mask.astype(mx.float32)) is active(q, *pair, 0.125, None, [0, 7, 0, 12]) is None; mask, pair = append()
+        assert call(mask) is q and all(active(q, v, v, 0.125, mask) is None for v in pair) and active(q[:, :2], *pair, 0.125, mask) is None
+        pair[1][3, :, 20, :] = 0; assert call(mask) is None; mask, pair = append(); changed = pair[0]; changed += 1; assert call(mask) is None
+        if hasattr(native, "_qwen3_5_left_padding_info"):
+            padded, pair = decode._padded_row_route(native, lambda *a, **kw: None, ()), cache.update_and_fetch(k[:, :, :1], k[:, :, :1]); cache.left_padding[1] = 12; assert padded(q, *pair, cache = cache, scale = 0.125, mask = None) is None
+    assert attention._BATCH_DECODE.get() is None; route.prepare(SimpleNamespace(uids = [0, 1, 2, 5], prompt_cache = [cache])); assert cache in route.state
+    with decode.batch_decode_attention(model, [cache], route): cache.update_and_fetch(k[:, :, :1], k[:, :, :1])
+    assert cache not in route.state; cache.left_padding = mx.array([0, 7, 0, cache._idx + 1]); route.prepare(SimpleNamespace(uids = [0, 1, 2, 4], prompt_cache = [cache])); assert not route.state
+    cache.update_and_fetch(k[:, :, :1], k[:, :, :1]); route.prepare(SimpleNamespace(uids = range(4), prompt_cache = [cache]))
+    for key, val in (("_unsloth_speculative_call", 1), (decode._FAST_VERIFY_PIN, False)):
+        with monkeypatch.context() as mp:
+            mp.setitem(vars(model), key, val)
+            with decode.batch_decode_attention(model, [cache], route): assert attention._BATCH_DECODE.get() is None
+    model.train()
+    with decode.batch_decode_attention(model, [cache], route): assert attention._BATCH_DECODE.get() is None

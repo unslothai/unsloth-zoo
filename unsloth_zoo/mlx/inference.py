@@ -33,7 +33,7 @@ from statistics import median
 from threading import RLock, local
 from types import CodeType, FunctionType, MethodType, ModuleType, SimpleNamespace
 from typing import Callable, NamedTuple
-from weakref import finalize, ref
+from weakref import WeakKeyDictionary, finalize, ref
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -24015,9 +24015,340 @@ def _stock_follows_ragged_plan(queries, keys, values):
             and attention.mlx_setting("MLX_SDPA_BLOCKS", 0) <= 0)
 
 
+def _batch_min_keys(groups):
+    return max(attention.INVARIANT_KEYS, (7 // groups) * attention.INVARIANT_KEYS + 1)
+
+
+def _batch_decode_delay(batch, heads, sharing, n, pads):
+    groups, block = batch * heads, attention.INVARIANT_KEYS
+    low, high = min(pads), max(pads)
+    last = 4 * block if sharing < 6 else 8 * block if sharing < 8 and low == high and groups < 32 else None
+    if sharing < 4 or (last and n - low > last):
+        return None
+    return max(0, _batch_min_keys(groups) + low - n, high + 1 - n)
+
+
+_BATCH_MASK_BODIES = ("5a43f29692bfa568", "3426eff76ebc1c86",
+                      "f13f4dd5191de3bb", "43bb52d0a306494d", "fdd05faf89ada369")
+
+
+def _batch_cache_aligned(cache):
+    return (not getattr(cache, "_ragged", False) and getattr(cache, "_lengths", None) is None
+            and getattr(cache, "_right_padding", None) is None)
+
+
+def _batch_cache_update(cache):
+    runtime = _loaded_module("mlx_vlm.models.cache")
+    batch = getattr(runtime, "BatchKVCache", None)
+    if type(cache) is getattr(runtime, "BatchRotatingKVCache", None):
+        if ("_update_in_place" in vars(cache)
+                or not _pinned_body(getattr(type(cache), "_update_in_place", None), "39731299cc7cfa76")):
+            return None
+        fingerprint = ("7a59166cc2b5aa39", "3f8748b785292741")
+    elif type(cache) is getattr(runtime, "RaggedBatchKVCache", None):
+        if not _pinned_body(batch.update_and_fetch, "73901e5b680dfb41"):
+            return None
+        fingerprint = "a17aaa8bf31d3693"
+    elif type(cache) is batch:
+        fingerprint = "73901e5b680dfb41"
+    else:
+        return None
+    if ("update_and_fetch" not in vars(cache) and _batch_cache_aligned(cache)
+            and _pinned_body(type(cache).update_and_fetch, fingerprint)):
+        return cache.update_and_fetch
+
+
+def _batch_cache_mask(cache):
+    runtime = _loaded_module("mlx_vlm.models.cache")
+    if ("make_mask" not in vars(cache) and _pinned_body(getattr(type(cache), "make_mask", None), _BATCH_MASK_BODIES)
+            and (hasattr(cache, "max_size") or (_pinned_body(runtime.create_causal_mask, _CAUSAL_MASK_FP)
+                 and _pinned_body(runtime.BatchKVCache.make_mask, "5a43f29692bfa568")))):
+        return cache.make_mask
+
+
+def _tag_batch_arrays(*arrays):
+    try:
+        for x in arrays:
+            x.__class__ = attention._BatchArray
+        return True
+    except TypeError:
+        return False
+
+
+def _padded_row_active():
+    with _PADDED_ROW_LOCK:
+        return bool(_PADDED_ROW_HELD) and getattr(_PADDED_ROW_HELD[1], "_qwen3_5_left_padded_attention", None) is _PADDED_ROW_HELD[3]
+
+
+def _batch_stamp(c):
+    return (id(c), c._idx, getattr(c, "_offset", None), getattr(c, "rotated", False),
+            getattr(c, "max_size", None), id(c.keys), id(c.values))
+
+
+def _batch_span(c, pads):
+    n, turn = c._idx + 1, 0
+    if hasattr(c, "max_size") and (c.rotated or n > c.max_size):
+        turn = n if n <= c.max_size else 1
+        pads = tuple(max(0, p - max(1, n - c.max_size)) for p in pads)
+        n = c.max_size
+    return n, pads, turn % n
+
+
+class _BatchDecode:
+    """Discover eligible batch caches from live decode calls and route plain decode attention."""
+
+    def __init__(self):
+        self.step, self.rows, self.state, self.pending = 0, (), WeakKeyDictionary(), {}
+        self.ready, self.layers, self.probe, self.current = None, {}, WeakKeyDictionary(), None
+
+    def prepare(self, batch):
+        if self.ready is False:
+            return
+        rows = tuple(batch.uids)
+        self.step += 1
+        if (changed := self.rows != rows):
+            self.rows, self.pending, self.retried, self.probe = rows, {}, set(), WeakKeyDictionary()
+            due = ((i, None, None, None) for i in range(len(batch.prompt_cache))) if len(rows) > 1 else ()
+        elif not self.state and not self.probe and self.step not in self.pending:
+            return
+        else:
+            due = (*self.state.values(), *self.pending.pop(self.step, ()))
+        self.state, candidates, refresh = WeakKeyDictionary(), [], []
+        for i, left, pads, stamp in due:
+            if i >= len(batch.prompt_cache):
+                continue
+            entry = batch.prompt_cache[i]
+            c = getattr(entry, "kv_cache", entry)
+            if _batch_cache_update(c) is None or c.keys is None or c.keys.ndim != 4:
+                continue
+            b, h, _, d = c.keys.shape
+            if (d not in (64, 128, 256) or b != len(rows) or c.keys.dtype not in (mx.float16, mx.bfloat16)
+                    or c.values.shape != c.keys.shape or (hasattr(c, "max_size") and c.max_size < _batch_min_keys(b * h))):
+                continue
+            info = self.layers.get(i)
+            if info is False:
+                continue
+            if info is None:
+                self.probe[c] = i, 0
+                continue
+            if pads is None:
+                if not changed and stamp is not None and (stamp[0]() is not c or c._offset != stamp[1]):
+                    continue
+                left = c.left_padding
+                if type(left) not in (mx.array, attention._BatchArray) or left.shape != (b,) or left.dtype != mx.int32:
+                    continue
+                refresh.append(left)
+            elif (left is not c.left_padding or type(left) is not attention._BatchArray
+                  or (getattr(c, "rotated", False) and stamp != _batch_stamp(c))):
+                continue
+            candidates.append((i, c, pads, h, info))
+        if refresh:
+            mx.eval(refresh)
+        for i, c, pads, h, (sharing, via_padded) in candidates:
+            left = c.left_padding
+            if pads is None:
+                pads = tuple(max(0, p) for p in left.tolist())
+            n, next_pads, turn = _batch_span(c, pads)
+            if via_padded and any(next_pads) and not hasattr(c, "max_size") and not _padded_row_active():
+                continue
+            if (delay := _batch_decode_delay(len(rows), h, sharing, n, next_pads)) is None:
+                continue
+            if self.ready is None:
+                self.ready = nax.kernel_probe_passed(attention.BATCH_PROBE_KEY, attention.__name__,
+                                                     "probe_batch_attention", attention.invariant_attention_available)
+                if not self.ready:
+                    return
+            # next_pads already accounts for this append; each further rotation removes one padded column.
+            if turn and (gap := max((p for p in next_pads if 0 < p < n - turn), default = 0)):
+                if i not in self.retried:
+                    self.retried.add(i)
+                    self.pending.setdefault(self.step + gap, []).append((i, None, None, (ref(c), c._offset + gap)))
+                continue
+            if delay and hasattr(c, "max_size") and n + delay > c.max_size:
+                self.pending.setdefault(self.step + delay, []).append((i, None, None, (ref(c), c._offset + delay)))
+                continue
+            if not _tag_batch_arrays(left):
+                continue
+            record = i, left, pads, _batch_stamp(c)
+            if delay:
+                self.pending.setdefault(self.step + delay, []).append(record)
+            else:
+                self.state[c] = record
+
+    def intact(self, c):
+        return (c in self.state and _batch_cache_aligned(c) and type(c.left_padding) is attention._BatchArray
+                and c.left_padding is self.state[c][1] and self.state[c][3] == _batch_stamp(c))
+
+    def span(self, c):
+        if self.intact(c):
+            return _batch_span(c, self.state[c][2])
+
+    def make_mask(self, build, *args, **kwargs):
+        mask = build(*args, **kwargs)
+        cache, window = build.__self__, kwargs.get("window_size")
+        span = self.span(cache) if cache in self.state else (True if cache in self.probe else None)
+        if (span is not None and len(args) == 1 and type(args[0]) is int and args[0] == 1
+                and not kwargs.keys() - {"window_size", "return_array"}
+                and (window is None or type(window) is int and window > 0) and type(mask) is mx.array and _tag_batch_arrays(mask)):
+            self.masks[id(mask)] = mask, span, window
+        return mask
+
+    def observe(self, i, update, keys, values):
+        self.current = None
+        if keys.shape[2] != 1 or _traced_arrays(keys, values):
+            self.keep.add(i)
+            return update(keys, values)
+        self.observed.add(i)
+        pair = update(keys, values)
+        if type(pair[0]) is mx.array and type(pair[1]) is mx.array and _tag_batch_arrays(*pair):
+            self.current = pair, None, i
+        return pair
+
+    def capture(self, cache, update, keys, values):
+        self.current = None
+        span = self.span(cache)
+        if not span or keys.shape[2] != 1 or _traced_arrays(keys, values):
+            return update(keys, values)
+        pair = update(keys, values)
+        n, pads, _ = span
+        if n != pair[0].shape[2]:
+            return pair
+        views = tuple(mx.contiguous(x)[:, :, :n] for x in (cache.keys, cache.values))
+        if not _tag_batch_arrays(*views, cache.left_padding):
+            return pair
+        i = self.state[cache][0]
+        self.state[cache] = i, cache.left_padding, pads, _batch_stamp(cache)
+        self.captured.append((i, cache))
+        self.current = views, span, cache
+        return views
+
+    def __call__(self, q, k, v, scale, mask, padded = None):
+        from .utils import mlx_training_patches_active
+
+        if self.current is None or type(attention._NATIVE_SDPA) is not type(mx.add):
+            return None
+        (keys, values), span, owner = self.current
+        probing = span is None
+        i = owner if probing else (self.state[owner][0] if owner in self.state else None)
+        if (keys is not k or values is not v or not attention.invariant_attention_supported(q, k, v)
+                or q.shape[2] != 1 or q.shape[0] < 2 or not isinstance(scale, (float, int))
+                or type(k) is not attention._BatchArray or type(v) is not attention._BatchArray):
+            return None
+        if probing:
+            self.current = None
+        batch, heads, n, _ = k.shape
+        if mask is not None and (not isinstance(mask, mx.array) or mask.dtype != mx.bool_ or mask.shape != (batch, 1, 1, n)):
+            return None
+        if (mx.default_device() != mx.gpu or mlx_training_patches_active()
+                or getattr(_VERIFY_STATE, "attention", False) or getattr(_VERIFY_STATE, "tree", None) is not None
+                or _transformed(q, k, v, dict(mask = mask, scale = scale), check_untraced_grad = False)):
+            if i is not None:
+                self.keep.add(i)
+            return None
+        if probing:
+            if (q.shape[1] // heads >= 4
+                    and (padded is not None or mask is None or (type(mask) is attention._BatchArray and id(mask) in self.masks))):
+                self.discovered[i] = q.shape[1] // heads, padded is not None
+            return None
+        _, pads, turn = span
+        if padded is not None:
+            if turn or tuple(padded) != pads:
+                return None
+        elif mask is None:
+            if any(pads):
+                return None
+        else:
+            if type(mask) is not attention._BatchArray or id(mask) not in self.masks:
+                return None
+            _, source, window = self.masks[id(mask)]
+            if source != span:
+                return None
+            if window and window < n:
+                pads = tuple(max(n - window, p) for p in pads)
+        if _batch_decode_delay(batch, heads, q.shape[1] // heads, n, pads) != 0:
+            return None
+        # A contiguous window ending at the cursor can lag. A hole would require repacking K and V.
+        lag = [n - turn if turn and pad else 0 for pad in pads]
+        if any(by > pad for by, pad in zip(lag, pads)):
+            return None
+        if i is not None:
+            self.dispatched.add(i)
+        return attention.invariant_attention(q, k, v, scale, pads = pads, lag = lag)
+
+
+@contextmanager
+def batch_decode_attention(model, caches, decode):
+    """Track plain one-token batch reads locally to their generation forward."""
+    from .utils import mlx_training_patches_active
+
+    if (not isinstance(caches, (tuple, list)) or getattr(model, "training", True) or mlx_training_patches_active()
+            or mx.default_device() != mx.gpu or getattr(model, "_unsloth_mlx_distributed_parallel_mode", None)
+            or getattr(_VERIFY_STATE, "attention", False) or getattr(_VERIFY_STATE, "tree", None) is not None
+            or getattr(model, "_unsloth_speculative_call", False) or getattr(model, "_unsloth_lane_verify_scopes", 0)
+            or _fast_verify_state(model).get(_FAST_VERIFY_PIN) is False):
+        yield
+        return
+    decode.current, decode.masks, decode.discovered = None, {}, {}
+    decode.captured, decode.dispatched, decode.observed, decode.keep = [], set(), set(), set()
+    changed, probed = [], []
+    token = attention._BATCH_DECODE.set(decode) if (decode.state or decode.probe) else None
+    try:
+        for probing, items in ((False, decode.state.items()), (True, decode.probe.items())):
+            for cache, entry in items:
+                i = entry[0]
+                if (i >= len(caches) or getattr(caches[i], "kv_cache", caches[i]) is not cache
+                        or (not probing and not decode.intact(cache)) or (update := _batch_cache_update(cache)) is None):
+                    continue
+                if probing:
+                    probed.append((i, entry[1], cache))
+                changed.append((cache, "update_and_fetch"))
+                cache.update_and_fetch = functools.partial(decode.observe, i, update) if probing else functools.partial(decode.capture, cache, update)
+                if (build := _batch_cache_mask(cache)) is not None:
+                    changed.append((cache, "make_mask"))
+                    cache.make_mask = functools.partial(decode.make_mask, build)
+        yield
+        for i, tries, cache in probed:
+            if i in decode.keep:
+                continue
+            if i not in decode.observed and tries + 1 < 4:
+                decode.probe[cache] = i, tries + 1
+                continue
+            decode.probe.pop(cache, None)
+            info = decode.discovered.get(i, False)
+            decode.layers[i] = info
+            if info:
+                decode.pending.setdefault(decode.step + 1, []).append((i, None, None, None))
+        for i, cache in decode.captured:
+            if i not in decode.dispatched and i not in decode.keep:
+                decode.state.pop(cache, None)
+    finally:
+        decode.current = None
+        if token is not None:
+            attention._BATCH_DECODE.reset(token)
+        decode.masks.clear()
+        decode.captured.clear()
+        for cache, name in changed:
+            vars(cache).pop(name, None)
+
+
 def _padded_row_route(language, native, bindings):
     def _qwen3_5_left_padded_attention(queries, keys, values, *, cache, scale, mask):
         pads = getattr(cache, "_qwen3_5_decode_left_padding", None)
+        decode = attention._BATCH_DECODE.get() if type(keys) is attention._BatchArray else None
+        if decode is not None and mask is None and _bindings_intact(bindings) and not hasattr(cache, "bits"):
+            if decode.current and decode.current[1] is None:
+                decode(queries, keys, values, scale, mask, True)
+            else:
+                # A shared decode sentinel may have recorded the pads on only the first layer.
+                held = pads
+                if (held is None and decode.current and decode.current[2] is getattr(cache, "kv_cache", cache)
+                        and decode.intact(decode.current[2]) and getattr(cache, "left_padding", None) is decode.current[2].left_padding
+                        and _pinned_body(getattr(language, "_qwen3_5_left_padding_info", None), "ef87537a11cd4671")):
+                    held = decode.current[1][1]
+                if held and max(held) > 0:
+                    out = decode(queries, keys, values, scale, mask, held)
+                    if out is not None:
+                        return out
         if (pads and mx.default_device() == mx.gpu and _bindings_intact(bindings) and not hasattr(cache, "bits")
                 and queries.ndim == keys.ndim == values.ndim == 4 and queries.shape[2] == 1
                 and len(pads) == queries.shape[0] and 0 <= min(pads) and 0 < max(pads) < keys.shape[2]

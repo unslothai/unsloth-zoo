@@ -18,6 +18,7 @@ from . import nax
 from .nax import _source_probe_key
 
 
+_BATCH_DECODE = ContextVar("batch_decode", default = None)
 _NATIVE_SDPA = mx.fast.scaled_dot_product_attention
 _FUSED_NATIVE_SDPA = None
 _GUARDED_SDPA = None
@@ -266,6 +267,11 @@ def fused_sdpa_over(stock):
     def sdpa(q, k, v, *, scale, mask=None, sinks=None, **kwargs):
         from .utils import mlx_training_patches_active
 
+        decode = _BATCH_DECODE.get() if type(k) is _BatchArray else None
+        if decode is not None and not kwargs and sinks is None and (stock is _NATIVE_SDPA or _unmasked_rows_dispatch(stock) is _NATIVE_SDPA):
+            out = decode(q, k, v, scale, mask)
+            if out is not None:
+                return out
         window = None
         if isinstance(mask, WindowMask):
             original, window = mask
@@ -2603,25 +2609,47 @@ INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
     (_INVARIANT_HALF_SOURCE + _INVARIANT_HALF_WIDE_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER
      + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 
+# Cache length is common to all rows; row b starts at first[b] and reads k_shape[2] - pads[b] keys.
+_BATCH_SOURCE = (_INVARIANT_SOURCE
+    .replace("const int N = k_shape[2];", "const int start = first[b], N = k_shape[2] - pads[b];")
+    .replace("splits = (N +", "splits = (k_shape[2] +")
+    .replace("h * k_strides[1]", "h * k_strides[1] + start * k_strides[2]")
+    .replace("h * v_strides[1]", "h * v_strides[1] + start * v_strides[2]"))
+_BATCH_TAIL = (_INVARIANT_TAIL
+    .replace("N = k_shape[2], H = q_shape[1]", "H = q_shape[1], start = first[b]")
+    .replace("P = N - L", "P = k_shape[2] - pads[b] - L")
+    .replace("k_strides[1] + lane", "k_strides[1] + start * k_strides[2] + lane")
+    .replace("v_strides[1] + lane", "v_strides[1] + start * v_strides[2] + lane"))
+_BATCH_REDUCE = _INVARIANT_REDUCE.replace(
+    "const int used = (_invariant_bound(N - L",
+    "const int b = row / (threadgroups_per_grid.y / pads_shape[0]);\n    const int used = (_invariant_bound(N - pads[b] - L")
+BATCH_PROBE_KEY = "batch_attention:" + hashlib.sha256(
+    (_BATCH_SOURCE + _BATCH_TAIL + _BATCH_REDUCE + INVARIANT_PROBE_KEY).encode()).hexdigest()[:12]
+
 
 @functools.cache
-def _invariant_kernels(half_weights = False, wide = False, tree_rows = 0):
+def _invariant_kernels(half_weights = False, wide = False, tree_rows = 0, *, batch = False):
     from .nax import _QMM_HEADER
     source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_SOURCE
-    suffix = f"_tree{tree_rows}" if tree_rows else ""
+    suffix = "_batch" if batch else ""
+    extra = ["pads", "first"] if batch else []
+    reduce = _BATCH_REDUCE if batch else _INVARIANT_REDUCE
     if tree_rows:
         source = _INVARIANT_TREE_SOURCE.replace("TREE_ROWS", str(tree_rows))
-    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide + suffix,
-                                 input_names = ["q", "k", "v", "scale", "depth"],
+        reduce = _INVARIANT_TREE_REDUCE
+    elif batch:
+        source = _BATCH_SOURCE
+    variant = f"_tree{tree_rows}" if tree_rows else suffix
+    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide + variant,
+                                 input_names = ["q", "k", "v", "scale", "depth", *extra],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _INVARIANT_HEADER,
                                  source = source, ensure_row_contiguous = False),
-            mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail", input_names = ["q", "k", "v", "scale", "depth", "path"],
-                                 output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _INVARIANT_TAIL,
+            mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail" + suffix, input_names = ["q", "k", "v", "scale", "depth", "path", *extra],
+                                 output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _BATCH_TAIL if batch else _INVARIANT_TAIL,
                                  ensure_row_contiguous = False),
-            mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce" + ("_tree" if tree_rows else ""),
-                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "L", "N"],
-                                 output_names = ["out"], header = _INVARIANT_HEADER,
-                                 source = _INVARIANT_TREE_REDUCE if tree_rows else _INVARIANT_REDUCE))
+            mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce" + ("_tree" if tree_rows else suffix),
+                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", *extra[:1], "L", "N"],
+                                 output_names = ["out"], header = _INVARIANT_HEADER, source = reduce))
 
 
 def invariant_attention_available():
@@ -2656,10 +2684,31 @@ def _invariant_depths(rows):
 _INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
 
 
-def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False, tree_rows = None):
+@functools.lru_cache(maxsize = 64)
+def _invariant_pads(pads):
+    pads = mx.array(pads, mx.int32)
+    mx.eval(pads)
+    return pads
+
+
+def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False, tree_rows = None,
+                        pads = None, lag = None):
     """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path."""
     B, H, L, D = queries.shape
     kv_heads, N = keys.shape[1], keys.shape[2]
+    extra = ()
+    if pads is not None:
+        if depth is not None or tree_rows or half_weights or len(pads) != B or (lag is not None and len(lag) != B):
+            raise ValueError("Expected one padding count per batch row for plain attention")
+        starts = tuple(p - by for p, by in zip(pads, lag)) if lag else pads
+        start, stop = min(starts), min(lag) if lag else 0
+        if start < 0 or stop < 0 or max(pads) > N - L:
+            raise ValueError("Batch attention span outside the cache")
+        trim = start + stop
+        if trim:
+            N -= trim
+            keys, values = keys[:, :, start:start + N], values[:, :, start:start + N]
+        extra = (_invariant_pads(tuple(p - trim for p in pads)), _invariant_pads(tuple(p - start for p in starts)))
     G, frag = H // kv_heads, _invariant_frag()
     tree = depth is not None
     if half_weights and tree and L == 16 and frag == 16:
@@ -2673,24 +2722,26 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
             signature = (str(queries.dtype).rsplit(".", 1)[-1], L, D, G)
             if _tree_pipeline_ready(probe_invariant_tree, INVARIANT_PROBE_KEY, signature):
                 tree_rows = L
-    if tree_rows:
+    if extra:
+        first, tail, second = _invariant_kernels(batch = True)
+    elif tree_rows:
         first, tail, second = _invariant_kernels(tree_rows = tree_rows)
     else:
         first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
     depth = depth if tree else _invariant_depths(L)
     partials, stats = first(
-        inputs = [mx.contiguous(queries), keys, values, scale, depth],
+        inputs = [mx.contiguous(queries), keys, values, scale, depth, *extra],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
         output_dtypes = [mx.float32, mx.float32])
     tails, tail_stats = tail(
-        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH],   # read flat
+        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH, *extra],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("TREE", tree)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
     features = D // 4 if tree_rows else D
-    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+    return second(inputs = [partials, stats, tails, tail_stats, depth, *extra[:1], L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (features, B * kv_heads * rows, 1), threadgroup = (features, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
@@ -2903,6 +2954,18 @@ def probe_draft_causal_attention():
 def probe_invariant_half_attention():
     probe_invariant_attention(invariant_half_attention, itertools.product(((24, 4, 256), (16, 2, 256)), (mx.bfloat16, mx.float16)),
                               wide_tree = True)
+
+
+def probe_batch_attention():
+    for (H, KV, D), dtype in (((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16),
+                              ((32, 8, 128), mx.bfloat16), ((16, 4, 64), mx.bfloat16)):
+        q, k3, v3 = (mx.random.normal((3, heads, n, D), key = mx.random.key(n + heads)).astype(dtype) for heads, n in ((H, 5), (KV, 600), (KV, 601)))
+        for L, pads, lag in ((1, (300, 0, 37), None), (1, (300, 0, 37), (200, 0, 12)), (1, (300, 100, 137), (200, 50, 12)), (5, (1, 38, 595), None)):
+            got = invariant_attention(q[:, :, :L], k3, v3[:, :, 1:], D ** -0.5, pads = pads, lag = lag)
+            for i, pad in enumerate(pads):
+                by = lag[i] if lag else 0
+                one = invariant_attention(q[i:i + 1, :, :L], k3[i:i + 1, :, pad - by : 600 - by], v3[i:i + 1, :, pad - by + 1 : 601 - by], D ** -0.5)
+                assert mx.array_equal(one.view(mx.uint16), got[i:i + 1].view(mx.uint16)).item(), (H, KV, D, L, pads, lag, i)
 
 
 def probe_invariant_attention(invariant_attention = invariant_attention, cases = (
@@ -4054,22 +4117,49 @@ class _VerifyWindowMask(mx.array):
         return super().__setitem__(key, value)
 
 
-def _bind_mask_inplace(name):
-    parent = getattr(mx.array, name)
+def _bind_array_inplace(cls, wrap, *, include_setitem = False):
+    for op in dir(mx.array):
+        if (include_setitem and op == "__setitem__") or (
+                op.startswith("__i") and op.endswith("__") and op not in _NON_INPLACE_I_DUNDERS):
+            parent = getattr(mx.array, op, None)
+            if callable(parent):
+                setattr(cls, op, wrap(parent))
 
+
+def _mask_inplace(parent):
     def _inplace(self, other):
         self._unsloth_window = None
         return parent(self, other)
-
-    setattr(_VerifyWindowMask, name, _inplace)
+    return _inplace
 
 
 _NON_INPLACE_I_DUNDERS = frozenset(("__init__", "__init_subclass__", "__index__", "__int__", "__invert__", "__iter__"))
-for _mask_op in dir(mx.array):
-    if (_mask_op.startswith("__i") and _mask_op.endswith("__")
-            and _mask_op not in _NON_INPLACE_I_DUNDERS and callable(getattr(mx.array, _mask_op, None))):
-        _bind_mask_inplace(_mask_op)
-del _mask_op
+_bind_array_inplace(_VerifyWindowMask, _mask_inplace)
+
+
+class _BatchArray(mx.array):
+    __slots__ = ()
+
+    def __getitem__(self, key):
+        out = super().__getitem__(key)
+        if (isinstance(key, tuple) and len(key) == 2 and key[0] is Ellipsis and type(key[1]) is slice
+                and all(v is None or type(v) is int for v in (key[1].start, key[1].stop, key[1].step))
+                and self.ndim and key[1].indices(self.shape[-1]) == (0, self.shape[-1], 1)
+                and (decode := _BATCH_DECODE.get()) is not None and id(self) in decode.masks):
+            out.__class__ = _BatchArray
+            decode.masks[id(out)] = (out, *decode.masks[id(self)][1:])
+        return out
+
+
+def _array_write(write):
+    def invalidate(self, *args):
+        self.__class__ = mx.array
+        return write(self, *args)
+    return invalidate
+
+
+_bind_array_inplace(_BatchArray, _array_write, include_setitem = True)
+
 
 _SPLIT_VERIFY_HEAD_DIMS = frozenset((64, 128, 256))
 _SPLIT_VERIFY_MAX_ROWS = 16
