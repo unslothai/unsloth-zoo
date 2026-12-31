@@ -47,8 +47,49 @@ def fused_soft_kl_enabled():
 if triton is not None:
 
     @triton.jit
+    def _same_argmax(x, t, m_x, m_t, offs, BLOCK: tl.constexpr):
+        # The first column attaining either maximum decides the match.
+        # Encode a mismatch in its low bit to break ties with one reduction.
+        a = x == m_x
+        b = t == m_t
+        first = tl.min(tl.where(a | b, 2 * offs + (a != b).to(tl.int32), 2 * BLOCK), 0)
+        return (first & 1) == 0
+
+    @triton.jit(noinline = True)
+    def _index_for_invalid_row(ptr, V, BLOCK: tl.constexpr):
+        # NaN does not compare equal to a maximum. Mirror the original indexed
+        # reductions on these rows so a non-finite loss cannot change hit counts.
+        offs = tl.arange(0, BLOCK)
+        x = tl.load(ptr + offs, mask = offs < V, other = -float("inf")).to(tl.float32)
+        m, a = tl.max(x, 0, return_indices = True, return_indices_tie_break_left = True)
+        for start in range(BLOCK, V, BLOCK):
+            cols = start + offs
+            x = tl.load(ptr + cols, mask = cols < V, other = -float("inf")).to(tl.float32)
+            b, i = tl.max(x, 0, return_indices = True, return_indices_tie_break_left = True)
+            a = tl.where(b > m, start + i, a)
+            m = tl.maximum(m, b)
+        return a
+
+    @triton.jit
+    def _pack_stats(log_s, tile):
+        # s is a sum of centered exponentials. A finite s is at least 1.
+        # The smallest positive log_s comes from the FP32 successor of 1
+        # and exceeds 2**-24. Even log(2**63) is less than 64.
+        # Subtract the bits of 2**-25 to store log_s exactly in 28 bits.
+        # Codes 0, 1 and 2 cover one-hot, fully masked and NaN rows.
+        bits = log_s.to(tl.int32, bitcast = True) - 0x33000000
+        special = tl.where(log_s == 0.0, 0, tl.where(log_s == -float("inf"), 1, 2))
+        return tl.where(log_s > 0.0, bits, special) | ((tile & 15) << 28)
+
+    @triton.jit
+    def _unpack_log_s(bits):
+        value = (bits + 0x33000000).to(tl.float32, bitcast = True)
+        special = tl.where(bits == 0, 0.0, tl.where(bits == 1, -float("inf"), float("nan")))
+        return tl.where(bits > 2, value, special)
+
+    @triton.jit
     def _soft_kl_fwd_kernel(
-        X, T, LOSS, STATS_X, STATS_T, HIT,
+        X, T, LOSS, STATS, HIT,
         stride_x, stride_t, V,
         BLOCK: tl.constexpr,  # vocab columns per loop step (power of two)
     ):
@@ -60,8 +101,10 @@ if triton is not None:
         mask = offs < V
         x = tl.load(x_ptr + offs, mask = mask, other = float("-inf")).to(tl.float32)
         t = tl.load(t_ptr + offs, mask = mask, other = float("-inf")).to(tl.float32)
-        m_x, a_x = tl.max(x, 0, return_indices = True, return_indices_tie_break_left = True)
-        m_t, a_t = tl.max(t, 0, return_indices = True, return_indices_tie_break_left = True)
+        m_x = tl.max(x, 0)
+        m_t = tl.max(t, 0)
+        tile_x = tl.full((), 0, tl.int32)
+        tile_t = tl.full((), 0, tl.int32)
         z_x = tl.where(m_x == float("-inf"), 0.0, m_x)
         z_t = tl.where(m_t == float("-inf"), 0.0, m_t)
         s_x = tl.sum(tl.exp(x - z_x), 0)
@@ -74,11 +117,12 @@ if triton is not None:
             mask = cols < V
             x = tl.load(x_ptr + cols, mask = mask, other = float("-inf")).to(tl.float32)
             t = tl.load(t_ptr + cols, mask = mask, other = float("-inf")).to(tl.float32)
-            b_x, i_x = tl.max(x, 0, return_indices = True, return_indices_tie_break_left = True)
-            b_t, i_t = tl.max(t, 0, return_indices = True, return_indices_tie_break_left = True)
-            # Strictly greater keeps the first maximal index, as torch.argmax does.
-            a_x = tl.where(b_x > m_x, start + i_x, a_x)
-            a_t = tl.where(b_t > m_t, start + i_t, a_t)
+            b_x = tl.max(x, 0)
+            b_t = tl.max(t, 0)
+            # A tie keeps the first occurrence, including across blocks.
+            bucket = start // BLOCK
+            tile_x = tl.where(b_x > m_x, bucket, tile_x)
+            tile_t = tl.where(b_t > m_t, bucket, tile_t)
             n_x = tl.maximum(m_x, b_x)
             n_t = tl.maximum(m_t, b_t)
             z_x = tl.where(n_x == float("-inf"), 0.0, n_x)
@@ -94,31 +138,53 @@ if triton is not None:
             s_t = s_t * c_t + tl.sum(e_t, 0)
             m_x = n_x
             m_t = n_t
+        if (s_x != s_x) | (s_t != s_t):
+            a_x = _index_for_invalid_row(x_ptr, V, BLOCK)
+            a_t = _index_for_invalid_row(t_ptr, V, BLOCK)
+            hit = a_x == a_t
+        else:
+            # Different winning blocks cannot have the same first maximum.
+            # Revisit just the common block, without reducing indices inside the loop.
+            hit = tile_x == tile_t
+            if hit:
+                cols = tile_x * BLOCK + offs
+                x = tl.load(x_ptr + cols, mask = cols < V, other = float("-inf")).to(tl.float32)
+                t = tl.load(t_ptr + cols, mask = cols < V, other = float("-inf")).to(tl.float32)
+                hit = _same_argmax(x, t, m_x, m_t, offs, BLOCK)
         log_s_x = tl.log(s_x)
         log_s_t = tl.log(s_t)
         # KL = E_p[(t - m_t) - (x - m_x)] - log s_t + log s_x
         tl.store(LOSS + row, d / s_t - log_s_t + log_s_x)
         # Adding log_s to a large maximum rounds away normalization in backward.
-        # Save the two parts separately so independent logit offsets still cancel.
-        tl.store(STATS_X + 2 * row, z_x)
-        tl.store(STATS_X + 2 * row + 1, log_s_x)
-        tl.store(STATS_T + 2 * row, z_t)
-        tl.store(STATS_T + 2 * row + 1, log_s_t)
-        tl.store(HIT + row, (a_x == a_t).to(tl.int8))
+        tl.store(STATS + 2 * row, _pack_stats(log_s_x, tile_x))
+        tl.store(STATS + 2 * row + 1, _pack_stats(log_s_t, tile_t))
+        tl.store(HIT + row, hit.to(tl.int8))
+
+    @triton.jit
+    def _recover(ptr, stats, V, BLOCK: tl.constexpr):
+        # The high nibble identifies the winning block modulo 16. Scanning
+        # that residue class recovers the exact max without a full second pass.
+        tile = (stats >> 28) & 15
+        bits = stats & 0x0fffffff
+        values = tl.full((BLOCK,), -float("inf"), tl.float32)
+        for start in range(tile * BLOCK, V, 16 * BLOCK):
+            cols = start + tl.arange(0, BLOCK)
+            x = tl.load(ptr + cols, mask = cols < V, other = -float("inf")).to(tl.float32)
+            values = tl.maximum(values, x)
+        m = tl.max(values, 0)
+        return tl.where(m == -float("inf"), 0.0, m), _unpack_log_s(bits)
 
     @triton.jit
     def _soft_kl_bwd_kernel(
-        X, T, STATS_X, STATS_T, GRAD,
+        X, T, STATS, GRAD,
         stride_x, stride_t, V,
         BLOCK: tl.constexpr,  # vocab columns per loop step (power of two)
     ):
         row = tl.program_id(0).to(tl.int64)
         x_ptr = X + row * stride_x
         t_ptr = T + row * stride_t
-        z_x = tl.load(STATS_X + 2 * row)
-        log_s_x = tl.load(STATS_X + 2 * row + 1)
-        z_t = tl.load(STATS_T + 2 * row)
-        log_s_t = tl.load(STATS_T + 2 * row + 1)
+        z_x, log_s_x = _recover(x_ptr, tl.load(STATS + 2 * row), V, BLOCK)
+        z_t, log_s_t = _recover(t_ptr, tl.load(STATS + 2 * row + 1), V, BLOCK)
         g = tl.load(GRAD).to(tl.float32)
         offs = tl.arange(0, BLOCK)
         for start in range(0, V, BLOCK):
@@ -142,30 +208,32 @@ class _SoftKLSum(torch.autograd.Function):
     def forward(ctx, student, teacher):
         N, V = student.shape
         loss = torch.empty(N, dtype = torch.float32, device = student.device)
-        stats_x = loss.new_empty((N, 2))
-        stats_t = torch.empty_like(stats_x)
+        stats = torch.empty((N, 2), dtype = torch.int32, device = student.device)
         hit = torch.empty(N, dtype = torch.int8, device = student.device)
         block, warps = _launch_cfg(V)
         with torch.cuda.device(student.device):
             _soft_kl_fwd_kernel[(N,)](
-                student, teacher, loss, stats_x, stats_t, hit,
+                student, teacher, loss, stats, hit,
                 student.stride(0), teacher.stride(0), V,
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )
-        ctx.save_for_backward(student, teacher, stats_x, stats_t)
+        ctx.save_for_backward(student, teacher, stats)
         ctx.mark_non_differentiable(hit)
+        ctx.set_materialize_grads(False)
         return loss.sum(), hit
 
     @staticmethod
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_loss, grad_hit):
-        student, teacher, stats_x, stats_t = ctx.saved_tensors
+        if grad_loss is None:
+            return None, None
+        student, teacher, stats = ctx.saved_tensors
         N, V = student.shape
         grad_loss = grad_loss.to(torch.float32).reshape(1).contiguous()
         block, warps = _launch_cfg(V)
         with torch.cuda.device(student.device):
             _soft_kl_bwd_kernel[(N,)](
-                student, teacher, stats_x, stats_t, grad_loss,
+                student, teacher, stats, grad_loss,
                 student.stride(0), teacher.stride(0), V,
                 BLOCK = block, num_warps = warps, enable_fp_fusion = True,
             )

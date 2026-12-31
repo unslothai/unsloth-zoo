@@ -308,6 +308,30 @@ def test_backward_preserves_independent_student_and_teacher_shifts(monkeypatch, 
 
 
 @kernel
+def test_argmax_ties_and_wrapped_maximum_blocks(monkeypatch):
+    # Ties in blocks 0 and 16 must prefer the earlier index. Block 17
+    # has a partial tail. The student and teacher can peak independently.
+    block = 4096
+    x = torch.full((4, 17 * block + 3), 65536.0, device = _DEV)
+    t = torch.zeros_like(x)
+    x[0, [1, 16 * block]] += 12
+    t[0, 1] += 12
+    x[1, 15 * block + 3] += 12
+    t[1, 16 * block + 3] += 12
+    x[2, -1] += 12
+    t[2, -1] += 12
+    x[3, 8 * block + 7] += 12
+    t[3, [2, 8 * block + 7]] += 12
+    ref, ref_grad = _ref64(x, t)
+    xs = x.clone().requires_grad_()
+    loss, hit = _apply(monkeypatch, xs, t)
+    loss.backward()
+    assert hit.tolist() == [1, 0, 1, 0]
+    torch.testing.assert_close(loss.double(), ref, rtol = 1e-4, atol = 2e-6)
+    torch.testing.assert_close(xs.grad.double(), ref_grad, rtol = 5e-5, atol = 2e-7)
+
+
+@kernel
 @pytest.mark.parametrize("case", ["teacher_block0_masked", "two_blocks_masked", "both_block0_masked",
                                   "student_block0_masked_off_support", "bf16_spread"])
 def test_masked_or_extreme_first_block_stays_finite(monkeypatch, case):
