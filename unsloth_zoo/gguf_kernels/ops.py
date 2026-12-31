@@ -1267,14 +1267,17 @@ def _sm75_packed(x, packed, ggml_type, out, counts, trans_b):
         return False
 
 
-def _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out):
-    """The byte-permute kernel for 1-bit and 2-bit types (cuda_experts.py); False: the other routes. UNSLOTH_GGUF_EXPERTS_CUDA=0 turns it off."""
+def _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out, scales = None):
+    """The tensor-core kernel of cuda_experts.py; False: the other routes. UNSLOTH_GGUF_EXPERTS_CUDA=0 turns it off.
+    scales: those of MXFP4 and NVFP4 experts from safetensors files."""
     from . import cuda_experts as ce
 
-    if not ce.cuda_experts_take(x, packed, ggml_type, shape, trans_b) or not _env_on("UNSLOTH_GGUF_TRITON") or not _env_on("UNSLOTH_GGUF_FUSED"):
+    if not ce.cuda_experts_take(x, packed, ggml_type, shape, trans_b):
+        return False
+    if scales is None and not (_env_on("UNSLOTH_GGUF_TRITON") and _env_on("UNSLOTH_GGUF_FUSED")):
         return False
     try:
-        return ce.cuda_experts_mm(x.contiguous(), packed, ggml_type, shape, counts, trans_b, addend, out)
+        return ce.cuda_experts_mm(x.contiguous(), packed, ggml_type, shape, counts, trans_b, addend, out, scales)
     except Exception as err:
         if not _launch_ok(err):
             raise

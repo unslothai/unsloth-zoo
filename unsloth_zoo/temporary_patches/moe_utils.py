@@ -2561,17 +2561,20 @@ def _mxfp4_fused_max_rows(device):
     return _mxfp4_auto_max_rows(device)
 
 
-def _mxfp4_fused_enabled(param, dtype, rows = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below the row cutoff, 1 always, dequant and 0 never."""
+def _mxfp4_fused_enabled(param, dtype, rows = None, product = None) -> bool:
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below the row cutoff, 1 always, dequant and 0 never.
+    product: (inputs, transpose_b); the kernel of gguf_kernels/cuda_experts.py has a limit of its own."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
     mode = os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM", "auto")
     if mode in ("0", "dequant"):
         return False
+    from unsloth_zoo.mxfp4_gemm import _cuda_experts_shape, mxfp4_grouped_mm_available
     if mode != "1" and rows is not None:
-        if rows >= _mxfp4_fused_max_rows(param.device) * param.shape[0]:
+        if rows >= _mxfp4_fused_max_rows(param.device) * param.shape[0] and (
+            product is None or _cuda_experts_shape(product[0], param.data, product[1]) is None
+        ):
             return False
-    from unsloth_zoo.mxfp4_gemm import mxfp4_grouped_mm_available
     return mxfp4_grouped_mm_available(param.device)
 
 
@@ -2613,7 +2616,7 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
         and torch.is_autocast_enabled("cuda") and torch.get_autocast_dtype("cuda") == torch.bfloat16
     ):
         inputs = inputs.to(torch.bfloat16)  # what autocast does to torch._grouped_mm's operands
-    if _mxfp4_fused_enabled(param, inputs.dtype, inputs.shape[0]):
+    if _mxfp4_fused_enabled(param, inputs.dtype, inputs.shape[0], (inputs, transpose_b)):
         from unsloth_zoo.mxfp4_gemm import mxfp4_expert_grouped_mm
         return mxfp4_expert_grouped_mm(inputs, param.data, scales, counts, transpose_b = transpose_b, addend = addend)
     if recompute and os.environ.get("UNSLOTH_MXFP4_FUSED_GEMM") != "0":

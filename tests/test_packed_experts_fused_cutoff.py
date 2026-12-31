@@ -46,6 +46,7 @@ def test_auto_passes_the_format_to_the_cutoff(monkeypatch, rows_per_expert, fuse
     monkeypatch.setenv("UNSLOTH_PACKED_EXPERTS_FUSED", "auto")
     monkeypatch.setattr(mg, "packed_grouped_mm_max_rows", lambda device, fmt = None: 192 if fmt == "nvfp4" else 64)
     monkeypatch.setattr(mg, "packed_grouped_mm_available", lambda *a: True)
+    monkeypatch.setattr(mg, "_cuda_experts_shape", lambda *a: None)   # no kernel without a cutoff
     inputs = types.SimpleNamespace(is_cuda = True, dtype = torch.bfloat16, shape = (rows_per_expert * 2, 32), device = "cuda:0")
     codes = torch.zeros((2, 8, 16), dtype = torch.uint8)
     assert pe._fused_grouped_ok(inputs, codes, "nvfp4") is fused

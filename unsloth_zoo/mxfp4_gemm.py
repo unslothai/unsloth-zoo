@@ -748,6 +748,34 @@ def _addend_for(addend, shape):
 ADDEND_STATS = {"launches": 0}
 
 
+def _cuda_experts_shape(x, codes, transpose_b):
+    """(kind, (E, N, K)) of an MXFP4 stack [E, N, G, 16] or NVFP4 stack [E, N, K / 2] whose product the tensor-core kernel of
+    gguf_kernels/cuda_experts.py runs, else None. Decode rows keep the GEMV."""
+    if x.device.type != "cuda" or torch.compiler.is_compiling() or is_rocm_torch(torch) or 2 * x.shape[0] <= codes.shape[0]:
+        return None
+    from unsloth_zoo.gguf_kernels import cuda_experts as ce
+    if ce._runtime._capturing(x.device):
+        return None
+    mxfp4 = codes.dim() == 4
+    shape = (codes.shape[0], codes.shape[1], codes.shape[2] * (32 if mxfp4 else 2))
+    kind = ce.MXFP4_SPLIT if mxfp4 else ce.NVFP4_SPLIT
+    return (kind, shape) if codes.device == x.device and ce.cuda_experts_take(x, codes, kind, shape, transpose_b) else None
+
+
+def _cuda_experts(x, codes, scales, glob, multiply, counts, transpose_b, addend, out):
+    """False: not run, the Triton kernel does it."""
+    taken = _cuda_experts_shape(x, codes, transpose_b)
+    if taken is None or out.dtype != x.dtype or not out.is_contiguous():
+        return False
+    from unsloth_zoo.gguf_kernels.ops import _cuda_experts as run
+    kind, shape = taken
+    side = scales.contiguous().view(*shape[:2], -1)
+    return run(
+        x, codes.contiguous(), kind, shape, counts.to(device = x.device), transpose_b, None if addend is None else addend.contiguous(), out,
+        (side, glob, bool(multiply)),
+    )
+
+
 def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, config = None, addend = None):
     """Grouped x @ P[e]^T (transpose_b) or x @ P[e]; x rows sorted by expert, counts (E,) int32 on device.
     addend: a tensor of the product's shape, added to it before the result is rounded."""
@@ -763,6 +791,8 @@ def mxfp4_grouped_mm(x, blocks, scales, counts, transpose_b = True, out = None, 
     if addend is not None:
         addend = _addend_for(addend, shape)
     with torch.cuda.device(x.device):
+        if config is None and _cuda_experts(x, blocks, scales, None, False, counts, transpose_b, addend, out):
+            return out
         return _launch(x, blocks, scales, counts, out, transpose_b, config, lambda kernel: kernel, addend = addend)
 
 
@@ -1210,6 +1240,10 @@ def packed_grouped_mm(x, codes, scales, glob, counts, fmt, transpose_b = True, m
     if f == 0:
         g = glob.to(torch.float32).reshape(E, -1).contiguous()
         parts = g.shape[1]
+        if config is None:
+            with torch.cuda.device(x.device):
+                if _cuda_experts(x, codes, scales, g, multiply, counts, transpose_b, addend, out):
+                    return out
     else:
         g, parts = x, 1
     columns_first = False
@@ -1257,7 +1291,7 @@ def _packed_default_max_rows(capability):
 
 
 # Cards measured on their own, NVFP4 experts only; other sm_89 cards differ.
-_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160}
+_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160, "NVIDIA GeForce RTX 3060": 160}
 
 
 def packed_grouped_mm_max_rows(device = None, fmt = None):

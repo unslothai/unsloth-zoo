@@ -46,7 +46,7 @@ def test_sm120_dequantizes_from_768(arch, rows):
     assert not fused(arch((12, 0)), rows)
 
 
-@pytest.mark.parametrize("capability", [(8, 0), (8, 6), (9, 0), (10, 0), (12, 1)])
+@pytest.mark.parametrize("capability", [(8, 0), (9, 0), (10, 0), (12, 1)])
 def test_other_archs_keep_192(arch, capability):
     param = arch(capability)
     assert fused(param, 191)
@@ -58,6 +58,16 @@ def test_other_archs_keep_192(arch, capability):
 @pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU"])
 def test_rtx40_fuses_below_384(arch, rows, want, name):
     assert fused(arch((8, 9), name = name), rows) is want
+
+
+def test_the_tensor_core_kernel_has_a_limit_of_its_own(arch, monkeypatch):
+    param = arch((8, 6))
+    param.data = None
+    monkeypatch.setattr(mg, "_cuda_experts_shape", lambda x, codes, transpose_b: None if transpose_b else (0, 0))
+    rows = 512 * E
+    assert [mu._mxfp4_fused_enabled(param, torch.bfloat16, rows, (None, t)) for t in (True, False)] == [False, True]
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "dequant")
+    assert not mu._mxfp4_fused_enabled(param, torch.bfloat16, rows, (None, False))
 
 
 @pytest.mark.parametrize("rows, want", [(191, True), (192, True), (256, True), (319, True), (320, False), (1024, False)])

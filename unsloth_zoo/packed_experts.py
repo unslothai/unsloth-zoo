@@ -701,21 +701,24 @@ def _out_dim(codes, fmt, transpose_b):
     return N if transpose_b else K
 
 
-def _fused_grouped_ok(inputs, codes, fmt):
-    """In auto mode, decode-in-GEMM runs below the per-expert row cutoff; past it cuBLAS on dense chunks wins."""
+def _fused_grouped_ok(inputs, codes, fmt, transpose_b = True):
+    """In auto mode, the Triton kernel runs below the per-expert row cutoff; past it cuBLAS on dense chunks wins.
+    The kernel of gguf_kernels/cuda_experts.py has a limit of its own."""
     if not inputs.is_cuda or inputs.dtype not in (torch.bfloat16, torch.float16):
         return False
     from unsloth_zoo import mxfp4_gemm
     mode = mxfp4_gemm.packed_grouped_mm_mode()
     if mode == "0":
         return False
-    if mode == "auto" and inputs.shape[0] >= mxfp4_gemm.packed_grouped_mm_max_rows(inputs.device, fmt) * codes.shape[0]:
+    if mode == "auto" and inputs.shape[0] >= mxfp4_gemm.packed_grouped_mm_max_rows(inputs.device, fmt) * codes.shape[0] and (
+        fmt != "nvfp4" or mxfp4_gemm._cuda_experts_shape(inputs, codes, transpose_b) is None
+    ):
         return False
     return mxfp4_gemm.packed_grouped_mm_available(inputs.device, fmt, inputs.dtype)
 
 
 def _grouped_impl(inputs, codes, scales, glob, counts, fmt, transpose_b, multiply, addend = None):
-    if _fused_grouped_ok(inputs, codes, fmt):
+    if _fused_grouped_ok(inputs, codes, fmt, transpose_b):
         from unsloth_zoo.mxfp4_gemm import packed_grouped_mm
         PACKED_EXPERT_STATS["fused"] += 1
         return packed_grouped_mm(
