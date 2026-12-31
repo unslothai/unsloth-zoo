@@ -32,7 +32,7 @@ def export(tmp_path_factory, monkeypatch):
         return [output], False
 
     monkeypatch.setattr(loader, "_save_merged", save_merged)
-    monkeypatch.setattr(loader, "_patched_converter", lambda converter: converter)
+    monkeypatch.setattr(loader, "_patched_converter", lambda converter: (converter, {}))
     monkeypatch.setattr(loader, "_loaded_remote_code", lambda *args: False)
     monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **kwargs: ("quantizer", "converter"))
     monkeypatch.setattr(llama_cpp, "convert_to_gguf", convert)
