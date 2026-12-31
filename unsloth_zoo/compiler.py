@@ -39,6 +39,8 @@ from .utils import (
     _get_dtype,
     is_main_process,
     current_rank,
+    rank_alone,
+    is_rank_alone,
     torch_distributed_is_initialized,
     distributed_function,
     distributed_any,
@@ -1144,7 +1146,7 @@ pass
 def get_compile_folder(use_tempfile=False):
     # tempfile.gettempdir() can differ by node: never broadcast rank 0's temp path.
     use_temp = UNSLOTH_COMPILE_USE_TEMP or use_tempfile
-    if torch_distributed_is_initialized():
+    if torch_distributed_is_initialized() and not is_rank_alone():
         # A rank can fall back before the process group exists, so converge that rank-local state.
         use_temp = distributed_any(use_temp)
     if use_temp:
@@ -2030,8 +2032,12 @@ def _compiled_cache_decision(function_location, write_new_source, overwrite, kee
     try:
         with open(function_location, "rb") as f:
             retained_digest = hashlib.sha256(f.read()).hexdigest()
-        if not keep_retained and retained_digest != generated_digest:
-            return True, generated_digest
+        if retained_digest != generated_digest:
+            if not keep_retained:
+                return True, generated_digest
+            # Another rank may be part-way through writing it; without the lock the first read stands.
+            with contextlib.suppress(Exception), get_lock(function_location), open(function_location, "rb") as f:
+                retained_digest = hashlib.sha256(f.read()).hexdigest()
         return False, retained_digest
     except Exception:
         # Unknown retained bytes cannot establish cross-rank agreement.
@@ -2090,7 +2096,7 @@ pass
 def _cache_verification_error(
     function_location, expected_digest, visibility_timeout=None,
 ):
-    if not torch_distributed_is_initialized():
+    if is_rank_alone() or not torch_distributed_is_initialized():
         return None
     local_error = None
     try:
@@ -2196,6 +2202,19 @@ def _compile_versions_scope(function):
     return wrapper
 
 
+def _trl_trainers_rank_alone(function):
+    """One rank may fail to import a TRL trainer that the others build: broadcasts would then pair up across trainers."""
+    @functools.wraps(function)
+    def wrapper(name, new_source, model_location, *args, **kwargs):
+        if str(model_location).split(".", 1)[0] != "trl":
+            return function(name, new_source, model_location, *args, **kwargs)
+        with rank_alone():
+            return function(name, new_source, model_location, *args, **kwargs)
+
+    return wrapper
+
+
+@_trl_trainers_rank_alone
 def create_new_function(
     name,
     new_source,
@@ -4861,9 +4880,9 @@ torch_bfloat16 = torch.bfloat16
 torch_float32 = torch.float32
 torch_nn_Linear = torch.nn.Linear
 torch_lora_first = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") != "0"
-# 4-bit and other packed layers of a split model or with several adapters: 0.8% and 0.6% slower at 1 x 512 tokens (RTX 3060),
-# else equal or faster.
-torch_lora_first_more_packed = torch_os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") in ("all",)
+# Packed layers of a split model or with several adapters: for fewer rows (batch x tokens) this order was up to 0.8% slower
+# (1 x 512 tokens, RTX 3060). Compiled layers have no limit: it would add a guard on the shape.
+torch_lora_first_min_rows = 768
 
 def lora_first_wanted():
     # GRPO with vLLM turns this off for its steps: vLLM rounds the base product before it adds the LoRA term.
@@ -4874,18 +4893,25 @@ def lora_input_already_there(module, x):
     # A model split over several cards has accelerate's hook on every layer. It moves the input to the layer's card.
     state = module.__dict__
     hook, forward = state["_hf_hook"], state.get("forward")
-    return (
+    if not (
         # Not the plain name: create_new_function would import the peft module's over the generated module's own.
         type(hook).__qualname__ == "AlignDevicesHook"
         and type(hook).__module__ == "accelerate.hooks"
         and not (hook.offload or hook.no_grad)
         and hook.execution_device in (x.device, str(x.device), x.device.index)
-        and getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
-        # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
-        and "_old_forward" in state
-        and isinstance(module._old_forward, torch_types.MethodType)
-        and module._old_forward.__func__ is type(module).forward
-    )
+    ):
+        return False
+    inside = getattr(getattr(forward, "func", None), "__module__", None) == "accelerate.hooks"
+    if inside:
+        if "_old_forward" not in state:
+            return False
+        forward = module._old_forward
+    if not isinstance(forward, torch_types.MethodType):
+        return False
+    if "_unsloth_lora_add" in state and str(forward.__func__.__module__).startswith("unsloth."):
+        return True  # an int8 or FP8 base: Unsloth binds its own forward, inside or in place of accelerate's
+    # Dynamo of torch 2.10 and 2.11 finds __func__ only this way, not with getattr or in __dict__.
+    return inside and module._old_forward.__func__ is type(module).forward
 
 def lora_plain_module(module, x):
     # Nothing replaced the module's forward or hooked it. An int8 base sets both forward and _unsloth_lora_add.
@@ -4893,8 +4919,7 @@ def lora_plain_module(module, x):
     if state["_forward_hooks"] or state["_forward_pre_hooks"] or state["_backward_hooks"] or state["_backward_pre_hooks"]:
         return False
     if "_hf_hook" in state:
-        packed = getattr(module, "_unsloth_lora_add", None) is not None
-        return (torch_lora_first_more_packed or not packed) and lora_input_already_there(module, x)
+        return lora_input_already_there(module, x)
     return "forward" not in state or "_unsloth_lora_add" in state
 
 def lora_first_decode(x, base):
@@ -4946,9 +4971,23 @@ def lora_first_forward(self, x, args, kwargs):
     add = getattr(base, "_unsloth_lora_add", None)
     if add is None and type(base) is not torch_nn_Linear:
         return None
-    if add is not None and len(self.active_adapters) > 1 and not torch_lora_first_more_packed:
+    if (
+        add is not None
+        and not compiling
+        and (len(self.active_adapters) > 1 or "_hf_hook" in base.__dict__)
+        and x.numel() < torch_lora_first_min_rows * x.shape[-1]
+    ):
         return None
-    x2 = x.reshape(-1, x.shape[-1]).to(dtype)
+    x2 = x.reshape(-1, x.shape[-1])
+    # A compiled 4-bit layer of a model loaded in float32 multiplies in float32 and returns x's dtype.
+    if not (
+        compiling
+        and x.dtype is torch_float32
+        and type(base).__qualname__ == "Linear4bit"
+        and base.compute_dtype is torch_float32
+        and "_unsloth_lora_add" not in base.__dict__
+    ):
+        x2 = x2.to(dtype)
     if add is not None:
         add = add(x2)
         if add is None:
@@ -4977,6 +5016,8 @@ def lora_first_forward(self, x, args, kwargs):
     # The scale goes into the next product, as in Core's decode: the LoRA needs no buffer filled with zeros.
     scale_later = decode is not None and add is None and delta is None and not compiling
     scale = 1
+    # Several adapters on a packed layer: one product for all, or each more pass over the output costs 0.5% of a step (1 x 512).
+    joined = [] if add is not None and len(adapters) > 1 else None
     for adapter in adapters:
         A, B, scaling = self.lora_A[adapter].weight, self.lora_B[adapter].weight, self.scaling[adapter]
         if decode is not None and not compiling:
@@ -4989,7 +5030,9 @@ def lora_first_forward(self, x, args, kwargs):
         xA = dropped @ A.to(dtype).t()
         xA = xA.reshape(-1, xA.shape[-1])
         Bt = B.to(dtype).t()
-        if scale_later:
+        if joined is not None:
+            joined.append((xA, Bt, scaling))
+        elif scale_later:
             if delta is None:
                 delta, scale = xA @ Bt, scaling
             else:
@@ -4998,6 +5041,12 @@ def lora_first_forward(self, x, args, kwargs):
             delta = torch_addmm(xA.new_zeros(1), xA, Bt, alpha = scaling, beta = 0)
         else:
             delta = torch_addmm(delta, xA, Bt, alpha = scaling)
+    if joined:
+        same = all(part[2] == scaling for part in joined)
+        xA = torch.cat([part[0] for part in joined], dim = 1)
+        Bt = torch.cat([part[1] if same else part[1] * part[2] for part in joined], dim = 0)
+        alpha, beta = scaling if same else 1, 0 if delta is None else 1
+        delta = torch_addmm(xA.new_zeros(1) if delta is None else delta, xA, Bt, alpha = alpha, beta = beta)
     if add is not None:
         output = add(delta)
     elif scale_later:
@@ -6542,9 +6591,12 @@ def _unpatch_modeling_file(modeling_file, model_location = None):
         [key for container, key in originals if container is None],
     )
     vars(modeling_file).pop("__UNSLOTH_PATCHED__", None)
+    from unsloth_zoo.model_patches_on_import import is_waiting
     from unsloth_zoo.temporary_patches import TEMPORARY_PATCHES
 
     for temporary_patch in TEMPORARY_PATCHES:
+        if is_waiting(temporary_patch):
+            continue
         try:
             if "phase" in inspect.signature(temporary_patch).parameters:
                 temporary_patch(phase="pre_compile")
@@ -6645,6 +6697,9 @@ def unsloth_compile_transformers(
         _unpatch_modeling_file(modeling_file, model_location)
     if not hasattr(modeling_file, "__UNSLOTH_PATCHED__"):
         _MODELING_FILE_ORIGINALS.pop(model_location, None)
+        from .model_patches_on_import import patch_before_compile
+
+        patch_before_compile(model_location)
     disable_compile_functions = set(DISABLE_COMPILE_FUNCTIONS)
     disable_compile_functions.update(DISABLE_COMPILE_MODEL_FUNCTIONS.get(model_type, ()))
     function_source_rewrites = model_function_source_rewrites(modeling_file, model_type)

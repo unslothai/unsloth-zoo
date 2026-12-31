@@ -7278,11 +7278,61 @@ def _routed_norm(x, weight, eps):
     return _centered_norm(x, weight, eps)
 
 
+class _ProjectedHalves(NamedTuple):
+    split: ane._Split
+    joined: mx.array
+    parts: tuple
+
+
+def _projection_format(proj, dtype):
+    if not isinstance(proj, nn.QuantizedLinear) or proj.training or proj.mode != "affine":
+        return None
+    call = _stock_call(proj, ane._TILE)
+    if (call not in (nn.QuantizedLinear.__call__, repack.RepackedLinear.__call__, repack.RepackedRecordLinear.__call__)
+            and call not in _ONE_ROW_STOCK_CALLS):
+        return None
+    route = prefill_route(proj, ane._TILE)
+    if route == "int8" or route != prefill_route(proj, ane._TILE // 2):
+        return None
+    return route, dtype, ane._logical_shape(proj), ane._dtype(proj), proj.group_size, proj.bits, type(proj).__name__
+
+
+def _project_attention(proj, x):
+    block = getattr(_CENTERED_NATIVE, "block", None)
+    split = vars(block).get(ane._STATE) if hasattr(type(block), "_unsloth_ane_native") else None
+    if (split is None or ane._ABANDONED or split.failed or split.group is None or split.overlap is None
+            or _INT8_PREFILL_CHECKS.get() is False or split.overlap != _projection_format(proj, x.dtype)):
+        return proj(x)
+    key = type(proj), _stock_call(proj, ane._TILE), split.overlap
+    verdicts = split.group.projections
+    verdict = verdicts.get(key)
+    if verdict is False:
+        return proj(x)
+    parts = tuple(proj(part) for part in mx.split(x, 2, axis = 1))
+    joined = mx.concatenate(parts, axis = 1)
+    if verdict is None:
+        full = proj(x)
+        verdicts[key] = verdict = mx.array_equal(joined.view(mx.uint8), full.view(mx.uint8)).item()
+        if not verdict:
+            return full
+    _CENTERED_NATIVE.block = _ProjectedHalves(split, joined, parts)
+    return joined
+
+
 def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
     block = getattr(_CENTERED_NATIVE, "block", None)
     args = residual, attention, post_weight, pre_weight
     if not _centered_joins(*args):
         return _centered_mlp_input(*args, post_eps, pre_eps)
+    if isinstance(block, _ProjectedHalves):
+        if block.joined is not attention:
+            return _centered_join(*args, post_eps, pre_eps)
+        rows = mx.split(residual, 2, axis = 1)
+        h, parts = zip(*(_centered_join(r, x, post_weight, pre_weight, post_eps, pre_eps)
+                         for r, x in zip(rows, block.parts)))
+        normed = mx.concatenate(parts, axis = 1)
+        _CENTERED_NATIVE.block = _ProjectedHalves(block.split, normed, parts)
+        return mx.concatenate(h, axis = 1), normed
     layout = None if block is None else _lane_block_table(block, attention)
     if layout is None or not _centered_joins(*args, layout = layout):
         return _centered_join(*args, post_eps, pre_eps)
@@ -7382,7 +7432,11 @@ def _centered_routed_class(base):
         outer_block = getattr(_CENTERED_NATIVE, "block", None)
         outer_norm = getattr(_VERIFY_STATE, "dense_simd_norm", None)
         block = self.get("mlp")
-        _CENTERED_NATIVE.block = block if block is not None and "_unsloth_lane_block" in vars(block) else None
+        if (block is not None and "_unsloth_lane_block" not in vars(block)
+                and not (ane._STATE in vars(block) and args and isinstance(args[0], mx.array)
+                         and args[0].shape[:2] == (1, ane._TILE))):
+            block = None
+        _CENTERED_NATIVE.block = block
         try:
             return routed(self, *args, **kwargs)
         finally:
@@ -7812,7 +7866,10 @@ def _gated_attention_class(base):
         gate = project("gate_proj")
         if output.dtype == gate.dtype == dtype:
             y = _lane_product(self.o_proj, gate, output, mx.sigmoid)
-            return self.o_proj(_attention_gate(output, gate)) if y is None else y
+            if y is not None:
+                return y
+            gated = _attention_gate(output, gate)
+            return _project_attention(self.o_proj, gated) if batch == 1 and length == ane._TILE else self.o_proj(gated)
         return self.o_proj(output * mx.sigmoid(gate))
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
@@ -18554,12 +18611,10 @@ def _draft_convolution_kernel(residual):
         input_names = ["hidden", "dynamic", "base", *(["residual"] if residual else [])], output_names = ["out"],
         ensure_row_contiguous = False, compile_options = {"math_mode": "safe"},
         source = r"""
-            uint i = thread_position_in_grid.x;
-            uint C = hidden_shape[2], L = hidden_shape[1];
-            if (i >= hidden_shape[0] * L * C) return;
-            uint c = i % C, r = (i / C) % L, b = i / (C * L);
+            uint c = thread_position_in_grid.x, r = thread_position_in_grid.y, b = thread_position_in_grid.z;
+            uint i = (b * hidden_shape[1] + r) * hidden_shape[2] + c;
             T sum = T(0);
-            for (uint t = 0; t < base_shape[0]; ++t) {
+            for (uint t = 0; t < TAPS; ++t) {
                 T v = r < t ? T(0) : hidden[b * hidden_strides[0] + (r - t) * hidden_strides[1] + c * hidden_strides[2]];
                 T k = T(float(base[t * base_strides[0] + c * base_strides[1]])
                       + float(dynamic[b * dynamic_strides[0] + r * dynamic_strides[1]
@@ -18581,7 +18636,8 @@ def _draft_convolution(hidden, dynamic, base, group_size, residual = None):
         return None
     return _draft_convolution_kernel(residual is not None)(
         inputs = [hidden, dynamic, base, *([] if residual is None else [residual])],
-        template = [("T", hidden.dtype), ("GROUP", group_size)], grid = (hidden.size, 1, 1),
+        template = [("T", hidden.dtype), ("GROUP", group_size), ("TAPS", base.shape[0])],
+        grid = (hidden.shape[2], hidden.shape[1], hidden.shape[0]),
         threadgroup = (256, 1, 1), output_shapes = [hidden.shape], output_dtypes = [hidden.dtype])[0]
 
 
@@ -18607,18 +18663,23 @@ def _draft_selector_kernel():
                 total = simd_sum(total);
                 if (lane == 0) scores[candidate] = float(T(float(unary[(b * LENGTH + p) * TOP + candidate]) + float(T(total))));
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                if (thread_index_in_threadgroup == 0) {
-                    uint best = 0;
-                    for (uint j = 1; j < TOP; ++j) if (scores[j] > scores[best]) best = j;
-                    previous = ids[(b * LENGTH + p) * TOP + best];
-                    path[b * LENGTH + p] = previous;
+                if (candidate == 0) {
+                    float score = lane < TOP ? scores[lane] : -INFINITY;
+                    float peak = simd_max(isnan(score) ? -INFINITY : score);
+                    uint best = simd_min(score == peak ? lane : 32u);
+                    if (isnan(scores[0])) best = 0;  // No later score compares greater than an initial NaN.
                     if (SOFTCAP) {
                         const float cap = as_type<float>(uint(SOFTCAP));
-                        for (uint j = 0; j < TOP; ++j) scores[j] = cap * metal::precise::tanh(scores[j] / cap);
+                        score = cap * metal::precise::tanh(score / cap);
                     }
+                    float value = exp(score - simd_shuffle(score, best));
                     float denominator = 0.0f;
-                    for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - scores[best]);
-                    confidence[b * LENGTH + p] = 1.0f / denominator;
+                    for (uint j = 0; j < TOP; ++j) denominator += simd_shuffle(value, j);
+                    if (lane == 0) {
+                        previous = ids[(b * LENGTH + p) * TOP + best];
+                        path[b * LENGTH + p] = previous;
+                        confidence[b * LENGTH + p] = 1.0f / denominator;
+                    }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
             }
@@ -18829,11 +18890,8 @@ _DRAFT_TREE_KERNEL = r"""
     threadgroup uint entries[CAP * TOP];
     threadgroup int parents[CAP], tokens[CAP], depths[CAP];
     threadgroup float totals[CAP], logqs[CAP], frontier_logq[CAP * TOP];
-    threadgroup uint frontier_size, taken, expand;
+    uint size = 0;
     if (thread_index_in_threadgroup == 0) {
-        frontier_size = 0;
-        taken = 1;
-        expand = 0;
         parents[0] = -1;
         tokens[0] = anchor[0];
         depths[0] = 0;
@@ -18841,10 +18899,9 @@ _DRAFT_TREE_KERNEL = r"""
         logqs[0] = 0.0f;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint step = 0; step + 1 < CAP; ++step) {
-        const uint node = expand;
+    for (uint node = 0; node + 1 < CAP; ++node) {
         const int position = depths[node];
-        const bool grows = position < int(LENGTH) && node < CAP;
+        const bool grows = position < int(LENGTH);
         if (grows) {
             const uint previous = uint(tokens[node]);
             const uint token = ids[position * TOP + candidate];
@@ -18871,107 +18928,96 @@ _DRAFT_TREE_KERNEL = r"""
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (thread_index_in_threadgroup == 0) {
+        if (candidate == 0) {
             if (grows) {
-                float top = scores[0];
-                for (uint j = 1; j < TOP; ++j) top = max(top, scores[j]);
+                // Keep both sums in candidate order. Rounding can change the next node.
+                const float sc = lane < TOP ? scores[lane] : -INFINITY;
+                float top = simd_shuffle(sc, 0);
+                for (uint j = 1; j < TOP; ++j) top = max(top, simd_shuffle(sc, j));
+                const float weight = exp(sc - top);
                 float denominator = 0.0f;
-                for (uint j = 0; j < TOP; ++j) denominator += exp(scores[j] - top);
-                const float log_denominator = log(denominator);
+                for (uint j = 0; j < TOP; ++j) denominator += simd_shuffle(weight, j);
+                const float logq = sc - top - log(denominator);
                 const uint depth = min(uint(position), uint(DEPTHS) - 1u);
-                const uint base = frontier_size;
+                const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
+                const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
+                const float neg_logp = log(1.0f + exp(-z));
+                const float prob = exp(-neg_logp);
                 float prob_sum = 0.0f;
-                for (uint j = 0; j < TOP; ++j) {
-                    const float logq = scores[j] - top - log_denominator;
-                    const float q = clamp(exp(logq), 1e-6f, 1.0f - 1e-6f);
-                    const float z = calibration[depth] + calibration[DEPTHS + depth] * log(q / (1.0f - q));
-                    const float neg_logp = log(1.0f + exp(-z));
-                    prob_sum += exp(-neg_logp);
-                    frontier[frontier_size] = totals[node] - neg_logp;
-                    frontier_logq[frontier_size] = logq;
-                    entries[frontier_size] = node | (j << 8) | (uint(position) << 16);
-                    ++frontier_size;
+                for (uint j = 0; j < TOP; ++j) prob_sum += simd_shuffle(prob, j);
+                if (lane < TOP) {
+                    float total = totals[node] - neg_logp;
+                    if (prob_sum > 1.0f) total -= log(prob_sum);
+                    frontier[size + lane] = total;
+                    frontier_logq[size + lane] = logq;
+                    entries[size + lane] = node | (lane << 8) | (uint(position) << 16);
                 }
-                if (prob_sum > 1.0f) {
-                    const float log_norm = log(prob_sum);
-                    for (uint j = 0; j < TOP; ++j) frontier[base + j] -= log_norm;
+                size += TOP;
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            float local_best = -INFINITY;
+            uint first = 0;
+            for (uint i = lane; i < size; i += 32) {
+                if (frontier[i] > local_best) {
+                    local_best = frontier[i];
+                    first = i;
                 }
             }
-            float best = -INFINITY;
-            uint at = 0;
-            for (uint i = 0; i < frontier_size; ++i) if (frontier[i] > best) { best = frontier[i]; at = i; }
-            const uint entry = entries[at], from = entry & 255u, j = (entry >> 8) & 255u, p = entry >> 16;
-            frontier[at] = -INFINITY;
-            const uint row = taken++;
-            parents[row] = int(from);
-            tokens[row] = int(ids[p * TOP + j]);
-            depths[row] = depths[from] + 1;
-            totals[row] = best;
-            logqs[row] = frontier_logq[at];
-            expand = row;
+            const float peak = simd_max(local_best);
+            const uint at = simd_min(local_best == peak ? first : size);
+            const float best = simd_shuffle(local_best, at & 31u);
+            simdgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                const uint entry = entries[at], from = entry & 255u, j = (entry >> 8) & 255u, p = entry >> 16;
+                frontier[at] = -INFINITY;
+                const uint row = node + 1;
+                parents[row] = int(from);
+                tokens[row] = int(ids[p * TOP + j]);
+                depths[row] = depths[from] + 1;
+                totals[row] = best;
+                logqs[row] = frontier_logq[at];
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (TAKEN && thread_index_in_threadgroup == 0) {
-        // A row whose children are not all the row after it keeps its state for them, in a slot of its own.
-        int slots[CAP], kept = 0;
-        for (uint at = 0; at < CAP; ++at) {
-            const int up = parents[at];
-            tree_tokens[at] = tokens[at];
-            tree_rank[at] = int(at);
-            tree_score[at] = totals[at];
-            tree_logq[at] = logqs[at];
-            tree_depth[at] = depths[at];
-            tree_parent[at] = up;
-            for (int d = 0; d < int(A); ++d) tree_path[at * A + d] = d < depths[at] ? tree_path[uint(up) * A + d] : 0;
-            tree_path[at * A + depths[at]] = int(at);
-            slots[at] = -1;
-            for (uint child = at + 2; child < CAP; ++child) if (uint(parents[child]) == at) slots[at] = kept;
-            kept += slots[at] >= 0;
-            tree_fork[at] = slots[at];
-            tree_back[at] = at != 0 && up != int(at) - 1 ? slots[up] : -1;
+
+    // The frontier is retired. Each token can hold its fork slot once emitted.
+    threadgroup uint* rank = entries;
+    threadgroup int* slots = tokens;
+    if (candidate == 0) {
+        if (lane == 0) {
+            int kept = 0;
+            uint stack[CAP], top = 1;
+            stack[0] = 0;
+            for (uint out = 0; out < CAP; ++out) {
+                const uint at = TAKEN ? out : stack[--top];
+                rank[at] = out;
+                tree_tokens[out] = tokens[at];
+                if (TAKEN) {
+                    slots[at] = -1;
+                    for (uint child = at + 2; child < CAP; ++child) if (uint(parents[child]) == at) slots[at] = kept;
+                    kept += slots[at] >= 0;
+                } else {
+                    const uint first_child = top;
+                    for (int child = int(CAP) - 1; child > int(at); --child) {
+                        if (uint(parents[child]) == at) stack[top++] = child;
+                    }
+                    slots[at] = top - first_child > 1 ? kept++ : -1;
+                }
+            }
         }
-    } else if (thread_index_in_threadgroup == 0) {
-        // Preorder; a node's children are those with its index as parent, in taking order.
-        const uint n = CAP;
-        int stack[CAP], rank[CAP], slots[CAP];
-        uint top = 0, out = 0;
-        stack[top++] = 0;
-        int open_forks = 0;
-        for (uint i = 0; i < n; ++i) slots[i] = -1;
-        while (top > 0) {
-            const uint at = uint(stack[--top]);
-            rank[at] = int(out);
-            tree_tokens[out] = tokens[at];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint at = lane; at < CAP; at += 32) {
+            const int out = rank[at], p = parents[at], up = p < 0 ? -1 : int(rank[p]);
             tree_rank[out] = int(at);
             tree_score[out] = totals[at];
             tree_logq[out] = logqs[at];
             tree_depth[out] = depths[at];
-            tree_parent[out] = at == 0 ? -1 : rank[parents[at]];
-            for (uint d = 0; d < A; ++d) tree_path[out * A + d] = 0;
-            if (at != 0) {
-                const int up = rank[parents[at]];
-                for (int d = 0; d < depths[at]; ++d) tree_path[out * A + d] = tree_path[up * A + d];
-            }
-            tree_path[out * A + depths[at]] = int(out);
-            uint children = 0;
-            for (int child = int(n) - 1; child > int(at); --child) {
-                if (uint(parents[child]) == at) {
-                    stack[top++] = child;
-                    ++children;
-                }
-            }
-            tree_fork[out] = -1;
-            tree_back[out] = -1;
-            if (children > 1) {
-                // The slot stays this node's while its children run, so nested forks stack up.
-                slots[at] = open_forks++;
-                tree_fork[out] = slots[at];
-            }
-            if (at != 0 && out > 0 && tree_parent[out] != int(out) - 1) {
-                tree_back[out] = slots[parents[at]];
-            }
-            ++out;
+            tree_parent[out] = up;
+            tree_fork[out] = slots[at];
+            tree_back[out] = up < 0 || up + 1 == out ? -1 : slots[p];
+            for (int d = depths[at] + 1; d < int(A); ++d) tree_path[out * A + d] = 0;
+            for (int i = int(at); i >= 0; i = parents[i]) tree_path[out * A + depths[i]] = rank[i];
         }
     }
 """

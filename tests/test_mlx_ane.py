@@ -14,6 +14,40 @@ pytest.importorskip("mlx.core")
 from unsloth_zoo.mlx import ane  # noqa: E402
 
 
+@pytest.mark.skipif(mlx_is_simulated(), reason = "Requires real MLX dtype views")
+@pytest.mark.parametrize("rows", [63, 64])
+def test_merge_rejects_nonfinite_partial_before_returning(rows):
+    mx = ane.mx
+    partial = mx.ones((32, rows), mx.float16)
+    y = mx.ones((rows, 32), mx.bfloat16)
+    assert mx.array_equal(ane._merge(y, partial), y + y).item()
+    partial[-1, -2] = -float("inf")
+    with pytest.raises(ane.AneError, match = "non-finite"):
+        ane._merge(y, partial)
+
+
+@pytest.mark.skipif(mlx_is_simulated(), reason = "Requires real MLX dtype views")
+def test_overlap_needs_equal_output_before_timing(monkeypatch, tmp_path):
+    mx = ane.mx
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
+    times = iter([10, 8])
+    monkeypatch.setattr(ane, "_median_ms", lambda f, **kw: (mx.eval(f()), next(times))[1])
+
+    class Split:
+        tile = 64
+        rest = [SimpleNamespace(dtype = mx.float16)]
+        drift = True
+
+        def __call__(self, x, halves = None):
+            return x + 1 if halves is not None and self.drift else x
+
+    proj = ane.nn.QuantizedLinear(64, 64, bias = False, bits = 4)
+    split = Split()
+    assert not ane._overlap_wins(split, proj, False, "different")
+    split.drift = False
+    assert ane._overlap_wins(split, proj, True, "same")
+
+
 @pytest.mark.skipif(mlx_is_simulated(), reason = "Requires MLX quantization and Hadamard transforms")
 def test_short_program_reuses_the_full_tiles_quantized_weights():
     mlp = SimpleNamespace(**{
