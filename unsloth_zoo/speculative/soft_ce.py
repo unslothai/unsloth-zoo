@@ -47,7 +47,7 @@ def fused_soft_kl_enabled():
 if triton is not None:
 
     @triton.jit
-    def _same_argmax(x, t, m_x, m_t, offs, BLOCK: tl.constexpr):
+    def _same_argmax(x, t, m_x, m_t, offs, BLOCK: tl.constexpr):  # columns in the winning tile
         # The first column attaining either maximum decides the match.
         # Encode a mismatch in its low bit to break ties with one reduction.
         a = x == m_x
@@ -56,7 +56,7 @@ if triton is not None:
         return (first & 1) == 0
 
     @triton.jit(noinline = True)
-    def _index_for_invalid_row(ptr, V, BLOCK: tl.constexpr):
+    def _index_for_invalid_row(ptr, V, BLOCK: tl.constexpr):  # vocab columns per reduction
         # NaN does not compare equal to a maximum. Mirror the original indexed
         # reductions on these rows so a non-finite loss cannot change hit counts.
         offs = tl.arange(0, BLOCK)
@@ -161,7 +161,7 @@ if triton is not None:
         tl.store(HIT + row, hit.to(tl.int8))
 
     @triton.jit
-    def _recover(ptr, stats, V, BLOCK: tl.constexpr):
+    def _recover(ptr, stats, V, BLOCK: tl.constexpr):  # tile width used in forward
         # The high nibble identifies the winning block modulo 16. Scanning
         # that residue class recovers the exact max without a full second pass.
         tile = (stats >> 28) & 15
