@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import itertools
 import math
 import sys
@@ -1809,6 +1810,29 @@ def test_invariant_attention_rows_are_their_one_row_calls_and_near_fp32():
     if not invariant_attention_available():
         pytest.skip("needs an Apple GPU")
     probe_invariant_attention()
+    attention.probe_batch_attention()
+
+
+def test_batch_attention_keeps_each_span_inside_the_sliced_cache(monkeypatch):
+    q = mx.zeros((3, 8, 1, 64), mx.float16)
+    k = mx.broadcast_to(mx.arange(600).astype(q.dtype)[None, None, :, None], (3, 1, 600, 64))
+    pads, lag = (300, 100, 137), (200, 50, 12)
+    calls = []
+
+    def launch(*, inputs, **kwargs):
+        calls.append(inputs)
+        return (q, q)
+
+    monkeypatch.setattr(attention, "_invariant_kernels", lambda *a, **kw: (launch,) * 3)
+    attention.invariant_attention(q, k, k, 0.125, pads=pads, lag=lag)
+    prefix, tail, reduce = calls
+    view = prefix[1]
+    assert tail[1] is view and reduce[-1] == view.shape[2]
+    for i, (pad, shift) in enumerate(zip(pads, lag)):
+        first = prefix[-1][i].item()
+        end = first + view.shape[2] - prefix[-2][i].item()
+        assert 0 <= first < end <= view.shape[2]
+        assert mx.array_equal(view[i, :, first:end], k[i, :, pad-shift:600-shift]).item()
 
 
 def test_wide_half_attention_preserves_every_tree_row(monkeypatch):
@@ -2063,6 +2087,75 @@ def test_banded_inference_bypasses_the_installed_guard(banded_case, order, token
     case.exercise(False, tokens = tokens, size = tokens + 7)
 
 
+@pytest.fixture
+def banded_training_case(banded_case, monkeypatch):
+    case = banded_case
+    case.install()
+    native = inspect.unwrap(case.producer.banded_additive_mask)
+    for module in (case.language, case.producer):
+        monkeypatch.setattr(module, "banded_additive_mask", native)
+    return case
+
+
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_banded_inference_opens_after_training(banded_training_case, monkeypatch, tokens):
+    case = banded_training_case
+    case.utils.acquire_mlx_training_patches()
+    case.utils.release_mlx_training_patches()
+    fused, sink_mask = [], case.attention.banded_mask_with_sink
+    monkeypatch.setattr(case.attention, "banded_mask_with_sink", lambda *a: fused.append(1) or sink_mask(*a))
+
+    with case.inference.proven_banded_attention(case.layer):
+        assert vars(type(case.layer))["_attention"] is not case.original
+        for size in (257, 263):
+            case.exercise(True, tokens = tokens, size = size)
+    assert len(fused) == (2 if tokens == 1 else 0)
+
+
+def test_banded_inference_preserves_an_existing_scope(banded_training_case):
+    case = banded_training_case
+    with case.inference.proven_banded_attention(case.layer):
+        case.exercise(True)
+        case.utils.acquire_mlx_training_patches()
+        case.utils.release_mlx_training_patches()
+        case.exercise(True)
+
+
+def test_banded_inference_opens_during_training_in_another_thread(banded_training_case):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    case = banded_training_case
+    with ThreadPoolExecutor(max_workers=1) as trainer, ExitStack() as scope:
+        trainer.submit(case.utils.acquire_mlx_training_patches).result()
+        try:
+            scope.enter_context(case.inference.proven_banded_attention(case.layer))
+            assert vars(type(case.layer))["_attention"] is not case.original
+        finally:
+            trainer.submit(case.utils.release_mlx_training_patches).result()
+        case.exercise(True)
+
+
+@pytest.mark.parametrize("change", ["replacement", "wrapper"])
+def test_banded_inference_refuses_a_foreign_builder(banded_training_case, monkeypatch, change):
+    case = banded_training_case
+    case.utils.acquire_mlx_training_patches()
+    case.utils.release_mlx_training_patches()
+    trained = case.language.banded_additive_mask
+
+    def foreign(*args, **kwargs):
+        return trained(*args, **kwargs)
+
+    if change == "wrapper":
+        foreign = functools.wraps(trained)(foreign)
+    with case.inference.proven_banded_attention(case.layer):
+        case.exercise(True)
+        monkeypatch.setattr(case.language, "banded_additive_mask", foreign)
+        case.exercise(False)
+    with case.inference.proven_banded_attention(case.layer):
+        assert vars(type(case.layer))["_attention"] is case.original
+
+
 @pytest.mark.parametrize("banded_case,tokens,tiled", [(32, 2, False), (128, 9, False), (128, 9, True)], indirect = ["banded_case"])
 @pytest.mark.parametrize("sink", [-math.inf, math.nan, math.inf])
 @pytest.mark.parametrize("padding", [(1, 0), None])
@@ -2161,7 +2254,8 @@ def test_banded_inference_refuses_replaced_code(banded_case, monkeypatch, bindin
     case = banded_case
     case.install()
     inference = case.inference
-    functions = {"builder": case.language.banded_additive_mask, "roundup": case.producer._rup, "caller": case.original}
+    builder = inspect.unwrap(case.language.banded_additive_mask)
+    functions = {"builder": builder, "roundup": case.producer._rup, "caller": case.original}
     live = functions[binding]
 
     def builder(rel, proj, q_offset, size, sliding, extent, left_padding = None, shape_ref = None):
@@ -2756,7 +2850,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         actual = layer(x, cache = cache)
         assert (len(case.delegates), len(fused)) == (delegated, launched)
         assert mx.array_equal(actual.view(mx.uint8), expected.view(mx.uint8)).item()
-        return x
+        return x, actual
 
     layer.sliding = 4
     with inference.proven_banded_attention(layer):
@@ -2776,8 +2870,15 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
                 assert not inference._RELATIVE_VERDICTS
             patch.setattr(inference, "_RELATIVE_PROBE_BYTES", fits)
             run(2, 2, tokens = 40, size = 70)
-            patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)  # two tiles at their own offsets
-            run(0, 2, tokens = 40, size = 70)
+            patch.setattr(case.language, "_ATTENTION_TILE_BYTES", 20 * 2 * 2 * 71 * 2)
+            geometry = dict(tokens = 40, size = 70, batch = 2, padding = (32, 0))
+            attend = inference._relative_attend
+            with monkeypatch.context() as split:
+                split.setattr(inference, "_relative_attend", lambda *args, split_step = None:
+                              None if split_step is not None else attend(*args))
+                _, tiled = run(0, 2, **geometry)
+            _, whole = run(0, 1, **geometry)
+            assert mx.array_equal(whole.view(mx.uint8), tiled.view(mx.uint8)).item()
         run(0, 1, tokens = 40, size = 70)
         run(2, 2, tokens = 40, size = 70, padding = None)
         base = nn.Linear(case.inputs()[0].shape[-1], 2)
@@ -2810,7 +2911,7 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
                 inference._SCOPED_MOE_TRACE.reset(trace)
         with mx.config.scoped_update(MLX_SDPA_VJP_FALLBACK = 1):
             run(1, 0, tokens = 33, size = 60)
-        x = run(0, 1, tokens = 33, size = 60)
+        x, _ = run(0, 1, tokens = 33, size = 60)
         _, cache = case.inputs(tokens = 33, size = 60)
         fused.clear()
         compiled = mx.compile(lambda a: layer(a, cache = cache))(x)
@@ -2854,6 +2955,142 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
         run(0, 0, tokens = 33, size = 60)
         layer.eval()
     run(0, 0, tokens = 33, size = 60)
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+def test_verified_relative_attention_skips_the_split_and_bounds_fallback(banded_case, monkeypatch):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    tokens, step = 144, 73
+    q, k, v, rel, proj, sinks, _, _, _ = _relative_operands(tokens, 30, 4, 8, heads = 2, kv_heads = 1, d_rel = 4)
+    mask_row_bytes = q.shape[1] * k.shape[2] * q.itemsize
+    layer.sliding, layer.rel_proj = 4, proj
+    args = (q, k[:, :, :-1], v[:, :, :-1], rel, sinks, None)
+    mx.eval(args)
+    launch, evaluate, attend = attention.relative_attention, mx.eval, inference._relative_attend
+    rows, evals = [], []
+
+    def counted(route, queries, *args):
+        rows.append(queries.shape[2])
+        return launch(route, queries, *args)
+
+    def run(expected_rows, expected_evals):
+        rows.clear()
+        evals.clear()
+        out = layer._attention(*args)
+        assert rows == expected_rows and len(evals) == expected_evals
+        return out.view(mx.uint16)
+
+    with inference.proven_banded_attention(layer):
+        expected = layer._attention(*args)
+        mx.eval(expected)
+        if not any(inference._RELATIVE_VERDICTS.values()):
+            pytest.skip("the installed relative kernel failed its first-use probe")
+        monkeypatch.setattr(attention, "relative_attention", counted)
+        monkeypatch.setattr(mx, "eval", lambda *args: evals.append(1) or evaluate(*args))
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", step * mask_row_bytes)
+        actual = run([tokens], 0)
+        with monkeypatch.context() as split:
+            split.setattr(inference, "_relative_attend", lambda *args, split_step = None:
+                          None if split_step is not None else attend(*args))
+            before = run([step, tokens - step], 3)
+        assert mx.array_equal(actual, before).item()
+        assert mx.array_equal(actual, expected.view(mx.uint16)).item()
+        with monkeypatch.context() as refusal:
+            refusal.setattr(attention, "relative_attention", lambda route, q, *args:
+                            (rows.append(tokens) or None) if q.shape[2] == tokens else counted(route, q, *args))
+            assert mx.array_equal(run([tokens, step, tokens - step], 3), before).item()
+        rows.clear()
+        with pytest.raises(ValueError, match = "transformation"):
+            mx.compile(lambda relative: layer._attention(*args[:3], relative, sinks, None))(rel)
+        assert not rows
+
+        route = attention.relative_attention_route(q, k, v, rel, proj, sinks, 4, layer.rel_extent, None)
+        dispatch = attention._unmasked_rows_dispatch(mx.fast.scaled_dot_product_attention)
+        prefix = tokens - route.block_q
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", prefix * mask_row_bytes)
+        monkeypatch.setitem(inference._RELATIVE_VERDICTS, (route._replace(align_q = True), dispatch), False)
+        run([prefix], 3)
+
+        monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", (tokens - 6) * mask_row_bytes)
+        run([tokens - 6], 3)
+
+
+@pytest.mark.parametrize("banded_case", [128], indirect = True)
+@pytest.mark.parametrize("failure", [None, "class", "sample", "budget"])
+def test_relative_attention_probes_an_unseen_whole_query_class(banded_case, monkeypatch, failure):
+    case = banded_case
+    layer, inference, attention = case.layer, case.inference, case.attention
+    monkeypatch.delenv("UNSLOTH_MLX_INKLING2_ATTN")
+    case.install()
+    q, k, v, rel, proj, sinks, _, _, _ = _relative_operands(128, 30, 4, 8, heads = 2, kv_heads = 1, d_rel = 4)
+    layer.sliding, layer.rel_proj = 4, proj
+    args = (q, k[:, :, :-1], v[:, :, :-1], rel, sinks, None)
+    route = attention.relative_attention_route(q, k, v, rel, proj, sinks, 4, layer.rel_extent, None)
+    step = route.block_q - 5 if failure == "budget" else 65
+    monkeypatch.setattr(case.language, "_ATTENTION_TILE_BYTES", step * 2 * k.shape[2] * q.itemsize)
+    original = type(layer)._attention
+    launch, probe = attention.relative_attention, attention.relative_attention_probe
+    reference = inference._relative_reference
+    launches, probes, references = [], [], []
+
+    def counted(route, query, *operands):
+        launches.append(query.shape[2])
+        out = launch(route, query, *operands)
+        if failure == "sample" and route.align_q and query.shape[2] < q.shape[2]:
+            return out.at[0, -1, -1].add(1)
+        return out
+
+    def checked(route, *args):
+        probes.append(route)
+        if failure == "class":
+            return False
+        with monkeypatch.context() as own:
+            own.setattr(attention, "relative_attention", launch)
+            return probe(route, *args)
+
+    def recorded(*args):
+        native = reference(*args)
+
+        def run(query, keys, *operands):
+            references.append((query.shape[2], keys.shape[2]))
+            return native(query, keys, *operands)
+
+        return run
+
+    attend = inference._relative_attend
+    with inference.proven_banded_attention(layer):
+        with monkeypatch.context() as split:
+            split.setattr(inference, "_relative_attend", lambda *args, split_step = None:
+                          None if split_step is not None else attend(*args))
+            expected = layer._attention(*args)
+            mx.eval(expected)
+        dispatch = attention._unmasked_rows_dispatch(mx.fast.scaled_dot_product_attention)
+        if not inference._RELATIVE_VERDICTS.get((route._replace(align_q = False), dispatch)):
+            pytest.skip("the installed split kernel failed its first-use probe")
+        assert (route, dispatch) not in inference._RELATIVE_VERDICTS
+        monkeypatch.setattr(attention, "relative_attention", counted)
+        monkeypatch.setattr(attention, "relative_attention_probe", checked)
+        monkeypatch.setattr(inference, "_relative_reference", recorded)
+        if failure == "budget":
+            tiles, tail = divmod(q.shape[2], step)
+            assert route.align_q and attention._RELATIVE_MIN_ROWS <= tail < step < route.block_q
+            expected = original(layer, *args)
+            actual = layer._attention(*args)
+            assert launches == [step] * tiles + [tail]
+            assert not probes and (route, dispatch) not in inference._RELATIVE_VERDICTS
+            assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+            return
+        for _ in range(2):
+            launches.clear()
+            actual = layer._attention(*args)
+            assert (128 in launches) == (failure is None)
+            assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+        assert probes == [route]
+        assert (128, k.shape[2]) not in references
+        assert inference._RELATIVE_VERDICTS[route, dispatch] is (failure is None)
 
 
 @pytest.mark.parametrize("banded_case", [128], indirect = True)
@@ -3096,9 +3333,220 @@ def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, ce
     monkeypatch.setattr(attention.nax, "nax_available", lambda: c["on"])
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": c["probe"]})
     monkeypatch.setattr(attention, "_split_tree_nax", lambda *args: "nax")
-    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask, tree_rows: "steel")
     q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
     assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("batch, heads, kv, rows, dim", [
+    (1, 32, 2, 8, 128), (1, 32, 2, 16, 128), (1, 8, 8, 8, 64), (2, 16, 4, 8, 256), (2, 12, 3, 4, 64),
+])
+def test_specialized_steel_tree_mask(monkeypatch, batch, heads, kv, rows, dim, dtype):
+    from unsloth_zoo.mlx import matmul
+
+    if not matmul.lane_qmm_available() or not attention.split_verify_attention_available():
+        pytest.skip(reason="requires Metal SIMD attention and lane kernels")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    kernels = attention._split_verify_kernels
+    calls = []
+
+    def trace(masked=False, tree_rows=0):
+        calls.append(tree_rows)
+        return kernels(masked, tree_rows)
+
+    for length in (256, 259):
+        q = _split_rn((batch, rows, heads, dim), 10, dtype).transpose(0, 2, 1, 3)
+        k, v = (_split_rn((batch, kv, length + 7, dim), seed, dtype)[:, :, :length] for seed in (11, 12))
+        scale = dim ** -0.5
+        key, row = mx.arange(length)[None, :], mx.arange(rows)[:, None]
+        chain = (key >= 35 + row) & (key <= length - rows + row)
+        tree = (key >= 35 + row) & ((key <= length - rows) | (key == length - rows + row))
+        tree[2] = False
+        tree[rows - 1] = key[0] == length - 1
+        for mask in (chain, tree):
+            if batch > 1:
+                mask = mx.stack([mask, mask[::-1]])
+            expected = attention.split_verify_attention(q, k, v, scale, mask=mask)
+            with monkeypatch.context() as mp:
+                mp.setattr(attention, "_split_verify_kernels", trace)
+                actual = attention.split_tree_attention(q, k, v, scale, mask)
+                assert rows in calls
+                calls.clear()
+                assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_specialized_steel_tree_warms_only_during_load(monkeypatch, passed):
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(attention, "_TREE_PIPELINES", set())
+    calls, evaluated = [], []
+    evaluate = mx.eval
+
+    def probe(key, module, function, available, *, args):
+        calls.append(function)
+        return passed
+
+    def launch(*args, mask, tree_rows=0):
+        calls.append((tree_rows, mask.shape[-1]))
+        return mx.array(tree_rows)
+
+    def eval_output(out):
+        evaluate(out)
+        evaluated.append(out.item())
+
+    monkeypatch.setattr(mx, "eval", eval_output)
+    monkeypatch.setattr(nax, "kernel_probe_passed", probe)
+    monkeypatch.setattr(attention, "split_verify_attention", launch)
+    q = mx.zeros((1, 8, 8, 128), mx.float16)
+
+    def attend(rows, length):
+        k = mx.zeros((1, 1, length, 128), q.dtype)
+        return attention.split_tree_attention(q[:, :, :rows], k, k, 1.0, mx.ones((rows, length), mx.bool_))
+
+    mx.eval(attend(8, 63))
+    assert calls == [(0, 63)]
+    with attention.warm_tree_attention():
+        mx.eval(attend(8, 63))
+    assert calls == [(0, 63), (0, 63), "probe_split_tree_steel"] + ([(8, 64), (8, 65)] if passed else [])
+    assert evaluated == ([0, 0, 8, 8] if passed else [0, 0])
+    calls.clear()
+    evaluate(attend(8, 96), attend(8, 97), attend(4, 97))
+    assert calls == [(8 if passed else 0, 96), (8 if passed else 0, 97), (0, 97)]
+
+
+def test_specialized_steel_tree_source(monkeypatch):
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(nax, "_mlx_kernel_header", lambda *_: "// steel")
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kwargs: kwargs)
+    kernel, _ = attention._split_verify_kernels.__wrapped__(True, 8)
+    assert "#define TREE_ROWS 8" in kernel["header"]
+    assert "@MASK_" not in kernel["source"] and "true, true>" in kernel["source"]
+
+
+@pytest.mark.parametrize("heads, kv, rows, mask_batch, has_nax", [
+    (32, 2, 7, True, False), (24, 4, 8, True, False), (8, 8, 8, False, False), (8, 8, 8, True, True),
+])
+def test_specialized_steel_tree_geometry(monkeypatch, heads, kv, rows, mask_batch, has_nax):
+    monkeypatch.setattr(nax, "nax_available", lambda: has_nax)
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    q = mx.zeros((2, heads, rows, 128), mx.float16)
+    k = mx.zeros((2, kv, 35, 128), mx.float16)
+    mask = mx.ones((2, rows, 35) if mask_batch else (rows, 35), mx.bool_)
+    assert attention._split_tree_steel_rows(q, k, mask) == 0
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("batch,heads,kv,rows,dim", [
+    (1, 24, 4, 8, 256), (1, 24, 4, 16, 256), (2, 12, 3, 4, 128), (2, 4, 4, 8, 64),
+])
+def test_specialized_invariant_tree_keeps_path_bits(monkeypatch, dtype, batch, heads, kv, rows, dim):
+    from unsloth_zoo.mlx import matmul
+
+    if not matmul.lane_qmm_available() or nax.nax_available():
+        pytest.skip(reason="requires non-NAX Metal lane kernels")
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    kernels = attention._invariant_kernels
+    calls = []
+
+    def trace(half_weights=False, wide=False, tree_rows=0):
+        calls.append(tree_rows)
+        return kernels(half_weights, wide, tree_rows)
+
+    q = _split_rn((batch, rows, heads, dim), 13, dtype).transpose(0, 2, 1, 3)
+    scale = dim ** -0.5
+    for prefix in (270, 529):
+        length = prefix + rows
+        k, v = (_split_rn((batch, kv, length + 9, dim), seed, dtype)[:, :, :length] for seed in (14, 15))
+        for parents in ([i - 1 for i in range(rows)], [-1, *[(i - 1) // 2 for i in range(1, rows)]]):
+            paths = []
+            for i, parent in enumerate(parents):
+                paths.append((paths[parent] if parent >= 0 else []) + [i])
+            path = mx.array([p + [0] * (rows - len(p)) for p in paths], mx.int32)
+            depth = mx.array([len(p) - 1 for p in paths], mx.int32)
+            want = attention.invariant_attention(q, k, v, scale, depth, path, tree_rows=0)
+            with monkeypatch.context() as mp:
+                mp.setattr(attention, "_invariant_kernels", trace)
+                got = attention.invariant_attention(q, k, v, scale, depth, path)
+                assert rows in calls
+                calls.clear()
+                assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("rows, has_tree, frag", [(7, True, 8), (8, False, 8), (8, True, 16)])
+def test_specialized_invariant_tree_fallback(monkeypatch, rows, has_tree, frag):
+    class Fallback(Exception):
+        pass
+
+    def original_only(*args, tree_rows=0):
+        assert tree_rows == 0
+        raise Fallback
+
+    monkeypatch.setattr(attention, "_invariant_kernels", original_only)
+    monkeypatch.setattr(attention, "_invariant_frag", lambda: frag)
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    q = mx.zeros((1, 4, rows, 128), mx.float16)
+    k = mx.zeros((1, 4, rows + 272, 128), mx.float16)
+    tree = (mx.arange(rows), mx.zeros((rows, rows), mx.int32)) if has_tree else ()
+    with pytest.raises(Fallback):
+        attention.invariant_attention(q, k, k, 1.0, *tree)
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_specialized_invariant_tree_warms_only_during_load(monkeypatch, passed):
+    monkeypatch.setattr(attention, "_TREE_PIPELINES", set())
+    monkeypatch.setattr(attention, "_invariant_frag", lambda: 8)
+    calls = []
+
+    def child(key, module, probe, available, *, args):
+        calls.append((probe, args))
+        return passed
+
+    def warm(signatures, *, compare):
+        calls.append(compare)
+
+    class Launched(Exception):
+        pass
+
+    def kernels(*args, tree_rows=0):
+        calls.append(tree_rows)
+        raise Launched
+
+    monkeypatch.setattr(nax, "kernel_probe_passed", child)
+    monkeypatch.setattr(attention, "probe_invariant_tree", warm)
+    monkeypatch.setattr(attention, "_invariant_kernels", kernels)
+
+    def attend(rows, dtype=mx.float16, keys=259):
+        q = mx.zeros((1, 8, rows, 256), dtype)
+        k = mx.zeros((1, 2, keys, 256), dtype)
+        with pytest.raises(Launched):
+            attention.invariant_attention(q, k, k, 1.0, mx.arange(rows, dtype=mx.int32),
+                                          mx.zeros((rows, rows), mx.int32))
+
+    attend(8)
+    assert calls == [0]
+    with attention.warm_tree_attention():
+        attend(8)
+    assert calls == [0, 0, ("warm", ((("float16", 8, 256, 4),),))] + ([False] if passed else [])
+    calls.clear()
+    attend(8, keys=512)
+    attend(8, mx.bfloat16)
+    attend(16)
+    assert calls == [8 if passed else 0, 0, 0]
+
+
+def test_specialized_invariant_tree_source(monkeypatch):
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kwargs: kwargs)
+    prefix, _, reduce = attention._invariant_kernels.__wrapped__(tree_rows=8)
+    assert all(fragment in prefix["source"] for fragment in (
+        "constexpr int L = 8;", "const bool full = k0 + S <= _invariant_bound(N - L);",
+        "for (int f = f0; f < f0 + FM;", "full ? S : _invariant_bound",
+    ))
+    assert all(fragment in reduce["source"] for fragment in (
+        "float4 num = 0.0f;", "(const device float4*)partials", "(const device float4*)tail",
+        "(device vec<T, 4>*)out",
+    ))
 
 
 @pytest.mark.parametrize("batch, rows, keys, on, pays", [

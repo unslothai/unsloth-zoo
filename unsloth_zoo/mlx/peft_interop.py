@@ -29,30 +29,29 @@ def _resolve_pattern(patterns, module_path):
 
 
 def _tensor_backend():
-    """Return (name, load_file, save_file, transpose) for the host."""
     try:
         import mlx.core as mx
 
         def _load(path):
             return dict(mx.load(str(path)))
 
-        def _save(path, tensors):
-            mx.save_safetensors(str(path), tensors)
+        def _save(path, tensors, metadata=None):
+            mx.save_safetensors(str(path), tensors, metadata=metadata)
 
-        return "mlx", _load, _save, lambda t: t.T
+        return "mlx", _load, _save, lambda t: t.T, mx.concatenate
     except ImportError:
         pass
     try:
-        import torch  # noqa: F401
+        import torch
         from safetensors.torch import load_file, save_file
 
         def _transpose(t):
             return t.transpose(0, 1).contiguous()
 
-        def _save(path, tensors):
-            save_file(tensors, str(path))
+        def _save(path, tensors, metadata=None):
+            save_file(tensors, str(path), metadata=metadata)
 
-        return "torch", load_file, _save, _transpose
+        return "torch", load_file, _save, _transpose, torch.cat
     except ImportError:
         raise ImportError(
             "Unsloth MLX: adapter conversion needs mlx (Apple hosts) or "
@@ -383,10 +382,10 @@ def _num_hidden_layers(base_config):
     )
 
 
-def convert_peft_dir_to_mlx(src, dst, base_config):
+def convert_peft_dir_to_mlx(src, dst, base_config, module_names=None):
     """Convert a PEFT LoRA directory to an mlx-lm adapter directory."""
     detect_adapter_format(src)
-    backend, load_file, save_file, transpose = _tensor_backend()
+    backend, load_file, save_file, transpose, _ = _tensor_backend()
     with open(os.path.join(src, "adapter_config.json"), "r") as f:
         cfg = normalize_peft_adapter_config(json.load(f), adapter_dir=src)
     tensors = load_file(os.path.join(src, PEFT_WEIGHTS_FILE))
@@ -395,6 +394,10 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
         _raise_rejected(rejected, f"{src!r}")
     if not pairs:
         raise ValueError(f"Unsloth MLX: {src!r} has no LoRA tensor pairs.")
+    peft_paths = {}
+    dense = base_config.get("model_type") == "granitemoehybrid" and not base_config.get("num_local_experts")
+    if dense or module_names is not None:
+        pairs, peft_paths = _split_granite_mlp(pairs, module_names, src)
 
     out = {}
     ranks, scales = {}, {}
@@ -448,7 +451,10 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
     for path in sorted(pairs):
         a, b = pairs[path]["A"], pairs[path]["B"]
         rank = _lora_pair_rank(path, a, b, 0)
-        out[f"{path}.lora_a"] = transpose(a)
+        factor = transpose(a)
+        if backend == "torch" and path in peft_paths and path.endswith(".up_proj") and a.T.is_contiguous():
+            factor = factor.clone()
+        out[f"{path}.lora_a"] = factor
         out[f"{path}.lora_b"] = transpose(b)
         mag = pairs[path].get("M")
         if cfg.get("use_dora") and mag is None:
@@ -465,7 +471,7 @@ def convert_peft_dir_to_mlx(src, dst, base_config):
             _check_dora_magnitude(path, mag, int(b.shape[0]))
             out[f"{path}.m"] = mag
         ranks[path] = rank
-        scales[path] = _effective_scale(cfg, path, rank)
+        scales[path] = _effective_scale(cfg, peft_paths.get(path, path), pairs[path].get("file_rank", rank))
     uniform_rank = len(set(ranks.values())) == 1
     uniform_scale = len(set(scales.values())) == 1
     any_path = next(iter(sorted(ranks)))
@@ -706,8 +712,98 @@ def peft_spellings(path):
     ]
 
 
-def rename_to_mlx_tree(entries, module_names):
+def _split_granite_mlp(entries, module_names, adapter_dir):
+    split, origins = dict(entries), {}
+    for path, value in entries.items():
+        match = re.match(r"^(model\.layers\.\d+)\.shared_mlp\.(input|output)_linear$", path)
+        if not match or "B" not in value:
+            continue
+        prefix = f"{match[1]}.mlp."
+        if module_names is not None and (path in module_names or prefix + "gate_proj" not in module_names):
+            continue
+        split.pop(path)
+        if match[2] == "output":
+            parts = {"down_proj": value}
+        else:
+            half = value["B"].shape[0] // 2
+            parts = {leaf: {k: v if k == "A" else v[rows] for k, v in value.items()}
+                     for leaf, rows in (("gate_proj", slice(None, half)), ("up_proj", slice(half, None)))}
+        for leaf, pair in parts.items():
+            target = prefix + leaf
+            if target in split:
+                raise ValueError(f"Unsloth MLX: the adapter names {target!r} twice.")
+            split[target], origins[target] = pair, path
+    if origins and adapter_dir is not None:
+        from safetensors import safe_open
+        with safe_open(os.path.join(adapter_dir, PEFT_WEIGHTS_FILE), framework="np") as f:
+            spans = json.loads((f.metadata() or {}).get("unsloth_granite_ranks", "{}"))
+        for path in spans.keys() & split.keys():
+            start, end = spans[path]
+            pair = split[path]
+            a, b = pair["A"], pair["B"]
+            rank = _lora_pair_rank(path, a, b, 0)
+            if not 0 <= start <= end <= rank or bool(b[:, :start].any()) or bool(b[:, end:].any()):
+                continue
+            if start == end:
+                del split[path]
+            else:
+                split[path] = {**pair, "A": a[start:end], "B": b[:, start:end], "file_rank": rank}
+    return split, origins
+
+
+def _fuse_granite_mlp(pairs, peft_names, scales, default_scale, concat):
+    from collections import Counter
+    scales.update({path: float(scales.get(path, default_scale)) for path in pairs})
+    common = Counter(scales[path] for path in pairs).most_common(1)[0][0] or 1.0
+    spans = {path: (0, pair["a"].shape[1]) for path, pair in pairs.items()}
+    padded = False
+    for path in list(pairs):
+        match = re.match(r"^(model\.layers\.\d+)\.mlp\.(gate|up|down)_proj$", path)
+        if match is None or path not in pairs:
+            continue
+        if match[2] == "down":
+            peft_names[path] = f"{match[1]}.shared_mlp.output_linear"
+            continue
+        names = {leaf: f"{match[1]}.mlp.{leaf}_proj" for leaf in ("gate", "up")}
+        halves = {leaf: pairs.pop(name) for leaf, name in names.items() if name in pairs}
+        if len(halves) == 1 and any("m_vec" in half for half in halves.values()):
+            raise ValueError(
+                f"Unsloth MLX: {match[1]} has DoRA on only one of gate_proj and up_proj, which are one module in "
+                "transformers. Train both, or save this adapter in MLX format."
+            )
+        a = [half["a"] for half in halves.values()]
+        b = {leaf: half["b"] * (scales[names[leaf]] / common) for leaf, half in halves.items()}
+        if len(a) == 2 and _tensors_equal(*a):
+            pair = {"a": a[0], "b": concat([b["gate"], b["up"]], 1)}
+        else:
+            rows = [concat([v, 0 * v] if leaf == "gate" else [0 * v, v], 1) for leaf, v in b.items()]
+            pair = {"a": concat(a, 1), "b": concat(rows, 0)}
+            # Zero B may be a trainable init, not padding; record spans, don't infer them.
+            gate = b["gate"].shape[0] if "gate" in b else 0
+            spans[names["gate"]] = (0, gate)
+            spans[names["up"]] = (gate, pair["a"].shape[1])
+            padded = True
+        if all("m_vec" in half for half in halves.values()):
+            pair["m_vec"] = concat([half["m_vec"] for half in halves.values()], 0)
+        fused = f"{match[1]}.mlp.input_linear"
+        pairs[fused], scales[fused] = pair, common
+        peft_names[fused] = f"{match[1]}.shared_mlp.input_linear"
+    if not padded:
+        return
+    rank = max(pair["a"].shape[1] for pair in pairs.values())
+    for pair in pairs.values():
+        a, b = pair["a"], pair["b"]
+        if a.shape[1] == rank:
+            continue
+        zeros = -(-rank // a.shape[1]) - 1
+        pair["a"] = concat([a] + [0 * a] * zeros, 1)[:, :rank]
+        pair["b"] = concat([b] + [0 * b] * zeros, 0)[:rank]
+    return {path: span for path, span in spans.items() if span != (0, rank)}
+
+
+def rename_to_mlx_tree(entries, module_names, adapter_dir=None):
     renamed, origins = {}, {}
+    entries, split_from = _split_granite_mlp(entries, module_names, adapter_dir)
     for path, value in entries.items():
         target = path
         if path not in module_names:
@@ -721,7 +817,7 @@ def rename_to_mlx_tree(entries, module_names):
                 f"Unsloth MLX: the adapter names {target!r} twice, as {path!r} "
                 f"and {origins.get(target, target)!r}; the file is inconsistent."
             )
-        renamed[target], origins[target] = value, path
+        renamed[target], origins[target] = value, split_from.get(path, path)
     return renamed, origins
 
 
@@ -772,7 +868,7 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
                 "'linear'."
             )
     detect_adapter_format(src)
-    backend, load_file, save_file, transpose = _tensor_backend()
+    backend, load_file, save_file, transpose, concat = _tensor_backend()
     with open(os.path.join(src, "adapter_config.json"), "r") as f:
         cfg = json.load(f)
     _ft = str(cfg.get("fine_tune_type", "lora")).lower()
@@ -863,6 +959,12 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     global_scale = float(lora_params.get("scale", cfg.get("scale", 1.0)))
     dropout = float(lora_params.get("dropout", cfg.get("dropout", 0.0)) or 0.0)
 
+    if model_type == "granitemoehybrid":
+        from functools import partial
+        scale_map = dict(scale_map)
+        spans = _fuse_granite_mlp(pairs, peft_names, scale_map, global_scale, concat)
+        if spans:
+            save_file = partial(save_file, metadata={"unsloth_granite_ranks": json.dumps(spans)})
     out = {}
     ranks, alphas = {}, {}
     if _ft == "dora" and dropout > 0:

@@ -41,10 +41,10 @@ _TOKENIZER = SimpleNamespace(eos_token_id=2, pad_token_id=0, encode=lambda text,
                              save_pretrained=lambda *_: None)
 
 
-def _grpo_plan(model, distillation, temperature=1.0, rewards=(), **options):
+def _grpo_plan(model, distillation, temperature=1.0, rewards=(), suppressed=(), **options):
     plan = create_grpo_batch_plan(
         [{"prompt": "abc", **({} if rewards else {"answer": 1})}, {"prompt": "hello"}], _TOKENIZER, num_generations=2, batch_size=2, steps_per_generation=2,
-        num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=6, temperature=temperature), max_seq_length=32,
+        num_iterations=1, grad_accum=2, sampling=GRPOSampling(max_tokens=6, temperature=temperature, suppressed=suppressed), max_seq_length=32,
         shuffle=False, num_batches=2, token_advantages=True, **options)
     plan.bind(model, list(rewards), trainer_state=SimpleNamespace(num_input_tokens_seen=0), distillation=distillation)
     return plan
@@ -54,7 +54,7 @@ def test_grpo_distillation_advantages_are_the_teacher_gap():
     model = _lora_llama(dropout=0.5)
     distillation = (0.5, grpo_distillation_teacher(teacher_policy=(policy := adapter_off_teacher(model, who="GRPO"))), None)
     # A fresh adapter samples from the teacher itself: every term is zero, whatever the plan's own scorer (CCE).
-    plan = _grpo_plan(model, distillation, sample_weighting=(True, False))
+    plan = _grpo_plan(model, distillation, sample_weighting=(True, False), suppressed=(4, 5))
     plan._logps = lambda *args, own=plan._logps: own(*args) + 1.0
     batch, _, _, advantages, *_, weights = plan.materialize(0)
     assert (weights > 0).all().item()
@@ -101,6 +101,21 @@ def test_grpo_trains_and_evaluates_on_a_teacher_alone(tmp_path, teacher):
     assert "distillation/teacher_kl" in logs and any(name.startswith("eval") and name.endswith("teacher_kl") for name in logs)
     assert not any("reward" in name for name in logs)
     assert any(not mx.array_equal(before[name], value).item() for name, value in tree_flatten(trainer.model.trainable_parameters()))
+
+
+def test_grpo_terminal_scores_keep_media(monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    model = _lora_llama()
+    tokens = mx.array([[1, 2, 3], [1, 2, 3]])
+    pixels = mx.array([1., -1.])[:, None, None]
+    monkeypatch.setattr(utils, "_vlm_hidden_states", lambda model, batch:
+                        batch["pixel_values"] * utils._forward_text_hidden_states(model, batch["input_ids"]))
+    scored = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1.)
+    assert scored.shape == (2, 2)
+    assert mx.abs(scored[0] - scored[1]).max().item() > 1e-4
+    filtered = grpo_terminal_logps(model, {"input_ids": tokens, "pixel_values": pixels}, 1., suppressed=(4, 5))
+    assert (filtered > scored).all().item()
 
 
 def test_grpo_terminal_set_and_separate_teacher():

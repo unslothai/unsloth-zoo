@@ -481,6 +481,9 @@ def _in_mlx_world(name):
     return top in ("unsloth", "unsloth_zoo") and "mlx" in rest
 
 
+_REAL_MLX_PACKAGES = ("mlx", "mlx_lm", "mlx_vlm")
+
+
 def _is_shim(obj):
     if not isinstance(obj, types.ModuleType):
         return type(obj).__module__.startswith("mlx_simulation.")
@@ -503,6 +506,20 @@ class _RealMlxKeeper:
 
     def exec_module(self, module):
         module.__spec__ = self.modules[module.__name__][1]
+        # The body does not run again, so register what it imported. Importing mlx_lm.generate again
+        # would also replace the function mlx_lm.generate by the module.
+        top, _, rest = module.__name__.partition(".")
+        if top in _REAL_MLX_PACKAGES:
+            package = None if rest else top
+        else:
+            package = module.__name__.rpartition(".")[0]
+        for name, (kept, _) in self.modules.items():
+            if package and name.startswith(f"{package}."):
+                sys.modules.setdefault(name, kept)
+                # An import of a registered module does not set it on its package.
+                parent, _, child = name.rpartition(".")
+                if parent in sys.modules:
+                    vars(sys.modules[parent]).setdefault(child, sys.modules[name])
 
 
 class _MlxModuleWorlds:
@@ -540,9 +557,11 @@ class _MlxModuleWorlds:
             parent = sys.modules.get(parent_name)
             if parent is None:
                 continue
+            if not isinstance(vars(parent).get(child, parent), types.ModuleType):
+                continue  # a package may export a function named like its submodule
             if name in sys.modules:
                 setattr(parent, child, sys.modules[name])
-            elif name in self.keeper.modules and not simulated:
+            elif name in self.keeper.modules and not simulated and name.partition(".")[0] in _REAL_MLX_PACKAGES:
                 setattr(parent, child, self.keeper.modules[name][0])
             elif child in vars(parent):
                 delattr(parent, child)
@@ -563,7 +582,7 @@ class _MlxModuleWorlds:
             return world
         shared = {
             name: kept for name, (kept, _) in self.keeper.modules.items()
-            if name.partition(".")[0] in ("mlx", "mlx_lm", "mlx_vlm")
+            if name.partition(".")[0] in _REAL_MLX_PACKAGES
         }
         return {**world, "modules": {**shared, **world["modules"]}}
 

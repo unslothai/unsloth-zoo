@@ -8,6 +8,7 @@ import itertools
 import math
 import os
 import re
+from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import Lock
 from typing import NamedTuple
@@ -22,6 +23,38 @@ _NATIVE_SDPA = mx.fast.scaled_dot_product_attention
 _FUSED_NATIVE_SDPA = None
 _GUARDED_SDPA = None
 _FUSED_GUARDED_SDPA = None
+
+
+_TREE_PIPELINES = set()
+_TREE_WARMUP = ContextVar("tree_warmup", default = None)
+_TREE_WARMUP_LOCK = Lock()
+
+
+def _tree_pipeline_ready(probe, key, signature):
+    if (probe, signature) in _TREE_PIPELINES:
+        return True
+    if (pending := _TREE_WARMUP.get()) is not None:
+        pending.setdefault((probe, key), set()).add(signature)
+    return False
+
+
+@contextmanager
+def warm_tree_attention():
+    pending = {}
+    token = _TREE_WARMUP.set(pending)
+    try:
+        yield
+    finally:
+        _TREE_WARMUP.reset(token)
+    with _TREE_WARMUP_LOCK:
+        for (probe, key), requests in pending.items():
+            signatures = tuple(sorted(s for s in requests if (probe, s) not in _TREE_PIPELINES))
+            if signatures and nax.kernel_probe_passed(key, __name__, probe.__name__, lambda: True, args = (signatures,)):
+                try:
+                    probe(signatures, compare = False)
+                except (RuntimeError, ValueError):
+                    continue
+                _TREE_PIPELINES.update((probe, s) for s in signatures)
 
 
 def _register_sdpa_guard(guard, stock):
@@ -2411,9 +2444,9 @@ _INVARIANT_SOURCE = """
     const int h = threadgroup_position_in_grid.x;
     const int b = threadgroup_position_in_grid.y;
     const int L = q_shape[2];
-    const int pad = pads[b], N = k_shape[2] - pad;
+    const int N = k_shape[2];
     const int Hkv = k_shape[1];
-    const int splits = (k_shape[2] + S - 1) / S;
+    const int splits = (N + S - 1) / S;
     const int rows = L * G;
     const int frags = (rows + FM - 1) / FM;
     const int split = threadgroup_position_in_grid.z / frags;
@@ -2428,8 +2461,8 @@ _INVARIANT_SOURCE = """
     matmul2d<qk_desc, execution_simdgroup> qk_op;
     matmul2d<pv_desc, execution_simdgroup> pv_op;
     auto qt = tensor((device T*)(q + b * q_strides[0] + h * G * q_strides[1]), dextents<int, 2>{D, rows}, array<int, 2>{1, D});
-    auto kt = tensor((device T*)(k + b * k_strides[0] + h * k_strides[1] + pad * k_strides[2]), dextents<int, 2>{D, N}, array<int, 2>{1, int(k_strides[2])});
-    auto vt = tensor((device T*)(v + b * v_strides[0] + h * v_strides[1] + pad * v_strides[2]), dextents<int, 2>{D, N}, array<int, 2>{1, int(v_strides[2])});
+    auto kt = tensor((device T*)(k + b * k_strides[0] + h * k_strides[1]), dextents<int, 2>{D, N}, array<int, 2>{1, int(k_strides[2])});
+    auto vt = tensor((device T*)(v + b * v_strides[0] + h * v_strides[1]), dextents<int, 2>{D, N}, array<int, 2>{1, int(v_strides[2])});
     auto st = tensor(sp, dextents<int, 2>{S, FM}, array<int, 2>{1, S});
     auto qf = qt.slice(0, f0);
     auto kf = kt.slice(0, k0 + int(s) * 32);
@@ -2473,14 +2506,21 @@ _INVARIANT_SOURCE = """
         o.store(tensor(partials + base * D + s * PD, dextents<int, 2>{PD, min(FM, rows - f0)}, array<int, 2>{1, splits * D}));
     }
 """
-# Each row reads keys starting at first[b] for length k_shape[2] - pads[b].
-_INVARIANT_ENTRY_SOURCE = (_INVARIANT_SOURCE
-    .replace("const int pad = pads[b], N = k_shape[2] - pad;", "const int start = first[b], N = k_shape[2] - pads[b];")
-    .replace("pad * k_strides[2]", "start * k_strides[2]")
-    .replace("pad * v_strides[2]", "start * v_strides[2]"))
-assert "first[b]" in _INVARIANT_ENTRY_SOURCE and "start * k_strides[2]" in _INVARIANT_ENTRY_SOURCE and "start * v_strides[2]" in _INVARIANT_ENTRY_SOURCE
+_INVARIANT_TREE_SOURCE = (_INVARIANT_SOURCE
+    .replace("const int L = q_shape[2];", "constexpr int L = TREE_ROWS;")
+    .replace("""    int bound = 0;
+    for (int f = f0; f < min(f0 + FM, rows); ++f) bound = max(bound, _invariant_bound(N - L + depth[f % L]));
+    if (k0 >= bound) return;""", """    const bool full = k0 + S <= _invariant_bound(N - L);
+    if (!full) {
+        int bound = 0;
+        for (int f = f0; f < f0 + FM; ++f) bound = max(bound, _invariant_bound(N - L + depth[f % L]));
+        if (k0 >= bound) return;
+    }""")
+    .replace("f < rows ? _invariant_bound(N - L + depth[f % L]) - k0 : 0",
+             "full ? S : _invariant_bound(N - L + depth[f % L]) - k0"))
+
 # Scaling by 2^15 keeps weights down to 2^-29 normal; unscaled partial sums near 2^113 can then overflow FP32.
-_INVARIANT_HALF_SOURCE = (_INVARIANT_ENTRY_SOURCE
+_INVARIANT_HALF_SOURCE = (_INVARIANT_SOURCE
     .replace("threadgroup float sp[FM * S];", "threadgroup float sp[FM * S];\n    threadgroup half weights[FM * S];")
     .replace("tensor(sp,", "tensor(weights,")
     .replace("row[j * 32 + lane] = x[j];", "weights[r * S + j * 32 + lane] = half(x[j] * 0x1p15f);")
@@ -2499,8 +2539,7 @@ _INVARIANT_REDUCE = """
     const int d = thread_position_in_threadgroup.x;
     const int row = threadgroup_position_in_grid.y;
     const int splits = (N + S - 1) / S;
-    const int b = row / (threadgroups_per_grid.y / pads_shape[0]);
-    const int used = (_invariant_bound(N - pads[b] - L + depth[row % L]) + S - 1) / S;
+    const int used = (_invariant_bound(N - L + depth[row % L]) + S - 1) / S;
     const ulong base = ulong(row) * splits;
     float M = tail_stats[row * 2];
     for (int s = 0; s < used; ++s) M = max(M, stats[(base + s) * 2]);
@@ -2517,6 +2556,13 @@ _INVARIANT_REDUCE = """
     den += w * tail_stats[row * 2 + 1];
     out[ulong(row) * D + d] = T(num / den);
 """
+_INVARIANT_TREE_REDUCE = (_INVARIANT_REDUCE
+    .replace("    float num = 0.0f, den = 0.0f;", "    float4 num = 0.0f;\n    float den = 0.0f;")
+    .replace("partials[(base + s) * D + d]", "((const device float4*)partials)[(base + s) * (D / 4) + d]")
+    .replace("tail[ulong(row) * D + d]", "((const device float4*)tail)[ulong(row) * (D / 4) + d]")
+    .replace("out[ulong(row) * D + d] = T(num / den);",
+             "((device vec<T, 4>*)out)[ulong(row) * (D / 4) + d] = vec<T, 4>(num / den);"))
+
 # Row r's key at depth d is block row path[r * A + d] when TREE; keys are summed in position order.
 _INVARIANT_TAIL = """
     constexpr int QK = D / 32;
@@ -2524,11 +2570,11 @@ _INVARIANT_TAIL = """
     const int r = threadgroup_position_in_grid.y;
     const int b = threadgroup_position_in_grid.z;
     const ushort lane = thread_index_in_simdgroup;
-    const int L = q_shape[2], H = q_shape[1], start = first[b];
-    const int P = k_shape[2] - pads[b] - L, last = P + depth[r], A = path_shape[1];
+    const int L = q_shape[2], N = k_shape[2], H = q_shape[1];
+    const int P = N - L, last = P + depth[r], A = path_shape[1];
     const device T* qp = q + b * q_strides[0] + h * q_strides[1] + r * q_strides[2] + lane * QK * q_strides[3];
-    const device T* kp = k + b * k_strides[0] + (h / G) * k_strides[1] + start * k_strides[2] + lane * QK * k_strides[3];
-    const device T* vp = v + b * v_strides[0] + (h / G) * v_strides[1] + start * v_strides[2] + lane * QK * v_strides[3];
+    const device T* kp = k + b * k_strides[0] + (h / G) * k_strides[1] + lane * QK * k_strides[3];
+    const device T* vp = v + b * v_strides[0] + (h / G) * v_strides[1] + lane * QK * v_strides[3];
     float qr[QK], o[QK], m = numeric_limits<float>::lowest(), e = 0.0f;
     for (int j = 0; j < QK; ++j) {
         qr[j] = float(scale) * qp[j * q_strides[3]];
@@ -2557,26 +2603,53 @@ _INVARIANT_HEADER = """
 """
 INVARIANT_KEYS = 256
 INVARIANT_PROBE_KEY = "invariant_attention:" + hashlib.sha256(
-    (_INVARIANT_ENTRY_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
+    (_INVARIANT_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER + _INVARIANT_REDUCE
+     + _INVARIANT_TREE_SOURCE + _INVARIANT_TREE_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
     (_INVARIANT_HALF_SOURCE + _INVARIANT_HALF_WIDE_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER
      + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 
+# Cache length is common to all rows, but each row starts at first[b] and reads N - pads[b] keys.
+_BATCH_SOURCE = (_INVARIANT_SOURCE
+    .replace("const int N = k_shape[2];", "const int start = first[b], N = k_shape[2] - pads[b];")
+    .replace("splits = (N +", "splits = (k_shape[2] +")
+    .replace("h * k_strides[1]", "h * k_strides[1] + start * k_strides[2]")
+    .replace("h * v_strides[1]", "h * v_strides[1] + start * v_strides[2]"))
+_BATCH_TAIL = (_INVARIANT_TAIL
+    .replace("N = k_shape[2], H = q_shape[1]", "H = q_shape[1], start = first[b]")
+    .replace("P = N - L", "P = k_shape[2] - pads[b] - L")
+    .replace("k_strides[1] + lane", "k_strides[1] + start * k_strides[2] + lane")
+    .replace("v_strides[1] + lane", "v_strides[1] + start * v_strides[2] + lane"))
+_BATCH_REDUCE = _INVARIANT_REDUCE.replace(
+    "const int used = (_invariant_bound(N - L",
+    "const int b = row / (threadgroups_per_grid.y / pads_shape[0]);\n    const int used = (_invariant_bound(N - pads[b] - L")
+BATCH_PROBE_KEY = "batch_attention:" + hashlib.sha256(
+    (_BATCH_SOURCE + _BATCH_TAIL + _BATCH_REDUCE + INVARIANT_PROBE_KEY).encode()).hexdigest()[:12]
+
 
 @functools.cache
-def _invariant_kernels(half_weights = False, wide = False):
+def _invariant_kernels(half_weights = False, wide = False, tree_rows = 0, *, batch = False):
     from .nax import _QMM_HEADER
-    source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_ENTRY_SOURCE
-    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide,
-                                 input_names = ["q", "k", "v", "scale", "depth", "pads", "first"],
+    source = _INVARIANT_HALF_WIDE_SOURCE if wide else _INVARIANT_HALF_SOURCE if half_weights else _INVARIANT_SOURCE
+    suffix = "_batch" if batch else ""
+    extra = ["pads", "first"] if batch else []
+    reduce = _BATCH_REDUCE if batch else _INVARIANT_REDUCE
+    if tree_rows:
+        source = _INVARIANT_TREE_SOURCE.replace("TREE_ROWS", str(tree_rows))
+        reduce = _INVARIANT_TREE_REDUCE
+    elif batch:
+        source = _BATCH_SOURCE
+    variant = f"_tree{tree_rows}" if tree_rows else suffix
+    return (mx.fast.metal_kernel(name = "unsloth_invariant_attention" + "_half" * half_weights + "_wide" * wide + variant,
+                                 input_names = ["q", "k", "v", "scale", "depth", *extra],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _INVARIANT_HEADER,
                                  source = source, ensure_row_contiguous = False),
-            mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail", input_names = ["q", "k", "v", "scale", "depth", "path", "pads", "first"],
-                                 output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _INVARIANT_TAIL,
+            mx.fast.metal_kernel(name = "unsloth_invariant_attention_tail" + suffix, input_names = ["q", "k", "v", "scale", "depth", "path", *extra],
+                                 output_names = ["tail", "tail_stats"], header = _INVARIANT_HEADER, source = _BATCH_TAIL if batch else _INVARIANT_TAIL,
                                  ensure_row_contiguous = False),
-            mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce",
-                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "pads", "L", "N"],
-                                 output_names = ["out"], header = _INVARIANT_HEADER, source = _INVARIANT_REDUCE))
+            mx.fast.metal_kernel(name = "unsloth_invariant_attention_reduce" + ("_tree" if tree_rows else suffix),
+                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", *extra[:1], "L", "N"],
+                                 output_names = ["out"], header = _INVARIANT_HEADER, source = reduce))
 
 
 def invariant_attention_available():
@@ -2608,6 +2681,9 @@ def _invariant_depths(rows):
     return depths
 
 
+_INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
+
+
 @functools.lru_cache(maxsize = 64)
 def _invariant_pads(pads):
     pads = mx.array(pads, mx.int32)
@@ -2615,43 +2691,77 @@ def _invariant_pads(pads):
     return pads
 
 
-_INVARIANT_NO_PATH = mx.zeros((1, 1), mx.int32)
-
-
-def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, pads = None, lag = None, half_weights = False):
-    """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path.
-
-    With `pads`, each batch entry attends over the keys past its padding. With `lag`, its keys lie that many columns to the left.
-    """
+def invariant_attention(queries, keys, values, scale, depth = None, path = None, *, half_weights = False, tree_rows = None,
+                        pads = None, lag = None):
+    """Each row's bits equal its one-row call's; with `depth` and `path`, a row sees the prefix and its path."""
     B, H, L, D = queries.shape
-    pads = pads or (0,) * B
-    starts = [pad - by for pad, by in zip(pads, lag)] if lag else pads
-    shared, start = min(pads), min(starts)
-    kv_heads, N = keys.shape[1], keys.shape[2] - shared
-    if shared:   # as long as the longest entry's: another's keys may end past this view, still inside the buffer
-        keys, values = keys[:, :, start : start + N], values[:, :, start : start + N]
-    pads, starts = (_invariant_pads(tuple(x - by for x in xs)) for xs, by in ((pads, shared), (starts, start)))
+    kv_heads, N = keys.shape[1], keys.shape[2]
+    extra = ()
+    if pads is not None:
+        if depth is not None or tree_rows or half_weights or len(pads) != B or (lag is not None and len(lag) != B):
+            raise ValueError("Expected one padding count per batch row for plain attention")
+        starts = tuple(p - by for p, by in zip(pads, lag)) if lag else pads
+        start, stop = min(starts), min(lag) if lag else 0
+        if start < 0 or stop < 0 or max(pads) > N - L:
+            raise ValueError("Batch attention span outside the cache")
+        # Only trim columns unused by every row, even when their right edges differ.
+        trim = start + stop
+        if trim:
+            N -= trim
+            keys, values = keys[:, :, start:start + N], values[:, :, start:start + N]
+        extra = (_invariant_pads(tuple(p - trim for p in pads)), _invariant_pads(tuple(p - start for p in starts)))
     G, frag = H // kv_heads, _invariant_frag()
     tree = depth is not None
     if half_weights and tree and L == 16 and frag == 16:
         frag = 32
     rows, splits = L * G, -(-N // INVARIANT_KEYS)
-    first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
+    if tree_rows is None:
+        tree_rows = 0
+        if (tree and path is not None and frag == 8 and not half_weights and rows % frag == 0
+                and type(scale) is float and depth.shape == (L,) and depth.dtype == mx.int32
+                and queries.dtype == keys.dtype == values.dtype):
+            signature = (str(queries.dtype).rsplit(".", 1)[-1], L, D, G)
+            if _tree_pipeline_ready(probe_invariant_tree, INVARIANT_PROBE_KEY, signature):
+                tree_rows = L
+    if extra:
+        first, tail, second = _invariant_kernels(batch = True)
+    elif tree_rows:
+        first, tail, second = _invariant_kernels(tree_rows = tree_rows)
+    else:
+        first, tail, second = _invariant_kernels(True, True) if frag == 32 else _invariant_kernels(half_weights)
     depth = depth if tree else _invariant_depths(L)
     partials, stats = first(
-        inputs = [mx.contiguous(queries), keys, values, scale, depth, pads, starts],
+        inputs = [mx.contiguous(queries), keys, values, scale, depth, *extra],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
         output_dtypes = [mx.float32, mx.float32])
     tails, tail_stats = tail(
-        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH, pads, starts],   # read flat
+        inputs = [queries, keys, values, scale, depth, mx.contiguous(path) if tree else _INVARIANT_NO_PATH, *extra],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("TREE", tree)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
-    return second(inputs = [partials, stats, tails, tail_stats, depth, pads, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
-                  grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
+    features = D // 4 if tree_rows else D
+    return second(inputs = [partials, stats, tails, tail_stats, depth, *extra[:1], L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+                  grid = (features, B * kv_heads * rows, 1), threadgroup = (features, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
+
+
+def probe_invariant_tree(signatures, *, compare = True):
+    for dtype, rows, dim, group in signatures:
+        dtype = getattr(mx, dtype)
+        q = mx.ones((1, group, rows, dim), dtype)
+        k = mx.ones((1, 1, 2 * INVARIANT_KEYS + rows + 17, dim), dtype)
+        # The kernels index values and path as dense arrays.
+        v = mx.contiguous(mx.broadcast_to(mx.arange(k.shape[2]).astype(dtype)[None, None, :, None], k.shape))
+        depth = mx.arange(rows, dtype = mx.int32)
+        path = mx.contiguous(mx.broadcast_to(depth, (rows, rows)))
+        args = q, k, v, dim ** -0.5, depth, path
+        out = invariant_attention(*args, tree_rows = rows)
+        mx.eval(out)
+        if compare:
+            base = invariant_attention(*args, tree_rows = 0)
+            assert mx.array_equal(out.view(mx.uint16), base.view(mx.uint16)).item()
 
 
 invariant_half_attention = functools.partial(invariant_attention, half_weights = True)
@@ -2702,13 +2812,13 @@ DRAFT_PROBE_KEY = "draft_attention:" + hashlib.sha256(
 @functools.cache
 def _draft_kernels():
     from .nax import _QMM_HEADER
-    return (mx.fast.metal_kernel(name = "unsloth_draft_attention", input_names = ["q", "k", "v", "scale", "depth", "pads"],
+    return (mx.fast.metal_kernel(name = "unsloth_draft_attention", input_names = ["q", "k", "v", "scale", "depth"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _DRAFT_HEADER,
                                  source = _INVARIANT_SOURCE, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_draft_attention_tail", input_names = ["q", "k", "v", "scale", "sinks", "valid"],
                                  output_names = ["tail", "tail_stats"], source = _DRAFT_TAIL, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_draft_attention_reduce",
-                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "pads", "L", "N"],
+                                 input_names = ["partials", "stats", "tail", "tail_stats", "depth", "L", "N"],
                                  output_names = ["out"], header = _DRAFT_HEADER, source = _INVARIANT_REDUCE))
 
 
@@ -2735,7 +2845,7 @@ def draft_attention(queries, keys, values, block_keys, block_values, valid, sink
     depth = _draft_depths(L)
     queries = mx.contiguous(queries)
     partials, stats = first(
-        inputs = [queries, keys, values, scale, depth, _invariant_pads((0,) * B)],
+        inputs = [queries, keys, values, scale, depth],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
@@ -2745,7 +2855,7 @@ def draft_attention(queries, keys, values, block_keys, block_values, valid, sink
         template = [("T", queries.dtype), ("D", D), ("G", G), ("SINK", sinks is not None)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
-    return second(inputs = [partials, stats, tails, tail_stats, depth, _invariant_pads((0,) * B), L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
@@ -2781,7 +2891,7 @@ DRAFT_CAUSAL_PROBE_KEY = "draft_causal_attention:" + hashlib.sha256(
 @functools.cache
 def _draft_causal_kernels():
     from .nax import _QMM_HEADER
-    return (mx.fast.metal_kernel(name = "unsloth_draft_causal_attention", input_names = ["q", "k", "v", "scale", "depth", "pads", "lo", "written"],
+    return (mx.fast.metal_kernel(name = "unsloth_draft_causal_attention", input_names = ["q", "k", "v", "scale", "depth", "lo", "written"],
                                  output_names = ["partials", "stats"], header = _QMM_HEADER + _DRAFT_HEADER,
                                  source = _DRAFT_CAUSAL_SOURCE, ensure_row_contiguous = False),
             mx.fast.metal_kernel(name = "unsloth_draft_causal_attention_tail",
@@ -2802,7 +2912,7 @@ def draft_causal_attention(queries, keys, values, written, oldest, block_keys, b
     queries = mx.contiguous(queries)
     qpos = (position + mx.arange(L)).astype(mx.int32)
     partials, stats = first(
-        inputs = [queries, keys, values, scale, depth, _invariant_pads((0,) * B), qpos - (window - 1 + oldest), written],
+        inputs = [queries, keys, values, scale, depth, qpos - (window - 1 + oldest), written],
         template = [("T", queries.dtype), ("D", D), ("G", G), ("FM", frag), ("S", INVARIANT_KEYS)],
         grid = (INVARIANT_KEYS * kv_heads, B, splits * -(-rows // frag)), threadgroup = (INVARIANT_KEYS, 1, 1),
         output_shapes = [(B * kv_heads * rows * splits * D,), (B * kv_heads * rows * splits * 2,)],
@@ -2813,7 +2923,7 @@ def draft_causal_attention(queries, keys, values, written, oldest, block_keys, b
         template = [("T", queries.dtype), ("D", D), ("G", G), ("SINK", sinks is not None), ("W", window)],
         grid = (32 * H, L, B), threadgroup = (32, 1, 1),
         output_shapes = [(B * H * L * D,), (B * H * L * 2,)], output_dtypes = [mx.float32, mx.float32])
-    return second(inputs = [partials, stats, tails, tail_stats, depth, _invariant_pads((0,) * B), L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
+    return second(inputs = [partials, stats, tails, tail_stats, depth, L, N], template = [("T", queries.dtype), ("D", D), ("S", INVARIANT_KEYS)],
                   grid = (D, B * kv_heads * rows, 1), threadgroup = (D, 1, 1),
                   output_shapes = [queries.shape], output_dtypes = [queries.dtype])[0]
 
@@ -2847,6 +2957,18 @@ def probe_invariant_half_attention():
                               wide_tree = True)
 
 
+def probe_batch_attention():
+    for (H, KV, D), dtype in (((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16),
+                              ((32, 8, 128), mx.bfloat16), ((16, 4, 64), mx.bfloat16)):
+        q, k3, v3 = (mx.random.normal((3, heads, n, D), key = mx.random.key(n + heads)).astype(dtype) for heads, n in ((H, 5), (KV, 600), (KV, 601)))
+        for L, pads, lag in ((1, (300, 0, 37), None), (1, (300, 0, 37), (200, 0, 12)), (1, (300, 100, 137), (200, 50, 12)), (5, (1, 38, 595), None)):
+            got = invariant_attention(q[:, :, :L], k3, v3[:, :, 1:], D ** -0.5, pads = pads, lag = lag)
+            for i, pad in enumerate(pads):
+                by = lag[i] if lag else 0
+                one = invariant_attention(q[i:i + 1, :, :L], k3[i:i + 1, :, pad - by : 600 - by], v3[i:i + 1, :, pad - by + 1 : 601 - by], D ** -0.5)
+                assert mx.array_equal(one.view(mx.uint16), got[i:i + 1].view(mx.uint16)).item(), (H, KV, D, L, pads, lag, i)
+
+
 def probe_invariant_attention(invariant_attention = invariant_attention, cases = (
     ((24, 4, 256), mx.bfloat16), ((16, 2, 256), mx.float16), ((32, 8, 128), mx.bfloat16), ((16, 4, 64), mx.bfloat16), ((12, 12, 128), mx.bfloat16)),
     *, wide_tree = False):
@@ -2866,14 +2988,6 @@ def probe_invariant_attention(invariant_attention = invariant_attention, cases =
                 want = mx.softmax(s, axis = -1) @ vf
             error = mx.abs(got[0].astype(mx.float32) - want).max().item()
             assert error <= 0.02 * mx.abs(want).max().item(), (H, KV, D, prefix, L, error)
-        # Batch entries of different lengths, right-aligned or shifted left (including shared pad > 0 with unequal lag).
-        q, k3, v3 = (mx.random.normal((3, heads, n, D), key = mx.random.key(n + heads)).astype(dtype) for heads, n in ((H, 5), (KV, 600), (KV, 601)))
-        for L, pads, lag in ((1, (300, 0, 37), None), (1, (300, 0, 37), (200, 0, 12)), (1, (300, 100, 137), (200, 50, 12)), (5, (1, 38, 595), None)):
-            got = invariant_attention(q[:, :, :L], k3, v3[:, :, 1:], D ** -0.5, pads = pads, lag = lag)
-            for i, pad in enumerate(pads):
-                by = lag[i] if lag else 0
-                one = invariant_attention(q[i:i + 1, :, :L], k3[i:i + 1, :, pad - by : 600 - by], v3[i:i + 1, :, pad - by + 1 : 601 - by], D ** -0.5)
-                assert mx.array_equal(one.view(mx.uint16), got[i:i + 1].view(mx.uint16)).item(), (H, KV, D, L, pads, lag, i)
         # A tree's rows, across a tile and a split boundary: each its own path's chain, whatever its block holds.
         parents = [-1, 0, 1, 1, 3, 0, 5, 6]
         if wide_tree:
@@ -3489,7 +3603,11 @@ static void _unsloth_sv_steel_run(
   constexpr int BV = BD;
 
   const int H = q_shape[1];
+#if TREE_ROWS
+  constexpr int qL = TREE_ROWS;
+#else
   const int qL = q_shape[2];
+#endif
   const int kL = k_shape[2];
   const int gqa = H / k_shape[1];
   const int NK = (kL + BK - 1) / BK;
@@ -3563,12 +3681,18 @@ static void _unsloth_sv_steel_run(
   const int row = tq + tm + sm;
   const int r = row % qL;
   const int q_pos = qL_off + r;
-  const bool row_valid = row < n_rows;
+  const bool row_valid = TREE_ROWS || row < n_rows;
   const device T* q_src = q + batch * q_strides[0] +
       (kv_head * gqa + row / qL) * q_strides[1] +
       r * q_strides[2] + (d_half * BDh + sn) * q_strides[3];
   STEEL_PRAGMA_UNROLL
   for (short dd = 0; dd < TDh; dd++) {
+#if TREE_ROWS
+    auto qp = q_src + dd * kFragSize * q_strides[3];
+    using Frag = typename MMAFrag_in_t::frag_type;
+    Qtiles[dd].frag_at(0, 0) = q_strides[3] == 1
+        ? Frag(*(const device packed_vec<T, 2>*)qp) : Frag(qp[0], qp[q_strides[3]]);
+#else
     if (row_valid) {
       MMAFrag_in_t::load(
           Qtiles[dd].frag_at(0, 0),
@@ -3578,6 +3702,7 @@ static void _unsloth_sv_steel_run(
     } else {
       Qtiles[dd].frag_at(0, 0) = typename MMAFrag_in_t::frag_type(0);
     }
+#endif
   }
 
   constexpr auto neg_inf = Limits<AccumType>::finite_min;
@@ -3602,6 +3727,17 @@ static void _unsloth_sv_steel_run(
       }
     }
 
+#if TREE_ROWS
+    bool2 visible[TK];
+    const device bool* mask_row = tree_mask + (int64_t(batch) * qL + r) * kL;
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < TK; ++j) {
+      const int column = kb * BK + sn + j * kFragSize;
+      visible[j] = column + 1 < kL
+          ? bool2(*(const device packed_uchar2*)(mask_row + column))
+          : bool2(column < kL && mask_row[column], false);
+    }
+#endif
     Stile.clear();
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3636,6 +3772,12 @@ static void _unsloth_sv_steel_run(
       Stile.elems()[ii] *= scale;
     }
 
+#if TREE_ROWS
+    STEEL_PRAGMA_UNROLL
+    for (short j = 0; j < TK; ++j) {
+      Stile.frag_at(0, j) = select(float2(neg_inf), Stile.frag_at(0, j), visible[j]);
+    }
+#else
     using stile_t = decltype(Stile);
     if (!ALIGNED_K && kb == NK_aligned) {
       STEEL_PRAGMA_UNROLL
@@ -3678,6 +3820,7 @@ static void _unsloth_sv_steel_run(
       }
     }
 
+#endif
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if constexpr (UNIT_KV) {
       if (loads) {
@@ -3704,7 +3847,7 @@ static void _unsloth_sv_steel_run(
     AccumType sum_score_tmp = 0;
     Stile.template row_reduce<SumOp>(&sum_score_tmp);
     sum_score = sum_score * factor + sum_score_tmp;
-    Otile.template row_bin_op<MulOp>(&factor);
+    if (!TREE_ROWS || kb != kb_start) Otile.template row_bin_op<MulOp>(&factor);
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
     STEEL_PRAGMA_UNROLL
@@ -3745,10 +3888,14 @@ static void _unsloth_sv_steel_run(
   device float* O = partials + (idx * blocks + split) * BD + d_half * BVh + sn;
   STEEL_PRAGMA_UNROLL
   for (short id = 0; id < TVh; id++) {
+#if TREE_ROWS
+    *(device packed_float2*)(O + id * kFragSize) = packed_float2(Otile.frag_at(0, id));
+#else
     STEEL_PRAGMA_UNROLL
     for (short jj = 0; jj < 2; jj++) {
       O[id * kFragSize + jj] = Otile.frag_at(0, id)[jj];
     }
+#endif
   }
 }
 
@@ -4025,7 +4172,7 @@ SPLIT_VERIFY_PROBE_KEY = "split_verify_steel:" + hashlib.sha256(
 
 
 @functools.cache
-def _split_verify_kernels(masked = False):
+def _split_verify_kernels(masked = False, tree_rows = 0):
     from .nax import _mlx_kernel_header
 
     if not mx.metal.is_available():
@@ -4037,10 +4184,10 @@ def _split_verify_kernels(masked = False):
     source = source.replace("@MASK_INPUT@", ", tree_mask" if masked else "")
     return (
         mx.fast.metal_kernel(
-            name = "unsloth_split_verify_attention_steel",
+            name = "unsloth_split_verify_attention_steel" + (f"_tree{tree_rows}" if tree_rows else ""),
             input_names = ["q", "k", "v", "scale_in", "split_blocks", "win_size"] + (["tree_mask"] if masked else []),
             output_names = ["partials", "sums", "maxs"],
-            header = header + _SPLIT_VERIFY_STEEL_HELPER, source = source,
+            header = header + f"\n#define TREE_ROWS {tree_rows}\n" + _SPLIT_VERIFY_STEEL_HELPER, source = source,
             ensure_row_contiguous = False,
         ),
         mx.fast.metal_kernel(
@@ -4186,13 +4333,17 @@ def split_verify_attention_supported(queries, keys, values, *, window_size = -1,
             and split_verify_attention_available())
 
 
+def _split_verify_row_groups(rows):
+    return 4 if rows > 16 else (2 if rows > 8 else 1)
+
+
 def _split_verify_tiles(q_shape, k_shape, window_size):
     B, H, qL, D = q_shape
     HKV, kL = k_shape[1:3]
     min_k = max(0, kL - qL - window_size + 1) if window_size > 0 else 0
     n_rows = H // HKV * qL
     bk = 16 if D == 256 else 32
-    wm = 4 if n_rows > 16 else (2 if n_rows > 8 else 1)
+    wm = _split_verify_row_groups(n_rows)
     bq = wm * 8
     row_blocks = (n_rows + bq - 1) // bq
     key_tiles = (kL - min_k + bk - 1) // bk
@@ -4241,14 +4392,46 @@ def split_tree_attention(queries, keys, values, scale, mask):
     """`split_verify_attention` under each request's boolean mask over a cache's own rows: the NAX kernel needs unit feature strides."""
     if _split_tree_nax_serves(queries.dtype, keys.shape[3], queries.shape[2], keys.shape[2]):
         return _split_tree_nax(queries, keys, values, scale, mask)
-    return split_verify_attention(queries, keys, values, scale, mask = mask)
+    rows = _split_tree_steel_rows(queries, keys, mask) if queries.dtype == keys.dtype == values.dtype else 0
+    return split_verify_attention(queries, keys, values, scale, mask = mask, tree_rows = rows)
 
 
-def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None):
+def probe_split_tree_steel(signatures, *, compare = True):
+    for dtype, rows, dim, wm in signatures:
+        dtype = getattr(mx, dtype)
+        heads = math.lcm(wm * 8, rows) // rows
+        bk = 16 if dim == 256 else 32
+        q = mx.ones((1, heads, rows, dim), dtype)
+        for length in (2 * bk, 2 * bk + 1):
+            k = mx.ones((1, 1, length, dim), dtype)
+            v = mx.broadcast_to(mx.arange(length).astype(dtype)[None, None, :, None], k.shape)
+            mask = mx.arange(length)[None] <= length - rows + mx.arange(rows)[:, None]
+            out = split_verify_attention(q, k, v, dim ** -0.5, mask = mask, tree_rows = rows)
+            mx.eval(out)
+            if compare:
+                base = split_verify_attention(q, k, v, dim ** -0.5, mask = mask)
+                assert mx.array_equal(out.view(mx.uint16), base.view(mx.uint16)).item()
+
+
+def _split_tree_steel_rows(queries, keys, mask):
+    batch, heads, rows, dim = queries.shape
+    mask_shape = (rows, keys.shape[2])
+    if (mask is None or mask.dtype != mx.bool_ or mask.size < 8 or nax.nax_available()
+            or (mask.shape != (batch, *mask_shape) and (batch != 1 or mask.shape != mask_shape))):
+        return 0
+    grouped_rows = heads // keys.shape[1] * rows
+    wm = _split_verify_row_groups(grouped_rows)
+    if grouped_rows % (8 * wm):
+        return 0
+    signature = (str(queries.dtype).rsplit(".", 1)[-1], rows, dim, wm)
+    return rows if _tree_pipeline_ready(probe_split_tree_steel, SPLIT_VERIFY_PROBE_KEY, signature) else 0
+
+
+def split_verify_attention(queries, keys, values, scale, *, window_size = -1, sinks = None, mask = None, tree_rows = 0):
     """Fused split-K multi-row causal or causal-sliding-window attention."""
     if mask is not None:
         window_size = -1
-    first = _split_verify_kernels(mask is not None)[0]
+    first = _split_verify_kernels(mask is not None, tree_rows)[0]
     B, H, qL, D = queries.shape
     HKV = keys.shape[1]
     min_k, bk, wm, row_blocks, split_blocks, blocks = _split_verify_tiles(queries.shape, keys.shape, window_size)

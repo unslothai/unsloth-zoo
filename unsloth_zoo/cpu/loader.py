@@ -33,6 +33,7 @@ from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
+    unpack_4bit_experts, use_rows_for_16bit_experts,
 )
 from .without_bitsandbytes import stand_in_replaces_package, use_16bit_without_package
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
@@ -49,6 +50,11 @@ from .ops import (
 _DEFAULT_TARGET_MODULES = ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"]
 # unsloth/Qwen3-0.6B-unsloth-bnb-4bit -> unsloth/Qwen3-0.6B
 _PREQUANTIZED_SUFFIX = re.compile(r"(-unsloth)?-bnb-4bit$", re.IGNORECASE)
+
+
+def _names_prequantized_repo(model_name):
+    """Name heuristic for Hub repos; a local folder's name says nothing about its storage."""
+    return _PREQUANTIZED_SUFFIX.search(model_name) is not None and not os.path.isdir(os.path.expanduser(model_name))
 
 
 def _gguf_dequantize_config():
@@ -580,9 +586,8 @@ def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None
 _BNB_STATE_KEY = re.compile(r"(.+)\.(?:weight\.quant_state\.bitsandbytes__\w+|SCB)$")
 
 
-def _keeps_transformers_matching(model_name, config, token, revision, probe_kwargs, variant = None):
+def _keeps_transformers_matching(quant, model_name, token, revision, probe_kwargs, variant = None):
     """CPU saves made before patch_should_convert_module hold routers and vision towers in 4-bit."""
-    quant = _checkpoint_quant_config(model_name, config = config, token = token, revision = revision, **probe_kwargs)
     if quant is None:
         return False
     if _quant_method_of({"quantization_config": quant}) != "bitsandbytes":
@@ -787,6 +792,58 @@ def _drop_reverse_fp8_conversions(model):
     except Exception as error:
         _print(f"could not drop the reverse fp8 conversions ({error}); a merged save may write fp8 weights.")
         return 0
+
+
+def _trainable_mxfp4_config():
+    """Dequantize MXFP4 for training: with `kernels`, transformers keeps experts packed, and that has no backward."""
+    if os.environ.get("UNSLOTH_MXFP4_KEEP_PACKED", "").strip() == "1":
+        return None
+    try:
+        from transformers import Mxfp4Config
+    except ImportError:
+        return None
+    return Mxfp4Config(dequantize = True)
+
+
+def _refuse_packed_mxfp4_training(model):
+    if any(type(module).__name__ == "Mxfp4GptOssExperts" for module in model.modules()):
+        raise RuntimeError(
+            "Unsloth (CPU): UNSLOTH_MXFP4_KEEP_PACKED=1 keeps the MXFP4 experts packed for inference, and training "
+            "through them gives wrong gradients. Unset it and load the model again to train.")
+
+
+def _unpack_for_full_finetuning(model, dtype, model_name):
+    _refuse_packed_mxfp4_training(model)
+    quantizer = getattr(model, "hf_quantizer", None)
+    if _quant_method_of({"quantization_config": getattr(quantizer, "quantization_config", None)}) == "bitsandbytes":
+        _print(f"{model_name} is stored in bitsandbytes 4-bit or 8-bit, so full finetuning unpacks it to {dtype}. "
+               "Full finetuning of the original 16-bit model is more accurate.")
+        # transformers 4 deletes these unchecked, and a larger model's text part may lack them.
+        for owner, name in ((model, "quantization_method"), (model.config, "quantization_config"),
+                            (model.config, "_pre_quantization_dtype")):
+            if not hasattr(owner, name):
+                setattr(owner, name, None)
+        takes_dtype = "dtype" in inspect.signature(model.dequantize).parameters
+        model.dequantize(**({"dtype": dtype} if takes_dtype else {}))
+        unpack_4bit_experts(model, dtype)
+        for name in ("is_loaded_in_4bit", "is_loaded_in_8bit"):
+            if getattr(model, name, False):
+                setattr(model, name, False)
+        # transformers 5 keeps this load's converter, which breaks save_pretrained.
+        conversions = getattr(model, "_weight_conversions", None)
+        if isinstance(conversions, list):
+            model._weight_conversions = [c for c in conversions if not any(
+                getattr(op, "hf_quantizer", None) is quantizer for op in getattr(c, "operations", None) or ())]
+        for param in model.parameters():
+            if param.is_floating_point() and param.dtype != dtype:
+                param.data = param.data.to(dtype)
+    # GPTQ and AWQ layers hold their weight in a buffer.
+    weights = ((n, b) for n, b in model.named_buffers() if n.rpartition(".")[2] in ("weight", "qweight"))
+    packed = next((n for n, t in itertools.chain(model.named_parameters(), weights) if not t.is_floating_point()), None)
+    if packed is not None:
+        raise RuntimeError(
+            f"Unsloth (CPU): {model_name} stores {packed} packed, so full finetuning cannot train it. Use "
+            "full_finetuning = False to train LoRA on it, or full finetune the original 16-bit model.")
 
 
 def _parse_dtype(dtype):
@@ -1600,7 +1657,7 @@ class FastCPUModel:
                                         not user_quantization, **kwargs))
             use_4bit, skipped_4bit = False, "bnb_cpu_unavailable"
         if use_4bit and not user_quantization and kwargs.get("config") is None \
-                and not _PREQUANTIZED_SUFFIX.search(model_name) and quant_method is None:
+                and not _names_prequantized_repo(model_name) and quant_method is None:
             # One process only: ranks reading their own free RAM could load different weights, and DDP then fails.
             size = None
             if _multi_process():
@@ -1615,7 +1672,7 @@ class FastCPUModel:
                        f"({size / 1024 ** 3:.2f} GB of {available_ram() / 1024 ** 3:.0f} GB free) and train faster than "
                        "4-bit on CPU. Set UNSLOTH_CPU_LOAD_IN_4BIT=1 to keep 4-bit (NF4) weights.")
                 use_4bit, skipped_4bit = False, "fits_in_ram"
-        if not use_4bit and _PREQUANTIZED_SUFFIX.search(model_name):
+        if not use_4bit and _names_prequantized_repo(model_name):
             base = _PREQUANTIZED_SUFFIX.sub("", model_name)
             _print(f"{model_name} is pre-quantized; loading {base} for 16-bit training.")
             model_name = base
@@ -1662,7 +1719,7 @@ class FastCPUModel:
         quantization_config = caller_quantization if ao_int8 else None
         extra_skip = []
         head_config_built = False
-        if use_4bit and callable(architecture_skip_modules) and not _PREQUANTIZED_SUFFIX.search(model_name):
+        if use_4bit and callable(architecture_skip_modules) and not _names_prequantized_repo(model_name):
             model_types = _checkpoint_model_types(
                 model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs,
             )
@@ -1673,9 +1730,9 @@ class FastCPUModel:
             if use_4bit and quant_method == "bitsandbytes":
                 head_config_built = _prequantized_head_skips(model_name, kwargs, token, revision, trust_remote_code,
                                                              probe_kwargs)
-        if use_4bit and caller_bnb_4bit is not None and not _PREQUANTIZED_SUFFIX.search(model_name):
+        if use_4bit and caller_bnb_4bit is not None and not _names_prequantized_repo(model_name):
             quantization_config = _with_extra_skip_modules(caller_bnb_4bit, extra_skip)
-        elif use_4bit and not _PREQUANTIZED_SUFFIX.search(model_name):
+        elif use_4bit and not _names_prequantized_repo(model_name):
             from unsloth_zoo.peft_utils import SKIP_QUANTIZATION_MODULES
             skip_modules = list(SKIP_QUANTIZATION_MODULES)
             skip_modules += [m for m in extra_skip if m not in skip_modules]
@@ -1690,6 +1747,11 @@ class FastCPUModel:
         if quantization_config is None and kwargs.get("gguf_file"):
             # Keep a caller's GgufConfig: gguf_packed = True needs packed blocks, not dense weights.
             quantization_config = caller_gguf_config or _gguf_dequantize_config()
+        stored_quant = _checkpoint_quant_config(
+            model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs)
+        stored_method = None if kwargs.get("gguf_file") else _quant_method_of({"quantization_config": stored_quant})
+        if quantization_config is None and stored_method == "mxfp4":
+            quantization_config = _trainable_mxfp4_config()
         if quantization_config is not None:
             # Only when set: an explicit None also discards a pre-quantized checkpoint's own config.
             kwargs["quantization_config"] = quantization_config
@@ -1744,11 +1806,11 @@ class FastCPUModel:
         )
         decoded_weights = decode_modelopt_weights() if modelopt is not None else contextlib.nullcontext()
         packed_experts = None
-        if use_4bit and quant_method == "bitsandbytes":
+        if stored_method == "bitsandbytes":
             packed_experts = load_4bit_experts(_checkpoint_keys(
                 model_name, token = token, revision = revision, variant = kwargs.get("variant"), **probe_kwargs))
         own_matching = transformers_skip_matching(_keeps_transformers_matching(
-            model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
+            stored_quant, model_name, token, revision, probe_kwargs, kwargs.get("variant")))
         with warnings.catch_warnings(), decoded_weights, own_matching, packed_experts or contextlib.nullcontext():
             warnings.simplefilter("ignore")
             model = None
@@ -1775,12 +1837,18 @@ class FastCPUModel:
                 if upcast_4bit:
                     load_kwargs[_DTYPE_KWARG] = dtype
                 model = _causal_lm_from_pretrained(model_name, load_kwargs, kwargs)
-        if packed_experts is not None and use_4bit:
+        if packed_experts is not None and skipped_4bit != "bnb_load_failed":
             packed_experts.finish(model, None if auto_dtype else dtype)
         if modelopt is not None:
             drop_modelopt_quantization_config(model)
         unpacked = _dequantize_compressed_linears(model)
         unpacked = bool(_drop_reverse_fp8_conversions(model)) or unpacked
+        if stored_method == "mxfp4" and load_kwargs[_DTYPE_KWARG] == torch.float32:
+            for param in model.parameters():  # transformers 4 unpacks MXFP4 to bfloat16 only
+                if param.dtype == torch.bfloat16:
+                    param.data = param.data.float()
+        if full_finetuning:
+            _unpack_for_full_finetuning(model, _model_dtype(model) if auto_dtype else dtype, model_name)
         model._unsloth_cpu_checkpoint_dtype = _stored_checkpoint_dtype(model_name, token = token, revision = revision,
                                                                        **probe_kwargs)
         # The load may import a modeling module for the first time; its patches apply only once it exists.
@@ -1950,6 +2018,7 @@ class FastCPUModel:
                 )
             _portable_wrapped_linear_targets(model)
             widen_trainable_tables(model)
+            use_rows_for_16bit_experts(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
         return model, tokenizer
@@ -2000,6 +2069,7 @@ class FastCPUModel:
         if getattr(model, "_unsloth_full_finetuning", False):
             _print("Full finetuning is enabled, so get_peft_model has no effect.")
             return model
+        _refuse_packed_mxfp4_training(model)
         lora_dtype = _cpu_lora_dtype(kwargs.pop("lora_dtype", None))
         # PEFT 0.18 - 0.20 read the layer index as group(1), so a group in the pattern crashes them.
         layers_pattern = _non_capturing_layers_pattern(layers_pattern)
@@ -2267,6 +2337,7 @@ class FastCPUModel:
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         widen_trainable_tables(peft_model)
         _apply_cpu_lora_dtype(peft_model, lora_dtype)
+        use_rows_for_16bit_experts(peft_model)
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
         FastCPUModel._attach(peft_model)
@@ -2956,7 +3027,12 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
                     setattr(kwargs["config"], key, kwargs.pop(key))
         return _load_with_its_weights(AutoModelForSequenceClassification, model_name, **load_kwargs, **kwargs)
     try:
-        return _load_with_its_weights(AutoModelForCausalLM, model_name, **load_kwargs, **kwargs)
+        model = _load_with_its_weights(AutoModelForCausalLM, model_name, **load_kwargs, **kwargs)
+        if any(getattr(getattr(model, "config", None), key, None) for key in ("vision_config", "audio_config")):
+            model._unsloth_cpu_processor_files = _processor_files(model_name, load_kwargs, kwargs)
+        elif str(getattr(getattr(model, "config", None), "model_type", None)).endswith("_text"):
+            _text_part_of(_checkpoint_config(model_name, load_kwargs, kwargs), model)
+        return model
     except ValueError as error:
         from transformers import PretrainedConfig
         passed = kwargs.get("config")
@@ -2983,7 +3059,8 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             text.quantization_config = quantization_config
         _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
         if "key_mapping" in kwargs or "output_loading_info" in kwargs:
-            return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
+            return _text_part_of(config, AutoModelForCausalLM.from_pretrained(
+                model_name, **load_kwargs, config = text, **kwargs))
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
         names = _nested_text_names(model_name, text, load_kwargs, kwargs)
         if names is None:
@@ -2994,7 +3071,7 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
                     del model, info
                     return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
                 _refuse_missing_weights(model, info, model_name)
-                return model
+                return _text_part_of(config, model)
             names = info["unexpected_keys"]
             del model, info
             gc.collect()
@@ -3023,7 +3100,34 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             del model, info, head
             return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
         _refuse_missing_weights(model, info, model_name)
-        return model
+        return _text_part_of(config, model)
+
+
+def _checkpoint_config(model_name, load_kwargs, kwargs):
+    from transformers import PretrainedConfig
+    hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "subfolder") and v is not None}
+    try:
+        # The load has just cached it: no second Hub request.
+        return PretrainedConfig.get_config_dict(model_name, revision = load_kwargs.get("revision"),
+                                                local_files_only = True, **hub)[0]
+    except Exception:
+        return {}
+
+
+def _text_part_of(config, model):
+    """Marks a model that left the vision / audio part of its checkpoint unloaded. `config`: the checkpoint's."""
+    values, name = (config, config.get("model_type")) if isinstance(config, dict) else (vars(config), type(config).__name__)
+    if isinstance(model, torch.nn.Module) and any(values.get(key) for key in ("vision_config", "audio_config")):
+        model._unsloth_cpu_text_part_of = name
+    return model
+
+
+def _say_if_only_the_text_part(model):
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    name = getattr(base, "_unsloth_cpu_text_part_of", None)
+    if name is not None:
+        _print(f"Only the text model of {name} is loaded on the CPU, so this export has no vision / audio part. "
+               "For the full model, save the LoRA adapter here and merge it on a GPU.")
 
 
 def _has_image_text_class(config):
@@ -4820,6 +4924,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     # save_pretrained records the first floating parameter's dtype under the field this transformers reads.
     setattr(config, _DTYPE_KWARG, str(target or model_dtype).split(".")[1])
     config.architectures = [type(hf).__name__]
+    _keep_own_class_name(config, hf)
     config.save_pretrained(save_directory)
     generation = getattr(hf, "generation_config", None)
     if generation is not None and getattr(hf, "can_generate", lambda: False)():
@@ -4833,6 +4938,12 @@ def _release_rollout_packs(model):
     release_onednn_decode(model)
     if isinstance(model, torch.nn.Module):
         release_kept_packs(model)
+
+
+def _keep_own_class_name(config, model):
+    """Transformers 4 hands Qwen2-VL's `architectures` to its text config: config.json then names no class at the top."""
+    if config is not None and hasattr(config, "text_config") and vars(config).get("architectures") is None:
+        vars(config)["architectures"] = [type(model).__name__]
 
 
 def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
@@ -4855,6 +4966,8 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     ):
         return
     merged, _ = _merged_copy(model, save_method, grid)
+    if save_method != "lora":
+        _keep_own_class_name(getattr(merged, "config", None), merged)
     before = _weight_file_stats(save_directory)
     merged.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     del merged
@@ -4941,6 +5054,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
+        _say_if_only_the_text_part(self)
         _save_merged(self, save_directory, save_method, **kwargs)
         # Runs after the merged write, so a failed save keeps the adapter in place.
         _move_aside_lora_adapter(save_directory)
@@ -4957,14 +5071,22 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
     # create_repo(private=True, exist_ok=True) keeps an existing public repo public: refuse before uploading.
     if not private: return
     from huggingface_hub import HfApi
+    api, is_private, error = HfApi(token = token), None, None
     try:
-        api = HfApi(token = token)
-        url = api.create_repo(repo_id = repo_id, private = True, exist_ok = True)
-        is_private = getattr(api.repo_info(repo_id = getattr(url, "repo_id", None) or repo_id, repo_type = "model"), "private", None)
+        repo_id = getattr(api.create_repo(repo_id = repo_id, private = True, exist_ok = True), "repo_id", None) or repo_id
     except Exception as exc:
-        print(f"Unsloth: Could not confirm the visibility of {repo_id} ({exc}); continuing.")
-        return
-    if is_private is False:
+        error = exc  # a token without the right to create may still write to an existing repo
+    try:
+        is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
+    except Exception as exc:
+        error = error or exc
+    if is_private is None:
+        raise RuntimeError(
+            f"Unsloth: private=True was requested, but the Hugging Face Hub did not say whether {repo_id!r} is "
+            "private. Stopping the upload so private weights are not published. Check your connection and token, "
+            "then try again."
+        ) from error
+    if not is_private:
         raise RuntimeError(
             f"Unsloth: private=True was requested but the Hugging Face repo {repo_id!r} already exists and is "
             "public. Refusing to upload so private weights are not published. Make the repo private on the Hub, "
@@ -4973,7 +5095,7 @@ def _refuse_public_repo_for_private_push(repo_id, token, private):
 
 
 @contextlib.contextmanager
-def _pushes_merged(model, save_method, token = None):
+def _pushes_merged(model, save_method, token = None, written = None):
     """Merged weights are streamed to disk first, so RAM holds no merged copy."""
     base = model.get_base_model() if hasattr(model, "get_base_model") else model
     if save_method == "lora" or not isinstance(base, torch.nn.Module) or "save_pretrained" in vars(base):
@@ -4983,6 +5105,8 @@ def _pushes_merged(model, save_method, token = None):
         return
     with tempfile.TemporaryDirectory() as merged:
         _save_merged(model, merged, save_method, token = token)
+        if written is not None:
+            written.extend(os.listdir(merged))
 
         def save_pretrained(directory, **kwargs):
             os.makedirs(directory, exist_ok = True)
@@ -5005,30 +5129,58 @@ def _pushes_merged(model, save_method, token = None):
             vars(base).pop("save_pretrained", None)
 
 
+def _say_what_stays_on_the_hub(repo_id, written, token = None, revision = None):
+    try:
+        from huggingface_hub import HfApi
+        loaded, index = "model.safetensors", "model.safetensors.index.json"
+        # Transformers looks for the single file first, so only new shards can be hidden.
+        names = ["adapter_config.json"] + [loaded] * (index in written and loaded not in written)
+        found = {file.path for file in HfApi(token = token).get_paths_info(repo_id, names, revision = revision)}
+        if "adapter_config.json" in found:
+            print(
+                f"Unsloth: {repo_id} still holds a LoRA adapter (adapter_config.json) from an earlier upload. Nothing was "
+                "deleted, but loading this repo can apply that LoRA on top of the merged weights, or load the base "
+                "model instead of them. Delete that file on the Hub, or push to a new repo."
+            )
+        if loaded in found:
+            print(
+                f"Unsloth: {repo_id} still holds {loaded} from an earlier upload. Nothing was deleted, but "
+                f"Transformers loads that file instead of the new {index}, so this repo still gives the OLD "
+                "weights. Delete that file on the Hub, or push to a new repo."
+            )
+    except Exception:
+        pass
+
+
 def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16bit", token = None, private = None, **kwargs):
     _check_save_method(save_method)
     save_method = _merged_save_method(save_method, kwargs)
     if not kwargs.pop("is_main_process", True):
         return
     _refuse_public_repo_for_private_push(repo_id, token, private)
+    if save_method != "lora":
+        _say_if_only_the_text_part(self)
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
-    with _pushes_merged(self, save_method, token) as model:
+    written = []
+    with _pushes_merged(self, save_method, token, written) as model:
         info = model.push_to_hub(repo_id, token = token, private = private, **hub)
     pr_revision = getattr(info, "pr_revision", None)
+    target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
+    revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision")
     processor_files = _kept_processor_files(self)
     if processor_files:
         from huggingface_hub import HfApi
         api = HfApi(token = token)
-        target = getattr(getattr(info, "repo_url", None), "repo_id", None) or repo_id
         for path in processor_files:
-            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target,
-                            revision = pr_revision if hub.get("create_pr") and pr_revision else hub.get("revision"))
+            api.upload_file(path_or_fileobj = path, path_in_repo = os.path.basename(path), repo_id = target, revision = revision)
     if tokenizer is not None:
         if hub.get("create_pr") and pr_revision:
             # Add the tokenizer to the model's PR instead of opening a second, model-less one.
             hub = {**hub, "create_pr": False, "revision": pr_revision}
         with _left_padding_side(tokenizer, self):
             tokenizer.push_to_hub(repo_id, token = token, private = private, **hub)
+    if save_method != "lora":
+        _say_what_stays_on_the_hub(target, written, token, revision)
     return repo_id
 
 
@@ -5078,15 +5230,52 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
 
 
 def _patched_converter(converter):
+    """The converter, and what `convert_to_gguf` needs to know which vision / audio parts it can write."""
     from unsloth_zoo import llama_cpp
     if not os.path.isfile(converter):
-        return converter
+        return converter, {}
     folder = os.path.dirname(os.path.abspath(converter))
     # A converter tag or an incomplete install is left to the staged resolver.
     pinned = os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip() or llama_cpp._converter_dir_is_incomplete(folder)
     pin = contextlib.nullcontext() if pinned else llama_cpp.internal_scripts_dir_pin(folder)
     with llama_cpp.use_local_gguf(os.path.join(folder, "gguf-py")), pin:
-        return llama_cpp._download_convert_hf_to_gguf()[0]
+        location, text, vision = llama_cpp._download_convert_hf_to_gguf()
+        return location, {"supported_text_archs": text, "supported_vision_archs": vision} if text and vision else {}
+
+
+_PROJECTOR_PART = re.compile(r"vision|visual|image|audio|multi_modal_projector|mm_projector")
+
+
+def _has_projector(directory):
+    """Whether the merged model has a vision / audio part, which llama.cpp writes to an mmproj file."""
+    try:
+        with open(os.path.join(directory, "config.json"), encoding = "utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return False
+    nested = config.get("thinker_config") or config
+    return any(isinstance(nested.get(key), dict) for key in ("vision_config", "audio_config", "vision_encoder", "visual"))
+
+
+def _trains_only_the_projector_part(model):
+    if any(getattr(config, "bias", "none") == "all" for config in (getattr(model, "peft_config", None) or {}).values()):
+        return False
+    trained = [name for name, module in model.named_modules() if any(
+        isinstance(part, (torch.nn.ModuleDict, torch.nn.ParameterDict)) and len(part) for part in (
+            getattr(module, key, None) for key in ("lora_A", "lora_embedding_A", "modules_to_save", "trainable_tokens_delta")))]
+    return bool(trained) and all(_PROJECTOR_PART.search(name) and not re.search("language_model|text_model", name) for name in trained)
+
+
+def _is_projector_file(path):
+    return re.search(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", os.path.basename(path)) is not None
+
+
+def _named_as_projector(path):
+    """LM Studio and llama.cpp pair a projector whose name starts with `mmproj`, as the GPU export names it."""
+    folder, name = os.path.split(path)
+    renamed = os.path.join(folder, "mmproj-" + re.sub(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", r"\1.gguf", name))
+    os.replace(path, renamed)
+    return renamed
 
 
 def _link_folder(folder, link):
@@ -5122,6 +5311,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     if callable(refuse):
         refuse()
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
+    _say_if_only_the_text_part(self)
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so the converter casts once; fp16 clips bf16 range.
@@ -5136,14 +5326,27 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
             tokenizer.save_pretrained(merged_directory)
         preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token,
                                                 base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
+    _copy_processor_files(self, merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)
-    converter = _patched_converter(converter)
+    converter, known_archs = _patched_converter(converter)
+    projector = {"is_vlm": True, **known_archs} if _has_projector(merged_directory) else {}
     base_name = os.path.basename(os.path.abspath(save_directory)) or "model"
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
     with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
         outputs, _ = convert_to_gguf(
             os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
             quantization_type = first, converter_location = converter,
+            **projector,
+        )
+    projectors = [_named_as_projector(path) for path in outputs if _is_projector_file(path)]
+    outputs = [path for path in outputs if not _is_projector_file(path)]
+    if not projectors and isinstance(self, torch.nn.Module) and _trains_only_the_projector_part(self):
+        for path in outputs:
+            os.remove(path)
+        raise RuntimeError(
+            "Unsloth (CPU): this LoRA trained only the vision / audio layers. A GGUF export keeps those in the projector "
+            "(mmproj) file, which llama.cpp could not convert (see the message above). The text GGUF alone would be the base "
+            "model without your LoRA, so no GGUF was saved. Use save_pretrained_merged(...) for the merged 16bit model."
         )
     first_file = outputs[0]
     results = list(outputs)
@@ -5172,4 +5375,5 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
                 os.remove(path)
             if path in results:
                 results.remove(path)
-    return results
+    # Last, as the GPU export returns it: the first file is the model.
+    return results + projectors

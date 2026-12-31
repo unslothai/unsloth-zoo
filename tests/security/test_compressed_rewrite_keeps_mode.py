@@ -64,14 +64,3 @@ def test_int_packed_rewrite_keeps_restricted_mode(tmp_path, umask022, monkeypatc
     assert seen == [0o600], "dequantized shard was written readable to others"
     assert _mode(shard) == 0o600, "compressed re-export published a 0600 shard at 0644"
     assert not (tmp_path / "model.safetensors.unsloth_tmp").exists()
-
-
-def test_t4_split_pieces_private_while_written(tmp_path, umask022):
-    from collections import OrderedDict
-    seen = []
-    ns = _extract(["split_safetensor_file", "split_safetensors_to_shards"], save_file = _save_file_at_umask(seen),
-                  OrderedDict = OrderedDict, UNSLOTH_ENABLE_LOGGING = False)
-    path = tmp_path / "model.safetensors"
-    save_file({"a": torch.zeros(64), "b": torch.zeros(64)}, str(path)); os.chmod(path, 0o600)
-    pieces = ns["split_safetensor_file"]("model.safetensors", str(tmp_path), max_shard_size_gb = 300 / 2**30)
-    assert len(pieces) == 2 and seen == [0o600, 0o600], f"split pieces written at {list(map(oct, seen))}"

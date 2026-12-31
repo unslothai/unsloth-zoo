@@ -27,15 +27,15 @@ def _tags(tags):
     return [tags] if isinstance(tags, str) else list(tags or [])
 
 
-def prepare_mlx_card(api, repo_id, revision, folder, tags):
+def prepare_mlx_card(api, repo_id, revision, folder, tags, library = "mlx"):
     exists = hub_card_exists(api, repo_id, revision)
     if exists is False and tags:
         try:
             from huggingface_hub import ModelCard
 
             path = folder / "README.md"
-            card = ModelCard.load(path) if path.exists() else ModelCard("---\nlibrary_name: mlx\ntags: [mlx, unsloth]\n---\n")
-            card.data.tags = list(dict.fromkeys([*_tags(card.data.tags), *_tags(tags), "mlx", "unsloth"]))
+            card = ModelCard.load(path) if path.exists() else ModelCard(f"---\nlibrary_name: {library}\ntags: [{library}, unsloth]\n---\n")
+            card.data.tags = list(dict.fromkeys([*_tags(card.data.tags), *_tags(tags), library, "unsloth"]))
             card.save(path)
         except Exception:
             print(f"Unsloth: Could not set model card tags for {repo_id}; continuing.")

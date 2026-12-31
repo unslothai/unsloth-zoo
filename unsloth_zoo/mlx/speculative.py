@@ -5190,6 +5190,7 @@ def _warm_draft_depths(drafter: ContextDrafter, prompt: list[int], hidden: mx.ar
 
 
 def warm_speculative_rounds(model) -> None:
+    from .attention import warm_tree_attention
     from .inference import _unless_failed_buffer, fast_verify_enabled, lane_tile_rows
 
     reference = vars(getattr(model, "language_model", model)).get("_unsloth_warm_drafter")
@@ -5223,7 +5224,8 @@ def warm_speculative_rounds(model) -> None:
         pending = int(mx.argmax(out.logits[0, -1]).item())
         engine.add(EngineRow(cache, pending, prompt, hidden = hidden, logprobs = False))
         if not engine._exact:   # its chain rounds settle their checks as they serve; a tree's need settling first
-            _warm_trees(engine, drafter, work)
+            with warm_tree_attention():
+                _warm_trees(engine, drafter, work)
 
             def sampled():
                 cache, _, hidden = prefilled()
@@ -5253,7 +5255,8 @@ def warm_speculative_rounds(model) -> None:
             if engine._round(RoundPlan("round", rows = (RowPlan("copy", width - 1),)), engine._states()) is None:
                 return
         drafter.copy_work = {width: work(width) for width in widths}
-        _warm_trees(engine, drafter, work)
+        with warm_tree_attention():
+            _warm_trees(engine, drafter, work)
         widest = drafter.extended_depth
         if (widest == trained or not drafter.extension_serves(SimpleNamespace(empty_context = hidden[:, :0]), widest)
                 or not warm_drafts(range(trained + 1, widest + 1)) or not drafter.confidences):

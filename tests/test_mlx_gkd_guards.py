@@ -550,6 +550,7 @@ def test_distillation_rows_with_media_are_refused():
     clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
     table = __import__("datasets").Dataset.from_list
     for row in ({"messages": asked}, {"messages": clip}, {"prompt": asked, "completion": "b"}, {"prompt": "a", "video": "a"},
+                {"input_ids": [1, 2], "conversations": [{"from": "user", "value": asked[0]["content"]}]},
                 {"input_ids": [1, 2], "labels": [-100, 2], "images": ["a"]}, {"input_ids": [1, 2], "pixel_values": 0}):
         for data in ([row], table([row])):
             with pytest.raises(ValueError, match="holds images"):
@@ -669,7 +670,10 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args = MLXDistillationConfig(output_dir="/tmp/d", use_vllm=True, generation_kwargs={"n": 2})
     with pytest.raises(ValueError, match="n=1"):
         trainer._distillation_vllm_params("student")
-    # TRL's completions/* metrics: one value per generation (a training window, an eval batch), averaged over the log.
+    monkeypatch.setattr(vllm_utils, "rollout_engine", None)
+    trainer._image_prompts = object()
+    with pytest.warns(UserWarning, match="samples on MLX"):
+        assert trainer._distillation_vllm_params("student") is None
     trainer = MLXDistillationTrainer.__new__(MLXDistillationTrainer)
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_completions=True, per_device_train_batch_size=4)
     trainer.tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, decode=lambda ids, **k: str(ids))
@@ -677,7 +681,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     sampled = (mx.array([[1, 5, 7, 0], [1, 5, 6, 6]]), mx.array([[0, 3], [0, 4]]), mx.array([[-100, 5, 7, -100], [-100, 5, 6, 6]]))
     rows, trainer._global_step = [tuple(part[i:i + 1] for part in sampled) for i in (0, 1)], 0
     for mode in ("train", "eval"):
-        hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None, mode)
+        hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), None, mode)
         for visit, row in enumerate(rows):
             hook(row, visit)
     assert trainer._pop_distillation_metrics("train") == {
@@ -709,3 +713,115 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     assert saved == [[7, "p", "a"], [7, "p", "b"], [7, "q", "c"]]
     assert logged[0][1] == 7 and logged[0][0]["completions"]["completion"].tolist() == ["a", "c"]
     assert logged[1][0]["eval_completions"]["completion"].tolist() == ["d"]
+
+
+def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
+    import json
+    import threading
+    import time
+    import warnings
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from unsloth_zoo.mlx.distill import TeacherServer
+    from unsloth_zoo.mlx.trainer import MLXAsyncDistillationConfig, MLXAsyncDistillationTrainer, MLXServerDistillationTrainer
+
+    config = MLXAsyncDistillationConfig(output_dir="/tmp/a")
+    assert (config.learning_rate, config.beta, config.teacher_top_k, config.vllm_server_timeout) == (1e-6, 0.0, 8, 1800.0)
+    trainer = MLXAsyncDistillationTrainer(__import__("mlx.nn").nn.Module(), FakeTokenizer(), args=config)
+    assert MLXServerDistillationTrainer._averages_micro_batches
+    for trainer._unsloth_ga_token_mean in (True, False):
+        assert trainer._averages_micro_batches is not trainer._unsloth_ga_token_mean
+    trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", teacher_server_urls='{"m": "http://a", "c": "http://b"}')
+    rows = trainer._distillation_dataset([{"prompt": "x", "teacher_id": "c"}, {"prompt": "y", "teacher_id": "m"}],
+                                         types.SimpleNamespace(eos_token_id=2, encode=lambda t, **k: [5]), trainer.args)
+    assert [row["input_ids"] for row in rows] == [[5, 1], [5, 0]]
+    split = MLXAsyncDistillationTrainer(trainer.model, FakeTokenizer(), [{"q": "x", "teacher_id": "c"}], args=trainer.args,
+                                        formatting_func=lambda row: [{"prompt": row["q"]}, row["q"], {"prompt": "y", "teacher_id": "m"}])
+    assert [row["input_ids"][-1] for row in split.train_dataset] == [1, 1, 0]
+    with pytest.raises(ValueError, match="teacher_id='z'"):
+        trainer._distillation_dataset([{"prompt": "x", "teacher_id": "z"}], None, trainer.args)
+    trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", temperature=0.0, top_k=5, gkd_chunk_size=0)
+    spec = trainer._distillation_spec()  # vLLM's greedy decoding, and its min-p, which it filters first
+    assert (spec.chunk_size, spec.sampling.top_p, spec.sampling.min_p_first) == (0, 0, True)
+    trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", top_k=-1, beta=1.0, add_tail_bucket=False)
+    with pytest.warns(UserWarning, match="trains nothing"):
+        assert trainer._distillation_spec().sampling.top_k is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        trainer._distillation_spec()
+    for options, match in (({"router_aux_loss_coef": 0.01}, "router logits"), ({"beta": 1.5}, "beta"),
+                           ({"teacher_temperature": 0.0}, "teacher_temperature"), ({"teacher_temperature": float("nan")}, "teacher_temperature")):
+        trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", **options)
+        with pytest.raises(ValueError, match=match):
+            trainer._distillation_spec()
+    trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", teacher_temperature="2.0")
+    with pytest.raises(ValueError, match="teacher_temperature=1.0"):
+        trainer._distillation_spec()
+    with pytest.raises(TypeError, match="no evaluation"):
+        MLXAsyncDistillationTrainer(None, None, [], [{"prompt": "x"}], args=config)
+    import mlx.core as mx
+    from unsloth_zoo.mlx import distill
+
+    monkeypatch.setattr(distill, "make_async_distillation_sampler", lambda sampler, *rest: sampler)
+    trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", log_completions=True)
+    trainer._image_prompts = object()
+    trainer.model, trainer.tokenizer, trainer._global_step = None, types.SimpleNamespace(eos_token_id=7, pad_token_id=0), 0
+    hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), {"a": None})
+    for trainer._global_step, (ids, end) in enumerate((([1, 5, 6, 6], 4), ([1, 5, 6, 0], 3))):
+        hook((mx.array([ids]), mx.array([[0, end]]), mx.array([[-100, *ids[1:end], *[-100] * (4 - end)]])), trainer._global_step)
+    assert trainer._pop_distillation_metrics("train") == {"completions/mean_length": 2.5, "completions/min_length": 2.0,
+                                                          "completions/max_length": 3.0, "completions/clipped_ratio": 1.0}
+    assert getattr(trainer, "_distillation_completions", None) is None
+
+    replies, paths, logins, cookies = [503, 503, "cut", 200, 400, "late", "cut", 400, 308, 200], [], [], set()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            paths.append(self.path)
+            logins.append(self.headers["Authorization"])
+            self._send(200, {"data": [{"id": "t", "max_model_len": 6}]})
+
+        def do_POST(self):
+            json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            cookies.add(self.headers["Cookie"])
+            self._send(replies.pop(0), {"choices": [{"prompt_logprobs": [None, {
+                "4": {"logprob": -2.0, "rank": 2}, "9": {"logprob": float("nan"), "rank": 3}, "8": {"logprob": -0.5, "rank": 1}}]}]})
+
+        def _send(self, code, payload):
+            body = json.dumps(payload).encode()
+            time.sleep(0.5 * (code == "late"))
+            self.send_response(200 if isinstance(code, str) else code)
+            self.send_header("Set-Cookie", "held=1")
+            if code == 308:
+                self.send_header("Location", self.path)
+            self.send_header("Content-Length", str(len(body) + 9 * (code == "cut")))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = TeacherServer(f"http://localhost:{server.server_port}", attempts=30, health=False)
+        assert paths == ["/v1/models"]
+        (stopped := threading.Event()).set()
+        with pytest.raises(OSError, match="503"):
+            client.ranked_logprobs([1, 4], 1, 2, 1.0, stopped)
+        assert client.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]
+        assert TeacherServer(client.base_url).attempts == 6
+        with pytest.raises(OSError, match="400: .*prompt_logprobs"):
+            client.ranked_logprobs([1, 4], 1, 2, 1.0)
+        with pytest.raises(ValueError, match="max_model_len=6"):
+            client.ranked_logprobs([1] * 6, 1, 2, 1.0)
+        late = TeacherServer(client.base_url.replace("//", "//:p%C3%A9 %26@"), request_timeout=0.2, attempts=1, health=False)
+        assert late.base_url == client.base_url
+        with pytest.raises(OSError, match="timed out"):
+            late.ranked_logprobs([1, 4], 1, 2, 1.0)
+        for match in ("IncompleteRead", "400: .*prompt_logprobs"):
+            with pytest.raises(Exception, match=match):
+                late.ranked_logprobs([1, 4], 1, 2, 1.0)
+        assert late.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]
+        assert cookies == {"held=1"}
+        assert replies == [] and logins[2:] == [None, "Basic OnDpICY="]
+        assert TeacherServer(client.base_url, health=False).fetch.args[0] is not late.fetch.args[0]
+    finally:
+        server.shutdown()
+        server.server_close()

@@ -3587,7 +3587,7 @@ def test_phi_image_prompt_expands_once(monkeypatch):
     def processor(**_):
         return dict(input_ids=np.array([[1, -200, 2], [3, -200, 4]]), pixel_attention_mask=np.array([[1, 1], [1, 0]]))
     processor._unsloth_model_type = "phi4-siglip"
-    from unsloth_zoo.mlx.trainer import MLXDPOTrainer
+    from unsloth_zoo.mlx.trainer import MLXDPOTrainer, MLXTrainer
     trainer = object.__new__(MLXDPOTrainer)
     trainer.model = types.SimpleNamespace(_config={"model_type": "phi4mm"})
     trainer.ref_model = types.SimpleNamespace(_base_weights={"w": 1})
@@ -3599,6 +3599,12 @@ def test_phi_image_prompt_expands_once(monkeypatch):
     decision = dataclasses.replace(decision, strict_requested=False, policy_mode="best_effort")
     resolved = trainer._training_compile_decision(trainer.model, policy=mc.MLXVLMCompilePolicy())
     assert not resolved.enabled and not resolved.should_raise
+    sft = object.__new__(MLXTrainer)
+    sft.args = None
+    ours, native = dict(_config={"model_type": "phi4mm"}), dict(config=types.SimpleNamespace(model_type="phi4mm"))
+    for loaded, held, compiled in ((ours, {"w": 1}, False), (native, {"w": 1}, False), (ours, {}, True)):
+        sft.model = types.SimpleNamespace(**loaded, _base_weights=held)
+        assert sft._training_compile_decision(sft.model, policy=mc.MLXVLMCompilePolicy()).enabled == compiled
     with pytest.raises(ValueError, match="per batch"):
         _prompt_inputs(processor, ["p", "q"], [[1], []], trainer._preference_vision_options()["model_config"])
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())
@@ -4516,6 +4522,9 @@ def test_grpo_objective_and_metrics_follow_the_config_and_loss_type():
     assert grpo_metric_names(cispo) == ("kl", "completion_length", "cispo_clip_ratio")
     report = lambda objective, summed: make_grpo_loss_fn(objective)._unsloth_preference_report(summed)  # noqa: E731
     assert report(cispo, [0.1, 3.0, 0.5, 2.0]) == {"kl": 0.05, "completion_length": 1.5, "cispo_clip_ratio": 0.25}
+    # Without a reference (beta 0) there is no KL to report.
+    free = grpo_objective(MLXGRPOConfig(loss_type="cispo", beta=0.0))
+    assert report(free, [0.0, 3.0, 0.5, 2.0]) == {"completion_length": 1.5, "cispo_clip_ratio": 0.25}
     clipped = grpo_objective(MLXGRPOConfig(loss_type="grpo"))
     assert report(clipped, [0.0, 2.0, 0.2, 0.4, 0.6, 2.0])["clip_ratio/high_max"] == 0.2
     new, A, M = mx.array([[-1.0, -2.0], [-0.5, -3.0]]), mx.array([1.0, -2.0]), mx.array([[1.0, 1.0], [1.0, 0.0]])
@@ -5882,6 +5891,7 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
         rows, None, num_generations=2, batch_size=2, steps_per_generation=3, num_iterations=1, grad_accum=1,
         sampling=GRPOSampling(max_tokens=3), max_seq_length=64, shuffle=False, num_batches=9, processor=processor, model_config={},
         chat_template_kwargs={"thinking": False}, **options)
+    assert not build(data, prefix_grouping=True, token_advantages=True)._prefix
     plan, model = build(data), _VisionLanguageModel()
     model.language_model, model.config = types.SimpleNamespace(named_modules=lambda: []), {"model_type": "gemma4"}
     assert plan._prompt_ids[:2] == [tuple(encode("<user>") + [60, 61] + encode("hi<assistant>")), tuple(encode("<user>yo<assistant>"))]
@@ -6014,6 +6024,9 @@ def test_grpo_image_prompts_roll_out_and_score_with_their_pixels(monkeypatch):
     assert batch["token_type_ids"].tolist() == (np.array(batch["input_ids"]) >= 60).astype(int).tolist()
     index = next(index for index, micro in enumerate(micros) if micro[0].get("pixel_values") is not None)
     shifted = np.array(micros[index][0]["input_ids"])
+    monkeypatch.setattr("unsloth_zoo.mlx.grpo._right_pad_vlm_rows", lambda out, _: {**out, "pixel_values": np.ones((*np.shape(out["input_ids"]), 3))})
+    typed = _grpo_vision_batch(processor, {"model_type": "paligemma"}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
+    assert typed["token_type_ids"][0, micros[index][1][0, 0].item()].item() == 1
     shifted[1] += 1
     with pytest.raises(ValueError, match="differently beside others"):
         _grpo_vision_batch(processor, {}, shifted, np.array(micros[index][1]), media[2 * index:2 * index + 2])
@@ -6655,9 +6668,10 @@ def test_the_grpo_trainer_trains_logs_and_syncs_as_trl(tmp_path, monkeypatch, ca
     assert [entry["num_tokens"] for entry in logged] == [tokens for _, _, tokens, _ in seen] == [
         16, 32, 48, trainer.state.num_input_tokens_seen]
     for name in ("reward", "reward_std", "frac_reward_zero_std", "rewards/length/mean",
-                 "completions/mean_length", "completions/clipped_ratio", "clip_ratio/region_mean", "kl",
+                 "completions/mean_length", "completions/clipped_ratio", "clip_ratio/region_mean",
                  "completion_length"):
         assert name in logged[0], name
+    assert all(("kl" in entry) is (beta != 0) for entry in logged)
     printed = capsys.readouterr().out
     assert printed.count("Prompt | Completion | length | Advantage") == 4
     assert re.search(r"Step 1\nPrompt \| Completion \| length \| Advantage\n'[^\n]+' \| 'b' \| 1\.00 \| 0\.00\n  Step 2/", printed)
@@ -6795,4 +6809,3 @@ def test_the_grpo_trainer_evaluates_without_changing_its_training_run(tmp_path, 
     assert evaluated["eval_a_num_tokens"] == evaluated["eval_b_num_tokens"] == trainer.state.num_input_tokens_seen
     assert [entry["kl"] for entry in trainer.state.log_history if "kl" in entry] == [0.0] * 4 == [evaluated[f"eval_{s}_kl"] for s in "aabb"]
     assert "| a_Reward: 1.0000 | b_Reward: 1.0000" in printed and printed.count("Prompt | Completion | <lambda> | Advantage") == 4 + 4
-
