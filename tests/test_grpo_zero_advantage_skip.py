@@ -356,6 +356,28 @@ def test_accumulated_loss_skips_rows_with_identical_loss_and_grads(monkeypatch, 
     torch.testing.assert_close(head[4], base[4], rtol = 1e-5, atol = 1e-6)
 
 
+@pytest.mark.parametrize("fit, kept, forwards", [(1, 3, [1, 1, 1]), (2, 2, [2]), (2, 3, [2, 1]), (3, 3, [3]), (3, 5, [3, 2])])
+def test_an_automatic_split_gives_kept_rows_the_rows_per_forward_of_the_full_batch(monkeypatch, fit, kept, forwards):
+    monkeypatch.setattr(rr, "autotune_batch_and_chunks", lambda rows, *a: (fit if rows == 6 else 1, 4))
+    adv = torch.tensor([1.5, -1.5, 0.7, -0.3, 0.9, 0.0])
+    adv[kept:] = 0.0
+    args = _trainer(None).args
+    args.unsloth_grpo_mini_batch = args.unsloth_logit_chunk_multiplier = None
+    rows = []
+
+    class Counting(_Model):
+        def forward(self, input_ids = None, **kwargs):
+            rows.append(input_ids.shape[0])
+            return super().forward(input_ids = input_ids, **kwargs)
+    old = _score_old(_Model())
+    head, head_grads, _, _ = _run(monkeypatch, adv, old = old, model_fn = Counting, trainer_attrs = dict(args = args))
+    assert rows == forwards
+    base, base_grads, _, _ = _run(monkeypatch, adv, old = old, skip = False)
+    _assert_loss_close(head[0], base[0])
+    for name in base_grads:
+        torch.testing.assert_close(head_grads[name], base_grads[name], rtol = 1e-5, atol = 1e-9)
+
+
 def test_accumulated_loss_keeps_whole_groups_for_the_prefix_grouper(monkeypatch):
     adv = torch.tensor([0.0, 1.0, 0.0, 0.0, 0.0, 0.0])   # row 0 is zero inside a non-degenerate group
     _, _, calls, _ = _run(monkeypatch, adv, use_vllm = False, correction = False, prefix_grouper = "1")
