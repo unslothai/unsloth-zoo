@@ -1927,12 +1927,10 @@ def train_on_responses_only(
             if checked_markers and forged_filler is not None:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
                 found = [(len(m[0]), *_find_marker(m, source_list, s, tokenizer, f)) for m, s, f in checked_markers]
-                wrong = set().union(*(bad for _, _, bad in found))
-                if wrong:
+                if any(bad for _, _, bad in found):
                     # "User:" inside a real "\nSuperUser:" is part of that marker.
-                    for size, at, bad in found:
-                        for i in set(at).difference(bad): wrong.difference_update(range(i, i + size))
-                    forged = set(forged) | wrong
+                    inside = {k: i + size for size, at, bad in found for i in set(at).difference(bad) for k in range(i, i + size)}
+                    forged = set(forged).union(i for size, _, bad in found for i in bad if i + size > inside.get(i, 0))
             if forged:
                 input_ids = list(input_ids)
                 for i in forged: input_ids[i] = forged_filler

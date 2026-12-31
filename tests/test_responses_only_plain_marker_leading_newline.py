@@ -146,3 +146,9 @@ def test_a_marker_that_holds_the_text_of_the_other_one_is_found():
     turns = [("Name a color", "Red."), ("Explain gravity.", "Mass attracts mass.")]
     text = _trained(_tokenizer(), turns, "\nUser:", "\nSuperUser:")
     assert text == "Red." + EOS + "Mass attracts mass." + EOS
+
+
+def test_a_question_that_starts_with_the_marker_is_user_text():
+    # The marker needs two newlines. The one here is the end of the instruction marker.
+    turns = [("### Response:\nExplain gravity.", "Mass attracts mass.")]
+    assert _trained(_tokenizer(GPT2_SPLIT), turns) == "Mass attracts mass." + EOS
