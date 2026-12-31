@@ -2959,7 +2959,12 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
                     setattr(kwargs["config"], key, kwargs.pop(key))
         return _load_with_its_weights(AutoModelForSequenceClassification, model_name, **load_kwargs, **kwargs)
     try:
-        return _load_with_its_weights(AutoModelForCausalLM, model_name, **load_kwargs, **kwargs)
+        model = _load_with_its_weights(AutoModelForCausalLM, model_name, **load_kwargs, **kwargs)
+        if any(getattr(getattr(model, "config", None), key, None) for key in ("vision_config", "audio_config")):
+            model._unsloth_cpu_processor_files = _processor_files(model_name, load_kwargs, kwargs)
+        elif str(getattr(getattr(model, "config", None), "model_type", None)).endswith("_text"):
+            _text_part_of(_checkpoint_config(model_name, load_kwargs, kwargs), model)
+        return model
     except ValueError as error:
         from transformers import PretrainedConfig
         passed = kwargs.get("config")
@@ -2986,7 +2991,8 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             text.quantization_config = quantization_config
         _print(f"{type(config).__name__} has no causal LM class; loading its text model ({type(text).__name__}).")
         if "key_mapping" in kwargs or "output_loading_info" in kwargs:
-            return AutoModelForCausalLM.from_pretrained(model_name, **load_kwargs, config = text, **kwargs)
+            return _text_part_of(config, AutoModelForCausalLM.from_pretrained(
+                model_name, **load_kwargs, config = text, **kwargs))
         # Llava-style checkpoints nest text weights under language_model; unmapped, they would load random.
         names = _nested_text_names(model_name, text, load_kwargs, kwargs)
         if names is None:
@@ -2997,7 +3003,7 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
                     del model, info
                     return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
                 _refuse_missing_weights(model, info, model_name)
-                return model
+                return _text_part_of(config, model)
             names = info["unexpected_keys"]
             del model, info
             gc.collect()
@@ -3026,7 +3032,33 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
             del model, info, head
             return _image_text_from_pretrained(model_name, config, load_kwargs, kwargs)
         _refuse_missing_weights(model, info, model_name)
-        return model
+        return _text_part_of(config, model)
+
+
+def _checkpoint_config(model_name, load_kwargs, kwargs):
+    from transformers import PretrainedConfig
+    hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
+    try:
+        return PretrainedConfig.get_config_dict(model_name, token = load_kwargs.get("token"),
+                                                revision = load_kwargs.get("revision"), **hub)[0]
+    except Exception:
+        return {}
+
+
+def _text_part_of(config, model):
+    """Marks a model that left the vision / audio part of its checkpoint unloaded. `config`: the checkpoint's."""
+    values, name = (config, config.get("model_type")) if isinstance(config, dict) else (vars(config), type(config).__name__)
+    if isinstance(model, torch.nn.Module) and any(values.get(key) for key in ("vision_config", "audio_config")):
+        model._unsloth_cpu_text_part_of = name
+    return model
+
+
+def _say_if_only_the_text_part(model):
+    base = model.get_base_model() if hasattr(model, "get_base_model") else model
+    name = getattr(base, "_unsloth_cpu_text_part_of", None)
+    if name is not None:
+        _print(f"Only the text model of {name} is loaded on the CPU, so this export has no vision / audio part. "
+               "For the full model, save the LoRA adapter here and merge it on a GPU.")
 
 
 def _has_image_text_class(config):
@@ -4823,6 +4855,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     # save_pretrained records the first floating parameter's dtype under the field this transformers reads.
     setattr(config, _DTYPE_KWARG, str(target or model_dtype).split(".")[1])
     config.architectures = [type(hf).__name__]
+    _keep_own_class_name(config, hf)
     config.save_pretrained(save_directory)
     generation = getattr(hf, "generation_config", None)
     if generation is not None and getattr(hf, "can_generate", lambda: False)():
@@ -4836,6 +4869,12 @@ def _release_rollout_packs(model):
     release_onednn_decode(model)
     if isinstance(model, torch.nn.Module):
         release_kept_packs(model)
+
+
+def _keep_own_class_name(config, model):
+    """Transformers 4 hands Qwen2-VL's `architectures` to its text config: config.json then names no class at the top."""
+    if config is not None and hasattr(config, "text_config") and vars(config).get("architectures") is None:
+        vars(config)["architectures"] = [type(model).__name__]
 
 
 def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
@@ -4858,6 +4897,8 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
     ):
         return
     merged, _ = _merged_copy(model, save_method, grid)
+    if save_method != "lora":
+        _keep_own_class_name(getattr(merged, "config", None), merged)
     before = _weight_file_stats(save_directory)
     merged.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     del merged
@@ -4944,6 +4985,7 @@ def save_pretrained_merged(self, save_directory, tokenizer = None, save_method =
     if save_method == "lora":
         self.save_pretrained(save_directory, **{k: v for k, v in kwargs.items() if k in ("safe_serialization", "max_shard_size")})
     else:
+        _say_if_only_the_text_part(self)
         _save_merged(self, save_directory, save_method, **kwargs)
         # Runs after the merged write, so a failed save keeps the adapter in place.
         _move_aside_lora_adapter(save_directory)
@@ -5047,6 +5089,8 @@ def push_to_hub_merged(self, repo_id, tokenizer = None, save_method = "merged_16
     if not kwargs.pop("is_main_process", True):
         return
     _refuse_public_repo_for_private_push(repo_id, token, private)
+    if save_method != "lora":
+        _say_if_only_the_text_part(self)
     hub = {k: kwargs[k] for k in ("revision", "create_pr", "commit_message", "commit_description", "tags") if k in kwargs}
     written = []
     with _pushes_merged(self, save_method, token, written) as model:
@@ -5117,15 +5161,58 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
 
 
 def _patched_converter(converter):
+    """The converter, and the architectures whose vision / audio part it can write (None: not known)."""
     from unsloth_zoo import llama_cpp
     if not os.path.isfile(converter):
-        return converter
+        return converter, None
     folder = os.path.dirname(os.path.abspath(converter))
     # A converter tag or an incomplete install is left to the staged resolver.
     pinned = os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip() or llama_cpp._converter_dir_is_incomplete(folder)
     pin = contextlib.nullcontext() if pinned else llama_cpp.internal_scripts_dir_pin(folder)
     with llama_cpp.use_local_gguf(os.path.join(folder, "gguf-py")), pin:
-        return llama_cpp._download_convert_hf_to_gguf()[0]
+        location, _, vision_archs = llama_cpp._download_convert_hf_to_gguf()
+        return location, vision_archs
+
+
+_PROJECTOR_PART = re.compile(r"vision|visual|image|audio|multi_modal_projector|mm_projector")
+
+
+def _has_projector(directory, vision_archs):
+    """Whether the merged model has a vision / audio part that llama.cpp writes to an mmproj file."""
+    try:
+        with open(os.path.join(directory, "config.json"), encoding = "utf-8") as f:
+            config = json.load(f)
+    except (OSError, ValueError):
+        return False
+    nested = config.get("thinker_config") or config
+    if not any(isinstance(nested.get(key), dict) for key in ("vision_config", "audio_config", "vision_encoder", "visual")):
+        return False
+    arch = (config.get("architectures") or [None])[0]
+    if vision_archs is None or arch is None or arch in vision_archs:
+        return True
+    print(f"Unsloth (CPU): llama.cpp cannot convert the vision / audio part of {arch}, so this GGUF has only its text model.")
+    return False
+
+
+def _trains_only_the_projector_part(model):
+    if any(getattr(config, "bias", "none") == "all" for config in (getattr(model, "peft_config", None) or {}).values()):
+        return False
+    trained = [name for name, module in model.named_modules() if any(
+        isinstance(part, (torch.nn.ModuleDict, torch.nn.ParameterDict)) and len(part) for part in (
+            getattr(module, key, None) for key in ("lora_A", "lora_embedding_A", "modules_to_save", "trainable_tokens_delta")))]
+    return bool(trained) and all(_PROJECTOR_PART.search(name) and not re.search("language_model|text_model", name) for name in trained)
+
+
+def _is_projector_file(path):
+    return re.search(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", os.path.basename(path)) is not None
+
+
+def _named_as_projector(path):
+    """LM Studio and llama.cpp pair a projector whose name starts with `mmproj`, as the GPU export names it."""
+    folder, name = os.path.split(path)
+    renamed = os.path.join(folder, "mmproj-" + re.sub(r"-mmproj(-\d{5}-of-\d{5})?\.gguf$", r"\1.gguf", name))
+    os.replace(path, renamed)
+    return renamed
 
 
 def _link_folder(folder, link):
@@ -5161,6 +5248,7 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
     if callable(refuse):
         refuse()
     from unsloth_zoo.llama_cpp import install_llama_cpp, convert_to_gguf, quantize_gguf
+    _say_if_only_the_text_part(self)
     os.makedirs(save_directory, exist_ok = True)
     merged_directory = os.path.join(save_directory, "merged_16bit")
     # Merged weights stay fp32 so the converter casts once; fp16 clips bf16 range.
@@ -5175,14 +5263,27 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
             tokenizer.save_pretrained(merged_directory)
         preserve_sentencepiece_tokenizer_assets(tokenizer, merged_directory, token = token,
                                                 base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
+    _copy_processor_files(self, merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)
-    converter = _patched_converter(converter)
+    converter, vision_archs = _patched_converter(converter)
+    projector = _has_projector(merged_directory, vision_archs)
     base_name = os.path.basename(os.path.abspath(save_directory)) or "model"
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
     with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
         outputs, _ = convert_to_gguf(
             os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
             quantization_type = first, converter_location = converter,
+            **({"is_vlm": True} if projector else {}),
+        )
+    projectors = [_named_as_projector(path) for path in outputs if _is_projector_file(path)]
+    outputs = [path for path in outputs if not _is_projector_file(path)]
+    if not projectors and isinstance(self, torch.nn.Module) and _trains_only_the_projector_part(self):
+        for path in outputs:
+            os.remove(path)
+        raise RuntimeError(
+            "Unsloth (CPU): this LoRA trained only the vision / audio layers. A GGUF export keeps those in the projector "
+            "(mmproj) file, which llama.cpp could not convert (see the message above). The text GGUF alone would be the base "
+            "model without your LoRA, so no GGUF was saved. Use save_pretrained_merged(...) for the merged 16bit model."
         )
     first_file = outputs[0]
     results = list(outputs)
@@ -5211,4 +5312,5 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
                 os.remove(path)
             if path in results:
                 results.remove(path)
-    return results
+    # Last, as the GPU export returns it: the first file is the model.
+    return results + projectors
