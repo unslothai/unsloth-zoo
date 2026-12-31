@@ -767,7 +767,7 @@ extern "C" __global__ __launch_bounds__(NT) void packed_gemm(
 
 # Rows of x, outputs and inner values per step, warps along the rows and along the outputs: one tile for all types and cards.
 _TILE = (64, 128, 32, 2, 2)
-# Cards on which the kernel was timed against the others.
+# Desktop GeForce cards on which the kernel was timed against the others.
 _ARCHS = frozenset(((8, 6), (12, 0)))
 _OK = {}
 _CHECKED = set()
@@ -826,10 +826,10 @@ def _card_ok(index):
     """(torch can build it, a card on which it was timed, its architecture for the compiler)"""
     ok = _OK.get(index)
     if ok is None:
-        arch = tuple(torch.cuda.get_device_capability(index))
+        arch, name = tuple(torch.cuda.get_device_capability(index)), torch.cuda.get_device_name(index)
         ok = _OK[index] = (
             torch.version.cuda is not None and hasattr(torch.cuda, "_compile_kernel"),
-            arch in _ARCHS and (arch != (12, 0) or "GeForce" in torch.cuda.get_device_name(index)),
+            arch in _ARCHS and "GeForce RTX" in name and "Laptop" not in name,
             f"{arch[0]}{arch[1]}" if arch[0] >= 8 else None,
         )
     return ok
