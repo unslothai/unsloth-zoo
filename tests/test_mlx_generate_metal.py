@@ -7123,7 +7123,7 @@ def test_early_prefill_submit_flushes_milestones_and_skips_busy_or_int8(monkeypa
     submits, orig_submit = [], inference._submit
     done = []
     monkeypatch.setattr(inference, "_submit", lambda *a: (submits.append(len(done)), orig_submit(*a))[1])
-    monkeypatch.setattr(inference, "_PREFILL_SUBMIT_THRESHOLDS", (2 * 2048, 5 * 2048))   # weight bytes of 2 and 5 layers
+    monkeypatch.setattr(inference, "_PREFILL_SUBMIT_THRESHOLDS", (2 * 2048, 5 * 2048))
     for dt in (mx.bfloat16, mx.float16):
         layers = [nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=4) for _ in range(7)]
         [l.set_dtype(dt) or l.eval().freeze() for l in layers]

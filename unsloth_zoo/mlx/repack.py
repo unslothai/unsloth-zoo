@@ -5671,7 +5671,7 @@ def repack_target(model):
                 batch.flush()
             if not simd:
                 try:
-                    _warm_nax_prefill(languages)   # outside `_optional_repack`, which drops the verdicts it sets
+                    _warm_nax_prefill(languages)   # _optional_repack discards probe results.
                 except (MemoryError, RuntimeError) as error:
                     if not _out_of_memory(error):
                         raise
@@ -5749,7 +5749,7 @@ def _warm_nax_prefill(roots):
                 repacked_qmm_ready(m, mx.random.normal((rows, k), key=mx.random.key(rows)).astype(dt))
     warms = []
     for (n, k, gs, dt, _), m in narrow.items():
-        routes = {}   # stock splits K for few rows, and its limit follows the GPU's core count
+        routes = {}   # The split-K cutoff depends on GPU core count.
         for rows in range(33, 4097, 31):
             parts = _native_qmm_splits(rows, n, k, gs)
             if parts != -1 and not native_qmm_staged(rows, n, k, gs):
