@@ -207,3 +207,19 @@ def test_4bit_experts_on_the_cpu():
     expert = torch.repeat_interleave(torch.arange(E), torch.tensor(counts))
     change = 4 * torch.einsum("mk,mkr,mrn->mn", x.double(), lora[0][expert].double(), lora[1][expert].double())
     assert float(((got[0] - got[1]) * change).sum() / change.square().sum()) == pytest.approx(1.0, abs = 0.1)
+
+
+@pytest.mark.parametrize("first", ["1", "0"])
+@pytest.mark.parametrize("with_lora", [False, True])
+def test_experts_on_the_cpu_pass_the_gradient_on(monkeypatch, first, with_lora):
+    """Also without a LoRA of their own: LoRA on the attention only, or an adapter that is switched off."""
+    from unsloth_zoo.cpu import bnb_experts as B
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", first)
+    weight, counts, lora = _rand(E, 2 * I, H, seed = 1, scale = H ** -0.5), [20, 0, 30, 20, 20, 6], _lora(2e-2)
+    factors = [(lora[1].transpose(1, 2), lora[0].transpose(1, 2), 2.0)] if with_lora else ()
+    x, grad = _rand(T, H, seed = 7).requires_grad_(True), _rand(T, 2 * I, seed = 8)
+    B.expert_linear(x, weight, counts, factors).backward(grad)
+    expert = torch.repeat_interleave(torch.arange(E), torch.tensor(counts))
+    dense = weight.double() + (2 * (lora[0] @ lora[1]).transpose(1, 2).double() if with_lora else 0)
+    want = torch.einsum("mn,mnk->mk", grad.double(), dense[expert].detach())
+    assert (x.grad.double() - want).norm() <= 1e-2 * want.norm()

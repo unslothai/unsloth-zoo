@@ -1757,7 +1757,7 @@ def _triton_takes_addend(inputs, weight):
     return (
         inputs.device.type == "cuda" and not _triton_grouped_mm_layout_declines(inputs.device, weight)
         and _triton_grouped_mm_max_rows(inputs.device.index, "lora") != 0
-        and (_triton_lora_fold_rows_ok(inputs.device, inputs.shape[0], *weight.shape, at_run = True) or _cuda_capturing(inputs.device))
+        and (_triton_lora_fold_rows_ok(inputs.device, inputs.shape[0], *weight.shape) or _cuda_capturing(inputs.device))
     )
 
 

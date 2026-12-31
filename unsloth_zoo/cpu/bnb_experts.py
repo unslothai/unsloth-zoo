@@ -90,7 +90,7 @@ class _FrozenExperts(torch.autograd.Function):
     """rows @ expert.T (+ addend) for rows sorted by expert. Only the frozen weight is kept for the backward."""
 
     @staticmethod
-    def forward(ctx, rows, weight, counts, addend = None):
+    def forward(ctx, rows, weight, counts, addend):
         ctx.weight, ctx.counts = weight, counts
         out = rows.new_empty(rows.shape[0], _stack_shape(weight)[1])
         for expert, start, stop in _spans(counts):
@@ -146,9 +146,9 @@ def expert_linear(rows, weight, counts, lora = ()):
         x = _TrainedExperts.apply(x, left.transpose(1, 2), counts) * scaling
         total = x if total is None else total + x
     if total is None:
-        return _FrozenExperts.apply(rows, weight, counts)
+        return _FrozenExperts.apply(rows, weight, counts, None)
     if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
-        return _FrozenExperts.apply(rows, weight, counts) + total.to(rows.dtype)
+        return _FrozenExperts.apply(rows, weight, counts, None) + total.to(rows.dtype)
     return _FrozenExperts.apply(rows, weight, counts, total.to(rows.dtype))
 
 

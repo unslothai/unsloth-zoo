@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -746,3 +747,63 @@ def test_input_gradient_with_two_products_is_the_folded_one(monkeypatch):
         LF._GroupedLoraFold.apply(*leaves, offsets, 0.5, lambda: w, False, None).backward(torch.ones(40, N).bfloat16())
         got[name] = leaves[0].grad.float()
     torch.testing.assert_close(got["two"], got["one"], rtol = 2e-2, atol = 2e-2)
+
+
+_SIZES = [(128, 2048, 1536), (128, 768, 2048), (256, 2048, 1024), (128, 2816, 2048), (8, 4096, 28672), (32, 2880, 5760)]
+
+
+@pytest.mark.parametrize("rocm, card", [(False, c) for c in ((7, 5), (8, 0), (8, 6), (8, 9), (12, 0))]
+                         + [(True, (11, 5)), (True, (12, 0))])
+def test_the_product_that_starts_from_the_lora_keeps_the_kernel_of_the_base(sim, monkeypatch, rocm, card):
+    """A size that a card's limits leave to the loop over experts must not reach Triton because it has a LoRA."""
+    monkeypatch.setattr(MU, "is_rocm_torch", lambda *args: rocm)
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: card, None: card})
+    monkeypatch.setattr(sys, "platform", "linux")
+    for experts, k, n in _SIZES:
+        weight = SimpleNamespace(shape = (experts, k, n), transpose = lambda a, b: torch.empty(1))   # K-major
+        for rows in (1, 32, 64, 65, 512, 2048, 4097):
+            inputs = SimpleNamespace(shape = (rows * experts, k), device = _CUDA0)
+            assert MU._triton_takes_addend(inputs, weight) is MU._triton_grouped_mm_rows_ok(_CUDA0, rows * experts, experts, k, n)
+
+
+@pytest.mark.parametrize("fold", [True, False])
+@pytest.mark.parametrize("card", [(8, 0), (8, 6), (8, 9), (12, 0)])
+def test_every_layer_of_a_chain_takes_the_kernel(sim, monkeypatch, card, fold):
+    """Forward and backward of four MoE layers: base and LoRA of each projection go into one Triton product."""
+    monkeypatch.setattr(torch.Tensor, "device", property(lambda tensor: _CUDA0))
+    monkeypatch.setattr(MU, "_TRITON_GROUPED_MM_CAPABILITY", {0: card, None: card})
+    monkeypatch.setattr(MU, "_TORCH_GROUPED_MM_SUPPORTED", True)
+    monkeypatch.setenv("UNSLOTH_MOE_LORA_FOLD", "1" if fold else "0")
+    monkeypatch.delenv("UNSLOTH_LORA_FIRST_PEFT", raising = False)
+    calls = []
+
+    def mm(x, w, offsets):
+        ends = [0, *offsets.tolist()]
+        return torch.cat([x[lo:hi].float() @ w[e].float() for e, (lo, hi) in enumerate(zip(ends, ends[1:]))])
+
+    def folded(x, w, offsets, lora_in, lora_w, scale):
+        calls.append("joined")
+        return (mm(x, w, offsets) + scale * mm(lora_in, lora_w, offsets)).to(x.dtype)
+
+    def addmm(x, w, offsets, addend, in_place = False):
+        calls.append("joined")
+        return addend.copy_(addend.float() + mm(x, w, offsets)) if in_place else (addend.float() + mm(x, w, offsets)).to(x.dtype)
+
+    monkeypatch.setattr(MG, "generic_grouped_mm_lora", folded)
+    monkeypatch.setattr(MG, "generic_grouped_addmm", addmm)
+    monkeypatch.setattr(MU, "_grouped_mm_triton_impl", lambda x, w, o: mm(x, w, o).to(x.dtype))
+    monkeypatch.setattr(MU, "_grouped_mm_triton_wgrad_impl", lambda x, g, o: torch.zeros(o.shape[0], x.shape[1], g.shape[1], dtype = x.dtype))
+
+    offsets = torch.arange(1, E + 1, dtype = torch.int32) * 8
+    x = torch.randn(8 * E, K).bfloat16().requires_grad_(True)
+    y = x
+    for _ in range(4):
+        for k, n in ((K, N), (N, K)):
+            w = torch.randn(E, k, n).bfloat16() * k ** -0.5
+            lora = [torch.randn(E, *size).mul(0.1).requires_grad_(True) for size in ((k, R), (R, n))]
+            y, left = MU._moe_base_and_lora(y, offsets, lambda experts = None, w = w: w, True, None, (*lora, 0.5), w, None, "gate_up")
+            assert left is None
+    assert calls == ["joined"] * 8
+    y.float().square().mean().backward()
+    assert x.grad is not None and x.grad.abs().sum() > 0
+    assert len(calls) == (16 if fold else 8)   # the input gradient of the fold is one product too
