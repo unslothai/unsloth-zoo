@@ -15,11 +15,12 @@ from unsloth_zoo.cpu import loader
 
 VISION = {"architectures": ["Gemma3ForConditionalGeneration"], "vision_config": {"depth": 2}, "text_config": {}}
 TEXT = {"architectures": ["LlamaForCausalLM"]}
+KNOWN = {"supported_text_archs": {"LlamaForCausalLM"}, "supported_vision_archs": {"Gemma3ForConditionalGeneration"}}
 
 
 @pytest.fixture
 def export(tmp_path, monkeypatch):
-    def run(config, methods, archs = ("Gemma3ForConditionalGeneration",), model = None, projector = True):
+    def run(config, methods, model = None, projector = True):
         asked = []
 
         def save_merged(model, folder, *args, **kwargs):
@@ -29,6 +30,7 @@ def export(tmp_path, monkeypatch):
 
         def convert(model_name, input_folder, quantization_type, is_vlm = False, **kwargs):
             asked.append(is_vlm)
+            assert {key: kwargs[key] for key in KNOWN if key in kwargs} == (KNOWN if is_vlm else {})
             files = [f"{model_name}.{quantization_type.upper()}.gguf"]
             if is_vlm and projector:
                 files.append(f"{model_name}.BF16-mmproj.gguf")
@@ -37,7 +39,7 @@ def export(tmp_path, monkeypatch):
             return files, is_vlm and projector
 
         monkeypatch.setattr(loader, "_save_merged", save_merged)
-        monkeypatch.setattr(loader, "_patched_converter", lambda converter: (converter, set(archs)))
+        monkeypatch.setattr(loader, "_patched_converter", lambda converter: (converter, KNOWN))
         monkeypatch.setattr(loader, "_loaded_remote_code", lambda *args: False)
         monkeypatch.setattr(llama_cpp, "install_llama_cpp", lambda **kwargs: ("quantizer", "converter"))
         monkeypatch.setattr(llama_cpp, "convert_to_gguf", convert)
@@ -68,9 +70,24 @@ def test_a_text_model_is_converted_as_before(export, capsys):
     assert "vision" not in capsys.readouterr().out
 
 
-def test_an_unknown_vision_part_is_named(export, capsys):
-    assert export(VISION, ["f16"], archs = ()) == (["model.F16.gguf"], [False])
-    assert "cannot convert the vision / audio part of Gemma3ForConditionalGeneration" in capsys.readouterr().out
+@pytest.mark.parametrize("text, vision, expected", [
+    ({"A"}, {"B"}, {"supported_text_archs": {"A"}, "supported_vision_archs": {"B"}}), (set(), {"B"}, {}), (None, None, {}),
+])
+def test_the_converter_decides_with_its_own_architectures(tmp_path, monkeypatch, text, vision, expected):
+    script = tmp_path / "convert_hf_to_gguf.py"
+    script.write_text("")
+    monkeypatch.setattr(llama_cpp, "_download_convert_hf_to_gguf", lambda: ("patched.py", text, vision))
+    assert loader._patched_converter(str(script)) == ("patched.py", expected)
+
+
+def test_the_checkpoint_config_is_read_without_a_hub_request(monkeypatch):
+    from transformers import PretrainedConfig
+    seen = {}
+    monkeypatch.setattr(PretrainedConfig, "get_config_dict",
+                        classmethod(lambda cls, name, **kwargs: (seen.update(kwargs) or {"model_type": "gemma3_text"}, {})))
+    config = loader._checkpoint_config("org/model", {"revision": "abc"}, {"cache_dir": "c", "local_files_only": False})
+    assert config == {"model_type": "gemma3_text"}
+    assert seen == {"revision": "abc", "cache_dir": "c", "local_files_only": True}
 
 
 class _Lora(torch.nn.Module):

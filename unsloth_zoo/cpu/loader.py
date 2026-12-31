@@ -3037,10 +3037,11 @@ def _causal_lm_from_pretrained(model_name, load_kwargs, kwargs):
 
 def _checkpoint_config(model_name, load_kwargs, kwargs):
     from transformers import PretrainedConfig
-    hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "local_files_only", "subfolder") and v is not None}
+    hub = {k: v for k, v in kwargs.items() if k in ("cache_dir", "subfolder") and v is not None}
     try:
-        return PretrainedConfig.get_config_dict(model_name, token = load_kwargs.get("token"),
-                                                revision = load_kwargs.get("revision"), **hub)[0]
+        # The load has just cached it: no second Hub request.
+        return PretrainedConfig.get_config_dict(model_name, revision = load_kwargs.get("revision"),
+                                                local_files_only = True, **hub)[0]
     except Exception:
         return {}
 
@@ -5161,37 +5162,31 @@ def save_pretrained_gguf(self, save_directory, tokenizer = None, quantization_me
 
 
 def _patched_converter(converter):
-    """The converter, and the architectures whose vision / audio part it can write (None: not known)."""
+    """The converter, and what `convert_to_gguf` needs to know which vision / audio parts it can write."""
     from unsloth_zoo import llama_cpp
     if not os.path.isfile(converter):
-        return converter, None
+        return converter, {}
     folder = os.path.dirname(os.path.abspath(converter))
     # A converter tag or an incomplete install is left to the staged resolver.
     pinned = os.environ.get("UNSLOTH_LLAMA_CPP_CONVERTER_TAG", "").strip() or llama_cpp._converter_dir_is_incomplete(folder)
     pin = contextlib.nullcontext() if pinned else llama_cpp.internal_scripts_dir_pin(folder)
     with llama_cpp.use_local_gguf(os.path.join(folder, "gguf-py")), pin:
-        location, _, vision_archs = llama_cpp._download_convert_hf_to_gguf()
-        return location, vision_archs
+        location, text, vision = llama_cpp._download_convert_hf_to_gguf()
+        return location, {"supported_text_archs": text, "supported_vision_archs": vision} if text and vision else {}
 
 
 _PROJECTOR_PART = re.compile(r"vision|visual|image|audio|multi_modal_projector|mm_projector")
 
 
-def _has_projector(directory, vision_archs):
-    """Whether the merged model has a vision / audio part that llama.cpp writes to an mmproj file."""
+def _has_projector(directory):
+    """Whether the merged model has a vision / audio part, which llama.cpp writes to an mmproj file."""
     try:
         with open(os.path.join(directory, "config.json"), encoding = "utf-8") as f:
             config = json.load(f)
     except (OSError, ValueError):
         return False
     nested = config.get("thinker_config") or config
-    if not any(isinstance(nested.get(key), dict) for key in ("vision_config", "audio_config", "vision_encoder", "visual")):
-        return False
-    arch = (config.get("architectures") or [None])[0]
-    if vision_archs is None or arch is None or arch in vision_archs:
-        return True
-    print(f"Unsloth (CPU): llama.cpp cannot convert the vision / audio part of {arch}, so this GGUF has only its text model.")
-    return False
+    return any(isinstance(nested.get(key), dict) for key in ("vision_config", "audio_config", "vision_encoder", "visual"))
 
 
 def _trains_only_the_projector_part(model):
@@ -5265,15 +5260,15 @@ def _save_gguf(self, save_directory, tokenizer, methods, imatrix, token = None):
                                                 base_source = getattr(self, "_unsloth_tokenizer_base_source", None))
     _copy_processor_files(self, merged_directory)
     quantizer, converter = install_llama_cpp(print_output = False)
-    converter, vision_archs = _patched_converter(converter)
-    projector = _has_projector(merged_directory, vision_archs)
+    converter, known_archs = _patched_converter(converter)
+    projector = {"is_vlm": True, **known_archs} if _has_projector(merged_directory) else {}
     base_name = os.path.basename(os.path.abspath(save_directory)) or "model"
     approved = getattr(self, "_unsloth_trust_remote_code", False) is True or _loaded_remote_code(self, tokenizer)
     with _converter_remote_code(approved), _folder_with_name(merged_directory, base_name) as named_directory:
         outputs, _ = convert_to_gguf(
             os.path.join(save_directory, base_name), named_directory, model_dtype = "bf16",
             quantization_type = first, converter_location = converter,
-            **({"is_vlm": True} if projector else {}),
+            **projector,
         )
     projectors = [_named_as_projector(path) for path in outputs if _is_projector_file(path)]
     outputs = [path for path in outputs if not _is_projector_file(path)]
