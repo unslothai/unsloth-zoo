@@ -909,9 +909,9 @@ class _Split:
         self.k, self.tile, self.hidden, self.surfaces = k, tile, down[1].arrays[0].shape[0], surfaces
         self.program = self.bank.program
         self.request = self._request(surfaces, procedure)
-        self.bank.users += 1
         self.packed_rest = any(isinstance(p, _PackedRemainder) for p in self.rest)
         mx.eval([p.parameters() for p in self.rest if not isinstance(p, _PackedRemainder)])
+        self.bank.users += 1
         self.failed, self.pad_from, self.group = False, tile, None
         self.route = self.short_request = self.short_from = self.pair_dtype = self.overlap = None
 
@@ -1373,7 +1373,6 @@ def _pack_kernel():
                 v[i] = (lane & {d}) ? b - a : a + b;
             }}
         """
-    # One SIMD group rotates 512 values, one threadgroup finds the row scale.
     source = """
         constexpr uint CB = GS * BITS / 8, BLOCK = 32 * CB + 64 * sizeof(E);
         uint n = threadgroup_position_in_grid.x, t = thread_index_in_threadgroup;
@@ -1479,7 +1478,6 @@ def _stream_savings(calls, repeats):
             started = time.perf_counter()
             mx.eval(calls[i]())
             sample[i] = (time.perf_counter() - started) * 1e3
-    # Compare each alternative with the stream in the same round, before taking medians.
     return np.median(times[:, 1:] - times[:, :1], axis = 0).tolist()
 
 

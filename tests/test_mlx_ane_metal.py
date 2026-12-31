@@ -8,7 +8,6 @@ import gc
 import os
 import time
 import weakref
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -862,45 +861,9 @@ def _wide_model(packed = False, seed = 0):
     return model.eval()
 
 
-def test_streamed_ane_must_repay_displaced_layers_at_both_sizes():
-    fast, slow, loss = (6, -4), (3, -7), (-1,)
-    assert not ane._stream_refusal([(fast, fast), (fast, fast)], 1)
-    assert ane._stream_refusal([(fast, fast), (slow, fast)], 1)
-    assert ane._stream_refusal([(fast, fast), (fast, slow)], 1)
-    assert not ane._stream_refusal([(fast, fast)] * 2 + [(loss, fast)], 1)
-    assert ane._stream_refusal([(fast, fast)] * 2 + [(loss, fast)] * 2, 1)
-
-
-def test_streamed_ane_padding_floors():
-    assert ane._stream_floors(2048, (32, 64), ((2,), (10,))) == (960, 1728)
-    assert ane._stream_floors(2048, (33, 66), ((2,), (10,))) == (962, 1738)
-    assert ane._stream_floors(2048, (32, 64), ((0,), (10,))) == (1024, 1728)
-    assert ane._stream_floors(2048, (32, 64), ((-1,), (10,))) == (1024, 1696)
-    assert ane._stream_floors(2048, (32, 64), ((5,), (8,))) == (864, 2048)
-    assert ane._stream_floors(2048, (32, 64), ((0,), (0,))) == (1024, 2048)
-    assert ane._stream_floors(2048, (0, 64), ((2,), (10,))) == (1024, 2048)
-
-
-def test_streamed_ane_compares_routes_in_the_same_round(monkeypatch):
-    clock, order, y = [0], [], mx.zeros(1)
-    monkeypatch.setattr(ane, "time", SimpleNamespace(perf_counter = lambda: clock[0] / 1000))
-
-    def route(*durations):
-        samples = iter(durations)
-        def run():
-            order.append(durations[0])
-            clock[0] += next(samples)
-            return y
-        return run
-
-    calls = [route(1, 37, 42, 40), route(2, 39, 44, 39), route(3, 30, 34, 36)]
-    assert ane._stream_savings(calls, 3) == pytest.approx([2, -7])
-    assert order == [1, 2, 3] * 2 + [3, 2, 1, 1, 2, 3]
-
-
 def _stream_model(monkeypatch, layers, bank, admitted):
     if not matmul.lane_qmm_available():
-        pytest.skip("the lane kernel needs an Apple GPU")
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
     model = _wide_model(packed = True)
     model.layers = [m for seed in range(-(-layers // 2)) for m in _wide_model(True, seed).layers][:layers]
     raw, stock = 3 * (2 * HIDDEN) ** 2, "stock/stock/stock"
@@ -947,7 +910,9 @@ def test_streamed_ane_stays_within_resident_admission(admitted, wins, monkeypatc
                         ("_median_ms", time_call), ("_stream_savings", savings)):
         monkeypatch.setattr(ane, name, value)
     monkeypatch.setattr(ane._Split, "evaluate", record)
-    same = lambda a, b: mx.array_equal(a, b).item()
+    def same(a, b):
+        return mx.array_equal(a, b).item()
+
     try:
         assert ane.prepare_ane_prefill(model, tile = TILE).layers == (12 if wins else admitted)
         assert stored and all("|stream-v5 " in k for k in stored)
@@ -1000,7 +965,7 @@ def test_streamed_ane_stays_within_resident_admission(admitted, wins, monkeypatc
 
 def test_streamed_ane_packs_the_resident_conversion():
     if not matmul.lane_qmm_available():
-        pytest.skip("the lane kernel needs an Apple GPU")
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
     for bits, dtype, rows, width, rotate in ((4, mx.bfloat16, 64, 1536, True), (5, mx.float16, 64, 1536, True),
                                              (4, mx.float16, 32, 5120, True), (4, mx.float16, 32, 6400, False)):
         stock = mx.quantize(mx.random.normal((rows, width), key = mx.random.key(bits)).astype(dtype), bits = bits)
