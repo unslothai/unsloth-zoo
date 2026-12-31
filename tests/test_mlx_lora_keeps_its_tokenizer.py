@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""On a Mac a LoRA folder opens with the tokenizer it was trained with, as on a GPU. Real mlx, no Metal needed."""
-
 import json
 
 import pytest
@@ -72,7 +70,7 @@ def test_a_lora_opens_with_its_own_tokenizer(lora):
     _, tokenizer = _load(lora)
     assert _shown(tokenizer) == "[w5]" and tokenizer.has_chat_template
     assert tokenizer.eos_token == "w4"
-    assert {2, 4} <= set(tokenizer.eos_token_ids)  # the base model's end token still stops an answer
+    assert {2, 4} <= set(tokenizer.eos_token_ids)
     assert tokenizer.encode("<answer>", add_special_tokens=False) == [16]
 
 
@@ -83,7 +81,6 @@ def test_a_template_of_the_caller_comes_first(lora):
 
 
 def _only_the_template(folder, template):
-    """The LoRA's folder with the tokenizer of its base and another chat template."""
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(str(folder.parent / "base"))
@@ -210,11 +207,10 @@ def test_a_lora_folder_without_a_model_config_reads_text_as_its_base(byte_level)
     assert tokenizer.pad_token == "</s>" != plain.pad_token
     assert tokenizer.encode(text) == plain.encode(text)
     assert tokenizer.decode(tokenizer.encode(text, add_special_tokens=False)) == text
-    assert tokenizer.name_or_path == plain.name_or_path  # the GGUF export reads the config.json there
+    assert tokenizer.name_or_path == plain.name_or_path
 
 
 def test_a_lora_keeps_what_mlx_lm_knows_about_its_model(byte_level, monkeypatch):
-    """Muse Spark's stop tokens and answer format come from its config.json, which a LoRA folder may not have."""
     import mlx_lm.utils
 
     base, lora = byte_level

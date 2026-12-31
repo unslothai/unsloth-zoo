@@ -1826,9 +1826,7 @@ _TOKENIZER_SIDECAR_FILES = ("tokenizer.json", "tokenizer_config.json", "special_
 
 
 def _mlx_saved_chat_template(folder):
-    """The chat template in a model or LoRA folder, {name: template} if it has several, None without one."""
     path = Path(folder)
-    # Older Transformers wrote it into the settings, a list if there are several.
     saved = _read_json_file(path / "tokenizer_config.json").get("chat_template")
     saved = saved or _read_json_file(path / "chat_template.json").get("chat_template")
     if isinstance(saved, list):
@@ -1842,7 +1840,6 @@ def _mlx_saved_chat_template(folder):
 
 
 def _mlx_was_a_template_of_the_base(template, repo, token=None):
-    """Whether the base's repo had this chat template before. False if its history cannot be read."""
     from huggingface_hub import HfApi
 
     api, names = HfApi(token=token), ["chat_template.jinja", "tokenizer_config.json"]
@@ -1853,13 +1850,12 @@ def _mlx_was_a_template_of_the_base(template, repo, token=None):
             files = api.get_paths_info(repo, names, revision=commits[place], expand=True)
             if not files:
                 break
-            files = [file for file in files if file.path == names[0]] or files  # it goes before the settings
+            files = [file for file in files if file.path == names[0]] or files
             with tempfile.TemporaryDirectory(prefix="unsloth_mlx_template_") as folder:
                 for file in files:
                     api.hf_hub_download(repo, file.path, revision=commits[place], local_dir=folder)
                 if _mlx_saved_chat_template(folder) == template:
                     return True
-            # Straight to the commit before the last one that changed the template's file.
             place = 1 + min(commits.index(file.last_commit.oid) for file in files)
     except Exception:
         pass
@@ -1867,12 +1863,10 @@ def _mlx_was_a_template_of_the_base(template, repo, token=None):
 
 
 def _mlx_lora_chat_template(adapter_dir, base_dir, repo, revision, token=None):
-    """The chat template a LoRA brings, None if it is its base's own."""
     template = _mlx_saved_chat_template(adapter_dir) if adapter_dir else None
     current = _mlx_saved_chat_template(base_dir) if template and base_dir else None
     if template == current:
         return None
-    # With a revision the base opens as it was in training. Without one it may have been repaired since.
     if (current and revision is None and not os.path.isdir(repo)
             and _mlx_was_a_template_of_the_base(template, repo, token)):
         print(f"Unsloth: this LoRA was saved with an earlier chat template of '{repo}'. Using the current one.")
@@ -1881,7 +1875,6 @@ def _mlx_lora_chat_template(adapter_dir, base_dir, repo, revision, token=None):
 
 
 def _mlx_adapter_changed_the_tokens(tokenizer, path):
-    """Whether a LoRA's tokenizer differs from its base's in more than the chat template."""
     settings = _read_json_file(path / "tokenizer_config.json")
     for name in ("bos_token", "eos_token", "pad_token", "unk_token"):
         token = settings.get(name)
@@ -1896,7 +1889,6 @@ def _mlx_adapter_changed_the_tokens(tokenizer, path):
 def _load_mlx_lm_tokenizer(
     model_path, adapter_dir, tokenizer_config, config, repo=None, revision=None, hf_token=None,
 ):
-    """The model's tokenizer, with the chat template, end token and added tokens its LoRA was trained with."""
     from mlx_lm.utils import load_tokenizer
 
     base_config = _read_json_file(Path(model_path) / "config.json")
@@ -1909,7 +1901,6 @@ def _load_mlx_lm_tokenizer(
     if not adapter_dir:
         return load(model_path, None)
     path = Path(adapter_dir)
-    # A chat format written in Python goes before any Jinja template.
     written_in_python = bool(_read_json_file(Path(model_path) / "tokenizer_config.json").get("chat_template_type"))
     template = None if written_in_python else _mlx_lora_chat_template(
         path, model_path, str(repo or model_path), revision, hf_token,
@@ -2216,7 +2207,6 @@ def _scoped_mlx_model_file_trust(from_pretrained):
 
 
 def _tokenizer_model_type(model_path):
-    """The LoRA's base answers for a LoRA folder without a config.json."""
     config = _read_json_file(os.path.join(str(model_path), "config.json"))
     return (config or getattr(_TOKENIZER_LOAD_STATE, "base_config", None) or {}).get("model_type")
 
@@ -11024,7 +11014,6 @@ class FastMLXModel:
         apply_gelu_approx_finite_grad()
 
         chat_template = kwargs.pop("chat_template", None)
-        # A LoRA folder loads its base through this function, and brings its own tokenizer.
         adapter_dir = kwargs.pop("_adapter_dir", None)
         patch_mode = normalize_mlx_patch_mode(kwargs.pop("patch_mode", patch_mode))
         q_bits = kwargs.pop("q_bits", None)
@@ -12043,7 +12032,6 @@ class FastMLXModel:
             if chat_template is None:
                 adapter_template = _mlx_lora_chat_template(adapter_dir, local_path, model_name, revision, token)
             parts = [part for part in (processor, getattr(processor, "tokenizer", None)) if part is not None]
-            # Some bases have one template for the processor and another for its tokenizer: either is the base's own.
             if adapter_template and all(getattr(part, "chat_template", None) != adapter_template for part in parts):
                 for part in parts:
                     part.chat_template = adapter_template
