@@ -718,6 +718,150 @@ def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, 
         assert copied == [0o600] and (peft_dir / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o600
 
 
+@pytest.fixture(scope="module")
+def granite_dir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-granite4-base")
+    torch.manual_seed(0)
+    transformers.GraniteMoeHybridForCausalLM(transformers.GraniteMoeHybridConfig(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=96, shared_intermediate_size=96,
+        num_hidden_layers=LAYERS, layer_types=["attention"] * LAYERS, num_attention_heads=4, num_key_value_heads=2,
+        num_local_experts=0, num_experts_per_tok=0, position_embedding_type="rope", max_position_embeddings=128,
+        tie_word_embeddings=False, use_cache=False,
+    )).to(torch.float32).save_pretrained(path)
+    return str(path)
+
+
+def _granite_with_peft(granite_dir, adapter):
+    base = transformers.GraniteMoeHybridForCausalLM.from_pretrained(granite_dir, dtype=torch.float32)
+    wrapped = peft.PeftModel.from_pretrained(base, adapter).eval()
+    bound = sum("lora_A" in name for name, _ in wrapped.named_parameters())
+    return _peft_logits(wrapped), bound
+
+
+@pytest.mark.parametrize("targets,options,modules", [
+    (["q_proj", "gate_proj", "up_proj", "down_proj"], {}, 3),
+    (["q_proj", "gate_proj", "up_proj", "down_proj"], {"use_dora": True}, 3),
+    (["gate_proj"], {}, 1),
+    (["up_proj"], {}, 1),
+], ids=["lora", "dora", "gate only", "up only"])
+def test_granite_mlp_lora_reaches_peft_and_comes_back(tmp_path, granite_dir, targets, options, modules):
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    model, _ = load_model(Path(granite_dir))
+    model = FastMLXModel.get_peft_model(
+        model, r=4, lora_alpha=8, target_modules=targets, use_gradient_checkpointing=False, **options)
+    mx.random.seed(0)
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            # Different strengths, so swapped halves or a lost scale show up.
+            module.lora_b = mx.random.normal(module.lora_b.shape) * (0.1 if "gate" in name else 0.05)
+            if "up_proj" in name:
+                module.scale = 1.0
+                model._unsloth_lora_module_scales = {**(getattr(model, "_unsloth_lora_module_scales", None) or {}), name: 1.0}
+    trained = _mlx_logits(model)
+    save_lora_adapters(model, str(tmp_path / "peft"), adapter_format="peft")
+
+    served, bound = _granite_with_peft(granite_dir, str(tmp_path / "peft"))
+    np.testing.assert_allclose(served, trained, atol=2e-4)
+    assert bound == modules * LAYERS
+    with open(tmp_path / "peft" / "adapter_config.json") as f:
+        config = json.load(f)
+    # vLLM and llama.cpp's converter read no patterns, and take the rank from the tensors.
+    tensors = st_load_file(tmp_path / "peft" / "adapter_model.safetensors")
+    assert {v.shape[0] for k, v in tensors.items() if "lora_A" in k} == {config["r"]}
+    assert "rank_pattern" not in config and "alpha_pattern" not in config
+
+    again, _ = load_model(Path(granite_dir))
+    attach_and_bind_peft_adapter(again, str(tmp_path / "peft"), config)
+    np.testing.assert_allclose(_mlx_logits(again), trained, atol=2e-4)
+    assert {m.lora_a.shape[1] for _, m in again.named_modules() if hasattr(m, "lora_a")} == {4}
+
+
+@pytest.mark.parametrize("options", [{}, {"use_dora": True}, {"use_rslora": True, "alpha_pattern": {"input_linear": 3}}],
+                         ids=["lora", "dora", "rslora"])
+def test_granite_mlp_lora_from_peft_loads(tmp_path, granite_dir, options):
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    base = transformers.GraniteMoeHybridForCausalLM.from_pretrained(granite_dir, dtype=torch.float32)
+    torch.manual_seed(1)
+    wrapped = peft.get_peft_model(base, peft.LoraConfig(
+        r=4, lora_alpha=8, task_type="CAUSAL_LM", init_lora_weights=False,
+        target_modules=["q_proj", "shared_mlp.input_linear", "shared_mlp.output_linear"], **options)).eval()
+    wrapped.save_pretrained(tmp_path / "peft")
+    model, _ = load_model(Path(granite_dir))
+    with open(tmp_path / "peft" / "adapter_config.json") as f:
+        attach_and_bind_peft_adapter(model, str(tmp_path / "peft"), json.load(f))
+    np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-4)
+    save_lora_adapters(model, str(tmp_path / "again"), adapter_format="peft")
+    with open(tmp_path / "again" / "adapter_config.json") as f:
+        assert json.load(f)["r"] == 4
+    np.testing.assert_allclose(_granite_with_peft(granite_dir, str(tmp_path / "again"))[0], _peft_logits(wrapped), atol=2e-4)
+
+
+@pytest.mark.parametrize("source", ["peft", "mlx"])
+def test_granite_adapter_directories_keep_the_names_vllm_metal_looks_up(tmp_path, granite_dir, source):
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    from unsloth_zoo.mlx.vllm_utils import _peft_dir
+    model, _ = load_model(Path(granite_dir))
+    model = FastMLXModel.get_peft_model(
+        model, r=4, lora_alpha=8, target_modules=["q_proj", "gate_proj", "up_proj", "down_proj", "lm_head"],
+        use_gradient_checkpointing=False)
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            module.lora_b = mx.random.normal(module.lora_b.shape)
+    save_lora_adapters(model, str(tmp_path / "saved"), adapter_format=source)
+
+    path = _peft_dir(str(tmp_path / "saved"), model, str(tmp_path))
+
+    with open(Path(path) / "adapter_config.json") as f:
+        assert json.load(f)["r"] == 4  # max_lora_rank is often the training rank
+    tensors = st_load_file(Path(path) / "adapter_model.safetensors")
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            found = [tensors.pop(f"base_model.model.{name}.lora_{x}.weight").float().numpy() for x in "AB"]
+            np.testing.assert_allclose(found[1] @ found[0], np.array((module.lora_a @ module.lora_b).T), atol=1e-5)
+    assert not tensors
+
+
+@pytest.mark.parametrize("trained", [(), ("0.mlp.gate_proj", "0.mlp.up_proj", "1.mlp.gate_proj")],
+                         ids=["fresh", "one half in layer 1"])
+def test_granite_untrained_loras_keep_their_rank(tmp_path, granite_dir, trained):
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    model, _ = load_model(Path(granite_dir))
+    model = FastMLXModel.get_peft_model(
+        model, r=4, lora_alpha=8, target_modules=["q_proj", "gate_proj", "up_proj", "down_proj"],
+        use_gradient_checkpointing=False)
+    for name, module in model.named_modules():
+        if name.endswith(trained) and hasattr(module, "lora_b"):
+            module.lora_b = mx.random.normal(module.lora_b.shape) * 0.1
+    save_lora_adapters(model, str(tmp_path / "peft"), adapter_format="peft")
+    again, _ = load_model(Path(granite_dir))
+    with open(tmp_path / "peft" / "adapter_config.json") as f:
+        attach_and_bind_peft_adapter(again, str(tmp_path / "peft"), json.load(f))
+    np.testing.assert_allclose(_mlx_logits(again), _mlx_logits(model), atol=2e-4)
+    assert {m.lora_a.shape[1] for _, m in again.named_modules() if hasattr(m, "lora_a")} == {4}
+
+
+def test_granite_peft_adapter_with_a_full_head_loads_for_vllm_metal(tmp_path, granite_dir):
+    from unsloth_zoo.mlx.vllm_utils import _peft_dir
+    base = transformers.GraniteMoeHybridForCausalLM.from_pretrained(granite_dir, dtype=torch.float32)
+    peft.get_peft_model(base, peft.LoraConfig(
+        r=4, target_modules=["q_proj", "input_linear"], modules_to_save=["lm_head"])).save_pretrained(tmp_path / "peft")
+    path = _peft_dir(str(tmp_path / "peft"), load_model(Path(granite_dir))[0], str(tmp_path))
+    assert "base_model.model.lm_head.weight" in st_load_file(Path(path) / "adapter_model.safetensors")
+
+
+def test_granite_dora_on_half_an_mlp_module_is_refused(tmp_path, granite_dir):
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    model, _ = load_model(Path(granite_dir))
+    model = FastMLXModel.get_peft_model(
+        model, r=4, lora_alpha=8, target_modules=["gate_proj"], use_gradient_checkpointing=False, use_dora=True)
+    with pytest.raises(ValueError, match="only one of gate_proj and up_proj"):
+        save_lora_adapters(model, str(tmp_path / "peft"), adapter_format="peft")
+
+
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):
     peft_dir = str(tmp_path / "peft")
     wrapped, _ = _make_peft_adapter(

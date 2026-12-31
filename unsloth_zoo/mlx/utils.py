@@ -21277,7 +21277,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             )
             continue
         # alpha_pattern is written for the names in the adapter file.
-        scale = _effective_scale(cfg, peft_paths[path], rank)
+        scale = _effective_scale(cfg, peft_paths[path], pairs[path].get("file_rank", rank))
         mag = pairs[path].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")
