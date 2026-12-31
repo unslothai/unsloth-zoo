@@ -3563,6 +3563,9 @@ def unpatch_unsloth_smart_gradient_checkpointing():
 pass
 
 
+_HOST_FLUSH_OWED = False    # outlives a reset stopped before its flush
+
+
 def reset_unsloth_gradient_checkpointing_buffers():
     """
     All Unsloth Zoo code licensed under LGPLv3
@@ -3575,6 +3578,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
     """
     global CPU_BUFFERS
     global GPU_BUFFERS
+    global GPU_BUFFER_DTYPE
     global CPU_INDEX
     global BACKWARD_PASS
     global LAST_GC_INDEX
@@ -3586,6 +3590,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
     global USE_DOUBLE_BUFFER
     global BUFFER_EVENTS_A
     global BUFFER_EVENTS_B
+    global _HOST_FLUSH_OWED
 
     # An empty CPU_BUFFERS is a valid initialized pool whose run state still has to be reset.
     release_saved_attention_host_pool()
@@ -3595,31 +3600,31 @@ def reset_unsloth_gradient_checkpointing_buffers():
     if CPU_BUFFERS is None or GPU_BUFFERS is None:
         return
 
-    _release_pool_pinned(INITIAL_CPU_BUFFER_COUNT)
+    if GPU_BUFFER_DTYPE is None and _allocated_slots(GPU_BUFFERS):
+        GPU_BUFFER_DTYPE = _allocated_slots(GPU_BUFFERS)[0].dtype
+    # Ctrl-C can stop this anywhere: slots leave right after their release, so the next reset releases none twice.
+    while len(CPU_BUFFERS) > INITIAL_CPU_BUFFER_COUNT:
+        _HOST_FLUSH_OWED = _HOST_FLUSH_OWED or getattr(CPU_BUFFERS[-1], HOST_PINNED_ATTR, False)
+        _release_slot(CPU_BUFFERS[-1])
+        del CPU_BUFFERS[-1]
     # resize_ never shrinks a storage: replace grown slots so their blocks are freed.
-    dropped_pinned = False
     for i in range(len(CPU_BUFFERS)):
         buffer = CPU_BUFFERS[i]
-        if i < INITIAL_CPU_BUFFER_COUNT and buffer is not None and hasattr(buffer, "resize_"):
+        if buffer is None:
+            with _no_inference_mode():
+                CPU_BUFFERS[i] = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, GPU_BUFFER_DTYPE)
+        elif hasattr(buffer, "resize_"):
             if _storage_bytes(buffer) > INITIAL_CPU_BUFFER_SIZE * buffer.element_size():
-                pinned = getattr(buffer, HOST_PINNED_ATTR, False)
-                _release_slot(buffer)
-                dropped_pinned = dropped_pinned or pinned
                 dtype = buffer.dtype
+                _HOST_FLUSH_OWED = _HOST_FLUSH_OWED or getattr(buffer, HOST_PINNED_ATTR, False)
+                _release_slot(buffer)
                 CPU_BUFFERS[i] = buffer = None
                 with _no_inference_mode():
                     CPU_BUFFERS[i] = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, dtype)
             else:
                 buffer.resize_(INITIAL_CPU_BUFFER_SIZE)
                 _mark_host_buffer(buffer)
-        elif i >= INITIAL_CPU_BUFFER_COUNT:
-            dropped_pinned = dropped_pinned or getattr(buffer, HOST_PINNED_ATTR, False)
-            CPU_BUFFERS[i] = None
     buffer = None
-    pass
-
-    if len(CPU_BUFFERS) > INITIAL_CPU_BUFFER_COUNT:
-        del CPU_BUFFERS[INITIAL_CPU_BUFFER_COUNT:]
     pass
 
     _drop_grown_gpu_slots(GPU_BUFFERS)
@@ -3646,9 +3651,6 @@ def reset_unsloth_gradient_checkpointing_buffers():
         USE_DOUBLE_BUFFER = False
     else:
         try:
-            global GPU_BUFFER_DTYPE
-            if GPU_BUFFER_DTYPE is None and _allocated_slots(GPU_BUFFERS):
-                GPU_BUFFER_DTYPE = _allocated_slots(GPU_BUFFERS)[0].dtype
             n_gpus = len(GPU_BUFFERS)
             GPU_BUFFERS_B = _PerDeviceSlots(n_gpus, _new_gpu_buffer)
             event_ctor = _double_buffer_event_ctor()
@@ -3663,8 +3665,9 @@ def reset_unsloth_gradient_checkpointing_buffers():
     elif DEVICE_TYPE == "xpu": torch.xpu.empty_cache()
     else: torch.cuda.empty_cache()
     # Freed pinned blocks stay page-locked in torch's host cache until it is emptied.
-    if dropped_pinned:
+    if _HOST_FLUSH_OWED:
         with _PINNED_LOCK: _empty_host_cache()
+        _HOST_FLUSH_OWED = False
 pass
 
 
