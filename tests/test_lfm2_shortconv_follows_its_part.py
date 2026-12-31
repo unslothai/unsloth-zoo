@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""LFM3-Omni's vision tower is an LFM2 stack: its ShortConv layers follow the vision flag, not the language flag."""
 
 import re
 
@@ -27,7 +26,6 @@ def _model():
 
 
 def _saved(tmp_path, **flags):
-    """Layers with a tensor in the saved adapter, by part."""
     from peft import LoraConfig, get_peft_model
     from safetensors import safe_open
     model = _model()

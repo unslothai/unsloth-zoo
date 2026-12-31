@@ -485,12 +485,11 @@ def get_peft_regex(
         qwen4_cores += [r"\bhyper_connection_mixer\." + re.escape(x)
                         for x in _scoped(["input_mix_weight_down", "input_mix_weight_up"])]
         candidate_branches += _linear_aware_branches(qwen4_cores)
-    # ShortConv replaces attention on LFM2 conv layers, so it follows the attention flag and the flag of its part.
+    # ShortConv replaces attention on LFM2 conv layers (incl. LFM3-Omni's vision tower): follows the attention flag.
     if (
         (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_attention_modules
         and (finetune_language_layers or finetune_vision_layers)
     ):
-        # LFM3-Omni's vision tower is an LFM2 stack with the same names.
         in_vision = r".*(?:" + "|".join(vision_tags) + r").*\.layers\.)"
         if finetune_language_layers and finetune_vision_layers: part = ""
         elif finetune_language_layers:                          part = r"(?!" + in_vision
