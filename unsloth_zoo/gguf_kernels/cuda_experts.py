@@ -42,16 +42,19 @@ _COMMON = r"""
 #define DEV __device__ __forceinline__
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64;
 DEV u32 PRMT(u32 a, u32 b, u32 s) { u32 v; asm("prmt.b32 %0, %1, %2, %3;" : "=r"(v) : "r"(a), "r"(b), "r"(s)); return v; }  // reads 16 bits of s
+DEV u32 SMIN(u32 a, u32 b) { u32 v; asm("min.s32 %0, %1, %2;" : "=r"(v) : "r"(a), "r"(b)); return v; }  // in asm, so that the loop compiles as without it
 #define POPC(v) __popc(v)
 #define FUNNEL(lo, hi, by) __funnelshift_r(lo, hi, by)
 struct alignas(16) unit { u32 w[4]; };
 #if BF16
 #define MMA_TYPE "bf16.bf16"
 DEV u32 F2H(float f) { u32 b = __float_as_uint(f); return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16; }
+DEV u32 STORE(float f) { return F2H(__uint_as_float(SMIN(__float_as_uint(f), 0x7fff0000u))); }  // F2H alone turns CUDA's NaN, 0x7fffffff, into -0
 DEV float WIDE(u32 v) { return __uint_as_float(v << 16); }
 #else
 #define MMA_TYPE "f16.f16"
 DEV u32 F2H(float f) { u16 s; asm("cvt.rn.f16.f32 %0, %1;" : "=h"(s) : "f"(f)); return s; }
+#define STORE F2H
 DEV float WIDE(u32 v) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((u16)v)); return f; }
 #endif
 DEV float HALF(u32 v) { float f; asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"((u16)v)); return f; }
@@ -437,7 +440,7 @@ extern "C" __global__ __launch_bounds__(NT) void packed_gemm(
                         const u32 v = *(const u32*)(add + (long long)(r0 + row) * outer + n0 + col);
                         p += WIDE(v & 0xffff); q += WIDE(v >> 16);
                     }
-                    sc[(row - top) * (BN / 2) + col / 2] = F2H(p) | (F2H(q) << 16);
+                    sc[(row - top) * (BN / 2) + col / 2] = STORE(p) | (STORE(q) << 16);
                 }
             }
         }

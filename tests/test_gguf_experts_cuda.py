@@ -76,6 +76,32 @@ def test_weights_have_the_bits_of_the_reference_decoder(tmp_path, kind, trans):
     assert torch.equal(got.view(torch.bfloat16).float(), want.float())
 
 
+def test_a_stored_nan_stays_one(tmp_path):
+    """The hardware's NaN is 0x7fffffff: rounding it with integers alone gives -0, which hides a diverged run."""
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("needs a C++ compiler")
+    rounding = ce._COMMON.split("#if BF16")[1].split("#else")[0]
+    assert "= STORE(p) | (STORE(q) << 16);" in ce._GEMM
+    (tmp_path / "a.cpp").write_text(
+        "#include <cstring>\n#define DEV static inline\ntypedef unsigned int u32;\n"
+        "DEV u32 __float_as_uint(float f) { u32 b; memcpy(&b, &f, 4); return b; }\n"
+        "DEV float __uint_as_float(u32 b) { float f; memcpy(&f, &b, 4); return f; }\n"
+        "DEV u32 SMIN(u32 a, u32 b) { return (int)a < (int)b ? a : b; }\n" + rounding +
+        '\nextern "C" void run(const float* x, unsigned short* y, int n) { for (int i = 0; i < n; i++) y[i] = STORE(x[i]); }\n'
+    )
+    library = str(tmp_path / "a.so")
+    subprocess.run([compiler, "-O1", "-w", "-shared", "-fPIC", str(tmp_path / "a.cpp"), "-o", library], check = True)
+    low = torch.tensor([0, 1, 0x7FFF, 0x8000, 0x8001, 0xFFFF])
+    x = (torch.arange(-(1 << 15), 1 << 15)[:, None] * 65536 + low).flatten().to(torch.int32).view(torch.float32)
+    x = torch.cat((x[~x.isnan()], torch.tensor([0x7FFFFFFF, 0x7FC00000, -0x400000], dtype = torch.int32).view(torch.float32)))
+    got = torch.empty(x.numel(), dtype = torch.int16)
+    ctypes.CDLL(library).run(ctypes.c_void_p(x.data_ptr()), ctypes.c_void_p(got.data_ptr()), x.numel())
+    got, nan = got.view(torch.bfloat16), x.isnan()
+    assert torch.equal(got.isnan(), nan) and nan.sum() == 3
+    assert torch.equal(got[~nan].view(torch.int16), x[~nan].bfloat16().view(torch.int16))
+
+
 def _taken(monkeypatch, arch, name = "NVIDIA GeForce RTX", mode = None, kind = T.IQ1_S, N = 640, K = 2560, dtype = torch.bfloat16, rows = 100):
     monkeypatch.setattr(ce, "_OK", {})
     monkeypatch.setattr(ce, "_FAILED", set())
@@ -172,6 +198,34 @@ def test_product_and_gradient_on_a_card(monkeypatch, kind, dtype):
     assert box.used
     ref = torch.cat([rows @ we for rows, we in zip(x.detach().cpu().double().split(counts), w.mT)]) + lora.cpu().double()
     assert (joined.cpu().double() - ref).abs().max() <= limit * ref.abs().max()
+    with torch.no_grad():
+        lora[7, 3], bad = float("nan"), x.detach().clone()
+        bad[80] = float("nan")
+        with ops.grouped_addend(lora):
+            broken = ops.gguf_grouped_mm(bad, p, kind, shape, torch.tensor(counts, device = p.device)).isnan()
+    assert broken[80].all() and broken[7, 3] and broken.sum() == broken.shape[1] + 1
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_every_layer_of_a_chain_uses_the_kernel(monkeypatch, dtype):
+    """Outputs of one layer feed the next, forward and backward, with the limits as they are set."""
+    if not torch.cuda.is_available() or not ce._card_ok(0)[0] or not ce._card_ok(0)[1]:
+        pytest.skip("needs an RTX 30 card")
+    monkeypatch.delenv("UNSLOTH_GGUF_EXPERTS_CUDA", raising = False)
+    kind, E, N, K, layers, rows = T.IQ2_XXS, 64, 512, 1024, 4, 64 * 40
+    counts = torch.full((E,), rows // E, device = "cuda:0")
+    up = [random_packed(kind, E * N, K, seed = i, special = False).cuda(0) for i in range(layers)]
+    down = [random_packed(kind, E * K, N, seed = 9 + i, special = False).cuda(0) for i in range(layers)]
+    x = h = (torch.randn(rows, K, device = "cuda:0") * 0.01).to(dtype).requires_grad_()
+    before = ce.CUDA_EXPERTS_STATS["calls"]
+    for i in range(layers):
+        order = torch.randperm(rows, device = h.device)
+        y = ops.gguf_grouped_mm(h[order], up[i], kind, (E, N, K), counts)
+        y = ops.gguf_grouped_mm(y / y.detach().abs().amax(), down[i], kind, (E, K, N), counts)
+        h = h + torch.zeros_like(h).index_copy(0, order, y / y.detach().abs().amax())
+    assert ce.CUDA_EXPERTS_STATS["calls"] == before + 2 * layers
+    h.float().square().mean().backward()
+    assert ce.CUDA_EXPERTS_STATS["calls"] == before + 4 * layers and x.grad.isfinite().all()
 
 
 def _half(kind, E, N, K, other, second, seed = 5):
