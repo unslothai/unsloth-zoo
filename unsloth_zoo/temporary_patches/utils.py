@@ -1960,13 +1960,60 @@ def _eager_for_bf16_without_native_support(func, compiled):
     return wrapper
 
 
+_ONE_LAYER_CACHE_METHODS = ("get_compression_tail", "update_compressed_states")
+
+
+class _OneLayerCache:
+    """The cache as one layer sees it: `cache.layers[layer_idx]` in a compiled forward builds a graph per layer."""
+
+    def __init__(self, cache, layer):
+        self.cache = cache
+        self.layer = layer
+
+    def get_compression_tail(self, layer_idx, name = "indexer"):
+        return self.layer.compression_tails.get(name)
+
+    def update_compressed_states(self, states, layer_idx, *args, **kwargs):
+        return self.layer.update_compressed_states(states, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self.__dict__["cache"], name)
+
+
+def _with_one_layer_cache(func, compiled):
+    # All Unsloth Zoo code licensed under LGPLv3
+    """Hands indexers and compressors their own layer's cache, so all layers share one set of graphs."""
+    code = getattr(inspect.unwrap(func), "__code__", None)
+    if code is None or not set(_ONE_LAYER_CACHE_METHODS) & set(code.co_names):
+        return compiled
+    from transformers.cache_utils import Cache
+
+    def view(value, layer_idx):
+        if not isinstance(value, Cache) or any(
+            getattr(type(value), name, None) is not getattr(Cache, name, None) for name in _ONE_LAYER_CACHE_METHODS
+        ):
+            return value
+        layers = getattr(value, "layers", ())
+        layer = layers[layer_idx] if layer_idx < len(layers) else None
+        return _OneLayerCache(value, layer) if hasattr(layer, "compression_tails") else value
+
+    @functools.wraps(compiled)
+    def run(*args, **kwargs):
+        layer_idx = getattr(args[0], "layer_idx", None) if args else None
+        if layer_idx is not None:
+            args = tuple(view(value, layer_idx) for value in args)
+            kwargs = {name: view(value, layer_idx) for name, value in kwargs.items()}
+        return compiled(*args, **kwargs)
+    return run
+
+
 def torch_compile_with_fallback(fullgraph = False, **compile_kwargs):
     """Applied directly by generated modules, so it must unwrap already-compiled functions itself."""
     def _decorate(func):
         func = unwrap_already_compiled(func)
         if UNSLOTH_COMPILE_DISABLE:
             return func
-        compiled = torch.compile(func, fullgraph = fullgraph, **compile_kwargs)
+        compiled = _with_one_layer_cache(func, torch.compile(func, fullgraph = fullgraph, **compile_kwargs))
         if fullgraph:
             compiled = _fall_back_to_eager_on_recompile_limit(
                 compiled, func, getattr(func, "__qualname__", None) or repr(func),
