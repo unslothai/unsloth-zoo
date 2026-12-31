@@ -2379,7 +2379,6 @@ def _record_tile(layout):
     if(threadgroups_per_grid.y==1){
         const uint width=N/BN,start=col/(4*width)*4,pos=col%(4*width);
         const uint height=min(4u,tiles-start);
-        // Run the short blocks together so they don't wait on full blocks.
         if(short_tail && start+height==tiles){
             row=col/width;
             col%=width;
@@ -2475,7 +2474,6 @@ def _record_wide_tile(layout):
             "}}"
         )
 
-    # Double-buffer only the 64x32 weights so four 96x64 threadgroups fit per core.
     src = (
         layout.constants
         + "alignas(16) threadgroup X wa[2*64*32];\n"
@@ -2527,7 +2525,7 @@ def probe_simd_record_wide(*specs):
 
 
 RECORD_WIDE_PROBE_KEY = "record_wide:" + hashlib.sha256(
-    (nax._QMM_HEADER + inspect.getsource(_record_wide_tile) + inspect.getsource(_record_tile)
+    (nax._QMM_HEADER + inspect.getsource(_LaneRecord) + inspect.getsource(_record_wide_tile) + inspect.getsource(_record_tile)
      + inspect.getsource(probe_simd_record_wide)).encode()
 ).hexdigest()[:12]
 
@@ -2543,7 +2541,7 @@ def compile_simd_record_wides(formats):
     specs = tuple((b, gs, "bfloat16" if dt == mx.bfloat16 else "float16") for b, gs, dt in pending)
     if nax.kernel_probe_passed(RECORD_WIDE_PROBE_KEY, __name__, "probe_simd_record_wide", lane_qmm_available, args=specs):
         admitted = pending
-    elif len(pending) > 1 and len({(gs, dt) for _, gs, dt in pending}) > 1:
+    elif len(pending) > 1:
         admitted = tuple(
             item for item, spec in zip(pending, specs)
             if nax.kernel_probe_passed(RECORD_WIDE_PROBE_KEY, __name__, "probe_simd_record_wide", lane_qmm_available, args=(spec,))
@@ -2559,8 +2557,8 @@ def compile_simd_record_wides(formats):
                 grid=(128, 1, 1), threadgroup=(128, 1, 1),
                 output_shapes=[(1, 64)], output_dtypes=[dt])[0])
             _RECORD_WIDE_READY.add((b, gs, dt))
-        except (RuntimeError, ValueError):
-            pass
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
 
 
 def compile_simd_record_wide(bits, group_size, dtype):
@@ -2585,14 +2583,6 @@ def record_prefill_grid(m, n, group_size):
         threads = 128 * (n // 64) * -(-m // 64)
         if threads < 1 << 31:
             return (threads, 1, 1)
-
-
-@functools.cache
-def compile_simd_record_tail(bits, group_size, dtype):
-    # One group along K prevents split-K and 32 columns select the tail's 32x32 pipeline.
-    words = _LaneRecord(bits, group_size).words
-    w = mx.zeros((32, words) if dtype == mx.bfloat16 else (32, 1, words), mx.uint32)
-    mx.eval(simd_record_prefill(mx.zeros((1, group_size), dtype), w, bits, group_size))
 
 
 def _simd_record_plan(m, n, k, bits, group_size, dtype, x_dtype):
