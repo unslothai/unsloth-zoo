@@ -3314,10 +3314,15 @@ class BlockSwap:
     def lift_experts(self, budgets, lend = False):
         """For one generate: all weights but expert stacks move to the card; returns 0 if it cannot. unlift() undoes it.
         `lend`: layers that stay on the card add their expert stacks; the caller calls the reader's `rest` after a generate."""
-        if self._experts_declined or not self._can_lift(disk = True) or any(b.in_vram() for b in self.blocks):
+        if self._experts_declined or not self._can_lift(disk = True):
+            return 0
+        # Layers SFT copied to the card stay as they are, the reader serves the others.
+        resident = {i for i, b in enumerate(self.blocks) if b.in_vram()}
+        if resident and (getattr(self, "_disk_tier", None) is not None
+                         or not resident.issubset(self.__dict__.get("_host_promoted") or ())):
             return 0
         from .offloaded_experts import OffloadedExperts, expert_stacks, plan_scratch
-        stacks = [expert_stacks(b) for b in self.blocks]
+        stacks = [{} if i in resident else expert_stacks(b) for i, b in enumerate(self.blocks)]
         if not any(stacks):
             return 0
         room = {}
@@ -3355,7 +3360,7 @@ class BlockSwap:
             b.resident = True
         self._experts = experts
         _rebuild_nf4_tables(self.blocks)
-        return len(self.blocks)
+        return len(self.blocks) - len(resident)
 
     def _pool_sizes(self):
         held = [getattr(b.slot, "raw", b.slot) for b in self.blocks if b.slot is not None]

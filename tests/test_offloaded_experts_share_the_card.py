@@ -12,7 +12,7 @@ import pytest
 import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
-from test_offloaded_experts import _CARD, _EXPERTS, _FFN, _HIDDEN, Experts, Layer, _Event, card  # noqa: E402,F401
+from test_offloaded_experts import _CARD, _EXPERTS, _FFN, _HIDDEN, Experts, Layer, _Event, _sft_copies, card  # noqa: E402,F401
 
 from unsloth_zoo import block_swap as mod, gradient_checkpointing, offloaded_experts as oe  # noqa: E402
 from unsloth_zoo.temporary_patches import moe_routed  # noqa: E402
@@ -147,6 +147,26 @@ def test_answers_are_those_of_whole_layers(card, nf4, home, offloaded, slots, ki
             assert not any(moe_routed.PLACED_EXPERTS in l.experts.__dict__ or l.experts._forward_pre_hooks for l in layers)
             assert not any(hasattr(p, "_unsloth_routed_rows_only") for l in layers for p in l.parameters())
     assert all(l.experts.read for l in layers)
+
+
+def test_a_layer_sft_copied_to_the_card_keeps_its_tables_while_the_others_share(card, nf4, home, monkeypatch):
+    layers, sw = _model(Placed, (0, 1, 2, 3))
+    whole = torch.nn.Sequential(*(Layer(s) for s in range(5)))
+    xs = [torch.randn(n, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s, n in enumerate((40, 4, 4, 4, 40, 4, 4))]
+    with torch.no_grad():
+        i, = _sft_copies(monkeypatch, sw, 1)
+        for _ in range(2):
+            assert sw.lift_experts({_CARD: 1 << 20}, lend = True) == 3
+            ex, table = sw._experts, object()
+            layers[i].experts.__dict__[mod._NF4_ROUTED] = tables = {"table": table}
+            ex.spare = lambda d: 4 * ex.per_slot[d]
+            for x in xs:
+                assert torch.equal(_run(sw, layers, x), whole(x))
+            assert ex.borrowed and ex.report()["in_place"] > 0 and not ex.layers[i]
+            ex.rest()
+            assert layers[i].experts.__dict__[mod._NF4_ROUTED] is tables
+            assert sw.unlift() and sw.blocks[i].in_vram()
+    assert not hasattr(layers[i].experts, "read") and all(l.experts.read for l in layers if l is not layers[i])
 
 
 def test_an_interrupted_generate_gives_the_lent_layers_back(card, nf4, home):
