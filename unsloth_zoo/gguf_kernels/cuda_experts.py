@@ -458,7 +458,7 @@ extern "C" __global__ __launch_bounds__(NT) void packed_gemm(
 # product of 512 to 4,096 tokens on RTX 3060, 3090 and 5060 Ti.
 _TILE = (64, 128, 32, 2, 2)
 # Rows of x per expert up to which it was timed and never slower. The kernel decodes an expert again for every 64 rows.
-_UP_TO_ROWS = 256
+_UP_TO_ROWS, _MOST_ROWS = 256, {(T.Q2_K, True): 128}
 # (type, x @ W^T): rows of x per expert below which the Triton kernels were faster in some of the cases. Those not named: never.
 _FROM_ROWS = {(T.IQ1_S, False): 32, (T.IQ1_M, False): 1, (T.Q2_K, True): 16}
 # Cards on which the kernel was timed against the others.
@@ -547,7 +547,7 @@ def cuda_experts_take(x, packed, ggml_type, shape, trans_b):
     if not built or capability is None or not (timed or mode == "force"):
         return False
     E, N, K = shape
-    if mode != "force" and not _from_rows(ggml_type, trans_b, shape) * E <= x.shape[0] <= _UP_TO_ROWS * E:
+    if mode != "force" and not _from_rows(ggml_type, trans_b, shape) * E <= x.shape[0] <= _MOST_ROWS.get((ggml_type, trans_b), _UP_TO_ROWS) * E:
         return False
     if not packed.is_contiguous() and (packed.dim() != 3 or packed.stride(2) != 1 or packed.stride(0) % 4 or packed.stride(1) % 4):
         return False

@@ -134,6 +134,7 @@ def test_which_products_go_to_the_kernel(monkeypatch):
     # Many rows per expert: decoding each expert once can be faster.
     assert _taken(monkeypatch, (8, 6), rows = 8 * 256) and not _taken(monkeypatch, (8, 6), rows = 8 * 256 + 1)
     assert _taken(monkeypatch, (8, 6), rows = 8 * 256 + 1, mode = "force")
+    assert _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 128) and not _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 128 + 1)
     # Few rows per expert of a type for which another kernel was faster.
     assert _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 16) and not _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 16 - 1)
     # Not timed there: only on request. Turing has a kernel of its own.
