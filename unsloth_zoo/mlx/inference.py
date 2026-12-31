@@ -20809,8 +20809,9 @@ class _DraftHeadScan:
         for start in range(0, n, 8192):
             rows = slice(start, start + 8192)
             chunk = source._replace(arrays = tuple(a[rows] for a in source.arrays))
-            dense = mx.dequantize(*chunk.borrow(), source.group_size, source.bits)
-            weights = mx.quantize(dense[:, :self.columns], source.group_size, 4)
+            half = (a[:, :a.shape[1] // 2] for a in chunk.borrow())
+            dense = mx.dequantize(*half, source.group_size, source.bits)
+            weights = mx.quantize(dense, source.group_size, 4)
             if source.encoding is not None:
                 weights = (matmul.lane_pack(*weights, source.group_size),)
             if start == 0:
@@ -20978,10 +20979,11 @@ class _SparseDrafter:
             with repack._optional_repack():
                 if mx.get_active_memory() + 2 * size <= mx.device_info()["max_recommended_working_set_size"]:
                     n, k, _ = _sparse_head_shape(self.head)
-                    self.compact = _DraftHeadScan(self.head, n, k)
+                    compact = _DraftHeadScan(self.head, n, k)
                     rows = drafter.tree_budget.widest - 1
                     whole, copy = (min(self._head_probe(rows, source) or 0 for _ in range(self.HEAD_TIMINGS))
-                                   for source in (None, self.compact))
+                                   for source in (None, compact))
+                    self.compact = compact
                     self._wide_head_seconds = whole
                     self._scan_ratio = copy / whole if whole and copy else None
         size = 0 if self.compact is None else sum(w.nbytes for w in self.compact.weights)

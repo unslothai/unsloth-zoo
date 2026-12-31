@@ -475,7 +475,7 @@ class DraftController:
         self.draft_acceptance = [_Ema(self._PRIOR_ACCEPTANCE) for _ in range(self.max_depth)]
         self.copy_acceptance = _Ema(self._PRIOR_ACCEPTANCE)
         self.head_misses: deque[list[int]] = deque(maxlen = 15)
-        self.head_budget = 0.0   # Admission resets the live wall clock.
+        self.head_budget = 0.0
         self.verify_cost: dict[int, dict[int, _Ema]] = {}
         self.plain_cost: dict[int, _Ema] = {}
         self.draft_cost = {depth: _Ema() for depth in range(1, self.max_depth + 1)}

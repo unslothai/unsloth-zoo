@@ -6505,17 +6505,35 @@ def test_pin_packing_preserves_open_dense_scopes(monkeypatch, scopes):
     assert not (flags.keys() | {"_unsloth_repacked_nax_call"}) & vars(stock).keys()
 
 
+@real_mlx_only
+@pytest.mark.parametrize("bits,gs", [(5, 32), (6, 64), (8, 128)])
+def test_draft_scan_copy(monkeypatch, bits, gs):
+    head = _qlinear(512, 8448, bits = bits, group_size = gs, freeze = True)
+    draft = inference._SparseDrafter(Mock(lm_head = head), None, None, ())
+    owner = types.SimpleNamespace(weight_bytes = 123, tree_budget = types.SimpleNamespace(widest = 16))
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(mx, "device_info", lambda: {"max_recommended_working_set_size": 2 * draft.scan_bytes()})
+    monkeypatch.setattr(draft, "_head_probe", Mock(return_value = 1.))
+    work = inference._FIRST_USE_WORK[0]
+    draft.finish_trial(owner, True)
+    assert inference._FIRST_USE_WORK[0] == work + 1
+    dense = mx.dequantize(head.weight, head.scales, head.biases, gs, bits)
+    half = mx.quantize(dense[:, :256], gs, 4)
+    assert _same_bits(draft.compact.weights, half)
+    assert owner.weight_bytes - 123 == draft.scan_bytes() == sum(w.nbytes for w in half)
+    draft._head_probe.side_effect = [1.] * draft.HEAD_TIMINGS + [MemoryError()]
+    draft.finish_trial(owner, True)
+    assert draft.compact is None and draft._scan_ratio is None and owner.weight_bytes == 123
+
+
 @apple_gpu_only
 @pytest.mark.parametrize("bits,gs,rows", [(5, 32, 7), (6, 64, 15), (8, 128, 7)])
 def test_draft_scan_rescoring(bits, gs, rows):
     head = _qlinear(512, 16384, bits = bits, group_size = gs, freeze = True)
-    work = inference._FIRST_USE_WORK[0]
     compact = inference._DraftHeadScan(head, 16384, 512)
-    assert inference._FIRST_USE_WORK[0] == work + 1
     x = mx.random.normal((rows, 512), key = mx.random.key(rows)).astype(mx.bfloat16)
     source = head.weight, head.scales, head.biases
     half = mx.quantize(mx.dequantize(*source, gs, bits)[:, :256], gs, 4)
-    assert _same_bits(compact.weights, half)
     ids = matmul.radix_shortlist(matmul.lane_qmm(x[:, :256], *half, gs, 4))
     groups = 4 if rows == 15 and not nax.nax_available() else 1
     exact = matmul._lane_indexed(x, *source, ids, gs, bits, simdgroups = groups)
@@ -6605,13 +6623,15 @@ def test_draft_scan_timings(monkeypatch):
         assert draft.compact is not None and draft._scan_ratio is None
 
 
-@apple_gpu_only
+@real_mlx_only
 def test_draft_scan_price_limits():
     base, block = inference._HEAD_SCAN_BASE, inference._HEAD_SCAN_BLOCK
     scan = inference._HeadScan(2 * base, miss_budget = 0.02)
     assert scan._skips(0.875)
     scan.note([base])
     assert not scan._skips(0.875)
+    scan.note([1] * 119)
+    assert scan._skips() and not scan._skips(0.875)
     scan.note(list(range(base, base + base // 2 - block, block)) * 2)
     assert not scan.below_coverage_cap() and not scan._skips(0.875)
 
@@ -6642,7 +6662,7 @@ def test_draft_scan_rule(monkeypatch, miss, prompt, drop):
     other.add(row())
     active = other._rows[0].draft.scan
     active.miss_budget = 0.02
-    broad = [513, 1025, 1281, 1537]   # Fill the history above the coverage cap, without measuring a budget.
+    broad = [513, 1025, 1281, 1537]
     for ending in ["limit"] * (controller.head_misses.maxlen - 4) + ["pair", "cancel", "stream"]:
         engine = S.SpeculativeEngine(draft.target, controller, owner)
         engine.round_refusal = "plain"
@@ -6655,7 +6675,7 @@ def test_draft_scan_rule(monkeypatch, miss, prompt, drop):
         steps = engine.step()
         if ending == "stream":
             assert next(steps).tokens == [3]
-            steps.close()   # The outer stream saw EOS and never removed the row.
+            steps.close()
             assert engine.rows == [1]
         else:
             assert [s.finished for s in steps] == ([True, True] if ending == "pair" else [ending == "limit"])
@@ -6765,7 +6785,7 @@ def test_draft_scan_trial(monkeypatch):
 @pytest.mark.parametrize("bits,gs", [(6, 32), (6, 64), (8, 64)])
 def test_draft_scan_packed(monkeypatch, bits, gs):
     if bits == 8 and not nax.nax_available():
-        pytest.skip("packed byte reader requires NAX")
+        pytest.skip(reason = "packed byte reader requires NAX")
     n = 8448
     p, head = _packed_pair(n, bits = bits, group_size = gs)
     if bits == 6:
