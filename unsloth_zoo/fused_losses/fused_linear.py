@@ -111,6 +111,8 @@ CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "ti
 # Bytes for one loss chunk, per device. From _ENOUGH_ROOM on it stays: the chunks of a run do not change.
 _ROOM, _FULL, _SHRINKING = {}, {}, set()
 _ENOUGH_ROOM = 256 * 1024**2
+# Chunks over the whole vocabulary lose far more speed below this than tiles of it do (T4: 4 to 5 times at 32 MiB).
+_LEAST_WIDE_ROOM = 128 * 1024**2
 
 
 def _budget_bytes(device):
@@ -133,6 +135,13 @@ def _budget_bytes(device):
     return _ROOM[device]
 
 
+def _wide_room(device):
+    room = _budget_bytes(device)
+    if device in _FULL or device in _SHRINKING or getattr(device, "type", None) != "cuda":
+        return room
+    return max(room, min(_LEAST_WIDE_ROOM, int(_CHUNK_GB * 1024**3)))
+
+
 def _forget_room():
     _ROOM.clear()
     _FULL.clear()
@@ -144,7 +153,7 @@ _budget_bytes.cache_clear = _forget_room
 
 def _less_room(device):
     """After an out of memory: a quarter of the room, False when the chunks cannot get smaller."""
-    room = min(_budget_bytes(device), 1024**3)
+    room = min(_wide_room(device), 1024**3)
     if room < 8 * 1024**2:
         return False
     _ROOM[device] = room // 4
@@ -154,7 +163,7 @@ def _less_room(device):
 
 @functools.cache
 def _flash_ce_ok(device):
-    # CE chunks beat the tiled pass on Turing.
+    # CE chunks beat the tiled pass on Turing, but not in little memory.
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
 
 
@@ -174,7 +183,7 @@ def fused_linear_rows(n_rows, hidden_size, vocab_size, bytes_per_logit = 4, devi
             min_rows //= 2
         min_rows = min(max(min_rows, 512), _MAX_ROWS)
     rows = min(max(rows, min_rows), _MAX_ROWS)
-    cap = _budget_bytes(device) // max(vocab_size * bytes_per_logit, 1)
+    cap = _wide_room(device) // max(vocab_size * bytes_per_logit, 1)
     rows = min(rows, max(cap, 2))
     return max(min(rows, max(n_rows, 1)), 1)
 
@@ -1717,7 +1726,8 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
         sum_all = torch.empty(n_keep, **f32) if eps != 0.0 else None
         # Frozen head, no label smoothing: the log-prob op's tiled forward (no [rows, V] buffer).
         if (_FLASH and fp32_logits and not _IS_HIP and compute_dtype in _HALF and eps == 0.0 and rows <= 0
-                and n_keep >= _flash_min_rows(device) and not need_w and not need_b and _tiled_vocab(V) and _use_triton(device) and _flash_ce_ok(device)):
+                and n_keep >= _flash_min_rows(device) and not need_w and not need_b and _tiled_vocab(V) and _use_triton(device)
+                and (_flash_ce_ok(device) or _budget_bytes(device) < _ENOUGH_ROOM)):
             gscale = 1.0
             if need_h and compute_dtype == torch.float16:
                 gscale = 2.0 ** max(math.floor(math.log2(16384.0 / max(abs(scale), 1e-30))), 0)

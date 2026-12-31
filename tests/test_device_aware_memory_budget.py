@@ -95,7 +95,16 @@ def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, fus
     assert chunked_logprob._default_chunk_gb() == pytest.approx(free)
     assert fused_linear._budget_bytes(None) == room * MIB
     assert fused_linear.fused_linear_rows(4000, 2560, 262_144) == rows
-    assert fused_linear.fused_linear_rows(5, 2560, 262_144) == 5
+    card = torch.device("cuda", 1)
+    assert fused_linear.fused_linear_rows(4000, 2560, 262_144, device = card) == max(rows, 128)
+    assert fused_linear.fused_linear_rows(5, 2560, 262_144, device = card) == 5
+    with monkeypatch.context() as patch:
+        patch.setattr(fused_linear, "_CHUNK_GB", 1 / 64)  # set by the user
+        fused_linear._budget_bytes.cache_clear()
+        assert fused_linear.fused_linear_rows(4000, 2560, 262_144, device = card) == 16
+    fused_linear._budget_bytes.cache_clear()
+    fused_linear._FULL[card] = 1  # 128 rows did not fit
+    assert fused_linear.fused_linear_rows(4000, 2560, 262_144, device = card) == rows
     monkeypatch.setattr(fused_linear, "_BWD_TILE_BYTES", 256 * MIB)
     monkeypatch.setattr(fused_linear, "_FWD_TILE_COLS", 16384)
     assert fused_linear._tiled_layout(9000, 262_144, 0, 4, None) == (tiles, 16384)
