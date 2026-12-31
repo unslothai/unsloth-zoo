@@ -20,17 +20,21 @@ _PLAIN = os.environ.get("UNSLOTH_TEST_PLAIN_CPU_PROCESS") == "1"
 _plain = pytest.mark.skipif(not _PLAIN, reason = "runs in the process that test_in_a_plain_cpu_process starts")
 
 
-@pytest.mark.skipif(_PLAIN, reason = "is that process")
-def test_in_a_plain_cpu_process():
+def plain_cpu_process(file):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = {**os.environ, "UNSLOTH_TEST_PLAIN_CPU_PROCESS": "1", "UNSLOTH_IS_PRESENT": "1", "CUDA_VISIBLE_DEVICES": "",
            "PYTHONPATH": os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH"))))}
     run = subprocess.run([sys.executable, "-m", "pytest", "--noconftest", "-q", "-rfEs", "--tb=short", "-p", "no:logging",
-                          "--show-capture=no", os.path.abspath(__file__)], env = env, cwd = root, text = True,
+                          "--show-capture=no", os.path.abspath(file)], env = env, cwd = root, text = True,
                          stdout = subprocess.PIPE, stderr = subprocess.STDOUT)
     print(run.stdout[-8000:])
     assert run.returncode == 0, run.stdout[-8000:]
     assert " passed" in run.stdout
+
+
+@pytest.mark.skipif(_PLAIN, reason = "is that process")
+def test_in_a_plain_cpu_process():
+    plain_cpu_process(__file__)
 
 
 _COMMON = dict(vocab_size = 128, hidden_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
