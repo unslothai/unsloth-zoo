@@ -6826,6 +6826,30 @@ def resolve_imatrix_file(imatrix_file, dest_dir, repo_candidates = (), token = N
     )
 
 
+# llama-quantize holds up to 8 GB of rows of one tensor by default. With 512 MB the file is the same and no slower to write.
+_QUANTIZE_BUFFER_FLAG = "--max-buffer-size"
+_QUANTIZE_BUFFER_MIB = 512
+
+
+@lru_cache(maxsize = 16)
+def _lists_buffer_flag(quantizer_location, mtime_ns, size):
+    """mtime and size are only cache keys, so that an updated llama-quantize is asked again."""
+    result = subprocess.run([quantizer_location, "--help"], stdin = subprocess.DEVNULL, stdout = subprocess.PIPE,
+        stderr = subprocess.STDOUT, env = _without_torch_matmul_tables(os.environ), timeout = 60)
+    return _QUANTIZE_BUFFER_FLAG.encode() in (result.stdout or b"")
+
+
+def _quantize_buffer_arguments(quantizer_location):
+    """llama-quantize refuses a flag that it does not know, so an older one (before September 2026) gets none."""
+    try:
+        location = os.path.abspath(quantizer_location)
+        info = os.stat(location)
+        if not _lists_buffer_flag(location, info.st_mtime_ns, info.st_size): return ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return ""
+    return f"{_QUANTIZE_BUFFER_FLAG} {_QUANTIZE_BUFFER_MIB} "
+
+
 def quantize_gguf(
     input_gguf,
     output_gguf,
@@ -6893,7 +6917,9 @@ def quantize_gguf(
         # quant_type is validated above as a bare token, so it needs no quoting.
         f"{_quote(input_gguf)} {_quote(output_gguf)} {quant_type} {n_threads}"
     )
-    command = f"{_quote(quantizer_location)} {arguments}"
+    def _command(quantizer):
+        return f"{_quote(quantizer)} {_quantize_buffer_arguments(quantizer)}{arguments}"
+    command = _command(quantizer_location)
 
     if print_output:
         print(f"Unsloth: Quantizing to {_display_quant_type}...")
@@ -6930,13 +6956,13 @@ def quantize_gguf(
                 if text: details += f"\n--- llama-quantize {label} ---\n{text}"
             if "importance matrix for tensor dense_" in details and "dense_[23]" not in arguments:
                 arguments = f'--tensor-type "dense_[23]=Q8_0" {arguments}'
-                command = f"{_quote(newer_quantizer or quantizer_location)} {arguments}"
+                command = _command(newer_quantizer or quantizer_location)
                 continue
             too_old = "unknown model architecture" in details
             if too_old and newer_quantizer is None:
                 newer_quantizer = _newer_quantizer(quantizer_location)
                 if newer_quantizer is not None:
-                    command = f"{_quote(newer_quantizer)} {arguments}"
+                    command = _command(newer_quantizer)
                     continue
             if print_output and hasattr(e, 'stdout') and e.stdout:
                 print(e.stdout)
