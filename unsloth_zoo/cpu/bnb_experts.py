@@ -5,6 +5,7 @@
 import contextlib
 import copy
 import functools
+import inspect
 import os
 import re
 
@@ -170,6 +171,11 @@ def _stacked_forward(self, hidden_states, top_k_index, top_k_weights, *args, **k
     return out.to(hidden_states.dtype)
 
 
+def _forward_16bit(self, hidden_states, top_k_index, top_k_weights):
+    """Transformers' argument names: expert parallel takes no other forward."""
+    return _stacked_forward(self, hidden_states, top_k_index, top_k_weights)
+
+
 def _standard_layout(module):
     """[gate; up] in gate_up_proj (experts, 2 * inner, hidden), down_proj (experts, hidden, inner), no biases."""
     if not getattr(module, "has_gate", True) or getattr(module, "is_concatenated", True) is False:
@@ -182,13 +188,14 @@ def _standard_layout(module):
     return up[1] % 2 == 0 and down == (up[0], up[2], up[1] // 2)
 
 
-def _packed_class(cls):
+def _packed_class(cls, forward = _stacked_forward):
     """Keeps the original class name: modules are matched by class name."""
-    if "_unsloth_4bit_experts" not in cls.__dict__:
-        cls._unsloth_4bit_experts = type(cls.__name__, (cls,), {
-            "__module__": cls.__module__, "__qualname__": cls.__qualname__, "forward": _stacked_forward,
-        })
-    return cls._unsloth_4bit_experts
+    name = "_unsloth_4bit_experts" if forward is _stacked_forward else "_unsloth_16bit_experts"
+    if name not in cls.__dict__:
+        setattr(cls, name, type(cls.__name__, (cls,), {
+            "__module__": cls.__module__, "__qualname__": cls.__qualname__, "forward": forward,
+        }))
+    return cls.__dict__[name]
 
 
 _ROUTER_RENAME = {r"\.mlp\.router\.linear\.": ".mlp.router."}
@@ -550,7 +557,7 @@ class _LogicalStack:
 
 
 def _takes_rows(experts):
-    return getattr(type(experts), "forward", None) is _stacked_forward
+    return getattr(type(experts), "forward", None) in (_stacked_forward, _forward_16bit)
 
 
 def use_rows_for_16bit_experts(model):
@@ -574,9 +581,10 @@ def _use_rows_for_16bit(experts):
         return False
     if "forward" in vars(experts) or not type(experts).__module__.startswith("transformers.models."):
         return False
-    if not _standard_layout(experts):
+    names = tuple(inspect.signature(type(experts).forward).parameters)
+    if names != ("self", "hidden_states", "top_k_index", "top_k_weights") or not _standard_layout(experts):
         return False
-    experts.__class__ = _packed_class(type(experts))
+    experts.__class__ = _packed_class(type(experts), _forward_16bit)
     return True
 
 
