@@ -368,10 +368,28 @@ def _native_bf16(index):
     return native
 
 
+class _GraphTables:
+    """Device index -> decode table, as attributes that a compiled graph reads."""
+
+
+_GRAPH_TABLES = _GraphTables()
+
+
 @torch.compiler.assume_constant_result
+def _build_graph_table(index):
+    # At trace time, never inside the compiled graph.
+    if not hasattr(_GRAPH_TABLES, f"cuda_{index}"):
+        tab = _table(torch.device("cuda", index))
+        # As torch._dynamo.mark_static and mark_static_address, which act on the graph while tracing.
+        tab._dynamo_static_indices = {0}
+        tab._dynamo_static_input_type = "unguarded"  # or CUDA graphs copy the table at every replay
+        setattr(_GRAPH_TABLES, f"cuda_{index}", tab)
+
+
 def _cuda_table(index):
-    # Graph constant: built once at trace time, never inside the compiled graph.
-    return _table(torch.device("cuda", index))
+    # torch 2.15+ puts the address of a constant tensor in the cache key: read as an attribute, a restart finds its graphs.
+    _build_graph_table(index)
+    return getattr(_GRAPH_TABLES, f"cuda_{index}")
 
 
 def _compiling():
