@@ -287,6 +287,15 @@ def _spare_ram():
         return 0
 
 
+def _lock_room(locked):
+    """Bytes of such copies that may still be page-locked beside `locked`. Native Windows lets CUDA lock about half of
+    the RAM: the products of a training step need an eighth below that. No limit of its own elsewhere."""
+    if sys.platform != "win32":
+        return float("inf")
+    total = _host_memory()[0]
+    return total // 2 - total // _TRAINING_SHARE - locked
+
+
 def _ram_is_short():
     """Less than a quarter of the RAM is free: other programs need it."""
     try:
@@ -3253,7 +3262,8 @@ class BlockSwap:
             b = _Block(layers[i], self.streams, self.device, {id(p) for p in probe.params if not any(p is q for q in own)})
             if {tuple(tuple(b.sig[k][:2]) for k in ks) for ks in expert_stacks(b).values()} != shapes:
                 continue
-            if b.nbytes() > _spare_ram():
+            if b.nbytes() > _spare_ram() or _pow2_ceil(b.nbytes()) > _lock_room(
+                    self.__dict__.get("pinned_bytes", 0) + sum(_pow2_ceil(o.nbytes()) for o in lent.values())):
                 break
             buf, pinned = _host_chunk(b.nbytes(), _pin_budget())
             b.pack({home: buf})
