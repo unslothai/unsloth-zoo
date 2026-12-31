@@ -3575,6 +3575,7 @@ def reset_unsloth_gradient_checkpointing_buffers():
     """
     global CPU_BUFFERS
     global GPU_BUFFERS
+    global GPU_BUFFER_DTYPE
     global CPU_INDEX
     global BACKWARD_PASS
     global LAST_GC_INDEX
@@ -3612,6 +3613,10 @@ def reset_unsloth_gradient_checkpointing_buffers():
             else:
                 buffer.resize_(INITIAL_CPU_BUFFER_SIZE)
                 _mark_host_buffer(buffer)
+        elif i < INITIAL_CPU_BUFFER_COUNT and buffer is None:
+            # Ctrl-C between freeing and replacing this slot in an earlier reset.
+            with _no_inference_mode():
+                CPU_BUFFERS[i] = _new_host_buffer(INITIAL_CPU_BUFFER_SIZE, GPU_BUFFER_DTYPE)
         elif i >= INITIAL_CPU_BUFFER_COUNT:
             dropped_pinned = dropped_pinned or getattr(buffer, HOST_PINNED_ATTR, False)
             CPU_BUFFERS[i] = None
@@ -3646,7 +3651,6 @@ def reset_unsloth_gradient_checkpointing_buffers():
         USE_DOUBLE_BUFFER = False
     else:
         try:
-            global GPU_BUFFER_DTYPE
             if GPU_BUFFER_DTYPE is None and _allocated_slots(GPU_BUFFERS):
                 GPU_BUFFER_DTYPE = _allocated_slots(GPU_BUFFERS)[0].dtype
             n_gpus = len(GPU_BUFFERS)
