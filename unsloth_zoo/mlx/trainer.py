@@ -547,11 +547,12 @@ from .utils import (
     _is_mlx_lazy_text_source,
     _vlm_has_sized_index_space,
     _MLXIterableTokenizedDatasetView,
-    create_vlm_batches,
+    create_vlm_eval_batches,
     _create_vlm_batch_plan,
     _vlm_batch_family,
     _vlm_family_is_plannable,
     FiniteVLMBatchPlan,
+    VLMBatchAhead,
     _compact_vlm_cce_batch,
     _preserved_preprocessing_rng,
     _mlx_rng_key,
@@ -7162,6 +7163,8 @@ class MLXTrainer:
             if _labeled_eval is not None:
                 eval_batches = _labeled_eval
             else:
+                _eval_draws = []
+
                 def _create_eval_batches(eval_dataset, _split_name=None):
                     if self.preference_kind == "grpo":
                         plan = create_grpo_eval_plan(
@@ -7240,7 +7243,7 @@ class MLXTrainer:
                         processor = self._resolve_vlm_processor()
                         config = getattr(self.model, "_config", {})
                         _vlm_mask_fn = getattr(self, '_vlm_response_mask_fn', None)
-                        return create_vlm_batches(
+                        return create_vlm_eval_batches(
                             dataset=eval_dataset,
                             processor=processor,
                             config=config,
@@ -7253,6 +7256,7 @@ class MLXTrainer:
                             completion_only_loss=text_completion_only_loss,
                             comm_group=self.distributed_world,
                             distributed_pad_mode="empty",
+                            draws=_eval_draws,
                         )
                     return self._create_text_eval_batches(
                         eval_dataset,
@@ -8231,6 +8235,7 @@ class MLXTrainer:
                 _stream_policy.grid, _stream_registry.cap,
                 _stream_policy.exact_ceiling,
             ))
+        _ahead = VLMBatchAhead(batches) if batch_iter is None and isinstance(batches, FiniteVLMBatchPlan) else None
         while self._global_step < total_steps:
             it = microstep + 1
             if self._distributed_should_stop() or self._early_stopped:
@@ -8581,7 +8586,9 @@ class MLXTrainer:
                     else grad_accum_state[0],
                     _layer_prefix,
                 )
-            mx.eval(*eval_targets)
+            _last = do_update and self._global_step + 1 >= total_steps
+            with contextlib.nullcontext() if _ahead is None else _ahead.during_step(None if _last else batch_idx):
+                mx.eval(*eval_targets)
             if do_update and adaptive is not None:
                 adaptive.update(args, entropy_totals)
                 batches.entropy_bonus = adaptive.bonus(args)
