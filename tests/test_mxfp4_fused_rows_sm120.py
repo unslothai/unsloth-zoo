@@ -2,7 +2,7 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on GeForce RTX 40, 192 elsewhere (no GPU needed)."""
+"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on GeForce RTX 40, 320 on GeForce RTX 30, 192 elsewhere (no GPU needed)."""
 
 import os
 import subprocess
@@ -57,6 +57,19 @@ def test_other_archs_keep_192(arch, capability):
 @pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU"])
 def test_rtx40_fuses_below_384(arch, rows, want, name):
     assert fused(arch((8, 9), name = name), rows) is want
+
+
+@pytest.mark.parametrize("rows, want", [(191, True), (192, True), (256, True), (319, True), (320, False), (1024, False)])
+@pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3060"])
+def test_rtx30_fuses_below_320(arch, rows, want, name):
+    assert fused(arch((8, 6), name = name), rows) is want
+
+
+@pytest.mark.parametrize("name", ["NVIDIA RTX A6000", "NVIDIA A10G"])
+def test_other_sm86_cards_keep_192(arch, name):
+    param = arch((8, 6), name = name)
+    assert fused(param, 191)
+    assert not fused(param, 192)
 
 
 @pytest.mark.parametrize("name", ["NVIDIA L4", "NVIDIA L40S", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX 6000 Ada Generation"])

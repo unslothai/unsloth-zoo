@@ -2527,12 +2527,13 @@ def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed
     return None
 
 
-# Auto cutoff, rows per expert: dequantize + grouped GEMM from here on. (8, 9) applies to GeForce RTX 40 only.
-_MXFP4_AUTO_MAX_ROWS = {(12, 0): 768, (8, 9): 384}
+# Auto cutoff, rows per expert: dequantize + grouped GEMM from here on. Names: the cards of that kind it was timed on, others keep 192.
+_MXFP4_AUTO_MAX_ROWS = {(12, 0): 768, (8, 9): 384, (8, 6): 320}
+_MXFP4_AUTO_NAMES = {(8, 9): "NVIDIA GeForce RTX 40", (8, 6): "NVIDIA GeForce RTX 30"}
 
 
 def _mxfp4_default_max_rows(capability, name = ""):
-    if tuple(capability) == (8, 9) and not name.startswith("NVIDIA GeForce RTX 40"):
+    if not name.startswith(_MXFP4_AUTO_NAMES.get(tuple(capability), "")):
         return 192
     return _MXFP4_AUTO_MAX_ROWS.get(tuple(capability), 192)
 
@@ -2544,7 +2545,7 @@ def _mxfp4_auto_max_rows(device):
         from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_tiles_on
         return KERNEL_MAX_ROWS if rocm_tiles_on(device.index) else 192
     capability = _triton_grouped_mm_capability(device.index)
-    name = torch.cuda.get_device_name(device.index) if capability == (8, 9) else ""
+    name = torch.cuda.get_device_name(device.index) if tuple(capability) in _MXFP4_AUTO_NAMES else ""
     return _mxfp4_default_max_rows(capability, name)
 
 
