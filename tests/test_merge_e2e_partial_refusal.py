@@ -606,6 +606,24 @@ def test_a_text_only_merge_is_never_refused(tmp_path, tie, targets, kwargs):
         assert "lm_head.weight" not in merged, sorted(merged)
 
 
+@pytest.mark.parametrize("one_lora_for_both", [True, False])
+def test_the_lora_of_a_tied_head_is_no_reason_to_stop(tmp_path, monkeypatch, capsys, one_lora_for_both):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    base_dir, out_dir = str(tmp_path / "base"), str(tmp_path / "merged")
+    model = _tiny_llama(base_dir, tie_word_embeddings = True)
+    try: peft_model = _attach_text_lora(model, ("q_proj", "embed_tokens", "lm_head"), ensure_weight_tying = one_lora_for_both)
+    except TypeError: pytest.skip("this PEFT ties no LoRA")
+    table = peft_model.base_model.model.model.embed_tokens
+    if not hasattr(table, "lora_embedding_B"): pytest.skip("this PEFT ties no LoRA of an embedding")
+    with torch.no_grad(): table.lora_embedding_B["default"].fill_(0.1)
+    want = table.base_layer.weight + table.get_delta_weight("default")
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    torch.testing.assert_close(H.read_safetensors_dir(out_dir)["model.embed_tokens.weight"], want.data)
+    said = "`lm_head` is not merged, as the layer shares its weight with `model.embed_tokens`" in capsys.readouterr().out
+    assert said is not one_lora_for_both
+
+
 def _one_unplaced_lora(hidden = _H):
     lora_weights = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
     lora_weights["model.language_model.layers.0.self_attn.q_proj"] = LoraStats(
@@ -781,7 +799,14 @@ def test_a_trained_lora_without_a_tensor_to_change_is_refused_by_name(tmp_path, 
     with pytest.raises(PartialLoraMergeError, match = "4 of 6 trained LoRA module.*model.layers.0.mlp.gate_proj"):
         H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
     assert not os.path.isdir(out_dir) or not os.listdir(out_dir)
+    created = []
+    monkeypatch.setattr(SU, "create_huggingface_repo", lambda **kwargs: created.append(kwargs) or 1 / 0)
+    push = lambda: SU.merge_and_overwrite_lora(
+        lambda *args, **kwargs: base_dir, model = peft_model, save_directory = "someone/merged", push_to_hub = True, token = "hf_fake")
+    with pytest.raises(PartialLoraMergeError): push()
+    assert not created
     monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
+    with pytest.raises(ZeroDivisionError): push()
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
 
 

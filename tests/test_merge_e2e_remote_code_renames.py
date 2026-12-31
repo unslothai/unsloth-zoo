@@ -156,7 +156,7 @@ def test_adapters_only_on_an_omitted_tower_still_save(monkeypatch, capsys):
     said = capsys.readouterr().out
     assert said.count("\n") == 1 and "2 layer(s) is not merged" in said, said
     assert "model.vision_tower.layers.0.attn.q_proj, model.vision_tower.layers.1.attn.q_proj" in said, said
-    tower ={"model.vision_tower.patch_embed.weight": (3, 3)}
+    tower = {"model.vision_tower.patch_embed.weight": (3, 3)}
     disk = ({k + ".weight" for k in shapes} | set(tower), {**shapes, **tower})
     with pytest.raises(PartialLoraMergeError, match = "none of the 2 .*vision_tower.layers.0.attn.q_proj"):
         SU._check_lora_merge_is_complete(None, [], lora, "LlamaForCausalLM", disk = disk)

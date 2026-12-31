@@ -101,3 +101,54 @@ def test_a_lora_on_a_part_of_a_fused_tensor_is_merged(tmp_path, monkeypatch, mod
     for name, weight in want.items():
         torch.testing.assert_close(after[name].weight.data, weight.data, atol = 1e-5, rtol = 1e-5, msg = name)
     for name in kept: assert torch.equal(after[name].weight, before[name].weight), name
+
+
+@pytest.mark.parametrize("trained_bias", [{"bias": "lora_only"}, {"lora_bias": True}])
+def test_a_trained_bias_of_a_fused_layer_is_merged(tmp_path, monkeypatch, trained_bias):
+    from peft import LoraConfig, get_peft_model
+
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    base_dir, out_dir = str(tmp_path / "base"), str(tmp_path / "merged")
+    config = _config("gte")
+    transformers.GteModel(config).save_pretrained(base_dir)
+    if not any(k.endswith("qkv_proj.bias") for k in _read(base_dir)): pytest.skip("this transformers writes the parts")
+    model = transformers.GteModel.from_pretrained(base_dir, dtype = torch.float32)
+    model.config._name_or_path = base_dir
+    targets = [n for n, _ in model.named_modules() if n.endswith("k_proj")]
+    peft_model = get_peft_model(model, LoraConfig(r = 4, target_modules = targets, **trained_bias))
+    H.seed_lora(peft_model)
+    with torch.no_grad():
+        for name, parameter in peft_model.named_parameters():
+            if name.endswith("bias") and parameter.requires_grad: parameter.add_(1.0)
+    before = transformers.GteModel.from_pretrained(base_dir, dtype = torch.float32).state_dict()
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    after = transformers.GteModel.from_pretrained(out_dir, dtype = torch.float32).state_dict()
+    want = {n : x for n, x in peft_model.merge_and_unload().state_dict().items() if n in after}
+    changed = {n for n in after if not torch.equal(after[n], before[n])}
+    assert changed == {f"{n}.{x}" for n in targets for x in ("weight", "bias")}
+    for name in changed: torch.testing.assert_close(after[name], want[name], atol = 1e-5, rtol = 1e-5, msg = name)
+
+
+@pytest.mark.parametrize("prefix", ["", "nomic_bert."])
+def test_a_file_with_the_prefix_of_the_base_model_is_merged(tmp_path, monkeypatch, prefix):
+    from peft import LoraConfig, get_peft_model
+    from safetensors.torch import save_file
+
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    base_dir, out_dir = str(tmp_path / "base"), str(tmp_path / "merged")
+    config = _config("nomic_bert")
+    transformers.NomicBertModel(config).save_pretrained(base_dir)
+    base = {f"{prefix}{k}" : v for k, v in _read(base_dir).items()}
+    if not any(k.endswith("Wqkv.weight") for k in base): pytest.skip("this transformers writes the parts")
+    save_file(base, os.path.join(base_dir, "model.safetensors"), metadata = {"format": "pt"})
+    model = transformers.NomicBertModel.from_pretrained(base_dir, dtype = torch.float32)
+    model.config._name_or_path = base_dir
+    peft_model = get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj", "down_proj"]))
+    H.seed_lora(peft_model)
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    assert _read(out_dir).keys() == base.keys()
+    after = transformers.NomicBertModel.from_pretrained(out_dir, dtype = torch.float32).state_dict()
+    for name, weight in peft_model.merge_and_unload().state_dict().items():
+        torch.testing.assert_close(after[name], weight, atol = 1e-5, rtol = 1e-5, msg = name)
