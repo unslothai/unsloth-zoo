@@ -5283,14 +5283,8 @@ def grpo_accumulated_loss(
             if kwargs.get("sample_weight", None) is not None:
                 kwargs["sample_weight"] = _rows(kwargs["sample_weight"])
             total_rows = input_ids.shape[0]
-            if trainer.args.unsloth_grpo_mini_batch is None:
-                B, multiplier = autotune_batch_and_chunks(
-                    total_rows, seq_len, hidden_dim, vocab_dim, dtype_bytes, trainer.args.unsloth_logit_chunk_multiplier
-                )
-                B = max(1, -(-total_rows // B))
-            else:
-                # B is a split count: keep the rows per forward, or the kept two rows run as two one-row forwards.
-                B = max(1, -(-total_rows // -(-_full_rows // B)))
+            # B is a split count: keep the rows per forward. Sized anew, few rows run one by one, which compiles again.
+            B = max(1, -(-total_rows // -(-_full_rows // B)))
             trainer._unsloth_zero_advantage_rows_skipped = (
                 getattr(trainer, "_unsloth_zero_advantage_rows_skipped", 0) + _full_rows - total_rows
             )
