@@ -56,7 +56,7 @@ def test_the_flag_is_passed_only_to_a_quantizer_that_lists_it(tmp_path, listed, 
         assert llama_cpp.quantize_gguf("in.gguf", out, "q4_k_m", quantizer, 3) == out
         printed = capsys.readouterr().out
         assert "main: quantized" in printed and "max-buffer-size" not in printed and "usage" not in printed
-    run = ("--max-buffer-size 1024 " if listed else "") + f"in.gguf {out} q4_k_m 3"
+    run = ("--max-buffer-size 512 " if listed else "") + f"in.gguf {out} q4_k_m 3"
     assert _calls(folder) == ["--help", run, run]  # asked once
 
 
@@ -66,7 +66,7 @@ def test_an_updated_quantizer_is_asked_again(tmp_path):
     quantizer = _quantizer(folder, True)
     os.utime(quantizer, (1, 1))
     llama_cpp.quantize_gguf("in.gguf", out, "q8_0", quantizer, 3, False)
-    assert [c.startswith("--max-buffer-size 1024 ") for c in _calls(folder) if c != "--help"] == [False, True]
+    assert [c.startswith("--max-buffer-size 512 ") for c in _calls(folder) if c != "--help"] == [False, True]
 
 
 @pytest.mark.parametrize("old, new", [(True, False), (False, True)])
@@ -76,7 +76,7 @@ def test_a_newer_quantizer_gets_its_own_arguments(tmp_path, monkeypatch, old, ne
     monkeypatch.setattr(llama_cpp, "_newer_quantizer", lambda location: newer)
     llama_cpp.quantize_gguf("in.gguf", out, "q4_k_m", _quantizer(first, old, fails = 2), 3, False)
     for folder, listed in ((first, old), (second, new)):
-        assert [c.startswith("--max-buffer-size 1024 ") for c in _calls(folder) if c != "--help"] == [listed]
+        assert [c.startswith("--max-buffer-size 512 ") for c in _calls(folder) if c != "--help"] == [listed]
 
 
 def test_a_failure_reads_as_before(tmp_path):

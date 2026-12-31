@@ -6826,9 +6826,9 @@ def resolve_imatrix_file(imatrix_file, dest_dir, repo_candidates = (), token = N
     )
 
 
-# llama-quantize holds up to 8 GB of rows of one tensor by default. Same file with 1 GB, and never slower where measured.
+# llama-quantize holds up to 8 GB of rows of one tensor by default. With 512 MB the file is the same and no slower to write.
 _QUANTIZE_BUFFER_FLAG = "--max-buffer-size"
-_QUANTIZE_BUFFER_MIB = 1024
+_QUANTIZE_BUFFER_MIB = 512
 
 
 @lru_cache(maxsize = 16)
