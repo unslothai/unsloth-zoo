@@ -647,10 +647,11 @@ def _added_tokens_of_rows(train_dataset, tokenizer, chat_template, rows = 8):
 
 def _shared_output_rows(model, tokenizer, train_dataset):
     from unsloth_zoo.fused_losses.packed_head import packed_lm_head
-    embeddings, lm_head = _get_embedding_modules(model)
-    if packed_lm_head(lm_head) is not None:
+    embeddings, output = _get_embedding_modules(model)
+    if packed_lm_head(output) is not None:
         return {}, None
-    adapter = getattr(lm_head, "token_adapter", None)
+    adapter = getattr(output, "token_adapter", None)
+    lm_head = output
     trained = set()
     if adapter is not None:
         for name in adapter.active_adapters:
@@ -669,7 +670,7 @@ def _shared_output_rows(model, tokenizer, train_dataset):
             return 0
         matches = (rows[:, :16] == rows[token, :16]).all(1)
         if bias is not None:
-            matches &= bias == bias[token]
+            matches &= bias >= bias[token]
         if trained:
             matches[list(trained)] = False
         matches[token] = False
@@ -682,7 +683,11 @@ def _shared_output_rows(model, tokenizer, train_dataset):
     if not shared:
         return {}, None
     learn = sorted({*trained, *shared, *filter(equals, others)})
-    return {inner.convert_ids_to_tokens(token): count for token, count in shared.items()}, learn if tied else {"lm_head": learn}
+    if not tied:
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        name = next(name for name, module in base.named_modules() if module is output)
+        learn = {name: learn}
+    return {inner.convert_ids_to_tokens(token): count for token, count in shared.items()}, learn
 
 
 @_maybe_inference_mode
@@ -698,8 +703,8 @@ def warn_shared_output_rows(model, tokenizer, train_dataset):
     names = ", ".join(f"{name} (its output row is the same as {count} others)" for name, count in shared.items())
     logger.warning(
         f"Unsloth: Some training examples end with a token that shares a frozen output row: {names}. "
-        f"LoRA cannot distinguish these tokens, so answers may not stop. Include these rows in "
-        f"`trainable_token_indices = {learn}` in `FastLanguageModel.get_peft_model`."
+        f"With this head frozen, LoRA cannot make it outscore those tokens, so answers may not stop. "
+        f"Use `trainable_token_indices = {learn}` in `FastLanguageModel.get_peft_model`."
     )
 
 

@@ -113,12 +113,22 @@ def test_metadata_is_not_training_text(tokenizer, caplog):
     assert _said(_lora(_model()), tokenizer, [{"text": "hi yes", "source": TEXT}], caplog) == ""
 
 
-def test_bias_distinguishes_equal_weights(tokenizer, caplog):
+@pytest.mark.parametrize("offset, warn", [(15, False), (-15, True)])
+def test_bias_distinguishes_equal_weights(tokenizer, caplog, offset, warn):
     model = _model()
     bias = torch.zeros(VOCAB)
-    bias[END] = 15
+    bias[END] = offset
     model.lm_head.bias = torch.nn.Parameter(bias)
-    assert _said(_lora(model), tokenizer, [{"text": TEXT}], caplog) == ""
+    assert bool(_said(_lora(model), tokenizer, [{"text": TEXT}], caplog)) == warn
+
+
+def test_advice_targets_the_registered_output(tokenizer, caplog):
+    model = _model(tied = False)
+    model.embed_out = model.lm_head
+    del model.lm_head
+    model.get_output_embeddings = lambda: model.embed_out
+    said = _said(_lora(model), tokenizer, [{"text": TEXT}], caplog)
+    assert "trainable_token_indices = {'embed_out': [41]}" in said
 
 
 def test_only_selected_rows_can_learn(tokenizer, caplog):
