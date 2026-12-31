@@ -3,6 +3,7 @@
 
 import importlib
 
+from unsloth_zoo.model_patches_on_import import is_waiting_for
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import logger
 
@@ -80,6 +81,8 @@ def patch_moe_legacy_router_replay():
     if _transformers_major() != 4:
         return
     for module_name, block_name, router_path, kind in LEGACY_MOE_ROUTERS:
+        if is_waiting_for(module_name):
+            continue
         try:
             modeling = importlib.import_module(module_name)
             block_cls = getattr(modeling, block_name)

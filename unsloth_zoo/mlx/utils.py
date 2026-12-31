@@ -7418,6 +7418,7 @@ def _iterate_labeled_text_batches(tokenized, batch_size, max_seq_length,
 
 
 _VLM_SIZES_ONLY = contextvars.ContextVar("vlm_sizes_only", default=False)
+_VLM_KEPT_PICTURES = contextvars.ContextVar("vlm_kept_pictures", default=None)
 
 
 @contextlib.contextmanager
@@ -7430,14 +7431,29 @@ def _vlm_sizes_only(library_code):
         _VLM_SIZES_ONLY.reset(token)
 
 
+@contextlib.contextmanager
+def _vlm_kept_pictures(pictures):
+    token = _VLM_KEPT_PICTURES.set(pictures)
+    try:
+        yield
+    finally:
+        _VLM_KEPT_PICTURES.reset(token)
+
+
 def _resize_vlm_images(images, image_size):
     from PIL import Image
 
     target = (image_size, image_size) if isinstance(image_size, int) else image_size
     sizes_only = _VLM_SIZES_ONLY.get()
     resample = Image.Resampling.NEAREST if sizes_only else Image.Resampling.LANCZOS
+    pictures = _VLM_KEPT_PICTURES.get()
     resized = []
     for image in images:
+        source = id(image)
+        keep = pictures is not None and source in pictures
+        if keep and pictures[source] is not None and pictures[source][0] is image_size:
+            resized.append(pictures[source][1])
+            continue
         if isinstance(image, (bytes, dict, str, os.PathLike)):
             from io import BytesIO
             if isinstance(image, dict):
@@ -7477,6 +7493,10 @@ def _resize_vlm_images(images, image_size):
             else:
                 image = image.resize(target, resample)
             resized.append(image)
+            if keep and pictures[source] is None:
+                pictures[source] = (image_size, image)
+            elif keep:
+                del pictures[source]
         else:
             resized.append(image)
     return resized
@@ -7508,6 +7528,8 @@ def _vlm_vision_part_state(messages):
 
 
 _VIDEO_PART_TYPES = ("video", "video_url", "input_video")
+# Frames, and pictures that a row wants in a size of its own. A size in one part can be meant for a column's picture.
+_VLM_ORIGINAL_SIZE_KEYS = (*_VIDEO_PART_TYPES, "videos", "resized_height", "resized_width", "min_pixels", "max_pixels")
 
 
 # A class, so no dataset field can forge an already-decoded clip.
@@ -10490,15 +10512,19 @@ def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, imag
         _reject_non_integer_host_vlm_ids("the processor")
     else:
         # MLX-valued outputs get labels here, then are wrapped so the finalizer remains the only exit to the trainer.
-        batch = _to_mx_vlm_batch(inputs)
-        batch["labels"] = _apply_vlm_label_masks(
-            batch, ignore_token_ids=ignore_token_ids,
-        )
-        staged = _HostStagedVLMBatch(
-            None, None, host_valued=False,
-            ignore_token_ids=ignore_token_ids, prefinalized=batch,
-        )
+        staged = _label_mlx_vlm_inputs(inputs, ignore_token_ids)
     return (staged, False) if return_prompt_completion else staged
+
+
+def _label_mlx_vlm_inputs(inputs, ignore_token_ids):
+    batch = _to_mx_vlm_batch(inputs)
+    batch["labels"] = _apply_vlm_label_masks(
+        batch, ignore_token_ids=ignore_token_ids,
+    )
+    return _HostStagedVLMBatch(
+        None, None, host_valued=False,
+        ignore_token_ids=ignore_token_ids, prefinalized=batch,
+    )
 
 
 def _apply_response_mask_to_vlm_batch(batch_dict, mask_fn, ignore_token_ids=None):
@@ -10563,9 +10589,10 @@ def _build_response_masked_vlm_batch(
     reject_mlx_valued=False,
     target_width=None,
     width_policy=None,
+    collated=None,
 ):
     """target_width pads after expansion and masking so tails stay inert."""
-    staged, is_prompt_completion = _collate_vlm_batch(
+    staged, is_prompt_completion = collated or _collate_vlm_batch(
         items, processor, max_seq_length, image_size,
         reject_mlx_valued=reject_mlx_valued,
         formatting_func=formatting_func,
@@ -10660,6 +10687,7 @@ def _filter_trainable_vlm_indices(
     # Formatted rows outlive later reads, so a reused decode buffer could rewrite them.
     media_pins = []
     library_code = _vlm_pipeline_is_library_code(processor, response_mask_fn, image_size)
+    fit = _vlm_rows_at_training_size(image_size)
     for idx in indices:
         item = _format_vlm_row_gating_audio(
             dataset[idx], formatting_func, processor,
@@ -10685,6 +10713,9 @@ def _filter_trainable_vlm_indices(
         else:
             first_row = labels.tolist()[0]
             checker_good = any(int(x) != -100 for x in first_row)
+        if formatted_items is not None:
+            read, item = [item], None
+            item = fit(read.pop)
         if is_prompt_completion:
             kept_indices.append(idx)
             supervision[idx] = checker_good
@@ -11428,15 +11459,14 @@ def recompute_in_backward(fn, captured):
     return call
 
 
-def _preprocessing_rng_states():
-    """Comparable copies of the global generators a processor can draw from; an unreadable one equals nothing."""
+def _preprocessing_rng_states(with_mlx=True):
     states = []
     torch_module = sys.modules.get("torch")
     for read in (
         random.getstate,
         lambda: pickle.dumps(np.random.get_state(legacy=False)),
         lambda: None if torch_module is None else torch_module.random.get_rng_state().numpy().tobytes(),
-        lambda: _mlx_rng_key() or object(),
+        lambda: (_mlx_rng_key() or object()) if with_mlx else None,
     ):
         try:
             states.append(read())
@@ -11486,9 +11516,7 @@ def _vlm_pipeline_is_library_code(processor, *hooks):
     return True
 
 
-@contextlib.contextmanager
-def _preserved_preprocessing_rng():
-    """Keeps the survey's augmenting processor from shifting global RNG; private RNGs stay the caller's job."""
+def _preprocessing_rng_snapshot(with_mlx=True):
     states = []
     try:
         states.append((random.setstate, random.getstate()))
@@ -11507,16 +11535,26 @@ def _preserved_preprocessing_rng():
             ))
         except Exception:
             pass
-    mx_state = _mlx_rng_key()
+    return states, _mlx_rng_key() if with_mlx else None
+
+
+def _restore_preprocessing_rng(taken):
+    states, mlx_key = taken
+    for restore, snapshot in states:
+        try:
+            restore(snapshot)
+        except Exception:
+            pass
+    _restore_mlx_rng_key(mlx_key)
+
+
+@contextlib.contextmanager
+def _preserved_preprocessing_rng(with_mlx=True):
+    taken = _preprocessing_rng_snapshot(with_mlx)
     try:
         yield
     finally:
-        for restore, snapshot in states:
-            try:
-                restore(snapshot)
-            except Exception:
-                pass
-        _restore_mlx_rng_key(mx_state)
+        _restore_preprocessing_rng(taken)
 
 
 def _vlm_file_identity(path):
@@ -11585,80 +11623,109 @@ def _vlm_releasable_image_path(value):
     return path
 
 
-def _release_vlm_row_image_handles(item, _depth=0):
-    """Swap lazy PIL handles for path references; never closes the payload, which the dataset may still own."""
+def _map_vlm_row(item, change, _depth=0):
     if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
         return item
-    path = _vlm_releasable_image_path(item)
-    if path is not None:
-        return _LazyVLMImage(path)
+    changed = change(item)
+    if changed is not item:
+        return changed
     if isinstance(item, dict):
-        released = None
+        mapped = None
         for key, value in item.items():
-            new_value = _release_vlm_row_image_handles(value, _depth + 1)
+            new_value = _map_vlm_row(value, change, _depth + 1)
             if new_value is not value:
-                if released is None:
-                    released = copy.copy(item)
-                released[key] = new_value
-        return item if released is None else released
-    if isinstance(item, tuple):
-        # Rebuild with the concrete type so namedtuples are not flattened.
-        walked = [_release_vlm_row_image_handles(value, _depth + 1) for value in item]
+                if mapped is None:
+                    mapped = copy.copy(item)
+                mapped[key] = new_value
+        return item if mapped is None else mapped
+    if isinstance(item, (list, tuple)):
+        walked = [_map_vlm_row(value, change, _depth + 1) for value in item]
         if all(new is old for new, old in zip(walked, item)):
             return item
+        if isinstance(item, list):
+            return walked
         if type(item) is tuple:
             return tuple(walked)
         try:
             return type(item)(*walked)
         except TypeError:
             return tuple(walked)
-    if isinstance(item, list):
-        released = None
-        for position, value in enumerate(item):
-            new_value = _release_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if released is None:
-                    released = list(item)
-                released[position] = new_value
-        return item if released is None else released
     return item
 
 
-def _restore_vlm_row_image_handles(item, _depth=0):
-    if _depth >= _VLM_ROW_SNAPSHOT_DEPTH:
-        return item
-    if isinstance(item, _LazyVLMImage):
-        return item.open()
-    if isinstance(item, dict):
-        restored = None
-        for key, value in item.items():
-            new_value = _restore_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if restored is None:
-                    restored = copy.copy(item)
-                restored[key] = new_value
-        return item if restored is None else restored
-    if isinstance(item, tuple):
-        # Rebuild with the concrete type so namedtuples are not flattened.
-        walked = [_restore_vlm_row_image_handles(value, _depth + 1) for value in item]
-        if all(new is old for new, old in zip(walked, item)):
-            return item
-        if type(item) is tuple:
-            return tuple(walked)
-        try:
-            return type(item)(*walked)
-        except TypeError:
-            return tuple(walked)
-    if isinstance(item, list):
-        restored = None
-        for position, value in enumerate(item):
-            new_value = _restore_vlm_row_image_handles(value, _depth + 1)
-            if new_value is not value:
-                if restored is None:
-                    restored = list(item)
-                restored[position] = new_value
-        return item if restored is None else restored
-    return item
+def _release_vlm_row_image_handles(item):
+    def release(value):
+        path = _vlm_releasable_image_path(value)
+        return value if path is None else _LazyVLMImage(path)
+
+    return _map_vlm_row(item, release)
+
+
+def _restore_vlm_row_image_handles(item):
+    return _map_vlm_row(item, lambda value: value.open() if isinstance(value, _LazyVLMImage) else value)
+
+
+def _vlm_rows_at_training_size(image_size):
+    """fit(read) is the row that read() returns, with its pictures at training size where that gives the same batch."""
+    from PIL import Image
+
+    if _is_vlm_no_resize_image_size(image_size) or (
+        callable(image_size) and getattr(image_size, "func", None) is not _shrink_to_processor_size
+    ):
+        return lambda read: read()
+    worth = None
+
+    def fitted(picture):
+        # Pillow keeps 4 bytes per RGB pixel. fetch_image enlarges sides up to 3; Gemma 4 can shrink a picture twice.
+        small = _resize_vlm_images([picture], image_size)[0]
+        if (
+            small.width * small.height * 3 < picture.width * picture.height * len(picture.getbands())
+            and min(small.size) > 3
+            and _resize_vlm_images([small], image_size)[0].size == small.size
+        ):
+            return small
+        return picture
+
+    def fit(read):
+        nonlocal worth
+        if worth is False:
+            return read()
+        kept, plain = {}, True
+
+        def shrink(value):
+            nonlocal plain
+            if isinstance(value, dict):
+                plain = plain and all(value.get(key) is None for key in _VLM_ORIGINAL_SIZE_KEYS)
+            elif isinstance(value, (list, tuple)):
+                # Only a list in an image column is resized picture by picture, a nested one or a tuple is not.
+                plain = plain and (
+                    any(value is column for column in columns) or not any(isinstance(v, Image.Image) for v in value))
+            if not plain or not isinstance(value, Image.Image) or value.mode not in ("RGB", "RGBA", "L"):
+                return value
+            original, small = kept.get(id(value), (None, None))
+            if original is None or original() is not value:
+                try:
+                    small = fitted(value)
+                except Exception:
+                    return value  # a broken picture is reported where the row is used
+                if small is value:
+                    return value
+                kept[id(value)] = weakref.ref(value), small
+            return small
+
+        row = read()
+        columns = [row[key] for key in ("images", "image") if isinstance(row.get(key), list)] if isinstance(row, dict) else []
+        shrunk = _map_vlm_row(row, shrink)
+        if not plain:
+            return row
+        row = columns = None
+        # What the dataset still holds, as a list of pictures does, stays the row's picture: a copy would only add memory.
+        held = {id(small): original() for original, small in kept.values()}
+        if worth is None and held:
+            worth = any(original is None for original in held.values())
+        return _map_vlm_row(shrunk, lambda value: held.get(id(value)) or value)
+
+    return fit
 
 
 def _vlm_cce_indices(selected, tokens, small_capacity_limit):
@@ -11747,6 +11814,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         "_real_tokens",
         "_padding_free_capacities",
         "_padding_free_dense",
+        "_ahead",
     )
 
     def __init__(
@@ -11791,6 +11859,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         self._mru = None
         self._descriptors = None
         self._survey_drew_nothing = False
+        self._ahead = None
         self._audio_flags = None
         self._widths = None
         self._padable = None
@@ -11832,14 +11901,28 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
         """Micro-batches in one dataset pass."""
         return self._cycle_length
 
-    def _build_batch(self, index, target_width=None):
+    def _items(self, index):
         # Rows are still the caller's objects, so verify media again before payloads reach the processor.
         for i in self._schedule[index]:
             _verify_vlm_media_pins(self._rows[i].pins, since_construction=True)
-        batch_items = [
-            _restore_vlm_row_image_handles(self._rows[i].item)
-            for i in self._schedule[index]
-        ]
+        return [_restore_vlm_row_image_handles(self._rows[i].item) for i in self._schedule[index]]
+
+    def _build_batch(self, index, target_width=None):
+        if self._ahead is not None:
+            return self._build_items(index, None, target_width, self._ahead.take(index))
+        return self._build_items(index, self._items(index), target_width)
+
+    def _collate(self, index, on_thread=False):
+        return _collate_vlm_batch(
+            self._items(index), self._processor, self.max_seq_length, self._image_size,
+            reject_mlx_valued=on_thread,
+            ignore_token_ids=self._ignore_token_ids,
+            completion_only_loss=self._completion_only_loss,
+            return_prompt_completion=True,
+            image_context_limit=_vlm_image_context_limit(self._config),
+        )
+
+    def _build_items(self, index, batch_items, target_width=None, collated=None):
         batch_dict = _build_response_masked_vlm_batch(
             batch_items,
             self._processor,
@@ -11851,6 +11934,7 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
             ignore_token_ids=self._ignore_token_ids,
             completion_only_loss=self._completion_only_loss,
             target_width=target_width,
+            collated=collated,
         )
         empty = (
             self._empty_masks[index] if self._empty_masks is not None else None
@@ -12188,12 +12272,223 @@ class FiniteVLMBatchPlan(_FiniteVisitMixin):
 
 
 
+class VLMBatchAhead:
+    MIN_SECONDS, MIN_SHARE = 0.005, 0.01
+    SLOW_BATCHES = 3
+    MAX_BYTES = 256 * 1024 ** 2
+
+    def __init__(self, plan):
+        self.plan = plan
+        self.usable = (
+            os.environ.get("UNSLOTH_BATCH_PREFETCH", "auto").strip().lower() not in ("0", "false", "off")
+            and plan._is_library_code()
+        )
+        self.slow = self.used = 0
+        self.seconds = 0.0
+        self.ready = None
+        plan._ahead = self if self.usable else None
+
+    def _collate(self, index, on_thread=False):
+        drawn = _preprocessing_rng_states(with_mlx=not on_thread)
+        staged = self.plan._collate(index, on_thread)
+        batch = staged[0]
+        fields = batch.prefinalized or batch.inputs or {}
+        if (
+            batch.pc_opaque is not None
+            or _preprocessing_rng_states(with_mlx=not on_thread) != drawn
+            or sum(getattr(value, "nbytes", 0) for value in fields.values()) > self.MAX_BYTES
+        ):
+            self.usable = False
+        return staged
+
+    def take(self, index):
+        ready, self.ready = self.ready, None
+        if ready is not None and ready[0] == index:
+            self.used += 1
+            batch, is_prompt_completion = ready[1]
+            if not batch.host_valued:
+                batch = _label_mlx_vlm_inputs(batch.inputs, batch.ignore_token_ids)
+            return batch, is_prompt_completion
+        began = time.perf_counter()
+        staged = self._collate(index) if self.usable else self.plan._collate(index)
+        self.seconds += time.perf_counter() - began
+        return staged
+
+    def _run(self, index):
+        try:
+            with _preserved_preprocessing_rng(with_mlx=False):
+                staged = self._collate(index, on_thread=True)
+            if self.usable:
+                self.ready = index, staged
+        except BaseException:
+            self.usable = False
+
+    @contextlib.contextmanager
+    def during_step(self, visit):
+        if not self.usable:
+            yield
+            return
+        thread = None
+        if self.slow >= self.SLOW_BATCHES and visit is not None:
+            index, built = self.plan.batch_index_for_visit(visit), self.plan._mru
+            if built is None or built[0][0] != index:
+                thread = threading.Thread(
+                    target=contextvars.copy_context().run, args=(self._run, index),
+                    name="unsloth-mlx-vision-batch", daemon=True,
+                )
+                thread.start()
+        began = time.perf_counter()
+        try:
+            yield
+        finally:
+            if thread is not None:
+                thread.join()
+            else:
+                worth = self.seconds >= max(self.MIN_SECONDS, self.MIN_SHARE * (time.perf_counter() - began))
+                self.slow = min(self.slow + 1, self.SLOW_BATCHES) if worth or self.slow >= self.SLOW_BATCHES else 0
+            self.seconds = 0.0
+
+
+_VLM_EVAL_KEPT_BYTES = 256 * 1024 ** 2
+
+
+def _vlm_eval_room():
+    try:
+        memory = int(mx.device_info(mx.gpu).get("memory_size") or 0) if mx.metal.is_available() else 0
+    except Exception:
+        memory = 0
+    return max(_VLM_EVAL_KEPT_BYTES, memory // 50)
+
+
+class VLMEvalBatchPlan(FiniteVLMBatchPlan):
+    __slots__ = ("_read_row", "_kept", "_room", "_pictures", "_draws")
+
+    def __init__(self, read_row, schedule, *args, **kwargs):
+        super().__init__([None] * sum(map(len, schedule)), schedule, *args, **kwargs)
+        self._read_row = read_row
+        self._rows = list(self._rows)
+        self._kept = {}
+        self._room = _vlm_eval_room()
+        self._pictures = {}
+        self._draws = [((), None)]
+
+    def _read(self, slots):
+        before = _preprocessing_rng_states()
+        for slot in slots:
+            if self._rows[slot] is None:
+                self._rows[slot] = self._read_row(slot)
+        _verify_vlm_media_pins([pin for slot in slots for pin in self._rows[slot].pins])
+        return _preprocessing_rng_states() != before
+
+    def materialize(self, index, target_width=None, *, phase=None):
+        index = range(len(self))[operator.index(index)]
+        batch = self._kept.get(index)
+        if batch is not None:
+            return batch
+        slots = self._schedule[index]
+        with _preserved_preprocessing_rng():
+            if index in self._pictures:
+                with _vlm_kept_pictures(self._pictures[index]):
+                    return self._build_items(
+                        index, [_restore_vlm_row_image_handles(self._rows[slot]) for slot in slots])
+            _restore_preprocessing_rng(self._draws[0])
+            self._read(slots)
+            batch = self._first_build(index, slots)
+            self._draws[0] = _preprocessing_rng_snapshot()
+            return batch
+
+    def _first_build(self, index, slots):
+        from PIL import Image
+
+        items = [_restore_vlm_row_image_handles(self._rows[slot].item) for slot in slots]
+        pictures = {}
+
+        def note(value):
+            if not isinstance(value, (list, tuple)):
+                pictures[id(value)] = None
+            return value
+
+        for item in items:
+            _map_vlm_row(item, note)
+        before = _preprocessing_rng_states()
+        with _vlm_kept_pictures(pictures):
+            batch = self._build_items(index, items)
+        drew = _preprocessing_rng_states() != before
+        arrays = [value for value in batch.values() if isinstance(value, _MX_ARRAY_TYPE)]
+        mx.eval(arrays)
+        size = sum(array.nbytes for array in arrays)
+        found = {source: kept for source, kept in pictures.items() if kept is not None}
+        originals, held = set(), {id(kept[1]): kept[1].width * kept[1].height * 4 for kept in found.values()}
+
+        def shrink(value):
+            # A path stays: it is small, and an equal text in the row can be the same object.
+            if id(value) in found and not (isinstance(value, (str, os.PathLike)) and not str(value).startswith("data:")):
+                originals.add(id(value))
+                return found[id(value)][1]
+            if isinstance(value, Image.Image):
+                held[id(value)] = value.width * value.height * 4
+            else:
+                held[id(value)] = len(value) if isinstance(value, (bytes, str)) else getattr(value, "nbytes", 0)
+            return value
+
+        items = [_map_vlm_row(item, shrink) for item in items]
+        if (
+            size <= self._room
+            or drew
+            or not found
+            or batch.get("pixel_values_videos") is not None
+            or _vlm_batch_carries_audio(batch)
+            or 2 * sum(held.values()) > size
+        ):
+            self._kept[index] = batch
+            self._room -= size
+            items = [None] * len(slots)
+        else:
+            # An id can come back once its picture is gone, so no original stays in the table.
+            self._pictures[index] = {
+                id(kept[1]) if source in originals else source: kept for source, kept in found.items()}
+        for slot, item in zip(slots, items):
+            self._rows[slot] = _release_vlm_row_image_handles(item)
+        return batch
+
+    def materialize_all(self):
+        self._read([
+            slot for index, slots in enumerate(self._schedule)
+            if index not in self._kept and index not in self._pictures for slot in slots
+        ])
+        return [
+            self.materialize(index) if index in self._kept or index in self._pictures
+            else self._first_build(index, self._schedule[index])
+            for index in range(len(self))
+        ]
+
+
+def create_vlm_eval_batches(dataset, processor, config, batch_size, max_seq_length, draws=None, **options):
+    image_size = _resolve_vlm_image_size(options.get("image_size"), config, processor)
+    if not _vlm_pipeline_is_library_code(processor, options.get("response_mask_fn"), image_size):
+        return create_vlm_batches(dataset, processor, config, batch_size, max_seq_length, **options)
+    plan = _create_vlm_batch_plan(
+        dataset, processor, config, batch_size, max_seq_length, rows_on_visit=True, **options)
+    if plan is None or not len(plan):
+        return []
+    drew = plan._read(plan.schedule[0])
+    if not drew:
+        before = _preprocessing_rng_states()
+        plan._first_build(0, plan.schedule[0])
+        drew = _preprocessing_rng_states() != before
+    batches = plan.materialize_all() if drew else plan
+    if draws is not None:
+        plan._draws = draws
+    plan._draws[:] = [_preprocessing_rng_snapshot()]
+    return batches
+
+
 def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_length,
                        num_batches=None, seed=42, response_mask_fn=None,
                        formatting_func=None, dataset_order="default",
                        num_epochs=None, completion_only_loss=None,
                        image_size=None, comm_group=None,
-                       distributed_pad_mode="cycle"):
+                       distributed_pad_mode="cycle", rows_on_visit=False):
     """Returns None for an empty dataset."""
     import numpy as np
 
@@ -12298,21 +12593,40 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
             f"were -100 after train_on_responses_only masking."
         )
 
-    if formatted_items is None:
+    if rows_on_visit:
+        slots = [idx for batch in schedule for idx in batch]
+        formatted = None if formatted_items is None else {
+            slot: formatted_items[idx] for slot, idx in enumerate(slots)}
+
+        def rows(slot):
+            idx = slots[slot]
+            item = formatted.pop(slot) if formatted is not None else _format_vlm_row_gating_audio(
+                dataset[idx], formatting_func, processor,
+            )
+            return _pinned_finite_vlm_row(
+                _release_vlm_row_image_handles(item),
+                True if _supervision is None else _supervision[idx],
+                snapshot=formatted is None,
+            )
+
+        numbered = iter(range(len(slots)))
+        schedule = [tuple(itertools.islice(numbered, len(batch))) for batch in schedule]
+    elif formatted_items is None:
         # Rows are read per scheduled slot so stochastic datasets refresh; equal reads share one stored row.
         media_pins = []
         first_reads = {}
+        fit = _vlm_rows_at_training_size(image_size)
         rows = []
         for batch in schedule:
             for idx in batch:
                 # Release before pinning: a pin holds its payload and would keep each file open.
                 row = _shared_finite_vlm_row(
                     first_reads.get(idx),
-                    _release_vlm_row_image_handles(
+                    fit(lambda: _release_vlm_row_image_handles(
                         _format_vlm_row_gating_audio(
                             dataset[idx], formatting_func, processor,
                         )
-                    ),
+                    )),
                     True if _supervision is None else _supervision[idx],
                     media_pins,
                 )
@@ -12355,7 +12669,7 @@ def _create_vlm_batch_plan(dataset, processor, config, batch_size, max_seq_lengt
             pad_mode=distributed_pad_mode,
         )
     )
-    return FiniteVLMBatchPlan(
+    return (VLMEvalBatchPlan if rows_on_visit else FiniteVLMBatchPlan)(
         rows,
         schedule,
         empty_masks if any_empty else None,
@@ -15457,9 +15771,11 @@ def _packed_only_modules(model):
 
 
 def _dense_quantized_modules_mlx_lm_skips(model):
-    """Dequantize the global-scale NVFP4 and mlx-vlm switch layers that mlx-lm's dequantize_model skips."""
+    """Dequantize the global-scale NVFP4, mlx-vlm switch and latent attention layers that mlx-lm's dequantize_model skips."""
     vlm_switch = getattr(sys.modules.get("mlx_vlm.models.switch_layers"), "QuantizedSwitchLinear", None)
     vlm_switch = vlm_switch if isinstance(vlm_switch, type) else ()
+    mla = sys.modules.get("mlx_lm.models.mla")
+    latent = getattr(mla, "QuantizedMultiLinear", ())
     kept = _packed_only_modules(model)
     dense = []
     for name, module in model.named_modules():
@@ -15468,7 +15784,7 @@ def _dense_quantized_modules_mlx_lm_skips(model):
         components = _scaled_quantized_weight_components(module)
         if components is not None:
             weight = components[1].astype(mx.bfloat16)
-        elif isinstance(module, vlm_switch) and getattr(module.weight, "dtype", None) == mx.uint32:
+        elif isinstance(module, (vlm_switch, latent)) and getattr(module.weight, "dtype", None) == mx.uint32:
             weight = mx.dequantize(module.weight, module.scales, getattr(module, "biases", None),
                                    module.group_size, module.bits, module.mode)
         else:
@@ -15476,6 +15792,8 @@ def _dense_quantized_modules_mlx_lm_skips(model):
         bias = getattr(module, "bias", None)
         if hasattr(module, "num_embeddings"):
             layer = nn.Embedding(*weight.shape)
+        elif isinstance(module, latent):
+            layer = mla.MultiLinear(weight.shape[2], weight.shape[1], weight.shape[0])
         elif weight.ndim == 3:
             switch_cls = _scaled_switch_linear_class(module)
             layer = switch_cls(weight.shape[2], weight.shape[1], weight.shape[0], bias=bias is not None)
@@ -19590,7 +19908,7 @@ def _copied_tensors(path, names):
 
 
 def _base_layout(model, blocks, trained):
-    from .hub_names import base_layout, source_shapes
+    from .hub_names import base_layout, source_shapes, transformers_shapes
 
     parameters, shapes, layout, why = dict(mlx.utils.tree_flatten(model.parameters())), {}, None, ""
     try:
@@ -19605,7 +19923,11 @@ def _base_layout(model, blocks, trained):
             owners += [getattr(model, name, None) for name in towers]
         owners = [owner for owner in owners if callable(getattr(owner, "sanitize", None))]
         shapes = getattr(model, "_unsloth_base_shapes", None) or source_shapes(folder, vlm=vlm)
-        layout = base_layout(shapes, _MlxReplayedSanitizers(owners, list(model.modules())).sanitize, parameters, trained)
+        sanitize = _MlxReplayedSanitizers(owners, list(model.modules())).sanitize
+        layout = base_layout(shapes, sanitize, parameters, trained)
+        if not layout and any(name.endswith((".scales", ".qweight")) for name in shapes):  # packed: its shapes say nothing
+            shapes = transformers_shapes(base, vlm=vlm)
+            layout = base_layout(shapes, sanitize, parameters, trained)
     except Exception as error:
         why = f" ({type(error).__name__}: {error})"
     moved = {piece[0] for pieces in (layout or {}).values() for piece in pieces if piece[1:4] != (None, None, None)}
@@ -19920,6 +20242,7 @@ def _push_lora_adapters_to_hub(
     commit_description=None,
     create_pr=False,
     revision=None,
+    adapter_format="mlx",
 ):
     """No save_model fallback: it would overwrite adapters.safetensors with a full model."""
     from huggingface_hub import HfApi
@@ -19948,13 +20271,15 @@ def _push_lora_adapters_to_hub(
     _ensure_hub_repo_visibility(api, repo_id, private)
 
     from unsloth_zoo.hub_card import add_tags_to_hub_model_card, prepare_mlx_card
-    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags)
+    keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags, adapter_format)
 
     # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
+    weights, stale = "adapters.safetensors", "adapter_model.safetensors"
+    if adapter_format == "peft":
+        weights, stale = stale, weights
     _lora_allow_patterns = [
-        "adapters.safetensors",
+        weights,
         "adapter_config.json",
-        # `adapter_model.safetensors` is left out on purpose: MLX does not write it, so a PEFT file is stale.
         "tokenizer.json",
         "tokenizer_config.json",
         "special_tokens_map.json",
@@ -19985,6 +20310,8 @@ def _push_lora_adapters_to_hub(
             create_pr=create_pr,
             revision=revision,
             allow_patterns=_lora_allow_patterns,
+            # A repo holding both formats does not load; the stale weights are deleted.
+            **({"delete_patterns": [stale]} if adapter_format == "peft" else {}),
         )
     except (AttributeError, TypeError) as exc:
         if _caller_wants_commit_metadata:
@@ -20007,6 +20334,35 @@ def _push_lora_adapters_to_hub(
     print(f"Unsloth: Pushed LoRA adapters to https://huggingface.co/{repo_id}")
 
 
+def _save_peft_adapter_into(model, save_directory):
+    """The PEFT writer needs a fresh folder; save_directory may already hold an earlier save."""
+    from .loader import _mlx_save_lora_adapters
+
+    folder = Path(save_directory)
+    if (folder / "adapters.safetensors").exists():
+        raise ValueError(
+            f"Unsloth MLX: {str(folder)!r} already holds an adapter in the MLX format, and a folder with both formats "
+            "does not load. Choose another folder for adapter_format='peft'."
+        )
+    with tempfile.TemporaryDirectory(prefix="unsloth_peft_adapter_") as scratch:
+        staged = Path(scratch) / "adapter"
+        _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
+        folder.mkdir(parents=True, exist_ok=True)
+        # Both files arrive before either replaces the earlier adapter: a disk can fill up halfway.
+        parts = {folder / f"{file.name}.tmp": file for file in staged.iterdir()}
+        try:
+            for part, file in parts.items():
+                precreate_private_temp(part, folder / file.name)
+                shutil.copyfile(file, part)
+            for part, file in parts.items():
+                target = folder / file.name
+                _inherit_target_permissions(part, target)
+                os.replace(part, target)
+        finally:
+            for part in parts:
+                part.unlink(missing_ok=True)
+
+
 _CUDA_SAVE_METHODS = ("fp8", "mxfp4", "nvfp4", "mxfp8", "lora_server")
 
 
@@ -20026,6 +20382,13 @@ def mlx_save_method(value, is_name=False):
     return name
 
 
+def check_adapter_format(adapter_format, method):
+    if adapter_format not in ("mlx", "peft"):
+        raise ValueError(f"Unsloth MLX: adapter_format={adapter_format!r}; expected 'mlx' or 'peft'.")
+    if adapter_format == "peft" and method != "lora":
+        warnings.warn(f"Unsloth: adapter_format='peft' has no effect with save_method={method!r}, which saves no adapter.")
+
+
 def save_pretrained_merged(
     model,
     tokenizer,
@@ -20040,9 +20403,12 @@ def save_pretrained_merged(
     commit_description=None,
     create_pr=False,
     revision=None,
+    adapter_format="mlx",
 ):
-    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision)."""
+    """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
+    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read."""
     method = mlx_save_method(save_method or "lora")
+    check_adapter_format(adapter_format, method)
 
     if method == "lora":
         adapter_tensors = collect_mlx_lora_adapter_tensors(model)
@@ -20068,7 +20434,9 @@ def save_pretrained_merged(
             )
             for key in trainable
         )
-        if has_non_lora_trainable:
+        if adapter_format == "peft":
+            _save_peft_adapter_into(model, save_directory)
+        elif has_non_lora_trainable:
             save_trainable_adapters(model, save_directory)
         else:
             save_lora_adapters(model, save_directory)
@@ -20097,6 +20465,7 @@ def save_pretrained_merged(
                 commit_description=commit_description,
                 create_pr=create_pr,
                 revision=revision,
+                adapter_format=adapter_format,
             )
         else:
             push_to_hub_merged(

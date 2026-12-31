@@ -19,10 +19,10 @@ EARLIER = {"model.safetensors", "adapter_config.json", "adapter_model.safetensor
 
 
 @pytest.fixture
-def remote(hub_events, monkeypatch):
+def remote(hub_events, monkeypatch, request):
     from huggingface_hub import HfApi
     events, _ = hub_events
-    files = set(EARLIER)
+    files = set(getattr(request, "param", EARLIER))
     deletions = []
 
     def list_repo_files(self, repo_id, *args, **kwargs):
@@ -39,9 +39,15 @@ def remote(hub_events, monkeypatch):
     return list_repo_files, deletions
 
 
+T4_PIECES = {
+    "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json",
+    "temp_split_0a1b2c3d_000.safetensors",
+}
+
+
+@pytest.mark.parametrize("remote", [EARLIER - {"model.safetensors"} | T4_PIECES], indirect = True)
 @pytest.mark.parametrize("low_disk", [False, True])
-def test_t4_split_push_removes_the_earlier_single_file(hub_events, remote, tmp_path, monkeypatch, low_disk):
-    events, snapshots = hub_events
+def test_t4_push_removes_the_pieces_an_older_version_uploaded(hub_events, remote, tmp_path, monkeypatch, low_disk):
     list_repo_files, deletions = remote
     base = _tiny_llama_dir(str(tmp_path / "base"))
     _as_t4_with_large_single_shard(monkeypatch)
@@ -50,12 +56,9 @@ def test_t4_split_push_removes_the_earlier_single_file(hub_events, remote, tmp_p
         push_to_hub = True, token = "hf_fake", save_method = "merged_16bit", low_disk_space_usage = low_disk,
     )
     after = set(list_repo_files(None, TARGET))
-    shards = {f for f in after if f.endswith(".safetensors") and f.startswith("model")}
-    assert len(shards) > 1 and "model.safetensors" not in after, sorted(after)
-    assert "model.safetensors.index.json" in after
-    assert not {"adapter_config.json", "adapter_model.safetensors"} & after
+    assert {f for f in after if "safetensors" in f} == {"model.safetensors"}
     assert {"README.md", "notes.txt"} <= after
-    assert sorted(deletions) == ["adapter_config.json", "adapter_model.safetensors", "model.safetensors"]
+    assert set(deletions) == T4_PIECES | {"adapter_config.json", "adapter_model.safetensors"}
 
 
 def test_same_layout_push_deletes_only_the_earlier_adapter(hub_events, remote, tmp_path):
