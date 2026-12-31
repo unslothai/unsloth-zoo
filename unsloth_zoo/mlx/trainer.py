@@ -674,6 +674,7 @@ from .compile import (
     model_has_gated_delta_layers,
     model_has_qwen35_attention_layers,
     normalize_mlx_patch_mode,
+    _get_model_config,
     resolve_training_compile,
     trace_compile_application,
 )
@@ -2961,13 +2962,13 @@ class MLXTrainer:
         return None
 
     def _switches_modality(self, teacher=None):
-        if _config_get(getattr(self.model, "_config", None), "model_type") != "phi4mm":
+        if _config_get(_get_model_config(self.model), "model_type") != "phi4mm":
             return False
         reference = None if getattr(self.args, "reference_free", False) else getattr(self, "ref_model", None)
         return any(getattr(scorer, "_base_weights", None) for scorer in (self.model, reference, getattr(self, "_grpo_teacher_model", None), teacher))
 
     def _training_compile_decision(self, model, *, policy, **kwargs):
-        switching = self.preference_kind and self._switches_modality()
+        switching = self._switches_modality()
         if switching and policy.mode == "eager":
             policy = replace(policy, arch_overrides=(), backend_overrides=())
         decision = resolve_training_compile(model, policy=policy, **kwargs)
