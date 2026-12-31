@@ -381,7 +381,7 @@ class _Machine:
 
 def _train(sw, layers, x, each = lambda: None):
     sw.unlift()
-    sw._fetch = lambda *a, **k: None   # the copies to the card need its events
+    sw._fetch = lambda *a, **k: None
     sw._input_hooked, sw._forward_task = {}, {}
     for i, b in enumerate(sw.blocks):
         b.marks = None

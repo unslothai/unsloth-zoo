@@ -322,7 +322,7 @@ def _ram_is_low():
 
 
 def _training_took(before, locked):
-    """Whether the RAM shortage is only this process's page-locked growth since `before`: training reuses those buffers."""
+    """Whether the RAM is short only because this process page-locked more since `before`: training reuses those buffers."""
     try:
         from .memory_budget import host_memory_bytes, spare_host_ram_bytes
         now, total = _pinned_ram(), host_memory_bytes()[0]
@@ -3252,7 +3252,6 @@ class BlockSwap:
         return _ram_is_short() and not _training_took(self.__dict__.get("_pinned_before"), self.__dict__.get("pinned_bytes", 0))
 
     def _watch_lent_ram(self):
-        """A training step can take minutes: a program that grows beside it does not wait for its end."""
         now = time.monotonic()
         if now - self.__dict__.get("_ram_watched", float("-inf")) < _RAM_WATCH_SECONDS:
             return
