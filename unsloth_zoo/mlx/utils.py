@@ -5555,11 +5555,15 @@ def _vlm_token_messages(processor, messages):
             native = None
         content = native.get("content") if isinstance(native, dict) else None
         if isinstance(content, str) and (not count or content != text):
-            if count and offset and content.endswith(text):
-                prefix = content[:-len(text)] if text else content
-                prefix = re.sub(r"<\|image_(\d+)\|>",
-                                lambda match: f"<|image_{int(match[1]) + offset}|>", prefix)
-                content = prefix + text
+            if count and model_type != "unlimited-ocr":  # There one marker stands for all pages.
+                # mlx-vlm puts all markers before or after the text, so ask for one and place it per picture.
+                marker = get_message_json(model_type, "", role=message.get("role", "user"), num_images=1)["content"]
+                places = itertools.count(offset + 1)
+                # mlx-vlm counts markers the text already has; a numbered one there only refers to its picture.
+                if "<|image_" in marker or marker.strip() not in text:
+                    content = "".join(
+                        re.sub(r"(?<=<\|image_)1(?=\|>)", str(next(places)), marker)
+                        if part["type"] == "image" else str(part.get("text", "")) for part in parts)
             message = {**message, "content": content}
         rendered.append(message)
     return rendered
@@ -5613,8 +5617,13 @@ def _render_vlm_messages(
     image_tokens = {token for token in (image_token, getattr(processor, "boi_token", None),
                                         getattr(tokenizer, "boi_token", None)) if token}
 
+    # Gemma 3's template places the pictures itself, and trims the text around them.
+    placed = list(messages) if image_count and getattr(processor, "_unsloth_model_type", None) == "gemma3" else None
+
     def _candidates():
         # Built lazily: the later shapes allocate, and the first one renders for nearly every family.
+        if placed is not None:
+            yield placed
         yield render_messages
         marked = _mark_vlm_image_parts(render_messages, image_token)
         yield marked
@@ -5641,7 +5650,7 @@ def _render_vlm_messages(
             continue
         if not isinstance(text, str) or not text.strip():
             continue
-        if rendered is None:
+        if rendered is None and candidate is not placed:  # a template for strings prints the list
             rendered = text
         if not all(_vlm_render_preserves_content(text, source) for source in (messages, candidate)):
             continue

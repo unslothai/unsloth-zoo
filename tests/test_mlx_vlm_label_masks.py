@@ -6507,6 +6507,55 @@ def test_vlm_rendering_keeps_the_picture_part_when_only_answers_must_be_strings(
     assert _render_vlm_messages(processor, messages) == "<start><|picture|><end>Q|A"
 
 
+@pytest.mark.parametrize("family,first,second", [
+    ("phi3_v", "A <|image_1|> B <|image_2|>", "C<|image_3|>"),
+    ("deepseek_vl_v2", "A <image>\n B <image>\n", "C<image>\n"),
+    ("unlimited-ocr", "<image>A  B ", "<image>C"),
+])
+def test_image_markers_stay_where_the_pictures_are(family, first, second):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx.utils import _vlm_token_messages
+    text = lambda t: {"type": "text", "text": t}
+    messages = [{"role": "user", "content": [text("A "), {"type": "image"}, text(" B "), {"type": "image"}]},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": [text("C"), {"type": "image"}]}]
+    rendered = _vlm_token_messages(SimpleNamespace(_unsloth_model_type=family), messages)
+    assert [m["content"] for m in rendered] == [first, "ok", second]
+
+
+def test_a_marker_in_the_text_is_not_added_again():
+    from types import SimpleNamespace
+    from mlx_vlm.prompt_utils import get_message_json
+    from unsloth_zoo.mlx.utils import _vlm_token_messages
+    text = "<image>\nCompare with the other page."
+    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "image"}, {"type": "text", "text": text}]}]
+    rendered = _vlm_token_messages(SimpleNamespace(_unsloth_model_type="deepseekocr"), messages)
+    assert rendered[0]["content"] == get_message_json("deepseekocr", text, num_images=2)["content"]
+
+
+@pytest.mark.parametrize("content,expected", [
+    ("{% if m.content is string %}{{ m.content | trim }}{% else %}{% for p in m.content %}"
+     "{{ '<start_of_image>' if p.type == 'image' else p.text | trim }}{% endfor %}{% endif %}",
+     "Before:<start_of_image>After:<start_of_image>What changed?"),
+    ("{{ m.content | trim }}", "Before: <start_of_image> After: <start_of_image> What changed?"),
+    ("{{ m.content | replace('?', '') }}", "Before: <start_of_image> After: <start_of_image> What changed"),
+], ids=["official template", "text-only template", "template that changes the text"])
+def test_gemma3_pictures_stay_in_place(content, expected):
+    from types import SimpleNamespace
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    from unsloth_zoo.mlx.utils import _render_vlm_messages
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(models.WordLevel({"x": 0})))
+    tokenizer.chat_template = "{% for m in messages %}" + content + "{% endfor %}"
+    processor = SimpleNamespace(tokenizer=tokenizer, image_token="<image_soft_token>",
+                                boi_token="<start_of_image>", _unsloth_model_type="gemma3")
+    parts = [{"type": "text", "text": "Before: "}, {"type": "image"}, {"type": "text", "text": " After: "},
+             {"type": "image"}, {"type": "text", "text": " What changed?"}]
+    assert _render_vlm_messages(processor, [{"role": "user", "content": parts}]) == expected
+    no_picture = [{"type": "text", "text": "Question: "}, {"type": "text", "text": "why"}]
+    assert _render_vlm_messages(processor, [{"role": "user", "content": no_picture}]) == "Question: why"
+
+
 @pytest.mark.parametrize("layout", ["nested", "decoder", "view"])
 @pytest.mark.parametrize("count", [1, 2])
 @pytest.mark.parametrize("use_dora", [False, True])
