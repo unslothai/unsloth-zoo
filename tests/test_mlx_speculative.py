@@ -3354,15 +3354,15 @@ def test_attention_tree_forwards_size_to_verify_attention_tree(monkeypatch, widt
     engine._kwargs = lambda: {}
     engine._hidden = lambda out: out.hidden
     chain = engine._verify = Mock(return_value=(1, 2, 3))
-    called = []
-    size = lambda: (called.append(width), width)[1]
+    size = Mock(return_value=width)
     attention = Mock(return_value=(SimpleNamespace(logits=4, hidden=5), 6))
     monkeypatch.setattr(I, "verify_attention_tree", attention)
     ids = mx.arange(10)[None]
     depth = mx.array([*range(width - 1), last_depth, *([0] * (10 - width))])
     block = I.TreeBlock(depth, depth[:, None], depth, depth)
     assert engine._verify_tree(ids, block, size) == (4, 5, 6)
-    assert not called and chain.call_count == 0 and attention.call_count == 1
+    size.assert_not_called()
+    assert chain.call_count == 0 and attention.call_count == 1
     assert attention.call_args.args[:5] == (engine.lm, ids, engine._cache, block, size)
     assert attention.call_args.kwargs == {"require_split": not fast}
 

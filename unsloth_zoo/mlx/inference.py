@@ -7727,9 +7727,9 @@ def _gated_attention_class(base):
         elif cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
         chain = tree_cache and cache.chain
-        output = (None if chain else
-                  _split_tree_attention(queries, keys, values, self.scale, mask.squeeze(1) if split else mask)
-                  if tree_cache or split and mask.shape[-1] == keys.shape[2] else None)
+        output = None
+        if not chain and (tree_cache or split and mask.shape[-1] == keys.shape[2]):
+            output = _split_tree_attention(queries, keys, values, self.scale, mask.squeeze(1) if split else mask)
         if output is None:
             if tree_cache and cache.require_split and not (chain and _split_tree_admits(queries, keys, values)):
                 raise _AttentionTreeUnavailable("tree attention requires split verification")
@@ -15738,7 +15738,8 @@ def verify_attention_tree(language_model, inputs, caches, block, size = None, *,
         return width
 
     cut_at = min(_TREE_HEAD_LAYERS, len(layers)) - 1 if size is not None and layers else -1
-    if cut_at >= 0 and not getattr(type(layers[cut_at]), "_unsloth_centered_cut", False):
+    if cut_at >= 0 and (not getattr(type(layers[cut_at]), "_unsloth_centered_cut", False)
+                        or not _window_commit_supported()):
         if (width := pick_width()) < wide:
             inputs, block, wide = inputs[:, :width], block.first(width), width
         cut_at = -1
@@ -19471,6 +19472,11 @@ def _window_commit_bindings():
     return bindings
 
 
+def _window_commit_supported():
+    pins = _window_commit_bindings()
+    return pins is not None and _bindings_intact(pins)
+
+
 class _DeferredWindow:
     def __init__(self, rotation, end, rows):
         self.rotation, self.end, self.rows = rotation, end, rows
@@ -19503,18 +19509,22 @@ def _verified_window(rotation, kept, length, moved = None):
 
 
 def commit_verified(transaction, lengths, moved = None):
-    rotating, moved, swapped = getattr(transaction, "_rotating", None), moved or {}, {}
-    if rotating:
-        state_mod = _loaded_module("mlx_vlm.speculative.cache_state")
-        if (state_mod is not None and type(transaction) is state_mod.SpeculativeCacheTransaction
-                and not any(map(callable, vars(transaction).values()))
-                and isinstance(lengths, (list, tuple)) and len(lengths) == 1 and type(lengths[0]) is int
-                and (pins := _window_commit_bindings()) is not None and _bindings_intact(pins)):
-            swapped = {k: (r, d) for k, r in rotating.items()
-                       if (d := _verified_window(r, lengths[0], transaction.length, moved.get(k))) is not None}
-        for k, rows in moved.items():
-            if k not in swapped and (r := rotating.get(k)) is not None:
-                r.updates[:] = [rows]
+    rotating = getattr(transaction, "_rotating", None)
+    if not rotating:
+        return transaction.commit(lengths)
+    moved, swapped = moved or {}, {}
+    state_mod = _loaded_module("mlx_vlm.speculative.cache_state")
+    if (state_mod is not None and type(transaction) is state_mod.SpeculativeCacheTransaction
+            and isinstance(lengths, (list, tuple)) and len(lengths) == 1 and type(lengths[0]) is int
+            and 0 < lengths[0] < transaction.length and not any(map(callable, vars(transaction).values()))
+            and _window_commit_supported()):
+        swapped = {k: (r, d) for k, r in rotating.items()
+                   if (d := _verified_window(r, lengths[0], transaction.length, moved.get(k))) is not None}
+    for k, rows in moved.items():
+        if k not in swapped and (r := rotating.get(k)) is not None:
+            r.updates[:] = [rows]
+    if not swapped:
+        return transaction.commit(lengths)
     try:
         for k, (_, d) in swapped.items():
             rotating[k] = d

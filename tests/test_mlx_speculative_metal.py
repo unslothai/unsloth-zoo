@@ -8451,13 +8451,15 @@ def _same_windows(got, want, *, ordered=False):
 
 @pytest.mark.parametrize("prompt", [5, 15, 20])
 @pytest.mark.parametrize("ring", [False, True])
-def test_partial_window_commit_keeps_the_verifys_arrays(prompt, ring):
+def test_glimmer_round_reuses_partial_window_arrays(prompt, ring):
     import numpy as np
     from mlx_vlm.models.cache import CacheList
     from mlx_vlm.speculative.cache_state import start_speculative_cache
     from unsloth_zoo.mlx import inference as I
 
-    address = lambda entry: [np.array(a, copy=False).ctypes.data for a in (entry.keys, entry.values)]
+    def address(entry):
+        return [np.array(a, copy=False).ctypes.data for a in (entry.keys, entry.values)]
+
     lm, held = _window_prefilled(prompt, one_by_one=ring)
     for width, kept in ((4, 1), (4, 2), (4, 3), (5, [0, 2, 3]), (12, 9), (12, 10)):
         count = kept if isinstance(kept, int) else len(kept)
@@ -8493,7 +8495,7 @@ def test_partial_window_commit_keeps_the_verifys_arrays(prompt, ring):
         assert mx.allclose(lm(mx.array([[53]]), cache=got).logits, lm(mx.array([[53]]), cache=want).logits, atol=1e-4).item()
 
 
-def test_window_commit_serves_rounds_trees_and_kept_heads():
+def test_glimmer_round_commits_trees_and_kept_heads():
     from mlx_vlm.models.cache import CacheList, RotatingKVCache
     from mlx_vlm.speculative.cache_state import start_speculative_cache
     from unsloth_zoo.mlx import inference as I, speculative as S
@@ -8529,7 +8531,7 @@ def test_window_commit_serves_rounds_trees_and_kept_heads():
         _same_windows(got, want, ordered=kept == 1)
 
 
-def test_window_commit_leaves_other_transactions_to_mlx_vlm(monkeypatch):
+def test_glimmer_round_leaves_other_transactions_to_mlx_vlm(monkeypatch):
     from mlx_vlm.models.cache import CacheList, RotatingKVCache
     from mlx_vlm.speculative import cache_kernels
     from mlx_vlm.speculative.cache_state import SpeculativeCacheTransaction, start_speculative_cache
@@ -8550,11 +8552,17 @@ def test_window_commit_leaves_other_transactions_to_mlx_vlm(monkeypatch):
         assert not any(served)
         _same_windows(got, want)
 
-    class Window(RotatingKVCache): pass
-    class Transaction(SpeculativeCacheTransaction): pass
+    class Window(RotatingKVCache):
+        pass
 
+    class Transaction(SpeculativeCacheTransaction):
+        pass
+
+    with patch.object(I, "_window_commit_bindings", side_effect=AssertionError("not a partial commit")):
+        declined(4, [0])
+        declined(4, [4])
     declined(4, [1], caches=_window_prefilled(10)[1])
-    for width, lengths in ((4, [0]), (4, [4]), (10, [3]), (10, [8]), (4, [2.0]), (4, [mx.array(2)]), (4, [True])):
+    for width, lengths in ((10, [3]), (10, [8]), (4, [2.0]), (4, [mx.array(2)]), (4, [True])):
         declined(width, lengths)
     declined(4, [2], lambda caches, txn: [setattr(entry, "__class__", Window) for entry in caches])
     declined(4, [2], lambda caches, txn: setattr(txn, "__class__", Transaction))
@@ -8566,7 +8574,7 @@ def test_window_commit_leaves_other_transactions_to_mlx_vlm(monkeypatch):
             declined(4, [2])
 
 
-def test_a_failed_window_commit_restores_the_transaction():
+def test_glimmer_round_restores_the_transaction_after_a_failed_commit():
     from mlx_vlm.models.cache import CacheList
     from mlx_vlm.speculative.cache_state import _RotatingCacheTransaction, start_speculative_cache
     from unsloth_zoo.mlx import inference as I
@@ -8614,7 +8622,8 @@ def test_attention_tree_sizes_itself_after_its_first_layers(prefix, window, spli
     tree = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (4 - len(path)) for path in paths]), none, none)
     chain = I.TreeBlock(line, mx.broadcast_to(line, (8, 8)), none, none)
     inputs, follow, tol = mx.array([[19, 7, 31, 62, 54, 11, 45, 29]]), mx.array([[53, 23, 11]]), 0.02 if split else 2e-5
-    close = lambda a, b: a.shape == b.shape and mx.allclose(a, b, atol=tol, rtol=tol).item()
+    def close(a, b):
+        return a.shape == b.shape and mx.allclose(a, b, atol=tol, rtol=tol).item()
 
     def prefill():
         cache = lm.make_cache()
@@ -8671,14 +8680,15 @@ def test_attention_tree_sizes_itself_after_its_first_layers(prefix, window, spli
             with patch.object(I.attention, "split_tree_attention_ready", side_effect=[True] * head + [False] * 4), pytest.raises(I._AttentionTreeUnavailable):
                 verified(chain, lambda _: 5)
         elif head == 1:
-            with monkeypatch.context() as patched:
-                patched.setattr(type(lm.model.layers[0]), "_unsloth_centered_cut", False)
-                got, out, txn = verified(tree, lambda cache: asked.append([entry.offset for entry in cache]) or 5)
-            want, reference, stock = verified(tree, None, 5)
-            assert asked[-1] == [prefix] * 4 and close(out.logits, reference.logits)
-            txn.commit_path([0, 2, 4])
-            stock.commit_path([0, 2, 4])
-            same_after(got, want)
+            for owner, name, value in ((type(lm.model.layers[0]), "_unsloth_centered_cut", False),
+                                       (I, "_window_commit_bindings", lambda: None)):
+                with patch.object(owner, name, value):
+                    got, out, txn = verified(tree, lambda cache: asked.append([entry.offset for entry in cache]) or 5)
+                want, reference, stock = verified(tree, None, 5)
+                assert asked[-1] == [prefix] * 4 and close(out.logits, reference.logits)
+                txn.commit_path([0, 2, 4])
+                stock.commit_path([0, 2, 4])
+                same_after(got, want)
 
 
 def test_ranked_head_exact_bounds_and_lifecycle():
