@@ -125,7 +125,7 @@ def test_auto_detection_trains_an_answer_that_starts_with_a_newline(question):
 
 def test_markers_with_more_newlines_than_the_template_use_the_ones_of_the_template():
     tok = _tokenizer()
-    tok.chat_template = TEMPLATE.replace("\\n\\n###", "\\n###")
+    tok.chat_template = TEMPLATE.replace("\n\n###", "\n###")
     turns = [("Explain gravity.", "Mass attracts mass."), ("Name a color", "Red.")]
     chat = [{"role": r, "content": c} for turn in turns for r, c in zip(("user", "assistant"), turn)]
     ids = tok(tok.apply_chat_template(chat, tokenize = False), add_special_tokens = False).input_ids
@@ -139,4 +139,4 @@ def test_plain_markers_of_a_native_tokenizer_need_their_newline_too(monkeypatch)
 
     monkeypatch.setattr(dataset_utils, "_response_tokenizer", lambda tok: (tok, {EOS: tok.eos_token_id}))
     turns = [("Quote ### Response:\nExplain gravity.", "Mass attracts mass."), ("1### Response:\nExplain gravity.", "Red.")]
-    assert _trained(_tokenizer(GPT2_SPLIT), turns) == "Mass attracts mass." + EOS + "Red." + EOS
+    assert _trained(_tokenizer(), turns) == "Mass attracts mass." + EOS + "Red." + EOS
