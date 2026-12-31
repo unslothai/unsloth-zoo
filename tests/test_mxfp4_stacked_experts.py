@@ -689,7 +689,6 @@ def test_a_full_save_writes_the_packed_modules_of_the_given_state_dict(tmp_path)
     model.save_pretrained(str(tmp_path / "before"))
     old = copy.deepcopy(model.state_dict())
     codes = {k: v.clone() for k, v in old.items()}
-    # The names a stack has until its first forward or save.
     raw = {}
     for key, value in old.items():
         if key.endswith("_proj"):
@@ -698,7 +697,6 @@ def test_a_full_save_writes_the_packed_modules_of_the_given_state_dict(tmp_path)
             raw[key] = value
     stacks = [layer.experts for layer in model.layers]
     with torch.no_grad():
-        # Only the scales of one stack change, only the codes of the other.
         stacks[0].gate_up_proj.mxfp4_scales.add_(1)
         stacks[1].down_proj.data.zero_()
         linear.weight_packed.zero_()
@@ -706,7 +704,6 @@ def test_a_full_save_writes_the_packed_modules_of_the_given_state_dict(tmp_path)
     before, live = _saved(str(tmp_path / "before")), _saved(str(tmp_path / "live"))
     for key in ("layers.0.experts.3.w1.weight", "layers.1.experts.3.w2.weight", "layers.0.proj.weight"):
         assert not torch.equal(live[key], before[key])
-    # The same layers as 16-bit weights: one linear layer, one stack.
     dense = {k: v for k, v in old.items() if k != "layers.0.proj.weight_packed"}
     dense["layers.0.proj.weight"] = before["layers.0.proj.weight"]
     dense["layers.1.experts.down_proj"] = old["layers.1.experts.down_proj"].dequantize()

@@ -562,7 +562,6 @@ def test_full_save_writes_the_experts_of_the_given_state_dict(tmp_path):
     packed = experts.gate_up_proj, experts.down_proj
     want = [param.dequantize() for param in packed]
     copied, codes = copy.deepcopy(model.state_dict()), {k: v.clone() for k, v in model.state_dict().items()}
-    # Plain codes still say the same as the model here.
     model.save_pretrained(tmp_path / "codes", state_dict = codes)
     assert _equal(_dense_from(tmp_path / "codes"), want)
     with torch.no_grad():
@@ -577,12 +576,10 @@ def test_full_save_writes_the_experts_of_the_given_state_dict(tmp_path):
     ):
         model.save_pretrained(tmp_path / folder, state_dict = given)
         assert _equal(_dense_from(tmp_path / folder), expected), folder
-    # Codes without their scales, and the model has others by now: nothing can read them.
     with pytest.raises(ValueError, match = "deepcopy"):
         model.save_pretrained(tmp_path / "old_codes", state_dict = codes)
     assert not (tmp_path / "old_codes").exists()
     assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
-    # A merge left the model with 16-bit experts; the copy still has packed ones.
     experts.gate_up_proj, experts.down_proj = (nn.Parameter(weight, requires_grad = False) for weight in now)
     model.save_pretrained(tmp_path / "merged", state_dict = copied)
     assert _equal(_dense_from(tmp_path / "merged"), want)

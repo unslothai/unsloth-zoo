@@ -304,7 +304,6 @@ def _dense_packed_linear(module):
 
 
 def _given_weight(key, given, live):
-    """What to decode for the packed `live` when a save is handed `given` for it; `live` itself if both are the same."""
     # On "meta" an entry only names the weight, as in Transformers.
     if given.is_meta or (given.device, given.shape, given.data_ptr()) == (live.device, live.shape, live.data_ptr()):
         return live
@@ -322,7 +321,6 @@ def _given_weight(key, given, live):
 
 
 def _module_with(module, name, values):
-    """`module`, or a shell of it that holds `values`, its entries in a given state dict. Copies no packed weight."""
     stacked = getattr(type(module), "_unsloth_mxfp4_stacked_experts", False)
     if stacked:
         values = module.finalize().finalized_values(values)
@@ -351,8 +349,6 @@ def _restore_modules(swaps):
 
 
 def _swap_out_packed_modules(model, state_dict = None):
-    """Swap packed modules for the dense ones the checkpoint names, so the model's own code reloads the save.
-    They get the weights of `state_dict` where it has them."""
     from unsloth_zoo.mxfp4_stacked_experts import dense_expert_modules
 
     given = {}

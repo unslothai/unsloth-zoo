@@ -604,7 +604,6 @@ class Mxfp4StackedExperts(nn.Module):
         return self
 
     def finalized_values(self, values):
-        """`values`, entries of a state dict of this module, under their names after `finalize`."""
         values = dict(values)
         for name in ("gate_up", "down"):
             if f"{name}_blocks" in values and f"{name}_scales" in values:
