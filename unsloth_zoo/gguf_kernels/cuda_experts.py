@@ -460,7 +460,7 @@ _TILE = (64, 128, 32, 2, 2)
 # Rows of x per expert up to which it was timed and never slower. The kernel decodes an expert again for every 64 rows.
 _UP_TO_ROWS, _MOST_ROWS = 256, {(T.Q2_K, True): 128}
 # (type, x @ W^T): rows of x per expert below which the Triton kernels were faster in some of the cases. Those not named: never.
-_FROM_ROWS = {(T.IQ1_S, False): 32, (T.IQ1_M, False): 1, (T.Q2_K, True): 16}
+_FROM_ROWS = {(T.IQ1_S, False): 32, (T.IQ1_M, False): 1, (T.Q2_K, True): 32}
 # Cards on which the kernel was timed against the others.
 _ARCHS = frozenset(((8, 6),))
 _OK = {}
@@ -528,13 +528,6 @@ def _card_ok(index):
     return ok
 
 
-def _from_rows(kind, trans_b, shape):
-    """Rows of x per expert from which the kernel was never slower than the others. IQ1_S backward: larger stacks gain earlier."""
-    if kind == T.IQ1_S and not trans_b and shape[0] * shape[1] * shape[2] >= 1_500_000_000:
-        return 8
-    return _FROM_ROWS.get((kind, trans_b), 0)
-
-
 def cuda_experts_take(x, packed, ggml_type, shape, trans_b):
     """Whether this product goes to the kernel: type, card, and the alignment that its loads need."""
     if ggml_type not in _TYPES or x.device.type != "cuda" or x.dtype not in (torch.bfloat16, torch.float16):
@@ -547,7 +540,7 @@ def cuda_experts_take(x, packed, ggml_type, shape, trans_b):
     if not built or capability is None or not (timed or mode == "force"):
         return False
     E, N, K = shape
-    if mode != "force" and not _from_rows(ggml_type, trans_b, shape) * E <= x.shape[0] <= _MOST_ROWS.get((ggml_type, trans_b), _UP_TO_ROWS) * E:
+    if mode != "force" and not _FROM_ROWS.get((ggml_type, trans_b), 0) * E <= x.shape[0] <= _MOST_ROWS.get((ggml_type, trans_b), _UP_TO_ROWS) * E:
         return False
     if not packed.is_contiguous() and (packed.dim() != 3 or packed.stride(2) != 1 or packed.stride(0) % 4 or packed.stride(1) % 4):
         return False
