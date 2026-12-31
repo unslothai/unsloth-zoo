@@ -303,7 +303,7 @@ def test_server_distillation_matches_trls_sparse_divergence(monkeypatch, beta, t
     student, teacher = _new_student(), _new_student()
     teacher.update(nn.utils.tree_map(lambda p: p * 1.5, teacher.parameters()))
     ids = np.array(_fixture()[2])
-    for p in range(1, SEQ, 2):  # every other token is the teacher's top-1, where TRL counts it once
+    for p in range(1, SEQ, 2):
         ids[:, p] = np.array(mx.argmax(teacher(mx.array(ids[:, :p]))[:, -1], -1))
     ids = mx.array(ids)
     lengths, labels = mx.array([[0, SEQ], [0, SEQ - 6], [0, SEQ], [0, 9]]), mx.where(mx.arange(SEQ) >= mx.array([[5], [3], [7], [4]]), ids, -100)
@@ -330,11 +330,10 @@ def test_server_distillation_matches_trls_sparse_divergence(monkeypatch, beta, t
         assert all(mx.allclose(a, b, atol=1e-6).item() for (_, a), (_, b) in zip(*map(nn.utils.tree_flatten, (grads, split[1]))))
         score, told = distill._support_scores(beta, 2.0, tail), mx.log(mx.array([[0.5, 0.3]] * 2))
         padded, left_out = (score(student(ids[:1, :2])[0], mx.array([[1, id]] * 2), told, mx.array([[True, on]] * 2)) for id, on in ((VOCAB, True), (2, False)))
-        assert mx.array_equal(padded, left_out)  # a wider teacher's padded row
+        assert mx.array_equal(padded, left_out)
     finally:
         server.shutdown()
         server.server_close()
-    # Reference: TRL's support (teacher top-k; or teacher top-1 and the sampled token, once each), tail or renormalized.
     inputs, mask = ids[:, :-1], (mx.arange(1, SEQ) < lengths[:, 1:]) & (labels[:, 1:] != -100)
     s, t = nn.log_softmax(student(inputs), -1), nn.log_softmax(teacher(inputs), -1)
     support = mx.argsort(-t, -1)[..., :top_k] if beta == 0 else mx.concatenate([mx.argmax(t, -1, keepdims=True), ids[:, 1:, None]], -1)[..., int(beta == 1):]
@@ -433,7 +432,7 @@ def test_async_distillation_routes_rows_and_bounds_sub_batches(monkeypatch, caps
                                             mx.array([[True]]), mx.array([0]), 0.0, 1.0)
     one = distill.build_async_distillation_loss_fn(0.0, 1.0, True, ["a"], ga_token_mean=False)
     full, halved = (float(one(student, ids[:1, :2], lengths[:1], None, impossible._replace(completion=n))[0]) for n in (1.0, 2.0))
-    assert np.isfinite(full) and halved == pytest.approx(full / 2) and one._unsloth_micro_batch_mean  # an unscored token counts
+    assert np.isfinite(full) and halved == pytest.approx(full / 2) and one._unsloth_micro_batch_mean
     stop = __import__("threading").Event()
     with pytest.raises(ZeroDivisionError):
         distill._concurrently([lambda: 1 / 0], 1, stop)

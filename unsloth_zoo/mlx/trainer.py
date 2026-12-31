@@ -10920,12 +10920,12 @@ def _sub_batches_scored(loss_and_grad, parts):
         scored, grad = loss_and_grad(part)
         weight = scored[1].astype(mx.float32)
         item = (scored[0] * weight, weight, scored[2] if len(scored) > 2 else None,
-                tree_map(lambda g: g.astype(mx.float32) * weight, grad))  # token-weighted fp16 would overflow
+                tree_map(lambda g: g.astype(mx.float32) * weight, grad))
         dtypes = tree_map(lambda g: g.dtype, grad)
         total = item if total is None else (
             total[0] + item[0], total[1] + item[1],
             None if item[2] is None else total[2] + item[2], tree_map(mx.add, total[3], item[3]))
-        mx.eval(total)  # frees this part's activations before the next
+        mx.eval(total)
     weight = mx.maximum(total[1], 1.0)
     return (total[0] / weight, total[1].astype(mx.int32), total[2],
             tree_map(lambda g, dtype: (g / weight).astype(dtype), total[3], dtypes))

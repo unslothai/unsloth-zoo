@@ -2447,7 +2447,7 @@ def test_fp16_accumulation_holds_grads_past_fp16_range(tmp_path, compiled):
         model.proj.weight = mx.full(model.proj.weight.shape, 1e-4, dtype=mx.float16)
         return model
 
-    # Five targets of token 3 at ~-20000 each: the token-weighted sum passes 65504. SGD: fp16 Adam's v underflows.
+    # SGD: fp16 Adam's v underflows.
     def run(accum):
         batches = FiniteTextBatchPlan([_FiniteTextRow(input_ids=(3,) * 6)], [(0,)] * accum, max_seq_length=8, pad_id=0)
         return _norm_train(tmp_path, "none", compiled=compiled, accum=accum, optim="sgd", batches=batches, model_fn=model_fn,

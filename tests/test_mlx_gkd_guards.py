@@ -766,13 +766,12 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
     trainer._image_prompts = object()
     trainer.model, trainer.tokenizer, trainer._global_step = None, types.SimpleNamespace(eos_token_id=7, pad_token_id=0), 0
     hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), {"a": None})
-    for trainer._global_step, (ids, end) in enumerate((([1, 5, 6, 6], 4), ([1, 5, 6, 0], 3))):  # two windows, both clipped
+    for trainer._global_step, (ids, end) in enumerate((([1, 5, 6, 6], 4), ([1, 5, 6, 0], 3))):
         hook((mx.array([ids]), mx.array([[0, end]]), mx.array([[-100, *ids[1:end], *[-100] * (4 - end)]])), trainer._global_step)
     assert trainer._pop_distillation_metrics("train") == {"completions/mean_length": 2.5, "completions/min_length": 2.0,
                                                           "completions/max_length": 3.0, "completions/clipped_ratio": 1.0}
     assert getattr(trainer, "_distillation_completions", None) is None
 
-    # "cut": a body shorter than its Content-Length; "late": one after the request's timeout
     replies, paths, logins, cookies = [503, 503, "cut", 200, 400, "late", "cut", 400, 308, 200], [], [], set()
 
     class Handler(BaseHTTPRequestHandler):
@@ -820,7 +819,7 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
             with pytest.raises(Exception, match=match):
                 late.ranked_logprobs([1, 4], 1, 2, 1.0)
         assert late.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]
-        assert cookies == {"held=1"}  # from its first reply, on either client
+        assert cookies == {"held=1"}
         assert replies == [] and logins[2:] == [None, "Basic OnDpICY="]
         assert TeacherServer(client.base_url, health=False).fetch.args[0] is not late.fetch.args[0]
     finally:
