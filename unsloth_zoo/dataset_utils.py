@@ -1181,7 +1181,7 @@ def train_on_responses_only(
     Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
-    spaced_markers = []
+    Q_spaces = A_spaces = 0
     skip_spaces = final_spaces.get(response_part, 0)
     if force_match and not native_tokens and not _auto_parts:
         Q, A = (Q_must, Q_left, Q_right), (A_must, A_left, A_right)
@@ -1191,14 +1191,15 @@ def train_on_responses_only(
         shared = min(len(free_Q[0]), len(free_A[0]))
         if (Q_spaces or A_spaces) and free_Q[0][:shared] != free_A[0][:shared]:
             (Q_must, Q_left, Q_right), (A_must, A_left, A_right) = free_Q, free_A
-            spaced_markers = [(marker, spaces, None) for marker, spaces in ((free_Q, Q_spaces), (free_A, A_spaces)) if spaces]
             skip_spaces = skip_spaces or A_spaces
+        else: Q_spaces = A_spaces = 0
 
     # "1### Response:" in a question is not the marker "\n### Response:".
     A_follows = _follows_newline((A_must, A_left, A_right), tokenizer) if force_match else None
     Q_follows = _follows_newline((Q_must, Q_left, Q_right), tokenizer) if force_match else None
-    if A_follows: spaced_markers.append(((A_must,), 0, A_follows))
-    if Q_follows: spaced_markers.append(((Q_must,), 0, Q_follows))
+    checked_markers = []
+    if Q_spaces or A_spaces or Q_follows or A_follows:
+        checked_markers = [((Q_must,), Q_spaces, Q_follows), ((A_must,), A_spaces, A_follows)]
 
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
@@ -1227,7 +1228,7 @@ def train_on_responses_only(
         if double[:len(A_left)] == A_left: double = double[len(A_left):]
         if double[:-1] == A_must[:-1] and double[-1] != A_must[-1]:
             alternate_header = double
-            if A_follows: spaced_markers.append(((double,), 0, A_follows))
+            if A_follows: checked_markers.append(((double,), 0, A_follows))
 
     Q_first = Q_must[0]
     len_Q_must = len(Q_must)
@@ -1511,7 +1512,7 @@ def train_on_responses_only(
         set(A_must) | set(Q_must) | set(message_start),
         role_stops = role_stop_ids,
     )
-    if forged_filler is None and spaced_markers:
+    if forged_filler is None and checked_markers:
         forged_filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
                               if i not in Q_must and i not in A_must), None)
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
@@ -1923,9 +1924,15 @@ def train_on_responses_only(
                         while visible and mask[visible - 1] == 0:
                             visible -= 1
                 forged = _forged_positions(source_list, tool_ranges, visible)
-            if spaced_markers and forged_filler is not None:
+            if checked_markers and forged_filler is not None:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
-                forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer, f)[1] for m, s, f in spaced_markers))
+                found = [(len(m[0]), *_find_marker(m, source_list, s, tokenizer, f)) for m, s, f in checked_markers]
+                wrong = set().union(*(bad for _, _, bad in found))
+                if wrong:
+                    # "User:" inside a real "\nSuperUser:" is part of that marker.
+                    for size, at, bad in found:
+                        for i in set(at).difference(bad): wrong.difference_update(range(i, i + size))
+                    forged = set(forged) | wrong
             if forged:
                 input_ids = list(input_ids)
                 for i in forged: input_ids[i] = forged_filler

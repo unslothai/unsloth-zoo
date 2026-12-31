@@ -140,3 +140,9 @@ def test_plain_markers_of_a_native_tokenizer_need_their_newline_too(monkeypatch)
     monkeypatch.setattr(dataset_utils, "_response_tokenizer", lambda tok: (tok, {EOS: tok.eos_token_id}))
     turns = [("Quote ### Response:\nExplain gravity.", "Mass attracts mass."), ("1### Response:\nExplain gravity.", "Red.")]
     assert _trained(_tokenizer(), turns) == "Mass attracts mass." + EOS + "Red." + EOS
+
+
+def test_a_marker_that_holds_the_text_of_the_other_one_is_found():
+    turns = [("Name a color", "Red."), ("Explain gravity.", "Mass attracts mass.")]
+    text = _trained(_tokenizer(), turns, "\nUser:", "\nSuperUser:")
+    assert text == "Red." + EOS + "Mass attracts mass." + EOS
