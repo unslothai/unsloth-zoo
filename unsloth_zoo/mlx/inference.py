@@ -20919,8 +20919,7 @@ def _ranked_head_fallback(head, flat, req, keys):
 
 
 def _fp32_target_head(head, bindings):
-    if (isinstance(head, nn.Module) and not head.training and "bias" not in head and vars(head).get("_unsloth_lane_qmm")
-            and (nax.nax_available() or head.bits in (4, 8))):
+    if isinstance(head, nn.Module) and not head.training and "bias" not in head and vars(head).get("_unsloth_lane_qmm"):
         return _TargetHeadFP32(head, bindings)
 
 

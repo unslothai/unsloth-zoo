@@ -3954,9 +3954,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     (dict(group_size = 64, bits = 5), True)])
 def test_fast_verify_serves_a_qwen4_target_whatever_its_heads_format(monkeypatch, fmt, trees):
     import mlx.nn as nn
-    from unsloth_zoo.mlx import nax, speculative as S
-    if fmt and fmt["bits"] == 5 and not nax.nax_available():
-        pytest.skip("Fast Verify reads this head only on tensor units")
+    from unsloth_zoo.mlx import speculative as S
     model, _ = _qwen4_model()
     head = nn.Linear(512, 1024, bias = False)
     head.set_dtype(mx.bfloat16)
