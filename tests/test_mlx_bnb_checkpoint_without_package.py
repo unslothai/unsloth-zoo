@@ -140,7 +140,6 @@ def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps,
         monkeypatch.setenv("HF_DEACTIVATE_ASYNC_LOAD", before)
     monkeypatch.setattr(torch, "__version__", version)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
-    # The real one puts the package or the stand-in in place for the whole block.
     package = {"bitsandbytes": types.ModuleType("bitsandbytes")}
     monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: mock.patch.dict(sys.modules, package))
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
