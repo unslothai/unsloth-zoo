@@ -4483,7 +4483,6 @@ def test_phi4mm_hears_audio_beside_an_image_through_its_vision_weights_and_proje
     image = dict(pixel_values=mx.ones((1, 3, 2, 2)), cached_image_features=mx.ones((1, 4)) * 7)
     two = dict(image, cached_image_features=mx.ones((2, 4)) * 7)
     audio = dict(input_audio_embeds=mx.ones((1, 1, 4)), audio_embed_sizes=mx.array([1]))
-    # Both in one row, the same beside an image-only row, then each alone, then text.
     for ids, media in (([[8, 1, 9]], image | audio), ([[8, 1, 1], [8, 1, 9]], two | audio), ([[8, 1]], image), ([[1, 9]], audio), ([[1, 1]], {})):
         embeds = model.get_input_embeddings(mx.array(ids), **media).inputs_embeds
         expected = {8: 7.0, 9: 3.0 if "pixel_values" in media else 2.0, 1: 0.0}

@@ -6753,7 +6753,7 @@ def _install_phi4_multimodal_patches():
 
         has_images = pixel_values is not None
         has_audio = input_audio_embeds is not None and input_audio_embeds.size > 0
-        # As the reference does: text alone runs on the base weights, and audio beside an image on the vision weights and projection.
+        # Audio beside an image uses the vision weights and projection, as the reference does.
         self.set_modality(has_image=has_images, has_audio=has_audio and not has_images)
 
         if not has_images and not has_audio:
