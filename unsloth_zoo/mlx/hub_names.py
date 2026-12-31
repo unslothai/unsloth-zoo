@@ -174,6 +174,21 @@ def base_layout(shapes, sanitize, parameters, trained=()):
     return layout
 
 
+def restore_gpt_oss_experts(weights):
+    for name in tuple(weights):
+        if not name.endswith(".mlp.experts.gate_proj.weight"):
+            continue
+        prefix = name.removesuffix("gate_proj.weight")
+        gate = weights.pop(name).swapaxes(-1, -2)
+        up = weights.pop(prefix + "up_proj.weight").swapaxes(-1, -2)
+        weights[prefix + "gate_up_proj"] = mx.stack([gate, up], axis=-1).flatten(-2)
+        weights[prefix + "down_proj"] = weights.pop(prefix + "down_proj.weight").swapaxes(-1, -2)
+        gate_bias = weights.pop(prefix + "gate_proj.bias")
+        up_bias = weights.pop(prefix + "up_proj.bias")
+        weights[prefix + "gate_up_proj_bias"] = mx.stack([gate_bias, up_bias], axis=-1).flatten(-2)
+        weights[prefix + "down_proj_bias"] = weights.pop(prefix + "down_proj.bias")
+
+
 def to_base(weights, layout, shapes):
     restored = {}
     for source, pieces in layout.items():
