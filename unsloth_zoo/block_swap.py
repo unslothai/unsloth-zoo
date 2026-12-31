@@ -272,6 +272,7 @@ def _host_free():
 
 _TRAINING_SHARE = 8         # this part of the RAM (1 / 8) is left to the products a training step keeps
 _SWAP_GROWTH = 512 << 20
+_LEAST_FREE_RAM = 3 << 30   # other programs keep this much whatever training page-locked
 
 
 def _spare_ram():
@@ -311,14 +312,17 @@ def _pinned_ram():
     return _host_allocator_held_bytes()
 
 
-def _training_took(before):
-    """Whether this process's own page-locked buffers, grown from `before` bytes, are why less than a quarter of the RAM
-    is free. Training uses them again in every step, no other program asked for them. An eighth stays free in any case."""
+def _training_took(before, locked):
+    """Whether less than a quarter of the RAM is free only because this process page-locked more since `before` bytes:
+    training uses those buffers again in every step, no other program asked for them. An eighth of the RAM and 3 GiB
+    stay free in any case. `locked`: what else of it is page-locked, for the limit of native Windows."""
     try:
-        from .memory_budget import spare_host_ram_bytes
-        now = _pinned_ram()
-        return (before is not None and now is not None and spare_host_ram_bytes(held = now - before) > 0
-                and spare_host_ram_bytes(1 / _TRAINING_SHARE) > 0)
+        from .memory_budget import host_memory_bytes, spare_host_ram_bytes
+        now, (total, free) = _pinned_ram(), host_memory_bytes()
+        if before is None or now is None or free <= max(total // _TRAINING_SHARE, _LEAST_FREE_RAM):
+            return False
+        # What grew is the share of a training step, which _lock_room leaves out.
+        return spare_host_ram_bytes(held = now - before) > 0 and _lock_room(locked + now) + total // _TRAINING_SHARE > 0
     except Exception:
         return False
 
@@ -3238,7 +3242,7 @@ class BlockSwap:
             self._lends_no_more = True   # the copies are page-locked, so memory of other programs went to the disk
         if self.__dict__.get("_lends_no_more", False):
             return True
-        return _ram_is_short() and not _training_took(self.__dict__.get("_pinned_before"))
+        return _ram_is_short() and not _training_took(self.__dict__.get("_pinned_before"), self.__dict__.get("pinned_bytes", 0))
 
     def _return_lent_ram(self):
         if not self.__dict__.pop("_lent", None):

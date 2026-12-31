@@ -341,21 +341,48 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
     assert all(torch.equal(now[n], p) for n, p in kept.items())
 
 
-@pytest.mark.parametrize("free, pinned, needed", [
-    (17, 2, False), (15, 2, False), (15, 0.5, True), (13, 2, True), (13, 4, False), (7, 40, True), (15, None, True)])
-def test_buffers_of_our_own_training_do_not_take_the_copies_back(card, nf4, home, monkeypatch, free, pinned, needed):
-    """64 GB of RAM, a quarter is 16: what training page-locked since the copies were made counts as free, down to 8."""
+@pytest.mark.parametrize("total, free, pinned, needed", [
+    (64, 17, 2, False), (64, 15, 2, False), (64, 15, 0.5, True), (64, 13, 2, True), (64, 13, 4, False),
+    (64, 7, 40, True), (64, 15, None, True), (16, 3.5, 2, False), (16, 2.5, 4, True)])
+def test_buffers_of_our_own_training_do_not_take_the_copies_back(
+        card, nf4, home, monkeypatch, total, free, pinned, needed):
+    """Less than a quarter of the RAM is free: what training page-locked since the copies were made counts as free,
+    down to an eighth and 3 GB."""
     from unsloth_zoo import memory_budget
     layers, sw = _model(Placed, (1, 2))
-    held = [None if pinned is None else 1 << 30]
+    held, gb = [None if pinned is None else 1 << 30], lambda n: int(n * (1 << 30))
     monkeypatch.setattr(mod, "_pinned_ram", lambda: held[0])
     assert len(sw._lend_experts([oe.expert_stacks(b) for b in sw.blocks])) == 3
     if pinned is not None:
-        held[0] += int(pinned * (1 << 30))
+        held[0] += gb(pinned)
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
-    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (64 << 30, free << 30))
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (gb(total), gb(free)))
     monkeypatch.setattr(mod, "_ram_is_short", _RAM_IS_SHORT)
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = "linux"))
     assert sw.lent_ram_is_needed() is needed
+
+
+@pytest.mark.parametrize("system, layers_locked, needed", [("linux", 30, False), ("win32", 20, False), ("win32", 30, True)])
+def test_windows_takes_the_copies_back_once_half_of_the_ram_is_page_locked(monkeypatch, system, layers_locked, needed):
+    from unsloth_zoo import memory_budget
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (64 << 30, 15 << 30))
+    monkeypatch.setattr(mod, "_host_memory", lambda: (64 << 30, 15 << 30))
+    monkeypatch.setattr(mod, "_pinned_ram", lambda: 5 << 30)
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = system))
+    assert mod._training_took(2 << 30, layers_locked << 30) is not needed
+
+
+def test_a_container_counts_its_own_limit(monkeypatch):
+    """The host has RAM to spare, the container does not."""
+    from unsloth_zoo import memory_budget
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: types.SimpleNamespace(total = 256 << 30, available = 200 << 30))
+    monkeypatch.setattr(memory_budget, "_windows_commit_headroom", lambda: None)
+    monkeypatch.setattr(mod, "_pinned_ram", lambda: 5 << 30)
+    for free, taken in ((7, True), (3.5, False), (2.9, False)):
+        monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (32 << 30, int(free * (1 << 30))))
+        assert mod._ram_is_short() and mod._training_took(2 << 30, 0) is taken
 
 
 @pytest.mark.parametrize("system, release, timed", [
