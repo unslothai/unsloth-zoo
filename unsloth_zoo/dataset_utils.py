@@ -4414,6 +4414,16 @@ def _probe_formatter(formatting_func, dataset):
     return None, False, error, reason
 
 
+def _init_data_collator(trainer):
+    # TRL stores the collator only after dataset preparation.
+    import sys
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_locals.get("self") is trainer and "data_collator" in frame.f_locals:
+            return frame.f_locals["data_collator"]
+        frame = frame.f_back
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4434,7 +4444,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
-    from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks
+    from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -5025,14 +5035,7 @@ def sft_prepare_dataset(
             keep_masks = trl_collator_ignores_labels()
             collator = getattr(self, "data_collator", None)
             if keep_masks and collator is None:
-                # TRL 0.18 stores its collator only in super().__init__, so read it from __init__'s frame.
-                import sys as _sys
-                frame = _sys._getframe(1)
-                while frame is not None and not (frame.f_locals.get("self") is self and "data_collator" in frame.f_locals):
-                    frame = frame.f_back
-                if frame is not None:
-                    collator = frame.f_locals.get("data_collator")
-                del frame
+                collator = _init_data_collator(self)
             keep_masks = keep_masks and trl_collator_ignores_labels(collator)
             dataset = dataset.map(
                 _build_labels_batched if label_kwargs.get("batched") else _build_labels,
@@ -5054,6 +5057,9 @@ def sft_prepare_dataset(
         # Such a TRL collator reads no mask beside labels.
         if "labels" in targets and not trl_collator_applies_masks(): targets = ["labels"]
         dataset = _cut_tokenized_rows(dataset, column_names, args, max_seq_length, targets)
+    if dataset_name == "train" and _model is not None:
+        from unsloth_zoo.tokenizer_utils import warn_shared_output_rows
+        warn_shared_output_rows(_model, tokenizer, dataset, self)
     if packing:
         try:
             # A presence probe: TRL exports pack_dataset only on some versions.

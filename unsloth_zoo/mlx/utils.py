@@ -5522,6 +5522,13 @@ def _processor_accepts_assistant_list_content(processor):
             return True
 
 
+@lru_cache(maxsize=64)
+def _vlm_single_image_marker(model_type):
+    from mlx_vlm.prompt_utils import get_message_json
+
+    return get_message_json(model_type, "", num_images=1)["content"]
+
+
 def _vlm_token_messages(processor, messages):
     model_type = getattr(processor, "_unsloth_model_type", None)
     if not model_type:
@@ -5555,11 +5562,18 @@ def _vlm_token_messages(processor, messages):
             native = None
         content = native.get("content") if isinstance(native, dict) else None
         if isinstance(content, str) and (not count or content != text):
-            if count and offset and content.endswith(text):
-                prefix = content[:-len(text)] if text else content
-                prefix = re.sub(r"<\|image_(\d+)\|>",
-                                lambda match: f"<|image_{int(match[1]) + offset}|>", prefix)
-                content = prefix + text
+            if count and model_type != "unlimited-ocr":  # One marker covers all pages there.
+                marker = _vlm_single_image_marker(model_type)
+                numbered = marker == "<|image_1|>"
+                if numbered or marker.strip() not in text:
+                    markers = (
+                        (f"<|image_{n}|>" for n in range(offset + 1, image_offset + 1))
+                        if numbered else itertools.repeat(marker)
+                    )
+                    content = "".join(
+                        next(markers) if part["type"] == "image" else str(part.get("text", ""))
+                        for part in parts
+                    )
             message = {**message, "content": content}
         rendered.append(message)
     return rendered
@@ -5613,8 +5627,15 @@ def _render_vlm_messages(
     image_tokens = {token for token in (image_token, getattr(processor, "boi_token", None),
                                         getattr(tokenizer, "boi_token", None)) if token}
 
+    placed = None
+    if image_count and getattr(processor, "_unsloth_model_type", None) == "gemma3":
+        placed = [original if _count_vlm_image_parts([original]) else rendered_turn
+                  for original, rendered_turn in zip(messages, render_messages)]
+
     def _candidates():
         # Built lazily: the later shapes allocate, and the first one renders for nearly every family.
+        if placed is not None:
+            yield placed
         yield render_messages
         marked = _mark_vlm_image_parts(render_messages, image_token)
         yield marked
@@ -5641,7 +5662,7 @@ def _render_vlm_messages(
             continue
         if not isinstance(text, str) or not text.strip():
             continue
-        if rendered is None:
+        if rendered is None and candidate is not placed:
             rendered = text
         if not all(_vlm_render_preserves_content(text, source) for source in (messages, candidate)):
             continue
@@ -9592,10 +9613,10 @@ def _validate_mlx_training_row(target, item):
 
 
 def _check_one_modality(images, audio):
-    if len({(bool(row), bool(clips)) for row, clips in zip(images, audio)}) > 1:
+    if len({"image" if row else bool(clips) for row, clips in zip(images, audio)}) > 1:
         raise ValueError(
             "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
-            "Group rows with the same combination of images and audio."
+            "Group rows with images, rows with only audio, and text rows separately."
         )
 
 
@@ -13911,6 +13932,8 @@ def _create_ordered_text_plan(
 
     def make_order(epoch):
         base_seed = _normalize_seed(seed)
+        if dataset_order == "default":
+            return _length_grouped_permutation(len(tokenized), base_seed + epoch)
         if dataset_order == "torch_randperm":
             return _torch_randperm_order(len(tokenized), base_seed + epoch)
         if dataset_order == "length_grouped":
@@ -19992,12 +20015,15 @@ def _check_disk_for_merge(path, size, replaced):
         )
 
 
-def _save_model_files(path, model, blocks=None, layout=None):
+def _save_model_files(path, model, blocks=None, layout=None, *, gpt_oss=False):
     """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
     path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
-    if layout:
+    if gpt_oss:
+        from .hub_names import restore_gpt_oss_experts
+        restore_gpt_oss_experts(weights)
+    elif layout:
         from .hub_names import to_base
         weights = to_base(weights, *layout)
         blocks = {name: blocks[pieces[0][0]] for name, pieces in layout[0].items() if pieces[0][0] in (blocks or {})}
@@ -20029,7 +20055,7 @@ def _save_model_files(path, model, blocks=None, layout=None):
             _inherit_target_permissions(target, earlier[0])
             keep_mode(target, earlier[0], add=stat.S_IWUSR)
         try:
-            _write_safetensors(target, shard, blocks, **({"form": "pt"} if layout else {}))
+            _write_safetensors(target, shard, blocks, **({"form": "pt"} if layout or gpt_oss else {}))
         except BaseException:
             for tmp_file in replaced.values():
                 tmp_file.unlink(missing_ok=True)
@@ -20093,7 +20119,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     refuse_released_vision(model, "saving")
     with repack.conversion_lock:
-        repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+        repack.restore_model(model, include_shared=True)
         model.eval()
         try:
             with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):
@@ -20162,9 +20188,15 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    layout = _base_layout(model, blocks, trained) if base_names and not _model_has_quantized_module(model) else None
-    written = _save_model_files(path, model, blocks, **({"layout": layout} if layout else {}))
     config = _get_model_config(model)
+    gpt_oss = (config or {}).get("model_type") == "gpt_oss"
+    options = {}
+    if (base_names or gpt_oss) and not _model_has_quantized_module(model):
+        if gpt_oss:
+            options["gpt_oss"] = True
+        elif layout := _base_layout(model, blocks, trained):
+            options["layout"] = layout
+    written = _save_model_files(path, model, blocks, **options)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
@@ -21262,7 +21294,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"Unsloth MLX: {adapter_dir!r} has no LoRA tensor pairs."
         )
     by_name = dict(model.named_modules())
-    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name)
+    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name, adapter_dir)
     full_state, full_state_paths = rename_to_mlx_tree(full_state, by_name)
     renamed = any(mlx != name for mlx, name in (peft_paths | full_state_paths).items())
     linear_types = (nn.Linear, nn.QuantizedLinear)
@@ -21292,7 +21324,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             )
             continue
         # alpha_pattern is written for the names in the adapter file.
-        scale = _effective_scale(cfg, peft_paths[path], rank)
+        scale = _effective_scale(cfg, peft_paths[path], pairs[path].get("file_rank", rank))
         mag = pairs[path].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")

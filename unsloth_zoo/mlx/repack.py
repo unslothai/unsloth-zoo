@@ -171,11 +171,27 @@ def copy_projection(projection, memo, omit):
     return clone
 
 
-def restore_model(model):
-    """Callers hold `conversion_lock`: another thread may be packing `model`."""
-    if has_tiles() and hasattr(model, "named_modules"):
-        for _, module in model.named_modules():
-            _restore(module)
+def restore_draft(model):
+    with conversion_lock:
+        if has_tiles() and hasattr(model, "named_modules"):
+            for _, module in model.named_modules():
+                if vars(module).get("_unsloth_repacked_draft"):
+                    _restore(module)
+
+
+def restore_model(model, *, include_shared=False):
+    with conversion_lock:
+        if has_tiles() and hasattr(model, "named_modules"):
+            draft = vars(model).get("_unsloth_repacked_draft_owner", False)
+            for _, module in model.named_modules():
+                if include_shared or not draft or not vars(module).get("_unsloth_repacked_target"):
+                    _restore(module)
+            if not draft:
+                drafters = inference._fast_verify_state(model).get("_unsloth_repacked_drafters", [])
+                while drafters:
+                    if (packed := drafters[-1]()) is not None:
+                        restore_draft(packed)
+                    drafters.pop()
 
 _SMALL_ROWS_COMMON = """
     constexpr int WORDS = GS * BITS / 32, BLOCK = 32 * (WORDS + 1);
@@ -3661,13 +3677,16 @@ def _optional_repack():
         inference._PACKING_VERDICTS_ACTIVE[0] -= 1
 
 
+def _has_lora(model):
+    return any(("lora_a" in m and "lora_b" in m) or type(m).__name__ == "LoRaLayer" for _, m in model.named_modules())
+
+
 def _target_repackable(model):
     return (inference._lane_kernel_on()
             and inference._fast_verify_decision(model)
             and not getattr(model, "training", True)
             and os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") != "0"
-            and not any(("lora_a" in m and "lora_b" in m) or type(m).__name__ == "LoRaLayer"
-                        for _, m in model.named_modules()))
+            and not _has_lora(model))
 
 
 def _draft_weight_covers(p):
@@ -3706,14 +3725,63 @@ def _context_projection_fields(project):
     return frozenset(fields) if fields else None
 
 
+def _register_repacked_draft(model, target):
+    vars(model)["_unsloth_repacked_draft_owner"] = True
+    state = inference._fast_verify_state(target)
+    refs = [item for item in state.get("_unsloth_repacked_drafters", ()) if item() is not None and item() is not model]
+    refs.append(ref(model))
+    state["_unsloth_repacked_drafters"] = refs
+
+
+def _repack_draft_simd(model, target):
+    if (os.environ.get("UNSLOTH_MLX_VERIFY_QMV_ROWS") == "0"
+            or _has_lora(model) or _has_lora(target)
+            or not nax.kernel_probe_passed(matmul.LANE_QMM_PROBE_KEY, matmul.__name__, "probe_lane_qmm", matmul.lane_qmm_available)
+            or not verify_compatible()):
+        return
+    with conversion_lock, _optional_repack():
+        if model.training or not inference.fast_verify_requested(target):
+            return
+        target_modules = {id(m) for _, m in target.named_modules()}
+        owners = Counter(id(v) for _, v in tree_flatten(model.parameters()))
+        owners.update(id(v) for _, v in tree_flatten(target.parameters()))
+        covered = {id(p) for _, p in model.named_modules() if _stock_linear(p) and id(p) not in target_modules}
+        # Rollback can itself run out of memory after the first install.
+        _register_repacked_draft(model, target)
+        try:
+            for layer in model.layers:
+                attn = layer.self_attn
+                qkv = [p for name in ("q_proj", "k_proj", "v_proj") if id(p := attn.get(name)) in covered]
+                if qkv:
+                    prepared = []
+                    for p in qkv:
+                        entry = _prepare_one(p, owners, head=False)
+                        if entry is None:
+                            prepared = None
+                            break
+                        prepared.append((p, *entry))
+                    if prepared:
+                        _install_group(prepared, marker="_unsloth_repacked_draft")
+                for parent, names in ((attn, ("o_proj",)), (layer.mlp, ("gate_proj", "up_proj", "down_proj"))):
+                    for name in names:
+                        if id(p := parent.get(name)) in covered:
+                            _repack_one(p, owners, head=False, marker="_unsloth_repacked_draft")
+            if any(vars(m).get("_unsloth_repacked_draft") for _, m in model.named_modules()):
+                _warm_simd_prefill((model,))
+        except BaseException:
+            restore_draft(model)
+            raise
+
+
 def repack_draft(model, target):
-    from mlx.utils import tree_flatten
     module = sys.modules.get(inference._DFLASH2)
     if (module is None or type(model) is not module.DFlash2DraftModel or not inference.fast_verify_requested(target)
-            or not nax.nax_available()
             or getattr(target, "training", True)
             or getattr(target, "_unsloth_mlx_distributed_parallel_mode", None)
             or inference._resolved_bindings(inference._NAX_QMM_CONTRACT) is None):
+        return
+    if not nax.nax_available():
+        _repack_draft_simd(model, target)
         return
     with conversion_lock, _optional_repack():
         if model.training:
@@ -4281,6 +4349,7 @@ class RepackedLinear(RepackedAffineProjection, nn.QuantizedLinear):
                 vars(self).pop("_repack_profile", None)
             if "weight" in changes:
                 vars(self).pop("_unsloth_lane_qmm_ready", None)
+                vars(self).pop("_unsloth_repacked_draft", None)
             if "repacked" in changes:
                 track_tile(changes["repacked"])
             dict.update(self, changes)
@@ -5261,6 +5330,7 @@ class _RecordSnapshot(NamedTuple):
     profile: RepackProfile | str
     bias: mx.array | None = None
     group_size: int = 64
+    exact_rows: bool = True
 
     @property
     def simd(self):
@@ -5285,7 +5355,17 @@ class _RecordSnapshot(NamedTuple):
             if m <= matmul.LANE_QMM_MAX_ROWS or x.dtype != dtype:
                 if prepared is not None:
                     prepared = tuple(map(mx.stop_gradient, prepared))
-                out, = matmul.simd_record_products(flat, [self.weight], self.bits, prepared, group_size=self.group_size)
+                sums = None
+                if (not self.exact_rows and self.bias is None and self.group_size == 64 and self.bits == 4
+                        and x.dtype == mx.bfloat16 and (draft := getattr(inference._LANE_STATE, "draft_mlp_sums", None)) is not None
+                        and x is draft[0]):
+                    if draft[1] is None:
+                        draft[1] = matmul._lane_sums_launch(m, k, 64, x.dtype, paired=True)(inputs=[flat])[0]
+                    sums = draft[1]
+                out, = matmul.simd_record_products(
+                    flat, [self.weight], self.bits, prepared, group_size=self.group_size,
+                    exact_rows=self.exact_rows, input_sums=sums,
+                )
             else:
                 out = inference._maybe_submit_prefill(
                     matmul.simd_record_prefill(flat, self.weight, self.bits, self.group_size), self.weight.nbytes)
@@ -5322,7 +5402,8 @@ def read_record(module):
     with publication_lock:
         if isinstance(module, RepackedRecordLinear):
             return _RecordSnapshot(dict.__getitem__(module, module._repacked_key), (*module.logical_shape, module.dtype),
-                           module.bits, module._repack_profile, dict.get(module, "bias"), module.group_size)
+                           module.bits, module._repack_profile, dict.get(module, "bias"), module.group_size,
+                           not vars(module).get("_unsloth_repacked_draft", False))
     return None
 
 
@@ -5416,10 +5497,10 @@ def _plan_batched_group(members, owners, session, verifier):
     return planned
 
 
-def _install_group(prepared):
+def _install_group(prepared, *, marker="_unsloth_repacked_target"):
     accepted = False
     try:
-        accepted = all(_install_one(p, source, record) for p, source, record in prepared)
+        accepted = all(_install_one(p, source, record, marker=marker) for p, source, record in prepared)
     finally:
         if not accepted:
             error = None
@@ -5668,6 +5749,8 @@ def repack_target(model):
                             else:
                                 batch.flush()
                                 _repack_one(projection, owners, head = is_head, verifier = verifier)
+                if simd:
+                    _warm_simd_prefill(languages)
                 batch.flush()
             if not simd:
                 try:
@@ -5700,6 +5783,16 @@ def _served_widths(model):
     return tuple(range(below + 1, tile + 1)) if tile in VERIFY_BANDS else ()
 
 
+def _warm_simd_prefill(roots):
+    shapes = {
+        (*m.logical_shape, m.bits, m.group_size, m.dtype)
+        for root in roots for _, m in root.named_modules() if simd_record(m)
+    }
+    matmul.compile_simd_record_wides((b, gs, dt) for n, _, b, gs, dt in shapes if n % 64 == 0)
+    for shape in sorted(shapes, key=str):
+        matmul.warm_simd_record_prefill(*shape, probe=False)
+
+
 def _target_layout(p, source, simd):
     shape = _stock_shape(p, source)
     if shape is None:
@@ -5723,9 +5816,9 @@ def _stock_operand(projection, *, simd=False):
         return source, *source[1].shape, source[1].dtype, layout
 
 
-def _repack_one(projection, owners, *, head, grouped=False, verifier=None):
+def _repack_one(projection, owners, *, head, grouped=False, verifier=None, marker="_unsloth_repacked_target"):
     prepared = _prepare_one(projection, owners, head=head, grouped=grouped, verifier=verifier)
-    return prepared is not None and _install_one(projection, *prepared)
+    return prepared is not None and _install_one(projection, *prepared, marker=marker)
 
 
 def _warm_nax_prefill(roots):
@@ -5787,6 +5880,9 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
     if layout == _SIMD_PROFILE:
         if head:
             return None
+        gs = projection.group_size
+        if gs >= 64 and n % 64 == 0 and _native_simd_qmm_splits(96, n, groups * gs, gs) == 1:
+            matmul._compile_record_tile(projection.bits, gs, dtype, 32, 32, dtype)
         tile = matmul.simd_record_pack(source, projection.bits, projection.group_size)
         record = RepackedRecordLinear(tile, dtype, projection.get("bias"), bits=projection.bits, group_size=projection.group_size)
         vars(record)["_repack_profile"] = _SIMD_PROFILE
@@ -5800,15 +5896,18 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
         return source, record
 
 
-def _install_one(projection, source, record):
+def _install_one(projection, source, record, *, marker="_unsloth_repacked_target"):
     if not install_verify():
         return False
     with inference._NAX_QMM_LOCK, inference._DENSE_QMM_LOCK, publication_lock:
         if (_active_dtype_casts or not _stock_linear(projection)
                 or not same_source(projection, source) or not _exclusive(source)):
             return False
+        native = type(projection)
         record._adopt_target(projection)
-        vars(projection)["_unsloth_repacked_target"] = True
+        vars(projection)[marker] = True
+        if marker == "_unsloth_repacked_draft" and native is not nn.QuantizedLinear:
+            vars(projection)["_unsloth_draft_stock_class"] = native
     return True
 
 

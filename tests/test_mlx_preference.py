@@ -3587,7 +3587,7 @@ def test_phi_image_prompt_expands_once(monkeypatch):
     def processor(**_):
         return dict(input_ids=np.array([[1, -200, 2], [3, -200, 4]]), pixel_attention_mask=np.array([[1, 1], [1, 0]]))
     processor._unsloth_model_type = "phi4-siglip"
-    from unsloth_zoo.mlx.trainer import MLXDPOTrainer
+    from unsloth_zoo.mlx.trainer import MLXDPOTrainer, MLXTrainer
     trainer = object.__new__(MLXDPOTrainer)
     trainer.model = types.SimpleNamespace(_config={"model_type": "phi4mm"})
     trainer.ref_model = types.SimpleNamespace(_base_weights={"w": 1})
@@ -3599,6 +3599,12 @@ def test_phi_image_prompt_expands_once(monkeypatch):
     decision = dataclasses.replace(decision, strict_requested=False, policy_mode="best_effort")
     resolved = trainer._training_compile_decision(trainer.model, policy=mc.MLXVLMCompilePolicy())
     assert not resolved.enabled and not resolved.should_raise
+    sft = object.__new__(MLXTrainer)
+    sft.args = None
+    ours, native = dict(_config={"model_type": "phi4mm"}), dict(config=types.SimpleNamespace(model_type="phi4mm"))
+    for loaded, held, compiled in ((ours, {"w": 1}, False), (native, {"w": 1}, False), (ours, {}, True)):
+        sft.model = types.SimpleNamespace(**loaded, _base_weights=held)
+        assert sft._training_compile_decision(sft.model, policy=mc.MLXVLMCompilePolicy()).enabled == compiled
     with pytest.raises(ValueError, match="per batch"):
         _prompt_inputs(processor, ["p", "q"], [[1], []], trainer._preference_vision_options()["model_config"])
     monkeypatch.setattr(mc, "_PATCHED_ARCHES", set())

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import numpy as np
 import pytest
 
 mx = pytest.importorskip("mlx.core", reason="needs real MLX")
@@ -36,11 +37,18 @@ def _fixture():
 class _Student(nn.Module):
     def __init__(self):
         super().__init__()
-        self.emb = nn.Embedding(VOCAB, HIDDEN)
-        self.head = nn.Linear(HIDDEN, VOCAB)
+        self.model = nn.Embedding(VOCAB, HIDDEN)
+        self.lm_head = nn.Linear(HIDDEN, VOCAB, bias=False)
 
     def __call__(self, ids):
-        return self.head(self.emb(ids))
+        return self.lm_head(self.model(ids))
+
+
+def _scored_sizes(monkeypatch):
+    from unsloth_zoo.mlx import distill
+    sizes, row_scores = [], distill.row_scores
+    monkeypatch.setattr(distill, "row_scores", lambda rows, *rest: sizes.append(rows.shape) or row_scores(rows, *rest))
+    return sizes
 
 
 def _new_student():
@@ -256,3 +264,181 @@ def test_analytic_gradient_matches_autodiff(beta, temperature, chunk):
     value, grad = mx.value_and_grad(ours)(student_logits)
     assert abs(float(value) - float(ref_value)) <= 1e-5 * max(1.0, abs(float(ref_value)))
     assert float(mx.abs(grad - ref_grad).max()) <= 1e-6
+
+
+def _teacher_server(answers, temperature, top_k):
+    import json
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class Handler(BaseHTTPRequestHandler):
+        def _send(self, payload):
+            body = json.dumps(payload).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._send({"data": [{"id": "teacher"}]})
+
+        def do_POST(self):
+            request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert (request["max_tokens"], request["temperature"], request["prompt_logprobs"]) == (1, temperature, top_k)
+            choices = [{"prompt_logprobs": [None] + [
+                {str(t): {"logprob": row[t], "rank": i + 1} for i, t in enumerate(sorted(range(len(row)), key=lambda t: -row[t])[:top_k] + [seq[p]])}
+                for p, row in enumerate(answers[tuple(seq)], start=1)]} for seq in request["prompt"]]
+            self._send({"choices": choices})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+@pytest.mark.parametrize("beta, top_k, tail", [(0.0, VOCAB, False), (0.0, VOCAB, True), (0.0, 7, True), (0.5, 1, True), (1.0, 1, True)])
+def test_server_distillation_matches_trls_sparse_divergence(monkeypatch, beta, top_k, tail):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import distill
+    from unsloth_zoo.mlx.trainer import MLXServerDistillationTrainer, _micro_batch_weighted
+    student, teacher = _new_student(), _new_student()
+    teacher.update(nn.utils.tree_map(lambda p: p * 1.5, teacher.parameters()))
+    ids = np.array(_fixture()[2])
+    for p in range(1, SEQ, 2):
+        ids[:, p] = np.array(mx.argmax(teacher(mx.array(ids[:, :p]))[:, -1], -1))
+    ids = mx.array(ids)
+    lengths, labels = mx.array([[0, SEQ], [0, SEQ - 6], [0, SEQ], [0, 9]]), mx.where(mx.arange(SEQ) >= mx.array([[5], [3], [7], [4]]), ids, -100)
+    answers = {tuple(ids[r, :n].tolist()): nn.log_softmax(teacher(ids[r:r + 1, :n - 1])[0], -1).tolist()
+               for r, n in enumerate(lengths[:, 1].tolist())}
+    server = _teacher_server(answers, 1.0, top_k if beta == 0 else 1)
+    try:
+        client = distill.TeacherServer(f"http://127.0.0.1:{server.server_port}")
+        spec = distill.gkd_spec(SimpleNamespace(gkd_beta=beta))
+        fn = distill.build_server_distillation_loss_fn(client, spec, top_k, tail)
+        short = SimpleNamespace(sequence_logprobs=lambda *a: [tuple(x[:-1] for x in r) for r in client.sequence_logprobs(*a)])
+        with pytest.raises(ValueError, match="number of completion logprobs"):
+            distill.build_server_distillation_loss_fn(short, spec, top_k, tail)(student, ids, lengths, labels)
+        loss, count = fn(student, ids, lengths, labels)
+        assert _micro_batch_weighted(fn, loss, count, None, None)[1].item() == 1
+        assert _micro_batch_weighted(lambda: 0, loss, count, None, None)[1] is count
+        grads = nn.value_and_grad(student, lambda m: fn(m, ids, lengths, labels)[0])(student)[1]
+        assert all(mx.isfinite(g).all().item() for _, g in nn.utils.tree_flatten(grads))
+        sizes = _scored_sizes(monkeypatch)
+        trainer = SimpleNamespace(args=SimpleNamespace(loss_top_k=top_k, loss_add_tail=tail))
+        chunked = MLXServerDistillationTrainer._build_distillation_loss(trainer, client, spec._replace(chunk_size=4), student_model=student)
+        split = nn.value_and_grad(student, lambda m: chunked(m, ids, lengths, labels)[0])(student)
+        assert split[0].item() == pytest.approx(loss.item(), rel=1e-5, abs=1e-8) and max(sizes) == (4, HIDDEN)
+        assert all(mx.allclose(a, b, atol=1e-6).item() for (_, a), (_, b) in zip(*map(nn.utils.tree_flatten, (grads, split[1]))))
+        score, told = distill._support_scores(beta, 2.0, tail), mx.log(mx.array([[0.5, 0.3]] * 2))
+        padded, left_out = (score(student(ids[:1, :2])[0], mx.array([[1, id]] * 2), told, mx.array([[True, on]] * 2)) for id, on in ((VOCAB, True), (2, False)))
+        assert mx.array_equal(padded, left_out)
+    finally:
+        server.shutdown()
+        server.server_close()
+    inputs, mask = ids[:, :-1], (mx.arange(1, SEQ) < lengths[:, 1:]) & (labels[:, 1:] != -100)
+    s, t = nn.log_softmax(student(inputs), -1), nn.log_softmax(teacher(inputs), -1)
+    support = mx.argsort(-t, -1)[..., :top_k] if beta == 0 else mx.concatenate([mx.argmax(t, -1, keepdims=True), ids[:, 1:, None]], -1)[..., int(beta == 1):]
+    keep = mx.concatenate([mx.ones(support.shape[:-1] + (1,), dtype=mx.bool_), support[..., 1:] != support[..., :1]], -1)
+    finish = (lambda x: mx.concatenate([x, mx.log(1 - mx.minimum(mx.exp(mx.logsumexp(x, -1, keepdims=True)), 1 - 1e-7))], -1)) \
+        if tail else (lambda x: x - mx.logsumexp(x, -1, keepdims=True))
+    s_k, t_k = (finish(mx.where(keep, mx.take_along_axis(x, support, -1), -mx.inf)) for x in (s, t))
+    ps, pt = mx.exp(s_k), mx.exp(t_k)
+    m = mx.log((1 - beta) * ps + beta * pt)
+    terms = pt * (t_k - s_k) if beta == 0 else ps * (s_k - t_k) if beta == 1 else beta * pt * (t_k - m) + (1 - beta) * ps * (s_k - m)  # noqa: E501
+    want = (mx.where(mask, mx.nan_to_num(terms).sum(-1), 0).sum() / mask.sum()).item()
+    assert int(count) == int(mask.sum()) and float(loss) == pytest.approx(want, rel=2e-4, abs=1e-6)
+    if top_k == VOCAB and beta == 0:
+        assert float(loss) == pytest.approx(float(generalized_jsd_loss(
+            student(inputs), teacher(inputs), mx.where(mask, 0, -100), beta=0.0, temperature=1.0)), rel=1e-3)
+
+
+def test_async_distillation_routes_rows_and_bounds_sub_batches(monkeypatch, capsys):
+    from types import SimpleNamespace
+    from unsloth_zoo.mlx import distill
+    from unsloth_zoo.mlx.grpo import GRPOSampling, hf_logits_filter
+    from unsloth_zoo.mlx.trainer import MLXAsyncDistillationTrainer, _micro_batch_weighted, _mlx_batch_input_token_count, _sub_batches_scored
+
+    student, ids = _new_student(), _fixture()[2]
+    lengths, labels = mx.array([[1, SEQ], [1, 14], [1, SEQ - 3], [1, 9]]), mx.where(mx.arange(SEQ) >= 5, ids, -100)
+    owner, seen = [0, 1, 1, 0], {0: [], 1: []}
+
+    class Teacher:
+        def __init__(self, index):
+            self.index, self.scores = index, mx.random.normal((SEQ, VOCAB), key=mx.random.key(index)).tolist()
+
+        def ranked_logprobs(self, sequence, start, top_k, temperature, stop=None):
+            seen[self.index].append(len(sequence))
+            def ranked(p):
+                return sorted(range(VOCAB), key=lambda t: -self.scores[p][t])[:top_k]
+
+            return [[(t, -0.1 * (i + 1)) for i, t in enumerate(dict.fromkeys(ranked(p) + [sequence[p]]))]
+                    for p in range(start, len(sequence))]
+
+    def run(budget, staged_labels=labels, **log):
+        args = SimpleNamespace(**{"beta": 0.5, "teacher_top_k": 3, "teacher_temperature": 1.0, "token_budget": budget,
+                                  "max_concurrent_rollouts": 2, "log_completions": False, **log})
+        staged = mx.array([[*row[:n - 1], owner[r], *row[n:]] for r, (row, n) in enumerate(zip(ids.tolist(), lengths[:, 1].tolist()))])
+        sample = distill.make_async_distillation_sampler(lambda b, v: ((ids, lengths, labels), True),
+                                                         [Teacher(0), Teacher(1)], SimpleNamespace(decode=lambda t: str(len(t))), args)
+        return sample((staged, lengths, staged_labels), 0)[0]
+
+    trainer = SimpleNamespace(_unsloth_ga_token_mean=True, args=SimpleNamespace(beta=0.5, teacher_temperature=1.0, add_tail_bucket=True))
+    fn = MLXAsyncDistillationTrainer._build_distillation_loss(trainer, "ab", SimpleNamespace(chunk_size=4), student_model=student)
+    sizes = _scored_sizes(monkeypatch)
+    def score(part):
+        return nn.value_and_grad(student, lambda m: fn(m, *part)[0])(student)[1]
+
+    whole, split = run(None), run(2 * SEQ)
+    assert sorted(seen[1]) == sorted([14, SEQ - 3] * 2) and sorted(seen[0]) == sorted([SEQ, 9] * 2)
+    kept = run(SEQ - 1, log_completions=True, log_completions_steps=2)
+    assert [i for part in kept for i in part[3].teacher.tolist()] == owner[1:]
+    assert capsys.readouterr().out.splitlines() == ["'5' | '9'", "'5' | '4'"]
+    with monkeypatch.context() as patch:
+        ranked = Teacher.ranked_logprobs
+        patch.setattr(Teacher, "ranked_logprobs", lambda self, *a: ranked(self, *a)[:None if not self.index else -1])
+        with pytest.raises(ValueError, match="number of completion logprobs"):
+            run(None)
+    assert isinstance(split, distill.SubBatches) and not isinstance(whole, distill.SubBatches)
+    assert [part[0].size <= 2 * SEQ for part in split] == [True, True]
+    for r, p in ((r, p) for r, end in enumerate(lengths[:, 1].tolist()) for p in range(5, end)):
+        got, said = zip(*(np.array(x[r, p - 1]).tolist() for x in whole[3][:3])), dict(Teacher(owner[r]).ranked_logprobs(ids[r].tolist(), p, 3, 1.0)[0])
+        assert {token: pytest.approx(logp) for token, logp, on in got if on} == {t: said[t] for t in (next(iter(said)), ids[r, p].item())}
+    loss, count, stats = fn(student, *whole)
+    scores, logs, xlogx = whole[3], nn.log_softmax(student(ids[:, :-1]), -1), lambda p: (p * mx.log(mx.maximum(p, 1e-30))).sum(-1)
+    s, t = (mx.where(scores.valid, mx.exp(x), 0) for x in (mx.take_along_axis(logs, scores.ids, -1), scores.logps))
+    s, t = (mx.concatenate([p, mx.maximum(1 - p.sum(-1, keepdims=True), 0)], -1) for p in (s, t))
+    want = (scores.mask * (xlogx(s) / 2 + xlogx(t) / 2 - xlogx((s + t) / 2))).sum() / count
+    assert loss.item() == pytest.approx(want.item(), rel=1e-4) and max(sizes) == (4, HIDDEN)
+    joined = _sub_batches_scored(lambda part: (fn(student, *part), score(part)), split)
+    assert int(joined[1]) == int(count) and float(joined[0]) == pytest.approx(float(loss), rel=1e-5) and mx.allclose(joined[2], stats, rtol=1e-4).item()
+    assert all(mx.allclose(a, b, atol=1e-6).item() for (_, a), (_, b) in zip(*map(nn.utils.tree_flatten, (joined[3], score(whole)))))
+    assert _mlx_batch_input_token_count(split) == sum(_mlx_batch_input_token_count(part) for part in split) > 0
+    probs = mx.log(mx.array([[0.6, 0.26, 0.14]]))
+    assert [mx.isinf(hf_logits_filter(GRPOSampling(top_p=0.65, min_p=0.3, min_p_first=f), probs)).sum().item() for f in (False, True)] == [1, 2]
+    def half(n):
+        return ((mx.array(1.0), mx.array(n)), {"w": mx.full((1,), 2.0, dtype=mx.float16)})
+
+    assert _sub_batches_scored(half, [40000, 40000])[3]["w"].item() == 2  # fp16 gradients weighted by tokens stay finite
+    assert _micro_batch_weighted(fn, loss, count, stats, None)[1] is count and not fn._unsloth_micro_batch_mean
+    with pytest.raises(RuntimeError, match="staged teacher token"):
+        run(None, labels.at[1, 13].add(-100 - labels[1, 13]))
+    loss, count, stats = fn(student, *run(5))
+    assert MLXAsyncDistillationTrainer._trains_empty_batches
+    assert (loss.item(), count.item(), stats[4].item()) == (0, 0, 4) and _mlx_batch_input_token_count(run(5), "non_padding") == 0
+    report = fn._unsloth_preference_report(fn._unsloth_micro_batch_stats(None, sum(fn(student, *part)[2] for part in run(20))).tolist())
+    assert report["batch/dropped_oversize_count"] == 2 and report["teacher/a/token_frac"] + report["teacher/b/token_frac"] == pytest.approx(1)
+    absent = fn._unsloth_preference_report(fn._unsloth_micro_batch_stats(None, mx.array([1.0, 2, 3, 4, 0, 4, 1, 3, 0, 0, 0])).tolist())
+    assert "teacher/b/jsd" not in absent and (absent["teacher/b/token_frac"], absent["jsd"]) == (0, 0.25)
+    impossible = distill.AsyncTeacherScores(mx.array([[[1, 2]]]), mx.array([[[-0.1, -mx.inf]]]), mx.array([[[True, True]]]),
+                                            mx.array([[True]]), mx.array([0]), 0.0, 1.0)
+    one = distill.build_async_distillation_loss_fn(0.0, 1.0, True, ["a"], ga_token_mean=False)
+    full, halved = (float(one(student, ids[:1, :2], lengths[:1], None, impossible._replace(completion=n))[0]) for n in (1.0, 2.0))
+    assert np.isfinite(full) and halved == pytest.approx(full / 2) and one._unsloth_micro_batch_mean
+    stop = __import__("threading").Event()
+    with pytest.raises(ZeroDivisionError):
+        distill._concurrently([lambda: 1 / 0], 1, stop)
+    assert stop.is_set()
+    stop.clear()
+    with monkeypatch.context() as patch, pytest.raises(KeyboardInterrupt):
+        patch.setattr("threading.Thread.join", lambda *_: (_ for _ in ()).throw(KeyboardInterrupt))
+        distill._concurrently([lambda: stop.wait(9)], 1, stop)
+    assert stop.is_set()

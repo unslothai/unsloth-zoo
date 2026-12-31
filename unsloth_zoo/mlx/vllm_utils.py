@@ -13,7 +13,9 @@ import tempfile
 import warnings
 import weakref
 
-from .peft_interop import MLX_WEIGHTS_FILE, PEFT_WEIGHTS_FILE, convert_mlx_dir_to_peft, detect_adapter_format
+from .peft_interop import (
+    MLX_WEIGHTS_FILE, convert_mlx_dir_to_peft, convert_peft_dir_to_mlx, detect_adapter_format,
+)
 
 __all__ = [
     "VLLM_ENV",
@@ -461,13 +463,34 @@ def save_lora(model, save_directory):
     return target
 
 
-def _peft_dir(path, model_type=None):
-    if not os.path.isdir(path):
-        raise FileNotFoundError(f"Unsloth MLX: no LoRA adapter directory at {path!r}; save one with model.save_lora first.")
-    if detect_adapter_format(path) == "peft":
-        return path
-    converted = os.path.join(_scratch_dir(), "peft")
-    convert_mlx_dir_to_peft(path, converted, model_type=model_type)
+def _peft_dir(path, model):
+    config = getattr(model, "config", None)
+    model_type = config.get("model_type") if isinstance(config, dict) else getattr(config, "model_type", None)
+    model_type = model_type or getattr(model, "model_type", None)
+    granite = model_type == "granitemoehybrid"
+    if path is None:
+        scratch = _scratch_dir()
+        path = os.path.join(scratch, "live")
+        model.save_lora_adapters(path, adapter_format="mlx" if granite else "peft")
+        if not granite:
+            return path
+    else:
+        if not os.path.isdir(path):
+            raise FileNotFoundError(f"Unsloth MLX: no LoRA adapter directory at {path!r}; save one with model.save_lora first.")
+        is_peft = detect_adapter_format(path) == "peft"
+        if is_peft and not granite:
+            return path
+        scratch = _scratch_dir()
+        if is_peft:
+            from .utils import _model_ties_output_to_embedding
+
+            modules = dict(model.named_modules())
+            config = {"num_hidden_layers": 0, "tie_word_embeddings": _model_ties_output_to_embedding(model, modules)}
+            convert_peft_dir_to_mlx(path, os.path.join(scratch, "mlx"), config, modules)
+            path = os.path.join(scratch, "mlx")
+    converted = os.path.join(scratch, "vllm")
+    names = dict(module_types={"lm_head": "linear"}) if granite else dict(model_type=model_type)
+    convert_mlx_dir_to_peft(path, converted, **names)
     return converted
 
 
@@ -486,15 +509,10 @@ def load_lora(model, save_directory=None, load_tensors=False, lora_request_id=No
         if getattr(model.vllm_engine, "_unsloth_live_lora", None) is not None:
             release_lora(model, model.vllm_engine._unsloth_live_lora[0])
         path = next(_IN_MEMORY_PATHS)
-    elif load_tensors:
-        path = os.path.join(_scratch_dir(), "peft")
-        model.save_lora_adapters(path, adapter_format="peft")
     else:
-        if save_directory is None:
+        if not load_tensors and save_directory is None:
             raise ValueError("Unsloth MLX: load_lora needs save_directory unless load_tensors=True.")
-        config = getattr(model, "config", None)
-        model_type = config.get("model_type") if isinstance(config, dict) else getattr(config, "model_type", None)
-        path = _peft_dir(os.path.abspath(os.fspath(save_directory)), model_type or getattr(model, "model_type", None))
+        path = _peft_dir(None if load_tensors else os.path.abspath(os.fspath(save_directory)), model)
     # Every call advances the counter, explicit ids included, as on CUDA.
     request_id = next(_LORA_IDS)
     if lora_request_id is not None:

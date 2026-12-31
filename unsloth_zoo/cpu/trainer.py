@@ -2893,6 +2893,8 @@ def _make_cpu_sft_trainer(base):
             finally:
                 if serial:
                     training_args.dataset_num_proc = num_proc
+            from unsloth_zoo.tokenizer_utils import warn_shared_output_rows
+            warn_shared_output_rows(self.model, self.processing_class, self.train_dataset, self)
             _count_items_for_sft_loss(self)
             _install_compile_gate(self)
 

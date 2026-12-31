@@ -337,3 +337,142 @@ def test_grpo_clamps_pass_the_gradient_at_their_bounds_as_torch_does():
     sampler = GRPOObjective("dapo", 0.0, sampler_kl_coef=0.1)
     assert grad(sampler, sampling=mx.array([[19.0, -22.0]])) == grad(sampler, sampling=mx.array([[18.0, -21.0]]))
     assert grad(GRPOObjective("sapo", 0.0, rollout_logps_as_old=True), old=mx.array([[19.0, -2.0]]))[0][0] != 0.0
+
+
+def _trained():
+    model = _adapted()
+    for name in ("proj", "head"):
+        layer = getattr(model, name)
+        layer.lora_b = mx.random.normal(layer.lora_b.shape, key=mx.random.key(len(name)))
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("objective", ["DPO", "KTO", "GRPO"])
+def test_a_trained_adapter_is_the_reference_of_dpo_and_kto(objective):
+    model, tokens = _trained(), _batch()[0]
+    policy = _build(model, objective_name=objective)
+    expected = _tiny()(tokens) if objective == "GRPO" else model(tokens)
+    mx.eval(expected)
+    model.proj.lora_b = model.proj.lora_b + 1.0
+    with policy.activate(model):
+        scored = model(tokens)
+    assert mx.allclose(scored, expected, atol=1e-5).item()
+    assert not mx.allclose(model(tokens), expected, atol=1e-2).item()
+
+
+def _llama(trained, embedding=False):
+    from mlx_lm.models.llama import Model, ModelArgs
+    from mlx_lm.tuner.lora import LoRALinear
+
+    config = dict(model_type="llama", hidden_size=32, num_hidden_layers=1, intermediate_size=64, num_attention_heads=2,
+                  num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=64, rope_theta=1e4, tie_word_embeddings=False)
+    mx.random.seed(0)
+    model = Model(ModelArgs.from_dict(config))
+    model._config = config
+    attention = model.model.layers[0].self_attn
+    for name in ("q_proj", "v_proj"):
+        setattr(attention, name, LoRALinear.from_base(getattr(attention, name), r=2, scale=2.0))
+    model.freeze()
+    for name in ("q_proj", "v_proj"):
+        layer = getattr(attention, name)
+        layer.unfreeze(keys=["lora_a", "lora_b"], recurse=False)
+        if trained:
+            layer.lora_b = mx.random.normal(layer.lora_b.shape) * 0.3
+    if embedding:
+        model.model.embed_tokens.unfreeze()
+    mx.eval(model.parameters())
+    return model
+
+
+class _Letters:
+    bos_token, eos_token_id, pad_token_id = None, 2, 0
+
+    def encode(self, text, add_special_tokens=True):
+        return [3 + (ord(letter) % 43) for letter in text]
+
+    def save_pretrained(self, folder):
+        pass
+
+
+def _preference_trainer(folder, model, kind="DPO", **options):
+    from unsloth_zoo.mlx import trainer as module
+
+    rows = [{"prompt": f"question {i}: ", "chosen": f"yes{i}", "rejected": f"no{i}"} for i in range(2)]
+    if kind == "KTO":
+        rows = [{"prompt": row["prompt"], "completion": row[key], "label": key == "chosen"} for row in rows for key in ("chosen", "rejected")]
+    return getattr(module, f"MLX{kind}Trainer")(model, _Letters(), rows, args=getattr(module, f"MLX{kind}Config")(
+        per_device_train_batch_size=len(rows), gradient_accumulation_steps=1, max_steps=3, learning_rate=0.05, warmup_steps=0,
+        weight_decay=0.0, logging_steps=1, save_steps=1, output_dir=str(folder), report_to="none", dataset_order="sequential",
+        gradient_checkpointing=False, disable_memory_limits=True), **options)
+
+
+def _losses(trainer, **train):
+    trainer.train(**train)
+    return [entry["loss"] for entry in trainer.state.log_history if "loss" in entry][-3:]
+
+
+@pytest.mark.parametrize("kind,precompute", [("DPO", False), ("KTO", True)])
+def test_after_sft_keeps_its_reference_over_a_resume(tmp_path, kind, precompute):
+    import math
+
+    trainer = _preference_trainer(tmp_path / "run", _llama(trained=True), kind)
+    trainer.args.precompute_ref_log_probs = precompute
+    losses = _losses(trainer)
+    assert losses[0] == pytest.approx(math.log(2) if kind == "DPO" else 0.5, abs=1e-4)
+    assert trainer._preference_reference_provenance["kind"] == "starting_adapter"
+    checkpoint = tmp_path / "run" / "checkpoint-1"
+    resumed = _preference_trainer(tmp_path / "resumed", _llama(trained=False), kind)
+    assert _losses(resumed, resume_from_checkpoint=str(checkpoint))[-2:] == pytest.approx(losses[1:], abs=1e-4)
+    first = _llama(trained=True).model.layers[0].self_attn.q_proj.lora_b
+    assert mx.allclose(resumed._reference_start["model.layers.0.self_attn.q_proj.lora_b"], first).item()
+
+    (checkpoint / "reference.safetensors").rename(checkpoint / "missing")
+    fresh = _llama(trained=False)
+    with pytest.raises(RuntimeError, match="reference.safetensors"):
+        _preference_trainer(tmp_path / "incomplete", fresh, kind).train(resume_from_checkpoint=str(checkpoint))
+    assert not mx.any(fresh.model.layers[0].self_attn.q_proj.lora_b).item()
+
+
+def test_cached_reference_survives_resetting_the_live_adapter(tmp_path):
+    model = _llama(trained=True)
+    trainer = _preference_trainer(tmp_path, model)
+    trainer._build_reference(model, resume_provenance=None)
+    tokens = _batch()[0]
+    expected = model(tokens)
+    mx.eval(expected)
+    attention = model.model.layers[0].self_attn
+    for layer in (attention.q_proj, attention.v_proj):
+        layer.lora_b = mx.zeros_like(layer.lora_b)
+    policy, _ = trainer._build_reference(model, resume_provenance=None)
+    with policy.activate(model):
+        assert mx.allclose(model(tokens), expected).item()
+    model.model.embed_tokens.unfreeze()
+    with pytest.raises(ValueError, match="trainable tensors changed"):
+        trainer._build_reference(model, resume_provenance=None)
+
+
+@pytest.mark.parametrize("kind", ["DPO", "KTO"])
+@pytest.mark.parametrize("trained,embedding", [(True, False), (True, True), (False, False)])
+def test_a_second_train_scores_against_the_first_start(tmp_path, kind, trained, embedding):
+    own = _preference_trainer(tmp_path / "own", _llama(trained, embedding), kind)
+    oracle = _preference_trainer(tmp_path / "oracle", _llama(trained, embedding), kind, ref_model=_llama(trained, embedding))
+    for _ in range(2):
+        assert _losses(own) == pytest.approx(_losses(oracle), abs=1e-4)
+    assert own._preference_reference_provenance["kind"] == ("starting_adapter" if trained else "plain_lora_base")
+
+
+def test_a_second_train_reads_the_reference_settings_again(tmp_path):
+    from unsloth_zoo.mlx.preference import ReferencePolicy
+
+    trainer = _preference_trainer(tmp_path / "run", _llama(trained=True))
+    _losses(trainer)
+    trainer.ref_model = other = _llama(trained=False)
+    policy, provenance = trainer._build_reference(trainer.model, resume_provenance=None)
+    assert isinstance(policy, ReferencePolicy) and policy.model is other and provenance["kind"] == "reference_model"
+    trainer.ref_model, trainer.args.reference_free = None, True
+    assert trainer._build_reference(trainer.model, resume_provenance=None) == (None, {"kind": "reference_free"})
+    trainer = _preference_trainer(tmp_path / "fresh", _llama(False, embedding=True))
+    _losses(trainer)
+    with pytest.raises(ValueError, match="trained tensors no adapter owns"):
+        trainer.train()

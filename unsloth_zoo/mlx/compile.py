@@ -6753,8 +6753,8 @@ def _install_phi4_multimodal_patches():
 
         has_images = pixel_values is not None
         has_audio = input_audio_embeds is not None and input_audio_embeds.size > 0
-        # Text alone runs on the base weights, as the reference does; upstream skips the switch and keeps the last input's.
-        self.set_modality(has_image=has_images, has_audio=has_audio)
+        # Audio beside an image uses the vision weights and projection, as the reference does.
+        self.set_modality(has_image=has_images, has_audio=has_audio and not has_images)
 
         if not has_images and not has_audio:
             return InputEmbeddingsFeatures(
@@ -6816,7 +6816,7 @@ def _install_phi4_multimodal_patches():
                 encoded = mx.concatenate(encoded, axis=0)
             outputs, _ = _merge_sequence_mask_features(
                 input_ids == self.config.audio_token_index,
-                self.audio_projection(encoded, mode="speech"),
+                self.audio_projection(encoded, mode="vision" if has_images else "speech"),
                 outputs,
             )
         return InputEmbeddingsFeatures(inputs_embeds=outputs)
