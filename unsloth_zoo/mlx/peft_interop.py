@@ -29,7 +29,6 @@ def _resolve_pattern(patterns, module_path):
 
 
 def _tensor_backend():
-    """Return (name, load_file, save_file, transpose, concat) for the host."""
     try:
         import mlx.core as mx
 
@@ -779,7 +778,7 @@ def _fuse_granite_mlp(pairs, peft_names, scales, default_scale, concat):
         else:
             rows = [concat([v, 0 * v] if leaf == "gate" else [0 * v, v], 1) for leaf, v in b.items()]
             pair = {"a": concat(a, 1), "b": concat(rows, 0)}
-            # A zero B can be a trainable initializer, not padding. Record the actual rank slices.
+            # Zero B may be a trainable init, not padding; record spans, don't infer them.
             gate = b["gate"].shape[0] if "gate" in b else 0
             spans[names["gate"]] = (0, gate)
             spans[names["up"]] = (gate, pair["a"].shape[1])

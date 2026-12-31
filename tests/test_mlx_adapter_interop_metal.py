@@ -728,7 +728,7 @@ def granite_dir(tmp_path_factory):
         num_local_experts=0, num_experts_per_tok=0, position_embedding_type="rope", max_position_embeddings=128,
         tie_word_embeddings=False, use_cache=False,
     )).to(torch.float32).save_pretrained(path)
-    # Newer Transformers serializes "full_attention"; mlx-lm reads the checkpoint spelling.
+    # Newer Transformers writes "full_attention"; mlx-lm needs "attention".
     config = path / "config.json"
     data = json.loads(config.read_text(encoding="utf-8"))
     data["layer_types"] = ["attention"] * LAYERS
