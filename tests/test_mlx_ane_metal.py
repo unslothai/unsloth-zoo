@@ -8,7 +8,7 @@ import gc
 import os
 import time
 import weakref
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -848,8 +848,8 @@ def test_a_cached_program_keeps_its_directory_after_the_compiling_owner_closes()
     assert not os.path.isdir(programs[1].directory)
 
 
-def _wide_model(packed = False):
-    mx.random.seed(0)
+def _wide_model(packed = False, seed = 0):
+    mx.random.seed(seed)
     model = Model()
     model.layers = [SwiGLU(hidden = 2 * HIDDEN), SwiGLU(hidden = 2 * HIDDEN)]
     model.set_dtype(mx.bfloat16)
@@ -859,6 +859,121 @@ def _wide_model(packed = False):
             p = getattr(mlp, name)
             setattr(mlp, name, repack.RepackedLinear(matmul.lane_pack(p.weight, p.scales, p.biases, 64), p.scales.dtype))
     return model.eval()
+
+
+def _stream_model(monkeypatch, layers, bank, admitted):
+    if not matmul.lane_qmm_available():
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
+    model = _wide_model(packed = True)
+    model.layers = [m for seed in range(-(-layers // 2)) for m in _wide_model(True, seed).layers][:layers]
+    raw, stock = 3 * (2 * HIDDEN) ** 2, "stock/stock/stock"
+    key = ane._machine_key(model.layers[0], TILE, stock)
+    for name, value in (("_route", lambda m, n: stock), ("_load_cache", lambda: {key: {"share": 0.5, "gpu_ms": 10, "split_ms": 7}}),
+                        ("_store_cache", lambda *args: None), ("_BANK_BYTES", bank * raw), ("_TILE", TILE),
+                        ("_memory_budget", lambda: admitted * raw * ane._WIRED_FACTOR), ("_short_tile", lambda *args: TILE // 2),
+                        ("_pair_policy_for_layer", lambda *args: (None, None))):
+        monkeypatch.setattr(ane, name, value)
+    return model, raw
+
+
+@pytest.mark.parametrize("admitted, wins", [(6, True), (9, True), (9, False)])
+def test_streamed_ane_stays_within_resident_admission(admitted, wins, monkeypatch, caplog):
+    model, raw = _stream_model(monkeypatch, 13, 5, admitted)
+    w, s, b = mx.quantize(mx.random.normal((2 * HIDDEN, CHANNELS)).astype(mx.bfloat16) * 0.02, bits = 5)
+    model.layers[6].down_proj = repack.RepackedLinear(matmul.lane_pack(w, s, b, 64, bits = 5), s.dtype, bits = 5).eval()
+    routes, stored, runs, evaluate = {id(model.layers[5]): "stock/stock/compact"}, {}, [], ane._Split.evaluate
+
+    def route(m, n):
+        assert not repack.publication_lock._is_owned()
+        return routes.get(id(m), "stock/stock/stock")
+
+    def policy(split, *args):
+        if admitted == 6:
+            split.short_request = split.short_from = None
+        return None if admitted == 6 else mx.bfloat16, None
+
+    def record(split, request = None):
+        runs.append((type(split), split.sources[-1][1].bits, request is split.short_request))
+        evaluate(split, request)
+
+    def time_call(f, **kwargs):
+        before = len(runs)
+        mx.eval(y := f())
+        kind = runs[-1][0] if len(runs) > before else None
+        return {None: (10, 20), ane._Split: (7, 13), ane._StreamSplit: (8, 15) if wins else (9, 19)}[kind][y.shape[-2] == TILE]
+
+    def savings(calls, repeats):
+        stream, *others = map(time_call, calls)
+        return [ms - stream for ms in others]
+
+    for name, value in (("_route", route), ("_store_cache", stored.__setitem__), ("_pair_policy_for_layer", policy),
+                        ("_median_ms", time_call), ("_stream_savings", savings)):
+        monkeypatch.setattr(ane, name, value)
+    monkeypatch.setattr(ane._Split, "evaluate", record)
+    def same(a, b):
+        return mx.array_equal(a, b).item()
+
+    try:
+        assert ane.prepare_ane_prefill(model, tile = TILE).layers == (12 if wins else admitted)
+        assert stored and all("|stream-v5 " in k for k in stored)
+        banks = {vars(m)[ane._STATE].bank for m in model.layers if ane._STATE in vars(m)}
+        assert sum(b.bytes for b in banks) == admitted * raw
+        assert runs.count((ane._Split, 4, False)) == 1
+        assert [runs.count((ane._Split, bits, True)) for bits in (4, 5)] == ([0, 0] if admitted == 6 else [3, 3])
+        if not wins:
+            assert "streaming declined: short tile" in caplog.text and all(type(b) is ane._Bank for b in banks)
+            return
+        shared, = [b for b in banks if isinstance(b, ane._StreamBank)]
+        assert ane._STATE not in vars(model.layers[0]) and shared.users == 15 - admitted and shared.half.surfaces[0][:-1] == shared.full.surfaces[0][:-1]
+        model.__dict__["_unsloth_ane_prepared"] = True
+        x, m, compact = mx.random.normal((1, TILE, 2 * HIDDEN)).astype(mx.bfloat16), model.layers[1], model.layers[5]
+        for v in (x, x[:, :TILE // 2]):
+            expected = [layer(v) for layer in model.layers[1:7]]
+            with ane.ane_prefill_mlp(model, True):
+                for layer, ref in zip(model.layers[1:7], expected):
+                    actual = layer(v)
+                    assert not same(actual, ref) and (mx.linalg.norm(actual - ref) / mx.linalg.norm(ref)).item() < 0.05
+        split = vars(m)[ane._STATE]
+        assert (split.short_from, split.pad_from) == (26, 49)
+        gpu25, decode, expected = m(x[:, :25]), m(x[:, :3]), m(x)
+        with ane.ane_prefill_mlp(model, True):
+            padded = {True: m(x[:, :TILE // 2]), False: m(x)}
+            for rows, short in ((25, None), (26, True), (31, True), (45, True), (55, False), (63, False)):
+                runs.clear()
+                actual = m(x[:, :rows])
+                assert [r[2] for r in runs] == ([] if short is None else [short])
+                assert rows == 45 or same(actual, gpu25 if short is None else padded[short][:, :rows])
+        assert vars(compact)[ane._STATE].route == "stock/stock/compact"
+        routes[id(compact)] = "dense/stock/compact"
+        gpu = compact(x)
+        with ane.ane_prefill_mlp(model):
+            assert same(compact(x), gpu)
+            with patch.object(shared, "matches", side_effect = AssertionError):
+                assert same(m(x[:, :3]), decode)
+        bad = x[0, :TILE // 2]
+        bad[3] = mx.inf
+        with pytest.raises(FloatingPointError):
+            split(bad)
+        head, (owner, weight), tail = shared.sources[split.procedure]
+        shared.sources[split.procedure] = (head, (owner, weight._replace(arrays = (lambda: None,))), tail)
+        with ane.ane_prefill_mlp(model), patch.object(shared, "matches", return_value = True):
+            assert same(m(x), expected) and split.failed
+    finally:
+        ane.release_ane_prefill(model)
+    assert not shared.full.program._finalizer.alive and not shared.half.program._finalizer.alive
+
+
+def test_streamed_ane_packs_the_resident_conversion():
+    if not matmul.lane_qmm_available():
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
+    for bits, dtype, rows, width, rotate in ((4, mx.bfloat16, 64, 1536, True), (5, mx.float16, 64, 1536, True),
+                                             (4, mx.float16, 32, 5120, True), (4, mx.float16, 32, 6400, False)):
+        stock = mx.quantize(mx.random.normal((rows, width), key = mx.random.key(bits)).astype(dtype), bits = bits)
+        p = repack.RepackedLinear(matmul.lane_pack(*stock, 64, bits = bits), dtype, bits = bits)
+        values = mx.dequantize(*stock, bits = bits).astype(mx.float32) if width == 1536 else ane._dequantized((p, repack.capture_source(p)))
+        expected = ane._int8_rows(ane._rotate(values) if rotate else values)
+        actual = ane._stream_pack(repack.capture_source(p), rows, width, width, rotate)
+        assert all(mx.array_equal(a, b).item() for a, b in zip(actual, expected))
 
 
 def test_repacked_projections_split_as_stock_and_stay_unpacked_while_prepared(monkeypatch):
@@ -1003,3 +1118,23 @@ def test_a_source_replaced_while_a_bank_is_built_attaches_none_of_it(monkeypatch
     assert status.layers == 0 and len(built) == 2
     assert all(ane._STATE not in vars(mlp) for mlp in model.layers)
     assert not built[0].bank.users and not built[0].program._finalizer.alive
+
+
+def test_prepare_cleans_up_on_unexpected_error(monkeypatch):
+    model, _ = _stream_model(monkeypatch, 10, 2, 6)
+    prepare, init, banks = ane.prepare_ane_prefill, ane._Bank.__init__, []
+    monkeypatch.setattr(ane, "prepare_ane_prefill", lambda m: prepare(m, tile = TILE))
+    monkeypatch.setattr(ane._Bank, "__init__", lambda self, *args, **kw: (init(self, *args, **kw), banks.append(self))[0])
+    monkeypatch.setattr(ane, "_stream_times", Mock(side_effect = [
+        RuntimeError("simulated metal failure"), *[{"savings": [[-1, -5], [-1, -5]], "gpu": [10, 20]}] * 20]))
+    try:
+        with pytest.raises(RuntimeError, match = "simulated metal failure"), ane.ane_prefill_mlp(model, True):
+            pass
+        assert any(type(b) is ane._Bank for b in banks) and not any(b.users or b.program._finalizer.alive for b in banks)
+        assert not any(ane._STATE in vars(m) for m in model.layers)
+        assert not getattr(model, "_unsloth_ane_prepared", False) and ane._PREPARED not in vars(model)
+        with ane.ane_prefill_mlp(model, True):
+            assert sum(ane._STATE in vars(m) for m in model.layers) == 6
+        assert model._unsloth_ane_prepared
+    finally:
+        ane.release_ane_prefill(model)
