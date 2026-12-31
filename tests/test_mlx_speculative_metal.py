@@ -8428,7 +8428,7 @@ def test_partial_window_commit_keeps_the_verifys_arrays(prompt, ring):
     lm, held = _window_prefilled(prompt, one_by_one=ring)
     for width, kept in ((4, 1), (4, 2), (4, 3), (5, [0, 2, 3]), (12, 9), (12, 10)):
         count = kept if isinstance(kept, int) else len(kept)
-        last = count - (width - 1) // 8 * 8   # kept rows of the verify's last 8-row write
+        last = count - (width - 1) // 8 * 8
         lone = last == 1 and prompt + count >= 16
         got, want = _clone(held), _clone(held)
         for caches in (got, want):
@@ -8485,7 +8485,7 @@ def test_window_commit_serves_rounds_trees_and_kept_heads():
         list(engine.step())
     assert served.call_count == 2 and all(entry._idx == 16 for entry in held[:2])
 
-    for kept in (1, 2):   # `keep` pins the first rows of the window
+    for kept in (1, 2):
         got, want = ([RotatingKVCache(max_size=16, keep=4)] for _ in range(2))
         for caches in (got, want):
             rows = mx.arange(24 * 32, dtype=mx.float32).reshape(1, 2, 24, 16)
@@ -8620,14 +8620,14 @@ def test_attention_tree_sizes_itself_after_its_first_layers(prefix, window, spli
             gc.disable()
             try:
                 del txn
-                assert not any(view() for view in views)   # the round's windows go with it, without a collection
+                assert not any(view() for view in views)
             finally:
                 gc.enable()
             same_after(got, want)
 
         before = prefill()
         failures = [(S._TreeCut, Mock(side_effect=S._TreeCut())), (ValueError, lambda _: 0), (ValueError, lambda _: 9)]
-        if not split and head == 1:   # a lone row of a rotating window cannot be cut without a replay
+        if not split and head == 1:
             failures.append((I._AttentionTreeUnavailable, lambda _: 1))
         for error, size in failures:
             cache = prefill()
@@ -8638,7 +8638,7 @@ def test_attention_tree_sizes_itself_after_its_first_layers(prefix, window, spli
             with patch.object(I.attention, "split_tree_attention_ready", side_effect=[True] * head + [False] * 4), pytest.raises(I._AttentionTreeUnavailable):
                 verified(chain, lambda _: 5)
         elif head == 1:
-            with monkeypatch.context() as patched:   # a layer without the hook asks before the forward
+            with monkeypatch.context() as patched:
                 patched.setattr(type(lm.model.layers[0]), "_unsloth_centered_cut", False)
                 got, out, txn = verified(tree, lambda cache: asked.append([entry.offset for entry in cache]) or 5)
             want, reference, stock = verified(tree, None, 5)

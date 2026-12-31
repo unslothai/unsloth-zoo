@@ -7722,7 +7722,7 @@ def _gated_attention_class(base):
             queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
         tree_cache = isinstance(cache, _AttentionTreeCache)
         if tree_cache:
-            mask = cache.mask   # the layers after a cut take a narrower one
+            mask = cache.mask
             keys, values = cache.update_positioned(keys, values)
         elif cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -15795,7 +15795,7 @@ def verify_attention_tree(language_model, inputs, caches, block, size = None, *,
         try:
             out = language_model(inputs, cache = views, **kwargs)
         finally:
-            for view in views:   # `cut` closes over the views; left in place, they hold the previous windows until a collection
+            for view in views:   # `cut` closes over the views, so they would hold the previous windows until a collection
                 view.cut = view.write = None
         if any(view.rows is None for view in views):
             raise _AttentionTreeUnavailable("tree attention skipped a positioned cache write")
