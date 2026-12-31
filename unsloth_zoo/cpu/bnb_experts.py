@@ -11,8 +11,8 @@ import re
 
 import torch
 
-__all__ = ["load_4bit_experts", "is_4bit_stack", "decode_expert", "per_expert_targets", "fuse_per_expert_entries",
-           "FusedExpertsSource", "use_rows_for_16bit_experts"]
+__all__ = ["load_4bit_experts", "unpack_4bit_experts", "is_4bit_stack", "decode_expert", "per_expert_targets",
+           "fuse_per_expert_entries", "FusedExpertsSource", "use_rows_for_16bit_experts"]
 
 _STACKS = ("gate_up_proj", "down_proj")
 _AUX_SUFFIXES = (".nested_absmax", ".nested_quant_map", ".quant_map", ".absmax",
@@ -539,6 +539,31 @@ def finish_4bit_experts(model, replaced = (), dtype = None):
                 p.data = p.data.to(dtype)
         _patch_param_wrapper()
     return count
+
+
+def unpack_4bit_experts(model, dtype):
+    """Every expert as the trainable stack that transformers has; the Linears are already dense."""
+    for name, module in list(model.named_modules()):
+        fused = getattr(type(module), "_unsloth_fused_class", None)
+        if fused is not None:
+            with torch.device("meta"):
+                dense = fused(model.config.get_text_config())
+            for stack in _STACKS:
+                linears = getattr(module, stack + "s")
+                setattr(dense, stack, torch.nn.Parameter(torch.stack([x.weight.detach().t() for x in linears]).to(dtype)))
+                bias = torch.stack([x.bias.detach() for x in linears]).to(dtype)
+                setattr(dense, stack + "_bias", torch.nn.Parameter(bias))
+            model.set_submodule(name, dense.train(module.training))
+            continue
+        packed = [n for n, p in module._parameters.items() if is_4bit_stack(p)]
+        for n in packed:
+            weight = getattr(module, n)
+            dense = torch.empty(tuple(weight._original_shape), dtype = dtype)
+            for expert in range(dense.shape[0]):
+                dense[expert] = decode_expert(weight, expert)
+            setattr(module, n, torch.nn.Parameter(dense))
+        if packed:
+            module.__class__ = type(module).__mro__[1]
 
 
 class _LogicalStack:
