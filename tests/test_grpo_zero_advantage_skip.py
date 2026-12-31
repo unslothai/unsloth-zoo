@@ -358,7 +358,6 @@ def test_accumulated_loss_skips_rows_with_identical_loss_and_grads(monkeypatch, 
 
 @pytest.mark.parametrize("fit, kept, forwards", [(1, 3, [1, 1, 1]), (2, 2, [2]), (2, 3, [2, 1]), (3, 3, [3]), (3, 5, [3, 2])])
 def test_an_automatic_split_gives_kept_rows_the_rows_per_forward_of_the_full_batch(monkeypatch, fit, kept, forwards):
-    # A nearly full card: `fit` rows of the full batch fit in one forward, but only one row of a smaller batch.
     monkeypatch.setattr(rr, "autotune_batch_and_chunks", lambda rows, *a: (fit if rows == 6 else 1, 4))
     adv = torch.tensor([1.5, -1.5, 0.7, -0.3, 0.9, 0.0])
     adv[kept:] = 0.0

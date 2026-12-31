@@ -65,7 +65,7 @@ def _skip(advantages, loss_type, seed, splits = None, mini_batch = "splits"):
         "left_pad_tokens_per_prompt": torch.zeros(ROWS, dtype = torch.long), "pad_eos_rows": None,
         # grpo_accumulated_loss sets this to None if the old_logps pass did not mark its prompt layout.
         "prompt_real_mask": None, "_sampling_support": None, "_sc_ids": None, "_store_old": False,
-        "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,   # an earlier version sized the kept rows again
+        "autotune_batch_and_chunks": rr.autotune_batch_and_chunks,
         "logits_to_keep": COLS, "seq_len": COLS + 3, "hidden_dim": 8, "vocab_dim": 50, "dtype_bytes": 32, "B": splits or 1, "multiplier": 1,
     }
     block = _skip_block()
@@ -176,7 +176,6 @@ def test_an_all_zero_step_keeps_the_rows_per_forward_with_a_set_mini_batch(split
 @pytest.mark.parametrize("kind, kept", [("zero", 2), ("partial", 5)])
 @pytest.mark.parametrize("splits", range(1, ROWS + 1))
 def test_an_automatic_mini_batch_keeps_the_rows_per_forward(monkeypatch, splits, kind, kept):
-    # On a nearly full card the sizing formula gives two rows alone one forward each.
     monkeypatch.setattr(rr, "autotune_batch_and_chunks", lambda rows, *a: (1, 4))
     ns = _skip(_advantages(kind, 0), "grpo", 0, splits = splits, mini_batch = None)
     ordinary = -(-ROWS // splits)
