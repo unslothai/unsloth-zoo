@@ -1957,6 +1957,10 @@ def grpo_compute_loss(
     with torch.inference_mode():
         completion_length = n_mask_per_reward.mean()
         mean_kl = (kl_metric * mask).sum() / n_mask_per_reward.sum().clamp(min = 1.0)
+    # GSPO-token expands the ratio for backward only. Rollout diagnostics
+    # distinguish sequence weights from token weights by their shape.
+    if importance_sampling_level == "sequence":
+        coef_1 = coef_1[:, :1]
     return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, mask
 pass
 RL_REPLACEMENTS["grpo_compute_loss"]      = grpo_compute_loss
