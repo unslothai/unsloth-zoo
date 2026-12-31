@@ -21247,7 +21247,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"Unsloth MLX: {adapter_dir!r} has no LoRA tensor pairs."
         )
     by_name = dict(model.named_modules())
-    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name)
+    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name, adapter_dir)
     full_state, full_state_paths = rename_to_mlx_tree(full_state, by_name)
     renamed = any(mlx != name for mlx, name in (peft_paths | full_state_paths).items())
     linear_types = (nn.Linear, nn.QuantizedLinear)
