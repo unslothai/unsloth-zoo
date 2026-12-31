@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""The patches run at every model load: a patch that wraps its own wrapper ends in a RecursionError after enough loads."""
+"""Patches run on every model load; one that wraps its own wrapper hits RecursionError after enough loads."""
 
 import functools
 import importlib
@@ -28,7 +28,6 @@ def _call(*names):
 
 
 def _foreign(function):
-    """Another library's wrapper: wraps() copies our marks onto it."""
     return functools.wraps(function)(lambda *args: function(*args))
 
 

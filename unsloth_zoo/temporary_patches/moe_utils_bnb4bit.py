@@ -747,7 +747,7 @@ def patch_peft_param_wrapper_4bit_expert_shape():
 
     _original_get_param = ParamWrapper.get_param
 
-    # wraps() keeps the marks of the other get_param patches, or they wrap each other at every load.
+    # wraps() keeps the other get_param patches' marks, or they wrap each other on every load.
     @functools.wraps(_original_get_param)
     def _patched_get_param(self):
         param = _original_get_param(self)
