@@ -3318,7 +3318,7 @@ class BlockSwap:
             return 0
         # Layers SFT copied to the card stay as they are, the reader serves the others.
         resident = {i for i, b in enumerate(self.blocks) if b.in_vram()}
-        if resident and (getattr(self, "_disk_tier", None) is not None
+        if resident and (getattr(self, "_disk_tier", None) is not None or len({b.home for b in self.blocks}) > 1
                          or not resident.issubset(self.__dict__.get("_host_promoted") or ())):
             return 0
         from .offloaded_experts import OffloadedExperts, expert_stacks, plan_scratch
