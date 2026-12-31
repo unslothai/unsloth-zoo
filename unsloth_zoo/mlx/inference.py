@@ -12409,6 +12409,7 @@ def cache_only_tail_entry(model, cache):
 
 @contextmanager
 def cache_only_tail(entry):
+    """Decline eager work after the last required projections so MLX can prune the suffix."""
     tail = None if entry is None else _CacheOnlyTail(entry)
     token = _CACHE_ONLY_TAIL.set(tail)
     try:
