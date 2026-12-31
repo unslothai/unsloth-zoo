@@ -5771,8 +5771,9 @@ def test_speculative_batch_stream_rows_join_and_leave_as_if_decoded_alone(qwen, 
     resumed = GenerationRequest(prompt = texts[0], max_tokens = 24, prompt_cache_state = state)
     greedy = [GenerationRequest(prompt = texts[0], max_tokens = 40), GenerationRequest(prompt = texts[1], max_tokens = 200)]
     sampled = GenerationRequest(prompt = texts[1], max_tokens = 32, sampling = SamplingParams(temperature = 0.8, top_k = 20, seed = 7))
+    # Single-chunk prefill like BatchStream, so BF16 rounding matches stock.
     reference = lambda request: list(ar.generate_step(mx.array([tok.encode(request.prompt, add_special_tokens = False)]), model, None, None,
-                                                      max_tokens = request.max_tokens, temperature = 0.0, logits_processors = request.logits_processors))
+                                                      max_tokens = request.max_tokens, temperature = 0.0, prefill_step_size = None, logits_processors = request.logits_processors))
     upstream = [reference(request) for request in greedy]
     bias = mx.zeros_like(upstream[1][0][1]).at[upstream[1][0][0]].add(-1e9)
     greedy.append(GenerationRequest(prompt = texts[1], max_tokens = 24, logits_processors = [lambda tokens, logits: logits + bias]))
@@ -8926,3 +8927,22 @@ def test_ranked_head_extreme_operands_and_candidate_overflow(monkeypatch):
     # Keep the unique winner even if the queue is silently truncated.
     _, unc = matmul.ranked_head_draw(mx.ones_like(x), *packed, top_k=0, temperature=0.0, seed_tokens=mx.array([37]))
     assert unc.tolist() == [1] * 3
+
+
+def test_merged_last_token_keeps_drafter_features_including_last_row(qwen, monkeypatch):
+    from mlx_vlm.models.cache import make_prompt_cache
+    from unsloth_zoo.mlx import speculative
+    model, ids, ar = qwen[0], qwen[1], __import__("mlx_vlm.generate.ar", fromlist=["ar"])
+    [monkeypatch.setattr(ar, n, getattr(ar, n)) for n in ("run_speculative_rounds", "SpeculativePrefill", "_chunked_prefill_enabled")]; speculative.install_speculative_seam()
+    lm, seen, orig = model.language_model, [], type(model.language_model).__call__
+    monkeypatch.setattr(type(lm), "__call__", functools.wraps(orig)(lambda self, *a, **kw: (seen.append(kw["inputs_embeds"].shape[1]) if kw.get("inputs_embeds") is not None else None, orig(self, *a, **kw))[1]))
+    ctx = type("_Ctx", (speculative.ContextDrafter,), {"__init__": lambda s: None, "target_language": lambda s: None})()
+    ctx.model, ctx.kind, ctx.context_rows, ctx.max_lag, prompt = SimpleNamespace(config=SimpleNamespace(target_layer_ids=[0, 1])), "dflash", None, 1, ids[0][:25]
+    def admit(merged):
+        seen.clear(); draft = speculative.SpeculativeDraft(speculative.DraftController(max_depth=2, max_copy=4), ctx)
+        with monkeypatch.context() as p:
+            if not merged: p.setattr(speculative, "_overlapped_prefill", lambda _: None)
+            row, lp = draft.admit(model, speculative.EngineRow(None, 0, prompt), mx.array([prompt]), prompt_cache=make_prompt_cache(lm), prefill_step_size=16)
+        return row, lp, list(seen)
+    (s_row, s_lp, s_calls), (m_row, m_lp, m_calls) = admit(False), admit(True)
+    assert s_calls == [16, 8, 1] and m_calls == [16, 9] and m_row.pending == s_row.pending and abs(m_lp - s_lp) < 0.05 and m_row.hidden.shape == s_row.hidden.shape and m_row.hidden.shape[1] == len(prompt) and mx.allclose(m_row.hidden.astype(mx.float32), s_row.hidden.astype(mx.float32), atol=5e-2, rtol=2e-2).item()
