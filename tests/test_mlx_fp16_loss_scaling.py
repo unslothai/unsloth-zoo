@@ -83,7 +83,9 @@ def gate(request, monkeypatch):
 
 @pytest.fixture
 def init_scale(monkeypatch):
-    def set_scale(value):
+    def set_scale(value, tries=None):
+        if tries is not None:
+            monkeypatch.setattr(trainer_mod._Float16LossScaler, "first_step_tries", tries)
         defaults = trainer_mod._Float16LossScaler.__init__.__defaults__
         monkeypatch.setattr(trainer_mod._Float16LossScaler.__init__, "__defaults__", (value, *defaults[1:]))
     return set_scale
@@ -102,7 +104,7 @@ def test_loss_scaling_follows_the_compute_dtype(cpu, tmp_path, compute, config, 
 @pytest.mark.parametrize("clip", sorted(_CLIPS))
 @pytest.mark.parametrize("compile_", [False, True])
 def test_overflow_step_is_skipped(cpu, gate, init_scale, tmp_path, compile_, clip, accum):
-    init_scale(2.0 ** 24)
+    init_scale(2.0 ** 24, tries=0)
     trainer = _trainer(tmp_path, 1, compile_, clip=clip, accum=accum)
     before = _params(trainer)
     trainer.train()
@@ -214,7 +216,7 @@ def test_clean_steps_update(cpu, gate, init_scale, tmp_path, compile_, clip):
 
 @pytest.mark.parametrize("compile_", [False, True])
 def test_skips_back_off_until_training_resumes(cpu, gate, init_scale, tmp_path, compile_):
-    init_scale(2.0 ** 24)
+    init_scale(2.0 ** 24, tries=0)
     trainer = _trainer(tmp_path, 12, compile_)
     before = _params(trainer)
     trainer.train()
@@ -226,7 +228,7 @@ def test_skips_back_off_until_training_resumes(cpu, gate, init_scale, tmp_path, 
 
 
 def test_skipped_updates_hold_the_lr_schedule(cpu, init_scale, tmp_path, monkeypatch):
-    init_scale(2.0 ** 24)
+    init_scale(2.0 ** 24, tries=0)
     trainer = _trainer(tmp_path, 8, False)
     seen, set_lr = [], trainer._set_optimizer_lr_for_step
     monkeypatch.setattr(trainer, "_set_optimizer_lr_for_step", lambda opt, step: (seen.append(step), set_lr(opt, step)))
@@ -236,8 +238,40 @@ def test_skipped_updates_hold_the_lr_schedule(cpu, init_scale, tmp_path, monkeyp
     assert seen[-1] == seen[0] + 7 - skipped
 
 
-def test_resume_matches_an_uninterrupted_run(cpu, init_scale, tmp_path):
+@pytest.mark.parametrize("accum", [1, 3])
+@pytest.mark.parametrize("clip", sorted(_CLIPS))
+@pytest.mark.parametrize("compile_", [False, True])
+def test_no_batch_is_lost_while_the_scale_is_found(cpu, gate, init_scale, tmp_path, compile_, clip, accum):
     init_scale(2.0 ** 24)
+    found = _trainer(tmp_path / "a", 4, compile_, clip=clip, accum=accum)
+    seen, set_lr = [], found._set_optimizer_lr_for_step
+    found._set_optimizer_lr_for_step = lambda opt, step: (seen.append(step), set_lr(opt, step))
+    found.train()
+    key, scale = mx.random.state[0].tolist(), found._fp16_loss_scaler.state_dict()
+    assert scale["skipped"] == 0 and scale["good_steps"] == 4 and scale["scale"] < 2.0 ** 24
+    assert seen == [seen[0] + i for i in range(4)]
+    # The same run as one that knew the scale from the start, also in its random numbers.
+    init_scale(scale["scale"], tries=0)
+    known = _trainer(tmp_path / "b", 4, compile_, clip=clip, accum=accum)
+    known.train()
+    assert known._fp16_loss_scaler.state_dict() == scale and mx.random.state[0].tolist() == key
+    a, b = _params(found), _params(known)
+    assert all(mx.array_equal(a[k], b[k]).item() for k in a)
+
+
+def test_a_batch_no_scale_helps_is_skipped_as_before(cpu, init_scale, tmp_path):
+    runs = []
+    for tries in (0, 2):
+        init_scale(2.0 ** 24, tries=tries)
+        trainer = _trainer(tmp_path / str(tries), 12, False)
+        trainer.train()
+        runs.append((trainer._fp16_loss_scaler.state_dict(), _params(trainer)))
+    assert runs[0][0] == runs[1][0] and runs[0][0]["skipped"] > 2
+    assert all(mx.array_equal(runs[0][1][k], runs[1][1][k]).item() for k in runs[0][1])
+
+
+def test_resume_matches_an_uninterrupted_run(cpu, init_scale, tmp_path):
+    init_scale(2.0 ** 24, tries=0)
     straight = _trainer(tmp_path / "a", 8, False)
     straight.train()
     _trainer(tmp_path / "b", 8, False, save_steps=4).train()
