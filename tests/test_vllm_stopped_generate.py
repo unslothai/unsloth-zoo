@@ -3,6 +3,7 @@
 """A generate call stopped by Ctrl-C or an error leaves no request in vLLM, so the next call answers only its own."""
 
 import signal
+import time
 import types
 
 import pytest
@@ -110,17 +111,59 @@ def test_a_second_ctrl_c_does_not_cut_the_abort_short():
     assert signal.getsignal(signal.SIGINT) is handler
 
 
-@pytest.mark.parametrize("deferred", [False, True])
-def test_a_forward_without_its_sampling_is_forgotten(deferred):
-    LLM = _llm(True)
+def _stepping(core, presses, seconds = 0.0):
+    """An LLM whose second step is hit by Ctrl-C; `done` holds the steps that ran to their end."""
+    LLM = _llm(True, core)
+    def step(llm):
+        llm.started += 1
+        if llm.started == 2:
+            for _ in range(presses):
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(seconds)
+        llm.done.append(llm.started)
+    def generate(self, prompts):
+        for p in prompts: self.llm_engine.add_request(p)
+        while len(self.done) < 4: self.llm_engine.step()
+        return self.done
+    LLM.generate = generate
     vllm_utils.patch_vllm_stopped_generate(LLM)
     llm = LLM()
-    runner, core = types.SimpleNamespace(execute_model_state = "forward"), llm.llm_engine.engine_core.engine_core
-    core.model_executor = types.SimpleNamespace(driver_worker = types.SimpleNamespace(model_runner = runner))
-    if deferred: core.deferred_step = "still needs it"
-    llm.stop = KeyboardInterrupt()
+    llm.started, llm.done = 0, []
+    def add_request(p): llm.states[p] = llm.requests[p] = "waiting"
+    llm.llm_engine.add_request, llm.llm_engine.step = add_request, lambda: step(llm)
+    return llm
+
+
+@pytest.mark.parametrize("presses", [1, 3])
+def test_ctrl_c_waits_for_the_running_step(presses):
+    llm = _stepping(True, presses)
+    before, handler = dict(vars(llm.llm_engine)), signal.getsignal(signal.SIGINT)
+    with pytest.raises(KeyboardInterrupt): llm.generate(["a", "b"])
+    assert llm.done == [1, 2] and not llm.states and not llm.requests
+    assert vars(llm.llm_engine) == before and signal.getsignal(signal.SIGINT) is handler
+    llm.done, llm.started = [], 2
+    assert llm.generate(["c"]) == [3, 4, 5, 6]
+
+
+def test_a_hanging_step_still_stops(monkeypatch):
+    clock = iter(range(0, 100, 3))
+    monkeypatch.setattr(vllm_utils, "time", types.SimpleNamespace(monotonic = lambda: next(clock)))
+    llm = _stepping(True, 2)
     with pytest.raises(KeyboardInterrupt): llm.generate(["a"])
-    assert runner.execute_model_state == ("forward" if deferred else None)
+    assert llm.done == [1]
+
+
+def test_an_engine_core_in_its_own_process_stops_at_once():
+    llm = _stepping(False, 1)
+    with pytest.raises(KeyboardInterrupt): llm.generate(["a"])
+    assert llm.done == [1]
+
+
+def test_a_handler_of_the_user_that_does_not_raise_lets_the_call_finish():
+    llm, seen = _stepping(True, 1), []
+    previous = signal.signal(signal.SIGINT, lambda *_: seen.append(1))
+    try: assert llm.generate(["a"]) == [1, 2, 3, 4] and seen == [1]
+    finally: signal.signal(signal.SIGINT, previous)
 
 
 @pytest.mark.parametrize("broken", [False, True])

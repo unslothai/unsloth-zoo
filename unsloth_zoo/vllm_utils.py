@@ -44,6 +44,7 @@ import functools
 import contextlib
 import itertools
 import threading
+import time
 import weakref
 import inspect
 import textwrap
@@ -3352,16 +3353,56 @@ def _abort_vllm_requests(engine, kept):
         # n > 1: aborting the children keeps the parent.
         parents = getattr(engine.output_processor, "parent_requests", {})
         for name in [k for k, parent in parents.items() if kept.isdisjoint(parent.child_requests)]: del parents[name]
-        # Stopped between a forward and its sampling: vLLM before 0.34 then fails every later step ("State error").
-        core = getattr(engine.engine_core, "engine_core", None)
-        worker = getattr(getattr(core, "model_executor", None), "driver_worker", None)
-        runner = getattr(worker, "model_runner", None)
-        if getattr(runner, "execute_model_state", None) is not None and not hasattr(core, "deferred_step"):
-            runner.execute_model_state = None
     except Exception as error:
         logger.warning(f"Unsloth: vLLM kept the requests of a stopped call: {error}")
     finally:
         if handler is not None: signal.signal(signal.SIGINT, handler)
+pass
+
+
+@contextlib.contextmanager
+def _stop_between_vllm_steps(engine):
+    """Ctrl-C inside a step leaves vLLM's worker half updated: later calls fail or answer wrongly. So it waits for the
+    step to end, or for another Ctrl-C two seconds later if the step hangs."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    main = threading.current_thread() is threading.main_thread()
+    handler = signal.getsignal(signal.SIGINT) if main else None
+    core = getattr(getattr(engine, "engine_core", None), "engine_core", None)
+    if core is None or not callable(handler) or hasattr(handler, "_unsloth_between_steps"):
+        yield
+        return
+    busy, pressed = False, None
+
+    def on_ctrl_c(signum, frame):
+        nonlocal pressed
+        if busy and (pressed is None or time.monotonic() - pressed < 2):
+            if pressed is None: pressed = time.monotonic()
+            return
+        pressed = None
+        handler(signum, frame)
+    on_ctrl_c._unsloth_between_steps = True
+
+    def whole(original):
+        @functools.wraps(original)
+        def call(*args, **kwargs):
+            nonlocal busy
+            busy = True
+            try: result = original(*args, **kwargs)
+            finally: busy = False
+            if pressed is not None: on_ctrl_c(signal.SIGINT, None)
+            return result
+        return call
+
+    own = {name: vars(engine).get(name) for name in ("add_request", "step") if hasattr(engine, name)}
+    signal.signal(signal.SIGINT, on_ctrl_c)
+    try:
+        for name in own: setattr(engine, name, whole(getattr(engine, name)))
+        yield
+    finally:
+        for name, value in own.items():
+            if value is not None: setattr(engine, name, value)
+            else: vars(engine).pop(name, None)
+        signal.signal(signal.SIGINT, handler)
 pass
 
 
@@ -3378,7 +3419,7 @@ def patch_vllm_stopped_generate(cls = None):
             engine = getattr(self, "llm_engine", None)
             kept = _vllm_request_ids(engine)
             try:
-                return original(self, *args, **kwargs)
+                with _stop_between_vllm_steps(engine): return original(self, *args, **kwargs)
             except BaseException:
                 _abort_vllm_requests(engine, kept)
                 raise
