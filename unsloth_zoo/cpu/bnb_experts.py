@@ -542,7 +542,7 @@ def finish_4bit_experts(model, replaced = (), dtype = None):
 
 
 def unpack_4bit_experts(model, dtype):
-    """Every expert as the trainable stack that transformers has; the Linears are already dense."""
+    """The per-expert Linears are already dense; only packed 4-bit stacks need decoding."""
     for name, module in list(model.named_modules()):
         fused = getattr(type(module), "_unsloth_fused_class", None)
         if fused is not None:

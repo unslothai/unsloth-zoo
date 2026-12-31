@@ -53,7 +53,7 @@ _PREQUANTIZED_SUFFIX = re.compile(r"(-unsloth)?-bnb-4bit$", re.IGNORECASE)
 
 
 def _names_prequantized_repo(model_name):
-    """A Hub repo by its name. A local folder can have any name: only its config says how it is stored."""
+    """Name heuristic for Hub repos; a local folder's name says nothing about its storage."""
     return _PREQUANTIZED_SUFFIX.search(model_name) is not None and not os.path.isdir(os.path.expanduser(model_name))
 
 
@@ -796,8 +796,7 @@ def _drop_reverse_fp8_conversions(model):
 
 
 def _trainable_mxfp4_config():
-    """transformers keeps gpt-oss experts packed on CPU when `kernels` is installed: that kernel has no backward, so
-    their gradients are wrong. None if the caller keeps them packed for inference."""
+    """Dequantize MXFP4 for training: with `kernels`, transformers keeps experts packed, and that has no backward."""
     if os.environ.get("UNSLOTH_MXFP4_KEEP_PACKED", "").strip() == "1":
         return None
     try:
@@ -815,13 +814,12 @@ def _refuse_packed_mxfp4_training(model):
 
 
 def _unpack_for_full_finetuning(model, dtype, model_name):
-    """Packed weights cannot be trained: bitsandbytes is unpacked, as the GPU load does, and any other is refused."""
     _refuse_packed_mxfp4_training(model)
     quantizer = getattr(model, "hf_quantizer", None)
     if _quant_method_of({"quantization_config": getattr(quantizer, "quantization_config", None)}) == "bitsandbytes":
         _print(f"{model_name} is stored in bitsandbytes 4-bit or 8-bit, so full finetuning unpacks it to {dtype}. "
                "Full finetuning of the original 16-bit model is more accurate.")
-        # transformers 4 deletes these without a check, and the text part of a larger model lacks some of them.
+        # transformers 4 deletes these unchecked, and a larger model's text part may lack them.
         for owner, name in ((model, "quantization_method"), (model.config, "quantization_config"),
                             (model.config, "_pre_quantization_dtype")):
             if not hasattr(owner, name):
@@ -832,7 +830,7 @@ def _unpack_for_full_finetuning(model, dtype, model_name):
         for name in ("is_loaded_in_4bit", "is_loaded_in_8bit"):
             if getattr(model, name, False):
                 setattr(model, name, False)
-        # transformers 5 keeps the converter of this load, which makes save_pretrained fail.
+        # transformers 5 keeps this load's converter, which breaks save_pretrained.
         conversions = getattr(model, "_weight_conversions", None)
         if isinstance(conversions, list):
             model._weight_conversions = [c for c in conversions if not any(

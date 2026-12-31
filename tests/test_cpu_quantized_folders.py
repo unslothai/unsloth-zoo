@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A quantized checkpoint in a local folder, whatever the folder is called: full finetuning trains all of its weights."""
-
 import json
 import os
 
@@ -88,7 +86,6 @@ def mxfp4(tmp_path):
 @_plain
 @pytest.mark.parametrize("full", [True, False])
 def test_mxfp4_experts_are_unpacked_so_that_training_goes_through_them(mxfp4, full):
-    """With `kernels` installed, transformers would keep them packed, in a forward without a backward."""
     from transformers import AutoModelForCausalLM, Mxfp4Config
     model = _load(mxfp4, load_in_4bit = False, full_finetuning = full)
     assert not [m for m in model.modules() if type(m).__name__ == "Mxfp4GptOssExperts"]
