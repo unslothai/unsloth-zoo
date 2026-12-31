@@ -144,12 +144,16 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
         return [], [], []
     optional_left  = original[:where]
     optional_right = original[where+len(substring):]
-    # Edges may BPE-merge (aya-vision-32b): optional only if an added token anchors the core.
     start, end = _stable_marker_edges(component, original, tokenizer)
     new_start, new_end = max(where, start), min(where + len(substring), end)
     if new_end > new_start and (new_start, new_end) != (where, where + len(substring)):
         added = _added_tokens(tokenizer)
-        if any(str(added.get(i, "")).strip() for i in original[new_start:new_end]):
+        if not any(str(added.get(i, "")).strip() for i in original[new_start:new_end]):
+            # Plain text sheds only leading newlines (Llama-3 ".\n\n" hides "\n\n###"), never down to one token: "Q:" -> "Q" hits user text.
+            new_end = where + len(substring)
+            lead = tokenizer.decode(original[where:new_start])
+            if lead.strip() or "\n" not in lead or new_end - new_start < 2: new_start = where
+        if (new_start, new_end) != (where, where + len(substring)):
             substring      = original[new_start:new_end]
             optional_left  = original[:new_start]
             optional_right = original[new_end:]
@@ -181,7 +185,8 @@ def _free_final_spaces(marker, part, tokenizer):
 pass
 
 
-def _find_marker(marker, ids, spaces, tokenizer):
+def _find_marker(marker, ids, spaces, tokenizer, follows = None):
+    """(starts, those without the final spaces or the newline that the marker's tokens leave out)."""
     core, found, unspaced, i = marker[0], [], [], -1
     while core:
         try: i = ids.index(core[0], i + 1)
@@ -193,8 +198,29 @@ def _find_marker(marker, ids, spaces, tokenizer):
         while blank and width < spaces and end < len(ids):
             count, blank = _token_spaces(ids[end], tokenizer)
             width, end = width + count, end + 1
-        if width < spaces: unspaced.append(i)
+        if width < spaces or (follows and not follows(ids, i)): unspaced.append(i)
     return found, unspaced
+pass
+
+
+def _follows_newline(marker, tokenizer):
+    """For a plain-text marker that dropped its leading newline: a check that `ids` have it before position i."""
+    core, left, _ = marker
+    lead = tokenizer.decode(left) if left else ""
+    if "\n" not in lead: return None
+    added = _added_tokens(tokenizer)
+    if any(str(added.get(i, "")).strip() for i in core): return None
+    ends = _functools.lru_cache(maxsize = 1 << 16)(lambda before: tokenizer.decode(list(before)).endswith(lead))
+    return lambda ids, i: i > 0 and (ends((ids[i - 1],)) or ends(tuple(ids[max(0, i - len(lead)) : i])))
+pass
+
+
+def _tell_apart(marker, part, other, tokenizer):
+    """Only the newline tells "\\nUser:" from "\\nSuperUser:": keep it when one marker holds the text of the other."""
+    core, left, right = marker
+    if (part.strip() in other or other.strip() in part) and _follows_newline(marker, tokenizer):
+        return left + core, [], right
+    return marker
 pass
 
 
@@ -1124,18 +1150,23 @@ def train_on_responses_only(
                 _probe_text = _seen.pop(None)
                 _probe_ids = tokenizer(_probe_text, add_special_tokens = False).input_ids
                 _parts = []
-                for given, found in zip((instruction_part, response_part), _detected):
+                def _count(marker, spaces):
+                    at, wrong = _find_marker(marker, _probe_ids, spaces, tokenizer, _follows_newline(marker, tokenizer))
+                    return len(at) - len(wrong)
+                for given, found, other, found_other in zip(
+                    (instruction_part, response_part), _detected, (response_part, instruction_part), _detected[::-1]):
                     marker, spaces = _free_final_spaces(_find_common_token_ids(given, tokenizer, True), given, tokenizer)
-                    at, unspaced = _find_marker(marker, _probe_ids, spaces, tokenizer)
                     core = _seen.get(found) or _find_common_token_ids(found, tokenizer, True)
-                    if len(at) - len(unspaced) < len(_find_marker(core, _probe_ids, 0, tokenizer)[0]):
+                    marker = _tell_apart(marker, given, other, tokenizer)
+                    core = _tell_apart(core, found, found_other, tokenizer)
+                    if _count(marker, spaces) < _count(core, 0):
                         contextual[found] = core
                         tail = given[len(given.rstrip()):]
                         tail = tail[:len(tail) - len(tail.lstrip(" "))]
                         final_spaces[found] = len(tail) if found + tail in _probe_text else 0
                         given = found
                     _parts.append(given)
-                _adopted = _parts[1] != response_part
+                _adopted = response_part != _detected[1]
                 instruction_part, response_part = _parts
             if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
                 header = _detected[1].strip().removesuffix("<think>").rstrip()
@@ -1162,7 +1193,7 @@ def train_on_responses_only(
     Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
-    spaced_markers = []
+    Q_spaces = A_spaces = 0
     skip_spaces = final_spaces.get(response_part, 0)
     if force_match and not native_tokens and not _auto_parts:
         Q, A = (Q_must, Q_left, Q_right), (A_must, A_left, A_right)
@@ -1172,8 +1203,18 @@ def train_on_responses_only(
         shared = min(len(free_Q[0]), len(free_A[0]))
         if (Q_spaces or A_spaces) and free_Q[0][:shared] != free_A[0][:shared]:
             (Q_must, Q_left, Q_right), (A_must, A_left, A_right) = free_Q, free_A
-            spaced_markers = [(marker, spaces) for marker, spaces in ((free_Q, Q_spaces), (free_A, A_spaces)) if spaces]
             skip_spaces = skip_spaces or A_spaces
+        else: Q_spaces = A_spaces = 0
+
+    # "1### Response:" in a question is not the marker "\n### Response:".
+    if force_match:
+        Q_must, Q_left, Q_right = _tell_apart((Q_must, Q_left, Q_right), instruction_part, response_part, tokenizer)
+        A_must, A_left, A_right = _tell_apart((A_must, A_left, A_right), response_part, instruction_part, tokenizer)
+    A_follows = _follows_newline((A_must, A_left, A_right), tokenizer) if force_match else None
+    Q_follows = _follows_newline((Q_must, Q_left, Q_right), tokenizer) if force_match else None
+    checked_markers = []
+    if Q_spaces or A_spaces or Q_follows or A_follows:
+        checked_markers = [((Q_must,), Q_spaces, Q_follows), ((A_must,), A_spaces, A_follows)]
 
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
@@ -1199,8 +1240,10 @@ def train_on_responses_only(
     alternate_header = None
     if (_auto_parts or _adopted) and response_part.endswith("\n") and not A_right and len_A_must > 1:
         double = tokenizer(response_part + "\n", add_special_tokens = False).input_ids
+        if double[:len(A_left)] == A_left: double = double[len(A_left):]
         if double[:-1] == A_must[:-1] and double[-1] != A_must[-1]:
             alternate_header = double
+            if A_follows: checked_markers.append(((double,), 0, A_follows))
 
     Q_first = Q_must[0]
     len_Q_must = len(Q_must)
@@ -1484,7 +1527,7 @@ def train_on_responses_only(
         set(A_must) | set(Q_must) | set(message_start),
         role_stops = role_stop_ids,
     )
-    if forged_filler is None and spaced_markers:
+    if forged_filler is None and checked_markers:
         forged_filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
                               if i not in Q_must and i not in A_must), None)
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
@@ -1896,9 +1939,9 @@ def train_on_responses_only(
                         while visible and mask[visible - 1] == 0:
                             visible -= 1
                 forged = _forged_positions(source_list, tool_ranges, visible)
-            if spaced_markers and forged_filler is not None:
+            if checked_markers and forged_filler is not None:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
-                forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer)[1] for m, s in spaced_markers))
+                forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer, f)[1] for m, s, f in checked_markers))
             if forged:
                 input_ids = list(input_ids)
                 for i in forged: input_ids[i] = forged_filler
