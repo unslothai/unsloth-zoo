@@ -34,6 +34,7 @@ import sys
 import traceback
 import warnings
 import shutil
+import signal
 import torch
 from torch import __version__ as torch_version
 import json
@@ -43,6 +44,7 @@ import functools
 import contextlib
 import itertools
 import threading
+import time
 import weakref
 import inspect
 import textwrap
@@ -3326,6 +3328,109 @@ def keep_muse_video_like_vllm(config):
 pass
 
 
+def _vllm_request_ids(engine):
+    # Both: a stop can land between the output processor and the engine core.
+    states = getattr(getattr(engine, "output_processor", None), "request_states", ())
+    core = getattr(getattr(engine, "engine_core", None), "engine_core", None)
+    return {*states, *getattr(getattr(core, "scheduler", None), "requests", ())}
+pass
+
+
+def _abort_vllm_requests(engine, kept):
+    # All Unsloth Zoo code licensed under LGPLv3
+    # A second Ctrl-C would leave the abort half done.
+    main = threading.current_thread() is threading.main_thread()
+    handler = signal.getsignal(signal.SIGINT) if main else None
+    if handler is not None: signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        ids = _vllm_request_ids(engine) - kept
+        if ids:
+            # vLLM >= 0.14 has to be told that these are internal ids.
+            internal = "internal" in inspect.signature(engine.abort_request).parameters
+            engine.abort_request(list(ids), **({"internal": True} if internal else {}))
+        left = _vllm_request_ids(engine) - kept
+        if left: engine.engine_core.abort_requests(list(left))
+        # n > 1: aborting the children keeps the parent.
+        parents = getattr(engine.output_processor, "parent_requests", {})
+        for name in [k for k, parent in parents.items() if kept.isdisjoint(parent.child_requests)]: del parents[name]
+    except Exception as error:
+        logger.warning(f"Unsloth: vLLM kept the requests of a stopped call: {error}")
+    finally:
+        if handler is not None: signal.signal(signal.SIGINT, handler)
+pass
+
+
+@contextlib.contextmanager
+def _stop_between_vllm_steps(engine):
+    """Ctrl-C inside a step leaves vLLM's worker half updated, or its message to the engine core half sent: later calls
+    fail, hang or answer wrongly. So it waits for the step, or for another Ctrl-C two seconds later if the step hangs."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    main = threading.current_thread() is threading.main_thread()
+    handler = signal.getsignal(signal.SIGINT) if main else None
+    if engine is None or not callable(handler) or hasattr(handler, "_unsloth_between_steps"):
+        yield
+        return
+    busy, pressed = False, None
+
+    def on_ctrl_c(signum, frame):
+        nonlocal pressed
+        if busy and (pressed is None or time.monotonic() - pressed < 2):
+            if pressed is None: pressed = time.monotonic()
+            return
+        pressed = None
+        handler(signum, frame)
+    on_ctrl_c._unsloth_between_steps = True
+
+    def whole(original):
+        @functools.wraps(original)
+        def call(*args, **kwargs):
+            nonlocal busy
+            busy = True
+            try: result = original(*args, **kwargs)
+            finally: busy = False
+            if pressed is not None: on_ctrl_c(signal.SIGINT, None)
+            return result
+        return call
+
+    own = {name: vars(engine).get(name) for name in ("add_request", "step") if hasattr(engine, name)}
+    signal.signal(signal.SIGINT, on_ctrl_c)
+    try:
+        for name in own: setattr(engine, name, whole(getattr(engine, name)))
+        yield
+    finally:
+        for name, value in own.items():
+            if value is not None: setattr(engine, name, value)
+            else: vars(engine).pop(name, None)
+        signal.signal(signal.SIGINT, handler)
+pass
+
+
+def patch_vllm_stopped_generate(cls = None):
+    """Ctrl-C leaves its requests in vLLM: the next call would answer them too, or fail on the used prefix cache."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if cls is None:
+        # patch_vllm() also runs without vLLM.
+        try: from vllm import LLM as cls
+        except ImportError: return
+    def wrap(original):
+        @functools.wraps(original)
+        def unsloth_abort_when_stopped(self, *args, **kwargs):
+            engine = getattr(self, "llm_engine", None)
+            kept = _vllm_request_ids(engine)
+            try:
+                with _stop_between_vllm_steps(engine): return original(self, *args, **kwargs)
+            except BaseException:
+                _abort_vllm_requests(engine, kept)
+                raise
+        unsloth_abort_when_stopped._unsloth_abort_when_stopped = True
+        return unsloth_abort_when_stopped
+    for name in ("generate", "chat", "beam_search"):
+        original = getattr(cls, name, None)
+        if original is None or getattr(original, "_unsloth_abort_when_stopped", False): continue
+        setattr(cls, name, wrap(original))
+pass
+
+
 def patch_vllm(debug = True):
     # Disable vLLM multiprocessing so we can access model_executor.
     logger.info(f'Unsloth: Patching vLLM')
@@ -3364,6 +3469,7 @@ def patch_vllm(debug = True):
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
+    patch_vllm_stopped_generate()
 pass
 
 
