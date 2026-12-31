@@ -142,9 +142,10 @@ def test_plain_markers_of_a_native_tokenizer_need_their_newline_too(monkeypatch)
     assert _trained(_tokenizer(), turns) == "Mass attracts mass." + EOS + "Red." + EOS
 
 
-def test_a_marker_that_holds_the_text_of_the_other_one_is_found():
-    turns = [("Name a color", "Red."), ("Explain gravity.", "Mass attracts mass.")]
-    text = _trained(_tokenizer(), turns, "\nUser:", "\nSuperUser:")
+@pytest.mark.parametrize("parts", [("\nUser:", "\nSuperUser:"), ("\nSuperUser:", "\nUser:")])
+def test_a_marker_that_holds_the_text_of_the_other_one_is_found(parts):
+    turns = [("Name a color", "Red."), ("Name two colors", "Mass attracts mass.")]
+    text = _trained(_tokenizer(), turns, *parts)
     assert text == "Red." + EOS + "Mass attracts mass." + EOS
 
 

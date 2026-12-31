@@ -1197,6 +1197,10 @@ def train_on_responses_only(
     # "1### Response:" in a question is not the marker "\n### Response:".
     A_follows = _follows_newline((A_must, A_left, A_right), tokenizer) if force_match else None
     Q_follows = _follows_newline((Q_must, Q_left, Q_right), tokenizer) if force_match else None
+    # One marker holds the text of the other ("\nUser:", "\nSuperUser:"): only the newline tells them apart.
+    if instruction_part.strip() in response_part or response_part.strip() in instruction_part:
+        if A_follows: A_must, A_left, A_follows = A_left + A_must, [], None
+        if Q_follows: Q_must, Q_left, Q_follows = Q_left + Q_must, [], None
     checked_markers = []
     if Q_spaces or A_spaces or Q_follows or A_follows:
         checked_markers = [((Q_must,), Q_spaces, Q_follows), ((A_must,), A_spaces, A_follows)]
@@ -1926,11 +1930,7 @@ def train_on_responses_only(
                 forged = _forged_positions(source_list, tool_ranges, visible)
             if checked_markers and forged_filler is not None:
                 source_list = input_ids if type(input_ids) is list else list(input_ids)
-                found = [(len(m[0]), *_find_marker(m, source_list, s, tokenizer, f)) for m, s, f in checked_markers]
-                if any(bad for _, _, bad in found):
-                    # "User:" inside a real "\nSuperUser:" is part of that marker.
-                    inside = {k: i + size for size, at, bad in found for i in set(at).difference(bad) for k in range(i, i + size)}
-                    forged = set(forged).union(i for size, _, bad in found for i in bad if i + size > inside.get(i, 0))
+                forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer, f)[1] for m, s, f in checked_markers))
             if forged:
                 input_ids = list(input_ids)
                 for i in forged: input_ids[i] = forged_filler
