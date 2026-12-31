@@ -9,6 +9,8 @@ from threading import Event, get_ident
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import platform
+
 import numpy as np
 import pytest
 
@@ -2058,6 +2060,14 @@ def test_simd_record_readers(bits, dtype, gs, monkeypatch):
     wide = bits == 3 and gs == 32
     copies = 96 if wide else 48
     tiled = mx.tile(tile, (copies,) + (1,) * (tile.ndim - 1))
+    if gs >= 64 and matmul.lane_qmm_available():
+        expected = matmul.simd_record_prefill(x[:128], tiled, bits, gs)
+        launch = Mock(wraps=matmul._record_tile(matmul._LaneRecord(bits, gs)))
+        with patch.object(matmul, "_record_tile", return_value=launch):
+            for m in (65, 96):
+                actual = matmul.simd_record_prefill(x[:m], tiled, bits, gs)
+                assert launch.call_args.kwargs["grid"] == (128 * (len(tiled) // 32) * 3, 1, 1)
+                assert mx.array_equal(actual.view(mx.uint16), expected[:m].view(mx.uint16)).item()
     for m in ((3, 4, 8, 19) if wide else (8, 19)):
         with patch.object(matmul, "_lane_simd_kernel", wraps=matmul._lane_simd_kernel) as launch:
             actual, = matmul.simd_record_products(x[:m], [tiled], bits, group_size=gs)
@@ -2317,3 +2327,160 @@ def test_packed_target_never_unpacks_at_one_to_eight_rows(bits, group_size):
         assert mx.allclose(outs[4], stock4, atol=0.05, rtol=0.02).item()
     finally:
         repack._restore(p)
+
+
+def test_simd_prefill_launch_geometry(monkeypatch):
+    dt = mx.bfloat16
+    launch = Mock(return_value=[mx.zeros((1,), dt)])
+    monkeypatch.setattr(matmul, "_record_tile", lambda layout: launch)
+    for m, n, bm, bn in ((65, 4096, 32, 32), (2048, 256, 32, 32), (2049, 256, 64, 64)):
+        matmul.simd_record_prefill(mx.zeros((m, 64), dt), mx.zeros((n, 9), mx.uint32), 4)
+        args = launch.call_args.kwargs
+        template = dict(args["template"])
+        assert (template["BM"], template["BN"]) == (bm, bn)
+        assert args["grid"] == (128 * (n // bn) * -(-m // bm), 1, 1)
+
+
+def test_simd_wide_warmup_per_format(monkeypatch):
+    dt = mx.bfloat16
+    monkeypatch.setattr(matmul, "_RECORD_WIDE_READY", set())
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *a, args: args == ((4, 64, "bfloat16"),))
+    launch = Mock(return_value=[mx.zeros((1,), dt)])
+    monkeypatch.setattr(matmul, "_record_wide_tile", lambda layout: launch)
+    matmul.compile_simd_record_wides([(4, 64, dt), (5, 64, dt)])
+    assert matmul._RECORD_WIDE_READY == {(4, 64, dt)}
+    for bits in (4, 5):
+        assert matmul._simd_record_plan(2048, 4096, 1024, bits, 64, dt, dt)[0] == (bits == 4)
+    matmul._RECORD_WIDE_READY.clear()
+    launch.side_effect = RuntimeError("unsupported kernel")
+    assert not matmul.compile_simd_record_wide(4, 64, dt)
+    launch.side_effect = RuntimeError("[METAL] Command buffer execution failed: Internal Error")
+    with pytest.raises(RuntimeError, match="Command buffer execution failed"):
+        matmul.compile_simd_record_wide(4, 64, dt)
+
+
+lane_only = pytest.mark.skipif(not matmul.lane_qmm_available(), reason="requires Apple GPU SIMD matrices")
+
+
+@lane_only
+def test_simd_record_small_prefill_grid(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    dtype = mx.bfloat16
+    x = mx.random.normal((2049, 1024), key=mx.random.key(1)).astype(dtype)
+    w = mx.random.normal((256, 1024), key=mx.random.key(2)).astype(dtype)
+    source = mx.quantize(w, group_size=64, bits=5)
+    tile = matmul.simd_record_pack(source, 5)
+    kernel = matmul._record_tile(matmul._LaneRecord(5, 64))
+    for rows, size, groups in ((1115, 32, 8 * 35), (2048, 32, 8 * 64), (2049, 64, 4 * 33)):
+        def checked(**args):
+            assert args["grid"] == (128 * groups, 1, 1)
+            assert dict(args["template"])["BM"] == dict(args["template"])["BN"] == size
+            return kernel(**args)
+
+        with patch.object(matmul, "_record_tile", return_value=checked):
+            actual = matmul.simd_record_prefill(x[:rows], tile, 5)
+        with patch.object(matmul, "record_prefill_grid", return_value=None):
+            expected = matmul.simd_record_prefill(x[:rows], tile, 5)
+        assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@lane_only
+@pytest.mark.parametrize("bits,gs,dtype", [(4, 64, mx.bfloat16), (5, 128, mx.float16)])
+def test_simd_record_partial_row_tiles(bits, gs, dtype):
+    x = mx.random.normal((1280, 512), key=mx.random.key(3)).astype(dtype)
+    w = mx.random.normal((576, 512), key=mx.random.key(4)).astype(dtype)
+    tile = matmul.simd_record_pack(mx.quantize(w, group_size=gs, bits=bits), bits, gs)
+    full = matmul.simd_record_prefill(x, tile, bits, gs)
+    for rows in (1025, 1056, 1057, 1115, 1183, 1248, 1279):
+        partial = matmul.simd_record_prefill(x[:rows], tile, bits, gs)
+        assert mx.array_equal(partial.view(mx.uint16), full[:rows].view(mx.uint16)).item()
+
+
+@lane_only
+@pytest.mark.parametrize("bits,gs,dtype", [(4, 64, mx.bfloat16), (5, 128, mx.float16)])
+def test_simd_record_wide_prefill_tile(bits, gs, dtype, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    matmul._RECORD_WIDE_READY.discard((bits, gs, dtype))
+    wide_ok = matmul.compile_simd_record_wide(bits, gs, dtype)
+    assert wide_ok or nax._nax_gpu() or int(platform.mac_ver()[0].split(".")[0]) < 26
+    x = mx.random.normal((1152, 384), key=mx.random.key(5)).astype(dtype)
+    tile = matmul.simd_record_pack(mx.quantize(mx.random.normal((1536, 384), key=mx.random.key(6)).astype(dtype), group_size=gs, bits=bits), bits, gs)
+    with patch.object(matmul, "record_prefill_grid", return_value=None):
+        ref, ref_tail = matmul.simd_record_prefill(x, tile, bits, gs), matmul.simd_record_prefill(x[:1081, 128:], tile, bits, gs)
+    base_k = matmul._record_tile(matmul._LaneRecord(bits, gs))
+    wide_k = matmul._record_wide_tile(matmul._LaneRecord(bits, gs)) if wide_ok else None
+    b_calls, w_calls = [], []
+    w_patch = dict(return_value=lambda **kw: (w_calls.append(kw), wide_k(**kw))[1]) if wide_ok else dict(side_effect=AssertionError)
+    with patch.object(matmul, "_record_tile", return_value=lambda **kw: (b_calls.append(kw), base_k(**kw))[1]), \
+            patch.object(matmul, "_record_wide_tile", **w_patch), patch.object(nax, "kernel_probe_passed", side_effect=AssertionError):
+        assert mx.array_equal(matmul.simd_record_prefill(x[:1024], tile[:1472], bits, gs).view(mx.uint16), ref[:1024, :1472].view(mx.uint16)).item()
+        assert dict(b_calls[-1]["template"])["BM"] == 64 and not w_calls
+        for rows in (1056, 1069, 1081, 1115, 1137):
+            out = matmul.simd_record_prefill(x[:rows], tile, bits, gs)
+            assert mx.array_equal(out.view(mx.uint16), ref[:rows].view(mx.uint16)).item()
+            if wide_ok:
+                assert w_calls[-1]["grid"] == (128 * 24 * -(-rows // 96), 1, 1) and len(b_calls) == 1
+            else:
+                assert dict(b_calls[-1]["template"])["BM"] == 64 and b_calls[-1]["grid"] == (128 * 24 * -(-rows // 64), 1, 1)
+        assert mx.array_equal(matmul.simd_record_prefill(x[:1081, 128:], tile, bits, gs).view(mx.uint16), ref_tail.view(mx.uint16)).item()
+
+
+@lane_only
+def test_simd_record_wide_probe_fallback_and_load_warmup(monkeypatch):
+    import io
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    dt = mx.bfloat16
+    with pytest.raises(RuntimeError):
+        mx.eval(matmul._record_tile(matmul._LaneRecord(4, 64))(
+            inputs=[mx.zeros((96, 64), dt), mx.zeros((64, 9), mx.uint32)], template=[("T", dt), ("X", dt), ("U", dt), ("BM", 96), ("BN", 64)],
+            grid=(128, 1, 1), threadgroup=(128, 1, 1), output_shapes=[(96, 64)], output_dtypes=[dt])[0])
+    with patch.object(matmul, "_record_wide_tile", return_value=lambda **kw: [mx.zeros(kw["output_shapes"][0], dt)]), pytest.raises(AssertionError):
+        matmul.probe_simd_record_wide(4, 64, "bfloat16")
+    x, orig_p = mx.random.normal((2048, 384), key=mx.random.key(9)).astype(dt), nax.kernel_probe_passed
+    for decline in (True, False):
+        root = nn.Module()
+        root.layers = [_qlinear(384, n, bits=b, group_size=64, dtype=dt, freeze=True) for b, n in ((4, 1536), (5, 1088), (6, 256))]
+        root.eval()
+        mx.eval(root.parameters())
+        p0 = root.layers[0]
+        ref0 = mx.quantized_matmul(x[:1024], p0.weight, p0.scales, p0.biases, transpose=True, group_size=64, bits=4)
+        with patch.object(matmul, "record_prefill_grid", return_value=None):
+            exact0 = matmul.simd_record_prefill(x[:1024], matmul.simd_record_pack((p0.weight, p0.scales, p0.biases), 4, 64), 4, 64)
+        mx.eval(ref0, exact0)
+        monkeypatch.setattr(inference, "_lane_coverage", lambda *_: (None, object(), [root], list(root.layers)))
+        matmul._RECORD_WIDE_READY.clear()
+        matmul._compile_record_tile.cache_clear()
+        orig_b, orig_w, seen = matmul._record_tile, matmul._record_wide_tile, []
+        def wrap(fn, tag):
+            return lambda layout: (k := fn(layout)) and (lambda **kw: (seen.append(((tag, layout, tuple(kw["template"]), tuple((a.dtype, a.ndim == 0, a.size < 8) for a in kw["inputs"]), tuple(kw["output_dtypes"])), (r := k(**kw))[0])), r)[1])
+        with patch.object(matmul, "_record_tile", side_effect=wrap(orig_b, "base")), patch.object(matmul, "_record_wide_tile", side_effect=wrap(orig_w, "wide")):
+            with patch.object(nax, "kernel_probe_passed", side_effect=lambda k, *a, **kw: False if k == matmul.RECORD_WIDE_PROBE_KEY and decline else orig_p(k, *a, **kw)):
+                repack.repack_target(root)
+            warmed = {sig for sig, arr in seen if (buf := io.StringIO(), mx.export_to_dot(buf, arr)) and "shape=rectangle" not in buf.getvalue()}
+            seen.clear()
+            with patch.object(nax, "kernel_probe_passed", side_effect=AssertionError):
+                outs = [p(x[:m]) for m in (1024, 2048) for p in root.layers]
+                mx.eval(*outs)
+            assert seen and {sig for sig, _ in seen} <= warmed
+            if decline:
+                assert not matmul._RECORD_WIDE_READY
+            assert any(s[0] == "wide" for s, _ in seen) == any(
+                (b, 64, dt) in matmul._RECORD_WIDE_READY for b in (4, 5)
+            )
+            assert mx.array_equal(outs[0].view(mx.uint16), exact0.view(mx.uint16)).item() and mx.allclose(outs[0].astype(mx.float32), ref0.astype(mx.float32), atol=2e-4, rtol=8e-3).item()
+
+
+@lane_only
+def test_simd_record_tail_compiles_at_packing(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    matmul._compile_record_tile.cache_clear()
+    for dtype, bits in ((mx.float16, 5), (mx.bfloat16, 4)):
+        p = _qlinear(512, 4096, bits=bits, dtype=dtype, freeze=True)
+        owners = Counter(map(id, p.values()))
+        launch = Mock(wraps=matmul._record_tile(matmul._LaneRecord(bits, 64)))
+        with patch.object(matmul, "_record_tile", return_value=launch):
+            _, record = repack._prepare_one(p, owners, head=False)
+            warm = launch.call_args.kwargs["template"]
+            matmul.simd_record_prefill(mx.zeros((87, 512), dtype), record.repacked, bits)
+            assert launch.call_count == 2 and warm == launch.call_args.kwargs["template"]

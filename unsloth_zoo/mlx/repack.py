@@ -5552,6 +5552,8 @@ def repack_target(model):
                             else:
                                 batch.flush()
                                 _repack_one(projection, owners, head = is_head, verifier = verifier)
+                if simd:
+                    _warm_simd_prefill(languages)
                 batch.flush()
         except BaseException:
             if not nax.nax_available():
@@ -5576,6 +5578,16 @@ def _served_widths(model):
     tile = inference.lane_tile_rows(model)
     below = max((band for band in (1, *VERIFY_BANDS) if band < tile), default=1)
     return tuple(range(below + 1, tile + 1)) if tile in VERIFY_BANDS else ()
+
+
+def _warm_simd_prefill(roots):
+    shapes = {
+        (*m.logical_shape, m.bits, m.group_size, m.dtype)
+        for root in roots for _, m in root.named_modules() if simd_record(m)
+    }
+    matmul.compile_simd_record_wides((b, gs, dt) for n, _, b, gs, dt in shapes if n % 64 == 0)
+    for shape in sorted(shapes, key=str):
+        matmul.warm_simd_record_prefill(*shape, probe=False)
 
 
 def _target_layout(p, source, simd):
@@ -5620,6 +5632,9 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
     if layout == _SIMD_PROFILE:
         if head:
             return None
+        gs = projection.group_size
+        if gs >= 64 and n % 64 == 0 and _native_simd_qmm_splits(96, n, groups * gs, gs) == 1:
+            matmul._compile_record_tile(projection.bits, gs, dtype, 32, 32, dtype)
         tile = matmul.simd_record_pack(source, projection.bits, projection.group_size)
         record = RepackedRecordLinear(tile, dtype, projection.get("bias"), bits=projection.bits, group_size=projection.group_size)
         vars(record)["_repack_profile"] = _SIMD_PROFILE
