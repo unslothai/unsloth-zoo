@@ -592,6 +592,9 @@ def test_strip_fp8_suffix():
     assert _strip_fp8_suffix("org/model-fp8") == "org/model"
     assert _strip_fp8_suffix("unsloth/GLM-5.2") is None
     assert _strip_fp8_suffix("unsloth/Llama-3.1-8B-Instruct") is None
+    assert _strip_fp8_suffix("models-fp8/lesson") is None
+    assert _strip_fp8_suffix(r"C:\models_FP8\lesson") is None
+    assert _strip_fp8_suffix("models-fp8/lesson-FP8/") == "models-fp8/lesson"
 
 
 def _write_16bit_model(path):
@@ -607,6 +610,8 @@ def test_resolve_fp8_16bit_sibling_local(tmp_path):
     assert got is not None and str(got).endswith("GLM-5.2") and "FP8" not in str(got)
     assert _resolve_fp8_16bit_sibling(str(tmp_path / "Nonexistent-FP8")) is None
     assert _resolve_fp8_16bit_sibling(str(tmp_path / "GLM-5.2")) is None
+    # A model saved inside the FP8 folder is not a copy of GLM-5.2.
+    assert _resolve_fp8_16bit_sibling(str(tmp_path / "GLM-5.2-FP8" / "lesson")) is None
 
 
 def test_resolve_fp8_16bit_sibling_quantized_sibling_ignored(tmp_path):

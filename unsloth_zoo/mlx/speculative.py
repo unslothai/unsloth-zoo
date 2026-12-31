@@ -475,6 +475,7 @@ class DraftController:
         self.draft_acceptance = [_Ema(self._PRIOR_ACCEPTANCE) for _ in range(self.max_depth)]
         self.copy_acceptance = _Ema(self._PRIOR_ACCEPTANCE)
         self.head_misses: deque[list[int]] = deque(maxlen = 15)
+        self.head_budget = 0.0
         self.verify_cost: dict[int, dict[int, _Ema]] = {}
         self.plain_cost: dict[int, _Ema] = {}
         self.draft_cost = {depth: _Ema() for depth in range(1, self.max_depth + 1)}
@@ -2433,6 +2434,7 @@ class SpeculativeEngine:
         eligible = [s for s in scans if not callable(getattr(s, "below_coverage_cap", None)) or s.below_coverage_cap()]
         if not eligible or (budget := self._scan_miss_budget(eligible[0])) is None:
             return
+        self.controller.head_budget = budget
         for scan in eligible:
             scan.miss_budget = budget
 
@@ -2446,10 +2448,18 @@ class SpeculativeEngine:
             if not state.speculates or (getattr(self.drafter, "reads_target_kv", False) and _packed_kv(row.cache)):
                 draft_cache = self.drafter.new_cache()
             elif isinstance(self.drafter, ContextDrafter):
-                head_scan = getattr(self.drafter._draft, "head_scan", None)
-                scan = head_scan(row.prompt, self.controller.head_misses) if row.hidden is not None and head_scan is not None else None
-                if scan is not None and (budget := self._scan_miss_budget(scan)) is not None:
-                    scan.miss_budget = budget
+                draft, past = self.drafter._draft, self.controller.head_misses
+                scan = draft.head_scan(row.prompt, past) if row.hidden is not None and getattr(draft, "head_scan", None) else None
+                if scan is not None:
+                    if getattr(draft, "_scan_ratio", None) and draft._drop_scan is None and len(past) == past.maxlen:
+                        from .inference import _VERIFY_LOCK
+                        with _VERIFY_LOCK:
+                            if draft._drop_scan is None and draft._head_seconds and self.controller.head_budget:
+                                scan.miss_budget = self.controller.head_budget * draft._wide_head_seconds / min(draft._head_seconds)
+                                draft._drop_scan = scan._skips(draft._scan_ratio)
+                                if draft._drop_scan:
+                                    draft.finish_trial(self.drafter, False)
+                    scan.miss_budget = self._scan_miss_budget(scan)
                 kwargs = {k: v for k, v in (("tree_rows", initial_tree_rows), ("scan", scan), ("rows", row.prompt_rows)) if v}
                 if state.sample.temperature > 0:
                     kwargs["sampling"] = (state.sample.seed, 1.0 / state.sample.temperature)
@@ -2878,18 +2888,10 @@ class SpeculativeEngine:
         if not getattr(self.drafter, "attention_tree", False):
             with tree_verify(block, size):
                 return self._verify(inputs)
-        if size is not None:
-            width = size()
-            if getattr(self._tree_budget(), "compare_chain", False):
-                from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
-
-                if width <= DECODE_BLOCK_SIZE and block.depth.tolist()[width - 1] == width - 1:
-                    return self._verify(inputs[:, :width])
-            inputs, block = inputs[:, :width], block.first(width)
         txn = None
         try:
             with self._verifying(inputs):
-                out, txn = verify_attention_tree(self.lm, inputs, self._cache, block,
+                out, txn = verify_attention_tree(self.lm, inputs, self._cache, block, size,
                                                  require_split = not self.drafter.fast_verify, **self._kwargs())
             return out.logits, self._hidden(out), txn
         except BaseException:
@@ -3218,7 +3220,7 @@ class SpeculativeEngine:
         return [taken]
 
     def _round(self, plan: RoundPlan, states: list[RowState], *, retry: bool = False) -> list[list[int]] | None:
-        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, first_use_work
+        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, commit_verified, first_use_work
 
         if self._round_budget is not None and self._invariant and len(self._rows) == 1 and _fast_verify_held(self.lm):
             self._round_budget.enter_context(_buffer_budget(MLX_MAX_OPS_PER_BUFFER = 512, MLX_MAX_MB_PER_BUFFER = 4096))
@@ -3399,7 +3401,7 @@ class SpeculativeEngine:
                         self._materialize_deferred()
                         self.lm(inputs[:, : prefix[0]], cache = self._cache, **self._position_kwargs())
                     else:
-                        transaction.commit(prefix)
+                        commit_verified(transaction, prefix)
                 if len(set(prefix)) > 1:
                     # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
                     for entry in self._cache:
@@ -3682,7 +3684,7 @@ def _prompt_tail_prefill(upstream: type) -> type:
                 self.kwargs = {"return_hidden": True}
             context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
             self.window = self.rows = 0
-            if (isinstance(context, ContextDrafter) and context.context_rows and isinstance(drafter._request, EngineRow)
+            if (isinstance(context, ContextDrafter) and context.context_rows and drafter._request is not None
                     and context.context_rows >= context.max_lag):
                 # Keeping a whole window preserves the initial prefetch trigger.
                 self.window = context.context_rows
@@ -4873,14 +4875,16 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
         lane_drafter_head(model, getattr(target, "lm_head", None) or getattr(language, "lm_head", None))
     if isinstance(drafter, ContextDrafter):
         drafter._draft = markov_tree_drafter(model, sparse_drafter(model, target, drafter._draft))
-        from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, attention_tree_target, fast_verify_covers, verify_tile_rows
+        from .inference import _MarkovTreeDrafter, _SparseDrafter, _VERIFY_GDN_MAX_ROWS, _lane_coverage, attention_tree_target, fast_verify_covers, verify_tile_rows
 
         covered = fast_verify_covers(target) and (drafter.fast_verify or not attention_tree_target(language))
-        if (isinstance(drafter._draft, _SparseDrafter) and covered
+        can_extend = (isinstance(drafter._draft, _SparseDrafter) and (covered or lazy)
                 and drafter.predraft_rows >= _VERIFY_GDN_MAX_ROWS
-                and not any(getattr(getattr(layer, "self_attn", None), "is_causal", False) for layer in model.layers)):
+                and not any(getattr(getattr(layer, "self_attn", None), "is_causal", False) for layer in model.layers))
+        dense = can_extend and not any(hasattr(module, "switch_mlp") for _, module in target.named_modules())
+        if covered and can_extend:
             rows = _VERIFY_GDN_MAX_ROWS
-            if not any(hasattr(module, "switch_mlp") for _, module in target.named_modules()):
+            if dense:
                 # Rows past the tile of most projections pay extra tile multiplies; sparse targets keep the gate alone.
                 rows = min(rows, verify_tile_rows(target))
                 if drafter.fast_verify:
@@ -4888,7 +4892,7 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
                     drafter.min_verify_rows = min(drafter.trained_depth + 1, rows)
             drafter.extended_depth = max(drafter.trained_depth, rows - 1)
             # On a sparse target each row brings its own experts, so each round sizes its tree within the trained block.
-            if not any(hasattr(module, "switch_mlp") for _, module in target.named_modules()):
+            if dense:
                 drafter.tree_widths = (drafter.trained_depth + 1, 16) if drafter.extended_depth >= 15 else (drafter.trained_depth + 1,)
                 drafter.wide_rows = 16 if drafter.trained_depth < 15 else 0
             else:
@@ -4910,6 +4914,10 @@ def _build_pinned(wrapper, model, target, lazy, quantize, kwargs):
             drafter.wide_rows = min(drafter.trained_depth + 1, _SPLIT_VERIFY_MAX_ROWS) if drafter.trained_depth >= _NARROW_TREE_ROWS else 0
             if 0 < drafter.wide_rows <= verify_tile_rows(target, drafter.fast_verify):
                 drafter.tree_widths += (drafter.wide_rows,)
+        if drafter.fast_verify and isinstance(drafter._draft, _SparseDrafter) and (drafter.wide_rows == 16 or
+                lazy and dense and not drafter.attention_tree and drafter.trained_depth < 15 and _lane_coverage(target, None)[2]):
+            drafter._draft._scan_bytes = drafter._draft.scan_bytes(lazy)
+            weight_bytes += drafter._draft._scan_bytes
         if not lazy and (drafter.attention_tree or covered):
             language.__dict__["_unsloth_warm_drafter"] = weakref.ref(drafter)  # for `warm_speculative_rounds`
     drafter.weight_bytes = weight_bytes + getattr(getattr(drafter, "_shortlist", None), "nbytes", 0)
@@ -5035,8 +5043,7 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, widths:
         for turn, rows in enumerate((wide, narrow) * 4):
             trips += [_round_trip() for _ in range(8)]
             budget.pinned = rows
-            # A recurrent target's 8-row round, unlike a wide one cut to 8, starts no wide verify.
-            plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = wide if attention_only else rows)
+            plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = rows)
             started = time.perf_counter()
             if engine._round(plan, engine._states()) is None:
                 return False, None
@@ -5057,6 +5064,15 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, widths:
 
 
 def _warm_trees(engine: SpeculativeEngine, drafter: ContextDrafter, work: Callable[[int], float]) -> None:
+    from .inference import _SparseDrafter
+
+    _warm_tree_budget(engine, drafter, work)
+    draft = getattr(drafter, "_draft", None)
+    if isinstance(draft, _SparseDrafter):
+        draft.finish_trial(drafter, drafter.fast_verify and drafter.wide_rows == 16 and drafter.tree_budget is not None)
+
+
+def _warm_tree_budget(engine, drafter, work):
     from .inference import _AttentionTreeUnavailable, _LANE_LOW_ROWS, _tree_rows_exact, _unless_failed_buffer, attention_tree_fits, split_tree_widths, tree_verify_matches
 
     drafter.tree_budget = None

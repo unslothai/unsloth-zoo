@@ -639,6 +639,7 @@ def test_vlm_prefill_reports_each_chunk_past_the_reused_prefix():
     rules = " ".join(f"Rule {i}: answer tersely." for i in range(150))
     prompt = apply_chat_template(processor, model.config, f"Name a colour. {rules}", num_images=0)
     chunks = lambda total, *cached: [(n, total, *cached) for n in [*range(256, total - 1, 256), total - 1]]
+    merged = lambda total, *cached: [(n, total, *cached) for n in range(256, total, 256)]
 
     def batched(request):
         heard, order = [], []
@@ -657,11 +658,11 @@ def test_vlm_prefill_reports_each_chunk_past_the_reused_prefix():
 
     heard, cold = batched(None)
     length = cold.prompt_token_count
-    assert length > 1024 and heard == chunks(length, 0)
+    assert length > 1024 and heard == merged(length, 0)
     single = []
     with vlm_prefill_progress(lambda *progress: single.append(progress)):
         list(stream_generate(model, processor, prompt, None, max_tokens=1, prefill_step_size=256))
-    assert single == chunks(length)
+    assert single in (chunks(length), merged(length))
     # A row resuming its own cache counts only the columns past it.
     banked = _RowCacheState(make_prompt_cache(model.language_model), {512})
     batched(banked)
@@ -705,7 +706,7 @@ def test_batched_generation_rows_hear_their_prompt_chunks_and_decode_unchanged()
     colour, fruit = (apply_chat_template(processor, model.config, f"{rules} Name a {thing}.", num_images=0) for thing in ("colour", "fruit"))
     plain, _, total = run(model, processor, [colour, fruit], (), prefill_batch_size=1)
     tokens, heard, _ = run(model, processor, [colour, fruit], (1,), prefill_batch_size=1)
-    assert tokens == plain and heard[1] == chunks(total)  # the last token runs with the first decode step
+    assert tokens == plain and heard[1] == [(n, total, 0) for n in range(128, total, 128)]
     assert speculative_prompt_progress_unavailable_reason() is None
     with BatchStream(model, processor, defaults=GenerationDefaults(max_tokens=2, prefill_step_size=128),
                      speculative=SpeculativeDraft(DraftController(max_depth=0, max_copy=16))) as stream:
@@ -3996,14 +3997,14 @@ def _packed_codes(codes, bits):   # MLX's layout: a little-endian bitstream of `
 
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("groups", [17, 20])
 @nax_only
-def test_nax_int8_prefill_partial_is_exact(bits, group_size):
+def test_nax_int8_prefill_partial_is_exact(bits, group_size, groups):
     import numpy as np
     from unsloth_zoo.mlx import nax
 
-    # Integer activations peak at 127 per activation group (or per row for rowwise W8A8) and quantize exactly in bf16; 17 quant groups span a full and a partial block.
     rng = np.random.default_rng(bits)
-    E, N, K, G, span = 3, 320, 17 * group_size, 17, min(group_size, 64)
+    E, N, K, G, span = 3, 320, groups * group_size, groups, min(group_size, 64)
     assert nax.int8_qmm_supported(N, K, group_size, bits, "affine") and nax.int8_prefill_expert_min_rows(E, bits)
     peaks = (np.arange(0, K, span)[:, None] + [0, 11, 22]).ravel()
     codes = rng.integers(0, 1 << bits, (E, N, K), dtype = np.uint8)
@@ -4034,6 +4035,27 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size):
     y = nax.int8_qmm(x, w[0], s[0], b[0], bits)
     rows = mx.isnan(y).any(axis = 1)
     assert rows.tolist() == [i == 70 for i in range(131)]
+
+
+@nax_only
+def test_int8_activation_quads():
+    import numpy as np
+    from unsloth_zoo.mlx import nax
+
+    rng = np.random.default_rng(94)
+    codes = rng.integers(-126, 127, (3, 67, 64), dtype=np.int8)
+    codes[:, :, -1] = -127
+    scales = rng.choice([1, 2, 4, 8], codes.shape[:2])
+    x = mx.array((codes * scales[:, :, None]).reshape(3, -1), mx.bfloat16)
+    for bits in (4, 5):
+        q, s, high, low, valid = nax._int8_quantize_activations(x, 64, bits, bounded=True)
+        order = [0, 2, 4, 6, 1, 3, 5, 7] if bits == 4 else list(range(8))
+        assert mx.all(valid).item() and np.array_equal(np.asarray(s), scales.T)
+        assert np.array_equal(np.asarray(q).reshape(-1, 8), codes.reshape(-1, 8)[:, order])
+        sums = high.astype(mx.float32) + low.astype(mx.float32)
+        assert np.array_equal(np.asarray(sums), np.pad(codes.sum(-1) * scales, ((0, 0), (0, 13))))
+    x[1, -1], x[2, 7 * 64 + 23] = mx.inf, mx.nan
+    assert mx.all(nax._int8_quantize_activations(x, 64, 4)[-1], axis=1).tolist() == [True, False, False]
 
 
 @nax_only
@@ -4896,7 +4918,6 @@ def test_nax_int8_prefill_row_thresholds():
     assert [lookup(*args) for lookup, args, _ in cases] == [rows for _, _, rows in cases]
 
 
-
 @real_mlx_only
 @metal_only
 def test_generation_mode_discovers_fusion_modules_once_per_entry(monkeypatch):
@@ -5159,8 +5180,6 @@ def test_g32_lane_readers_check_first_use_independently(monkeypatch, rejected):
     p.set_dtype(mx.bfloat16)
     result = [inference._nax_small_m_qmm(p, mx.ones((m, 2048), mx.bfloat16), (), inference._LANE_QMM_ROUTE, (1, 7)) for m in (1, 5, 4, 7)]
     assert [y is not None for y in result] == [rejected == 5, rejected == 1] * 2
-
-
 
 
 if _HAS_REAL_MLX:
@@ -6589,6 +6608,321 @@ def test_pin_packing_preserves_open_dense_scopes(monkeypatch, scopes):
     assert not (flags.keys() | {"_unsloth_repacked_nax_call"}) & vars(stock).keys()
 
 
+@real_mlx_only
+@pytest.mark.parametrize("bits,gs", [(5, 32), (6, 64), (8, 128)])
+def test_draft_scan_copy(monkeypatch, bits, gs):
+    head = _qlinear(512, 8448, bits = bits, group_size = gs, freeze = True)
+    draft = inference._SparseDrafter(Mock(lm_head = head), None, None, ())
+    owner = types.SimpleNamespace(weight_bytes = 123, tree_budget = types.SimpleNamespace(widest = 16))
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 0)
+    monkeypatch.setattr(mx, "device_info", lambda: {"max_recommended_working_set_size": 2 * draft.scan_bytes()})
+    monkeypatch.setattr(draft, "_head_probe", Mock(return_value = 1.))
+    work = inference._FIRST_USE_WORK[0]
+    draft.finish_trial(owner, True)
+    assert inference._FIRST_USE_WORK[0] == work + 1
+    dense = mx.dequantize(head.weight, head.scales, head.biases, gs, bits)
+    half = mx.quantize(dense[:, :256], gs, 4)
+    assert _same_bits(draft.compact.weights, half)
+    assert owner.weight_bytes - 123 == draft.scan_bytes() == sum(w.nbytes for w in half)
+    draft._head_probe.side_effect = [1.] * draft.HEAD_TIMINGS + [MemoryError()]
+    draft.finish_trial(owner, True)
+    assert draft.compact is None and draft._scan_ratio is None and owner.weight_bytes == 123
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("bits,gs,rows", [(5, 32, 7), (6, 64, 15), (8, 128, 7)])
+def test_draft_scan_rescoring(bits, gs, rows):
+    head = _qlinear(512, 16384, bits = bits, group_size = gs, freeze = True)
+    compact = inference._DraftHeadScan(head, 16384, 512)
+    x = mx.random.normal((rows, 512), key = mx.random.key(rows)).astype(mx.bfloat16)
+    source = head.weight, head.scales, head.biases
+    half = mx.quantize(mx.dequantize(*source, gs, bits)[:, :256], gs, 4)
+    ids = matmul.radix_shortlist(matmul.lane_qmm(x[:, :256], *half, gs, 4))
+    groups = 4 if rows == 15 and not nax.nax_available() else 1
+    exact = matmul._lane_indexed(x, *source, ids, gs, bits, simdgroups = groups)
+    got = inference._sparse_head_candidates(head, x, inference._sparse_head_shape(head), compact = compact)
+    assert _same_bits(got, (ids, exact))
+
+
+def _build_scan_drafter(monkeypatch, *, bits = 6, fast = True, block = 16, quantization = None, attention = True, experts = False):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.speculative.drafters.dflash2.config import DFlash2Config
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+    from unsloth_zoo.mlx import speculative
+
+    extra = {"layer_types": ["sliding_attention"] * 2, "sliding_window": 32} if hasattr(DFlash2DraftModel, "_window_context") else {}
+    model = DFlash2DraftModel(DFlash2Config(hidden_size = 256, intermediate_size = 256, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2, head_dim = 64, vocab_size = 2048,
+        block_size = block, mask_token_id = 0, target_layer_ids = [0], num_target_layers = 1,
+        conv_kernel_size = 3, conv_group_size = 64, selector_rank = 16, selector_top_k = 16, **extra)).eval()
+    model.set_dtype(mx.bfloat16)
+    base = sum(a.nbytes for _, a in tree_flatten(model.parameters()))
+    target = nn.Module()
+    target.config = types.SimpleNamespace(hidden_size = 256, num_hidden_layers = 1, vocab_size = 2048)
+    target._config = {"quantization": quantization}
+    target.rollback_speculative_cache = Mock()
+    target.embed_tokens = nn.Embedding(2048, 256)
+    target.lm_head = _qlinear(256, 2048, bits = bits) if bits else nn.Linear(256, 2048, bias = False)
+    target.set_dtype(mx.bfloat16)
+    target.eval()
+    if experts:
+        target.switch_mlp = nn.Module()
+    monkeypatch.setattr(inference, "attention_tree_target", lambda *_: attention)
+    monkeypatch.setattr(inference, "fast_verify_covers", lambda *_: False)
+    owner = speculative._built(speculative.ContextDrafter, model, target, lazy = not bits, fast_verify = fast)
+    assert isinstance(owner._draft, inference._SparseDrafter) and owner._draft.compact is None
+    return owner, base
+
+
+@apple_gpu_only
+def test_draft_scan_sizing(monkeypatch):
+    quant = {"bits": 4, "group_size": 64, "language_model.lm_head": {"bits": 6, "group_size": 32}}
+    owner, base = _build_scan_drafter(monkeypatch, bits = None, quantization = quant)
+    assert owner.weight_bytes == base + 2048 * 4 * 20
+    assert owner._draft.scan_bytes() == 0
+    quant["language_model.lm_head"] = {"bits": 6}
+    owner, base = _build_scan_drafter(monkeypatch, bits = None, quantization = quant)
+    assert owner.weight_bytes == base + 2048 * 2 * 36
+    for options in ({"bits": None}, {"bits": None, "quantization": {"bits": 4, "group_size": 64}},
+                    {"bits": 4}, {"fast": False}, {"block": 8}):
+        owner, base = _build_scan_drafter(monkeypatch, **options)
+        assert owner.weight_bytes == base
+    monkeypatch.setattr(inference, "predraft_attention", lambda _: 16)
+    for language, experts, block in ((False, False, 8), (True, False, 8), (True, True, 8), (True, False, 16)):
+        monkeypatch.setattr(inference, "_lane_coverage", Mock(return_value = (None, None, [1] if language else [], [])))
+        owner, base = _build_scan_drafter(monkeypatch, bits = None, block = block, quantization = quant,
+                                          attention = False, experts = experts)
+        assert owner.wide_rows == 0
+        assert owner.weight_bytes == base + (2048 * 2 * 36 if language and not experts and block == 8 else 0)
+
+
+@apple_gpu_only
+def test_draft_scan_timings(monkeypatch):
+    owner, _ = _build_scan_drafter(monkeypatch, block = 8)
+    owner.tree_budget = types.SimpleNamespace(widest = 16)
+    draft = owner._draft
+    with patch.object(inference, "_sparse_head_candidates", wraps = inference._sparse_head_candidates) as probes:
+        first = draft.head_seconds()
+        draft.finish_trial(owner, True)
+        assert draft._scan_ratio > 0 and draft._head_seconds == [first]
+        assert draft.head_seconds(True) == min(draft._head_seconds) and len(draft._head_seconds) == 2
+        calls = 3 * draft.HEAD_TIMINGS
+        assert [c.args[1].shape[1] for c in probes.call_args_list] == [7] * 3 + [15] * (2 * calls) + [7] * 3
+        assert [c.args[4] for c in probes.call_args_list] == [None] * (calls + 3) + [draft.compact] * calls + [None] * 3
+    with patch.object(mx, "default_device", return_value = mx.cpu):
+        assert draft.head_seconds(True) is None
+    with (patch.object(inference, "_sparse_head_candidates", return_value = (mx.ones(1), mx.zeros(1))) as scores,
+          patch.object(mx, "eval") as evaluate):
+        assert draft.head_seconds() == min(draft._head_seconds) and not scores.called
+        for _ in range(draft.HEAD_TIMINGS):
+            draft.head_seconds(True)
+        assert len(draft._head_seconds) == draft.HEAD_TIMINGS
+        assert evaluate.called and all(c.args[0] is scores.return_value[0] for c in evaluate.call_args_list)
+    for bad in (None, 0.0):
+        draft.finish_trial(owner, False)
+        with patch.object(draft, "_head_probe", side_effect = [bad] + [1.] * (2 * draft.HEAD_TIMINGS - 1)):
+            draft.finish_trial(owner, True)
+        assert draft.compact is not None and draft._scan_ratio is None
+
+
+@real_mlx_only
+def test_draft_scan_price_limits():
+    base, block = inference._HEAD_SCAN_BASE, inference._HEAD_SCAN_BLOCK
+    scan = inference._HeadScan(2 * base, miss_budget = 0.02)
+    assert scan._skips(0.875)
+    scan.note([base])
+    assert not scan._skips(0.875)
+    scan.note([1] * 119)
+    assert scan._skips() and not scan._skips(0.875)
+    scan.note(list(range(base, base + base // 2 - block, block)) * 2)
+    assert not scan.below_coverage_cap() and not scan._skips(0.875)
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("miss,prompt,drop", [
+    (1, [1] * 4, True), (769, [1] * 4, False), (1, [769, 1, 1, 1], False), (1, [769, 769, 1025, 1025], False),
+    (1, [769] + [1] * 299, True),
+])
+def test_draft_scan_rule(monkeypatch, miss, prompt, drop):
+    from unsloth_zoo.mlx import speculative as S
+
+    owner, base = _build_scan_drafter(monkeypatch, block = 8)
+    owner.tree_budget = S.SizedTreeBudget({8: 1., 16: 1.5})
+    draft = owner._draft
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    with patch.object(draft, "_head_probe", side_effect = [9, 8, 10, 11, 15, 12, 5, 13]):
+        draft.finish_trial(owner, True)
+    assert draft._scan_ratio == 5 / 8 and owner.weight_bytes == base + 2048 * 2 * 36
+    controller = S.DraftController(max_depth = owner.max_depth, max_window = 1)
+    hidden = mx.random.normal((1, 4, 256)).astype(mx.bfloat16)
+
+    def row(uid = 1, tokens = (1,) * 4, **kwargs):
+        return S.EngineRow(cache = [], pending = 1, prompt = tokens, hidden = hidden, uid = uid, **kwargs)
+
+    other = S.SpeculativeEngine(draft.target, S.DraftController(max_depth = owner.max_depth), owner)
+    other.add(row())
+    active = other._rows[0].draft.scan
+    active.miss_budget = 0.02
+    broad = [513, 1025, 1281, 1537]
+    for ending in ["limit"] * (controller.head_misses.maxlen - 4) + ["pair", "cancel", "stream"]:
+        engine = S.SpeculativeEngine(draft.target, controller, owner)
+        engine.round_refusal = "plain"
+        engine._step = lambda x: (mx.full((len(x),), 3, mx.int32), None, mx.broadcast_to(hidden, (len(x), 4, 256)))
+        engine.add(row(tokens = broad, max_tokens = 64 if ending in ("limit", "pair") else None))
+        if ending == "pair":
+            engine.add(row(2, broad, stop_tokens = {3}))
+        for state in engine._rows:
+            owner.push(state.draft, state.take([miss] * 62), mx.zeros((62, 256), mx.bfloat16))
+        steps = engine.step()
+        if ending == "stream":
+            assert next(steps).tokens == [3]
+            steps.close()
+            assert engine.rows == [1]
+        else:
+            assert [s.finished for s in steps] == ([True, True] if ending == "pair" else [ending == "limit"])
+            if ending == "cancel":
+                engine.remove(1)
+            assert not engine.rows
+    assert list(controller.head_misses) == [[int(miss == 769), 64]] * controller.head_misses.maxlen
+    assert draft._drop_scan is None and draft.compact is not None
+    engine = S.SpeculativeEngine(draft.target, controller, owner)
+    draft._head_seconds = [24, 16, 32, 20]
+    engine.add(row())
+    assert controller.head_budget == 0. and draft._drop_scan is None and draft.compact is not None
+    for i, ema in enumerate(controller.draft_acceptance):
+        ema.value = float(i == 0)
+    engine.token_wall_cost.value = 256.
+    engine._update_scan_budget()
+    assert controller.head_budget == engine._rows[0].draft.scan.miss_budget == 1 / 16
+    engine.remove(1)
+    # At 15 rows the budget is 1/32, so one miss in 64 ties the copy at 3/8 coverage.
+    engine.add(row(tokens = prompt))
+    assert engine._rows[0].draft.scan.miss_budget == 0.
+    assert draft._drop_scan is drop and (draft.compact is None) == drop
+    assert owner.weight_bytes == base + (0 if drop else 2048 * 2 * 36)
+    draft.tree(3, hidden, owner.model.make_cache(), 8, 8, active)
+    assert (active._runs is not None) == drop
+    draft.finish_trial(owner, False)
+    assert draft.compact is None and owner.weight_bytes == base
+    draft.finish_trial(owner, True)
+    controller.head_misses.extend([[0, 64]] * controller.head_misses.maxlen)
+    with patch.object(inference._HeadScan, "_skips", side_effect = AssertionError):
+        engine.add(row(2))
+    assert (draft.compact is None) == drop and owner.weight_bytes == base + (0 if drop else 2048 * 2 * 36)
+
+
+@apple_gpu_only
+def test_draft_scan_trial(monkeypatch):
+    from unsloth_zoo.mlx import speculative
+
+    owner, base = _build_scan_drafter(monkeypatch)
+    draft, size = owner._draft, 2048 * 2 * 36
+    assert owner.weight_bytes == base + size
+    engine = Mock(_rows = [Mock()], _stream = mx.default_stream(mx.gpu), _plain = lambda *_: [])
+    monkeypatch.setattr(inference, "attention_tree_fits", lambda *_: True)
+    monkeypatch.setattr(inference, "_tree_rows_exact", lambda *_: False)
+
+    def warm(offered):
+        before, weight = draft.compact, owner.weight_bytes
+        def trial(*args):
+            assert draft.compact is before and owner.weight_bytes == weight
+            return offered, 1.1 if offered else 1.5
+        with (patch.object(speculative, "_offer_wide_tree", side_effect = trial) as offer,
+              patch.object(draft, "_head_probe", wraps = draft._head_probe) as probes):
+            speculative._warm_trees(engine, owner, float)
+            assert offer.call_count == bool(owner.wide_rows)
+        if draft.compact is not None:
+            assert owner.tree_budget.widest == (16 if offered else 8)
+            assert [c.args[0] for c in probes.call_args_list] == [15 if offered else 7] * (2 * draft.HEAD_TIMINGS)
+        assert owner.weight_bytes == base + (0 if draft.compact is None else sum(a.nbytes for a in draft.compact.weights))
+
+    warm(False)
+    assert draft.compact is not None and owner.weight_bytes == base + size
+    with patch.object(mx, "device_info", return_value = {"max_recommended_working_set_size": 1}):
+        warm(True)
+        assert draft.compact is None
+    with patch.object(inference, "_DraftHeadScan", side_effect = MemoryError):
+        warm(True)
+        assert draft.compact is None
+    with patch.object(mx, "get_active_memory", return_value = 0), patch.object(
+        mx, "device_info", return_value = {"max_recommended_working_set_size": 2 * size}
+    ):
+        warm(True)
+    assert owner.weight_bytes == base + size
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    scan = draft.head_scan([769])
+    hidden = mx.random.normal((1, 4, 256)).astype(mx.bfloat16)
+    with patch.object(draft.compact, "candidates", wraps = draft.compact.candidates) as read:
+        draft.tree(3, hidden, owner.model.make_cache(), 8, 8, scan)
+        mx.eval(draft(3, hidden, owner.model.make_cache(), 8, None, scan = scan))
+        assert read.call_count == 2 and scan._runs is None
+    with patch.object(draft.compact, "candidates", return_value = None):
+        draft.tree(3, hidden, owner.model.make_cache(), 8, 8, scan)
+        assert scan._runs is not None
+    head, x = draft.head, hidden[0]
+    head.scales = -head.scales
+    shape = inference._sparse_head_shape(head)
+    expected = inference._sparse_head_candidates(head, x, shape, scan)
+    assert _same_bits(inference._sparse_head_candidates(head, x, shape, scan, draft.compact), expected)
+    warm(False)
+    assert draft.compact is not None
+    warm(True)
+    assert draft.compact is not None
+    owner.fast_verify = False
+    with patch.object(inference, "split_tree_widths", side_effect = lambda *args: args[-1]):
+        warm(True)
+    assert draft.compact is None and owner.weight_bytes == base
+    owner.fast_verify = True
+    with patch.object(inference, "attention_tree_fits", return_value = False):
+        speculative._warm_trees(engine, owner, float)
+    assert owner.tree_budget is None and draft.compact is None and owner.weight_bytes == base
+    owner.wide_rows, owner.tree_widths = 0, (8, 16)
+    warm(False)
+    assert 16 in owner.tree_budget.sampled.prior_work and draft.compact is None
+
+
+@apple_gpu_only
+@pytest.mark.parametrize("bits,gs", [(6, 32), (6, 64), (8, 64)])
+def test_draft_scan_packed(monkeypatch, bits, gs):
+    if bits == 8 and not nax.nax_available():
+        pytest.skip(reason = "packed byte reader requires NAX")
+    n = 8448
+    p, head = _packed_pair(n, bits = bits, group_size = gs)
+    if bits == 6:
+        head = repack.RepackedRecordLinear(head.repacked, mx.bfloat16, group_size = gs, bits = bits)
+        vars(head)["_repack_profile"] = None
+    compact = inference._DraftHeadScan(head, n, 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BASE", 512)
+    monkeypatch.setattr(inference, "_HEAD_SCAN_BLOCK", 256)
+    scan = inference._HeadScan(n, [769])
+    x = mx.random.normal((7, 512), key = mx.random.key(bits)).astype(mx.bfloat16)
+    shape = inference._sparse_head_shape(head)
+    if nax.nax_available() or gs == 64:
+        half = mx.dequantize(p.weight, p.scales, p.biases, gs, bits)[:, :256]
+        tile = matmul.lane_pack(*mx.quantize(half, gs, 4), gs)
+        assert _same_bits(compact.weights, (tile,))
+        ids = matmul.radix_shortlist(matmul.lane_packed_qmms(x[:, :256], (tile,), gs, record = False)[0])
+        exact = (repack._record_indexed(x, head.repacked, n, bits, ids, group_size = gs) if bits == 6
+                 else matmul.packed_head_scores(x, head.repacked, ids, bits, group_size = gs))
+        with patch.object(matmul, "_record_packed_lanes", side_effect = AssertionError):
+            assert _same_bits(inference._sparse_head_candidates(head, x, shape, scan, compact), (ids, exact))
+    available = nax.nax_available()
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    if gs == 32:
+        assert compact.candidates(x, (head.repacked,)) is None
+        if available:
+            expected = inference._sparse_head_candidates(head, x, shape, scan)
+            assert scan._packed_spans is not None
+            assert _same_bits(inference._sparse_head_candidates(head, x, shape, scan, compact), expected)
+    elif bits == 8:
+        assert inference._sparse_head_candidates(head, x, shape, scan, compact) is None
+    else:
+        mx.eval(inference._sparse_head_candidates(head, x, shape, scan, compact))
+
+
 @nax_only
 @pytest.mark.parametrize("bits", [4, 8])
 @pytest.mark.parametrize("rows", [1, 2, 3, 15, 16])
@@ -7001,4 +7335,279 @@ def test_prompt_step_contracts_match_the_supported_mlx_vlm():
     for name in ("mlx_vlm.generate.ar", "mlx_vlm.models.qwen3_5.language", "mlx_vlm.models.qwen4_exp.language"):
         pytest.importorskip(name)
     assert inference._resolved_bindings(generate._CACHE_ONLY_STEP_CONTRACT, report = False) is not None
+    assert inference._resolved_bindings(generate._MERGE_LAST_BATCH_CONTRACT, report = False) is not None
     assert inference._resolved_bindings(inference._CACHE_ONLY_CONTRACT, report = False) is not None
+
+
+def _merge_lm(caches=None, record=lambda _: None, fail=()):
+    """A model whose caches and scores show the rows of every forward; int8 checks of the forwards in `fail` fail."""
+    from mlx_vlm.models.base import LanguageModelOutput
+    from mlx_vlm.models.cache import ArraysCache, KVCache, QuantizedKVCache, RotatingKVCache
+
+    class _LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls, self.seen_ids = [], []
+            self.make_cache = caches or (lambda: [KVCache(), RotatingKVCache(8, keep=2)])
+
+        def __call__(self, inputs=None, inputs_embeds=None, cache=None, **kw):
+            x = inputs_embeds if inputs_embeds is not None else mx.ones((*inputs.shape, 64), mx.float32)
+            checks = inference._INT8_PREFILL_CHECKS.get()
+            record("fwd"), self.calls.append(x.shape[1])
+            if inputs is not None and inputs.ndim == 2:
+                self.seen_ids.append(inputs.tolist()[0])
+            bad = isinstance(checks, list) and len(self.calls) in fail
+            if isinstance(checks, list):
+                checks.append(mx.array([not bad]))
+            rows = (x + (mx.arange(64, dtype=mx.float32) if bad else 0.0))[:, None]
+            context = mx.zeros((x.shape[0], 1, 64), mx.float32)
+            for c in cache or ():
+                if isinstance(c, ArraysCache):
+                    c[0] = rows[:, 0, -1:]
+                    continue
+                fetched = c.update_and_fetch(rows, 2 * rows + 0.5)
+                keys, values = c.dequantize_for_apc() if isinstance(c, QuantizedKVCache) else fetched
+                if (size := getattr(c, "max_size", None)) and keys.shape[2] > size:
+                    keys, values = (c._trim(a.shape[2] - size, a) for a in (keys, values))
+                context = context + (keys + values).mean(axis=(1, 2))[:, None]
+            keep = kw.get("logits_to_keep")
+            return LanguageModelOutput(logits=(x[:, -keep:] if keep else x) + context)
+
+    return _LM()
+
+
+def _run_merge_step(fn, lm, n, step, cache=None, off=0, dtype="float32", at=None, **kw):
+    """(token, scores, cache, rows of each forward, checkpoints taken `at` these lengths)"""
+    lm.calls.clear(), lm.seen_ids.clear()
+    marks = []
+    embeds = ((mx.arange(off * 64, (off + n) * 64, dtype=mx.float32).reshape(1, n, 64) % 97) / 100.0).astype(getattr(mx, dtype))
+    outer = types.SimpleNamespace(language_model=lm, get_input_embeddings=lambda *a, **k: types.SimpleNamespace(inputs_embeds=embeds, to_dict=dict))
+    if at is not None:
+        kw.update(prompt_cache_checkpoint=lambda p, e: marks.append((p, _snap_cache(e))), prompt_cache_checkpoint_lengths=list(at))
+    cache = lm.make_cache() if cache is None else cache
+    token, scores = next(fn(mx.arange(off + 1, off + n + 1, dtype=mx.int32)[None], outer, None, None, prompt_cache=cache,
+                            prefill_step_size=step, max_tokens=1, temperature=0.0, **kw))
+    return token, scores, cache, list(lm.calls), marks
+
+
+def _snap_cache(entries):
+    import copy
+
+    out = [copy.copy(e) for e in entries]
+    for e in (e for e in out if getattr(e, "keys", None) is not None):
+        e.keys, e.values = (type(x)(map(mx.contiguous, x)) if isinstance(x, (list, tuple)) else mx.contiguous(x) for x in (e.keys, e.values))
+    return out
+
+
+@metal_only
+def test_merged_last_token_tail_checkpoints_and_quantized_resume():
+    from mlx_vlm.models.cache import KVCache, QuantizedKVCache
+    ar = pytest.importorskip("mlx_vlm.generate.ar")
+    same = lambda a, b: mx.array_equal(a, b).item()
+    ordered = lambda rot, name: rot._temporal_order(getattr(rot, name))
+    window = lambda rot, name: rot._trim(max(0, ordered(rot, name).shape[2] - 8), ordered(rot, name))
+
+    def both(lms, caches, n, step, atol=1e-8, **kw):
+        runs = [_run_merge_step(fn, lm, n, step, cache=cache, at=[n - 1], **kw)
+                for fn, lm, cache in zip((generate._overlapped_prefill(ar.generate_step), ar.generate_step), lms, caches)]
+        assert runs[0][0] == runs[1][0] and mx.allclose(runs[0][1], runs[1][1], atol=atol).item()
+        assert [p for p, _ in runs[0][4]] == [n - 1]
+        return runs, [run[4][0][1] for run in runs]
+
+    for n, step, expected in ((7, 12, [7]), (9, 12, [9]), (10, 12, [10]), (13, 8, [8, 5]), (17, 8, [8, 8, 1])):
+        lms = _merge_lm(), _merge_lm()
+        (got, want), marks = both(lms, (None, None), n, step)
+        (kv, rot), (stock_kv, stock_rot) = marks
+        assert got[3][:len(expected)] == expected and kv.offset == rot.offset == n - 1 and rot.is_trimmable() is (n - 1 < 8)
+        assert all(map(same, kv.state, stock_kv.state)) and (expected[-1] == 1 or rot.keys.shape[2] <= 8)
+        for name in ("keys", "values"):
+            assert same(window(rot, name), window(stock_rot, name)) and same(ordered(got[2][1], name), ordered(want[2][1], name))
+        (got, want), _ = both(lms, marks, 4, 8, off=n - 1)
+        assert got[3][0] == 4 and same(ordered(got[2][1], "values"), ordered(want[2][1], "values"))
+
+    lms, marks = [_merge_lm(lambda: [KVCache()]) for _ in range(2)], (None, None)
+    for n, off in ((10, 0), (4, 9)):
+        (got, _), marks = both(lms, marks, n, 12, atol=1e-2, off=off, kv_bits=8, quantized_kv_start=0)
+        (kv,), (stock_kv,) = marks
+        assert got[3][0] == n and isinstance(kv, QuantizedKVCache) and kv.offset == off + n - 1
+        assert all(same(a, b) for x, y in zip(kv.state, stock_kv.state) for a, b in zip(x, y))
+
+
+@metal_only
+def test_merged_last_token_rotating_buffers_and_fallbacks():
+    import ast
+    from mlx_vlm.models.cache import ArraysCache, BatchRotatingKVCache, BufferedRotatingKVCache, CacheList, KVCache
+    from unsloth_zoo.mlx import offload
+
+    rows, buffered = mx.arange(8 * 64, dtype=mx.float32).reshape(1, 1, 8, 64), BufferedRotatingKVCache(max_size=6, keep=0, buffer_size=4)
+    buffered.update_and_fetch(rows, rows)
+    buffered._idx = buffered.keys.shape[2]
+    generate._trim_rotating_tail([buffered])
+    assert buffered.start_position == 0 and not generate._can_checkpoint_previous([buffered])
+    mask, (keys, _) = buffered.make_mask(1), buffered.update_and_fetch(rows[:, :, :1], rows[:, :, :1])
+    assert mask is None or mask.shape[-1] == keys.shape[2]
+
+    mx.synchronize(), mx.clear_cache()
+    before, batched = mx.get_active_memory(), BatchRotatingKVCache(4, [0])
+    big = mx.arange(2048 * 64, dtype=mx.bfloat16).reshape(1, 1, 2048, 64)
+    batched.update_and_fetch(big, big + 1)
+    del big
+    generate._trim_rotating_tail([CacheList(batched)])
+    mx.eval(batched.keys, batched.values), mx.synchronize()
+    assert batched.keys.shape[2] == batched.values.shape[2] == 4 and batched.left_padding.tolist() == [-2044]
+    assert mx.array_equal(batched.values, batched.keys + 1).item()
+    assert mx.get_active_memory() - before <= 4 * (batched.keys.nbytes + batched.values.nbytes)
+
+    ignores = _merge_lm()
+    forward = type(ignores).__call__
+    type(ignores).__call__ = lambda self, *args, **kw: forward(self, *args, **kw)
+    run = functools.partial(_run_merge_step, generate._overlapped_prefill(pytest.importorskip("mlx_vlm.generate.ar").generate_step))
+    *_, calls, marks = run(_merge_lm(), 13, 8, at=[5, 9, 12])
+    assert calls[:3] == [5, 4, 4] and [(p, e[0].offset) for p, e in marks] == [(5, 5), (9, 9), (12, 12)]
+    assert run(_merge_lm(lambda: [KVCache(), ArraysCache(1)]), 13, 8, at=[12])[3][:3] == [8, 4, 1]
+    assert run(ignores, 13, 8)[3][:3] == [8, 4, 1] and run(_merge_lm(), 13, 0)[3][:2] == [12, 1]
+    with offload.capture_prefill_rows(4, lambda e: e):
+        assert not generate._can_checkpoint_previous([KVCache()])
+    qwen4 = _tiny_qwen4()
+    assert not generate._can_merge_last_token(qwen4, qwen4.make_cache(), None, None, 8, {})
+
+    step = "y = model.language_model(y, inputs_embeds=inputs_embeds, cache=prompt_cache, **step_kwargs)"
+    trim = "if not checkpoint_only: input_ids = input_ids[:, -1:]"
+    loop = "while x: checkpoint_lengths, processed_tokens, prompt_cache_checkpoint, quantize_cache_fn"
+    for first, rest, find in ((f"s={{'logits_to_keep': 1}}; {step}", f" try:\n  {trim}\n finally:\n  {loop}", lambda t: t.body[-1].finalbody[0]),
+                              (step, f" {trim}\n {loop}", lambda t: t.body[-1])):
+        tree = ast.parse(f"def f(draft_model, draft_kind, prefill_step_size, **kwargs):\n def _step(): {first}\n{rest}").body[0]
+        assert not generate._patch_merge_last_token(tree, find(tree)) and ast.unparse(find(tree).test) == "x"
+
+
+@metal_only
+def test_penultimate_chunk_before_merged_tail_submits_async_and_defers_clear_cache(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache, KVCache
+    ar = pytest.importorskip("mlx_vlm.generate.ar")
+    generate._overlapped_prefill.cache_clear()
+    step_fn = generate._overlapped_prefill(ar.generate_step)
+    events, waits = [], [False]
+
+    class _Recorder:
+        def __getattr__(self, name):
+            fn = getattr(mx, name)
+            if name not in ("eval", "async_eval", "clear_cache"):
+                return fn
+            return lambda *a: (events.append(name), (mx.eval if name == "async_eval" and waits[0] else fn)(*a))[1]
+
+    def run(wait, dtype, at):
+        waits[0] = wait
+        events.clear()
+        return _run_merge_step(step_fn, _merge_lm(), 20, 8, dtype=dtype, at=at)
+
+    same = lambda a, b: a.dtype == b.dtype and mx.array_equal(a, b).item()
+    monkeypatch.setattr(ar, "mx", _Recorder())
+    for dtype, at in ((d, at) for d in ("bfloat16", "float16") for at in (None, [8, 16, 19])):
+        token, scores, cache, rows, marks = run(False, dtype, at)
+        assert rows[:3] == [8, 8, 4] and events[:5] == ["eval", "clear_cache", "async_eval", "async_eval", "clear_cache"]
+        waited, waited_scores, waited_cache, _, waited_marks = run(True, dtype, at)
+        assert token == waited and same(scores, waited_scores) and [n for n, _ in marks] == (at or [])
+        for got, want in zip([cache, *(c for _, c in marks)], [waited_cache, *(c for _, c in waited_marks)], strict=True):
+            assert all(a.offset == b.offset and same(a.keys, b.keys) and same(a.values, b.values) for a, b in zip(got, want, strict=True))
+    waits[0] = False
+    events.clear()
+    rows = _run_merge_step(step_fn, _merge_lm(lambda: [KVCache(), ArraysCache(1)]), 20, 8, at=[8, 16, 19])[3]
+    assert rows[:4] == [8, 8, 3, 1]
+    assert events[:7] == ["eval", "clear_cache", "eval", "clear_cache", "async_eval", "async_eval", "clear_cache"]
+
+@metal_only
+def test_early_prefill_submit_flushes_milestones_and_skips_busy_or_int8(monkeypatch):
+    from mlx_vlm.models.base import LanguageModelOutput
+    from mlx_vlm.models.cache import KVCache
+    submits, orig_submit = [], inference._submit
+    done = []
+    monkeypatch.setattr(inference, "_submit", lambda *a: (submits.append(len(done)), orig_submit(*a))[1])
+    monkeypatch.setattr(inference, "_PREFILL_SUBMIT_THRESHOLDS", (2 * 2048, 5 * 2048))
+    for dt in (mx.bfloat16, mx.float16):
+        layers = [nn.QuantizedLinear(64, 64, bias=False, group_size=64, bits=4) for _ in range(7)]
+        [l.set_dtype(dt) or l.eval().freeze() for l in layers]
+        stack = nn.Sequential(*layers).eval()
+        x, ids = mx.random.normal((1, 40, 64), key=mx.random.key(5)).astype(dt), mx.arange(40, dtype=mx.int32)[None]
+        def fwd(inp=None, inputs_embeds=None, cache=None, **kw):
+            h = inputs_embeds if inputs_embeds is not None else x
+            done.clear()
+            with inference.dense_prefill_linear(stack):
+                for l in layers: h = l(h); done.append(l)
+            return LanguageModelOutput(logits=h[:, -1:, :] if kw.get("logits_to_keep") else h)
+        want = fwd(inputs_embeds=x).logits; mx.eval(want); submits.clear()
+        got = generate._prefill_chunk(fwd, inputs_embeds=x).logits
+        assert submits == [1, 4] and mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item(); submits.clear()
+        got_f = generate._prefill_final_step(fwd, ids, inputs_embeds=x, cache=[KVCache()], _gpu_busy=False, logits_to_keep=1).logits
+        assert submits == [1, 4] and mx.array_equal(got_f.view(mx.uint16), want[:, -1:, :].view(mx.uint16)).item(); submits.clear()
+        generate._prefill_final_step(fwd, ids, inputs_embeds=x, cache=[KVCache()], _gpu_busy=True, logits_to_keep=1); assert not submits
+    with inference._early_prefill_submit():
+        tok = inference._INT8_PREFILL_CHECKS.set([])
+        try: inference._maybe_submit_prefill(x, 300 << 20)
+        finally: inference._INT8_PREFILL_CHECKS.reset(tok)
+        assert not submits and inference._PREFILL_SUBMIT_BUDGET.get() is None
+
+
+@metal_only
+def test_merged_last_token_batch_held_int8_and_step_growth(monkeypatch):
+    from mlx_vlm.models.cache import ArraysCache, KVCache, RotatingKVCache
+
+    Batch = generate._row_prefill_batch_class(pytest.importorskip("mlx_vlm.generate.ar").PromptProcessingBatch)
+    events, marks, broken = [], [], False
+    decode_first = lambda b: b.generate(lambda x: mx.argmax(x, axis=-1), lambda *_: False)
+    two = lambda: [KVCache(), RotatingKVCache(6)]
+
+    def batch(n, step, row_step=None, caches=two, fail=(), kwargs=None, **options):
+        events.clear(), marks.clear()
+        lm = _merge_lm(caches, events.append, fail)
+        note = lambda p, c: (events.append("checkpoint"), marks.append((p, _snap_cache(c))))
+        kwargs = kwargs or {generate._ROW_PREFILL_KEY: generate._RowPrefill(caches(), 0, note, frozenset({n - 1}), step=row_step)}
+        embeds = (mx.arange(n * 64, dtype=mx.float32).reshape(1, n, 64) % 97) / 100.0
+        return lm, Batch(lm, uids=[0], input_ids=[list(range(n))], max_tokens=[1], inputs_embeds=embeds, prompt_kwargs=kwargs,
+                         prefill_step_size=step, **options)
+
+    def passed(checks):
+        events.append("read")
+        if broken:
+            raise RuntimeError("boom")
+        return all(mx.all(c).item() for c in checks)
+
+    monkeypatch.setattr(generate, "_qsa_prefill_verified", lambda: True)
+    monkeypatch.setattr(inference, "_int8_checks_pass", passed)
+    assert batch(10, 12, kwargs={"decoder_input_ids": mx.array([[1]])}, warm_cache=two())[1].needs_processing()
+    unrecoverable, whole = batch(10, 6, 6, lambda: [KVCache(), ArraysCache(1)])[1], batch(10, None, 12)[1]
+    assert unrecoverable.prompt_step() == 6 and unrecoverable.needs_processing()
+    assert whole._unsloth_merge_plan() == (False, None)
+    decode_first(whole)
+    assert not marks
+
+    def run(n, first, grown, int8, fail=()):
+        lm, b = batch(n, first, fail=fail)
+        with monkeypatch.context() as m:
+            m.setattr(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=int8))
+            assert b.prompt_step() == first and ("_unsloth_int8_held" in vars(b)) is int8
+            b.prefill_step_size = grown
+            while not fail and b.needs_processing():
+                b.prompt_step()
+            if broken:
+                assert not b.needs_processing()
+                with pytest.raises(RuntimeError, match="boom"):
+                    decode_first(b)
+                return b
+            out = decode_first(b)
+        assert out.model is lm and [p for p, _ in marks] == [n - 1]
+        ordered = lambda c: [c._temporal_order(a) if hasattr(c, "_temporal_order") else a for a in c.state]
+        return lm.seen_ids, list(events), [out._next_tokens, *(a for c in (*out.prompt_cache, *marks[0][1]) for a in ordered(c))]
+
+    for n, first, grown, fail, order in (
+            (10, 5, 8, (), ["fwd", "read", "fwd", "read", "checkpoint"]),
+            (12, 4, 5, (1,), ["fwd", "read", "fwd", "fwd", "read", "fwd", "read", "checkpoint"])):
+        ids, _, want = run(n, first, grown, False)
+        seen, happened, got = run(n, first, grown, True, fail)
+        assert happened == order and seen[len(fail):] == ids
+        assert all(mx.array_equal(a, b).item() for a, b in zip(got, want, strict=True))
+
+    broken = True
+    b = run(10, 5, 8, True, (1,))
+    kv, rotating = b.prompt_cache
+    assert not marks and "_unsloth_int8_held" not in vars(b) and (b._unsloth_done, b.prefill_step_size, b._inputs_embeds.shape[1]) == (0, 5, 10)
+    assert kv.offset == rotating.offset == kv.state[0].shape[2] == 0 and rotating.keys is None
