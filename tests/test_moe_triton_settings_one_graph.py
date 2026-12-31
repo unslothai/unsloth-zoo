@@ -103,7 +103,9 @@ def test_layers_and_passes_share_one_graph(tuner_calls, packed, kept, reentrant)
     compiled = torch.compile(_MoE.forward, backend = counter, dynamic = True)
     for _ in range(2):
         got = _step(layers, compiled, kept, reentrant)
-        assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+        assert torch.equal(got[0], want[0])
+        # Older PyTorch rounds the compiled backward differently.
+        assert (got[1] - want[1]).float().norm() <= torch.finfo(torch.bfloat16).eps * want[1].float().norm()
     # The reentrant checkpoint runs its forward without gradients, which is a second graph.
     assert counter.frame_count == (2 if reentrant and kept < 3 else 1)
     assert set(tuner_calls) == {(E, H, I, TOP_K, torch.bfloat16, None), (E, I, H // 2, TOP_K, torch.bfloat16, None)}
