@@ -752,6 +752,8 @@ def patch_Gemma4AudioAttention():
         return raise_error("Gemma4AudioAttention.forward", e)
 
     _original_audio_attn_forward = Gemma4AudioAttention.forward
+    if getattr(_original_audio_attn_forward, "_unsloth_clamps_fp16", False):
+        return
 
     def forward(self, hidden_states, position_embeddings, attention_mask=None, **kwargs):
         # The default -1e9 overflows fp16; bf16 can represent it.
@@ -766,6 +768,7 @@ def patch_Gemma4AudioAttention():
                 self.config.attention_invalid_logits_value = original_value
         return result
     pass
+    forward._unsloth_clamps_fp16 = True
     Gemma4AudioAttention.forward = forward
 pass
 TEMPORARY_PATCHES.append(patch_Gemma4AudioAttention)
