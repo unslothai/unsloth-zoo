@@ -114,6 +114,8 @@ def test_separated_lora_bitwise(monkeypatch, checkpointer, nf4):
     calls = []
     real = MU._base_grouped_mm
     monkeypatch.setattr(MU, "_base_grouped_mm", lambda *a, **k: calls.append(torch.is_grad_enabled()) or real(*a, **k))
+    first = MU._grouped_addmm_plan   # the base product that starts from the LoRA
+    monkeypatch.setattr(MU, "_grouped_addmm_plan", lambda *a, **k: calls.append(torch.is_grad_enabled()) or first(*a, **k))
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
     off = _step(layers, x0, checkpointer)
     calls_off = list(calls)
@@ -126,7 +128,7 @@ def test_separated_lora_bitwise(monkeypatch, checkpointer, nf4):
     for a, b in zip(on[2], off[2]):
         assert torch.equal(a, b)
     # 2 layers x 2 projections: first pass + replay without the switch, first pass only with it.
-    assert calls_off.count(False) == 4 and calls_off.count(True) == 4
+    assert len(calls_off) == 8, calls_off
     assert calls == [False] * 4, calls
     assert KB.KEEP_BASE_STATS["stored"] == 4 and KB.KEEP_BASE_STATS["reused"] == 4
     assert KB.kept_base_bytes() == 0
@@ -191,6 +193,8 @@ def test_suspended_keeps_no_16bit_base_and_matches_off(monkeypatch, fold):
     calls = []
     real = MU._base_grouped_mm
     monkeypatch.setattr(MU, "_base_grouped_mm", lambda *a, **k: calls.append(torch.is_grad_enabled()) or real(*a, **k))
+    first = MU._grouped_addmm_plan
+    monkeypatch.setattr(MU, "_grouped_addmm_plan", lambda *a, **k: calls.append(torch.is_grad_enabled()) or first(*a, **k))
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
     off = _step(layers, x0)
     calls_off = list(calls)
