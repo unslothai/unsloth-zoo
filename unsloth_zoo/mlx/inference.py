@@ -20203,12 +20203,13 @@ def _lane_verify_class(base):
         return base.quantized_argmax(self, linear, x, token_mask = token_mask)
 
     def can_quantized_head(self, linear):
-        return not lane_head(linear) and base.can_quantized_head(self, linear)
+        return not lane_head(linear) and super(lanes, self).can_quantized_head(linear)   # a static method on Qwen4's verifier
 
-    return _moe_verifier_class(type(f"_LaneVerify{base.__name__}", (base,), {
+    lanes = type(f"_LaneVerify{base.__name__}", (base,), {
         entry: verify, "_linear": linear, "_linears": linears, "_embedding_as_linear": embedding_as_linear,
         "quantized_linear": quantized_linear, "quantized_argmax": quantized_argmax,
-        "can_quantized_head": can_quantized_head, "_unsloth_lane_verify_native": base}))
+        "can_quantized_head": can_quantized_head, "_unsloth_lane_verify_native": base})
+    return _moe_verifier_class(lanes)
 
 
 _FAST_VERIFY_ENV = "UNSLOTH_MLX_FAST_VERIFY"

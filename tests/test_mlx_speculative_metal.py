@@ -3949,6 +3949,20 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
 
 
+@pytest.mark.parametrize("fmt, trees", [(dict(group_size = 32, bits = 8, mode = "mxfp8"), False)])
+def test_fast_verify_serves_a_qwen4_target_whatever_its_heads_format(monkeypatch, fmt, trees):
+    import mlx.nn as nn
+    from unsloth_zoo.mlx import speculative as S
+    model, _ = _qwen4_model()
+    head = nn.Linear(512, 1024, bias = False)
+    head.set_dtype(mx.bfloat16)
+    model.language_model.lm_head = (nn.QuantizedLinear.from_linear(head, **fmt) if fmt else head).eval()
+    _tree_mode(model, monkeypatch, held = False)
+    drafter = _tree_drafter(model)
+    S.warm_speculative_rounds(model)
+    assert (drafter.tree_budget is not None and list(drafter.tree_budget.prior_work) == list(range(3, 9))) == trees
+
+
 def test_load_builds_the_ranked_head_that_sampled_replies_use(monkeypatch):
     import mlx.nn as nn
     from unsloth_zoo.mlx import inference as I, matmul, nax, speculative as S
