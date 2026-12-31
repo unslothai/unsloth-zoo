@@ -195,6 +195,24 @@ def test_stop_matches_the_collated_target(tokenizer):
         assert (END in ends) == (collator([row])["labels"][0, -1].item() == END)
 
 
+def test_collator_installed_after_preparation(tokenizer, monkeypatch):
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    said = []
+    monkeypatch.setattr(tokenizer_utils.logger, "warning", said.append)
+
+    class Trainer:
+        def __init__(self):
+            self._unsloth_model_ref = _lora(_model())
+            data_collator = DataCollatorForLanguageModeling(pad_token_id = PAD)
+            data = Dataset.from_list([{"input_ids": [3, 4, END], "assistant_masks": [0, 1, 0]}])
+            args = SimpleNamespace(max_length = 256, dataset_num_proc = 1)
+            rows = sft_prepare_dataset(self, data, tokenizer, args, False, None, "train")
+            self.target = data_collator([rows[0]])["labels"][0, -1].item()
+
+    target = Trainer().target
+    assert any("trainable_token_indices" in msg for msg in said) == (target == END)
+
+
 def test_custom_transform_is_not_bypassed(tokenizer):
     rows = Dataset.from_list([{"input_ids": [3, END]}]).with_transform(lambda batch: {"input_ids": [[3, 4]]})
     assert not tokenizer_utils._added_tokens_of_rows(rows, tokenizer)[0]
