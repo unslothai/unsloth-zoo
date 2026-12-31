@@ -968,8 +968,8 @@ class DraftController:
             )
             if any(row.source == "draft" for row in warmup):
                 return RoundPlan("round", rows = warmup, split = True)
-        if bucket not in self.plain_cost or self.plain_cost[bucket].count < 2:
-            return RoundPlan("plain", max(1, min(max(self.min_window, 3), room)))  # long enough to time a running step
+        if room > 2 and (bucket not in self.plain_cost or self.plain_cost[bucket].count < 2):
+            return RoundPlan("plain", min(max(self.min_window, 3), room))
 
         rounds = {}
         for width in range(2, self.max_width + 1):
@@ -1654,9 +1654,11 @@ class SizedTreeBudget:
     def plain_step(self) -> None:
         self._yielded = min(self._yielded + 1, self._probe_after)
 
-    def _rate(self, copyable: bool = False) -> float | None:
+    def _rate(self, copyable: bool = False, remaining: int | None = None) -> float | None:
         emitted, spent = self._copyable if copyable else (self._emitted, self._spent)
-        return emitted.value / spent.value if emitted.count >= (self.PROBE_SAMPLES if copyable else self.RATE_ROUNDS) else None
+        if emitted.count < (self.PROBE_SAMPLES if copyable else self.RATE_ROUNDS):
+            return None
+        return (emitted.value if remaining is None else min(emitted.value, remaining)) / spent.value
 
     def observe_copyable(self, rows: int, emitted: int) -> None:
         if not self._spent.count:   # until a round is priced, costs are relative work, not seconds
@@ -2190,10 +2192,6 @@ class _TreeCut(Exception):
     """Stops the verify of a tree wider than its lattice pays for."""
 
 
-def _tree_outgrows(budget: SizedTreeBudget, remaining: int | None) -> bool:
-    return remaining is not None and remaining < (min(budget.prior_work) if budget.compare_chain else 2)
-
-
 def _initial_tree_rows(model, controller, drafter, row):
     from .inference import tree_verify_fits
 
@@ -2208,8 +2206,10 @@ def _initial_tree_rows(model, controller, drafter, row):
             or _packed_kv(row.cache)):
         return 0
     remaining = None if row.max_tokens is None else row.max_tokens - row.emitted
-    rows = budget.choose(remaining)
-    if _tree_outgrows(budget, remaining) or not tree_verify_fits(getattr(model, "language_model", model), row.cache, rows):
+    if remaining is not None and remaining < 2:
+        return 0
+    rows = budget.choose(None if budget.compare_chain else remaining)
+    if not tree_verify_fits(getattr(model, "language_model", model), row.cache, rows):
         return 0
     if budget.yields_to_controller(
             RowState(controller._reply_stats(), can_draft=False), drafter.trained_depth, controller.plain_seconds()):
@@ -2694,16 +2694,15 @@ class SpeculativeEngine:
         compare_chain = getattr(budget, "compare_chain", False)
         yields = getattr(budget, "yields_to_controller", None)
         attention_only = getattr(self.drafter, "attention_tree", False)
-        if budget is not None and attention_only:
-            ready = not self._attention_tree_refused and attention_tree_fits(self.lm, self._cache)
+        ready = budget is not None and self._drafts_trees()
+        if ready and attention_only:
+            ready = attention_tree_fits(self.lm, self._cache)
             if ready and not self.drafter.fast_verify:
                 widths = tuple(budget.prior_work)
                 ready = split_tree_widths(self.lm, self._cache, widths) == widths
-        else:
+        elif ready:
             ready = self.lm.__dict__.get("_unsloth_tree_verify")
-        # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
-        if (budget is None or self.controller.fixed_depth or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0)
-                or not ready or plan.kind != "round" or len(plan.rows) != 1
+        if (not ready or plan.kind != "round" or len(plan.rows) != 1
                 or plan.rows[0].source != "draft" or (plan.split and not plan.trim) or self.controller._reference is not None
                 or not self._rows[0].history_only or _packed_kv(self._cache)
                 or (states[0].remaining is not None and states[0].remaining <= 1)
@@ -2713,35 +2712,34 @@ class SpeculativeEngine:
                 if row.draft is not None:
                     row.draft.tree_rows = 0
             return plan
-        rows = budget.choose(states[0].remaining)
+        remaining = states[0].remaining
+        rows = budget.choose(None if compare_chain else remaining)
         row = self._rows[0]
         draft = row.draft
+        if not tree_verify_fits(self.lm, self._cache, rows):
+            draft.tree_rows = 0
+            return plan
         draft.tree_rows = rows
-        remaining = states[0].remaining
-        fits = not _tree_outgrows(budget, remaining) and tree_verify_fits(self.lm, self._cache, rows)
         if compare_chain:
             plain = self._attention_plain_seconds(budget)
             fallback = row.attention_tree_fallback
             length = 0
             if fallback is not None and plain is not None:
-                if fallback.plain_end is not None and remaining is not None and remaining < rows:
-                    draft.tree_rows = 0
-                    return RoundPlan("plain", remaining)
-                if fits:
-                    length = fallback.plain_length(row.emitted, plain, budget,
-                                                   self.controller.min_window, self.controller.max_window)
-                    if fallback.plain_end is not None and not length:
-                        return replace(plan, tree = rows)
-            if fits and (copy := self._attention_copy_plan(states[0], budget, plain if length else None)) is not None:
+                length = fallback.plain_length(row.emitted, plain, budget,
+                                               self.controller.min_window, self.controller.max_window)
+                if fallback.plain_end is not None and not length:
+                    return replace(plan, tree = rows)
+            if (copy := self._attention_copy_plan(states[0], budget, plain if length else None)) is not None:
                 draft.tree_rows = 0
                 return copy
             if length:
                 draft.tree_rows = 0
                 return RoundPlan("plain", length if remaining is None else min(length, remaining))
-        if not fits:
-            draft.tree_rows = 0
-            return plan
         return replace(plan, tree = rows)
+
+    def _drafts_trees(self) -> bool:
+        return not (self._attention_tree_refused or self.controller.fixed_depth
+                    or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0))
 
     def _attention_plain_seconds(self, budget: SizedTreeBudget) -> float | None:
         price, warm = self.controller.plain_cost.get(1), budget._plain_prior
@@ -2750,11 +2748,11 @@ class SpeculativeEngine:
         return min(price.value, warm) if price.count < 2 and warm is not None else price.value
 
     def _attention_copy_plan(self, state: RowState, budget: SizedTreeBudget, plain: float | None = None) -> RoundPlan | None:
-        if not state.copy_available or (tree_rate := budget._rate()) is None:
+        if not state.copy_available or (tree_rate := budget._rate(remaining = state.remaining)) is None:
             return None
         # A plain window's alternative is a plain step: the slower tree rate can still hold a better past.
         if plain is None:
-            if (beside := budget._rate(copyable = True)) is None:
+            if (beside := budget._rate(copyable = True, remaining = state.remaining)) is None:
                 return None
             # Copies that win stop refreshing the rate beside them; the overall one keeps moving.
             tree_rate = max(tree_rate, beside)
@@ -3063,9 +3061,7 @@ class SpeculativeEngine:
                 # The verify asks with its first layers submitted, which run while this waits for the lattice.
                 mx.eval(tree.score, tree.block.depth)
                 nodes = sorted(zip(tree.score.tolist(), tree.block.depth.tolist()), key = lambda node: -node[0])[1:]
-                if compare_chain:   # its verify takes no more rows than the reply has left
-                    nodes = nodes[:room]
-                sized.append(budget.size([(math.exp(score) if depth <= room else 0.0, depth) for score, depth in nodes]))
+                sized.append(budget.size([(math.exp(score) if compare_chain or depth <= room else 0.0, depth) for score, depth in nodes]))
                 if sized[-1] < plan.tree and not prefixes:
                     raise _TreeCut
                 return sized[-1]
@@ -3177,7 +3173,7 @@ class SpeculativeEngine:
             with mx.stream(self._stream), _defer_gdn_replay(deferred):
                 # The last token is a plain step.
                 self.drafter.prefetch([None if row.finished or compare_chain and row.remaining == 1 else draft])
-                tree_commit(transaction, self._cache, kept)
+                tree_commit(transaction, self._cache, kept[: len(taken)])
         except BaseException:
             if transaction is not None:
                 transaction.abort()
@@ -3210,7 +3206,7 @@ class SpeculativeEngine:
             verified = (values.tolist()[: tree.tokens.size] for values in (drafted.block.depth, drafted.parent, drafted.logq))
             calibration.observe(*verified, rows)
         if copy and wide:
-            budget.observe_copyable(tree.tokens.size, len(taken))
+            budget.observe_copyable(tree.tokens.size, len(rows))
             states[0].stats.observe_offer(copy, taken, self.controller.acceptance_alpha)
         self.controller.record_round(
             replace(plan, tree = plan.tree if attention_only else 0,
@@ -3374,12 +3370,23 @@ class SpeculativeEngine:
             if early is not None and not rows[0].finished:
                 early(accepted[0])
             if hasattr(self.drafter, "prefetch"):
+                if len(rows) == 1 and plan.rows[0].source == "copy":
+                    row = rows[0]
+                    fallback = row.attention_tree_fallback
+                    if (not row.finished and row.remaining != 1 and row.draft is not None and row.history_only
+                            and isinstance(budget := self._tree_budget(), SizedTreeBudget) and budget.compare_chain
+                            and self._drafts_trees()
+                            and (fallback is None or fallback.plain_end is None or row.emitted >= fallback.plain_end)
+                            and not row.proposer.propose(row.tokens, self.controller.max_copy)):
+                        row.draft.tree_rows = budget.widest
+                        draft_rows[0] = row.draft
                 with mx.stream(self._stream):
-                    # The next round's drafts run on the GPU while the host commits this one; a copying row is likely to copy again.
                     self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
             # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
+            prefix = list(map(len, emitted)) if len(rows) == 1 or self._ragged_batch_rounds else [count + 1 for count in accepted]
+            if device_chain and prefix[0] != accepted[0] + 1:
+                retained = None
             with mx.stream(self._stream), _defer_gdn_replay(deferred, retained):
-                prefix = list(map(len, emitted)) if self._ragged_batch_rounds else [count + 1 for count in accepted]
                 fast_commit = getattr(transaction, "_unsloth_commit_single", None) if device_chain else None
                 if fast_commit is None or not fast_commit(prefix[0]):
                     try:

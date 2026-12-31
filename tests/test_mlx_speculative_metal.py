@@ -8239,9 +8239,9 @@ def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
                 assert mx.array_equal(x, y)
 
 
-@pytest.mark.parametrize("stop, taken", [(None, 14), (11, 12)])
-@pytest.mark.parametrize("branched, left", [(False, [13, 5]), (True, [13, 6])])
-def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(monkeypatch, stop, taken, branched, left):
+@pytest.mark.parametrize("stop, limit, taken", [(None, 14, 14), (11, 14, 12), (11, 12, 12)])
+@pytest.mark.parametrize("branched", [False, True])
+def test_attention_tree_reply_ends_inside_its_last_tree(monkeypatch, stop, limit, taken, branched):
     from unsloth_zoo.mlx import inference as I, speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
 
@@ -8252,6 +8252,7 @@ def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(m
         reply.append(lm(mx.array([tokens]), cache=cache).logits[0, -1].argmax().item())
         tokens = reply[-1:]
     assert stop is None or reply.index(reply[stop]) == stop
+    monkeypatch.setattr(lm.args, "max_position_embeddings", len(prompt) + 8)
     drafter.fast_verify = True
     drafter.tree_budget = S.SizedTreeBudget(dict.fromkeys(range(3, 9), 0.07), frontier=True, compare_chain=True)
     engine, rounds, drafted = S.SpeculativeEngine(lm, S.DraftController(max_depth=7), drafter), [], drafter.tree
@@ -8266,20 +8267,75 @@ def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(m
             parents[2] = 0
         for at in range(1, rows):
             paths.append([*paths[parents[at]], at])
-        rounds.append(row.remaining)
+        rounds.append((row.remaining, rows))
         block = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (rows - len(path)) for path in paths]), line * 0 - 1, line * 0 - 1)
         return I.DraftTree(mx.array(ahead, mx.int32), mx.array(parents), block, line, line * -0.01, line * 0.0)
 
     monkeypatch.setattr(drafter, "tree", tree)
     cache = lm.make_cache()
     hidden = mx.concatenate(lm(mx.array([prompt]), cache=cache, capture_layer_ids=[0, 1]).hidden_states, axis=-1)
-    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, sampling=SamplingParams(), max_tokens=14,
+    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, sampling=SamplingParams(), max_tokens=limit,
                            stop_tokens=set() if stop is None else {reply[stop]}))
     got = reply[:1]
     with I.fused_centered_decoder(lm):
         while engine.rows:
             got += [token for step in engine.step() for token in step.tokens]
-    assert got == reply[:taken] and rounds == left
+    assert got == reply[:taken] and rounds == [(limit - 1, 8), (limit - (8 - branched) - 1, 8)]
+    assert all(entry.offset == len(prompt) + len(got) - 1 for entry in cache)
+
+
+@pytest.mark.parametrize("limit", [5, 14])
+@pytest.mark.parametrize("device_accept", [False, True])
+def test_glimmer_round_single_chain_commits_only_through_the_token_before_eos(monkeypatch, limit, device_accept):
+    from unsloth_zoo.mlx import inference as I
+    from unsloth_zoo.mlx import speculative as S
+
+    lm, drafter, _ = _tiny_glimmer(monkeypatch, 2, mx.float32)
+    prompt, reply, cache = [3, 14, 15, 9, 26, 5], [], lm.make_cache()
+    tokens = prompt
+    for _ in range(9):
+        reply.append(lm(mx.array([tokens]), cache=cache).logits[0, -1].argmax().item())
+        tokens = reply[-1:]
+    assert reply.index(reply[4]) == 4
+    controller = type(_script(("draft", 7)))(max_depth=7, fixed_depth=True)
+    controller.steps_planned = 0
+    monkeypatch.setattr(drafter, "draft", lambda *args: mx.array([reply[1:8]]))
+    engine, cache = S.SpeculativeEngine(lm, controller, drafter), lm.make_cache()
+    if device_accept:
+        engine._invariant = drafter.confidences = True
+        drafter.predraft_rows = 8
+        monkeypatch.setattr(drafter, "_predraft_retained", lambda *_: False)
+        accept = Mock(wraps=I._checked_draft_chain_accept)
+        monkeypatch.setattr(I, "_checked_draft_chain_accept", accept)
+        verify = engine._verify
+
+        def verified(inputs):
+            with monkeypatch.context() as patch:
+                patch.setattr(engine, "_invariant", False)
+                logits, hidden, transaction = verify(inputs)
+            commit = transaction.commit
+
+            def commit_checked(prefix):
+                retained = I._VERIFY_STATE.retained
+                if limit == 5:
+                    assert retained is not None and retained.item() == prefix[0]
+                else:
+                    assert retained is None
+                commit(prefix)
+
+            transaction.commit = commit_checked
+            return logits, hidden, transaction
+
+        monkeypatch.setattr(engine, "_verify", verified)
+    hidden = mx.concatenate(lm(mx.array([prompt]), cache=cache, capture_layer_ids=[0, 1]).hidden_states, axis=-1)
+    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, max_tokens=limit, stop_tokens={reply[4]}))
+    with I.fused_centered_decoder(lm):
+        (step,) = engine.step()
+    assert step.tokens == reply[1:5] and step.finished
+    assert step.draft_n_accepted == min(7, limit - 2)
+    assert all(entry.offset == len(prompt) + len(step.tokens) for entry in cache)
+    if device_accept:
+        accept.assert_called_once()
 
 
 @pytest.mark.parametrize("prefix,window,split", [(3, 8, False), (13, 8, False), (7, 2, False), (13, 8, True)])
