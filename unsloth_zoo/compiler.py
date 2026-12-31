@@ -2032,8 +2032,12 @@ def _compiled_cache_decision(function_location, write_new_source, overwrite, kee
     try:
         with open(function_location, "rb") as f:
             retained_digest = hashlib.sha256(f.read()).hexdigest()
-        if not keep_retained and retained_digest != generated_digest:
-            return True, generated_digest
+        if retained_digest != generated_digest:
+            if not keep_retained:
+                return True, generated_digest
+            # Another rank may be part-way through writing it; without the lock the first read stands.
+            with contextlib.suppress(Exception), get_lock(function_location), open(function_location, "rb") as f:
+                retained_digest = hashlib.sha256(f.read()).hexdigest()
         return False, retained_digest
     except Exception:
         # Unknown retained bytes cannot establish cross-rank agreement.

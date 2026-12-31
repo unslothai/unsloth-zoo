@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -77,3 +79,37 @@ def test_a_rank_that_skips_a_trainer_builds_the_others(tmp_path):
             assert out.get(str(i)) == (None if rank == 1 and i == 1 else [f"UnslothMade{i}", i])
         assert out["alone"] == [True, rank == 1, rank]
         assert out["model"] == 0 and out["together"] == [False, True, 0]
+
+
+def test_a_kept_file_is_not_judged_while_another_rank_writes_it(tmp_path):
+    from unsloth_zoo.compiler import _compiled_cache_decision
+    from unsloth_zoo.utils import get_lock
+
+    path = tmp_path / "UnslothMade.py"
+    path.write_text("half")
+    locked = threading.Event()
+
+    def finish_writing():
+        with get_lock(str(path)):
+            locked.set()
+            time.sleep(0.5)
+            path.write_text("whole")
+
+    writer = threading.Thread(target = finish_writing)
+    writer.start()
+    locked.wait(10)
+    decision = _compiled_cache_decision(str(path), "whole", False)
+    writer.join()
+    assert decision == (False, hashlib.sha256(b"whole").hexdigest())
+
+
+def test_a_kept_file_stays_when_the_lock_is_busy(tmp_path, monkeypatch):
+    from unsloth_zoo.compiler import _compiled_cache_decision
+    from unsloth_zoo.utils import get_lock
+
+    path = tmp_path / "UnslothMade.py"
+    path.write_text("edited by the user")
+    monkeypatch.setenv("UNSLOTH_LOCK_TIMEOUT", "0")
+    with get_lock(str(path)):
+        decision = _compiled_cache_decision(str(path), "ours", False)
+    assert decision == (False, hashlib.sha256(b"edited by the user").hexdigest())
