@@ -936,6 +936,46 @@ def _get_lora_scaling(module):
 pass
 
 
+# Trained parameters that belong to the adapter, or that the save writes by itself.
+_NO_BASE_WEIGHT = re.compile(
+    r"\.lora_|\.modules_to_save\.|\.original_module\.|\.trainable_tokens_|\.token_adapter\.|_unsloth_mtp_head\."
+)
+
+
+def trained_base_weights(model):
+    """({name: module} whose weight trains, {name: bias} that trains, [other trained names]), all without those of the LoRA."""
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    weights, biases, others = {}, {}, []
+    vocab = []
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        try: vocab.append(getattr(base, getter)())
+        except Exception: pass
+    for name, param in base.named_parameters():
+        if not param.requires_grad or not param.is_floating_point() or _NO_BASE_WEIGHT.search(f".{name}"): continue
+        owner, _, leaf = name.rpartition(".")
+        module = base.get_submodule(owner)
+        # The merge always takes the tables from the model.
+        if any(module is table for table in vocab): continue
+        if leaf == "bias":
+            biases[owner.removesuffix(".base_layer")] = param
+        elif leaf == "weight" and not owner.endswith(".base_layer") and not check_if_quantized(module):
+            weights[owner] = module
+        else:
+            others.append(name)
+    return weights, biases, others
+pass
+
+
+def _refuse_trained_weights_the_merge_leaves_out(model):
+    others = trained_base_weights(model)[2]
+    if others: raise RuntimeError(
+        f"Unsloth: {len(others)} weights of the base model were trained beside the LoRA, for example `{others[0]}`, and "
+        "this merge reads them from the original checkpoint, so it would leave their training out. Nothing was written. "
+        "Update Unsloth, or save with `model.merge_and_unload().save_pretrained(...)`."
+    )
+pass
+
+
 @torch.inference_mode
 def create_lora_statistics(model, merge_into_original = False, return_state_dict = True):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -1082,6 +1122,14 @@ def create_lora_statistics(model, merge_into_original = False, return_state_dict
             remove_keys.add(name)
         pass
     pass
+    if merge_into_original:
+        # A layer trained without a LoRA is written like a `modules_to_save` copy.
+        for name, module in trained_base_weights(model)[0].items():
+            if name in lora_weights: continue
+            lora_weights[name].module = types.SimpleNamespace(
+                modules_to_save = {"default" : module}, active_adapters = ["default"],
+                weight = module.weight, bias = getattr(module, "bias", None), parameters = module.parameters,
+            )
     # Custom MoE LoRA wrappers may have no .base_layer child, so count their module here. (#3405, #3701)
     for _key, _stats in lora_weights.items():
         if (
@@ -6776,6 +6824,9 @@ def merge_and_overwrite_lora(
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
     if save_method in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel):
         _refuse_packed_quant_base(getattr(config, "quantization_config", None), getattr(config, "_name_or_path", ""), save_method)
+    # A temporary copy of the base holds its current weights.
+    if save_method not in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel) and not getattr(get_model_name, "is_temporary_copy", False):
+        _refuse_trained_weights_the_merge_leaves_out(model)
 
     for loop_iteration in range(2):
         if not isinstance(model, PeftModel) and not without_adapter:
@@ -7872,8 +7923,10 @@ def merge_and_overwrite_lora(
         if key.endswith(".bias") and isinstance(value, torch.Tensor)
         and ("all" in bias_modes or key[:-len(".bias")] in bias_modules)
     })
+    for key, bias in trained_base_weights(model)[1].items():
+        if key not in biases: biases[key] = state_dict.get(f"{key}.bias", bias)
     _vocab_modules = _untargeted_vocab_modules(
-        _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
+        model if without_adapter else _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method == "merged_16bit" else {}
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
