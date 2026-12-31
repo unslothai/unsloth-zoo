@@ -1246,8 +1246,10 @@ def _overlap_wins(split, proj, paired, key):
         return split(mx.concatenate(parts), halves = parts)
 
     with forward_tokens(None):
-        full = _median_ms(separate, repeats = 3, warm_seconds = 0.01)
-        faster = _median_ms(overlap, repeats = 3, warm_seconds = 0.01) < full
+        faster = False
+        if mx.array_equal(separate().view(mx.uint8), overlap().view(mx.uint8)).item():
+            full = _median_ms(separate, repeats = 3, warm_seconds = 0.01)
+            faster = _median_ms(overlap, repeats = 3, warm_seconds = 0.01) < full
     _store_cache(key, {"overlap": faster})
     return faster
 
@@ -1270,7 +1272,7 @@ def _pair_policy_for_layer(split, key, pairs, proj):
         if (layout, fmt) not in pairs:
             pairs[layout, fmt] = False
             with suppress(FloatingPointError):
-                pairs[layout, fmt] = _overlap_wins(split, proj, paired, f"{key}|overlap {paired} {fmt}")
+                pairs[layout, fmt] = _overlap_wins(split, proj, paired, f"{key}|overlap-v2 {paired} {fmt}")
         if pairs[layout, fmt]:
             overlap = fmt
     return dtype if paired else None, overlap
@@ -1373,7 +1375,6 @@ def _prepare(model, tile, share):
         if not mlps:
             return AnePrefillStatus(0, share, gpu, split_ms, time.perf_counter() - started, "not enough free memory",
                                     code = "not_enough_memory")
-        # One threadgroup compiles each kernel even when calibration is cached.
         sample = mx.zeros((32, 32), mx.float16)
         mx.eval(_surface_transpose(sample),
                 [_surface_transpose(sample, sample.astype(t)) for t in (mx.float16, mx.bfloat16, mx.float32)])

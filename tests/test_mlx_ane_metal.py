@@ -301,7 +301,7 @@ def test_short_tile_shares_the_bank_and_keeps_full_tiles(monkeypatch, tmp_path):
 
 def test_packed_ane_pairs_only_equal_faster_tiles(monkeypatch, tmp_path):
     if not matmul.lane_qmm_available():
-        pytest.skip("the lane kernel needs an Apple GPU")
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
     monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
     monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "0")
     monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
@@ -343,7 +343,7 @@ def test_packed_ane_pairs_only_equal_faster_tiles(monkeypatch, tmp_path):
 
 def test_ane_overlaps_only_matching_projection_halves(monkeypatch, tmp_path):
     if not matmul.lane_qmm_available():
-        pytest.skip("the lane kernel needs an Apple GPU")
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
     glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.language")
     monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
     monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "0")
