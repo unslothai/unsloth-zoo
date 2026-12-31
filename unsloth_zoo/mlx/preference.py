@@ -2601,6 +2601,7 @@ class ReferencePolicy:
             return mx.stop_gradient(scorer(reference, batch, lengths))
 
     def release(self):
+        """Drop snapshot arrays unless checkpoints save them; a caller's reference model stays."""
         if self.model is None and not self.paths:
             self.values.clear()
             self.targets = ()
