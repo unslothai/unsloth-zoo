@@ -2953,7 +2953,7 @@ def test_relative_attention_probes_an_unseen_whole_query_class(banded_case, monk
         probes.append(route)
         if failure == "class":
             return False
-        with monkeypatch.context() as own:  # count only the calls outside the self-check
+        with monkeypatch.context() as own:
             own.setattr(attention, "relative_attention", launch)
             return probe(route, *args)
 
