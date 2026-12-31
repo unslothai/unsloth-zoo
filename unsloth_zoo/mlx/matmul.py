@@ -3277,10 +3277,13 @@ def probe_lane_packed():
                     assert all(same(y, e) for y, e in zip(ys, expect[:count], strict = True))
         w, s, b = mx.quantize(mx.random.normal((128, 384), key = mx.random.key(1)).astype(dtype), group_size = 64, bits = 4)
         tile, x = lane_pack(w, s, b, 64), mx.random.normal((100, 384), key = mx.random.key(2)).astype(dtype)
+        g = mx.random.normal((100, 128), key = mx.random.key(3)).astype(dtype)
         for M in (33, 100):
             if nax.nax_available():
-                assert same(repack.repacked_prefill_qmm("staged", 64, record = False)(x[:M], tile),
-                            mx.quantized_matmul(x[:M], w, s, b, transpose = True, group_size = 64, bits = 4))
+                ref_m = mx.quantized_matmul(x[:M], w, s, b, transpose = True, group_size = 64, bits = 4)
+                assert same(repack.repacked_prefill_qmm("staged", 64, record = False)(x[:M], tile), ref_m)
+                assert same(repack.repacked_staged_qmm(x[:M], tile, 64, 4, gate = g[:M], record = False),
+                            (g[:M] * mx.sigmoid(g[:M])) * ref_m)
             if nax._int8_dtype_ok(dtype):
                 assert same(repack.repacked_prefill_qmm("int8", 64, record = False)(x[:M], tile), nax.int8_qmm(x[:M], w, s, b, 4))
             else:
