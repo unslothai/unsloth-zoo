@@ -6975,7 +6975,7 @@ def test_repacked_vocabulary_keeps_target_logits_in_fp32(rows, rejected):
 
 @metal_only
 @pytest.mark.parametrize("bits, group, compact", [
-    (3, 128, False), (5, 64, False), pytest.param(2, 64, True, marks = nax_only), pytest.param(5, 64, True, marks = nax_only)])
+    (2, 32, False), (3, 128, False), (5, 64, False), (6, 64, False), pytest.param(2, 64, True, marks = nax_only), pytest.param(5, 64, True, marks = nax_only)])
 def test_a_target_head_of_any_lane_width_scores_verify_rows_accurately(bits, group, compact):
     stock = nn.QuantizedLinear(1024, 128, bias = False, group_size = group, bits = bits)
     stock.set_dtype(mx.bfloat16)
