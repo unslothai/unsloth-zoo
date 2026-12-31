@@ -31,7 +31,33 @@ def _assert_bf16_within_one_ulp(got, want, msg = None):
     assert got.shape == want.shape, msg
     # inf sits one ordered step past the largest finite bf16, and equal NaN patterns are distance 0.
     assert torch.isfinite(got).all() and torch.isfinite(want).all(), msg
-    assert (_bf16_order(got) - _bf16_order(want)).abs().max().item() <= 1, msg
+    # Where weight and LoRA cancel, one fp32 step of another backend's matmul (MPS) is many bf16 steps from 0.
+    cancelled = (got.detach().cpu().float() - want.detach().cpu().float()).abs() <= 2.0 ** -21
+    assert ((_bf16_order(got) - _bf16_order(want)).abs().le(1) | cancelled).all(), msg
+
+
+def _assert_rounded_once(got, rows, weight, ends, addend = None, or_as_mm = False):
+    """got = rows @ weight[e] (+ addend), summed in float32 in any order, then rounded to bf16 once."""
+    start = 0
+    for w, end in zip(weight, ends.tolist()):
+        x, w = rows[start:end].detach().double(), w.detach().double()
+        exact = x @ w
+        if addend is not None:
+            exact = exact + addend[start:end].detach().double()
+        half_step = lambda v: 2.0 ** (torch.frexp(v)[1] - 1).double() * torch.finfo(torch.bfloat16).eps / 2 * (v != 0)
+        size = x.abs() @ w.abs()
+        once = half_step(exact) + w.shape[0] * 2.0 ** -23 * size
+        error = lambda y: (y.detach().double() - exact).abs()
+        found = error(got[start:end])
+        if not (found <= once).all():
+            # cuBLAS on sm86 rounds partial sums of large blocks to bf16 as well, in torch.mm too.
+            assert or_as_mm, "rounded more than once"
+            mm = error(torch.mm(x.to(got.dtype), w.to(got.dtype)))
+            assert (mm > once).any(), "torch.mm rounds this block once"
+            rms = lambda e: e.square().mean().sqrt()
+            assert rms(found) <= min(1.1 * rms(mm), 1.6 * rms(error(exact.float().to(got.dtype)))), "worse than torch.mm"
+            assert (found <= once + 3 * half_step(size)).all(), "one value is wrong"
+        start = end
 
 
 class _Situ(nn.Module):
@@ -110,7 +136,7 @@ def _routing(tokens = 48, top_k = 2, experts = None, seed = 1):
     return x.to(DEVICE), idx.to(DEVICE), weight.to(DEVICE)
 
 
-def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None):
+def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None, joined = None):
     T, k = idx.shape
     order = torch.argsort(idx.reshape(-1), stable = True)
     rows = x[order // k]
@@ -118,7 +144,10 @@ def _grouped_reference(module, x, idx, weight, gate_up_w, down_w, lora = None):
     gate_up = mu._grouped_mm_with_backward_fix(rows, gate_up_w, offsets)
     if lora is not None:
         first, second, scaling = lora
-        gate_up = gate_up + mu._apply_lora_grouped_mm(rows, first, second, offsets, scaling)
+        delta = mu._apply_lora_grouped_mm(rows, first, second, offsets, scaling)
+        gate_up = gate_up + delta
+        if joined is not None:
+            gate_up = joined(gate_up, rows, offsets, delta)
     out = mu._grouped_mm_with_backward_fix(module._activate(gate_up).to(rows.dtype), down_w, offsets)
     unsorted = torch.empty_like(out)
     unsorted[order] = out
@@ -213,7 +242,8 @@ def test_indexing_an_expert_gives_its_linear():
     assert torch.equal(got, want)
 
 
-def test_stashed_lora_adds_the_dense_delta_and_trains():
+def test_stashed_lora_adds_the_dense_delta_and_trains(monkeypatch):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     module, _ = _experts()
     x, idx, weight = _routing()
     r = 16
@@ -325,7 +355,8 @@ def _peft_pair(rank = 4):
 
 
 @pytest.mark.parametrize("checkpoint", [False, True])
-def test_peft_expert_lora_trains_like_the_dense_reference(checkpoint):
+def test_peft_expert_lora_trains_like_the_dense_reference(checkpoint, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_LORA_FIRST_PEFT", "0")  # the dense reference rounds its product before the LoRA is added
     if checkpoint and DEVICE != "cuda":
         pytest.skip("Unsloth's offloaded checkpoint needs CUDA")
     packed_model, dense_model = _peft_pair()
@@ -460,6 +491,34 @@ def test_merged_16bit_rewrite_decodes_mxfp4_and_folds_in_the_expert_lora(tmp_pat
             assert delta.abs().sum() > 0
             _assert_bf16_within_one_ulp(got, (decode + delta).to(torch.bfloat16), (e, w))
             torch.testing.assert_close(got.float(), merged, atol = 1e-2, rtol = 1e-2)
+
+
+@pytest.mark.parametrize("size", [1.0, 1e-3])
+def test_merged_16bit_rewrite_keeps_a_small_expert_lora(tmp_path, monkeypatch, size):
+    """The decoded weights sit on the bf16 grid: round to nearest puts a small LoRA's changes back out."""
+    from safetensors.torch import load_file
+    from unsloth_zoo.saving_utils import _dequantize_compressed_mxfp4_shards
+
+    monkeypatch.delenv("UNSLOTH_MERGE_ROUNDING", raising = False)
+    packed_model, _ = _peft_pair()
+    with torch.no_grad():
+        for name, param in packed_model.named_parameters():
+            if "lora_B" in name: param.mul_(size)
+    ckpt = _checkpoint_bytes(0)
+    _write_expert_shard(str(tmp_path), ckpt)
+    _dequantize_compressed_mxfp4_shards(str(tmp_path), ["model.safetensors"], {}, packed_model)
+    state = load_file(str(tmp_path / "model.safetensors"))
+    holder = packed_model.base_model.model.experts
+    while holder.parameter_name != "down_proj": holder = holder.base_layer
+    deltas = holder.get_delta_weight("default").float().cpu()
+    kept = total = near = 0.0
+    for e in range(E):
+        base, delta = _ct_decompress(*ckpt["w2"][e]).float(), deltas[e].t()
+        kept += ((state[f"model.experts.{e}.w2.weight"].float() - base) * delta).sum().item()
+        near += (((base + delta).to(torch.bfloat16).float() - base) * delta).sum().item()
+        total += delta.square().sum().item()
+    assert abs(kept / total - 1) < 0.1
+    assert (near / total > 0.98) is (size == 1.0)
 
 
 def test_merged_16bit_rewrite_refuses_what_it_cannot_place(tmp_path):
@@ -828,6 +887,32 @@ def test_merged_16bit_rewrite_streams_one_shard_at_a_time(tmp_path):
     assert not any(k.endswith(("weight_packed", "weight_scale")) for k in got)
     for k, v in want.items():
         _assert_bf16_within_one_ulp(got[k], v, k)
+
+
+def test_merged_16bit_rewrite_frees_each_expert_before_the_next_one(tmp_path, monkeypatch):
+    from torch.multiprocessing.reductions import StorageWeakRef
+    from unsloth_zoo import mxfp4_dequant, saving_utils
+
+    packed_model, _ = _peft_pair()
+    filenames = _write_expert_shards(str(tmp_path), _checkpoint_bytes(0), {"model.safetensors": ["model.other.weight"] + _all_expert_keys()})
+
+    def track(owner, name):
+        real, previous = getattr(owner, name), []
+
+        def check_next(*args, **kwargs):
+            assert all(ref.expired() for ref in previous), name
+            out = real(*args, **kwargs)
+            previous.append(StorageWeakRef(out.untyped_storage()))
+            return out
+
+        monkeypatch.setattr(owner, name, check_next)
+        return previous
+
+    decoded = track(mxfp4_dequant, "mxfp4_dequantize_torch")
+    merged = track(saving_utils, "_store_merged")
+    deltas = track(saving_utils, "_expert_lora_delta")
+    saving_utils._dequantize_compressed_mxfp4_shards(str(tmp_path), filenames, {}, packed_model)
+    assert len(decoded) == len(merged) == 3 * E and len(deltas) >= 2 * E
 
 
 def test_the_lora_completeness_check_sees_the_decoded_export_before_any_rewrite(tmp_path):

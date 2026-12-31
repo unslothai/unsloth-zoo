@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""The Neural Engine / GPU split of dense SwiGLU MLPs, on real MLX and the real Neural Engine."""
 
 from __future__ import annotations
 
@@ -109,15 +94,85 @@ def test_split_tiles_match_the_native_mlp_and_the_rest_stays_native(prepared):
     assert _cosine(split[:, :2 * TILE], native[:, :2 * TILE]) > 0.999
     error = mx.abs(split[:, :2 * TILE] - native[:, :2 * TILE]).max() / mx.abs(native[:, :2 * TILE]).max()
     assert error.item() < 0.05   # cosine alone would accept a scaled output
-    assert not mx.array_equal(split[:, :2 * TILE], native[:, :2 * TILE]).item()   # the split did run
+    assert not mx.array_equal(split[:, :2 * TILE], native[:, :2 * TILE]).item()
     assert mx.array_equal(split[:, 2 * TILE:], mlp(x[:, 2 * TILE:])).item()       # the short tail did not
     assert mx.array_equal(decode, mlp(x[:, :3])).item()
+
+
+def test_bank_weight_rows_match_eager_quantization():
+    w = mx.random.normal((32, HIDDEN), key = mx.random.key(7))
+    w[0] = 0
+    w[1, 0] = -20
+    w[-1] *= 0.003
+    scales = mx.maximum(mx.abs(w).max(axis = 1), 1e-8) / 127
+    codes = mx.clip(mx.round(w / scales[:, None]), -127, 127).astype(mx.int8)
+    got, stored = ane._int8_rows(w)
+    assert got.dtype == mx.int8 and stored.dtype == mx.float16
+    assert mx.array_equal(got, codes).item()
+    assert mx.array_equal(stored.view(mx.uint16), scales.astype(mx.float16).view(mx.uint16)).item()
+
+
+def test_split_rotates_outliers_and_scales_each_token(prepared):
+    mlp = prepared.layers[1]
+    x = _rows(TILE)
+    x[0, 0] = 0
+    x[0, 1, 0] = -32
+    x[0, -1] *= 0.5
+    assert mx.abs(ane._rotate(x[0, 1])).max().item() < 8
+    request = mlp.__dict__[ane._STATE].request
+    with ane.ane_prefill_mlp(prepared), patch.object(request, "run", wraps = request.run) as run:
+        y = mlp(x)
+        run.assert_called_once()
+    assert not mlp.__dict__[ane._STATE].failed and not mx.any(y[0, 0]).item()
+    expected = mlp(x)
+    for i in (1, 2, -1):
+        assert _cosine(y[0, i], expected[0, i]) > 0.999
+        assert (mx.abs(y[0, i] - expected[0, i]).max() / mx.abs(expected[0, i]).max()).item() < 0.05
+
+
+def test_nonfinite_rotated_input_uses_gpu_for_this_call(prepared):
+    mlp = prepared.layers[1]
+    request = mlp.__dict__[ane._STATE].request
+    with ane.ane_prefill_mlp(prepared), patch.object(request, "run", wraps = request.run) as run:
+        for value in (4096, -4096, float("inf"), float("nan")):
+            x = _rows(TILE)
+            x[0, -2] = value
+            expected = SwiGLU.__call__(mlp, x)
+            got = mlp(x)
+            assert mx.array_equal(got, expected, equal_nan = True).item()
+            assert mx.all(mx.isfinite(got[0, -2])).item() == mx.isfinite(x[0, -2, 0]).item()
+            run.assert_not_called()
+        mlp(_rows(TILE))
+        run.assert_called_once()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_split_merge_rounds_once(dtype):
+    y = _rows(TILE)[0].astype(dtype)
+    y[-1, 2] = 1e6 if dtype == mx.bfloat16 else -128
+    partial = mx.contiguous(mx.random.normal((HIDDEN, TILE), key = mx.random.key(2)).astype(mx.float16))
+    expected = (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(dtype)
+    got = ane._merge(y, partial)
+    assert got.dtype == dtype and mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+def test_nonfinite_partial_disables_the_split(prepared, monkeypatch):
+    mlp = prepared.layers[1]
+    split = mlp.__dict__[ane._STATE]
+    partial = split.surfaces.output.array("float16", (HIDDEN, TILE))
+    partial.fill(0)
+    partial[-1, -2] = -float("inf")
+    monkeypatch.setattr(split.request, "run", lambda: None)
+    x = _rows(TILE)
+    with ane.ane_prefill_mlp(prepared):
+        got = mlp(x)
+    assert split.failed and mx.array_equal(got, mlp(x)).item()
 
 
 def test_layers_share_a_program_that_unloads_with_the_last(prepared):
     first, second = (mlp.__dict__.pop(ane._STATE) for mlp in prepared.layers)
     first.close()
-    assert first.program is second.program and second.program._finalizer.alive   # still serving the other layer
+    assert first.program is second.program and second.program._finalizer.alive
     second.close()
     assert not second.program._finalizer.alive
 
@@ -135,6 +190,100 @@ def test_a_partial_tile_worth_padding_takes_the_split(prepared):
     assert mx.array_equal(split_short[:, TILE:], mlp(short[:, TILE:])).item()   # a tail below the threshold
 
 
+def test_short_tile_shares_the_bank_and_keeps_full_tiles(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
+    times = iter([10, 5, 8, 20, 18])
+    monkeypatch.setattr(ane, "_median_ms", lambda f: (mx.eval(f()), next(times))[1])
+    model = _model()
+    n = ane._TILE // 2
+    x = _rows(2 * n)
+    with ane.ane_prefill_mlp(model):
+        for mlp in model.layers:
+            split = mlp.__dict__[ane._STATE]
+            cut = split.short_from
+            assert cut == 980
+            with patch.object(split.short_request, "run", wraps = split.short_request.run) as run:
+                short, full = mlp(x[:, :n + 5]), mlp(x)
+                padded = mlp(x[:, :cut])
+                mlp(x[:, :split.pad_from + n - cut])
+                with patch.object(ane, "_relieve") as relieve:
+                    below = mlp(x[:, :cut - 1])
+                    relieve.assert_not_called()
+                assert run.call_count == 2
+            native = SwiGLU.__call__(mlp, x)
+            for got, expected in ((short[:, :n], native[:, :n]), (padded, native[:, :cut])):
+                assert _cosine(got, expected) > 0.999
+                assert (mx.abs(got - expected).max() / mx.abs(expected).max()).item() < 0.05
+            assert mx.array_equal(short[:, n:], SwiGLU.__call__(mlp, x[:, n:n + 5])).item()
+            assert mx.array_equal(below, SwiGLU.__call__(mlp, x[:, :cut - 1])).item()
+            assert mx.array_equal(full, split(x[0])[None]).item()
+    ane.release_ane_prefill(model)
+    key = next(key for key in ane._load_cache() if "|short " in key)
+    ane._store_cache(key, {"gpu_ms": 20, "split_ms": 19, "pad_from": 973})
+    assert ane.prepare_ane_prefill(model).layers == 2
+    assert all(layer.__dict__[ane._STATE].short_from == n for layer in model.layers)
+    ane.release_ane_prefill(model)
+    probe, other = ane._candidates(model)
+    route = ane._route
+    for changed in ((n, 2 * n), (n,), (2 * n,)):
+        def mixed(mlp, tile, changed = changed):
+            return "int8/int8/int8" if mlp is other and tile in changed else route(mlp, tile)
+
+        with patch.object(ane, "_route", mixed):
+            assert ane.prepare_ane_prefill(model).layers == 2
+            assert [layer.__dict__[ane._STATE].short_from for layer in (probe, other)] == [n, None]
+        ane.release_ane_prefill(model)
+    build = ane._bank_program
+
+    def single(*args):
+        if args[-1]:
+            raise ane.AneError("extra procedures unavailable")
+        return build(*args)
+
+    monkeypatch.setattr(ane, "_bank_program", single)
+    assert ane.prepare_ane_prefill(model).layers == 2
+    assert all(layer.__dict__[ane._STATE].short_request is None for layer in model.layers)
+    ane.release_ane_prefill(model)
+    monkeypatch.setattr(ane, "_bank_program", build)
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "slow"))
+    times = iter([10, 5, 8, 5, 5])
+    assert ane.prepare_ane_prefill(model).layers == 2
+    assert all(layer.__dict__[ane._STATE].short_from is None for layer in model.layers)
+    ane.release_ane_prefill(model)
+    with patch.object(ane, "_short_tile", side_effect = concurrent.futures.TimeoutError):
+        status = ane.prepare_ane_prefill(model)
+        assert status.layers == 0 and status.code == "timed_out"
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "already_fast"))
+    times = iter([10, 5, 5, 10, 6])
+    with ane.ane_prefill_mlp(model):
+        mlp = model.layers[0]
+        split = mlp.__dict__[ane._STATE]
+        assert (split.pad_from, split.short_from) == (n, 653)
+        with patch.object(split.short_request, "run", wraps = split.short_request.run) as run, patch.object(
+            split.request, "run", wraps = split.request.run
+        ) as full:
+            short = mlp(x[:, :1394])
+            assert run.call_count == 1
+            full.assert_not_called()
+            mlp(x[:, :1395])
+            assert run.call_count == 1
+            full.assert_called_once()
+            assert not split.failed
+            both = mlp(mx.concatenate([x, x[:, :1394]], axis = 1))
+            assert run.call_count == full.call_count == 2
+            assert mx.array_equal(both[:, 2 * n:], short).item()
+            mlp(mx.concatenate([x, x[:, :split.short_from]], axis = 1))
+            assert run.call_count == full.call_count == 3
+    ane.release_ane_prefill(model)
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "equal"))
+    times = iter([10, 5, 5, 17, 16])
+    assert ane.prepare_ane_prefill(model).layers == 2
+    assert all(layer.__dict__[ane._STATE].short_from is None for layer in model.layers)
+    ane.release_ane_prefill(model)
+
+
 def test_each_split_reads_its_own_layer(prepared):
     x = _rows(TILE)
     natives = [layer(x) for layer in prepared.layers]
@@ -142,7 +291,7 @@ def test_each_split_reads_its_own_layer(prepared):
         splits = [layer(x) for layer in reversed(prepared.layers)][::-1]
     for native, split, other in zip(natives, splits, natives[::-1]):
         assert _cosine(split, native) > 0.999 > _cosine(split, other)
-        assert not mx.array_equal(split, native).item()   # each layer ran its own split, not the native fallback
+        assert not mx.array_equal(split, native).item()
     assert all(ane._STATE in layer.__dict__ for layer in prepared.layers)
 
 
@@ -158,7 +307,7 @@ def test_a_failed_evaluation_falls_back_to_the_gpu_for_good(prepared, monkeypatc
     with ane.ane_prefill_mlp(prepared):
         out, again = prepared.layers[0](x), prepared.layers[0](x)
     assert split.failed and len(calls) == 1
-    assert ane.ane_prefill_available(prepared) == (True, "", 1)   # the failed layer no longer counts
+    assert ane.ane_prefill_available(prepared) == (True, "", 1)
     assert mx.array_equal(out, prepared.layers[0](x)).item() and mx.array_equal(again, out).item()
 
 
@@ -196,7 +345,7 @@ def test_a_timed_out_program_is_never_unloaded_and_stops_every_split(prepared, m
     assert ane.ane_prefill_available(prepared) == (False, "timed_out", 0)
     ane.release_ane_prefill(prepared)
     assert split.failed and split in ane._ABANDONED
-    assert not torn_down and not any(owner._finalizer.real.alive for owner in owners)   # nor at exit
+    assert not torn_down and not any(owner._finalizer.real.alive for owner in owners)
     time.sleep(0.5)   # let the worker finish before the next test queues behind it
 
 
@@ -368,14 +517,14 @@ def test_calibration_runs_on_the_most_common_quantization_and_keys_on_every_proj
 @pytest.mark.parametrize("split_ms,share", [(9.6, 0.0), (6.0, 0.625)])
 def test_calibration_takes_the_balanced_share_only_with_a_gain_and_caches_it(split_ms, share, monkeypatch, tmp_path):
     monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
-    # GPU MLP 10 ms; the Neural Engine 2.5 ms at half the channels balances at 2/3, aligned down to 640 of 1024.
+    # The shares balance at 2/3 of the channels, aligned down to 640 of 1024.
     timings = iter([10.0, 2.5, split_ms])
     monkeypatch.setattr(ane, "_median_ms", lambda function, **_: (function(), next(timings))[1])
     closed, close = [], ane._Split.close
     monkeypatch.setattr(ane._Split, "close", lambda self: (closed.append(self), close(self))[1])
     status = ane.prepare_ane_prefill(_model(), tile = TILE)
     assert (status.layers, status.share) == ((2, share) if share else (0, 0.0))
-    assert len(closed) == 1   # the calibration split, with or without a gain
+    assert len(closed) == 1
     monkeypatch.setattr(ane, "_median_ms", None)   # a cached decision measures nothing
     model = _model(seed = 3)
     assert ane.prepare_ane_prefill(model, tile = TILE).layers == (2 if share else 0)
@@ -391,7 +540,7 @@ def test_free_memory_admits_layers_by_their_own_cost(monkeypatch):
     nn.quantize(model, group_size = 64, bits = 4, class_predicate = lambda path, m: hasattr(m, "to_quantized") and (
         {"group_size": 64, "bits": 8} if path.startswith("layers.0") else True))
     model.eval()
-    # the wired cost of int8 gate/up/down rows for 512 channels; the GPU remainders are views of the checkpoint
+    # Wired cost is int8 gate/up/down rows for 512 channels; GPU remainders are views.
     four, eight = ane._split_bytes(model.layers[1], 512), ane._split_bytes(model.layers[0], 512)
     assert four == eight == 3 * 3 * 512 * 256
     for budget, layers in ((four + eight - 1, 1), (four + eight, 2), (min(four, eight) - 1, 0)):
@@ -426,7 +575,7 @@ def test_memory_pressure_releases_layers_from_the_end(level, over_layers, kept, 
     monkeypatch.setattr(ane, "_BANK_BYTES", bank_bytes or ane._BANK_BYTES)
     model = _model()
     assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2
-    model.layers.append(_model(seed = 1).layers[0])   # a second prepare joins the first one's group
+    model.layers.append(_model(seed = 1).layers[0])
     assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 1
     model.__dict__["_unsloth_ane_prepared"] = True
     order = [ref() for ref in model.layers[0].__dict__[ane._STATE].group.mlps]
@@ -445,7 +594,7 @@ def test_memory_pressure_releases_layers_from_the_end(level, over_layers, kept, 
     for mlp, out in zip(order, outputs):   # a released layer's own call already ran natively
         assert mx.array_equal(out, mlp(_rows(TILE))).item() != (ane._STATE in mlp.__dict__)
     warnings = [r for r in caplog.records if "memory pressure" in r.getMessage()]
-    assert len(warnings) == (0 if level == 1 and kept == 3 else 1)   # the warn-only notice once, not per call
+    assert len(warnings) == (0 if level == 1 and kept == 3 else 1)
     ane.release_ane_prefill(model)
 
 
@@ -454,7 +603,7 @@ def test_the_split_runs_only_on_the_gpu_route_it_was_tuned_on(monkeypatch, caplo
     monkeypatch.setattr(inference, "prefill_route",
                         lambda module, rows: "dense" if module.__dict__.get("_unsloth_dense_qmm_scopes") else "stock")
     model = _model()
-    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2   # outside any scope
+    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2
     model.__dict__["_unsloth_ane_prepared"] = True
     ran, call = [], ane._Split.__call__
     monkeypatch.setattr(ane._Split, "__call__", lambda self, x, route=None: (ran.append(self), call(self, x, route))[1])
@@ -475,7 +624,7 @@ def test_the_split_runs_only_on_the_gpu_route_it_was_tuned_on(monkeypatch, caplo
         assert not any(routed())
     ane.release_ane_prefill(model)
     monkeypatch.setattr(inference, "prefill_route", scoped("int8"))
-    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2   # tuned with int8
+    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2
     with inference.inference_scopes(model):   # the remainders take the generation's routes
         assert all(routed()) and len(routed()) == 6
     assert runs(inference.inference_scopes(model)) == 2
@@ -488,9 +637,9 @@ def test_the_split_runs_only_on_the_gpu_route_it_was_tuned_on(monkeypatch, caplo
 def test_pressure_releases_a_whole_program_wherever_its_layers_sit(monkeypatch):
     model = _model()
     model.layers.append(_model(seed = 1).layers[0])
-    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 3   # one program
+    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 3
     model.layers[1].__dict__.pop(ane._STATE).close()   # as a stale split detaches; its procedure stays loaded
-    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 1   # a second program, in between
+    assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 1
     splits = [layer.__dict__[ane._STATE] for layer in model.layers]
     wired = ane._WIRED_FACTOR * (splits[0].bank.bytes + splits[1].bank.bytes)   # all three of the first's slices
     monkeypatch.setattr(ane, "_pressure_level", lambda: 1)
@@ -504,7 +653,7 @@ def test_pressure_releases_a_whole_program_wherever_its_layers_sit(monkeypatch):
 
 
 def test_the_budget_is_half_of_what_the_model_leaves(monkeypatch):
-    monkeypatch.setattr(ane.mx, "device_info", lambda: {"memory_size": 1000})
+    monkeypatch.setattr(ane.mx, "device_info", lambda *_: {"memory_size": 1000})
     monkeypatch.setattr(ane.mx, "get_active_memory", lambda: 250)
     assert ane._memory_budget() == 300
 
@@ -525,7 +674,7 @@ def test_the_outermost_scope_decides_and_off_never_prepares(monkeypatch):
     model, real = _model(), ane.prepare_ane_prefill
     monkeypatch.setattr(ane, "prepare_ane_prefill", lambda m: real(m, tile = TILE, share = 0.5))
     monkeypatch.delenv(ane.OPT_IN, raising = False)
-    with inference.inference_scopes(model):   # off by default
+    with inference.inference_scopes(model):
         assert type(model.layers[0]) is SwiGLU and ane._PREPARED not in model.__dict__
     monkeypatch.setenv(ane.OPT_IN, "1")
     with inference.inference_scopes(model, ane_prefill = False), ane.ane_prefill_mlp(model, True):
@@ -545,7 +694,7 @@ def test_availability_counts_eligible_layers_then_what_prepare_attached(monkeypa
     assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 0
     assert ane.ane_prefill_available(model) == (False, "not_enough_memory", 0)
     ane.release_ane_prefill(model)
-    assert ane.ane_prefill_available(model) == (True, "", 2)   # released: judged afresh
+    assert ane.ane_prefill_available(model) == (True, "", 2)
     monkeypatch.undo()
     assert ane.prepare_ane_prefill(model, tile = TILE, share = 0.5).layers == 2
     assert ane.ane_prefill_available(model) == (True, "", 2)

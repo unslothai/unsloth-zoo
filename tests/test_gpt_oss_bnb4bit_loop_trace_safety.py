@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import types
 
@@ -27,7 +14,7 @@ H, INTER, E, TOP_K = 16, 8, 4, 2
 
 
 class _Experts(torch.nn.Module):
-    """Plain Linear experts (no _grouped_bnb4bit_ready), so torch_native_forward takes the loop."""
+    """Without _grouped_bnb4bit_ready, torch_native_forward takes the loop."""
 
     def __init__(self):
         super().__init__()
@@ -49,8 +36,7 @@ def _routing(tokens, seed):
 @pytest.mark.usefixtures("compile_enabled")
 @pytest.mark.parametrize("scalars", [False, True])
 def test_compiled_caller_does_not_recompile_per_routing(monkeypatch, scalars):
-    # The loop's bincount().tolist() must neither guard an enclosing compile on per-expert counts (a recompile per
-    # routing) nor, with capture_scalar_outputs (patch_torch_compile sets it), branch on unbacked counts.
+    # The loop's bincount().tolist() must not guard a compile on counts or branch on unbacked counts.
     from torch._dynamo.testing import CompileCounter
     monkeypatch.setattr(GO, "_checkpoint_routing", lambda module, i, w: (i, w))
     experts = _Experts().train()

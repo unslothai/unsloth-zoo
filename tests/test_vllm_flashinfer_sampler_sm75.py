@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""load_vllm must not force VLLM_USE_FLASHINFER_SAMPLER=1 where vLLM rejects the GPU: engine init then raises."""
+"""vLLM raises at engine init if the sampler is forced on a GPU it rejects."""
 
 import ast
 import importlib
@@ -60,15 +47,15 @@ def _sampler_env(major_version, vllm_version, inherited = None):
     return env.get("VLLM_USE_FLASHINFER_SAMPLER")
 
 
-def _vllm_sampler_init(value, major_version, vllm_version):
-    """vLLM >= 0.21 flashinfer_sampler_supported: default on, sm_75 floor (sm_80 from 0.24), raises only if forced."""
+def _vllm_sampler_init(value, major_version, vllm_version, usable = True):
+    """Mimics vLLM >= 0.21: raises only if forced; usable=False means its later checks say no."""
     if value is not None and not int(value):
         return "native"
     floor = 8 if Version(vllm_version) >= Version("0.24.0") else 7
-    if major_version >= floor:
+    if major_version >= floor and usable:
         return "flashinfer"
     if value is not None:
-        raise RuntimeError("FlashInfer top-p/top-k sampling unavailable: unsupported compute capability")
+        raise RuntimeError("FlashInfer top-p/top-k sampling unavailable")
     return "native"
 
 
@@ -97,6 +84,14 @@ def test_sm75_before_0_11_stays_off():
 
 
 @pytest.mark.parametrize("major_version", [8, 9, 10, 12])
-@pytest.mark.parametrize("vllm_version", ["0.10.0", "0.20.0", "0.26.0"])
-def test_sm80_plus_unchanged(major_version, vllm_version):
+@pytest.mark.parametrize("vllm_version", ["0.10.0", "0.20.0"])
+def test_sm80_plus_opts_in_before_vllm_default_on(major_version, vllm_version):
     assert _sampler_env(major_version, vllm_version) == "1"
+
+
+@pytest.mark.parametrize("inherited", [None, "1", "0"])
+@pytest.mark.parametrize("vllm_version", ["0.21.0", "0.30.0", "0.35.0"])
+@pytest.mark.parametrize("major_version", [8, 9, 10, 12])
+def test_sm80_plus_falls_back_when_vllm_cannot_use_flashinfer(major_version, vllm_version, inherited):
+    value = _sampler_env(major_version, vllm_version, inherited)
+    assert _vllm_sampler_init(value, major_version, vllm_version, usable = False) == "native"

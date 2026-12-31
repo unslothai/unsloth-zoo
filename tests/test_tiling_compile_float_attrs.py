@@ -1,7 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Float module attributes (Mixtral's jitter_noise, a router scale) must not break dynamic fullgraph compiles of a
-tiled block. With dynamic shapes they become SymFloats; read first inside a checkpointed tile, Dynamo used to fail
-with "lift_tracked_freevar_to_input should not be called on root SubgraphTracer"."""
 import copy
 import importlib
 import re
@@ -62,7 +59,7 @@ def test_float_attrs_tiled_fullgraph_dynamic(monkeypatch, backend, mode):
             torch.testing.assert_close(p.grad, q.grad, rtol = 1e-5, atol = 1e-6)
     counters = torch._dynamo.utils.counters
     assert sum(counters["graph_break"].values()) == 0
-    assert counters["stats"]["unique_graphs"] == 1  # no recompile on the second step
+    assert counters["stats"]["unique_graphs"] == 1
 
 
 def test_float_attrs_collected_at_install():
@@ -82,7 +79,6 @@ class Wrapper(torch.nn.Module):
 
 
 def test_lora_scaling_tiled_fullgraph_dynamic(monkeypatch):
-    # LoRA's scaling dict holds floats read inside the tile; revalidate (trainer init) collects them.
     peft = pytest.importorskip("peft")
     monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
     torch._dynamo.reset()
@@ -115,7 +111,7 @@ def test_stale_float_attr_paths_are_skipped():
 class UnusedFloatMLP(JitterMLP):
     def __init__(self):
         super().__init__()
-        self.metric = 0.0  # written every step, never read by forward
+        self.metric = 0.0
 
 
 _TORCH_VERSION = tuple(int(v) for v in re.findall(r"\d+", torch.__version__)[:2])
@@ -141,22 +137,18 @@ def _count_unused_float_graphs(monkeypatch, dynamic, grad, steps = 4):
 @pytest.mark.parametrize("dynamic", [False, None, True])
 @pytest.mark.parametrize("grad", [True, False])
 def test_unused_float_attr_adds_no_recompile(monkeypatch, dynamic, grad):
-    # Floats only become SymFloats when the compile can make them dynamic; elsewhere realizing every collected
-    # float would guard on values forward never reads (dynamic=False then recompiles on each change).
+    # Realizing unused floats that cannot become dynamic would guard on them and recompile.
     if grad and _TORCH_VERSION < (2, 7):
         pytest.skip("torch 2.6 specializes a realized float no tensor op reads, so each change recompiles")
     graphs = _count_unused_float_graphs(monkeypatch, dynamic, grad)
     if not grad or (_TORCH_VERSION >= (2, 8) and dynamic is not None):
         assert graphs == 1
     else:
-        # The first change makes the float dynamic, then it stays one graph (before torch 2.8 also for dynamic=False).
         assert graphs <= 2
 
 
 @pytest.mark.parametrize("dynamic", [None, True])
 def test_specialized_floats_skip_realization(monkeypatch, dynamic):
-    # With specialize_float, or Inductor cudagraphs on, Dynamo never makes floats SymFloats: reading an unused
-    # float would only add a value guard and recompile on every change.
     with torch._dynamo.config.patch(specialize_float = True):
         assert _count_unused_float_graphs(monkeypatch, dynamic, True) == 1
     inductor_config = importlib.import_module("torch._inductor.config")
@@ -166,8 +158,7 @@ def test_specialized_floats_skip_realization(monkeypatch, dynamic):
 
 @pytest.mark.parametrize("dynamic", [None, True, False])
 def test_changing_used_float_attr_tiled_fullgraph(monkeypatch, dynamic):
-    # A float forward reads that changes between steps becomes a SymFloat on its second compile (before torch 2.8
-    # whatever `dynamic` is), so it must be realized outside the checkpointed tiles on every torch version.
+    # A used float that changes becomes a SymFloat, so realize it outside checkpointed tiles.
     monkeypatch.setenv("UNSLOTH_TILED_COMPILE", "unroll")
     torch._dynamo.reset()
     torch.manual_seed(0)

@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2023-present the Unsloth team. All rights reserved.
-"""An Ascend host must get DEVICE_TYPE "npu" instead of raising at import."""
 
 import os
 import pathlib

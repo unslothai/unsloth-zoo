@@ -1,6 +1,4 @@
-"""transformers<5 ModuleList grouped MoE: builders return a transposed view of the contiguous [E, N, K] stack (gate_up
-is per-expert cat(gate, up)), checked bitwise against the copy layout for outputs, dX, router and LoRA grads, plus
-fullgraph compile"""
+# SPDX-License-Identifier: AGPL-3.0-only
 import contextlib
 import os
 
@@ -12,6 +10,7 @@ from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
 from unsloth_zoo.temporary_patches import moe_ready_epoch
 
 import test_moe_grouped_modulelist_lora as L  # noqa: E402  (pytest puts tests/ on sys.path)
+from test_mxfp4_stacked_experts import _assert_rounded_once  # noqa: E402
 
 pytestmark = pytest.mark.skipif(
     not (L.DEV == "cuda" and ML._grouped_mm_supported()),
@@ -21,7 +20,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(autouse = True)
 def _fresh_view_probe(monkeypatch):
-    """Re-runs the view probe: a _TRANSPOSED_VIEW_GROUPED_MM_SAFE flag latched False by an earlier test would keep the copy and make every bitwise check vacuous"""
+    """A latched False view-safe flag would keep the copy and make bitwise checks vacuous."""
     from unsloth_zoo.temporary_patches import moe_utils
     monkeypatch.setattr(moe_utils, "_TRANSPOSED_VIEW_GROUPED_MM_SAFE", None)
     if not moe_utils._transposed_view_grouped_mm_is_safe():
@@ -40,7 +39,6 @@ def _dtype(dt):
 
 @contextlib.contextmanager
 def _copy_layout(monkeypatch):
-    """Reference layout: contiguous [E, K, N] stacks, and every grouped GEMM weight copied."""
     fix, gu, dn = ML._grouped_mm_fix, ML._build_gate_up_stack, ML._build_down_stack
     with monkeypatch.context() as m:
         m.setattr(ML, "_build_gate_up_stack", lambda *a: gu(*a).contiguous())
@@ -63,8 +61,8 @@ def _block(base, dt, lora, policy, routing, seed = 0):
     blk.gate.weight.requires_grad_(True)
     if routing == "skewed":
         with torch.no_grad():
-            blk.gate.weight[5:] = -1.0     # positive inputs: experts 5.. never routed (empty groups)
-            blk.gate.weight[0] += 0.05     # expert 0 takes almost every token
+            blk.gate.weight[5:] = -1.0     # positive inputs: experts 5+ are never routed
+            blk.gate.weight[0] += 0.05
     n = ML.enable_grouped_moe(model, verbose = False, recompute = policy == "recompute", cache = policy == "cache")
     assert n == 1, ML.LAST_DECLINE
     blk.train()
@@ -91,6 +89,31 @@ def _assert_bitwise(new, ref):
     assert set(g) == set(rg) and "gate.weight" in g
     for k in rg:
         assert torch.equal(g[k], rg[k]), k
+
+
+def _one_kernel_for_view_and_copy(monkeypatch):
+    """torch's bf16 product may pick another kernel for a view (RTX 3090)."""
+    real = torch._grouped_mm
+
+    def product(x, w, offs = None, **kwargs):
+        out = real(x, w, offs = offs, **kwargs)
+        if w.is_contiguous():
+            return out
+        dy = torch.randn(out.shape, generator = torch.Generator().manual_seed(7)).to(out)
+        pairs = []
+        with torch.enable_grad():
+            for weight in (w, w.contiguous()):
+                rows = x.detach().clone().requires_grad_(True)
+                y = real(rows, weight.detach(), offs = offs, **kwargs)
+                pairs.append((y.detach(), torch.autograd.grad(y, rows, dy)[0]))
+        if all(torch.equal(a, b) for a, b in zip(*pairs)):
+            return out
+        for y, dx in pairs:
+            _assert_rounded_once(y, x, w, offs, or_as_mm = True)
+            _assert_rounded_once(dx, dy, w.transpose(1, 2), offs, or_as_mm = True)
+        return real(x, w.contiguous(), offs = offs, **kwargs)
+
+    monkeypatch.setattr(torch, "_grouped_mm", product)
 
 
 def _inputs(dt, routing, seed = 1):
@@ -132,10 +155,12 @@ def test_view_layout_bitwise_equals_copy_layout(lora, backend, dt, base, policy,
     views = []
     real_ok = ML._view_weight_ok
     monkeypatch.setattr(ML, "_view_weight_ok", lambda w: views.append(real_ok(w)) or views[-1])
+    if backend == "torch" and dt == torch.bfloat16:
+        _one_kernel_for_view_and_copy(monkeypatch)
     new = _step(blk, x, gout, ckpt = False)
     monkeypatch.setattr(ML, "_view_weight_ok", real_ok)
     if backend == "torch":
-        assert any(views) == (policy != "cache"), views   # the uncopied view reached torch._grouped_mm
+        assert any(views) == (policy != "cache"), views
     assert ML.CALLS["grouped"] == before[0] + 1
     if calls is not None:
         assert calls["gemm"] > before[1]["gemm"], "Triton generic GEMM not engaged"
@@ -162,7 +187,6 @@ def test_view_layout_bitwise_under_nonreentrant_checkpoint(base, backend, policy
 
 @pytest.mark.parametrize("base", ["nf4", "bf16"])
 def test_builders_return_transposed_views(base):
-    """A revert to .contiguous() in any builder fails here: the stack is the [E, N, K] storage."""
     model, blk = _block(base, torch.bfloat16, False, "recompute", "uniform")
     spec = blk._unsloth_moe_spec
     builders = [ML._build_gate_up_stack, ML._build_down_stack, ML._bnb_build_gate_up_stack, ML._bnb_build_down_stack]
@@ -177,7 +201,6 @@ def test_builders_return_transposed_views(base):
         assert not w.is_contiguous() and w.transpose(1, 2).is_contiguous(), build.__name__
     gu = ML._build_gate_up_stack(blk.experts, spec, torch.bfloat16)
     assert gu.shape == (L.E, L.H, 2 * L.I)
-    # per expert cat(gate, up) along the output dim
     for e in (0, L.E - 1):
         g = ML._expert_weight(blk.experts[e].gate_proj, torch.bfloat16)
         u = ML._expert_weight(blk.experts[e].up_proj, torch.bfloat16)
@@ -185,7 +208,6 @@ def test_builders_return_transposed_views(base):
 
 
 def test_gemms_take_views_and_backward_reads_the_stack(monkeypatch):
-    """torch._grouped_mm gets the uncopied view in forward and the contiguous stack in backward; the copy fallback still applies when the view probe says no"""
     from unsloth_zoo.temporary_patches import moe_utils
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "0")
     model, blk = _block("nf4", torch.bfloat16, False, "recompute", "uniform")
@@ -208,7 +230,6 @@ def test_gemms_take_views_and_backward_reads_the_stack(monkeypatch):
 
 
 def test_unaligned_view_keeps_the_copy():
-    """A view whose stride is not 16-byte aligned is copied first, not handed to the loop fallback."""
     w = torch.randn(3, 20, 12, device = "cuda", dtype = torch.bfloat16)   # [E, N, K]: K * 2 = 24 bytes
     v = w.transpose(1, 2)
     assert not ML._view_weight_ok(v)
@@ -227,7 +248,7 @@ def test_compile_fullgraph_no_graph_breaks(lora, policy, monkeypatch):
     explain = torch._dynamo.explain(blk.forward)(x)
     assert explain.graph_break_count == 0, explain.break_reasons
     torch._dynamo.reset()
-    # CALLS counts eager calls only: engagement under compile = the per-expert loop never runs.
+    # CALLS counts only eager calls, so under compile check the per-expert loop never runs.
     loop_calls = []
     orig = blk.__dict__["_orig_moe_forward"]
     blk._orig_moe_forward = lambda *a, **k: loop_calls.append(1) or orig(*a, **k)
@@ -243,7 +264,6 @@ def test_compile_fullgraph_no_graph_breaks(lora, policy, monkeypatch):
     assert (out.detach().float() - ref[0].float()).abs().max().item() < 5e-2
 
 
-# ----------------------------------------------------------------------------- readiness cache
 def _engages(blk, x):
     before = ML.CALLS["grouped"]
     with torch.no_grad():
@@ -253,8 +273,7 @@ def _engages(blk, x):
 
 @pytest.mark.parametrize("fast", ["1", "0"])
 def test_signature_tracks_lora_rank_change_via_data(fast, monkeypatch):
-    """Assigning .data keeps the Parameter, so only the shape shows a new LoRA rank on one expert; this works only for
-    per-expert Parameters, since a stacked expert's weight is a fresh view"""
+    """Assigning .data keeps the Parameter; needs per-expert ones, as stacked weights are fresh views."""
     monkeypatch.setenv("UNSLOTH_MOE_STACKED_LORA", "0")
     monkeypatch.setenv("UNSLOTH_MOE_FAST_READY", fast)
     model, blk = L.build("qwen3")
@@ -265,7 +284,7 @@ def test_signature_tracks_lora_rank_change_via_data(fast, monkeypatch):
     A, B = p.lora_A["default"].weight, p.lora_B["default"].weight
     A.data = torch.zeros(4, A.shape[1], device = A.device, dtype = A.dtype)
     B.data = torch.zeros(B.shape[0], 4, device = B.device, dtype = B.dtype)
-    # A hook-less edit of one interior expert: seen per call with UNSLOTH_MOE_FAST_READY=0, else at the next bump.
+    # A hook-less edit is seen per call with UNSLOTH_MOE_FAST_READY=0, else at the next bump.
     if fast == "1":
         moe_ready_epoch.bump()
     assert not _engages(blk, x)
@@ -283,7 +302,6 @@ def test_signature_tracks_base_weight_shape():
 
 @pytest.mark.parametrize("fast", ["1", "0"])
 def test_signature_tracks_lora_variant_entry(fast, monkeypatch):
-    """Setting an existing variant entry from None to a variant keeps the dict's length."""
     monkeypatch.setenv("UNSLOTH_MOE_FAST_READY", fast)
     bump = moe_ready_epoch.bump if fast == "1" else (lambda: None)
     model, blk = L.build("qwen3")
@@ -294,8 +312,7 @@ def test_signature_tracks_lora_variant_entry(fast, monkeypatch):
     x = torch.randn(1, 64, L.H, device = "cuda", dtype = L.DT)
     assert _engages(blk, x)
     state = lambda: ML._cached_state(blk, blk.experts, blk._unsloth_moe_spec, x.device, x.dtype)
-    blk.experts[6].gate_proj.lora_variant["default"] = object()   # the loop would now call it
-    # A hook-less edit of one interior expert: seen per call with UNSLOTH_MOE_FAST_READY=0, else at the next bump.
+    blk.experts[6].gate_proj.lora_variant["default"] = object()
     bump()
     assert state() == "gate_proj LoRA: DoRA / LoRA variant"
     blk.experts[6].gate_proj.lora_variant["default"] = None

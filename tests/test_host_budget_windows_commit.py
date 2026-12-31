@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Windows host budget: available RAM is capped by the commit headroom (commit limit less commit charge)."""
 
 import os
 import sys
@@ -52,7 +37,7 @@ def _fake_windows(monkeypatch, mb, avail_commit, total_commit = 80 * GiB):
 
 
 def test_commit_headroom_caps_available(host, monkeypatch):
-    # 48 GiB of RAM is free, but only 6 GiB more can be committed (small page file, high commit charge).
+    # RAM is free, but the commit headroom is smaller.
     _fake_windows(monkeypatch, host, avail_commit = 6 * GiB)
     assert host.host_memory_bytes() == (64 * GiB, 6 * GiB)
     assert host._host_target_gb() == 3.0
@@ -93,7 +78,7 @@ def test_real_windows_reading_is_positive(monkeypatch):
 
 @pytest.mark.skipif(sys.platform != "win32", reason = "real VirtualAlloc commit charge")
 def test_real_windows_commit_charge_bounds_available(monkeypatch):
-    # Commit untouched memory until less can be committed than is physically free: the budget must follow the headroom.
+    # Commit untouched memory until the commit headroom is below free physical RAM.
     import ctypes
     import psutil
     from ctypes import wintypes

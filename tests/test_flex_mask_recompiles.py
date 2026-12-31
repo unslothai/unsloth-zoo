@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Padded and unpadded flex masks keep one mask_mod structure; Gemma-3 recompiled per length."""
 
@@ -65,8 +52,42 @@ def test_mask_values_unchanged(built, lengths):
     ours = _dense(_mask_mod(built, rows), 6)
     stock = _dense(_mask_mod(built, rows, getattr(masking_utils.flex_attention_mask, "__wrapped__", None)), 6)
     assert torch.equal(ours, stock)
-    with torch.no_grad():  # inference keeps transformers' own mask_mod
+    with torch.no_grad():
         _mask_mod(built, rows)
+
+
+@pytest.mark.parametrize("before", [0, 4])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("picture", [False, True])
+def test_a_used_static_cache_keeps_the_prompt_causal(built, before, padded, picture):
+    # The first full attention layer moves the cache's length counter before its attention reads the mask.
+    from transformers import LlamaConfig, StaticCache
+
+    config = LlamaConfig(hidden_size = 8, num_attention_heads = 2, num_key_value_heads = 2, num_hidden_layers = 1)
+    cache = StaticCache(config = config, max_cache_len = 16)
+    write = lambda n: cache.update(torch.zeros(2, 2, n, 4), torch.zeros(2, 2, n, 4), 0, {"cache_position": None})
+    write(3)
+    cache.reset()
+    if before:
+        write(before)
+    rows = _rows((before + 6, before + 5), 16) if padded else None
+    mask_function, blocks = masking_utils.causal_mask_function, torch.full((2, 16), -1)
+    if picture:
+        if not hasattr(masking_utils, "blockwise_overlay"):
+            pytest.skip("no picture block masks in this transformers")
+        blocks[:, before + 1 : before + 4] = 0
+        mask_function = masking_utils.or_masks(mask_function, masking_utils.blockwise_overlay(blocks))
+    masking_utils.flex_attention_mask(
+        batch_size = 2, q_length = 6, kv_length = 16, q_offset = cache.get_seq_length(), attention_mask = rows,
+        mask_function = mask_function,
+    )
+    mask_mod = built.pop()
+    write(6)
+    q, kv = torch.arange(6)[:, None], torch.arange(16)[None, :]
+    seen = torch.stack([mask_mod(torch.tensor(b), torch.tensor(0), q, kv) for b in range(2)])
+    inside = blocks[0] == 0
+    want = ((kv <= q + before) | (inside[q + before] & inside[kv])).expand(2, -1, -1)
+    assert torch.equal(seen, want & rows[:, None] if padded else want)
 
 
 def test_older_torch_keeps_transformers_block_padding(monkeypatch):

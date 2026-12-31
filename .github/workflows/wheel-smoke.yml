@@ -1,9 +1,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-# Build PyPI wheel + sdist, verify content sanity, import-smoke in a clean venv.
-# Adapted from unsloth's wheel-smoke.yml; zoo's content checks: package present,
-# no tests/ shipped, no stray .pyc, real version string, import smoke succeeds.
+# Adapted from unsloth's wheel-smoke.yml; zoo has its own content checks.
 
 name: Wheel CI
 
@@ -14,26 +12,15 @@ on:
       - 'unsloth_zoo/**'
       - 'unsloth_zoo_downloads/**'
       - 'tests/**'
-      # pyproject declares `readme = "README.md"`, so the build below reads it: deleting
-      # or renaming it fails `python -m build`, and an ordinary edit changes the packaged
-      # metadata. The unfiltered push used to be what caught that after merge.
+      # pyproject declares `readme = "README.md"`.
       - 'README.md'
-      # setuptools.build_meta reads these when present, so adding one changes the build
-      # this job runs while matching nothing else in the list. None exist today, so they
-      # trigger nothing now and only close the case where a packaging file arrives with
-      # no CI attached to it.
       - 'setup.py'
       - 'setup.cfg'
       - 'MANIFEST.in'
       - '.github/workflows/wheel-smoke.yml'
   push:
     branches: [main]
-    # Same list as the pull_request trigger above. The two are one question asked twice
-    # ("could this commit break the wheel"), so an unfiltered push here only differs by
-    # running the job for commits that cannot: a docs-only or workflow-only merge held a
-    # runner for a build whose inputs had not moved. This repo's jobs measured a 143 minute
-    # median queue against 5.7 minutes of work, so post-merge work that cannot change a
-    # verdict is paid for twice -- as the slot it holds, and as the queue behind it.
+    # Same as pull_request: "could this commit break the wheel".
     paths:
       - 'pyproject.toml'
       - 'unsloth_zoo/**'
@@ -47,9 +34,7 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # Latest-only on branches, never on main. Pushes to main land in bursts, so
-  # cancelling superseded runs there throws away the run that would have
-  # reported a regression, and the run that writes the shared caches.
+  # Never cancel on main: its regression report or cache writes get lost.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
@@ -62,7 +47,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Harden runner (audit)
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab  # v2.24.0
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c  # v2.24.1
         with:
           egress-policy: audit
 
@@ -83,7 +68,7 @@ jobs:
       - name: Wheel content sanity
         run: |
           python - <<'PY'
-          import zipfile, glob, sys, re
+          import zipfile, glob, sys, re, tarfile, pathlib
           wheels = glob.glob("dist/unsloth_zoo-*.whl")
           if not wheels:
               print("FAIL: no wheel produced"); sys.exit(2)
@@ -98,12 +83,24 @@ jobs:
               # Anything outside these three is a stray tree the wheel must not carry.
               tops = sorted({s.split("/")[0] for s in n if "/" in s})
               strays = [t for t in tops if t not in ("unsloth_zoo", "unsloth_zoo_downloads", f"unsloth_zoo-{version}.dist-info")]
+              # License texts of the vendored code: their licenses ask that they ship.
+              root = pathlib.Path("unsloth_zoo/_vendored")
+              parts = [d for d in root.iterdir() if d.is_dir() and d.name != "__pycache__"]
+              texts = [str(root / "NOTICE")] + [str(d / k) for d in parts for k in ("LICENSE", "MANIFEST")]
+              info = f"unsloth_zoo-{version}.dist-info"
+              listed = ["LICENSE", "COPYING"] + [t for t in texts if not t.endswith("MANIFEST")]
+              meta = z.read(f"{info}/METADATA").decode().splitlines()
+              with tarfile.open(glob.glob("dist/unsloth_zoo-*.tar.gz")[0]) as t:
+                  sdist = {s.split("/", 1)[1] for s in t.getnames() if "/" in s}
               # Hard checks: must hold for any zoo release wheel.
               hard_checks = {
                 "unsloth_zoo/__init__.py shipped":      any(s == "unsloth_zoo/__init__.py" for s in n),
                 "unsloth_zoo/rl_replacements.py shipped": any(s == "unsloth_zoo/rl_replacements.py" for s in n),
                 "unsloth_zoo/temporary_patches/__init__.py shipped": any(s == "unsloth_zoo/temporary_patches/__init__.py" for s in n),
                 "unsloth_zoo_downloads/__init__.py shipped": any(s == "unsloth_zoo_downloads/__init__.py" for s in n),
+                "vendored license texts in the wheel":  len(texts) > 1 and set(texts) <= set(n),
+                "vendored license texts in the sdist":  len(texts) > 1 and set(texts) <= sdist,
+                "license files named in the metadata":  all(f"{info}/licenses/{t}" in n and f"License-File: {t}" in meta for t in listed),
                 "no .pyc files":                        not any(s.endswith(".pyc") for s in n),
                 "no .git tree":                         not any(s.startswith(".git/") for s in n),
                 "version is not 0.0.0":                 version is not None and version != "0.0.0",
@@ -134,7 +131,6 @@ jobs:
           python -m venv /tmp/v
           /tmp/v/bin/pip install --upgrade pip
           /tmp/v/bin/pip install dist/unsloth_zoo-*.whl
-          # Read version from dist-info METADATA via importlib.metadata.
           WHEEL_VERSION=$(/tmp/v/bin/python -c "
           from importlib.metadata import version
           print(version('unsloth_zoo'))

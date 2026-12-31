@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib.metadata
 import json
@@ -104,7 +91,7 @@ def test_supported_targets():
 
 def test_vocab_map_matches_speculators_rule():
     d2t, t2d = build_eagle3_vocab_map([[5, 5, 5, 9, 9, 2, 7]], target_vocab_size = 20, draft_vocab_size = 6)
-    # top by count (5, 9), ties by id (2, 7), then the lowest unused ids (0, 1); sorted.
+    # Expected: top by count, ties by id, then lowest unused ids, sorted.
     chosen = (d2t + torch.arange(6)).tolist()
     assert chosen == [0, 1, 2, 5, 7, 9]
     assert t2d.sum() == 6 and t2d[chosen].all()
@@ -171,7 +158,6 @@ def test_forward_and_loss_match_speculators():
 
 
 def test_training_rows_equal_incremental_drafting():
-    """Teacher forcing on the drafter's own drafts reproduces draft_greedy step by step."""
     target = _target()
     drafter = _drafter(target)
     prompt = torch.randint(0, VOCAB, (1, 10))
@@ -247,7 +233,7 @@ def test_save_load_round_trip_and_config_contract(tmp_path):
     out = tmp_path / "eagle3"
     save_eagle3_drafter(str(out), drafter, "org/fine-tuned-model", speculative_tokens = 3, dtype = torch.float32)
     config = json.loads((out / "config.json").read_text())
-    # Fields vLLM's SpeculatorsConfig.validate_speculators_config and update_eagle3 read.
+    # These are the fields vLLM's validate_speculators_config and update_eagle3 read.
     assert config["speculators_model_type"] == "eagle3"
     assert config["speculators_config"]["proposal_methods"][0]["speculative_tokens"] == 3
     assert config["speculators_config"]["verifier"]["name_or_path"] == "org/fine-tuned-model"
@@ -276,7 +262,6 @@ def test_save_load_round_trip_and_config_contract(tmp_path):
 
 
 def test_chunked_loss_equals_full_loss_and_gradients():
-    """The trainer's chunked, supervised-rows-only loss is the same objective as `eagle3_loss`."""
     target = _target()
     from unsloth_zoo.speculative.capture import resolve_text_parts
     lm = resolve_text_parts(target)["lm_head"].weight
@@ -330,8 +315,7 @@ def test_training_goes_through_the_drafter_forward(tmp_path):
 
 
 def test_default_ddp_reduces_the_loss_only_parameters(tmp_path):
-    """Trainer wraps the module in DDP(find_unused_parameters=True); norm.weight, used only by the loss, must be in
-    forward()'s output graph or backward raises "mark a variable ready only once"."""
+    """norm.weight must be in forward()'s output graph, or DDP backward fails to reduce it."""
     import torch.distributed as dist
     from torch.nn.parallel import DistributedDataParallel
     target = _target()
@@ -350,7 +334,7 @@ def test_default_ddp_reduces_the_loss_only_parameters(tmp_path):
 
 
 def test_data_parallel_scores_after_the_gather(tmp_path):
-    """nn.DataParallel scatters forward kwargs along dim 0 (the lm_head too) and cannot gather Python stats."""
+    """nn.DataParallel scatters forward kwargs (lm_head too) along dim 0 and cannot gather Python stats."""
     target = _target()
     drafter = _drafter(target).train()
     seen = []
@@ -365,7 +349,6 @@ def test_data_parallel_scores_after_the_gather(tmp_path):
 
 
 def test_accumulated_batches_weight_every_token_equally(tmp_path):
-    """With num_items_in_batch the loss is a sum over the microbatch divided by the logical-batch count."""
     target = _target()
     drafter = _drafter(target)
     args = Eagle3TrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True, save_strategy = "no")
@@ -382,7 +365,7 @@ def test_accumulated_batches_weight_every_token_equally(tmp_path):
 
 
 def test_items_in_batch_count_the_supervised_rows(tmp_path):
-    """Row t is supervised by labels[t + 1]: position 0 and padding never count, on any transformers."""
+    """Row t is supervised by labels[t + 1], so position 0 and padding never count."""
     target = _target()
     drafter = _drafter(target)
     args = Eagle3TrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True, save_strategy = "no")
@@ -391,7 +374,21 @@ def test_items_in_batch_count_the_supervised_rows(tmp_path):
     batch = trainer.data_collator([{"input_ids": [5] * 6}, {"input_ids": [5] * 4}])
     assert int((batch["labels"] != -100).sum()) == 5 + 3
     loss_mask = (batch["labels"][:, 1:] != -100) & batch["attention_mask"][:, 1:].bool()
-    assert torch.equal(batch["labels"][:, 1:] != -100, loss_mask)  # the loss sees the same rows
+    assert torch.equal(batch["labels"][:, 1:] != -100, loss_mask)
+
+
+def test_collator_counts_implicit_labels_without_mutating_input_ids():
+    from transformers import default_data_collator
+    from unsloth_zoo.speculative.eagle3 import _SupervisedRowLabels
+
+    collate = _SupervisedRowLabels(default_data_collator)
+    # The same ID can be a real EOS and right padding. Only the mask distinguishes them.
+    row = {"input_ids": [5, 6, 2, 2], "attention_mask": [1, 1, 1, 0]}
+    batch = collate([row])
+    assert batch["labels"].tolist() == [[-100, 6, 2, -100]]
+    assert batch["input_ids"].tolist() == [[5, 6, 2, 2]]
+    explicit = collate([dict(row, labels = [5, -100, 2, 2])])
+    assert explicit["labels"].tolist() == [[-100, -100, 2, -100]]
 
 
 def test_draft_config_keeps_rope_on_every_transformers():
@@ -526,7 +523,7 @@ def test_aux_id_equal_to_the_layer_count_is_refused():
 
 
 def test_teacher_matches_softcapped_target_logits(tmp_path):
-    """Gemma 4 softcaps its final logits: the trainer's teacher must be the distribution the target samples."""
+    """Gemma 4 softcaps final logits, so the teacher must match the distribution the target samples."""
     try:
         from transformers import Gemma4ForCausalLM, Gemma4TextConfig
     except ImportError:
@@ -565,11 +562,11 @@ def test_teacher_matches_softcapped_target_logits(tmp_path):
     assert torch.allclose(loss, ref, rtol = 1e-4, atol = 1e-5), (float(loss), float(ref))
 
 
-def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch):
-    """GA=2 x bs=1 must step like bs=2: unsloth's batch counter sums the window, even though its
-    Trainer.__init__ wrapper clears the count marker on the model before init."""
+@pytest.mark.parametrize("implicit_labels", [False, True], ids = ["explicit", "implicit"])
+def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch, implicit_labels):
+    """Unsloth's Trainer.__init__ wrapper clears the count marker on the model before init."""
     import copy
-    from transformers import Trainer
+    from transformers import Trainer, default_data_collator
     from unsloth_zoo.loss_utils import NUM_ITEMS_LABELS_ATTR, _unsloth_get_batch_samples
 
     init = Trainer.__init__
@@ -584,8 +581,14 @@ def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch):
     drafter = _drafter(target)
     gen = torch.Generator().manual_seed(2)
     ids = [torch.randint(0, VOCAB, (24,), generator = gen).tolist() for _ in range(2)]
-    rows = [{"input_ids": ids[0], "labels": [-100] * 20 + ids[0][20:]},
-            {"input_ids": ids[1], "labels": [-100] * 2 + ids[1][2:]}]
+    if implicit_labels:
+        rows = [{"input_ids": ids[0][:8] + [0] * 16, "attention_mask": [1] * 8 + [0] * 16},
+                {"input_ids": ids[1], "attention_mask": [1] * 24}]
+        expected = 7 + 23
+    else:
+        rows = [{"input_ids": ids[0], "labels": [-100] * 20 + ids[0][20:]},
+                {"input_ids": ids[1], "labels": [-100] * 2 + ids[1][2:]}]
+        expected = 4 + 22
 
     def step(bs, ga):
         d = copy.deepcopy(drafter).train()
@@ -600,20 +603,20 @@ def test_accumulation_window_count_reaches_the_loss(tmp_path, monkeypatch):
                                        gradient_accumulation_steps = ga, max_steps = 1, learning_rate = 1e-2,
                                        optim = "sgd", max_grad_norm = 0, report_to = "none", save_strategy = "no",
                                        use_cpu = True)
-        T(model = d, target_model = target, args = args, train_dataset = Dataset.from_list(rows)).train()
+        T(model = d, target_model = target, args = args, train_dataset = Dataset.from_list(rows),
+          data_collator = default_data_collator if implicit_labels else None).train()
         return seen, d.fc.weight.detach() - drafter.fc.weight.detach()
 
     torch.manual_seed(0)
     seen_full, full = step(2, 1)
     torch.manual_seed(0)
     seen_ga, ga = step(1, 2)
-    assert seen_full == [26] and seen_ga == [26, 26]
+    assert seen_full == [expected] and seen_ga == [expected, expected]
     assert torch.allclose(ga, full, rtol = 1e-4, atol = 1e-7)
 
 
 def test_data_parallel_loss_is_the_gathered_token_mean(tmp_path):
-    """Under DataParallel the count arrives once per GPU and the loss is scored once over the gathered
-    batch, so it must equal the single-device loss (Trainer's loss.mean() then leaves it alone)."""
+    """DataParallel passes the count once per GPU; the loss is scored once on the gathered batch."""
     target = _target()
     drafter = _drafter(target)
     args = Eagle3TrainingArguments(output_dir = str(tmp_path), report_to = "none", use_cpu = True, save_strategy = "no")
@@ -795,7 +798,7 @@ def test_samples_shorter_than_ttt_steps_train(S, steps):
 
 @pytest.mark.parametrize("draft_vocab", [DRAFT_VOCAB, VOCAB], ids = ["draft_vocab", "full_vocab"])
 def test_resume_from_checkpoint_continues_the_run(tmp_path, draft_vocab):
-    """A full-vocab drafter saves no d2t / t2d; Trainer's own checkpoint load then crashed on the nn.Module drafter."""
+    """A full-vocab drafter saves no d2t / t2d."""
     target = _target()
     gen = torch.Generator().manual_seed(1)
     d2t, t2d = build_eagle3_vocab_map([torch.randint(0, VOCAB, (2000,), generator = gen).tolist()], VOCAB, draft_vocab)

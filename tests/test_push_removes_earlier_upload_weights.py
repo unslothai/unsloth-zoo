@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
 """A merged push removes weights and an adapter an earlier upload left in the repo; other files stay."""
@@ -32,10 +19,10 @@ EARLIER = {"model.safetensors", "adapter_config.json", "adapter_model.safetensor
 
 
 @pytest.fixture
-def remote(hub_events, monkeypatch):
+def remote(hub_events, monkeypatch, request):
     from huggingface_hub import HfApi
     events, _ = hub_events
-    files = set(EARLIER)
+    files = set(getattr(request, "param", EARLIER))
     deletions = []
 
     def list_repo_files(self, repo_id, *args, **kwargs):
@@ -52,9 +39,15 @@ def remote(hub_events, monkeypatch):
     return list_repo_files, deletions
 
 
+T4_PIECES = {
+    "model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json",
+    "temp_split_0a1b2c3d_000.safetensors",
+}
+
+
+@pytest.mark.parametrize("remote", [EARLIER - {"model.safetensors"} | T4_PIECES], indirect = True)
 @pytest.mark.parametrize("low_disk", [False, True])
-def test_t4_split_push_removes_the_earlier_single_file(hub_events, remote, tmp_path, monkeypatch, low_disk):
-    events, snapshots = hub_events
+def test_t4_push_removes_the_pieces_an_older_version_uploaded(hub_events, remote, tmp_path, monkeypatch, low_disk):
     list_repo_files, deletions = remote
     base = _tiny_llama_dir(str(tmp_path / "base"))
     _as_t4_with_large_single_shard(monkeypatch)
@@ -63,12 +56,9 @@ def test_t4_split_push_removes_the_earlier_single_file(hub_events, remote, tmp_p
         push_to_hub = True, token = "hf_fake", save_method = "merged_16bit", low_disk_space_usage = low_disk,
     )
     after = set(list_repo_files(None, TARGET))
-    shards = {f for f in after if f.endswith(".safetensors") and f.startswith("model")}
-    assert len(shards) > 1 and "model.safetensors" not in after, sorted(after)
-    assert "model.safetensors.index.json" in after
-    assert not {"adapter_config.json", "adapter_model.safetensors"} & after
+    assert {f for f in after if "safetensors" in f} == {"model.safetensors"}
     assert {"README.md", "notes.txt"} <= after
-    assert sorted(deletions) == ["adapter_config.json", "adapter_model.safetensors", "model.safetensors"]
+    assert set(deletions) == T4_PIECES | {"adapter_config.json", "adapter_model.safetensors"}
 
 
 def test_same_layout_push_deletes_only_the_earlier_adapter(hub_events, remote, tmp_path):
@@ -118,3 +108,11 @@ def test_four_bit_single_file_push_drops_the_earlier_shards():
     ])
     _remove_previous_remote_weights(api, TARGET, ["model.safetensors"])
     assert api.deleted == ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors", "model.safetensors.index.json"]
+
+
+def test_push_drops_the_modelopt_config_of_a_quantized_checkpoint():
+    # It would make the uploaded 16-bit weights load as FP8.
+    from unsloth_zoo.saving_utils import _remove_previous_remote_weights
+    api = _Api(["model.safetensors", "hf_quant_config.json", "config.json"])
+    _remove_previous_remote_weights(api, TARGET, ["model.safetensors"])
+    assert api.deleted == ["hf_quant_config.json"]

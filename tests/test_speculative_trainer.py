@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import pytest
 
@@ -33,7 +20,7 @@ from unsloth_zoo.speculative.trainer import (
     mtp_step_losses,
 )
 
-# With a GPU visible, zoo routes Qwen3.5's gated delta rule to Triton, which needs CUDA tensors.
+# With a GPU visible, zoo runs Qwen3.5's gated delta rule in Triton, which needs CUDA tensors.
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 VOCAB = 97
 
@@ -136,9 +123,9 @@ def test_evaluate_and_resume(tmp_path):
 
 @pytest.mark.parametrize("unsloth_counter", [False, True])
 def test_gradient_accumulation_matches_one_big_batch(tmp_path, monkeypatch, unsloth_counter):
-    # Unequal lengths: averaging microbatch means would weight short rows more than long ones.
+    # Unequal lengths make a mean of microbatch means overweight short rows.
     if unsloth_counter:
-        # Unsloth patches the batch counter, and its Trainer.__init__ wrapper clears the count marker.
+        # Unsloth's Trainer.__init__ wrapper clears the count marker.
         init_trainer = Trainer.__init__
 
         def unsloth_init(self, *args, model = None, **kwargs):
@@ -167,7 +154,6 @@ def test_gradient_accumulation_matches_one_big_batch(tmp_path, monkeypatch, unsl
 
 
 def test_teacher_labels_are_chunk_budget_invariant(tmp_path, monkeypatch):
-    """`mtp_label_source="teacher"` projects in budget-capped chunks; a tiny budget gives the same loss."""
     from unsloth_zoo.speculative import losses
 
     target = _target()

@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Records the lora_B packing in adapter_config.json and the merge for adapters declared legacy via
-UNSLOTH_MOE_LORA_B_LAYOUT=grouped_by_expert (refs 6930, unsloth_zoo 1269); unset, PEFT's merge is left alone; CPU
-only."""
 
 from __future__ import annotations
 
@@ -41,7 +24,7 @@ NUM_EXPERTS = 4
 INTERMEDIATE = 8
 HIDDEN = 12
 TWO_INTER = 2 * INTERMEDIATE
-# Packings differ when NUM_EXPERTS and RANK exceed one; unequal sizes catch axis mix-ups.
+# NUM_EXPERTS and RANK exceed one so packings differ; unequal sizes catch axis mix-ups.
 RANK = 3
 TOTAL_RANK = NUM_EXPERTS * RANK
 
@@ -61,21 +44,15 @@ requires_target_parameters = pytest.mark.skipif(
     reason="PEFT < 0.18 lacks target_parameters",
 )
 
-# Packing fix (unsloth_zoo 1269): rank_major is the trained layout, else nothing to test.
 requires_packing_fix = pytest.mark.skipif(
     not callable(getattr(MU, "moe_lora_b_layout", None)),
     reason="needs the lora_B packing fix (unsloth_zoo#1269)",
 )
 
 
-# ---------------------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------------------
-
 
 @pytest.fixture
 def moe_param_wrapper_patch():
-    """Applies the MoE ParamWrapper patches for one test and restores PEFT afterwards, so the patch cannot leak into the rest of the session."""
     from peft import PeftModel
     from peft.tuners.lora.layer import ParamWrapper
 
@@ -93,19 +70,16 @@ def moe_param_wrapper_patch():
 
 @pytest.fixture
 def legacy_lora_b_layout(monkeypatch):
-    """Declares fused adapters grouped_by_expert (pre-fix packing); this alone redirects PEFT's
-    get_delta_weight and the forward agrees, with or without unsloth_zoo 1269."""
+    """Legacy declaration alone redirects get_delta_weight; works with or without unsloth_zoo 1269."""
     monkeypatch.setenv("UNSLOTH_MOE_LORA_B_LAYOUT", MU.LORA_B_LAYOUT_GROUPED_BY_EXPERT)
 
 
 @pytest.fixture
 def default_lora_b_layout(monkeypatch):
-    """No declaration: PEFT's rank_major, the layout every other consumer reads."""
     monkeypatch.delenv("UNSLOTH_MOE_LORA_B_LAYOUT", raising=False)
 
 
 class _FusedExperts(nn.Module):
-    """A fused expert stack, shaped like the real ones: one 3D Parameter for all experts."""
 
     num_experts = NUM_EXPERTS
 
@@ -118,7 +92,6 @@ class _FusedExperts(nn.Module):
 
 
 class _UnfusedExperts(nn.Module):
-    """NemotronH keeps projections unfused as separate 3D Parameters that PEFT can target (unsloth 11014), which the separated forward does not claim."""
 
     num_experts = NUM_EXPERTS
 
@@ -132,7 +105,7 @@ class _UnfusedExperts(nn.Module):
 
 
 class _ToyMoE(nn.Module):
-    """Parameter must be nested: PEFT refuses to target an nn.Parameter on the top-level module, and real models keep it at ...mlp.experts.gate_up_proj."""
+    """Nest the Parameter: PEFT refuses to target an nn.Parameter on the top-level module."""
 
     num_experts = NUM_EXPERTS
 
@@ -145,7 +118,6 @@ class _ToyMoE(nn.Module):
 
 
 class _ToyMoEWithDense(_ToyMoE):
-    """Fused expert stack beside an ordinary Linear, so one model can carry a fused expert adapter and a dense adapter at the same time."""
 
     def __init__(self, experts_cls=_FusedExperts):
         super().__init__(experts_cls)
@@ -179,7 +151,7 @@ def _wrap(target_parameters, experts_cls=_FusedExperts, seed=0, model=None,
 
 
 def _pristine_get_delta_weight():
-    """Pristine PEFT get_delta_weight via __wrapped__; unsloth patches it on transformers 5."""
+    """unsloth patches get_delta_weight on transformers 5; __wrapped__ is PEFT's own."""
     from peft.tuners.lora.layer import ParamWrapper
 
     function = ParamWrapper.get_delta_weight
@@ -195,7 +167,6 @@ def _seed_lora_b(wrapper, seed=1, adapter_name="default"):
 
 
 def _separated_forward_delta(wrapper, adapter_name="default"):
-    """Delta the separated forward applies, via the extractor it calls: the packing itself."""
     weight_A = wrapper.lora_A[adapter_name].weight
     weight_B = wrapper.lora_B[adapter_name].weight
     first, second, scaling, _ = MU.extract_moe_lora_weights_for_grouped_mm(
@@ -209,15 +180,9 @@ def _separated_forward_delta(wrapper, adapter_name="default"):
     return delta
 
 
-# ---------------------------------------------------------------------------------------
-# What PEFT does, so we notice if it ever changes
-# ---------------------------------------------------------------------------------------
-
 
 @requires_target_parameters
 def test_peft_still_packs_lora_b_rank_major():
-    """PEFT packs lora_B as (out, R, E) in 0.18.0, 0.19.0, 0.19.1, 0.20.0, 0.21.0; the separated
-    forward matches; (out, E, R) would need the packing fix and legacy merge revisited."""
     model, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     weight_B = _seed_lora_b(wrapper)
@@ -248,14 +213,8 @@ def test_peft_still_packs_lora_b_rank_major():
     )
 
 
-# ---------------------------------------------------------------------------------------
-# The fix: the delta the merge reconstructs is the delta the forward applied
-# ---------------------------------------------------------------------------------------
-
 
 def test_a_bitsandbytes_without_the_params4bit_class_is_treated_as_absent():
-    """macOS bitsandbytes imports without a Params4bit class, so isinstance checks raised TypeError instead of False;
-    the invariant is checked here, and the macOS case in a subprocess since normalisation runs at import."""
     assert MU.Params4bit is None or isinstance(MU.Params4bit, type)
     if MU.Params4bit is None:
         assert MU.HAS_BNB is False, (
@@ -268,7 +227,7 @@ def test_a_bitsandbytes_without_the_params4bit_class_is_treated_as_absent():
     program = (
         "import sys, types, importlib.machinery\n"
         "mod = types.ModuleType('bitsandbytes'); nn = types.ModuleType('bitsandbytes.nn')\n"
-        "nn.Params4bit = object()\n"          # imports fine, is not a class
+        "nn.Params4bit = object()\n"
         "mod.nn = nn\n"
         # Stubs need __spec__; transformers 4.57 find_spec raises ValueError without one.
         "mod.__spec__ = importlib.machinery.ModuleSpec('bitsandbytes', None)\n"
@@ -304,7 +263,6 @@ def test_layout_of_a_fused_expert_wrapper_follows_the_declared_layout(
 def test_layout_of_a_fused_expert_wrapper_is_rank_major_by_default(
     moe_param_wrapper_patch, default_lora_b_layout,
 ):
-    """With packing fix and nothing declared, fused wrappers are rank_major: no marker needed."""
     _, wrappers = _wrap(["experts.gate_up_proj"])
     assert MU.moe_lora_b_layout_for_wrapper(wrappers["gate_up_proj"]) == \
         MU.LORA_B_LAYOUT_RANK_MAJOR
@@ -329,7 +287,6 @@ def test_get_delta_weight_is_pefts_own_unless_the_legacy_layout_is_declared(
 def test_get_delta_weight_reconstructs_the_separated_forward_delta(
     moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """Legacy merge must rebuild the forward delta; PEFT mispairs lora_A rows, lora_B columns."""
     _, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     _seed_lora_b(wrapper)
@@ -363,7 +320,6 @@ def test_merge_then_unmerge_round_trips_the_fused_parameter(
 def test_merge_and_unload_writes_the_separated_forward_delta(
     moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """merge_and_unload strips PEFT and leaves a plain model whose fused expert Parameter must be the base weight plus exactly the separated forward's delta."""
     model, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     _seed_lora_b(wrapper)
@@ -383,7 +339,6 @@ def test_merge_and_unload_writes_the_separated_forward_delta(
 def test_merge_adapter_and_unmerge_adapter_go_through_the_same_delta(
     moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """merge_adapter and unmerge_adapter on the PeftModel must reach the same reconstruction, and the round trip must land back on the original weight."""
     model, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     _seed_lora_b(wrapper)
@@ -408,7 +363,6 @@ def test_merge_adapter_and_unmerge_adapter_go_through_the_same_delta(
 def test_the_delta_comes_back_in_the_parameters_dtype(
     dtype, moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """Delta returns in the parameter's dtype; float32 for a bf16 stack would raise or upcast."""
     _, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     wrapper.to(dtype)
@@ -422,7 +376,6 @@ def test_the_delta_comes_back_in_the_parameters_dtype(
 
 @requires_target_parameters
 def test_unfused_expert_parameters_keep_pefts_own_packing(moe_param_wrapper_patch):
-    """Only gate_up_proj and down_proj are claimed; unfused pairs (unsloth 11014) keep PEFT's."""
     from peft.tuners.lora.layer import ParamWrapper
 
     _, wrappers = _wrap(["experts.up_proj", "experts.down_proj"],
@@ -441,6 +394,8 @@ def test_unfused_expert_parameters_keep_pefts_own_packing(moe_param_wrapper_patc
 
 @requires_target_parameters
 def test_the_patches_are_idempotent(moe_param_wrapper_patch):
+    import inspect
+
     from peft import PeftModel
     from peft.tuners.lora.layer import ParamWrapper
 
@@ -453,15 +408,12 @@ def test_the_patches_are_idempotent(moe_param_wrapper_patch):
     assert not getattr(
         _pristine_get_delta_weight(), "_unsloth_moe_layout_patched", False,
     ), "the patch wrapped itself, so the original is no longer reachable"
-    assert not getattr(
-        getattr(PeftModel.save_pretrained, "__wrapped__", PeftModel.save_pretrained),
-        "_unsloth_moe_layout_patched", False,
-    ), "save_pretrained wrapped itself"
+    # Matched by code name because identity fails on the compiled cache copy.
+    names = []
+    inspect.unwrap(PeftModel.save_pretrained, stop=lambda function: names.append(function.__code__.co_name))
+    own = MU._patched_peft_model_save_pretrained.__code__.co_name
+    assert names.count(own) == 1, f"save_pretrained wrapped itself: {names}"
 
-
-# ---------------------------------------------------------------------------------------
-# The marker in adapter_config.json
-# ---------------------------------------------------------------------------------------
 
 
 @requires_target_parameters
@@ -486,7 +438,7 @@ def test_layout_marker_is_written_to_adapter_config(
 def test_the_marker_records_rank_major_for_an_adapter_trained_after_the_fix(
     tmp_path, moe_param_wrapper_patch, default_lora_b_layout,
 ):
-    """rank_major needs no conversion; grouped_by_expert permutes columns (e*r+j to j*E+e)."""
+    """grouped_by_expert permutes lora_B columns from e*r+j to j*E+e."""
     model, _ = _wrap(["experts.gate_up_proj"])
     model.save_pretrained(str(tmp_path))
 
@@ -517,7 +469,7 @@ def test_the_marker_records_pefts_packing_when_peft_owns_the_wrapper(
 def test_a_non_main_process_save_writes_no_marker(
     tmp_path, moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """Marker reads is_main_process positionally like PEFT; else all ranks rewrite the config."""
+    """The marker writer must read is_main_process positionally like PEFT."""
     import inspect
 
     from peft import PeftModel
@@ -538,7 +490,6 @@ def test_a_non_main_process_save_writes_no_marker(
     config = json.loads(path.read_text())
     assert config["lora_B_layout"] == "grouped_by_expert"
 
-    # PEFT writes nothing for a non-main rank, and neither may the marker writer; the file has to come back untouched.
     for key in ("lora_B_layout", "unsloth_fused_expert_lora"):
         config.pop(key)
     path.write_text(json.dumps(config, indent=2, sort_keys=True))
@@ -567,7 +518,6 @@ def test_a_dense_adapter_gets_no_marker(tmp_path, moe_param_wrapper_patch):
 def test_a_dense_adapter_beside_a_fused_one_gets_no_marker(
     tmp_path, moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """Marker must be per adapter, or a converter would repack the dense adapter's weights."""
     model, wrappers = _wrap(["experts.gate_up_proj"], model=_ToyMoEWithDense())
     model.add_adapter(
         "dense",
@@ -595,7 +545,6 @@ def test_a_dense_adapter_beside_a_fused_one_gets_no_marker(
 
 @requires_target_parameters
 def test_the_layout_scan_is_scoped_to_one_adapter(moe_param_wrapper_patch):
-    """The same defect at the source, without going through a save."""
     model, _ = _wrap(["experts.gate_up_proj"], model=_ToyMoEWithDense())
     model.add_adapter(
         "dense",
@@ -609,7 +558,6 @@ def test_the_layout_scan_is_scoped_to_one_adapter(moe_param_wrapper_patch):
     assert MU.fused_expert_lora_layout(model, "dense") is None
     assert MU.fused_expert_lora_layout(model, "no-such-adapter") is None
 
-    # Backwards compatibility: no adapter name still answers for the active adapter.
     assert MU.fused_expert_lora_layout(model) == fused
     model.set_adapter("dense")
     try:
@@ -620,7 +568,6 @@ def test_the_layout_scan_is_scoped_to_one_adapter(moe_param_wrapper_patch):
 
 @requires_target_parameters
 def test_a_save_leaves_a_dense_adapters_own_keys_alone(tmp_path, moe_param_wrapper_patch):
-    """The writer must not strip keys from an adapter it has nothing to say about: whatever is in that adapter_config.json is PEFT's or someone else's."""
     model, _ = _wrap(["experts.gate_up_proj"], model=_ToyMoEWithDense())
     model.add_adapter(
         "dense",
@@ -646,8 +593,7 @@ def test_a_save_leaves_a_dense_adapters_own_keys_alone(tmp_path, moe_param_wrapp
 def test_the_flat_key_is_never_the_mixed_sentinel(
     tmp_path, monkeypatch, moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """mixed is a report, not a layout: written as flat lora_B_layout it reads as rank_major to converters testing ==
-    grouped_by_expert; a stale flat key is removed only if this writer wrote it."""
+    """The stale flat lora_B_layout key is removed only if this writer wrote it."""
     model, _ = _wrap(["experts.gate_up_proj"])
     model.save_pretrained(str(tmp_path))
     path = tmp_path / "adapter_config.json"
@@ -677,7 +623,6 @@ def test_the_flat_key_is_never_the_mixed_sentinel(
 def test_moe_lora_b_layout_claims_nothing_for_a_wrapper_with_no_adapters(
     moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """After delete_adapter empties lora_A there is no packing left to describe, so the unnamed moe_lora_b_layout_for_wrapper call must not report one."""
     _, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     assert MU.moe_lora_b_layout_for_wrapper(wrapper) == MU.LORA_B_LAYOUT_GROUPED_BY_EXPERT
@@ -689,7 +634,6 @@ def test_moe_lora_b_layout_claims_nothing_for_a_wrapper_with_no_adapters(
 
 @requires_target_parameters
 def test_the_marker_leaves_the_config_loadable_by_peft(tmp_path, moe_param_wrapper_patch):
-    """PEFT ignores keys it does not know, so the marker must not cost a load."""
     model, _ = _wrap(["experts.gate_up_proj"])
     model.save_pretrained(str(tmp_path))
     reloaded = LoraConfig.from_pretrained(str(tmp_path))
@@ -699,26 +643,20 @@ def test_the_marker_leaves_the_config_loadable_by_peft(tmp_path, moe_param_wrapp
 
 @requires_target_parameters
 def test_a_save_that_writes_no_config_is_not_an_error(tmp_path, moe_param_wrapper_patch):
-    """The marker writer runs after PEFT's save and must never turn a completed save into a failure, whatever it finds on disk."""
     model, _ = _wrap(["experts.gate_up_proj"])
     written = MU.write_fused_expert_lora_layout(model, str(tmp_path / "nothing-here"))
     assert written == []
 
 
-# ---------------------------------------------------------------------------------------
-# The condition under which any of this matters
-# ---------------------------------------------------------------------------------------
-
 
 @pytest.mark.parametrize("num_experts,rank", [
-    (1, 1), (1, 4), (4, 1),          # one axis is a singleton: the two readings coincide
-    (2, 2), (3, 3), (4, 4),          # equal, and still different: E*R == R*E is not it
+    (1, 1), (1, 4), (4, 1),
+    (2, 2), (3, 3), (4, 4),
     (4, 3), (3, 4), (6, 2),
 ])
 def test_the_two_packings_differ_whenever_experts_and_rank_both_exceed_one(
     num_experts, rank,
 ):
-    """Both lora_B readings fit, so a wrong merge is silent; they agree only when E or R is 1."""
     out_features, in_features = 5, 7
     generator = torch.Generator().manual_seed(0)
     weight_A = torch.randn(num_experts * rank, in_features, generator=generator,
@@ -727,7 +665,6 @@ def test_the_two_packings_differ_whenever_experts_and_rank_both_exceed_one(
                            dtype=torch.float64)
     A = weight_A.reshape(num_experts, rank, in_features)
 
-    # Neither reshape may raise, whatever E and R are.
     rank_major = torch.einsum("o r e, e r i -> e i o",
                               weight_B.reshape(out_features, rank, num_experts), A)
     grouped = torch.einsum("o e r, e r i -> e i o",
@@ -742,10 +679,6 @@ def test_the_two_packings_differ_whenever_experts_and_rank_both_exceed_one(
             f"moe_utils is wrong"
         )
 
-
-# ---------------------------------------------------------------------------------------
-# End to end on a real architecture, with the separated forward actually running
-# ---------------------------------------------------------------------------------------
 
 
 def _transformers_v5() -> bool:
@@ -763,8 +696,7 @@ def _transformers_v5() -> bool:
 def test_merge_matches_the_adapter_forward_on_a_tiny_fused_moe(
     tmp_path, monkeypatch, declared_layout,
 ):
-    """Merged fused-MoE model must match the adapter's logits, using gpt-oss (builds offline on transformers 4 and 5);
-    the patch must follow a legacy declaration and never fire on routing alone."""
+    """gpt-oss is used because it builds offline on transformers 4 and 5."""
     if declared_layout is None:
         monkeypatch.delenv("UNSLOTH_MOE_LORA_B_LAYOUT", raising=False)
     else:
@@ -788,7 +720,7 @@ def test_merge_matches_the_adapter_forward_on_a_tiny_fused_moe(
     saved = (ParamWrapper.forward, ParamWrapper.get_delta_weight, PeftModel.save_pretrained)
     saved_experts_forward = experts_cls.forward
     was_patched = hasattr(experts_cls, "_unsloth_lora_patched")
-    # The MoE backend is cached per process: start from no choice so an earlier test's pick for other hardware (grouped_mm on spoofed CUDA) is not reused.
+    # The MoE backend is cached per process; reset it so an earlier test's choice is not reused.
     import unsloth_zoo.temporary_patches.moe_utils as moe_utils
     monkeypatch.setattr(moe_utils, "_SELECTED_MOE_BACKEND", None, raising=False)
     try:
@@ -810,7 +742,6 @@ def test_merge_matches_the_adapter_forward_on_a_tiny_fused_moe(
         with torch.no_grad():
             adapter_logits = peft_model(input_ids=ids).logits.float()
 
-        # Not a pass if the expert LoRA does not reach the forward at all.
         saved_B = {}
         with torch.no_grad():
             for name, parameter in peft_model.named_parameters():
@@ -851,10 +782,6 @@ def test_merge_matches_the_adapter_forward_on_a_tiny_fused_moe(
         gc.collect()
 
 
-# ---------------------------------------------------------------------------------------
-# The fix has to reach the user, and it travels through unsloth_compiled_cache
-# ---------------------------------------------------------------------------------------
-
 
 def _write_cache_copy(directory, text):
     directory.mkdir(parents=True, exist_ok=True)
@@ -864,7 +791,6 @@ def _write_cache_copy(directory, text):
 
 
 def test_a_cache_copy_that_matches_this_module_is_used():
-    """The control: install_to_cache writes an exact copy, which must stay usable."""
     import tempfile
 
     with tempfile.TemporaryDirectory() as directory:
@@ -877,7 +803,6 @@ def test_a_cache_copy_that_matches_this_module_is_used():
 
 
 def test_a_cache_copy_from_another_version_is_ignored():
-    """Failed copies are swallowed; a stale cached moe_utils.py silently drops this merge fix."""
     import pathlib
     import tempfile
 
@@ -902,7 +827,6 @@ def test_a_cache_copy_from_another_version_is_ignored():
 
 
 def test_an_unwritable_stale_cache_still_gets_this_releases_patches(tmp_path):
-    """A pre-6930 moe_utils.py in a read-only cache must still get get_delta_weight patched."""
     import pathlib
     import subprocess
     import textwrap
@@ -910,7 +834,6 @@ def test_an_unwritable_stale_cache_still_gets_this_releases_patches(tmp_path):
     cache = tmp_path / "unsloth_compiled_cache"
     cache.mkdir()
     stale = cache / "moe_utils.py"
-    # A plausible pre-#6930 module: it patches the forward and nothing else.
     stale.write_text(
         textwrap.dedent(
             """
@@ -967,8 +890,7 @@ def test_an_unwritable_stale_cache_still_gets_this_releases_patches(tmp_path):
 def test_a_forward_that_never_reads_the_stash_is_reported_rank_major(
     moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """Unpatched stacked-expert families (Olmoe) never read the stash: _patched_param_wrapper_forward measures that and
-    returns the wrapper to PEFT as rank_major; only a measured False may override the structural answer."""
+    """Only a measured False may override the structural rank-major/grouped answer."""
     _, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     experts_module = wrapper.get_base_layer()
@@ -989,7 +911,7 @@ def test_a_forward_that_never_reads_the_stash_is_reported_rank_major(
 def test_an_unmeasured_verdict_does_not_override_the_structural_answer(
     moe_param_wrapper_patch, legacy_lora_b_layout,
 ):
-    """None is unmeasured; read as False, all wrappers report rank_major before any forward."""
+    """None means unmeasured, not False."""
     _, wrappers = _wrap(["experts.gate_up_proj"])
     wrapper = wrappers["gate_up_proj"]
     assert MU.moe_lora_forward_applies_stash(
@@ -999,7 +921,6 @@ def test_an_unmeasured_verdict_does_not_override_the_structural_answer(
 
 
 def test_a_failed_config_rewrite_leaves_the_original_loadable(tmp_path):
-    """A failed rewrite must leave the original loadable: opening the real file with w truncates it before the first byte, and the save hook swallows the error."""
     path = tmp_path / "adapter_config.json"
     original = json.dumps({"peft_type": "LORA", "r": 8}, indent=2, sort_keys=True)
     path.write_text(original, encoding="utf-8")
@@ -1032,7 +953,6 @@ def test_a_failed_config_rewrite_leaves_the_original_loadable(tmp_path):
 
 
 def test_the_atomic_rewrite_replaces_the_file_on_success(tmp_path):
-    """The success path still has to actually write, byte for byte."""
     path = tmp_path / "adapter_config.json"
     path.write_text("{}", encoding="utf-8")
     payload = json.dumps({"peft_type": "LORA", "lora_B_layout": "rank_major"},
@@ -1045,7 +965,7 @@ def test_the_atomic_rewrite_replaces_the_file_on_success(tmp_path):
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 @pytest.mark.parametrize("mode", [0o644, 0o664, 0o600])
 def test_the_atomic_rewrite_keeps_the_config_permissions(tmp_path, mode):
-    """adapter_config.json keeps its mode: mkstemp's 0600 would carry via os.replace on save."""
+    """mkstemp's 0600 mode would otherwise carry over to the config via os.replace."""
     path = tmp_path / "adapter_config.json"
     path.write_text(json.dumps({"peft_type": "LORA"}), encoding="utf-8")
     os.chmod(path, mode)
@@ -1058,7 +978,6 @@ def test_the_atomic_rewrite_keeps_the_config_permissions(tmp_path, mode):
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX permission bits")
 def test_a_config_that_does_not_exist_yet_is_not_given_a_laxer_mode(tmp_path):
-    """With no existing config there is no mode to copy; keeping mkstemp's private 0600 is safer than guessing a laxer mode."""
     path = tmp_path / "adapter_config.json"
     MU._atomic_write_text(str(path), "{}")
     assert stat.S_IMODE(os.stat(path).st_mode) == 0o600

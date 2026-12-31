@@ -1,22 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Triton fused-linear entropy with a -inf LM head bias (masked vocabulary rows): a masked token has p = 0, adds 0 to
-the entropy and gets 0 gradient, instead of 0 * -inf = NaN. Covers the single-pass kernel, the vocab-split kernels
-(including a split and a leading block that are all -inf) and the trainable-head recompute path."""
 
 import pytest
 import torch
@@ -50,10 +33,10 @@ def _tol(dtype):
 def _masked_bias(V, split_cols, dtype):
     b = torch.randn(V, generator = torch.Generator().manual_seed(1)) * 0.1
     b[10:1100] = NEG  # a leading block of only -inf logits
-    b[torch.arange(1200, V, 7)] = NEG  # scattered masked tokens
+    b[torch.arange(1200, V, 7)] = NEG
     if split_cols:
         b[split_cols : 2 * split_cols] = NEG  # a whole vocab split of only -inf logits
-    b[-5:] = NEG  # masked padded vocabulary rows
+    b[-5:] = NEG
     return b.to("cuda", dtype)
 
 
@@ -79,7 +62,7 @@ def _close(a, b, tol, what):
 def test_entropy_and_grads_finite_with_neg_inf_bias(monkeypatch, split_cols, train_head, T):
     monkeypatch.setattr(fl, "_SPLIT_COLS", split_cols)
     if train_head:
-        # Recompute in vocab tiles (several tiles, one that is all -inf past the first split).
+        # Recompute in vocab tiles, one of them all -inf past the first split.
         monkeypatch.setattr(fl, "_BWD_ROWS", 16)
         monkeypatch.setattr(fl, "_BWD_TILE_BYTES", 16 * 600 * 4)
     N, H, V = 37, 32, 4103
@@ -119,7 +102,6 @@ def test_entropy_and_grads_finite_with_neg_inf_bias(monkeypatch, split_cols, tra
 @TRITON
 @pytest.mark.parametrize("split_cols", [0, 512])
 def test_masked_bias_matches_dropping_the_masked_tokens(monkeypatch, split_cols):
-    # fp32: entropy over the full vocabulary with -inf rows equals entropy over only the kept rows.
     monkeypatch.setattr(fl, "_SPLIT_COLS", split_cols)
     N, H, V = 29, 32, 4103
     g = torch.Generator().manual_seed(3)
@@ -142,7 +124,6 @@ def test_masked_bias_matches_dropping_the_masked_tokens(monkeypatch, split_cols)
 @TRITON
 @pytest.mark.parametrize("split_cols", [0, 512])
 def test_masked_target_gives_neg_inf_logp_and_finite_entropy(monkeypatch, split_cols):
-    # A target on a masked row, including one inside an all -inf split: logp = -inf, entropy and grads stay finite.
     monkeypatch.setattr(fl, "_SPLIT_COLS", split_cols)
     N, H, V = 21, 32, 4103
     g = torch.Generator().manual_seed(5)
@@ -167,7 +148,7 @@ def test_masked_target_gives_neg_inf_logp_and_finite_entropy(monkeypatch, split_
 @pytest.mark.parametrize("train_head", [False, True])
 @pytest.mark.parametrize("T", [1.0, 0.7])
 def test_single_pass_forward_with_all_neg_inf_first_block(monkeypatch, train_head, T):
-    # Single pass, no vocab split: the whole first 4096-column block is -inf, so the running max stays -inf after it.
+    # The whole first 4096-column block is -inf, so the running max stays -inf after it.
     monkeypatch.setattr(fl, "_SPLIT_COLS", 0)
     N, H, V = 23, 32, 4103
     g = torch.Generator().manual_seed(7)
@@ -199,3 +180,33 @@ def test_single_pass_forward_with_all_neg_inf_first_block(monkeypatch, train_hea
             assert torch.isfinite(w.grad).all(), f"{dtype}: head grad has NaN / inf"
             assert (w.grad[~keep[0]] == 0).all(), f"{dtype}: masked head rows got a gradient"
             _close(w.grad, wd.grad, 4 * _tol(dtype), f"head grad {dtype}")
+
+
+@pytest.mark.parametrize("train_head", [False, True])
+@pytest.mark.parametrize("entropy_only", [False, True])
+def test_torch_masked_target_entropy_backward(train_head, entropy_only):
+    g = torch.Generator().manual_seed(5)
+    h = torch.randn(5, 8, generator = g).requires_grad_()
+    w = (torch.randn(19, 8, generator = g) * 0.2).requires_grad_(train_head)
+    b = torch.zeros(19)
+    b[[0, 9, 18]] = NEG
+    b.requires_grad_(train_head)
+    t = torch.tensor([0, 5, 9, 2, 18])
+    valid = torch.isfinite(b[t])
+    logp, ent = fused_linear_logprobs(
+        h, w, t, bias = b, temperature = 0.7, return_entropy = True, rows_per_chunk = 2,
+    )
+    ref_logp, ref_ent, _ = _oracle(h, w, b, t, 0.7)
+    assert torch.isneginf(logp[~valid]).all()
+    torch.testing.assert_close(ent.double(), ref_ent, rtol = 1e-5, atol = 1e-6)
+
+    def objective(lp, entropy):
+        # Include a masked target with zero incoming entropy gradient.
+        loss = entropy[1:].sum()
+        return loss if entropy_only else loss + lp[valid].sum()
+
+    inputs = (h, w, b) if train_head else (h,)
+    actual = torch.autograd.grad(objective(logp, ent), inputs)
+    expected = torch.autograd.grad(objective(ref_logp, ref_ent), inputs)
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol = 1e-5, atol = 1e-6)

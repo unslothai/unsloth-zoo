@@ -1,21 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""model.push_to_hub_merged(repo_id) on MLX must upload the current model, not a save left behind by
-an earlier push; mlx/loader.py and mlx/utils.py import mlx, so they are read with ast."""
+"""mlx/loader.py and mlx/utils.py import mlx, so they are read with ast."""
 
 import ast
 import os
@@ -60,6 +46,7 @@ def _wire(monkeypatch, tmp_path):
         "_MODEL_SIDECAR_SUFFIXES": (".json", ".jinja", ".model", ".txt", ".py"),
         "Path": Path,
         "save_merged_model": save_merged_model,
+        "_model_has_quantized_module": lambda model: False,
         "_ensure_hub_repo_visibility": lambda api, repo_id, private: None,
         "_PUSH_MERGED_DEFAULT_COMMIT_MESSAGE": "default",
         "_PUSH_MERGED_DEFAULT_COMMIT_DESCRIPTION": "default",
@@ -69,9 +56,12 @@ def _wire(monkeypatch, tmp_path):
     pkg.__path__ = []
     utils_mod = types.ModuleType("fakemlxpkg.utils")
     utils_mod.push_to_hub_merged = push
+    utils_mod.mlx_save_method = None
+    utils_mod.check_adapter_format = lambda *args: None
     monkeypatch.setitem(sys.modules, "fakemlxpkg", pkg)
     monkeypatch.setitem(sys.modules, "fakemlxpkg.utils", utils_mod)
-    loader_ns = {"__name__": "fakemlxpkg.loader", "__package__": "fakemlxpkg", "_refuse_offloaded": lambda *a: None}
+    loader_ns = {"__name__": "fakemlxpkg.loader", "__package__": "fakemlxpkg", "_refuse_offloaded": lambda *a, **k: None,
+                 "_mlx_supported_kwargs": lambda kwargs, *a, **k: kwargs, "os": os}
     method = _function(ROOT / "loader.py", "_mlx_push_to_hub_merged", loader_ns)
     monkeypatch.chdir(tmp_path)
     return method, saves, uploads

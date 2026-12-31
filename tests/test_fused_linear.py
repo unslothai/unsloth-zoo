@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Fused linear CE and log-probs vs an fp64 oracle, the chunked CE, and torch.compile(fullgraph=True)."""
 
@@ -50,8 +37,7 @@ def _no_blas_workspace():
 
 @pytest.fixture(autouse = True)
 def _triton_never_fell_back():
-    # A silent torch fallback would pass every accuracy test; no test may leave a device marked broken.
-    # Seeded: the torch.randn draws in the tests are otherwise unseeded.
+    # A silent torch fallback would pass accuracy tests.
     torch.manual_seed(0)
     yield
     broken = set(fl._TRITON_BROKEN)
@@ -514,8 +500,7 @@ def test_opcheck():
 @pytest.mark.parametrize("V", [4096, 4096 * 3 + 5, 151936])
 @pytest.mark.parametrize("mode", ["0", "1", "2"])
 def test_gpu_accuracy_modes_and_inplace(monkeypatch, V, mode):
-    """Every accuracy mode (fp32 logits + in-place half grad; half logits + exact target; plain half), several vocab
-    blocks per row so in-place grad overlaps logits other warps read."""
+    """Vocab blocks make in-place grad overlap logits other warps read."""
     monkeypatch.setattr(fl, "_ACCURACY", mode)
     dtype = torch.bfloat16 if _half_ok("cuda") else torch.float16
     N, H = 300, 64
@@ -834,6 +819,83 @@ def test_fp32_head_chunks_stay_within_the_budget(monkeypatch, kind):
     else:
         fused_linear_logprobs(h, w, t).sum().backward()
     assert sizes and max(sizes) <= budget, (sizes, budget)
+
+
+def _small_tiles(monkeypatch):
+    monkeypatch.setattr(fl, "_SINGLE_MIN_COLS", 128)
+    monkeypatch.setattr(fl, "_budget_bytes", lambda device = None: 24576)
+
+
+@pytest.mark.parametrize("rows", [None, 17])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_logprobs_cast_a_trained_float_head_one_tile_at_a_time(monkeypatch, rows, dtype):
+    h, w, b, t = _make("cpu", torch.float32, 70, 24, 523, train_head = True, with_bias = True)
+    _small_tiles(monkeypatch)
+    with torch.autocast("cpu", dtype = dtype):
+        lp = fused_linear_logprobs(h, w, t, bias = b, rows_per_chunk = rows)
+    seen = []
+    project = fl._logits_into
+
+    def check(x, wt, *args):
+        assert wt.dtype == dtype
+        seen.append((len(wt), wt.untyped_storage().nbytes()))
+        return project(x, wt, *args)
+
+    monkeypatch.setattr(fl, "_logits_into", check)
+    grads = torch.autograd.grad(lp.sum(), (h, w, b))
+    assert all(torch.isfinite(g).all() and g.abs().max() > 0 for g in grads)
+    assert seen and max(n for n, _ in seen) < len(w)
+    assert all(size == n * w.shape[1] * dtype.itemsize for n, size in seen)
+
+
+@pytest.mark.parametrize("rows", [None, 17])
+@pytest.mark.parametrize("n", [70, 600])
+@pytest.mark.parametrize("head,compute", [
+    (torch.float32, torch.float16), (torch.float32, torch.bfloat16), (torch.bfloat16, torch.bfloat16),
+    (torch.float32, torch.float32)])
+def test_logprobs_add_a_trained_head_gradient_into_grad(monkeypatch, rows, n, head, compute):
+    _small_tiles(monkeypatch)
+    monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
+
+    def run(inplace):
+        monkeypatch.setattr(fl, "_HEAD_INPLACE", inplace)
+        h, w, b, t = _make("cpu", head, n, 24, 523, train_head = True, with_bias = True)
+        w = torch.nn.Parameter(w.detach().clone())
+        before, kept = fl.CALLS["lp_head_inplace"], []
+        for step in range(3):
+            with torch.autocast("cpu", dtype = compute, enabled = compute != torch.float32):
+                lp = fused_linear_logprobs(h * (1 + step), w, t, bias = b, rows_per_chunk = rows)
+            lp.sum().backward()
+            kept.append(w.grad)
+        assert kept[0] is kept[1] is kept[2]
+        return h.grad, w.grad, b.grad, fl.CALLS["lp_head_inplace"] - before
+
+    off, on = run(False), run(True)
+    assert (off[3], on[3]) == (0, 2)
+    for x, y in zip(off[:3], on[:3]):
+        assert torch.isfinite(x).all() and x.abs().max() > 0
+        assert torch.equal(x, y)
+
+
+def test_logprobs_leave_grad_alone_when_a_gradient_must_be_returned(monkeypatch):
+    monkeypatch.setattr(fl, "_HEAD_DEVICES", ("cuda", "cpu"))
+    h, w, _, t = _make("cpu", torch.float32, 40, 24, 523, train_head = True)
+    w = torch.nn.Parameter(w.detach().clone())
+    score = lambda: fused_linear_logprobs(h, w, t).sum()  # noqa: E731
+    score().backward()
+    first, before = w.grad.clone(), fl.CALLS["lp_head_inplace"]
+    got, = torch.autograd.grad(score(), (w,))
+    assert torch.equal(got, first) and torch.equal(w.grad, first)
+    score().backward(inputs = [h])
+    assert torch.equal(w.grad, first)
+    seen = []
+    hook = w.register_hook(lambda g: seen.append(g.shape))
+    score().backward()
+    hook.remove()
+    assert seen == [w.shape] and fl.CALLS["lp_head_inplace"] == before
+    score().backward()
+    assert fl.CALLS["lp_head_inplace"] == before + 1
+    torch.testing.assert_close(w.grad, 3 * first)
 
 
 def test_recompute_backward_tiles_follow_the_budget(monkeypatch):
@@ -1475,3 +1537,58 @@ def test_recompute_backward_reuses_forward_index(monkeypatch, device, case):
                 torch.cuda.set_sync_debug_mode(0)
         syncs = [r for r in rec if "called a synchronizing" in str(r.message)]
         assert len(syncs) == 1, [str(r.message) for r in syncs]
+
+
+@pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.parametrize("logprobs", [False, True])
+def test_without_triton_few_logits_at_a_time_give_the_same(monkeypatch, device, logprobs):
+    monkeypatch.setattr(fl, "_TRITON", False)
+    N, H, V = 61, 32, 4099
+    seen = []
+    for name in ("_torch_forward", "_torch_dz"):
+        real = getattr(fl, name)
+        monkeypatch.setattr(fl, name, lambda x, *a, real = real, **k: (seen.append(x.numel()), real(x, *a, **k))[1])
+
+    def run(dtype):
+        h, w, b, t = _make(device, dtype, N, H, V, train_head = True, with_bias = True)
+        t[::4] = -100
+        if not logprobs:
+            loss = fused_linear_cross_entropy(h, w, b, t, divisor = 17.0, logit_softcapping = 30.0)
+            return [loss, *torch.autograd.grad(loss, (h, w, b))]
+        out = fused_linear_logprobs(h, w, t, bias = b, mask = t >= 0, return_entropy = True, return_mean_logits = True,
+                                    return_log_sum_sq_probs = True, return_is_top1 = True, entropy_requires_grad = True)
+        return [*out, *torch.autograd.grad((out[0] + out[1]).sum(), (h, w, b))]
+
+    for dtype in _dtypes(device):
+        whole = run(dtype)
+        seen.clear()
+        with monkeypatch.context() as m:
+            m.setattr(fl, "_TORCH_LOGITS", 7 * V)
+            parts = run(dtype)
+        assert max(seen) <= 7 * V and len(seen) > 8
+        for a, b in zip(whole, parts):
+            # Not bit for bit: how a long sum is split over threads or a GPU's groups follows the shape of its input.
+            _close(a, b, 1e-5 if dtype == torch.float32 else _tol(dtype), f"{dtype}")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("with_entropy", [False, True])
+def test_without_triton_gradient_over_its_own_logits(monkeypatch, dtype, with_entropy):
+    monkeypatch.setattr(fl, "_TRITON", False)
+    N, V, cpu = 23, 33, torch.device("cpu")
+    g = torch.Generator().manual_seed(0)
+    logits, bias = torch.randn(N, V, generator = g) * 4, torch.randn(V, generator = g)
+    tgt = torch.randint(0, V, (N,), generator = g)
+    tgt[::4] = -100
+    coef, ge = torch.randn(N, generator = g), torch.randn(N, generator = g) if with_entropy else None
+    st = fl._torch_forward(logits, bias, tgt, 1.0, 1.0, 30.0, None, (True, False, False, False))[0]
+
+    def run(x, dz_out):
+        return fl._row_backward(cpu, x, dz_out, tgt, bias, st["lse"], st["lpt"], st["ent"], coef, ge, (1.0, 1.0, 30.0), 0, V)
+
+    want = run(logits, torch.empty(N, V, dtype = dtype))
+    buf = fl._Buffers(N, V, cpu, True, dtype)
+    x = buf.logits(N)
+    x.copy_(logits)
+    monkeypatch.setattr(fl, "_TORCH_LOGITS", 3 * V)
+    _close(run(x, buf.grad_view(N, dtype)), want, 2 * torch.finfo(dtype).eps, f"{dtype}")

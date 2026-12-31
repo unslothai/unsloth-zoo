@@ -1,22 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Per-thread scopes for generate() decoding through CUDA graphs. Kernels picked under them must match
-across eager warm-up, capture and eager steps so the first replay validates bitwise.
-"""
+"""Per-thread scopes for CUDA graph decoding; kernels must match across eager warm-up, capture and eager steps."""
 
 __all__ = [
     "graph_generate",
@@ -29,7 +14,6 @@ import threading
 
 
 class _State(threading.local):
-    # Class defaults: a thread that never entered a scope reads 0 without a failed attribute lookup (per-layer path).
     generate = 0
     step = 0
 

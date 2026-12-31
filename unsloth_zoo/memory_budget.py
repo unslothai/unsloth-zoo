@@ -1,24 +1,10 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Activation memory budget helpers shared by sequence tiling and the fused losses."""
 
 import functools
 import math
 import os
+import sys
 
 import torch
 
@@ -28,9 +14,12 @@ __all__ = [
     "get_max_flat_qlen",
     "_default_target_gb",
     "_host_target_gb",
+    "windows_spare_bytes",
+    "cuda_free_bytes",
     "cuda_usable_bytes",
     "cuda_reusable_bytes",
     "host_memory_bytes",
+    "spare_host_ram_bytes",
 ]
 
 def _max_flat_qlen(
@@ -63,8 +52,7 @@ def _default_target_gb(device = None):
     if DEVICE_TYPE in ("cuda", "hip") and torch.cuda.is_available():
         return cuda_usable_bytes(index) / 1024 / 1024 / 1024 * 0.5
     if DEVICE_TYPE == "xpu" and hasattr(torch, "xpu") and torch.xpu.is_available():
-        # torch.xpu.mem_get_info is present from torch 2.6 but raises on some Intel GPUs (e.g. Arc B580, Lunar Lake);
-        # then use a small bounded default, since host RAM would overshoot VRAM
+        # torch.xpu.mem_get_info raises on some Intel GPUs; host RAM would overshoot VRAM, so use a small default.
         try:
             free = torch.xpu.mem_get_info(index)[0]
             return free / 1024 / 1024 / 1024 * 0.5
@@ -79,10 +67,24 @@ def _default_target_gb(device = None):
     return _host_target_gb()
 pass
 
-def cuda_usable_bytes(index = None):
-    """Free bytes on a CUDA / HIP device (None = current), held to `set_per_process_memory_fraction`'s
-    `fraction * total - allocated` (Studio caps each training process); never above the card's free bytes."""
+# Below Unsloth's 4 GiB reserve for Windows: at 0 the fused loss raises and chunks fall back to their full size.
+_SMALLEST_WINDOWS_BUDGET = 1 << 30
+
+def windows_spare_bytes(free, index = None):
+    """Caps `free` where Windows charges card memory to its own limit (RTX Spark); Unsloth knows that limit."""
+    limit = sys.modules.get("unsloth._windows_commit")
+    return free if limit is None else limit.spare_gpu_bytes(free, index)
+pass
+
+def cuda_free_bytes(index = None):
+    """(free, total) as torch.cuda.mem_get_info gives them, with `free` capped at what Windows can still give."""
     free, total = torch.cuda.mem_get_info(index)
+    return min(free, max(windows_spare_bytes(free, index), _SMALLEST_WINDOWS_BUDGET)), total
+pass
+
+def cuda_usable_bytes(index = None):
+    """Free bytes on the device, capped by set_per_process_memory_fraction when it is set."""
+    free, total = cuda_free_bytes(index)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
     if get_fraction is None:
         return free
@@ -96,11 +98,10 @@ def cuda_usable_bytes(index = None):
         return free
 pass
 
-def cuda_reusable_bytes(index = None):
-    """(usable, total) bytes on a CUDA / HIP device (None = current): the card's free bytes plus blocks the caching
-    allocator holds but has not handed out, held to `set_per_process_memory_fraction`'s `fraction * total - allocated`
-    (Studio caps each training process). Without a fraction below 1 this is exactly free + cached."""
-    free, total = torch.cuda.mem_get_info(index)
+def cuda_reusable_bytes(index = None, windows_limit = False):
+    """(usable, total) bytes: free plus cached unallocated blocks, capped by set_per_process_memory_fraction."""
+    # Without windows_limit for offloading decisions: on a shared-memory card host copies count against it too.
+    free, total = cuda_free_bytes(index) if windows_limit else torch.cuda.mem_get_info(index)
     allocated = int(torch.cuda.memory_allocated(index))
     usable = int(free) + max(int(torch.cuda.memory_reserved(index)) - allocated, 0)
     get_fraction = getattr(torch.cuda, "get_per_process_memory_fraction", None)
@@ -126,8 +127,7 @@ HOST_BUDGET_CGROUP_ENV = "UNSLOTH_HOST_BUDGET_CGROUP"
 
 
 def _cgroup_memory_bounds():
-    """(smallest limit, smallest headroom) over the cgroup memory limits, or (None, None). Each limit pairs with its own
-    directory's usage less its file LRU: reclaimable page cache, which MemAvailable also counts as free."""
+    """(smallest limit, smallest headroom); file LRU pages count as free because they are reclaimable."""
     if os.environ.get(HOST_BUDGET_CGROUP_ENV, "").strip().lower() in ("0", "off", "false", "no"):
         return None, None
     try:
@@ -177,18 +177,17 @@ HOST_BUDGET_COMMIT_ENV = "UNSLOTH_HOST_BUDGET_COMMIT"
 
 
 def _windows_commit_headroom():
-    """Bytes this process can still commit on Windows, or None elsewhere / unreadable."""
     if os.name != "nt" or os.environ.get(HOST_BUDGET_COMMIT_ENV, "").strip().lower() in ("0", "off", "false", "no"):
         return None
     from unsloth_zoo.integrated_device import _windows_memory_status
     status = _windows_memory_status()
-    # ullAvailPageFile is the commit headroom (commit limit less commit charge), not the page file's free space.
+    # ullAvailPageFile is the commit headroom, not the page file's free space.
     return int(status.ullAvailPageFile) if status is not None and status.ullTotalPageFile else None
 pass
 
 
 def host_memory_bytes():
-    """(total, available) host RAM: psutil's, capped by any enforcing cgroup limit and the Windows commit headroom."""
+    """(total, available) host RAM in bytes, capped by cgroup limits and the Windows commit headroom."""
     import psutil
     vm = psutil.virtual_memory()
     total, available = getattr(vm, "total", None), vm.available
@@ -201,4 +200,14 @@ def host_memory_bytes():
     if commit is not None:
         available = min(available, commit)
     return total, available
+pass
+
+def spare_host_ram_bytes(keep_free = 0.25, held = 0):
+    """Host RAM this process may take for optional copies while keep_free of it stays free, plus the bytes `held` for them. Ask right before each allocation."""
+    total, available = host_memory_bytes()
+    try:
+        ranks = max(1, int(os.environ.get("LOCAL_WORLD_SIZE") or 1))
+    except ValueError:
+        ranks = 1
+    return max(0, int(available - total * keep_free) // ranks + held)
 pass

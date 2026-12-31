@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """MLX LoRA QAT: forward is quantize(dequantize(W) + BA), what merged_4bit saves (unlike torchao, which fake-quantizes W only), with a straight-through gradient."""
 
@@ -43,10 +30,8 @@ def _requested_bits(qat_scheme):
 
 def validate_mlx_qat_request(model, qat_scheme, *, lora_dropout=0, use_dora=False):
     _requested_bits(qat_scheme)
-    from .utils import _is_vlm_model
     refusal = (
         "full_finetuning=True (QAT simulates the LoRA merge)" if getattr(model, "_unsloth_full_finetuning", False)
-        else "VLMs (merge path not validated yet)" if _is_vlm_model(model)
         else "DoRA (fuse() rescales by m / ||W + BA|| before quantizing)" if use_dora
         else "lora_dropout > 0 (the adapter is folded into the weight)" if lora_dropout and float(lora_dropout) > 0
         else None
@@ -55,12 +40,27 @@ def validate_mlx_qat_request(model, qat_scheme, *, lora_dropout=0, use_dora=Fals
         raise NotImplementedError(f"Unsloth: qat_scheme is not supported on MLX with {refusal}.")
 
 
-def validate_mlx_qat_targets(named_modules, qat_scheme):
+def validate_mlx_qat_targets(named_modules, qat_scheme, towers=()):
     import mlx.nn as nn
+
+    requested = _requested_bits(qat_scheme)
+    quantized_tower = False
+    for name, module in towers:
+        if isinstance(module, nn.QuantizedLinear):
+            quantized_tower = True
+            _, bits, mode = _quantization_grid(module)
+            if mode != "affine":
+                raise NotImplementedError(f"Unsloth: MLX QAT needs affine-quantized LoRA targets; {name} is {mode}.")
+            if requested not in (None, bits):
+                raise ValueError(f"Unsloth: qat_scheme requests {requested}-bit but {name} is {bits}-bit. Use qat_scheme='auto'.")
+        elif hasattr(getattr(module, "linear", module), "scales"):
+            raise NotImplementedError(f"Unsloth: {name} is not a supported MLX QAT linear layer.")
 
     named_modules = list(named_modules)
     if not named_modules:
-        raise ValueError("Unsloth: qat_scheme needs LoRA targets on the language layers; none were selected.")
+        if quantized_tower:
+            return
+        raise ValueError("Unsloth: qat_scheme needs quantized LoRA targets; none were selected.")
     bad = [n for n, m in named_modules if not isinstance(m, nn.QuantizedLinear)]
     if bad:
         raise ValueError(
@@ -71,7 +71,6 @@ def validate_mlx_qat_targets(named_modules, qat_scheme):
     if len(grids) != 1 or next(iter(grids))[2] != "affine":
         raise NotImplementedError(f"Unsloth: MLX QAT needs one affine grid across LoRA targets, found {sorted(grids)}.")
     bits = next(iter(grids))[1]
-    requested = _requested_bits(qat_scheme)
     if requested is not None and requested != bits:
         raise ValueError(
             f"Unsloth: qat_scheme requests {requested}-bit but the LoRA targets are {bits}-bit; "
@@ -111,7 +110,8 @@ def _qat_call(self, x):
     grid = {"group_size": group_size, "bits": bits, "mode": mode}
     weight = mx.dequantize(base.weight, base.scales, base.biases, **grid)
     merged = weight + ((self.scale * self.lora_b.T) @ self.lora_a.T).astype(weight.dtype)
-    y = _ste_quantized_matmul(group_size, bits, mode)(x, merged, *mx.quantize(merged, **grid))
+    # A constant group's scale gradient is NaN even with zero cotangent.
+    y = _ste_quantized_matmul(group_size, bits, mode)(x, merged, *mx.quantize(mx.stop_gradient(merged), **grid))
     return y + base.bias if "bias" in base else y
 
 
@@ -119,10 +119,12 @@ def apply_mlx_qat(model):
     import mlx.nn as nn
     from mlx_lm.tuner.lora import LoRALinear
 
-    patched = 0
+    patched = active = 0
     for _, module in model.named_modules():
-        if (not isinstance(module, LoRALinear) or getattr(module, _QAT_FLAG, False)
-                or not isinstance(module.linear, nn.QuantizedLinear)):
+        if not isinstance(module, LoRALinear) or not isinstance(module.linear, nn.QuantizedLinear):
+            continue
+        if getattr(module, _QAT_FLAG, False):
+            active += 1
             continue
         original = type(module)
         if original not in _QAT_CLASSES:
@@ -133,7 +135,8 @@ def apply_mlx_qat(model):
             })
         module.__class__ = _QAT_CLASSES[original]
         patched += 1
-    if not patched:
+    if not patched and not active:
         raise ValueError("Unsloth: qat_scheme found no LoRA layer over a quantized base to train.")
-    print(f"Unsloth: QAT on {patched} LoRA layers; the training loss is what merged_4bit will ship.")
+    if patched:
+        print(f"Unsloth: QAT on {patched + active} LoRA layers; the training loss is what merged_4bit will ship.")
     return patched

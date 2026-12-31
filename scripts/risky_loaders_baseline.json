@@ -128,6 +128,14 @@
     },
     {
       "file": "unsloth_zoo/llama_cpp.py",
+      "rule": "dynamic-import",
+      "sink": "spec_from_file_location",
+      "digest": "7451725286199b28",
+      "count": 1,
+      "reason": "Loads this package's own pickle_guard.py, located via __file__."
+    },
+    {
+      "file": "unsloth_zoo/llama_cpp.py",
       "rule": "unpinned-code-fetch",
       "sink": "branch-head-url",
       "digest": "80810a33aa75c309",
@@ -266,9 +274,9 @@
       "file": "unsloth_zoo/mlx/runtime.py",
       "rule": "dynamic-import",
       "sink": "spec_from_file_location",
-      "digest": "2873677cf12e8082",
+      "digest": "7e28e71786fdeb78",
       "count": 1,
-      "reason": "Loads unsloth_zoo's own temporary_patches/datasets_folder_metadata.py by a path built from this package's directory; no model, request or download chooses it."
+      "reason": "Loads unsloth_zoo's own temporary_patches guard files (datasets_folder_metadata.py, datasets_brotli_parquet.py) by names fixed in _DATASET_GUARDS and a path built from this package's directory; no model, request or download chooses them."
     },
     {
       "file": "unsloth_zoo/mlx/speculative.py",
@@ -357,14 +365,6 @@
       "digest": "1966c44746000881",
       "count": 1,
       "reason": "Second attempt only: the source is the loaded repo, the model was loaded with trust_remote_code, and code is pinned to the trusted commit."
-    },
-    {
-      "file": "unsloth_zoo/saving_utils.py",
-      "rule": "unsafe-deserialize",
-      "sink": "torch.load",
-      "digest": "2050c7fdd98e6c78",
-      "count": 1,
-      "reason": "Reads back a .pt file this function just wrote with torch.save into a temporary location; never a downloaded file."
     },
     {
       "file": "unsloth_zoo/sparse_mqa_kernel.py",
@@ -461,6 +461,14 @@
       "digest": "8a43c55c018acccf",
       "count": 1,
       "reason": "Imports the fixed transformers modeling modules for qwen3_5, qwen3_5_moe and qwen3_next (names built from a constant tuple) on transformers < 5.15."
+    },
+    {
+      "file": "unsloth_zoo/temporary_patches/gemma4.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "7a72c11824282b42",
+      "count": 1,
+      "reason": "Imports transformers.models.<family>.modeling_<family> for the two literal families in the loop (gemma4, gemma3n)."
     },
     {
       "file": "unsloth_zoo/temporary_patches/gemma4_float32.py",
@@ -583,6 +591,14 @@
       "reason": "Iterates fixed triton module names to read TRITON_MAX_TENSOR_NUMEL."
     },
     {
+      "file": "unsloth_zoo/temporary_patches/per_layer_inputs.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "7a72c11824282b42",
+      "count": 1,
+      "reason": "Imports transformers.models.<family>.modeling_<family> for the two literal families in the loop (gemma4, gemma3n)."
+    },
+    {
       "file": "unsloth_zoo/temporary_patches/vl_video_rope_index.py",
       "rule": "dynamic-import",
       "sink": "import_module",
@@ -677,6 +693,14 @@
       "digest": "59e72c01edb14c86",
       "count": 1,
       "reason": "Iterates two fixed huggingface_hub module names."
+    },
+    {
+      "file": "unsloth_zoo_downloads/vllm_lora_add.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "8a43c55c018acccf",
+      "count": 1,
+      "reason": "Imports the two vLLM modules named in this file's _CHANGES; no input reaches the name."
     }
   ]
 }

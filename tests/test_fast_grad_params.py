@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Fast grad clip/zero_grad: match UNSLOTH_FAST_GRAD_PARAMS=0 bitwise, FAST_GRAD_CALLS engaged."""
 import contextlib
 import functools
 import json
@@ -32,7 +18,6 @@ from unsloth_zoo import fast_grad_params as F
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LLAMA = "hf-internal-testing/tiny-random-LlamaForCausalLM"
 peft = pytest.importorskip("peft")
 transformers = pytest.importorskip("transformers")
 from peft import LoraConfig, get_peft_model  # noqa: E402
@@ -59,10 +44,25 @@ def _dataset(n = 96, t = 24, vocab = 256, labels = True):
     return Dataset.from_dict({"input_ids": ids, "labels": ids} if labels else {"input_ids": ids})
 
 
-def _llama(lora = True, seed = 0):
-    from transformers import AutoModelForCausalLM
+def _tiny_llama(seed = 0):
+    """Built here: one Hub rate limit failed all 23 tests that loaded a tiny model."""
+    from transformers import LlamaConfig, LlamaForCausalLM
     torch.manual_seed(seed)
-    model = AutoModelForCausalLM.from_pretrained(LLAMA, torch_dtype = torch.float32).to(DEV)
+    config = LlamaConfig(vocab_size = 32000, hidden_size = 16, intermediate_size = 64, num_hidden_layers = 2,
+                         num_attention_heads = 4, num_key_value_heads = 4, bos_token_id = 0, eos_token_id = 1)
+    return LlamaForCausalLM(config).to(DEV, torch.float32).eval()
+
+
+def _tokenizer():
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    vocab = {"<s>": 0, "</s>": 1, "<unk>": 2}
+    return PreTrainedTokenizerFast(tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>")),
+                                   bos_token = "<s>", eos_token = "</s>", unk_token = "<unk>", pad_token = "</s>")
+
+
+def _llama(lora = True, seed = 0):
+    model = _tiny_llama(seed)
     if lora:
         model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj", "up_proj"]))
         with torch.no_grad():
@@ -83,17 +83,13 @@ def _first_lora(model):
 
 def _train(model, out, kind = "hf", ga = 1, max_grad_norm = 1.0, steps = 10, events = None, set_to_none = True,
            calls = 1, between = None, **extra):
-    """Returns losses, grad norms, final weights; events[k] runs after microstep k's backward."""
     from transformers import TrainerCallback, TrainingArguments, Trainer
     if kind == "sft":
         from trl import SFTConfig, SFTTrainer
-        from transformers import AutoTokenizer
         base, Args = SFTTrainer, SFTConfig
-        tok = AutoTokenizer.from_pretrained(LLAMA)
-        tok.pad_token = tok.eos_token
-        kw = dict(processing_class = tok, train_dataset = _dataset(labels = False))
+        kw = dict(processing_class = _tokenizer(), train_dataset = _dataset(labels = False))
         extra.setdefault("max_length", 64)
-        # bf16 defaults on in SFTConfig; TrainingArguments refuses w/o bf16, so gate on CUDA.
+        # SFTConfig defaults bf16 on, which TrainingArguments refuses without bf16 support.
         extra.setdefault("bf16", torch.cuda.is_available() and torch.cuda.is_bf16_supported())
     else:
         base, Args = Trainer, TrainingArguments
@@ -141,7 +137,6 @@ def _train(model, out, kind = "hf", ga = 1, max_grad_norm = 1.0, steps = 10, eve
 
 
 def _both(build, out, expect_clip = True, **kw):
-    """Run off / on arms; assert bitwise equality and engagement. Returns the fast arm's counter deltas."""
     res = {}
     for on in (False, True):
         model = build()
@@ -169,7 +164,6 @@ def _unfreeze(model):
     _norm_weight(model).requires_grad_(True)   # not in the optimizer: grads only reach the norm
 
 
-# ----------------------------------------------------------------------------- Trainer parity
 @pytest.mark.parametrize("set_to_none", [True, False])
 @pytest.mark.parametrize("max_grad_norm", [1.0, 0.0])
 @pytest.mark.parametrize("ga", [1, 3])
@@ -198,7 +192,6 @@ def test_fp16_grad_scaler_bitwise(tmp_path):
 
 
 def test_two_train_calls_new_optimizer_and_adapter(tmp_path):
-    """Second train(): optimizer and scheduler recreated, a new adapter added and made active."""
     def between(tr):
         tr.optimizer, tr.lr_scheduler = None, None
         torch.manual_seed(11)
@@ -213,7 +206,6 @@ def test_two_train_calls_new_optimizer_and_adapter(tmp_path):
 
 
 def _moe(stacked):
-    """Tiny Qwen3-MoE + expert LoRA. transformers < 5: ModuleList experts, zoo-stacked or per-expert."""
     from unsloth_zoo.temporary_patches import moe_grouped_modulelist as ML
     from transformers import Qwen3MoeConfig, Qwen3MoeForCausalLM
     cfg = Qwen3MoeConfig(vocab_size = 256, hidden_size = 64, intermediate_size = 128, moe_intermediate_size = 128,
@@ -260,15 +252,13 @@ def test_moe_expert_lora_bitwise(tmp_path, stacked):
 
 
 def test_unflagged_model_unchanged(tmp_path):
-    from transformers import AutoModelForCausalLM
-    model = AutoModelForCausalLM.from_pretrained(LLAMA).to(DEV)
+    model = _tiny_llama()
     assert "zero_grad" not in model.__dict__
     before = dict(F.FAST_GRAD_CALLS)
     _train(model, tmp_path, steps = 2)
     assert F.FAST_GRAD_CALLS["zero_grad"] == before["zero_grad"] and F.FAST_GRAD_CALLS["clip"] == before["clip"]
 
 
-# ----------------------------------------------------------------------------- DDP
 DDP_SCRIPT = r"""
 import os, sys, json, torch
 sys.path.insert(0, os.environ["TESTS_DIR"])
@@ -317,7 +307,6 @@ def test_ddp_two_gpus_bitwise(tmp_path):
         assert all(torch.equal(w0[k], w1[k]) for k in w0)
 
 
-# ----------------------------------------------------------------------------- unit: guards
 class _Net(nn.Module):
     def __init__(self):
         super().__init__()
@@ -354,7 +343,7 @@ def test_zero_grad_matches_torch(set_to_none, create_graph):
         warnings.simplefilter("ignore")   # create_graph=True warns about the reference cycle
         for m in (ref, fast):
             _backward(m, create_graph)
-    for m in (ref, fast):   # a leaf grad that requires grad
+    for m in (ref, fast):
         m.a.bias.grad = torch.ones(4, requires_grad = True)
     before = F.FAST_GRAD_CALLS["zero_grad"]
     ref.zero_grad(set_to_none = set_to_none)
@@ -378,15 +367,14 @@ def test_zero_grad_replica_warning():
 
 
 def test_registration_hooks_invalidate():
-    """A child module or parameter added outside train() is seen by the next fast call."""
     _, fast = _ref_and_fast()
     c = nn.Linear(4, 4)   # built (its own parameter registrations) before the cache
     fast.zero_grad()
-    fast.c = c   # module registration hook
+    fast.c = c
     fast.c.weight.grad = torch.ones(4, 4)
     fast.zero_grad()
     assert fast.c.weight.grad is None
-    fast.c.register_parameter("extra", nn.Parameter(torch.ones(2)))   # parameter registration hook
+    fast.c.register_parameter("extra", nn.Parameter(torch.ones(2)))
     fast.c.extra.grad = torch.ones(2)
     fast.zero_grad()
     assert fast.c.extra.grad is None
@@ -413,7 +401,7 @@ def test_declines():
     assert not F.enable_fast_grad_params(off)
     assert not F.enable_fast_grad_params("not a module")
     m = _Net()
-    assert F.enable_fast_grad_params(m) and F.enable_fast_grad_params(m)   # idempotent
+    assert F.enable_fast_grad_params(m) and F.enable_fast_grad_params(m)
     assert m.zero_grad.__func__ is F._zero_grad
 
     class Walk(_Net):
@@ -421,7 +409,6 @@ def test_declines():
             return super().named_parameters(*a, **k)
     assert not F.enable_fast_grad_params(Walk())
 
-    # Instance-level overrides decline (and stay in place); torch's own bound method does not.
     for name in ("zero_grad", "parameters", "modules"):
         inst = _Net()
         custom = functools.partial(getattr(nn.Module, name), inst)
@@ -454,7 +441,6 @@ def test_pickle_and_deepcopy():
 
 
 def test_flat_params_is_parameters_order():
-    """Shared / tied params, None entries and a module reached twice: same tuple as parameters()."""
     m = _llama()
     shared = nn.Linear(4, 4)
     m.extra_a, m.extra_b = shared, nn.Sequential(shared, nn.Linear(4, 4))
@@ -466,7 +452,7 @@ def test_flat_params_is_parameters_order():
 
 
 def test_forward_does_not_invalidate():
-    """transformers' self.layers[:n] builds a new ModuleList every forward, but it is outside the cached tree, so forward does not invalidate the cache."""
+    """transformers' self.layers[:n] makes a ModuleList outside the cached tree: no invalidation."""
     m = _llama()
     F._flat_params(m)
     gen = F._GEN[0]
@@ -474,7 +460,7 @@ def test_forward_does_not_invalidate():
     m(input_ids = ids, labels = ids).loss.backward()
     m.zero_grad()
     assert F._GEN[0] == gen
-    sub = nn.ModuleList([nn.Linear(2, 2)])   # unrelated module: no bump
+    sub = nn.ModuleList([nn.Linear(2, 2)])
     sub.append(nn.Linear(2, 2))
     assert F._GEN[0] == gen
 
@@ -496,7 +482,7 @@ def test_train_call_rebuilds(tmp_path):
 
 
 def test_prepare_model_rebuilds(tmp_path):
-    """With Trainer.train unwrapped (a subclass captured it before the wrap), the Accelerator.prepare_model bump inside train() still triggers the rebuild."""
+    """Trainer.train is unwrapped, so only the Accelerator.prepare_model bump triggers the rebuild."""
     from transformers import Trainer
     import unittest.mock as mock
     model = _llama()
@@ -555,7 +541,7 @@ def test_clip_generator_gates():
         "list": list(fast.parameters()),
         "named": (p for _, p in fast.named_parameters()),
         "no recurse": fast.parameters(recurse = False),
-        "child": fast.a.parameters(),   # child module is not flagged
+        "child": fast.a.parameters(),
         "unflagged": ref.parameters(),
         "started": started,
         "buffers": fast.buffers(),   # same locals (self, recurse), another generator
@@ -589,12 +575,11 @@ def test_clip_other_backends_take_the_original_path(monkeypatch, dist_type):
     try:
         n, _ = _clip_case(acc, fast.parameters())
     except Exception:
-        n = 0   # the backend's own path needs a real backend; only the routing matters here
+        n = 0   # The backend's own path needs a real backend; only routing matters here.
     assert n == 0 and seen == [False]
 
 
 def test_ddp_module_of(tmp_path):
-    """A DDP wrapper whose .module is flagged: the generator over the wrapper is recognised."""
     import torch.distributed as dist
     from _rendezvous_port import free_port
 
@@ -609,7 +594,6 @@ def test_ddp_module_of(tmp_path):
         dist.destroy_process_group()
 
 
-# ----------------------------------------------------------------------------- Unsloth loaders
 UNSLOTH_SCRIPT = r"""
 import os, sys, json, torch
 import unsloth
@@ -644,7 +628,6 @@ json.dump({"flag_base": flag_base, "flag_peft": F._is_flagged(model), "losses": 
 
 
 def test_unsloth_fast_language_model_path(tmp_path):
-    """FastLanguageModel, get_peft_model: Trainer steps must equal UNSLOTH_FAST_GRAD_PARAMS=0."""
     if DEV != "cuda":
         pytest.skip("Unsloth needs CUDA")
     pytest.importorskip("unsloth")

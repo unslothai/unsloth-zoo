@@ -1,21 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-
-"""report_to wandb and tensorboard on the MLX trainer use run_name and logging_dir."""
 
 from __future__ import annotations
 
@@ -83,3 +68,20 @@ def test_defaults_are_unchanged(fake_loggers, tmp_path):
     _setup(str(tmp_path))
     assert fake_loggers["wandb"]["name"] is None
     assert fake_loggers["tensorboard"] == str(tmp_path / "runs")
+
+
+def test_grpo_reports_only_public_reward_settings(fake_loggers, tmp_path):
+    from unsloth_zoo.mlx.trainer import MLXGRPOConfig, MLXTrainer
+
+    trainer = MLXTrainer.__new__(MLXTrainer)
+    options = dict(token="private-option", use_auth_token="private-option", dtype="float32")
+    args = trainer.args = MLXGRPOConfig(
+        output_dir=str(tmp_path), report_to="wandb", model_init_kwargs=options,
+    )
+    trainer.add_step_callback = trainer.add_eval_callback = lambda callback: None
+    trainer._setup_report_to_callbacks()
+    for config in (fake_loggers["wandb"]["config"], args.to_dict()):
+        assert config["model_init_kwargs"] == {"dtype": "float32"}
+    for text in (repr(args), args.to_json_string(), str(args.to_sanitized_dict())):
+        assert "private-option" not in text
+    assert args.model_init_kwargs["token"] == args.model_init_kwargs["use_auth_token"] == "private-option"

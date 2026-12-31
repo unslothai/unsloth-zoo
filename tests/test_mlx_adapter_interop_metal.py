@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """PEFT <-> MLX adapter interop contracts, on genuine peft-generated files."""
 
@@ -32,6 +19,7 @@ nn = pytest.importorskip("mlx.nn")
 load_model = pytest.importorskip("mlx_lm.utils").load_model
 st_load_file = pytest.importorskip("safetensors.torch").load_file
 
+from mlx_simulation import mlx_is_simulated
 from unsloth_zoo.mlx.utils import (
     attach_and_bind_peft_adapter,
     detect_adapter_format,
@@ -44,6 +32,8 @@ from unsloth_zoo.mlx.peft_interop import (
     convert_peft_dir_to_mlx,
     _resolve_pattern,
 )
+
+pytestmark = pytest.mark.skipif(mlx_is_simulated(), reason = "needs real mlx, not the simulation shim")
 
 VOCAB, HIDDEN, LAYERS = 256, 64, 2
 IDS = [1, 5, 9, 13]
@@ -66,6 +56,77 @@ def base_dir(tmp_path_factory):
         "hf-internal-testing/llama-tokenizer"
     ).save_pretrained(path)
     return str(path)
+
+
+@pytest.mark.parametrize("scaling", [None, {
+    "rope_type": "llama3", "factor": 32.0, "low_freq_factor": 1.0, "high_freq_factor": 4.0,
+    "original_max_position_embeddings": 32,
+}], ids=["default", "llama3"])
+def test_transformers_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, scaling):
+    """Transformers 5 saves the RoPE base and scaling under rope_parameters only, which mlx-lm's llama does not read."""
+    from unsloth_zoo.mlx.distill import load_teacher
+    from unsloth_zoo.mlx.loader import _mlx_lm_config_backfill
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    torch.manual_seed(0)
+    model = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=LAYERS, num_attention_heads=4,
+        num_key_value_heads=2, max_position_embeddings=128, rope_theta=500000.0, rope_scaling=scaling,
+    )).to(torch.float32).eval()
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, VOCAB, (1, 100))
+    with torch.no_grad():
+        expected = model(ids).logits.numpy()
+    student, _ = load_model(tmp_path, model_config=_mlx_lm_config_backfill("tiny", str(tmp_path), {}))
+    teacher, _ = load_teacher(str(tmp_path))
+    for ours in (student, teacher):
+        np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-4)
+
+
+@pytest.mark.parametrize("family", ["gemma3", "mistral3"])
+def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
+    """The same keys one level down, in text_config: through mlx-vlm, and through mlx-lm as a teacher."""
+    vlm_utils = pytest.importorskip("mlx_vlm.utils")
+    from unsloth_zoo.mlx import loader
+    from unsloth_zoo.mlx.distill import load_teacher
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    text = dict(vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=6, num_attention_heads=4,
+                num_key_value_heads=2, head_dim=16, max_position_embeddings=128)
+    vision = dict(hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2, patch_size=14)
+    default = {"rope_type": "default"}
+    if family == "gemma3":
+        text["rope_parameters"] = {
+            "full_attention": {**default, "rope_theta": 432100.0}, "sliding_attention": {**default, "rope_theta": 23000.0},
+        }
+        config = transformers.Gemma3Config(
+            text_config=text, vision_config={**vision, "image_size": 224}, image_token_index=255, vocab_size=VOCAB,
+        )
+    else:
+        text.update(model_type="mistral", rope_parameters={**default, "rope_theta": 432100.0})
+        config = transformers.Mistral3Config(
+            text_config=text, vision_config={**vision, "model_type": "pixtral", "image_size": 28}, image_token_index=255,
+            tie_word_embeddings=False,
+        )
+    torch.manual_seed(0)
+    model = transformers.AutoModelForImageTextToText.from_config(config, dtype=torch.float32).eval()
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, 250, (1, 100))
+    with torch.no_grad():
+        expected = model(input_ids=ids, attention_mask=torch.ones_like(ids)).logits.numpy()
+
+    class Loaded(Exception):
+        pass
+
+    def load(path, *args, **kwargs):
+        raise Loaded(vlm_utils.load_model(Path(path), strict=False))
+
+    monkeypatch.setattr(loader, "_load_mlx_vlm_with_extra_weight_filter", load)
+    with pytest.raises(Loaded) as loaded:
+        loader.FastMLXModel.from_pretrained(str(tmp_path), load_in_4bit=False)
+    ids = mx.array(ids.numpy())
+    student = loaded.value.args[0](ids, pixel_values=None, mask=None).logits
+    teacher, _ = load_teacher(str(tmp_path))
+    for ours in (student, teacher(ids)):
+        np.testing.assert_allclose(np.array(ours), expected, atol=1e-4)
 
 
 def _make_peft_adapter(base_dir, out, dtype=torch.float32,
@@ -499,6 +560,8 @@ def test_helpers_import_without_torch(tmp_path):
     out = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        # The variable switches MLX mode off, and only MLX mode does without torch.
+        env={k: v for k, v in os.environ.items() if k != "UNSLOTH_FORCE_GPU_PATH"},
     )
     assert out.returncode == 0 and "OK" in out.stdout, out.stderr[-2000:]
 
@@ -547,6 +610,112 @@ def test_save_lora_adapters_peft_format(tmp_path, base_dir):
     np.testing.assert_allclose(
         _peft_logits(reexported), _mlx_logits(model), atol=5e-3,
     )
+
+
+class _Tokenizer:
+    def save_pretrained(self, folder):
+        (Path(folder) / "tokenizer.json").write_text("{}")
+
+
+@pytest.mark.parametrize("lora", [
+    {},
+    {"use_dora": True, "rank_pattern": {"layers.0.self_attn.q_proj": 2}, "alpha_pattern": {"v_proj": 3}},
+    {"modules_to_save": ["lm_head"]},
+], ids=["plain", "dora_ranks", "head"])
+def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monkeypatch, recwarn, lora):
+    import huggingface_hub
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir, **lora)
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+
+    def in_peft(folder):
+        assert (Path(folder) / "adapter_model.safetensors").exists()
+        assert not (Path(folder) / "adapters.safetensors").exists()
+        base = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=torch.float32)
+        return _peft_logits(peft.PeftModel.from_pretrained(base, str(folder)))
+
+    out = tmp_path / "exported"
+    for _ in range(2):
+        model.save_pretrained(str(out), _Tokenizer(), adapter_format="peft")
+    assert (out / "tokenizer.json").exists()
+    np.testing.assert_allclose(in_peft(out), _mlx_logits(model), atol=5e-3)
+    assert not [w for w in recwarn if "adapter_format" in str(w.message)]
+
+    pushed = {}
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def upload_folder(self, folder_path, allow_patterns, **kwargs):
+            pushed.update(kwargs, allowed=allow_patterns)
+            pushed["logits"] = in_peft(folder_path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(utils, "_ensure_hub_repo_visibility", lambda *args: None)
+    monkeypatch.setattr("unsloth_zoo.hub_card.prepare_mlx_card", lambda *args: False)
+    model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+    np.testing.assert_allclose(pushed["logits"], _mlx_logits(model), atol=5e-3)
+    assert "adapter_model.safetensors" in pushed["allowed"] and "adapters.safetensors" not in pushed["allowed"]
+    assert pushed["delete_patterns"] == ["adapters.safetensors"]
+
+    mlx_format = tmp_path / "mlx_format"
+    model.save_pretrained(str(mlx_format), _Tokenizer())
+    assert (mlx_format / "adapters.safetensors").exists() and not (mlx_format / "adapter_model.safetensors").exists()
+    with pytest.raises(ValueError, match="another folder"):
+        model.save_pretrained(str(mlx_format), _Tokenizer(), adapter_format="peft")
+    with pytest.raises(ValueError, match="adapter_format"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="bogus")
+
+
+def test_what_peft_cannot_hold_is_neither_saved_nor_pushed(tmp_path, base_dir, monkeypatch):
+    import huggingface_hub
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    model, _ = FastMLXModel.from_pretrained(base_dir, load_in_4bit=False, max_seq_length=64)
+    model = FastMLXModel.get_peft_model(model, r=4, target_modules=["q_proj"], modules_to_save=["lm_head"])
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: pytest.fail("reached the Hub"))
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="peft")
+    assert not (tmp_path / "x").exists()
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+
+
+def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, monkeypatch):
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = tmp_path / "peft"
+    _make_peft_adapter(base_dir, str(peft_dir))
+    model, _ = FastMLXModel.from_pretrained(str(peft_dir), load_in_4bit=False, max_seq_length=64)
+    before = {file.name: file.read_bytes() for file in peft_dir.iterdir()}
+    first = model.model.layers[0].self_attn.q_proj
+    first.lora_b, first.scale = first.lora_b * 2, first.scale * 2
+
+    for file in peft_dir.iterdir():
+        file.chmod(0o600)
+    copied, copy = [], utils.shutil.copyfile
+
+    def disk_full(source, target):
+        if copied:
+            Path(target).write_bytes(b"half")
+            raise OSError("No space left on device")
+        copy(source, target)
+        copied.append(Path(target).stat().st_mode & 0o777)
+
+    monkeypatch.setattr(utils.shutil, "copyfile", disk_full)
+    with pytest.raises(OSError, match="No space"):
+        model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert {file.name: file.read_bytes() for file in peft_dir.iterdir()} == before
+    monkeypatch.setattr(utils.shutil, "copyfile", copy)
+    model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert (peft_dir / "adapter_model.safetensors").read_bytes() != before["adapter_model.safetensors"]
+    if os.name != "nt":
+        assert copied == [0o600] and (peft_dir / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o600
 
 
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):
@@ -834,6 +1003,87 @@ def test_full_state_modules_lifecycle(tmp_path, base_dir):
         reloaded.get_input_embeddings().weight.detach().to(torch.float32).numpy(),
         np.array(emb_before.astype(mx.float32)), atol=0,
     )
+
+
+def test_float16_import_trains_modules_to_save_in_float32(tmp_path, base_dir):
+    """Adam's 1e-8 eps is 0 in float16, so one step on a float16 head or embedding made it nan."""
+    def _mutate(pm):
+        for name, param in pm.named_parameters():
+            if "modules_to_save" in name:
+                param += 0.01
+    names = ["model.embed_tokens", "lm_head"]
+    peft_dir = str(tmp_path / "peft")
+    wrapped, _ = _make_peft_adapter(
+        base_dir, peft_dir, modules_to_save=["embed_tokens", "lm_head", "model.norm"], mutate=_mutate,
+    )
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    model, _ = FastMLXModel.from_pretrained(
+        peft_dir, load_in_4bit=False, max_seq_length=64, dtype="float16",
+    )
+    mods, saved = dict(model.named_modules()), dict(wrapped.named_parameters())
+    assert mods["model.layers.0.self_attn.k_proj"].weight.dtype == mx.float16
+    for name in names:
+        assert mods[name].weight.dtype == mx.float32
+        np.testing.assert_array_equal(
+            np.array(mods[name].weight),
+            saved[f"base_model.model.{name}.modules_to_save.default.weight"].detach().numpy(),
+        )
+    assert model.model(mx.array([IDS])).dtype == mx.float16
+    np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-2)
+
+    import mlx.optimizers as optim
+    def loss_fn(m):
+        logits = m(mx.array([IDS]))
+        logits = logits.logits if hasattr(logits, "logits") else logits
+        return nn.losses.cross_entropy(logits, mx.array([IDS[1:] + [2]])).mean()
+    before = {name: mx.array(mods[name].weight) for name in names}
+    _, grads = nn.value_and_grad(model, loss_fn)(model)
+    optim.AdamW(learning_rate=1e-3).update(model, grads)
+    mx.eval(model.parameters())
+    for name in names:
+        assert mx.all(mx.isfinite(mods[name].weight)).item()
+        assert not mx.array_equal(mods[name].weight, before[name])
+
+
+def test_trainer_keeps_modules_to_save_norms_trainable(tmp_path, base_dir):
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir, modules_to_save=["model.norm"])
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+    before = set(dict(tree_flatten(model.trainable_parameters())))
+    assert "model.norm.weight" in before
+    model.model.layers[0].input_layernorm.unfreeze()  # an accident: still frozen
+    MLXTrainer._ensure_lora_frozen(model)
+    assert set(dict(tree_flatten(model.trainable_parameters()))) == before
+
+
+def test_preference_reference_for_modules_to_save_norms(tmp_path, base_dir):
+    """The base cannot be recovered under a trained norm; the copy the error asks for works as the reference."""
+    from unsloth_zoo.mlx.loader import FastMLXModel
+    from unsloth_zoo.mlx.preference import build_reference_policy
+    from unsloth_zoo.mlx.trainer import MLXTrainer
+
+    def _mutate(pm):
+        for name, param in pm.named_parameters():
+            if "modules_to_save" in name:
+                param += 0.01
+    peft_dir, mlx_dir = str(tmp_path / "peft"), str(tmp_path / "mlx")
+    _make_peft_adapter(base_dir, peft_dir, modules_to_save=["model.norm"], mutate=_mutate)
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+    MLXTrainer._ensure_lora_frozen(model)
+
+    def _reference(path=None):
+        return build_reference_policy(
+            model, reference_free=False, resume_provenance=None, ref_adapter_name=path,
+        )[1]["kind"]
+    with pytest.raises(ValueError, match=r"'model\.norm\.weight'.*save_pretrained\(path\)"):
+        _reference()
+    with pytest.raises(ValueError, match=r"holds a PEFT adapter.*save_pretrained\(path\)"):
+        _reference(peft_dir)
+    model.save_pretrained(mlx_dir)
+    assert _reference(mlx_dir) == "reference_adapter"
 
 
 def test_full_state_shape_mismatch_rejected(tmp_path, base_dir):

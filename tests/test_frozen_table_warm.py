@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""A "ram" frozen table is read into the page cache sequentially (sync or in the background), covering exactly the
-table's own byte ranges; "disk" / "gpu" tables and UNSLOTH_FROZEN_TABLE_WARM=0 read nothing extra."""
 
 import json
 import mmap
@@ -89,10 +73,8 @@ def test_ram_table_is_read_once_over_its_own_ranges(table, monkeypatch, how):
         end = min(((loc.offset + loc.nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE) * mmap.PAGESIZE,
                   os.path.getsize(loc.path))
         expect += end - start
-        # every tensor's bytes were read by some chunk
         assert any(a <= loc.offset and loc.offset + loc.nbytes <= b for a, b in _covered(calls)), loc.name
     assert stats["bytes"] == expect and stats["done"] == expect
-    # the warm-up changes nothing the gather returns
     ids = torch.randint(0, full.shape[0], (7, 11))
     assert torch.equal(store.gather(ids), F.embedding(ids, full))
     store.close()
@@ -123,7 +105,7 @@ def test_close_during_background_warm_is_safe(table, monkeypatch):
     monkeypatch.setenv("UNSLOTH_FROZEN_TABLE_WARM", "background")
     store = FrozenTableStore.from_checkpoint(index, {"weight": names}, mode = "ram", reader = "mmap")
     store.close()
-    _wait(store)  # finishes (or stops reading) without raising
+    _wait(store)
 
 
 def test_close_stops_background_warm(table, monkeypatch):
@@ -169,8 +151,8 @@ def test_interpreter_exit_does_not_wait_for_background_warm(table, tmp_path):
 
 
 def test_ram_warm_up_reads_in_small_pieces(tmp_path, monkeypatch):
-    # 16 MiB preads kept ~64 MiB of anonymous memory resident, which a "ram" table must not hold.
-    rows = 5 * 1024 * 1024 // (64 * 2)  # 5 MiB of bf16 rows
+    # Large preads keep anonymous memory resident, which a "ram" table must not hold.
+    rows = 5 * 1024 * 1024 // (64 * 2)
     save_file({"t.weight": torch.zeros(rows, 64, dtype = torch.bfloat16)}, str(tmp_path / "model.safetensors"))
     index = tmp_path / "model.safetensors.index.json"
     index.write_text(json.dumps({"metadata": {}, "weight_map": {"t.weight": "model.safetensors"}}))

@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""PR 826: exports double-transpose w/o convert_moe_packed_tensors_cpu; import orders match."""
 import os
 import subprocess
 import sys
@@ -74,17 +60,16 @@ def _run(mode, outfile, B):
     return r.stdout
 
 
-# B = 16 is the real MXFP4 block (the GPU fast path); B = 8 takes the generic loop.
 @pytest.mark.parametrize("B", [8, 16])
 def test_mxfp4_export_layout_matches_with_and_without_cpu_variant(B):
-    # transformers.integrations.mxfp4 exists only from ~4.55 (GPT-OSS); older transformers (pin floor 4.51.3) cannot run the subprocess converter, so skip.
+    # transformers.integrations.mxfp4 needs ~4.55; the pin floor is older.
     pytest.importorskip("transformers.integrations.mxfp4")
     import torch
     with tempfile.TemporaryDirectory() as d:
         stock = os.path.join(d, "stock.pt")
         patched = os.path.join(d, "patched.pt")
-        out_stock = _run("stock", stock, B)      # _cpu absent -> stock self-transposing base
-        out_patched = _run("patched", patched, B)  # _cpu present -> Unsloth no-self-transpose base
+        out_stock = _run("stock", stock, B)
+        out_patched = _run("patched", patched, B)
         Ws = torch.load(stock)
         Wp = torch.load(patched)
         # The correct GPT-OSS layout is [E, G*B*2, D].

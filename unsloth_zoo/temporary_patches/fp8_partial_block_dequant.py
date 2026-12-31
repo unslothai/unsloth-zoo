@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""FP8 dequant of partial edge blocks (huggingface/transformers#50603): stock derives block size
-from scale grid; keep this file self-contained, the CPU backend loads it alone"""
+"""FP8 dequant of partial edge blocks (transformers#50603); self-contained: the CPU backend loads it alone."""
 import math
 
 import torch
@@ -26,8 +12,7 @@ __all__ = [
 ]
 
 _FP8_DTYPES = tuple(getattr(torch, n) for n in ("float8_e4m3fn", "float8_e5m2") if hasattr(torch, n))
-# transformers 5.17 casts a checkpoint's FP8 codes to the parameter dtype before Fp8Dequantize (5.23 keeps FP8);
-# the cast is exact, so widened codes take the same block fix. Packed FP4 codes are integer and stay excluded.
+# transformers 5.17 casts FP8 codes to the parameter dtype; packed FP4 codes are integer and stay excluded.
 _CODE_DTYPES = _FP8_DTYPES + (torch.float32, torch.bfloat16, torch.float16)
 
 
@@ -44,7 +29,7 @@ def _configured_block(op):
 
 
 def _partial_block(op, quantized, scales):
-    """(block_m, block_n) when the configured blocks tile `quantized` with a partial edge matching `scales`, else None."""
+    """Returns the configured block when it tiles `quantized` with a partial edge matching `scales`, else None."""
     if not isinstance(quantized, torch.Tensor) or quantized.dtype not in _CODE_DTYPES or quantized.dim() < 2:
         return None
     if not isinstance(scales, torch.Tensor) or scales.dim() < 2:

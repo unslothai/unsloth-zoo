@@ -1,23 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""DTensor.full_tensor() for many tensors with one byte all_gather per (process group, device) bucket, bitwise
-equal to the per-tensor path. Only DTensors that are Replicate except at most one plain Shard(d) are coalesced
-(decided from metadata every rank shares, so ranks issue the same collectives); others use full_tensor().
-UNSLOTH_COALESCED_GATHER=0 disables it; UNSLOTH_COALESCED_GATHER_BUCKET_MB caps a bucket's send + recv bytes (default 32)."""
+"""Coalesces full_tensor() of DTensors with at most one plain Shard(d); UNSLOTH_COALESCED_GATHER=0 disables it."""
 
 __all__ = ["coalesced_full_tensors"]
 
@@ -43,7 +27,7 @@ def _plan(t, orders):
     """(group, world, coordinate, shard dim or None), or None if not coalescible."""
     from torch.distributed.tensor import Replicate, Shard
     mesh = t.device_mesh
-    if mesh.get_coordinate() is None:  # this rank is outside the mesh
+    if mesh.get_coordinate() is None:
         return None
     shard = None
     for i, placement in enumerate(t.placements):
@@ -62,8 +46,7 @@ def _plan(t, orders):
     group = mesh.get_group(mesh_dim) if mesh.ndim > 1 else mesh.get_group()
     key = (id(mesh), mesh_dim)
     if key not in orders:
-        # all_gather fills rows in process-group rank order; a mesh axis listing ranks in another order
-        # would swap shards. Every member of the axis sees the same answer.
+        # all_gather fills rows in process-group rank order; a mesh axis in another order would swap shards.
         import torch.distributed as dist
         index = list(mesh.get_coordinate())
         index[mesh_dim] = slice(None)
@@ -78,8 +61,7 @@ def _chunk(n, world):
 
 
 def coalesced_full_tensors(tensors, fallback = None):
-    """[t.full_tensor() if DTensor else t for t in tensors]. Collective: every rank must pass the same list
-    (shapes, dtypes, placements). fallback(t) replaces full_tensor() for tensors not coalesced."""
+    """Collective: every rank must pass the same list (shapes, dtypes, placements)."""
     tensors = list(tensors)
     try:
         from torch.distributed.tensor import DTensor
@@ -87,7 +69,7 @@ def coalesced_full_tensors(tensors, fallback = None):
         return tensors
     out = [None] * len(tensors)
     slow = []
-    buckets = {}  # (group, device) -> list of open buckets
+    buckets = {}
     limit = _bucket_bytes()
     enabled = _enabled()
     orders = {}
@@ -95,9 +77,7 @@ def coalesced_full_tensors(tensors, fallback = None):
         if not isinstance(t, DTensor):
             out[i] = t
             continue
-        # Autograd needs the differentiable full_tensor(); meta / offloaded shards have no collective on the
-        # mesh's device; a tensor subclass or sparse shard keeps its own gather. _local_tensor, not to_local():
-        # its view_as fails on some subclasses.
+        # Autograd needs the differentiable full_tensor(); to_local()'s view_as fails on some subclasses.
         plan = None
         local = getattr(t, "_local_tensor", None)
         if enabled and not (t.requires_grad and torch.is_grad_enabled()):
@@ -108,7 +88,7 @@ def coalesced_full_tensors(tensors, fallback = None):
             slow.append(i)
             continue
         group, world, coord, dim = plan
-        if dim is None:  # replicated; a plain view, as full_tensor() returns (to_local() keeps Parameter)
+        if dim is None:  # a plain view, as full_tensor() returns (to_local() keeps Parameter)
             out[i] = local.view_as(local)
             continue
         if t.numel() == 0:
@@ -121,7 +101,7 @@ def coalesced_full_tensors(tensors, fallback = None):
         for s in padded:
             nbytes *= s
         seg = -(-nbytes // _ALIGN) * _ALIGN
-        # A bucket holds world + 1 rows (recv + send); a tensor too big for one is gathered alone.
+        # A bucket holds world + 1 rows (recv + send).
         if seg * (world + 1) > limit:
             slow.append(i)
             continue

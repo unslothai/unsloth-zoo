@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """`load_lora` must describe the live adapter to vLLM, not a config left on disk (unsloth#2097)."""
 
@@ -53,7 +40,6 @@ def load_lora(monkeypatch):
     monkeypatch.setitem(sys.modules, "vllm.lora.request", request_mod)
     monkeypatch.setattr(vu, "_remap_moe_expert_lora_keys", lambda model, sd: sd)
     monkeypatch.setattr(vu, "_check_lora_is_servable", lambda *a, **k: None)
-    monkeypatch.setattr(vu, "_saved_adapter_lora_keys", lambda d: [])
     monkeypatch.setattr(vu, "_LIVE_LORA_CONFIGS", {}, raising = False)
     # Not the first request of the process: an earlier generate already loaded a LoRA.
     monkeypatch.setattr(vu, "LORA_REQUEST_ID", 5, raising = False)
@@ -136,3 +122,56 @@ def test_rank_check_fails_open_when_the_engine_is_unreachable(tmp_path, load_lor
     model = _Model()
     model.vllm_engine = object()
     assert load_lora(model, str(directory)).lora_path == str(directory)
+
+
+@pytest.mark.parametrize("live", [True, False])
+@pytest.mark.parametrize("settings, supported, rescaled", [
+    ({"alpha_pattern": {"q_proj": 16}}, False, ("layers.0.q_proj", 0.5)),
+    ({"rank_pattern": {r"^layers\.0\.q_proj": 8}}, False, ("layers.0.q_proj", 2.0)),
+    ({"rank_pattern": {"q_proj": 8}, "alpha_pattern": {"q_proj": 16}}, False, None),
+    ({"alpha_pattern": {"removed_module": 16}}, False, None),
+    ({"use_rslora": True, "rank_pattern": {"q_proj": 4}, "alpha_pattern": {"q_proj": 16}}, False, None),
+    ({"alpha_pattern": {"q_proj": 16}}, True, None),
+    ({"target_parameters": ["mlp.experts.gate_up_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False,
+     ("mlp.experts", 0.5)),
+    ({"target_parameters": ["mlp.experts.down_proj"], "alpha_pattern": {"gate_up_proj": 16}}, False, None),
+    ({"target_parameters": ["mlp.experts.gate_up_proj", "mlp.experts.down_proj"],
+      "alpha_pattern": {"gate_up_proj": 16}}, False, ("mlp.experts.base_layer", 0.5)),
+])
+def test_load_lora_serves_each_module_at_its_scale(tmp_path, load_lora, monkeypatch, live, settings, supported, rescaled):
+    import torch
+    from peft import get_peft_model
+    from unsloth_zoo.vllm_lora_worker_manager import _tensors_vllm_may_scale
+
+    helper = types.ModuleType("vllm.lora.peft_helper")
+    helper.PEFTHelper = type("PEFTHelper", (), {})
+    if supported:
+        helper.PEFTHelper.get_rank_and_scaling = lambda self, name: (16, 1.0)
+    monkeypatch.setitem(sys.modules, "vllm.lora.peft_helper", helper)
+
+    nn = torch.nn
+    base = nn.Module()
+    base.layers = nn.ModuleList([nn.Module()])
+    base.layers[0].q_proj = nn.Linear(32, 32)
+    if "target_parameters" in settings:
+        base.mlp = nn.Module()
+        base.mlp.experts = nn.Module()
+        base.mlp.experts.gate_up_proj = nn.Parameter(torch.ones(2, 64, 32))
+        base.mlp.experts.down_proj = nn.Parameter(torch.ones(2, 32, 32))
+    config = LoraConfig(r = 16, lora_alpha = 32, target_modules = ["q_proj"], init_lora_weights = False, **settings)
+    model = get_peft_model(base, config)
+    directory = str(tmp_path / "adapter")
+    if not live:
+        model.save_pretrained(directory)
+    request = load_lora(model, directory, load_tensors = live)
+    if rescaled is None:
+        assert request.lora_tensors or request.lora_path == directory
+        return
+    served = _tensors_vllm_may_scale(request.lora_tensors, None, request.lora_config[vu._LORA_B_FACTORS])
+    trained = {k.replace(".default", ""): v for k, v in model.state_dict().items() if ".lora_" in k}
+    module, factor = rescaled
+    moved = f"base_model.model.{module}.lora_B.weight"
+    for key, value in served.items():
+        expected = trained[key] * factor if key == moved else trained[key]
+        assert torch.allclose(value, expected), key
+    assert moved in served

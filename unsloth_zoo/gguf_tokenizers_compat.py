@@ -1,25 +1,14 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Let llama.cpp's gguf-py read tokenizers written by tokenizers 1.x (format 2.0); 0.x files are read as before."""
 
 __all__ = [
     "GGUF_TOKENIZERS_V1_MARKER",
     "GGUF_TOKENIZERS_V1_PRELUDE",
+    "SENTENCEPIECE_PROTOBUF_MARKER",
     "install_gguf_tokenizers_v1_compat",
+    "patch_converter_source_for_sentencepiece_protobuf",
     "patch_converter_source_for_tokenizers_v1",
 ]
 
@@ -173,13 +162,63 @@ def install_gguf_tokenizers_v1_compat():
 _IMPORT_GGUF = re.compile(rb"(^import gguf[ \t]*\r?\n)", re.MULTILINE)
 
 
-def patch_converter_source_for_tokenizers_v1(content):
-    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
-    if GGUF_TOKENIZERS_V1_PRELUDE is None or GGUF_TOKENIZERS_V1_MARKER.encode("utf-8") in content:
+def _insert_after_import_gguf(content, prelude, marker):
+    if prelude is None or marker.encode("utf-8") in content:
         return content
     match = _IMPORT_GGUF.search(content)
     if match is None:
         return content
     eol = b"\r\n" if match.group(1).endswith(b"\r\n") else b"\n"
-    prelude = GGUF_TOKENIZERS_V1_PRELUDE.encode("utf-8").replace(b"\n", eol)
-    return content[:match.end()] + prelude + eol + content[match.end():]
+    return content[:match.end()] + prelude.encode("utf-8").replace(b"\n", eol) + eol + content[match.end():]
+
+
+def patch_converter_source_for_tokenizers_v1(content):
+    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
+    return _insert_after_import_gguf(content, GGUF_TOKENIZERS_V1_PRELUDE, GGUF_TOKENIZERS_V1_MARKER)
+
+
+SENTENCEPIECE_PROTOBUF_MARKER = "# unsloth: sentencepiece built for a newer protobuf"
+
+
+# Pasted into the generated converter too.
+def _unsloth_sentencepiece_protobuf():
+    # sentencepiece 0.2.3 refuses protobuf below 7.36.1 (Colab has 6.33.6); Transformers ships its file for older ones.
+    # Acts only when the file is imported: llama.cpp picks the protobuf backend right before, for XLM-RoBERTa and T5.
+    import sys
+    if sys.platform == "win32": return False
+
+    class Finder:
+        @classmethod
+        def find_spec(cls, name, path = None, target = None):
+            if name != "sentencepiece.sentencepiece_model_pb2": return None
+            found = (finder.find_spec(name, path, target) for finder in list(sys.meta_path) if finder is not cls)
+            spec = next(filter(None, found), None)
+            run = getattr(getattr(spec, "loader", None), "exec_module", None)
+            if run is None: return spec
+
+            def exec_module(module):
+                try: run(module)
+                except Exception:
+                    try: from transformers.utils import sentencepiece_model_pb2_new as older
+                    except Exception:
+                        try: from transformers.utils import sentencepiece_model_pb2 as older
+                        except Exception: older = None
+                    if older is None: raise
+                    sys.modules[name] = older
+            spec.loader.exec_module = exec_module
+            return spec
+    sys.meta_path.insert(0, Finder)
+    return True
+
+
+try:
+    SENTENCEPIECE_PROTOBUF_PRELUDE = "\n".join((
+        SENTENCEPIECE_PROTOBUF_MARKER, inspect.getsource(_unsloth_sentencepiece_protobuf).rstrip("\n"),
+        "try: _unsloth_sentencepiece_protobuf()", "except Exception: pass", ""))
+except (OSError, TypeError):
+    SENTENCEPIECE_PROTOBUF_PRELUDE = None
+
+
+def patch_converter_source_for_sentencepiece_protobuf(content):
+    """Insert the prelude after the converter's first `import gguf`. Idempotent."""
+    return _insert_after_import_gguf(content, SENTENCEPIECE_PROTOBUF_PRELUDE, SENTENCEPIECE_PROTOBUF_MARKER)

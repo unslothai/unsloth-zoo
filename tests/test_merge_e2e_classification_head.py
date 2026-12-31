@@ -1,20 +1,7 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""merged_16bit silently dropped a trained head; shape passes on random init, so compare bits."""
+"""Shape checks pass on a randomly initialised head, so compare bits."""
 
 from __future__ import annotations
 
@@ -30,12 +17,12 @@ LABELS = {0: "neg", 1: "neu", 2: "pos", 3: "mixed", 4: "other"}
 
 
 def _labels(num_labels):
-    """id2label sized to the head; a short map would silently redefine num_labels."""
+    """A short id2label would silently redefine num_labels."""
     return {i: LABELS.get(i, f"label_{i}") for i in range(num_labels)}
 
 
 def _distinct_head(out_features, in_features):
-    """A head no random initializer would produce, so a re-init cannot pass by luck."""
+    """No random initialiser produces this head, so a re-init cannot pass by luck."""
     return torch.arange(out_features * in_features, dtype=torch.float32).reshape(
         out_features, in_features) / 97.0
 
@@ -87,7 +74,6 @@ def _exported_config(out):
 
 
 def test_trained_head_survives_the_merge(tmp_path):
-    """The regression: on the unfixed code `score.weight` is absent and the reload is random."""
     from transformers import AutoModelForSequenceClassification
 
     _, out, head = _build_seqcls_case(tmp_path)
@@ -111,8 +97,85 @@ def test_label_maps_and_architecture_follow_the_head(tmp_path):
     assert data["problem_type"] == "single_label_classification"
 
 
+@pytest.mark.parametrize("base_pad", [None, 7], ids=["base-has-none", "base-has-another"])
+@pytest.mark.parametrize("base_class", ["AutoModelForCausalLM", "AutoModelForSequenceClassification"])
+def test_a_padded_batch_scores_the_same_after_the_merge(tmp_path, base_class, base_pad):
+    """The head reads the last token that is not config.pad_token_id."""
+    import transformers
+    from peft import LoraConfig, get_peft_model
+
+    H.set_offline_cpu_env()
+    if not H.family_available("llama"):
+        pytest.skip("llama unavailable")
+    base, out = str(tmp_path / "base"), str(tmp_path / "out")
+    config = H.make_spec("llama").config
+    config.pad_token_id = base_pad
+    torch.manual_seed(H.SEED)
+    getattr(transformers, base_class).from_config(config).save_pretrained(base)
+    model = transformers.AutoModelForSequenceClassification.from_pretrained(base)
+    model.config._name_or_path = base
+    model.config.pad_token_id = 9
+    peft_model = get_peft_model(model, LoraConfig(r=4, target_modules=["q_proj"], task_type="SEQ_CLS")).eval()
+    H.seed_lora(peft_model)
+    ids = torch.tensor([[5, 3, 11, 12], [5, 3, 9, 9]])
+    mask = (ids != 9).long()
+    with torch.no_grad():
+        want = peft_model(ids, attention_mask=mask).logits
+
+    H.run_merge(peft_model, base, out, save_dtype=torch.float32)
+
+    reloaded = transformers.AutoModelForSequenceClassification.from_pretrained(out, local_files_only=True).eval()
+    with torch.no_grad():
+        assert torch.allclose(reloaded(ids, attention_mask=mask).logits, want, atol=1e-5)
+
+
+class _LiveModel(torch.nn.Module):
+    def __init__(self, config, head):
+        super().__init__()
+        self.config = config
+        module = torch.nn.Linear(2, 2)
+        module.modules_to_save = torch.nn.ModuleDict()
+        setattr(self, head, module)
+
+
+def _config_after_the_merge(tmp_path, config, head="score"):
+    from unsloth_zoo.saving_utils import _carry_over_trained_head_config
+
+    base = {"model_type": "x", "pad_token_id": 1, "text_config": {"model_type": "x_text", "pad_token_id": 2}}
+    (tmp_path / "config.json").write_text(json.dumps(base), encoding="utf-8")
+    _carry_over_trained_head_config(str(tmp_path), _LiveModel(config, head))
+    data = _exported_config(str(tmp_path))
+    return data["pad_token_id"], data["text_config"]["pad_token_id"]
+
+
+@pytest.mark.parametrize("root, text, want", [
+    (9, None, (9, 9)), (None, 9, (9, 9)), (8, 9, (8, 9)), (None, None, (1, 2)),
+])
+def test_the_padding_id_reaches_a_nested_text_config(tmp_path, root, text, want):
+    """Qwen3.5 and Gemma 3 read it from text_config."""
+    from types import SimpleNamespace
+
+    nested = SimpleNamespace(pad_token_id=text)
+    config = SimpleNamespace(pad_token_id=root, text_config=nested, get_text_config=lambda: nested)
+    assert _config_after_the_merge(tmp_path, config) == want
+
+
+def test_a_text_only_load_writes_the_padding_id_to_both_places(tmp_path):
+    from types import SimpleNamespace
+
+    flat = SimpleNamespace(pad_token_id=9)
+    flat.get_text_config = lambda: flat
+    assert _config_after_the_merge(tmp_path, flat) == (9, 9)
+
+
+def test_a_trained_projection_that_is_no_classifier_keeps_the_padding_id(tmp_path):
+    from types import SimpleNamespace
+
+    assert _config_after_the_merge(tmp_path, SimpleNamespace(pad_token_id=9), "embedding_proj_layer") == (1, 2)
+
+
 def test_the_head_bias_travels_with_its_weight():
-    """Unit level on purpose: Llama builds score with bias=False, so an end-to-end case cannot show this; heads that carry a bias must not leave it behind."""
+    """Unit level because Llama builds score with bias=False."""
     import collections
     from unsloth_zoo.saving_utils import LoraStats, _unbacked_trained_tensors
 
@@ -143,8 +206,8 @@ def test_any_label_count_round_trips(tmp_path, num_labels):
     assert torch.equal(reloaded.score.weight.detach().float(), head)
 
 @pytest.mark.parametrize("labels", [
-    {0: "spam", 1: "ham"},                 # relabelled: exported the base's names
-    {0: "spam", 1: "ham", 2: "other"},     # resized: the export did not load
+    {0: "spam", 1: "ham"},
+    {0: "spam", 1: "ham", 2: "other"},
 ], ids=["relabelled", "resized"])
 def test_a_head_the_base_already_holds_exports_the_trained_labels(tmp_path, labels):
     from transformers import AutoModelForSequenceClassification
@@ -190,7 +253,6 @@ def test_every_trained_classifier_name_carries_its_labels(head):
 
 
 def test_the_backbone_merge_is_unchanged_by_the_seeding(tmp_path):
-    """Rewriting a shard to add the head must not disturb the tensors already in it."""
     base, out, _ = _build_seqcls_case(tmp_path)
 
     base_tensors = H.read_safetensors_dir(base)
@@ -198,7 +260,7 @@ def test_the_backbone_merge_is_unchanged_by_the_seeding(tmp_path):
     assert set(written) == set(base_tensors) | {"score.weight"}
     for key, tensor in base_tensors.items():
         if any(t in key for t in ("q_proj", "v_proj")):
-            continue                                    # LoRA targets, expected to differ
+            continue                                    # LoRA targets differ
         assert torch.equal(written[key], tensor), key
 
 
@@ -214,7 +276,6 @@ def test_a_half_precision_export_keeps_the_head(tmp_path):
 
 
 def test_a_plain_causal_lm_export_is_untouched(tmp_path):
-    """No `modules_to_save` head, so nothing is seeded and no head fields are written."""
     from transformers import AutoModelForCausalLM
     from peft import LoraConfig, get_peft_model
 
@@ -240,7 +301,7 @@ def test_a_plain_causal_lm_export_is_untouched(tmp_path):
 
 
 def test_only_modules_to_save_is_seeded_not_an_unbacked_lora():
-    """A LoRA target missing from the base has no trained tensor of its own to lose, so it stays excluded; only modules_to_save weights exist nowhere else."""
+    """Only modules_to_save weights exist nowhere else, so an unbacked LoRA target stays excluded."""
     import collections
     from unsloth_zoo.saving_utils import LoraStats, _unbacked_trained_tensors
 
@@ -251,7 +312,6 @@ def test_only_modules_to_save_is_seeded_not_an_unbacked_lora():
 
 
 def test_a_backed_head_is_not_seeded_twice():
-    """When the base already ships the key, the ordinary in-place merge owns it."""
     import collections
     from unsloth_zoo.saving_utils import LoraStats, _unbacked_trained_tensors
 
@@ -289,7 +349,7 @@ def test_backbone_tensors_are_never_seeded(name):
 
 
 def test_a_sharded_export_records_the_head_in_its_index(tmp_path):
-    """transformers resolves a sharded checkpoint through the index alone, so a key missing from weight_map is invisible even when its bytes are on disk."""
+    """transformers finds sharded keys only through weight_map."""
     from unsloth_zoo.saving_utils import _add_keys_to_index
 
     index = tmp_path / "model.safetensors.index.json"
@@ -304,7 +364,6 @@ def test_a_sharded_export_records_the_head_in_its_index(tmp_path):
     assert weight_map["score.weight"] == "model-00002-of-00002.safetensors"
     assert weight_map["model.embed_tokens.weight"] == "model-00001-of-00002.safetensors"
 
-    # Idempotent: a second pass has nothing to add, so nothing is re-uploaded.
     assert _add_keys_to_index(str(tmp_path), seeded) is False
 
 
@@ -314,7 +373,7 @@ def test_an_unsharded_export_has_no_index_to_touch(tmp_path):
 
 
 def test_seeding_refuses_rather_than_dropping_the_head_when_disk_is_short(tmp_path, monkeypatch):
-    """Adding a key rewrites the shard via a temp copy and appending moves every offset, so there is no in-place fallback; refusing beats silently dropping the head."""
+    """Appending moves every offset, so there is no in-place fallback."""
     import collections
     import shutil as _shutil
     from safetensors.torch import save_file
@@ -338,13 +397,12 @@ def test_seeding_refuses_rather_than_dropping_the_head_when_disk_is_short(tmp_pa
     with pytest.raises(RuntimeError, match="not enough free disk"):
         _seed_unbacked_trained_tensors(str(tmp_path), ["model.safetensors"],
                                        lora_weights, "LlamaForCausalLM")
-    # The shard must be left exactly as it was, not half-rewritten.
     assert set(H.read_safetensors_dir(str(tmp_path))) == {"model.embed_tokens.weight"}
     assert not list(tmp_path.glob("*.unsloth_seed_tmp"))
 
 
 def test_the_corrected_config_is_re_uploaded_when_pushing():
-    """config.json is uploaded before the head exists and the Step 7 re-upload is skipped in low-disk mode; without this the remote keeps the causal-LM config."""
+    """The low-disk push skips Step 7, so the seeding block must re-upload config.json."""
     import inspect
     from unsloth_zoo.saving_utils import merge_and_overwrite_lora
 
@@ -358,7 +416,7 @@ def test_the_corrected_config_is_re_uploaded_when_pushing():
 
 
 def test_the_mxfp4_rewrite_counts_a_seeded_head(tmp_path):
-    """A seeded head with no lora_A must still be counted by the mxfp4 merge, or the export aborts."""
+    """A seeded head has no lora_A but the mxfp4 merge must still count it."""
     import collections
     from safetensors.torch import save_file
     from unsloth_zoo.saving_utils import LoraStats, _merge_and_overwrite_lora_mxfp4
@@ -378,7 +436,6 @@ def test_the_mxfp4_rewrite_counts_a_seeded_head(tmp_path):
     lora_weights = collections.defaultdict(lambda: None)
     lora_weights["score"] = stats
 
-    # A 16-bit tensor coexisting with the mxfp4 pair is exactly where a seeded head lands.
     fname = "model.safetensors"
     save_file({"score.weight": torch.zeros(3, 4, dtype=torch.bfloat16)},
               str(tmp_path / fname), metadata={"format": "pt"})
@@ -396,7 +453,6 @@ def test_the_mxfp4_rewrite_counts_a_seeded_head(tmp_path):
 
 
 def test_appending_to_a_shard_leaves_the_existing_tensors_byte_identical(tmp_path):
-    """`_stream_rewrite_resized_shard` gained an append path; the copy path must not move."""
     from safetensors.torch import save_file
     from unsloth_zoo.saving_utils import _stream_rewrite_resized_shard
 
@@ -435,7 +491,7 @@ def _composite_head_config(family):
     "ElectraForSequenceClassification",
 ])
 def test_a_head_of_several_layers_survives_the_merge(tmp_path, base_class):
-    """RoBERTa / Electra heads hold `dense` and `out_proj`; the export raised "Extracted keys ... do not match"."""
+    """RoBERTa and Electra heads hold `dense` and `out_proj`."""
     import transformers
     from transformers import AutoModelForSequenceClassification
     from peft import LoraConfig, get_peft_model
@@ -525,7 +581,7 @@ def test_a_composite_head_the_base_holds_exports_the_trained_labels(tmp_path, fa
 
 
 def test_a_composite_head_part_can_be_held_resident_for_block_swap():
-    """The dequantizing exporter enters `swapped_weights_resident(x.module)`, which walks `module.parameters()`."""
+    """The dequantizing exporter walks `x.module.parameters()` via swapped_weights_resident."""
     from transformers import RobertaForSequenceClassification
     from peft import LoraConfig, get_peft_model
     from unsloth_zoo.block_swap import swapped_weights_resident

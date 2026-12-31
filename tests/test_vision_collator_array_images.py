@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from __future__ import annotations
 
@@ -21,6 +8,7 @@ import pytest
 import torch
 from PIL import Image
 
+from unsloth_zoo.image_alpha import picture_to_rgb
 from unsloth_zoo.vision_utils import UnslothVisionDataCollator, _ImageSide, _array_to_pil
 
 W, H = 80, 60
@@ -76,9 +64,9 @@ def test_uint8_fast_path_matches_transformers(shape, as_tensor):
 @pytest.mark.parametrize("chw", [False, True])
 def test_rgba_array_resizes(chw):
     rgba = np.random.RandomState(2).randint(0, 256, (H, W, 4), dtype = np.uint8)
-    want = _resizer(40)._resize_images_inplace([Image.fromarray(rgba)])[0]
+    want = _resizer(40)._resize_images_inplace([picture_to_rgb(Image.fromarray(rgba))])[0]
     got = _resizer(40)._resize_images_inplace([rgba.transpose(2, 0, 1) if chw else rgba])[0]
-    assert got.mode == "RGBA" and got.tobytes() == want.tobytes()
+    assert got.mode == "RGB" and got.tobytes() == want.tobytes()
 
 
 def test_resize_max_passes_arrays_through():

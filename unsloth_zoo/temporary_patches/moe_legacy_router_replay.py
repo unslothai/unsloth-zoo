@@ -1,28 +1,15 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import importlib
 
+from unsloth_zoo.model_patches_on_import import is_waiting_for
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import logger
 
 __all__ = ["patch_moe_legacy_router_replay", "install_moe_legacy_router_replay", "LEGACY_MOE_ROUTERS"]
 
-# Kinds: "logits" = [T, E]; "topk" = (top-k ids, weights); "scores_indices" = ([T, E] scores, ids).
-# Qwen3-MoE: on supported GPUs the grouped ModuleList forward replaces patch_qwen3_moe's and routes from self.gate.
+# topk = (top-k ids, weights); scores_indices = ([T, E] scores, ids)
 LEGACY_MOE_ROUTERS = (
     ("transformers.models.qwen3_moe.modeling_qwen3_moe", "Qwen3MoeSparseMoeBlock", "gate", "logits"),
     ("transformers.models.mixtral.modeling_mixtral", "MixtralSparseMoeBlock", "gate", "logits"),
@@ -94,6 +81,8 @@ def patch_moe_legacy_router_replay():
     if _transformers_major() != 4:
         return
     for module_name, block_name, router_path, kind in LEGACY_MOE_ROUTERS:
+        if is_waiting_for(module_name):
+            continue
         try:
             modeling = importlib.import_module(module_name)
             block_cls = getattr(modeling, block_name)

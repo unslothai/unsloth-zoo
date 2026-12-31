@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import types
 
@@ -134,7 +121,7 @@ def test_same_image_and_text_only_duplicates_stay_matched():
     dict(frequency_penalty = 0.2),
     dict(logit_bias = {5: 2.0}),
     dict(guided_decoding = object()),
-    dict(temperature = 0.7),
+    dict(generation_kwargs = {"temperature": 0.7}),
 ])
 def test_score_centering_refuses_rollouts_that_change_q(monkeypatch, setting):
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "32")

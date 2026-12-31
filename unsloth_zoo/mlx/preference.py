@@ -16,21 +16,28 @@ import mlx.nn as nn
 import mlx.utils
 import numpy as np
 
-# Absolute, like the other cce imports in this package: transformers' remote-code walk
-# turns `from .cce.runtime_cce import x` into unsloth_zoo/mlx/cce.runtime_cce.py and dies
-# on the missing file. See tests/test_relative_imports_resolve.py.
+# Absolute: transformers' remote-code walk misresolves `from .cce.runtime_cce` and dies on a missing file.
 from unsloth_zoo.mlx.cce.runtime_cce import _apply_softcap, _chunk_matmul, _resolve_chunk_size
 from .utils import (
+    _bind_prompt_media,
+    live_state,
     _RAW_INPUT_IDS_FOR_LABELS,
     _VIDEO_PART_TYPES,
     _VLM_POSITION_GENERATING_MODEL_TYPES,
+    _VLM_RAGGED_MEDIA_PAYLOAD_KEYS,
     _VLM_RELOCATABLE_SIDECAR_KEYS,
     _VLM_WIDTH_GENERATED_KEYS,
     _FiniteVisitMixin,
     _as_numpy_vlm_field,
     _config_get,
     _encode_mlx_prompt_completion,
+    _AudioClip,
+    _assert_audio_runs_intact,
+    _assert_text_carries_no_audio_delimiters,
+    _check_one_modality,
+    _extract_vlm_audio,
     _extract_vlm_media,
+    _split_audio_past_the_window,
     _finite_batch_schedule,
     _finite_row_schedule,
     _length_sorted_windows,
@@ -48,6 +55,8 @@ from .utils import (
     _preserved_preprocessing_rng,
     _processor_vlm_inputs,
     _render_vlm_messages,
+    _snapshot_formatted_vlm_row,
+    _raw_row_has_audio,
     _row_has_images,
     _to_mx_vlm_batch,
     _torch_randperm_order,
@@ -60,7 +69,10 @@ from .utils import (
     _vlm_image_features,
     _vlm_media_bytes_digest,
     _vlm_pipeline_disposable_keys,
+    _vlm_clip_frames,
     _vlm_size_factor,
+    _mlx_vlm_canonical_model_type,
+    _vlm_encodes_both_media,
     _vlm_token_aligned_sidecars,
     _vlm_vision_part_state,
     _vlm_width_survey,
@@ -91,8 +103,7 @@ class TokenizedPreferenceRow:
 
 @dataclass(frozen=True)
 class VisionPreferenceRow(TokenizedPreferenceRow):
-    """A row encoded through a processor, its images belonging to the prompt; each branch's arrays pair processor field
-    names with values aligned to its kept prompt ids; images is empty for text rows."""
+    """Prompt arrays pair processor field names with values aligned to the kept prompt ids."""
 
     prompt_text: str = ""
     images: object = ()
@@ -101,13 +112,12 @@ class VisionPreferenceRow(TokenizedPreferenceRow):
 
 
 class PromptImages:
-    """A row's prompt images: re-read from the dataset per batch so no decode outlives it, else the copies extracted at
-    tokenization; prompt_ids are checked by every batch, since they were fixed at tokenization; digest fingerprints
-    the tokenized pixels."""
+    """A row's prompt images, re-read from the dataset per batch when possible so no decode outlives it."""
 
-    __slots__ = ("read", "count", "prompt_ids", "digest")
+    __slots__ = ("read", "count", "prompt_ids", "digest", "has_audio")
 
-    def __init__(self, read, count, prompt_ids, digest):
+    def __init__(self, read, count, prompt_ids, digest, has_audio=False):
+        self.has_audio = has_audio
         self.read = read
         self.count = count
         self.prompt_ids = prompt_ids
@@ -161,9 +171,92 @@ class PromptVideo:
         return np.asarray(self.frames, dtype=dtype)
 
 
+def _prompt_audio(row, processor):
+    prompt = row["prompt"]
+    messages = _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else None
+    source = _bind_prompt_media(row, messages, "audio") if messages else row
+    clips = _extract_vlm_audio(source, messages or [], processor)
+    if not clips or messages is None:
+        return row, clips
+    messages, clips = _split_audio_past_the_window(messages, clips, processor)
+    return {**row, "prompt": messages}, clips
+
+
+def _phi_image_prompt(processor, inputs):
+    if inputs.get("pixel_attention_mask") is None:
+        return None
+    kind = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    if kind in ("phi4mm", "phi4-siglip", "phi4_siglip"):
+        return kind
+    return None
+
+
+def _prompt_inputs(processor, texts, media_rows, model_config=None):
+    audio = [[item for item in row if isinstance(item, _AudioClip)] for row in media_rows]
+    if _config_get(model_config, "_unsloth_switches_modality"):
+        _check_one_modality([len(row) > len(clips) for row, clips in zip(media_rows, audio)], audio)
+    if any(audio):
+        _assert_text_carries_no_audio_delimiters(texts, audio, processor)
+    inputs = _processor_vlm_inputs(
+        processor, texts, max_seq_length=None, truncation=False, padding_side="right",
+        all_audio=audio, **_media_inputs(media_rows),
+    )
+    if any(audio):
+        _assert_audio_runs_intact(inputs, list(map(len, audio)), processor, None, truncated=False, clips=audio)
+    kind = _phi_image_prompt(processor, inputs)
+    if kind:
+        from .compile import _PATCHED_ARCHES
+        if kind.replace("-", "_") not in _PATCHED_ARCHES:
+            raise ValueError(
+                "Unsloth MLX: Phi-4 image prompts require patch_mode='patched'. "
+                "The native embedder treats each expanded token as a separate image."
+            )
+        expanded = _prepare_vlm_batch_for_compile(
+            dict(inputs), {"model_type": kind}, phase="content",
+        )
+        inputs["input_ids"] = expanded["input_ids"]
+        inputs["attention_mask"] = expanded["attention_mask"]
+    return inputs
+
+
+def _generation_media(inputs):
+    media = {
+        key: value for key, value in inputs.items()
+        if key not in ("input_ids", "attention_mask", "labels") and not key.startswith("_unsloth_")
+    }
+    if timing := inputs.get("_unsloth_second_per_grid_ts"):
+        media["second_per_grid_ts"] = np.asarray(timing, dtype=np.float32)
+    return media
+
+
+def _prepare_scoring_batch(inputs, model_config, processor):
+    if (
+        "cross_attention_mask" in inputs and len(inputs["input_ids"]) > 1
+        and _config_get(model_config, "model_type") == "mllama"
+    ):
+        from .compile import _PATCHED_ARCHES
+        if "mllama" not in _PATCHED_ARCHES:
+            raise ValueError(
+                "Unsloth MLX: scoring multiple Mllama image rows requires patch_mode='patched'. "
+                "The native model takes only the first row of the vision output."
+            )
+    timing = inputs.pop("second_per_grid_ts", None)
+    if timing is not None:
+        inputs["_unsloth_second_per_grid_ts"] = tuple(timing)
+    batch = _to_mx_vlm_batch(inputs)
+    batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
+    if _phi_image_prompt(processor, batch):
+        ids = batch.pop("input_ids")
+        # Normalize the vision metadata without expanding already repeated placeholders.
+        batch = _prepare_vlm_batch_for_compile(batch, model_config, phase="content")
+        batch["input_ids"] = ids
+        return _prepare_vlm_batch_for_compile(batch, model_config, phase="positions")
+    return _prepare_vlm_batch_for_compile(batch, model_config)
+
+
 def _media_inputs(media_rows):
     """``_processor_vlm_inputs`` media keywords for each row's images and PromptVideo clips."""
-    images = [[item for item in row if not isinstance(item, PromptVideo)] for row in media_rows]
+    images = [[item for item in row if not isinstance(item, (PromptVideo, _AudioClip))] for row in media_rows]
     videos = [[item for item in row if isinstance(item, PromptVideo)] for row in media_rows]
     if not any(videos):
         return {"all_images": images}
@@ -217,9 +310,7 @@ def _token_budget(value, name):
 
 
 def resolve_preference_length_policy(kind, args, *, max_seq_length, tokenizer=None):
-    """Resolves the four length bounds as the matching TRL trainer does; max_seq_length (no TRL counterpart) caps
-    max_length and can pull max_prompt_length down for ORPO and CPO; KTO needs tokenizer, since its special tokens
-    decide how far rows can run past max_length."""
+    """Resolves length bounds as the matching TRL trainer does, but max_seq_length caps them; KTO needs tokenizer."""
     truncation_mode = getattr(args, "truncation_mode", "keep_end")
     if truncation_mode not in TRUNCATION_MODES:
         raise ValueError(
@@ -302,8 +393,7 @@ def resolve_preference_length_policy(kind, args, *, max_seq_length, tokenizer=No
                 f"{max_prompt_length}.",
                 RuntimeWarning, stacklevel=2,
             )
-    # A config predating max_length carries the default, not a choice, so the same call now trains on less; a duck-typed
-    # config with no marker is taken as meant.
+    # A duck-typed config without the marker is taken as an explicit choice.
     max_length_explicit = getattr(args, "_unsloth_mlx_max_length_explicit", True)
     # CPO and KTO are newer than max_length, so no earlier run had a wider budget.
     if max_seq_length > max_length and not max_length_explicit \
@@ -338,8 +428,7 @@ def _kto_carry(tokenizer, append_eos):
 
 
 def _truncate_dpo_branch(prompt_ids, response_ids, policy):
-    """Keeps the prompt's end and the response's start; DPOTrainer truncates a prompt-left, completion-right-padded
-    batch, so each row is contiguous and its slice is this one."""
+    """Keeps the prompt's end and the response's start, as TRL's DPOTrainer does."""
     if policy.max_prompt_length is not None:
         prompt_ids = prompt_ids[-policy.max_prompt_length:]
     if policy.max_completion_length is not None:
@@ -359,8 +448,7 @@ def _truncate_dpo_branch(prompt_ids, response_ids, policy):
 def _truncate_orpo(
     chosen_prompt, chosen_ids, rejected_prompt, rejected_ids, policy,
 ):
-    """Caps both prompts against the longer response, then cuts each answer's tail; mirrors ORPOTrainer, whose answer
-    cut spends the whole prompt budget, not the prompt's real length."""
+    """Mirrors ORPOTrainer, whose answer cut spends the whole prompt budget, not the prompt's real length."""
     longer = max(len(chosen_ids), len(rejected_ids))
     keep = policy.max_prompt_length
 
@@ -426,8 +514,7 @@ def _extract_prompt(chosen, rejected):
 
 
 def _maybe_extract_prompt(row):
-    """Fills in a prompt the row leaves implicit and reports whether it was recovered; only an explicit assistant-ended
-    prompt may be a partial turn its completions continue."""
+    """Also returns whether the prompt was recovered from the completions."""
     missing = {"chosen", "rejected"} - set(row)
     if missing:
         raise ValueError(
@@ -436,6 +523,7 @@ def _maybe_extract_prompt(row):
         )
     if "prompt" in row and _is_messages(row["prompt"]) == _is_messages(row["chosen"]):
         return row, False
+    _require_text_turns(row.get("prompt"))
     prompt, chosen, rejected = _extract_prompt(row["chosen"], row["rejected"])
     return {**row, "prompt": prompt, "chosen": chosen, "rejected": rejected}, True
 
@@ -476,11 +564,15 @@ def _append_to_assistant(prompt, completion):
     return merged
 
 
+def _require_text_turns(*turns):
+    if any(_media_in(messages, kind) for messages in turns for kind in ("image", "audio")):
+        raise ValueError("Unsloth MLX: media requires a processor and matching chat formats.")
+
+
 def _render_completions(
     tokenizer, row, names, *, extracted=False, is_vlm=False, trl_vision=False,
 ):
-    """Renders the prompt and each named completion appended to it; trl_vision follows TRL 1.13's vision collators (a
-    tool turn may end the prompt; no completion joins an assistant turn that ends it)."""
+    """trl_vision follows TRL 1.13's vision collators."""
     prompt = row["prompt"]
     completions = [row[name] for name in names]
     fields = ("prompt", *names)
@@ -504,6 +596,8 @@ def _render_completions(
             )
         return prompt, [prompt + completion for completion in completions]
 
+    if not is_vlm:
+        _require_text_turns(prompt, *completions)
     completions = [
         _normalize_mlx_messages(completion, is_vlm=is_vlm)
         for completion in completions
@@ -567,8 +661,7 @@ def _shared_prefix(prompt_text, *full_texts):
 
 
 def _emitted_bos_id(tokenizer):
-    """The BOS the tokenizer's add_special_tokens policy actually emits, not bos_token_id: Phi-4-mini declares one it
-    never emits, and forcing it in gives DPO a leading token that MLX's SFT, ORPO and TRL's DPOTrainer omit."""
+    """The BOS the tokenizer actually emits: Phi-4-mini declares a bos_token_id it never emits."""
     bos_id = getattr(tokenizer, "bos_token_id", None)
     if bos_id is None:
         return None
@@ -583,8 +676,7 @@ def _encode_dpo_branches(
     tokenizer, prompt_text, chosen_text, rejected_text, *, append_eos,
     encode_prompt=None,
 ):
-    """Tokenizes the prompt and each completion apart, as TRL's DPOTrainer does, so a mid-token prompt splits there;
-    encode_prompt encodes the prompt in place of tokenizer; arrays follow any BOS added here."""
+    """Tokenizes the prompt and each completion apart, as TRL's DPOTrainer does."""
     prompt_text = _shared_prefix(prompt_text, chosen_text, rejected_text)
     if encode_prompt is None:
         # No special tokens: a closing EOS would land between prompt and completion.
@@ -614,9 +706,7 @@ def _encode_dpo_branches(
 
 
 def _reject_diverging_orpo_prompts(chosen_prompt_ids, rejected_prompt_ids, kind):
-    """Refuses an ORPO or CPO row whose two prompt encodings differ beyond a merge: ORPOTrainer.tokenize_row lets only
-    the last prompt token move (a tokenizer may merge it with the answer's first); compares over the overlap, not
-    zip(strict=)."""
+    """As in ORPOTrainer.tokenize_row, only the last prompt token may differ, through a tokenizer merge."""
     overlap = min(len(chosen_prompt_ids), len(rejected_prompt_ids))
     different = sum(
         int(a != b) for a, b in zip(
@@ -659,8 +749,7 @@ def prepare_preference_row(tokenizer, row, *, is_vlm=False):
 def tokenize_preference_row(
     tokenizer, row, *, length_policy, append_eos=True, rendered=None,
 ):
-    """Tokenizes one row, preserving a shared prompt boundary; rendered reuses a prepare_preference_row result, since a
-    chat template may carry state and two renderings may disagree."""
+    """Pass rendered to reuse a rendering: a chat template may carry state, so two may disagree."""
     prompt_text, chosen_text, rejected_text = (
         prepare_preference_row(tokenizer, row) if rendered is None else rendered
     )
@@ -690,8 +779,7 @@ def tokenize_preference_row(
         rejected_prompt = list(rejected.input_ids[:boundaries[1]])
         chosen_response = list(chosen.input_ids[boundaries[0]:])
         rejected_response = list(rejected.input_ids[boundaries[1]:])
-        # Without this check two different prefixes reach the loss as one context; judge on the resolved boundaries,
-        # since judging before the clip refuses rows that agree.
+        # Judge on the resolved boundaries: judging before the clip refuses rows that agree.
         _reject_diverging_orpo_prompts(
             chosen_prompt, rejected_prompt, length_policy.kind,
         )
@@ -725,8 +813,7 @@ def _truncate_preference_row(
         rejected_prompt, rejected_response = _truncate_dpo_branch(
             rejected_prompt, rejected_response, length_policy,
         )
-    # A response token needs something before it; ORPO and CPO score each branch, so one bad branch voids the row, while
-    # DPO sums them and the bad one cancels against the reference.
+    # ORPO and CPO score each branch alone; in DPO a bad branch cancels against the reference.
     unscoreable = [
         len(prompt) + len(response) < 2 or not response
         for prompt, response in (
@@ -758,9 +845,7 @@ def _truncate_preference_row(
 
 
 def encode_generation_prompt(tokenizer, row, *, max_seq_length, max_new_tokens):
-    """Encodes a row's prompt for generation, reserving max_new_tokens out of max_seq_length and keeping the prompt's
-    end; not tokenize_preference_row's boundary (no completion to merge with) and not the engine's encoder, which
-    omits training's special tokens."""
+    """Keeps the prompt's end and training's special tokens, which the engine's encoder omits."""
     # Recover here too, so a row with no prompt column samples what it trains on.
     prompt_text, _, _ = prepare_preference_row(tokenizer, row)
     return encode_generation_prompt_text(
@@ -800,25 +885,36 @@ _VIDEO_KEYS = ("video", "videos", "video_url", "input_video", "pixel_values_vide
 _IMAGE_KEYS = ("image", "images", "image_url", "input_image", "pixel_values")
 
 
-def _vision_prompt_images(row, image_size, size_factor=None):
-    """The prompt's images and PromptVideo clips, refusing media the model would not condition on."""
+def _supports_joint_media(processor):
+    model_type = getattr(processor, "_unsloth_model_type", None) or getattr(processor, "model_type", None)
+    return _vlm_encodes_both_media(_mlx_vlm_canonical_model_type(model_type))
+
+
+def _prompt_has_part(prompt, types):
+    return _is_messages(prompt) and any(
+        isinstance(part, dict) and part.get("type") in types
+        for message in _normalize_mlx_messages(prompt, is_vlm=True) if isinstance(message.get("content"), list)
+        for part in message["content"]
+    )
+
+
+def _vision_prompt_media(row, image_size, processor):
+    row = dict(row)
+    if ("image" in row or "images" in row) and (
+        _raw_row_has_audio(row)
+        or (_prompt_has_part(row["prompt"], _VIDEO_PART_TYPES) and _supports_joint_media(processor))
+    ):
+        # A singular image fills missing slots; promoting it to images overrides inline pixels.
+        row["prompt"] = _with_trl_image_parts(row)["prompt"]
     filled = lambda item, *keys: any(
         item.get(key) is not None and (not isinstance(item[key], list) or item[key])
         for key in keys
     )
     completions = [key for key in ("chosen", "rejected", "completion") if key in row]
     fields = ("prompt", *completions)
-    if (
-        filled(row, "audio", "audios")
-        or any(_media_in(row[key], "audio") for key in fields)
-    ):
+    if any(_media_in(row[key], kind) for key in completions for kind in ("image", "audio")):
         raise ValueError(
-            "Unsloth MLX preference: audio rows are not supported for preference "
-            "training."
-        )
-    if any(_media_in(row[key], "image") for key in completions):
-        raise ValueError(
-            "Unsloth MLX preference: images and videos belong to the prompt. TRL "
+            "Unsloth MLX preference: images, audio and videos belong to the prompt. TRL "
             "tokenizes completions as plain text, so media in one would never "
             "reach the model."
         )
@@ -826,7 +922,10 @@ def _vision_prompt_images(row, image_size, size_factor=None):
     messages = (
         _normalize_mlx_messages(prompt, is_vlm=True) if _is_messages(prompt) else []
     )
-    images, videos, video_kwargs = _extract_vlm_media(row, messages, image_size, size_factor=size_factor)
+    images, videos, video_kwargs = _extract_vlm_media(
+        _bind_prompt_media(row, messages, "image", "video"), messages, image_size,
+        size_factor=_vlm_size_factor(processor), clip_frames=_vlm_clip_frames(processor),
+    )
     rates = list(video_kwargs.get("fps") or ())
     media = (*images, *(
         PromptVideo(frames, rates[i] if len(rates) == len(videos) else None)
@@ -849,26 +948,47 @@ def _vision_prompt_images(row, image_size, size_factor=None):
             "does not place, so it would train as text. Pass images under `images` "
             "with an image part in the prompt, and clips in a video part."
         )
-    return media
+    row, clips = _prompt_audio(row, processor)
+    return row, (*media, *clips)
+
+
+def _generation_prompt_inputs(inputs, prompt_ids, arrays):
+    ids = _as_numpy_vlm_field(inputs, "input_ids")
+    if len(prompt_ids) == ids.shape[1]:
+        return inputs
+    # DPO inserted BOS. Only token-aligned fields move; patch counts can equal the prompt width.
+    result = dict(inputs, input_ids=np.asarray([prompt_ids], dtype=ids.dtype))
+    for key in _VLM_RELOCATABLE_SIDECAR_KEYS:
+        if key in arrays:
+            result[key] = np.asarray([arrays[key]], dtype=np.asarray(inputs[key]).dtype)
+    for key in ("attention_mask", "cross_attention_mask"):
+        if key in inputs:
+            result[key] = np.insert(np.asarray(inputs[key]), 0, int(key == "attention_mask"), axis=1)
+    for key in _VLM_TOKEN_SPAN_KEYS:
+        if key in inputs:
+            result[key] = [np.asarray(bounds) + 1 for bounds in inputs[key]]
+    if "position_ids" in inputs:
+        result["position_ids"] = np.insert(np.asarray(inputs["position_ids"]) + 1, 0, 0, axis=-1)
+    return result
 
 
 def tokenize_vision_preference_row(
     processor, row, *, length_policy, append_eos=True, image_size=None,
-    media_token_ids=(), rendered=None, image_reader=None,
+    media_token_ids=(), rendered=None, image_reader=None, prompt_sink=None,
 ):
-    """Tokenizes one row for a vision-language model as unsloth's CUDA DPO does: image prompts via the processor,
-    completions and text rows via its inner tokenizer; media_token_ids are tokens truncation may not cut from an
-    image prompt; image_reader re-reads images per batch, else they are held."""
+    """media_token_ids are tokens truncation may not cut from an image prompt."""
     tokenizer = _get_processor_tokenizer(processor)
     _require_preference_fields(row)
     row, extracted = _maybe_extract_prompt(row)
-    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor))
+    row, images = _vision_prompt_media(row, image_size, processor)
     if rendered is None:
         rendered = _render_preference_row(
             processor, row, extracted=extracted, is_vlm=True,
         )
     prompt_text = _shared_prefix(*rendered)
     if not images:
+        if prompt_sink is not None:
+            prompt_sink(prompt_text)
         encoded = tokenize_preference_row(
             tokenizer, row, length_policy=length_policy, append_eos=append_eos,
             rendered=rendered,
@@ -878,37 +998,56 @@ def tokenize_vision_preference_row(
             encoded.rejected_prompt_ids, encoded.rejected_ids,
             prompt_text=prompt_text,
         )
-    if length_policy.kind != "dpo":
-        name = length_policy.kind.upper()
-        raise ValueError(
-            f"Unsloth MLX {name}: rows with images or videos are not supported. TRL's "
-            f"{name}Trainer has no vision path; train text-only rows, or use DPO."
-        )
-
     processed_ids = []
+    prompt_inputs = None
 
     def encode_prompt(text):
-        inputs = _processor_vlm_inputs(
-            processor, [text], max_seq_length=None,
-            truncation=False, padding_side="right", **_media_inputs([images]),
-        )
+        nonlocal prompt_inputs
+        inputs = _prompt_inputs(processor, [text], [images])
+        if prompt_sink is not None and not processed_ids:
+            prompt_inputs = inputs
         ids = _as_numpy_vlm_field(inputs, "input_ids")
         processed_ids.append((_prompt_ids(inputs) or [None])[0])
         arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
+        if "cross_attention_mask" in inputs or any(key in inputs for key in _VLM_TOKEN_SPAN_KEYS):
+            arrays["_unsloth_prompt_positions"] = np.arange(1, ids.shape[1] + 1)[None, :]
+        if length_policy.kind == "orpo":
+            media = (ids < 0) | np.isin(ids, list(media_token_ids))
+            for key in _VLM_TOKEN_SPAN_KEYS:
+                for start, end in inputs.get(key, [[]])[0]:
+                    media[0, int(start):int(end)] = True
+            arrays["_unsloth_media_mask"] = media
         return (
             [int(token) for token in ids[0]],
             {name: [int(value) for value in values[0]] for name, values in arrays.items()},
         )
 
-    prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
-        tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
-    )
-    truncated = _truncate_preference_row(
-        list(prompt_ids), chosen, list(prompt_ids), rejected, length_policy,
+    if length_policy.kind == "dpo":
+        prompt_ids, chosen, rejected, arrays = _encode_dpo_branches(
+            tokenizer, *rendered, append_eos=append_eos, encode_prompt=encode_prompt,
+        )
+        left = right = range(len(prompt_ids))
+        if prompt_sink is not None:
+            prompt_sink(prompt_text, _generation_prompt_inputs(prompt_inputs, prompt_ids, arrays))
+    else:
+        prompt_ids, arrays = encode_prompt(prompt_text)
+        if prompt_sink is not None:
+            prompt_sink(prompt_text, prompt_inputs)
+            prompt_inputs = None
+
+        def branch(text):
+            ids, _ = encode_prompt(text)
+            if append_eos and tokenizer.eos_token_id is not None and ids[-1:] != [tokenizer.eos_token_id]:
+                ids.append(tokenizer.eos_token_id)
+            boundary = _mlx_prompt_completion_boundary(prompt_ids, ids, strict=True)
+            return range(boundary), ids[boundary:]
+        left, chosen = branch(rendered[1])
+        right, rejected = branch(rendered[2])
+    chosen_positions, chosen, rejected_positions, rejected = _truncate_preference_row(
+        left, chosen, right, rejected, length_policy,
     )
     kept_arrays = []
-    for response in (chosen, rejected):
-        kept, _ = _truncate_dpo_branch(range(len(prompt_ids)), response, length_policy)
+    for kept in (chosen_positions, rejected_positions):
         if any(
             # Negative ids are image placeholders (Phi-3 Vision).
             token in media_token_ids or token < 0
@@ -916,7 +1055,7 @@ def tokenize_vision_preference_row(
         ):
             # A cut image run leaves features without positions; CUDA fails in the forward.
             raise ValueError(
-                "Unsloth MLX DPO: the length budget cuts into this row's image "
+                f"Unsloth MLX {length_policy.kind.upper()}: the length budget cuts into this row's audio, video or image "
                 "tokens. Raise max_length, max_prompt_length and max_seq_length, "
                 "or pass a smaller image_size."
             )
@@ -925,11 +1064,12 @@ def tokenize_vision_preference_row(
             for name, values in arrays.items()
         ))
     return VisionPreferenceRow(
-        *(tuple(ids) for ids in truncated),
+        tuple(prompt_ids[i] for i in chosen_positions), tuple(chosen),
+        tuple(prompt_ids[i] for i in rejected_positions), tuple(rejected),
         prompt_text=prompt_text,
         images=PromptImages(
             image_reader or partial(tuple, images),
-            len(images), processed_ids[0], _pixel_digest(images),
+            len(images), processed_ids[0], _pixel_digest(images), any(isinstance(x, _AudioClip) for x in images),
         ),
         chosen_prompt_arrays=kept_arrays[0], rejected_prompt_arrays=kept_arrays[1],
     )
@@ -950,6 +1090,11 @@ def _repeated_per_branch(value, branches):
 # Span keys hold positions into the prompt as the processor laid it out; BOS insertion, truncation and padding all move them.
 _VLM_TOKEN_SPAN_KEYS = ("image_bound", "audio_bounds")
 
+_VLM_PATCH_KEYS = frozenset((
+    *_VLM_RAGGED_MEDIA_PAYLOAD_KEYS, "images", "pixel_attention_mask",
+    "audio_attention_mask", "feature_attention_mask", "input_features_mask",
+))
+
 # Their pixels are a [crops, whole images] pair, each batched along its own axis.
 _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")
 
@@ -957,19 +1102,71 @@ _PIXEL_COMPONENT_MODEL_TYPES = ("deepseekocr", "deepseekocr_2")
 _IMAGE_COPIES = "_unsloth_image_copies"
 
 
+def _follows_prompt_layout(key, value, text_shape):
+    if key == "cross_attention_mask" or key in _VLM_PATCH_KEYS or key in _VLM_TOKEN_SPAN_KEYS:
+        return False
+    shape = getattr(value, "shape", None)
+    return (
+        shape is not None and len(shape) >= 2 and tuple(shape[:2]) == text_shape
+    )
+
+
+def _answer_cross_attention(value, mask, lengths, width, positions=None):
+    value = np.asarray(value)
+    out = np.zeros((len(lengths), width, *value.shape[2:]), dtype=value.dtype)
+    for i, (start, end) in enumerate(lengths):
+        row = i % len(value)
+        prompt = value[row]
+        if mask is not None:
+            prompt = prompt[np.asarray(mask[row]) > 0]
+        if positions is None:
+            out[i, :start] = prompt[:start]
+        else:
+            source = positions[i, :start]
+            placed = np.flatnonzero(source)
+            out[i, placed] = prompt[source[placed] - 1]
+        if start:
+            out[i, start:end] = out[i, start - 1]
+    return out
+
+
+def _branch_spans(value, positions, lengths, mask):
+    bounds = []
+    for index, limit in enumerate(lengths[:, 0]):
+        row = index % len(value)
+        spans = np.asarray(value[row], dtype=np.int32).reshape(-1, 2)
+        if spans.size:
+            offset = int(np.argmax(mask[row])) if mask is not None else 0
+            if positions is not None:
+                first = int(positions[index, 0] == 0)
+                offset += int(positions[index, first]) - first - 1 if limit > first else limit
+            spans = spans - offset
+            if np.any(spans[:, 0] < 0) or np.any(spans[:, 1] > limit):
+                raise ValueError("Unsloth MLX preference: truncation would cut a media span.")
+        bounds.append(spans)
+    return bounds
+
+
+def _vision_media_items(outputs, model_type):
+    rebuilt = _VLM_WIDTH_GENERATED_KEYS if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES else ()
+    for key, value in outputs.items():
+        if key in ("input_ids", "attention_mask", "labels") or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt:
+            continue
+        if key == "_unsloth_second_per_grid_ts" or not key.startswith("_unsloth_"):
+            yield key, value
+
+
 def _vision_batch(
     processor, model_config, rows, prompt_arrays, ids, lengths, *, same_pixels=False, split=False,
 ):
-    """A vision batch dict for packed rows with each branch's rows in turn; prompt_arrays holds each row's prompt arrays
-    per branch; split returns one dict per branch, all from one processor call."""
+    """prompt_arrays holds each row's arrays per branch; split returns one dict per branch."""
     branches = len(prompt_arrays[0])
     model_type = _config_get(model_config, "model_type")
     media = {}
     if any(row.images for row in rows):
-        outputs = _processor_vlm_inputs(
-            processor, [row.prompt_text for row in rows], max_seq_length=None,
-            truncation=False, padding_side="right",
-            **_media_inputs([row.images.load(same_pixels) if row.images else [] for row in rows]),
+        outputs = _prompt_inputs(
+            processor, [row.prompt_text for row in rows],
+            [row.images.load(same_pixels) if row.images else [] for row in rows], model_config,
         )
         text_shape = _as_numpy_vlm_field(outputs, "input_ids").shape
         encoded = _prompt_ids(outputs)
@@ -984,23 +1181,8 @@ def _vision_batch(
                 "same size for a row on every read; a random resize or crop "
                 "changes it."
             )
-        rebuilt = (
-            _VLM_WIDTH_GENERATED_KEYS
-            if model_type in _VLM_POSITION_GENERATING_MODEL_TYPES
-            else ()
-        )
-        for key, value in outputs.items():
-            if (
-                key in ("input_ids", "attention_mask", "labels")
-                or key in _VLM_RELOCATABLE_SIDECAR_KEYS or key in rebuilt
-                or key.startswith("_unsloth_")
-            ):
-                continue
-            shape = getattr(value, "shape", None)
-            if key in _VLM_TOKEN_SPAN_KEYS or (
-                shape is not None and len(shape) >= 2
-                and tuple(shape[:2]) == tuple(text_shape)
-            ):
+        for key, value in _vision_media_items(outputs, model_type):
+            if _follows_prompt_layout(key, value, text_shape):
                 raise NotImplementedError(
                     f"Unsloth MLX preference: {type(processor).__name__} returns "
                     f"{key!r} aligned with the prompt as it laid it out, which "
@@ -1027,17 +1209,22 @@ def _vision_batch(
                         inputs[name] = np.zeros(part_ids.shape, dtype=np.int32)
                     values = values[:width]
                     inputs[name][output_row, :len(values)] = values
+        positions = inputs.pop("_unsloth_prompt_positions", None)
         for key, value in media.items():
-            if (
+            if key == "cross_attention_mask":
+                inputs[key] = _answer_cross_attention(
+                    value, outputs.get("attention_mask"), part_lengths, width, positions,
+                )
+            elif key in _VLM_TOKEN_SPAN_KEYS:
+                inputs[key] = _branch_spans(value, positions, part_lengths, outputs.get("attention_mask"))
+            elif (
                 key in ("images", "pixel_values") and isinstance(value, (list, tuple))
                 and model_type in _PIXEL_COMPONENT_MODEL_TYPES
             ):
                 inputs[key] = [_repeated_per_branch(piece, len(part)) for piece in value]
             else:
                 inputs[key] = _repeated_per_branch(value, len(part))
-        batch = _to_mx_vlm_batch(inputs)
-        batch.pop(_RAW_INPUT_IDS_FOR_LABELS, None)
-        batch = _prepare_vlm_batch_for_compile(batch, model_config)
+        batch = _prepare_scoring_batch(inputs, model_config, processor)
         if tuple(batch["input_ids"].shape) != tuple(part_ids.shape):
             raise NotImplementedError(
                 "Unsloth MLX preference: this model expands its image tokens after "
@@ -1054,9 +1241,7 @@ def _vision_batch(
 
 
 def _with_image_features(model, batch, *, stop_gradient=False, encode_single_copy=False):
-    """The batch with its image features from one tower run over one copy of its images; in one forward the gradient
-    sums over the tiled copies as over each. A batch of one copy is encoded only when ``stop_gradient`` (features
-    other passes read too) or ``encode_single_copy`` asks for it."""
+    """Encodes one copy of tiled images once; a single copy only if stop_gradient or encode_single_copy is set."""
     if not isinstance(batch, Mapping) or "cached_image_features" in batch:
         return batch
     copies = batch.get(_IMAGE_COPIES, 1)
@@ -1085,8 +1270,7 @@ def _shares_image_features(model, batch, reference_policy):
 
 
 def _reference_logps(reference_policy, model, parts):
-    """Reference logps per ``(batch, lengths, response_scorer)`` part; vision parts holding the same images, as a split
-    vision batch's dicts do, read one tower run under the reference's weights."""
+    """Vision parts must hold the same images: they read one tower run under the reference's weights."""
     reference_model = getattr(reference_policy, "model", None)
     if len(parts) < 2 or not isinstance(parts[0][0], Mapping) or _vlm_image_encoder(
         model if reference_model is None else reference_model
@@ -1221,9 +1405,7 @@ class FinitePreferenceBatchPlan(_FiniteVisitMixin):
         self._shared_lengths.clear()  # keyed by batch position, which the switch reassigns
 
     def shared_prompt_length(self, index):
-        """Leading tokens both rows of every pair in batch index share and run once, or 0: short of each row's last
-        prompt token, whose hidden state predicts its first response token; a multiple of 32, to bound compiled shapes;
-        and only when it cuts the batch's padded tokens by shared_prompt_ratio."""
+        """Stops short of each last prompt token, whose hidden state predicts the first response token."""
         if self._shared_prompt_ratio is None:
             return 0
         if index not in self._shared_lengths:
@@ -1364,12 +1546,14 @@ class VisionPreferenceBatches:
 
         # A media token past shared would leave its features without a place in the prompt that runs once.
         tokens = _media_token_ids(self._model_config)
+        if any(isinstance(row.images, PromptImages) and row.images.has_audio for row in rows):
+            return "audio features need the full prompt"
         if any(row.images for row in rows) and not tokens:
             return "the model config names no image tokens to place inside the shared prompt"
         if any(
             token < 0 or token in tokens for row in rows for values in (row.chosen, row.rejected)
             for token in values[shared:]
-        ):
+        ) or any(any(dict(row.chosen_prompt_arrays).get("_unsloth_media_mask", ())[shared:]) for row in rows):
             return "an image's tokens reach past the shared prompt"
         if not all(
             tuple(values[:shared]) == tuple(other[:shared])
@@ -1461,8 +1645,7 @@ class FiniteVisionPreferenceBatchPlan(VisionPreferenceBatches, FinitePreferenceB
 
 
 def precompute_reference_logps(plan, model, reference_policy, *, batch_size, scorer=None):
-    """Precompute reference logps per row of ``plan``; kernels round per chunk shape, so batch like the live forward;
-    ``scorer`` scores the reference's own forward, as a loss's ``_unsloth_cce_reference_scorer`` does."""
+    """Kernels round per chunk shape, so batch_size must match the live forward."""
     rows = plan.rows
     batch_size = max(1, int(batch_size))
     table = np.zeros((len(rows), 2), dtype=np.float32)
@@ -1502,7 +1685,8 @@ def _window_normalizers(rows, schedule, cycle_length, grad_accum, kind):
     def nll_tokens(row):
         # CPO's NLL masks the prompt; ORPO's spans the whole chosen sequence.
         start = max(1, len(row.chosen_prompt_ids)) if kind == "cpo" else 1
-        return max(0, len(row.chosen) - start)
+        media = dict(getattr(row, "chosen_prompt_arrays", ())).get("_unsloth_media_mask", ())
+        return max(0, len(row.chosen) - start - sum(media[start:]))
 
     for position in range(len(schedule)):
         epoch_start = (position // cycle_length) * cycle_length
@@ -1519,8 +1703,7 @@ def _window_normalizers(rows, schedule, cycle_length, grad_accum, kind):
 
 
 def _reads_rows_by_index(dataset):
-    """A Hugging Face Dataset decodes its own rows, so dataset[i] builds a fresh row; other datasets or transforms may
-    return stored objects that callers consume or close."""
+    """A Hugging Face Dataset decodes fresh rows; others may return stored objects that callers close."""
     return all(
         f"{owner.__module__}.{owner.__qualname__}" == "datasets.arrow_dataset.Dataset"
         for owner in (
@@ -1531,16 +1714,15 @@ def _reads_rows_by_index(dataset):
 
 
 def _dataset_image_reader(dataset, formatting_func, row_images):
-    """Returns index -> row_images(dataset[index]) to re-read rows, or None; only rows straight from Hugging Face
-    decoding qualify, since a formatting_func may return images the caller owns."""
+    """Only plain Hugging Face rows can be re-read by index: a formatting_func may return images the caller owns."""
     if formatting_func is not None or not _reads_rows_by_index(dataset):
         return None
     return lambda index: row_images(dataset[index])
 
 
-def _preference_row_images(row, image_size, size_factor=None):
+def _preference_row_images(row, image_size, processor):
     _require_preference_fields(row)
-    return _vision_prompt_images(_maybe_extract_prompt(row)[0], image_size, size_factor)
+    return _vision_prompt_media(_maybe_extract_prompt(row)[0], image_size, processor)[1]
 
 
 def create_preference_batch_plan(
@@ -1566,10 +1748,7 @@ def create_preference_batch_plan(
     shared_prompt_notices=None,
     length_sorted_windows=False,
 ):
-    """Builds the finite preference plan for every objective; prompt_sink receives each row's rendered prompt text; a
-    processor gives a vision plan; image rows re-read images per batch when images_from (default dataset,
-    formatting_func) is a Hugging Face Dataset without formatting_func; shared_prompt_ratio runs each
-    pair's prompt once in batches it cuts by that ratio (FinitePreferenceBatchPlan.shared_prompt_length)."""
+    """Image rows are re-read per batch only from a Hugging Face Dataset without formatting_func."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         media_token_ids = frozenset(_image_truncation_token_ids(
@@ -1577,7 +1756,9 @@ def create_preference_batch_plan(
         ))
         image_reader = _dataset_image_reader(
             *(images_from or (dataset, formatting_func)),
-            partial(_preference_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor)),
+            partial(
+                _preference_row_images, image_size=image_size, processor=processor,
+            ),
         )
     rows = []
     for index, raw in enumerate(dataset):
@@ -1587,7 +1768,7 @@ def create_preference_batch_plan(
                 "Unsloth MLX preference: formatting_func must return a mapping."
             )
         rendered = None
-        if prompt_sink is not None:
+        if prompt_sink is not None and processor is None:
             # One rendering for sampler and tokenizer: a stateful template may differ.
             rendered = prepare_preference_row(
                 processor or tokenizer, row, is_vlm=processor is not None,
@@ -1601,7 +1782,7 @@ def create_preference_batch_plan(
                 ) if processor is None else tokenize_vision_preference_row(
                     processor, row, length_policy=length_policy,
                     append_eos=append_eos, image_size=image_size,
-                    media_token_ids=media_token_ids, rendered=rendered,
+                    media_token_ids=media_token_ids, rendered=rendered, prompt_sink=prompt_sink,
                     image_reader=image_reader and partial(image_reader, index),
                 )
             )
@@ -1796,10 +1977,8 @@ def _encode_kto_row(tokenizer, row, *, extracted, processor=None):
 
 
 def _with_trl_image_parts(row):
-    """Mirrors TRL's vision KTO collator: image becomes images, string contents become text parts via
-    prepare_multimodal_messages, and a prompt placing none of the images gets one image part each ahead of its first
-    user turn's text."""
-    if "image" in row:
+    """Mirrors TRL's vision KTO collator and prepare_multimodal_messages."""
+    if row.get("image") is not None:
         image = row["image"]
         row = {key: value for key, value in row.items() if key != "image"}
         row["images"] = [] if image is None else image if isinstance(image, list) else [image]
@@ -1811,35 +1990,37 @@ def _with_trl_image_parts(row):
         for message in messages:
             if isinstance(message.get("content"), str):
                 content = [{"type": "text", "text": message["content"]}]
-                if message.get("role") == "user" and not placed:
-                    content[:0], placed = [{"type": "image"} for _ in range(count)], True
                 message = {**message, "content": content}
+            if count and message.get("role") == "user" and not placed:
+                message = {**message, "content": [{"type": "image"}] * count + list(message["content"])}
+                placed = True
             out.append(message)
         return out
 
     row = dict(row)
     for key, places in (("prompt", count), ("completion", 0)):
         if _is_messages(row.get(key)):
-            places = 0 if _media_in(row[key], "image") else places
+            places = 0 if _prompt_has_part(row[key], ("image", "image_url", "input_image")) else places
             row[key] = structured(row[key], places)
     return row
 
 
-def _kto_row_images(row, image_size, size_factor=None):
+def _kto_row_images(row, image_size, processor):
     if "chosen" in row or "rejected" in row:
         row = _maybe_extract_prompt(row)[0]
-    return _vision_prompt_images(_with_trl_image_parts(row), image_size, size_factor)
+    return _vision_prompt_media(_with_trl_image_parts(row), image_size, processor)[1]
 
 
-def _kto_row_is_vision(row, image_size, size_factor=None):
-    return "image" in row or "images" in row or bool(_kto_row_images(row, image_size, size_factor))
+def _kto_row_is_vision(row):
+    media = {key: row.get(key) for key in ("prompt", "completion", "audio", "audios", *_VIDEO_KEYS, *_IMAGE_KEYS)}
+    return "image" in row or "images" in row or _row_has_images(media) or _raw_row_has_audio(media)
 
 
 def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reader):
     """Mirrors TRL's vision KTO collator: the prompt goes through the processor with its images and the completion as plain text, neither adding special tokens."""
     tokenizer = _get_processor_tokenizer(processor)
     row = _with_trl_image_parts(row)
-    images = _vision_prompt_images(row, image_size, _vlm_size_factor(processor))
+    row, images = _vision_prompt_media(row, image_size, processor)
     prompt_text, (full_text,) = _render_completions(
         processor, row, ("completion",), extracted=extracted, is_vlm=True, trl_vision=True,
     )
@@ -1853,11 +2034,8 @@ def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reade
 
     completion_ids = encode(full_text[len(prompt_text):])
     if not images:
-        return prompt_text, encode(prompt_text), completion_ids, (), ()
-    inputs = _processor_vlm_inputs(
-        processor, [prompt_text], max_seq_length=None,
-        truncation=False, padding_side="right", **_media_inputs([images]),
-    )
+        return prompt_text, encode(prompt_text), completion_ids, (), (), None
+    inputs = _prompt_inputs(processor, [prompt_text], [images])
     ids = _as_numpy_vlm_field(inputs, "input_ids")
     arrays = _vlm_token_aligned_sidecars(inputs, ids.shape)
     return (
@@ -1869,13 +2047,12 @@ def _encode_vision_kto_row(processor, row, *, extracted, image_size, image_reade
         tuple(
             (name, tuple(int(value) for value in values[0]))
             for name, values in arrays.items()
-        ),
+        ), inputs,
     )
 
 
 def _truncate_kto(prompt_ids, answer_ids, policy, *, bos_id, eos_id):
-    """Mirrors TRL KTOTrainer's _process_tokens for decoder-only models, including its BOS slot reserved against a None
-    bos_token_id and its answer cut spending the whole prompt bound."""
+    """Mirrors TRL KTOTrainer's decoder-only _process_tokens, with BOS slot reserved even if bos_token_id is None."""
     budget = policy.max_length
     if prompt_ids and prompt_ids[0] != bos_id:
         budget -= 1
@@ -1931,14 +2108,13 @@ def create_kto_batch_plan(
     image_size=None,
     images_from=None,
 ):
-    """KTO plan over TRL's unpaired rows in dataset order; torch_randperm reorders whole batches keeping KL pairs
-    together; KL pairs stay in kl_batch_size chunks; a processor uses TRL's vision collator only if the first row has
-    images; prompt_sink gets each undesirable row's rendered prompt."""
     if processor is not None:
         tokenizer = _get_processor_tokenizer(processor)
         image_reader = _dataset_image_reader(
             *(images_from or (dataset, formatting_func)),
-            partial(_kto_row_images, image_size=image_size, size_factor=_vlm_size_factor(processor)),
+            partial(
+                _kto_row_images, image_size=image_size, processor=processor,
+            ),
         )
     bos_id = getattr(tokenizer, "bos_token_id", None)
     bos_id = None if bos_id is None else int(bos_id)
@@ -1955,36 +2131,36 @@ def create_kto_batch_plan(
                 "length policy with this tokenizer and append_eos."
             )
 
-    if processor is None:
+    rows = _unpaired_kto_rows(dataset, formatting_func)
+    vision = False
+    if processor is not None:
+        from itertools import chain
+        from collections import deque
+        pending = deque()
+        for index, row, extracted in rows:
+            vision = _kto_row_is_vision(row)
+            text = {k: row.get(k) for k in ("prompt", "completion", "label", "tools")}
+            text["chat_template_kwargs"] = dict(row.get("chat_template_kwargs") or {}) if not vision and _is_messages(row["completion"]) else None
+            pending.append((index, row if vision else _snapshot_formatted_vlm_row(text), extracted))
+            if vision:
+                break
+        rows = chain((pending.popleft() for _ in range(len(pending))), rows)
+    if not vision:
         require_carry_room()
-    vision = None
-    max_length = length_policy.max_length
+    max_length = (length_policy.vision_max_length if vision else None) or length_policy.max_length
     tokenized = []
-    for index, row, extracted in _unpaired_kto_rows(dataset, formatting_func):
+    for index, row, extracted in rows:
         fields = {}
         try:
             label = _kto_label(row)
-            if vision is None:
-                vision = processor is not None and _kto_row_is_vision(row, image_size)
-                if vision:
-                    max_length = length_policy.vision_max_length or max_length
-                else:
-                    require_carry_room()
             if vision:
-                prompt_text, prompt, answer_ids, images, arrays = _encode_vision_kto_row(
+                prompt_text, prompt, answer_ids, images, arrays, inputs = _encode_vision_kto_row(
                     processor, row, extracted=extracted, image_size=image_size,
                     image_reader=image_reader and partial(image_reader, index),
                 )
                 answer = answer_ids[:max(0, max_length - len(prompt))]
                 fields = dict(prompt_text=prompt_text, images=images, prompt_arrays=arrays)
             else:
-                if processor is not None and _kto_row_images(row, image_size):
-                    raise ValueError(
-                        "it carries images, but the first row has no `image` or "
-                        "`images` field, and TRL's KTOTrainer decides from the "
-                        "first row whether a dataset is text or vision. Give the "
-                        "first row an `images` field, empty if it has none."
-                    )
                 prompt_text, prompt_ids, answer_ids = _encode_kto_row(
                     tokenizer, row, extracted=extracted, processor=processor,
                 )
@@ -2005,19 +2181,23 @@ def create_kto_batch_plan(
                 f"{exc}"
             ) from exc
         if prompt_sink is not None and not label:
-            prompt_sink(prompt_text)
+            prompt_sink(prompt_text, inputs) if vision and inputs is not None else prompt_sink(prompt_text)
         tokenized.append((prompt, answer, answer_ids, label, fields))
     if not tokenized:
         raise ValueError("Unsloth MLX KTO: the dataset is empty.")
     order_mode = "sequential" if preserve_dataset_order else dataset_order
     if order_mode not in ("default", "sequential", "torch_randperm"):
         raise ValueError(f"Unsloth MLX KTO: unsupported dataset_order {order_mode!r}.")
+    order = list(range(len(tokenized)))
+    if order_mode != "sequential":
+        # Pairs arrive good-then-bad; mix before cutting KL pairs, as TRL's shuffle(seed) does.
+        order = np.random.default_rng(_normalize_seed(seed)).permutation(len(order)).tolist()
     # TRL's vision collator rolls completions within the batch it collates.
     kl_size = batch_size if vision else kl_batch_size
     row_type = TokenizedKTORow if processor is None else VisionKTORow
     rows = []
-    for start in range(0, len(tokenized), kl_size):
-        chunk = tokenized[start:start + kl_size]
+    for start in range(0, len(order), kl_size):
+        chunk = [tokenized[index] for index in order[start:start + kl_size]]
         for offset, (prompt, answer, _, label, fields) in enumerate(chunk):
             kl_prompt = kl_answer = ()
             if with_kl and vision:
@@ -2034,7 +2214,7 @@ def create_kto_batch_plan(
                 except ValueError as exc:
                     raise ValueError(
                         f"Unsloth MLX KTO: the KL pair of unpaired row "
-                        f"{start + offset} could not be formed. {exc}"
+                        f"{order[start + offset]} could not be formed. {exc}"
                     ) from exc
             rows.append(row_type(prompt, answer, label, kl_prompt, kl_answer, **fields))
     batches = [
@@ -2072,7 +2252,7 @@ def create_kto_batch_plan(
 
 
 class FiniteKTOBatchPlan(FinitePreferenceBatchPlan):
-    """Batches are (ids, lengths, normalizers, labels[, reference]): completions first, then their KL rows when the loss has a KL term; compaction fills the reference slot (None without one), then each half's indices; FiniteVisionKTOBatchPlan lays out its own."""
+    """Batches are (ids, lengths, normalizers, labels[, reference]), completions first, then any KL rows."""
 
     __slots__ = ("_with_kl",)
 
@@ -2166,8 +2346,7 @@ class FiniteKTOBatchPlan(FinitePreferenceBatchPlan):
 
 
 class FiniteVisionKTOBatchPlan(VisionPreferenceBatches, FiniteKTOBatchPlan):
-    """KTO plan whose batches carry the processor's vision inputs; the KL rows come as their own dict, after the
-    compaction slots, so the policy scores them in a forward of their own."""
+    """The KL rows come as their own dict, after the compaction slots."""
 
     __slots__ = _VISION_PLAN_SLOTS
 
@@ -2376,7 +2555,7 @@ class ReferencePolicy:
     @property
     def state(self):
         """What a compiled step captures to read the reference afresh each call."""
-        return self.values if self.model is None else self.model.state
+        return self.values if self.model is None else live_state(self.model)
 
     @contextmanager
     def activate(self, model):
@@ -2494,8 +2673,7 @@ def _preference_ids(batch):
 
 
 def _next_token_positions(values, ids, what):
-    """Drop the last position once the output covers every token; a family expanding tokens inside its forward shifts
-    the response positions, so scores would silently read other tokens."""
+    """A family expanding tokens inside its forward shifts positions, so scores would silently read wrong tokens."""
     if values.shape[1] != ids.shape[1]:
         raise ValueError(
             f"Unsloth MLX preference: this model returned {what} for "
@@ -2528,6 +2706,13 @@ def _preference_hidden(model, batch):
 _SHARED_PROMPT_MODEL_TYPES = ("llama", "qwen2", "qwen3")
 # mlx-vlm stacks whose caches it covers: qwen3_5's linear-attention state, gemma4's windows and shared K/V.
 _SHARED_PROMPT_VLM_MODEL_TYPES = ("qwen3_5", "gemma4")
+
+
+def shared_prompt_rung(tokens):
+    """Rounds down to a multiple of 32, on few lengths per doubling, to bound compiled shapes."""
+    tokens = max(tokens, 0)
+    step = 1 << max(tokens.bit_length() - 3, 5)
+    return tokens // step * step
 
 
 def _warn_shared_prompt(message):
@@ -2567,8 +2752,7 @@ def shared_prompt_problem(model, max_seq_length, *, lora_dropout=True):
 
 
 def _shared_prompt_hidden(model, batch, prefix):
-    """_preference_hidden's hidden states with each pair's prompt prefix [pairs, shared] (a vision batch for a vision
-    plan) run once: every chosen, then every rejected row continues from its prompt's caches; None without a prefix."""
+    """Runs each pair's prompt once; every chosen, then every rejected row continues from its caches."""
     if prefix is None:
         return None
     from .utils import _get_text_backbone, _prefix_cache, _vlm_hidden_states
@@ -2847,8 +3031,7 @@ class PreferenceObjective:
                 f"{self.label_smoothing}."
             )
         if self.label_smoothing == 0 and "exo_pair" in self.loss_types:
-            # exo_pair logs label_smoothing, undefined at zero, so it is floored at config time; TRL mutates
-            # self.label_smoothing inside exo_pair's branch and the change leaks into other losses.
+            # exo_pair takes the log of label_smoothing, which is undefined at zero.
             object.__setattr__(self, "label_smoothing", 1e-3)
         if "discopop" in self.loss_types and not 0 < self.discopop_tau < math.inf:
             # discopop divides by it, and delta is zero at init, so 0 is NaN.
@@ -3045,8 +3228,7 @@ def _scatter_rows(values, indices, size):
 
 
 def _head_logit_sums(hidden, weight, scales, biases, quantization, softcap, chunk_rows=None):
-    """Per-row logit sums over the vocabulary, chunked; uncapped logits are linear in the head, so sums project onto
-    summed weight rows; a softcap needs the logits themselves, chunked as for chunk_rows rows (default hidden's)."""
+    """Uncapped logits are linear in the head, so sums project onto summed weight rows; a softcap needs logits."""
     vocab = weight.shape[0]
     # Without a softcap a chunk holds weight rows, not a row of logits per token.
     step = _resolve_chunk_size(
@@ -3079,9 +3261,7 @@ def _repeated_prompt_layout(rows, width, pairs, length):
 
 
 def _make_preference_cce_scorer(model, *, temperature=1.0):
-    """Scores preference positions through runtime CCE from hidden states; returns None unless hidden states are
-    reachable and the head is an unwrapped, bias-free dense or frozen quantized projection; a softcapped head cannot
-    take temperature this way."""
+    """Returns None when the model's hidden states or head rule out runtime CCE."""
     from . import utils
 
     if utils._get_text_backbone(model) is None and not utils._has_direct_hidden_stack(model):
@@ -3111,9 +3291,7 @@ def _make_preference_cce_scorer(model, *, temperature=1.0):
 
     def score(model, batch, supervised, indices=None, *, every_position=False, logit_sums=True,
               differentiated, hidden=None, shared=None):
-        """float32 per-position token cross entropy (zero outside supervised) and logit sums (None
-        unless logit_sums); differentiated=False for scores no gradient reaches; shared=(pairs,
-        length) computes repeated prefix sums once."""
+        """Returns float32 per-position CE and logit sums; differentiated=False only when no gradient is needed."""
         kernel = by_mode(model) if differentiated else loss_only
         targets = _preference_ids(batch)[:, 1:]
         hidden = _preference_hidden(model, batch) if hidden is None else hidden
@@ -3166,8 +3344,7 @@ def _logit_totals(sums, mask, vocab):
 
 
 def _reference_scorer(reference_policy, scorer, **options):
-    """The reference forward's scorer: the policy's own under adapter overrides, else one built for ref_model, whose
-    head need not match; None without a policy scorer."""
+    """A ref_model gets its own scorer, since its head need not match the policy's."""
     if scorer is None or getattr(reference_policy, "model", None) is None:
         return scorer
     return _make_preference_cce_scorer(reference_policy.model, **options)
@@ -3201,8 +3378,7 @@ PREFERENCE_EVAL_METRICS = {
 }
 
 
-# An unscaled float16 vocabulary row sum overflows to inf, which the mask turns into NaN; the scale 2.0 ** -14 is the
-# smallest normal float16, so undoing it is exact.
+# Unscaled float16 row sums overflow to inf; 2**-14 is the smallest normal float16, so undoing it is exact.
 _LOGIT_SUM_SCALE = 2.0 ** -14
 
 
@@ -3279,8 +3455,7 @@ def _preference_stats(
 ):
     """Numerators then denominators, all sums, so a window average is exact."""
     pairs = chosen.shape[0]
-    # TRL is inconsistent: DPOTrainer averages its logit metric over completion positions, ORPOTrainer and CPOTrainer
-    # over every padded position, so those two follow each backend's padding width.
+    # TRL's DPOTrainer averages logits over completion positions, ORPOTrainer and CPOTrainer over all padded ones.
     if logit_totals is not None:
         chosen_logits, rejected_logits, chosen_count, rejected_count = logit_totals
     elif kind != "dpo":
@@ -3326,7 +3501,10 @@ def _orpo_scores(model, batch, lengths, beta, *, scorer=None, cce_indices=None, 
     ).astype(mx.float32)
     logits = logit_totals = None
     mask = _response_mask(ids[:, 1:], lengths)
-    # The chosen NLL spans the whole sequence, not only the response.
+    source = prefix if prefix is not None else batch
+    if isinstance(source, Mapping) and "_unsloth_media_mask" in source:
+        media = source["_unsloth_media_mask"][:pairs, 1:]
+        nll_mask = nll_mask * (mx.pad(media, [(0, 0), (0, nll_mask.shape[1] - media.shape[1])]) == 0)
     supervised = mx.concatenate([nll_mask, mask[pairs:]]) > 0
     if scorer is None:
         logits, ce = _preference_forward(model, batch, supervised)
@@ -3392,8 +3570,7 @@ def _cpo_scores(model, batch, lengths, objective, *, scorer=None, cce_indices=No
 def _dpo_scores(model, batch, lengths, objective, *, reference_policy,
                 scorer=None, cce_indices=None, reference=None, differentiated=True, reference_scorer=None,
                 prefix=None):
-    """Score one DPO batch; ``reference`` holds precomputed reference log probabilities; ``prefix`` holds each pair's
-    shared prompt tokens, run once for both rows by policy and reference alike."""
+    """prefix holds each pair's shared prompt, run once for both rows by policy and reference alike."""
     if reference is None and not objective.reference_free:
         # Under a prefix the rows are ids only and the images ride in the prefix's vision batch.
         if _shares_image_features(model, batch, reference_policy):
@@ -3448,8 +3625,7 @@ def _dpo_scores(model, batch, lengths, objective, *, reference_policy,
 
 
 def make_preference_eval_fn(objective, *, reference_policy=None, model=None):
-    """Scores one batch as (loss, pairs, stats); stats are sums (numerators per PREFERENCE_EVAL_METRICS[kind], then
-    PREFERENCE_EVAL_DENOMINATORS[kind]), never means, so eval averages exactly."""
+    """Returns (loss, pairs, stats); stats are sums, never means, so eval averages exactly."""
     _require_reference(objective, reference_policy)
     kind = objective.kind
     beta = objective.beta
@@ -3531,8 +3707,7 @@ def _kto_supervised_tokens(batch_data):
 def _kto_scores(model, batch, lengths, labels, objective, *, reference_policy,
                 scorer=None, reference=None, kl_mean=None, differentiated=True,
                 cce_indices=None, kl_indices=None, kl_batch=None, reference_scorer=None):
-    """Per-row weighted losses and the batch's metric sums; cce_indices and kl_indices compact the completion and KL
-    rows, each over its own grid; a vision batch carries its KL rows as kl_batch."""
+    """cce_indices and kl_indices compact completion and KL rows, each over its own grid."""
     rows = labels.shape[0]
     vision = isinstance(batch, Mapping)
     completion, kl_rows = (batch, kl_batch) if vision else (batch[:rows], batch[rows:])
@@ -3738,6 +3913,12 @@ def _reference_adapter_overrides(
         raise ValueError(
             f"Unsloth MLX {objective_name}: ref_adapter_name={str(path)!r} is not a saved "
             "adapter directory: it has no adapters.safetensors."
+            + (
+                " It holds a PEFT adapter: load it and pass the path of a "
+                "model.save_pretrained(path) made before training."
+                if (path / "adapter_model.safetensors").is_file()
+                or (path / "adapter_model.bin").is_file() else ""
+            )
         )
     tensors = mx.load(str(weights_file))
     config_file = path / "adapter_config.json"
@@ -3997,8 +4178,9 @@ def build_reference_policy(
                 f"Unsloth MLX {objective_name}: the model carries trained tensors no "
                 f"adapter owns (starting with {trained[0]!r}), so disabling the "
                 "adapter does not recover the base model. Pass ref_adapter_name="
-                "<a saved copy of this adapter, such as the directory it was "
-                "loaded from> to score against the loaded policy"
+                "<an MLX copy of this adapter: the directory it was loaded from, "
+                "or for a PEFT adapter the path of a model.save_pretrained(path) "
+                "made before training> to score against the loaded policy"
                 + (", or reference_free=True" if objective_name == "DPO" else "")
                 + ". A resumed run constructs the model from its base and lets "
                 "the checkpoint hydrate it."

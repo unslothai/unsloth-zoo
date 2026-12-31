@@ -1,21 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""MoE GGUF staging pass invariants: unhelpable directories are handled, repeat calls agree, and
-output is the model's own checkpoint, not merely what sanitize() accepts; no mlx needed."""
 
 import copy
 import hashlib
@@ -32,7 +16,6 @@ def _install_mlx_torch_shim():
 
 
 def _digest(path):
-    """Every file in the staging directory, by content."""
     return {
         file.name: hashlib.sha256(file.read_bytes()).hexdigest()
         for file in sorted(path.iterdir())
@@ -40,7 +23,6 @@ def _digest(path):
 
 
 def _regressions():
-    """The neighbouring suite's model and staging fixtures."""
     import test_mlx_save_export_regressions as module
     return module
 
@@ -56,7 +38,6 @@ def _staged(path):
 
 
 def test_a_refused_confirmation_writes_nothing(tmp_path, monkeypatch):
-    """The whole-directory proof is the last gate before any file is touched."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -74,7 +55,6 @@ def test_a_refused_confirmation_writes_nothing(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("failure", ["raises", "returns_none", "returns_a_list"])
 def test_a_broken_sanitizer_is_refused_not_obeyed(tmp_path, failure):
-    """A sanitizer that cannot be replayed leaves the directory exactly as staged."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -119,7 +99,6 @@ def test_an_empty_directory_is_not_a_crash(tmp_path):
 
 @pytest.mark.parametrize("shards", [1, 2, 5])
 def test_a_model_whose_sanitizer_rewrites_nothing_is_byte_identical(tmp_path, shards):
-    """Dense exports pay a scan and nothing else: no shard and no index may move."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -134,7 +113,6 @@ def test_a_model_whose_sanitizer_rewrites_nothing_is_byte_identical(tmp_path, sh
 
 
 def test_a_second_pass_over_a_rewritten_directory_changes_nothing(tmp_path):
-    """Restoring names twice must not restore them twice over."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -148,7 +126,7 @@ def test_a_second_pass_over_a_rewritten_directory_changes_nothing(tmp_path):
 
 
 def test_the_pass_leaves_the_model_it_was_given_as_it_found_it(tmp_path):
-    """Replay runs on the live trained model, thousands of times, during planning."""
+    """Replay runs on the live trained model during planning."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -169,7 +147,6 @@ def test_the_pass_leaves_the_model_it_was_given_as_it_found_it(tmp_path):
 
 @pytest.mark.parametrize("shards", [1, 2, 3, 5, 7])
 def test_the_result_does_not_depend_on_how_the_checkpoint_was_split(tmp_path, shards):
-    """Sharding is a storage detail; the recovered checkpoint must not see it."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -189,7 +166,6 @@ def test_the_result_does_not_depend_on_how_the_checkpoint_was_split(tmp_path, sh
 
 @pytest.mark.parametrize("shards", [1, 2, 3])
 def test_the_index_still_describes_the_directory_it_indexes(tmp_path, shards):
-    """A GGUF converter reads the index first; a name it lists must be findable."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -209,7 +185,7 @@ def test_the_index_still_describes_the_directory_it_indexes(tmp_path, shards):
 
 
 def test_no_stacked_expert_name_survives_the_pass(tmp_path):
-    """The whole point: llama.cpp has no mapping for a `switch_mlp` tensor."""
+    """llama.cpp has no mapping for a `switch_mlp` tensor."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -222,7 +198,7 @@ def test_no_stacked_expert_name_survives_the_pass(tmp_path):
 
 
 def test_a_single_expert_checkpoint_is_refused_rather_than_half_recovered(tmp_path):
-    """One expert leaves the stack ambiguous, so the pass declines and the export is exactly what it is without the pass."""
+    """One expert leaves the stack ambiguous, so the pass declines."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -239,7 +215,7 @@ def test_a_single_expert_checkpoint_is_refused_rather_than_half_recovered(tmp_pa
 def test_the_recovered_checkpoint_is_the_one_the_model_was_saved_from(
     tmp_path, num_experts, with_bias
 ):
-    """The oracle: a preimage sanitize() accepts is not enough; it must be the preimage itself, under the per-expert HF names the converter reads."""
+    """sanitize() accepting a preimage is not enough; it must be exact, under per-expert HF names."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -262,7 +238,7 @@ def test_the_recovered_checkpoint_is_the_one_the_model_was_saved_from(
 
 
 def test_a_helper_called_from_inside_a_comprehension_is_still_read():
-    """Walk must not depend on interpreter: pre-3.12 comprehensions hide helpers from co_names."""
+    """Pre-3.12 comprehensions hide helpers from co_names."""
     import unsloth_zoo.mlx.utils as mutils
 
     class Model:
@@ -284,7 +260,6 @@ def _a_spelling_only_the_helper_holds(name):
 
 
 def test_experts_come_back_in_the_order_the_sanitizer_stacked_them(tmp_path):
-    """Expert 3's weights must stay expert 3's: a permutation replays identically only if the sanitizer's own stacking order is reproduced."""
     import unsloth_zoo.mlx.utils as mutils
 
     reg = _regressions()
@@ -347,8 +322,7 @@ def test_a_merge_survives_a_sanitizer_that_offsets_a_norm_in_place(tmp_path):
 def test_a_layout_the_vlm_pass_already_inverted_is_not_inverted_again(
     tmp_path, monkeypatch, shape
 ):
-    """VLM and MoE passes both claim depthwise_conv1d.weight; an adjacent-axis move is its own
-    inverse, so a second pass ships it transposed off the HF layout with an equal shape."""
+    """VLM and MoE passes both claim depthwise_conv1d.weight; a second move would undo the first."""
     import json
 
     import unsloth_zoo.mlx.utils as mutils

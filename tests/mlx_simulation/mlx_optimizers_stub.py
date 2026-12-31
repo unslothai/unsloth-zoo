@@ -1,30 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""
-mlx.optimizers — Adam/AdamW/SGD/Adafactor/Muon/Lion + schedulers.
-
-MLX optimizers are functional: `optimizer.update(model, grads)` reads
-the current params from `model.parameters()`, applies updates, and
-writes back via `model.update(new_params)`.  Torch optimizers are
-stateful: they hold parameter references and call `.step()`.
-
-Phase 4 fleshes out the wrapping; for Phase 1 we provide skeletons
-that capture lr/betas etc. and delegate to torch.optim.
-"""
 
 from __future__ import annotations
 
@@ -36,12 +11,11 @@ import torch
 
 
 class _OptimizerBase:
-    """Base for MLX-flavored optimizer adapters."""
 
     def __init__(self, learning_rate=1e-3, **kw):
         self.learning_rate = learning_rate
         self._kw = kw
-        self._torch_opt = None  # constructed lazily on first update()
+        self._torch_opt = None
         self._step = 0
 
     @property
@@ -56,12 +30,6 @@ class _OptimizerBase:
         raise NotImplementedError
 
     def update(self, model, grads):
-        """Functional update — write new params back to the model.
-
-        For Phase 1, this collects flat parameters and calls
-        torch.optim.X.step() once.  Phase 4 extends to MLX's exact tree
-        semantics.
-        """
         from .mlx_utils_stub import tree_flatten
         params = [p for _, p in tree_flatten(model.parameters() if callable(getattr(model, "parameters", None)) else model)]
         flat_grads = [g for _, g in tree_flatten(grads)]
@@ -131,7 +99,6 @@ class AdaDelta(_OptimizerBase):
 
 
 class Adafactor(_OptimizerBase):
-    """MLX's Adafactor — wrap transformers.optimization.Adafactor if present."""
     def _build_torch_opt(self, params):
         try:
             from transformers.optimization import Adafactor as _Adafactor
@@ -145,12 +112,11 @@ class Adafactor(_OptimizerBase):
 
 
 class Lion(_OptimizerBase):
-    """Optional torch lion — uses lion-pytorch if available, else falls back."""
     def _build_torch_opt(self, params):
         try:
             from lion_pytorch import Lion as _Lion
         except ImportError:
-            # Fallback to AdamW so the test suite continues — log loud.
+            # Fall back to AdamW so the test suite continues.
             import warnings
             warnings.warn("mlx-shim: optim.Lion fell back to AdamW; "
                           "install lion-pytorch for the real thing.")
@@ -173,19 +139,16 @@ class Muon(_OptimizerBase):
 
 
 class MultiOptimizer:
-    """MLX's MultiOptimizer routes different param groups to different optimizers."""
     def __init__(self, *optimizers, filters=None):
         self.optimizers = list(optimizers)
         self.filters = filters or [lambda *_: True] * len(optimizers)
 
     def update(self, model, grads):
-        # Phase 4: route to the right optimizer per filter.  For now, just
-        # apply the first.
+        # Only the first optimizer is applied; filters are ignored.
         if self.optimizers:
             self.optimizers[0].update(model, grads)
 
 
-# Schedulers — MLX returns lr-schedule callables (step -> lr) directly.
 def linear_schedule(init, end, steps):
     def _sched(step):
         if step >= steps:
@@ -224,7 +187,6 @@ def join_schedules(schedules, boundaries):
 
 
 def clip_grad_norm(grads, max_norm):
-    """mlx.optimizers.clip_grad_norm — flat-tree version."""
     from .mlx_utils_stub import tree_flatten, tree_unflatten
     flat = tree_flatten(grads)
     tensors = [v for _, v in flat if isinstance(v, torch.Tensor)]
@@ -241,7 +203,6 @@ def clip_grad_norm(grads, max_norm):
 
 
 def decay_weight(weights, decay):
-    """Apply weight decay (returns updated tree)."""
     from .mlx_utils_stub import tree_map
     return tree_map(lambda w: w * (1.0 - decay) if isinstance(w, torch.Tensor) else w, weights)
 

@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published by
-# the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""PEFT 3D-ParamWrapper layout drift canary (ref 5410): fails if PEFT introduces a third layout; CPU only."""
 
 from __future__ import annotations
 
@@ -47,7 +32,7 @@ class _ToyExperts(nn.Module):
 
 
 class _ToyMoE(nn.Module):
-    """Nested like GPT-OSS: PEFT 0.20.0 refuses to target a top-level nn.Parameter."""
+    """PEFT 0.20.0 refuses to target a top-level nn.Parameter."""
     num_experts = NUM_EXPERTS
 
     def __init__(self):
@@ -80,7 +65,7 @@ def test_paramwrapper_lora_shape_is_one_of_two_known_layouts():
     except TypeError:
         pytest.skip("Installed PEFT does not accept target_parameters yet")
 
-    # Must not skip: PEFT advertises target_parameters, so a missed wrap is drift.
+    # Must not skip: a missed wrap is drift.
     peft_model = get_peft_model(base, cfg)
 
     lora_A = lora_B = None
@@ -115,3 +100,28 @@ def test_zoo_detector_classifies_both_known_layouts():
     assert _detect_moe_lora_layout(A, B, NUM_EXPERTS, TWO_INTER, HIDDEN) == ("swapped", PER_EXPERT_R)
     A = torch.empty(TOTAL_RANK, HIDDEN);    B = torch.empty(TWO_INTER, TOTAL_RANK)
     assert _detect_moe_lora_layout(A, B, NUM_EXPERTS, TWO_INTER, HIDDEN) == ("standard", PER_EXPERT_R)
+
+
+@pytest.mark.skipif(not _peft_supports_target_parameters(),
+                    reason="PEFT < 0.18 lacks target_parameters")
+def test_square_stack_merges_as_the_installed_peft_trains_it():
+    """2 * intermediate == hidden (OLMoE): the shapes fit both layouts."""
+    from unsloth_zoo.saving_utils import LoraStats, _merge_moe_gate_or_up_expert
+    torch.manual_seed(0)
+    base = _ToyMoE()
+    base.experts.gate_up_proj = nn.Parameter(torch.randn(NUM_EXPERTS, HIDDEN, HIDDEN))
+    model = get_peft_model(base, LoraConfig(r = PER_EXPERT_R, target_parameters = ["experts.gate_up_proj"]))
+    wrapper = model.base_model.model.experts
+    nn.init.normal_(wrapper.lora_B["default"].weight)
+    wanted = wrapper.get_param() + wrapper.get_delta_weight("default")
+    stats = LoraStats(
+        nn.Identity(), wrapper.lora_A["default"].weight, wrapper.lora_B["default"].weight, wrapper.scaling["default"],
+    )
+    half = HIDDEN // 2
+    for e in range(NUM_EXPERTS):
+        W = wrapper.get_param()[e].detach()
+        merged = [
+            _merge_moe_gate_or_up_expert(w, stats, e, NUM_EXPERTS, torch.float32, role = role).cpu()
+            for role, w in (("gate", W[:half]), ("up", W[half:]))
+        ]
+        torch.testing.assert_close(torch.cat(merged), wanted[e].detach())

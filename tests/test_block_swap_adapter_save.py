@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import hashlib
 import importlib.util
@@ -146,8 +133,30 @@ def test_lora_bias_none_save_reads_no_swapped_weight_and_is_byte_identical(tmp_p
     assert _bs._ADAPTER_SAVE.left is None
 
 
-@pytest.mark.parametrize("kw", [{"bias": "all"}, {"bias": "lora_only"}, {"modules_to_save": ["up"]},
-                                {"modules_to_save": ["head"]}])
+class _WithTable(_Net):
+    def __init__(self):
+        super().__init__()
+        self.embed_tokens = nn.Embedding(32, 16)
+
+
+@pytest.mark.parametrize("kw", [
+    {"trainable_token_indices": [1, 5]}, {"trainable_token_indices": {"embed_tokens": [1, 5]}},
+    {"modules_to_save": ["embed_tokens", "head"]}, {"modules_to_save": ["up"]}, {"use_dora": True},
+])
+def test_trained_token_rows_and_saved_modules_read_no_swapped_weight(tmp_path, kw):
+    torch.manual_seed(0)
+    model = peft.get_peft_model(_WithTable(), peft.LoraConfig(r = 4, target_modules = ["w"], **kw))
+    ref = {k: v.clone() for k, v in peft.get_peft_model_state_dict(model).items()}
+    assert any("lora_" not in k for k in ref) or "use_dora" in kw
+    model.save_pretrained(str(tmp_path / "ref"))
+    sw, _ = _swap(model)
+    _same(ref, peft.get_peft_model_state_dict(model))
+    model.save_pretrained(str(tmp_path / "swap"))
+    assert _reads(sw) == 0
+    assert _sha(tmp_path / "ref") == _sha(tmp_path / "swap")
+
+
+@pytest.mark.parametrize("kw", [{"bias": "all"}, {"bias": "lora_only"}])
 def test_other_configs_still_read_the_swapped_weights(tmp_path, kw):
     model = _model(**kw)
     ref = {k: v.clone() for k, v in peft.get_peft_model_state_dict(model).items()}
@@ -188,17 +197,84 @@ def test_flag_is_cleared_after_an_exception():
     assert _reads(sw) == 2
 
 
-def test_a_kept_placeholder_reselects_from_the_real_weights():
+@pytest.mark.parametrize("copied", [False, True])
+def test_a_kept_placeholder_reselects_from_the_real_weights(copied):
     model = _model()
     ref = {k: v.clone() for k, v in model.state_dict().items()}
     sw, _ = _swap(model)
 
     def keeps_everything(model, state_dict = None, adapter_name = "default"):
-        return dict(model.state_dict())
+        return {k: v.detach().cpu().contiguous() if copied else v for k, v in model.state_dict().items()}
 
     got = _bs._wrap_adapter_state_dict(keeps_everything)(model)
     _same(ref, got)
     assert _bs._ADAPTER_SAVE.left is None
+
+
+@pytest.mark.parametrize("kw", [{}, {"use_dora": True}, {"trainable_token_indices": {"embed_tokens": [1, 5]}},
+                                {"modules_to_save": ["up"]}, {"bias": "all"}])
+def test_a_state_dict_made_for_the_save_reads_no_swapped_weight(tmp_path, kw):
+    torch.manual_seed(0)
+    model = peft.get_peft_model(_WithTable(), peft.LoraConfig(r = 4, target_modules = ["w"], **{"bias": "none", **kw}))
+    if not kw:
+        model.add_adapter("other", peft.LoraConfig(r = 2, target_modules = ["up"]))
+    model.save_pretrained(str(tmp_path / "ref"))
+    sw, _ = _swap(model)
+    model.save_pretrained(str(tmp_path / "swap"), state_dict = _bs.adapter_state_dict(model))
+    assert _reads(sw) == (2 if kw.get("bias") == "all" else 0)
+    assert _sha(tmp_path / "ref") == _sha(tmp_path / "swap")
+    if not kw:
+        assert _sha(tmp_path / "ref" / "other") == _sha(tmp_path / "swap" / "other")
+    assert _bs._ADAPTER_SAVE.left is None
+
+
+@pytest.mark.parametrize("why", ["selected", "copied", "dtensor", "not_peft", "no_table_getter"])
+def test_a_state_dict_made_for_the_save_reads_what_peft_can_keep(monkeypatch, why):
+    import peft.utils.save_and_load as sl
+    model = _model()
+    ref = {k: v.clone() for k, v in model.state_dict().items()}
+    _swap(model)
+    if why in ("selected", "copied"):
+        monkeypatch.setattr(sl, "get_peft_model_state_dict", lambda model, state_dict, **_: {
+            k: v.clone() if why == "copied" else v for k, v in state_dict.items()})
+    elif why == "dtensor":
+        DTensor = type("DTensor", (torch.Tensor,), {})
+        model.register_buffer("sharded", torch.ones(2).as_subclass(DTensor))
+        ref["sharded"] = torch.ones(2)
+        monkeypatch.setattr(sl, "get_peft_model_state_dict", lambda *a, **k: pytest.fail("can hang on one rank"))
+    elif why == "not_peft":
+        model.peft_config = {}
+    else:
+        def missing():
+            raise NotImplementedError
+
+        model.get_input_embeddings = model.get_output_embeddings = missing
+    _same(ref, _bs.adapter_state_dict(model))
+    assert _bs._ADAPTER_SAVE.left is None
+
+
+def test_a_state_dict_made_for_the_save_leaves_other_threads_the_weights():
+    import threading
+    model = _model()
+    ref = {k: v.clone() for k, v in model.state_dict().items()}
+    _swap(model)
+    inside, read, seen = threading.Event(), threading.Event(), []
+
+    def pause(module, state_dict, prefix, local_metadata):
+        if threading.current_thread() is saver:
+            inside.set()
+            read.wait(10)
+
+    model.base_model.model.layers[0]._register_state_dict_hook(pause)
+    saver = threading.Thread(target = lambda: seen.append(_bs.adapter_state_dict(model)))
+    saver.start()
+    assert inside.wait(10)
+    try:
+        _same(ref, model.state_dict())
+    finally:
+        read.set()
+        saver.join()
+    assert seen and any(not v.numel() for v in seen[0].values())
 
 
 def test_patch_is_idempotent():
@@ -216,8 +292,9 @@ _cuda = pytest.mark.skipif(not torch.cuda.is_available() or not sys.platform.sta
 
 @_cuda
 @pytest.mark.parametrize("tier", ["disk", "compress"])
-@pytest.mark.parametrize("bias", ["none", "all"])
-def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
+@pytest.mark.parametrize("bias, extra", [("none", {}), ("all", {}), ("none", {"modules_to_save": ["head"]}),
+                                         ("none", {"trainable_token_indices": {"embed_tokens": [1, 5]}})])
+def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias, extra):
     bs = _bs
     disk = bs._disk()
     monkeypatch.setenv("UNSLOTH_OFFLOAD_DISK_DIR", str(tmp_path))
@@ -225,9 +302,10 @@ def test_real_tiers_adapter_save(monkeypatch, tmp_path, tier, bias):
     disk._SPILL[:] = []
     torch.manual_seed(0)
     net = _Net(6, 512).to(torch.bfloat16).cuda()
-    model = peft.get_peft_model(net, peft.LoraConfig(r = 4, target_modules = ["w"], bias = bias))
+    net.embed_tokens = nn.Embedding(32, 512, dtype = torch.bfloat16, device = "cuda")
+    model = peft.get_peft_model(net, peft.LoraConfig(r = 4, target_modules = ["w"], bias = bias, **extra))
     for name, p in model.named_parameters():
-        p.requires_grad_("lora_" in name)
+        p.requires_grad_("lora_" in name or "modules_to_save" in name or "trainable_tokens_delta" in name)
     model.save_pretrained(str(tmp_path / "ref"))
     layers = model.base_model.model.layers
     if tier == "disk":

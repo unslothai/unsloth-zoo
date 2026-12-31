@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 from typing import Any, List, Optional, Tuple, Union, Dict, Set, Callable
 import os
@@ -66,9 +53,7 @@ except ImportError:
 
 
 def _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights):
-    """Packed bnb 4-bit experts are dequantized then dispatched; Triton kernels and the per-expert loop index the stack
-    and cannot read a packed Params4bit; None otherwise. Packed NVFP4 / MXFP8 stacks (packed_experts.py) go to the
-    grouped-GEMM forward, which decodes them in chunks, as forward_moe_backend routes them."""
+    """Triton kernels and the per-expert loop cannot read a packed Params4bit; None when experts are not packed."""
     # This Unsloth Zoo code section is licensed under AGPL3
     if _moe_uses_new_packed_expert_weights(self):
         return forward_native_grouped_mm(self, hidden_states, top_k_index, top_k_weights)
@@ -102,12 +87,7 @@ def _native_experts_in_linear_layout(experts_class):
 
 
 def _patch_qwen3_vl_moe_model_router_logits():
-    """On transformers 4.57.x Qwen3VLMoeModel.forward returns only last_hidden_state / past_key_values /
-    rope_deltas and relies on its own @check_model_inputs to attach router_logits. The Unsloth compiler
-    strips that decorator from the classes it rewrites, so output_router_logits=True then fails with
-    "'Qwen3VLMoeModelOutputWithPast' object has no attribute 'router_logits'". The language model keeps
-    its decorator and records them, so forward its router_logits when the wrapper output lacks them.
-    No-op on transformers 5.x (the language model output is returned as is) and on uncompiled 4.57.x."""
+    """On 4.57.x the compiler strips @check_model_inputs, so the output has no attribute 'router_logits'."""
     # This Unsloth Zoo code section is licensed under AGPL3
     try:
         from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import Qwen3VLMoeModel
@@ -146,7 +126,6 @@ def _patch_qwen3_vl_moe_model_router_logits():
 def patch_qwen3_vl_moe():
     # This Unsloth Zoo code section is licensed under AGPL3
 
-    # Patch ParamWrapper.forward for MoE separated LoRA
     patch_param_wrapper_for_moe()
 
     try:
@@ -169,10 +148,8 @@ def patch_qwen3_vl_moe():
         old_transformers = True
 
     if old_transformers:
-        # Fallback for older transformers missing the Experts class.
         @torch.compiler.disable
         def old_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            """ """
             if hidden_states.dim() == 3:
                 batch_size, sequence_length, hidden_dim = hidden_states.shape
             else:
@@ -197,7 +174,6 @@ def patch_qwen3_vl_moe():
                 device=hidden_states.device,
             )
 
-            # One-hot encode selected experts into an expert mask
             expert_mask = torch.nn.functional.one_hot(
                 selected_experts, num_classes=self.num_experts
             ).permute(2, 1, 0)
@@ -256,7 +232,6 @@ def patch_qwen3_vl_moe():
                 device=hidden_states.device,
             )
 
-            # Loop over all available experts
             for expert_idx in range(self.num_experts):
                 expert_layer = self.experts[expert_idx]
                 token_idx, _ = torch.where(selected_experts == expert_idx)
@@ -276,14 +251,8 @@ def patch_qwen3_vl_moe():
             return final_hidden_states.to(hidden_states.dtype), router_logits
 
     else:
-        # ====================================================================
-        # New transformers with stacked expert weights
-        # ====================================================================
 
-        # Qwen3-VL-MoE checkpoints store weights transposed for grouped_mm
-        # (gate_up_proj: (E, H, 2*I); down_proj: (E, I, H)), whereas transformers
-        # defines them in F.linear format. Patch __init__ to the checkpoint
-        # layout so loading works and forward() can use grouped_mm directly.
+        # Checkpoints store (E, H, 2*I) and (E, I, H) for grouped_mm, transposed from the F.linear layout.
 
         from transformers.activations import ACT2FN
 
@@ -295,9 +264,6 @@ def patch_qwen3_vl_moe():
             _experts_class._unsloth_native_stack_input_last = _native
 
         def patched_experts_init(self, config):
-            """__init__ creating Qwen3VLMoeTextExperts weights in grouped_mm
-            layout (transposed from F.linear) so checkpoint loading and
-            torch._grouped_mm both work without transposition."""
             # This Unsloth Zoo code section is licensed under AGPL3
 
             super(
@@ -321,10 +287,8 @@ def patch_qwen3_vl_moe():
             )
             self.act_fn = ACT2FN[config.hidden_act]
 
-            # Weights already in grouped_mm format (no transpose needed)
             self._unsloth_grouped_mm_format = True
 
-        # Patch __init__ before any model instantiation
         patch_function(
             transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe.Qwen3VLMoeTextExperts,
             "__init__",
@@ -334,8 +298,7 @@ def patch_qwen3_vl_moe():
 
         _qwen3_vl_lora_extractor = _make_qwen_moe_lora_extractor()
         transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe.Qwen3VLMoeTextExperts._unsloth_lora_extractor_fn = staticmethod(_qwen3_vl_lora_extractor)
-        # The flag (set above, before __init__ was replaced) makes saves rewrite the expert LoRA factors to
-        # vanilla's when the storage above differs from transformers' own layout.
+        # The flag set above makes saves rewrite expert LoRA factors to vanilla's when the storage layouts differ.
 
 
         def _experts_forward_for(backend):
@@ -392,7 +355,6 @@ def patch_qwen3_vl_moe():
                     )
 
             else:
-                # Fallback
                 @torch.compiler.disable
                 def forward(
                     self,
@@ -400,7 +362,6 @@ def patch_qwen3_vl_moe():
                     top_k_index: torch.Tensor,
                     top_k_weights: torch.Tensor,
                 ) -> torch.Tensor:
-                    # Same loop fallback logic as Qwen3MoeExperts
                     output = _bnb4bit_experts_forward_or_none(self, hidden_states, top_k_index, top_k_weights)
                     if output is not None:
                         return output
@@ -410,8 +371,7 @@ def patch_qwen3_vl_moe():
             return forward
 
         if _unsloth_importing():
-            # A worker that picks its card after `import unsloth` would probe (and open a context on) GPU 0 here: resolve
-            # on first use instead. The patch runs again at model load, which installs the resolved forward.
+            # Probing here would open a context on GPU 0 before a worker picks its card, so resolve on first use.
             _resolved = {}
 
             def forward(self, hidden_states, top_k_index, top_k_weights):
@@ -426,8 +386,6 @@ def patch_qwen3_vl_moe():
         # SparseMoeBlock forward not compiled due to dynamic routing
         @torch.compiler.disable
         def sparse_moe_block_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-            """Qwen3VLMoeTextSparseMoeBlock forward for transformers v5+ (gate is
-            Qwen3VLMoeTextTopKRouter returning normalized router_scores)."""
             # This Unsloth Zoo code section is licensed under AGPL3
 
             if hidden_states.dim() == 3:
@@ -446,9 +404,7 @@ def patch_qwen3_vl_moe():
                 # v5: (router_logits, router_scores, router_indices)
                 _, routing_weights, selected_experts = gate_output
             else:
-                # 4.57.x: the gate is an nn.Linear returning logits, and the block must
-                # return (hidden, router_logits): OutputRecorder(index = 1) reads them for
-                # output_router_logits / the aux loss.
+                # 4.57.x: the gate returns logits, and OutputRecorder(index = 1) reads them from the block's output.
                 router_logits = gate_output
                 top_k = getattr(self.gate, "top_k", getattr(self, "top_k", 2))
                 norm_topk_prob = getattr(
@@ -496,9 +452,7 @@ def patch_qwen3_vl_moe():
             forward,
         )
     else:
-        # __init__ (patched above) creates weights in grouped_mm layout matching
-        # the checkpoint; forward() uses torch._grouped_mm directly. LoRA
-        # extraction in moe_utils must account for this transposed layout.
+        # LoRA extraction in moe_utils must account for this transposed grouped_mm layout.
         patch_function(
             transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe.Qwen3VLMoeTextExperts,
             "forward",
@@ -514,8 +468,7 @@ def patch_qwen3_vl_moe():
 
     _patch_qwen3_vl_moe_model_router_logits()
 
-    # Patch Qwen3VLMoeForConditionalGeneration.forward for GRPO: when
-    # UNSLOTH_RETURN_HIDDEN_STATES=1, return hidden_states instead of logits.
+    # For GRPO, UNSLOTH_RETURN_HIDDEN_STATES=1 returns hidden_states in place of logits.
     try:
         from transformers.models.qwen3_vl_moe.modeling_qwen3_vl_moe import (
             Qwen3VLMoeForConditionalGeneration,
@@ -556,7 +509,6 @@ def patch_qwen3_vl_moe():
             )
 
             if not RETURN_HIDDEN_STATES:
-                # Normal forward pass
                 return _original_causal_lm_forward(
                     self,
                     input_ids=input_ids,
@@ -574,7 +526,6 @@ def patch_qwen3_vl_moe():
                     **kwargs,
                 )
 
-            # RETURN_HIDDEN_STATES mode: return hidden_states instead of logits
             outputs = self.model(
                 input_ids=input_ids,
                 pixel_values=pixel_values,
@@ -591,7 +542,6 @@ def patch_qwen3_vl_moe():
 
             hidden_states = outputs[0]
 
-            # Slice hidden_states the same way logits would be sliced
             slice_indices = (
                 slice(-logits_to_keep, None)
                 if isinstance(logits_to_keep, int)
@@ -610,14 +560,13 @@ def patch_qwen3_vl_moe():
                 **({"rope_deltas": getattr(outputs, "rope_deltas", None)} if _output_has_rope_deltas else {}),
             )
 
-        # Preserve __qualname__ so _unsloth_get_batch_samples can detect this is
-        # a ForConditionalGeneration forward and compute num_items_in_batch.
+        # _unsloth_get_batch_samples reads __qualname__ to decide whether to compute num_items_in_batch.
         _patched_causal_lm_forward.__qualname__ = _original_causal_lm_forward.__qualname__
         # Lets the compiler read (and fuse the loss of) the real forward, as with functools.wraps.
         _patched_causal_lm_forward.__wrapped__ = _original_causal_lm_forward
         _patched_causal_lm_forward._unsloth_hidden_states_wrapper = True
         Qwen3VLMoeForConditionalGeneration.forward = _patched_causal_lm_forward
-        # unsloth's GRPO reads this marker and skips its output_hidden_states fallback, which keeps every layer's hidden states.
+        # unsloth's GRPO reads this marker and skips its output_hidden_states fallback.
         Qwen3VLMoeForConditionalGeneration.__UNSLOTH_SUPPORTS_RETURN_HIDDEN_STATES__ = True
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(

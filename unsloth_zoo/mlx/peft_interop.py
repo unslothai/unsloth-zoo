@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 import json
 import math
@@ -670,9 +657,7 @@ def _config_ties_word_embeddings(config):
     return True
 
 
-# mlx-vlm keeps a vision-language model's text decoder at `language_model.model.layers.N`, while transformers keeps it
-# at the prefix below (read from each family's modeling file); the names inside a decoder layer match. Families not
-# listed here are refused rather than guessed, since a wrong prefix gives an adapter that binds to nothing.
+# Families not listed are refused: a wrong prefix gives an adapter that binds to nothing.
 _MLX_VLM_TEXT_PREFIX = "language_model.model."
 _MLX_VLM_TEXT_STACK = re.compile(r"^language_model\.model\.layers\.\d+\.")
 _VLM_TEXT_DECODER_PEFT_PREFIX = {
@@ -699,6 +684,45 @@ _NON_TEXT_TOWER_PREFIXES = (
 
 def _vlm_text_decoder_prefix(model_type):
     return _VLM_TEXT_DECODER_PEFT_PREFIX.get(str(model_type or "").lower())
+
+
+# Order matters: the first pair whose renamed name exists in the model wins.
+_PEFT_TO_MLX_VLM_PREFIXES = (
+    ("model.language_model.", _MLX_VLM_TEXT_PREFIX),
+    ("model.", _MLX_VLM_TEXT_PREFIX),
+    ("model.", ""),
+    ("model.visual.", "vision_tower."),
+    ("visual.", "vision_tower."),
+    ("model.vision_tower.", "vision_tower.vision_model."),
+    ("lm_head", "language_model.lm_head"),
+)
+
+
+def peft_spellings(path):
+    # The trailing dot also matches a prefix's own module, such as vision_tower.
+    dotted = path + "."
+    return [path] + [
+        (peft + dotted[len(mlx):])[:-1] for peft, mlx in _PEFT_TO_MLX_VLM_PREFIXES if dotted.startswith(mlx)
+    ]
+
+
+def rename_to_mlx_tree(entries, module_names):
+    renamed, origins = {}, {}
+    for path, value in entries.items():
+        target = path
+        if path not in module_names:
+            for peft_prefix, mlx_prefix in _PEFT_TO_MLX_VLM_PREFIXES:
+                candidate = mlx_prefix + path[len(peft_prefix):]
+                if path.startswith(peft_prefix) and candidate in module_names:
+                    target = candidate
+                    break
+        if target in renamed or (target != path and target in entries):
+            raise ValueError(
+                f"Unsloth MLX: the adapter names {target!r} twice, as {path!r} "
+                f"and {origins.get(target, target)!r}; the file is inconsistent."
+            )
+        renamed[target], origins[target] = value, path
+    return renamed, origins
 
 
 def _peft_module_path(path, module_types=None, model_type=None):
@@ -740,8 +764,7 @@ def _peft_full_state_path(path, model_type=None):
 
 
 def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
-    """Convert an mlx-lm / mlx-vlm adapter directory to a PEFT LoRA directory; model_type maps an mlx-vlm text
-    decoder (`language_model.model.layers.N`) to the transformers module path of the same family."""
+    """model_type maps an mlx-vlm text decoder to the same family's transformers path."""
     for _path, _kind in (module_types or {}).items():
         if _kind != "linear":
             raise ValueError(

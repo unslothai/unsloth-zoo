@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """Routed MoE expert inference for decode-sized no-grad calls: only the routed experts are read."""
 
@@ -43,6 +30,9 @@ __all__ = [
     "lora_pointer_table",
     "routed_moe_forward",
     "prepare_stacked_nf4",
+    "PLACED_EXPERTS",
+    "placed_nf4",
+    "place_nf4",
     "nf4_select_dequant",
     "routed_mode",
 ]
@@ -69,9 +59,7 @@ ACT_GPTOSS, ACT_SILU, ACT_GELU_TANH, ACT_GELU = 0, 1, 2, 3
 
 
 def _eager_out_of_dynamo(fn):
-    """fn inlined while Dynamo traces it, and run with Dynamo off otherwise. When Inductor skips a compiled frame
-    (SkipFrame, e.g. bfloat16 on a T4) the frame runs eagerly but Dynamo still converts every nested frame, and the
-    eager branches here (pointer tables, data_ptr, direct Triton launches) cannot be traced on their own."""
+    """Dynamo converts nested frames of a frame Inductor skipped, and the eager branches cannot be traced."""
     eager = torch.compiler.disable(fn)
 
     @functools.wraps(fn)
@@ -97,11 +85,10 @@ NF4_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", -1)
 NF4_MAX_SLOTS = None if NF4_MAX_SLOTS < 0 else NF4_MAX_SLOTS
 NF4_SLOTS_PER_EXPERT = 1.0
 BF16_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_MAX_SLOTS", 32)
-# Under a CUDA-graph decode step below sm80 the other path (torch._grouped_mm over host-copied offsets) cannot be
-# captured, so the routed kernels serve every row up to this many slots there (16 rows x top_k 8). Setting
-# UNSLOTH_MOE_ROUTED_MAX_SLOTS keeps main's rule instead, graph steps included (more than one row then takes the
-# other path, so below sm80 such a step is not captured).
+# Slot caps for CUDA-graph steps below sm80 (no torch._grouped_mm) unless UNSLOTH_MOE_ROUTED_MAX_SLOTS is set.
 GRAPH_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_GRAPH_MAX_SLOTS", 128)
+# Above 16 slots _expert_config changes its tiles: on a T4 24 take twice as long as eager experts, 48 take 40 times.
+BF16_GRAPH_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_GRAPH_MAX_SLOTS", 16)
 _SLOTS_PINNED = "UNSLOTH_MOE_ROUTED_MAX_SLOTS" in os.environ
 
 
@@ -149,9 +136,12 @@ if triton is not None:
         return tl.sum(part * a, axis = 1)
 
     @triton.jit
-    def _expert_tables(e, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, NESTED: tl.constexpr, STACKED: tl.constexpr):  # double quant / stacked weights vs pointer table
+    def _expert_tables(e, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, SPOTS, NESTED: tl.constexpr, STACKED: tl.constexpr):  # double quant / 0 pointer table, 1 stacked, 2 stacked but for the codes
         if STACKED:
             W = W_PTRS
+            if STACKED == 2:
+                # Not a pointer from a table: Triton has to see that it is aligned, else the kernel takes twice as long.
+                W += tl.load(SPOTS + e) * 16
             A = A_PTRS
             A2 = A2_PTRS
             C2 = C2_PTRS
@@ -229,7 +219,7 @@ if triton is not None:
 
     @triton.jit
     def _routed_gate_up_kernel(
-        X, IDX, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, LUT, BIAS, LORA_B, LORA_H, OUT, N, K,
+        X, IDX, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, SPOTS, LUT, BIAS, LORA_B, LORA_H, OUT, N, K,
         alpha, limit, scaling, stride_be, stride_bn, stride_br,
         TOP_K: tl.constexpr, BLOCKSIZE: tl.constexpr, BLOCKSIZE2: tl.constexpr, NESTED: tl.constexpr,  # top-k / nf4 block / nested block / double quant
         STACKED: tl.constexpr, ACT: tl.constexpr, INTERLEAVED: tl.constexpr,  # stacked weights / activation id / gate-up interleaved
@@ -241,7 +231,7 @@ if triton is not None:
         limit = limit.to(tl.float32)
         p = tl.program_id(0)
         e = tl.load(IDX + p).to(tl.int64)
-        W, A, A2, C2, offset = _expert_tables(e, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, NESTED, STACKED)
+        W, A, A2, C2, offset = _expert_tables(e, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, SPOTS, NESTED, STACKED)
         r = tl.arange(0, BLOCK_N)
         j = tl.program_id(1) * (BLOCK_N // 2) + r // 2
         if INTERLEAVED:
@@ -273,7 +263,7 @@ if triton is not None:
 
     @triton.jit
     def _routed_down_kernel(
-        X, IDX, RW, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, LUT, BIAS, LORA_B, LORA_H, OUT, N, K,
+        X, IDX, RW, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, SPOTS, LUT, BIAS, LORA_B, LORA_H, OUT, N, K,
         RW_STRIDE, scaling, stride_be, stride_bn, stride_br,
         TOP_K: tl.constexpr, DENSE_RW: tl.constexpr, BLOCKSIZE: tl.constexpr, BLOCKSIZE2: tl.constexpr,  # top-k / dense [T, E] weights / nf4 block / nested block
         NESTED: tl.constexpr, STACKED: tl.constexpr, BIAS_KIND: tl.constexpr, HAS_LORA: tl.constexpr,  # double quant / stacked / bias kind / LoRA
@@ -294,7 +284,7 @@ if triton is not None:
                 rw = tl.load(RW + t.to(tl.int64) * RW_STRIDE + e).to(tl.float32)
             else:
                 rw = tl.load(RW + t.to(tl.int64) * RW_STRIDE + k).to(tl.float32)
-            W, A, A2, C2, offset = _expert_tables(e, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, NESTED, STACKED)
+            W, A, A2, C2, offset = _expert_tables(e, W_PTRS, A_PTRS, A2_PTRS, C2_PTRS, OFFSETS, SPOTS, NESTED, STACKED)
             if STACKED:
                 wrows = e * N + rows64
             else:
@@ -472,7 +462,7 @@ if triton is not None:
         tl.store(out_ptr, acc.to(OUT.dtype.element_ty), mask = hit[:, None] & nmask[None, :])
 
 
-# NF4 table `tb`: dict of w / a / a2 / c2 / off, lut, bias, N, K, blocksize(2), nested, stacked.
+# NF4 table `tb`: dict of w / a / a2 / c2 / off, lut, bias, N, K, blocksize(2), nested, stacked (0, 1 or 2: see placed_nf4), spots.
 
 def _block_k(K, blocksize):
     return max(blocksize, min(1024, triton.next_power_of_2(K)))
@@ -518,18 +508,51 @@ def _bias_args(tb):
     return bias, tb["bias_kind"]
 
 
+_NATIVE = None  # unsloth's kernels for a few routed slots: they read an expert once for all slots that share it
+
+
+def _native(tb, slots, x):
+    global _NATIVE
+    if _NATIVE is None:
+        try:
+            from unsloth.kernels import nf4_experts_cuda as _NATIVE
+        except Exception:  # an older unsloth beside this zoo
+            _NATIVE = False
+    if tb.get("stacked") == 2 and not getattr(_NATIVE, "READS_SPOTS", False):
+        return None
+    return _NATIVE if _NATIVE and _NATIVE.takes(tb, slots, x) else None
+
+
+NATIVE_MAX_SLOTS = 320  # 32 rows of 10 experts, the most that was timed
+
+
+def _native_takes_more(state, slots, x):
+    """unsloth's kernels read a shared expert once, so they also win with up to two slots per expert."""
+    return (
+        isinstance(state, dict) and NF4_MAX_SLOTS is None and slots <= min(2 * state["E"], NATIVE_MAX_SLOTS)
+        and not torch.compiler.is_compiling() and not state.get("own_gate") and x.dtype in (torch.bfloat16, torch.float16)
+        and _native(state["gate_up"], slots, x) is not None and _native(state["down"], slots, None) is not None
+    )
+
+
 def _gate_up(x, idx, tb, top_k, lora, alpha, limit, out, act = ACT_GPTOSS, interleaved = True):
     block_k = _block_k(tb["K"], tb["blocksize"])
     B, H, scaling, r, bs, kind = _lora_args(lora, tb["lut"])
     bias, bias_kind = _bias_args(tb)
+    native = _native(tb, idx.numel(), x)
+    if native is not None and native.gate_up(
+        x, idx, tb, top_k, None if lora is None else (B, H, scaling, r, bs, kind), bias, bias_kind,
+        float(alpha), float(limit), out, act, interleaved,
+    ):
+        return out
     # Launches on the tensors' device, not the current one (multi-GPU device_map).
     _fast_launch(
         _routed_gate_up_kernel, (idx.numel(), triton.cdiv(tb["N"], 4)),
-        (x, idx, tb["w"], tb["a"], tb["a2"], tb["c2"], tb["off"], tb["lut"],
+        (x, idx, tb["w"], tb["a"], tb["a2"], tb["c2"], tb["off"], tb["lut"] if tb.get("spots") is None else tb["spots"], tb["lut"],
          bias if bias is not None else tb["lut"], B, H, out, tb["N"], tb["K"],
          float(alpha), float(limit), scaling, bs[0], bs[1], bs[2]),
         dict(TOP_K = top_k, BLOCKSIZE = tb["blocksize"], BLOCKSIZE2 = tb["blocksize2"], NESTED = tb["nested"],
-             STACKED = tb.get("stacked", False), ACT = act, INTERLEAVED = interleaved,
+             STACKED = int(tb.get("stacked", 0)), ACT = act, INTERLEAVED = interleaved,
              BIAS_KIND = bias_kind, HAS_LORA = lora is not None, R = r, R_PAD = triton.next_power_of_2(r),
              LORA_KIND = kind, BLOCK_N = 4, BLOCK_K = block_k, EVEN_K = _even_k(tb["K"], block_k)),
         x.get_device(), (out,), num_warps = 4, enable_fp_fusion = True,
@@ -541,13 +564,18 @@ def _down(x, idx, rw, dense_rw, tb, top_k, lora, out):
     block_k = _block_k(tb["K"], tb["blocksize"])
     B, H, scaling, r, bs, kind = _lora_args(lora, tb["lut"])
     bias, bias_kind = _bias_args(tb)
+    native = _native(tb, idx.numel(), x)
+    if native is not None and native.down(
+        x, idx, rw, dense_rw, tb, top_k, None if lora is None else (B, H, scaling, r, bs, kind), bias, bias_kind, out,
+    ):
+        return out
     _fast_launch(
         _routed_down_kernel, (out.shape[0], triton.cdiv(tb["N"], 4)),
-        (x, idx, rw, tb["w"], tb["a"], tb["a2"], tb["c2"], tb["off"], tb["lut"],
+        (x, idx, rw, tb["w"], tb["a"], tb["a2"], tb["c2"], tb["off"], tb["lut"] if tb.get("spots") is None else tb["spots"], tb["lut"],
          bias if bias is not None else tb["lut"], B, H, out, tb["N"], tb["K"],
          rw.stride(0), scaling, bs[0], bs[1], bs[2]),
         dict(TOP_K = top_k, DENSE_RW = dense_rw, BLOCKSIZE = tb["blocksize"], BLOCKSIZE2 = tb["blocksize2"],
-             NESTED = tb["nested"], STACKED = tb.get("stacked", False), BIAS_KIND = bias_kind,
+             NESTED = tb["nested"], STACKED = int(tb.get("stacked", 0)), BIAS_KIND = bias_kind,
              HAS_LORA = lora is not None, R = r, R_PAD = triton.next_power_of_2(r), LORA_KIND = kind,
              BLOCK_N = 4, BLOCK_K = block_k, EVEN_K = _even_k(tb["K"], block_k)),
         x.get_device(), (out,), num_warps = 4, enable_fp_fusion = True,
@@ -555,10 +583,10 @@ def _down(x, idx, rw, dense_rw, tb, top_k, lora, out):
     return out
 
 
-def _tb(w, a, a2, c2, off, lut, bias, N, K, blocksize, blocksize2, nested, bias_kind, stacked):
+def _tb(w, a, a2, c2, off, lut, bias, N, K, blocksize, blocksize2, nested, bias_kind, stacked, spots = None):
     return dict(w = w, a = a, a2 = a2, c2 = c2, off = off, lut = lut, bias = bias, N = N, K = K,
                 blocksize = blocksize, blocksize2 = blocksize2, nested = nested, bias_kind = bias_kind,
-                stacked = stacked)
+                stacked = stacked, spots = spots)
 
 
 if triton is not None:
@@ -568,13 +596,13 @@ if triton is not None:
     def _gate_up_op(
         x: torch.Tensor, idx: torch.Tensor, w: torch.Tensor, a: torch.Tensor, a2: torch.Tensor,
         c2: torch.Tensor, off: torch.Tensor, lut: torch.Tensor, bias: Optional[torch.Tensor],
-        N: int, K: int, blocksize: int, blocksize2: int, nested: bool, bias_kind: int, stacked: bool,
+        N: int, K: int, blocksize: int, blocksize2: int, nested: bool, bias_kind: int, stacked: int,
         top_k: int, lora_b: Optional[torch.Tensor], lora_b_list: List[torch.Tensor],
         lora_h: Optional[torch.Tensor], scaling: float, alpha: float, limit: float, act: int, interleaved: bool,
-        bias_list: List[torch.Tensor],
+        bias_list: List[torch.Tensor], spots: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         tb = _tb(w, a, a2, c2, off, lut, list(bias_list) if bias_list else bias, N, K, blocksize, blocksize2,
-                 nested, bias_kind, stacked)
+                 nested, bias_kind, stacked, spots)
         lora = _op_lora(lora_b, lora_b_list, lora_h, scaling)
         out = torch.empty((idx.numel(), N // 2), dtype = torch.float32, device = x.device)
         return _gate_up(x, idx, tb, top_k, lora, alpha, limit, out, act, interleaved)
@@ -582,7 +610,7 @@ if triton is not None:
     @_gate_up_op.register_fake
     def _routed_nf4_gate_up_fake(x, idx, w, a, a2, c2, off, lut, bias, N, K, blocksize, blocksize2, nested,
                                  bias_kind, stacked, top_k, lora_b, lora_b_list, lora_h, scaling, alpha, limit,
-                                 act, interleaved, bias_list):
+                                 act, interleaved, bias_list, spots = None):
         return x.new_empty((idx.numel(), N // 2), dtype = torch.float32)
 
     @torch.library.custom_op("unsloth_zoo::routed_nf4_down", mutates_args = ())
@@ -590,12 +618,12 @@ if triton is not None:
         x: torch.Tensor, idx: torch.Tensor, rw: torch.Tensor, dense_rw: bool, w: torch.Tensor,
         a: torch.Tensor, a2: torch.Tensor, c2: torch.Tensor, off: torch.Tensor, lut: torch.Tensor,
         bias: Optional[torch.Tensor], N: int, K: int, blocksize: int, blocksize2: int, nested: bool,
-        bias_kind: int, stacked: bool, top_k: int, lora_b: Optional[torch.Tensor],
+        bias_kind: int, stacked: int, top_k: int, lora_b: Optional[torch.Tensor],
         lora_b_list: List[torch.Tensor], lora_h: Optional[torch.Tensor], scaling: float,
-        out_dtype: torch.dtype, bias_list: List[torch.Tensor],
+        out_dtype: torch.dtype, bias_list: List[torch.Tensor], spots: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         tb = _tb(w, a, a2, c2, off, lut, list(bias_list) if bias_list else bias, N, K, blocksize, blocksize2,
-                 nested, bias_kind, stacked)
+                 nested, bias_kind, stacked, spots)
         lora = _op_lora(lora_b, lora_b_list, lora_h, scaling)
         out = torch.empty((idx.numel() // top_k, N), dtype = out_dtype, device = x.device)
         return _down(x, idx, rw, dense_rw, tb, top_k, lora, out)
@@ -603,7 +631,7 @@ if triton is not None:
     @_down_op.register_fake
     def _routed_nf4_down_fake(x, idx, rw, dense_rw, w, a, a2, c2, off, lut, bias, N, K, blocksize, blocksize2,
                               nested, bias_kind, stacked, top_k, lora_b, lora_b_list, lora_h, scaling, out_dtype,
-                              bias_list):
+                              bias_list, spots = None):
         return x.new_empty((idx.numel() // top_k, N), dtype = out_dtype)
 
 
@@ -611,7 +639,7 @@ def _table_args(tb):
     bias = tb["bias"]
     return (tb["w"], tb["a"], tb["a2"], tb["c2"], tb["off"], tb["lut"], None if isinstance(bias, (list, tuple)) else bias,
             tb["N"], tb["K"], tb["blocksize"], tb["blocksize2"], tb["nested"], tb["bias_kind"],
-            tb.get("stacked", False))
+            int(tb.get("stacked", 0)))
 
 
 def _bias_list(tb):
@@ -635,8 +663,7 @@ def _lora_op_args(lora):
 
 
 def _flat_index(idx):
-    """idx flattened with unit stride: the kernels read expert ids at IDX + p, and reshape(-1) of a strided view
-    (a column slice of the router's top-k) can keep a non-unit stride and read the wrong ids."""
+    """Kernels read ids at IDX + p, so a strided view would give wrong ids."""
     return idx.reshape(-1).contiguous()
 
 
@@ -646,7 +673,7 @@ def routed_gate_up(x, idx, tb, top_k, alpha, limit, lora = None, act = ACT_GPTOS
     if torch.compiler.is_compiling():
         return torch.ops.unsloth_zoo.routed_nf4_gate_up(
             x, idx, *_table_args(tb), top_k, *_lora_op_args(lora), float(alpha), float(limit),
-            int(act), bool(interleaved), _bias_list(tb))
+            int(act), bool(interleaved), _bias_list(tb), tb.get("spots"))
     # Eager launches directly: the dispatcher costs tens of us per call at decode sizes.
     out = torch.empty((idx.numel(), tb["N"] // 2), dtype = torch.float32, device = x.device)
     return _gate_up(x, idx, tb, top_k, lora, alpha, limit, out, act, interleaved)
@@ -657,7 +684,7 @@ def routed_down(x, idx, rw, dense_rw, tb, top_k, out_dtype, lora = None):
     idx = _flat_index(idx)
     if torch.compiler.is_compiling():
         return torch.ops.unsloth_zoo.routed_nf4_down(
-            x, idx, rw, dense_rw, *_table_args(tb), top_k, *_lora_op_args(lora), out_dtype, _bias_list(tb))
+            x, idx, rw, dense_rw, *_table_args(tb), top_k, *_lora_op_args(lora), out_dtype, _bias_list(tb), tb.get("spots"))
     out = torch.empty((idx.numel() // top_k, tb["N"]), dtype = out_dtype, device = x.device)
     return _down(x, idx, rw, dense_rw, tb, top_k, lora, out)
 
@@ -814,9 +841,7 @@ def routed_lora_a(x, idx, a, row_div = 1):
 
 
 def routed_lora_b(base, h, idx, b, scaling, prev = None):
-    """fp32 [P, out]: base + (prev + scaling * h[p] @ b[idx[p]]) for a stacked [E, r, out] b.
-
-    base (any float dtype, unit last stride) and prev (fp32 [P, out], an earlier term) may be None."""
+    """fp32 [P, out]: base + prev + scaling * h[p] @ b[idx[p]]; base and prev may be None."""
     idx, h = _flat_index(idx), h.contiguous()
     prev = prev.contiguous() if prev is not None else None
     if base is not None and base.stride(-1) != 1:
@@ -1170,11 +1195,7 @@ def routed_fused_enabled():
 def routed_bf16_gate_up_act(x, idx, w_gu, b_gu = None, lora_a = None, lora_b = None, lora_h = None, scaling = 0.0,
                             top_k = 1, act = ACT_SILU, interleaved = False, alpha = 1.702, limit = 7.0,
                             out_dtype = torch.float32):
-    """[P, I] gated activation of x[p // top_k] @ w_gu[idx[p]] + b_gu + scaling * (x @ A) @ B, computed in
-    fp32 and stored as out_dtype.
-
-    lora_a [E, H, r] / lora_b [E, r, 2I], any strides. lora_h ([P, r] or [S, P, r] fp32 partials)
-    replaces the in-kernel A product when given."""
+    """lora_h ([P, r] or [S, P, r] fp32 partials) replaces the in-kernel x @ A when given."""
     idx = _flat_index(idx)
     if torch.compiler.is_compiling():
         return torch.ops.unsloth_zoo.routed_bf16_gate_up_act(
@@ -1388,6 +1409,27 @@ def prepare_stacked_nf4(experts, hidden_dim = None):
     return state
 
 
+# offloaded_experts.py: tables of a module whose experts lie apart from each other, not in one stack.
+PLACED_EXPERTS = "_unsloth_placed_experts"
+
+
+def placed_nf4(state, spots):
+    """`state` for experts whose codes lie anywhere, their scales still in one stack: spots[0 or 1] is for gate_up or down
+    what place_nf4 writes. None if the addresses cannot be written this way."""
+    out = dict(state)
+    for name, row in zip(("gate_up", "down"), spots):
+        tb = state[name]
+        if tb["N"] * tb["K"] % 32 or row.data_ptr() % 16:
+            return None
+        out[name] = dict(tb, w = row.view(torch.uint8), spots = row, stacked = 2)
+    return out
+
+
+def place_nf4(tb, expert, address):
+    """The entry of tb["spots"] for an expert at `address`: tb["w"] + 16 * entry + its place in a stack = address."""
+    return (address - tb["w"].data_ptr() - expert * (tb["N"] * tb["K"] // 2)) // 16
+
+
 _DECLINED = set()
 
 
@@ -1505,13 +1547,17 @@ def _live_biases(experts, state):
     return out
 
 
-def _stash_lora(experts):
+def _stash_lora(experts, hidden_dim, gate_up_dim):
     """(gate_up terms, down terms) from the ParamWrapper stash; False for other adapter setups."""
     from .moe_utils import take_moe_lora_stash, _has_lora_adapters
     gu = take_moe_lora_stash(experts, "gate_up_proj")
     dn = take_moe_lora_stash(experts, "down_proj")
     if (gu is None and _has_lora_adapters(experts.gate_up_proj)) or (dn is None and _has_lora_adapters(experts.down_proj)):
         return False
+    if hasattr(gu, "in_place"):
+        gu = gu.in_place(hidden_dim, gate_up_dim) or gu
+    if hasattr(dn, "in_place"):
+        dn = dn.in_place(gate_up_dim // 2, hidden_dim) or dn
     for got in (gu, dn):
         # Anything but (first [E, in, r], second [E, r, out], scaling, ...) is not per-expert LoRA.
         if got is not None and (
@@ -1544,8 +1590,6 @@ OWN_GATE_MAX_SLOTS = _env_int("UNSLOTH_MOE_ROUTED_OWN_GATE_MAX_SLOTS", 32)
 
 
 def _nf4_own_gate(experts, state, x, idx, rw, top_k, gu_lora, dn_lora, out_dtype):
-    """Stacked NF4 experts with their own _apply_gate: dequantize only the routed experts (bit-exact), one batched
-    GEMV per projection, the module's gate between them, routed outputs weighted and summed in fp32."""
     from .moe_utils import _apply_own_gate
     gu_tb, dn_tb = state["gate_up"], state["down"]
     T, H = x.shape
@@ -1615,8 +1659,7 @@ def _bf16_supported(device):
     return _bf16_supported_index(device.index if device.index is not None else torch.cuda.current_device())
 
 
-# Below sm80 (T4) the 16-bit routed kernels only pay off for one-token decode, since grouped_mm is faster from 2 tokens
-# up; this lists the visible CUDA devices below sm80, built once.
+# Visible CUDA devices below sm80, where grouped_mm beats the 16-bit routed kernels from 2 tokens up.
 _SUB_SM80_DEVICES = None
 
 
@@ -1642,10 +1685,9 @@ def _graph_decode_step():
 
 
 def bf16_routes(one_token_only, rows, slots, graph_step = False):
-    """Whether the 16-bit routed kernels take a call of rows tokens and slots (token, expert) pairs.
-    one_token_only: the device is below sm80, where eager grouped_mm wins from 2 rows up but cannot be captured."""
+    """Whether the 16-bit routed kernels take a call. one_token_only: below sm80, eager wins from 2 rows up."""
     if graph_step and one_token_only and not _SLOTS_PINNED:
-        return slots <= max(BF16_MAX_SLOTS, GRAPH_MAX_SLOTS)
+        return slots <= BF16_GRAPH_MAX_SLOTS
     return slots <= BF16_MAX_SLOTS and not (one_token_only and rows > 1)
 
 
@@ -1723,7 +1765,10 @@ def routed_moe_forward(experts, hidden_states, top_k_index, top_k_weights):
     hidden_dim = hidden_states.shape[-1]
     gu_param = getattr(experts, "gate_up_proj", None)
     nf4 = getattr(gu_param, "quant_state", None) is not None
-    if nf4:
+    placed = experts.__dict__.get(PLACED_EXPERTS)
+    if placed is not None:
+        state = placed
+    elif nf4:
         # Built eagerly (data_ptr is not traceable), even on calls too large to route.
         if torch.compiler.is_compiling():
             # Without a live read (torch < 2.10) a compiled call cannot see a requantize: fall back.
@@ -1732,11 +1777,13 @@ def routed_moe_forward(experts, hidden_states, top_k_index, top_k_weights):
             state = _live_quant(experts, state) if ok else None
         else:
             state = prepare_stacked_nf4(experts, hidden_dim)
+    if nf4:
         if not isinstance(state, dict):
             return None
         graph_step = _graph_decode_step()
         sub = graph_step and not routed_16bit_supported(hidden_states.device)
-        if not nf4_routes(state["E"], top_k_index.numel(), sub, graph_step):
+        many = not nf4_routes(state["E"], top_k_index.numel(), sub, graph_step)
+        if many and not (mode != "grouped" and _native_takes_more(state, top_k_index.numel(), hidden_states)):
             return None
         if state.get("own_gate"):
             if top_k_index.numel() > OWN_GATE_MAX_SLOTS:
@@ -1752,14 +1799,14 @@ def routed_moe_forward(experts, hidden_states, top_k_index, top_k_weights):
         views = _bf16_views(experts, hidden_dim)
         if views is None or not bf16_routes(views[4], top_k_index.shape[0], top_k_index.numel(), _graph_decode_step()):
             return None
-    lora = _stash_lora(experts)
-    if lora is False:
-        return None
-    gu_lora, dn_lora = lora
     if nf4:
         E, I2 = state["E"], state["gate_up"]["N"]
     else:
         E, I2 = views[0].shape[0], views[0].shape[2]
+    lora = _stash_lora(experts, hidden_dim, I2)
+    if lora is False:
+        return None
+    gu_lora, dn_lora = lora
     # Each term must index this module's experts: first [E, in, r], second [E, r, out].
     for got, n_in, n_out in ((gu_lora, hidden_dim, I2), (dn_lora, I2 // 2, hidden_dim)):
         if got is not None and (tuple(got[0].shape[:2]) != (E, n_in) or got[1].shape[0] != E or got[1].shape[2] != n_out):

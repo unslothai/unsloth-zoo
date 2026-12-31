@@ -1,20 +1,6 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""DoRA safetensors merge: dense matches PEFT; MoE-expert DoRA is refused rather than dropped."""
 import copy
 
 import pytest
@@ -50,7 +36,6 @@ def test_dora_merge_matches_peft():
     cfg = LoraConfig(r=8, lora_alpha=16, target_modules=["q_proj"], use_dora=True)
     pm = get_peft_model(copy.deepcopy(base), cfg)
 
-    # Give the adapter a non-trivial delta and magnitude so DoRA actually rescales.
     for n, p in pm.named_parameters():
         if n.endswith("lora_B.default.weight"):
             with torch.no_grad():
@@ -66,7 +51,6 @@ def test_dora_merge_matches_peft():
             W_peft = p.detach().float().clone()
     assert W_peft is not None
 
-    # Unsloth merge path: capture stats (must NOT raise on DoRA) then fold via _merge_lora.
     result = create_lora_statistics(pm, merge_into_original=True, return_state_dict=True)
     lora_weights = result[0] if isinstance(result, tuple) else result
     stats = _find_q_stats(lora_weights)
@@ -81,7 +65,6 @@ def test_dora_merge_matches_peft():
 
 
 def test_plain_lora_unaffected():
-    """A non-DoRA adapter has magnitude None and merges as W0 + alpha*BA."""
     from peft import LoraConfig, get_peft_model
 
     torch.manual_seed(1)
@@ -117,8 +100,7 @@ def test_dora_on_moe_expert_is_refused():
 
 
 def test_dora_on_embedding_is_refused():
-    """DoRA on Embedding has no mergeable lora_A/B (PEFT uses lora_embedding_A/B), so _merge_lora
-    would silently drop it; assert_same_keys ignores magnitude, so it must be refused loudly."""
+    """DoRA on Embedding has no lora_A/B, so _merge_lora would silently drop it."""
     from peft import LoraConfig, get_peft_model
 
     class _WithEmbed(nn.Module):
@@ -139,7 +121,7 @@ def test_dora_on_embedding_is_refused():
 
 
 def test_dora_on_mxfp4_packed_moe_is_refused(monkeypatch, tmp_path):
-    """MXFP4 MoE merge uses _merge_lora directly; must refuse DoRA, else an opaque 3D error."""
+    """MXFP4 MoE merge calls _merge_lora directly, so it must refuse DoRA itself."""
     import unsloth_zoo.saving_utils as su
     from safetensors.torch import save_file
 
@@ -152,7 +134,6 @@ def test_dora_on_mxfp4_packed_moe_is_refused(monkeypatch, tmp_path):
         },
         str(tmp_path / "model.safetensors"),
     )
-    # Patch the heavy mxfp4 machinery; only the DoRA-refuse behavior is under test.
     monkeypatch.setattr(su, "_convert_lora_keys_to_safetensor_format",
                         lambda lw, keys, model_class_name=None: lw)
     monkeypatch.setattr(su, "convert_moe_packed_tensors",
@@ -169,3 +150,35 @@ def test_dora_on_mxfp4_packed_moe_is_refused(monkeypatch, tmp_path):
             torch.float32, "GptOssForCausalLM",
             base_model_is_quantized=True, quant_type="mxfp4",
         )
+
+
+@pytest.mark.parametrize("use_dora", [False, True])
+@pytest.mark.parametrize("conv, kernel", [("Conv1d", 3), ("Conv2d", 1), ("Conv2d", 3), ("Conv3d", (2, 3, 3))])
+def test_a_convolution_merges_as_in_peft(conv, kernel, use_dora):
+    from peft import LoraConfig, get_peft_model
+    from unsloth_zoo.saving_utils import LoraStats, _merge_lora
+
+    torch.manual_seed(0)
+    model = torch.nn.Sequential(getattr(torch.nn, conv)(6, 10, kernel, bias = False))
+    base = model[0].weight.detach().clone()
+    model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["0"], use_dora = use_dora))
+    layer = model.base_model.model[0]
+    torch.nn.init.normal_(layer.lora_B["default"].weight, std = 0.1)
+    magnitude = layer.lora_magnitude_vector["default"].weight if use_dora else None
+    stats = LoraStats(
+        layer.base_layer, layer.lora_A["default"].weight.detach(), layer.lora_B["default"].weight.detach(),
+        layer.scaling["default"], magnitude = magnitude,
+    )
+    merged = _merge_lora(base.clone(), stats, "conv").cpu()
+    layer.merge()
+    assert merged.shape == base.shape and not torch.equal(merged, base)
+    torch.testing.assert_close(merged, layer.base_layer.weight.detach(), atol = 1e-5, rtol = 1e-5)
+
+
+def test_a_grouped_convolution_is_still_refused():
+    from unsloth_zoo.saving_utils import LoraStats, _merge_lora
+
+    conv = torch.nn.Conv2d(8, 8, 3, groups = 8, bias = False)
+    stats = LoraStats(conv, torch.randn(2, 1, 3, 3), torch.randn(8, 2, 1, 1), 1.0)
+    with pytest.raises(ValueError, match = "cannot merge a LoRA adapter"):
+        _merge_lora(conv.weight.detach().clone(), stats, "conv")

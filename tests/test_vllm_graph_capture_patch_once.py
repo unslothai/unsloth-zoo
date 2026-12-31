@@ -1,18 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 """patch_vllm() runs on every fast_inference load: its wrappers must not nest per load."""
 
@@ -75,7 +62,6 @@ def test_repeated_patch_wraps_capture_once(monkeypatch, version):
         assert result in ("captured", "captured_v0")
         assert captures and captures[0] is not gc.collect
         assert gc.collect.__name__ == "collect"
-        # Main ran this once per patch_vllm() call: 4 here.
         assert len(collects) == 1
 
 
@@ -111,8 +97,7 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
     AsyncLLMEngine = type("AsyncLLMEngine", (_Engine,), {"vllm_config": engine_config})
     MemAllocator = type("CuMemAllocator", (), {})
     def stub(*args, **kwargs): return None
-    # A full package chain: `import vllm.device_allocator.cumem as m` imports `vllm` itself first, so stubbing
-    # only the leaf modules fails with "No module named 'vllm'" wherever vLLM is not installed.
+    # Stub the whole package chain, or the import fails with "No module named 'vllm'" without vLLM.
     vllm_pkg = types.ModuleType("vllm")
     allocator_pkg = types.ModuleType("vllm.device_allocator")
     cumem = types.ModuleType("vllm.device_allocator.cumem")
@@ -143,6 +128,7 @@ def test_repeated_sleep_mode_patch_wraps_generate_once(monkeypatch):
 
 def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
     import importlib.machinery
+    import importlib.util
 
     class GPUModelRunner:
         def capture_model(self, *args, **kwargs):
@@ -170,15 +156,20 @@ def _fake_vllm_v2_only(monkeypatch, with_v2 = True):
         modules["vllm.v1.worker.gpu"] = modules["vllm.v1.worker.gpu.model_runner"] = None
     for name, value in modules.items():
         monkeypatch.setitem(sys.modules, name, value)
+    # Where the installed vLLM cannot start, Unsloth's find_spec hides every vllm name, these fakes too.
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda name, package = None: getattr(modules.get(name), "__spec__", None),
+    )
     return GPUModelRunner
 
 
 def test_runner_v2_only_is_patched_without_v1_warning(monkeypatch, capsys):
     v2 = _fake_vllm_v2_only(monkeypatch)
     vllm_utils.patch_vllm_graph_capture()
-    assert getattr(v2.capture_model, "_unsloth_graph_capture", False)
+    out = capsys.readouterr().out
+    assert getattr(v2.capture_model, "_unsloth_graph_capture", False), out
     assert v2().capture_model() == "captured_v2"
-    assert "Could not patch" not in capsys.readouterr().out
+    assert "Could not patch" not in out
 
 
 def test_missing_v1_without_v2_still_warns(monkeypatch, capsys):

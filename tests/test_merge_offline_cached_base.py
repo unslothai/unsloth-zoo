@@ -1,23 +1,9 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""HF_HUB_OFFLINE: a 16bit merge with a cached base must not query the Hub, which fails offline."""
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 
@@ -39,7 +25,7 @@ def _merge_on_the_cpu(monkeypatch):
 
 
 def _reset_hub_sessions():
-    # huggingface_hub 0.x sessions opened online ignore later HF_HUB_OFFLINE; reset them.
+    # huggingface_hub 0.x sessions opened online ignore a later HF_HUB_OFFLINE.
     from huggingface_hub import utils as hub_utils
 
     reset = getattr(hub_utils, "reset_sessions", None)
@@ -49,13 +35,12 @@ def _reset_hub_sessions():
 
 @pytest.fixture(autouse = True)
 def _fresh_hub_sessions():
-    # Also after the test, so an offline session does not leak into the next test in this worker.
+    # Reset after the test too, so an offline session does not leak.
     yield
     _reset_hub_sessions()
 
 
 def _offline_cache(monkeypatch, tmp_path, base_dir, with_safetensors = True):
-    """`base_dir` laid out as the cached `main` snapshot of REPO, with offline mode on."""
     from huggingface_hub import constants
 
     cache = tmp_path / "hub"
@@ -109,10 +94,14 @@ def test_a_cached_snapshot_without_safetensors_is_not_a_local_base(monkeypatch, 
     assert saving_utils.check_local_model_exists(REPO) is None
 
 
-def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path):
+@pytest.mark.parametrize("pinned", [False, True])
+def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path, pinned):
     peft_model, base_dir = _base(tmp_path)
     adapted = H.extract_adapted(peft_model)
     _offline_cache(monkeypatch, tmp_path, base_dir)
+    if pinned:
+        peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, REVISION
+        (tmp_path / "hub" / f"models--{REPO.replace('/', '--')}" / "refs" / "main").unlink()
     out_dir = os.path.join(str(tmp_path), "merged")
     merge_and_overwrite_lora(
         get_model_name = lambda *a, **k: REPO,
@@ -130,8 +119,45 @@ def test_merged_16bit_from_a_cached_base_offline(monkeypatch, tmp_path):
     )
 
 
+def test_offline_merge_does_not_take_the_weights_of_another_revision(monkeypatch, tmp_path):
+    peft_model, base_dir = _base(tmp_path)
+    _offline_cache(monkeypatch, tmp_path, base_dir)
+    peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, "1" * 40
+    out_dir = tmp_path / "merged"
+    with pytest.raises(RuntimeError, match = "1" * 40):
+        merge_and_overwrite_lora(
+            get_model_name = lambda *a, **k: REPO,
+            model = peft_model,
+            tokenizer = None,
+            save_directory = str(out_dir),
+            save_method = "merged_16bit",
+            output_dtype = torch.float32,
+            push_to_hub = False,
+        )
+    assert not list(out_dir.glob("*.safetensors"))
+
+
+def test_an_offline_quantized_revision_still_finds_its_16bit_weights(monkeypatch, tmp_path):
+    peft_model, base_dir = _base(tmp_path)
+    _offline_cache(monkeypatch, tmp_path, base_dir)
+    peft_model.config._name_or_path, peft_model.config._commit_hash = REPO, REVISION
+    asked = []
+    monkeypatch.setattr(saving_utils, "_resolve_fp8_16bit_sibling", lambda name, token = None: asked.append(name) or base_dir)
+    config_path = tmp_path / "hub" / f"models--{REPO.replace('/', '--')}" / "snapshots" / REVISION / "config.json"
+    config = json.loads(config_path.read_text())
+
+    config_path.write_text(json.dumps({**config, "quantization_config": {"quant_method": "fp8"}}))
+    merge_and_overwrite_lora(
+        get_model_name = lambda *a, **k: REPO, model = peft_model, save_directory = str(tmp_path / "merged"),
+        save_method = "merged_16bit", output_dtype = torch.float32,
+    )
+    assert asked == [REPO]
+
+    config_path.write_text(json.dumps({**config, "quantization_config": {"load_in_4bit": True, "bnb_4bit_quant_type": "nf4"}}))
+    assert saving_utils._offline_loaded_snapshot(REPO, peft_model) is None
+
+
 def test_offline_mode_holds_after_an_online_session_was_opened(monkeypatch, tmp_path):
-    # A session opened while online must not let the offline checks below reach the network.
     from huggingface_hub.utils import get_session
 
     get_session()

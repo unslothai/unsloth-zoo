@@ -1,19 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Per-expert 2D MoE LoRA (`experts.<i>.<proj>`) is servable on a 2D vLLM model; engine lookups are stubbed."""
 import types
 
 import pytest
@@ -108,7 +94,6 @@ def test_per_expert_adapter_still_goes_through_the_name_check(engine):
         vu._check_lora_is_servable(_model(), PER_EXPERT_KEYS, "the training model", {"r": 16})
 
 
-# Unstubbed: real process_packed_modules_mapping needs get_expert_mapping or keys look missing.
 import sys
 
 import torch.nn as nn
@@ -120,7 +105,7 @@ class _BaseLayerWithLoRA(nn.Module): pass
 
 
 def _parse_fine_tuned_lora_name(name, weights_mapper = None):
-    # vllm/lora/utils.py parse_fine_tuned_lora_name, without the mapper (none is set here).
+    # vllm/lora/utils.py parse_fine_tuned_lora_name, without the mapper.
     start_index = 2 if name.startswith("base_model.model.") else 0
     parts = name.split(".")
     if parts[-1] == "weight" and parts[-2] in ("lora_A", "lora_B"):
@@ -129,7 +114,7 @@ def _parse_fine_tuned_lora_name(name, weights_mapper = None):
 
 
 def _get_packed_modules_mapping(model):
-    # vllm/model_executor/utils.py: the model's static mapping, no expert expansion.
+    # vllm/model_executor/utils.py: static mapping, no expert expansion.
     return dict(getattr(model, "packed_modules_mapping", None) or {})
 
 
@@ -157,7 +142,7 @@ def _process_packed_modules_mapping_v0112(model):
 
 
 def _process_packed_modules_mapping_main(model, force_2d_moe = False, enable_moe_shared_loras = False):
-    # vllm/lora/utils.py main: get_moe_expert_mapping takes the first named module with get_expert_mapping, which is the RoutedExperts layer.
+    # vllm/lora/utils.py main: the first module with get_expert_mapping (RoutedExperts) is used.
     packed = _get_packed_modules_mapping(model)
     if not any(isinstance(m, _MoERunner) for m in model.modules()): return packed
     if (not model.is_3d_moe_weight) or force_2d_moe:
@@ -173,7 +158,7 @@ class _Experts(_MoERunner):
         super().__init__()
         self.names, self.num_experts = names, num_experts
         self.lora_base_layer_prefix = ""
-        if own_mapping:  # main: RoutedExperts.get_expert_mapping
+        if own_mapping:
             self.get_expert_mapping = lambda: _expert_mapping(
                 self.names, self.num_experts, self.lora_base_layer_prefix
             )
@@ -189,7 +174,7 @@ class _Node(nn.Module): pass
 
 
 ARCHS = {
-    # transformers 4.x Qwen3-MoE and Mixtral, as PEFT names the per-expert adapters
+    # transformers 4.x Qwen3-MoE and Mixtral, as PEFT names per-expert adapters
     "qwen3_moe": ("mlp", ("gate_proj", "down_proj", "up_proj")),
     "mixtral": ("block_sparse_moe", ("w1", "w2", "w3")),
 }
@@ -212,7 +197,6 @@ def _per_expert_keys(arch):
 
 
 def _build_engine(arch, flavor):
-    """A 2D MoE vLLM model plus the LoRAModelManager vLLM would build for it."""
     parent, projs = ARCHS[arch]
     on_main = flavor == "main"
 
@@ -221,7 +205,7 @@ def _build_engine(arch, flavor):
         packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
 
     root = _VllmMoe()
-    if not on_main:  # v0.11.2: get_expert_mapping lives on the CausalLM
+    if not on_main:
         root.get_expert_mapping = lambda: _expert_mapping(projs, NUM_EXPERTS, "")
     root.add_module("model", _Node())
     root.model.add_module("layers", nn.ModuleList())
@@ -236,7 +220,7 @@ def _build_engine(arch, flavor):
         getattr(layer, parent).add_module("experts", experts[-1])
         root.model.layers.append(layer)
 
-    # LoRAModelManager.__init__: packed mapping first, then _create_lora_modules wraps.
+    # LoRAModelManager.__init__ order: packed mapping first, then wrapping.
     process = _process_packed_modules_mapping_main if on_main else _process_packed_modules_mapping_v0112
     packed = process(root)
     modules = {}
@@ -246,7 +230,7 @@ def _build_engine(arch, flavor):
         owner = root.get_submodule(owner_name)
         owner._modules[leaf] = _Wrapped(module)
         modules[name] = owner._modules[leaf]
-    if on_main:  # FusedMoEWithLoRA.__init__ sets this on the wrapped RoutedExperts
+    if on_main:  # FusedMoEWithLoRA.__init__ sets this prefix.
         for e in experts: e.lora_base_layer_prefix = "base_layer."
     manager = types.SimpleNamespace(
         modules = modules, packed_modules_mapping = packed, _enable_mixed_moe_lora_format = False,
@@ -285,7 +269,7 @@ def _trainer(monkeypatch, vllm_model, manager, lora_config = None):
     runner = types.SimpleNamespace(model = vllm_model)
     if manager is not None:
         runner.lora_manager = types.SimpleNamespace(_adapter_manager = manager)
-    elif lora_config is not None:  # WorkerLoRAManager without a built LoRAModelManager
+    elif lora_config is not None:
         runner.lora_manager = types.SimpleNamespace(lora_config = lora_config)
     monkeypatch.setattr(vu, "_get_vllm_model_runner", lambda model: runner)
     return _model()
@@ -316,7 +300,7 @@ def test_per_expert_keys_resolve_through_the_real_name_check(monkeypatch, fake_v
         vu._check_lora_is_servable(model, keys + bad, "the training model", {"r": 16})
 
 
-# No-manager path must pass force_2d_moe = enable_mixed_moe_lora_format, or names are rejected.
+# The no-manager path must pass force_2d_moe = enable_mixed_moe_lora_format.
 @pytest.mark.parametrize("arch", sorted(ARCHS))
 def test_mixed_mode_3d_model_without_manager_expands_per_expert_names(monkeypatch, fake_vllm, arch):
     vllm_model, _, _ = _build_engine(arch, "main")
@@ -343,7 +327,6 @@ def test_v0112_builder_without_flag_parameters_is_called_with_the_model_only(mon
     assert vu._unmatched_lora_keys(model, _per_expert_keys("qwen3_moe")) == []
 
 
-# --- path loading: per-expert keys are not lone stacked halves ---------------------------
 def test_per_expert_keys_are_not_lone_stacked_expert_halves():
     keys = [k for k in _per_expert_keys("qwen3_moe") if "experts" in k]
     assert vu._moe_lone_expert_lora_prefixes(keys) == []

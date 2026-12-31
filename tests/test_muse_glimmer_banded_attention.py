@@ -1,5 +1,4 @@
-"""Muse Glimmer sliding layers route only to the banded O(S*w) kernel shared with gemma-4; CPU tests check deferral,
-SDPA parity, and idempotent install across the three TEMPORARY_PATCHES passes."""
+# SPDX-License-Identifier: AGPL-3.0-only
 import pytest
 import torch
 import torch.nn.functional as F
@@ -13,7 +12,6 @@ H, HKV, D = 4, 2, 8
 
 
 def _reference_band(q, k, v, w, scaling, ng):
-    """Full SDPA with the explicit causal+sliding band: what the model does today."""
     B, Hq, S, d = q.shape
     Hkv = k.shape[1]
     if ng > 1:
@@ -33,7 +31,6 @@ def _band_mask(S, w, device=DEVICE):
 
 
 class MuseGlimmerTextAttention:
-    """Stand-in carrying only the attributes the router gates on."""
     is_causal = True
     training = False
 
@@ -44,12 +41,11 @@ class MuseGlimmerTextAttention:
 
 
 class MuseGlimmerVisionAttention(MuseGlimmerTextAttention):
-    """Vision tower class name: must never be routed, whatever its flags say."""
+    """Vision tower class name: must never be routed."""
 
 
 @pytest.fixture(autouse=True)
 def _clean_router(monkeypatch):
-    """Gives each test a known wrapped sdpa and a clean env; the env readers are lru_cache(1), so cache_clear() must be called on them."""
     monkeypatch.delenv("UNSLOTH_MUSE_GLIMMER_BANDED_SDPA", raising=False)
     monkeypatch.delenv("UNSLOTH_MUSE_GLIMMER_BANDED_FORCE", raising=False)
     mg._enabled.cache_clear()
@@ -92,7 +88,6 @@ def test_registered_in_temporary_patches():
 
 @pytest.mark.parametrize("S", [W, 2 * W, 3 * W - 1])
 def test_defers_below_three_windows(_clean_router, S):
-    """Blocking into (w, 2w) tiles is a measured loss below 2w and break-even at 2w, so short-context finetunes must be left completely alone."""
     out, weights = _route(MuseGlimmerTextAttention(), S)
     assert out == "DEFERRED" and weights is None
     assert len(_clean_router) == 1
@@ -121,7 +116,6 @@ def test_defers_on_foreign_module(_clean_router):
 
 
 def test_defers_on_decode_step(_clean_router):
-    """Sq=1 against a long cache: the block kernel has no meaning there."""
     g = torch.Generator(device="cpu").manual_seed(0)
     q = torch.randn(1, H, 1, D, generator=g).to(DEVICE)
     k = torch.randn(1, HKV, S_ON, D, generator=g).to(DEVICE)
@@ -130,9 +124,41 @@ def test_defers_on_decode_step(_clean_router):
     assert out == "DEFERRED"
 
 
+@pytest.mark.parametrize("local", [True, False])
+@torch.no_grad()
+def test_one_token_grouped_decode(_clean_router, monkeypatch, local):
+    monkeypatch.setattr(mg, "_PACK_MASKED_DECODE", True, raising=False)
+    module = MuseGlimmerTextAttention(ng=16, is_local_attention=local)
+    gen = torch.Generator().manual_seed(349)
+    q = torch.randn(2, 32, 1, 128, generator=gen)
+    k, v = torch.randn(2, 2, 2, 137, 128, generator=gen).unbind()
+    mask = torch.zeros(2, 1, 1, 137, dtype=torch.bool)
+    mask[0, :, :, 7:104] = True
+    mask[1, :, :, 12:102] = True
+    scale = 0.083
+    expected = F.scaled_dot_product_attention(
+        q, k.repeat_interleave(16, 1), v.repeat_interleave(16, 1), attn_mask=mask, scale=scale,
+    )
+    call = mg._sdpa_maybe_muse_glimmer_banded
+    out, _ = call(module, q, k, v, mask, scaling=scale)
+    assert not _clean_router
+    torch.testing.assert_close(out, expected.transpose(1, 2))
+    for other in (None, mask.expand(-1, 32, -1, -1), mask.float()):
+        assert call(module, q, k, v, other)[0] == "DEFERRED"
+    assert call(module, q, k, v, mask, dropout=0.1)[0] == "DEFERRED"
+    assert call(module, q, k, v, mask, position_bias=q)[0] == "DEFERRED"
+    with torch.enable_grad():
+        assert call(module, q, k, v, mask)[0] == "DEFERRED"
+    module.training = True
+    assert call(module, q, k, v, mask)[0] == "DEFERRED"
+    module.training = False
+    monkeypatch.setattr(mg, "_PACK_MASKED_DECODE", False)
+    assert call(module, q, k, v, mask)[0] == "DEFERRED"
+
+
 def test_defers_on_padded_mask(_clean_router):
     mask = _band_mask(S_ON, W).clone()
-    mask[..., :, S_ON // 2] = False                 # a padded key column
+    mask[..., :, S_ON // 2] = False
     out, _ = _route(MuseGlimmerTextAttention(), S_ON, mask=mask)
     assert out == "DEFERRED"
 
@@ -211,7 +237,7 @@ def _sdpa_registry():
 
 
 def test_compiled_deferral_does_not_recompile(_clean_router):
-    """A traced counter recompiled every call; under DDP that raised CheckpointError (unsloth#14063)."""
+    """A traced counter recompiled every call and raised CheckpointError under DDP (unsloth#14063)."""
     from torch._dynamo.testing import CompileCounter
 
     mg._ORIG_SDPA[0] = lambda module, q, k, v, mask, **kw: (q.transpose(1, 2) * 2, None)
@@ -233,7 +259,6 @@ def test_compiled_deferral_does_not_recompile(_clean_router):
 
 
 def test_compiled_banded_path_does_not_recompile(_clean_router):
-    """The engaged counters are not traced either: a maskless banded call recompiled on every count."""
     from torch._dynamo.testing import CompileCounter
 
     module = MuseGlimmerTextAttention()
@@ -254,17 +279,17 @@ def test_compiled_banded_path_does_not_recompile(_clean_router):
     assert counter.frame_count == 1
 
 def test_patch_is_idempotent():
-    """unsloth applies TEMPORARY_PATCHES three times per process (init, pre_compile, post_compile), so a repeat install must not stack a wrapper."""
+    """TEMPORARY_PATCHES runs three times per process; a repeat install must not stack."""
     registry = _sdpa_registry()
     original = registry["sdpa"]
     prev_box = mg._ORIG_SDPA[0]
 
-    # Importing unsloth already ran TEMPORARY_PATCHES, so install a known plain sdpa rather than starting from whatever this process has installed.
+    # Importing unsloth already patched sdpa, so install a known plain one.
     def plain_sdpa(module, q, k, v, mask, **kw):
         return "PLAIN", None
 
     try:
-        registry["sdpa"] = plain_sdpa
+        registry["sdpa"], mg._ORIG_SDPA[0] = plain_sdpa, None
         mg.patch_muse_glimmer_banded_sliding_attention()
         installed = registry["sdpa"]
         assert installed is not plain_sdpa
@@ -277,7 +302,7 @@ def test_patch_is_idempotent():
 
 
 def test_patch_preserves_wrapped_router_sentinels():
-    """gemma-4's re-entry guard reads its sentinel only off the installed sdpa entry, so this router must keep that sentinel visible or gemma-4 wraps again."""
+    """gemma-4 reads its re-entry sentinel off the installed sdpa."""
     registry = _sdpa_registry()
     original = registry["sdpa"]
     prev_box = mg._ORIG_SDPA[0]
@@ -288,7 +313,7 @@ def test_patch_preserves_wrapped_router_sentinels():
 
     gemma4_like._unsloth_gemma4_flash = True
     try:
-        registry["sdpa"] = gemma4_like
+        registry["sdpa"], mg._ORIG_SDPA[0] = gemma4_like, None
         mg.patch_muse_glimmer_banded_sliding_attention()
         installed = registry["sdpa"]
         assert installed is not gemma4_like
@@ -299,15 +324,13 @@ def test_patch_preserves_wrapped_router_sentinels():
     finally:
         registry["sdpa"] = original
         mg._ORIG_SDPA[0] = prev_box
-        # Restore attributes exactly: popping the forwarded sentinel stripped the real sentinel once chained over
-        # gemma-4, so the next pass wrapped gemma-4 and SDPA recursed (muse -> gemma-4 -> muse).
+        # Restore exactly: popping the sentinel made gemma-4 wrap again and SDPA recurse.
         attrs = vars(mg._sdpa_maybe_muse_glimmer_banded)
         attrs.clear()
         attrs.update(prev_attrs)
 
 
 def test_sentinel_test_leaves_a_live_chain_intact():
-    """Run against the chain unsloth installs: gemma-4's router under this one."""
     gf = pytest.importorskip("unsloth_zoo.temporary_patches.gemma4_flash_sliding")
     registry = _sdpa_registry()
     saved = (registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0])
@@ -321,14 +344,13 @@ def test_sentinel_test_leaves_a_live_chain_intact():
 
     try:
         vars(mg._sdpa_maybe_muse_glimmer_banded).pop("_unsloth_gemma4_flash", None)
-        registry["sdpa"] = stock
+        registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0] = stock, None, None
         gf.patch_gemma4_flash_sliding()
         mg.patch_muse_glimmer_banded_sliding_attention()
         assert registry["sdpa"] is mg._sdpa_maybe_muse_glimmer_banded
 
         test_patch_preserves_wrapped_router_sentinels()
 
-        # A later patch pass must find both routers already installed.
         gf.patch_gemma4_flash_sliding()
         mg.patch_muse_glimmer_banded_sliding_attention()
         assert gf._ORIG_SDPA[0] is stock
@@ -340,6 +362,81 @@ def test_sentinel_test_leaves_a_live_chain_intact():
         ):
             vars(function).clear()
             vars(function).update(attrs)
+
+
+@pytest.fixture
+def fresh_sdpa_chain():
+    gf = pytest.importorskip("unsloth_zoo.temporary_patches.gemma4_flash_sliding")
+    from transformers.integrations.sdpa_attention import sdpa_attention_forward
+    registry = _sdpa_registry()
+    routers = mg._sdpa_maybe_muse_glimmer_banded, gf._sdpa_maybe_flash_sliding
+    saved = registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0], [dict(vars(router)) for router in routers]
+    for router in routers: vars(router).clear()
+    registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0] = sdpa_attention_forward, None, None
+
+    def install():
+        gf.patch_gemma4_flash_sliding()
+        mg.patch_muse_glimmer_banded_sliding_attention()
+
+    install()
+    yield registry, gf, install
+    registry["sdpa"], mg._ORIG_SDPA[0], gf._ORIG_SDPA[0], attrs = saved
+    for router, old in zip(routers, attrs):
+        vars(router).clear()
+        vars(router).update(old)
+
+
+LAYERS = ["sliding_attention", "sliding_attention", "full_attention"] * 2
+TINY = dict(vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_attention_heads = 2, num_key_value_heads = 1,
+            head_dim = 16, num_hidden_layers = len(LAYERS), layer_types = LAYERS, sliding_window = 4)
+
+
+def _tiny_gemma4():
+    pytest.importorskip("transformers.models.gemma4")
+    from transformers import Gemma4ForCausalLM, Gemma4TextConfig
+    return Gemma4ForCausalLM(Gemma4TextConfig(
+        **TINY, global_head_dim = 16, num_global_key_value_heads = 1, hidden_size_per_layer_input = 0))
+
+
+def _tiny_muse():
+    pytest.importorskip("transformers.models.muse_glimmer")
+    from transformers import MuseGlimmerConfig, MuseGlimmerForConditionalGeneration
+    return MuseGlimmerForConditionalGeneration(MuseGlimmerConfig(text_config = TINY, vision_config = dict(
+        hidden_size = 16, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2)))
+
+
+@pytest.mark.parametrize("build", [_tiny_gemma4, _tiny_muse], ids = ["gemma4", "muse_glimmer"])
+def test_a_users_sdpa_wrapper_keeps_the_fast_path_in_every_sliding_layer(build, fresh_sdpa_chain):
+    registry, gf, install = fresh_sdpa_chain
+    torch.manual_seed(0)
+    model = build().eval()
+    model.set_attn_implementation("sdpa")
+    ids = torch.arange(3, 51)[None]
+
+    def run():
+        counters = gf._ENGAGED, gf._BANDED_ENGAGED, gf._CAUSAL_ENGAGED, mg._ENGAGED, mg._BANDED_ENGAGED
+        before = sum(c[0] for c in counters)
+        with torch.no_grad(): logits = model(input_ids = ids).logits
+        return logits, sum(c[0] for c in counters) - before
+
+    logits, engaged = run()
+    assert engaged == LAYERS.count("sliding_attention")
+    ours, calls = registry["sdpa"], []
+
+    def users_wrapper(*args, **kwargs):
+        calls.append(1)
+        return ours(*args, **kwargs)
+
+    registry["sdpa"] = users_wrapper
+    install()  # the next model load
+    assert registry["sdpa"] is users_wrapper
+    again, engaged = run()
+    assert engaged == LAYERS.count("sliding_attention") and len(calls) == len(LAYERS)
+    assert torch.equal(logits, again)
+
+    registry["sdpa"] = gf._ORIG_SDPA[0]
+    install()
+    assert registry["sdpa"] is ours and run()[1] == LAYERS.count("sliding_attention")
 
 
 if __name__ == "__main__":

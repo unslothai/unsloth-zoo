@@ -1,20 +1,5 @@
-# Unsloth Zoo - Utilities for Unsloth
+# SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-#
-# This program is free software: you can redistribute it and/or modify
-# it under the terms of the GNU Affero General Public License as published
-# by the Free Software Foundation, either version 3 of the License, or
-# (at your option) any later version.
-#
-# This program is distributed in the hope that it will be useful,
-# but WITHOUT ANY WARRANTY; without even the implied warranty of
-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
-# GNU Affero General Public License for more details.
-#
-# You should have received a copy of the GNU Affero General Public License
-# along with this program.  If not, see <https://www.gnu.org/licenses/>.
-
-"""Adapters Unsloth saves for Gemma 4 and fused MoE experts must reload in plain PEFT. CPU only."""
 
 from __future__ import annotations
 
@@ -42,7 +27,7 @@ HELPER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_portable_tar
 
 
 def _reload_in_plain_peft(adapter_dir, state, x):
-    """Load in a fresh interpreter without Unsloth's patches. Returns (returncode, stderr, output)."""
+    """Fresh interpreter, without Unsloth's patches."""
     torch.save(state, str(adapter_dir / "state.pt"))
     torch.save(x, str(adapter_dir / "x.pt"))
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -65,7 +50,6 @@ def _seed_lora_b(model):
 
 
 def _unsloth_style_gemma4_adapter(tmp_path):
-    """LoRA on text q_proj and vision q_proj.linear, saved with target_modules = ["q_proj"]."""
     torch.manual_seed(0)
     base = TwoTowers()
     state = {k: v.clone() for k, v in base.state_dict().items()}
@@ -101,11 +85,39 @@ def test_gemma4_style_adapter_reloads_in_plain_peft(tmp_path):
         assert torch.allclose(model(x), out)
 
 
+def test_default_regex_target_reloads_in_plain_peft(tmp_path):
+    model, state = _unsloth_style_gemma4_adapter(tmp_path)
+    path = tmp_path / "adapter_config.json"
+    config = json.loads(path.read_text())
+    regex = r"(?:.*?(?:vision|text).*?\.(?:linear|q_proj))"
+    config["target_modules"] = regex
+    path.write_text(json.dumps(config))
+    code, err, _ = _reload_in_plain_peft(tmp_path, state, torch.randn(3, 6))
+    assert code != 0 and "is not supported" in err
+
+    assert MU.write_portable_target_modules(model, str(tmp_path)) == [str(path)]
+    saved = json.loads(path.read_text())["target_modules"]
+    wrapped, _ = MU._lora_wrapped_module_names(model.get_base_model(), "default")
+    assert {n for n in MU._all_target_names(model.get_base_model()) if re.fullmatch(saved, n)} == set(wrapped)
+    x = torch.randn(3, 6)
+    code, err, out = _reload_in_plain_peft(tmp_path, state, x)
+    assert code == 0, err[-2000:]
+    with torch.no_grad():
+        assert torch.allclose(model(x), out)
+
+
+def test_regex_that_names_only_inner_linears_is_left_alone():
+    model = get_peft_model(
+        TwoTowers(), LoraConfig(r = 2, target_modules = r".*(?:text\.\d+\.q_proj|vision\.\d+\.q_proj\.linear)")
+    )
+    assert MU.portable_lora_target_modules(model, "default", model.peft_config["default"].target_modules) is None
+
+
 def test_compact_regex_selects_nothing_extra():
     all_names = ["a.0.q_proj", "a.1.q_proj", "a.10.q_proj", "b.0.q_proj"]
     regex = MU._target_regex_for(["a.0.q_proj", "a.1.q_proj", "a.10.q_proj"], all_names)
     assert {n for n in all_names if re.fullmatch(regex, n)} == {"a.0.q_proj", "a.1.q_proj", "a.10.q_proj"}
-    # Only some layers wrapped: the collapsed form would widen, so the names stay literal.
+    # Only some layers wrapped: the collapsed form would widen.
     regex = MU._target_regex_for(["a.0.q_proj"], all_names)
     assert {n for n in all_names if re.fullmatch(regex, n)} == {"a.0.q_proj"}
 
@@ -145,7 +157,7 @@ def _fused_expert_model():
     return get_peft_model(TinyMoE(), config)
 
 
-# Shape of get_peft_regex's output: it also fullmatches the pre-fusion `layers.0.experts.gate_proj`.
+# Like get_peft_regex output, it also fullmatches the pre-fusion `layers.0.experts.gate_proj`.
 UNSLOTH_STYLE_REGEX = r"(?:\blayers\.[\d]{1,}(?!.*\.experts\.\d)\..*?(?:q_proj|gate_proj|up_proj|down_proj))"
 
 
@@ -156,12 +168,10 @@ def test_fused_expert_regex_is_narrowed_to_the_wrapped_modules():
         f"layers.{i}.experts.{leaf}" for i in range(2) for leaf in ("gate_proj", "up_proj", "down_proj")
     ]
     assert {n for n in names if re.fullmatch(regex, n)} == {"layers.0.q_proj", "layers.1.q_proj"}
-    # Experts only: nothing else is wrapped, so no module target is left.
     experts_only = get_peft_model(TinyMoE(), LoraConfig(
         r = 2, target_modules = [], target_parameters = ["experts.gate_up_proj", "experts.down_proj"],
     ))
     assert MU.portable_lora_target_modules(experts_only, "default", UNSLOTH_STYLE_REGEX) == []
-    # A dense adapter's regex is never touched.
     dense = get_peft_model(TwoTowers(), LoraConfig(r = 2, target_modules = r".*text\.\d+\.q_proj"))
     assert MU.portable_lora_target_modules(dense, "default", r".*text\.\d+\.q_proj") is None
 
@@ -184,7 +194,7 @@ def test_dropped_names_stop_pefts_v5_moe_conversion_doubling_the_rank():
     # Unsloth's import_fixes wraps it to skip explicit targets; plain PEFT runs the original.
     while hasattr(convert, "__wrapped__"):
         convert = convert.__wrapped__
-    # PEFT 0.19 takes a model_type string, so handing it the model converts nothing and reads as a fix.
+    # PEFT 0.19 takes a model_type string; passing the model converts nothing and looks fixed.
     takes_model_type = list(inspect.signature(convert).parameters)[1:2] == ["model_type"]
 
     def converted(target_modules):
@@ -202,8 +212,7 @@ def test_dropped_names_stop_pefts_v5_moe_conversion_doubling_the_rank():
     kept = MU.portable_lora_target_modules(model, "default", ["q_proj", "gate_proj", "up_proj"])
     assert converted(kept) == {}
     if takes_model_type:
-        return  # PEFT 0.19 cannot convert a str target at all (it iterates the characters).
-    # FastLanguageModel.get_peft_model saves a get_peft_regex string, not a list.
+        return  # PEFT 0.19 cannot convert a str target at all.
     assert converted(UNSLOTH_STYLE_REGEX)
     rewritten = MU.portable_lora_target_modules(model, "default", UNSLOTH_STYLE_REGEX)
     assert isinstance(rewritten, str) and converted(rewritten) == {}
