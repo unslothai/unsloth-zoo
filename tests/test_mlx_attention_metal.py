@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import functools
+import inspect
 import itertools
 import math
 import sys
@@ -2063,6 +2064,75 @@ def test_banded_inference_bypasses_the_installed_guard(banded_case, order, token
     case.exercise(False, tokens = tokens, size = tokens + 7)
 
 
+@pytest.fixture
+def banded_training_case(banded_case, monkeypatch):
+    case = banded_case
+    case.install()
+    native = inspect.unwrap(case.producer.banded_additive_mask)
+    for module in (case.language, case.producer):
+        monkeypatch.setattr(module, "banded_additive_mask", native)
+    return case
+
+
+@pytest.mark.parametrize("tokens", [1, 2])
+def test_banded_inference_opens_after_training(banded_training_case, monkeypatch, tokens):
+    case = banded_training_case
+    case.utils.acquire_mlx_training_patches()
+    case.utils.release_mlx_training_patches()
+    fused, sink_mask = [], case.attention.banded_mask_with_sink
+    monkeypatch.setattr(case.attention, "banded_mask_with_sink", lambda *a: fused.append(1) or sink_mask(*a))
+
+    with case.inference.proven_banded_attention(case.layer):
+        assert vars(type(case.layer))["_attention"] is not case.original
+        for size in (257, 263):
+            case.exercise(True, tokens = tokens, size = size)
+    assert len(fused) == (2 if tokens == 1 else 0)
+
+
+def test_banded_inference_preserves_an_existing_scope(banded_training_case):
+    case = banded_training_case
+    with case.inference.proven_banded_attention(case.layer):
+        case.exercise(True)
+        case.utils.acquire_mlx_training_patches()
+        case.utils.release_mlx_training_patches()
+        case.exercise(True)
+
+
+def test_banded_inference_opens_during_training_in_another_thread(banded_training_case):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+
+    case = banded_training_case
+    with ThreadPoolExecutor(max_workers=1) as trainer, ExitStack() as scope:
+        trainer.submit(case.utils.acquire_mlx_training_patches).result()
+        try:
+            scope.enter_context(case.inference.proven_banded_attention(case.layer))
+            assert vars(type(case.layer))["_attention"] is not case.original
+        finally:
+            trainer.submit(case.utils.release_mlx_training_patches).result()
+        case.exercise(True)
+
+
+@pytest.mark.parametrize("change", ["replacement", "wrapper"])
+def test_banded_inference_refuses_a_foreign_builder(banded_training_case, monkeypatch, change):
+    case = banded_training_case
+    case.utils.acquire_mlx_training_patches()
+    case.utils.release_mlx_training_patches()
+    trained = case.language.banded_additive_mask
+
+    def foreign(*args, **kwargs):
+        return trained(*args, **kwargs)
+
+    if change == "wrapper":
+        foreign = functools.wraps(trained)(foreign)
+    with case.inference.proven_banded_attention(case.layer):
+        case.exercise(True)
+        monkeypatch.setattr(case.language, "banded_additive_mask", foreign)
+        case.exercise(False)
+    with case.inference.proven_banded_attention(case.layer):
+        assert vars(type(case.layer))["_attention"] is case.original
+
+
 @pytest.mark.parametrize("banded_case,tokens,tiled", [(32, 2, False), (128, 9, False), (128, 9, True)], indirect = ["banded_case"])
 @pytest.mark.parametrize("sink", [-math.inf, math.nan, math.inf])
 @pytest.mark.parametrize("padding", [(1, 0), None])
@@ -2161,7 +2231,8 @@ def test_banded_inference_refuses_replaced_code(banded_case, monkeypatch, bindin
     case = banded_case
     case.install()
     inference = case.inference
-    functions = {"builder": case.language.banded_additive_mask, "roundup": case.producer._rup, "caller": case.original}
+    builder = inspect.unwrap(case.language.banded_additive_mask)
+    functions = {"builder": builder, "roundup": case.producer._rup, "caller": case.original}
     live = functions[binding]
 
     def builder(rel, proj, q_offset, size, sliding, extent, left_padding = None, shape_ref = None):

@@ -674,6 +674,7 @@ from .compile import (
     model_has_gated_delta_layers,
     model_has_qwen35_attention_layers,
     normalize_mlx_patch_mode,
+    _get_model_config,
     resolve_training_compile,
     trace_compile_application,
 )
@@ -1237,6 +1238,37 @@ class _Float16LossScaler:
         s["scale"] = mx.clip(scale, self.min_scale, self.max_scale)
         s["good_steps"] = mx.where(finite, mx.where(grow, 0, good), 0).astype(mx.int32)
         s["skipped"] = s["skipped"] + mx.where(finite, 0, 1).astype(mx.int32)
+
+
+def _snapshot_mlx_norm_parameters(model):
+    try:
+        parameters = model.parameters()
+    except AttributeError:
+        return {}
+    return {
+        path: value for path, value in tree_flatten(parameters)
+        if is_mlx_norm_parameter_path(path)
+        and mx.issubdtype(value.dtype, mx.floating)
+        and value.dtype != mx.float32
+    }
+
+
+def _restore_unchanged_mlx_norm_parameters(model, originals):
+    from .loader import _lookup_module_array, _set_child
+
+    matches = []
+    for path, original in originals.items():
+        owner_path, _, name = path.rpartition(".")
+        owner = _lookup_module_array(model, owner_path)
+        current = _lookup_module_array(owner, name)
+        if not isinstance(current, mx.array) or current.dtype != mx.float32 or current.shape != original.shape:
+            continue
+        same = mx.array_equal(current.view(mx.uint32), original.astype(mx.float32).view(mx.uint32))
+        matches.append((owner, name, original, same))
+    mx.eval([same for _, _, _, same in matches])
+    for owner, name, original, same in matches:
+        if same.item():
+            _set_child(owner, name, original)
 
 
 def _model_computes_in_float16(model):
@@ -2961,13 +2993,13 @@ class MLXTrainer:
         return None
 
     def _switches_modality(self, teacher=None):
-        if _config_get(getattr(self.model, "_config", None), "model_type") != "phi4mm":
+        if _config_get(_get_model_config(self.model), "model_type") != "phi4mm":
             return False
         reference = None if getattr(self.args, "reference_free", False) else getattr(self, "ref_model", None)
         return any(getattr(scorer, "_base_weights", None) for scorer in (self.model, reference, getattr(self, "_grpo_teacher_model", None), teacher))
 
     def _training_compile_decision(self, model, *, policy, **kwargs):
-        switching = self.preference_kind and self._switches_modality()
+        switching = self._switches_modality()
         if switching and policy.mode == "eager":
             policy = replace(policy, arch_overrides=(), backend_overrides=())
         decision = resolve_training_compile(model, policy=policy, **kwargs)
@@ -5400,6 +5432,7 @@ class MLXTrainer:
         _unfused_projection_modules = []
         _unfused_mrope_modules = []
         _prev_qwen3_vision_cast = True
+        _norm_snapshots = []
         try:
             from . import compile as _mlx_compile
             _prev_qwen3_vision_cast = bool(
@@ -5410,13 +5443,16 @@ class MLXTrainer:
         # Patch INSIDE try/finally so any raise during setup still restores globals.
         try:
             from .loader import _keep_norm_parameters_float32
-            _keep_norm_parameters_float32(model)
             _reference_model = (
                 None if bool(getattr(args, "reference_free", False))
                 else getattr(self, "ref_model", None)
             )
-            if _reference_model is not None:
-                _keep_norm_parameters_float32(_reference_model)
+            _norm_snapshots = [
+                (target, _snapshot_mlx_norm_parameters(target))
+                for target in (model, _reference_model) if target is not None
+            ]
+            for target, _ in _norm_snapshots:
+                _keep_norm_parameters_float32(target)
             _set_norm_output_cast_to_input_dtype(cast_norm_output, model)
             if cast_norm_output:
                 _main_print("Unsloth: Casting MLX norm outputs back to activation dtype.")
@@ -5699,6 +5735,11 @@ class MLXTrainer:
                 with whole_lora_sums():
                     return self._train_inner()
         finally:
+            for target, originals in _norm_snapshots:
+                try:
+                    _restore_unchanged_mlx_norm_parameters(target, originals)
+                except Exception:
+                    pass
             while getattr(self, "_audio_merge_patched", None):
                 remove_audio_merge_patch(self._audio_merge_patched.pop())
             self._close_active_batch_iterator()
