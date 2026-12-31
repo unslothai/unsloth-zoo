@@ -7384,12 +7384,13 @@ def _centered_routed_class(base):
     pins = _pinned(_pins_of(base, call, _CENTERED_HELPERS))
     params = call.__code__.co_varnames[1:call.__code__.co_argcount]
     verify_at = params.index("verify_block") if "verify_block" in params else len(params)
+    has_cut = "_finish_mlp" in routes
 
     def invoke(self, *args, **kwargs):
         if (self.training or getattr(_CENTERED_NATIVE, "depth", 0) or kwargs.get("verify_block")
                 or len(args) > verify_at and args[verify_at] or not _holds(pins)):
             return _run_native(base, self, args, kwargs)
-        if "_finish_mlp" in routes:
+        if has_cut:
             _CENTERED_NATIVE.after = self.__dict__.get("_unsloth_next_norm")
         if "_prepare_mlp_input" not in routes:
             return routed(self, *args, **kwargs)
@@ -7407,7 +7408,16 @@ def _centered_routed_class(base):
             _CENTERED_NATIVE.block = outer_block
             _VERIFY_STATE.dense_simd_norm = outer_norm
 
-    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base})
+    if has_cut:
+        cache_at, inner = params.index("cache") if "cache" in params else len(params), invoke
+
+        def invoke(self, *args, **kwargs):
+            out = inner(self, *args, **kwargs)
+            cache = kwargs.get("cache") if len(args) <= cache_at else args[cache_at]
+            return cache.cut(out) if isinstance(cache, _AttentionTreeCache) and cache.cut is not None else out
+
+    return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
+                                                       "_unsloth_centered_cut": has_cut})
 
 
 def _rope_tables_body(offset, frequencies, scale, length, dtype, positions = None):
@@ -7785,15 +7795,18 @@ def _gated_attention_class(base):
             if queries.dtype != dtype or keys.dtype != dtype:
                 return _run_native(base, self, args, kwargs)
             queries, keys = _gated_prologue(self, queries, keys, rope, offset, positions)
-        if positions is not None:
+        tree_cache = isinstance(cache, _AttentionTreeCache)
+        if tree_cache:
+            mask = cache.mask
             keys, values = cache.update_positioned(keys, values)
         elif cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
+        chain = tree_cache and cache.chain
         output = None
-        if positions is not None or split and mask.shape[-1] == keys.shape[2]:
+        if not chain and (tree_cache or split and mask.shape[-1] == keys.shape[2]):
             output = _split_tree_attention(queries, keys, values, self.scale, mask.squeeze(1) if split else mask)
         if output is None:
-            if positions is not None and cache.require_split:
+            if tree_cache and cache.require_split and not (chain and _split_tree_admits(queries, keys, values)):
                 raise _AttentionTreeUnavailable("tree attention requires split verification")
             output = attend(queries, keys, values, cache = cache, scale = self.scale, mask = mask)
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
@@ -15719,12 +15732,14 @@ class _AttentionTreeUnavailable(RuntimeError):
 
 
 class _AttentionTreeCache:
-    def __init__(self, entry, positions, mask, sliding, require_split):
+    def __init__(self, entry, positions, mask, submit, require_split):
         self.entry, self.positions, self.mask = entry, positions, mask
         self.require_split = require_split
         self.offset = entry.offset
-        self.write = _submitting_write(entry.update_and_fetch) if sliding else entry.update_and_fetch
+        self.write = _submitting_write(entry.update_and_fetch) if submit else entry.update_and_fetch
         self.rows = None
+        self.cut = None
+        self.chain = False
 
     def make_mask(self, *_args, **_kwargs):
         return self.mask
@@ -15745,18 +15760,39 @@ class _AttentionTreeCommit:
         self.transaction.abort()
 
     def commit_path(self, path):
+        width = self.transaction.length
+        if len(path) > width or any(not 0 <= row < width for row in path):
+            raise ValueError(f"Commit path rows must lie in 0..{width - 1}.")
+        moved = {}
         if path != list(range(len(path))):
             indices = mx.array(path, mx.int32)
             for view in self.views:
                 entry = view.entry
                 keys, values = (mx.take(rows, indices, axis = 2) for rows in view.rows)
-                if (rotation := self.transaction._rotating.get(id(entry))) is not None:
-                    rotation.updates[:] = [(keys, values)]
+                if id(entry) in self.transaction._rotating:
+                    moved[id(entry)] = keys, values
                 else:
                     begin, end = view.offset, view.offset + len(path)
                     entry.keys[..., begin:end, :] = keys
                     entry.values[..., begin:end, :] = values
-        self.transaction.commit(len(path))
+        commit_verified(self.transaction, [len(path)], moved)
+
+
+def _trim_head_cache(entry, transaction, width, wide):
+    cut = wide - width
+    rotation = transaction._rotating.get(id(entry))
+    if rotation is None:
+        entry.trim(cut)
+        return
+    keys, values = rotation.updates[-1]
+    end = entry._idx - cut
+    cache_mod = _loaded_module("mlx_vlm.models.cache")
+    if not (cache_mod is not None and type(entry) is cache_mod.RotatingKVCache
+            and not any(map(callable, rotation.original.values()))
+            and len(rotation.updates) == 1 and keys.shape[2] == wide and end >= width > 1):
+        raise _AttentionTreeUnavailable("cannot cut head rotating cache without replay")
+    entry.keys, entry.values, entry._idx, entry.offset = entry.keys[..., :end, :], entry.values[..., :end, :], end, entry.offset - cut
+    rotation.updates[:] = [(keys[..., :width, :], values[..., :width, :])]
 
 
 def _split_tree_cell(rows, heads, kv_heads, dim, dtype):
@@ -15780,35 +15816,100 @@ def split_tree_widths(language_model, caches, widths):
                  and (rows <= 8 or attention.split_tree_attention_ready(rows)))
 
 
-def _split_tree_attention(queries, keys, values, scale, mask):
+def _split_tree_admits(queries, keys, values):
     _, heads, rows, dim = queries.shape
-    if (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
+    return (_split_tree_cell(rows, heads, keys.shape[1], dim, queries.dtype)
             and attention.split_verify_attention_supported(queries, keys, values)
-            and attention.split_tree_attention_ready(rows)):
+            and attention.split_tree_attention_ready(rows))
+
+
+def _split_tree_attention(queries, keys, values, scale, mask):
+    if _split_tree_admits(queries, keys, values):
         return attention.split_tree_attention(queries, keys, values, scale, mask)
     return None
 
 
-def verify_attention_tree(language_model, inputs, caches, block, *, require_split = False, **kwargs):
+def verify_attention_tree(language_model, inputs, caches, block, size = None, *, require_split = False, **kwargs):
     from mlx_vlm.speculative.cache_state import start_speculative_cache
 
-    offset, width = caches[0].offset, inputs.shape[1]
+    offset, wide = caches[0].offset, inputs.shape[1]
+    layers = language_model.model.layers
+
+    def pick_width():
+        width = int(size())
+        if not 1 <= width <= wide:
+            raise ValueError(f"Tree verify size {width} outside 1..{wide}.")
+        return width
+
+    cut_at = min(_TREE_HEAD_LAYERS, len(layers)) - 1 if size is not None and layers else -1
+    if cut_at >= 0 and (not getattr(type(layers[cut_at]), "_unsloth_centered_cut", False)
+                        or not _window_commit_supported()):
+        if (width := pick_width()) < wide:
+            inputs, block, wide = inputs[:, :width], block.first(width), width
+        cut_at = -1
     positions = offset + block.depth
     ancestors = _tree_ancestors(block)
-    full = mx.concatenate([mx.ones((width, offset), mx.bool_), ancestors], axis = 1)
+    full = mx.concatenate([mx.ones((wide, offset), mx.bool_), ancestors], axis = 1)
     window = language_model.model.sliding_window
     past = min(offset, window - 1)
     start = block.depth[:, None] - window
     sliding = mx.concatenate([mx.arange(-past, 0) > start, ancestors & (block.depth[None] > start)], axis = 1)
-    transaction = start_speculative_cache(caches, width)
+    transaction = start_speculative_cache(caches, wide)
+    chosen = wide
     try:
-        views = [_AttentionTreeCache(entry, positions, sliding if layer.is_sliding else full, layer.is_sliding, require_split)
-                 for layer, entry in zip(language_model.model.layers, caches)]
-        out = language_model(inputs, cache = views, **kwargs)
+        views = [_AttentionTreeCache(entry, positions, sliding if layer.is_sliding else full,
+                                     layer.is_sliding and idx != cut_at, require_split)
+                 for idx, (layer, entry) in enumerate(zip(layers, caches))]
+
+        def cut(hidden):
+            nonlocal chosen
+            if not getattr(_LANE_STATE, "native", False):
+                try:
+                    _submit(hidden)
+                except ValueError:  # not allowed inside a function transformation
+                    pass
+            chosen = width = pick_width()
+            chain = 2 <= width <= 8 and block.depth.tolist()[:width] == list(range(width))
+            if width < wide or chain:
+                narrow_positions = None if chain else positions[:width]
+                if chain:
+                    narrow_full = "causal"
+                    narrow_sliding = (attention._VerifyWindowMask(
+                        sliding if width == wide else mx.contiguous(sliding[:width, :past + width]),
+                        window, past, width) if past + width > window else "causal")
+                else:
+                    narrow_full = mx.contiguous(full[:width, :offset + width])
+                    narrow_sliding = mx.contiguous(sliding[:width, :past + width])
+                for view, layer in zip(views[cut_at + 1:], layers[cut_at + 1:]):
+                    view.positions = narrow_positions
+                    view.mask = narrow_sliding if layer.is_sliding else narrow_full
+                    view.chain = chain
+            if width < wide:
+                for view in views[:cut_at + 1]:
+                    if view.rows is None:
+                        raise _AttentionTreeUnavailable("tree attention skipped a positioned cache write")
+                    _trim_head_cache(view.entry, transaction, width, wide)
+                    view.rows = tuple(r[..., :width, :] for r in view.rows)
+                transaction.length = width
+                _CENTERED_NATIVE.normed = None
+                return hidden[:, :width]
+            return hidden
+
+        if cut_at >= 0:
+            views[cut_at].cut = cut
+        try:
+            out = language_model(inputs, cache = views, **kwargs)
+        finally:
+            for view in views:   # `cut` closes over the views, so they would hold the previous windows until a collection
+                view.cut = view.write = None
         if any(view.rows is None for view in views):
             raise _AttentionTreeUnavailable("tree attention skipped a positioned cache write")
+        if chosen < wide and getattr(out, "hidden_states", None):
+            out.hidden_states = [h[:, :chosen] if isinstance(h, mx.array) and h.ndim >= 2 and h.shape[1] > chosen else h
+                                 for h in out.hidden_states]
         return out, _AttentionTreeCommit(transaction, views)
     except BaseException:
+        _CENTERED_NATIVE.normed = None
         transaction.abort()
         raise
 
@@ -19451,6 +19552,99 @@ def submitting_cache_writes(language_model):
     return call
 
 
+_WINDOW_COMMIT_CONTRACT = {
+    "mlx_vlm.speculative.cache_state": {
+        "SpeculativeCacheTransaction.commit": "657125b51fe60be7", "SpeculativeCacheTransaction.validate": "d0c4d10dacdbd9da",
+        "_trim_append_caches": "2129ebcea8fbc4cd", "_RotatingCacheTransaction.__init__": "71993c63214d1b34",
+        "_RotatingCacheTransaction.__call__": "e5c6bf8831e9d5fa", "_RotatingCacheTransaction.commit": "76805fef02c1b67a",
+        "_RotatingCacheTransaction.abort": "cdf381c51d2bd7c6", "_RotatingCacheTransaction.validate": "fb7a6650ab0e329d"},
+    "mlx_vlm.speculative.cache_kernels": {"commit_rotating_prefix": "dbfac8f4ca96cf20"},
+    "mlx_vlm.models.cache": {"RotatingKVCache.__init__": "9d9954d88a477f81", **_ROTATING_CACHE_FPS},
+}
+_WINDOW_COMMIT_BINDINGS = None
+
+
+def _window_commit_bindings():
+    global _WINDOW_COMMIT_BINDINGS
+    if _WINDOW_COMMIT_BINDINGS is not None:
+        return _WINDOW_COMMIT_BINDINGS
+    if any(_loaded_module(m) is None for m in ("mlx_vlm.speculative.cache_state", "mlx_vlm.models.cache")):
+        return None
+    if _loaded_module("mlx_vlm.speculative.cache_kernels") is None:
+        try:
+            importlib.import_module("mlx_vlm.speculative.cache_kernels")
+        except ImportError:
+            return None
+    if (bindings := _resolved_bindings(_WINDOW_COMMIT_CONTRACT, report = False)) is not None:
+        _WINDOW_COMMIT_BINDINGS = bindings
+    return bindings
+
+
+def _window_commit_supported():
+    pins = _window_commit_bindings()
+    return pins is not None and _bindings_intact(pins)
+
+
+class _DeferredWindow:
+    def __init__(self, rotation, end, rows):
+        self.rotation, self.end, self.rows = rotation, end, rows
+
+    def validate(self, lengths):
+        self.rotation.validate(lengths)
+
+    def commit(self, lengths, length):
+        rotation, entry, end, kept = self.rotation, self.rotation.cache, self.end, lengths[0]
+        keys, values, offset = mx.array(entry.keys), mx.array(entry.values), entry.offset - (length - kept)
+        entry.__dict__.clear()
+        entry.__dict__.update(rotation.original)
+        if self.rows is not None:
+            keys[..., end - kept : end, :], values[..., end - kept : end, :] = (a[..., :kept, :] for a in self.rows)
+        entry.keys, entry.values, entry._idx, entry.offset = keys[..., :end, :], values[..., :end, :], end, offset
+        rotation.updates.clear()
+
+
+def _verified_window(rotation, kept, length, moved = None):
+    cache_mod, state_mod = _loaded_module("mlx_vlm.models.cache"), _loaded_module("mlx_vlm.speculative.cache_state")
+    if (cache_mod is None or state_mod is None or type(rotation) is not state_mod._RotatingCacheTransaction
+            or any(k != "update" and callable(v) for k, v in vars(rotation).items())):
+        return None
+    entry, cut, writes = rotation.cache, length - kept, [k.shape[2] for k, _ in rotation.updates]
+    if (type(entry) is not cache_mod.RotatingKVCache or any(map(callable, rotation.original.values()))
+            or sum(writes) != length or cut <= 0 or (moved is not None and len(writes) != 1)):
+        return None
+    end, kept_last = entry._idx - cut, writes[-1] - cut
+    return None if kept_last < 1 or (kept_last == 1 and end != entry.max_size) else _DeferredWindow(rotation, end, moved)
+
+
+def commit_verified(transaction, lengths, moved = None):
+    rotating = getattr(transaction, "_rotating", None)
+    if not rotating:
+        return transaction.commit(lengths)
+    moved, swapped = moved or {}, {}
+    state_mod = _loaded_module("mlx_vlm.speculative.cache_state")
+    if (state_mod is not None and type(transaction) is state_mod.SpeculativeCacheTransaction
+            and isinstance(lengths, (list, tuple)) and len(lengths) == 1 and type(lengths[0]) is int
+            and 0 < lengths[0] < transaction.length and not any(map(callable, vars(transaction).values()))
+            and _window_commit_supported()):
+        swapped = {k: (r, d) for k, r in rotating.items()
+                   if (d := _verified_window(r, lengths[0], transaction.length, moved.get(k))) is not None}
+    for k, rows in moved.items():
+        if k not in swapped and (r := rotating.get(k)) is not None:
+            r.updates[:] = [rows]
+    if not swapped:
+        return transaction.commit(lengths)
+    try:
+        for k, (_, d) in swapped.items():
+            rotating[k] = d
+        transaction.commit(lengths)
+    except BaseException:
+        if getattr(transaction, "active", False):
+            for k, (r, _) in swapped.items():
+                if k in rotating:
+                    rotating[k] = r
+        raise
+
+
 _LANE_STATE = local()
 
 
@@ -22041,7 +22235,7 @@ def tree_commit(transaction, caches, path):
     blocks = [vars(entry).pop("_unsloth_tree_rows", None) for entry in caches]
     indexed = [vars(entry).pop("_unsloth_tree_index", None) for entry in caches]
     if path == list(range(len(path))):
-        transaction.commit([len(path)])
+        commit_verified(transaction, [len(path)])
         for entry, index in zip(caches, indexed):
             if index is not None and "_unsloth_index_history" in vars(entry):
                 _qsa_history(entry)   # settles the rows a commit without a trim kept

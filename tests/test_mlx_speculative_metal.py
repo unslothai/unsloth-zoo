@@ -3,11 +3,13 @@
 import contextlib
 import copy
 import functools
+import gc
 import importlib
 import itertools
 import json
 import os
 import threading
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7115,7 +7117,7 @@ def test_dflash_family_drafts_from_every_committed_feature_alone_batched_and_thr
     drafter.predraft_rows = 0
     block, start = drafter._block, drafter.start
     drafter._block = lambda row, depth: blocks.append((row, row.pending, mx.concatenate(row.features), got := block(row, depth))) or got
-    drafter.start = lambda prompt, hidden, pending: rows.append((started := start(prompt, hidden, pending))[0]) or started
+    drafter.start = lambda prompt, hidden, pending, **kwargs: rows.append((started := start(prompt, hidden, pending, **kwargs))[0]) or started
     for prompts, script in cases:
         out, drafted, _ = _run(model, prompts, 48, _script(*script), SamplingParams(), drafter = drafter)
         assert out == [_solo(model, prompt, 48, SamplingParams()) for prompt in prompts] and all(n for n, _ in drafted.values())
@@ -7250,10 +7252,14 @@ def test_sliding_draft_prompt_capture(installed):
     context = S.ContextDrafter.__new__(S.ContextDrafter)
     context.model, context.target_language = SimpleNamespace(config = SimpleNamespace(target_layer_ids = [0, 1])), lambda: None
     draft, x = S.SpeculativeDraft(None, context), mx.arange(40).reshape(1, 20, 2)
-    for context.context_rows, context.max_lag, served, last, kept in (
-            (8, 8, True, 19, [7, 8, 8, 8]), (6, 6, True, 14, [6, 6, 6]), (4, 4, True, 14, [4, 4, None]), (19, 4, True, 19, [7, 14, 19, 19]),
-            (8, 9, True, 19, [7, 14, 19, 20]), (None, 8, True, 19, [7, 14, 19, 20]), (8, 8, False, 19, [7, 14, 19, 20])):
-        draft._request = S.EngineRow([], 0, range(20)) if served else (range(20), None, [])
+    batch = S.EngineRow([], 0, range(20))
+    draft.prepare(range(20), S.SamplingParams())
+    for context.context_rows, context.max_lag, request, last, kept in (
+            (8, 8, batch, 19, [7, 8, 8, 8]), (6, 6, batch, 14, [6, 6, 6]), (4, 4, batch, 14, [4, 4, None]), (19, 4, batch, 19, [7, 14, 19, 19]),
+            (8, 9, batch, 19, [7, 14, 19, 20]), (None, 8, batch, 19, [7, 14, 19, 20]),
+            (8, 9, draft._request, 19, [7, 14, 19, 20]),
+            (8, 8, draft._request, 19, [7, 8, 8, 8]), (8, 8, None, 19, [7, 14, 19, 20])):
+        draft._request = request
         prefill = S._prompt_tail_prefill(SpeculativePrefill if installed else _KeepsEveryChunk)("dflash", draft)
         held, borders = [], [n for n in (0, 7, 14, 19) if n <= last]
         for part in (x[:, start:end] for start, end in zip(borders, borders[1:])):
@@ -7263,7 +7269,7 @@ def test_sliding_draft_prompt_capture(installed):
         rows = out.hidden_states[0].shape[1]
         assert [*held, rows if kept[-1] else None] == kept and rows >= min(context.context_rows or 20, 20)
         assert mx.array_equal(mx.stack(out.hidden_states), mx.stack([x, -x])[:, :, -rows:]).item()
-        assert getattr(out, "prompt_rows", 0) == (20 if served and (context.context_rows or 0) >= context.max_lag else 0)
+        assert getattr(out, "prompt_rows", 0) == (20 if request is not None and (context.context_rows or 0) >= context.max_lag else 0)
     context.context_rows, context.max_lag, draft._request = 8, 8, S.EngineRow([], 0, range(20))
     full = [x, -x]
     for chunks, last in (([], full), ([], None), ([full], None), ([full], []), ([[]], full), ([full, []], full), ([full, [], full], full)):
@@ -8457,7 +8463,7 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             engine._cache = prefill()
             with patch.object(engine, "_verify", wraps=engine._verify) as causal:
                 _, _, txn = engine._verify_tree(linear, block, lambda: 8)
-                causal.assert_called_once()
+                causal.assert_not_called()
             I.tree_commit(txn, engine._cache, [0, 1, 2])
             mx.eval(lm(linear[:, :3], cache=reference).logits)
             assert [entry.offset for entry in engine._cache] == [prefix + 3] * 2
@@ -8473,6 +8479,273 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
                           patch.object(I, "fast_verify_covers", lambda _: covers), patch.object(I, "lane_tile_rows", lambda _: tile)):
                         loaded = S._built(S.ContextDrafter, companion, lm, lazy=True)
                     assert loaded.attention_tree and loaded.trained_depth == size - 1 and (loaded.tree_widths, loaded.wide_rows) == (offered, tried)
+
+
+def _window_prefilled(rows, *, one_by_one=False):
+    from mlx_vlm.models.muse_glimmer import language
+
+    mx.random.seed(11)
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=3,
+        layer_types=["sliding_attention", "sliding_attention", "full_attention"],
+        sliding_window=16, num_attention_heads=4, num_key_value_heads=2, head_dim=16)).eval()
+    cache = lm.make_cache()
+    for part in (mx.arange(rows)[None].split(rows, axis=1) if one_by_one else [mx.arange(rows)[None]]):
+        mx.eval(lm(part * 7 % 80, cache=cache).logits)
+    return lm, cache
+
+
+def _same_windows(got, want, *, ordered=False):
+    for a, b in zip(got, want, strict=True):
+        assert type(a.offset) is int and a.offset == b.offset
+        if not hasattr(b, "max_size"):
+            assert all(map(_bits, a.state, b.state))
+        elif ordered:
+            assert a._idx == b.max_size and _bits(a.keys, b._temporal_order(b.keys)) and _bits(a.values, b._temporal_order(b.values))
+        else:
+            assert a._idx == b._idx and _bits(a.keys, b.keys) and _bits(a.values, b.values)
+
+
+@pytest.mark.parametrize("prompt", [5, 15, 20])
+@pytest.mark.parametrize("ring", [False, True])
+def test_glimmer_round_reuses_partial_window_arrays(prompt, ring):
+    import numpy as np
+    from mlx_vlm.models.cache import CacheList
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+    from unsloth_zoo.mlx import inference as I
+
+    def address(entry):
+        return [np.array(a, copy=False).ctypes.data for a in (entry.keys, entry.values)]
+
+    lm, held = _window_prefilled(prompt, one_by_one=ring)
+    for width, kept in ((4, 1), (4, 2), (4, 3), (5, [0, 2, 3]), (12, 9), (12, 10)):
+        count = kept if isinstance(kept, int) else len(kept)
+        last = count - (width - 1) // 8 * 8
+        lone = last == 1 and prompt + count >= 16
+        got, want = _clone(held), _clone(held)
+        for caches in (got, want):
+            txn, moved = start_speculative_cache([CacheList(*caches)], width), {}
+            for start in range(0, width, 8):
+                mx.eval(lm(mx.arange(start, min(width, start + 8))[None], cache=caches).logits)
+            for entry in caches[:2]:
+                entry._extra = "verify"
+            mx.eval([entry.state for entry in caches])
+            mx.synchronize()
+            written, shared = [address(entry) for entry in caches[:2]], None
+            if isinstance(kept, list):
+                moved = {id(e): tuple(mx.take(rows, mx.array(kept), axis=2) for rows in txn._rotating[id(e)].updates[0]) for e in caches[:2]}
+                shared = caches[0].keys, caches[0].keys + 0
+                mx.eval(shared)
+            if caches is want:
+                for key, rows in moved.items():
+                    txn._rotating[key].updates[:] = [rows]
+                txn.commit([count])
+                continue
+            I.commit_verified(txn, [count], moved)
+            mx.eval([(entry.keys, entry.values) for entry in caches[:2]])
+            if moved:
+                assert _bits(*shared)
+            else:
+                assert ([address(entry) for entry in caches[:2]] == written) == (last > 1 or lone), (width, kept)
+            assert not any("_extra" in vars(entry) for entry in caches[:2])
+        _same_windows(got, want, ordered=lone)
+        assert mx.allclose(lm(mx.array([[53]]), cache=got).logits, lm(mx.array([[53]]), cache=want).logits, atol=1e-4).item()
+
+
+def test_glimmer_round_commits_trees_and_kept_heads():
+    from mlx_vlm.models.cache import CacheList, RotatingKVCache
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    lm, held = _window_prefilled(20)
+    caches, want = _clone(held), _clone(held)
+    for cur in (caches, want):
+        txn = start_speculative_cache([CacheList(*cur)], 5)
+        mx.eval(lm(mx.arange(5)[None], cache=cur).logits)
+        with patch.object(I, "_verified_window", wraps=I._verified_window) as served:
+            I.tree_commit(txn, cur, [0, 1]) if cur is caches else txn.commit([2])
+        assert served.call_count == 2 * (cur is caches)
+    _same_windows(caches, want)
+
+    engine = S.SpeculativeEngine(lm, S.DraftController(max_depth=0, max_copy=4))
+    first = lm(mx.array([[0]]), cache=_clone(held)).logits[0, -1].argmax().item()
+    wrong = (lm(mx.array([[first]]), cache=_clone(held)).logits[0, -1].argmax().item() + 1) % 80
+    engine.add(S.EngineRow(cache=held, pending=first, prompt=list(range(20)), uid=0))
+    engine._rows[0].proposer = SimpleNamespace(propose=lambda *_: [wrong] * 3)
+    engine.controller.plan = lambda *_: S.RoundPlan("round", rows=(S.RowPlan("copy", 3),))
+    with patch.object(I, "_verified_window", wraps=I._verified_window) as served:
+        list(engine.step())
+    assert served.call_count == 2 and all(entry._idx == 16 for entry in held[:2])
+
+    for kept in (1, 2):
+        got, want = ([RotatingKVCache(max_size=16, keep=4)] for _ in range(2))
+        for caches in (got, want):
+            rows = mx.arange(24 * 32, dtype=mx.float32).reshape(1, 2, 24, 16)
+            mx.eval(caches[0].update_and_fetch(rows[:, :, :20], -rows[:, :, :20]))
+            txn = start_speculative_cache(caches, 4)
+            mx.eval(caches[0].update_and_fetch(rows[:, :, 20:], -rows[:, :, 20:]))
+            I.commit_verified(txn, [kept]) if caches is got else txn.commit([kept])
+        _same_windows(got, want, ordered=kept == 1)
+
+
+def test_glimmer_round_leaves_other_transactions_to_mlx_vlm(monkeypatch):
+    from mlx_vlm.models.cache import CacheList, RotatingKVCache
+    from mlx_vlm.speculative import cache_kernels
+    from mlx_vlm.speculative.cache_state import SpeculativeCacheTransaction, start_speculative_cache
+    from unsloth_zoo.mlx import inference as I
+
+    lm, held = _window_prefilled(20)
+    verified_window, served = I._verified_window, []
+    monkeypatch.setattr(I, "_verified_window", lambda *a: served.append(window := verified_window(*a)) or window)
+
+    def declined(width, lengths, change=lambda caches, txn: None, *, caches=held):
+        got, want = _clone(caches), _clone(caches)
+        for cur in (got, want):
+            txn = start_speculative_cache([CacheList(*cur)], width)
+            for start in range(0, width, 8):
+                mx.eval(lm(mx.arange(start, min(width, start + 8))[None], cache=cur).logits)
+            change(cur[:2], txn)
+            I.commit_verified(txn, lengths) if cur is got else txn.commit(lengths)
+        assert not any(served)
+        _same_windows(got, want)
+
+    class Window(RotatingKVCache):
+        pass
+
+    class Transaction(SpeculativeCacheTransaction):
+        pass
+
+    with patch.object(I, "_window_commit_bindings", side_effect=AssertionError("not a partial commit")):
+        declined(4, [0])
+        declined(4, [4])
+    declined(4, [1], caches=_window_prefilled(10)[1])
+    for width, lengths in ((10, [3]), (10, [8]), (4, [2.0]), (4, [mx.array(2)]), (4, [True])):
+        declined(width, lengths)
+    declined(4, [2], lambda caches, txn: [setattr(entry, "__class__", Window) for entry in caches])
+    declined(4, [2], lambda caches, txn: setattr(txn, "__class__", Transaction))
+    declined(4, [2], lambda caches, txn: setattr(txn, "commit", functools.partial(SpeculativeCacheTransaction.commit, txn)))
+    for owner, name in ((cache_kernels, "commit_rotating_prefix"), (SpeculativeCacheTransaction, "validate"), (RotatingKVCache, "_trim")):
+        with monkeypatch.context() as patched:
+            stock = getattr(owner, name)
+            patched.setattr(owner, name, lambda *a, stock=stock, **k: stock(*a, **k))
+            declined(4, [2])
+
+
+def test_glimmer_round_restores_the_transaction_after_a_failed_commit():
+    from mlx_vlm.models.cache import CacheList
+    from mlx_vlm.speculative.cache_state import _RotatingCacheTransaction, start_speculative_cache
+    from unsloth_zoo.mlx import inference as I
+
+    lm, held = _window_prefilled(20)
+    for fails_at in ("validate", "commit"):
+        got, want = _clone(held), _clone(held)
+        for cur in (got, want):
+            txn = start_speculative_cache([CacheList(*cur)], 4)
+            mx.eval(lm(mx.arange(4)[None], cache=cur).logits)
+            second = txn._rotating[id(cur[1])]
+            setattr(second, fails_at, Mock(side_effect=RuntimeError("rejected")))
+            with pytest.raises(RuntimeError, match="rejected"):
+                I.commit_verified(txn, [2]) if cur is got else txn.commit([2])
+            assert txn.active and all(type(rotation) is _RotatingCacheTransaction for rotation in txn._rotating.values())
+            if fails_at == "commit":
+                txn.abort()
+            else:
+                del second.validate
+                I.commit_verified(txn, [1]) if cur is got else txn.commit([1])
+        _same_windows(got, want, ordered=fails_at == "validate")
+
+
+@pytest.mark.parametrize("prefix,window,split,first_type,head", [
+    (3, 8, False, "sliding_attention", 1),
+    (13, 8, False, "sliding_attention", 1),
+    (13, 8, True, "sliding_attention", 1),
+    (13, 8, False, "full_attention", 2),
+])
+def test_attention_tree_sizes_itself_after_its_first_layers(prefix, window, split, first_type, head, monkeypatch):
+    from mlx_vlm.models.muse_glimmer import language
+    from unsloth_zoo.mlx import inference as I, speculative as S
+
+    monkeypatch.setattr(I, "_TREE_HEAD_LAYERS", head)
+    mx.random.seed(80 + split)
+    layer_types = [first_type, "sliding_attention", "sliding_attention", "full_attention"]
+    sliding = layer_types.count("sliding_attention")
+    lm = language.LanguageModel(language.TextConfig(
+        vocab_size=80, hidden_size=64, intermediate_size=128, num_hidden_layers=4, sliding_window=window, layer_types=layer_types,
+        num_attention_heads=32 if split else 4, num_key_value_heads=2, head_dim=64 if split else 16))
+    lm.set_dtype(mx.float16 if split else mx.float32)
+    lm.eval()
+    paths = [[0], [0, 1], [0, 2], [0, 1, 3], [0, 2, 4], [0, 2, 4, 5], [0, 1, 3, 6], [0, 2, 7]]
+    none, line = mx.full((8,), -1, mx.int32), mx.arange(8, dtype=mx.int32)
+    tree = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (4 - len(path)) for path in paths]), none, none)
+    chain = I.TreeBlock(line, mx.broadcast_to(line, (8, 8)), none, none)
+    inputs, follow, tol = mx.array([[19, 7, 31, 62, 54, 11, 45, 29]]), mx.array([[53, 23, 11]]), 0.02 if split else 2e-5
+    def close(a, b):
+        return a.shape == b.shape and mx.allclose(a, b, atol=tol, rtol=tol).item()
+
+    def prefill():
+        cache = lm.make_cache()
+        for token in range(prefix):
+            mx.eval(lm(mx.array([[token + 3]]), cache=cache).logits)
+        return cache
+
+    def verified(block, size, rows=8):
+        cache = prefill()
+        ask = None if size is None else (lambda: size(cache))
+        out, txn = I.verify_attention_tree(lm, inputs[:, :rows], cache, block.first(rows), ask, require_split=split, capture_layer_ids=[0, 3])
+        return cache, out, txn
+
+    def same_after(got, want):
+        for a, b in zip(got, want, strict=True):
+            assert (a.offset, getattr(a, "_idx", None)) == (b.offset, getattr(b, "_idx", None)) and all(map(close, a.state, b.state))
+        assert close(lm(follow, cache=got).logits, lm(follow, cache=want).logits)
+
+    with I.fused_centered_decoder(lm):
+        for block, width, path in ((tree, 5, [0, 1, 2, 3, 4]), (tree, 5, [0, 2, 4]), (tree, 5, [0, 1]), (tree, 8, [0, 2, 7]), (chain, 5, [0, 1, 2, 3, 4])):
+            asked = []
+            with patch.object(I, "_submit", wraps=I._submit) as submit, patch.object(I, "_split_tree_attention", wraps=I._split_tree_attention) as masked:
+                got, out, txn = verified(block, lambda cache: asked.append(([entry.offset for entry in cache], submit.call_count)) or width)
+            assert asked == [([prefix + 8] * head + [prefix] * (4 - head), layer_types[:head - 1].count("sliding_attention") + 1)]
+            assert masked.call_count == (head if block is chain else 4)
+            want, reference, stock = verified(block, None, width)
+            assert close(out.logits, reference.logits) and all(map(close, out.hidden_states, reference.hidden_states))
+            for invalid in ([0, width], list(range(width + 1))):
+                with pytest.raises(ValueError):
+                    txn.commit_path(invalid)
+            with patch.object(I._DeferredWindow, "commit", autospec=True, side_effect=I._DeferredWindow.commit) as kept:
+                txn.commit_path(path)
+            assert kept.call_count == (sliding if len(path) < width else 0)
+            stock.commit_path(path)
+            views = [weakref.ref(view) for view in txn.views]
+            gc.disable()
+            try:
+                del txn
+                assert not any(view() for view in views)
+            finally:
+                gc.enable()
+            same_after(got, want)
+
+        before = prefill()
+        failures = [(S._TreeCut, Mock(side_effect=S._TreeCut())), (ValueError, lambda _: 0), (ValueError, lambda _: 9)]
+        if not split and head == 1:
+            failures.append((I._AttentionTreeUnavailable, lambda _: 1))
+        for error, size in failures:
+            cache = prefill()
+            with pytest.raises(error):
+                I.verify_attention_tree(lm, inputs, cache, tree, lambda: size(cache), require_split=split)
+            _same_windows(cache, before)
+        if split:
+            with patch.object(I.attention, "split_tree_attention_ready", side_effect=[True] * head + [False] * 4), pytest.raises(I._AttentionTreeUnavailable):
+                verified(chain, lambda _: 5)
+        elif head == 1:
+            for owner, name, value in ((type(lm.model.layers[0]), "_unsloth_centered_cut", False),
+                                       (I, "_window_commit_bindings", lambda: None)):
+                with patch.object(owner, name, value):
+                    got, out, txn = verified(tree, lambda cache: asked.append([entry.offset for entry in cache]) or 5)
+                want, reference, stock = verified(tree, None, 5)
+                assert asked[-1] == [prefix] * 4 and close(out.logits, reference.logits)
+                txn.commit_path([0, 2, 4])
+                stock.commit_path([0, 2, 4])
+                same_after(got, want)
 
 
 def test_ranked_head_exact_bounds_and_lifecycle():

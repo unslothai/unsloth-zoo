@@ -3329,7 +3329,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         return budget.prior_work, budget._prices, budget._plain_prior, budget.calibration.alpha.tolist(), list(rounds)
     narrow, tried = warmed((3, 8), []), warmed((3, 8, 16), trial)
     assert narrow[4] == [(8, 3, 8, 7), (8, 8, 8, 7), "plain", "plain"]
-    assert tried[4] == narrow[4] + [(16, n, 16, 15) for n in ([16, 8] * 4)[:8 if len(trial) == 4 else 2 * len(trial) - 1]]
+    assert tried[4] == narrow[4] + [(n, n, 16, 15) for n in ([16, 8] * 4)[:8 if len(trial) == 4 else 2 * len(trial) - 1]]
     if offers:
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
@@ -3382,27 +3382,28 @@ def test_attention_tree_verifies_on_the_faster_lanes(monkeypatch, width, lanes, 
     assert seen == [fast] and not fast_lane_verify.get()
 
 
-@pytest.mark.parametrize("width, last_depth, compare, causal", [
-    (5, 4, True, True), (8, 7, True, True), (5, 3, True, False), (9, 8, True, False), (5, 4, False, False),
+@pytest.mark.parametrize("width, last_depth, compare, fast", [
+    (5, 4, True, False), (8, 7, True, True), (5, 3, True, False), (9, 8, True, False), (5, 4, False, True),
 ])
-def test_attention_tree_verifies_a_linear_prefix_as_a_chain(monkeypatch, width, last_depth, compare, causal):
+def test_attention_tree_forwards_size_to_verify_attention_tree(monkeypatch, width, last_depth, compare, fast):
     mx = S.mx
-    engine = _attention_steps(SimpleNamespace(attention_tree=True, sized_trees=True, fast_verify=False,
+    engine = _attention_steps(SimpleNamespace(attention_tree=True, sized_trees=True, fast_verify=fast,
                                               tree_budget=SizedTreeBudget({width: 1.0}, compare_chain=compare)))
     engine._cache = []
     engine._kwargs = lambda: {}
     engine._hidden = lambda out: out.hidden
     chain = engine._verify = Mock(return_value=(1, 2, 3))
+    size = Mock(return_value=width)
     attention = Mock(return_value=(SimpleNamespace(logits=4, hidden=5), 6))
     monkeypatch.setattr(I, "verify_attention_tree", attention)
     ids = mx.arange(10)[None]
     depth = mx.array([*range(width - 1), last_depth, *([0] * (10 - width))])
     block = I.TreeBlock(depth, depth[:, None], depth, depth)
-    assert engine._verify_tree(ids, block, lambda: width) == ((1, 2, 3) if causal else (4, 5, 6))
-    native = chain if causal else attention
-    selected = native.call_args.args[0 if causal else 1]
-    assert selected.tolist() == ids[:, :width].tolist()
-    assert (chain.call_count, attention.call_count) == ((1, 0) if causal else (0, 1))
+    assert engine._verify_tree(ids, block, size) == (4, 5, 6)
+    size.assert_not_called()
+    assert chain.call_count == 0 and attention.call_count == 1
+    assert attention.call_args.args[:5] == (engine.lm, ids, engine._cache, block, size)
+    assert attention.call_args.kwargs == {"require_split": not fast}
 
 
 def test_attention_tree_switches_routes_on_the_prefetched_lattice(monkeypatch):

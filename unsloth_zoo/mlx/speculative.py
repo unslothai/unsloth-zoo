@@ -2888,18 +2888,10 @@ class SpeculativeEngine:
         if not getattr(self.drafter, "attention_tree", False):
             with tree_verify(block, size):
                 return self._verify(inputs)
-        if size is not None:
-            width = size()
-            if getattr(self._tree_budget(), "compare_chain", False):
-                from mlx_vlm.speculative.common import DECODE_BLOCK_SIZE
-
-                if width <= DECODE_BLOCK_SIZE and block.depth.tolist()[width - 1] == width - 1:
-                    return self._verify(inputs[:, :width])
-            inputs, block = inputs[:, :width], block.first(width)
         txn = None
         try:
             with self._verifying(inputs):
-                out, txn = verify_attention_tree(self.lm, inputs, self._cache, block,
+                out, txn = verify_attention_tree(self.lm, inputs, self._cache, block, size,
                                                  require_split = not self.drafter.fast_verify, **self._kwargs())
             return out.logits, self._hidden(out), txn
         except BaseException:
@@ -3228,7 +3220,7 @@ class SpeculativeEngine:
         return [taken]
 
     def _round(self, plan: RoundPlan, states: list[RowState], *, retry: bool = False) -> list[list[int]] | None:
-        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, first_use_work
+        from .inference import _checked_draft_chain_accept, _defer_gdn_replay, _fast_verify_held, commit_verified, first_use_work
 
         if self._round_budget is not None and self._invariant and len(self._rows) == 1 and _fast_verify_held(self.lm):
             self._round_budget.enter_context(_buffer_budget(MLX_MAX_OPS_PER_BUFFER = 512, MLX_MAX_MB_PER_BUFFER = 4096))
@@ -3409,7 +3401,7 @@ class SpeculativeEngine:
                         self._materialize_deferred()
                         self.lm(inputs[:, : prefix[0]], cache = self._cache, **self._position_kwargs())
                     else:
-                        transaction.commit(prefix)
+                        commit_verified(transaction, prefix)
                 if len(set(prefix)) > 1:
                     # A ragged commit grows BatchKVCache.left_padding in place, but qwen3_5 memoizes decode pads by that array's identity.
                     for entry in self._cache:
@@ -3692,7 +3684,7 @@ def _prompt_tail_prefill(upstream: type) -> type:
                 self.kwargs = {"return_hidden": True}
             context = getattr(drafter, "drafter", None) if isinstance(drafter, SpeculativeDraft) else None
             self.window = self.rows = 0
-            if (isinstance(context, ContextDrafter) and context.context_rows and isinstance(drafter._request, EngineRow)
+            if (isinstance(context, ContextDrafter) and context.context_rows and drafter._request is not None
                     and context.context_rows >= context.max_lag):
                 # Keeping a whole window preserves the initial prefetch trigger.
                 self.window = context.context_rows
@@ -5051,8 +5043,7 @@ def _offer_wide_tree(engine: SpeculativeEngine, drafter: ContextDrafter, widths:
         for turn, rows in enumerate((wide, narrow) * 4):
             trips += [_round_trip() for _ in range(8)]
             budget.pinned = rows
-            # A recurrent target's 8-row round, unlike a wide one cut to 8, starts no wide verify.
-            plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = wide if attention_only else rows)
+            plan = RoundPlan("round", rows = (RowPlan("draft", wide - 1),), tree = rows)
             started = time.perf_counter()
             if engine._round(plan, engine._states()) is None:
                 return False, None
