@@ -106,8 +106,13 @@ def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
 
     hidden_dim, intermediate_dim = int(experts.hidden_dim), int(experts.intermediate_dim)
     multiple = backend["_TRITON_GROUPED_GEMM_DIM_MULTIPLE"]
-    device = hidden_states.device
-    if not backend["_triton_moe_tensors_on_gpu"](None, hidden_states) or hidden_dim % multiple or intermediate_dim % multiple:
+    # accelerate moves the input to the layer's card only after this runs.
+    device = experts.gate_up_proj.device
+    if device.type != "cuda":
+        device = hidden_states.device
+        if not backend["_triton_moe_tensors_on_gpu"](None, hidden_states):
+            return
+    if hidden_dim % multiple or intermediate_dim % multiple:
         return
     if _moe_uses_bnb4bit_expert_weights(experts):
         # The kernels get stacks that were decoded to the dtype of the activations.
