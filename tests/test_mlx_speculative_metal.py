@@ -8379,6 +8379,7 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             return engine._verify_tree(inputs, block, None)
         if split:
             sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
+            drafter.weight_bytes = 0
             with patch.object(engine, "_round", return_value=[[]]):
                 S._warm_trees(engine, drafter, float)
             assert tuple(drafter.tree_budget.prior_work) == (5,)
