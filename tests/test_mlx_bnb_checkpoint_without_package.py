@@ -77,12 +77,13 @@ import transformers.utils.import_utils as tu, accelerate.utils.imports as au
 try: import peft.import_utils as pu
 except ImportError: pu = None
 from unsloth import bnb_shim
+from unsloth_zoo import patching_utils
 def version():
     try: return importlib.metadata.version("bitsandbytes")
     except importlib.metadata.PackageNotFoundError: return None
 def state():
     return [version(), bnb_shim.is_active(), [type(f).__name__ for f in sys.meta_path], sorted(m for m in sys.modules if m.startswith("bitsandbytes")),
-        loader._bitsandbytes_is_stubbed(), hasattr(integration, "bnb"), os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE"),
+        loader._bitsandbytes_is_stubbed(), hasattr(integration, "bnb"), hasattr(patching_utils, "bnb"), os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE"),
         tu.is_bitsandbytes_available(), pu and [pu.is_bnb_available(), pu.is_bnb_4bit_available()], au.is_bnb_available(), au.is_4bit_bnb_available()]
 before = state()
 from transformers import""" + pack + """
