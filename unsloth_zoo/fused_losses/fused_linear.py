@@ -111,6 +111,8 @@ CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "ti
 # Bytes for one loss chunk, per device. From _ENOUGH_ROOM on it stays: the chunks of a run do not change.
 _ROOM, _FULL, _SHRINKING = {}, {}, set()
 _ENOUGH_ROOM = 256 * 1024**2
+# Only where an out of memory takes smaller chunks (_smaller_when_full).
+_LEAST_ROOM = 32 * 1024**2
 # Chunks over the whole vocabulary lose far more speed below this than tiles of it do (T4: 4 to 5 times at 32 MiB).
 _LEAST_WIDE_ROOM = 128 * 1024**2
 
@@ -118,18 +120,18 @@ _LEAST_WIDE_ROOM = 128 * 1024**2
 def _budget_bytes(device):
     """Asked again only while the card has little room: the first loss may see a card that is full for a moment. The room
     only grows, in powers of two, so equal shapes keep equal chunks."""
-    have = _ROOM.get(device, 0)
-    if have >= _ENOUGH_ROOM or device in _SHRINKING or _FULL.get(device, 0) > 1:
+    have, most = _ROOM.get(device, 0), int(_CHUNK_GB * 1024**3)
+    if have >= min(_ENOUGH_ROOM, most) or device in _SHRINKING or _FULL.get(device, 0) > 1:
         return have
     try:
         from unsloth_zoo.memory_budget import _loss_target_gb
 
-        free = float(_loss_target_gb(device))
+        free = float(_loss_target_gb(device, _LEAST_ROOM / 1024**3))
     except Exception:
         free = 0.0
     gb = min(_CHUNK_GB, free) if free > 0 else _CHUNK_GB
     room = max(int(gb * 1024**3), 1)
-    if room < min(_ENOUGH_ROOM, int(_CHUNK_GB * 1024**3)):
+    if room < min(_ENOUGH_ROOM, most):
         room = 1 << (room.bit_length() - 1)
     _ROOM[device] = max(have, room)
     return _ROOM[device]
@@ -1630,6 +1632,33 @@ def _rows_of(x, idx, a, b, n_keep, n_all):
     return x.index_select(0, idx[a:b])
 
 
+def _smaller_when_full(run):
+    """After an out of memory, runs again from zero with a quarter of the room. Not once a part of the sum is in ext_w,
+    the caller's gradient."""
+    @functools.wraps(run)
+    def wrapper(hidden, *args, **kwargs):
+        weight, ext_w, before = args[0], kwargs.get("ext_w"), None
+        device = weight.device
+        version = None if ext_w is None else ext_w._version
+        try:
+            while True:
+                try:
+                    return run(hidden, *args, **kwargs)
+                except out_of_memory_errors():
+                    if device.type != "cuda" or _capturing(weight) or (ext_w is not None and ext_w._version != version):
+                        raise
+                    before = _budget_bytes(device) if before is None else before
+                    if not _less_room(device):
+                        raise
+                # Out of the except block: the error's traceback held the tensors of the failed attempt.
+        finally:
+            if before is not None:
+                _SHRINKING.discard(device)
+                _FULL[device] = _FULL.get(device, 0) + 1
+                _ROOM[device] = max(_ROOM.get(device, 0), min(before, _LEAST_ROOM))
+    return wrapper
+
+
 def _guarded(fn):
     """Runs the Triton body; a Triton failure that is not OOM / dynamo falls back to torch on that device. A full card
     gets smaller chunks."""
@@ -1661,28 +1690,7 @@ def _guarded(fn):
                       f"using the torch path.", stacklevel = 2)
         return out
 
-    @functools.wraps(fn)
-    def wrapper(hidden, *args, **kwargs):
-        if kwargs.get("ext_w") is not None:
-            return attempt(hidden, *args, **kwargs)
-        device, before = args[0].device, None
-        try:
-            while True:
-                try:
-                    return attempt(hidden, *args, **kwargs)
-                except out_of_memory_errors():
-                    if device.type != "cuda":
-                        raise
-                    before = _budget_bytes(device) if before is None else before
-                    if not _less_room(device):
-                        raise
-                # Out of the except block: the error's traceback held the tensors of the failed attempt.
-        finally:
-            if before is not None:
-                _SHRINKING.discard(device)
-                _FULL[device] = _FULL.get(device, 0) + 1
-                _ROOM[device] = max(_ROOM.get(device, 0), min(before, 32 * 1024**2))
-    return wrapper
+    return functools.wraps(fn)(_smaller_when_full(attempt))
 
 
 @_guarded
@@ -2361,6 +2369,7 @@ def _score_dupes(ids, valid, gall = None):
     return g_id, write, scored
 
 
+@_smaller_when_full
 def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits = False, rows = 0):
     """log(1 - sum p) over the distinct score ids (inset), without cancellation; 0 for rows without ids."""
     N = hidden.shape[0]
