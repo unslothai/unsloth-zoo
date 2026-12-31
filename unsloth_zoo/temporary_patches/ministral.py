@@ -101,6 +101,8 @@ def patch_MinistralModel_forward():
         return raise_error("MinistralModel", e)
 
     original_forward = MinistralModel.forward
+    if getattr(original_forward, "_unsloth_sliding_window_default", False):
+        return
     _cache_kwarg = cache_kwarg_name(original_forward)
 
     def patched_forward(
@@ -144,6 +146,7 @@ def patch_MinistralModel_forward():
                 self.config.sliding_window = None
         return original_forward(self, *args, **_stock_kwargs())
 
+    patched_forward._unsloth_sliding_window_default = True
     patch_function(
         MinistralModel,
         "forward",

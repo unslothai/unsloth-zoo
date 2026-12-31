@@ -496,12 +496,12 @@ def patch_to_dict():
         return _normalize_dict_dtypes(result)
 
     wrapped_to_diff_dict._unsloth_patched = True
-    if not getattr(PretrainedConfig, "_unsloth_patched", False):
+    if not getattr(original_to_diff_dict, "_unsloth_patched", False):
         setattr(PretrainedConfig, "to_diff_dict", wrapped_to_diff_dict)
     pass
 
     wrapped_to_dict._unsloth_patched = True
-    if not getattr(PretrainedConfig, "_unsloth_patched", False):
+    if not getattr(original_to_dict, "_unsloth_patched", False):
         setattr(PretrainedConfig, "to_dict", wrapped_to_dict)
 pass
 

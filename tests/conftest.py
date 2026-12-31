@@ -286,6 +286,23 @@ def _restore_selected_moe_backend():
         module._SELECTED_MOE_BACKEND = before
 
 
+_CPU_EXPERT_PATCHES = ("get_param", "_activate_lora", "merge")
+
+
+@_pytest.fixture(autouse = True)
+def _cpu_backend_expert_patches_end_with_the_test():
+    """They refuse a merge into 4-bit experts, also for the tests that merge without the CPU backend."""
+    module = sys.modules.get("peft.tuners.lora.layer")
+    wrapper = getattr(module, "ParamWrapper", None)
+    before = {name: getattr(wrapper, name, None) for name in _CPU_EXPERT_PATCHES}
+    patched = getattr(wrapper, "_unsloth_cpu_4bit_stacks", False)
+    yield
+    if wrapper is not None and not patched and getattr(wrapper, "_unsloth_cpu_4bit_stacks", False):
+        for name, method in before.items():
+            setattr(wrapper, name, method)
+        del wrapper._unsloth_cpu_4bit_stacks
+
+
 _PATCH_UTILS = "unsloth_zoo.temporary_patches.utils"
 _STEP_MARKERS = ("_PACKED_COMPILED_IN_CHECKPOINT", "_RAISED_INSIDE_CHECKPOINT")
 _STEP_LABEL_SETS = ("_COMPILED_OK_LABELS", "_PENDING_EAGER_LABELS")

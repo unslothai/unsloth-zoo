@@ -379,6 +379,14 @@ _HYBRIDS = {
 }
 
 
+@pytest.fixture
+def real_mlx():
+    from mlx_simulation import mlx_is_simulated
+
+    if mlx_is_simulated():
+        pytest.skip("needs real mlx, not the simulation shim")
+
+
 def _exported_for_llama_cpp(folder, model, config):
     from unsloth_zoo.mlx import utils
 
@@ -393,6 +401,7 @@ def _exported_for_llama_cpp(folder, model, config):
     return params, mx.load(str(folder / "model.safetensors"))
 
 
+@pytest.mark.usefixtures("real_mlx")
 @pytest.mark.parametrize("package,model_type", [*(("mlx_lm", name) for name in _HYBRIDS), ("mlx_vlm", "lfm2_moe")])
 def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, model_type):
     module = pytest.importorskip(f"{package}.models.{model_type}")
@@ -414,6 +423,7 @@ def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, mod
         assert _bytes_identical(restored[name], value), name
 
 
+@pytest.mark.usefixtures("real_mlx")
 def test_lfm2_vl_exports_the_convolution_llama_cpp_reads(tmp_path):
     vl = pytest.importorskip("mlx_vlm.models.lfm2_vl")
     text = dict(_LFM2, **_LFM2_FF, model_type="lfm2", intermediate_size=48)

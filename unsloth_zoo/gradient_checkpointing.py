@@ -3490,8 +3490,19 @@ def _routing_checkpoint_function(base):
 
         @staticmethod
         def backward(ctx, *args):
-            with _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
-                return base.backward(ctx, *args)
+            run_function = ctx.run_function
+
+            def replay(*inputs):
+                # Else compiled MoE / packed GGUF layers, which guard on the marker, compile again for the replay.
+                with _gradient_checkpoint_recompute_marker(run_function):
+                    return run_function(*inputs)
+
+            ctx.run_function = replay
+            try:
+                with _checkpoint_routing_scope(getattr(ctx, "_routing_frame", None), True):
+                    return base.backward(ctx, *args)
+            finally:
+                ctx.run_function = run_function
 
     UnslothRoutingCheckpointFunction.__qualname__ = UnslothRoutingCheckpointFunction.__name__
     return UnslothRoutingCheckpointFunction
