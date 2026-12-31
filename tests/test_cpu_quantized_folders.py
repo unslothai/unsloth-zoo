@@ -115,10 +115,14 @@ def test_experts_kept_packed_by_the_caller_cannot_be_trained(monkeypatch):
 
 
 @_plain
-def test_full_finetuning_refuses_weights_that_stay_packed():
-    model = torch.nn.Linear(4, 4)
-    model.weight = torch.nn.Parameter(torch.zeros(4, 4, dtype = torch.uint8), requires_grad = False)
-    with pytest.raises(RuntimeError, match = "org/x stores weight packed"):
+@pytest.mark.parametrize("name", ["weight", "qweight"])
+def test_full_finetuning_refuses_weights_that_stay_packed(name):
+    model, packed = torch.nn.Linear(4, 4), torch.zeros(4, 4, dtype = torch.int32)
+    if name == "weight":
+        model.weight = torch.nn.Parameter(packed, requires_grad = False)
+    else:
+        model.register_buffer(name, packed)
+    with pytest.raises(RuntimeError, match = f"org/x stores {name} packed"):
         loader._unpack_for_full_finetuning(model, torch.float32, "org/x")
 
 

@@ -837,7 +837,9 @@ def _unpack_for_full_finetuning(model, dtype, model_name):
         for param in model.parameters():
             if param.is_floating_point() and param.dtype != dtype:
                 param.data = param.data.to(dtype)
-    packed = next((name for name, param in model.named_parameters() if not param.is_floating_point()), None)
+    # GPTQ and AWQ layers hold their weight in a buffer.
+    weights = ((n, b) for n, b in model.named_buffers() if n.rpartition(".")[2] in ("weight", "qweight"))
+    packed = next((n for n, t in itertools.chain(model.named_parameters(), weights) if not t.is_floating_point()), None)
     if packed is not None:
         raise RuntimeError(
             f"Unsloth (CPU): {model_name} stores {packed} packed, so full finetuning cannot train it. Use "
