@@ -7648,7 +7648,7 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
         _forget_bitsandbytes_availability()
         import bitsandbytes
         import transformers.integrations.bitsandbytes as integration
-        # Imported before this block, it skipped these; on transformers 4 patching_utils' copy of its function did too.
+        # Earlier imports skipped these names; on transformers 4 so did patching_utils' copy of the function.
         for namespace in _bnb_integration_namespaces(integration):
             for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
                 namespace.setdefault(name, value)
