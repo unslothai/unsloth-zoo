@@ -94,7 +94,7 @@ def test_other_packed_experts_are_not_tuned(tuned):
 
 @pytest.mark.parametrize("weights_on, prepared_for", [("cuda:1", "cuda:1"), ("cpu", "cpu")])
 def test_the_card_of_the_weights_is_used(tuned, weights_on, prepared_for):
-    experts =types.SimpleNamespace(num_experts = E, hidden_dim = H, intermediate_dim = I)
+    experts = types.SimpleNamespace(num_experts = E, hidden_dim = H, intermediate_dim = I)
     for name in ("gate_up_proj", "down_proj"):
         setattr(experts, name, types.SimpleNamespace(dtype = torch.bfloat16, device = torch.device(weights_on)))
     deepseek_v41._set_triton_moe_configs(experts, vars(moe_utils), torch.zeros(3, H, dtype = torch.bfloat16), TOP_K)

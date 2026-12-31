@@ -99,6 +99,7 @@ pass
 
 
 def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
+    """Must match what forward_triton_grouped_gemm sets in its first call; the weights may be 4-bit or in RAM."""
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
     from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _moe_uses_bnb4bit_expert_weights
 
@@ -119,7 +120,7 @@ def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
     else:
         weights = [getattr(experts, name) for name in ("gate_up_proj", "down_proj")]
         dtypes = tuple(weight.dtype for weight in weights)
-        # Forward sends MXFP4 stacks to its native path, so they get no kernel configs here.
+        # Other packed stacks (FP8, MXFP4) never reach these kernels in a compiled call.
         if any(backend["is_mxfp4_expert_param"](weight) for weight in weights) or not all(
             weight in (torch.bfloat16, torch.float16, torch.float32) for weight in dtypes
         ):
