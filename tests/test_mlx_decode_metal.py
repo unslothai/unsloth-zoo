@@ -4971,7 +4971,6 @@ def test_centered_chunk_keeps_cache_and_only_skips_unread_queries(monkeypatch):
     with decode.inference_scopes(model):
         stock = ar.generate_step
         overlapped = generate._overlapped_prefill(stock)
-        # 87 rows: two full chunks, whose output nobody reads, then the last token.
         token, scores, expected = run(stock, 87)
         assert 43 in joined
         actual, merged, arrays = run(overlapped, 87)
@@ -4979,7 +4978,6 @@ def test_centered_chunk_keeps_cache_and_only_skips_unread_queries(monkeypatch):
         for a, b in zip((scores, *expected), (merged, *arrays), strict = True):
             _equal(a, b)
         near = lambda a, b: mx.allclose(a.astype(mx.float32), b.astype(mx.float32), atol = 5e-2, rtol = 2e-2).item()
-        # 86 rows: the second chunk ends the prompt, and only its last row leaves the last layer.
         token, scores, expected = run(stock, 86)
         actual, merged, arrays = run(overlapped, 86)
         assert 43 not in joined and events[:2] == [(43, False), (1, False)]

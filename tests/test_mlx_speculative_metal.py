@@ -5749,7 +5749,7 @@ def test_speculative_batch_stream_rows_join_and_leave_as_if_decoded_alone(qwen, 
     resumed = GenerationRequest(prompt = texts[0], max_tokens = 24, prompt_cache_state = state)
     greedy = [GenerationRequest(prompt = texts[0], max_tokens = 40), GenerationRequest(prompt = texts[1], max_tokens = 200)]
     sampled = GenerationRequest(prompt = texts[1], max_tokens = 32, sampling = SamplingParams(temperature = 0.8, top_k = 20, seed = 7))
-    # Match BatchStream's single-chunk prefill (prefill_step_size=None) so BF16 rounding matches stock directly.
+    # Single-chunk prefill like BatchStream, so BF16 rounding matches stock.
     reference = lambda request: list(ar.generate_step(mx.array([tok.encode(request.prompt, add_special_tokens = False)]), model, None, None,
                                                       max_tokens = request.max_tokens, temperature = 0.0, prefill_step_size = None, logits_processors = request.logits_processors))
     upstream = [reference(request) for request in greedy]

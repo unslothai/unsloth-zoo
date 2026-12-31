@@ -3919,7 +3919,6 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size, groups):
     import numpy as np
     from unsloth_zoo.mlx import nax
 
-    # Exact integer activations. The final bias block ends within or between four-group runs.
     rng = np.random.default_rng(bits)
     E, N, K, G, span = 3, 320, groups * group_size, groups, min(group_size, 64)
     assert nax.int8_qmm_supported(N, K, group_size, bits, "affine") and nax.int8_prefill_expert_min_rows(E, bits)
@@ -7060,7 +7059,7 @@ def test_merged_last_token_rotating_buffers_and_fallbacks():
     assert mx.array_equal(batched.values, batched.keys + 1).item()
     assert mx.get_active_memory() - before <= 4 * (batched.keys.nbytes + batched.values.nbytes)
 
-    ignores = _merge_lm()   # a forward that does not name logits_to_keep
+    ignores = _merge_lm()
     forward = type(ignores).__call__
     type(ignores).__call__ = lambda self, *args, **kw: forward(self, *args, **kw)
     run = functools.partial(_run_merge_step, generate._overlapped_prefill(pytest.importorskip("mlx_vlm.generate.ar").generate_step))
@@ -7200,7 +7199,6 @@ def test_merged_last_token_batch_held_int8_and_step_growth(monkeypatch):
         ordered = lambda c: [c._temporal_order(a) if hasattr(c, "_temporal_order") else a for a in c.state]
         return lm.seen_ids, list(events), [out._next_tokens, *(a for c in (*out.prompt_cache, *marks[0][1]) for a in ordered(c))]
 
-    # A first chunk that fails its check is replayed with the grown step: 4 rows, then 5 and 3.
     for n, first, grown, fail, order in (
             (10, 5, 8, (), ["fwd", "read", "fwd", "read", "checkpoint"]),
             (12, 4, 5, (1,), ["fwd", "read", "fwd", "fwd", "read", "fwd", "read", "checkpoint"])):
