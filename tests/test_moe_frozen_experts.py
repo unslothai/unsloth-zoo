@@ -2,10 +2,14 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """CPU only: a toy packed stack and a device seam of CPU copies."""
 
+import collections
 import os
 import subprocess
 import sys
+import random
 import threading
+import types
+import weakref
 
 import pytest
 import torch
@@ -69,7 +73,9 @@ class _Layer(torch.nn.Module):
 
 class _Host:
     ram = vram = 1 << 40
+    quarter = None
     pool = 0
+    new = False      # whether take() had to page-lock a block
     taken = given = 0
 
     def usable(self, t):
@@ -80,7 +86,7 @@ class _Host:
 
     def take(self, t):
         self.taken += 1
-        return torch.empty(t.numel() * t.element_size(), dtype = torch.uint8), None, 0
+        return torch.empty(t.numel() * t.element_size(), dtype = torch.uint8), None if self.new else "free", 0
 
     def give(self, *a):
         self.given += 1
@@ -103,6 +109,12 @@ class _Host:
 
     def free_ram(self):
         return self.ram
+
+    def spare_ram(self):
+        return self.ram if self.quarter is None else self.quarter
+
+    def block_bytes(self, nbytes):
+        return nbytes * 9 // 8
 
     def idle_pool(self):
         return self.pool
@@ -250,6 +262,85 @@ def test_the_optimizer_in_the_last_micro_batch_does_not_hide_a_gain(host, monkey
         ms = (187, 223, 222, 275)[step % 4] * (1 + 0.004 * (step % 3)) + 400 * (step == 3)
         now[0] += ms * (1 - gain * (KO.KEPT_OUTPUT_STATS["taken_experts"] > taken)) / 1000
     assert KO._STATE.phase == phase
+
+
+def _seconds(tokens):
+    """RTX 3060, Qwen4-35B-A3B with 28 of 40 layers offloaded: below 512 tokens the weights' copies set the time."""
+    return 1.55 + 0.32e-3 * tokens + 0.24e-6 * tokens ** 2
+
+
+@pytest.mark.parametrize("micro_batches", [1, 2])
+@pytest.mark.parametrize("gain, phase", [(-0.05, "off"), (0.0, "off"), (0.05, "on")])
+def test_batches_of_mixed_lengths_are_compared_at_equal_length(host, monkeypatch, gain, phase, micro_batches):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [micro_batches])
+    layers, x = _model(2)
+    draw, now = random.Random(3), [0.0]
+    for step in range(32 * micro_batches):
+        tokens = 2048 if step == 0 else draw.randint(150, 2048)
+        KO.step_begin(tokens, clock = lambda: now[0])
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        kept = KO.KEPT_OUTPUT_STATS["taken_experts"] > taken
+        pause = 4 if step == 7 * micro_batches else 0
+        now[0] += _seconds(tokens) * (1 - gain * kept) * (1 + 0.004 * draw.random()) + pause
+    assert KO._STATE.phase == phase
+
+
+def test_lengths_one_side_never_ran_decide_nothing():
+    before = [(_seconds(n), n, n * n) for n in (400, 401, 402, 403)]
+    after = [(_seconds(n) / 2, n, n * n) for n in (2000, 2001, 2002, 2003)]
+    gain, chance = KO._gain(before, after)
+    assert gain <= chance
+
+
+def test_the_curve_of_the_length_is_not_mistaken_for_a_gain():
+    lengths = [round(4000 * 1.045 ** i) for i in range(16)]   # each within 5% of the next
+    timed = [(_seconds(n), n, n * n) for n in lengths]
+    gain, chance = KO._gain(timed[:4] + timed[-4:], timed[4:12])
+    assert abs(gain) < 1e-6 and chance < 1e-6
+
+
+@pytest.mark.parametrize("gain", [-0.05, 0.05])
+def test_after_a_trial_with_close_lengths_every_layer_takes_its_outputs_or_none_does(host, monkeypatch, gain):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "MICRO_BATCHES", [1])
+    layers, x = _model(6)
+    draw, now = random.Random(3), [0.0]
+    for step in range(40):
+        tokens = 2048 if step == 0 else draw.randint(1500, 2048)
+        KO.step_begin(tokens, clock = lambda: now[0])
+        before = collections.Counter(KO.KEPT_OUTPUT_STATS)
+        _run(layers, x)
+        taken = [KO.KEPT_OUTPUT_STATS[k] - before[k] for k in ("taken_experts", "taken_expert_gate_up")]
+        now[0] += _seconds(tokens) * (1 - gain * (taken[0] > 0)) * (1 + 0.004 * draw.random())
+    assert KO._STATE.phase == ("on" if gain > 0 else "off")
+    assert taken == ([6, 6] if gain > 0 else [0, 0])
+
+
+def test_a_long_step_after_a_short_one_keeps_all_its_outputs(host):
+    layers, x = _model(2)
+    KO.step_begin(24)
+    _run(layers, x)
+    for rows in (6, 24, 6, 24):
+        KO.step_begin(rows)
+        before = KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"]
+        _run(layers, x[:rows])
+        assert KO.KEPT_OUTPUT_STATS["taken_expert_gate_up"] == before + 2
+
+
+def test_a_step_that_page_locks_blocks_is_not_timed(host, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    now = [0.0]
+    for step in range(30):
+        KO.step_begin(1000, clock = lambda: now[0])
+        host.new = step in (6, 7, 8)
+        taken = KO.KEPT_OUTPUT_STATS["taken_experts"]
+        _run(layers, x)
+        kept = KO.KEPT_OUTPUT_STATS["taken_experts"] > taken
+        now[0] += 9 if kept and host.new else 0.8 if kept else 1
+    assert KO._STATE.phase == "on" and KO._STATE.kinds == ("experts", "expert_gate_up")
 
 
 def test_little_vram_turns_it_off(host):
@@ -519,3 +610,323 @@ def test_freed_blocks_go_back_to_the_system(monkeypatch):
     monkeypatch.setattr(gc, "_empty_host_cache", lambda: calls.append("torch's cache"))
     KO._free_pool()
     assert calls == ["pool", "torch's cache"]
+
+
+# Products: 384 bytes narrow, 768 wide; a kind is kept whole, a quarter larger, in blocks an eighth larger.
+@pytest.mark.parametrize("ram, quarter, hits, compiled, setting, offloaded", [
+    (0, 1 << 20, 0, False, "1", True), (1 << 20, 0, 0, False, "1", True), (1 << 20, 500, 0, False, "1", True),
+    (1 << 20, 600, 1, False, "1", True), (1 << 20, 1 << 20, 2, False, "1", True),
+    (1 << 20, 1 << 20, 2, True, "1", True), (1 << 20, 1 << 20, 2, False, "1", False),
+    (1 << 20, 1 << 20, 2, False, "auto", True), (1 << 20, 1 << 20, 0, False, "auto", False),
+    (1 << 20, 1 << 20, 0, False, "0", True),
+])
+def test_offloaded_layers_reuse_the_nf4_products_that_fit(host, monkeypatch, ram, quarter, hits, compiled, setting, offloaded):
+    from unsloth_zoo.temporary_patches import moe_nf4_grouped as nf
+    if nf._OP is None:
+        pytest.skip("needs NF4 ops")
+    host.ram, host.quarter = ram, quarter
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", setting)
+    monkeypatch.setattr(KO, "LINEARS", [offloaded])
+    g = torch.Generator().manual_seed(1)
+    ends = torch.tensor([5, 5, 12], dtype = torch.int32)
+    x = torch.randn(12, 32, generator = g, dtype = torch.bfloat16, requires_grad = True)
+    calls = []
+
+    def stack(k, n):
+        packed = torch.randint(256, (3 * k * n // 2,), dtype = torch.uint8, generator = g)
+        scale = torch.rand(3 * k * n // 64, generator = g) * 0.1
+        code = torch.linspace(-1, 1, 16)
+        return packed, scale, code, scale, code, scale, ends, k, n, False, 64, 1, False, 1
+
+    def launch(*args):
+        calls.append(args[8:10])
+        return nf._launch_eager(*args)
+
+    monkeypatch.setattr(nf, "_launch", launch)
+    first, second = stack(32, 16), stack(16, 32)
+
+    def layer(t):
+        return nf._OP(F.silu(nf._OP(t, *first)), *second).tanh()
+
+    if compiled:
+        layer = torch.compile(layer, backend = "aot_eager", fullgraph = True)
+
+    def step():
+        calls.clear()
+        KO.step_begin(len(x))
+        y = checkpoint(layer, x, use_reentrant = False)
+        return y, torch.autograd.grad(y.sum(), x)[0]
+
+    y, dx = step()
+    assert len(calls) == 6
+    if setting == "auto":
+        KO._STATE.phase = "on"
+    got, grad = step()
+    assert torch.equal(got, y) and torch.equal(grad, dx)
+    assert len(calls) == 6 - hits
+    assert KO.KEPT_OUTPUT_STATS["taken_nf4_narrow"] == (hits >= 1)
+    assert KO.KEPT_OUTPUT_STATS["taken_nf4_wide"] == (hits == 2)
+
+
+@pytest.mark.parametrize("kind, longer, freed", [("nf4_narrow", 48, 1), ("nf4_narrow", 25, 0), ("experts", 48, 0)])
+def test_a_longer_batch_first_gives_back_the_blocks_of_the_shorter_products(host, monkeypatch, kind, longer, freed):
+    calls, x = [], torch.zeros(4, 8)
+    monkeypatch.setattr(KO, "_free_pool", lambda: calls.append(1))
+    monkeypatch.setattr(KO, "_frame", lambda: (types.SimpleNamespace(outputs = None), False))
+    for tokens in (24, 24, 24, longer, 24):
+        KO.step_begin(tokens)
+        KO.keep(kind, [x])
+    assert len(calls) == freed
+
+
+@pytest.mark.parametrize("share, tried", [(0.05, True), (0.4, False)])
+def test_no_nf4_product_is_tried_where_the_link_is_full(host, monkeypatch, share, tried):
+    from unsloth_zoo import block_swap_layer_major as lm
+
+    class Swap:
+        pass
+
+    now, x, swap = [0.0], torch.zeros(4, 8), Swap()
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    monkeypatch.setattr(KO, "_SWAPS", weakref.WeakSet())
+    monkeypatch.setattr(lm, "swap_totals", lambda s: {"stall_ms": share * 1e3 * now[0]} if s is swap else None)
+    KO.layers_offloaded(swap)
+    for _ in range(9):
+        monkeypatch.setattr(KO, "_frame", lambda frame = types.SimpleNamespace(outputs = None): (frame, False))
+        KO.step_begin(1000, clock = lambda: now[0])
+        KO.keep("linear_attention", [x])
+        KO.keep("nf4_wide", [x])
+        now[0] += 2
+    assert KO.KEPT_OUTPUT_STATS["kept_linear_attention"]
+    assert bool(KO.KEPT_OUTPUT_STATS["kept_nf4_wide"]) == tried and KO.KEPT_OUTPUT_STATS["link_full"] == (not tried)
+
+
+def test_the_shared_ram_budget_leaves_a_quarter_free(monkeypatch):
+    from unsloth_zoo import memory_budget as mb
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr(mb, "host_memory_bytes", lambda: (64 << 30, 40 << 30))
+    assert mb.spare_host_ram_bytes() == 24 << 30 and mb.spare_host_ram_bytes(0.5) == 8 << 30
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
+    assert mb.spare_host_ram_bytes() == 12 << 30
+    monkeypatch.setattr(mb, "host_memory_bytes", lambda: (64 << 30, 10 << 30))
+    assert mb.spare_host_ram_bytes() == mb.spare_host_ram_bytes(held = 1 << 30) == 0
+    monkeypatch.setattr("unsloth_zoo.saved_attention.host_pool_bytes", lambda *_: 8 << 30)
+    assert KO._Cuda().spare_ram() == 5 << 30
+
+
+def _nf4_layer(ends, seed = 1, between = lambda: None):
+    from unsloth_zoo.temporary_patches import moe_nf4_grouped as nf
+    if nf._OP is None:
+        pytest.skip("needs NF4 ops")
+    g = torch.Generator().manual_seed(seed)
+
+    def stack(k, n):
+        scale = torch.rand(3 * k * n // 64, generator = g) * 0.1
+        code = torch.linspace(-1, 1, 16)
+        packed = torch.randint(256, (3 * k * n // 2,), dtype = torch.uint8, generator = g)
+        return packed, scale, code, scale, code, scale, torch.tensor(ends, dtype = torch.int32), k, n, False, 64, 1, False, 1
+
+    one, two, down = stack(32, 16), stack(32, 16), stack(16, 32)
+
+    def layer(x):
+        rows = x.reshape(-1, 32)
+        gate = nf._OP(rows, *one)
+        between()
+        return x + nf._OP(F.silu(gate) * nf._OP(rows, *two), *down).tanh().view(x.shape)
+    return layer
+
+
+def _reentrant(kind):
+    from unsloth_zoo import gradient_checkpointing as gc
+    if kind == "unsloth":
+        return gc.unsloth_gradient_checkpoint
+    function = gc._routing_checkpoint_function(torch.utils.checkpoint.CheckpointFunction)
+    return lambda layer, x: function.apply(layer, True, x)
+
+
+@pytest.mark.parametrize("ckpt", ["unsloth", "torch"])
+@pytest.mark.parametrize("experts, tiles", [("nf4", 1), ("nf4", 3), ("packed", 3)])
+def test_a_chain_of_tiled_layers_takes_each_tiles_own_products(host, monkeypatch, ckpt, experts, tiles):
+    from unsloth_zoo.sequence_tiling import tiled_call
+    monkeypatch.setattr(KO, "LINEARS", [True])
+    run, g = _reentrant(ckpt), torch.Generator().manual_seed(0)
+    if experts == "nf4":
+        layers = [_nf4_layer([1, 2, 12 // tiles], seed) for seed in range(4)]
+        x0 = torch.randn(1, 12, 32, generator = g).to(torch.bfloat16)
+    else:
+        layers = [lambda x, m = m: m(x.reshape(-1, H)).view(x.shape) for m in _model(4)[0]]
+        x0 = torch.randn(1, 24, H, generator = g)
+
+    def step():
+        KO.step_begin(24)
+        h = x = x0.clone().requires_grad_()
+        for layer in layers:
+            h = run(lambda t, layer = layer: tiled_call(layer, t, n_tiles = tiles), h)
+        h.float().square().sum().backward()
+        return h.detach(), x.grad
+
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "0")
+    want = step()
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    for _ in range(3):
+        got = step()
+    assert all(torch.equal(a, b) for a, b in zip(got, want))
+    first = "taken_nf4_wide" if experts == "nf4" else "taken_experts"
+    # Two steps take; a tile is computed again in the layer's backward.
+    assert KO.KEPT_OUTPUT_STATS[first] == 2 * 4 * tiles * (1 if tiles == 1 else 2)
+
+
+def test_a_replay_that_failed_does_not_shift_the_next_one(host, monkeypatch):
+    monkeypatch.setattr(KO, "LINEARS", [True])
+    broken, x0 = [False], torch.randn(12, 32).to(torch.bfloat16)
+
+    def between():
+        if broken[0]:
+            raise RuntimeError("stop")
+
+    layer = _nf4_layer([1, 2, 12], between = between)
+
+    def step(fail):
+        KO.step_begin(24)
+        x = x0.clone().requires_grad_()
+        loss = _reentrant("unsloth")(layer, x).float().sum()
+        if fail:
+            broken[0] = True
+            with pytest.raises(RuntimeError, match = "stop"):
+                loss.backward(retain_graph = True)
+            broken[0] = False
+        loss.backward()
+        return x.grad
+
+    want = step(False)
+    step(False)
+    assert torch.equal(step(True), want) and KO.KEPT_OUTPUT_STATS["taken_nf4_narrow"] == 2 + 1 + 2
+
+
+class _TanhMLP(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, up, down, leave_out):
+        def product(kind, x, w):
+            saved = KO.take(kind, [(x.shape[0], w.shape[1])], x.dtype)
+            if saved is not None:
+                return saved[0].read()
+            y = x @ w
+            KO.keep(kind, [y])
+            return y
+        h = torch.tanh(product("linear_wide", x, up))
+        ctx.save_for_backward(h, up, down)
+        return x.new_full(x.shape, float("nan")) if leave_out else product("linear", h, down)
+
+    @staticmethod
+    def backward(ctx, dy):
+        h, up, down = ctx.saved_tensors
+        return (dy @ down.t() * (1 - h * h)) @ up.t(), None, None, None
+
+
+class _OffloadedLayer(torch.nn.Module):
+    def __init__(self, seed):
+        from unsloth_zoo import block_swap as bs
+        super().__init__()
+        g = torch.Generator().manual_seed(seed)
+        self.up, self.down = torch.randn(16, 32, generator = g), torch.randn(32, 16, generator = g)
+        swap = bs.BlockSwap.__new__(bs.BlockSwap)
+        swap._leave = lambda i, module, output: output
+        self.register_forward_hook(swap._post(0))
+
+    def forward(self, x):
+        from unsloth_zoo.gradient_checkpointing import gradient_checkpoint_replay_module
+        return x + _TanhMLP.apply(x, self.up, self.down, gradient_checkpoint_replay_module() is self)
+
+
+def test_an_mlp_output_the_replay_leaves_out_is_not_kept(host, monkeypatch):
+    layers, x0 = [_OffloadedLayer(seed) for seed in range(4)], torch.randn(12, 16)
+
+    def step():
+        KO.step_begin(12)
+        KO.KEPT_OUTPUT_STATS.clear()
+        h = x = x0.clone().requires_grad_()
+        for layer in layers:
+            h = _reentrant("unsloth")(layer.__call__, h)
+        h.square().sum().backward()
+        s = KO.KEPT_OUTPUT_STATS
+        assert torch.equal(h, want[0]) and torch.equal(x.grad, want[1])
+        return [s[k] for k in ("kept_linear_wide", "taken_linear_wide", "kept_linear", "taken_linear")]
+
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "0")
+    h = x = x0.clone().requires_grad_()
+    for layer in layers:
+        h = layer(h)
+    h.square().sum().backward()
+    want = h.detach(), x.grad
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "1")
+    assert [step() for _ in range(4)][1:] == [[4, 4, 0, 0]] * 3
+    assert not KO._STATE.used["linear"] and not KO._STATE.layer["linear"]
+    seen = []
+    observer = layers[2].register_forward_hook(lambda module, args, output: seen.append(output))
+    assert [step() for _ in range(4)][2:] == [[4, 4, 1, 1]] * 2
+    assert len(seen) == 8 and all(torch.isfinite(output).all() for output in seen)
+    observer.remove()
+    assert [step() for _ in range(3)][1:] == [[4, 4, 0, 0]] * 2
+
+
+def _trial(monkeypatch, gains, steps = 40, tokens = lambda step: 1000):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    now, x, got = [0.0], torch.zeros(4, 8), ()
+    for step in range(steps):
+        monkeypatch.setattr(KO, "_frame", lambda frame = types.SimpleNamespace(outputs = None): (frame, False))
+        KO.step_begin(tokens(step), clock = lambda: now[0])
+        before = dict(KO.KEPT_OUTPUT_STATS)
+        for kind in gains:
+            KO.keep(kind, [x])
+        got = tuple(k for k in gains if KO.KEPT_OUTPUT_STATS["kept_" + k] > before.get("kept_" + k, 0))
+        now[0] += (1 - sum(gains[k] for k in got)) * tokens(step) / 1000
+    return got
+
+
+@pytest.mark.parametrize("narrow, wide, ends", [
+    (-0.04, 0.0, ("linear_attention",)), (-0.03, -0.004, ("linear_attention",)), (0.0, 0.0, ("linear_attention",)),
+    (0.06, -0.03, ("linear_attention", "nf4_narrow")), (0.06, 0.06, ("linear_attention", "nf4_narrow", "nf4_wide")),
+    (-0.02, 0.05, ("linear_attention", "nf4_narrow", "nf4_wide"))])
+@pytest.mark.parametrize("longer", [None, 11])
+def test_nf4_products_never_leave_training_slower_than_without_them(host, monkeypatch, narrow, wide, ends, longer):
+    gains = {"linear_attention": 0.1, "nf4_narrow": narrow, "nf4_wide": wide}
+    tokens = (lambda step: 1000) if longer is None else (lambda step: 1000 if step < longer else 1200)
+    assert _trial(monkeypatch, gains, tokens = tokens) == ends
+
+
+@pytest.mark.parametrize("rounded, kept", [(False, True), (True, False)])
+def test_the_ram_rule_counts_what_torch_page_locks(host, monkeypatch, rounded, kept):
+    monkeypatch.setattr(KO, "LINEARS", [True])
+    host.quarter = 1500
+    if rounded:
+        monkeypatch.setattr(host, "block_bytes", lambda n: 1 << (n - 1).bit_length())
+    x = torch.zeros(1, 1040, dtype = torch.uint8)
+    for _ in range(3):
+        monkeypatch.setattr(KO, "_frame", lambda frame = types.SimpleNamespace(outputs = None): (frame, False))
+        KO.step_begin(24)
+        KO.keep("nf4_wide", [x])
+    assert bool(KO.KEPT_OUTPUT_STATS["kept_nf4_wide"]) == kept
+
+
+@pytest.mark.parametrize("exact", [False, True])
+def test_block_bytes_follow_torchs_allocator(monkeypatch, exact):
+    from unsloth_zoo import gradient_checkpointing as gc
+    monkeypatch.setattr(gc, "_host_alloc_policy", lambda: (4 << 20 if exact else float("inf"), float("inf")))
+    assert KO._Cuda().block_bytes(17 << 20) == (18 << 20 if exact else 32 << 20)
+
+
+def test_the_end_of_training_gives_the_ram_back_and_stops_keeping(host, monkeypatch):
+    from unsloth_zoo.gradient_checkpointing import reset_unsloth_gradient_checkpointing_buffers
+    freed = []
+    monkeypatch.setattr(KO, "_free_pool", lambda: freed.append(1))
+    layers, x = _model(2)
+    for _ in range(2):
+        KO.step_begin(24)
+        _run(layers, x)
+    taken = host.taken
+    assert taken
+    reset_unsloth_gradient_checkpointing_buffers()
+    _run(layers, x)
+    assert freed == [1] and host.taken == taken
+    reset_unsloth_gradient_checkpointing_buffers()
+    assert freed == [1]

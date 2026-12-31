@@ -10,6 +10,7 @@ from unsloth_zoo.fake_tensors import dispatch_modes_active
 from unsloth_zoo.rocm_build import is_rocm_torch
 from unsloth_zoo.rocm_expert_tiles import KERNEL_MAX_ROWS, rocm_expert_tile, rocm_tiles_on
 from .triton_specialize import jit_any_alignment as _jit_any_alignment
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 __all__ = [
     "mxfp4_grouped_mm",
@@ -918,7 +919,7 @@ def _grouped_mm_available_eager(device, key):
     try:
         with torch.autocast(device.type, enabled = False), torch.no_grad():
             ok = _probe(device)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         _GROUPED_DEFERRED.add(key)
         return False  # transient: dequantize this call, probe again on the next one
     except Exception as exception:
@@ -1145,7 +1146,7 @@ def _available(device, dtype, tiles):
         try:
             with torch.autocast(device.type, enabled = False), torch.no_grad():
                 ok = _probe_dense(device, dtype)
-        except torch.cuda.OutOfMemoryError:
+        except out_of_memory_errors():
             return False  # transient: dequantize this call, probe again on the next one
         except Exception as exception:
             import warnings
@@ -1326,7 +1327,7 @@ def packed_grouped_mm_available(device, fmt, dtype = torch.bfloat16) -> bool:
     try:
         with torch.autocast("cuda", enabled = False), torch.no_grad():
             ok = _probe_packed(torch.device("cuda", index), fmt, dtype)
-    except torch.cuda.OutOfMemoryError:
+    except out_of_memory_errors():
         return False  # transient: dequantize this call, probe again on the next one
     except Exception as exception:
         import warnings

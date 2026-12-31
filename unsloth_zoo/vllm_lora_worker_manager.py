@@ -90,8 +90,11 @@ def _drop_stacked_weight_maps(mapper):
     return mapper
 pass
 
-def _tensors_vllm_may_scale(tensors, lora_dtype):
+def _tensors_vllm_may_scale(tensors, lora_dtype, factors = None):
     """Copy tensors vLLM would alias, except A matrices: its optimize() scales lora_B in place on the live adapter."""
+    if factors:
+        rest = _tensors_vllm_may_scale({k: v for k, v in tensors.items() if k not in factors}, lora_dtype)
+        return {k: v.detach() * factors[k] if k in factors else rest[k] for k, v in tensors.items()}
     if os.environ.get("UNSLOTH_VLLM_LORA_TENSORS_COPY", "1") == "0": return tensors
     if isinstance(lora_dtype, str): lora_dtype = getattr(torch, lora_dtype, None)
     def aliased(name, tensor):
@@ -234,7 +237,10 @@ class WorkerLoRAManager(AbstractWorkerManager):
 
             if getattr(lora_request, "lora_tensors", None) is not None:
                 load_method = self._lora_model_cls.from_lora_tensors
-                kwargs["tensors"] = _tensors_vllm_may_scale(lora_request.lora_tensors, self.lora_config.lora_dtype)
+                kwargs["tensors"] = _tensors_vllm_may_scale(
+                    lora_request.lora_tensors, self.lora_config.lora_dtype,
+                    (lora_request.lora_config or {}).get("unsloth_lora_B_factors"),
+                )
                 kwargs["device"] = None # Keep whatever the original device was
             else:
                 load_method = self._lora_model_cls.from_local_checkpoint

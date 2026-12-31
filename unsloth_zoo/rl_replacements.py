@@ -347,6 +347,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
     # All Unsloth Zoo code licensed under AGPL3
     # Body-local: this source is copied into the generated trainer without its imports.
     from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
+    from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
     fp32_lm_head = fp32_lm_head or (fp32_lm_head_cuda and _chunked_logprob.fp32_lm_head_auto_ok(lm_head))
     # hidden_states None is the import-time build call below: it only sets up the recompute function.
     if (hidden_states is not None and fused_linear and _chunked_logprob._FUSED_LINEAR
@@ -443,8 +444,8 @@ def chunked_hidden_states_selective_log_softmax_recompute(
                         raise
                     # An OOM is transient: run eager for this call only.
                     if not (
-                        isinstance(error, torch.OutOfMemoryError)
-                        or isinstance(getattr(error, "inner_exception", None), torch.OutOfMemoryError)
+                        is_out_of_memory(error)
+                        or is_out_of_memory(getattr(error, "inner_exception", None))
                     ):
                         self_fn._use_compiled = False
             return eager(*args)
@@ -457,7 +458,7 @@ def chunked_hidden_states_selective_log_softmax_recompute(
             if mm_out_dtype.get(a.device.type, False):
                 try:
                     return torch.mm(a, b, out_dtype = torch.float32)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     raise
                 except (TypeError, RuntimeError, NotImplementedError):
                     mm_out_dtype[a.device.type] = False
@@ -908,6 +909,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
         grad_bias = torch.zeros(lm_head_bias.shape, dtype = torch.float32, device = device) if need_bias else None
         head = None
         mm_out_dtype = hasattr(torch.ops.aten.mm, "dtype") and device.type == "cuda"
+        from unsloth_zoo.out_of_memory import out_of_memory_errors
         from unsloth_zoo.rocm_build import is_rocm_torch
         from unsloth_zoo.rocm_gemm_ktail import token_parts
 
@@ -916,7 +918,7 @@ class _KeptSetLogprobs(torch.autograd.Function):
             if mm_out_dtype:
                 try:
                     return torch.mm(a, b, out_dtype = torch.float32)
-                except torch.cuda.OutOfMemoryError:
+                except out_of_memory_errors():
                     raise
                 except (TypeError, RuntimeError, NotImplementedError):
                     mm_out_dtype = False
@@ -2370,6 +2372,14 @@ def grpo_high_entropy_mask(trainer, entropies, mask, threshold, sample_weight = 
 pass
 
 
+def grpo_trainer_setting(trainer, name, default = None):
+    """TRL's trainer keeps these settings from __init__: `args` can already hold the ones of the next trial."""
+    holder = trainer if hasattr(trainer, name) else getattr(trainer, "args", None)
+    return getattr(holder, name, default)
+pass
+RL_REPLACEMENTS["grpo_trainer_setting"] = grpo_trainer_setting
+
+
 def _warn_unsupported_grpo_options(trainer):
     """Warn once per trainer about GRPOConfig options this path ignores."""
     if getattr(trainer, "_unsloth_grpo_unsupported_warned", False):
@@ -2377,10 +2387,10 @@ def _warn_unsupported_grpo_options(trainer):
     args = getattr(trainer, "args", None)
 
     unsupported = []
-    top_entropy_quantile = getattr(args, "top_entropy_quantile", 1.0)
+    top_entropy_quantile = grpo_trainer_setting(trainer, "top_entropy_quantile", 1.0)
     if top_entropy_quantile is not None and top_entropy_quantile < 1.0 and not hasattr(trainer, "get_high_entropy_mask"):
         unsupported.append(f"top_entropy_quantile={top_entropy_quantile}")
-    if getattr(args, "use_adaptive_entropy", False) and not hasattr(args, "entropy_target"):
+    if grpo_trainer_setting(trainer, "use_adaptive_entropy", False) and not hasattr(args, "entropy_target"):
         unsupported.append("use_adaptive_entropy=True (this TRL has no entropy_target)")
     # These only act on vLLM sampling logprobs, which need vllm_importance_sampling_correction.
     if not (getattr(trainer, "use_vllm", False) and getattr(trainer, "vllm_importance_sampling_correction", False)):
@@ -2415,10 +2425,9 @@ RL_REPLACEMENTS["_warn_unsupported_grpo_options"] = _warn_unsupported_grpo_optio
 
 def _grpo_vllm_sampling_params_reach_generation(trainer):
     """TRL >= 0.28: Unsloth's generate wrapper reroutes vllm_sampling_params only for a weight-sharing engine."""
-    args = getattr(trainer, "args", None)
-    if getattr(args, "vllm_mode", None) == "server" or getattr(trainer, "vllm_mode", None) == "server":
-        return False
     vllm_generation = getattr(trainer, "vllm_generation", None)
+    if getattr(vllm_generation, "mode", grpo_trainer_setting(trainer, "vllm_mode")) == "server":
+        return False
     if vllm_generation is None:
         return True
     generate = getattr(type(vllm_generation), "generate", None)
@@ -2431,11 +2440,39 @@ def _grpo_vllm_sampling_params_reach_generation(trainer):
 pass
 
 
+def _grpo_rollout_setting(trainer, name):
+    """TRL >= 0.28 samples with VLLMGeneration's copies, which a later edit of the trainer does not reach."""
+    kept = name.removeprefix("vllm_")
+    for holder in (getattr(trainer, "vllm_generation", None), trainer):
+        if hasattr(holder, kept):
+            return getattr(holder, kept)
+    return grpo_trainer_setting(trainer, name)
+pass
+
+
+def _grpo_rollout_generation_kwargs(trainer):
+    asked = getattr(getattr(trainer, "args", None), "generation_kwargs", None)
+    generation = getattr(trainer, "vllm_generation", None)
+    kept = getattr(generation, "generation_kwargs", None)
+    if not isinstance(kept, dict):
+        return asked
+    bias = kept.get("logit_bias", None)
+    image_token = getattr(getattr(getattr(generation, "model", None), "config", None), "image_token_id", None)
+    if isinstance(bias, dict) and image_token in bias and all(value == -100 for value in bias.values()) \
+            and not (isinstance(asked, dict) and asked.get("logit_bias", None) == bias):
+        # TRL's own ban on image tokens, not a setting of the user.
+        return {**kept, "logit_bias": None}
+    return kept
+pass
+
+
 def _grpo_rollout_sampling_params(trainer, keys):
     """Later sources override earlier ones, as they do for the SamplingParams."""
-    args = getattr(trainer, "args", None)
-    params = {key: getattr(args, key, None) for key in keys}
-    vllm_sampling_params = getattr(args, "vllm_sampling_params", None)
+    params = {key: _grpo_rollout_setting(trainer, key) for key in keys}
+    vllm_sampling_params = getattr(
+        getattr(trainer, "vllm_generation", None), "_unsloth_vllm_sampling_params",
+        getattr(getattr(trainer, "args", None), "vllm_sampling_params", None),
+    )
     if vllm_sampling_params is not None and not _grpo_vllm_sampling_params_reach_generation(trainer):
         vllm_sampling_params = None
     vllm_overrides = getattr(vllm_sampling_params, "_set_kwargs", None)
@@ -2452,7 +2489,7 @@ def _grpo_rollout_sampling_params(trainer, keys):
         except Exception:
             vllm_overrides = grpo_update_SamplingParams(type(vllm_sampling_params), {}, vllm_sampling_params)
     for overrides in (
-        getattr(args, "generation_kwargs", None),
+        _grpo_rollout_generation_kwargs(trainer),
         vllm_overrides,
     ):
         if isinstance(overrides, dict):
@@ -2627,10 +2664,9 @@ def grpo_truncated_support_kwargs(trainer):
     setting = grpo_truncated_support_setting()
     automatic = setting == "default" and grpo_truncated_support_automatic(trainer, support)
     if setting != "on" and not automatic:
-        args = getattr(trainer, "args", None)
         consumed = (
             getattr(trainer, "vllm_importance_sampling_correction", False)
-            or getattr(args, "off_policy_mask_threshold", None) is not None
+            or grpo_trainer_setting(trainer, "off_policy_mask_threshold") is not None
         )
         if setting != "off" and consumed and not getattr(trainer, "_unsloth_truncated_support_warned", False):
             truncation = (
@@ -4612,18 +4648,19 @@ def grpo_accumulated_loss(
         grpo_rollout_old_fill_unscored,
         grpo_score_centering_term,
         grpo_score_centering_k,
+        grpo_trainer_setting,
     )
     if os.environ.get("UNSLOTH_GRPO_LOGPROB_RECOMPUTE", "0") == "1":
         from unsloth_zoo.rl_replacements import (
             chunked_hidden_states_selective_log_softmax_recompute as chunked_hidden_states_selective_log_softmax,
         )
-    _entropy_quantile = getattr(trainer.args, "top_entropy_quantile", 1.0)
+    _entropy_quantile = grpo_trainer_setting(trainer, "top_entropy_quantile", 1.0)
     _entropy_mask_on = (
         _entropy_quantile is not None and _entropy_quantile < 1.0
         and hasattr(trainer, "get_high_entropy_mask")
     )
     _entropy_coef = float(getattr(trainer, "entropy_coef", getattr(trainer.args, "entropy_coef", 0.0)) or 0.0)
-    _adaptive_entropy = bool(getattr(trainer.args, "use_adaptive_entropy", False)) and hasattr(trainer.args, "entropy_target")
+    _adaptive_entropy = bool(grpo_trainer_setting(trainer, "use_adaptive_entropy", False)) and hasattr(trainer.args, "entropy_target")
     if _adaptive_entropy:
         from unsloth_zoo.rl_replacements import grpo_adaptive_entropy_coef as _grpo_adaptive_entropy_coef
         _entropy_coef = _grpo_adaptive_entropy_coef(trainer)
@@ -4677,7 +4714,7 @@ def grpo_accumulated_loss(
     # TRL defaults the correction flag to True without vLLM too, but only applies the ratio with use_vllm.
     _sampling_logps_used = (
         (getattr(trainer, "use_vllm", False) and getattr(trainer, "vllm_importance_sampling_correction", False))
-        or getattr(trainer.args, "off_policy_mask_threshold", None) is not None
+        or grpo_trainer_setting(trainer, "off_policy_mask_threshold") is not None
         or _rollout_logps_as_old
         or _sampler_kl_coef != 0.0
     )
@@ -4689,9 +4726,9 @@ def grpo_accumulated_loss(
     prev_max_left_pad    = kwargs.get("max_left_pad", 0)
 
     _ = kwargs.pop("sampling_per_token_logps", None)
-    kwargs["vllm_importance_sampling_cap"] = getattr(trainer.args, "vllm_importance_sampling_cap", None)
+    kwargs["vllm_importance_sampling_cap"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_cap")
     # Older TRL lacks this arg; token_truncate is its legacy clamp(max=cap) behavior.
-    kwargs["vllm_importance_sampling_mode"] = getattr(trainer.args, "vllm_importance_sampling_mode", None) or "token_truncate"
+    kwargs["vllm_importance_sampling_mode"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_mode") or "token_truncate"
     # Opt-in for TRL versions without the field or the geometric modes.
     if os.environ.get("UNSLOTH_GRPO_VLLM_IS_MODE", ""):
         kwargs["vllm_importance_sampling_mode"] = os.environ["UNSLOTH_GRPO_VLLM_IS_MODE"]
@@ -4711,8 +4748,8 @@ def grpo_accumulated_loss(
             "Unsloth: VESPO loss requires vllm_importance_sampling_mode to be 'token_truncate' or 'token_mask'. "
             f"Got: {kwargs['vllm_importance_sampling_mode']}."
         )
-    kwargs["vllm_importance_sampling_clip_min"] = getattr(trainer.args, "vllm_importance_sampling_clip_min", None)
-    kwargs["vllm_importance_sampling_clip_max"] = getattr(trainer.args, "vllm_importance_sampling_clip_max", None)
+    kwargs["vllm_importance_sampling_clip_min"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_clip_min")
+    kwargs["vllm_importance_sampling_clip_max"] = grpo_trainer_setting(trainer, "vllm_importance_sampling_clip_max")
     kwargs["get_sapo_token_loss"] = trainer.get_sapo_token_loss if hasattr(trainer, "get_sapo_token_loss") else None
     kwargs["sapo_temperature_pos"] = trainer.args.sapo_temperature_pos if hasattr(trainer.args, "sapo_temperature_pos") else None
     kwargs["sapo_temperature_neg"] = trainer.args.sapo_temperature_neg if hasattr(trainer.args, "sapo_temperature_neg") else None
@@ -4721,7 +4758,7 @@ def grpo_accumulated_loss(
     kwargs["vespo_k_neg"] = trainer.args.vespo_k_neg if hasattr(trainer.args, "vespo_k_neg") else 3.0
     kwargs["vespo_lambda_pos"] = trainer.args.vespo_lambda_pos if hasattr(trainer.args, "vespo_lambda_pos") else 3.0
     kwargs["vespo_lambda_neg"] = trainer.args.vespo_lambda_neg if hasattr(trainer.args, "vespo_lambda_neg") else 2.0
-    off_policy_mask_threshold = trainer.args.off_policy_mask_threshold if hasattr(trainer.args, "off_policy_mask_threshold") else None
+    off_policy_mask_threshold = grpo_trainer_setting(trainer, "off_policy_mask_threshold")
     kwargs["off_policy_mask_threshold"] = off_policy_mask_threshold
     # TRL 0.27.1 renamed a get_off_policy_mask argument (trl#4857): cache one adapter, new closures recompile.
     _off_policy_mask_fn = trainer.get_off_policy_mask if hasattr(trainer, "get_off_policy_mask") else None
@@ -4828,6 +4865,7 @@ def grpo_accumulated_loss(
         if os.environ.get('UNSLOTH_FORCE_FLOAT32', '0') == '1': trainer._autocast_dtype = None
     pass
     # Restored in `finally`: an OOM or interrupt must not leave later forwards returning hidden states.
+    _manual_ddp_token = None
     _unsloth_prior_hidden_states = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES")
     os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
     try:
@@ -5258,6 +5296,14 @@ def grpo_accumulated_loss(
             )
 
         unwrapped_model = trainer.accelerator.unwrap_model(trainer.model, keep_fp32_wrapper = False)
+        # Core's GRPO wrapper averages .grad itself after backward when the loss bypasses DDP.forward.
+        if _training and not _collective_forwards and getattr(lm_head, "requires_grad", False):
+            _ddp = getattr(trainer, "model_wrapped", None)
+            if (type(_ddp) is torch.nn.parallel.DistributedDataParallel and _ddp.module is unwrapped_model
+                    and getattr(_ddp, "_unsloth_ddp_forward_with_grad", None) is False
+                    and getattr(trainer.training_step, "_unsloth_grpo_ddp_sync_wrapped", False)):
+                from unsloth_zoo.fused_losses.fused_linear import _GRPO_MANUAL_DDP
+                _manual_ddp_token = _GRPO_MANUAL_DDP.set((lm_head, _ddp))
         if pixel_values is not None:
             # Encode each prompt's image once, not num_generations times (idempotent).
             try:
@@ -5457,10 +5503,11 @@ def grpo_accumulated_loss(
                         _pg_trusted = True
                         _pg_skip_pack = True
             except Exception as _pg_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 _pg_layout = None
                 _pg_trusted = False
                 _pg_skip_pack = False
-                if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pg_err):
                     torch.cuda.empty_cache()
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
                 if UNSLOTH_ENABLE_LOGGING:
@@ -5499,9 +5546,10 @@ def grpo_accumulated_loss(
                     if UNSLOTH_ENABLE_LOGGING:
                         print(f"[Unsloth] GRPO PrefixGrouper (grad) first-use kernels compiled early (T={_pg_warm_T})", flush = True)
             except Exception as _pg_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 unwrapped_model._unsloth_prefix_grouper_warmed = True
                 # A compile failure already turned PG off in its kernel module.
-                if isinstance(_pg_err, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pg_err):
                     torch.cuda.empty_cache()
                 if UNSLOTH_ENABLE_LOGGING:
                     print(f"[Unsloth] GRPO PrefixGrouper (grad) early compile skipped: {_pg_err!r}", flush = True)
@@ -5835,6 +5883,7 @@ def grpo_accumulated_loss(
                             if UNSLOTH_ENABLE_LOGGING:
                                 print(f"[Unsloth] GRPO seq-packing (grad) fell back at T={_pack_T} (diff={_pack_diff:.3f})", flush = True)
             except Exception as _pack_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 # Drop every finished bin's graph too, before the padded loop runs.
                 _pack_hidden = _pack_h = None
                 _pack_sel = _pack_ent = None
@@ -5843,9 +5892,9 @@ def grpo_accumulated_loss(
                 _fused_pack = None
                 _pack_result = None
                 _pack_use = False
-                if isinstance(_pack_err, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pack_err):
                     torch.cuda.empty_cache()
-                if isinstance(_pack_err, torch.cuda.OutOfMemoryError) and _pack_in_packed and _pack_T is not None:
+                if is_out_of_memory(_pack_err) and _pack_in_packed and _pack_T is not None:
                     # an OOM in the packed forward means this length does not fit, not that packing is wrong
                     _pack_unsafe = getattr(unwrapped_model, "_unsloth_seq_packing_grad_unsafe_T", None)
                     _pack_unsafe = _pack_T if _pack_unsafe is None else min(_pack_unsafe, _pack_T)
@@ -5992,6 +6041,7 @@ def grpo_accumulated_loss(
                         _pg_second = None
                     _pg_use = True
             except Exception as _pg_err2:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
                 _pg_use = False
                 _pg_result = _pg_entropies = None
                 os.environ["UNSLOTH_RETURN_HIDDEN_STATES"] = "1"
@@ -5999,7 +6049,7 @@ def grpo_accumulated_loss(
                 _pg_v = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_verified", None)
                 if isinstance(_pg_v, dict):
                     _pg_v.pop(_pg_layout.signature, None)
-                if isinstance(_pg_err2, torch.cuda.OutOfMemoryError):
+                if is_out_of_memory(_pg_err2):
                     # Only a PrefixGrouper-alone OOM marks it unsafe; a verify-phase OOM had the packed graph resident too.
                     if not _pg_phase_verify:
                         _pg_u = getattr(unwrapped_model, "_unsloth_prefix_grouper_grad_unsafe", None)
@@ -6412,7 +6462,10 @@ def grpo_accumulated_loss(
                         return_entropies = True,
                     )
                 _fused_done = True
-            except torch.cuda.OutOfMemoryError:
+            except RuntimeError as _fused_err:
+                from unsloth_zoo.out_of_memory import is_out_of_memory
+                if not is_out_of_memory(_fused_err):
+                    raise
                 # Rescore after the handler, so the failed call's traceback and its buffers are freed first.
                 _fused_stats["oom"] += 1
             if not _fused_done:
@@ -6567,6 +6620,8 @@ def grpo_accumulated_loss(
                     unwrapped_model, lm_head, lm_head_bias, input_ids, pictures = pixel_values is not None,
                 ).to(loss.device)
     finally:
+        if _manual_ddp_token is not None:
+            _GRPO_MANUAL_DDP.reset(_manual_ddp_token)
         if _no_signal:
             torch.set_grad_enabled(True)
         if _unsloth_prior_hidden_states is None:

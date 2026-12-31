@@ -23,6 +23,7 @@ import os
 
 import torch
 from unsloth_zoo.rocm_build import is_rocm_torch
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 try:
     import triton
@@ -269,7 +270,7 @@ def _mm(x, w, out_dtype):
                 y = torch.mm(x, w, out_dtype = torch.float32)
                 _MM_OUT_DTYPE[x.dtype] = True
                 return y
-            except torch.OutOfMemoryError:
+            except out_of_memory_errors():
                 # Transient: caching it would drop the fp32-accumulate GEMM for the whole process.
                 raise
             except Exception:
@@ -713,7 +714,7 @@ def fp16_grouped_available(device) -> bool:
                 _self_check(device)
             ok = True
         except Exception as exc:
-            if isinstance(exc, torch.OutOfMemoryError):
+            if is_out_of_memory(exc):
                 raise
             _disable(exc)
             ok = False
@@ -778,6 +779,17 @@ def generic_lora_accumulate_(out, lora_in, lora_w, offsets, scale, base = None):
     """out = (base if given, else out) + scale * lora_in @ lora_w[e], with one rounding."""
     return generic_grouped_mm_lora(lora_in[:, :0], lora_w[:, :0, :], offsets, lora_in, lora_w, scale,
                                    out = out, acc_in = True, acc_src = base)
+
+
+def generic_grouped_addmm(inputs, weight, offsets, addend, in_place = False):
+    """addend + inputs @ weight[e], with one rounding. in_place: into the addend's memory."""
+    M, K = inputs.shape
+    E, _, N = weight.shape
+    config = generic_gemm_config(M, E, N, K, inputs.device, inputs.dtype)
+    out = grouped_gemm(inputs, weight, offsets, inputs.dtype, b_trans = False, num_experts = E, config = config,
+                       backend = "triton", ends = True, out = addend if in_place else torch.empty_like(addend), acc_in = True, acc_src = addend)
+    LORA_CALLS["accumulate"] += 1
+    return out
 
 
 def generic_grouped_wgrad(inputs, grad, offsets, num_experts):
@@ -882,7 +894,7 @@ def triton_grouped_available(device) -> bool:
                 _self_check_generic(device)
             ok = True
         except Exception as exc:
-            if isinstance(exc, torch.OutOfMemoryError):
+            if is_out_of_memory(exc):
                 raise
             _GENERIC_DISABLED_REASON = f"{type(exc).__name__}: {exc}"
             import logging

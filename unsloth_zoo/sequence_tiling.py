@@ -179,16 +179,19 @@ def _pin_routing(routing):
     if routing[0] is None:
         frame = getattr(tls, "frame", None)
         cursors = None if frame is None else (frame.replaying, frame.cursor, frame.selection_cursor)
-        routing[0] = [frame, getattr(tls, "suspended", False), cursors, None]
+        kept = getattr(frame, "outputs", None)
+        routing[0] = [frame, getattr(tls, "suspended", False), cursors, None, None if kept is None else kept.cursor.copy()]
         entry = _note_takes(frame)
         return None if entry is None else (routing, entry)
-    frame, suspended, cursors, consumed = routing[0]
+    frame, suspended, cursors, consumed, kept_cursor = routing[0]
     previous = (getattr(tls, "frame", None), getattr(tls, "suspended", False))
     tls.frame, tls.suspended = frame, suspended
     frame_previous, added, entry = None, {}, None
     if frame is not None:
         frame_previous = (frame.replaying, frame.cursor, frame.selection_cursor, frame.current)
         frame.replaying, frame.cursor, frame.selection_cursor = cursors
+        if kept_cursor is not None:
+            frame.outputs.cursor = kept_cursor.copy()
         frame.current = None
         if consumed:
             # The forward took these; the recompute would rebuild them from its own (maybe rounded) inputs.

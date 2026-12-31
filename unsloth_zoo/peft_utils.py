@@ -23,6 +23,7 @@ from collections import OrderedDict
 import re
 from .log import logger
 from .empty_model import _get_module_attribute
+from .pickle_guard import UnsafePickleError, require_safe_torch_load
 
 # Kept out of auto LoRA targets; `gate` is decided by position, not name.
 MOE_ROUTER_MODULES = frozenset((
@@ -465,6 +466,17 @@ def get_peft_regex(
         if _scoped(["patch_dense"]):          vision_cores.append(r"\b(?:vision_embedder|embed_vision)\.patch_dense")
         if _scoped(["input_proj"]):           vision_cores.append(r"\bvision_tower\.patch_embedder\.input_proj")
         candidate_branches += _linear_aware_branches(vision_cores)
+    if _is_gemma_mm and finetune_vision_layers and finetune_attention_modules and not finetune_language_layers:
+        # Gemma 3n's vision tower builds its attention from 1x1 convolutions, so no Linear stands for it.
+        vision_core = r".*?\bvision_tower\.timm_model\.(?:.*\.)?attn\.(?:query|key|value|output)\.proj"
+        vision_convs = [
+            name for name, module in model.named_modules()
+            if isinstance(module, torch.nn.Conv2d) and module.kernel_size == (1, 1)
+            and re.fullmatch(vision_core, name, flags = re.DOTALL)
+        ]
+        if vision_convs and (target_modules is None or "proj" in only_linear_modules):
+            linear_modules += vision_convs
+            candidate_branches.append(r"(?:" + vision_core + r")")
     _is_qwen4_exp = bool(_config_model_types(model) & QWEN4_EXP_MODEL_TYPES)
     if _is_qwen4_exp and finetune_language_layers:
         qwen4_cores = []
@@ -473,10 +485,17 @@ def get_peft_regex(
         qwen4_cores += [r"\bhyper_connection_mixer\." + re.escape(x)
                         for x in _scoped(["input_mix_weight_down", "input_mix_weight_up"])]
         candidate_branches += _linear_aware_branches(qwen4_cores)
-    # ShortConv replaces attention on LFM2 conv layers, so it follows the language / attention flags.
-    if (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_language_layers and finetune_attention_modules:
+    # ShortConv replaces attention on LFM2 conv layers (incl. LFM3-Omni's vision tower): follows the attention flag.
+    if (
+        (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_attention_modules
+        and (finetune_language_layers or finetune_vision_layers)
+    ):
+        in_vision = r".*(?:" + "|".join(vision_tags) + r").*\.layers\.)"
+        if finetune_language_layers and finetune_vision_layers: part = ""
+        elif finetune_language_layers:                          part = r"(?!" + in_vision
+        else:                                                   part = r"(?=" + in_vision
         lfm2_cores = [r"\blayers\.\d+\.conv\." + re.escape(x) for x in _scoped(list(LFM2_SHORTCONV_LEAVES))]
-        candidate_branches += _linear_aware_branches(lfm2_cores)
+        candidate_branches += [part + branch for branch in _linear_aware_branches(lfm2_cores)]
     # DeepSeek-V4.1 engram wkv: no attn/mlp ancestor, so it follows the language/mlp flags.
     _dsv41_engram = [
         name + ".wkv" for name, module in model.named_modules()
@@ -496,6 +515,7 @@ def get_peft_regex(
         regex_matcher = r"(?:" + regex_matcher + r")|" + extra
     pass
 
+    skipped_audio = False
     # Fallback, never for audio-only (pulls in the language stack); re.search would hit CSM's depth_decoder.
     if regex_model_parts != "":
         check = any(re.fullmatch(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
@@ -504,6 +524,13 @@ def get_peft_regex(
             disabled_tags = []
             if not finetune_vision_layers:   disabled_tags += vision_tags
             if not finetune_language_layers: disabled_tags += language_tags
+            # Images never reach audio encoders. Without a vision part, the vision flag is only a default, so audio stays on.
+            skipped_audio = (
+                not finetune_language_layers and not finetune_audio_layers
+                and any("audio" in x for x in linear_modules)
+                and any("audio" not in x and re.search("|".join(vision_tags), x) for x, _ in model.named_modules())
+            )
+            if skipped_audio: disabled_tags += ["audio"]
             disabled_parts = r"(?!.*(?:" + "|".join(disabled_tags) + r"))" if disabled_tags else ""
             # Frozen audio codecs (CSM / Kyutai Mimi) run under no_grad, so LoRA there never trains.
             regex_matcher = \
@@ -564,8 +591,21 @@ def get_peft_regex(
         )
     pass
 
-    check = any(re.search(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
-    if not check and target_modules is not None:
+    if skipped_audio:
+        # re.search would start behind the word "audio" and find the layers left out above.
+        check = any(re.fullmatch(regex_matcher, name, flags = re.DOTALL) for name, _ in model.named_modules())
+    else:
+        check = any(re.search(regex_matcher, name, flags = re.DOTALL) for name in linear_modules)
+    if not check and skipped_audio:
+        ways = ["finetune_language_layers = True", "finetune_audio_layers = True"]
+        if not finetune_attention_modules: ways.insert(0, "finetune_attention_modules = True")
+        if not finetune_mlp_modules:       ways.insert(0, "finetune_mlp_modules = True")
+        if target_modules is not None:     ways.insert(0, f"target_modules = None instead of {target_modules}")
+        raise RuntimeError(
+            "Unsloth: No layers to finetune? Only the vision layers are switched on and none of them matches. "
+            f"Please set {', '.join(ways[:-1])} or {ways[-1]}."
+        )
+    elif not check and target_modules is not None:
         raise RuntimeError(
             f"Unsloth: No layers to finetune? You most likely specified target_modules = {target_modules} incorrectly!"
         )
@@ -810,6 +850,33 @@ def _frozen_patch_embeddings(module):
         if any(isinstance(m, (torch.nn.Conv2d, torch.nn.Conv3d)) for m in parts):
             found.append(child)
     return found
+
+
+def _writes_into_its_input(module):
+    """wav2vec2-style encoders zero the padded frames of their input in place, which autograd refuses on a leaf."""
+    try:
+        forward = inspect.unwrap(type(module).forward)
+        first_input = list(inspect.signature(forward).parameters)[1]
+        source = inspect.getsource(forward)
+    except Exception:
+        return False
+    return re.search(rf"^\s*{first_input}\[[^\n]*\]\s*=[^=]", source, re.MULTILINE) is not None
+
+
+def _flagged_copy_hook(module, args, kwargs):
+    if torch.compiler.is_compiling() or not torch.is_grad_enabled(): return None
+
+    def flagged(x):
+        x = x.clone()
+        x._unsloth_flagged_input = True
+        return x
+
+    if args and getattr(args[0], "_unsloth_flagged_input", False):
+        return (flagged(args[0]), *args[1:]), kwargs
+    for key, value in kwargs.items():
+        if getattr(value, "_unsloth_flagged_input", False):
+            return args, {**kwargs, key: flagged(value)}
+    return None
 
 
 def _flag_input(x):
@@ -1083,6 +1150,10 @@ def requires_grad_for_gradient_checkpointing(model):
                 "_forward_pre_hooks",
             )
             module.register_forward_pre_hook(requires_grad_pre_hook, with_kwargs=True)
+            name = "_flagged_copy_hook"
+            register_other_hooks(name, name, module, "_forward_pre_hooks")
+            if _writes_into_its_input(module):
+                module.register_forward_pre_hook(_flagged_copy_hook, with_kwargs=True)
             for child in _frozen_patch_embeddings(module):
                 name = "_patch_embedding_hook"
                 register_other_hooks(name, name, child, "_forward_hooks")
@@ -1126,6 +1197,7 @@ def _saved_adapter_keys(adapter_name, subfolder = None, **hub_kwargs):
             except EntryNotFoundError:
                 continue
         if filename.endswith(".bin"):
+            require_safe_torch_load(path, "save the adapter as adapter_model.safetensors", torch)
             keys = list(torch.load(path, map_location = "cpu", mmap = True, weights_only = True))
         else:
             from safetensors import safe_open
@@ -1151,6 +1223,8 @@ def adapter_layout_kwargs(model, adapter_name, config = None, **hub_kwargs):
     """PeftModel.from_pretrained kwargs when the saved LoRA names differ (vision vs text decoder); {} otherwise."""
     try:
         keys = _saved_adapter_keys(adapter_name, **hub_kwargs)
+    except UnsafePickleError:
+        raise  # PEFT would load the same file next
     except Exception:
         return {}
     paths = {key.split(".lora_", 1)[0].split(".base_layer", 1)[0] for key in keys if ".lora_" in key}

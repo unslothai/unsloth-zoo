@@ -14,6 +14,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 
 import torch
 import torch.utils.checkpoint
+from unsloth_zoo.out_of_memory import is_out_of_memory, out_of_memory_errors
 
 __all__ = [
     "LayerMajorAbort",
@@ -715,11 +716,40 @@ def _replay_rng(state):
         yield
 
 
-def _recompute_marker():
+def _unread_forward(layer, orig_call):
+    cls = getattr(sys.modules.get("transformers.modeling_layers"), "GradientCheckpointingLayer", None)
+    if orig_call is not torch.nn.Module.__call__ and (cls is None or orig_call is not cls.__call__):
+        return None
+    forward = layer.forward
+    fn = getattr(forward, "__func__", None)
+    if (
+        getattr(forward, "__self__", None) is not layer
+        or fn is not type(layer).forward
+        or not getattr(fn, "_unsloth_mlp_output_unread", False)
+        or (getattr(fn, "_unsloth_gated", False) and not getattr(layer, "_unsloth_fast_path", False))
+        or getattr(layer._call_impl, "__func__", None) is not torch.nn.Module._call_impl
+        or getattr(layer, "_compiled_call_impl", None) is not None
+    ):
+        return None
+    # functools.wraps copies the flag onto output observers too, so only known shims may be unwrapped.
+    for _ in range(4):
+        if not hasattr(fn, "__wrapped__"):
+            return forward if getattr(fn, "_unsloth_mlp_output_unread", False) else None
+        if getattr(fn, "__globals__", {}).get("__name__") not in (
+            "transformers.modeling_layers", "unsloth.models._block_compile", "unsloth.models.llama",
+        ):
+            return None
+        fn = fn.__wrapped__
+    return None
+
+
+def _recompute_marker(layer, orig_call, unread):
     """Without this marker the window's recompute misses every compiled graph standard steps built."""
     gc = sys.modules.get("unsloth_zoo.gradient_checkpointing")
     marker = getattr(gc, "_gradient_checkpoint_recompute_marker", None)
-    return marker(None) if marker is not None else nullcontext()
+    if marker is None:
+        return nullcontext()
+    return marker(_unread_forward(layer, orig_call) if unread else None)
 
 
 @contextmanager
@@ -1795,9 +1825,17 @@ class _Window:
                     x.requires_grad_(True)
                     for obj, items in states or ():
                         _set_state(obj, items)
+                    # Grad-mode value checks read the output; aux and state replays may have outside readers.
+                    unread = (
+                        self.swapper is not None
+                        and self.provider is None
+                        and not self.check_values[l]
+                        and aux is None
+                        and not states
+                    )
                     with torch.enable_grad(), _autocast(ac), \
                             (nullcontext() if self.through_checkpoint[l] else _checkpointing_off(layer)), _replay_rng(rng), \
-                            (nullcontext() if self.through_checkpoint[l] else _recompute_marker()), \
+                            (nullcontext() if self.through_checkpoint[l] else _recompute_marker(layer, orig_call, unread)), \
                             (attention[0](attention[1], True) if attention is not None else nullcontext()), \
                             _routing_replay(routing), self._capture(aux) as sinks:
                         out = orig_call(layer, *args2, **kwargs2)
@@ -2155,7 +2193,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
                 params.append(p)
     try:
         outside = [(p, None if p.grad is None else p.grad.clone()) for p in params]
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         return None, "out of memory while saving the gradients a window would have to restore"
     if _compiles_unguarded():
         return None, "this torch has no torch.compiler.set_stance (2.6+) to keep a window from compiling"
@@ -2164,7 +2202,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
         return None, f"over {_BUFFER_SNAPSHOT_MAX >> 20} MiB of decoder buffers to keep for a rollback"
     try:
         buffers.snapshot()
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         return None, "out of memory while saving the decoder buffers a window would have to restore"
     rng = _all_rng_state()
     watched = [(p, p.grad, None if p.grad is None else p.grad._version) for p in decoder]
@@ -2201,7 +2239,7 @@ def _run_layer_major(layers, micro_fns, swapper, model, agreement, rng_plan = No
             if scope is not None:
                 try:
                     swapper._end_step()
-                except torch.OutOfMemoryError:
+                except out_of_memory_errors():
                     # Only the optional prefetch for the next step ran out: the step's gradients are complete.
                     reset = getattr(swapper, "reset", None)
                     if reset is not None:
@@ -2378,7 +2416,7 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
         w.saved = w.outs = w.h0 = w.aux = w.routing = w.graphs = w.states = w.carried = w.consumed = None
         error, w.error = w.error, None
         if error is not None and (agreement.stage == 1 or
-                                  (not isinstance(error, torch.OutOfMemoryError) and not _recompile_limit(error))):
+                                  (not is_out_of_memory(error) and not _recompile_limit(error))):
             # Loss parts may have run collectives a rollback vote could pair with: raise as a standard step would.
             raise error
         if error is not None and _NO_COMPILE_MESSAGE in str(error):
@@ -2404,12 +2442,12 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
                 else:
                     swapper._backward_cut = cut
             w.backward(orig_calls, first = first)
-    except (torch.OutOfMemoryError, _ReplayAbort, Exception) as error:
+    except Exception as error:
         # With strict_backward, raise unless after_collectives is set: other ranks are still inside the backward.
-        if (not isinstance(error, (torch.OutOfMemoryError, _ReplayAbort)) and not _recompile_limit(error)) or \
+        if (not is_out_of_memory(error) and not isinstance(error, _ReplayAbort) and not _recompile_limit(error)) or \
                 (getattr(provider, "strict_backward", False) and not getattr(error, "after_collectives", False)):
             raise
-        reason = ("out of memory in the decoder backward" if isinstance(error, torch.OutOfMemoryError)
+        reason = ("out of memory in the decoder backward" if is_out_of_memory(error)
                   else str(error) if isinstance(error, _ReplayAbort)
                   else f"{COMPILED_IN_WINDOW} (decoder backward: {_first_line(error)})"
                   if _NO_COMPILE_MESSAGE in str(error)

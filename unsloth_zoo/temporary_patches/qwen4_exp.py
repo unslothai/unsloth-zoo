@@ -5,6 +5,7 @@
 
 __all__ = ["patch_qwen4_exp", "patch_qwen4_exp_frozen_table"]
 
+import importlib.util
 import inspect
 import os
 import sys
@@ -15,6 +16,7 @@ import torch
 from unsloth_zoo.memory_budget import cuda_free_bytes
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
 from .utils import patch_function, logger
+from unsloth_zoo.out_of_memory import is_out_of_memory
 
 def _fast_qsa_enabled():
     return os.environ.get("UNSLOTH_QWEN4_EXP_FAST_QSA", "1") != "0"
@@ -744,8 +746,14 @@ def patch_qwen4_exp_frozen_table(modeling=None, prefix="Qwen4Exp"):
     return True
 
 
+def patch_frozen_table_load_hook():
+    if importlib.util.find_spec("transformers.models.qwen4_exp") is not None:
+        from unsloth_zoo.frozen_table_store import install_frozen_table_load_hook
+
+        install_frozen_table_load_hook()
+
+
 def patch_qwen4_exp():
-    # qwen4_moe and dense qwen4 copy qwen4_exp's QSA attention under their own names, not as subclasses.
     for load, prefix in ((_qwen4_exp_modeling, "Qwen4Exp"), (_qwen4_moe_modeling, "Qwen4Moe"), (_qwen4_modeling, "Qwen4")):
         try:
             modeling = load()
@@ -1519,7 +1527,7 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, car
         QWEN4_QSA_DOC_FLEX_STATS["flex"] += 1
     except Exception as error:
         from unsloth_zoo.block_swap_layer_major import compile_refused
-        if mode == "force" or isinstance(error, torch.OutOfMemoryError) or compile_refused(error) or (
+        if mode == "force" or is_out_of_memory(error) or compile_refused(error) or (
                 query.is_cuda and torch.cuda.is_current_stream_capturing()):
             raise
         _DOC_FLEX_FAILED[(query.device.type, query.device.index, query.dtype, query.shape[-1])] = repr(error)[:500]
@@ -1747,4 +1755,5 @@ def _patch_qwen4_exp_rest(modeling, prefix="Qwen4Exp"):
             logger.warning(f"Unsloth: Could not patch {prefix} MoE: {e}")
 
 
+TEMPORARY_PATCHES.append(patch_frozen_table_load_hook)
 TEMPORARY_PATCHES.append(patch_qwen4_exp)

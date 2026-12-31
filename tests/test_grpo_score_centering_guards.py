@@ -121,7 +121,7 @@ def test_same_image_and_text_only_duplicates_stay_matched():
     dict(frequency_penalty = 0.2),
     dict(logit_bias = {5: 2.0}),
     dict(guided_decoding = object()),
-    dict(temperature = 0.7),
+    dict(generation_kwargs = {"temperature": 0.7}),
 ])
 def test_score_centering_refuses_rollouts_that_change_q(monkeypatch, setting):
     monkeypatch.setenv(sc.SCORE_CENTERING_ENV, "32")

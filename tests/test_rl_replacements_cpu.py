@@ -1383,7 +1383,7 @@ def test_sampling_logps_gated_on_actual_consumer():
     flat = src.replace(" ", "")
     assert "_sampling_logps_used" in src
     assert "vllm_importance_sampling_correction" in src
-    assert 'getattr(trainer.args,"off_policy_mask_threshold",None)isnotNone' in flat
+    assert 'grpo_trainer_setting(trainer,"off_policy_mask_threshold")isnotNone' in flat
     assert 'kwargs.get("sampling_per_token_logps",None)if_sampling_logps_usedelseNone' in flat
 
 

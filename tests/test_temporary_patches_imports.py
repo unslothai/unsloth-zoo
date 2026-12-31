@@ -34,6 +34,7 @@ TEMPORARY_PATCHES_SUBMODULES = [
     "unsloth_zoo.temporary_patches.compiled_model_identity",
     "unsloth_zoo.temporary_patches.conversion_mapping_rescope",
     "unsloth_zoo.temporary_patches.datasets_folder_metadata",
+    "unsloth_zoo.temporary_patches.datasets_brotli_parquet",
     "unsloth_zoo.temporary_patches.datasets_batched_tokenize",
     "unsloth_zoo.temporary_patches.datasets_map_jobs",
     "unsloth_zoo.temporary_patches.datasets_same_rows",

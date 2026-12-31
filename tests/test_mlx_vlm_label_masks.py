@@ -536,6 +536,50 @@ def test_vlm_prompt_completion_masks_a_prompt_the_template_rewrites(tools):
     assert "<image>" in prompts[0] and "<image>" not in completions[0] and images
 
 
+def test_vlm_prompt_completion_refuses_a_picture_in_the_completion():
+    from unsloth_zoo.mlx.utils import _collate_vlm_batch
+
+    red, text, empty = Image.new("RGB", (8, 8), "red"), {"type": "text", "text": "Q"}, {"type": "image"}
+    own = {"type": "image", "image": red}
+
+    class SilentAnswers(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            shown = [{**m, "content": "A"} if m["role"] == "assistant" else m for m in messages]
+            return super().apply_chat_template(shown, **kwargs)
+
+    class NumbersImages(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            return super().apply_chat_template(messages, **kwargs).replace("<image>", "<|image_2|>")
+
+    class DropsAnswerImages(_RewritingTemplateProcessor):
+        def apply_chat_template(self, messages, **kwargs):
+            shown = [{**m, "content": [p for p in m["content"] if p["type"] == "text"]} if m["role"] == "assistant" else m for m in messages]
+            return super().apply_chat_template(shown, **kwargs)
+
+    def collate(prompt, completion, processor = _RewritingTemplateProcessor, **columns):
+        row = {"prompt": [{"role": "user", "content": prompt}], "completion": [{"role": "assistant", "content": completion}]}
+        return _collate_vlm_batch([{**row, **columns}], processor(), 1024, 16)
+
+    for row in (
+        dict(prompt = [text], completion = [own, text]),
+        dict(prompt = [text], completion = [own, text], processor = SilentAnswers),
+        dict(prompt = [{"type": "text", "text": "<|image_1|>Q"}], completion = [own, text], processor = SilentAnswers),
+        dict(prompt = [own, text], completion = [empty, text], processor = NumbersImages),
+        dict(prompt = [own, text], completion = [text, own]),
+        dict(prompt = [own, text], completion = [empty, text]),
+        dict(prompt = [empty, text], completion = [empty, text], images = [red, red]),
+        dict(prompt = [empty, text], completion = "<image>A", images = [red, red]),
+    ):
+        with pytest.raises(ValueError, match = "an image in the completion half is not supported"):
+            collate(**row)
+    collate([own, text], [text])
+    with pytest.warns(UserWarning, match = "an image in the completion half is not supported"):
+        collate([text], "<image>A", image = red)
+    collate([own, text], "Write <image> or <|image_1|> there.")
+    collate([own, text], [empty, {"type": "text", "text": "Write <image> there."}], processor = DropsAnswerImages)
+    collate([text], "Write <image> there.")
+
+
 class _TemplateOptionsProcessor(_RewritingTemplateProcessor):
     openings = set()
 
@@ -4376,6 +4420,46 @@ def test_phi4mm_switches_to_its_speech_weights_under_lora_adapters():
     model.language_model = SimpleNamespace(model=SimpleNamespace(embed_tokens=lambda ids: mx.zeros((1, 2, 2))))
     model.get_input_embeddings(mx.array([[1, 2]]))
     assert [layer(mx.ones((1, 2))).tolist() for layer in model.layers] == [[[2.0, 2.0]]] * 2
+
+
+def test_phi4mm_encodes_a_short_clip_the_same_beside_a_longer_one():
+    from unsloth_zoo.mlx import compile as patches
+
+    phi4mm = pytest.importorskip("mlx_vlm.models.phi4mm.phi4mm").Model
+    audio = pytest.importorskip("mlx_vlm.models.phi4mm.audio")
+    config = pytest.importorskip("mlx_vlm.models.phi4mm.config").AudioConfig(
+        attention_dim=16, attention_heads=2, num_blocks=2, linear_units=16,
+        ext_pw_out_channel=16, depthwise_seperable_out_channel=16, conv_channels=8)
+    extract = pytest.importorskip("mlx_vlm.models.phi4mm.processing_phi4mm").Phi4MMAudioFeatureExtractor()
+    patches._install_phi4_multimodal_patches()
+
+    class Tiny(nn.Module):
+        get_input_embeddings = phi4mm.get_input_embeddings
+
+        def set_modality(self, **kwargs):
+            pass
+
+    mx.random.seed(0)
+    model = Tiny()
+    model.config = types.SimpleNamespace(image_token_index=8, audio_token_index=9)
+    model.audio_encoder = audio.ConformerEncoder(config)
+    model.audio_projection = audio.AudioProjection(16, 16)
+    model.language_model = nn.Module()
+    model.language_model.model = types.SimpleNamespace(embed_tokens=nn.Embedding(16, 16))
+    model.eval()
+    noise = np.random.default_rng(0).normal(size=3 * 16000).astype(np.float32)
+
+    def embed(*clips):
+        features = extract([(clip, 16000) for clip in clips])
+        sizes = features["audio_embed_sizes"].tolist()
+        ids = mx.array([[9] * size + [1] * (max(sizes) - size) for size in sizes])
+        rows = model.get_input_embeddings(ids, **features).inputs_embeds
+        return [np.array(row[:size]) for row, size in zip(rows, sizes)]
+
+    clips = noise[:16000], noise, noise[8000:32000]
+    batched = embed(*clips)
+    for i, clip in enumerate(clips):
+        np.testing.assert_allclose(batched[i], embed(clip)[0], atol=1e-5, equal_nan=False)
 
 
 @pytest.mark.parametrize("full_finetuning", [True, False])

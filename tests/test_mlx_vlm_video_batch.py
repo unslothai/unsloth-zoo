@@ -305,7 +305,7 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
     """Gemma 4 takes 32 frames per clip: the file is read at that count, as on CUDA."""
     import unsloth_zoo.vision_utils as vu
     from transformers.video_processing_utils import BaseVideoProcessor
-    from unsloth_zoo.mlx.grpo import _grpo_videos
+    from unsloth_zoo.mlx.grpo import _grpo_media
     from unsloth_zoo.mlx.preference import _encode_vision_kto_row, tokenize_vision_preference_row
     from unsloth_zoo.mlx.utils import _collate_vlm_batch
 
@@ -330,7 +330,7 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
     assert len(counts) == 2 and set(counts) == {frames}
 
     counts.clear()
-    _grpo_videos({"prompt": prompt}, processor)
+    _grpo_media({"prompt": prompt}, processor)
     for read in (
         lambda: tokenize_vision_preference_row(
             processor, {"prompt": prompt, "chosen": answer, "rejected": answer}, length_policy=None),
@@ -342,6 +342,83 @@ def test_collate_reads_the_frame_count_of_the_processor(monkeypatch, num_frames,
         except Exception:
             pass
     assert counts == [frames] * 3
+
+
+def _collated_media(monkeypatch, kind, parts, form = "messages", **columns):
+    from unsloth_zoo.mlx import utils
+
+    class Reached(Exception):
+        pass
+
+    def stop(processor, texts, images, *args, all_videos = None, **kwargs):
+        raise Reached(images[0], all_videos[0])
+
+    monkeypatch.setattr(utils, "_processor_vlm_inputs", stop)
+    user, answer = [{"role": "user", "content": parts}], [{"role": "assistant", "content": "ok"}]
+    row = {"messages": user + answer} if form == "messages" else {"prompt": user, "completion": answer}
+    processor = _FakeVideoProcessor()
+    processor.video_token = "<video>"
+    with pytest.raises(Reached) as reached:
+        utils._collate_vlm_batch([{**row, **columns}], processor, 64, None)
+    images, videos = reached.value.args
+    return [getattr(image, "width", None) or image.shape[1] for image in images] if kind == "image" else [int(clip.flat[0]) for clip in videos]
+
+
+@pytest.mark.parametrize("form", ["messages", "prompt and completion"])
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_collate_fills_empty_slots_beside_inline_media(monkeypatch, kind, form):
+    from PIL import Image
+
+    def media(n):
+        return Image.new("RGB", (n, 40)) if kind == "image" else np.full((2, 4, 4, 3), n, np.uint8)
+
+    def seen(*parts, **columns):
+        return _collated_media(monkeypatch, kind, list(parts), form, **columns)
+
+    own, empty, column = {"type": kind, kind: media(30)}, {"type": kind}, kind + "s"
+    assert seen(own, empty, **{column: [media(31)]}) == [30, 31]
+    assert seen(empty, own, empty, **{column: [media(31), media(32)]}) == [31, 30, 32]
+    assert seen(empty, own, **{kind: media(31)}) == [31, 30]
+    assert empty == {"type": kind}
+    assert seen(own, empty, **{column: [media(31), media(32)]}) == [31, 32]
+    with pytest.raises(ValueError, match = f"1 bare {kind} placeholders but 3 column items"):
+        seen(own, empty, **{column: [media(31)] * 3})
+    nothing = []
+    assert seen(own, empty) == seen(own, empty, **{column: nothing}) == [30]
+    assert nothing == []
+
+
+@pytest.mark.parametrize("form", ["messages", "prompt and completion"])
+def test_collate_fills_slots_before_the_template_reads_them(monkeypatch, form):
+    from unsloth_zoo.mlx import utils
+
+    rendered, render = [], utils._render_vlm_messages
+    monkeypatch.setattr(utils, "_render_vlm_messages", lambda processor, messages, **options: (
+        rendered.append([part.get("video") is not None for part in messages[0]["content"]]),
+        render(processor, messages, **options))[1])
+    clip = np.zeros((2, 4, 4, 3), np.uint8)
+    _collated_media(monkeypatch, "video", [{"type": "video", "video": clip}, {"type": "video"}], form, videos = [clip])
+    assert rendered[0] == [True, True]
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+def test_collate_reads_a_full_column_as_it_is(monkeypatch, kind):
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _bind_mixed_media
+
+    media = [Image.new("RGB", (n, 40)) if kind == "image" else np.full((2, 4, 4, 3), n, np.uint8) for n in (30, 31, 32, 33)]
+    own, column = {"type": kind, kind: media[0]}, kind + "s"
+    resized = {"type": kind, "resized_height": 56, "resized_width": 56}
+    numbered = {"type": "text", "text": "<|image_1|>"}
+    for parts in ([own, resized], [own, resized, numbered]):
+        assert _collated_media(monkeypatch, kind, parts, **{column: [media[1], None, media[2]]}) == [31, 32]
+    stack = np.full((2, 40, 31, 3) if kind == "image" else (2, 2, 4, 4, 3), 31, np.uint8)
+    assert _collated_media(monkeypatch, kind, [own, {"type": kind}], **{column: stack}) == [31, 31]
+    for nested in (media[1:3], stack):
+        messages = [{"role": "user", "content": [own, {"type": kind}]}]
+        assert _bind_mixed_media({column: [nested, None]}, messages, _FakeVideoProcessor())[column][0] is nested
+    marked = [own, {"type": kind}, {"type": "text", "text": f"<{kind}>"}]
+    assert _collated_media(monkeypatch, kind, marked, **{column: media[1:]}) == [31, 32, 33]
 
 
 def test_collate_vlm_batch_mixed_video_and_text_rows(monkeypatch):

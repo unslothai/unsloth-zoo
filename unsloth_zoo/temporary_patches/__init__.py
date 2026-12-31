@@ -9,6 +9,7 @@ from .gdn_causal_conv1d import *
 from .gemma import *
 from .gemma3_text_rows import *
 from .misc import *
+from .tokenizers_backend_class import *
 from .t5 import *
 from .granitemoehybrid import *
 from .gemma3n import *
@@ -83,6 +84,7 @@ from .utils import (
     apply_pending_eager_fallbacks,
 )
 from .datasets_folder_metadata import *
+from .datasets_brotli_parquet import *
 from .datasets_map_jobs import *
 from .datasets_same_rows import *
 from .datasets_batched_tokenize import *

@@ -49,6 +49,8 @@ def test_tp_check_accepts_16bit_and_refuses_the_rest():
         (dict(is_fp8 = True), "16-bit weights only"),
         (dict(fp8_mode = "row"), "16-bit weights only"),
         (dict(use_async = True), "synchronous colocated LLM"),
+        (dict(use_engine = True), "synchronous colocated LLM"),
+        (dict(return_args = True), "synchronous colocated LLM"),
         (dict(expert_parallel = True), "synchronous colocated LLM"),
         (dict(is_vision_model = True), "text models only"),
         (dict(launch_info = None), "needs torchrun"),
@@ -83,6 +85,55 @@ def test_tp_seed_is_shared_within_a_tp_group(tmp_path):
     for i in range(2):
         args = json.load(open(tmp_path / f"r{i}.json"))
         assert args["seed"] == 3 and args["distributed_executor_backend"] == "external_launcher", args
+
+
+@pytest.mark.parametrize("settings, active, inside", [
+    ("expandable_segments:True", True, "expandable_segments:False"),
+    ("max_split_size_mb:512,expandable_segments:True", True, "max_split_size_mb:512,expandable_segments:False"),
+    ("expandable_segments:False", True, None),
+    ("max_split_size_mb:512", True, None),
+    ("", True, None),
+    ("expandable_segments:True", False, None),
+])
+def test_expandable_segments_are_off_only_while_a_tp_engine_starts(monkeypatch, settings, active, inside):
+    import torch
+    import unsloth_zoo.gradient_checkpointing as gc
+
+    calls = []
+    monkeypatch.setattr(gc, "_host_allocator_settings", lambda: settings)
+    monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", calls.append, raising = False)
+    with pytest.raises(RuntimeError, match = "engine"):
+        with vu._scoped_no_expandable_segments(active):
+            assert calls == ([] if inside is None else [inside])
+            raise RuntimeError("engine")
+    assert calls == ([] if inside is None else [inside, settings])
+
+
+def test_expandable_segments_use_the_older_setter_before_torch_2_10(monkeypatch):
+    import torch
+    import torch.cuda.memory
+
+    calls = []
+    monkeypatch.delattr(torch._C, "_accelerator_getAllocatorSettings", raising = False)
+    monkeypatch.delattr(torch._C, "_accelerator_setAllocatorSettings", raising = False)
+    monkeypatch.setattr(torch.cuda.memory, "_set_allocator_settings", calls.append, raising = False)
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    with vu._scoped_no_expandable_segments(True):
+        assert calls == ["expandable_segments:False"]
+    assert calls == ["expandable_segments:False", "expandable_segments:True"]
+
+
+def test_the_engine_start_runs_without_expandable_segments():
+    import ast
+    import inspect
+
+    tree = ast.parse(textwrap.dedent(inspect.getsource(vu.load_vllm)))
+    scoped = [node for node in ast.walk(tree) if isinstance(node, ast.With)
+              and any("_scoped_no_expandable_segments(tensor_parallel_size > 1)" == ast.unparse(item.context_expr)
+                      for item in node.items)]
+    assert len(scoped) == 1
+    built = {ast.unparse(n.func) for n in ast.walk(scoped[0]) if isinstance(n, ast.Call)}
+    assert "LLM" in built
 
 
 _VIEWS_WORKER = """
@@ -407,6 +458,35 @@ def test_tp_outputs_agree_frames_requests_and_stop_reasons(tmp_path):
         report = json.load(open(tmp_path / f"r{i}.json"))
         assert {k: v[0] for k, v in report.items()} == expect
         assert all(v[1] == ["all_gather"] for v in report.values()), report
+
+
+_LORA_IDS_WORKER = """
+    import types
+    import torch.distributed as dist
+    import unsloth_zoo.vllm_utils as vu
+    dist.init_process_group("gloo")
+    rank = dist.get_rank()
+    group = types.SimpleNamespace(world_size = 2, rank_in_group = rank, ranks = [0, 1], cpu_group = None)
+    vu._vllm_tp_group = lambda: group
+    for name in [n for n in vars(vu) if n.startswith("patch_") and n != "patch_vllm"]:
+        setattr(vu, name, lambda *a, **k: None)
+    vu.vllm_lora_add = types.SimpleNamespace(install = lambda: None)
+    if rank == 0:
+        vu.LORA_REQUEST_ID = 4
+        vu._RESERVED_LORA_IDS.add(4)
+    vu.patch_vllm()
+    llm = types.SimpleNamespace(generate = lambda prompts, params = None, **kwargs: [])
+    vu._install_tp_group_generate(llm)
+    request = types.SimpleNamespace(lora_int_id = vu._next_auto_lora_id())
+    llm.generate(["a"], None, lora_request = request)
+    assert request.lora_int_id == 5
+    dist.destroy_process_group()
+"""
+
+
+def test_tp_ranks_with_different_earlier_adapters_agree_on_the_next_id(tmp_path):
+    r = _torchrun(tmp_path, _LORA_IDS_WORKER)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
 
 
 def test_tp_group_generate_concatenates_per_prompt_lora_requests(monkeypatch):

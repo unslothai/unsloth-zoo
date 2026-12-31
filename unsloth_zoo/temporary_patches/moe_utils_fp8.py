@@ -10,6 +10,7 @@ import types
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from unsloth_zoo.out_of_memory import out_of_memory_errors
 
 
 _TORCH_SCALED_GROUPED_MM_AVAILABLE = hasattr(torch, "_scaled_grouped_mm")
@@ -446,7 +447,7 @@ def _dequantize_fp4_compiled(weight, scale_f, target_dtype):
         values = torch.tensor(_FP4_E2M1_VALUES, dtype = torch.float32, device = device)
         with torch.no_grad():
             out = _fp4_compiled_for(device)(weight.view(torch.uint8), scale_f.contiguous(), values, target_dtype)
-    except torch.OutOfMemoryError:
+    except out_of_memory_errors():
         raise
     except Exception as exc:
         _FP4_COMPILED[device] = False

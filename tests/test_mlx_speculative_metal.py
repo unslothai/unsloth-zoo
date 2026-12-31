@@ -1218,6 +1218,24 @@ def _flat_selector(vocabulary):
     return SimpleNamespace(hidden_projection = lambda x: x, predecessor_codebook = weight, successor_codebook = weight)
 
 
+def test_draft_tree_frontier_tracks_ties_and_entries_past_one_simd_group():
+    from unsloth_zoo.mlx import inference
+    candidates = mx.array([7, 4, 1, *range(10, 23)], mx.uint32)
+    hidden = mx.zeros((1, 15, 32), mx.bfloat16)
+    calibration = mx.array([[0.0], [1.25]])
+    for scores, winner in (([0, 0, 0], None), ([17, 0, 0], 7), ([0, 0, 17], 1), ([17] + [0] * 15, 7)):
+        ids = mx.broadcast_to(candidates[:len(scores)], (1, 15, len(scores)))
+        unary = mx.broadcast_to(mx.array(scores, mx.bfloat16), ids.shape)
+        tree = inference.draft_tree(_flat_selector(64), hidden, mx.array([9], mx.int32), ids, unary, 16, True,
+                                    calibration, attention_only = True)
+        assert tree.parent.tolist() == [-1] + [i if winner else i // 3 for i in range(15)]
+        assert tree.tokens.tolist() == [9] + ([winner] * 15 if winner else [7, 4, 1] * 5)
+        if winner:
+            # At both normalizations the two small terms survive only if added before the winner.
+            assert (tree.logq[1].item() == 0) == (winner == 7)
+            assert (tree.score[1].item() == 0) == (winner == 7)
+
+
 def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     import math
     from unsloth_zoo.mlx import inference
@@ -1229,6 +1247,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     tree = inference.draft_tree(_flat_selector(64), mx.zeros((1, L, 32), mx.bfloat16), mx.array([7], mx.int32), ids, unary, 16)
     tokens, depth, parent = tree.tokens.tolist(), tree.block.depth.tolist(), tree.parent.tolist()
     path, fork, back = tree.block.path.tolist(), tree.block.fork.tolist(), tree.block.back.tolist()
+    assert all(not any(row[d + 1:]) for row, d in zip(path, depth))
     assert tokens[0] == 7 and parent[0] == -1 and depth[0] == 0
     lq = (unary[0].astype(mx.float32) - mx.logsumexp(unary[0].astype(mx.float32), axis = -1, keepdims = True)).tolist()
     score = [0.0] * 16
@@ -1266,6 +1285,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     assert parents[1:] == [rank[parent[row]] for row in order[1:8]] and block.depth.tolist() == [depth[row] for row in order[:8]]
     assert mx.array_equal(taken.first(5).tokens, taken.tokens[:5]).item() and taken.first(5).block.path.shape[0] == 5
     slots, path, fork, back = [slot for slot in block.fork.tolist() if slot >= 0], *(x.tolist() for x in block[1:])
+    assert all(not any(row[d + 1:]) for row, d in zip(path, block.depth.tolist()))
     assert sorted(slots) == list(range(len(slots))) and all((fork[row] >= 0) == (row in parents[row + 2:]) for row in range(8))
     for row in range(1, 8):
         up, d = parents[row], block.depth[row].item()
@@ -3867,7 +3887,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
     output = SimpleNamespace(logits=mx.zeros((1, 1, 2)), hidden_states=[None])
     lm = Mock(return_value=output, _unsloth_tree_verify=True)
     drafter = SimpleNamespace(max_depth=7, trained_depth=7, extended_depth=7,
-                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
+                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False, attention_tree=False)
     lm._unsloth_warm_drafter = lambda: drafter
     engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
     monkeypatch.setattr(S, "SpeculativeEngine", lambda *_, **__: engine)
@@ -7331,15 +7351,16 @@ def test_predraft_context_rows_append_in_place_and_wrap_once_the_window_fills():
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype):
+@pytest.mark.parametrize("width,taps", [(64, 3), (264, 2)])
+def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype, width, taps):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import _grouped_dynamic_convolve
     from unsloth_zoo.mlx import inference
-    hidden = mx.random.normal((4, 9, 128), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
-    base = mx.random.normal((2, 3, 128), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
-    dynamic = mx.random.normal((4, 9, 2, 3, 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
-    residual = mx.random.normal((4, 9, 128), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
-    for sign in (-1, 1):
-        changed = mx.concatenate([hidden[:1], hidden[1:] * sign])
+    hidden = mx.random.normal((4, 9, width * 2), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
+    base = mx.random.normal((2, taps, width * 2), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
+    dynamic = mx.random.normal((4, 9, 2, taps, width // 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
+    residual = mx.random.normal((4, 9, width * 2), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
+    for sign in (None, -1, 1):
+        changed = hidden if sign is None else mx.concatenate([hidden[:1], hidden[1:] * sign])
         expected = _grouped_dynamic_convolve(changed, dynamic, base, 8)
         for add in (None, residual):
             actual = inference._draft_convolution(changed, dynamic, base, 8, add)
@@ -7377,6 +7398,18 @@ def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
     selector.predecessor_codebook.weight = mx.zeros_like(selector.predecessor_codebook.weight)
     assert mx.array_equal(inference._draft_selector(selector, previous, hidden, candidates, mx.zeros_like(unary)), candidates[:, :, 0])
     assert mx.allclose(selector.__dict__["_unsloth_confidence"], mx.full((2, 7), 1 / 16))
+    ids = mx.arange(18, dtype = mx.uint32).reshape(2, 3, 3)
+    scores = mx.array([[[mx.nan, 1, 2], [0, mx.nan, 1], [-1, -1, -2]],
+                       [[1, 3, 3], [300, 500, 400], [-mx.inf, -mx.inf, -mx.inf]]], dtype)
+    path = inference._draft_selector(selector, previous[:, :3, :3], hidden[:, :3], ids, scores, softcap = 30.0)
+    assert path.tolist() == [[0, 5, 6], [10, 13, 15]]
+    confidence = selector.__dict__["_unsloth_confidence"]
+    assert mx.all(mx.isnan(confidence[0, :2])) and mx.allclose(confidence[1, 1:], mx.full((2,), 1 / 3))
+    # Each exp(-17) rounds away after 1.0, but fifteen of them added first contribute five float32 ulps.
+    scores = mx.full(unary.shape, -17, dtype)
+    scores[0, :, 0], scores[1, :, -1] = 0, 0
+    inference._draft_selector(selector, previous, hidden, candidates, scores)
+    assert selector.__dict__["_unsloth_confidence"].tolist() == [[1.0] * 7, [1.0 - 5 * 2**-23] * 7]
 
 
 def _contract_target():
@@ -7790,6 +7823,44 @@ def test_normalized_tree_argmax_keeps_rounded_ties_and_masked_rows(monkeypatch):
         assert (engine._greedy_tree_target(row, x) is not None) == (invariant and metal and fast and greedy and normalizes)
 
 
+def test_row_sampler_expands_tree_positions_in_one_kernel(monkeypatch):
+    from unsloth_zoo.mlx import speculative as S
+    from unsloth_zoo.mlx.generate import SamplingParams
+
+    seed = 2 ** 64 - 1
+    sampler = S._RowSampler(SamplingParams(temperature = 0.7, seed = seed))
+    kernel = Mock(wraps = S._ranked_position_keys_kernel())
+    monkeypatch.setattr(S, "_ranked_position_keys_kernel", lambda: kernel)
+    positions = mx.array([4, 0, -1, 1, 4, 2, 2 ** 31 - 1], mx.int32)[::2]
+    expected = mx.stack([mx.random.key(S._position_seed(seed, p)) for p in positions.tolist()])
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+    for other in (positions[None], positions.astype(mx.int64), positions[:0]):
+        assert mx.array_equal(sampler._keys(other.size, other), S._position_keys(seed, other)).item()
+    with mx.stream(mx.cpu):
+        assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    monkeypatch.setattr(mx.metal, "is_available", lambda: False)
+    assert mx.array_equal(sampler._keys(4, positions), expected).item()
+    kernel.assert_called_once()
+
+
+def test_sampled_top_k_orders_ties_across_partial_simd_groups():
+    from unsloth_zoo.mlx.inference import _sampled_topk_kernels
+
+    x = mx.stack([mx.arange(127) % 32, mx.arange(127, 0, -1) % 41]).astype(mx.float32)
+    rows = x.tolist()
+    for k in (1, 2, 3, 4, 5, 33, 63):
+        values, ids, _ = _sampled_topk_kernels()[0](
+            inputs = [x, mx.zeros((2,))],
+            template = [("T", x.dtype), ("TOP_K", k), ("TILE_ELEMS", 128), ("HAS_NORM", False), ("NEED_MASS", False)],
+            grid = (32, 2, 1), threadgroup = (32, 1, 1),
+            output_shapes = [(2, 1, k)] * 2 + [(2, 1)], output_dtypes = [mx.float32, mx.uint32, mx.float32],
+        )
+        expected = [sorted(range(len(row)), key = row.__getitem__, reverse = True)[:k] for row in rows]
+        assert ids[:, 0].tolist() == expected
+        assert values[:, 0].tolist() == [[row[i] for i in order] for row, order in zip(rows, expected)]
+
+
 def test_sampled_top_k_logits_matches_stock_sampler():
     from mlx_lm import sample_utils
     from unsloth_zoo.mlx import inference, speculative as S
@@ -7811,6 +7882,9 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             SamplingParams(temperature = 1.0, top_p = 1.0, min_p = 0.2, top_k = 20, seed = 8),   # min_p cuts first
             SamplingParams(temperature = 0.6, top_p = 1.0, min_p = 0.5, top_k = 10, seed = 9),
             SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 1, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 2, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 3, seed = 6),
+            SamplingParams(temperature = 1.0, top_p = 0.9, top_k = 4, seed = 6),
         ):
             keys = S._position_keys(params.seed, positions)
             ref_keys = mx.stack([mx.random.key(S._position_seed(params.seed, int(p))) for p in positions.tolist()])

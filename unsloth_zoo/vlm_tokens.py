@@ -57,6 +57,11 @@ IMAGE_TOKENS = [
     "<im_low>",
     "<frame_start>",
     "<frame_end>",
+    "<|patch|>",
+    "<|image_start|>",
+    "<|image_end|>",
+    "<|tile_x_separator|>",
+    "<|tile_y_separator|>",
 ]
 
 AUDIO_TOKENS = [

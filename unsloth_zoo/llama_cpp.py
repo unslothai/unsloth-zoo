@@ -211,6 +211,18 @@ except ImportError:
     scan_is_strict = _converter_scan.scan_is_strict
     warn_on_suspicious_converter = _converter_scan.warn_on_suspicious_converter
 
+try:
+    from .pickle_guard import require_safe_torch_load
+except ImportError:
+    import importlib.util as _importlib_util
+    _pickle_guard_spec = _importlib_util.spec_from_file_location(
+        "_unsloth_zoo_pickle_guard",
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "pickle_guard.py"),
+    )
+    _pickle_guard = _importlib_util.module_from_spec(_pickle_guard_spec)
+    _pickle_guard_spec.loader.exec_module(_pickle_guard)
+    require_safe_torch_load = _pickle_guard.require_safe_torch_load
+
 IS_COLAB_ENVIRONMENT  = _is_colab_environment()
 IS_KAGGLE_ENVIRONMENT = _is_kaggle_environment()
 IS_WINDOWS = sys.platform == "win32"
@@ -3865,6 +3877,130 @@ def _patch_large_writes(content):
 pass
 
 
+_LARGE_TENSORS_MARKER = b"# UNSLOTH_LARGE_TENSORS_APPLIED"
+# The converter holds a whole tensor as float32 beside its result: 13 GB for the 4.4 GB per-layer table of Gemma 4 E2B.
+# Rows are quantized one by one, so a large tensor can be read, converted and written in parts of rows. Any operation
+# not listed here (stack, permute, split) gives a normal lazy tensor, which takes the converter's own path.
+_LARGE_TENSORS_BLOCK = b"""\
+# UNSLOTH_LARGE_TENSORS_APPLIED
+def _unsloth_large_tensors(limit = 1 << 29):
+    import inspect, tempfile
+    from dataclasses import replace
+    import torch
+    from conversion.base import LazyTorchTensor as Lazy, ModelBase as Base, logger
+    from gguf import quants, utility
+    from gguf.lazy import LazyChunkedTensor
+    if "LazyChunkedTensor" not in inspect.getsource(Base.prepare_tensors):
+        raise ImportError("prepare_tensors takes no LazyChunkedTensor")
+    load, numpy, getitem = Lazy.from_local_tensor, Lazy.numpy, Lazy.__getitem__
+    function = Lazy.__dict__["__torch_function__"].__func__
+
+    # `_unsloth_rows(a, b)` reads the rows a to b of a tensor.
+    Lazy._unsloth_rows = None
+    def with_rows(tensor, rows):
+        tensor._unsloth_rows = rows
+        return tensor
+
+    class OnCpu(Lazy):
+        # The converter loads a tensor at .to(device = "cpu"). This one waits, and any other use loads it as before.
+        _tensor_type, device = torch.Tensor, torch.device("cpu")
+        @classmethod
+        def _wrap_fn(cls, fn, *, use_self = None, meta_noop = False):
+            first = () if use_self is None else (use_self,)
+            return lambda *args, **kwargs: fn(*cls.to_eager(first + args), **kwargs)
+
+    def from_local_tensor(t, *args, **kwargs):
+        tensor, span = load(t, *args, **kwargs), t.data_range
+        if span.size < limit or len(t.shape) < 2 or args or kwargs: return tensor
+        size = span.size // t.shape[0]
+        def rows(a, b):
+            part = replace(span, offset = span.offset + a * size, size = (b - a) * size)
+            return Lazy.to_eager(load(replace(t, shape = (b - a, *t.shape[1:]), data_range = part)))
+        return with_rows(tensor, rows)
+
+    def to(self, *args, **kwargs):
+        rows = self._unsloth_rows
+        if rows is not None and not args and kwargs == {"device": "cpu"}:
+            return with_rows(OnCpu(meta = self._meta, args = (self,), func = lambda t: t), rows)
+        tensor = self.__getattr__("to")(*args, **kwargs)
+        if rows is not None and args == (torch.float32,) and not kwargs and isinstance(tensor, Lazy):
+            with_rows(tensor, lambda a, b: rows(a, b).to(torch.float32))
+        return tensor
+
+    def first_rows(self, key):
+        tensor = getitem(self, key)
+        if self._unsloth_rows is not None and type(key) is slice and key.start is None and key.step is None and isinstance(tensor, Lazy):
+            with_rows(tensor, self._unsloth_rows)
+        return tensor
+
+    def torch_function(cls, func, types, args = (), kwargs = None):
+        # Gemma 3n pads its tables with rows of zeros.
+        if func is torch.cat and kwargs == {"dim": 0} and len(args) == 1 and len(args[0]) == 2:
+            table, pad = args[0]
+            if type(table) is OnCpu and type(pad) is torch.Tensor and pad.dtype == table.dtype and pad.shape[1:] == table.shape[1:]:
+                n, table_rows = table.shape[0], table._unsloth_rows
+                def rows(a, b):
+                    if b <= n: return table_rows(a, b)
+                    if a >= n: return pad[a - n : b - n]
+                    return torch.cat([table_rows(a, n), pad[: b - n]], dim = 0)
+                meta = Lazy.meta_with_dtype_and_shape(table.dtype, (n + pad.shape[0], *table.shape[1:]))
+                return with_rows(Lazy(meta = meta, args = ([table, pad],), kwargs = kwargs, func = torch.cat), rows)
+        return function(cls, func, types, args, kwargs)
+
+    def to_numpy(self):
+        rows = self._unsloth_rows
+        if rows is None: return numpy(self)
+        n = self.shape[0]
+        step = max(1, (limit >> 3) * n // self._meta.nbytes)
+        starts = range(0, n, step)
+        logger.debug("Unsloth: converting the next tensor in %d parts of rows to save RAM", len(starts))
+        return LazyChunkedTensor([lambda a = a: rows(a, min(a + step, n)).numpy() for a in starts], self.shape, self._dtype_map[self.dtype])
+
+    def check():
+        # The converter is updated without Unsloth: the first bytes of this script, as a table, must be the same both ways.
+        table = utility.LocalTensor("U8", (100, 32), utility.LocalTensorRange(Path(__file__), 0, 3200))
+        whole, pad = Lazy.to_eager(load(table)).to(torch.float32), torch.zeros((5, 32))
+        lazy = Lazy.from_local_tensor(table).to(torch.float32)
+        for tensor, expected in ((lazy[:40], whole[:40]), (torch.cat([lazy.to(device = "cpu"), pad], dim = 0), torch.cat([whole, pad]))):
+            with tempfile.TemporaryFile() as file:
+                tensor.numpy().quantize(gguf.GGMLQuantizationType.Q8_0).tofile(file)
+                file.seek(0)
+                if file.read() != quants.quantize(expected.numpy(), gguf.GGMLQuantizationType.Q8_0).tobytes(): raise ValueError("the parts differ")
+
+    new = {
+        "from_local_tensor": staticmethod(from_local_tensor), "to": to, "numpy": to_numpy, "__getitem__": first_rows,
+        "__torch_function__": classmethod(torch_function),
+    }
+    old, real_limit = {k: Lazy.__dict__.get(k) for k in new}, limit
+    for k, v in new.items(): setattr(Lazy, k, v)
+    try:
+        limit = 3200  # parts of 3 rows
+        check()
+    except Exception:
+        for k, v in old.items(): delattr(Lazy, k) if v is None else setattr(Lazy, k, v)
+        raise
+    finally:
+        limit = real_limit
+
+
+try:
+    _unsloth_large_tensors()
+except Exception:
+    # No exception text here: after a failed export it would read as a broken install and start a repair.
+    print("Unsloth: this llama.cpp converter converts each tensor at once, so a large one needs more RAM.")
+
+"""
+
+
+def _patch_large_tensors(content):
+    if _LARGE_TENSORS_MARKER in content: return content, "already-applied"
+    match = _MAIN_GUARD_PATTERN.search(content)
+    if match is None: return content, "pattern-missing"
+    block = _LARGE_TENSORS_BLOCK.replace(b"\n", _dominant_newline(content))
+    return content[:match.start()] + block + content[match.start():], "applied"
+pass
+
+
 def _patched_content_parses(content):
     """Parse bytes, not a decoded string, so a BOM or PEP 263 coding cookie is honoured."""
     try:
@@ -4536,6 +4672,13 @@ def _download_convert_hf_to_gguf_cached(
             logger.warning(f"Unsloth: tokenizers 1.x gguf-py compat patch skipped: {e}")
         _patch_stages.append(("tokenizers 1.x gguf-py compat", patched_content))
 
+        try:
+            from .gguf_tokenizers_compat import patch_converter_source_for_sentencepiece_protobuf
+            patched_content = patch_converter_source_for_sentencepiece_protobuf(patched_content)
+        except Exception as e:
+            logger.warning(f"Unsloth: sentencepiece protobuf patch skipped: {e}")
+        _patch_stages.append(("sentencepiece protobuf", patched_content))
+
 
 
         # In the package layout the branding target lives in conversion/base.py, so that file is patched in place.
@@ -4625,6 +4768,11 @@ def _download_convert_hf_to_gguf_cached(
         if _large_writes_status == "pattern-missing":
             logger.warning("Unsloth: large writes patch target `if __name__ == '__main__':` not found.")
         _patch_stages.append(("large writes", patched_content))
+
+        patched_content, _large_tensors_status = _patch_large_tensors(patched_content)
+        if _large_tensors_status == "pattern-missing":
+            logger.warning("Unsloth: large tensors patch target `if __name__ == '__main__':` not found.")
+        _patch_stages.append(("large tensors", patched_content))
 
 
         # Package and staged scripts must stay beside their own conversion/ and gguf-py/ to import the right revision.
@@ -4978,21 +5126,11 @@ def _reinstall_converter_deps(python_exe, print_output = False):
 
 
 def _require_safe_bin_checkpoint_load(input_folder):
-    # torch < 2.6 can run code from a crafted pickle even with weights_only=True, and the converter loads it too.
+    # The converter loads the .bin too.
     input_folder = Path(input_folder)
     if any(input_folder.glob("model*.safetensors")) or not any(input_folder.glob("pytorch_model*.bin")):
         return
-    from importlib.metadata import version as _installed_version
-    from packaging.version import Version
-    try:
-        version = str(torch.__version__) if torch is not None else _installed_version("torch")
-    except Exception:
-        return
-    if Version(version).release < (2, 6):
-        raise ValueError(
-            f"Unsloth: {input_folder} holds only pytorch_model*.bin pickles, and torch {version} cannot load one "
-            "safely. Upgrade torch to 2.6 or newer, or save the model as safetensors."
-        )
+    require_safe_torch_load(f"{input_folder} (pytorch_model*.bin only)", "save the model as safetensors", torch)
 
 
 def _has_mtp_weight_tensors(input_folder, num_layers):

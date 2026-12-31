@@ -890,6 +890,16 @@ def test_vlm_rows_given_one_prompt_embed_it_once_and_fan_it_out(monkeypatch):
     assert seen["ctor"]["compute_logprobs"] and seen["ctor"]["top_logprobs_k"] == 2 and seen["ctor"]["sampler"]._warp is warp
 
 
+def test_cross_attention_survives_decode():
+    import numpy as np
+    from unsloth_zoo.mlx.generate import _CrossAttentionForward
+    mask = np.arange(6).reshape(1, 1, 3, 2)
+    model = _CrossAttentionForward(lambda **kw: kw, dict(cross_attention_states=4, cross_attention_mask=mask))
+    assert model(inputs_embeds=mask)["cross_attention_mask"] is mask
+    assert model()["cross_attention_states"] == 4
+    np.testing.assert_array_equal(model()["cross_attention_mask"], mask[:, :, -1:])
+
+
 def test_vlm_runs_a_whole_group_through_one_generator():
     from unsloth_zoo.mlx.generate import _VLMBatchAdapter
     adapter = _VLMBatchAdapter.__new__(_VLMBatchAdapter)
@@ -901,6 +911,9 @@ def test_vlm_runs_a_whole_group_through_one_generator():
         or [GenerationEvent(index = index, result = object()) for index in indices])
     _results(adapter.stream([GenerationRequest(prompt="p") for _ in range(5)]))
     assert chunks == [[0, 1, 2, 3, 4]]
+    chunks.clear()
+    _results(adapter.stream([GenerationRequest(prompt_token_ids=[i], vision_inputs={"cross_attention_mask": i}) for i in (1, 2)]))
+    assert chunks == [[0], [1]]
 
 
 def test_vlm_run_chunk_builds_the_generator_after_embeddings():
