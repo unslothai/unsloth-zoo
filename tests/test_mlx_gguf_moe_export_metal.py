@@ -380,12 +380,11 @@ _HYBRIDS = {
 
 
 def _exported_for_llama_cpp(folder, model, config):
-    """The passes save_pretrained_gguf runs, on the model's own weights."""
     from unsloth_zoo.mlx import utils
 
     params = {name: mx.random.normal(value.shape) for name, value in tree_flatten(model.parameters())}
     mx.save_safetensors(str(folder / "model.safetensors"), params)
-    (folder / "config.json").write_text(json.dumps(config))
+    (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")
     model._config, moved = config, set()
     if utils._restore_mlx_gguf_source_layout(folder) is None:
         utils._prepare_mlx_gguf_export_directory(
@@ -398,8 +397,9 @@ def _exported_for_llama_cpp(folder, model, config):
 def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, model_type):
     module = pytest.importorskip(f"{package}.models.{model_type}")
     config = dict(_HYBRIDS[model_type], model_type=model_type)
-    model = module.Model(getattr(module, "ModelArgs" if package == "mlx_lm" else "ModelConfig").from_dict(config))
-    model._is_vlm_model = package == "mlx_vlm"  # as the loader marks it
+    args = module.ModelArgs if package == "mlx_lm" else module.ModelConfig
+    model = module.Model(args.from_dict(config))
+    model._is_vlm_model = package == "mlx_vlm"
     params, exported = _exported_for_llama_cpp(tmp_path, model, config)
     assert not [name for name in exported if "switch_mlp" in name]
     if model_type == "granitemoehybrid":
