@@ -104,6 +104,53 @@ def test_staged_media_counts_the_towers_it_is_first_to_read(monkeypatch):
         assert checks == seen
 
 
+def test_a_teacher_server_trains_a_vision_student_on_text():
+    from unsloth_zoo.mlx.trainer import MLXServerDistillationConfig, MLXServerDistillationTrainer
+    config, tokenizer = MLXServerDistillationConfig(output_dir="o", teacher_model_server_url="http://a"), _tokenizer("the cat", 270)
+    trainer = object.__new__(MLXServerDistillationTrainer)
+    trainer._image_prompts = trainer._recorded_sampler = lambda sampler, mode: sampler
+    rows = trainer._distillation_dataset([{"prompt": "the"}], tokenizer, config)
+    assert rows[0]["input_ids"] == [*tokenizer.encode("the"), tokenizer.eos_token_id]
+    assert trainer._distillation_batch_hook(tokenizer, None) is tokenizer
+    picture = {"prompt": "the", "images": [_image("red")]}
+    for options in ({"train_dataset": [picture]}, {"train_dataset": [picture], "formatting_func": lambda row: "the"}):
+        with pytest.raises(ValueError, match="local teacher"):
+            MLXServerDistillationTrainer(nn.Module(), tokenizer, args=config, **options)
+    with pytest.raises(TypeError, match="takes no tools"):
+        MLXServerDistillationTrainer(nn.Module(), tokenizer, args=config, tools=[print])
+    trainer.args = MLXServerDistillationConfig(output_dir="o", temperature=0.5)
+    with pytest.raises(ValueError, match="temperature=1.0"):
+        trainer._distillation_spec()
+    trainer.args = MLXServerDistillationConfig(output_dir="o", generation_kwargs={"temperature": 0.5})
+    spec = trainer._distillation_spec()
+    assert spec.loss_temperature == 1.0 and spec.sampling.temperature == 0.5
+
+
+@pytest.mark.parametrize("kind", ["Server", "Async"])
+def test_teacher_servers_score_the_training_loop(tmp_path, monkeypatch, kind):
+    from unsloth_zoo.mlx import trainer as T, utils
+    asked, updates, scored, sizes = [], [], lambda ids, start: len(ids) - start, [9, 2, 7, 3, 8, 4]
+    server = SimpleNamespace(
+        base_url="http://a", ranked_logprobs=lambda ids, start, *_: [[(3, -0.5)]] * scored(ids, start),
+        sequence_logprobs=lambda rows, starts, *_: asked.append(list(map(len, rows))) or [
+            ([[-0.5]] * n, [[3]] * n, [-1.0] * n) for n in map(scored, rows, starts)])
+    monkeypatch.setattr(distill, "TeacherServer", lambda *_, **__: server)
+    monkeypatch.setattr(distill, "make_gkd_on_policy_sampler", lambda *_, **__: lambda batch, visit: (batch, True))
+    options = {"Server": {"teacher_model_server_url": "http://a", "loss_top_k": 1, "per_device_train_batch_size": 2, "max_steps": 3},
+               "Async": {"token_budget": 6, "per_device_train_batch_size": 1, "max_steps": 6}}[kind]
+    config = getattr(T, f"MLX{kind}DistillationConfig")(
+        output_dir=str(tmp_path), beta=0.0, gradient_accumulation_steps=1, seed=3, save_steps=0, report_to="none", **options)
+    trainer = getattr(T, f"MLX{kind}DistillationTrainer")(
+        _Table(300, 1), _tokenizer("a", 260), [{"prompt": "a" * n} for n in sizes], args=config,
+        callbacks=[SimpleNamespace(on_optimizer_step=lambda *_, **__: updates.append(1))])
+    trainer.train()
+    if kind == "Server":
+        drawn = [sizes[i] + 1 for i in utils._length_grouped_permutation(6, 3)]
+        assert asked == [drawn[:2], drawn[2:4], drawn[4:]] and len(updates) == 3
+    else:
+        assert trainer.state.global_step == 6 and len(updates) == 3
+
+
 def _image(color):
     return Image.new("RGB", (8, 8), color)
 
