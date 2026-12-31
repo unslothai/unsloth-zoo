@@ -8630,8 +8630,8 @@ def _add_submodel_renames(mapping, model):
             if isinstance(prefix, str) and prefix and not getattr(transform, "model_prefix", ""):
                 mapping.setdefault("^" + re.escape(f"{name}.{prefix}"), name)
         for source, target in _renamings_to_conversion_mapping(transforms).items():
-            # Only anchored literals: anything else could also hit the other parts of the composite.
-            if re.fullmatch(r"\^(\w|\\\.)+", source):
+            # Only anchored literals, as anything else could hit other parts; `^model(?!...)` is Qwen2.5-Omni's thinker.
+            if re.fullmatch(r"\^(\w|\\\.)+(\(\?!.*\))?", source):
                 renames.setdefault(name, {}).setdefault("^" + re.escape(f"{name}.{target}"), []).append(
                     f"{name}.{_pattern_literal_prefix(source)}")
     return renames

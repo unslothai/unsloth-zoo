@@ -97,6 +97,25 @@ def test_renames_of_a_submodel_move_no_lora_that_has_a_place():
     assert {f"{key}.weight" for key in converted} == set(disk)
 
 
+def test_every_part_of_the_qwen2_5_omni_thinker_has_a_place():
+    transformers = pytest.importorskip("transformers", minversion = "5.27")
+    with torch.device("meta"):
+        config = transformers.Qwen2_5OmniThinkerConfig()
+        for part in (config.text_config, config.audio_config): part.num_hidden_layers = 1
+        config.vision_config.depth = 1
+        thinker = transformers.Qwen2_5OmniThinkerForConditionalGeneration(config)
+    composite = transformers.PreTrainedModel.__new__(transformers.Qwen2_5OmniForConditionalGeneration)
+    torch.nn.Module.__init__(composite)
+    composite.thinker = thinker
+    parts = {"model.language_model.layers.0.mlp.up_proj" : "model.layers.0.mlp.up_proj",
+             "model.audio_tower.layers.0.fc1" : "audio_tower.layers.0.fc1",
+             "model.visual.blocks.0.mlp.up_proj" : "visual.blocks.0.mlp.up_proj"}
+    disk = [f"thinker.{name}.weight" for name in parts.values()]
+    converted = SU._convert_lora_keys_to_safetensor_format(
+        _loras(*(f"thinker.{name}" for name in parts)), disk, SU._MergeModelName(composite))
+    assert {f"{key}.weight" for key in converted} == set(disk)
+
+
 @pytest.mark.parametrize("other, refused", [("proj", False), ("renamed", True)])
 def test_renames_that_place_only_a_part_keep_the_refusal(monkeypatch, other, refused):
     """Base refuses because of `down`; placing it alone would hide that `attn.proj` is not in the file."""
