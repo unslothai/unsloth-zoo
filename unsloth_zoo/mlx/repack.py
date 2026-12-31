@@ -188,10 +188,10 @@ def restore_model(model):
                     _restore(module)
             if not draft:
                 drafters = inference._fast_verify_state(model).get("_unsloth_repacked_drafters", [])
-                while drafters:   # one that runs out of memory stays listed for the next call
-                    if (packed := drafters[0]()) is not None:
+                while drafters:
+                    if (packed := drafters[-1]()) is not None:
                         restore_draft(packed)
-                    del drafters[0]
+                    drafters.pop()
 
 _SMALL_ROWS_COMMON = """
     constexpr int WORDS = GS * BITS / 32, BLOCK = 32 * (WORDS + 1);
@@ -3407,6 +3407,7 @@ def _context_projection_fields(project):
 
 
 def _register_repacked_draft(model, target):
+    vars(model)["_unsloth_repacked_draft_owner"] = True
     state = inference._fast_verify_state(target)
     refs = [item for item in state.get("_unsloth_repacked_drafters", ()) if item() is not None and item() is not model]
     refs.append(ref(model))
@@ -3423,8 +3424,11 @@ def _repack_draft_simd(model, target):
         if model.training or not inference.fast_verify_requested(target):
             return
         target_modules = {id(m) for _, m in target.named_modules()}
-        owners = Counter(id(v) for _, v in (*tree_flatten(model.parameters()), *tree_flatten(target.parameters())))
+        owners = Counter(id(v) for _, v in tree_flatten(model.parameters()))
+        owners.update(id(v) for _, v in tree_flatten(target.parameters()))
         covered = {id(p) for _, p in model.named_modules() if _stock_linear(p) and id(p) not in target_modules}
+        # Rollback can itself run out of memory after the first install.
+        _register_repacked_draft(model, target)
         try:
             for layer in model.layers:
                 attn = layer.self_attn
@@ -3445,15 +3449,12 @@ def _repack_draft_simd(model, target):
                             _repack_one(p, owners, head=False, marker="_unsloth_repacked_draft")
             if any(vars(m).get("_unsloth_repacked_draft") for _, m in model.named_modules()):
                 _warm_simd_prefill((model,))
-                vars(model)["_unsloth_repacked_draft_owner"] = True
-                _register_repacked_draft(model, target)
         except BaseException:
             restore_draft(model)
             raise
 
 
 def repack_draft(model, target):
-    from mlx.utils import tree_flatten
     module = sys.modules.get(inference._DFLASH2)
     if (module is None or type(model) is not module.DFlash2DraftModel or not inference.fast_verify_requested(target)
             or getattr(target, "training", True)

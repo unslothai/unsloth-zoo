@@ -207,9 +207,8 @@ def _run_probe(module, function, *args):
     if result.returncode == 0:
         return ""
     said = result.stderr or result.stdout or ""
-    # macOS kills a process when memory is short, and other GPU work can reset the GPU: neither is about the kernel.
-    # A Metal abort is another signal.
-    if result.returncode == -signal.SIGKILL or any(why in said.lower() for why in ("insufficient memory", "innocentvictim")):
+    message = said.lower()
+    if result.returncode == -signal.SIGKILL or "insufficient memory" in message or "innocentvictim" in message:
         return None
     lines = said.strip().splitlines()
     return lines[-1] if lines else f"exit code {result.returncode}"

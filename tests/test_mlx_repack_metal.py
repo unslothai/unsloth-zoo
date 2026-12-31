@@ -2332,6 +2332,32 @@ def test_simd_record_tail_compiles_at_packing(monkeypatch):
             assert launch.call_count == 2 and warm == launch.call_args.kwargs["template"]
 
 
+def test_draft_restore_retries_after_packing_and_rollback_oom(monkeypatch):
+    target, draft, layer = nn.Module().eval(), nn.Module(), nn.Module()
+    layer.self_attn, layer.mlp = nn.Module(), nn.Module()
+    p = layer.self_attn.o_proj = _qlinear(64, 32, freeze=True)
+    draft.layers = [layer]
+    draft.eval().freeze()
+    stock = tuple(mx.array(p[f]) for f in repack.STOCK_FIELDS)
+    mx.eval(*stock)
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setattr(matmul, "lane_qmm_available", lambda: True)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *a: True)
+    monkeypatch.setattr(repack, "verify_compatible", lambda: True)
+    monkeypatch.setattr(repack, "install_verify", lambda: True)
+    monkeypatch.setattr(matmul, "simd_record_supported", lambda *a: True)
+    monkeypatch.setattr(matmul, "simd_record_pack", lambda *a: mx.zeros((32, 9), mx.uint32))
+    monkeypatch.setattr(repack, "_warm_simd_prefill", Mock(side_effect=MemoryError))
+    unpack = Mock(side_effect=[MemoryError(), stock])
+    monkeypatch.setattr(matmul, "simd_record_unpack", unpack)
+    repack._repack_draft_simd(draft, target)
+    assert unpack.call_count == 1 and repack.simd_record(p)
+    assert not inference.pin_fast_verify(target, False)
+    assert unpack.call_count == 2 and type(p) is nn.QuantizedLinear
+    assert all(mx.array_equal(p[f], a).item() for f, a in zip(repack.STOCK_FIELDS, stock))
+
+
 def _simd_draft_fixture(bits=4, gs=64, dtype=mx.bfloat16, *, k=256, n_q=128, n_kv=64, n_ff=128, layers=2):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
 
@@ -2364,12 +2390,11 @@ def _draft_projs(draft):
     )
 
 
+@lane_only
 @pytest.mark.parametrize("bits", [3, 4, 5, 6, 8])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("gs", [32, 64, 128])
 def test_simd_record_drafter_formats(bits, dtype, gs, monkeypatch):
-    if not matmul.lane_qmm_available():
-        pytest.skip("requires the lane kernel")
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
     k, n_q, n_ff = gs * 4, gs * 2, gs * 2
@@ -2434,10 +2459,9 @@ def test_simd_record_drafter_formats(bits, dtype, gs, monkeypatch):
             assert np.array_equal(np.array(got.view(mx.uint8)), ref_a)
 
 
+@lane_only
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_simd_record_drafter_prefill_and_table(dtype, monkeypatch):
-    if not matmul.lane_qmm_available():
-        pytest.skip("requires the lane kernel")
     monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
     monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
     k, n_wide = 256, 1024
@@ -2464,9 +2488,8 @@ def test_simd_record_drafter_prefill_and_table(dtype, monkeypatch):
     repack.restore_model(draft)
 
 
+@lane_only
 def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
-    if not matmul.lane_qmm_available():
-        pytest.skip("requires the lane kernel")
     import gc
     from threading import Event, Thread
     from weakref import ref
@@ -2484,7 +2507,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
     layer1 = draft.layers[1]
     copies = [np.array(p.weight) for p in projs]
 
-    # Off without Fast Verify, or with lane / QMV switches disabled, or on non-DFlash2 / LoRA models.
     monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising=False)
     repack.repack_draft(draft, target)
     assert all(type(p) is nn.QuantizedLinear for p in projs)
@@ -2510,7 +2532,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
     assert all(type(p) is nn.QuantizedLinear for p in projs)
     del draft["lora_a"], draft["lora_b"]
 
-    # Partial QKV eligibility on layer 1 leaves layer 1 Q/K/V stock together while packing layer 0 and layer 1 O/MLP.
     bad_v = _qlinear(256, 64, bits=2, group_size=64, dtype=mx.bfloat16, freeze=True)
     mx.eval(bad_v.parameters())
     good_v = layer1.self_attn.v_proj
@@ -2523,7 +2544,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
     assert repack.simd_record(target.lm_head)
     layer1.self_attn.v_proj = good_v
 
-    # Failed pack and OOM on layer 1 roll back both layers without touching target's shared head.
     pack = matmul.simd_record_pack
     for msg, raises in (("failed draft pack", True), ("metal out of memory", False)):
         calls = [0]
@@ -2540,7 +2560,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
                 repack.repack_draft(draft, target)
         assert all(type(p) is nn.QuantizedLinear for p in projs) and repack.simd_record(target.lm_head)
 
-    # No second resident copy; reading and saving while packed return exact stock bytes.
     stock0 = tuple(np.array(projs[0][f].view(mx.uint8)) for f in repack.STOCK_FIELDS)
     old_refs = [ref(p.weight) for p in projs]
     repack.repack_draft(draft, target)
@@ -2589,15 +2608,12 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
         assert not t.is_alive() and not t_pack.is_alive()
         assert all(type(p) is nn.QuantizedLinear for p in projs)
 
-    # Concurrent repack_draft vs restore_draft serializes under conversion_lock.
     run_concurrent_restore(lambda: repack.restore_draft(draft), pause_at=1)
 
-    # Switching Fast Verify off restores both target and registered drafter.
     assert inference.pin_fast_verify(target, True)
     repack.repack_draft(draft, target)
     assert repack.simd_record(target.lm_head) and all(repack.simd_record(p) for p in projs)
     vars(target).pop(inference._FAST_VERIFY_PIN, None)
-    # A restore that runs out of memory keeps the drafter listed, so the next one finishes it.
     with patch.object(repack, "restore_draft", side_effect=RuntimeError("metal out of memory")), pytest.raises(RuntimeError, match="out of memory"):
         repack.restore_model(target)
     assert all(repack.simd_record(p) for p in projs)
@@ -2606,7 +2622,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
     for p, expected in zip(projs, copies, strict=True):
         assert type(p) is nn.QuantizedLinear and np.array_equal(np.array(p.weight), expected)
 
-    # Concurrent repack_draft vs restore_model(target) and Fast Verify switch serialize under conversion_lock.
     vars(target).pop(inference._FAST_VERIFY_PIN, None)
     vars(target).pop(inference._FAST_VERIFY_CALLER, None)
     vars(target).pop(inference._FAST_VERIFY_RETIRED, None)
@@ -2624,7 +2639,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
     t_late.join(10)
     assert not t_late.is_alive() and all(type(p) is nn.QuantizedLinear for p in projs)
 
-    # Lane-wrapped draft rollback preserves _LaneQuantizedLinear without calling lane_drafter_projections.
     inference.lane_drafter_projections(draft)
     assert all(vars(type(p)).get("_unsloth_lane_native") is nn.QuantizedLinear for p in projs)
     vars(target).pop(inference._FAST_VERIFY_PIN, None)
@@ -2642,7 +2656,6 @@ def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
         assert not repack.simd_record(p) and vars(type(p)).get("_unsloth_lane_native") is nn.QuantizedLinear
         assert np.array_equal(np.array(p.weight), expected)
 
-    # Unload does no GPU work, returns the lease, and keeps a second wrapper packed; Fast Verify off restores.
     class _StubDrafter:
         def __init__(self, m, t, **kw):
             self.model, self._draft, self.fast_verify, self.predraft_rows, self.wide_rows, self.attention_tree = m, None, False, 0, 0, False
