@@ -359,7 +359,7 @@ def test_data_parallel_scores_after_the_gather(tmp_path):
     ids = torch.randint(0, VOCAB, (2, 16))
     trainer = UnslothEagle3Trainer(model = drafter, target_model = target, args = args,
                                    train_dataset = Dataset.from_list([{"input_ids": ids[0].tolist()}]))
-    loss = trainer.compute_loss(torch.nn.DataParallel(drafter), {"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)})
+    loss = trainer.compute_loss(torch.nn.DataParallel(drafter, device_ids = [0]), {"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)})
     hook.remove()
     assert seen == [False] and torch.isfinite(loss)
 
@@ -623,7 +623,7 @@ def test_data_parallel_loss_is_the_gathered_token_mean(tmp_path):
     batch = {"input_ids": ids, "labels": ids, "attention_mask": torch.ones_like(ids)}
     single = trainer.compute_loss(drafter, dict(batch), num_items_in_batch = torch.tensor(30))
     args._n_gpu = 2
-    dp = trainer.compute_loss(torch.nn.DataParallel(drafter), dict(batch), num_items_in_batch = torch.tensor([30, 30]))
+    dp = trainer.compute_loss(torch.nn.DataParallel(drafter, device_ids = [0]), dict(batch), num_items_in_batch = torch.tensor([30, 30]))
     assert dp.dim() == 0 and torch.allclose(dp, single)
 
 
@@ -783,15 +783,19 @@ def test_compute_loss_shares_draft_mask_only_for_valid_prefixes(tmp_path, monkey
     holes = padded.clone()
     holes[1, 5] = 0
     labels = ids.masked_fill(padded == 0, -100)
-    for model, n in ((drafter, torch.tensor(30)), (torch.nn.DataParallel(drafter), torch.tensor([30, 30]))):
-        args._n_gpu = 1 if model is drafter else 2
+    # On a single GPU, constructing DataParallel already moves the drafter.
+    # Run the CPU call first, then keep the full batch on one replica for the mask spy.
+    for parallel in (False, True):
+        model = torch.nn.DataParallel(drafter, device_ids = [0]) if parallel else drafter
+        n = torch.tensor([30, 30]) if parallel else torch.tensor(30)
+        args._n_gpu = 2 if parallel else 1
         for mask in (ones, padded, holes):
             seen["draft"].clear()
             seen["target"].clear()
             trainer.compute_loss(model, {"input_ids": ids, "labels": labels, "attention_mask": mask}, num_items_in_batch = n)
             assert seen["target"][0] is mask
             if mask is holes:
-                assert torch.equal(seen["draft"][0], holes)
+                assert torch.equal(seen["draft"][0].cpu(), holes)
             else:
                 assert seen["draft"] == [None]
     with pytest.raises(ValueError, match = "right-padded"):
