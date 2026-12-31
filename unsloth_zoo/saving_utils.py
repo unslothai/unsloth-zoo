@@ -6832,7 +6832,7 @@ def merge_and_overwrite_lora(
 
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
-        _absent = []
+        _absent, _weight_map = [], {}
 
         if not os.path.isdir(model_name):
             # Pin the listing to the fetch commit so shard names and sizes match the files.
@@ -6961,7 +6961,6 @@ def merge_and_overwrite_lora(
                     total_size_in_bytes = sum(_hub_shard_sizes.values())
 
             try:
-                _weight_map = {}
                 if _hub_files is None or "model.safetensors.index.json" in _hub_files:
                     from huggingface_hub import hf_hub_download as _hf_hub_download
                     _idx_path = _hf_hub_download(
@@ -7160,7 +7159,7 @@ def merge_and_overwrite_lora(
     if _ct_packed_format == "pack-quantized":
         _ct_int_schemes = _compressed_int_pack_schemes(model_name, token, _config_commit)
 
-    _refuse_kept_codes = None
+    _refuse_kept_codes = _source_headers = None
     if save_method == "merged_16bit":
         _quant = _find_quantization_config(_source_config)
         if (
@@ -7182,6 +7181,16 @@ def merge_and_overwrite_lora(
             if _source_headers is not None:
                 _refuse_kept_codes(_source_headers)
                 _refuse_kept_codes = None
+    if save_method not in _MERGES_FROM_LOADED_WEIGHTS and _ct_packed_format != "mxfp4-pack-quantized":
+        # Before hours of download and merge: every trained LoRA must have a weight in the base.
+        def _headers_of_the_base():
+            if _source_headers is not None: return _source_headers
+            if is_local_path: return [_read_shard_header(os.path.join(model_name, f))[1] for f in safetensors_list]
+            return _hub_headers_before_download(model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
+        _refuse_lost_loras_before_download(
+            lora_weights, _weight_map, _headers_of_the_base, find_lora_base_model(model),
+            count_packed_mxfp4 = not (base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4"),
+        )
 
     # Read before Step 1 rewrites config.json: an in-place export would strip the block size.
     _fp8_disk_quant = _compressed_tensors_quantization_config(model_name, token, _config_commit) if _ct_nvfp4_dequant else (
@@ -9401,6 +9410,64 @@ def _unbacked_trained_loras(lora_weights, safetensor_keys_seen, model_class_name
 pass
 
 
+def _trained_loras_without_a_weight(lora_weights, disk_keys, model_class_name, say = False, **kwargs):
+    """Without the LoRAs of a tower of which the file holds nothing: the merged model has no such tower either."""
+    lost = _unbacked_trained_loras(lora_weights, disk_keys, model_class_name, **kwargs)
+    if not lost: return lost
+    in_file = frozenset().union(*(_tower_words(key.split(".")) for key in disk_keys if isinstance(key, str)))
+    def left_out(key):
+        words = _tower_words(key.split("."))
+        kinds = [kind for kind in (_VISION_WORDS, _AUDIO_WORDS) if words & kind]
+        return bool(words) and not (in_file & frozenset().union(*kinds) if kinds else in_file)
+    towers = [key for key in lost if left_out(key)]
+    if towers and say:
+        print(
+            f"Unsloth: the LoRA of {len(towers)} layer(s) is not merged, as the base checkpoint has no weights for them: "
+            f"{', '.join(towers[:8])}{', ...' if len(towers) > 8 else ''}. The LoRA saved with model.save_pretrained(...) keeps them."
+        )
+    return [key for key in lost if key not in towers]
+pass
+
+
+def _lost_lora_message(lost, total_lora_modules, model_class_name, count_packed_mxfp4 = True):
+    experts = [key for key in lost if ".experts" in key]
+    what = (f"the LoRA on {len(lost)} expert stacks" if len(experts) == len(lost)
+            else f"{len(lost)} of {total_lora_modules} trained LoRA module(s)")
+    return (
+        f"Unsloth: Refusing to write a partially merged model: {what} of {model_class_name} "
+        f"(first: `{(experts or lost)[0]}`) has no weight in this checkpoint it can be merged into, "
+        "so the export would miss that training. "
+        + ('save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". '
+           if experts and not count_packed_mxfp4 else
+           "The checkpoint names those weights in a way Unsloth does not know. Please report it "
+           "at https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. ")
+        + "What you can do now: save the LoRA alone with `model.save_pretrained(...)`, or set "
+        "UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 to write the model without that training."
+    )
+pass
+
+
+def _refuse_lost_loras_before_download(lora_weights, names, read_headers, base_model, count_packed_mxfp4):
+    """`names`: tensor names of an index, which may miss some; `read_headers()` gives those of the files, or None."""
+    if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1": return
+    model_class_name = _MergeModelName(base_model)
+    def lost_with(names):
+        names = {re.sub(r"\.(weight_packed|qweight)$", ".weight", name) for name in names}
+        _drop_submodel_renames_unless_complete(
+            lora_weights, names, model_class_name, tie_word_embeddings = tied, count_packed_mxfp4 = count_packed_mxfp4)
+        return _trained_loras_without_a_weight(
+            lora_weights, names, model_class_name, tie_word_embeddings = tied, count_packed_mxfp4 = count_packed_mxfp4)
+    tied = bool(getattr(base_model.config, "tie_word_embeddings", False))
+    if names and not lost_with(names): return
+    headers = read_headers()
+    names = {name for header in headers or () for name in header if name != "__metadata__"}
+    lost = lost_with(names) if names else []
+    if not lost: return
+    total = sum(getattr(stats, "lora_B", None) is not None for stats in lora_weights.values())
+    raise PartialLoraMergeError(_lost_lora_message(lost, total, model_class_name, count_packed_mxfp4) + " Nothing was written.")
+pass
+
+
 class PartialLoraMergeError(RuntimeError):
     """A merge would leave LoRA-bearing modules unmerged, so the export is refused."""
 pass
@@ -9532,6 +9599,10 @@ _TOWER_WORDS = frozenset((
 ))
 
 
+_VISION_WORDS = frozenset(("vision", "visual", "vit", "clip", "siglip", "image", "img", "merger", "patch"))
+_AUDIO_WORDS = frozenset(("audio", "speech", "whisper"))
+
+
 def _tower_words(prefix_parts):
     # Whole name components (`model.vit`, `vision_tower`): a substring test misses `vit` / `clip` towers.
     tokens = re.split(r"[._]", ".".join(prefix_parts).lower())
@@ -9644,23 +9715,11 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
             "your `transformers` version and this message. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
         )
         unresolved = {("", ""): dict.fromkeys(lora_keys)}
-    elif disk_keys and (lost := _unbacked_trained_loras(
-        lora_weights, disk_keys, model_class_name,
+    elif disk_keys and (lost := _trained_loras_without_a_weight(
+        lora_weights, disk_keys, model_class_name, say = True,
         tie_word_embeddings = tie_word_embeddings, count_packed_mxfp4 = count_packed_mxfp4,
     )):
-        experts = [key for key in lost if ".experts" in key]
-        what = (f"the LoRA on {len(lost)} expert stacks" if len(experts) == len(lost)
-                else f"{len(lost)} of {total_lora_modules} trained LoRA module(s)")
-        message = (
-            f"Unsloth: Refusing to write a partially merged model: {what} of {model_class_name} "
-            f"(first: `{(experts or lost)[0]}`) has no weight in this checkpoint it can be merged into, "
-            "so the export would miss that training. "
-            + ('save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". '
-               if experts and not count_packed_mxfp4 else
-               "The checkpoint names those weights in a way Unsloth does not know, or does not hold them. Please report it "
-               "at https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. ")
-            + "model.save_pretrained still saves the adapter. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
-        )
+        message = _lost_lora_message(lost, total_lora_modules, model_class_name, count_packed_mxfp4)
         unresolved = {("", ""): dict.fromkeys(lost)}
     else:
         return unresolved

@@ -781,5 +781,29 @@ def test_a_trained_lora_without_a_tensor_to_change_is_refused_by_name(tmp_path, 
         return
     with pytest.raises(PartialLoraMergeError, match = "4 of 6 trained LoRA module.*model.layers.0.mlp.gate_proj"):
         H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    # The names are checked first: no config, tokenizer or copied weights.
+    assert not os.path.isdir(out_dir) or not os.listdir(out_dir)
     monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+
+
+def test_an_index_that_misses_a_name_is_checked_against_the_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    peft_model = _attach_text_lora(_tiny_llama(str(tmp_path / "base")), ("q_proj", "gate_proj"))
+    base = SU.find_lora_base_model(peft_model)
+    lora_weights, _ = SU.create_lora_statistics(peft_model, merge_into_original = True)
+    names = {f"{name}.weight": {} for name, module in base.named_modules() if name.endswith(("q_proj", "gate_proj"))}
+    index = dict.fromkeys([name for name in names if "layers.1" not in name], "model.safetensors")
+    read = []
+    def headers(found):
+        return lambda: read.append(1) or found
+
+    check = lambda index, found: SU._refuse_lost_loras_before_download(lora_weights, index, headers(found), base, True)
+    check(names, None)
+    assert not read  # a complete index answers alone
+    check(index, [names])
+    check(index, None)  # the Hub does not answer: the files are checked after the download
+    assert len(read) == 2
+    with pytest.raises(PartialLoraMergeError, match = "2 of 4 trained .*layers.1.*Nothing was written"):
+        check(index, [index])
