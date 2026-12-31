@@ -506,6 +506,32 @@ def _keep_loras_in_ep_dummy_batches(llm):
     llm._unsloth_ep_select_lora = select_lora
 pass
 
+@contextlib.contextmanager
+def _scoped_no_expandable_segments(active):
+    """PyTorch's expandable segments off while a tensor parallel vLLM starts, then the settings as they were.
+
+    vLLM's own all reduce shares the CUDA graph buffers through cudaIpcGetMemHandle, which refuses such memory.
+    """
+    setter = settings = None
+    if active:
+        from .gradient_checkpointing import _host_allocator_settings
+        settings = _host_allocator_settings()
+        setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None)
+        if setter is None: setter = getattr(torch.cuda.memory, "_set_allocator_settings", None)
+    parts = [x.strip() for x in (settings or "").split(",") if x.strip()]
+    off = [x for x in parts if x.replace(" ", "").lower() != "expandable_segments:true"]
+    if setter is None or len(off) == len(parts):
+        yield
+        return
+    # Each call resets the settings it does not name, so pass all of them.
+    setter(",".join(off + ["expandable_segments:False"]))
+    try:
+        yield
+    finally:
+        setter(settings)
+pass
+
+
 def _setup_vllm_external_launcher(engine_args, launch_info):
     """vLLM's own world_size = 1 group hangs under torchrun or becomes the default WORLD, silently breaking DDP."""
     import torch.distributed as dist
@@ -2650,6 +2676,15 @@ pass
 
 _LIVE_VLLM_ENGINES = weakref.WeakSet()
 _VLLM_ENGINE_AT_WORK = [None]
+
+
+def _dropped_vllm_engines_can_go():
+    """Not beside a standby engine: each sleep and wake collects the whole heap, about 1 s if it is not frozen, and
+    freeing an engine that sleeps unmaps its KV cache twice, an error vLLM's allocator keeps for the next load."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    models = [getattr(getattr(core, "vllm_config", None), "model_config", None) for core in _LIVE_VLLM_ENGINES]
+    return len(models) > 0 and not any(getattr(model, "enable_sleep_mode", False) for model in models)
+pass
 
 
 @contextlib.contextmanager
@@ -7638,6 +7673,11 @@ def load_vllm(
     global _UNSLOTH_KEEP_NVFP4_CT_WEIGHTS, _UNSLOTH_NVFP4_DROP_INPUT_SCALES
     _UNSLOTH_FLASHINFER_UNUSABLE = False
 
+    if _dropped_vllm_engines_can_go():
+        # A dropped engine that gc has not seen yet keeps its memory and breaks this load's CUDA graph capture.
+        gc.unfreeze()
+        collect_garbage(after = _device_empty_cache)
+
     unsloth_vllm_standby = unsloth_vllm_standby or (os.getenv("UNSLOTH_VLLM_STANDBY", "0") != "0")
     # Standby corrupts the CuMemAllocator sleep/wake cycle for multimodal models (cudaErrorIllegalAddress).
     _gate_vision = is_vision_model or hasattr(config, "vision_config")
@@ -8609,7 +8649,8 @@ def load_vllm(
                             if use_engine:
                                 llm = LLMEngine.from_engine_args(EngineArgs(**engine_args))
                             else:
-                                llm = LLM(**engine_args)
+                                with _scoped_no_expandable_segments(tensor_parallel_size > 1):
+                                    llm = LLM(**engine_args)
                 pass
                 loaded = True
                 break
@@ -8768,6 +8809,9 @@ def load_vllm(
         pass
 
     collect_garbage(after = _device_empty_cache)
+    if _dropped_vllm_engines_can_go():
+        # vLLM froze the heap: gc would never free this engine, nor its GPU memory, once the caller drops it.
+        gc.unfreeze()
     return llm
 pass
 

@@ -145,6 +145,12 @@ def test_mlx_first_card_keeps_a_string_tag_whole(hub, tmp_path, name):
     assert huggingface_hub.ModelCard.load(tmp_path / "README.md").data.tags == ["mlx", "unsloth", "custom"]
 
 
+def test_a_lora_in_the_peft_format_gets_a_peft_card(hub, tmp_path):
+    assert _mlx_push("_push_lora_adapters_to_hub", tmp_path, local_card = False, tags = "custom", adapter_format = "peft")
+    card = huggingface_hub.ModelCard.load(tmp_path / "README.md").data
+    assert (card.library_name, card.tags) == ("peft", ["peft", "unsloth", "custom"])
+
+
 @MLX
 @pytest.mark.parametrize("hub_card", [USER_CARD, UNREADABLE], ids = ["has_them", "failed"])
 def test_mlx_card_is_not_rewritten(hub, tmp_path, name, hub_card):

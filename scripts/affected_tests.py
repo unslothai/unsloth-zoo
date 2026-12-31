@@ -6,8 +6,8 @@
 merge; this finds most breaks before it.
 
 Order: changed test files, tests that name a changed function or class (rare names first), then tests that name a
-changed module. A file this workflow already runs is left out. A failure counts only when the file
-also fails in its own process and the base commit passes."""
+changed module. A file that this workflow already runs, and that can fail it, is left out. A failure counts only when
+the file also fails in its own process and the base commit passes."""
 
 from __future__ import annotations
 
@@ -96,9 +96,11 @@ def order(changed: list[str], names: set[str], tests: dict[str, str]) -> list[st
 
 
 def already_run(workflow: str) -> set[str]:
-    """Test files, and folders given to pytest, that the workflow runs whole (a command with -k does not)."""
+    """Test files, and folders given to pytest, that the workflow runs whole (a command with -k does not) and whose
+    failure counts (cpu-advisory only warns)."""
     code = "\n".join(line for line in workflow.splitlines() if not line.lstrip().startswith(("#", "echo ")))
-    code = "\n".join(line for line in re.sub(r"\\\n\s*", " ", code).splitlines() if " -k " not in line)
+    lines = re.sub(r"\\\n\s*", " ", code).splitlines()
+    code = "\n".join(line for line in lines if not re.search(" -k | cpu-advisory ", line))
     return set(re.findall(r"tests/[\w/]*test_\w+\.py|(?<=pytest )tests/\w+(?= )", code))
 
 

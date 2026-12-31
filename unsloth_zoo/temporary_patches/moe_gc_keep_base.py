@@ -176,10 +176,11 @@ def _unquantized(source) -> bool:
 
 
 class GroupedMMKeptBase(torch.autograd.Function):
-    """box is a list so the output is not an autograd input; backward is dX through the frozen weight."""
+    """box is a list so the output is not an autograd input; backward is dX through the frozen weight. addend: the LoRA
+    term that the kept output already has in it, for its gradient."""
 
     @staticmethod
-    def forward(ctx, inputs, offsets, weight_provider, box):
+    def forward(ctx, inputs, offsets, weight_provider, box, addend):
         ctx.weight_provider = weight_provider
         ctx.save_for_backward(offsets)
         return box.pop()
@@ -188,13 +189,14 @@ class GroupedMMKeptBase(torch.autograd.Function):
     def backward(ctx, grad_output):
         from unsloth_zoo.temporary_patches.moe_utils import _grouped_mm_with_backward_fix
         (offsets,) = ctx.saved_tensors
+        grad_addend = grad_output if ctx.needs_input_grad[4] else None
         if not ctx.needs_input_grad[0]:
-            return None, None, None, None
+            return None, None, None, None, grad_addend
         with torch.no_grad():
             transposed = getattr(ctx.weight_provider, "transposed", None)
             weight_t = transposed() if transposed is not None else ctx.weight_provider().transpose(-2, -1)
             grad_input = _grouped_mm_with_backward_fix(grad_output.contiguous(), weight_t, offsets)
-        return grad_input, None, None, None
+        return grad_input, None, None, None, grad_addend
 
 
 def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot, proj):
@@ -217,16 +219,29 @@ def kept_base_mm(inputs, offsets, weight_provider, recompute, lora, source, slot
     prepared = lora_fold_prepare(inputs, lora, source) if (lora is not None and lora_fold_prepare is not None) else None
     if prepared is not None:
         return lora_fold_kept(inputs, offsets, weight_provider, prepared, slot, proj), None
+    if lora is not None and mu._lora_starts_base_mm(inputs, source):
+        # As in lora_fold_kept: the checkpoint keeps the output with the LoRA in it.
+        addend, name = mu._separated_lora_delta(inputs, lora, offsets), f"{proj}_lora"
+        out = slot.take(name, inputs.shape[0], inputs.dtype, inputs.device) if slot.replaying else None
+        if out is None:
+            with torch.no_grad():
+                out = mu._grouped_addmm_plan(inputs, offsets, weight_provider, None, addend).detach()   # the addend's memory
+        if not slot.replaying:
+            slot.store(name, out)
+        if not grad:
+            return out, None
+        # New tensor over the kept storage, so the kept one keeps no autograd history.
+        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [out.detach()], addend), None
     if slot.replaying:
         base = slot.take(proj, inputs.shape[0], inputs.dtype, inputs.device)
         if base is None:
             with torch.no_grad():
                 base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
-        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base]), lora
+        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base], None), lora
     with torch.no_grad():
         base = mu._base_grouped_mm(inputs, offsets, weight_provider, recompute, None)
     slot.store(proj, base)
     if grad_forward:
         # New tensor over the kept storage, so the kept one keeps no autograd history.
-        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()]), lora
+        return GroupedMMKeptBase.apply(inputs, offsets, weight_provider, [base.detach()], None), lora
     return base, lora

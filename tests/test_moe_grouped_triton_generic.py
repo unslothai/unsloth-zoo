@@ -111,6 +111,7 @@ _AUTO = {
     (8, 9): {"lora": -1, "many": 1024, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
     (8, 6): {"lora": -1, "many": 2048, "mid": 2048, "few": 32, "dw": 0, "dw_few": 0},
     (7, 5): {"lora": 128, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},
+    (9, 0): {"lora": -1, "lora_few": 256, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0},   # and limits of its own with a LoRA
 }
 
 

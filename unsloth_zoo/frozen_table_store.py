@@ -28,6 +28,7 @@ __all__ = [
     "make_fp4_block_decode",
     "reset_frozen_table_stats",
     "bind_frozen_tables",
+    "copy_missing_tables",
     "install_frozen_table_load_hook",
     "iter_frozen_table_modules",
     "frozen_table_read_ahead",
@@ -719,6 +720,47 @@ def make_fp4_block_decode(block_size: int = 32, weight_plane: str = "weight", sc
         return out if dtype is None or dtype == out.dtype else out.to(dtype)
 
     decode.block_size = block_size
+    return decode
+
+
+def _e4m3_values(raw: torch.Tensor) -> torch.Tensor:
+    if _fp8_view_supported(raw.device):
+        return raw.view(torch.float8_e4m3fn).float()
+    return _e4m3_bits_to_float(raw)
+
+
+def make_mxfp8_decode(columns: int, blocks: int):
+    """e4m3 rows with one e8m0 scale per block (planes `weight` and `weight_scale`)."""
+    size = columns // blocks
+
+    def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        values = _e4m3_values(planes["weight"].view(torch.uint8))
+        scales = _e8m0_scale(planes["weight_scale"].view(torch.uint8))
+        out = (values.unflatten(-1, (blocks, size)) * scales.unsqueeze(-1)).flatten(-2)
+        return out if dtype is None else out.to(dtype)
+
+    return decode
+
+
+def make_nvfp4_decode(columns: int, blocks: int, scale_2: torch.Tensor):
+    """Two e2m1 values per byte (low four bits first), one e4m3 scale per block and one `weight_scale_2` for all."""
+    size = columns // blocks
+    values = torch.tensor(_E2M1_VALUES + tuple(-v for v in _E2M1_VALUES), dtype=torch.float32)
+    byte = torch.arange(256)
+    pairs = torch.stack([values[byte & 15], values[byte >> 4]], -1)
+    factor = float(scale_2)
+    on = {}
+
+    def decode(planes: Dict[str, torch.Tensor], dtype: Optional[torch.dtype] = None) -> torch.Tensor:
+        codes = planes["weight"].view(torch.uint8)
+        table = on.get(codes.device)
+        if table is None:
+            table = on[codes.device] = pairs.to(codes.device)
+        scales = _e4m3_values(planes["weight_scale"].view(torch.uint8)) * factor
+        out = (table[codes.long()].flatten(-2).unflatten(-1, (blocks, size)) * scales.unsqueeze(-1)).flatten(-2)
+        return out if dtype is None else out.to(dtype)
+
+    decode.scale = scale_2  # a resume compares it with the saved run's
     return decode
 
 
@@ -1568,6 +1610,9 @@ class FrozenTableStore:
 class UnslothFrozenTableEmbedding(nn.Module):
     """Parameter-free frozen ``nn.Embedding``: state_dict, .to(), FSDP/DDP and optimizers never see the table."""
 
+    # Unsloth asks before it leaves an NVFP4 or MXFP8 table to this class.
+    reads_block_scales = True
+
     def __init__(self, num_embeddings: int, embedding_dim: int, dtype: Optional[torch.dtype] = None,
                  table_name: str = "", row_shape: Optional[Tuple[int, ...]] = None):
         super().__init__()
@@ -2084,6 +2129,85 @@ def _match_plane(module_name: str, keys: List[str], alternatives: Sequence[str],
     return []
 
 
+_TABLE_TENSORS = r"(^|\.)(engram_tables\.\d+|layers\.\d+\.engram\.embed|ngram_embedding)\."
+
+
+def missing_tables_error(names, folder, files=()):
+    where = files[0] if len(files) == 1 else f"{folder} ({len(files)} safetensors files)" if files else str(folder)
+    return RuntimeError(
+        f"Unsloth: could not find frozen table{'s' if len(names) > 1 else ''} {', '.join(names)} in {where}. Loading "
+        "stops here, or the table would start with random rows. These tables are not trained: copy them from the "
+        "checkpoint this model was trained from (a local folder), then load again:\n\n"
+        "from unsloth_zoo.frozen_table_store import copy_missing_tables\n"
+        f"copy_missing_tables(\"path/to/the/start/checkpoint\", {json.dumps(str(folder))})\n"
+    )
+
+
+def _missing_table_error(names, source):
+    files = _checkpoint_files(source)[1]
+    return missing_tables_error(names, os.path.dirname(files[0]) if files else source, files)
+
+
+def copy_missing_tables(start: str, saved: str) -> List[str]:
+    """Adds the lookup tables that the local folder `saved` lacks from the local checkpoint `start`."""
+    import re
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    single = os.path.join(saved, "model.safetensors")
+
+    def tensors(folder):
+        one = os.path.join(folder, "model.safetensors")
+        weight_map, files = _checkpoint_files(one if os.path.exists(one) else str(folder))
+        if weight_map is not None:
+            return dict(weight_map)
+        return {k: f for f in files for k in read_safetensors_header(f)[0] if k != "__metadata__"}
+
+    def table(name):
+        found = re.search(_TABLE_TENSORS, name)
+        if found is None:
+            return None
+        plain = re.sub(r"^((model|language_model)\.)+", "", name[: found.end()])
+        return re.sub(r"layers\.(\d+)\.engram\.embed", r"engram_tables.\1", plain)
+
+    source, names = tensors(start), tensors(saved)
+    # By table, not by tensor: the folder may name or shard its rows differently.
+    present = {None} | {table(name) for name in names if name.endswith(".weight")}
+    released = any(name.startswith("layers.") for name in names)
+    tables = {}
+    for stored, file in source.items():
+        if table(stored) in present:
+            continue
+        name = stored
+        if not released:  # one released name would make the DeepSeek-V4.1 loader convert the whole folder
+            name = re.sub(r"^layers\.(\d+)\.engram\.embed\.", r"model.engram_tables.\1.", name)
+            if name != stored:
+                name = re.sub(r"\.scale$", ".weight_scale_inv", name)
+        tables[name] = (stored, file)
+    if not tables:
+        raise ValueError(f"Unsloth: {start} has no lookup table that {saved} lacks.")
+    rows = {}
+    for name, (stored, file) in tables.items():
+        with safe_open(file, "pt") as f:
+            rows[name] = f.get_tensor(stored)
+    used, added, n = {os.path.basename(f) for f in names.values()}, "model-lookup-tables.safetensors", 1
+    while added in used:
+        n += 1
+        added = f"model-lookup-tables-{n}.safetensors"
+    save_file(rows, os.path.join(saved, added), metadata={"format": "pt"})
+    weight_map = {k: os.path.basename(f) for k, f in names.items()}
+    if os.path.exists(single):  # read before any index, so the weights need another name
+        weight_map = dict.fromkeys(weight_map, "model-weights.safetensors")
+    weight_map.update(dict.fromkeys(tables, added))
+    index = os.path.join(saved, "model.safetensors.index.json")
+    with open(index + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"metadata": {}, "weight_map": weight_map}, f)
+    os.replace(index + ".tmp", index)
+    if os.path.exists(single):
+        os.replace(single, os.path.join(saved, "model-weights.safetensors"))
+    return sorted(tables)
+
+
 def bind_frozen_tables(
     model: nn.Module,
     checkpoint: Union[str, Sequence[str]],
@@ -2102,7 +2226,7 @@ def bind_frozen_tables(
         if p.device.type not in ("meta", "cpu"):
             device = p.device
             break
-    bound = {}
+    bound, missing = {}, []
     for name, module in modules:
         spec = getattr(module, "checkpoint_planes", None) or DEFAULT_CHECKPOINT_PLANES
         planes, suffixes = {}, {}
@@ -2115,10 +2239,8 @@ def bind_frozen_tables(
             if not found:
                 if not strict:
                     break
-                raise RuntimeError(
-                    f"Unsloth: could not find frozen table {name} (plane {plane!r}) in the checkpoint. "
-                    "Refusing to load it into memory; set UNSLOTH_FROZEN_TABLE=gpu for a normal load."
-                )
+                missing.append(f"{name}.{plane}")
+                break
             planes[plane] = [k for k, _ in found]
             suffixes[plane] = [x for _, x in found]
         else:
@@ -2133,9 +2255,20 @@ def bind_frozen_tables(
             make_decode = getattr(module, "make_decode", None)
             if decode is None and make_decode is not None:
                 decode = make_decode(set(planes))
-            extras = {}
+            extras, blocks, locs = {}, None, {}
+            if decode is None and spec is DEFAULT_CHECKPOINT_PLANES:
+                scales = [f"{k}_scale" for k in planes["weight"]]
+                if set(scales).issubset(keys):  # else one scale for the table, or none
+                    locs = resolve_tensor_locations(source, names=planes["weight"] + scales)
+                    first = planes["weight"][0]
+                    prefix = first[: len(first) - len(suffixes["weight"][0])]
+                    blocks = _block_scaled_decode(source, keys, name, prefix, locs[first], locs[scales[0]])
+                if blocks is not None:
+                    decode, extras = blocks
+                    planes["weight_scale"] = scales
+                    suffixes["weight_scale"] = [f"{x}_scale" for x in suffixes["weight"]]
             if decode is None and len(planes) == 1:
-                decode, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes)
+                decode, extras = _scaled_fp8_decode(source, keys, name, planes, suffixes, locs)
             store = FrozenTableStore.from_checkpoint(
                 source, planes, decode=decode, mode=mode, reader=reader, device=device, name=name,
             )
@@ -2156,11 +2289,14 @@ def bind_frozen_tables(
             # transformers attaches model.hf_quantizer only after the weights are loaded.
             load_quantizer = quantizer if quantizer is not None else getattr(model, "hf_quantizer", None)
             # A dequantized FP8 load saves no quantization_config: fp8 shards + weight_scale would reload unscaled.
-            module.full_save_decoded = "weight" if extras and not _fp8_weights_kept(load_quantizer) else None
+            kept = blocks is None and (not extras or _fp8_weights_kept(load_quantizer))
+            module.full_save_decoded = None if kept else "weight"
             after_bind = getattr(module, "after_bind", None)
             if after_bind is not None:
                 after_bind(model, set(planes), load_quantizer)
             bound[name] = store
+    if missing:
+        raise _missing_table_error(missing, source)
     return bound
 
 
@@ -2182,10 +2318,10 @@ def _read_small_tensor(loc: "TensorLocation") -> torch.Tensor:
     return torch.frombuffer(bytearray(raw), dtype=torch.uint8).view(_ST_DTYPES[loc.dtype][0]).reshape(loc.shape)
 
 
-def _scaled_fp8_decode(source, keys, name, planes, suffixes):
+def _scaled_fp8_decode(source, keys, name, planes, suffixes, known=None):
     """Raises for fp8 without a scale: decoding raw values would silently scale every row wrong."""
     ((plane, names),) = planes.items()
-    locs = resolve_tensor_locations(source, names=names[:1])
+    locs = known or resolve_tensor_locations(source, names=names[:1])
     st_dtype = locs[names[0]].dtype
     if st_dtype not in _FP8_ST_DTYPES:
         return None, {}
@@ -2198,7 +2334,9 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
             f"(found {found[:2] or 'no scale'}), which the disk / ram table cannot decode. "
             "Set UNSLOTH_FROZEN_TABLE=gpu for a normal load."
         )
-    scale = _read_small_tensor(resolve_tensor_locations(source, names=[scale_key])[scale_key])
+    if scale_key not in locs:
+        locs = resolve_tensor_locations(source, names=[scale_key])
+    scale = _read_small_tensor(locs[scale_key])
     if scale.numel() != 1:
         raise RuntimeError(
             f"Unsloth: frozen table {name} has a {tuple(scale.shape)} weight_scale; only a per-tensor scale is "
@@ -2207,8 +2345,53 @@ def _scaled_fp8_decode(source, keys, name, planes, suffixes):
     return make_fp8_tensor_scaled_decode(st_dtype, scale), {"weight_scale": scale.reshape(tuple(scale.shape))}
 
 
+def _block_scaled_decode(source, keys, name, prefix, weight, scale):
+    """(decode, extras) of a table with a scale per block of each row, else None."""
+    kinds = weight.dtype, scale.dtype
+    if len(weight.shape) != 2 or len(scale.shape) != 2:
+        return None
+    width, blocks = weight.shape[1], scale.shape[1]
+    if kinds == ("F8_E4M3", "U8") and blocks and width == 32 * blocks:
+        return make_mxfp8_decode(width, blocks), {}
+    if kinds != ("U8", "F8_E4M3"):
+        return None
+    key = prefix + "weight_scale_2"
+    scale_2 = _read_small_tensor(resolve_tensor_locations(source, names=[key])[key]) if key in keys else None
+    if not blocks or width != 8 * blocks or scale_2 is None or scale_2.numel() != 1:
+        raise RuntimeError(
+            f"Unsloth: frozen table {name} is stored as NVFP4 with {2 * width} values and {blocks} scales per row and "
+            f"{'no' if scale_2 is None else tuple(scale_2.shape)} weight_scale_2. Only a scale per 16 values and one "
+            "weight_scale_2 for the table can be decoded."
+        )
+    return make_nvfp4_decode(2 * width, blocks, scale_2), {"weight_scale_2": scale_2}
+
+
 # Marks an nn.Embedding whose checkpoint may hold fp8 rows and one weight_scale (UNSLOTH_FROZEN_TABLE=gpu).
 SCALED_TABLE_MARK = "_unsloth_maybe_scaled_fp8"
+
+
+def _loader_missing_keys(result):
+    """Parameters transformers found no tensor for: result[0].missing_keys in 5.x, result[1] in 4.5x."""
+    if not isinstance(result, tuple):
+        return ()
+    found = getattr(result[0], "missing_keys", None)
+    if found is None and len(result) > 2:
+        found = result[1]
+    return found or ()
+
+
+def _stop_on_missing_ngram_tables(model, checkpoint_files, missing_keys):
+    lost = sorted(k for k in missing_keys if k.endswith("ple_embedding.ngram_embedding.weight"))
+    if not lost or not checkpoint_files or not str(checkpoint_files[0]).endswith(".safetensors"):
+        return
+    # transformers 5 loads an adapter file through the same hook: the base model has its table already.
+    if getattr(model, "_hf_peft_config_loaded", False):
+        return
+    keys, source = _checkpoint_keys([str(f) for f in checkpoint_files])
+    # In the files after all: another loader may fill it.
+    lost = [k for k in lost if not _match_plane(k[: -len(".weight")], keys, DEFAULT_CHECKPOINT_PLANES["weight"], None)]
+    if lost:
+        raise _missing_table_error(lost, source)
 
 
 @torch.no_grad()
@@ -2280,7 +2463,8 @@ def install_frozen_table_load_hook() -> bool:
         _LOAD_HOOK_INSTALLED[0] = True
         return True
 
-    def _bind_after_load(model, checkpoint_files, quantizer):
+    def _bind_after_load(model, checkpoint_files, quantizer, result):
+        _stop_on_missing_ngram_tables(model, checkpoint_files, _loader_missing_keys(result))
         scale_fp8_embeddings(model, checkpoint_files, quantizer)
         unbound = [n for n, m in iter_frozen_table_modules(model) if not m.is_bound]
         if unbound:
@@ -2296,13 +2480,13 @@ def install_frozen_table_load_hook() -> bool:
         @functools.wraps(original_fn)
         def _load_pretrained_model(cls, model, state_dict, checkpoint_files, *args, **kwargs):
             result = original_fn(cls, model, state_dict, checkpoint_files, *args, **kwargs)
-            _bind_after_load(model, checkpoint_files, kwargs.get("hf_quantizer"))
+            _bind_after_load(model, checkpoint_files, kwargs.get("hf_quantizer"), result)
             return result
     else:
         @functools.wraps(original_fn)
         def _load_pretrained_model(model, state_dict, checkpoint_files, load_config, *args, **kwargs):
             result = original_fn(model, state_dict, checkpoint_files, load_config, *args, **kwargs)
-            _bind_after_load(model, checkpoint_files, getattr(load_config, "hf_quantizer", None))
+            _bind_after_load(model, checkpoint_files, getattr(load_config, "hf_quantizer", None), result)
             return result
 
     _load_pretrained_model._unsloth_frozen_table_hook = True
@@ -2358,15 +2542,22 @@ def _stored_export_suffixes(module) -> List[str]:
 
 
 def _prepare_full_table_save(model, args, kwargs) -> bool:
-    """A pre-collected state_dict (Trainer / FSDP) gets the missing decoded tables added here."""
-    decoded = [(n, m, k) for n, m in iter_frozen_table_modules(model) if (k := _decoded_export_name(m, full_save=True))]
+    tables = [(n, m, _decoded_export_name(m, full_save=True)) for n, m in iter_frozen_table_modules(model)]
     # An adapter-only save filters state_dict() to the adapters: decoding tables would only waste RAM.
-    if not decoded or getattr(model, "_hf_peft_config_loaded", False):
+    if not tables or getattr(model, "_hf_peft_config_loaded", False):
         return False
+    decoded = [table for table in tables if table[2]]
     supplied = kwargs.get("state_dict")
     if supplied is None and len(args) >= 2 and isinstance(args[1], dict):
         supplied = args[1]
     if supplied is not None:
+        for name, module, suffix in tables:
+            if suffix or module.frozen_table_store is None:
+                continue
+            # DeepSeek-V4.1's state_dict() can leave stored rows out: add them when absent.
+            prefix = f"{name}." if name else ""
+            if not any(k.startswith(prefix) for k in supplied):
+                module._save_to_state_dict(supplied, prefix, False)
         for name, module, suffix in decoded:
             store = module.frozen_table_store
             if store is None:
@@ -2383,7 +2574,7 @@ def _prepare_full_table_save(model, args, kwargs) -> bool:
             for k in stored:
                 supplied.pop(k, None)
             supplied[key] = module._decode_all()
-    return True
+    return bool(decoded)
 
 
 def _install_save_guard(PreTrainedModel):

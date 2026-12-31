@@ -77,12 +77,13 @@ import transformers.utils.import_utils as tu, accelerate.utils.imports as au
 try: import peft.import_utils as pu
 except ImportError: pu = None
 from unsloth import bnb_shim
+from unsloth_zoo import patching_utils
 def version():
     try: return importlib.metadata.version("bitsandbytes")
     except importlib.metadata.PackageNotFoundError: return None
 def state():
     return [version(), bnb_shim.is_active(), [type(f).__name__ for f in sys.meta_path], sorted(m for m in sys.modules if m.startswith("bitsandbytes")),
-        loader._bitsandbytes_is_stubbed(), hasattr(integration, "bnb"), os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE"),
+        loader._bitsandbytes_is_stubbed(), hasattr(integration, "bnb"), hasattr(patching_utils, "bnb"), os.environ.get("UNSLOTH_BNB_SHIM_CPU_CACHE"),
         tu.is_bitsandbytes_available(), pu and [pu.is_bnb_available(), pu.is_bnb_4bit_available()], au.is_bnb_available(), au.is_4bit_bnb_available()]
 before = state()
 from transformers import""" + pack + """
@@ -125,7 +126,8 @@ print("OUT " + json.dumps(got))
     ("2.16.0", True, None, None), ("2.16.0", True, "0", "0"),
 ])
 def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps, before, during):
-    import contextlib
+    import types
+    from unittest import mock
     import torch
     import transformers
     from unsloth_zoo.mlx import loader
@@ -139,7 +141,8 @@ def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps,
         monkeypatch.setenv("HF_DEACTIVATE_ASYNC_LOAD", before)
     monkeypatch.setattr(torch, "__version__", version)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
-    monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: contextlib.nullcontext())
+    package = {"bitsandbytes": types.ModuleType("bitsandbytes")}
+    monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: mock.patch.dict(sys.modules, package))
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
     with pytest.raises(OSError, match = "stop here"):
         loader._dequantize_bnb_to_tempdir("x", token = None, trust_remote_code = False)

@@ -86,6 +86,7 @@ def snapshot_modules(is_owned):
 def restore_modules(saved, is_owned):
     """import unsloth_zoo; from unsloth_zoo.mlx.trainer import"""
     import sys
+    import types
 
     disturbed = sorted(name for name in sys.modules if is_owned(name))
     for name in disturbed:
@@ -99,6 +100,8 @@ def restore_modules(saved, is_owned):
         parent = sys.modules.get(parent_name)
         if parent is None:
             continue
+        if not isinstance(vars(parent).get(child, parent), types.ModuleType):
+            continue  # a package may export a function named like its submodule, as mlx_lm does with generate
         module = sys.modules.get(name)
         if module is not None:
             setattr(parent, child, module)

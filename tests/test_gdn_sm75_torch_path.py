@@ -204,6 +204,31 @@ def test_inductor_backward_column_slices_across_lengths(packed):
     assert counters["stats"]["unique_graphs"] == 1
 
 
+def test_inductor_on_the_cpu_matches_fp64_with_several_threads():
+    torch._dynamo.reset()
+    threads = torch.get_num_threads()
+
+    def f(q, k, v, g, beta):
+        return G.torch_chunk_gated_delta_rule(q, k, v, g, beta, use_qk_l2norm_in_kernel = True)[0]
+
+    cf = torch.compile(f, backend = "inductor", dynamic = True)
+    try:
+        torch.set_num_threads(4)
+        for T in (24, 64, 72):
+            ins = _inputs(2, T, 4, 4, 16, 16, seed = T, dtype = torch.float32)[:5]
+            a = [x.clone().requires_grad_() for x in ins]
+            b = [x.double().requires_grad_() for x in ins]
+            weight = torch.randn(2, T, 4, 16, generator = torch.Generator().manual_seed(1))
+            o, ref = cf(*a), f(*b)
+            torch.testing.assert_close(o.double(), ref, atol = 1e-4, rtol = 1e-4)
+            grads = torch.autograd.grad(o, a, weight)
+            refs = torch.autograd.grad(ref, b, weight.double())
+            for x, y in zip(grads, refs):
+                assert (x - y).norm() < 1e-4 * y.norm(), T
+    finally:
+        torch.set_num_threads(threads)
+
+
 def _fake_fla(monkeypatch):
     calls = []
 
