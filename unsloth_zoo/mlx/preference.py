@@ -2601,7 +2601,7 @@ class ReferencePolicy:
             return mx.stop_gradient(scorer(reference, batch, lengths))
 
     def release(self):
-        """Drop a snapshot's arrays, unless checkpoints save them; a reference model is the caller's and stays."""
+        """Drop snapshot arrays unless checkpoints save them; a caller's reference model stays."""
         if self.model is None and not self.paths:
             self.values.clear()
             self.targets = ()
@@ -3997,9 +3997,7 @@ def build_reference_policy(
     ref_model=None, force_use_ref_model=False, sync_ref_model=False,
     objective_name="DPO", start=None,
 ):
-    """Validate the reference and build its policy in TRL's order: ref_model, trained adapter, adapters off, start weights.
-
-    ``start``: the trained tensors an earlier run of this trainer started from, {} if it started from a fresh adapter."""
+    """``start``: the trained tensors an earlier run started from; {} if that run started from a fresh adapter."""
     if reference_free:
         return None, {"kind": "reference_free"}
     if model_adapter_name not in (None, "default"):

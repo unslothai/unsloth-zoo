@@ -354,7 +354,7 @@ def test_a_trained_adapter_is_the_reference_of_dpo_and_kto(objective):
     policy = _build(model, objective_name=objective)
     expected = _tiny()(tokens) if objective == "GRPO" else model(tokens)
     mx.eval(expected)
-    model.proj.lora_b = model.proj.lora_b + 1.0  # an optimizer step
+    model.proj.lora_b = model.proj.lora_b + 1.0
     with policy.activate(model):
         scored = model(tokens)
     assert mx.allclose(scored, expected, atol=1e-5).item()
@@ -419,7 +419,7 @@ def test_dpo_after_sft_keeps_its_reference_over_a_resume(tmp_path):
     losses = _losses(trainer)
     assert losses[0] == pytest.approx(math.log(2), abs=1e-4)  # the run starts at its reference
     assert trainer._preference_reference_provenance["kind"] == "starting_adapter"
-    # A fresh adapter, as when the model is built from its base: the checkpoint brings policy and reference.
+    # A fresh adapter: the checkpoint brings policy and reference.
     resumed = _preference_trainer(tmp_path / "resumed", _llama(trained=False))
     assert _losses(resumed, resume_from_checkpoint=str(tmp_path / "run" / "checkpoint-1"))[-2:] == pytest.approx(losses[1:], abs=1e-4)
     first = dict(_llama(trained=True).model.layers[0].self_attn.q_proj.items())["lora_b"]
@@ -446,7 +446,6 @@ def test_a_second_train_reads_the_reference_settings_again(tmp_path):
     assert isinstance(policy, ReferencePolicy) and policy.model is other and provenance["kind"] == "reference_model"
     trainer.ref_model, trainer.args.reference_free = None, True
     assert trainer._build_reference(trainer.model, resume_provenance=None) == (None, {"kind": "reference_free"})
-    # Under a trained embedding the base is gone.
     trainer = _preference_trainer(tmp_path / "fresh", _llama(False, embedding=True))
     _losses(trainer)
     with pytest.raises(ValueError, match="trained tensors no adapter owns"):

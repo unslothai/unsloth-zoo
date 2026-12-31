@@ -1060,7 +1060,7 @@ def test_trainer_keeps_modules_to_save_norms_trainable(tmp_path, base_dir):
 
 
 def test_preference_reference_for_modules_to_save_norms(tmp_path, base_dir):
-    """DPO starts from the loaded adapter and its norm. A teacher needs the base, which a trained norm hides."""
+    """A teacher needs the base, which a trained norm hides."""
     from unsloth_zoo.mlx.loader import FastMLXModel
     from unsloth_zoo.mlx.preference import build_reference_policy
     from unsloth_zoo.mlx.trainer import MLXTrainer

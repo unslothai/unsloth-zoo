@@ -1934,7 +1934,6 @@ class MLXDPOConfig(MLXTrainingConfig):
     max_prompt_length: int | None = field(default=512, kw_only=True)
     max_completion_length: int | None = field(default=None, kw_only=True)
     truncation_mode: str = field(default="keep_end", kw_only=True)
-    # A referenced run also samples the frozen reference policy.
     generate_during_eval: bool = field(default=False, kw_only=True)
     num_generation_prompts: int = field(default=8, kw_only=True)
     generation_max_tokens: int = field(default=128, kw_only=True)
@@ -3014,7 +3013,7 @@ class MLXTrainer:
         return policy, provenance
 
     def _keep_reference_start(self, policy, provenance):
-        """train() again scores against the start of the first run, as TRL's reference, which is made with the trainer."""
+        """train() again scores DPO/KTO against the first run's start, as TRL's reference is made with the trainer."""
         trained = provenance["kind"] == "starting_adapter"
         self._reference_start = dict(zip(policy.paths, policy.values)) if trained else {}
 
