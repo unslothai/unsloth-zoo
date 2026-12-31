@@ -7298,7 +7298,6 @@ def _centered_verified(dtype, width, natives):
 
 def _centered_route(native, fused, position, natives):
     def route(*args, **kwargs):
-        # The final layer's attention returned one row: narrow the residual to match.
         if fused is _routed_mlp_input and (tail := _CACHE_ONLY_TAIL.get()) is not None and tail.sliced:
             if (len(args) > 1 and isinstance(args[0], mx.array) and isinstance(args[1], mx.array)
                     and args[0].ndim == 3 and args[1].ndim == 3 and args[0].shape[1] > args[1].shape[1] == 1):
@@ -7692,7 +7691,6 @@ def _gated_attention_class(base):
                 and _gated_prologue_verified(self, dtype, rope))
 
     def last_row(self, x, mask, tail, rope):
-        """The output of x's last row once every row is in the cache, or None before the cache changes."""
         batch, length, _ = x.shape
         head_dim, dtype, cache = self.head_dim, x.dtype, tail.entry
         joined = _int8_products(self, ("k_proj", "v_proj"), x) if length > matmul.LANE_QMM_MAX_ROWS else {}
@@ -7705,7 +7703,7 @@ def _gated_attention_class(base):
         values = values.reshape(batch, length, self.n_kv_heads, head_dim).transpose(0, 2, 1, 3)
         keys, values = cache.update_and_fetch(keys, values)
         _cache_only_attended(cache)
-        tail.sliced = True   # `_centered_route` narrows the residual to match
+        tail.sliced = True
         x, mask = x[:, -1:, :], None if mask is None or mask == "causal" else mask[..., -1:, :]
         queries = self.qk_norm(self.q_proj(x).reshape(batch, 1, -1, head_dim))
         queries = (_query_scale(queries, self.qk_scale_factor).transpose(0, 2, 1, 3) if cos is None
@@ -7755,7 +7753,6 @@ def _gated_attention_class(base):
         # Read once, where stock reads it.
         offset = None if rope is None else mx.array(0 if cache is None else cache.offset, dtype = mx.float32)
         positions = cache.positions if isinstance(cache, _AttentionTreeCache) else None
-        # A joint launch would make a cache-only chunk evaluate the query projection.
         separate = length > matmul.LANE_QMM_MAX_ROWS and _cache_only_attended(cache)
         if not separate and _heads_prepare(self, batch, length, queries, keys, rope, offset, positions):
             queries, keys = _prepared_heads(self, queries, keys, rope, offset, positions)
@@ -12422,7 +12419,6 @@ def centered_chunk_tail(model, consumer, kwargs):
 
 
 def last_token_tail_entry(model, cache, kwargs):
-    """Final layer cache entry when only row -1 of the forward's output is read."""
     if kwargs.get("logits_to_keep") != 1 or kwargs.get("return_hidden") or kwargs.get("return_shared_kv"):
         return None
     return _centered_tail_entry(model, cache, kwargs, _CENTERED_FINAL_CONTRACT, gated_attn = True)

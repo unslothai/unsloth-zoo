@@ -2788,7 +2788,7 @@ def _previous_cache_entry(entry, before, mx):
         prev.keys = type(entry.keys)(x[..., :end, :] for x in entry.keys)
         prev.values = type(entry.values)(x[..., :end, :] for x in entry.values)
     else:
-        # Merged rows > 1 took _update_concat, so keys/values are in temporal order; copy out if live drops a row.
+        # _update_concat (rows > 1) leaves keys in temporal order; copy out if the buffer exceeds max_size.
         k, v = entry.keys[..., :-1, :], entry.values[..., :-1, :]
         drop = k.shape[2] - entry.max_size
         if drop > 0:
@@ -2818,7 +2818,6 @@ def _trim_rotating_tail(cache) -> None:
             drop = keys.shape[2] - max_size
             k, v = entry._trim(drop, keys), entry._trim(drop, entry.values)
             if cls.__name__ == "BatchRotatingKVCache":
-                # BatchRotatingKVCache._trim returns a view; copy out so the oversized prefill buffer is freed.
                 k, v = mx.contiguous(k), mx.contiguous(v)
                 entry.left_padding = entry.left_padding - drop
                 k = mx.depends(k, (entry.left_padding, entry.offset))
@@ -2853,7 +2852,7 @@ def _prefill_final_step(model, inputs, /, *, inputs_embeds=None, cache=None, _ta
     else:
         with cache_only_tail(entry, keep=1):
             out = model(inputs, inputs_embeds=inputs_embeds, cache=cache, **kwargs)
-    # Rewind for the penultimate checkpoint after int8 checks/rollback and before _trim_rotating_tail drops row 0.
+    # Rewind the penultimate checkpoint after int8 checks/rollback, before _trim_rotating_tail drops row 0.
     if pending is not None and before is not None:
         cb, lengths, quantize = pending
         length = lengths.pop(0)
@@ -2897,7 +2896,6 @@ def _patch_merge_last_token(tree, loop) -> bool:
 
 @functools.cache
 def _overlapped_prefill(generate_step):
-    """Submit the last chunk before the first-token step, merge the last token when safe, and check int8 per chunk."""
     from .inference import _function_from_ast, _pinned_body
 
     body = getattr(generate_step, "__wrapped__", None)

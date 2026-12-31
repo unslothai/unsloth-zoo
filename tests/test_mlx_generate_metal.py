@@ -6944,7 +6944,6 @@ def test_prompt_step_contracts_match_the_supported_mlx_vlm():
 
 
 def _merge_lm(caches=None, record=lambda _: None, fail=()):
-    """A model whose caches and scores show the rows of every forward; int8 checks of the forwards in `fail` fail."""
     from mlx_vlm.models.base import LanguageModelOutput
     from mlx_vlm.models.cache import ArraysCache, KVCache, QuantizedKVCache, RotatingKVCache
 
@@ -6981,7 +6980,6 @@ def _merge_lm(caches=None, record=lambda _: None, fail=()):
 
 
 def _run_merge_step(fn, lm, n, step, cache=None, off=0, dtype="float32", at=None, **kw):
-    """(token, scores, cache, rows of each forward, checkpoints taken `at` these lengths)"""
     lm.calls.clear(), lm.seen_ids.clear()
     marks = []
     embeds = ((mx.arange(off * 64, (off + n) * 64, dtype=mx.float32).reshape(1, n, 64) % 97) / 100.0).astype(getattr(mx, dtype))
@@ -7062,7 +7060,7 @@ def test_merged_last_token_rotating_buffers_and_fallbacks():
     assert mx.array_equal(batched.values, batched.keys + 1).item()
     assert mx.get_active_memory() - before <= 4 * (batched.keys.nbytes + batched.values.nbytes)
 
-    ignores = _merge_lm()   # a forward that does not name logits_to_keep
+    ignores = _merge_lm()   # the wrapper below hides logits_to_keep, so the merge is declined
     forward = type(ignores).__call__
     type(ignores).__call__ = lambda self, *args, **kw: forward(self, *args, **kw)
     run = functools.partial(_run_merge_step, generate._overlapped_prefill(pytest.importorskip("mlx_vlm.generate.ar").generate_step))
@@ -7135,7 +7133,6 @@ def test_merged_last_token_batch_held_int8_and_step_growth(monkeypatch):
         ordered = lambda c: [c._temporal_order(a) if hasattr(c, "_temporal_order") else a for a in c.state]
         return lm.seen_ids, list(events), [out._next_tokens, *(a for c in (*out.prompt_cache, *marks[0][1]) for a in ordered(c))]
 
-    # A first chunk that fails its check is replayed with the grown step: 4 rows, then 5 and 3.
     for n, first, grown, fail, order in (
             (10, 5, 8, (), ["fwd", "read", "fwd", "read", "checkpoint"]),
             (12, 4, 5, (1,), ["fwd", "read", "fwd", "fwd", "read", "fwd", "read", "checkpoint"])):
