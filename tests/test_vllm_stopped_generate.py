@@ -134,9 +134,10 @@ def _stepping(core, presses, seconds = 0.0):
     return llm
 
 
+@pytest.mark.parametrize("in_process", [True, False])
 @pytest.mark.parametrize("presses", [1, 3])
-def test_ctrl_c_waits_for_the_running_step(presses):
-    llm = _stepping(True, presses)
+def test_ctrl_c_waits_for_the_running_step(presses, in_process):
+    llm = _stepping(in_process, presses)
     before, handler = dict(vars(llm.llm_engine)), signal.getsignal(signal.SIGINT)
     with pytest.raises(KeyboardInterrupt): llm.generate(["a", "b"])
     assert llm.done == [1, 2] and not llm.states and not llm.requests
@@ -145,16 +146,20 @@ def test_ctrl_c_waits_for_the_running_step(presses):
     assert llm.generate(["c"]) == [3, 4, 5, 6]
 
 
+def test_ctrl_c_waits_until_a_request_is_sent():
+    llm, sent = _stepping(False, 0), []
+    def add_request(p):
+        signal.raise_signal(signal.SIGINT)
+        sent.append(p)
+    llm.llm_engine.add_request = add_request
+    with pytest.raises(KeyboardInterrupt): llm.generate(["a", "b"])
+    assert sent == ["a"]
+
+
 def test_a_hanging_step_still_stops(monkeypatch):
     clock = iter(range(0, 100, 3))
     monkeypatch.setattr(vllm_utils, "time", types.SimpleNamespace(monotonic = lambda: next(clock)))
     llm = _stepping(True, 2)
-    with pytest.raises(KeyboardInterrupt): llm.generate(["a"])
-    assert llm.done == [1]
-
-
-def test_an_engine_core_in_its_own_process_stops_at_once():
-    llm = _stepping(False, 1)
     with pytest.raises(KeyboardInterrupt): llm.generate(["a"])
     assert llm.done == [1]
 

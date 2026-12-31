@@ -3362,13 +3362,12 @@ pass
 
 @contextlib.contextmanager
 def _stop_between_vllm_steps(engine):
-    """Ctrl-C inside a step leaves vLLM's worker half updated: later calls fail or answer wrongly. So it waits for the
-    step to end, or for another Ctrl-C two seconds later if the step hangs."""
+    """Ctrl-C inside a step leaves vLLM's worker half updated, or its message to the engine core half sent: later calls
+    fail, hang or answer wrongly. So it waits for the step, or for another Ctrl-C two seconds later if the step hangs."""
     # All Unsloth Zoo code licensed under LGPLv3
     main = threading.current_thread() is threading.main_thread()
     handler = signal.getsignal(signal.SIGINT) if main else None
-    core = getattr(getattr(engine, "engine_core", None), "engine_core", None)
-    if core is None or not callable(handler) or hasattr(handler, "_unsloth_between_steps"):
+    if engine is None or not callable(handler) or hasattr(handler, "_unsloth_between_steps"):
         yield
         return
     busy, pressed = False, None
