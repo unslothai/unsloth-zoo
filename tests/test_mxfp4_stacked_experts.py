@@ -4,6 +4,7 @@
 
 """Remote-code MoE experts (w1 / w2 / w3 Linears, Kimi-K3) kept as one packed MXFP4 stack per projection."""
 
+import copy
 import os
 
 import pytest
@@ -667,6 +668,37 @@ def test_an_explicit_state_dict_is_saved_under_the_checkpoint_names(tmp_path):
     assert "layers.0.experts.3.w1.weight" in implicit
     assert explicit.keys() == implicit.keys()
     assert all(torch.equal(explicit[k], implicit[k]) for k in implicit)
+
+
+class _PackedLinear(nn.Module):
+    _unsloth_mxfp4_packed_linear = True
+
+    def __init__(self):
+        super().__init__()
+        self.in_features, self.out_features = H, I
+        self.weight_packed = nn.Parameter(torch.randint(1, 99, (I, H), dtype = torch.uint8), requires_grad = False)
+        self.bias = nn.Parameter(torch.ones(I), requires_grad = False)
+
+    def dequantize_weight(self):
+        return self.weight_packed.to(torch.bfloat16)
+
+
+def test_a_full_save_writes_the_packed_modules_of_the_given_state_dict(tmp_path):
+    model = _tiny_pretrained()
+    model.layers[0].proj = _PackedLinear()
+    model.save_pretrained(str(tmp_path / "before"))
+    old = copy.deepcopy(model.state_dict())
+    stacks = [layer.experts for layer in model.layers]
+    with torch.no_grad():
+        for tensor in [*stacks[0].state_dict().values(), model.layers[0].proj.weight_packed]:
+            tensor.zero_()
+    model.save_pretrained(str(tmp_path / "given"), state_dict = old)
+    model.save_pretrained(str(tmp_path / "live"))
+    before, given, live = (_saved(str(tmp_path / name)) for name in ("before", "given", "live"))
+    assert given.keys() == before.keys() and all(torch.equal(given[k], before[k]) for k in before)
+    for key in ("layers.0.experts.3.w1.weight", "layers.0.proj.weight"):
+        assert not torch.equal(live[key], before[key])
+    assert [layer.experts for layer in model.layers] == stacks
 
 
 def _write_expert_shards(root, ckpt, files, prefix = "model.experts"):

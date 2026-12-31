@@ -8,6 +8,8 @@ import pickle
 import subprocess
 import sys
 import textwrap
+import time
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import version as importlib_version
 
 import pytest
@@ -533,6 +535,62 @@ def test_full_save_writes_dequantized_experts(tmp_path, explicit_state_dict):
         weight = saved[f"model.layers.0.mlp.experts.{name}"]
         assert weight.dtype == torch.bfloat16 and tuple(weight.shape) == tuple(param._original_shape)
         assert torch.equal(weight, param.dequantize())
+    assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
+
+
+def _saved_tensors(folder):
+    safetensors = pytest.importorskip("safetensors.torch")
+    files = [f for f in os.listdir(folder) if f.endswith(".safetensors")]
+    return {k: v for file in files for k, v in safetensors.load_file(os.path.join(folder, file)).items()}
+
+
+def test_full_save_writes_the_experts_of_the_given_state_dict(tmp_path):
+    mx.patch_save_pretrained_mxfp4()
+    model, experts = _tiny_gpt_oss("cpu")
+    names = [f"model.layers.0.mlp.experts.{name}" for name in ("gate_up_proj", "down_proj")]
+    packed = experts.gate_up_proj, experts.down_proj
+    want = [param.dequantize() for param in packed]
+    copied, codes = copy.deepcopy(model.state_dict()), {k: v.clone() for k, v in model.state_dict().items()}
+    # Plain codes still say the same as the model here.
+    model.save_pretrained(tmp_path / "codes", state_dict = codes)
+    with torch.no_grad():
+        for param in packed:
+            param.data.zero_()
+    model.save_pretrained(tmp_path / "copied", state_dict = copied)
+    dense = {**copied, **{name: weight * 2 for name, weight in zip(names, want)}}
+    model.save_pretrained(tmp_path / "dense", state_dict = dense)
+    for folder, factor in (("codes", 1), ("copied", 1), ("dense", 2)):
+        saved = _saved_tensors(tmp_path / folder)
+        assert all(torch.equal(saved[name], weight * factor) for name, weight in zip(names, want)), folder
+    # Codes without their scales, and the model has others by now: nothing can read them.
+    with pytest.raises(ValueError, match = "deepcopy"):
+        model.save_pretrained(tmp_path / "old_codes", state_dict = codes)
+    assert not (tmp_path / "old_codes").exists()
+    assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
+
+
+def test_two_full_saves_of_one_model_wait_for_each_other(tmp_path, monkeypatch):
+    mx.patch_save_pretrained_mxfp4()
+    model, experts = _tiny_gpt_oss("cpu")
+    packed = experts.gate_up_proj, experts.down_proj
+    want = packed[0].dequantize()
+    inside, most, write_config = [], [], type(model.config).save_pretrained
+
+    def slow(self, *args, **kwargs):
+        inside.append(1)
+        most.append(len(inside))
+        time.sleep(0.3)
+        try:
+            return write_config(self, *args, **kwargs)
+        finally:
+            inside.pop()
+
+    monkeypatch.setattr(type(model.config), "save_pretrained", slow)
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(lambda name: model.save_pretrained(tmp_path / name), ["a", "b"]))
+    assert most == [1, 1]
+    for name in ("a", "b"):
+        assert torch.equal(_saved_tensors(tmp_path / name)["model.layers.0.mlp.experts.gate_up_proj"], want)
     assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
 
 
