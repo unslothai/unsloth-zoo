@@ -612,3 +612,32 @@ def test_tight_host_reuses_a_block_released_after_a_completed_copy_without_count
     for block in step: unpin(gc_module, fake, 4 * MIB, block, copy_event = True)
     fake.events_done = True
     assert sorted(pin(gc_module, fake, 4 * MIB) for _ in range(4)) == sorted(step)
+
+
+@pytest.mark.usefixtures("checkpoint_streams", "pin_requests")
+@pytest.mark.parametrize("stop_in", [None, "_new_host_buffer", "_drop_grown_gpu_slots", "_empty_host_cache"])
+def test_a_reset_stopped_by_ctrl_c_is_finished_by_the_next(monkeypatch, gc_module, stop_in):
+    G, flushes = gc_module, []
+    monkeypatch.setattr(G, "DEVICE_TYPE", "cuda")
+    monkeypatch.setattr(G, "INITIAL_CPU_BUFFER_COUNT", 3)
+    monkeypatch.setattr(G, "GPU_BUFFER_DTYPE", torch.float16)
+    monkeypatch.setattr(G, "_HOST_FLUSH_OWED", False, raising = False)
+    monkeypatch.setattr(G, "_synchronize_used_devices", lambda: None)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch._C, "_host_emptyCache", lambda: flushes.append(1), raising = False)
+    initial = G.INITIAL_CPU_BUFFER_SIZE
+    G.CPU_BUFFERS = [G._new_host_buffer(4 * initial, torch.float16) for _ in range(5)]
+
+    if stop_in is not None:
+        def ctrl_c(*args, **kwargs): raise KeyboardInterrupt
+        with monkeypatch.context() as patch:
+            patch.setattr(G, stop_in, ctrl_c)
+            with pytest.raises(KeyboardInterrupt): G.reset_unsloth_gradient_checkpointing_buffers()
+        assert not flushes
+    G.reset_unsloth_gradient_checkpointing_buffers()
+
+    assert [(x.numel(), x.dtype) for x in G.CPU_BUFFERS] == [(initial, torch.float16)] * 3
+    assert {k: len(v) for k, v in G._PINNED_LIVE.items()} == {2 * initial: 3}
+    assert G.GC_PINNED_BYTES == 6 * initial and not G._PINNED_CACHED and flushes == [1]
+    G.reset_unsloth_gradient_checkpointing_buffers()
+    assert flushes == [1]

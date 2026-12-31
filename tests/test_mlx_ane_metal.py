@@ -146,11 +146,26 @@ def test_nonfinite_rotated_input_uses_gpu_for_this_call(prepared):
         run.assert_called_once()
 
 
-@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
-def test_split_merge_rounds_once(dtype):
-    y = _rows(TILE)[0].astype(dtype)
+def test_ane_surface_checks_the_transposed_half_values():
+    x = _rows(TILE)[0].astype(mx.float16)
+    x[-2, -3] = -0.0
+    with patch.object(ane, "_surface_kernel", wraps = ane._surface_kernel) as kernel:
+        planes, valid = ane._surface_transpose(x)
+        kernel.assert_called_once()
+    assert valid.item() and mx.array_equal(planes.view(mx.uint16), x.T.view(mx.uint16)).item()
+    x[-11, -10] = float("nan")
+    assert not ane._surface_transpose(x)[1].item()
+    assert not ane._surface_transpose(x.T, mx.zeros_like(x))[1].item()
+    with patch.object(ane, "_surface_kernel", side_effect = AssertionError):
+        assert not ane._surface_transpose(x[:, 1:])[1].item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("rows", [TILE, TILE - 1])
+def test_split_merge_rounds_once(dtype, rows):
+    y = _rows(rows)[0].astype(dtype)
     y[-1, 2] = 1e6 if dtype == mx.bfloat16 else -128
-    partial = mx.contiguous(mx.random.normal((HIDDEN, TILE), key = mx.random.key(2)).astype(mx.float16))
+    partial = mx.contiguous(mx.random.normal((HIDDEN, rows), key = mx.random.key(2)).astype(mx.float16))
     expected = (y.astype(mx.float32) + partial.T.astype(mx.float32)).astype(dtype)
     got = ane._merge(y, partial)
     assert got.dtype == dtype and mx.array_equal(got.view(mx.uint16), expected.view(mx.uint16)).item()
@@ -281,6 +296,122 @@ def test_short_tile_shares_the_bank_and_keeps_full_tiles(monkeypatch, tmp_path):
     times = iter([10, 5, 5, 17, 16])
     assert ane.prepare_ane_prefill(model).layers == 2
     assert all(layer.__dict__[ane._STATE].short_from is None for layer in model.layers)
+    ane.release_ane_prefill(model)
+
+
+def test_packed_ane_pairs_only_equal_faster_tiles(monkeypatch, tmp_path):
+    if not matmul.lane_qmm_available():
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "0")
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
+    model = _wide_model(packed = True)
+    times = iter([10, 5, 8, 20, 18, 8, 6])
+    monkeypatch.setattr(ane, "_median_ms", lambda f, **kw: (mx.eval(f()), next(times))[1])
+    x = mx.random.normal((1, ane._TILE, 2 * HIDDEN)).astype(mx.bfloat16)
+    with ane.ane_prefill_mlp(model, True):
+        for mlp in model.layers:
+            split = vars(mlp)[ane._STATE]
+            expected = split(x[0])
+            with patch.object(split.short_request, "run", wraps = split.short_request.run) as run:
+                assert mx.array_equal(mlp(x)[0].view(mx.uint16), expected.view(mx.uint16)).item()
+                assert run.call_count == 2
+                with patch.object(ane, "_route", lambda m, n: split.route if n == ane._TILE else "other"):
+                    mlp(x)
+                assert run.call_count == 2
+        times = iter([100, 96, 6, 8])
+        assert ane._pair_policy(split, "below_margin", x.dtype) == (False, True)
+        assert ane._pair_policy(split, "slower", x.dtype) == (False, True)
+        times = iter([8, 6])
+        def signed_zero(self, rows):
+            out = mx.zeros_like(rows)
+            if len(rows) < ane._TILE:
+                out[-1, 1] = -0.0
+            return out
+
+        with patch.object(ane._Split, "__call__", signed_zero):
+            assert ane._pair_policy(split, "different", x.dtype) == (False, False)
+            assert ane._pair_policy(split, "slower", x.dtype) == (False, True)
+    ane.release_ane_prefill(model)
+    with (patch.object(ane._Split, "__call__", side_effect = AssertionError),
+          patch.object(ane, "_surface_transpose", wraps = ane._surface_transpose) as warm):
+        assert ane.prepare_ane_prefill(model).layers == 2
+        assert {c.args[1].dtype if len(c.args) == 2 else None for c in warm.call_args_list} == {
+            None, mx.float16, mx.bfloat16, mx.float32}
+    ane.release_ane_prefill(model)
+
+
+def test_ane_overlaps_only_matching_projection_halves(monkeypatch, tmp_path):
+    if not matmul.lane_qmm_available():
+        pytest.skip(reason = "the lane kernel needs an Apple GPU")
+    glimmer = pytest.importorskip("mlx_vlm.models.muse_glimmer.language")
+    monkeypatch.setenv("UNSLOTH_MLX_INT8_PREFILL", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_DENSE_PREFILL", "0")
+    monkeypatch.setattr(ane, "_CACHE_PATH", str(tmp_path / "cache.json"))
+    times = iter([10, 5, 8, 20, 18, 6, 8, 10, 9, 10, 10])
+    monkeypatch.setattr(ane, "_median_ms", lambda f, **kw: (mx.eval(f()), next(times))[1])
+    model = _wide_model(packed = True)
+    config = glimmer.TextConfig(
+        hidden_size = 512, intermediate_size = CHANNELS, num_hidden_layers = 1, num_attention_heads = 4,
+        num_key_value_heads = 2, head_dim = 64, layer_types = ["full_attention"], layer_rope_theta = [0])
+    layer, other = (glimmer.DecoderLayer(config, 0) for _ in range(2))
+    for block, bits, mlp in zip((layer, other), (5, 4), model.layers):
+        block.set_dtype(mx.bfloat16)
+        nn.quantize(block, group_size = 64, bits = bits)
+        block.mlp = mlp
+        block.eval()
+    model.layers = [other, layer]
+    x = mx.random.normal((1, ane._TILE, 512)).astype(mx.bfloat16)
+    with ane.ane_prefill_mlp(model, True), inference.fused_centered_decoder(layer):
+        split = vars(layer.mlp)[ane._STATE]
+        assert vars(other.mlp)[ane._STATE].overlap is None
+        with patch.object(split, "overlap", None):
+            expected = layer(x)
+        submitted, request = [], split.short_request.run
+
+        def record():
+            submitted.append([c.args[0] for c in enqueue.call_args_list])
+            return request()
+
+        with (patch.object(mx, "async_eval", wraps = mx.async_eval) as enqueue,
+              patch.object(split.surfaces.input, "write", wraps = split.surfaces.input.write) as write,
+              patch.object(split.short_request, "run", side_effect = record) as run):
+            assert mx.array_equal(layer(x).view(mx.uint16), expected.view(mx.uint16)).item()
+            assert run.call_count == 2 and not split.failed
+            assert any(v is write.call_args_list[1].args[0] for v in submitted[0])
+            with patch.object(inference, "prefill_route", lambda p, n: "stock" if n == ane._TILE else "dense"):
+                layer(x)
+            assert run.call_count == 2
+            widths, original = [], nn.QuantizedLinear.__call__
+
+            def drift(p, rows):
+                y = original(p, rows)
+                if p is layer.self_attn.o_proj:
+                    widths.append(rows.shape[1])
+                    if rows.shape[1] < ane._TILE:
+                        y[0, -1, 2] += 1
+                return y
+
+            class ConcurrentRejection(dict):
+                def get(self, key):
+                    previous = super().get(key)
+                    self[key] = False
+                    return previous
+
+            split.group.projections = ConcurrentRejection()
+            with patch.object(nn.QuantizedLinear, "__call__", drift):
+                with patch.object(ane, "_ABANDONED", [split]):
+                    layer(x)
+                assert widths == [ane._TILE]
+                assert mx.array_equal(layer(x).view(mx.uint16), expected.view(mx.uint16)).item()
+                widths.clear()
+                layer(x)
+                assert widths == [ane._TILE]
+            assert run.call_count == 2
+    ane.release_ane_prefill(model)
+    with patch.object(ane, "_median_ms", side_effect = AssertionError):
+        assert ane.prepare_ane_prefill(model).layers == 2
+        assert vars(layer.mlp)[ane._STATE].overlap and vars(other.mlp)[ane._STATE].overlap is None
     ane.release_ane_prefill(model)
 
 

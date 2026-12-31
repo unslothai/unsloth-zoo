@@ -361,6 +361,73 @@ def test_inkling2_save_pretrained_gguf_hands_the_converter_dense_source_tensors(
     assert {k: v.shape for k, v in restored.items()} == shapes
 
 
+_LFM2 = dict(
+    vocab_size=64, hidden_size=32, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, max_position_embeddings=128,
+    norm_eps=1e-5, conv_bias=False, conv_L_cache=3, rope_theta=1e4, layer_types=["conv", "full_attention"],
+)
+_LFM2_FF = dict(block_dim=32, block_ff_dim=48, block_multiple_of=8, block_ffn_dim_multiplier=1.0, block_auto_adjust_ff_dim=False)
+_HYBRIDS = {
+    "lfm2": dict(_LFM2, **_LFM2_FF),
+    "lfm2_moe": dict(_LFM2, intermediate_size=48, moe_intermediate_size=16, num_experts=4, num_experts_per_tok=2,
+                     norm_topk_prob=True, num_dense_layers=1, use_expert_bias=False),
+    "granitemoehybrid": dict(
+        vocab_size=64, hidden_size=32, intermediate_size=16, num_hidden_layers=2, max_position_embeddings=128, num_attention_heads=2,
+        num_key_value_heads=1, attention_bias=False, embedding_multiplier=1.0, attention_multiplier=1.0, logits_scaling=1.0,
+        residual_multiplier=1.0, layer_types=["mamba", "attention"], rms_norm_eps=1e-5, rope_theta=1e4, num_local_experts=4,
+        num_experts_per_tok=2, shared_intermediate_size=48, mamba_n_heads=4, mamba_d_head=16, mamba_d_state=8, mamba_d_conv=4, mamba_n_groups=1,
+        mamba_proj_bias=False, mamba_conv_bias=True),
+}
+
+
+def _exported_for_llama_cpp(folder, model, config):
+    from unsloth_zoo.mlx import utils
+
+    params = {name: mx.random.normal(value.shape) for name, value in tree_flatten(model.parameters())}
+    mx.save_safetensors(str(folder / "model.safetensors"), params)
+    (folder / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    model._config, moved = config, set()
+    if utils._restore_mlx_gguf_source_layout(folder) is None:
+        utils._prepare_mlx_gguf_export_directory(
+            folder, model=model, replay_sanitizers=utils._is_vlm_model(model), norm_offsets={}, relaid_out=moved)
+        utils._prepare_moe_gguf_export_directory(folder, model=model, source_norm_offsets={}, source_layouts=moved)
+    return params, mx.load(str(folder / "model.safetensors"))
+
+
+@pytest.mark.parametrize("package,model_type", [*(("mlx_lm", name) for name in _HYBRIDS), ("mlx_vlm", "lfm2_moe")])
+def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, model_type):
+    module = pytest.importorskip(f"{package}.models.{model_type}")
+    config = dict(_HYBRIDS[model_type], model_type=model_type)
+    args = module.ModelArgs if package == "mlx_lm" else module.ModelConfig
+    model = module.Model(args.from_dict(config))
+    model._is_vlm_model = package == "mlx_vlm"
+    params, exported = _exported_for_llama_cpp(tmp_path, model, config)
+    assert not [name for name in exported if "switch_mlp" in name]
+    if model_type == "granitemoehybrid":
+        experts = "model.layers.1.block_sparse_moe."
+        assert exported[f"{experts}input_linear.weight"].shape == (4, 32, 32)
+        assert exported[f"{experts}output_linear.weight"].shape == (4, 32, 16)
+    else:
+        assert exported["model.layers.0.conv.conv.weight"].shape == (32, 1, 3)
+    restored = model.sanitize(dict(exported))
+    assert restored.keys() == params.keys()
+    for name, value in params.items():
+        assert _bytes_identical(restored[name], value), name
+
+
+def test_lfm2_vl_exports_the_convolution_llama_cpp_reads(tmp_path):
+    vl = pytest.importorskip("mlx_vlm.models.lfm2_vl")
+    text = dict(_LFM2, **_LFM2_FF, model_type="lfm2", intermediate_size=48)
+    vision = dict(model_type="lfm2_vl", hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=2,
+                  patch_size=8, num_patches=16)
+    config = dict(model_type="lfm2-vl", text_config=text, vision_config=vision, downsample_factor=2, projector_hidden_size=16)
+    model = vl.Model(vl.ModelConfig(**{
+        **config, "text_config": vl.TextConfig.from_dict(text), "vision_config": vl.VisionConfig.from_dict(vision)}))
+    params, exported = _exported_for_llama_cpp(tmp_path, model, config)
+    kernel = exported["model.language_model.layers.0.conv.conv.weight"]
+    assert kernel.shape == (32, 1, 3)
+    assert _bytes_identical(kernel.transpose(0, 2, 1), params["language_model.model.layers.0.conv.conv.weight"])
+
+
 QWEN4 = dict(
     model_type="qwen4_moe_text", hidden_size=64, num_hidden_layers=4, num_attention_heads=2, num_key_value_heads=1, head_dim=32,
     linear_num_value_heads=4, linear_num_key_heads=2, linear_key_head_dim=16, linear_value_head_dim=16, linear_conv_kernel_dim=4,

@@ -7243,11 +7243,61 @@ def _routed_norm(x, weight, eps):
     return _centered_norm(x, weight, eps)
 
 
+class _ProjectedHalves(NamedTuple):
+    split: ane._Split
+    joined: mx.array
+    parts: tuple
+
+
+def _projection_format(proj, dtype):
+    if not isinstance(proj, nn.QuantizedLinear) or proj.training or proj.mode != "affine":
+        return None
+    call = _stock_call(proj, ane._TILE)
+    if (call not in (nn.QuantizedLinear.__call__, repack.RepackedLinear.__call__, repack.RepackedRecordLinear.__call__)
+            and call not in _ONE_ROW_STOCK_CALLS):
+        return None
+    route = prefill_route(proj, ane._TILE)
+    if route == "int8" or route != prefill_route(proj, ane._TILE // 2):
+        return None
+    return route, dtype, ane._logical_shape(proj), ane._dtype(proj), proj.group_size, proj.bits, type(proj).__name__
+
+
+def _project_attention(proj, x):
+    block = getattr(_CENTERED_NATIVE, "block", None)
+    split = vars(block).get(ane._STATE) if hasattr(type(block), "_unsloth_ane_native") else None
+    if (split is None or ane._ABANDONED or split.failed or split.group is None or split.overlap is None
+            or _INT8_PREFILL_CHECKS.get() is False or split.overlap != _projection_format(proj, x.dtype)):
+        return proj(x)
+    key = type(proj), _stock_call(proj, ane._TILE), split.overlap
+    verdicts = split.group.projections
+    verdict = verdicts.get(key)
+    if verdict is False:
+        return proj(x)
+    parts = tuple(proj(part) for part in mx.split(x, 2, axis = 1))
+    joined = mx.concatenate(parts, axis = 1)
+    if verdict is None:
+        full = proj(x)
+        verdicts[key] = verdict = mx.array_equal(joined.view(mx.uint8), full.view(mx.uint8)).item()
+        if not verdict:
+            return full
+    _CENTERED_NATIVE.block = _ProjectedHalves(split, joined, parts)
+    return joined
+
+
 def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
     block = getattr(_CENTERED_NATIVE, "block", None)
     args = residual, attention, post_weight, pre_weight
     if not _centered_joins(*args):
         return _centered_mlp_input(*args, post_eps, pre_eps)
+    if isinstance(block, _ProjectedHalves):
+        if block.joined is not attention:
+            return _centered_join(*args, post_eps, pre_eps)
+        rows = mx.split(residual, 2, axis = 1)
+        h, parts = zip(*(_centered_join(r, x, post_weight, pre_weight, post_eps, pre_eps)
+                         for r, x in zip(rows, block.parts)))
+        normed = mx.concatenate(parts, axis = 1)
+        _CENTERED_NATIVE.block = _ProjectedHalves(block.split, normed, parts)
+        return mx.concatenate(h, axis = 1), normed
     layout = None if block is None else _lane_block_table(block, attention)
     if layout is None or not _centered_joins(*args, layout = layout):
         return _centered_join(*args, post_eps, pre_eps)
@@ -7342,7 +7392,11 @@ def _centered_routed_class(base):
         outer_block = getattr(_CENTERED_NATIVE, "block", None)
         outer_norm = getattr(_VERIFY_STATE, "dense_simd_norm", None)
         block = self.get("mlp")
-        _CENTERED_NATIVE.block = block if block is not None and "_unsloth_lane_block" in vars(block) else None
+        if (block is not None and "_unsloth_lane_block" not in vars(block)
+                and not (ane._STATE in vars(block) and args and isinstance(args[0], mx.array)
+                         and args[0].shape[:2] == (1, ane._TILE))):
+            block = None
+        _CENTERED_NATIVE.block = block
         try:
             return routed(self, *args, **kwargs)
         finally:
@@ -7725,7 +7779,10 @@ def _gated_attention_class(base):
         gate = project("gate_proj")
         if output.dtype == gate.dtype == dtype:
             y = _lane_product(self.o_proj, gate, output, mx.sigmoid)
-            return self.o_proj(_attention_gate(output, gate)) if y is None else y
+            if y is not None:
+                return y
+            gated = _attention_gate(output, gate)
+            return _project_attention(self.o_proj, gated) if batch == 1 and length == ane._TILE else self.o_proj(gated)
         return self.o_proj(output * mx.sigmoid(gate))
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
@@ -16935,7 +16992,8 @@ class _ScopedMoEFFN:
             for p in projections[3:]:
                 if not isinstance(p, nn.Linear):
                     ns = vars(p)
-                    for key in ("_unsloth_lane_verify_scopes", "_repack_small_rows", "_unsloth_repacked_prefill_covered"):
+                    for key in ("_unsloth_lane_verify_scopes", "_repack_small_rows", "_repack_few_rows",
+                                "_unsloth_singleton_scopes", "_unsloth_repacked_prefill_covered"):
                         watch_dicts.append(ns)
                         watch_keys.append(key)
                         watch_vals.append(ns.get(key))
@@ -17124,13 +17182,16 @@ class _ScopedMoEFFN:
             lane = not low and p.__dict__.get("_unsloth_lane_qmm")
             lane_options = dispatch[:2] if lane else None
             if tile:
-                # Only lane or small-row calls: a tile's remaining routes read state the shared clone lacks.
+                # Only lane, small-row or few-row calls: a tile's remaining routes read state the shared clone lacks.
                 x, small = _Spec(((1, rows, k_in), dtype)), p._uses_small_rows(rows)
-                if (not p.__dict__.get("_unsloth_lane_qmm") or low or not p._direct(x) or not small and (
+                few = (not small and bool(vars(p).get("_repack_few_rows"))
+                       and not vars(p).get("_unsloth_singleton_scopes")
+                       and repack.few_rows_supported(rows, bits, gs, p.logical_shape[0], k_in))
+                if (not p.__dict__.get("_unsloth_lane_qmm") or low or not p._direct(x) or not (small or few) and (
                         not repack.lane_repacked_ready(p, x, p, verdicts)
                         or verdicts.get(_small_m_runtime_key(_LANE_QMM_ROUTE, rows, p.logical_shape[0], k_in, gs, bits, dtype, False)) is False)):
                     return None
-                proj_meta.append(("packed", small, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
+                proj_meta.append(("packed", small, few, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
                 continue
             if lane:
                 if k_in is None:
@@ -19417,6 +19478,10 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
             not module.__dict__.get("_unsloth_lane_qmm") or
             isinstance(x, mx.array) and x.ndim and x.shape[-1] and _lane_low(module, x.size // x.shape[-1]))):
         return None
+    if (packed and module.__dict__.get("_repack_few_rows") and not _lane_chunked(x)
+            and not module.__dict__.get("_unsloth_singleton_scopes") and _verify_bindings_intact(bindings)
+            and repack.few_rows_supported(x.size // x.shape[-1], module.bits, module.group_size, *module.logical_shape)):
+        return module._few_row_forward(x)
     draft = getattr(_LANE_STATE, "draft_mlp_sums", None)
     if (draft is not None and x is draft[0] and not packed and not module.training and "bias" not in module
             and module.group_size == 64 and module.bits == 4 and _verify_bindings_intact(bindings)):
@@ -19575,6 +19640,9 @@ def _lane_projections(ps, x, bindings):
             with repack.read_repacked(p) as owner:
                 if owner is not None and owner._lane_direct(x):
                     if owner._uses_small_rows(M) or vars(owner).get("_unsloth_repacked_target") and _lane_low(owner, M):
+                        continue
+                    if (vars(owner).get("_repack_few_rows") and not vars(owner).get("_unsloth_singleton_scopes")
+                            and repack.few_rows_supported(M, owner.bits, owner.group_size, *owner.logical_shape)):
                         continue
                     if repack.lane_repacked_ready(p, x, owner, verdicts):
                         groups.setdefault((owner.group_size, owner.bits, "packed"), []).append((i, owner.repacked))

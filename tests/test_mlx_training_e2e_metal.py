@@ -2338,6 +2338,178 @@ def _norm_batches(count):
     )
 
 
+def _norm_dtype_trainer(tmp_path, cast_output=True):
+    class TinyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed = nn.Embedding(32, 4)
+            self.pre_norm = nn.RMSNorm(4)
+            self.post_norm = nn.RMSNorm(4)
+            self.fp32_norm = nn.RMSNorm(4)
+            self.proj = nn.Linear(4, 32, bias=False)
+            self._config = {"model_type": "tiny"}
+            self.set_dtype(mx.bfloat16)
+            self.pre_norm.weight = mx.array([0.75, 1.25, -0.0, 1.5], mx.bfloat16)
+            self.post_norm.weight = mx.array([1.125, 0.875, 1.5, 0.625], mx.float16)
+            self.fp32_norm.weight = mx.array([1.0, 1.5, 2.0, 0.75], mx.float32)
+            self.tied_norm = self.pre_norm
+            self.freeze()
+            self.proj = LoRALinear.from_base(self.proj, r=2, scale=1)
+
+        def __call__(self, ids):
+            return self.proj(self.post_norm(self.pre_norm(self.embed(ids))))
+
+    class Tokenizer(_NormTok):
+        def save_pretrained(self, path):
+            pass
+
+    mx.random.seed(7)
+    args = MLXTrainingConfig(
+        per_device_train_batch_size=1, gradient_accumulation_steps=1,
+        max_steps=1, max_seq_length=8, warmup_steps=0, learning_rate=1e-3, compile=True,
+        use_cce=False, gradient_checkpointing=False, disable_memory_limits=True,
+        cast_norm_output_to_input_dtype=cast_output, output_dir=str(tmp_path),
+    )
+    trainer = MLXTrainer(TinyLM(), Tokenizer(), [], args=args)
+    trainer._batches = _norm_batches(1)
+    return trainer
+
+
+def _assert_norm_bits(actual, original):
+    assert actual.dtype == original.dtype
+    bits = mx.uint32 if original.dtype == mx.float32 else mx.uint16
+    assert mx.array_equal(actual.view(bits), original.view(bits)).item()
+
+
+@metal_only
+@pytest.mark.parametrize("cast_output", [False, True])
+def test_train_restores_frozen_norm_bits_on_each_run(tmp_path, cast_output):
+    from transformers import TrainerCallback
+
+    trainer = _norm_dtype_trainer(tmp_path, cast_output)
+    model = trainer.model
+    reference = type(model)()
+    reference.pre_norm = reference.tied_norm = model.pre_norm
+    reference.post_norm.weight = reference.post_norm.weight + 1
+    trainer.ref_model = reference
+
+    class CheckUpcast(TrainerCallback):
+        def on_train_begin(self, *args, **kwargs):
+            for target in (model, reference):
+                assert target.pre_norm.weight.dtype == target.post_norm.weight.dtype == mx.float32
+
+    trainer.add_callback(CheckUpcast())
+    for _ in range(2):
+        norms = (model.pre_norm, model.post_norm, model.fp32_norm, reference.post_norm)
+        originals = [mx.array(norm.weight) for norm in norms]
+        result = trainer.train()
+        assert result["train_steps"] == 1 and result["compile_enabled"]
+        assert model.proj.lora_b.any().item()
+        for norm, original in zip(norms, originals):
+            _assert_norm_bits(norm.weight, original)
+        assert model.tied_norm is reference.pre_norm is model.pre_norm
+        saved = mx.load(str(tmp_path / "adapters.safetensors"))
+        assert set(saved) == {"proj.lora_a", "proj.lora_b"}
+        model.post_norm.weight = model.post_norm.weight + 1
+
+
+@metal_only
+@pytest.mark.parametrize("name", ["pre_norm", "post_norm"])
+def test_train_keeps_exact_trained_norm(tmp_path, name):
+    from transformers import TrainerCallback
+
+    trainer = _norm_dtype_trainer(tmp_path)
+    model = trainer.model
+    norm = getattr(model, name)
+    frozen_name = "post_norm" if name == "pre_norm" else "pre_norm"
+    frozen = getattr(model, frozen_name).weight
+    original = norm.weight
+    norm.unfreeze()
+    model._unsloth_full_state_modules = {name: "modules_to_save"}
+    trained = []
+
+    class CaptureTrainedNorm(TrainerCallback):
+        def on_train_end(self, *args, **kwargs):
+            trained.append(mx.array(norm.weight))
+
+    trainer.add_callback(CaptureTrainedNorm())
+    trainer.train()
+    assert trained[0].dtype == mx.float32
+    assert not mx.array_equal(trained[0], original.astype(mx.float32)).item()
+    assert not mx.array_equal(trained[0], trained[0].astype(original.dtype).astype(mx.float32)).item()
+    _assert_norm_bits(norm.weight, trained[0])
+    trainer.save_model(str(tmp_path / "adapter"))
+    saved = mx.load(str(tmp_path / "adapter" / "adapters.safetensors"))
+    _assert_norm_bits(saved[f"{name}.weight"], trained[0])
+    mlx_utils.save_pretrained_merged(model, trainer.tokenizer, str(tmp_path / "merged"), save_method="merged_16bit")
+    merged = mx.load(str(tmp_path / "merged" / "model.safetensors"))
+    _assert_norm_bits(merged[f"{name}.weight"], trained[0])
+    _assert_norm_bits(merged[f"{frozen_name}.weight"], frozen)
+
+
+@metal_only
+def test_train_keeps_a_norm_changed_in_one_element(tmp_path):
+    from transformers import TrainerCallback
+
+    trainer = _norm_dtype_trainer(tmp_path)
+    model = trainer.model
+    # Rounding to float16 hides the first change (one bit of the last element), numeric equality the second (a zero's sign).
+    nudged = model.post_norm.weight.astype(mx.float32).view(mx.uint32) + mx.array([0, 0, 0, 1], mx.uint32)
+    changed = (nudged.view(mx.float32), mx.abs(model.pre_norm.weight.astype(mx.float32)))
+
+    class ChangeOneElement(TrainerCallback):
+        def on_train_end(self, *args, **kwargs):
+            model.post_norm.weight, model.pre_norm.weight = changed
+
+    trainer.add_callback(ChangeOneElement())
+    trainer.train()
+    _assert_norm_bits(model.post_norm.weight, changed[0])
+    _assert_norm_bits(model.pre_norm.weight, changed[1])
+
+
+@metal_only
+def test_train_restores_norms_after_a_step_raises(tmp_path):
+    from transformers import TrainerCallback
+
+    trainer = _norm_dtype_trainer(tmp_path)
+    model = trainer.model
+    original = model.pre_norm.weight
+
+    class FailAfterStep(TrainerCallback):
+        def on_step_end(self, *args, **kwargs):
+            assert model.pre_norm.weight.dtype == mx.float32
+            del model["tied_norm"]
+            model.post_norm.weight = model.post_norm.weight[:2]
+            raise RuntimeError("step failed")
+
+    trainer.add_callback(FailAfterStep())
+    with pytest.raises(RuntimeError, match="step failed"):
+        trainer.train()
+    _assert_norm_bits(model.pre_norm.weight, original)
+    assert "tied_norm" not in model
+    assert model.post_norm.weight.shape == (2,)
+    assert model.post_norm.weight.dtype == mx.float32
+
+
+@metal_only
+def test_train_restores_norms_after_an_interrupted_upcast(tmp_path, monkeypatch):
+    from unsloth_zoo.mlx import loader
+
+    trainer = _norm_dtype_trainer(tmp_path)
+    model = trainer.model
+    originals = (model.pre_norm.weight, model.post_norm.weight)
+
+    def interrupt(target):
+        target.pre_norm.weight = target.pre_norm.weight.astype(mx.float32)
+        raise KeyboardInterrupt("upcast interrupted")
+
+    monkeypatch.setattr(loader, "_keep_norm_parameters_float32", interrupt)
+    with pytest.raises(KeyboardInterrupt, match="upcast interrupted"):
+        trainer.train()
+    for norm, original in zip((model.pre_norm, model.post_norm), originals):
+        _assert_norm_bits(norm.weight, original)
+
+
 _CLIP = {
     "none": dict(max_grad_norm=0.0, max_grad_value=0.0, max_grad_leaf_norm=0.0),
     "leaf": dict(max_grad_norm=0.0, max_grad_value=None, max_grad_leaf_norm=0.01),
