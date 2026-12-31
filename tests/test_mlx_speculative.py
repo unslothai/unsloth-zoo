@@ -3571,7 +3571,7 @@ def test_copy_round_prefetches_next_tree_only_when_copy_run_ends(temperature):
     from mlx_simulation import mlx_is_simulated
 
     if temperature and mlx_is_simulated():
-        pytest.skip("the simulation holds no 64-bit sampling seed")
+        pytest.skip(reason = "The torch MLX simulator cannot represent the 64-bit sampling keys")
     budget = SizedTreeBudget({3: 1.0, 8: 1.3}, frontier=True, compare_chain=True)
     prefetched = []
 
@@ -3587,6 +3587,7 @@ def test_copy_round_prefetches_next_tree_only_when_copy_run_ends(temperature):
     for still_matches, plain_left, left, expected, no_trees in (
         (True, None, 30, [None], ""), (False, None, 30, [8], ""), (False, 3, 30, [None], ""), (False, 2, 30, [8], ""),
         (False, 2, 6, [8], ""), (False, None, 6, [8], ""),
+        (False, None, 2, [8], ""), (False, None, 1, [None], ""), (False, None, 0, [None], ""),
         (False, None, 30, [None], "refused"), (False, None, 30, [None], "fixed depth"),
     ):
         prefetched.clear()
@@ -3604,13 +3605,14 @@ def test_copy_round_prefetches_next_tree_only_when_copy_run_ends(temperature):
         row.tokens = [1]
         row.pending = 1
         row.max_tokens = row.emitted + 2 + left
-        txn = SimpleNamespace(validate=lambda p: None, commit=lambda p: None, abort=lambda: None)
+        txn = Mock()
         logits = S.mx.full((1, 2, 16), -S.mx.inf)
         logits[0, 0, 9] = 10.0
         logits[0, 1, 7] = 10.0
         engine._verify = lambda inp: (logits, S.mx.zeros((1, 2, 4)), txn)
         plan = RoundPlan("round", rows=(RowPlan("copy", 1),))
         assert engine._round(plan, engine._states()) == [[9, 7]]
+        txn.commit.assert_called_once_with([2])
         assert prefetched == [expected]
 
 

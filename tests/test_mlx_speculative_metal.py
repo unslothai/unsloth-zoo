@@ -8286,7 +8286,7 @@ def test_attention_tree_reply_ends_inside_its_last_tree(monkeypatch, stop, limit
 
 @pytest.mark.parametrize("limit", [5, 14])
 @pytest.mark.parametrize("device_accept", [False, True])
-def test_single_chain_commits_only_through_the_token_before_eos(monkeypatch, limit, device_accept):
+def test_glimmer_round_single_chain_commits_only_through_the_token_before_eos(monkeypatch, limit, device_accept):
     from unsloth_zoo.mlx import inference as I
     from unsloth_zoo.mlx import speculative as S
 

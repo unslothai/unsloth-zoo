@@ -3371,19 +3371,18 @@ class SpeculativeEngine:
             if early is not None and not rows[0].finished:
                 early(accepted[0])
             if hasattr(self.drafter, "prefetch"):
-                prefetch_rows = [None if row.finished else draft for row, draft in zip(rows, draft_rows)]
-                if (len(rows) == 1 and plan.rows[0].source == "copy" and not rows[0].finished
-                        and rows[0].draft is not None and rows[0].history_only
-                        and isinstance(budget := self._tree_budget(), SizedTreeBudget) and self._drafts_trees()
-                        and budget.compare_chain and rows[0].remaining != 1
-                        and ((fallback := rows[0].attention_tree_fallback) is None or fallback.plain_end is None
-                             or rows[0].emitted >= fallback.plain_end)
-                        and not rows[0].proposer.propose(rows[0].tokens, self.controller.max_copy)):
-                    rows[0].draft.tree_rows = budget.widest
-                    prefetch_rows = [rows[0].draft]
+                if len(rows) == 1 and plan.rows[0].source == "copy":
+                    row = rows[0]
+                    fallback = row.attention_tree_fallback
+                    if (not row.finished and row.remaining != 1 and row.draft is not None and row.history_only
+                            and isinstance(budget := self._tree_budget(), SizedTreeBudget) and budget.compare_chain
+                            and self._drafts_trees()
+                            and (fallback is None or fallback.plain_end is None or row.emitted >= fallback.plain_end)
+                            and not row.proposer.propose(row.tokens, self.controller.max_copy)):
+                        row.draft.tree_rows = budget.widest
+                        draft_rows[0] = row.draft
                 with mx.stream(self._stream):
-                    # The next round's drafts run on the GPU while the host commits this one; a copying row is likely to copy again.
-                    self.drafter.prefetch(prefetch_rows)
+                    self.drafter.prefetch([None if row.finished else draft for row, draft in zip(rows, draft_rows)])
             # On the verify's stream: on another, the next verify would wait on a fence for the commit's writes.
             prefix = list(map(len, emitted)) if len(rows) == 1 or self._ragged_batch_rounds else [count + 1 for count in accepted]
             if device_chain and prefix[0] != accepted[0] + 1:
