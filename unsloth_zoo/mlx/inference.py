@@ -21475,8 +21475,8 @@ class _SparseDrafter:
             model, selector = self.model, self.selector
             length = int(block_size) - 1
             shape = self.head_shape(1, length, None, hidden)
-            if shape is None and ("_unsloth_vocabulary_native" not in vars(type(model)) or not self._eligible(1, length, None, hidden)):
-                raise RuntimeError("a draft tree needs the sparse head's lane kernel")
+            if shape is None and not self._eligible(1, length, None, hidden):
+                raise RuntimeError("a draft tree needs the block drafting it was built for")
             anchor = mx.array([last_bonus], mx.int32) if isinstance(last_bonus, int) else last_bonus.reshape(-1).astype(mx.int32)
             masks = mx.full((1, length), int(model.config.mask_token_id), dtype = mx.int32)
             if self.window_context is not None:

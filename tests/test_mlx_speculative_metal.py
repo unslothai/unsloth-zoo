@@ -3949,7 +3949,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     assert isinstance(drafter.tree_budget, S.SizedTreeBudget) and drafter.tree_budget._plain_prior is None
 
 
-@pytest.mark.parametrize("fmt, trees", [(dict(group_size = 32, bits = 8, mode = "mxfp8"), False)])
+@pytest.mark.parametrize("fmt, trees", [(None, True), (dict(group_size = 32, bits = 8, mode = "mxfp8"), False)])
 def test_fast_verify_serves_a_qwen4_target_whatever_its_heads_format(monkeypatch, fmt, trees):
     import mlx.nn as nn
     from unsloth_zoo.mlx import speculative as S
