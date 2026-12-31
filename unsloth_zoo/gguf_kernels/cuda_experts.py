@@ -461,7 +461,7 @@ _TILE = (64, 128, 32, 2, 2)
 _UP_TO_ROWS, _MOST_ROWS = 256, {(T.Q2_K, True): 128}
 # (type, x @ W^T): rows of x per expert below which the Triton kernels were faster in some of the cases. Those not named: never.
 _FROM_ROWS = {(T.IQ1_S, False): 32, (T.IQ1_M, False): 1, (T.Q2_K, True): 32}
-# Cards on which the kernel was timed against the others.
+# Desktop GeForce cards on which the kernel was timed against the others.
 _ARCHS = frozenset(((8, 6),))
 _OK = {}
 _CHECKED = set()
@@ -519,10 +519,10 @@ def _setting():
 def _card_ok(index):
     ok = _OK.get(index)
     if ok is None:
-        arch = tuple(torch.cuda.get_device_capability(index))
+        arch, name = tuple(torch.cuda.get_device_capability(index)), torch.cuda.get_device_name(index)
         ok = _OK[index] = (
             torch.version.cuda is not None and hasattr(torch.cuda, "_compile_kernel"),
-            arch in _ARCHS and (arch != (12, 0) or "GeForce" in torch.cuda.get_device_name(index)),
+            arch in _ARCHS and "GeForce RTX" in name and "Laptop" not in name,
             f"{arch[0]}{arch[1]}" if arch[0] >= 8 else None,
         )
     return ok
