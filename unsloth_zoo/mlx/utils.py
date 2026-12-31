@@ -7528,7 +7528,7 @@ def _vlm_vision_part_state(messages):
 
 
 _VIDEO_PART_TYPES = ("video", "video_url", "input_video")
-# Frames, and pictures that a row wants in a size of its own.
+# Frames, and pictures that a row wants in a size of its own. A size in one part can be meant for a column's picture.
 _VLM_ORIGINAL_SIZE_KEYS = (*_VIDEO_PART_TYPES, "videos", "resized_height", "resized_width", "min_pixels", "max_pixels")
 
 
@@ -11690,30 +11690,40 @@ def _vlm_rows_at_training_size(image_size):
         nonlocal worth
         if worth is False:
             return read()
-        kept, originals = {}, {}
+        kept, plain = {}, True
 
         def shrink(value):
-            if isinstance(value, dict) and any(value.get(key) is not None for key in _VLM_ORIGINAL_SIZE_KEYS):
-                return copy.copy(value)  # not walked, so its pictures stay as they are
-            if not isinstance(value, Image.Image) or value.mode not in ("RGB", "RGBA", "L"):
+            nonlocal plain
+            if isinstance(value, dict):
+                plain = plain and all(value.get(key) is None for key in _VLM_ORIGINAL_SIZE_KEYS)
+            elif isinstance(value, (list, tuple)):
+                # Only a list in an image column is resized picture by picture, a nested one or a tuple is not.
+                plain = plain and (
+                    any(value is column for column in columns) or not any(isinstance(v, Image.Image) for v in value))
+            if not plain or not isinstance(value, Image.Image) or value.mode not in ("RGB", "RGBA", "L"):
                 return value
-            if id(value) not in kept:
+            original, small = kept.get(id(value), (None, None))
+            if original is None or original() is not value:
                 try:
                     small = fitted(value)
                 except Exception:
                     return value  # a broken picture is reported where the row is used
                 if small is value:
                     return value
-                kept[id(value)] = small
-                originals[id(small)] = weakref.ref(value)
-            return kept[id(value)]
+                kept[id(value)] = weakref.ref(value), small
+            return small
 
-        row = _map_vlm_row(read(), shrink)
+        row = read()
+        columns = [row[key] for key in ("images", "image") if isinstance(row.get(key), list)] if isinstance(row, dict) else []
+        shrunk = _map_vlm_row(row, shrink)
+        if not plain:
+            return row
+        row = columns = None
         # What the dataset still holds, as a list of pictures does, stays the row's picture: a copy would only add memory.
-        held = {small: original() for small, original in originals.items()}
+        held = {id(small): original() for original, small in kept.values()}
         if worth is None and held:
             worth = any(original is None for original in held.values())
-        return _map_vlm_row(row, lambda value: held.get(id(value)) or value)
+        return _map_vlm_row(shrunk, lambda value: held.get(id(value)) or value)
 
     return fit
 

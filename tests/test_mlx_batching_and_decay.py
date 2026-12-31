@@ -3784,7 +3784,15 @@ _PICTURE_ROWS = {
         "prompt": row["messages"][:1], "completion": row["messages"][1:], "images": [picture]},
     "prompt and completion as text": lambda row, picture: {
         "prompt": "<|vision_start|> <|image_pad|> <|vision_end|> look", "completion": "3", "images": [picture]},
+    "tuple": lambda row, picture: {**row, "images": (picture,)},
+    "list in a list": lambda row, picture: {**row, "images": [[picture]]},
+    "own size for the column": lambda row, picture: {"images": [picture], "messages": [
+        {"role": "user", "content": [{"type": "image", "image": picture}, {"type": "text", "text": "look"},
+                                     {"type": "image", "max_pixels": 90 * 90}]},
+        row["messages"][1]]},
 }
+# The batch uses their pictures at the original size, or at a size of their own.
+_ROWS_AT_ORIGINAL_SIZE = ("own size", "own size for the column", "tuple", "list in a list")
 
 
 def _large_picture(index, mode="RGB", size=(260, 200)):
@@ -3823,8 +3831,8 @@ def test_vlm_training_keeps_pictures_at_training_size(monkeypatch, shape, size, 
         return dataset.alive(0), [_batch_values(plan) for _ in range(2)] if min(size) > 40 else None
 
     (alive, wanted), (left, got) = values(True), values(False)
-    assert alive == (8 if shape == "twice" else 4)
-    assert left == (alive if kept or shape == "own size" else 0)
+    assert alive == (8 if shape in ("twice", "own size for the column") else 4)
+    assert left == (alive if kept or shape in _ROWS_AT_ORIGINAL_SIZE else 0)
     assert got == wanted
 
 
@@ -3881,6 +3889,52 @@ def test_vlm_training_leaves_pictures_that_the_dataset_holds(monkeypatch):
     dataset = _FreshPictures(lambda i: {**text[i], "images": [missing if i == 2 else _large_picture(i)]}, 4)
     plan = _picture_plan(dataset, monkeypatch)
     assert dataset.alive(100) == 1 and plan.rows[2].item["images"][0] is missing
+
+
+def test_vlm_training_takes_pictures_that_a_list_decodes_on_each_read():
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _vlm_rows_at_training_size
+
+    class Decoded(list):
+        def __iter__(self):
+            return (Image.new("RGB", (260, 200), color) for color in super().__iter__())
+
+    row = _vlm_rows_at_training_size(100)(lambda: {"images": Decoded(range(30))})
+    assert [picture.getpixel((0, 0))[0] for picture in row["images"]] == list(range(30))
+
+
+@pytest.mark.parametrize("draws", [False, True])
+def test_vlm_training_at_training_size_stops_and_resumes(monkeypatch, tmp_path, draws):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    from mlx.utils import tree_flatten
+    import unsloth_zoo.mlx.utils as utils_mod
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    rows = _picture_rows(6)
+
+    def train(name, original, resume=None):
+        mx.random.seed(0)
+        np.random.seed(0)
+        model, proc = _tiny_qwen_model(), _tiny_qwen_processor(draws)
+        dataset = _FreshPictures(lambda i: {**rows[i], "images": [_large_picture(i)]}, 6)
+        with monkeypatch.context() as patch:
+            if original:
+                patch.setattr(utils_mod, "_vlm_rows_at_training_size", lambda image_size: lambda read: read())
+            trainer = MLXTrainer(
+                model=model, tokenizer=proc, processor=proc, train_dataset=dataset, args=MLXTrainingConfig(
+                    per_device_train_batch_size=1, gradient_accumulation_steps=2, max_steps=6, save_steps=3,
+                    logging_steps=1, learning_rate=1e-2, max_seq_length=128, image_size=112, compile=False,
+                    use_cce=False, seed=3407, report_to="none", output_dir=str(tmp_path / name)))
+            trainer.train(resume_from_checkpoint=resume)
+        return trainer._train_loss_history, dict(tree_flatten(model.trainable_parameters()))
+
+    losses, weights = train("before", True)
+    assert len(set(losses)) == 6 and train("after", False)[0] == losses
+    for name in ("before", "after"):  # "before" is a checkpoint of an older version
+        resumed, got = train("resumed", False, str(tmp_path / name / "checkpoint-3"))
+        assert resumed == losses
+        assert all(mx.array_equal(weights[key], got[key]).item() for key in weights)
 
 
 def test_vlm_training_reports_a_broken_picture_where_it_did_before(monkeypatch):
