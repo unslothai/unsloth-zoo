@@ -606,6 +606,7 @@ def _loaded_offloaded_weights(modules):
 
 
 def _target_sequences(row, trainer, pad, collator):
+    from transformers import DataCollatorForLanguageModeling as TransformersLM
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
     from unsloth_zoo.dataset_utils import trl_collator_applies_masks
     lengths = row.get("seq_lengths")
@@ -618,6 +619,12 @@ def _target_sequences(row, trainer, pad, collator):
             from unsloth_zoo.cpu.trainer import _clip_packed_lengths
             keep_end = getattr(collator, "truncation_mode", "keep_start") == "keep_end"
             lengths = _clip_packed_lengths(row, limit, keep_end)["seq_lengths"]
+    elif type(collator) is TransformersLM:
+        if collator.mlm:
+            return
+        pad = collator.tokenizer.pad_token_id
+        inputs = row["input_ids"]
+        ids = [-100 if i == pad else int(i) for i in inputs]
     else:
         inputs = row["input_ids"]
         ids = row.get("labels", inputs)

@@ -191,6 +191,17 @@ def test_supervised_stop_can_share_the_pad_id(tokenizer, caplog):
         assert bool(_said(model, tokenizer, [row], caplog)) == (target == END)
 
 
+def test_transformers_lm_rebuilds_labels(tokenizer):
+    from transformers import DataCollatorForLanguageModeling
+    collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
+    trainer = SimpleNamespace(data_collator = collator)
+    for pad, target in (("w1", -100), ("<|im_end|>", END)):
+        tokenizer.pad_token = pad
+        row = {"input_ids": [3, 4, END], "labels": [-100, 4, target]}
+        ends, _ = tokenizer_utils._added_tokens_of_rows([row], tokenizer, trainer)
+        assert (END in ends) == (collator([row])["labels"][0, -1].item() == END)
+
+
 def test_stop_matches_the_collated_target(tokenizer):
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
     fields = DataCollatorForLanguageModeling.__dataclass_fields__
