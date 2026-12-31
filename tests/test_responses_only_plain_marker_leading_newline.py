@@ -27,7 +27,7 @@ def _render(turns):
     return text
 
 
-def _tokenizer(split = LLAMA3_SPLIT):
+def _tokenizer(split = LLAMA3_SPLIT, extra = ()):
     tok = Tokenizer(models.BPE())
     tok.pre_tokenizer = pre_tokenizers.Sequence([
         pre_tokenizers.Split(Regex(split), behavior = "isolated"),
@@ -36,7 +36,7 @@ def _tokenizer(split = LLAMA3_SPLIT):
     tok.decoder = decoders.ByteLevel()
     questions = ["Explain gravity.", "Why is the sky blue?", "Name a color", "List two fruits!"]
     corpus = [_render([(q, "Mass attracts mass.")]) + "\n\n\n" for q in questions] * 50
-    corpus += [_render([("Name a color", "\nRed.")])] * 50
+    corpus += [_render([("Name a color", "\nRed.")])] * 50 + list(extra) * 50
     trainer = trainers.BpeTrainer(
         vocab_size = 400, special_tokens = [EOS],
         initial_alphabet = pre_tokenizers.ByteLevel.alphabet(),
@@ -94,6 +94,12 @@ def test_a_marker_typed_without_its_final_newline_is_user_text():
     tok = _tokenizer(GPT2_SPLIT)
     question = f"Quote{RESPONSE_PART.rstrip()}Explain gravity."
     assert _trained(tok, [(question, "Mass attracts mass.")]) == "Mass attracts mass." + EOS
+
+
+def test_a_marker_that_starts_with_spaces_keeps_them():
+    tok = _tokenizer(GPT2_SPLIT, ["\n  ### Ask"])
+    text = _trained(tok, [("Quote ### Response:\nExplain gravity.", "Mass attracts mass.")], "  ### Instruction:\n", "  ### Response:\n")
+    assert text == "Mass attracts mass." + EOS
 
 
 def test_a_marker_that_drops_one_of_its_two_newlines_finds_every_answer():
