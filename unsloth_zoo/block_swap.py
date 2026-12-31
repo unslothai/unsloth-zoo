@@ -2661,6 +2661,64 @@ class BlockSwap:
         self._report_pageable(self.ram_bytes())
         return more
 
+    def shrink(self, layers, less):
+        """extend() undone, between steps only: layers `less` live on their card again, outside the swap. Returns them, []
+        when it cannot; out of memory leaves every layer in the swap."""
+        if self.lifted:
+            self.unlift()
+        less = sorted({int(i) % len(layers) for i in less} & set(self.indices))
+        if not less or len(less) == len(self.indices) or not self.can_extend():
+            return []
+        for dev in self.streams:
+            torch.cuda.synchronize(dev)
+        for b in self.blocks:
+            self._release(b)
+        if any(b.resident for b in self.blocks):
+            self._arm(forward = True)
+            return []
+        blocks = dict(zip(self.indices, self.blocks))
+        back = [blocks.pop(i) for i in less]
+        # Free the pool first, else the restore can OOM.
+        self.free, self._slab_views = {}, {}
+        try:
+            with _no_inference_mode():
+                for b in back:
+                    _restore_raw_weights(b)
+                    b.resident = True
+        except BaseException:
+            for b in back:
+                b.evict()
+            self._refill_pool()
+            raise
+        _rebuild_nf4_tables(back)
+        self._remove_hooks()
+        self._serve(blocks)
+        self._drop_chunks_of(back)
+        if self._auto:
+            self._optimizer_reserve = self._optimizer_bytes()
+        self._install_hooks(layers)
+        self._arm(forward = True)
+        return less
+
+    def _drop_chunks_of(self, gone):
+        """Host memory only `gone` blocks used. What they share with others stays."""
+        def base(t):
+            return t.untyped_storage().data_ptr()
+
+        used = {base(t) for b in self.blocks for t in b.host_buf.values()}
+        free = {base(t) for b in gone for t in b.host_buf.values()} - used
+        for b in gone:
+            b.host_buf, b.host = {}, [None] * len(b.params)
+        bufs = [chunk.buf if isinstance(chunk, _Registered) else chunk for chunk in self._chunks]
+        locked = {base(buf) for buf, chunk in zip(bufs, self._chunks) if chunk is not buf}
+        kept = []
+        for buf, chunk in zip(bufs, self._chunks):
+            if base(buf) not in free:
+                kept.append(chunk)
+            elif chunk is not buf or (base(buf) not in locked and buf.is_pinned()):
+                self.pinned_bytes -= buf.numel()
+        self._chunks = kept
+
     def _on_disk(self, k):
         return getattr(self.blocks[k], "disk", None) is not None or k in self._to_spill
 

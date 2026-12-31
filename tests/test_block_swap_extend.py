@@ -171,6 +171,57 @@ def test_a_failed_growth_leaves_the_old_swap_working(device, monkeypatch, where)
     assert _same(want, _step(layers, device))
 
 
+@pytest.mark.parametrize("depth", [1, 2, "auto"])
+@pytest.mark.parametrize("wide", [(1,), (1, 2)])
+def test_a_swap_that_shrinks_again_is_the_one_before_it_grew(device, depth, wide):
+    layers = _layers(device, wide)
+    want = _step(layers, device)
+    state = {k: v.clone() for k, v in layers.state_dict().items()}
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = depth, device = device)
+
+    def look():
+        # Host copies as well: the RAM of the layers that leave is free again.
+        return (swap.indices, swap.start, swap.pool_bytes(), swap.ram_bytes(), swap.pinned_bytes, len(swap.handles),
+                len(swap._chunks), [b.host_buf[device].data_ptr() for b in swap.blocks])
+    before = look()
+    assert swap.extend(layers, [0, 1, 5]) == [0, 1, 5]
+    assert _same(want, _step(layers, device))
+    assert swap.shrink(layers, [5, 1, 0, 2]) == [0, 1, 5]
+    assert look() == before
+    for _ in range(2):
+        assert _same(want, _step(layers, device))
+    assert _same([v.cpu() for v in state.values()], [v.cpu() for v in layers.state_dict().values()])
+    # One layer of the first plan may leave too: its host copy shares an arena with the other.
+    assert swap.shrink(layers, [3]) == [3] and swap.extend(layers, [1]) == [1] and swap.indices == [1, 7]
+    assert _same(want, _step(layers, device))
+    swap.remove()
+    assert _same(want, _step(layers, device))
+    assert not any(layer._forward_pre_hooks or layer._forward_hooks for layer in layers)
+
+
+def test_a_swap_does_not_shrink_to_nothing_or_without_memory(device, monkeypatch):
+    layers = _layers(device)
+    want = _step(layers, device)
+    swap = BlockSwap(layers, [1, 3, 7], prefetch_depth = 1, device = device)
+    blocks, handles, pool = list(swap.blocks), list(swap.handles), swap.pool_bytes()
+    assert swap.shrink(layers, [1, 3, 7]) == [] == swap.shrink(layers, [2])
+    real, seen = _mod._restore_raw_weights, []
+
+    def restore(b):
+        seen.append(b)
+        if len(seen) == 2:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return real(b)
+    monkeypatch.setattr(_mod, "_restore_raw_weights", restore)
+    with pytest.raises(torch.OutOfMemoryError):
+        swap.shrink(layers, [1, 3])
+    assert swap.blocks == blocks and swap.handles == handles and swap.pool_bytes() == pool
+    assert _same(want, _step(layers, device))
+    monkeypatch.setattr(_mod, "_restore_raw_weights", real)
+    swap.remove()
+    assert _same(want, _step(layers, device))
+
+
 def _plan(swapped, free, reserve, n = 12, depth = 1, cards = None):
     """more_layers on fake layers of 100 bytes; `cards`: the card of each layer."""
     def layer(i):
