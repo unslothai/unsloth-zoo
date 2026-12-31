@@ -606,34 +606,30 @@ def _loaded_offloaded_weights(modules):
 
 
 def _target_sequences(row, trainer):
-    from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    from unsloth_zoo.dataset_utils import trl_collator_applies_masks
     collator = getattr(trainer, "data_collator", None)
-    use_labels = "labels" in row and not trl_collator_ignores_labels(collator)
-    ids = row["labels" if use_labels else "input_ids"]
-    if hasattr(ids, "tolist"):
-        ids = ids.tolist()
-    masks = ["attention_mask"]
-    apply_masks = not use_labels
-    if use_labels and ("assistant_masks" in row or "completion_mask" in row):
-        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
-        apply_masks = (collator is None or isinstance(collator, DataCollatorForLanguageModeling)) and trl_collator_applies_masks()
-    if apply_masks:
-        masks.append("assistant_masks")
-        if getattr(collator, "completion_only_loss", getattr(trainer, "completion_only_loss", False)):
-            masks.append("completion_mask")
-    for key in masks:
-        if key in row:
-            ids = [i if keep else -100 for i, keep in zip(ids, row[key])]
     lengths = row.get("seq_lengths")
-    limit = getattr(collator, "max_length", None)
-    if limit and len(ids) > limit and not getattr(collator, "padding_free", False):
-        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
-        if isinstance(collator, DataCollatorForLanguageModeling):
+    # Never run a user collator just to inspect the labels.
+    if type(collator) is DataCollatorForLanguageModeling:
+        ids = collator([row])["labels"][0].tolist()
+        limit = getattr(collator, "max_length", None)
+        if lengths is not None and limit and not getattr(collator, "padding_free", False):
+            from unsloth_zoo.cpu.trainer import _clip_packed_lengths
             keep_end = getattr(collator, "truncation_mode", "keep_start") == "keep_end"
-            ids = ids[-limit:] if keep_end else ids[:limit]
-            if lengths is not None:
-                from unsloth_zoo.cpu.trainer import _clip_packed_lengths
-                lengths = _clip_packed_lengths(row, limit, keep_end)["seq_lengths"]
+            lengths = _clip_packed_lengths(row, limit, keep_end)["seq_lengths"]
+    else:
+        ids = row.get("labels", row["input_ids"])
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        masks = ["attention_mask"]
+        if "labels" not in row or (collator is None and trl_collator_applies_masks()):
+            masks.append("assistant_masks")
+            if getattr(trainer, "completion_only_loss", False):
+                masks.append("completion_mask")
+        for key in masks:
+            if key in row:
+                ids = [i if keep else -100 for i, keep in zip(ids, row[key])]
     start = 0
     for length in lengths if lengths is not None else [len(ids)]:
         yield ids[start:start + length]
@@ -645,6 +641,8 @@ def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
     if pad == tokenizer.eos_token_id:
         pad = None
     if isinstance(train_dataset, datasets.Dataset):
+        if train_dataset.format["type"] == "custom":
+            return set(), set()
         fields = ("input_ids", "labels", "attention_mask", "assistant_masks", "completion_mask", "seq_lengths")
         columns = [k for k in fields if k in train_dataset.column_names]
         if "input_ids" not in columns:

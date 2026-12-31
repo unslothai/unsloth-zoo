@@ -177,10 +177,15 @@ def test_stop_matches_the_collated_target(tokenizer):
     kwargs = {"max_length": 2} if "max_length" in fields else {}
     collator = DataCollatorForLanguageModeling(pad_token_id = PAD, **kwargs)
     trainer = SimpleNamespace(data_collator = collator)
-    for ids in ([3, END, 4], [3, 4, END]):
-        row = {"input_ids": ids}
+    for row in ({"input_ids": [3, END, 4]}, {"input_ids": [3, 4, END]},
+                {"input_ids": [3, 4, END], "assistant_masks": [0, 1, 0]}):
         ends, _ = tokenizer_utils._added_tokens_of_rows([row], tokenizer, trainer)
         assert (END in ends) == (collator([row])["labels"][0, -1].item() == END)
+
+
+def test_custom_transform_is_not_bypassed(tokenizer):
+    rows = Dataset.from_list([{"input_ids": [3, END]}]).with_transform(lambda batch: {"input_ids": [[3, 4]]})
+    assert not tokenizer_utils._added_tokens_of_rows(rows, tokenizer)[0]
 
 
 def test_pictures_are_not_decoded_to_look_for_tokens(tokenizer, monkeypatch):
