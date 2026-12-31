@@ -2456,7 +2456,7 @@ def test_fp16_accumulation_holds_grads_past_fp16_range(tmp_path, compiled):
     (*_, snap), (*_, once) = run(2), run(1)
     assert not [name for name, (_d, v) in snap.items() if not np.isfinite(v).all()], snap
     assert {dtype for name, (dtype, _v) in snap.items() if name.startswith("param.")} == {"mlx.core.float16"}
-    for name, (_d, value) in once.items():  # the same batch twice averages to itself
+    for name, (_d, value) in once.items():
         if name.startswith("param."):
             np.testing.assert_allclose(snap[name][1], value, rtol=2e-3)
 

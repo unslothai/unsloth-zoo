@@ -1002,11 +1002,11 @@ class TeacherServer:
         self.login = login and tuple(unquote(part) for part in login[0][:-1].partition(":")[::2])
         self.request_timeout, self.attempts = request_timeout, 1
         session = requests.Session()
-        for scheme in ("http://", "https://"):  # one connection per concurrent request; the default keeps 10
+        for scheme in ("http://", "https://"):
             session.mount(scheme, requests.adapters.HTTPAdapter(pool_maxsize = 512))
         self.fetch = functools.partial(_fetch, session)
         deadline = time.monotonic() + connection_timeout
-        while health:  # without it, /v1/models and its retries are the readiness wait, as TRL's async worker
+        while health:
             try:
                 self.fetch(self.base_url + "/health", None, self.login, connection_timeout)
                 break
@@ -1027,9 +1027,9 @@ class TeacherServer:
             try:
                 body = self.fetch(self.base_url + path, payload, self.login, self.request_timeout)
                 return json.loads(body) if body else {}
-            except OSError as error:  # TRL's retry: transport errors and 5xx back off, 4xx raise
+            except OSError as error:
                 if attempt >= self.attempts - 1 or (isinstance(error, HTTPError) and 400 <= error.code < 500):
-                    if isinstance(error, HTTPError):  # vLLM's reason, as TRL's client reports it
+                    if isinstance(error, HTTPError):
                         try:
                             error.msg = f"{error.msg}: {error.read().decode(errors = 'replace')[:2000]}"
                         except Exception:
@@ -1038,7 +1038,7 @@ class TeacherServer:
                 delay = min(2 ** min(attempt, 4), 16)
                 if stop is None:
                     time.sleep(delay)
-                elif stop.wait(delay):  # another request failed: no further attempt
+                elif stop.wait(delay):
                     raise
 
     def sequence_logprobs(self, sequences, prompt_lengths, top_k, temperature):
@@ -1087,7 +1087,6 @@ class TeacherServer:
 
 
 def _with_tail(log_probs, valid):
-    # TRL's tail bucket: the mass outside the support, log(1 - sum p), as one more entry.
     total = mx.minimum(mx.logsumexp(mx.where(valid, log_probs, -mx.inf), axis = -1, keepdims = True), -1e-7)
     return mx.concatenate([log_probs, mx.log(-mx.expm1(total))], axis = -1), \
         mx.concatenate([valid, mx.ones(valid.shape[:-1] + (1,), dtype = mx.bool_)], axis = -1)
@@ -1136,39 +1135,40 @@ def build_server_distillation_loss_fn(server, spec, top_k, add_tail, student_spe
     def loss_fn(model, batch, lengths, labels=None):
         ids, spans = np.array(batch), np.array(lengths)
         targets = np.array(labels) if labels is not None else None
-        rows, steps = ids.shape[0], ids.shape[1] - 1
-        mask = np.zeros((rows, steps), dtype = bool)
-        lps = np.zeros((rows, steps, width), dtype = np.float32)
-        top = np.zeros((rows, steps, width), dtype = np.int32)
-        own = np.zeros((rows, steps), dtype = np.float32)
-        requests = []
-        for row in range(rows):
+        steps = ids.shape[1] - 1
+        requests, positions = [], []
+        for row in range(len(ids)):
             end = int(spans[row, 1])
-            supervised = np.nonzero(targets[row, :end] != -100)[0] if targets is not None else np.arange(int(spans[row, 0]), end)
-            if end and len(supervised):
-                requests.append((row, ids[row, :end].tolist(), int(supervised[0])))
-        if requests:
-            scored = server.sequence_logprobs([r[1] for r in requests], [r[2] for r in requests], width, temperature)
-            for (row, sequence, start), (values, tokens, actual) in zip(requests, scored):
-                if len(values) != len(sequence) - start:
-                    raise ValueError("Unsloth: the teacher server returned the wrong number of completion logprobs.")
-                for offset in range(len(values)):
-                    position = start + offset
-                    if targets is not None and targets[row, position] == -100:
-                        continue
-                    mask[row, position - 1] = True
-                    lps[row, position - 1], top[row, position - 1], own[row, position - 1] = values[offset], tokens[offset], actual[offset]
-        if beta > 0 and not np.isfinite(own[mask]).all():
-            raise ValueError("Unsloth: the teacher server is missing actual-token logprobs for the reverse-KL term.")
-        if beta < 1 and not np.isfinite(lps[mask][..., 0]).all():
-            raise ValueError("Unsloth: the teacher server is missing top-1 logprobs for the forward-KL term.")
-        positions = np.flatnonzero(mask)
-        if not positions.size:
+            supervised = (np.flatnonzero(targets[row, 1:end] != -100) + 1 if targets is not None
+                          else np.arange(max(1, int(spans[row, 0])), end))
+            if supervised.size:
+                positions.append(row * steps + supervised - 1)
+                requests.append((ids[row, :end].tolist(), int(supervised[0]), supervised - supervised[0]))
+        if not requests:
             return mx.zeros(()), mx.array(0)
-        top, lps, own, sampled = (a.reshape(rows * steps, -1)[positions] for a in (top, lps, own, ids[:, 1:]))
+        positions = np.concatenate(positions)
+        sequences, starts, offsets = zip(*requests)
+        scored = server.sequence_logprobs(sequences, starts, width, temperature)
+        lps = np.empty((positions.size, width), dtype = np.float32)
+        top = np.empty_like(lps, dtype = np.int32)
+        own = np.empty((positions.size, 1), dtype = np.float32)
+        cursor = 0
+        for sequence, start, keep, (values, tokens, actual) in zip(sequences, starts, offsets, scored, strict = True):
+            if len(values) != len(sequence) - start:
+                raise ValueError("Unsloth: the teacher server returned the wrong number of completion logprobs.")
+            dest = slice(cursor, cursor + keep.size)
+            lps[dest] = np.asarray(values, dtype = np.float32)[keep]
+            top[dest] = np.asarray(tokens, dtype = np.int32)[keep]
+            own[dest, 0] = np.asarray(actual, dtype = np.float32)[keep]
+            cursor += keep.size
+        if beta > 0 and not np.isfinite(own).all():
+            raise ValueError("Unsloth: the teacher server is missing actual-token logprobs for the reverse-KL term.")
+        if beta < 1 and not np.isfinite(lps[:, 0]).all():
+            raise ValueError("Unsloth: the teacher server is missing top-1 logprobs for the forward-KL term.")
         if beta == 0:
             support, teacher = top, lps
         else:
+            sampled = ids[:, 1:].reshape(-1, 1)[positions]
             support, teacher = (sampled, own) if beta == 1 else (np.hstack([top, sampled]), np.hstack([lps, own]))
         valid = np.isfinite(teacher)
         if 0 < beta < 1:
@@ -1227,7 +1227,7 @@ def _concurrently(calls, limit, stop):
             while thread.is_alive() and not errors:
                 thread.join(0.05)
     finally:
-        stop.set()  # an interrupt also ends the retries
+        stop.set()
     if errors:
         raise errors[0]
     return results
@@ -1252,7 +1252,7 @@ def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
             labels = np.full(labels.shape, -100, dtype = labels.dtype)
         supervised = labels != -100
         starts = [int(np.argmax(row)) if row.any() else None for row in supervised]
-        oversize = [row for row, start in enumerate(starts) if start is not None and budget and spans[row, 1] > budget]
+        oversize = {row for row, start in enumerate(starts) if start is not None and budget and spans[row, 1] > budget}
         if oversize:
             warnings.warn(f"Unsloth: dropping {len(oversize)} rollout sample(s) longer than token_budget={budget}. "
                           "Raise token_budget to avoid dropping samples.", stacklevel = 2)
@@ -1269,7 +1269,7 @@ def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
                 for r in shown))
         logged[0] += len(rollouts)
 
-        if not live:  # TRL's batcher pulls other rollouts; an MLX micro-batch has none, and trains on nothing
+        if not live:
             none = mx.zeros((1, 1, 1))
             return (mx.array(tokens[:1, :2]), mx.array([[0, 0]]), mx.full((1, 2), -100), AsyncTeacherScores(
                 none.astype(mx.int32), none, none > 0, none[0] > 0, mx.array(owner[:1]), float(len(oversize)), 0.0)), True
@@ -1279,12 +1279,15 @@ def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
                 tokens[row, :spans[row, 1]].tolist(), starts[row], top_k, temperature, stop)
             for row in live
         ], args.max_concurrent_rollouts, stop)
-        rows, steps = tokens.shape[0], tokens.shape[1] - 1
+        rows, steps = len(live), int(spans[live, 1].max()) - 1
+        if rows != len(tokens):
+            tokens, labels, supervised = (a[live, :steps + 1] for a in (tokens, labels, supervised))
+            spans, starts, owner = spans[live], [starts[i] for i in live], [owner[i] for i in live]
         width = max([top_k + 1] + [len(c) for positions in scored for c in positions])
         ids = np.full((rows, steps, width), -1, dtype = np.int32)
         lps = np.full((rows, steps, width), -np.inf, dtype = np.float32)
         mask = np.zeros((rows, steps), dtype = bool)
-        for row, positions in zip(live, scored):
+        for row, positions in enumerate(scored):
             if len(positions) != spans[row, 1] - starts[row]:
                 raise ValueError("Unsloth: the teacher server returned the wrong number of completion logprobs.")
             for offset, candidates in enumerate(positions):
@@ -1294,8 +1297,8 @@ def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
                     ids[row, step, :len(candidates)] = [c[0] for c in candidates]
                     lps[row, step, :len(candidates)] = [c[1] for c in candidates]
         valid = ids >= 0
-        if beta != 0:  # TRL narrows to the teacher's top-1 and the realized token, deduplicated (realized only at 1)
-            actual = tokens[:, 1:].astype(np.int32)
+        if beta != 0:
+            actual = tokens[:, 1:steps + 1].astype(np.int32)
             match = (ids == actual[..., None]) & valid
             actual_lp = np.where(match, lps, -np.inf).max(axis = -1)
             if beta == 1:
@@ -1306,7 +1309,7 @@ def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
                 valid = np.stack([valid[..., 0], match.any(axis = -1) & (actual != ids[..., 0])], axis = -1)
         mask &= valid.any(axis = -1)
         teacher = np.array(owner, dtype = np.int32)
-        order = sorted(live, key = lambda row: -int(spans[row, 1]))
+        order = sorted(range(rows), key = lambda row: -int(spans[row, 1]))
         groups = []
         for row in order:
             if groups and (not budget or (len(groups[-1]) + 1) * int(spans[groups[-1][0], 1]) <= budget):
@@ -1341,7 +1344,7 @@ def build_async_distillation_loss_fn(beta, temperature, add_tail, teacher_names,
         positions, completion = np.flatnonzero(np.array(scores.mask)), mx.array(scores.completion, dtype = mx.int32)
         if not positions.size:
             return mx.zeros(()), completion, mx.zeros(5 + 3 * len(names)).at[4].add(scores.dropped)
-        aligned = [np.array(a).reshape(-1, a.shape[-1])[positions]  # a -inf candidate has p = 0, not NaN
+        aligned = [np.array(a).reshape(-1, a.shape[-1])[positions]
                    for a in (scores.ids, mx.maximum(scores.logps, -1e30), scores.valid)]
         scored = scored_in_chunks(score_rows(model, student_spec, batch[:, :-1]), student_spec,
                                   chunks_of(positions, *aligned, chunk_size = chunk_size), score)
@@ -1352,8 +1355,10 @@ def build_async_distillation_loss_fn(beta, temperature, add_tail, teacher_names,
                                 per_teacher.reshape(-1)])
         return scored[:, 0].sum() / mx.maximum(completion, 1), completion, stats
 
-    def per_micro_batch(tokens, stats):  # TRL logs each micro-batch's means; a teacher's share pools its tokens
-        mean = lambda x, n: mx.where(n > 0, x / mx.maximum(n, 1), 0.0)
+    def per_micro_batch(tokens, stats):
+        def mean(x, n):
+            return mx.where(n > 0, x / mx.maximum(n, 1), 0.0)
+
         count, teachers = stats[3], stats[5:].reshape(-1, 3)
         return mx.concatenate([
             mx.stack([mean(stats[0], count), mean(stats[1], count), mean(stats[2], count),
@@ -1363,7 +1368,7 @@ def build_async_distillation_loss_fn(beta, temperature, add_tail, teacher_names,
                      axis = -1).reshape(-1),
         ]).astype(mx.float32)
 
-    def report(summed):  # a metric no micro-batch measured is left out, where TRL logs None
+    def report(summed):
         values = {"batch/dropped_oversize_count": summed[4]}
         if summed[3] > 0:
             values.update(jsd = summed[0] / summed[3], entropy = summed[1] / summed[3],
@@ -1378,7 +1383,7 @@ def build_async_distillation_loss_fn(beta, temperature, add_tail, teacher_names,
 
     loss_fn._unsloth_micro_batch_stats = per_micro_batch
     loss_fn._unsloth_skip_empty_update = True
-    loss_fn._unsloth_micro_batch_mean = not ga_token_mean  # CUDA Unsloth's default weighs the window's tokens
+    loss_fn._unsloth_micro_batch_mean = not ga_token_mean
     loss_fn._unsloth_supervised_tokens = lambda batch: mx.array(sum(
         part[3].completion for part in (batch if isinstance(batch, SubBatches) else [batch])), dtype = mx.int32)
     loss_fn._unsloth_preference_metrics = ("jsd", "entropy", "teacher_entropy")

@@ -93,6 +93,7 @@ def test_wandb_config_names_servers_without_their_login(fake_loggers, tmp_path):
     args = MLXAsyncDistillationConfig(output_dir="o", teacher_server_urls={"a": "https://user:pass@host"})
     assert "pass@" not in repr(args) + args.to_json_string() + str(args.to_sanitized_dict())
     assert args.teacher_server_urls["a"] == "https://user:pass@host"
+    assert _without_url_logins(['{"x":1}', args.teacher_server_urls]) == ['{"x":1}', {"a": "https://host"}]
     held = {"m": "https://me:p@s s@host:80/v1", "q": "http://h?to=a@b", "json": r'{"a": "http:\/\/me:pw\u0040a", "b": "http://b/x@y"}', "n": 3}
     assert _without_url_logins(held) == {"m": "https://host:80/v1", "q": "http://h?to=a@b", "json": '{"a": "http://a", "b": "http://b/x@y"}', "n": 3}
     _setup(str(tmp_path), run_name="http://me:pw@host")

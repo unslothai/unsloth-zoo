@@ -667,7 +667,7 @@ from .grpo import (
     resolve_grpo_config,
     vllm_rollout_params,
 )
-from .distill import SubBatches
+from .distill import SubBatches  # noqa: E402
 from .compile import (
     build_compile_policy,
     explain_compile_support,
@@ -1445,7 +1445,7 @@ def _prune_stale_checkpoints(output_dir, save_total_limit, keep_step=None):
 def _mlx_batch_input_token_count(batch_data, mode="all", pad_token_id=None):
     """Matches HF num_input_tokens_seen; tuple batches lack attention_mask, so lengths column 1 stands in."""
     import math
-    if isinstance(batch_data, SubBatches):  # one micro-batch split by token budget
+    if isinstance(batch_data, SubBatches):
         return sum(_mlx_batch_input_token_count(part, mode, pad_token_id) for part in batch_data)
     attention_mask = None
     lengths = None
@@ -1579,9 +1579,9 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
 
 def _reporting_args(args):
     values = vars(args).copy()
-    for field in ("teacher_model_server_url", "teacher_server_urls"):
-        if field in values:
-            values[field] = _without_url_logins(values[field])
+    for key in ("teacher_model_server_url", "teacher_server_urls"):
+        if key in values:
+            values[key] = _without_url_logins(values[key])
     options = values.get("model_init_kwargs")
     if options is not None:
         private = {"token", "use_auth_token", "hub_token", "api_key", "headers", "proxies"}
@@ -5934,9 +5934,9 @@ class MLXTrainer:
                     getattr(args, "per_device_eval_batch_size", None) or 0,
                 )
             # Allocated later: gradients (two live under accumulation) + two fp32 Adam moments.
-            _live_grads = 2 if args.gradient_accumulation_steps > 1 else 1
+            _accumulating = args.gradient_accumulation_steps > 1
             _trainable_bytes = sum(
-                p.size * (_live_grads * p.itemsize + 8)
+                p.size * (p.itemsize + (4 if p.dtype == mx.float16 else p.itemsize) * _accumulating + 8)
                 for _, p in tree_flatten(model.trainable_parameters())
             )
             loss_fn = self._build_distillation_loss(
@@ -6636,6 +6636,7 @@ class MLXTrainer:
             not _clip_grad_leaf_norm
         )
 
+        _has_fp16_leaves = any(p.dtype == mx.float16 for _, p in tree_flatten(model.trainable_parameters()))
         _restore_storage_after_norm_clip = max_grad_norm > 0
         _restorable_storage_names = (
             {
@@ -6728,13 +6729,15 @@ class MLXTrainer:
             flat_grad = tree_flatten(grad)
             grad_norm = None
             final_items = []
-            param_dtypes = dict(tree_flatten(tree_map(lambda p: p.dtype, model.trainable_parameters())))
+            # A forward can widen a parameter, so check its current dtype before casting back.
+            fp16_names = {name for name, p in tree_flatten(model.trainable_parameters())
+                          if p.dtype == mx.float16} if _has_fp16_leaves else ()
             for name, value in flat_grad:
                 scaled = value * _grad_leaf_scale(
                     name, safe_toks_f, None, value.dtype
                 )
-                if param_dtypes.get(name) == mx.float16 and scaled.dtype != mx.float16:
-                    scaled = scaled.astype(mx.float16)  # fp16 leaves accumulate in fp32
+                if name in fp16_names:
+                    scaled = scaled.astype(mx.float16)
                 final_items.append((name, scaled))
             final_grad = tree_unflatten(final_items)
             _ls_finite = _loss_scale_finite(final_grad)
@@ -6897,7 +6900,7 @@ class MLXTrainer:
             toks = mx.array(1, dtype=mx.int32)
             if prev_state is None:
                 weigh = (lambda g: g) if do_update and _direct_single_step_update else (lambda g: _token_weighted(g, toks))
-                grad = tree_map(lambda p: weigh(mx.zeros_like(p)), model.trainable_parameters())  # direct: no cast back
+                grad = tree_map(lambda p: weigh(mx.zeros_like(p)), model.trainable_parameters())
                 toks_f = toks.astype(mx.float32)
             else:
                 grad, toks_f = prev_state[0], prev_state[1] + 1
@@ -9019,7 +9022,7 @@ class MLXTrainer:
     _image_prompts = _row_notes = None
     _one_modality = False
     _stages_text_rows = False
-    _trains_empty_batches = False  # True: a batch without a supervised token is a zero loss, not an error
+    _trains_empty_batches = False
 
     def _skip_batch(self, batch_iter):
         batch = next(batch_iter)
@@ -10214,7 +10217,7 @@ def _adopt_chat_template(tokenizer, *processors):
 class MLXGKDTrainer(MLXTrainer):
     config_class = MLXGKDConfig
     _stages_text_rows = True
-    _takes_images = True  # False: a vision student trains on text rows alone
+    _takes_images = True
 
     def __init__(self, model, tokenizer, train_dataset=None, eval_dataset=None, dataset_text_field=None,
                  max_seq_length=None, packing=None, data_collator=None, args=None, formatting_func=None,
@@ -10821,20 +10824,19 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
 
 def _warn_zero_reverse_kl(trainer, beta, tail, name, tail_name):
-    if beta == 1 and not tail and not getattr(trainer, "_zero_reverse_kl_warned", False):  # once, as CUDA Unsloth warns
+    if beta == 1 and not tail and not getattr(trainer, "_zero_reverse_kl_warned", False):
         trainer._zero_reverse_kl_warned = True
         warnings.warn(
             f"Unsloth: {name} with beta=1 and {tail_name}=False trains nothing: reverse KL scores only the sampled "
             f"token, and one renormalized token has divergence 0. Set {tail_name}=True or use beta < 1.", stacklevel=3)
 
 
-def _warn_untempered_teacher(trainer, temperature, name):
-    if temperature != 1 and not getattr(trainer, "_untempered_teacher_warned", False):
-        trainer._untempered_teacher_warned = True
-        warnings.warn(
-            f"Unsloth: vLLM's prompt_logprobs ignore the request's temperature, so {name}={temperature} applies to "
-            f"the student only and the loss compares it with the teacher at temperature 1. Use {name}=1.0 unless your "
-            "server applies it.", stacklevel=3)
+def _check_server_temperature(temperature, name):
+    if temperature != 1:
+        raise ValueError(
+            f"Unsloth: set {name}=1.0. vLLM returns untempered prompt_logprobs, and the missing "
+            "vocabulary mass cannot be rescaled from top-k scores."
+        )
 
 
 def _micro_batch_weighted(loss_fn, loss, toks, stats, grad):
@@ -10851,9 +10853,13 @@ def _without_url_logins(value):
 
     if isinstance(value, dict):
         return {key: _without_url_logins(held) for key, held in value.items()}
+    if type(value) in (tuple, list):
+        return type(value)(_without_url_logins(item) for item in value)
     if isinstance(value, str) and value.lstrip().startswith("{"):  # JSON may escape the URL's characters
         try:
-            return json.dumps(_without_url_logins(json.loads(value)))
+            parsed = json.loads(value)
+            clean = _without_url_logins(parsed)
+            return value if parsed == clean else json.dumps(clean)
         except ValueError:
             pass
     return _URL_LOGIN.sub("", value) if isinstance(value, str) else value
@@ -10891,7 +10897,7 @@ class MLXServerDistillationTrainer(MLXDistillationTrainer):
             raise ValueError(f"loss_top_k must be 1 with beta>0 (got loss_top_k={args.loss_top_k}).")
         _warn_zero_reverse_kl(self, args.beta, args.loss_add_tail, "ServerDistillation", "loss_add_tail")
         spec = super()._distillation_spec()
-        _warn_untempered_teacher(self, spec.loss_temperature, "temperature")
+        _check_server_temperature(spec.loss_temperature, "temperature")
         return spec._replace(report_entropy=False)
 
     def _resolve_distillation_teacher(self, model):
@@ -10942,8 +10948,8 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
     _distillation_teacher_load_kwargs = MLXTrainer._distillation_teacher_load_kwargs
     _averages_micro_batches = property(lambda self: not self._unsloth_ga_token_mean)
     _accepts_tools = _takes_images = False
-    _trains_empty_batches = True  # every rollout of a step may exceed token_budget
-    _saves_completion_rows = False  # TRL's Async prints samples and writes no parquet
+    _trains_empty_batches = True
+    _saves_completion_rows = False
     _pools_completion_metrics = True
 
     def __init__(self, *args, unsloth_ga_token_mean=True, **kwargs):
@@ -10985,10 +10991,8 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
         if not 0.0 <= args.beta <= 1.0:
             raise ValueError(f"beta must be in [0.0, 1.0], got {args.beta}.")
         args.teacher_temperature = float(args.teacher_temperature)
-        if not 0.0 < args.teacher_temperature < float("inf"):
-            raise ValueError(f"teacher_temperature must be finite and > 0, got {args.teacher_temperature}.")
+        _check_server_temperature(args.teacher_temperature, "teacher_temperature")
         _warn_zero_reverse_kl(self, args.beta, args.add_tail_bucket, "AsyncDistillation", "add_tail_bucket")
-        _warn_untempered_teacher(self, args.teacher_temperature, "teacher_temperature")
         if args.router_aux_loss_coef:
             raise ValueError(
                 "Unsloth MLX: router_aux_loss_coef has no MLX meaning: mlx-lm models do not return router logits, "
@@ -11004,10 +11008,10 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
             self._async_student_server_warned = True
         return GKDSpec(
             beta=float(args.beta), loss_temperature=float(args.teacher_temperature), lmbda=1.0,
-            sampling=GRPOSampling(  # temperature 0 is vLLM's greedy decoding: the top token
+            sampling=GRPOSampling(
                 max_tokens=int(args.max_completion_length), temperature=float(args.temperature) or 1.0,
                 top_p=float(args.top_p) if args.temperature else 0.0, top_k=args.top_k if args.temperature and (args.top_k or 0) > 0 else None,
-                min_p=args.min_p if args.temperature else None, min_p_first=True,  # the student server is vLLM
+                min_p=args.min_p if args.temperature else None, min_p_first=True,
                 repetition_penalty=float(args.repetition_penalty),
             ),
             candidate_k=None, chunk_size=_gkd_chunk_size(args),
@@ -11049,7 +11053,6 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
 
         if sampler is None:
             return None
-        # every rollout counts toward completions/*, oversize ones included, as TRL's rollout worker records them
         recorded = super()._distillation_batch_hook(sampler, teacher, mode)
         return make_async_distillation_sampler(recorded, list(teacher.values()), self.tokenizer, self.args)
 

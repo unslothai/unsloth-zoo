@@ -115,8 +115,11 @@ def test_a_teacher_server_trains_a_vision_student_on_text():
     with pytest.raises(TypeError, match="takes no tools"):
         MLXServerDistillationTrainer(nn.Module(), tokenizer, args=config, tools=[print])
     trainer.args = MLXServerDistillationConfig(output_dir="o", temperature=0.5)
-    with pytest.warns(UserWarning, match="ignore the request's temperature, so temperature=0.5"):
+    with pytest.raises(ValueError, match="temperature=1.0"):
         trainer._distillation_spec()
+    trainer.args = MLXServerDistillationConfig(output_dir="o", generation_kwargs={"temperature": 0.5})
+    spec = trainer._distillation_spec()
+    assert spec.loss_temperature == 1.0 and spec.sampling.temperature == 0.5
 
 
 @pytest.mark.parametrize("kind", ["Server", "Async"])
@@ -137,10 +140,10 @@ def test_teacher_servers_score_the_training_loop(tmp_path, monkeypatch, kind):
         _Table(300, 1), _tokenizer("a", 260), [{"prompt": "a" * n} for n in sizes], args=config,
         callbacks=[SimpleNamespace(on_optimizer_step=lambda *_, **__: updates.append(1))])
     trainer.train()
-    if kind == "Server":  # rows in drawn order: each micro-batch's mean weighs the same
+    if kind == "Server":
         drawn = [sizes[i] + 1 for i in utils._length_grouped_permutation(6, 3)]
         assert asked == [drawn[:2], drawn[2:4], drawn[4:]] and len(updates) == 3
-    else:  # three rows exceed token_budget, and a step without a row updates nothing
+    else:
         assert trainer.state.global_step == 6 and len(updates) == 3
 
 

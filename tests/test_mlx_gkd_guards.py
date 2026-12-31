@@ -744,27 +744,26 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
     assert (spec.chunk_size, spec.sampling.top_p, spec.sampling.min_p_first) == (0, 0, True)
     trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", top_k=-1, beta=1.0, add_tail_bucket=False)
     with pytest.warns(UserWarning, match="trains nothing"):
-        assert trainer._distillation_spec().sampling.top_k is None  # vLLM's top_k=-1: no top-k
+        assert trainer._distillation_spec().sampling.top_k is None
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        trainer._distillation_spec()  # warned once per trainer, as CUDA Unsloth does
+        trainer._distillation_spec()
     for options, match in (({"router_aux_loss_coef": 0.01}, "router logits"), ({"beta": 1.5}, "beta"),
                            ({"teacher_temperature": 0.0}, "teacher_temperature"), ({"teacher_temperature": float("nan")}, "teacher_temperature")):
         trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", **options)
         with pytest.raises(ValueError, match=match):
             trainer._distillation_spec()
     trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", teacher_temperature="2.0")
-    with pytest.warns(UserWarning, match="ignore the request's temperature, so teacher_temperature=2.0"):
-        assert trainer._distillation_spec().loss_temperature == 2.0
+    with pytest.raises(ValueError, match="teacher_temperature=1.0"):
+        trainer._distillation_spec()
     with pytest.raises(TypeError, match="no evaluation"):
         MLXAsyncDistillationTrainer(None, None, [], [{"prompt": "x"}], args=config)
-    # completions/* pool every rollout of the log (TRL's per-rollout rates and extrema); no parquet rows
     import mlx.core as mx
     from unsloth_zoo.mlx import distill
 
     monkeypatch.setattr(distill, "make_async_distillation_sampler", lambda sampler, *rest: sampler)
     trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", log_completions=True)
-    trainer._image_prompts = object()  # a vision student, whose rows are text all the same
+    trainer._image_prompts = object()
     trainer.model, trainer.tokenizer, trainer._global_step = None, types.SimpleNamespace(eos_token_id=7, pad_token_id=0), 0
     hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), {"a": None})
     for trainer._global_step, (ids, end) in enumerate((([1, 5, 6, 6], 4), ([1, 5, 6, 0], 3))):  # two windows, both clipped
@@ -803,27 +802,27 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         client = TeacherServer(f"http://localhost:{server.server_port}", attempts=30, health=False)
-        assert paths == ["/v1/models"]  # ready once it lists its model, as TRL's async worker waits
+        assert paths == ["/v1/models"]
         (stopped := threading.Event()).set()
-        with pytest.raises(OSError, match="503"):  # another request failed: no retry
+        with pytest.raises(OSError, match="503"):
             client.ranked_logprobs([1, 4], 1, 2, 1.0, stopped)
-        assert client.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]  # after a 503 and a cut body
-        assert TeacherServer(client.base_url).attempts == 6  # TRL's urllib3 Retry: five retries
-        with pytest.raises(OSError, match="400: .*prompt_logprobs"):  # vLLM's reply body explains a 4xx
+        assert client.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]
+        assert TeacherServer(client.base_url).attempts == 6
+        with pytest.raises(OSError, match="400: .*prompt_logprobs"):
             client.ranked_logprobs([1, 4], 1, 2, 1.0)
-        with pytest.raises(ValueError, match="max_model_len=6"):  # refused before it is sent
+        with pytest.raises(ValueError, match="max_model_len=6"):
             client.ranked_logprobs([1] * 6, 1, 2, 1.0)
         late = TeacherServer(client.base_url.replace("//", "//:p%C3%A9 %26@"), request_timeout=0.2, attempts=1, health=False)
-        assert late.base_url == client.base_url  # which is printed, without the password
+        assert late.base_url == client.base_url
         with pytest.raises(OSError, match="timed out"):
             late.ranked_logprobs([1, 4], 1, 2, 1.0)
-        for match in ("IncompleteRead", "400: .*prompt_logprobs"):  # a transport error, which is retried, and vLLM's reply
+        for match in ("IncompleteRead", "400: .*prompt_logprobs"):
             with pytest.raises(Exception, match=match):
                 late.ranked_logprobs([1, 4], 1, 2, 1.0)
-        assert late.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]  # after a redirect
+        assert late.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]
         assert cookies == {"held=1"}  # from its first reply, on either client
         assert replies == [] and logins[2:] == [None, "Basic OnDpICY="]
-        assert TeacherServer(client.base_url, health=False).fetch.args[0] is not late.fetch.args[0]  # own cookies
+        assert TeacherServer(client.base_url, health=False).fetch.args[0] is not late.fetch.args[0]
     finally:
         server.shutdown()
         server.server_close()
