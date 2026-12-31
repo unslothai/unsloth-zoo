@@ -4301,8 +4301,7 @@ def split_tree_attention(queries, keys, values, scale, mask):
     if _split_tree_nax_serves(queries.dtype, keys.shape[3], queries.shape[2], keys.shape[2]):
         return _split_tree_nax(queries, keys, values, scale, mask)
     rows = _split_tree_steel_rows(queries, keys, mask) if queries.dtype == keys.dtype == values.dtype else 0
-    return split_verify_attention(queries, keys, values, scale, mask = mask, tree_rows = rows) if rows else (
-        split_verify_attention(queries, keys, values, scale, mask = mask))
+    return split_verify_attention(queries, keys, values, scale, mask = mask, tree_rows = rows)
 
 
 def probe_split_tree_steel(signatures, *, compare = True):

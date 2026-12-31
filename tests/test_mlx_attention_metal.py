@@ -3096,7 +3096,7 @@ def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, ce
     monkeypatch.setattr(attention.nax, "nax_available", lambda: c["on"])
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": c["probe"]})
     monkeypatch.setattr(attention, "_split_tree_nax", lambda *args: "nax")
-    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask, tree_rows: "steel")
     q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
     assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
 
@@ -3109,7 +3109,7 @@ def test_specialized_steel_tree_mask(monkeypatch, batch, heads, kv, rows, dim, d
     from unsloth_zoo.mlx import matmul
 
     if not matmul.lane_qmm_available() or not attention.split_verify_attention_available():
-        pytest.skip("requires Metal SIMD attention and lane kernels")
+        pytest.skip(reason="requires Metal SIMD attention and lane kernels")
     monkeypatch.setattr(nax, "nax_available", lambda: False)
     monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
     kernels = attention._split_verify_kernels
@@ -3142,10 +3142,6 @@ def test_specialized_steel_tree_mask(monkeypatch, batch, heads, kv, rows, dim, d
 
 @pytest.mark.parametrize("passed", [False, True])
 def test_specialized_steel_tree_warms_only_during_load(monkeypatch, passed):
-    from unsloth_zoo.mlx import matmul
-
-    if not matmul.lane_qmm_available() or not attention.split_verify_attention_available():
-        pytest.skip("requires Metal SIMD attention and lane kernels")
     monkeypatch.setattr(nax, "nax_available", lambda: False)
     monkeypatch.setattr(attention, "_TREE_PIPELINES", set())
     calls, evaluated = [], []
@@ -3184,10 +3180,8 @@ def test_specialized_steel_tree_warms_only_during_load(monkeypatch, passed):
 
 
 def test_specialized_steel_tree_source(monkeypatch):
-    from unsloth_zoo.mlx import matmul
-
-    if not matmul.lane_qmm_available() or not attention.split_verify_attention_available():
-        pytest.skip("requires Metal SIMD attention and lane kernels")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(nax, "_mlx_kernel_header", lambda *_: "// steel")
     monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kwargs: kwargs)
     kernel, _ = attention._split_verify_kernels.__wrapped__(True, 8)
     assert "#define TREE_ROWS 8" in kernel["header"]
@@ -3214,7 +3208,7 @@ def test_specialized_invariant_tree_keeps_path_bits(monkeypatch, dtype, batch, h
     from unsloth_zoo.mlx import matmul
 
     if not matmul.lane_qmm_available() or nax.nax_available():
-        pytest.skip("requires non-NAX Metal lane kernels")
+        pytest.skip(reason="requires non-NAX Metal lane kernels")
     monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
     kernels = attention._invariant_kernels
     calls = []
