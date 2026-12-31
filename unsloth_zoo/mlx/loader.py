@@ -1825,11 +1825,9 @@ _TOKENIZER_SIDECAR_FILES = ("tokenizer.json", "tokenizer_config.json", "special_
                             "vocab.json", "merges.txt", "chat_template.jinja", "chat_template.json")
 
 
-def _mlx_adapter_chat_template(adapter_dir):
-    """The chat template saved beside a LoRA, {name: template} if it has several, None without one."""
-    if not adapter_dir:
-        return None
-    path = Path(adapter_dir)
+def _mlx_saved_chat_template(folder):
+    """The chat template in a model or LoRA folder, {name: template} if it has several, None without one."""
+    path = Path(folder)
     # Older Transformers wrote it into the settings, a list if there are several.
     saved = _read_json_file(path / "tokenizer_config.json").get("chat_template")
     saved = saved or _read_json_file(path / "chat_template.json").get("chat_template")
@@ -1841,6 +1839,45 @@ def _mlx_adapter_chat_template(adapter_dir):
     named.update((name, file.read_text(encoding="utf-8")) for name, file in files.items() if file.is_file())
     named = {name: text for name, text in named.items() if isinstance(text, str) and text.strip()}
     return named["default"] if named.keys() == {"default"} else named or None
+
+
+def _mlx_was_a_template_of_the_base(template, repo, token=None):
+    """Whether the base's repo had this chat template before. False if its history cannot be read."""
+    from huggingface_hub import HfApi
+
+    api, names = HfApi(token=token), ["chat_template.jinja", "tokenizer_config.json"]
+    try:
+        commits = [commit.commit_id for commit in api.list_repo_commits(repo)]
+        place = 0
+        while place < len(commits):
+            files = api.get_paths_info(repo, names, revision=commits[place], expand=True)
+            if not files:
+                break
+            files = [file for file in files if file.path == names[0]] or files  # it goes before the settings
+            with tempfile.TemporaryDirectory(prefix="unsloth_mlx_template_") as folder:
+                for file in files:
+                    api.hf_hub_download(repo, file.path, revision=commits[place], local_dir=folder)
+                if _mlx_saved_chat_template(folder) == template:
+                    return True
+            # Straight to the commit before the last one that changed the template's file.
+            place = 1 + min(commits.index(file.last_commit.oid) for file in files)
+    except Exception:
+        pass
+    return False
+
+
+def _mlx_lora_chat_template(adapter_dir, base_dir, repo, revision, token=None):
+    """The chat template a LoRA brings, None if it is its base's own."""
+    template = _mlx_saved_chat_template(adapter_dir) if adapter_dir else None
+    current = _mlx_saved_chat_template(base_dir) if template and base_dir else None
+    if template == current:
+        return None
+    # With a revision the base opens as it was in training. Without one it may have been repaired since.
+    if (current and revision is None and not os.path.isdir(repo)
+            and _mlx_was_a_template_of_the_base(template, repo, token)):
+        print(f"Unsloth: this LoRA was saved with an earlier chat template of '{repo}'. Using the current one.")
+        return None
+    return template
 
 
 def _mlx_adapter_changed_the_tokens(tokenizer, path):
@@ -1856,38 +1893,52 @@ def _mlx_adapter_changed_the_tokens(tokenizer, path):
     return {token["id"]: token["content"] for token in added} != known
 
 
-def _load_mlx_lm_tokenizer(model_path, adapter_dir, tokenizer_config, config):
+def _load_mlx_lm_tokenizer(
+    model_path, adapter_dir, tokenizer_config, config, repo=None, revision=None, hf_token=None,
+):
     """The model's tokenizer, with the chat template, end token and added tokens its LoRA was trained with."""
     from mlx_lm.utils import load_tokenizer
 
-    def load(path, **settings):
-        with _mlx_tokenizer_loading_scope(tokenizer_config.get("trust_remote_code", False)):
-            return load_tokenizer(
-                path, {**tokenizer_config, **settings}, eos_token_ids=config.get("eos_token_id", None),
-            )
+    base_config = _read_json_file(Path(model_path) / "config.json")
 
-    # A chat format written in Python goes before any Jinja template.
-    if not adapter_dir or _read_json_file(Path(model_path) / "tokenizer_config.json").get("chat_template_type"):
-        return load(model_path)
+    def load(path, template):
+        settings = {**tokenizer_config, **({"chat_template": template} if template else {})}
+        with _mlx_tokenizer_loading_scope(tokenizer_config.get("trust_remote_code", False), base_config):
+            return load_tokenizer(path, settings, eos_token_ids=config.get("eos_token_id", None))
+
+    if not adapter_dir:
+        return load(model_path, None)
     path = Path(adapter_dir)
-    template = _mlx_adapter_chat_template(path)
+    # A chat format written in Python goes before any Jinja template.
+    written_in_python = bool(_read_json_file(Path(model_path) / "tokenizer_config.json").get("chat_template_type"))
+    template = None if written_in_python else _mlx_lora_chat_template(
+        path, model_path, str(repo or model_path), revision, hf_token,
+    )
     # Given here and not set later: mlx-lm reads the thinking and tool markers from it.
-    tokenizer = load(model_path, **({"chat_template": template} if template else {}))
+    tokenizer = load(model_path, template)
     if not all((path / name).is_file() for name in ("tokenizer.json", "tokenizer_config.json")):
         return tokenizer
     try:
         if not _mlx_adapter_changed_the_tokens(tokenizer, path):
             return tokenizer
-        own = load(path)
-        rows = (config.get("text_config") or config).get("vocab_size") or 0
-        if max(own.get_vocab().values()) < max(rows, 1 + max(tokenizer.get_vocab().values())):
-            return own
-        reason = "it has more tokens than the model"
+        if written_in_python:
+            reason = "the chat format of its base is written in Python"
+        else:
+            own = load(path, tokenizer.chat_template)
+            rows = (config.get("text_config") or config).get("vocab_size") or 0
+            if max(own.get_vocab().values()) < max(rows, 1 + max(tokenizer.get_vocab().values())):
+                # Repairs and the GGUF export look the base model up by this name.
+                own._tokenizer.name_or_path = tokenizer.name_or_path
+                # mlx-lm < 0.32 stops only at the model's end tokens. Muse gets these two by the model's config.json.
+                own.eos_token_ids = tokenizer.eos_token_ids | ({own.eos_token_id} - {None, tokenizer.eos_token_id})
+                own._response_format = getattr(tokenizer, "_response_format", {})
+                return own
+            reason = "it has more tokens than the model"
     except Exception as error:
         reason = f"{type(error).__name__}: {error}"
     warnings.warn(
-        f"Unsloth: the tokenizer saved with this LoRA is not used ({reason}). "
-        "Using the base model's tokenizer with the LoRA's chat template.",
+        f"Unsloth: the tokenizer saved with this LoRA is not used ({reason}). Using the base model's tokenizer"
+        + (" with the LoRA's chat template." if template else "."),
         stacklevel=2,
     )
     return tokenizer
@@ -2164,15 +2215,19 @@ def _scoped_mlx_model_file_trust(from_pretrained):
     return wrapper
 
 
+def _tokenizer_model_type(model_path):
+    """The LoRA's base answers for a LoRA folder without a config.json."""
+    config = _read_json_file(os.path.join(str(model_path), "config.json"))
+    return (config or getattr(_TOKENIZER_LOAD_STATE, "base_config", None) or {}).get("model_type")
+
+
 def _tokenizer_class_for_model_type(model_path):
     """gpt2-style repos keep bos/eos/unk only in the tokenizer class defaults, which a bare backend drops."""
     from transformers.models.auto.tokenization_auto import (
         TOKENIZER_MAPPING_NAMES, tokenizer_class_from_name,
     )
 
-    model_type = _read_json_file(
-        os.path.join(str(model_path), "config.json"),
-    ).get("model_type")
+    model_type = _tokenizer_model_type(model_path)
     if not model_type:
         return None
     mapped = TOKENIZER_MAPPING_NAMES.get(model_type)
@@ -2195,7 +2250,7 @@ _MISTRAL_TEKKEN_SPLIT_PATTERN = (
 
 def _has_wrong_mistral_split(model_path):
     """Transformers' check also flags SentencePiece repos, and its fix_mistral_regex raises on 5.5."""
-    model_type = _read_json_file(os.path.join(str(model_path), "config.json")).get("model_type")
+    model_type = _tokenizer_model_type(model_path)
     if model_type not in ("mistral", "mistral3", "voxtral", "ministral", "pixtral"):
         return False
     pre_tokenizer = _read_json_file(os.path.join(str(model_path), "tokenizer.json")).get("pre_tokenizer") or {}
@@ -2240,7 +2295,7 @@ def _load_mlx_tokenizer(model_path, *args, _auto_loader=None, **kwargs):
         ):
             # Pre-5.7 AutoTokenizer loads TokenizersBackend on any mismatch (DeepSeek-R1-Distill-Qwen).
             tokenizer_class = transformers.TokenizersBackend
-        elif _read_json_file(os.path.join(str(model_path), "config.json")).get("model_type") in getattr(
+        elif _tokenizer_model_type(model_path) in getattr(
             tokenization_auto, "MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS", (),
         ):
             tokenizer_class = model_type_class
@@ -2267,7 +2322,7 @@ def _load_mlx_tokenizer(model_path, *args, _auto_loader=None, **kwargs):
 
 
 @contextmanager
-def _mlx_tokenizer_loading_scope(trust_remote_code=False):
+def _mlx_tokenizer_loading_scope(trust_remote_code=False, base_config=None):
     """Cover nested processor tokenizer loads without changing other threads."""
     from transformers import AutoTokenizer
 
@@ -2275,6 +2330,8 @@ def _mlx_tokenizer_loading_scope(trust_remote_code=False):
         original_descriptor = AutoTokenizer.__dict__["from_pretrained"]
         original = getattr(_TOKENIZER_LOAD_STATE, "original", AutoTokenizer.from_pretrained)
         previous = getattr(_TOKENIZER_LOAD_STATE, "active", False)
+        previous_config = getattr(_TOKENIZER_LOAD_STATE, "base_config", None)
+        _TOKENIZER_LOAD_STATE.base_config = base_config
         _TOKENIZER_LOAD_STATE.active = True
         _TOKENIZER_LOAD_STATE.original = original
 
@@ -2299,6 +2356,7 @@ def _mlx_tokenizer_loading_scope(trust_remote_code=False):
         finally:
             AutoTokenizer.from_pretrained = original_descriptor
             _TOKENIZER_LOAD_STATE.active = previous
+            _TOKENIZER_LOAD_STATE.base_config = previous_config
             if not previous:
                 del _TOKENIZER_LOAD_STATE.original
 
@@ -2348,7 +2406,9 @@ def _load_mlx_lm_with_strict_fallback(
             model_config=model_config,
         )
 
-    tokenizer = _load_mlx_lm_tokenizer(model_path, adapter_dir, tokenizer_config, config)
+    tokenizer = _load_mlx_lm_tokenizer(
+        model_path, adapter_dir, tokenizer_config, config, model_name, revision, hf_token,
+    )
     if want_config:
         return model, tokenizer, config
     return model, tokenizer
@@ -11979,11 +12039,14 @@ class FastMLXModel:
                 )
             _run_with_vlm_config_view(_fix_gemma3_text_rmsnorm_fp32, model)
 
-            adapter_template = _mlx_adapter_chat_template(adapter_dir) if chat_template is None else None
-            if adapter_template is not None:
-                for part in (processor, getattr(processor, "tokenizer", None)):
-                    if part is not None:
-                        part.chat_template = adapter_template
+            adapter_template = None
+            if chat_template is None:
+                adapter_template = _mlx_lora_chat_template(adapter_dir, local_path, model_name, revision, token)
+            parts = [part for part in (processor, getattr(processor, "tokenizer", None)) if part is not None]
+            # Some bases have one template for the processor and another for its tokenizer: either is the base's own.
+            if adapter_template and all(getattr(part, "chat_template", None) != adapter_template for part in parts):
+                for part in parts:
+                    part.chat_template = adapter_template
             processor = _run_with_vlm_config_view(
                 normalize_vlm_processor_chat_template,
                 processor,
