@@ -346,8 +346,6 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
     (64, 7, 40, True), (64, 15, None, True), (16, 3.5, 2, False), (16, 2.5, 4, True)])
 def test_buffers_of_our_own_training_do_not_take_the_copies_back(
         card, nf4, home, monkeypatch, total, free, pinned, needed):
-    """Less than a quarter of the RAM is free: what training page-locked since the copies were made counts as free,
-    down to an eighth and 3 GB."""
     from unsloth_zoo import memory_budget
     layers, sw = _model(Placed, (1, 2))
     held, gb = [None if pinned is None else 1 << 30], lambda n: int(n * (1 << 30))
@@ -363,8 +361,6 @@ def test_buffers_of_our_own_training_do_not_take_the_copies_back(
 
 
 class _Machine:
-    """RAM readings of a PC whose other programs and page-locked training buffers grow, in GiB."""
-
     def __init__(self, monkeypatch, sw, total, others):
         from unsloth_zoo import memory_budget
         self.sw, self.total, self.others, self.buffers, self.copies, self.clock = sw, total, others, 0, 1.5, 0.0
@@ -412,8 +408,8 @@ def test_a_program_that_grows_during_a_training_step_gets_the_ram(card, nf4, hom
 
     with torch.no_grad():
         assert rollout()
-        pc.buffers = pc.free() - floor - 0.5   # the first steps page-lock their buffers
-        for _ in range(3):   # every layer of every later rollout keeps the fast path
+        pc.buffers = pc.free() - floor - 0.5
+        for _ in range(3):
             _train(sw, layers, x)
             pc.clock += 60
             assert pc.free() > floor and rollout()
@@ -456,7 +452,6 @@ def test_windows_takes_the_copies_back_once_half_of_the_ram_is_page_locked(monke
 
 
 def test_a_container_counts_its_own_limit(monkeypatch):
-    """The host has RAM to spare, the container does not."""
     from unsloth_zoo import memory_budget
     monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
     monkeypatch.setattr("psutil.virtual_memory", lambda: types.SimpleNamespace(total = 256 << 30, available = 200 << 30))

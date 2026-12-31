@@ -272,7 +272,7 @@ def _host_free():
 
 _TRAINING_SHARE = 8         # this part of the RAM (1 / 8) is left to the products a training step keeps
 _SWAP_GROWTH = 512 << 20
-_LEAST_FREE_RAM = 3 << 30   # other programs keep this much whatever training page-locked
+_LEAST_FREE_RAM = 3 << 30
 _RAM_WATCH_SECONDS = 1.0
 
 
@@ -308,13 +308,11 @@ def _ram_is_short():
 
 
 def _pinned_ram():
-    """Page-locked bytes torch holds for this process; None where it does not say (torch < 2.7)."""
     from .gradient_checkpointing import _host_allocator_held_bytes
     return _host_allocator_held_bytes()
 
 
 def _ram_is_low():
-    """Less than an eighth of the RAM or 3 GiB is free, whoever took it."""
     try:
         from .memory_budget import host_memory_bytes
         total, free = host_memory_bytes()
@@ -324,15 +322,13 @@ def _ram_is_low():
 
 
 def _training_took(before, locked):
-    """Whether less than a quarter of the RAM is free only because this process page-locked more since `before` bytes:
-    training uses those buffers again in every step, no other program asked for them. An eighth of the RAM and 3 GiB
-    stay free in any case. `locked`: what else of it is page-locked, for the limit of native Windows."""
+    """Whether the RAM shortage is only this process's page-locked growth since `before`: training reuses those buffers."""
     try:
         from .memory_budget import host_memory_bytes, spare_host_ram_bytes
         now, total = _pinned_ram(), host_memory_bytes()[0]
         if before is None or now is None or _ram_is_low():
             return False
-        # What grew is the share of a training step, which _lock_room leaves out.
+        # On Windows _lock_room keeps an eighth for a training step; here that eighth counts as room.
         return spare_host_ram_bytes(held = now - before) > 0 and _lock_room(locked + now) + total // _TRAINING_SHARE > 0
     except Exception:
         return False
