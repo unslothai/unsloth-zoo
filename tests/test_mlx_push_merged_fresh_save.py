@@ -46,6 +46,7 @@ def _wire(monkeypatch, tmp_path):
         "_MODEL_SIDECAR_SUFFIXES": (".json", ".jinja", ".model", ".txt", ".py"),
         "Path": Path,
         "save_merged_model": save_merged_model,
+        "_model_has_quantized_module": lambda model: False,
         "_ensure_hub_repo_visibility": lambda api, repo_id, private: None,
         "_PUSH_MERGED_DEFAULT_COMMIT_MESSAGE": "default",
         "_PUSH_MERGED_DEFAULT_COMMIT_DESCRIPTION": "default",
@@ -55,9 +56,12 @@ def _wire(monkeypatch, tmp_path):
     pkg.__path__ = []
     utils_mod = types.ModuleType("fakemlxpkg.utils")
     utils_mod.push_to_hub_merged = push
+    utils_mod.mlx_save_method = None
+    utils_mod.check_adapter_format = lambda *args: None
     monkeypatch.setitem(sys.modules, "fakemlxpkg", pkg)
     monkeypatch.setitem(sys.modules, "fakemlxpkg.utils", utils_mod)
-    loader_ns = {"__name__": "fakemlxpkg.loader", "__package__": "fakemlxpkg", "_refuse_offloaded": lambda *a: None}
+    loader_ns = {"__name__": "fakemlxpkg.loader", "__package__": "fakemlxpkg", "_refuse_offloaded": lambda *a, **k: None,
+                 "_mlx_supported_kwargs": lambda kwargs, *a, **k: kwargs, "os": os}
     method = _function(ROOT / "loader.py", "_mlx_push_to_hub_merged", loader_ns)
     monkeypatch.chdir(tmp_path)
     return method, saves, uploads

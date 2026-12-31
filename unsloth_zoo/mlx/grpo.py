@@ -1254,13 +1254,20 @@ def make_grpo_loss_fn(objective, *, scorer=None, report_logps=False, differentia
     # The trailing fields pool by max.
     loss_fn._unsloth_preference_stats_max = ROLLOUT_EXTREMES * objective.measures_rollout
     loss_fn._unsloth_preference_stats_width = centering_end + loss_fn._unsloth_preference_stats_max
-    loss_fn._unsloth_preference_report = lambda summed: {
-        **grpo_metric_values(summed, names),
-        **(rollout_mismatch_metrics(summed[mismatch_start:mismatch_end], summed[centering_end:])
-           if objective.measures_rollout and objective.rollout_metrics else {}),
-        **(rollout_ratio_metrics(summed[mismatch_end:rollout_end]) if objective.measures_rollout else {}),
-        **(score_centering_metrics(summed[rollout_end:centering_end]) if objective.score_centering else {}),
-    }
+
+    def report(summed):
+        values = {
+            **grpo_metric_values(summed, names),
+            **(rollout_mismatch_metrics(summed[mismatch_start:mismatch_end], summed[centering_end:])
+               if objective.measures_rollout and objective.rollout_metrics else {}),
+            **(rollout_ratio_metrics(summed[mismatch_end:rollout_end]) if objective.measures_rollout else {}),
+            **(score_centering_metrics(summed[rollout_end:centering_end]) if objective.score_centering else {}),
+        }
+        if objective.beta == 0.0:
+            del values["kl"]  # No reference model was scored: the KL sum only holds zeros.
+        return values
+
+    loss_fn._unsloth_preference_report = report
     loss_fn._unsloth_cce_compaction = bool(getattr(scorer, "compaction", False))
     loss_fn._unsloth_grpo_scorer = scorer
     if scorer is not None:

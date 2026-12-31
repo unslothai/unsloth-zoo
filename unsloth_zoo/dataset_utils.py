@@ -157,6 +157,47 @@ def _find_common_token_ids(component, tokenizer, force_match = False):
 pass
 
 
+def _token_spaces(token, tokenizer):
+    piece = str(tokenizer.convert_ids_to_tokens(token))
+    count = len(piece) - len(piece.lstrip("\u0120\u2581 "))
+    return count, count == len(piece)
+pass
+
+
+def _free_final_spaces(marker, part, tokenizer):
+    """(marker, spaces): "Assistant: " + "Yes" is ":", " Yes", so the final spaces leave the marker's tokens."""
+    core, left, right = marker
+    spaces = len(part) - len(part.rstrip(" "))
+    end, width = len(core), 0
+    while not right and end > 1 and width < spaces:
+        count, blank = _token_spaces(core[end - 1], tokenizer)
+        if not blank: break
+        end, width = end - 1, width + count
+    if not width or width != spaces: return marker, 0
+    joined = _without_dummy_prefix(tokenizer(part + "a", add_special_tokens = False).input_ids, part, tokenizer)
+    whole, short = left + core, left + core[:end]
+    if joined[:len(whole)] == whole or joined[:len(short)] != short: return marker, 0
+    return (core[:end], left, []), spaces
+pass
+
+
+def _find_marker(marker, ids, spaces, tokenizer):
+    core, found, unspaced, i = marker[0], [], [], -1
+    while core:
+        try: i = ids.index(core[0], i + 1)
+        except ValueError: break
+        end = i + len(core)
+        if ids[i:end] != core: continue
+        found.append(i)
+        width, blank = 0, True
+        while blank and width < spaces and end < len(ids):
+            count, blank = _token_spaces(ids[end], tokenizer)
+            width, end = width + count, end + 1
+        if width < spaces: unspaced.append(i)
+    return found, unspaced
+pass
+
+
 _MARKER_EDGE_PROBES = ("\\", "{", "a", "A", "1", "(", ".", "<", "}", ">", "\n")
 
 
@@ -503,6 +544,7 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
         raise ValueError("Unsloth: Auto-detection produced an empty marker - pass instruction_part and response_part.")
 
     probe_ids = tok(full, add_special_tokens = False).input_ids
+    if _contextual is not None: _contextual[None] = full[full.find(A):]
     def count_matches(core):
         if not core: return 0
         return sum(probe_ids[i : i + len(core)] == core for i in range(len(probe_ids) - len(core) + 1))
@@ -1021,6 +1063,7 @@ def train_on_responses_only(
     # All Unsloth Zoo code licensed under LGPLv3
     _auto_parts = False
     contextual = {}
+    final_spaces = {}
     if trainer is not None:
         try:
             from unsloth_zoo.mlx.trainer import (
@@ -1070,12 +1113,30 @@ def train_on_responses_only(
         response_part    = tokenizer._unsloth_output_part
     pass
 
-    _detected_parts = False
+    _detected_parts = _adopted = False
     reasoning_header = []
     if not _auto_parts and not getattr(_validating_parts, "on", False):
         try:
-            _detected = get_chat_template_parts(processor)
+            _seen = {}
+            _detected = get_chat_template_parts(processor, _contextual = _seen)
             _detected_parts = (_detected[0].strip(), _detected[1].strip()) == (instruction_part.strip(), response_part.strip())
+            if _detected_parts and force_match and not native_tokens:
+                _probe_text = _seen.pop(None)
+                _probe_ids = tokenizer(_probe_text, add_special_tokens = False).input_ids
+                _parts = []
+                for given, found in zip((instruction_part, response_part), _detected):
+                    marker, spaces = _free_final_spaces(_find_common_token_ids(given, tokenizer, True), given, tokenizer)
+                    at, unspaced = _find_marker(marker, _probe_ids, spaces, tokenizer)
+                    core = _seen.get(found) or _find_common_token_ids(found, tokenizer, True)
+                    if len(at) - len(unspaced) < len(_find_marker(core, _probe_ids, 0, tokenizer)[0]):
+                        contextual[found] = core
+                        tail = given[len(given.rstrip()):]
+                        tail = tail[:len(tail) - len(tail.lstrip(" "))]
+                        final_spaces[found] = len(tail) if found + tail in _probe_text else 0
+                        given = found
+                    _parts.append(given)
+                _adopted = _parts[1] != response_part
+                instruction_part, response_part = _parts
             if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
                 header = _detected[1].strip().removesuffix("<think>").rstrip()
                 # Without eos_token or get_added_vocab the detected header can include the previous turn's EOS.
@@ -1101,6 +1162,19 @@ def train_on_responses_only(
     Q_must, Q_left, Q_right = contextual.get(instruction_part) or _find_common_token_ids(instruction_part, tokenizer, force_match)
     A_must, A_left, A_right = contextual.get(response_part) or _find_common_token_ids(response_part, tokenizer, force_match)
 
+    spaced_markers = []
+    skip_spaces = final_spaces.get(response_part, 0)
+    if force_match and not native_tokens and not _auto_parts:
+        Q, A = (Q_must, Q_left, Q_right), (A_must, A_left, A_right)
+        free_Q, Q_spaces = (Q, 0) if instruction_part in contextual else _free_final_spaces(Q, instruction_part, tokenizer)
+        free_A, A_spaces = (A, 0) if response_part in contextual else _free_final_spaces(A, response_part, tokenizer)
+        # "### " and "### Q: " must not become the same tokens.
+        shared = min(len(free_Q[0]), len(free_A[0]))
+        if (Q_spaces or A_spaces) and free_Q[0][:shared] != free_A[0][:shared]:
+            (Q_must, Q_left, Q_right), (A_must, A_left, A_right) = free_Q, free_A
+            spaced_markers = [(marker, spaces) for marker, spaces in ((free_Q, Q_spaces), (free_A, A_spaces)) if spaces]
+            skip_spaces = skip_spaces or A_spaces
+
     if len(Q_must) == 0 or len(A_must) == 0:
         _empty = "instruction_part" if len(Q_must) == 0 else "response_part"
         _retry = "" if force_match else ", or try force_match = True"
@@ -1123,7 +1197,7 @@ def train_on_responses_only(
     A_left_reversed = A_left[::-1]
     A_right_forward = A_right
     alternate_header = None
-    if _auto_parts and response_part.endswith("\n") and not A_right and len_A_must > 1:
+    if (_auto_parts or _adopted) and response_part.endswith("\n") and not A_right and len_A_must > 1:
         double = tokenizer(response_part + "\n", add_special_tokens = False).input_ids
         if double[:-1] == A_must[:-1] and double[-1] != A_must[-1]:
             alternate_header = double
@@ -1410,6 +1484,9 @@ def train_on_responses_only(
         set(A_must) | set(Q_must) | set(message_start),
         role_stops = role_stop_ids,
     )
+    if forged_filler is None and spaced_markers:
+        forged_filler = next((i for i in tokenizer(" .", add_special_tokens = False).input_ids[::-1]
+                              if i not in Q_must and i not in A_must), None)
     forged_tool_pairs = tuple((o, c) for o, c, _ in tool_result_ids)
     # Gemma serializes tool strings between escape tokens: a closer inside one is quoted text.
     tool_escape_id = token_ids.get('<|"|>', token_ids.get("<escape>"))
@@ -1819,9 +1896,12 @@ def train_on_responses_only(
                         while visible and mask[visible - 1] == 0:
                             visible -= 1
                 forged = _forged_positions(source_list, tool_ranges, visible)
-                if forged:
-                    input_ids = list(input_ids)
-                    for i in forged: input_ids[i] = forged_filler
+            if spaced_markers and forged_filler is not None:
+                source_list = input_ids if type(input_ids) is list else list(input_ids)
+                forged = set(forged).union(*(_find_marker(m, source_list, s, tokenizer)[1] for m, s in spaced_markers))
+            if forged:
+                input_ids = list(input_ids)
+                for i in forged: input_ids[i] = forged_filler
 
             use_old_labels = False
             if old_labels is not None:
@@ -1856,6 +1936,11 @@ def train_on_responses_only(
                         if optional_right == input_ids[k]: k += 1
                         else: break
                     pass
+                    spaces = skip_spaces
+                    while spaces and k < n:
+                        count, blank = _token_spaces(input_ids[k], tokenizer)
+                        if not blank or count > spaces: break
+                        k, spaces = k + 1, spaces - count
                     assistant_k = k
 
                     j = assistant_k
@@ -1970,7 +2055,7 @@ def train_on_responses_only(
                 joined = [spans[0]]
                 for start, end in spans[1:]:
                     prev_start, prev_end = joined[-1]
-                    if prev_end < start <= prev_end + len_A_must + len(A_right_forward) and \
+                    if prev_end < start <= prev_end + len_A_must + len(A_right_forward) + skip_spaces and \
                         list(input_ids[prev_end : prev_end + len_A_must]) == A_must and \
                         not _ends_turn(input_ids, prev_start, prev_end):
                         joined[-1] = (prev_start, end)

@@ -2441,6 +2441,52 @@ def test_decoder_recompute_runs_under_the_checkpoint_recompute_marker(monkeypatc
     assert lm.layer_major_stats()["recomputes"] == 12
 
 
+@pytest.mark.parametrize("case", ["swapped", "no swapper", "observed", "aux output"])
+def test_decoder_recompute_names_the_layer_whose_mlp_output_nothing_reads(monkeypatch, case):
+    import types
+    seen = []
+
+    @contextlib.contextmanager
+    def marker(function = None):
+        seen.append(function)
+        yield
+
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.gradient_checkpointing",
+                        types.SimpleNamespace(_gradient_checkpoint_recompute_marker = marker))
+    model = _model()
+    layers = _layers(model)
+    cls, stock = type(layers[0]), type(layers[0]).forward
+
+    def forward(self, *args, **kwargs):
+        out = stock(self, *args, **kwargs)
+        h = out[0] if isinstance(out, tuple) else out
+        return (h, h * 2) if case == "aux output" else out
+
+    forward._unsloth_mlp_output_unread = True
+    if case == "observed":
+        inner = forward
+
+        @functools.wraps(inner)
+        def forward(self, *args, **kwargs):
+            return inner(self, *args, **kwargs)
+
+    def step(model, batch, items):
+        loss = _manual_forward(model, batch)
+        loss.backward()
+        return loss.detach()
+
+    monkeypatch.setattr(cls, "forward", forward)
+    monkeypatch.setitem(globals(), "_step", step)
+    batches, items = _batches(2)
+    base_losses, base_grads = _standard(model, batches, items)
+    seen.clear()
+    losses, grads = _layer_major(model, batches, items, swapper = None if case == "no swapper" else _Holds())
+    assert all(torch.equal(a, b) for a, b in zip(base_losses, losses))
+    _assert_same(base_grads, grads)
+    want = [layer if case == "swapped" else None for layer in reversed(layers) for _ in range(2)]
+    assert [getattr(f, "__self__", None) for f in seen] == want
+
+
 def test_call_state_skips_untouched_modules_but_tracks_late_tensor(monkeypatch):
     if not hasattr(torch._C._dynamo.guards, "dict_version"):
         pytest.skip("no dict version guard")
