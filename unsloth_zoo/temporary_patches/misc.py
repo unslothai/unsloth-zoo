@@ -81,7 +81,8 @@ def patch_tokenizer_convert_added_tokens():
                 }
         return original_convert_added_tokens.__func__(cls, obj, save=save, add_type_field=add_type_field)
 
-    patched_convert_added_tokens._unsloth_patched = True
+    # On the function: a mark on the classmethod object is not seen through the class.
+    patched_convert_added_tokens.__func__._unsloth_patched = True
     PreTrainedTokenizerBase.convert_added_tokens = patched_convert_added_tokens
 pass
 TEMPORARY_PATCHES.append(patch_tokenizer_convert_added_tokens)

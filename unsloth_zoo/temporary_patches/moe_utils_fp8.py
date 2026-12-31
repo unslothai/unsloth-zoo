@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import functools
 import inspect
 import os
 from typing import Optional
@@ -1520,6 +1521,8 @@ def patch_peft_param_wrapper_fp4_expert_shape():
 
     _original_get_param = ParamWrapper.get_param
 
+    # wraps(): keeps the marks of the other two get_param patches, or the three wrap each other again at every load.
+    @functools.wraps(_original_get_param)
     def _patched_get_param(self):
         param = _original_get_param(self)
         if getattr(param, "dtype", None) not in _FP4_PACKED_DTYPES:
