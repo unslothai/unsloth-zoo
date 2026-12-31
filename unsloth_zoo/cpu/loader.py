@@ -33,6 +33,7 @@ from .fp16_decode import fp16_decode, fp16_decode_wanted, release_fp16_decode
 from .onednn_decode import onednn_decode, release_onednn_decode
 from .bnb_experts import (
     FusedExpertsSource, decode_expert, fuse_per_expert_entries, load_4bit_experts, per_expert_targets,
+    use_rows_for_16bit_experts,
 )
 from .without_bitsandbytes import stand_in_replaces_package, use_16bit_without_package
 from .modelopt import decode_modelopt_weights, drop_modelopt_quantization_config, modelopt_format
@@ -1950,6 +1951,7 @@ class FastCPUModel:
                 )
             _portable_wrapped_linear_targets(model)
             widen_trainable_tables(model)
+            use_rows_for_16bit_experts(model)
             model.max_seq_length = max_seq_length
             FastCPUModel._attach(model)
         return model, tokenizer
@@ -2267,6 +2269,7 @@ class FastCPUModel:
         _frozen_bf16_for(peft_model, training = True)  # after PEFT froze the base weights
         widen_trainable_tables(peft_model)
         _apply_cpu_lora_dtype(peft_model, lora_dtype)
+        use_rows_for_16bit_experts(peft_model)
         if max_seq_length is not None:
             peft_model.max_seq_length = max_seq_length
         FastCPUModel._attach(peft_model)

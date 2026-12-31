@@ -127,13 +127,22 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
         padded = torch.arange(N * C, device = q.device)
         real = padded < T
         src = padded.clamp(max = T - 1)
-        q, k, v = (torch.where(real.view(1, -1, 1, 1), x.index_select(1, src), 0) for x in (q, k, v))
+        # torch < 2.14 Inductor CPU writes a gather's backward to wrong places with 2+ threads; append C zeros, not pad, to avoid guards on T.
+        on_cpu = q.device.type == "cpu"
+
+        def chunk_padded(x, dim, real):
+            if on_cpu:
+                zeros = x.new_zeros(*x.shape[:dim], C, *x.shape[dim + 1:])
+                return torch.cat([x, zeros], dim = dim).narrow(dim, 0, N * C)
+            return torch.where(real, x.index_select(dim, src), 0)
+
+        q, k, v = (chunk_padded(x, 1, real.view(1, -1, 1, 1)) for x in (q, k, v))
     # Dense copies: a preserve-format copy pins the compiled backward to one length's strides.
     q, k, v = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (q, k, v))
     beta, g = (x.transpose(1, 2).to(acc, memory_format = torch.contiguous_format) for x in (beta, g))
     if compiling:
         # Gather on dim 2: on dim 1 of [B, T, H], torch 2.10 Inductor CPU gives wrong dg / dbeta.
-        beta, g = (torch.where(real, x.index_select(2, src), 0) for x in (beta, g))
+        beta, g = (chunk_padded(x, 2, real) for x in (beta, g))
     if not compiling and pad:
         q, k, v, beta, g = (torch.cat([x, x.new_zeros(B, H, pad, *x.shape[3:])], dim = 2) for x in (q, k, v, beta, g))
     q = (q * scale).reshape(B, H, N, C, K)
@@ -182,7 +191,10 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
     # Read of the state entering each chunk + intra-chunk attention.
     o = mm(q * read.unsqueeze(-1), states) + mm(attn, vn)
     o = o.reshape(B, H, N * C, V)
-    o = (o.index_select(2, tokens) if compiling else o[:, :, :T]).transpose(1, 2)
+    if compiling and on_cpu:
+        o = torch.cat([o, o.new_zeros(B, H, 1, V)], dim = 2)[:, :, :T].transpose(1, 2)
+    else:
+        o = (o.index_select(2, tokens) if compiling else o[:, :, :T]).transpose(1, 2)
     return o, (final if output_final_state else None)
 
 

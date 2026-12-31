@@ -244,7 +244,7 @@ def test_who_does_not_lend(card, nf4, home, monkeypatch):
 @pytest.mark.parametrize("setting, system, timed, other", [
     (None, True, True, False), (None, False, False, False), ("0", True, False, False), ("1", False, True, True)])
 def test_only_timed_cards_share_by_default(monkeypatch, setting, system, timed, other):
-    monkeypatch.setattr(oe, "_timed_system", lambda: system)
+    monkeypatch.setattr(oe, "_timed_cards", lambda: {(8, 6), (12, 0)} if system else ())
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: d)
     monkeypatch.setattr(oe, "IN_PLACE_REFUSED", [False])
@@ -268,6 +268,30 @@ def test_the_ram_budget_is_the_one_all_copies_share(monkeypatch):
     assert mod._spare_ram() == 0 and mod._ram_is_short()
     monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (None, 40 << 30))
     assert mod._spare_ram() == 0
+
+
+@pytest.mark.parametrize("system, locked, lends", [
+    ("win32", 0, 3), ("win32", 4, 2), ("win32", 6, 0), ("win32", 7, 0), ("linux", 7, 3)])
+def test_windows_copies_leave_page_locked_ram_to_training(card, nf4, home, monkeypatch, system, locked, lends):
+    layers, sw = _model(Placed, (1, 2))
+    stacks = [oe.expert_stacks(b) for b in sw.blocks]
+    size = mod._pow2_ceil(sw._lend_experts(stacks)[0].nbytes())
+    sw._lent.clear()
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = system))
+    monkeypatch.setattr(mod, "_host_memory", lambda: (16 * size, 16 * size))   # 6 copies: 3/8 of the RAM
+    sw.pinned_bytes = locked * size
+    assert len(sw._lend_experts(stacks)) == lends
+    assert len(sw._lend_experts(stacks)) == lends   # the next rollout counts those it has
+    sw.lift_experts({_CARD: 1 << 20}, lend = True)
+    sw._experts.spare = lambda d: 6 * sw._experts.per_slot[d]
+    x = torch.randn(4, _HIDDEN)
+    want = x
+    with torch.no_grad():
+        for s in range(5):
+            want = Layer(s)(want)
+        for _ in range(3):
+            assert torch.equal(_run(sw, layers, x), want)
+    assert sw._experts.borrowed and sw._experts.report()["in_place"] > 0
 
 
 @pytest.mark.parametrize("at", ["rollout", "between"])
@@ -315,11 +339,12 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
 
 
 @pytest.mark.parametrize("system, release, timed", [
-    ("linux", "6.8.0-generic", True), ("linux", "5.15.167.4-microsoft-standard-WSL2", False), ("win32", "11", False)])
-def test_wsl_and_windows_were_not_timed(monkeypatch, system, release, timed):
+    ("linux", "6.8.0-generic", {(8, 6), (12, 0)}), ("linux", "5.15.167.4-microsoft-standard-WSL2", set()),
+    ("win32", "11", {(12, 0)}), ("darwin", "25.0", set())])
+def test_the_timed_cards_of_a_system(monkeypatch, system, release, timed):
     monkeypatch.setattr(oe, "sys", types.SimpleNamespace(platform = system))
     monkeypatch.setattr(oe, "platform", types.SimpleNamespace(release = lambda: release))
-    assert oe._timed_system() is timed
+    assert set(oe._timed_cards()) == timed
 
 
 @pytest.mark.parametrize("nested", [False, True])
