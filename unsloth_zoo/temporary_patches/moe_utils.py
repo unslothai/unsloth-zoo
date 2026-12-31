@@ -3020,7 +3020,9 @@ from functools import lru_cache, wraps
 
 
 def _unsloth_importing():
-    return bool(getattr(getattr(sys.modules.get("unsloth"), "__spec__", None), "_initializing", False))
+    from unsloth_zoo.model_patches_on_import import is_patching
+
+    return is_patching() or bool(getattr(getattr(sys.modules.get("unsloth"), "__spec__", None), "_initializing", False))
 
 
 _SELECTED_MOE_BACKEND = None
