@@ -463,7 +463,7 @@ _UP_TO_ROWS, _MOST_ROWS = 256, {(T.Q2_K, True): 128}
 _FROM_ROWS = {(T.IQ1_S, False): 32, (T.IQ1_M, False): 1, (T.Q2_K, True): 32}
 _FROM_ROWS_RTX50 = {(T.IQ2_S, False): 8, (T.IQ1_M, False): 8}
 # Desktop GeForce cards on which the kernel was timed against the others.
-_ARCHS = frozenset(((8, 6), (12, 0)))
+_ARCHS = frozenset(((8, 6), (8, 9), (12, 0)))
 _OK = {}
 _CHECKED = set()
 _FAILED = set()
