@@ -641,10 +641,12 @@ def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
     if pad == tokenizer.eos_token_id:
         pad = None
     if isinstance(train_dataset, datasets.Dataset):
-        if train_dataset.format["type"] == "custom":
+        fmt = train_dataset.format
+        if fmt["type"] == "custom":
             return set(), set()
         fields = ("input_ids", "labels", "attention_mask", "assistant_masks", "completion_mask", "seq_lengths")
-        columns = [k for k in fields if k in train_dataset.column_names]
+        visible = train_dataset.column_names if fmt["output_all_columns"] else fmt["columns"]
+        columns = [k for k in fields if k in visible]
         if "input_ids" not in columns:
             return set(), set()
         first = train_dataset.with_format("arrow", columns = columns)[:rows].to_pylist()
@@ -653,11 +655,14 @@ def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
     ends, others = set(), set()
     sequences = (ids for row in first for ids in _target_sequences(row, trainer))
     for ids in itertools.islice(sequences, rows):
-        used = [i for i in ids if i != pad and i in added]
+        start = next((j for j, i in enumerate(ids) if i != pad), len(ids))
+        targets = ids[start + 1:]
+        used = added.intersection(targets)
+        used.discard(pad)
         if not used:
             continue
-        others.update(set(used) - {used[0]})
-        for i in reversed(ids):
+        others.update(used - {ids[start]})
+        for i in reversed(targets):
             if i == pad or i == -100:
                 continue
             if i in added:

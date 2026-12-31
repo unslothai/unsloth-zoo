@@ -160,6 +160,18 @@ def test_tensor_ids(tokenizer):
     assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer) == ({END}, {THINK})
 
 
+def test_masked_prompt_keeps_first_answer_token(tokenizer, caplog):
+    row = {"input_ids": ROW, "labels": [-100] * 6 + [THINK, 4, END]}
+    assert "trainable_token_indices = [41, 42]" in _said(_lora(_model()), tokenizer, [row], caplog)
+
+
+def test_only_exposed_columns_affect_targets(tokenizer):
+    rows = Dataset.from_list([{"input_ids": [3, 4, END], "labels": [-100, 4, -100]}])
+    for show in (False, True):
+        data = rows.with_format("torch", columns = ["input_ids"], output_all_columns = show)
+        assert tokenizer_utils._added_tokens_of_rows(data, tokenizer)[0] == (set() if show else {END})
+
+
 @pytest.mark.parametrize("fields", [{"assistant_masks": [0, 1, 1, 0, 0]}, {"seq_lengths": [3, 2]}])
 def test_shared_stop_before_a_different_suffix(tokenizer, caplog, fields):
     row = {"input_ids": [3, 4, END, 3, tokenizer.eos_token_id], **fields}
