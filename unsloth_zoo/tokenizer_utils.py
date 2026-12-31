@@ -693,14 +693,24 @@ def _shared_output_rows(model, tokenizer, train_dataset, trainer = None):
     if packed_lm_head(output) is not None:
         return {}, None
 
-    def selected(module):
+    def selected(module, frozen = None):
         adapter = getattr(module, "token_adapter", None)
-        if adapter is None:
+        if adapter is None or adapter.disable_adapters:
             return set()
-        return {i for name in adapter.active_adapters for i in adapter.token_indices.get(name, ())}
+        tokens = set()
+        for name in adapter.active_adapters:
+            indices = adapter.token_indices.get(name, ())
+            if not indices:
+                continue
+            delta = adapter.trainable_tokens_delta[name]
+            if frozen is not None and not delta.requires_grad:
+                frozen.append((indices, delta))
+            tokens.update(indices)
+        return tokens
 
     lm_head = getattr(getattr(output, "token_adapter", None), "base_layer", output)
-    trained = selected(output)
+    frozen = []
+    configured = selected(output, frozen)
     if any(p.requires_grad for p in lm_head.parameters()):
         return {}, None
     inputs = getattr(getattr(embeddings, "token_adapter", None), "base_layer", embeddings).weight
@@ -710,23 +720,42 @@ def _shared_output_rows(model, tokenizer, train_dataset, trainer = None):
     tied = rows.data_ptr() == inputs.data_ptr()
 
     def equals(token):
-        if token in trained or not 0 <= token < len(rows):
+        if not 0 <= token < len(rows):
             return 0
-        matches = (rows[:, :16] == rows[token, :16]).all(1)
+        target = rows[token]
+        if token in configured:
+            for ids, delta in frozen:
+                if token in ids:
+                    target = delta[ids.index(token)].to(rows)
+                    break
+            else:
+                return 0
+        matches = (rows[:, :16] == target[:16]).all(1)
         if bias is not None:
             matches &= bias >= bias[token]
-        if trained:
-            matches[list(trained)] = False
+        if configured:
+            matches[list(configured)] = False
         matches[token] = False
         indices = matches.nonzero().flatten()
-        return sum(int((rows[chunk] == rows[token]).all(1).sum()) for chunk in indices.split(1024) if len(chunk))
+        count = sum(int((rows[chunk] == target).all(1).sum()) for chunk in indices.split(1024) if len(chunk))
+        # Frozen PEFT rows replace their base rows, even when the delta is not trainable.
+        for ids, delta in frozen:
+            for start in range(0, len(ids), 1024):
+                chunk = ids[start:start + 1024]
+                same = (delta[start:start + 1024].to(rows) == target).all(1)
+                if bias is not None:
+                    same &= bias[chunk] >= bias[token]
+                if token in chunk:
+                    same[chunk.index(token)] = False
+                count += int(same.sum())
+        return count
 
     inner = getattr(tokenizer, "tokenizer", tokenizer)
     ends, others = _added_tokens_of_rows(train_dataset, inner, trainer)
     shared = {token: count for token in sorted(ends) if (count := equals(token))}
     if not shared:
         return {}, None
-    learn = {*trained, *shared, *filter(equals, others)}
+    learn = {*configured, *shared, *filter(equals, others)}
     if tied:
         learn = sorted(learn | selected(embeddings))
     else:
@@ -752,7 +781,7 @@ def warn_shared_output_rows(model, tokenizer, train_dataset, trainer = None):
     logger.warning(
         f"Unsloth: Some training examples end with a token that shares a frozen output row: {names}. "
         f"With this head frozen, LoRA cannot make it outscore those tokens, so answers may not stop. "
-        f"Use `trainable_token_indices = {learn}` in `FastLanguageModel.get_peft_model`."
+        f"Use `trainable_token_indices = {learn}` in `FastLanguageModel.get_peft_model` and keep those token weights trainable."
     )
 
 

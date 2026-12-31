@@ -147,6 +147,22 @@ def test_only_selected_rows_can_learn(tokenizer, caplog):
     assert "same as 22 others" in said and "trainable_token_indices = [41, 42]" in said
 
 
+def test_frozen_token_adapter_uses_its_actual_rows(tokenizer):
+    model = _lora(_model(), trainable_token_indices = [END, THINK])
+    delta = model.get_output_embeddings().token_adapter.trainable_tokens_delta["default"]
+    delta.requires_grad_(False)
+    rows = [{"input_ids": [3, END]}]
+    def peers():
+        shared, _ = tokenizer_utils._shared_output_rows(model, tokenizer, rows)
+        return shared.get("<|im_end|>", 0)
+
+    assert peers() == 23
+    delta[1, 0] += 1
+    assert peers() == 22
+    delta[0, 0] += 2
+    assert peers() == 0
+
+
 def test_advice_keeps_untied_input_rows(tokenizer):
     model = _lora(_model(False), trainable_token_indices = {"embed_tokens": [3], "lm_head": [THINK]})
     _, advice = tokenizer_utils._shared_output_rows(model, tokenizer, [{"input_ids": [3, END]}])
