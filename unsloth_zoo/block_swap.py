@@ -272,6 +272,8 @@ def _host_free():
 
 _TRAINING_SHARE = 8         # this part of the RAM (1 / 8) is left to the products a training step keeps
 _SWAP_GROWTH = 512 << 20
+_LEAST_FREE_RAM = 3 << 30
+_RAM_WATCH_SECONDS = 1.0
 
 
 def _spare_ram():
@@ -303,6 +305,33 @@ def _ram_is_short():
         return spare_host_ram_bytes() == 0
     except Exception:
         return True
+
+
+def _pinned_ram():
+    from .gradient_checkpointing import _host_allocator_held_bytes
+    return _host_allocator_held_bytes()
+
+
+def _ram_is_low():
+    try:
+        from .memory_budget import host_memory_bytes
+        total, free = host_memory_bytes()
+        return free <= max(total // _TRAINING_SHARE, _LEAST_FREE_RAM)
+    except Exception:
+        return True
+
+
+def _training_took(before, locked):
+    """Whether the RAM is short only because this process page-locked more since `before`: training reuses those buffers."""
+    try:
+        from .memory_budget import host_memory_bytes, spare_host_ram_bytes
+        now, total = _pinned_ram(), host_memory_bytes()[0]
+        if before is None or now is None or _ram_is_low():
+            return False
+        # On Windows _lock_room keeps an eighth for a training step; here that eighth counts as room.
+        return spare_host_ram_bytes(held = now - before) > 0 and _lock_room(locked + now) + total // _TRAINING_SHARE > 0
+    except Exception:
+        return False
 
 
 def _swap_used():
@@ -3218,7 +3247,17 @@ class BlockSwap:
             return False
         if _swap_used() > self._swap_before + _SWAP_GROWTH:
             self._lends_no_more = True   # the copies are page-locked, so memory of other programs went to the disk
-        return self.__dict__.get("_lends_no_more", False) or _ram_is_short()
+        if self.__dict__.get("_lends_no_more", False):
+            return True
+        return _ram_is_short() and not _training_took(self.__dict__.get("_pinned_before"), self.__dict__.get("pinned_bytes", 0))
+
+    def _watch_lent_ram(self):
+        now = time.monotonic()
+        if now - self.__dict__.get("_ram_watched", float("-inf")) < _RAM_WATCH_SECONDS:
+            return
+        self._ram_watched = now
+        if _ram_is_low():
+            self._return_lent_ram()
 
     def _return_lent_ram(self):
         if not self.__dict__.pop("_lent", None):
@@ -3269,6 +3308,7 @@ class BlockSwap:
             b.pack({home: buf})
             b.marks = _marks(b)
             lent[i] = b
+            self._pinned_before = _pinned_ram()
         return dict(lent)
 
     def lift_experts(self, budgets, lend = False):
@@ -3879,6 +3919,8 @@ class BlockSwap:
                 a, k = (args, kwargs) if moved is None else moved
                 self._experts.enter(i, next((t for t in a if isinstance(t, torch.Tensor)), k.get("hidden_states")))
             return moved
+        if self.__dict__.get("_lent"):
+            self._watch_lent_ram()
         b = self.blocks[i]
         self.current = self.indices[i]
         tier = getattr(self, "_disk_tier", None)

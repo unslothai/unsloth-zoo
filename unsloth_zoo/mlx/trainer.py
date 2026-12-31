@@ -1209,6 +1209,8 @@ _CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image 
 class _Float16LossScaler:
     """Like torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
 
+    first_step_tries = 12
+
     def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=2.0 ** -24, max_scale=2.0 ** 24):
         self.growth_interval = int(growth_interval)
         self.min_scale, self.max_scale = float(min_scale), float(max_scale)
@@ -1240,6 +1242,25 @@ class _Float16LossScaler:
         s["scale"] = mx.clip(scale, self.min_scale, self.max_scale)
         s["good_steps"] = mx.where(finite, mx.where(grow, 0, good), 0).astype(mx.int32)
         s["skipped"] = s["skipped"] + mx.where(finite, 0, 1).astype(mx.int32)
+
+    def fit(self, step, updates, evaluate):
+        """Until the first update a batch that overflows runs again at half the scale instead of being lost.
+        Returns the step's result and whether to go on for the next batch."""
+        before, key = self.state_dict(), _mlx_rng_key()
+        for tries in range(self.first_step_tries):
+            self.load_state_dict({**before, "scale": before["scale"] * 0.5 ** tries})
+            out = step()
+            evaluate(out)
+            if updates:
+                fits = self.state_dict()["skipped"] == before["skipped"]
+            else:
+                fits = self.all_finite(out[3][0]).item()
+            if fits:
+                return out, not updates
+            del out
+            _restore_mlx_rng_key(key)
+        self.load_state_dict(before)  # not a matter of the scale: skip this batch
+        return step(), False
 
 
 def _snapshot_mlx_norm_parameters(model):
@@ -6568,6 +6589,11 @@ class MLXTrainer:
             if _resume_loss_scale:
                 _loss_scaler.load_state_dict(_resume_loss_scale)
         self._fp16_loss_scaler = _loss_scaler
+        # Not across ranks: each would find its own scale.
+        _fit_loss_scale = (
+            _loss_scaler is not None and not _resume_loss_scale and distributed_world_size <= 1
+            and not getattr(loss_fn, "_unsloth_skip_empty_update", False)
+        )
         if _loss_scaler is not None and _computes_fp16:
             self._loss_scaled_token = _MLX_LOSS_SCALED_TRAINING.set(True)
         _extra_compile_state = [*_reference_compile_state, *([_loss_scaler.state] if _loss_scaler else [])]
@@ -6716,6 +6742,20 @@ class MLXTrainer:
             not _clip_grad_value and
             not _clip_grad_leaf_norm
         )
+
+        def _run_step(step, do_update, state, compile_state_before):
+            nonlocal _fit_loss_scale
+            if not _fit_loss_scale:
+                return step()
+
+            def evaluate(out):
+                compile_state_before.clear()  # it would keep the old weights and optimizer state alive
+                if _layer_prefix is not None:
+                    _async_eval_by_layer(model.trainable_parameters() if out[3] is None else out[3][0], _layer_prefix)
+                mx.eval(state, [v for _, v in tree_flatten(out) if isinstance(v, mx.array)])
+
+            out, _fit_loss_scale = _loss_scaler.fit(step, do_update, evaluate)
+            return out
 
         _has_fp16_leaves = any(p.dtype == mx.float16 for _, p in tree_flatten(model.trainable_parameters()))
         _restore_storage_after_norm_clip = max_grad_norm > 0
@@ -8593,7 +8633,7 @@ class MLXTrainer:
             else:
                 # The compiled step threads mx.random.state, so an eager retry must resume from the pre-call key.
                 rng_state_before = None
-                compile_state_before = ()
+                compile_state_before = []
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
@@ -8607,8 +8647,9 @@ class MLXTrainer:
                                     "activations in free memory, for faster steps; other batch sizes keep their own "
                                     "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
-                    lvalue, toks, stats, grad_accum_state, grad_norm = _step_fn_for_batch(
-                        batch_data, grad_accum_state, do_update, *_kept,
+                    lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
+                        functools.partial(_step_fn_for_batch, batch_data, grad_accum_state, do_update, *_kept),
+                        do_update, state, compile_state_before,
                     )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
@@ -8639,8 +8680,9 @@ class MLXTrainer:
                             live_state(model), optimizer.state, mx.random.state,
                             *_extra_compile_state,
                         ]
-                        lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update, *_kept,
+                        lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
+                            lambda: step_fn(batch_data, grad_accum_state, do_update, *_kept),
+                            do_update, state, compile_state_before,
                         )
                     else:
                         raise

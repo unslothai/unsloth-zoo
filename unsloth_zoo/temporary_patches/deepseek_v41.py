@@ -70,7 +70,7 @@ class _ReplayShared(dict):
 
 def _warm_triton_moe_configs(layer, hidden_states):
     """Tune Triton MoE configs eagerly first, else checkpoint forward and recompute trace different graphs."""
-    if torch.compiler.is_compiling():
+    if torch.compiler.is_compiling() or not isinstance(hidden_states, torch.Tensor):
         return
     mlp = getattr(layer, "mlp", None)
     experts = getattr(mlp, "experts", None)
@@ -88,18 +88,57 @@ def _warm_triton_moe_configs(layer, hidden_states):
         from unsloth_zoo.temporary_patches.moe_utils import get_forward_moe_backend
 
         backend = get_forward_moe_backend().__globals__
-        if backend["select_moe_backend"]() != "unsloth_triton":
+        if backend["select_moe_backend"]() == "unsloth_triton":
+            _set_triton_moe_configs(experts, backend, hidden_states, int(getattr(getattr(mlp, "gate", None), "top_k", 1)))
+    except Exception as error:
+        logger.warning_once(
+            "Unsloth: the kernels of the DeepSeek-V4.1 experts could not be set up before compiling "
+            f"({type(error).__name__}: {error}). If training stops with a CheckpointError, set UNSLOTH_COMPILE_DISABLE=1."
+        )
+pass
+
+
+def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
+    """Must match what forward_triton_grouped_gemm sets in its first call."""
+    from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
+    from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _moe_uses_bnb4bit_expert_weights
+
+    hidden_dim, intermediate_dim = int(experts.hidden_dim), int(experts.intermediate_dim)
+    multiple = backend["_TRITON_GROUPED_GEMM_DIM_MULTIPLE"]
+    # accelerate moves the input to the layer's card only after this runs.
+    device = experts.gate_up_proj.device
+    if device.type != "cuda":
+        device = hidden_states.device
+        if not backend["_triton_moe_tensors_on_gpu"](None, hidden_states):
             return
-        weight = experts.gate_up_proj
-        top_k = int(getattr(getattr(mlp, "gate", None), "top_k", 1))
-        dtype = hidden_states.dtype if isinstance(hidden_states, torch.Tensor) else weight.dtype
-        x = torch.zeros(1, int(experts.hidden_dim), device = weight.device, dtype = dtype)
-        index = torch.zeros(1, top_k, device = weight.device, dtype = torch.long)
-        with torch.no_grad():
-            backend["forward_triton_grouped_gemm"](experts, x, index, torch.zeros(1, top_k, device = weight.device))
-    except Exception:
-        # Warming may fail: the first traced call then tunes the configs.
-        pass
+    if hidden_dim % multiple or intermediate_dim % multiple:
+        return
+    if _moe_uses_bnb4bit_expert_weights(experts):
+        dtype = backend["moe_compute_dtype"](hidden_states)
+        dtypes = (dtype, dtype)
+        kwargs = [backend["_moe_weight_dtype_kwargs"](get_or_autotune_moe_kernels, None, "", dtype, device)] * 2
+    else:
+        weights = [getattr(experts, name) for name in ("gate_up_proj", "down_proj")]
+        dtypes = tuple(weight.dtype for weight in weights)
+        # Other packed stacks (FP8, MXFP4) never reach these kernels in a compiled call.
+        if any(backend["is_mxfp4_expert_param"](weight) for weight in weights) or not all(
+            weight in (torch.bfloat16, torch.float16, torch.float32) for weight in dtypes
+        ):
+            return
+        dtype = backend["_triton_moe_compute_dtype"](experts, hidden_states)
+        kwargs = [
+            backend["_moe_weight_dtype_kwargs"](get_or_autotune_moe_kernels, experts, name, dtype, device)
+            for name in ("gate_up_proj", "down_proj")
+        ]
+    configs = [
+        get_or_autotune_moe_kernels(
+            num_experts = experts.num_experts, hidden_dim = k, intermediate_dim = n, top_k = top_k, dtype = dtype, **kw,
+        )
+        for k, n, kw in ((hidden_dim, intermediate_dim, kwargs[0]), (intermediate_dim, hidden_dim // 2, kwargs[1]))
+    ]
+    experts._unsloth_moe_configs = (intermediate_dim, *configs)
+    experts._unsloth_moe_configs_key = (dtype, *dtypes, device)
+    torch.cuda.empty_cache()
 pass
 
 
@@ -136,10 +175,12 @@ def patch_deepseek_v41_gradient_checkpointing():
 
     def __call__(self, *args, **kwargs):
         shared = kwargs.get("shared")
+        if self.training:
+            # Non-checkpointed layers too: their first-call graphs would serve the recomputations.
+            _warm_triton_moe_configs(self, args[0] if args else kwargs.get("hidden_states"))
         if not (self.gradient_checkpointing and self.training) or not stateful_call(*args, **kwargs):
             with _compressor_lora(self):
                 return base_call(self, *args, **kwargs)
-        _warm_triton_moe_configs(self, args[0] if args else kwargs.get("hidden_states"))
         snapshot = dict(shared.items())
         if isinstance(shared, dict):
             replay = _ReplayShared(shared)
