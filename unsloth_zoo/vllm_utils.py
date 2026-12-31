@@ -3359,10 +3359,14 @@ def _abort_vllm_requests(engine, kept):
 pass
 
 
-def patch_vllm_stopped_generate(cls):
+def patch_vllm_stopped_generate(cls = None):
     """Ctrl-C leaves its requests in vLLM (it aborts them only for an Exception while adding): the next call would
     finish them first and return their answers too, or fail because the prefix cache is still in use."""
     # All Unsloth Zoo code licensed under LGPLv3
+    if cls is None:
+        # patch_vllm() also runs without vLLM.
+        try: from vllm import LLM as cls
+        except ImportError: return
     def wrap(original):
         @functools.wraps(original)
         def unsloth_abort_when_stopped(self, *args, **kwargs):
@@ -3420,7 +3424,7 @@ def patch_vllm(debug = True):
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
-    patch_vllm_stopped_generate(vllm.LLM)
+    patch_vllm_stopped_generate()
 pass
 
 
