@@ -3,6 +3,7 @@
 
 """Experts multiplied one after the other: the bf16 product starts from the LoRA term, so a small LoRA is not rounded away."""
 
+import inspect
 import os
 from types import SimpleNamespace
 
@@ -175,7 +176,10 @@ def test_16bit_experts_on_the_cpu():
         model = FastCPUModel.get_peft_model(
             model, r = 4, lora_alpha = 4, use_gradient_checkpointing = False, target_modules = ["gate_up_proj", "down_proj"],
         )
-        assert (type(experts).forward is B._stacked_forward) == (dtype == BF16)
+        forward = type(experts).forward
+        assert (forward is B._forward_16bit) == (dtype == BF16)
+        # Unsloth's expert parallel refuses a forward with other arguments.
+        assert list(inspect.signature(forward).parameters) == ["self", "hidden_states", "top_k_index", "top_k_weights"]
         layer = model.base_model.model.model.layers[0].mlp.experts
         x = _rand(T, H, seed = 7).to(dtype).requires_grad_(True)
         index = torch.arange(T)[:, None].add(torch.arange(TOP_K)) % E
