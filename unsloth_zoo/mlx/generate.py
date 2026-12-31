@@ -1074,21 +1074,34 @@ def _require_batched_draw(params: SamplingParams) -> None:
         raise ValueError("batched_draws takes seeded rows sampled at a temperature with no other filter.")
 
 
-def _width_scoped(model, *args, **kwargs):
-    from .inference import forward_tokens
+def _width_scoped(owner, model, *args, **kwargs):
+    from .inference import _traced_arrays, batch_decode_attention, forward_tokens
 
     # Embeddings first: a model splicing image features in runs more positions than its ids hold.
     inputs = kwargs.get("inputs_embeds")
     shape = getattr(args[0] if inputs is None and args else inputs, "shape", ())
     with forward_tokens(shape[1] if len(shape) >= 2 else None):
+        if (len(shape) == 2 and shape[0] > 1 and shape[1] == 1 and inputs is None
+                and owner._batch_attention and (owner._batch_attention.state or owner._batch_attention.probe)
+                and not _traced_arrays(args[0])):
+            with batch_decode_attention(owner._target, kwargs.get("cache"), owner._batch_attention):
+                return model(*args, **kwargs)
         return model(*args, **kwargs)
 
 
 class _ForwardWidth(_Delegate):
     """int8 prefill's row minimums count flattened batch rows, so a decode step could reach them unscoped."""
 
+    def __init__(self, target, *, batch_attention = False):
+        super().__init__(target)
+        if batch_attention:
+            from .inference import _BatchDecode
+            self._batch_attention = _BatchDecode()
+        else:
+            self._batch_attention = None
+
     def __call__(self, *args, **kwargs):
-        return _width_scoped(self._target, *args, **kwargs)
+        return _width_scoped(self, self._target, *args, **kwargs)
 
     def __getattr__(self, name):
         value = super().__getattr__(name)
@@ -1096,7 +1109,7 @@ class _ForwardWidth(_Delegate):
             return self
         # mlx-vlm's fused greedy decode, and the speculative head of releases before it, run forwards of their own.
         if name in ("fused_greedy_decode", "speculative_argmax_from_hidden") and callable(value):
-            return functools.partial(_width_scoped, value)
+            return functools.partial(_width_scoped, self, value)
         return value
 
 
@@ -3307,6 +3320,8 @@ def _checked_int8_cache_state(cache):
     qsa_batch = getattr(qwen4, "BatchQSAKVCache", None)
     kv_types = tuple(t for t in (BatchKVCache, KVCache, QuantizedKVCache, qsa_kv, qsa_qkv, *ragged) if t is not None)
     overwriting = (ArraysCache, getattr(caches, "RotatingKVCache", None))
+    inkling_kv = (KVCache, getattr(caches, "RotatingKVCache", None), getattr(caches, "AttentionSinkKVCache", None))
+    cache_list = getattr(caches, "CacheList", None)
     copy = lambda value: mx.array(value) if isinstance(value, mx.array) else value
     state = []
     for entry in cache:
@@ -3315,6 +3330,15 @@ def _checked_int8_cache_state(cache):
         entry_type = type(entry)
         if entry_type in overwriting:
             state.append((entry, tree_map(copy, vars(entry))))
+        elif entry_type is cache_list:
+            children = getattr(entry, "caches", ())
+            if (type(children) is not tuple or len(children) != 2 or type(children[0]) not in inkling_kv
+                    or type(children[1]) is not ArraysCache
+                    or any(getattr(child, "is_speculating", False) for child in children)):
+                return None
+            state.append((entry, {"caches": children}))
+            # MLX slice assignment replaces the descriptor. A second handle retains the old buffer.
+            state.extend((child, tree_map(copy, vars(child))) for child in children)
         elif entry_type in kv_types:
             state.append((entry, tree_map(copy, {k: v for k, v in vars(entry).items() if k not in ("keys", "values")})))
         elif qsa_batch is not None and entry_type is qsa_batch and type(getattr(entry, "kv_cache", None)) in kv_types:
@@ -4494,7 +4518,7 @@ class _VLMBatchAdapter:
                     if "prefill_step_size" in self.constructor_params:
                         options["prefill_step_size"] = None
                 else:
-                    language = _ForwardWidth(language)
+                    language = _ForwardWidth(language, batch_attention = True)
                 generator = self.generator_type(
                     language,
                     _generation_processor(self),
@@ -4798,6 +4822,9 @@ def _next_vlm_batch(generator):
         scope = _DECODE_BUFFER_FLOOR.set(None)
         if not getattr(batch, "is_speculative", False) and callable(getattr(batch, "_language_model", None)):
             cell[0] = _decode_buffer_floor(getattr(generator, "model", None)) or None
+            owner = batch._language_model
+            if isinstance(owner, _ForwardWidth) and owner._batch_attention is not None:
+                owner._batch_attention.prepare(batch)
         if cell[0]:
             wrapped = _DecodeForward(batch._language_model, cell, batch, generator)
             batch._language_model, forward = wrapped, wrapped._target
@@ -5340,7 +5367,7 @@ class _VLMBatchSession:
             **_prefill_step_option(defaults, model=adapter.model),
         }
         generator = adapter.generator_type(
-            _ForwardWidth(adapter.model.language_model),
+            _ForwardWidth(adapter.model.language_model, batch_attention = True),
             _generation_processor(adapter),
             **{
                 key: value

@@ -1218,6 +1218,24 @@ def _flat_selector(vocabulary):
     return SimpleNamespace(hidden_projection = lambda x: x, predecessor_codebook = weight, successor_codebook = weight)
 
 
+def test_draft_tree_frontier_tracks_ties_and_entries_past_one_simd_group():
+    from unsloth_zoo.mlx import inference
+    candidates = mx.array([7, 4, 1, *range(10, 23)], mx.uint32)
+    hidden = mx.zeros((1, 15, 32), mx.bfloat16)
+    calibration = mx.array([[0.0], [1.25]])
+    for scores, winner in (([0, 0, 0], None), ([17, 0, 0], 7), ([0, 0, 17], 1), ([17] + [0] * 15, 7)):
+        ids = mx.broadcast_to(candidates[:len(scores)], (1, 15, len(scores)))
+        unary = mx.broadcast_to(mx.array(scores, mx.bfloat16), ids.shape)
+        tree = inference.draft_tree(_flat_selector(64), hidden, mx.array([9], mx.int32), ids, unary, 16, True,
+                                    calibration, attention_only = True)
+        assert tree.parent.tolist() == [-1] + [i if winner else i // 3 for i in range(15)]
+        assert tree.tokens.tolist() == [9] + ([winner] * 15 if winner else [7, 4, 1] * 5)
+        if winner:
+            # At both normalizations the two small terms survive only if added before the winner.
+            assert (tree.logq[1].item() == 0) == (winner == 7)
+            assert (tree.score[1].item() == 0) == (winner == 7)
+
+
 def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     import math
     from unsloth_zoo.mlx import inference
@@ -1229,6 +1247,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     tree = inference.draft_tree(_flat_selector(64), mx.zeros((1, L, 32), mx.bfloat16), mx.array([7], mx.int32), ids, unary, 16)
     tokens, depth, parent = tree.tokens.tolist(), tree.block.depth.tolist(), tree.parent.tolist()
     path, fork, back = tree.block.path.tolist(), tree.block.fork.tolist(), tree.block.back.tolist()
+    assert all(not any(row[d + 1:]) for row, d in zip(path, depth))
     assert tokens[0] == 7 and parent[0] == -1 and depth[0] == 0
     lq = (unary[0].astype(mx.float32) - mx.logsumexp(unary[0].astype(mx.float32), axis = -1, keepdims = True)).tolist()
     score = [0.0] * 16
@@ -1266,6 +1285,7 @@ def test_the_tree_builder_grows_best_first_and_lays_rows_out_in_preorder():
     assert parents[1:] == [rank[parent[row]] for row in order[1:8]] and block.depth.tolist() == [depth[row] for row in order[:8]]
     assert mx.array_equal(taken.first(5).tokens, taken.tokens[:5]).item() and taken.first(5).block.path.shape[0] == 5
     slots, path, fork, back = [slot for slot in block.fork.tolist() if slot >= 0], *(x.tolist() for x in block[1:])
+    assert all(not any(row[d + 1:]) for row, d in zip(path, block.depth.tolist()))
     assert sorted(slots) == list(range(len(slots))) and all((fork[row] >= 0) == (row in parents[row + 2:]) for row in range(8))
     for row in range(1, 8):
         up, d = parents[row], block.depth[row].item()
@@ -3867,7 +3887,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
     output = SimpleNamespace(logits=mx.zeros((1, 1, 2)), hidden_states=[None])
     lm = Mock(return_value=output, _unsloth_tree_verify=True)
     drafter = SimpleNamespace(max_depth=7, trained_depth=7, extended_depth=7,
-                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
+                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False, attention_tree=False)
     lm._unsloth_warm_drafter = lambda: drafter
     engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
     monkeypatch.setattr(S, "SpeculativeEngine", lambda *_, **__: engine)
@@ -3900,7 +3920,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
 
 
 def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
-    from unsloth_zoo.mlx import inference, speculative as S
+    from unsloth_zoo.mlx import attention, inference, speculative as S
     model = qwen4[0]
     monkeypatch.setattr(inference, "_VERIFY_GDN_VERDICTS", {})
     monkeypatch.setitem(vars(model.language_model), "_unsloth_warm_drafter", None)
@@ -3908,7 +3928,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
     drafter = _tree_drafter(model)
     drafter._tree = lambda anchor, context, cache, width, scan = None, **_: _crafted_tree(drafter, anchor, list(range(2, 9)), width, context, cache)
     served, target, selects, warm_select = [], S.SpeculativeEngine._greedy_tree_target, [], inference.warm_tree_select
-    monkeypatch.setattr(inference, "warm_tree_select", lambda *args: selects.append(args[2]) or warm_select(*args))
+    monkeypatch.setattr(inference, "warm_tree_select", lambda *args: selects.append(attention._TREE_WARMUP.get()) or warm_select(*args))
     monkeypatch.setattr(S.SpeculativeEngine, "_greedy_tree_target", lambda self, row, logits: served.append(row.greedy and row.normalizes) or target(self, row, logits))
     for predrafts in (True, False):
         if not predrafts:
@@ -3917,7 +3937,7 @@ def test_load_warms_a_qwen4_drafters_sized_tree_widths(qwen4, monkeypatch):
         budget = drafter.tree_budget
         assert drafter.sized_trees and isinstance(budget, S.SizedTreeBudget) and list(budget.prior_work) == list(range(3, 9)), predrafts
         assert (budget._plain_prior is not None) == drafter.fast_verify and not budget.compare_chain and budget._reply_widths is not None
-    assert served and all(served) and selects
+    assert served and all(served) and selects and None not in selects
 
     def fail_plain(*args):
         raise RuntimeError("plain timing failed")
@@ -7332,15 +7352,16 @@ def test_predraft_context_rows_append_in_place_and_wrap_once_the_window_fills():
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype):
+@pytest.mark.parametrize("width,taps", [(64, 3), (264, 2)])
+def test_draft_convolution_reads_strides_and_rounds_before_residual(monkeypatch, dtype, width, taps):
     from mlx_vlm.speculative.drafters.dflash2.dflash2 import _grouped_dynamic_convolve
     from unsloth_zoo.mlx import inference
-    hidden = mx.random.normal((4, 9, 128), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
-    base = mx.random.normal((2, 3, 128), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
-    dynamic = mx.random.normal((4, 9, 2, 3, 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
-    residual = mx.random.normal((4, 9, 128), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
-    for sign in (-1, 1):
-        changed = mx.concatenate([hidden[:1], hidden[1:] * sign])
+    hidden = mx.random.normal((4, 9, width * 2), key = mx.random.key(22)).astype(dtype)[::2, 1::2, ::2]
+    base = mx.random.normal((2, taps, width * 2), key = mx.random.key(23)).astype(dtype)[1, :, ::2]
+    dynamic = mx.random.normal((4, 9, 2, taps, width // 8), key = mx.random.key(24)).astype(dtype)[::2, 1::2, 1]
+    residual = mx.random.normal((4, 9, width * 2), key = mx.random.key(25)).astype(dtype)[::2, 1::2, ::2]
+    for sign in (None, -1, 1):
+        changed = hidden if sign is None else mx.concatenate([hidden[:1], hidden[1:] * sign])
         expected = _grouped_dynamic_convolve(changed, dynamic, base, 8)
         for add in (None, residual):
             actual = inference._draft_convolution(changed, dynamic, base, 8, add)
@@ -7378,6 +7399,18 @@ def test_draft_selector_walks_each_batch_and_position(monkeypatch, dtype):
     selector.predecessor_codebook.weight = mx.zeros_like(selector.predecessor_codebook.weight)
     assert mx.array_equal(inference._draft_selector(selector, previous, hidden, candidates, mx.zeros_like(unary)), candidates[:, :, 0])
     assert mx.allclose(selector.__dict__["_unsloth_confidence"], mx.full((2, 7), 1 / 16))
+    ids = mx.arange(18, dtype = mx.uint32).reshape(2, 3, 3)
+    scores = mx.array([[[mx.nan, 1, 2], [0, mx.nan, 1], [-1, -1, -2]],
+                       [[1, 3, 3], [300, 500, 400], [-mx.inf, -mx.inf, -mx.inf]]], dtype)
+    path = inference._draft_selector(selector, previous[:, :3, :3], hidden[:, :3], ids, scores, softcap = 30.0)
+    assert path.tolist() == [[0, 5, 6], [10, 13, 15]]
+    confidence = selector.__dict__["_unsloth_confidence"]
+    assert mx.all(mx.isnan(confidence[0, :2])) and mx.allclose(confidence[1, 1:], mx.full((2,), 1 / 3))
+    # Each exp(-17) rounds away after 1.0, but fifteen of them added first contribute five float32 ulps.
+    scores = mx.full(unary.shape, -17, dtype)
+    scores[0, :, 0], scores[1, :, -1] = 0, 0
+    inference._draft_selector(selector, previous, hidden, candidates, scores)
+    assert selector.__dict__["_unsloth_confidence"].tolist() == [[1.0] * 7, [1.0 - 5 * 2**-23] * 7]
 
 
 def _contract_target():
@@ -8207,9 +8240,9 @@ def test_attention_tree_short_lattice_hands_off_to_chain(monkeypatch):
                 assert mx.array_equal(x, y)
 
 
-@pytest.mark.parametrize("stop, taken", [(None, 14), (11, 12)])
-@pytest.mark.parametrize("branched, left", [(False, [13, 5]), (True, [13, 6])])
-def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(monkeypatch, stop, taken, branched, left):
+@pytest.mark.parametrize("stop, limit, taken", [(None, 14, 14), (11, 14, 12), (11, 12, 12)])
+@pytest.mark.parametrize("branched", [False, True])
+def test_attention_tree_reply_ends_inside_its_last_tree(monkeypatch, stop, limit, taken, branched):
     from unsloth_zoo.mlx import inference as I, speculative as S
     from unsloth_zoo.mlx.generate import SamplingParams
 
@@ -8220,6 +8253,7 @@ def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(m
         reply.append(lm(mx.array([tokens]), cache=cache).logits[0, -1].argmax().item())
         tokens = reply[-1:]
     assert stop is None or reply.index(reply[stop]) == stop
+    monkeypatch.setattr(lm.args, "max_position_embeddings", len(prompt) + 8)
     drafter.fast_verify = True
     drafter.tree_budget = S.SizedTreeBudget(dict.fromkeys(range(3, 9), 0.07), frontier=True, compare_chain=True)
     engine, rounds, drafted = S.SpeculativeEngine(lm, S.DraftController(max_depth=7), drafter), [], drafter.tree
@@ -8234,20 +8268,75 @@ def test_attention_tree_reply_ends_inside_its_last_tree_as_plain_decoding_does(m
             parents[2] = 0
         for at in range(1, rows):
             paths.append([*paths[parents[at]], at])
-        rounds.append(row.remaining)
+        rounds.append((row.remaining, rows))
         block = I.TreeBlock(mx.array([len(path) - 1 for path in paths]), mx.array([path + [0] * (rows - len(path)) for path in paths]), line * 0 - 1, line * 0 - 1)
         return I.DraftTree(mx.array(ahead, mx.int32), mx.array(parents), block, line, line * -0.01, line * 0.0)
 
     monkeypatch.setattr(drafter, "tree", tree)
     cache = lm.make_cache()
     hidden = mx.concatenate(lm(mx.array([prompt]), cache=cache, capture_layer_ids=[0, 1]).hidden_states, axis=-1)
-    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, sampling=SamplingParams(), max_tokens=14,
+    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, sampling=SamplingParams(), max_tokens=limit,
                            stop_tokens=set() if stop is None else {reply[stop]}))
     got = reply[:1]
     with I.fused_centered_decoder(lm):
         while engine.rows:
             got += [token for step in engine.step() for token in step.tokens]
-    assert got == reply[:taken] and rounds == left
+    assert got == reply[:taken] and rounds == [(limit - 1, 8), (limit - (8 - branched) - 1, 8)]
+    assert all(entry.offset == len(prompt) + len(got) - 1 for entry in cache)
+
+
+@pytest.mark.parametrize("limit", [5, 14])
+@pytest.mark.parametrize("device_accept", [False, True])
+def test_glimmer_round_single_chain_commits_only_through_the_token_before_eos(monkeypatch, limit, device_accept):
+    from unsloth_zoo.mlx import inference as I
+    from unsloth_zoo.mlx import speculative as S
+
+    lm, drafter, _ = _tiny_glimmer(monkeypatch, 2, mx.float32)
+    prompt, reply, cache = [3, 14, 15, 9, 26, 5], [], lm.make_cache()
+    tokens = prompt
+    for _ in range(9):
+        reply.append(lm(mx.array([tokens]), cache=cache).logits[0, -1].argmax().item())
+        tokens = reply[-1:]
+    assert reply.index(reply[4]) == 4
+    controller = type(_script(("draft", 7)))(max_depth=7, fixed_depth=True)
+    controller.steps_planned = 0
+    monkeypatch.setattr(drafter, "draft", lambda *args: mx.array([reply[1:8]]))
+    engine, cache = S.SpeculativeEngine(lm, controller, drafter), lm.make_cache()
+    if device_accept:
+        engine._invariant = drafter.confidences = True
+        drafter.predraft_rows = 8
+        monkeypatch.setattr(drafter, "_predraft_retained", lambda *_: False)
+        accept = Mock(wraps=I._checked_draft_chain_accept)
+        monkeypatch.setattr(I, "_checked_draft_chain_accept", accept)
+        verify = engine._verify
+
+        def verified(inputs):
+            with monkeypatch.context() as patch:
+                patch.setattr(engine, "_invariant", False)
+                logits, hidden, transaction = verify(inputs)
+            commit = transaction.commit
+
+            def commit_checked(prefix):
+                retained = I._VERIFY_STATE.retained
+                if limit == 5:
+                    assert retained is not None and retained.item() == prefix[0]
+                else:
+                    assert retained is None
+                commit(prefix)
+
+            transaction.commit = commit_checked
+            return logits, hidden, transaction
+
+        monkeypatch.setattr(engine, "_verify", verified)
+    hidden = mx.concatenate(lm(mx.array([prompt]), cache=cache, capture_layer_ids=[0, 1]).hidden_states, axis=-1)
+    engine.add(S.EngineRow(cache, reply[0], prompt, hidden=hidden, max_tokens=limit, stop_tokens={reply[4]}))
+    with I.fused_centered_decoder(lm):
+        (step,) = engine.step()
+    assert step.tokens == reply[1:5] and step.finished
+    assert step.draft_n_accepted == min(7, limit - 2)
+    assert all(entry.offset == len(prompt) + len(step.tokens) for entry in cache)
+    if device_accept:
+        accept.assert_called_once()
 
 
 @pytest.mark.parametrize("prefix,window,split", [(3, 8, False), (13, 8, False), (7, 2, False), (13, 8, True)])
@@ -8291,6 +8380,7 @@ def test_attention_only_tree_verifies_and_commits_each_path(prefix, window, spli
             return engine._verify_tree(inputs, block, None)
         if split:
             sparse = drafter._draft = I._SparseDrafter(model, lm, model.draft_block, ())
+            drafter.weight_bytes = 0
             with patch.object(engine, "_round", return_value=[[]]):
                 S._warm_trees(engine, drafter, float)
             assert tuple(drafter.tree_budget.prior_work) == (5,)

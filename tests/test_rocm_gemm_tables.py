@@ -3,6 +3,7 @@
 
 """RX 9070 / R9700: hipBLASLt's size tables are changed to avoid matmul kernels with wrong results."""
 
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -758,8 +759,11 @@ class Card:
 
     def __init__(self, file, used, bad):
         self.__file__, self.bad, self.made = file, bad, []
+        self.free = 8 << 30
         self.cuda = types.SimpleNamespace(is_initialized = lambda: True, device_count = lambda: 1,
-                                          max_memory_allocated = lambda _i: 512 if used else 0)
+                                          max_memory_allocated = lambda _i: 512 if used else 0,
+                                          mem_get_info = lambda _device = None: (self.free, 16 << 30),
+                                          synchronize = lambda: None)
 
     def ones(self, *size, **kw):
         self.made.append((size, kw["dtype"]))
@@ -786,6 +790,31 @@ def test_products_before_the_import(install, monkeypatch, asked, used, bad):
         assert gt.STATE["how"] == how and said == []
 
 
+@pytest.mark.parametrize("before, after, runs", [(300 << 20, 300 << 20, 1), (60 << 20, 60 << 20, 0), (8 << 30, 60 << 20, 0),
+                                                 (None, None, 0)])
+def test_no_test_product_on_a_full_card(install, monkeypatch, before, after, runs):
+    import torch.profiler
+
+    fake, _, root = install
+    env, said, card = {}, [], Card(fake.__file__, True, None)
+    card.free = before
+    if before is None:
+        card.cuda.mem_get_info = lambda _device = None: 1 / 0
+
+    @contextlib.contextmanager
+    def profile(**_):
+        card.free = after
+        yield types.SimpleNamespace(events = lambda: [])
+
+    monkeypatch.setattr(torch.profiler, "profile", profile)
+    assert gt.protect(card, {"gfx1201"}, env, root, say = lambda _: None) == "tables"
+    tables = env[gt.LIBPATH]
+    gt.check_late(card, env, say = said.append)
+    assert len(card.made) == 2 * runs and gt.STATE["how"] == "tables"
+    assert env == ({} if runs else {gt.LIBPATH: tables})
+    assert len(said) == (after == 60 << 20) and all(gt.LIBPATH in text for text in said)
+
+
 def on(*devices):
     return types.SimpleNamespace(parameters = lambda: iter([types.SimpleNamespace(device = types.SimpleNamespace(type = d)) for d in devices]))
 
@@ -797,6 +826,9 @@ def test_settle(install, asked):
     env, card = {gt.ENV: asked}, Card(torch.__file__, True, True)
     gt.protect(card, {"gfx1201"}, env, root, say = lambda _: None)
     assert not gt.settle(card, on("cpu", "meta"), env) and len(env) == 2 and card.made == []
+    card.free = 60 << 20
+    assert not gt.settle(card, on("cuda"), env) and len(env) == 2 and card.made == []
+    card.free = 8 << 30
     assert gt.settle(card, on("cpu", "cuda"), env) and env == {gt.ENV: asked} and card.made == [((8, 8), "bf16")]
     assert not gt.settle(card, on("cuda"), env) and len(card.made) == 1
 

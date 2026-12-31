@@ -605,6 +605,186 @@ def _loaded_offloaded_weights(modules):
                 hook.execution_device = device
 
 
+def _target_sequences(row, trainer, pad, collator):
+    from transformers import DataCollatorForLanguageModeling as TransformersLM
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    from unsloth_zoo.dataset_utils import trl_collator_applies_masks
+    lengths = row.get("seq_lengths")
+    # Never run a user collator just to inspect the labels.
+    if type(collator) is DataCollatorForLanguageModeling:
+        batch = collator([row])
+        inputs, ids = batch["input_ids"][0].tolist(), batch["labels"][0].tolist()
+        limit = getattr(collator, "max_length", None)
+        if lengths is not None and limit and not getattr(collator, "padding_free", False):
+            from unsloth_zoo.cpu.trainer import _clip_packed_lengths
+            keep_end = getattr(collator, "truncation_mode", "keep_start") == "keep_end"
+            lengths = _clip_packed_lengths(row, limit, keep_end)["seq_lengths"]
+    elif type(collator) is TransformersLM:
+        if collator.mlm:
+            return
+        pad = collator.tokenizer.pad_token_id
+        inputs = row["input_ids"]
+        ids = [-100 if i == pad else int(i) for i in inputs]
+    else:
+        inputs = row["input_ids"]
+        ids = row.get("labels", inputs)
+        if hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        if "labels" not in row and pad is not None:
+            ids = [-100 if i == pad else i for i in ids]
+        masks = ["attention_mask"]
+        if "labels" not in row or (collator is None and trl_collator_applies_masks()):
+            masks.append("assistant_masks")
+            if getattr(trainer, "completion_only_loss", False):
+                masks.append("completion_mask")
+        for key in masks:
+            if key in row:
+                ids = [i if keep else -100 for i, keep in zip(ids, row[key])]
+    start = 0
+    for length in lengths if lengths is not None else [len(ids)]:
+        stop = start + length
+        while start < stop and inputs[start] == pad and ids[start] == -100:
+            start += 1
+        if start + 1 < stop:
+            yield int(inputs[start]), ids[start + 1:stop]
+        start = stop
+
+
+def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
+    from unsloth_zoo.dataset_utils import _init_data_collator
+    added, pad = set(tokenizer.added_tokens_decoder), tokenizer.pad_token_id
+    if pad == tokenizer.eos_token_id:
+        pad = None
+    if isinstance(train_dataset, datasets.Dataset):
+        fmt = train_dataset.format
+        if fmt["type"] == "custom":
+            return set(), set()
+        fields = ("input_ids", "labels", "attention_mask", "assistant_masks", "completion_mask", "seq_lengths")
+        visible = train_dataset.column_names if fmt["output_all_columns"] else fmt["columns"]
+        columns = [k for k in fields if k in visible]
+        if "input_ids" not in columns:
+            return set(), set()
+        first = train_dataset.with_format("arrow", columns = columns)[:rows].to_pylist()
+    else:
+        first = train_dataset[:rows]
+    ends, others = set(), set()
+    collator = _init_data_collator(trainer) if trainer is not None else None
+    if collator is None:
+        collator = getattr(trainer, "data_collator", None)
+    sequences = (seq for row in first for seq in _target_sequences(row, trainer, pad, collator))
+    for opening, targets in itertools.islice(sequences, rows):
+        used = added.intersection(targets)
+        if not used:
+            continue
+        others.update(used - {opening})
+        for i in reversed(targets):
+            if i == -100:
+                continue
+            if i in added:
+                ends.add(i)
+            elif tokenizer.decode([i]).strip():
+                break
+    return ends, others - ends
+
+
+def _shared_output_rows(model, tokenizer, train_dataset, trainer = None):
+    from unsloth_zoo.fused_losses.packed_head import packed_lm_head
+    embeddings, output = _get_embedding_modules(model)
+    if packed_lm_head(output) is not None:
+        return {}, None
+
+    def selected(module, frozen = None):
+        adapter = getattr(module, "token_adapter", None)
+        if adapter is None or adapter.disable_adapters:
+            return set()
+        tokens = set()
+        for name in adapter.active_adapters:
+            indices = adapter.token_indices.get(name, ())
+            if not indices:
+                continue
+            delta = adapter.trainable_tokens_delta[name]
+            if frozen is not None and not delta.requires_grad:
+                frozen.append((indices, delta))
+            tokens.update(indices)
+        return tokens
+
+    lm_head = getattr(getattr(output, "token_adapter", None), "base_layer", output)
+    frozen = []
+    configured = selected(output, frozen)
+    if any(p.requires_grad for p in lm_head.parameters()):
+        return {}, None
+    inputs = getattr(getattr(embeddings, "token_adapter", None), "base_layer", embeddings).weight
+    rows, bias = lm_head.weight, getattr(lm_head, "bias", None)
+    if any(w.is_meta or w.dim() != 2 or not w.is_floating_point() or _storage_free(w) for w in (rows, inputs)):
+        return {}, None
+    tied = rows.data_ptr() == inputs.data_ptr()
+
+    def equals(token):
+        if not 0 <= token < len(rows):
+            return 0
+        target = rows[token]
+        if token in configured:
+            for ids, delta in frozen:
+                if token in ids:
+                    target = delta[ids.index(token)].to(rows)
+                    break
+            else:
+                return 0
+        matches = (rows[:, :16] == target[:16]).all(1)
+        if bias is not None:
+            matches &= bias >= bias[token]
+        if configured:
+            matches[list(configured)] = False
+        matches[token] = False
+        indices = matches.nonzero().flatten()
+        count = sum(int((rows[chunk] == target).all(1).sum()) for chunk in indices.split(1024) if len(chunk))
+        # Frozen PEFT rows replace their base rows, even when the delta is not trainable.
+        for ids, delta in frozen:
+            for start in range(0, len(ids), 1024):
+                chunk = ids[start:start + 1024]
+                same = (delta[start:start + 1024].to(rows) == target).all(1)
+                if bias is not None:
+                    same &= bias[chunk] >= bias[token]
+                if token in chunk:
+                    same[chunk.index(token)] = False
+                count += int(same.sum())
+        return count
+
+    inner = getattr(tokenizer, "tokenizer", tokenizer)
+    ends, others = _added_tokens_of_rows(train_dataset, inner, trainer)
+    shared = {token: count for token in sorted(ends) if (count := equals(token))}
+    if not shared:
+        return {}, None
+    learn = {*configured, *shared, *filter(equals, others)}
+    if tied:
+        learn = sorted(learn | selected(embeddings))
+    else:
+        base = model.get_base_model() if hasattr(model, "get_base_model") else model
+        names = {id(module): name for name, module in base.named_modules() if module is output or module is embeddings}
+        learn = {names[id(output)]: sorted(learn)}
+        if inputs_to_keep := selected(embeddings):
+            learn[names[id(embeddings)]] = sorted(inputs_to_keep)
+    return {inner.convert_ids_to_tokens(token): count for token, count in shared.items()}, learn
+
+
+@_maybe_inference_mode
+def warn_shared_output_rows(model, tokenizer, train_dataset, trainer = None):
+    if not isinstance(train_dataset, (datasets.Dataset, list, tuple)):
+        return
+    try:
+        shared, learn = _shared_output_rows(model, tokenizer, train_dataset, trainer)
+    except Exception:
+        return
+    if not shared:
+        return
+    names = ", ".join(f"{name} (its output row is the same as {count} others)" for name, count in shared.items())
+    logger.warning(
+        f"Unsloth: Some training examples end with a token that shares a frozen output row: {names}. "
+        f"With this head frozen, LoRA cannot make it outscore those tokens, so answers may not stop. "
+        f"Use `trainable_token_indices = {learn}` in `FastLanguageModel.get_peft_model` and keep those token weights trainable."
+    )
+
+
 @_maybe_inference_mode
 def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAMES = [], eps = 1e-16):
     """Resets untrained embedding and lm_head rows to the mean of the trained ones, to avoid NaNs."""

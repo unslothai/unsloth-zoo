@@ -234,6 +234,62 @@ def test_a_follower_sees_the_weights_of_its_layer_at_every_visit():
     assert seen[-1] == 1 and seen.count(0) == 2
 
 
+@pytest.mark.parametrize("puts_back", [False, True])
+def test_a_follower_may_use_up_the_copy_on_the_card(puts_back):
+    lent = [0] * N
+
+    class Follower:
+        def __init__(self, k, layer):
+            self.k, self.p, self.card = k, layer.w.weight, None
+
+        def arrived(self):
+            host = sw.host_copy(self.k, self.p)
+            assert torch.equal(self.p, host)
+            lent[self.k] += 1
+            if self.p.data_ptr() != host.data_ptr():
+                self.card = self.p.data
+                self.card.fill_(7)
+                self.p.data = host
+
+        def left(self):
+            if puts_back:
+                self.p.data = self.card
+
+    def on_card(layer):
+        b = sw.blocks[list(layers).index(layer)]
+        return layer.w.weight.data_ptr() != b.host[0].data_ptr()
+
+    layers = _layers().train()
+    wants = [layer.w.weight.detach().clone() for layer in layers]
+    sw = _swap(layers)
+    _mod._LIVE_SWAPS.add(sw)
+    for k, layer in enumerate(layers):
+        sw.follow(k, Follower(k, layer))
+    assert sw.host_copy(N, layers[0].w.weight) is None
+    assert sw.host_copy(0, layers[1].w.weight) is None
+    h = torch.randn(3, D)
+    for layer in layers:
+        h = torch.utils.checkpoint.checkpoint(layer, h.requires_grad_(), use_reentrant = False)
+    h.sum().backward()
+    assert lent == [2] * N
+    for layer, want in zip(layers, wants):
+        with _mod.swapped_weights_resident(layer):
+            assert torch.equal(layer.w.weight, want) and on_card(layer)
+    sw.enter(1)
+    for k, layer in enumerate(layers):
+        layer.w._register_load_state_dict_pre_hook(sw._load_state_dict(k), with_module = True)
+        layer.w.load_state_dict({"weight": wants[k] * 3}, strict = False)
+    assert torch.equal(layers[1].w.weight, wants[1] * 3) and torch.equal(sw.blocks[1].host[0], wants[1] * 3)
+    assert on_card(layers[1])
+    sw.enter(1)
+    assert sw.follow(1, None) is not None
+    assert torch.equal(layers[1].w.weight, wants[1] * 3)
+    sw.leave(1)
+    layers[0](torch.randn(3, D))
+    sw.remove()
+    assert all(torch.equal(layer.w.weight, want * 3) for layer, want in zip(layers, wants))
+
+
 class _Codes:
     def __init__(self, layer):
         self.layer, self.codes, self.visits, self.fail = layer, None, 0, None

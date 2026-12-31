@@ -3576,6 +3576,148 @@ def _inkling2_loop_model(hidden = 128, normalize_values = True):
     return ink, cfg, model
 
 
+@pytest.fixture
+def inkling2_quantized_head(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_PROMOTED_HEAD", "1")
+    model = ink.LanguageModel.__new__(ink.LanguageModel)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model.embed_norm = nn.RMSNorm(64)
+    model.model.embed_norm.weight = mx.ones((64,), mx.bfloat16)
+    model.config = SimpleNamespace(final_logit_softcapping = 12.0, unpadded_vocab_size = 63)
+    dense = nn.Linear(64, 64, bias = True)
+    dense.weight = dense.weight.astype(mx.bfloat16)
+    dense.bias = dense.bias.astype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear.from_linear(dense, group_size = 32, bits = 4)
+    model.eval()
+    mx.eval(model.parameters())
+    return model, mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+
+
+def test_inkling2_promoted_head_reuses_tables_outside_saved_parameters(inkling2_quantized_head, tmp_path, monkeypatch):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.generate.common import wired_limit
+
+    model, h = inkling2_quantized_head
+    head = model.lm_head
+    original = dict(tree_flatten(model.parameters()))
+    reference = model._logits_from_norm(h)
+    last_row = model._logits_from_norm(h[:, -1:])
+    mx.eval(reference, last_row)
+    qmm, operands = mx.quantized_matmul, []
+
+    def record_qmm(x, weight, scales, biases, **kwargs):
+        operands.append((scales, biases))
+        return qmm(x, weight, scales, biases, **kwargs)
+
+    @contextlib.contextmanager
+    def record_operands():
+        with monkeypatch.context() as patch_qmm:
+            patch_qmm.setattr(mx, "quantized_matmul", record_qmm)
+            patch_qmm.setattr(decode.repack, "_native_qmm", record_qmm)
+            yield
+
+    decode.serve_inference_only(model)
+    try:
+        with decode.inference_scopes(model, ("batch",), fast_verify = False):
+            with record_operands():
+                got = model._logits_from_norm(h)
+                tables = vars(model)[decode._PROMOTED_HEAD].held[-1]
+                got_last = model._logits_from_norm(h[:, -1:])
+            assert len(operands) == 2
+            assert all(scales is tables[0] and biases is tables[1] for scales, biases in operands)
+            assert all(a.dtype == mx.float32 for a in tables)
+            _equal(got, reference)
+            _equal(got_last, last_row)
+            assert vars(model)[decode._PROMOTED_HEAD].held[-1] is tables
+            current = dict(tree_flatten(model.parameters()))
+            assert current.keys() == original.keys()
+            assert all(current[key] is value for key, value in original.items())
+            monkeypatch.setattr(decode, "_wired_limit_of", lambda size, streams: size)
+            assert decode._sized_wired_limit(wired_limit, model, None) == sum(
+                a.nbytes for a in (*original.values(), *tables))
+            path = str(tmp_path / "model.safetensors")
+            mx.save_safetensors(path, current)
+            saved = mx.load(path)
+            assert saved.keys() == original.keys()
+            for name in ("scales", "biases"):
+                assert saved[f"lm_head.{name}"].dtype == mx.bfloat16
+                _equal(saved[f"lm_head.{name}"], head[name])
+        with decode.inference_scopes(model, ("batch",), fast_verify = False):
+            assert vars(model)[decode._PROMOTED_HEAD].held[-1] is tables
+    finally:
+        decode.release_inference_only(model)
+    assert decode._PROMOTED_HEAD not in vars(model)
+    assert "_logits_from_norm" not in vars(model)
+
+    with contextlib.ExitStack() as first:
+        first.enter_context(decode.exact_inkling2_promoted_head(model))
+        _equal(model._logits_from_norm(h), reference)
+        tables = vars(model)[decode._PROMOTED_HEAD].held[-1]
+        with decode.exact_inkling2_promoted_head(model):
+            first.close()
+            with record_operands():
+                _equal(model._logits_from_norm(h[:, -1:]), last_row)
+            assert len(operands) == 3
+            scales, biases = operands[-1]
+            assert scales is tables[0] and biases is tables[1]
+            assert vars(model)[decode._PROMOTED_HEAD].held[-1] is tables
+    assert decode._PROMOTED_HEAD not in vars(model)
+    assert "_logits_from_norm" not in vars(model)
+
+
+@pytest.mark.parametrize("field", ["scales", "biases"])
+def test_inkling2_promoted_head_falls_back_after_in_place_edit(inkling2_quantized_head, field):
+    model, h = inkling2_quantized_head
+    native = type(model)._logits_from_norm
+    head = model.lm_head
+    source = head[field]
+    with decode.exact_inkling2_promoted_head(model):
+        before = model._logits_from_norm(h)
+        mx.eval(before)
+        state = vars(model)[decode._PROMOTED_HEAD]
+        assert state.held is not None
+        source[23, 1] = source[23, 1] + 0.5
+        assert head[field] is source
+        reference = native(model, h)
+        got = model._logits_from_norm(h)
+        _equal(got, reference)
+        assert not bool(mx.array_equal(before[..., 23], reference[..., 23]).item())
+        assert state.held is None and state.stale
+
+
+def test_inkling2_promoted_head_defers_to_training_and_replaced_head(inkling2_quantized_head, monkeypatch):
+    from mlx_lm.tuner.lora import LoRALinear
+    from mlx_vlm.models.inkling2 import language
+
+    model, h = inkling2_quantized_head
+    native = type(model)._logits_from_norm
+    head = model.lm_head
+    with decode.exact_inkling2_promoted_head(model):
+        before = model._logits_from_norm(h)
+        mx.eval(before)
+        model.train()
+        model.lm_head.eval()
+        model.lm_head.biases[:, 1] = model.lm_head.biases[:, 1] + 0.5
+        _equal(model._logits_from_norm(h), native(model, h))
+        assert not vars(model)[decode._PROMOTED_HEAD].stale
+        model.lm_head = LoRALinear.from_base(model.lm_head, r = 4)
+        model.lm_head.lora_b = mx.ones_like(model.lm_head.lora_b)
+        model.eval()
+        expected = native(model, h)
+        _equal(model._logits_from_norm(h), expected)
+        assert not bool(mx.array_equal(expected, before).item())
+
+    monkeypatch.setattr(language, "LanguageModel", type("LanguageModel", (nn.Module,), {}))
+    missing_method = language.LanguageModel().eval()
+    missing_method.lm_head = head
+    for candidate in (model, missing_method):
+        with decode.exact_inkling2_promoted_head(candidate):
+            assert decode._PROMOTED_HEAD not in vars(candidate)
+
+
 def test_exact_inkling2_attn_res_matches_stock_and_fuses_via_inference_scopes(monkeypatch):
     ink, cfg, model = _inkling2_loop_model(hidden = 256, normalize_values = True)
     ids_b2 = mx.array([[1, 5], [3, 7]], mx.int32)
@@ -3648,6 +3790,181 @@ def test_exact_inkling2_attn_res_state_limit_and_gemv_boundary(monkeypatch):
     with decode.exact_inkling2_attn_res(wide):
         mx.eval(wide([], mx.ones((1, 1, 2 * H))))
     assert launched == [limit] * 4 and list(decode._ATTN_RES_VERIFIED.values()) == [True]
+
+
+@pytest.mark.parametrize("count, norm_dtype, probe", [
+    (4, mx.float32, "real"),
+    pytest.param(4, mx.float32, 0, id = "reject-first-row"),
+    pytest.param(4, mx.float32, 1, id = "reject-last-row"),
+    pytest.param(4, mx.bfloat16, "real", id = "bf16-real"),
+    pytest.param(4, mx.bfloat16, "rounding", id = "bf16-rounding"),
+    (1, None, "real"), (decode._ATTN_RES_MAX_STATES, None, "real"),
+])
+def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatch, count, norm_dtype, probe):
+    bad_kernel = isinstance(probe, int)
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden, rows = 512, 40
+    normalize_values = norm_dtype is not None or count == 1
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = normalize_values), 1).eval()
+    ar.query = mx.random.normal((hidden,), key = mx.random.key(13)) * 0.25
+    keys = mx.random.split(mx.random.key(24), count)
+    blocks = [mx.random.normal((1, rows, hidden), key = key).astype(mx.bfloat16) for key in keys[:-1]]
+    partial = mx.random.normal((1, rows, hidden), key = keys[-1]) * 4
+    out_dtype = norm_dtype or mx.float32
+    norm, expected = None, ar(blocks, partial)
+    if norm_dtype is not None:
+        norm = nn.RMSNorm(hidden, eps = 1e-5).eval()
+        norm.weight = 0.5 + mx.arange(hidden, dtype = mx.float32) / hidden
+        expected = norm(expected[..., 0, :]).astype(out_dtype)
+    launch, calls, verdicts = decode._attn_res_parallel_launch, [], {}
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+    native = ink._attention_residual
+    low_precision = out_dtype == mx.bfloat16
+    if low_precision:
+        short_blocks, short_partial = [b[:, :1] for b in blocks], partial[:, :1]
+        short = decode._try_fused_attn_res(native, ar, short_blocks, short_partial, norm, out_dtype)
+        assert short is not None
+        _equal(short, norm(ar(short_blocks, short_partial)[..., 0, :]).astype(out_dtype))
+
+    def instrument(blocks, partial, query, normalize_values, weight, eps, dtype):
+        result = launch(blocks, partial, query, normalize_values, weight, eps, dtype)
+        flat = result.reshape(-1, hidden)
+        calls.append(flat.shape[0])
+        if bad_kernel:
+            return flat.at[probe, :].add(0.01).reshape(result.shape)
+        if probe == "rounding" and flat.shape[0] == 2:
+            stock = native(mx.stack([*blocks, partial], axis = -2), query, normalize_values)
+            stock = mx.fast.rms_norm(stock[..., 0, :], weight, eps).astype(dtype).reshape(-1, hidden)
+            bits = stock.view(mx.uint16).at[1, 0].add(1)
+            return bits.view(dtype).reshape(result.shape)
+        return result
+
+    monkeypatch.setattr(decode, "_attn_res_parallel_launch", instrument)
+    for _ in range(2):
+        got = decode._try_fused_attn_res(native, ar, blocks, partial, norm, out_dtype)
+        if bad_kernel:
+            assert got is None
+        else:
+            assert got is not None and got.dtype == out_dtype
+            np.testing.assert_allclose(np.array(got.astype(mx.float32)), np.array(expected.astype(mx.float32)),
+                                       atol = 2e-6, rtol = mx.finfo(out_dtype).eps if low_precision else 2e-6)
+    assert calls == ([2] if bad_kernel else [2, rows, rows])
+    assert list(verdicts.values()) == ([True] if low_precision else []) + [not bad_kernel]
+
+
+@pytest.mark.parametrize("transform", ["grad", "query_grad", "block_grad", "vjp", "jvp", "vmap", "compile", "export"])
+@pytest.mark.parametrize("route, hidden, rows, queries", [
+    ("prefill", 512, 40, 1), (None, 256, 1, 1),
+    ("single_query_decode", 1024, 1, 1), ("three_queries", 256, 1, 3),
+], ids = ["prefill", "bitwise-decode", "parallel-decode", "three-queries"])
+def test_inkling2_attn_res_falls_back_under_transforms(monkeypatch, tmp_path, transform, route, hidden, rows, queries):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), queries).eval()
+    keys = mx.random.split(mx.random.key(19), 3)
+    ar.query = mx.random.normal((queries, hidden) if queries == 3 else (hidden,), key = keys[0])
+    blocks = [mx.random.normal((1, rows, hidden), key = keys[1])]
+    partial = mx.random.normal((1, rows, hidden), key = keys[2])
+    # Compile would fuse a captured lazy array's own graph into the first of the two traces.
+    mx.eval(ar.query, blocks, partial)
+    fn = lambda x: ar(blocks, x).sum()
+    sig = mx.ones_like(partial)
+    verdicts = {}
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+
+    def transformed():
+        if transform == "grad":
+            return mx.grad(fn)(partial)
+        if transform == "query_grad":
+            return nn.value_and_grad(ar, lambda: fn(partial))()[1]["query"]
+        if transform == "block_grad":
+            return mx.grad(lambda b: ar([b], partial).sum())(blocks[0])
+        if transform == "vjp":
+            return mx.vjp(fn, [partial], [mx.array(1.0)])[1][0]
+        if transform == "jvp":
+            return mx.jvp(fn, [partial], [sig])[1][0]
+        if transform == "vmap":
+            return mx.vmap(fn)(mx.stack([partial, -partial]))
+        if transform == "compile":
+            return mx.compile(lambda x: fn(x))(partial)
+        path = str(tmp_path / "attn_res.mlxfn")
+        mx.export_function(path, fn, partial)
+
+    expected = transformed()
+    with decode.exact_inkling2_attn_res(ar):
+        mx.eval(fn(partial))
+        assert [(k[8:] or (None,), v) for k, v in verdicts.items()] == [((route,), True)]
+        for name in ("_attn_res_launch", "_attn_res_parallel_launch"):
+            monkeypatch.setattr(decode, name, lambda *args: pytest.fail("Metal launch while tracing"))
+        got = transformed()
+        if expected is not None:
+            _equal(got.reshape(-1), expected.reshape(-1))
+
+
+@pytest.mark.parametrize("queries, bad_query", [(1, None), (1, 0), (3, None), (3, 0), (3, 1), (3, 2)])
+def test_inkling2_attn_res_single_row(monkeypatch, queries, bad_query):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden = 1024 if queries == 1 else 256
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), queries)
+    ar.eval()
+    keys = mx.random.split(mx.random.key(37), 5)
+    ar.query = mx.random.normal((queries, hidden), key = keys[0])
+    blocks = [mx.random.normal((1, 1, hidden), key = k).astype(mx.bfloat16) for k in keys[1:4]]
+    partial = mx.random.normal((1, 1, hidden), key = keys[4])
+    expected = ar(blocks, partial)
+    launch, verdicts, calls = decode._attn_res_parallel_launch, {}, []
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+
+    def instrument(*args):
+        result = launch(*args)
+        calls.append(result.shape)
+        if bad_query is not None:
+            return result.at[..., bad_query, :].add(0.01)
+        return result
+
+    monkeypatch.setattr(decode, "_attn_res_parallel_launch", instrument)
+    with decode.exact_inkling2_attn_res(ar):
+        for _ in range(2):
+            got = ar(blocks, partial)
+            if bad_query is not None:
+                _equal(got, expected)
+            else:
+                np.testing.assert_allclose(np.array(got), np.array(expected), atol = 2e-6, rtol = 2e-6)
+        rows = [mx.concatenate([state, -state], axis = 1) for state in (*blocks, partial)]
+        _equal(ar(rows[:-1], rows[-1]), ink._attention_residual(mx.stack(rows, axis = -2), ar.query, True))
+    assert calls == [(1, 1, queries, hidden)] * (3 if bad_query is None else 1)
+    key = "single_query_decode" if queries == 1 else "three_queries"
+    assert [v for k, v in verdicts.items() if k[-1] == key] == [bad_query is None]
+
+
+def test_inkling2_attn_res_single_row_with_norm(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden = 1024
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), 1).eval()
+    keys = mx.random.split(mx.random.key(43), 4)
+    ar.query = mx.random.normal((hidden,), key = keys[0])
+    blocks = [mx.random.normal((1, 1, hidden), key = keys[1]).astype(mx.bfloat16)]
+    partial = mx.random.normal((1, 1, hidden), key = keys[2])
+    norm = nn.RMSNorm(hidden, eps = 1e-5).eval()
+    norm.weight = 1 + mx.random.normal((hidden,), key = keys[3]).astype(mx.bfloat16) * 0.25
+    expected = norm(ar(blocks, partial)[..., 0, :]).astype(mx.bfloat16)
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
+    calls = _rec_calls(monkeypatch, "_attn_res_parallel_launch")
+    args = ink._attention_residual, ar, blocks, partial, norm, mx.bfloat16
+    got = decode._try_fused_attn_res(*args)
+    assert len(calls) == 2 and calls[-1] is got
+    assert got.shape == partial.shape and got.dtype == mx.bfloat16
+    np.testing.assert_allclose(np.array(got.astype(mx.float32)), np.array(expected.astype(mx.float32)),
+                               atol = 2e-6, rtol = mx.finfo(mx.bfloat16).eps)
+    reference_grad = nn.value_and_grad(norm, lambda: norm(ar(blocks, partial)[..., 0, :]).sum())()[1]["weight"]
+
+    def loss():
+        fused = decode._try_fused_attn_res(*args)
+        assert fused is None
+        return norm(ar(blocks, partial)[..., 0, :]).sum()
+
+    got_grad = nn.value_and_grad(norm, loss)()[1]["weight"]
+    _equal(got_grad, reference_grad)
+    assert len(calls) == 2
 
 
 def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
@@ -3730,8 +4047,8 @@ def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
             mp.setattr(decode, "_ATTN_RES_VERIFIED", {})
             compiled = mx.compile(lambda inp, b0: layer(inp, [b0]))
             _equal(compiled(x, blks[0]), ref)
-            assert decode._ATTN_RES_VERIFIED and all(decode._ATTN_RES_VERIFIED.values())
             _equal(compiled(x, blks[0]), ref)
+            assert not decode._ATTN_RES_VERIFIED
         with monkeypatch.context() as mp:
             mp.setattr(decode, "_ATTN_RES_VERIFIED", {})
             mp.setattr(decode, "_attn_res_launch", lambda *a, **k: mx.full((*a[1].shape[:-1], a[1].shape[-1]) if a[4] is not None else (*a[1].shape[:-1], 1, a[1].shape[-1]), float("nan"), a[6]))
@@ -5705,13 +6022,13 @@ def test_centered_decoder_nests_and_turns_off(monkeypatch):
         assert type(layer) is glimmer.DecoderLayer and type(layer.self_attn) is glimmer.Attention
 
 
-def _inkling2_compile_lm(quant = False, seed = 101):
+def _inkling2_compile_lm(quant = False, seed = 101, hidden = 256):
     cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
     lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
     if not hasattr(lang_mod.Attention, "_attention"):
         pytest.skip(reason = "compiled visits need mlx-vlm 0.8.5's tiled attention")
     cfg = cfg_mod.TextConfig(
-        model_type = "inkling2_loop_text", hidden_size = 256, num_hidden_layers = 7, vocab_size = 64,
+        model_type = "inkling2_loop_text", hidden_size = hidden, num_hidden_layers = 7, vocab_size = 64,
         unpadded_vocab_size = 64, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 128,
         swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = 128, d_rel = 16, rel_extent = 8,
         sliding_window_size = 4, intermediate_size = 64, n_routed_experts = 32, num_experts_per_tok = 2,
@@ -5766,7 +6083,7 @@ _INKLING2_COMPILE_TABLES = (
 
 
 @contextlib.contextmanager
-def _saved_compile_env(monkeypatch, seed, quant = False, clear = False):
+def _saved_compile_env(monkeypatch, seed, quant = False, clear = False, hidden = 256):
     from unsloth_zoo.mlx import attention, compile as mlx_compile
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention)
     monkeypatch.setattr(mx.fast, "_unsloth_safe_sdpa_mask_patch", False, raising = False)
@@ -5775,7 +6092,7 @@ def _saved_compile_env(monkeypatch, seed, quant = False, clear = False):
     for name in _INKLING2_COMPILE_TABLES:
         monkeypatch.setattr(decode, name, {} if clear else dict(getattr(decode, name)))
     monkeypatch.setattr(decode, "_INKLING2_COMPILE_DISABLED_SEEN", False)
-    yield _inkling2_compile_lm(quant = quant, seed = seed)
+    yield _inkling2_compile_lm(quant = quant, seed = seed, hidden = hidden)
 
 
 def _prime_compile_cache(lm):
@@ -5807,9 +6124,15 @@ def _no_compiled(monkeypatch):
         yield mp
 
 
-def _assert_eager_eq(monkeypatch, run_fn, got):
+@contextlib.contextmanager
+def _switched_off(monkeypatch, name):
     with monkeypatch.context() as mp:
-        mp.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+        mp.setenv(f"UNSLOTH_MLX_INKLING2_{name}", "0")
+        yield
+
+
+def _assert_eager_eq(monkeypatch, run_fn, got):
+    with _switched_off(monkeypatch, "COMPILE"):
         _equal(got, run_fn())
 
 
@@ -5821,10 +6144,20 @@ def test_inkling2_compiled_visit_parity(monkeypatch, quant):
         prefill = mx.array([[3, 7, 11]], mx.int32)
         toks = [mx.array([[5 + i]], mx.int32) for i in range(6)]
         t1 = mx.array([[19]], mx.int32)
-        ref_cache = lm.make_cache()
-        ref_pre = model(prefill, cache = ref_cache)
-        ref_outs = [model(t, cache = ref_cache) for t in toks]
-        mx.eval(ref_pre, *ref_outs)
+
+        def run():
+            cache = lm.make_cache()
+            outs = [model(t, cache = cache) for t in (prefill, *toks)]
+            mx.eval(outs)
+            return outs, cache
+        stock, stock_cache = run()
+        with _switched_off(monkeypatch, "ATTN_RES"), decode.inference_scopes(lm):  # those kernels only match stock within a tolerance
+            outs, cache = run()
+        for out, ref_out in zip(outs, stock):
+            _equal(out, ref_out)
+        _assert_inkling2_caches_equal(cache, stock_cache)
+        with decode.inference_scopes(lm), _switched_off(monkeypatch, "COMPILE"):
+            (ref_pre, *ref_outs), ref_cache = run()
         hits = _rec_calls(monkeypatch, "_inkling2_try_compiled_visit")
         verifies = _rec_calls(monkeypatch, "_inkling2_verify_visit")
         with decode.inference_scopes(lm):
@@ -5874,6 +6207,103 @@ def test_inkling2_compiled_visit_parity(monkeypatch, quant):
             mp_re.setattr(mx, "eval", _fail_compiled)
             _equal(model(t1, cache = _clone_inkling2_cache(lm, cache)), ref_t1)
         assert len(hits) == n_visits and {type(h) for h in hits} == {mx.array}
+
+
+@pytest.mark.parametrize("reject_norm", [None, "both", "attention"], ids = ["parallel-norm", "bitwise-norm", "mixed-norm"])
+def test_inkling2_compiled_visit_residual_with_norm(monkeypatch, reject_norm):
+    hidden = 1024
+    attn_eps = 2e-5
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
+    verified = decode._attn_res_verified
+    launch = decode._attn_res_parallel_launch
+    verify_visit = decode._inkling2_verify_visit
+    traced_residuals = set()
+    checking_norm = False
+
+    def check_verdict(native, count, width, bt, pt, nwt, *args, mode = None):
+        if (mode == "single_query_decode" and nwt is not None
+                and (reject_norm == "both" or (reject_norm == "attention" and args[-1] == attn_eps))):
+            return False
+        return verified(native, count, width, bt, pt, nwt, *args, mode = mode)
+
+    def launch_parallel(blocks, partial, query, normalize, weight, eps, dtype):
+        if query.size == hidden:
+            assert not checking_norm or weight is not None
+        if decode._traced_arrays(partial, query, *blocks):
+            traced_residuals.add((query.size // hidden, eps if weight is not None else None))
+        return launch(blocks, partial, query, normalize, weight, eps, dtype)
+
+    def check_visit(layer, x, blocks, kv, conv, messages, kv_state):
+        nonlocal checking_norm
+        checking_norm = reject_norm is not None and messages is None
+        try:
+            return verify_visit(layer, x, blocks, kv, conv, messages, kv_state)
+        finally:
+            checking_norm = False
+
+    monkeypatch.setattr(decode, "_attn_res_verified", check_verdict)
+    monkeypatch.setattr(decode, "_attn_res_parallel_launch", launch_parallel)
+    monkeypatch.setattr(decode, "_inkling2_verify_visit", check_visit)
+    with _saved_compile_env(monkeypatch, 101, clear = True, hidden = hidden) as lm, decode.inference_scopes(lm):
+        for layer in lm.model.layers:
+            if layer.is_sliding:
+                monkeypatch.setattr(layer.input_layernorm, "eps", attn_eps)
+        base = lm.make_cache()
+        mx.eval(lm.model(mx.array([[3, 7, 11]], mx.int32), cache = base))
+        token = mx.array([[5]], mx.int32)
+        ref_cache, got_cache = (_clone_inkling2_cache(lm, base) for _ in range(2))
+        with monkeypatch.context() as eager:
+            eager.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+            expected = lm.model(token, cache = ref_cache)
+            mx.eval(expected)
+        visits = _rec_calls(monkeypatch, "_inkling2_collect_visit")
+        hits = _rec_calls(monkeypatch, "_inkling2_try_compiled_visit")
+        _equal(lm.model(token, cache = got_cache), expected)
+        _assert_inkling2_caches_equal(got_cache, ref_cache)
+        sliding = [(v.cfg, hit) for v, hit in zip(visits, hits)
+                   if v is not None and v.cfg.is_sliding and v.cfg.has_attn_in and not v.cfg.has_messages]
+        assert sliding
+        for cfg, hit in sliding:
+            assert cfg.attn_fast_residual == (reject_norm is None)
+            assert cfg.mlp_fast_residual == (reject_norm != "both")
+            assert hit is not None
+        assert ((1, attn_eps) in traced_residuals) == (reject_norm is None)
+        assert any(q == 1 and eps not in (None, attn_eps) for q, eps in traced_residuals) == (reject_norm != "both")
+        assert (3, None) in traced_residuals
+        assert any(v is not None and v.cfg.attn_fast_qkv_residual and hit is not None for v, hit in zip(visits, hits))
+        assert any(k[-1] == "single_query_decode" and k[4] is None and v
+                   for k, v in decode._ATTN_RES_VERIFIED.items())
+        if reject_norm is None:
+            layers = [lm.model.layers[i] for i in lm.model.layer_indices]
+            warm = list(zip(layers, visits, hits, strict = True))
+            assert all(hit is not None for _, _, hit in warm)
+            targets = [next(layer for layer, v, _ in warm if v.cfg.has_attn_in
+                            and (v.cfg.is_sliding, v.cfg.has_messages) == kind)
+                       for kind in ((True, False), (True, True), (False, False))]
+            for layer in targets:
+                for name in ("attention_input", "mlp_input"):
+                    orig = layer[name]
+                    stock = type(orig).__mro__[1](
+                        SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = orig.normalize_values),
+                        orig.query.size // hidden,
+                    ).eval()
+                    stock.query = orig.query
+                    ref_cache, got_cache = (_clone_inkling2_cache(lm, base) for _ in range(2))
+                    visits.clear()
+                    hits.clear()
+                    with monkeypatch.context() as swap:
+                        swap.setitem(layer, name, stock)
+                        with monkeypatch.context() as eager:
+                            eager.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+                            expected = lm.model(token, cache = ref_cache)
+                            mx.eval(expected)
+                        _equal(lm.model(token, cache = got_cache), expected)
+                    _assert_inkling2_caches_equal(got_cache, ref_cache)
+                    for visited, visit, hit in zip(layers, visits, hits, strict = True):
+                        if visited is layer:
+                            assert visit is None and hit is None
+                        else:
+                            assert hit is not None
 
 
 def test_inkling2_compiled_visit_nvfp4_and_mxfp8(monkeypatch):
@@ -6079,9 +6509,10 @@ def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
             kv._written += 3
             kv.keys[..., kv._end :, :] = kv.values[..., kv._end :, :] = 1
         c_ref_after = _clone_inkling2_cache(lm, primed[0])
-        ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
-        ref_after = model(t_after, cache = c_ref_after)
-        mx.eval(ref_next, ref_after)
+        with decode.inference_scopes(lm), _switched_off(monkeypatch, "COMPILE"):
+            ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
+            ref_after = model(t_after, cache = c_ref_after)
+            mx.eval(ref_next, ref_after)
         bad_kernel = mx.fast.metal_kernel(name = "test_inkling2_bad_m", input_names = ["x"], output_names = ["y"], source = "bad")
         with decode.inference_scopes(lm):
             _equal(primed[2](), ref_next)
@@ -6134,3 +6565,199 @@ def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
                     _equal(model(t_after, cache = c_fail), ref_after)
                     _assert_inkling2_caches_equal(c_fail, c_ref_after)
                     assert len(bad_calls) == before
+
+
+@pytest.mark.parametrize("mode,window,total,pads,dtype", [
+    ("sdpa", None, 664, [0, 16, 53, 8], mx.bfloat16), ("sdpa", None, 664, [0, 7, 0, 40], mx.float16), ("sdpa", 644, 664, [0, 7, 0, 40], mx.bfloat16),
+    ("qwen", None, 664, [0, 16, 53, 8], mx.bfloat16), ("qwen", None, 664, [7, 4, 0, 9], mx.float16), ("sdpa", None, 664, [0] * 4, mx.bfloat16),
+    ("ring", 1024, 664, [0, 8, 33, 2], mx.float16), ("ring", 664, 702, [0, 664], mx.bfloat16),
+])
+def test_batch_decode_attention_matches_fp32(monkeypatch, mode, window, total, pads, dtype):
+    from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention, generate
+    if not attention.invariant_attention_available() or (mode == "qwen" and not hasattr(native, "_qwen3_5_left_padded_attention")):
+        pytest.skip(reason="needs invariant attention and runtime helper")
+    mx.random.seed(22); B, H, K, D, scale = len(pads), 24, 4, 256, 256 ** -0.5
+    noise = lambda h, n: mx.random.normal((B, h, n, D)).astype(dtype)
+    cache = BatchRotatingKVCache(window, pads) if mode == "ring" else BatchKVCache(pads)
+    prefix = min(window or total, total - 2) if mode == "ring" else total - 2
+    for n in (prefix, *([1] * (total - 2 - prefix))): cache.update_and_fetch(noise(K, n), noise(K, n))
+    q, calls, fused, wkw = noise(H, 1), [], attention.invariant_attention, ({"window_size": window} if mode == "sdpa" and window else {})
+    monkeypatch.setattr(attention, "invariant_attention", lambda *a, **kw: calls.append(kw["pads"]) or fused(*a, **kw)); attention.install_fused_attention()
+    class Decoder(native.Qwen3_5Attention if mode == "qwen" else nn.Module):
+        def __init__(self): nn.Module.__init__(self); self.k_proj = type("_T", (nn.Module,), {"weight": property(lambda s: pytest.fail("read weight"))})()
+        def __call__(self, ids, cache):
+            c = getattr(cache[0], "kv_cache", cache[0]); mask, (k, v) = c.make_mask(1, **wkw), c.update_and_fetch(noise(K, 1), noise(K, 1))
+            if mode == "qwen":
+                if not pads[0]: c._qwen3_5_decode_left_padding = pads
+                return native._qwen3_5_left_padded_attention(q, k, v, scale = scale, cache = c, mask = None), k, v, mask
+            if mode == "sdpa" and not window and any(pads): mask = mask[..., :k.shape[2]]
+            return mx.fast.scaled_dot_product_attention(q, k, v, scale = scale, mask = mask if (any(pads) or window) else None), k, v, mask
+    model = Decoder().eval(); wrapped = SimpleNamespace(kv_cache = cache) if mode == "sdpa" and not window and any(pads) else cache
+    forward, batch = generate._ForwardWidth(model, batch_attention = True), SimpleNamespace(uids = range(B), prompt_cache = [wrapped])
+    def _check(got, kk, vv, mm):
+        kf, vf = (mx.repeat(x.astype(mx.float32), H // K, axis = 1) for x in (kk, vv))
+        want = mx.softmax(mx.where(mm, q.astype(mx.float32) @ kf.swapaxes(-1, -2) * scale, -mx.inf), axis = -1) @ vf
+        assert mx.abs(got.astype(mx.float32) - want).max().item() <= 0.02 * mx.abs(want).max().item()
+    with (decode.exact_padded_row_decode(model) if mode == "qwen" else contextlib.nullcontext()):
+        forward._batch_attention.prepare(batch); _check(*forward(mx.ones((B, 1), mx.int32), cache = [wrapped]))
+        assert not calls and forward._batch_attention.layers == {0: (H // K, mode == "qwen")}
+        stock = cache.make_mask(1, **wkw); forward._batch_attention.prepare(batch)
+        out = forward(mx.ones((B, 1), mx.int32), cache = [wrapped]); _check(*out)
+    turn = max(0, total - (window or total)) if mode == "ring" else 0
+    want_pads = tuple(max(total - window if mode == "sdpa" and window else 0, max(0, p - turn)) for p in pads)
+    assert mx.array_equal(out[3], stock) and calls == [want_pads] and "update_and_fetch" not in vars(cache)
+
+
+def test_batch_decode_attention_tracks_rotations_between_membership_changes(monkeypatch):
+    from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention
+    if not attention.invariant_attention_available():
+        pytest.skip(reason="the kernel needs an Apple GPU")
+    model, route, x, q = nn.Module().eval(), decode._BatchDecode(), mx.zeros((4, 2, 512, 128), mx.float16), mx.zeros((4, 16, 1, 128), mx.float16)
+    rings = [BatchRotatingKVCache(512, [0, 3, 4, 0]) for _ in range(2)]; batch = SimpleNamespace(uids = range(4), prompt_cache = rings)
+    for ring in rings: ring.update_and_fetch(x[:, :, :-2], x[:, :, :-2])
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "eval", lambda *_: pytest.fail("evaluated during probe")); route.prepare(batch)
+        with decode.batch_decode_attention(model, rings, route):
+            for ring in rings: m, (k, v) = ring.make_mask(1), ring.update_and_fetch(x[:, :, :1], x[:, :, :1]); assert route(q, k, v, 1.0, m) is None
+    waits, evaluate = [], mx.eval
+    for turn in range(6):
+        with monkeypatch.context() as mp:
+            mp.setattr(attention._BatchArray, "tolist", lambda *_: pytest.fail("read pending padding")); mp.setattr(np, "asarray", lambda *_: pytest.fail("copied pending padding"))
+            mp.setattr(mx, "eval", lambda pads: waits.append((turn, len(pads))) or evaluate(pads)); route.prepare(batch)
+            with decode.batch_decode_attention(model, rings, route):
+                for ring in rings:
+                    assert ("update_and_fetch" in vars(ring)) == ("make_mask" in vars(ring)) == (turn == 0 or turn >= 4)
+                    mask, token = ring.make_mask(1), mx.full((4, 2, 1, 128), turn + 1, mx.float16)
+                    split, (k, v) = (ring.make_mask(1, window_size = 256) if turn == 4 else None), ring.update_and_fetch(token, token)
+                    assert mx.array_equal(mask[2, 0, 0], mx.roll(mx.arange(512) >= 4 - turn, turn)) and k[2, 0, turn - 1, 0].item() == turn + 1
+                    if (turn == 0 or turn >= 4) and attention.invariant_attention_available():
+                        mp.undo(); out = route(q, k, v, 1.0, mask)
+                        assert out[2, 0, 0, 0].item() == pytest.approx(sum(range(1, turn + 2)) / (508 if not turn else 512), rel = 0.002) and (split is None or route(q, k, v, 1.0, split) is None)
+    extra = BatchRotatingKVCache(512, [512])
+    for n in (512, 1, 1, 1, 1, 1): extra.update_and_fetch(x[:1, :, :n], x[:1, :, :n])
+    mx.eval(ring.state, extra.state); ring.extend(extra); batch.uids, batch.prompt_cache = range(5), [ring]
+    route.prepare(batch); assert waits == [(0, 2), (4, 2)] and route.span(ring)[1] == (0, 0, 0, 0, 506)
+    mx.eval(ring.state); ring.filter(mx.array([0, 1, 2])); batch.uids = range(3); route.prepare(batch); assert route.span(ring)[1] == (0, 0, 0)
+    ring.trim(1); route.prepare(batch); assert not route.state
+    full = BatchKVCache([0, 12, 20]); full.update_and_fetch(x[:3], x[:3]); mx.eval(full.state); full.filter(mx.array([1, 2]))
+    batch.uids, batch.prompt_cache = (1, 2), [full]; route.prepare(batch); assert route.span(full)[1] == (0, 8)
+    late, resumed = BatchRotatingKVCache(512, [0, 260, 265, 270, 275]), decode._BatchDecode(); resumed.layers[0] = (8, False)
+    late.update_and_fetch(mx.zeros((5, 2, 500, 128), mx.float16), mx.zeros((5, 2, 500, 128), mx.float16)); mx.eval(late.state); late.filter(mx.array([1, 2, 3, 4])); batch = SimpleNamespace(uids = range(4), prompt_cache = [late])
+    for n in range(501, 800):
+        if resumed.prepare(batch) or late in resumed.state: break
+        late.update_and_fetch(x[:, :, :1], x[:, :, :1])
+    assert n < 799 and resumed.span(late)[1] == (0, 0, 0, 0)
+
+
+@pytest.mark.parametrize("kv,share,width,start,pads,window,old,refused,hooks", [
+    (4, 6, 128, 253, [0, 7], None, False, 0, 2), (2, 8, 128, 254, [0, 7], 512, False, 0, 2), (2, 8, 128, 256, [0, 0], 257, False, 0, 4),
+    (1, 16, 256, 511, [0, 7], 512, False, 0, 0), (2, 8, 512, 511, [0, 0], None, False, 0, 0), (4, 6, 128, 664, [0, 7], None, True, 0, 0),
+    (4, 6, 128, 2048, [0, 0], None, False, 0, 0), (4, 6, 128, 2048, [0, 7], None, False, 0, 4), (4, 4, 128, 1023, [0, 7], None, False, 0, 1),
+    (4, 4, 128, 1040, [20, 30], None, False, 0, 4), (4, 6, 128, 270, [18, 22], None, False, 0, 1), (4, 6, 128, 253, [0, 7], None, False, 2, 0),
+])
+def test_batch_decode_attention_schedules_interception(monkeypatch, kv, share, width, start, pads, window, old, refused, hooks):
+    from mlx_vlm.models.cache import BatchKVCache, BatchRotatingKVCache; from unsloth_zoo.mlx import attention
+    model, b, probes = nn.Module().eval(), len(pads), []
+    monkeypatch.setattr(decode.nax, "kernel_probe_passed", lambda key, *_: probes.append(key) or not refused); monkeypatch.setattr(attention, "invariant_attention", lambda q, *a, **kw: q)
+    c, x, q = (BatchRotatingKVCache(window, pads) if window else BatchKVCache(pads)), mx.ones((b, kv, start - 1, width), mx.bfloat16), mx.ones((b, kv * share, 1, width), mx.bfloat16)
+    c.update_and_fetch(x, x); batch, route, count = SimpleNamespace(uids = range(b), prompt_cache = [c]), decode._BatchDecode(), 0
+    with monkeypatch.context() as mp:
+        mp.setattr(mx, "eval", lambda *_: pytest.fail("evaluated during probe")); route.prepare(batch)
+        with decode.batch_decode_attention(model, [c], route):
+            m, (k, v) = c.make_mask(1), c.update_and_fetch(x[:, :, :1], x[:, :, :1])
+            route(q, k, v, 0.125, None if old else (m if any(pads) else None), True if old else None)
+    if window and not hooks: monkeypatch.setattr(mx, "eval", lambda *_: pytest.fail("settled an impossible window"))
+    for t in range(4):
+        batch.uids = range(t + 1, t + 1 + b) if refused else range(b); route.prepare(batch); assert not refused or not route.pending
+        with decode.batch_decode_attention(model, [c], route):
+            armed = "update_and_fetch" in vars(c) or "make_mask" in vars(c); count += armed
+            m, (k, v) = c.make_mask(1), c.update_and_fetch(x[:, :, :1], x[:, :, :1])
+            if armed: assert route(q, k, v, 0.125, m if any(pads) else None) is q
+    assert count == hooks and probes == ([attention.BATCH_PROBE_KEY] if hooks or refused else [])
+    if hooks == 2 and window is None:
+        other = BatchKVCache(pads); other.update_and_fetch(x, x); other.left_padding, batch.prompt_cache[0] = c.left_padding, other
+        route.prepare(batch); assert not route.state and route.pending
+        for _ in range(3): other.update_and_fetch(x[:, :, :1], x[:, :, :1]); route.prepare(batch)
+        assert other in route.state; other.left_padding = mx.array([0, 9]); route.prepare(batch)
+    batch.prompt_cache.clear(); del c; assert not route.state and not route.pending
+
+
+def test_batch_decode_attention_discovers_runtime_eligibility_and_declines_unproven_scopes(monkeypatch):
+    from mlx_vlm.models import cache as runtime; from unsloth_zoo.mlx import attention, generate, utils as mlx_utils
+    if not attention.invariant_attention_available():
+        monkeypatch.setattr(decode.nax, "kernel_probe_passed", lambda key, *_: key == attention.BATCH_PROBE_KEY)
+    attention.install_fused_attention(); locked = []
+    _Lock = type("_L", (), {"__enter__": lambda s: locked.append(1), "__exit__": lambda s, *a: locked.append(0)})
+    with monkeypatch.context() as mp: mp.setattr(decode, "_PADDED_ROW_LOCK", _Lock()); assert decode._padded_row_active() is False and locked == [1, 0]
+    k, q, m0 = mx.ones((4, 2, 664, 128), mx.bfloat16), mx.ones((4, 32, 1, 128), mx.bfloat16), nn.Module().eval()
+    for kind, fn in (("sinks", lambda r, kk, vv, mk: attention.fused_sdpa_over(attention._NATIVE_SDPA)(q, kk, vv, scale = 0.125, mask = mk, sinks = mx.ones(32, q.dtype))), ("float", lambda r, kk, vv, mk: r(q, kk, vv, 0.125, mk.astype(mx.float32))),
+                     ("custom", lambda r, kk, vv, mk: r(q, kk, vv, 0.125, mx.ones(mk.shape, mx.bool_))), ("low", lambda r, kk, vv, mk: r(q[:, :4], kk, vv, 0.125, mk)), ("none", lambda *_: None)):
+        c, r = runtime.BatchKVCache([0, 7, 0, 13]), decode._BatchDecode(); c.update_and_fetch(k, k)
+        with monkeypatch.context() as mp:
+            mp.setattr(mx, "eval", lambda *_: pytest.fail(f"evaluated {kind}"))
+            for step in range(3):
+                r.prepare(SimpleNamespace(uids = range(step, step + 4) if step == 2 else range(4), prompt_cache = [c]))
+                with decode.batch_decode_attention(m0, [c], r):
+                    assert (step == 0) == ("update_and_fetch" in vars(c))
+                    mk, (kk, vv) = c.make_mask(1), c.update_and_fetch(k[:, :, :1], k[:, :, :1]); fn(r, kk, vv, mk)
+        assert r.layers == {0: False} and not r.state and not r.probe and not r.pending
+    mk_k, cs, mr = mx.ones((2, 4, 1024, 128), mx.bfloat16), [runtime.BatchKVCache([0, 7]) for _ in range(3)], decode._BatchDecode()
+    for c in cs: c.update_and_fetch(mk_k, mk_k)
+    mb = SimpleNamespace(uids = (0, 1), prompt_cache = cs); mr.prepare(mb)
+    with decode.batch_decode_attention(m0, cs, mr):
+        m, (k0, v0) = cs[0].make_mask(1), cs[0].update_and_fetch(mk_k[:, :, :1], mk_k[:, :, :1]); attention.fused_sdpa_over(attention._NATIVE_SDPA)(mx.ones((2, 32, 1, 128), mx.bfloat16), k0, v0, scale = 0.125, mask = m, sinks = mx.ones(32, mx.bfloat16))
+        for ci, nh in ((1, 16), (2, 32)): m, (kk, vv) = cs[ci].make_mask(1), cs[ci].update_and_fetch(mk_k[:, :, :1], mk_k[:, :, :1]); mr(mx.ones((2, nh, 1, 128), mx.bfloat16), kk, vv, 0.125, m)
+    mr.prepare(mb); assert mr.layers == {0: False, 1: (4, False), 2: (8, False)} and list(mr.state) == [cs[2]]
+    c_tr, r_tr = runtime.BatchKVCache([0, 7, 0, 13]), decode._BatchDecode(); c_tr.update_and_fetch(k, k); b_tr = SimpleNamespace(uids = range(4), prompt_cache = [c_tr]); r_tr.prepare(b_tr)
+    with decode.batch_decode_attention(m0, [c_tr], r_tr): pass
+    with decode.batch_decode_attention(m0, [c_tr], r_tr): mk, (kk, vv) = c_tr.make_mask(1), c_tr.update_and_fetch(k[:, :, :1], k[:, :, :1]); mx.eval(mx.compile(lambda x: (r_tr(x, kk, vv, 0.125, mk), x.sum())[1])(q))
+    with decode.batch_decode_attention(m0, [c_tr], r_tr): mk, (kk, vv) = c_tr.make_mask(1), c_tr.update_and_fetch(k[:, :, :1], k[:, :, :1]); r_tr(q, kk, vv, 0.125, mk)
+    r_tr.prepare(b_tr); assert r_tr.layers == {0: (16, False)} and c_tr in r_tr.state
+    c_nc, r_nc = runtime.BatchKVCache([0, 7, 0, 13]), decode._BatchDecode(); c_nc.update_and_fetch(k, k); r_nc.prepare(SimpleNamespace(uids = range(4), prompt_cache = [c_nc]))
+    for _ in range(4):
+        with decode.batch_decode_attention(m0, [c_nc], r_nc): pass
+    assert r_nc.layers == {0: False} and not r_nc.probe
+    Decoder = type("D", (nn.Module,), {"__call__": lambda s, ids, cache, inputs_embeds = None: (None if "make_mask" not in vars(cache[0]) else pytest.fail("hooked")) or ids.sum()})
+    model, cache = Decoder().eval(), runtime.BatchKVCache([0, 7, 0, 13]); cache.update_and_fetch(k, k)
+    with monkeypatch.context() as mp: mp.setattr(model, "named_modules", lambda: pytest.fail("walked modules")); assert generate._ForwardWidth(model)._batch_attention is None; forward = generate._ForwardWidth(model, batch_attention = True)
+    route, ids, prepared = forward._batch_attention, mx.ones((4, 1), mx.int32), []
+    monkeypatch.setattr(route, "prepare", lambda b: prepared.append(b) or decode._BatchDecode.prepare(route, b))
+    for spec in (True, False): generate._next_vlm_batch(SimpleNamespace(_generation_batch = SimpleNamespace(is_speculative = spec, _language_model = forward, uids = range(4), prompt_cache = [cache]), model = None, next = lambda: ((), ())))
+    assert len(prepared) == 1
+    mx.eval(forward(ids[:1], cache = [cache]), forward(mx.ones((4, 2), mx.int32), cache = [cache]), forward(ids, inputs_embeds = mx.ones((4, 1)), cache = [cache]), mx.compile(lambda x: forward(x, cache = [cache]))(ids))
+    with decode.batch_decode_attention(model, [cache], route): mk, (kk, vv) = cache.make_mask(1), cache.update_and_fetch(k[:, :, :1], k[:, :, :1]); route(q, kk, vv, 0.125, mk)
+    route.prepare(SimpleNamespace(uids = range(4), prompt_cache = [cache])); assert cache in route.state
+    cache._right_padding = mx.array([0, 0, 0, 1]); assert not decode._batch_cache_aligned(cache); del cache._right_padding
+    if hasattr(runtime, "RaggedBatchKVCache"):
+        ragged, other = runtime.RaggedBatchKVCache([0, 3]), decode._BatchDecode(); ragged.update_and_fetch(k[:2], k[:2]); other.layers[0] = (16, False); other.prepare(SimpleNamespace(uids = range(2), prompt_cache = [ragged]))
+        with decode.batch_decode_attention(model, [ragged], other):
+            ragged.trim_right([0, 1]); assert mx.array_equal(ragged.make_mask(1), type(ragged).make_mask(ragged, 1)); ragged.update_and_fetch(k[:2, :, :1], k[:2, :, :1]); assert attention._BATCH_DECODE.get().current is None
+        assert decode._batch_cache_update(ragged) is None
+    with decode.batch_decode_attention(model, [cache], route):
+        append = lambda **kw: (cache.make_mask(1, **kw), cache.update_and_fetch(k[:, :, :1], k[:, :, :1]))
+        mask, pair = append(); active = attention._BATCH_DECODE.get(); call = lambda m: active(q, *pair, 0.125, m); monkeypatch.setattr(attention, "invariant_attention", lambda *a, **kw: q)
+        assert call(mask) is q and call(mask[..., :pair[0].shape[2]]) is q and call(mask[..., -pair[0].shape[2]:]) is q and call(mask[..., ::-1]) is None
+        assert active(mx.ones((4, 128, 1, 128), mx.bfloat16), *pair, 0.125, mask) is q and attention.fused_sdpa_over(lambda *a, **kw: k)(q, *pair, scale = 0.125, mask = mask) is k
+        assert attention.fused_sdpa_over(attention._NATIVE_SDPA)(q, *pair, scale = 0.125, mask = mask, sinks = mx.ones(32, q.dtype)) is not q
+        with monkeypatch.context() as mp: mp.setattr(attention, "_NATIVE_SDPA", lambda *a, **kw: k); assert attention.fused_sdpa_over(attention._NATIVE_SDPA)(q, *pair, scale = 0.125, mask = mask) is k
+        for obj, name, val in ((mlx_utils, "mlx_training_patches_active", lambda: True), (decode._VERIFY_STATE, "attention", True)):
+            with monkeypatch.context() as mp: mp.setattr(obj, name, val, raising = False); assert call(mask) is None
+        def traced(x): assert active(x, *pair, 0.125, mask) is None; return x.sum()
+        mx.eval(mx.compile(traced)(q), mx.grad(traced)(q)); other_m, pair = append(right_padding = mx.array([0, 0, 0, 1])); assert call(other_m) is None
+        for mut in (lambda m: m.__setitem__((3, slice(None), slice(None), 0), False), lambda m: m.__setitem__((3, slice(None), slice(None), slice(None)), False)):
+            mask, pair = append(); sl = mask[..., :pair[0].shape[2]]; assert call(mx.array(mask)) is None; mut(sl); assert call(sl) is None and call(mask) is q; mut(mask); assert call(mask) is None
+        assert call(None) is call(mask.astype(mx.float32)) is active(q, *pair, 0.125, None, [0, 7, 0, 12]) is None; mask, pair = append()
+        assert call(mask) is q and all(active(q, v, v, 0.125, mask) is None for v in pair) and active(q[:, :2], *pair, 0.125, mask) is None
+        pair[1][3, :, 20, :] = 0; assert call(mask) is None; mask, pair = append(); changed = pair[0]; changed += 1; assert call(mask) is None
+        if hasattr(native, "_qwen3_5_left_padding_info"):
+            padded, pair = decode._padded_row_route(native, lambda *a, **kw: None, ()), cache.update_and_fetch(k[:, :, :1], k[:, :, :1]); cache.left_padding[1] = 12; assert padded(q, *pair, cache = cache, scale = 0.125, mask = None) is None
+    assert attention._BATCH_DECODE.get() is None; route.prepare(SimpleNamespace(uids = [0, 1, 2, 5], prompt_cache = [cache])); assert cache in route.state
+    with decode.batch_decode_attention(model, [cache], route): cache.update_and_fetch(k[:, :, :1], k[:, :, :1])
+    assert cache not in route.state; cache.left_padding = mx.array([0, 7, 0, cache._idx + 1]); route.prepare(SimpleNamespace(uids = [0, 1, 2, 4], prompt_cache = [cache])); assert not route.state
+    cache.update_and_fetch(k[:, :, :1], k[:, :, :1]); route.prepare(SimpleNamespace(uids = range(4), prompt_cache = [cache]))
+    for key, val in (("_unsloth_speculative_call", 1), (decode._FAST_VERIFY_PIN, False)):
+        with monkeypatch.context() as mp:
+            mp.setitem(vars(model), key, val)
+            with decode.batch_decode_attention(model, [cache], route): assert attention._BATCH_DECODE.get() is None
+    model.train()
+    with decode.batch_decode_attention(model, [cache], route): assert attention._BATCH_DECODE.get() is None

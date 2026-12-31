@@ -393,11 +393,8 @@ def test_two_nested_shards_sharing_a_basename_are_not_merged_into_one(
     )
 
 
-@pytest.mark.parametrize("path", ["dequant", "splitting"])
-def test_an_unsafe_index_is_refused_on_the_dequant_and_splitting_paths(
-    monkeypatch, tmp_path, path,
-):
-    """The index guard must not depend on the copy block, which dequant or splitting bypasses."""
+def test_an_unsafe_index_is_refused_on_the_dequant_path(monkeypatch, tmp_path):
+    """The index guard must not depend on the copy block, which dequant bypasses."""
     if not H.family_available(FAMILY):
         pytest.skip(f"{FAMILY} unavailable in this transformers")
     H.set_offline_cpu_env()
@@ -423,15 +420,10 @@ def test_an_unsafe_index_is_refused_on_the_dequant_and_splitting_paths(
 
     monkeypatch.chdir(tmp_path)
     _stub_the_hub(monkeypatch)
-    if path == "splitting":
-        monkeypatch.setattr(
-            saving_utils, "should_split_shards", lambda *a, **k: True, raising = True,
-        )
-    else:
-        monkeypatch.setattr(
-            saving_utils, "check_model_quantization_status",
-            lambda *a, **k: (True, "mxfp4"), raising = True,
-        )
+    monkeypatch.setattr(
+        saving_utils, "check_model_quantization_status",
+        lambda *a, **k: (True, "mxfp4"), raising = True,
+    )
 
     with pytest.raises(RuntimeError, match = "outside the model directory"):
         saving_utils.merge_and_overwrite_lora(

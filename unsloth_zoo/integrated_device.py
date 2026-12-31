@@ -3,6 +3,7 @@
 
 """Must not import torch at import: the allocator reads its configuration during torch initialization."""
 
+import ctypes
 import os
 import platform
 import sys
@@ -12,6 +13,8 @@ __all__ = [
     "read_board_identity",
     "is_tegra_board",
     "expandable_segments_unsupported",
+    "cuda_vmm_refused",
+    "drop_refused_expandable_segments",
     "cuda_props_are_integrated",
     "cuda_total_memory",
     "device_is_integrated_part",
@@ -336,3 +339,96 @@ def expandable_segments_unsupported():
     if is_tegra_board():
         return True
     return _tegra_device_visible_for_free()
+
+
+class _VMMProp(ctypes.Structure):
+    _fields_ = [
+        ("type", ctypes.c_int), ("handle_types", ctypes.c_int),
+        ("location_type", ctypes.c_int), ("location_id", ctypes.c_int),
+        ("win32_metadata", ctypes.c_void_p), ("flags", ctypes.c_ubyte * 8),
+    ]
+
+
+class _VMMAccess(ctypes.Structure):
+    _fields_ = [("location_type", ctypes.c_int), ("location_id", ctypes.c_int), ("flags", ctypes.c_int)]
+
+
+_CUDA_NOT_INITIALIZED = 3
+_CUDA_NOT_SUPPORTED = 801
+_VMM_SUPPORTED_ATTRIBUTE = 102
+_VMM_PAGE = 2 << 20  # torch's small-pool page size
+_POSIX_FD_HANDLE = 1  # torch 2.5+ asks for exportable memory, which a driver can refuse on its own
+
+
+def _vmm_refused_on(lib, index):
+    device, flag = ctypes.c_int(), ctypes.c_int(1)
+    if lib.cuDeviceGet(ctypes.byref(device), ctypes.c_int(index)) != 0:
+        return False
+    if lib.cuDeviceGetAttribute(ctypes.byref(flag), ctypes.c_int(_VMM_SUPPORTED_ATTRIBUTE), device) == 0 and not flag.value:
+        return True
+    size, zero = ctypes.c_size_t(_VMM_PAGE), ctypes.c_ulonglong(0)
+    address, handle = ctypes.c_ulonglong(), ctypes.c_ulonglong()
+    code = lib.cuMemAddressReserve(ctypes.byref(address), size, ctypes.c_size_t(0), zero, zero)
+    if code != 0:
+        return code == _CUDA_NOT_SUPPORTED
+    try:
+        prop = _VMMProp(type = 1, handle_types = _POSIX_FD_HANDLE, location_type = 1, location_id = index)
+        code = lib.cuMemCreate(ctypes.byref(handle), size, ctypes.byref(prop), zero)
+        if code != 0:
+            return code == _CUDA_NOT_SUPPORTED
+        try:
+            code = lib.cuMemMap(address, size, ctypes.c_size_t(0), handle, zero)
+            if code != 0:
+                return code == _CUDA_NOT_SUPPORTED
+            access = _VMMAccess(location_type = 1, location_id = index, flags = 3)
+            code = lib.cuMemSetAccess(address, size, ctypes.byref(access), ctypes.c_size_t(1))
+            lib.cuMemUnmap(address, size)
+            return code == _CUDA_NOT_SUPPORTED
+        finally:
+            lib.cuMemRelease(handle)
+    finally:
+        lib.cuMemAddressFree(address, size)
+
+
+def cuda_vmm_refused():
+    """Whether the driver refuses the VMM calls behind expandable segments (vGPU, issue 1446); None if not started."""
+    if _env_tristate(FORCE_ENV) is not None:
+        return False
+    try:
+        lib = ctypes.CDLL("libcuda.so.1")
+        count = ctypes.c_int()
+        code = lib.cuDeviceGetCount(ctypes.byref(count))
+        if code != 0:
+            return None if code == _CUDA_NOT_INITIALIZED else False
+        return any(_vmm_refused_on(lib, i) for i in range(count.value))
+    except Exception:
+        return False
+
+
+def drop_refused_expandable_segments(key, roundup = True, wait = True):
+    """Never calls cuInit, which would break a later fork: an unstarted driver is asked once torch starts it."""
+    value = os.environ.get(key, "")
+    if "expandable_segments:True" not in value:
+        return
+    refused = cuda_vmm_refused()
+    try:
+        import torch
+        if refused is None and wait:
+            torch.cuda._lazy_call(lambda: drop_refused_expandable_segments(key, roundup, wait = False))
+        if not refused:
+            return
+        value = ",".join(x for x in value.split(",") if x.strip() and not x.strip().startswith("expandable_segments:"))
+        if not value and roundup:
+            value = "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"
+        if value:
+            os.environ[key] = value
+        else:
+            del os.environ[key]
+        # torch may have read the variable already.
+        setter = getattr(torch._C, "_accelerator_setAllocatorSettings", None) or getattr(
+            torch._C, "_cuda_cudaCachingAllocator_set_allocator_settings", None
+        )
+        if setter is not None:
+            setter(",".join(x for x in (value, "expandable_segments:False") if x))
+    except Exception:
+        pass

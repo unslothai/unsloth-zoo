@@ -14,6 +14,12 @@ description = "Utils for Unsloth"
 readme = "README.md"
 requires-python = ">=3.9,<3.15"
 license = "LGPL-3.0-or-later"
+license-files = [
+    "LICENSE",
+    "COPYING",
+    "unsloth_zoo/_vendored/NOTICE",
+    "unsloth_zoo/_vendored/*/LICENSE",
+]
 keywords = ["ai", "llm",]
 authors = [
     {email = "info@unsloth.ai"},
@@ -75,6 +81,7 @@ include-package-data = false
 
 [tool.setuptools.package-data]
 unsloth_zoo = ["diffusion_studio/*.html"]
+"unsloth_zoo._vendored" = ["NOTICE", "*/LICENSE", "*/MANIFEST"]
 
 [tool.setuptools.packages.find]
 # unsloth_zoo* also matches unsloth_zoo_cache/.
