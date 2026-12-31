@@ -586,9 +586,8 @@ def _checkpoint_keys(model_name, token = None, revision = None, subfolder = None
 _BNB_STATE_KEY = re.compile(r"(.+)\.(?:weight\.quant_state\.bitsandbytes__\w+|SCB)$")
 
 
-def _keeps_transformers_matching(model_name, config, token, revision, probe_kwargs, variant = None):
+def _keeps_transformers_matching(quant, model_name, token, revision, probe_kwargs, variant = None):
     """CPU saves made before patch_should_convert_module hold routers and vision towers in 4-bit."""
-    quant = _checkpoint_quant_config(model_name, config = config, token = token, revision = revision, **probe_kwargs)
     if quant is None:
         return False
     if _quant_method_of({"quantization_config": quant}) != "bitsandbytes":
@@ -1746,8 +1745,9 @@ class FastCPUModel:
         if quantization_config is None and kwargs.get("gguf_file"):
             # Keep a caller's GgufConfig: gguf_packed = True needs packed blocks, not dense weights.
             quantization_config = caller_gguf_config or _gguf_dequantize_config()
-        stored_method = None if kwargs.get("gguf_file") else _checkpoint_quant_method(
+        stored_quant = _checkpoint_quant_config(
             model_name, config = kwargs.get("config"), token = token, revision = revision, **probe_kwargs)
+        stored_method = None if kwargs.get("gguf_file") else _quant_method_of({"quantization_config": stored_quant})
         if quantization_config is None and stored_method == "mxfp4":
             quantization_config = _trainable_mxfp4_config()
         if quantization_config is not None:
@@ -1808,7 +1808,7 @@ class FastCPUModel:
             packed_experts = load_4bit_experts(_checkpoint_keys(
                 model_name, token = token, revision = revision, variant = kwargs.get("variant"), **probe_kwargs))
         own_matching = transformers_skip_matching(_keeps_transformers_matching(
-            model_name, kwargs.get("config"), token, revision, probe_kwargs, kwargs.get("variant")))
+            stored_quant, model_name, token, revision, probe_kwargs, kwargs.get("variant")))
         with warnings.catch_warnings(), decoded_weights, own_matching, packed_experts or contextlib.nullcontext():
             warnings.simplefilter("ignore")
             model = None
@@ -1841,7 +1841,7 @@ class FastCPUModel:
             drop_modelopt_quantization_config(model)
         unpacked = _dequantize_compressed_linears(model)
         unpacked = bool(_drop_reverse_fp8_conversions(model)) or unpacked
-        if stored_method == "mxfp4" and dtype == torch.float32 and not auto_dtype:
+        if stored_method == "mxfp4" and load_kwargs[_DTYPE_KWARG] == torch.float32:
             for param in model.parameters():  # transformers 4 unpacks MXFP4 to bfloat16 only
                 if param.dtype == torch.bfloat16:
                     param.data = param.data.float()

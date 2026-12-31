@@ -120,3 +120,43 @@ def test_full_finetuning_refuses_weights_that_stay_packed():
     model.weight = torch.nn.Parameter(torch.zeros(4, 4, dtype = torch.uint8), requires_grad = False)
     with pytest.raises(RuntimeError, match = "org/x stores weight packed"):
         loader._unpack_for_full_finetuning(model, torch.float32, "org/x")
+
+
+@_plain
+def test_mxfp4_linears_stay_in_bf16_when_asked(mxfp4, monkeypatch):
+    want = _logits(_load(mxfp4, load_in_4bit = False))
+    monkeypatch.setenv("UNSLOTH_CPU_FROZEN_BF16", "1")
+    model = _load(mxfp4, load_in_4bit = False)
+    assert model.model.layers[0].self_attn.q_proj.weight.dtype == torch.bfloat16
+    torch.testing.assert_close(_logits(model), want)
+
+
+@_plain
+@pytest.mark.parametrize("layout", ["gpt_oss"])
+def test_unpacked_experts_replace_the_old_ones_one_layer_at_a_time(checkpoint, layout, monkeypatch):
+    import weakref
+    alive, unpack = [], loader.unpack_4bit_experts
+
+    def watched(model, dtype):
+        old = [weakref.ref(p) for n, p in model.named_parameters() if ".experts." in n and p.dim() == 2]
+        replace = type(model).set_submodule
+
+        def set_submodule(self, *args, **kwargs):
+            replace(self, *args, **kwargs)
+            alive.append(sum(ref() is not None for ref in old) / len(old))
+
+        monkeypatch.setattr(type(model), "set_submodule", set_submodule)
+        unpack(model, dtype)
+
+    monkeypatch.setattr(loader, "unpack_4bit_experts", watched)
+    _load(checkpoint[0], load_in_4bit = False, full_finetuning = True)
+    assert alive == [0.5, 0]
+
+
+@_plain
+@pytest.mark.parametrize("layout", ["per_expert"])
+def test_a_plain_load_reads_the_quantization_once(checkpoint, layout, monkeypatch):
+    calls, read = [], loader._checkpoint_quant_config
+    monkeypatch.setattr(loader, "_checkpoint_quant_config", lambda *a, **k: calls.append(a) or read(*a, **k))
+    _load(checkpoint[1], load_in_4bit = False)
+    assert len(calls) == 1

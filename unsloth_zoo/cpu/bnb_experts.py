@@ -543,15 +543,23 @@ def finish_4bit_experts(model, replaced = (), dtype = None):
 
 def unpack_4bit_experts(model, dtype):
     """The per-expert Linears are already dense; only packed 4-bit stacks need decoding."""
-    for name, module in list(model.named_modules()):
+    for name in [name for name, _ in model.named_modules()]:
+        try:
+            module = model.get_submodule(name)
+        except AttributeError:
+            continue  # a Linear of an experts module replaced below
         fused = getattr(type(module), "_unsloth_fused_class", None)
         if fused is not None:
             with torch.device("meta"):
                 dense = fused(model.config.get_text_config())
             for stack in _STACKS:
                 linears = getattr(module, stack + "s")
-                setattr(dense, stack, torch.nn.Parameter(torch.stack([x.weight.detach().t() for x in linears]).to(dtype)))
-                bias = torch.stack([x.bias.detach() for x in linears]).to(dtype)
+                weights = torch.empty(getattr(dense, stack).shape, dtype = dtype)
+                bias = torch.empty(getattr(dense, stack + "_bias").shape, dtype = dtype)
+                for expert, linear in enumerate(linears):
+                    weights[expert], bias[expert] = linear.weight.detach().t(), linear.bias.detach()
+                    linear.weight = linear.bias = None
+                setattr(dense, stack, torch.nn.Parameter(weights))
                 setattr(dense, stack + "_bias", torch.nn.Parameter(bias))
             model.set_submodule(name, dense.train(module.training))
             continue
