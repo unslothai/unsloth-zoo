@@ -550,6 +550,7 @@ def test_distillation_rows_with_media_are_refused():
     clip = [{"role": "user", "content": [{"type": "audio", "audio": "a"}]}]
     table = __import__("datasets").Dataset.from_list
     for row in ({"messages": asked}, {"messages": clip}, {"prompt": asked, "completion": "b"}, {"prompt": "a", "video": "a"},
+                {"input_ids": [1, 2], "conversations": [{"from": "user", "value": asked[0]["content"]}]},
                 {"input_ids": [1, 2], "labels": [-100, 2], "images": ["a"]}, {"input_ids": [1, 2], "pixel_values": 0}):
         for data in ([row], table([row])):
             with pytest.raises(ValueError, match="holds images"):
@@ -669,7 +670,10 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     trainer.args = MLXDistillationConfig(output_dir="/tmp/d", use_vllm=True, generation_kwargs={"n": 2})
     with pytest.raises(ValueError, match="n=1"):
         trainer._distillation_vllm_params("student")
-    # TRL's completions/* metrics: one value per generation (a training window, an eval batch), averaged over the log.
+    monkeypatch.setattr(vllm_utils, "rollout_engine", None)
+    trainer._image_prompts = object()
+    with pytest.warns(UserWarning, match="samples on MLX"):
+        assert trainer._distillation_vllm_params("student") is None
     trainer = MLXDistillationTrainer.__new__(MLXDistillationTrainer)
     trainer.args = MLXDistillationConfig(output_dir=str(tmp_path), log_completions=True, per_device_train_batch_size=4)
     trainer.tokenizer = types.SimpleNamespace(eos_token_id=2, pad_token_id=0, decode=lambda ids, **k: str(ids))
@@ -677,7 +681,7 @@ def test_distillation_trainer_samples_every_prompt_at_its_temperature(monkeypatc
     sampled = (mx.array([[1, 5, 7, 0], [1, 5, 6, 6]]), mx.array([[0, 3], [0, 4]]), mx.array([[-100, 5, 7, -100], [-100, 5, 6, 6]]))
     rows, trainer._global_step = [tuple(part[i:i + 1] for part in sampled) for i in (0, 1)], 0
     for mode in ("train", "eval"):
-        hook = trainer._distillation_batch_hook(lambda batch, visit: (batch, True), None, mode)
+        hook = trainer._distillation_batch_hook(lambda batch, *_: (batch, True), None, mode)
         for visit, row in enumerate(rows):
             hook(row, visit)
     assert trainer._pop_distillation_metrics("train") == {

@@ -57,7 +57,30 @@ mlm_model = BertForMaskedLM(BertConfig(
 mlm_trainer = Trainer(model = mlm_model, args = args, compute_loss_func = lambda outputs, labels, num_items_in_batch = None: outputs.logits.sum())
 mlm_batches = [{"input_ids": torch.randint(1, 64, (2, 5)), "labels": torch.randint(1, 64, (2, 5))} for _ in range(2)]
 _, mlm_count = mlm_trainer.get_batch_samples(iter(mlm_batches), 2, torch.device("cpu"))
+def evaluated(trainer, data, mean):
+    return [float(trainer.prediction_step(trainer.model, dict(b), prediction_loss_only = True)[0]) for b in data], \
+        [float(mean(trainer.model(**{k: v for k, v in b.items() if k != "labels"}).logits, b["labels"])) for b in data]
+
+ce = torch.nn.functional.cross_entropy
+def next_token(logits, labels):
+    return ce(logits[:, :-1].flatten(0, 1).float(), labels[:, 1:].flatten())
+answers = [{**b, "labels": b["labels"].masked_fill(torch.arange(b["labels"].shape[1]) < 2, -100)} for b in batches]
+nothing = {**batches[0], "labels": torch.full_like(batches[0]["labels"], -100)}
+nothing["labels"][:, 0] = 5  # only labels that nothing predicts
+for m in (model, cls_model, mlm_model): m.eval()
 print("RESULT " + json.dumps({
+    "evals": {
+        "all tokens": evaluated(trainer, batches, next_token),
+        "answers": evaluated(trainer, answers, next_token),
+        "shift_labels": evaluated(trainer, [{**b, "shift_labels": torch.nn.functional.pad(b["labels"], (0, 1), value = -100)[:, 1:].contiguous()}
+                                            for b in batches], next_token),
+        "classification": evaluated(Trainer(model = cls_model, args = args), cls_batches, ce),
+        "masked LM": evaluated(Trainer(model = mlm_model, args = args), mlm_batches,
+                               lambda logits, labels: ce(logits.flatten(0, 1), labels.flatten())),
+    },
+    "eval_patched": hasattr(Trainer._get_num_items_in_batch, "__wrapped__"),
+    "nothing": float(trainer.prediction_step(model, nothing, prediction_loss_only = True)[0]),
+    "rows": trainer._get_num_items_in_batch([[{"prompt": "a"}]], torch.device("cpu")),  # GRPO batches are lists
     "mlm_count": None if mlm_count is None else int(mlm_count),
     "cls_count": None if cls_count is None else int(cls_count),
     "count": None if count is None else int(count),
@@ -90,6 +113,11 @@ def test_cpu_route_counts_shifted_causal_targets():
     assert res["count"] == res["shifted"], res
     assert res["cls_count"] == 4, res
     assert res["mlm_count"] == 20, res
+    assert res["rows"] is None, res
+    for name, (losses, by_hand) in res["evals"].items():
+        assert losses == pytest.approx(by_hand, rel = 1e-5), name
+    if res["eval_patched"]:  # newer transformers count right themselves, and log nan here
+        assert res["nothing"] == 0, res
 
 
 def test_kill_switch_keeps_transformers_count():

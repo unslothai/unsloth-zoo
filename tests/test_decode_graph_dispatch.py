@@ -59,12 +59,15 @@ def test_bf16_gate_without_the_graph_scope_is_mains(R):
         assert R.bf16_routes(one_token, rows, slots, graph_step = False) == main
 
 
-def test_bf16_gate_in_a_graph_step_routes_every_row_below_sm80(R, monkeypatch):
+def test_bf16_gate_in_a_graph_step_stops_where_the_kernel_changes_its_tiles_below_sm80(R, monkeypatch):
     monkeypatch.setattr(R, "_SLOTS_PINNED", False)
-    # Below sm80 grouped_mm cannot be captured, so up to GRAPH_MAX_SLOTS route.
-    assert R.bf16_routes(True, 4, 32, graph_step = True)
-    assert R.bf16_routes(True, 16, 128, graph_step = True)
-    assert not R.bf16_routes(True, 16, R.GRAPH_MAX_SLOTS + 1, graph_step = True)
+    # ms per token on a T4, routed against eager: 8 slots 14 / 20, 16 slots 18 / 23, 24 slots 41 / 24, 48 slots 787 / 25.
+    for rows, top_k in ((1, 4), (2, 4), (4, 4), (1, 8), (2, 8)):
+        assert R.bf16_routes(True, rows, rows * top_k, graph_step = True)
+    for rows, top_k in ((6, 4), (8, 4), (16, 4), (3, 8), (4, 8), (16, 8)):
+        assert not R.bf16_routes(True, rows, rows * top_k, graph_step = True)
+    if R._EXPERT_CONFIG is None:
+        assert R._expert_config(R.BF16_GRAPH_MAX_SLOTS) != R._expert_config(R.BF16_GRAPH_MAX_SLOTS + 1)
     # sm80+ keeps its cap: Triton grouped GEMM captures there.
     for rows, top_k in itertools.product((1, 4, 16), (2, 8)):
         slots = rows * top_k
@@ -74,6 +77,29 @@ def test_bf16_gate_in_a_graph_step_routes_every_row_below_sm80(R, monkeypatch):
 def test_explicit_slot_cap_is_kept_in_graph_steps(R, monkeypatch):
     monkeypatch.setattr(R, "_SLOTS_PINNED", True)
     assert R.bf16_routes(True, 4, 32, graph_step = True) == R.bf16_routes(True, 4, 32)
+
+
+def test_prefill_and_training_never_read_the_graph_cap(R, monkeypatch):
+    for cap in (0, 10 ** 6):
+        monkeypatch.setattr(R, "BF16_GRAPH_MAX_SLOTS", cap)
+        assert R.bf16_routes(True, 1, 8) and not R.bf16_routes(True, 2, 16) and not R.bf16_routes(False, 512, 4096)
+    with S.graph_generate():   # the prefill of a recorded generate()
+        assert not R._graph_decode_step()
+    seen = []
+    monkeypatch.setattr(R, "triton", R.triton or object())
+    monkeypatch.setattr(R, "routed_mode", lambda: seen.append(1) or "0")
+    x, module = types.SimpleNamespace(is_cuda = True), torch.nn.Module()
+    with S.graph_generate(), S.graph_decode_step():
+        for grad, training, reads in ((True, False, []), (False, True, []), (False, False, [1])):
+            with torch.set_grad_enabled(grad):
+                assert R.routed_moe_forward(module.train(training), x, None, None) is None and seen == reads
+
+
+def test_the_graph_cap_is_read_per_card(R, monkeypatch):
+    monkeypatch.setattr(R, "_SLOTS_PINNED", False)
+    monkeypatch.setattr(R, "_SUB_SM80_DEVICES", frozenset({1}))   # a split model: cuda:1 is below sm80, cuda:0 is not
+    routes = [R.bf16_routes(not R.routed_16bit_supported(torch.device("cuda", i)), 8, 32, graph_step = True) for i in (0, 1)]
+    assert routes == [True, False]
 
 
 def test_nf4_gate(R, monkeypatch):

@@ -4,6 +4,7 @@
 import ast
 import contextlib
 import functools
+import importlib.util
 import inspect
 import linecache
 import sys
@@ -801,7 +802,10 @@ TEMPORARY_PATCHES.append(patch_Gemma4AudioModel_eager_mask)
 
 def patch_Gemma4ClippableLinear_peft_reload():
     try:
-        from transformers.models.gemma4.modeling_gemma4 import Gemma4ClippableLinear
+        if "transformers.models.gemma4.modeling_gemma4" not in sys.modules and (
+            importlib.util.find_spec("transformers.models.gemma4") is None
+        ):
+            return
         from peft.tuners.lora.model import LoraModel
     except ImportError:
         return
@@ -822,10 +826,8 @@ def patch_Gemma4ClippableLinear_peft_reload():
         current_key=None,
         **kwargs,
     ):
-        # Also match by name: the compiler emits a duplicate class, so isinstance fails on compiled models. #6089
-        if isinstance(target, Gemma4ClippableLinear) or (
-            type(target).__name__ == "Gemma4ClippableLinear" and hasattr(target, "linear")
-        ):
+        # Match by name: compiled models carry a duplicate class, so isinstance fails. #6089
+        if any(x.__name__ == "Gemma4ClippableLinear" for x in type(target).__mro__) and hasattr(target, "linear"):
             return original_create_and_replace(
                 self,
                 peft_config,
