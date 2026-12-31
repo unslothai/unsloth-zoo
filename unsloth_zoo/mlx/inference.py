@@ -28346,9 +28346,8 @@ def _banded_source_matches(code, expected):
 
 
 def _banded_call_sites(original, code):
-    # Route the mask builder, the sink concatenation and SDPA of the per-tile `attend` closure through the helpers.
     tree = copy.deepcopy(_function_ast(code))
-    tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend")]
+    tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend", "_banded_full")]
     inner, = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "attend"]
     sites = []
     for index, stmt in reversed(list(enumerate(inner.body))):
@@ -28371,6 +28370,14 @@ def _banded_call_sites(original, code):
             inner.body.insert(index, ast.Assign(targets = [target], value = joined))
             sites.append(name)
     assert sites == ["mx.fast.scaled_dot_product_attention", "banded_additive_mask"]
+    split, = [i for i, stmt in enumerate(tree.body)
+              if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "step == length"]
+    tree.body[split:split] = ast.parse("""
+if step < length and not packed:
+    out = _banded_full(self, q, k, v, r, proj, sinks, padding, shape_ref, size, step)
+    if out is not None:
+        return out
+""").body
     return _function_from_ast(original, tree)
 
 
@@ -28422,9 +28429,9 @@ def _traced_arrays(*arrays):
     return _TRACED.seen
 
 
-def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+def _transformed(q, k, v, kwargs, *, check_untraced_grad = True, extra = ()):
     """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
-    arrays = (q, k, v)
+    arrays = (q, k, v, *extra)
     for operand in (kwargs["mask"], kwargs.get("sinks")):
         if isinstance(operand, mx.array):
             arrays += (operand,)
@@ -28449,7 +28456,7 @@ def _relative_reference(dispatch, builder, proof, kwargs):
     return reference
 
 
-def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
+def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs, *, split_step = None):
     # Past a class's first-use check neither the proven mask nor its sink-extended copy is evaluated.
     route = attention.relative_attention_route(q, k, v, proof.rel, proof.proj, proof.sinks, proof.sliding,
                                                proof.extent, proof.left_padding)
@@ -28458,29 +28465,54 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     verdict = _RELATIVE_VERDICTS.get((route, dispatch))
     if verdict is False or (verdict is None and _SCOPED_MOE_TRACE.get()):
         return None
+    extra = ()
+    if split_step is not None:
+        if k.shape[2] + route.block_q >= 2**31:
+            return None
+        for rows in (split_step, q.shape[2] % split_step or split_step):
+            tile = route._replace(align_q = rows % route.block_q == 0)
+            if rows < attention._RELATIVE_MIN_ROWS or not _RELATIVE_VERDICTS.get((tile, dispatch)):
+                return None
+        extra = tuple(a for a in (proof.rel, proof.proj, proof.left_padding) if a is not None)
     # Adapted or training layers keep the native path; the fused kernel serves frozen inference only.
-    if any(module.training or "lora_a" in module for module in layer.modules()) or _transformed(q, k, v, kwargs):
+    if (any(module.training or "lora_a" in module for module in layer.modules())
+            or _transformed(q, k, v, kwargs, extra = extra)):
         return None
-    if verdict is None:
-        probe = attention.relative_attention_probe_bytes(route, q.shape[0])
-        if probe > _RELATIVE_PROBE_BYTES:
-            _RELATIVE_VERDICTS[route, dispatch] = False
+    operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
+    scale = kwargs["scale"]
+    if verdict:
+        return attention.relative_attention(route, *operands, scale, proof.offset)
+
+    probe = attention.relative_attention_probe_bytes(route, q.shape[0])
+    if probe > _RELATIVE_PROBE_BYTES:
+        _RELATIVE_VERDICTS[route, dispatch] = False
+        return None
+
+    sample_q, sample_rel, sample_sinks, offset = q, proof.rel, proof.sinks, proof.offset
+    if split_step is not None:
+        # An unaligned tile shares this verdict, which another thread can publish after the read.
+        rows = route.block_q + q.shape[2] % route.block_q
+        if rows > split_step:
             return None
-        operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
-        if (q.nbytes + _RELATIVE_PROBE_TILE + probe
-                + sum(a.nbytes for a in operands if a is not None) > _RELATIVE_PROBE_BYTES):
-            return None
-    out = attention.relative_attention(route, q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding,
-                                       kwargs["scale"], proof.offset)
-    if out is None or verdict:
-        return out
-    reference = dispatch(q, k, v, **kwargs)
+        offset += q.shape[2] - rows
+        sample_q, sample_rel, sample_sinks = q[:, :, -rows:], proof.rel[:, -rows:], proof.sinks[:, :, -rows:]
+        probe += 2 * q.shape[0] * q.shape[1] * rows * k.shape[2] * q.itemsize + sample_q.nbytes
+    sample = (sample_q, k, v, sample_rel, proof.proj, sample_sinks, proof.left_padding)
+    if (sample_q.nbytes + _RELATIVE_PROBE_TILE + probe
+            + sum(a.nbytes for a in sample if a is not None) > _RELATIVE_PROBE_BYTES):
+        return None
+
+    out = attention.relative_attention(route, *sample, scale, offset)
+    if out is None:
+        return None
+    native = _relative_reference(dispatch, builder, proof, kwargs)
+    reference = (dispatch(q, k, v, **kwargs) if split_step is None
+                 else native(sample_q, k, v, sample_rel, proof.proj, sample_sinks, offset, proof.left_padding))
     _staged_ready()
     mx.eval(reference)
     try:
         # On M5 (MLX 0.32.5 and 0.33.0), some NAX builds fail only on later blocks.
-        proven = attention.relative_attention_probe(route, q.shape[0], proof.proj, kwargs["scale"],
-                                                    _relative_reference(dispatch, builder, proof, kwargs))
+        proven = attention.relative_attention_probe(route, q.shape[0], proof.proj, scale, native)
         if proven:
             mx.eval(out)
     except RuntimeError as error:
@@ -28496,6 +28528,8 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     if not verdict and out is not None:
         logger.warning("the fused relative attention differs from the native mask and attention for %s; the "
                        "native path stays in use", route)
+    if split_step is not None:
+        return attention.relative_attention(route, *operands, scale, proof.offset) if verdict else None
     return out if verdict else reference
 
 
@@ -28693,17 +28727,20 @@ def _banded_attention_route(cls, language, producer):
         return (vars(cls).get("_attention") is route and original.__code__ is call_code
                 and original.__defaults__ is adapted.__defaults__ and original.__kwdefaults__ is adapted.__kwdefaults__)
 
+    def mask_inputs_match(native, rel, proj, offset, size, sliding, extent, left_padding, shape_ref):
+        return (_mask_pins_ok(native) and mx.default_device() == mx.gpu
+               and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
+               and all(type(n) is int for n in (offset, size, sliding, extent))
+               and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
+               and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
+               and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
+               and 0 < extent < 2**31 and 0 <= sliding < 2**31
+               and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],)))
+
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # Last key: key 0 is outside the band, or bounded clipping keeps its self-key finite; single row is scope.
+        # A future or out-of-band key witnesses the mask, as does a bounded self-key on the single-row path.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
-        matched = (_mask_pins_ok(native) and mx.default_device() == mx.gpu
-                   and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
-                   and all(type(n) is int for n in (offset, size, sliding, extent))
-                   and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
-                   and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
-                   and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
-                   and 0 < extent < 2**31 and 0 <= sliding < 2**31
-                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],)))
+        matched = mask_inputs_match(native, rel, proj, offset, size, sliding, extent, left_padding, shape_ref)
         proven = (matched
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
                        or (rel.shape[1] == 1 and rel_bound is not None
@@ -28777,6 +28814,25 @@ def _banded_attention_route(cls, language, producer):
                 return dispatch(q, k, v, **kwargs)
         return native(q, k, v, **kwargs)
 
+    def full(layer, q, k, v, rel, proj, sinks, padding, shape_ref, size, step):
+        if (os.environ.get("UNSLOTH_MLX_INKLING2_ATTN", "1") == "0"
+                or mx.concatenate is not _BANDED_CONCAT or not owns(layer)):
+            return None
+        dispatch = attention._unmasked_rows_dispatch(mx.fast.scaled_dot_product_attention)
+        sliding, extent = layer.sliding, layer.rel_extent
+        offset = size - q.shape[2]
+        if (dispatch is None or not mask_inputs_match(language.banded_additive_mask, rel, proj, offset, size,
+                                                      sliding, extent, padding, shape_ref)
+                or size - 1 < (min(sliding, extent) if sliding else extent)
+                or not all(type(a) is mx.array and a.ndim == 4 for a in (q, k, v, sinks))
+                or sinks.shape != (*q.shape[:3], 1) or rel.shape[:3] != (q.shape[0], q.shape[2], q.shape[1])
+                or k.shape[2] != size + 1):
+            return None
+        proof = _BandedProof(offset, rel, proj, sliding, extent, padding, sinks)
+        # The transform probe only needs a broadcastable array mask.
+        return _relative_attend(dispatch, builder, layer, proof, q, k, v,
+                                {"scale": layer.head_dim**-0.5, "mask": sinks}, split_step = step)
+
     @functools.wraps(original)
     def route(self, /, *args, **kwargs):
         clipped = getattr(_BANDED_REL_STATE, "clipped", None)
@@ -28793,7 +28849,7 @@ def _banded_attention_route(cls, language, producer):
             else:
                 _BANDED_REL_STATE.bound = None
             try:
-                return adapted(produce, join, attend, self, *args, **kwargs)
+                return adapted(produce, join, attend, full, self, *args, **kwargs)
             finally:
                 _BANDED_REL_STATE.bound = prev_bound
         return original(self, *args, **kwargs)
