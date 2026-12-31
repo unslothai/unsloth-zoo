@@ -18,18 +18,24 @@ import unsloth_zoo.mlx.trainer as trainer_mod
 import unsloth_zoo.mlx.utils as mlx_utils
 
 
+_NAN_TOKEN = 62
+
+
 class _TinyLM(nn.Module):
-    def __init__(self, compute=mx.float16):
+    def __init__(self, compute=mx.float16, dim=8):
         super().__init__()
-        self.embed = nn.Embedding(64, 8)
-        self.proj = nn.Linear(8, 64, bias=False)
-        self.frozen_norm = mx.ones((8,), dtype=compute)
+        self.embed = nn.Embedding(64, dim)
+        self.drop = nn.Dropout(0.1)
+        self.proj = nn.Linear(dim, 64, bias=False)
+        self.frozen_norm = mx.ones((dim,), dtype=compute)
         self.compute = compute
         self._config = {"model_type": "tiny"}
         self.freeze(keys=["frozen_norm"])
 
     def __call__(self, input_ids):
-        h = self.embed(input_ids).astype(self.compute) * self.frozen_norm
+        h = self.embed(input_ids)
+        h = mx.where((input_ids == _NAN_TOKEN)[..., None], mx.array(float("nan"), h.dtype), h)
+        h = self.drop(h.astype(self.compute) * self.frozen_norm)
         return h @ self.proj.weight.astype(self.compute).T
 
 
@@ -41,13 +47,14 @@ _CLIPS = {
 }
 
 
-def _batches(n, width=10):
-    ids = mx.array([list(range(1, width + 1))], dtype=mx.int32)
-    lengths = mx.array([[0, width - 1]], dtype=mx.int32)
-    return [(ids, lengths, None) for _ in range(n)]
+def _batches(firsts, width=10):
+    # A plain list of batches would never compile.
+    rows = [mlx_utils._FiniteTextRow(tuple(range(first, first + width)), offset=0) for first in firsts]
+    return mlx_utils.FiniteTextBatchPlan(rows, [(i,) for i in range(len(rows))], max_seq_length=64, pad_id=0)
 
 
-def _trainer(out_dir, steps, compile_, save_steps=0, clip="none", compute=mx.float16, accum=1, **config):
+def _trainer(out_dir, steps, compile_, save_steps=0, clip="none", compute=mx.float16, accum=1, dim=8, firsts=None,
+             **config):
     mx.random.seed(0)
     args = trainer_mod.MLXTrainingConfig(
         max_steps=steps, gradient_accumulation_steps=accum, logging_steps=1, save_steps=save_steps,
@@ -55,11 +62,41 @@ def _trainer(out_dir, steps, compile_, save_steps=0, clip="none", compute=mx.flo
         cast_norm_output_to_input_dtype=False, disable_memory_limits=True, output_dir=str(out_dir),
         **_CLIPS[clip], **config,
     )
-    trainer = trainer_mod.MLXTrainer(_TinyLM(compute), types.SimpleNamespace(pad_token_id=0, eos_token_id=2),
+    trainer = trainer_mod.MLXTrainer(_TinyLM(compute, dim), types.SimpleNamespace(pad_token_id=0, eos_token_id=2),
                                      [{"text": f"row {i}"} for i in range(4)], args=args)
-    trainer._prepare_data = lambda _is_vlm: (_batches(steps * accum), None)
+    trainer._prepare_data = lambda _is_vlm: (_batches(firsts or [1] * (steps * accum)), None)
     trainer.save_model = lambda *_a, **_kw: None
+    train = trainer.train
+
+    def checked(**kw):
+        result = train(**kw)
+        assert (result["compile_scope"] == "full_step") == compile_
+        return result
+
+    trainer.train = checked
     return trainer
+
+
+def _optimizer_state(trainer):
+    return dict(tree_flatten(trainer.callback_handler.optimizer.state))
+
+
+def _same(a, b):
+    return a.keys() == b.keys() and all(mx.array_equal(a[k], b[k]).item() for k in a)
+
+
+def _record_fits(monkeypatch):
+    """The scale before and after each batch that may search for one."""
+    scales, fit = [], trainer_mod._Float16LossScaler.fit
+
+    def recorded(self, *args):
+        before = self.state_dict()["scale"]
+        out = fit(self, *args)
+        scales.append((before, self.state_dict()["scale"]))
+        return out
+
+    monkeypatch.setattr(trainer_mod._Float16LossScaler, "fit", recorded)
+    return scales
 
 
 def _params(trainer):
@@ -255,8 +292,81 @@ def test_no_batch_is_lost_while_the_scale_is_found(cpu, gate, init_scale, tmp_pa
     known = _trainer(tmp_path / "b", 4, compile_, clip=clip, accum=accum)
     known.train()
     assert known._fp16_loss_scaler.state_dict() == scale and mx.random.state[0].tolist() == key
-    a, b = _params(found), _params(known)
-    assert all(mx.array_equal(a[k], b[k]).item() for k in a)
+    assert _same(_params(found), _params(known)) and _same(_optimizer_state(found), _optimizer_state(known))
+
+
+@pytest.mark.parametrize("compile_", [False, True])
+def test_micro_batches_that_fit_at_different_scales_keep_their_weight(cpu, init_scale, tmp_path, monkeypatch, compile_):
+    def run(name):
+        trainer = _trainer(tmp_path / name, 1, compile_, accum=3, firsts=[1, 40, 20])
+        trainer.model.embed.weight[40:50] *= 256.0
+        trainer.train()
+        return trainer
+
+    init_scale(2.0 ** 24)
+    scales = _record_fits(monkeypatch)
+    found = run("a")
+    first, second, third = scales
+    assert first[1] > second[1] == third[1] and found._fp16_loss_scaler.state_dict()["skipped"] == 0
+    init_scale(second[1], tries=0)
+    known = run("b")
+    # Powers of two scale float16 gradients exactly, down to its subnormals.
+    a, b = _optimizer_state(found), _optimizer_state(known)
+    assert a.keys() == b.keys() and any(mx.any(v != 0).item() for k, v in a.items() if k.endswith(".m"))
+    assert all(mx.allclose(a[k], b[k], rtol=1e-3, atol=1e-7).item() for k in a)
+
+
+@pytest.mark.parametrize("compile_", [False, True])
+def test_only_batches_before_the_first_update_search(cpu, init_scale, tmp_path, monkeypatch, compile_):
+    init_scale(1024.0)
+    scales = _record_fits(monkeypatch)
+    _trainer(tmp_path / "a", 4, compile_, accum=2).train()
+    assert scales == [(1024.0, 1024.0)] * 2
+    for compute in (mx.bfloat16, mx.float32):
+        _trainer(tmp_path / str(compute), 4, compile_, compute=compute).train()
+    assert len(scales) == 2
+
+
+def test_the_search_needs_no_more_memory_than_a_step(cpu, init_scale, tmp_path):
+    init_scale(2.0 ** 24)
+    trainer = _trainer(tmp_path, 3, True, dim=8192)
+    peaks = []
+    trainer.add_step_callback(lambda *a, **k: (peaks.append(mx.get_peak_memory()), mx.reset_peak_memory()))
+    mx.eval(trainer.model.parameters())
+    mx.reset_peak_memory()
+    held = mx.get_active_memory()
+    trainer.train()
+    assert peaks[0] - held < 1.2 * (peaks[2] - held), peaks
+
+
+def test_a_compiled_step_that_fails_searches_eagerly(cpu, init_scale, tmp_path, monkeypatch):
+    def broken(fn, *_a, **_kw):
+        def call(*args):
+            raise RuntimeError("[compile] broken")
+        return call
+
+    init_scale(2.0 ** 24)
+    monkeypatch.setattr(trainer_mod, "compile_step", broken)
+    trainer = _trainer(tmp_path, 4, False)
+    trainer.args.compile = True
+    trainer.train()
+    state = trainer._fp16_loss_scaler.state_dict()
+    assert state["skipped"] == 0 and state["good_steps"] == 4
+
+
+@pytest.mark.parametrize("compile_", [False, True])
+def test_a_nan_batch_is_skipped_as_before(cpu, init_scale, tmp_path, compile_):
+    runs = []
+    for tries in (0, 12):
+        init_scale(1024.0, tries=tries)
+        trainer = _trainer(tmp_path / str(tries), 4, compile_, firsts=[_NAN_TOKEN - 8, 1, 1, 1])
+        seen, set_lr = [], trainer._set_optimizer_lr_for_step
+        trainer._set_optimizer_lr_for_step = lambda opt, step: (seen.append(step), set_lr(opt, step))
+        trainer.train()
+        runs.append((trainer._fp16_loss_scaler.state_dict(), mx.random.state[0].tolist(), seen, trainer))
+    assert runs[0][:3] == runs[1][:3] and runs[0][0] == {"scale": 512.0, "good_steps": 3, "skipped": 1}
+    assert _same(_params(runs[0][3]), _params(runs[1][3]))
+    assert _same(_optimizer_state(runs[0][3]), _optimizer_state(runs[1][3]))
 
 
 def test_a_batch_no_scale_helps_is_skipped_as_before(cpu, init_scale, tmp_path):
@@ -270,15 +380,18 @@ def test_a_batch_no_scale_helps_is_skipped_as_before(cpu, init_scale, tmp_path):
     assert all(mx.array_equal(runs[0][1][k], runs[1][1][k]).item() for k in runs[0][1])
 
 
-def test_resume_matches_an_uninterrupted_run(cpu, init_scale, tmp_path):
+def test_resume_matches_an_uninterrupted_run(cpu, init_scale, tmp_path, monkeypatch):
     init_scale(2.0 ** 24, tries=0)
     straight = _trainer(tmp_path / "a", 8, False)
     straight.train()
     _trainer(tmp_path / "b", 8, False, save_steps=4).train()
     ckpt = tmp_path / "b" / "checkpoint-4"
     assert "loss_scale" in json.loads((ckpt / "trainer_state.json").read_text())
+    init_scale(2.0 ** 24, tries=12)
+    scales = _record_fits(monkeypatch)
     resumed = _trainer(tmp_path / "c", 8, False)
     resumed.train(resume_from_checkpoint=str(ckpt))
+    assert not scales  # the saved scale is kept
     assert resumed._fp16_loss_scaler.state_dict() == straight._fp16_loss_scaler.state_dict()
     a, c = _params(straight), _params(resumed)
     assert all(mx.allclose(a[k], c[k]).item() for k in a)

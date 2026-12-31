@@ -1242,14 +1242,14 @@ class _Float16LossScaler:
         s["good_steps"] = mx.where(finite, mx.where(grow, 0, good), 0).astype(mx.int32)
         s["skipped"] = s["skipped"] + mx.where(finite, 0, 1).astype(mx.int32)
 
-    def fit(self, step, updates, state):
+    def fit(self, step, updates, evaluate):
         """Until the first update a batch that overflows runs again at half the scale instead of being lost.
         Returns the step's result and whether to go on for the next batch."""
         before, key = self.state_dict(), _mlx_rng_key()
         for tries in range(self.first_step_tries):
             self.load_state_dict({**before, "scale": before["scale"] * 0.5 ** tries})
             out = step()
-            mx.eval(state, [v for _, v in tree_flatten(out) if isinstance(v, mx.array)])
+            evaluate(out)
             if updates:
                 fits = self.state_dict()["skipped"] == before["skipped"]
             else:
@@ -6713,6 +6713,20 @@ class MLXTrainer:
             not _clip_grad_leaf_norm
         )
 
+        def _run_step(step, do_update, state, compile_state_before):
+            nonlocal _fit_loss_scale
+            if not _fit_loss_scale:
+                return step()
+
+            def evaluate(out):
+                compile_state_before.clear()  # it would keep the old weights and optimizer state alive
+                if _layer_prefix is not None:
+                    _async_eval_by_layer(model.trainable_parameters() if out[3] is None else out[3][0], _layer_prefix)
+                mx.eval(state, [v for _, v in tree_flatten(out) if isinstance(v, mx.array)])
+
+            out, _fit_loss_scale = _loss_scaler.fit(step, do_update, evaluate)
+            return out
+
         _has_fp16_leaves = any(p.dtype == mx.float16 for _, p in tree_flatten(model.trainable_parameters()))
         _restore_storage_after_norm_clip = max_grad_norm > 0
         _restorable_storage_names = (
@@ -8621,7 +8635,7 @@ class MLXTrainer:
             else:
                 # The compiled step threads mx.random.state, so an eager retry must resume from the pre-call key.
                 rng_state_before = None
-                compile_state_before = ()
+                compile_state_before = []
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
@@ -8635,13 +8649,10 @@ class MLXTrainer:
                                     "activations in free memory, for faster steps; other batch sizes keep their own "
                                     "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
-                    _call = functools.partial(_step_fn_for_batch, batch_data, grad_accum_state, do_update, *_kept)
-                    if _fit_loss_scale:
-                        _out, _fit_loss_scale = _loss_scaler.fit(_call, do_update, state)
-                    else:
-                        _out = _call()
-                    lvalue, toks, stats, grad_accum_state, grad_norm = _out
-                    del _call, _out
+                    lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
+                        functools.partial(_step_fn_for_batch, batch_data, grad_accum_state, do_update, *_kept),
+                        do_update, state, compile_state_before,
+                    )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
                         _use_compile
@@ -8671,8 +8682,9 @@ class MLXTrainer:
                             live_state(model), optimizer.state, mx.random.state,
                             *_extra_compile_state,
                         ]
-                        lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update, *_kept,
+                        lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
+                            functools.partial(step_fn, batch_data, grad_accum_state, do_update, *_kept),
+                            do_update, state, compile_state_before,
                         )
                     else:
                         raise
