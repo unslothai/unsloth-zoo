@@ -91,7 +91,6 @@ def _warm_triton_moe_configs(layer, hidden_states):
         if backend["select_moe_backend"]() == "unsloth_triton":
             _set_triton_moe_configs(experts, backend, hidden_states, int(getattr(getattr(mlp, "gate", None), "top_k", 1)))
     except Exception as error:
-        # The first traced call then tunes the configs, and its graph differs from the recomputation's.
         logger.warning_once(
             "Unsloth: the kernels of the DeepSeek-V4.1 experts could not be set up before compiling "
             f"({type(error).__name__}: {error}). If training stops with a CheckpointError, set UNSLOTH_COMPILE_DISABLE=1."
@@ -100,7 +99,6 @@ pass
 
 
 def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
-    """What forward_triton_grouped_gemm sets in its first call, without the weights: they may be 4-bit or in RAM."""
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
     from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _moe_uses_bnb4bit_expert_weights
 
@@ -115,14 +113,13 @@ def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
     if hidden_dim % multiple or intermediate_dim % multiple:
         return
     if _moe_uses_bnb4bit_expert_weights(experts):
-        # The kernels get stacks that were decoded to the dtype of the activations.
         dtype = backend["moe_compute_dtype"](hidden_states)
         dtypes = (dtype, dtype)
         kwargs = [backend["_moe_weight_dtype_kwargs"](get_or_autotune_moe_kernels, None, "", dtype, device)] * 2
     else:
         weights = [getattr(experts, name) for name in ("gate_up_proj", "down_proj")]
         dtypes = tuple(weight.dtype for weight in weights)
-        # The other packed stacks do not reach these kernels in a compiled call.
+        # Forward sends MXFP4 stacks to its native path, so they get no kernel configs here.
         if any(backend["is_mxfp4_expert_param"](weight) for weight in weights) or not all(
             weight in (torch.bfloat16, torch.float16, torch.float32) for weight in dtypes
         ):
