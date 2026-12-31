@@ -14,7 +14,7 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Products with packed 1-bit and 2-bit GGUF experts on the tensor cores of RTX 30 cards.
+"""Products with packed 1-bit and 2-bit GGUF experts on the tensor cores of RTX 30 and 50 cards.
 
 These types have at most four weight values per scale group. The kernel rounds those once and picks every weight with a byte
 permute, so no weight is converted on its own; its weights are the reference decoder's, bit for bit."""
@@ -461,8 +461,9 @@ _TILE = (64, 128, 32, 2, 2)
 _UP_TO_ROWS, _MOST_ROWS = 256, {(T.Q2_K, True): 128}
 # (type, x @ W^T): rows of x per expert below which the Triton kernels were faster in some of the cases. Those not named: never.
 _FROM_ROWS = {(T.IQ1_S, False): 32, (T.IQ1_M, False): 1, (T.Q2_K, True): 32}
+_FROM_ROWS_RTX50 = {(T.IQ2_S, False): 8, (T.IQ1_M, False): 8}
 # Cards on which the kernel was timed against the others.
-_ARCHS = frozenset(((8, 6),))
+_ARCHS = frozenset(((8, 6), (12, 0)))
 _OK = {}
 _CHECKED = set()
 _FAILED = set()
@@ -528,6 +529,12 @@ def _card_ok(index):
     return ok
 
 
+def _from_rows(kind, trans_b, rtx50 = False):
+    """Rows of x per expert from which the kernel was never slower than the others."""
+    rows = _FROM_ROWS.get((kind, trans_b), 0)
+    return max(rows, _FROM_ROWS_RTX50.get((kind, trans_b), 1)) if rtx50 else rows
+
+
 def cuda_experts_take(x, packed, ggml_type, shape, trans_b):
     """Whether this product goes to the kernel: type, card, and the alignment that its loads need."""
     if ggml_type not in _TYPES or x.device.type != "cuda" or x.dtype not in (torch.bfloat16, torch.float16):
@@ -540,7 +547,7 @@ def cuda_experts_take(x, packed, ggml_type, shape, trans_b):
     if not built or capability is None or not (timed or mode == "force"):
         return False
     E, N, K = shape
-    if mode != "force" and not _FROM_ROWS.get((ggml_type, trans_b), 0) * E <= x.shape[0] <= _MOST_ROWS.get((ggml_type, trans_b), _UP_TO_ROWS) * E:
+    if mode != "force" and not _from_rows(ggml_type, trans_b, capability == "120") * E <= x.shape[0] <= _MOST_ROWS.get((ggml_type, trans_b), _UP_TO_ROWS) * E:
         return False
     if not packed.is_contiguous() and (packed.dim() != 3 or packed.stride(2) != 1 or packed.stride(0) % 4 or packed.stride(1) % 4):
         return False
