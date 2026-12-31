@@ -555,6 +555,7 @@ from .utils import (
     VLMBatchAhead,
     _compact_vlm_cce_batch,
     _preserved_preprocessing_rng,
+    _mlx_rng_array,
     _mlx_rng_key,
     _restore_mlx_rng_key,
     _compile_state_snapshot,
@@ -3301,6 +3302,7 @@ class MLXTrainer:
         self._last_eval_metrics = {}
         self.last_generation_samples = []
         self._early_stopped = False
+        self.stopped_state = None  # for the checkpoint that the caller writes after a stop
         self._best_metric = None
         self._best_step = None
         self._es_patience_counter = 0
@@ -3398,9 +3400,37 @@ class MLXTrainer:
             return [int(item) for item in gathered.tolist()]
         return [float(item) for item in gathered.tolist()]
 
-    def _distributed_rng_keys(self):
-        words = _mlx_rng_key() or (-1, -1)
+    def _distributed_rng_keys(self, key=None):
+        words = _mlx_rng_key(key) or (-1, -1)
         return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
+
+    def _resume_state(self, rng_keys, loss_token_sum, loss_token_total):
+        """What a checkpoint needs beside the adapter and the optimizer to go on as if it had not stopped."""
+        loss_scaler = self._fp16_loss_scaler
+        return {
+            "global_step": self._global_step,
+            "epoch": self.state.epoch,
+            "train_loss_history": list(self._train_loss_history),
+            "train_loss_token_sum": loss_token_sum,
+            "train_loss_token_total": loss_token_total,
+            "best_metric": self._best_metric,
+            "best_step": self._best_step,
+            "es_patience_counter": self._es_patience_counter,
+            **({"loss_scale": loss_scaler.state_dict()} if loss_scaler is not None else {}),
+            # Keeps a token-budget stopping callback from restarting at 0 on resume.
+            "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
+            # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
+            "callback_best_metric": (
+                None if self.state.best_metric is None else float(self.state.best_metric)
+            ),
+            "callback_best_step": (
+                None if self.state.best_global_step is None else int(self.state.best_global_step)
+            ),
+            "stateful_callbacks": self._export_callback_states(),
+            "log_history": list(self.state.log_history),
+            "mlx_rng_keys": rng_keys,
+            "preference_reference": getattr(self, "_preference_reference_provenance", None),
+        }
 
     def _restore_rng_key(self, keys):
         """Without it a resumed run repeats step 1's dropout masks and NEFTune noise."""
@@ -8044,46 +8074,13 @@ class MLXTrainer:
                                 _sampling_reference.save(ckpt_dir)
                             save_trainer_state(
                                 {
-                                    "global_step": current_step,
-                                    "epoch": self.state.epoch,
-                                    "train_loss_history": list(
-                                        self._train_loss_history
-                                    ),
-                                    "train_loss_token_sum": ckpt_loss_sum,
-                                    "train_loss_token_total": ckpt_loss_total,
-                                    "best_metric": self._best_metric,
-                                    "best_step": self._best_step,
-                                    "es_patience_counter": self._es_patience_counter,
-                                    **(
-                                        {"loss_scale": _loss_scaler.state_dict()}
-                                        if _loss_scaler is not None else {}
-                                    ),
+                                    **self._resume_state(rng_keys, ckpt_loss_sum, ckpt_loss_total),
                                     **(
                                         {"no_positive_resampling": npr}
                                         if isinstance(batches, GRPOBatchPlan) and (npr := batches.npr_state()) is not None
                                         else {}
                                     ),
-                                    # Keeps a token-budget stopping callback from restarting at 0 on resume.
-                                    "num_input_tokens_seen": int(
-                                        self.state.num_input_tokens_seen
-                                    ),
-                                    # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
-                                    "callback_best_metric": (
-                                        None if self.state.best_metric is None
-                                        else float(self.state.best_metric)
-                                    ),
-                                    "callback_best_step": (
-                                        None if self.state.best_global_step is None
-                                        else int(self.state.best_global_step)
-                                    ),
-                                    "stateful_callbacks":
-                                        self._export_callback_states(),
-                                    "log_history": list(self.state.log_history),
-                                    "mlx_rng_keys": rng_keys,
                                     **({"grpo_entropy": vars(adaptive)} if adaptive is not None else {}),
-                                    "preference_reference": getattr(
-                                        self, "_preference_reference_provenance", None,
-                                    ),
                                 },
                                 ckpt_dir,
                             )
@@ -8182,6 +8179,7 @@ class MLXTrainer:
                 raise fast_forward_error
 
         self._restore_rng_key(ts.get("mlx_rng_keys"))
+        _step_rng_key = _mlx_rng_array()
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""
@@ -8791,6 +8789,8 @@ class MLXTrainer:
             current_step = self._global_step + 1
             self._global_step = current_step
             self.state.global_step = current_step
+            # A stop inside the next accumulation window drops its micro-batches, so their random numbers count for nothing.
+            _step_rng_key = _mlx_rng_array()
             accum_progress = 0
             if _sync_reference and current_step % _sync_every == 0:
                 _sampling_reference.sync(model, _sync_alpha)
@@ -8885,6 +8885,16 @@ class MLXTrainer:
         # Log the leftover window so train_loss also covers the steps applied since the last log.
         if steps > 0:
             _run_training_log(self._global_step, None)
+
+        # Any rank: a stop can reach one of them after the loop, and gathering the keys needs all.
+        if self._distributed_any_flag(self.stop_requested):
+            _rng_keys = self._distributed_rng_keys(_step_rng_key)
+            try:
+                self.stopped_state = self._resume_state(
+                    _rng_keys, float(self._train_loss_token_sum), int(self._train_loss_token_total),
+                )
+            except Exception as e:
+                _main_print(f"Unsloth: a resume of this stopped run starts its best-model tracking anew ({e}).")
 
         # Token-weighted like HF; the plain window mean is the fallback when the weights are unavailable.
         if self._train_loss_weighting_ok and self._train_loss_token_total > 0:
