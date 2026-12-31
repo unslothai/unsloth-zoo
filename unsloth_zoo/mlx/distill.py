@@ -10,6 +10,8 @@ import itertools
 import os
 import re
 from collections.abc import Mapping
+import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
@@ -982,6 +984,57 @@ def _fetch(session, url, payload, login, seconds):
     return reply.content
 
 
+class _DaemonPool(ThreadPoolExecutor):
+    """The event loop's pool for name lookups; Python waits at exit for the threads of any other."""
+
+    def submit(self, call, *args):
+        done = Future()
+        done.set_running_or_notify_cancel()
+
+        def run():
+            try:
+                done.set_result(call(*args))
+            except BaseException as error:
+                done.set_exception(error)
+
+        threading.Thread(target = run, daemon = True).start()
+        return done
+
+
+@functools.lru_cache(maxsize = 1)
+def _request_loop():
+    import asyncio
+
+    loop = asyncio.new_event_loop()
+    loop.set_default_executor(_DaemonPool(1))
+    threading.Thread(target = loop.run_forever, daemon = True).start()
+    return loop
+
+
+def _fetch_within(cookies, url, payload, login, seconds):
+    import asyncio
+    import io
+    from urllib.error import HTTPError
+
+    import aiohttp
+
+    async def exchange():
+        async with aiohttp.ClientSession(timeout = aiohttp.ClientTimeout(total = seconds), cookie_jar = cookies) as session:
+            auth = login and aiohttp.BasicAuth(*login)
+            async with session.request("GET" if payload is None else "POST", url, json = payload, auth = auth) as reply:
+                body = await reply.read()
+                if reply.status >= 400:
+                    raise HTTPError(url, reply.status, reply.reason, reply.headers, io.BytesIO(body))
+                return body
+
+    try:
+        return asyncio.run_coroutine_threadsafe(exchange(), _request_loop()).result()
+    except asyncio.TimeoutError:
+        raise TimeoutError(f"no complete reply within {seconds}s") from None
+    except aiohttp.ClientError as error:
+        raise OSError(f"{type(error).__name__}: {error}") from error
+
+
 _URL_LOGIN = re.compile("(?<=://)[^/?#]*@")
 
 
@@ -989,7 +1042,8 @@ class TeacherServer:
     """TRL's ``VLLMClient.get_sequence_logprobs`` over HTTP: a vLLM teacher server scores token sequences through
     ``/v1/completions`` with ``prompt_logprobs``."""
 
-    def __init__(self, base_url, connection_timeout = 60.0, request_timeout = 600.0, attempts = 6):
+    def __init__(self, base_url, connection_timeout = 60.0, request_timeout = 600.0, attempts = 6, health = True,
+                 total_timeout = False):
         import time
         from urllib.parse import unquote, urlparse
 
@@ -1000,9 +1054,13 @@ class TeacherServer:
         self.base_url = f"{parsed.scheme or 'http'}://{parsed.netloc}{parsed.path}".rstrip("/")
         self.login = login and tuple(unquote(part) for part in login[0][:-1].partition(":")[::2])
         self.request_timeout, self.attempts = request_timeout, 1
-        self.fetch = functools.partial(_fetch, requests.Session())
+        if total_timeout:
+            import aiohttp
+            self.fetch = functools.partial(_fetch_within, aiohttp.CookieJar(loop = _request_loop()))
+        else:
+            self.fetch = functools.partial(_fetch, requests.Session())
         deadline = time.monotonic() + connection_timeout
-        while True:
+        while health:  # without it, /v1/models and its retries are the readiness wait, as TRL's async worker
             try:
                 self.fetch(self.base_url + "/health", None, self.login, connection_timeout)
                 break
@@ -1011,9 +1069,10 @@ class TeacherServer:
                     raise ConnectionError(f"Unsloth: the teacher server at {self.base_url} is not up: {error}") from error
                 time.sleep(2.0)
         self.attempts = attempts
-        self.model = self._request("/v1/models")["data"][0]["id"]
+        card = self._request("/v1/models")["data"][0]
+        self.model, self.max_model_len = card["id"], card.get("max_model_len")
 
-    def _request(self, path, payload = None):
+    def _request(self, path, payload = None, stop = None):
         import json
         import time
         from urllib.error import HTTPError
@@ -1030,7 +1089,11 @@ class TeacherServer:
                         except Exception:
                             pass
                     raise
-                time.sleep(min(2 ** min(attempt, 4), 16))
+                delay = min(2 ** min(attempt, 4), 16)
+                if stop is None:
+                    time.sleep(delay)
+                elif stop.wait(delay):  # another request failed: no further attempt
+                    raise
 
     def sequence_logprobs(self, sequences, prompt_lengths, top_k, temperature):
         """Per sequence, per token from its prompt length: (top-k logprobs by rank, padded with -inf; their ids;
@@ -1055,6 +1118,27 @@ class TeacherServer:
             rows.append((values, ids, actual))
         return rows
 
+    def ranked_logprobs(self, sequence, start, top_k, temperature, stop = None):
+        """TRL AsyncDistillation's scoring of one sequence: per token from ``start``, every (id, logprob) the server
+        reports (its top-k and the token itself), by rank, NaN dropped; retries end once ``stop`` is set."""
+        import math
+
+        if self.max_model_len is not None and len(sequence) >= self.max_model_len:
+            raise ValueError(
+                f"Unsloth: the teacher at {self.base_url} has max_model_len={self.max_model_len}, too short to score a "
+                f"{len(sequence)}-token sequence (scoring needs one position past it). Serve every teacher with a "
+                "--max-model-len larger than the student's max_seq_length."
+            )
+        scored = self._request("/v1/completions", {
+            "model": self.model, "prompt": [int(t) for t in sequence], "max_tokens": 1,
+            "temperature": temperature, "prompt_logprobs": top_k,
+        }, stop)["choices"][0]["prompt_logprobs"]
+        return [
+            [(int(t), v["logprob"]) for t, v in sorted((scored[p] or {}).items(), key = lambda item: item[1]["rank"])
+             if not math.isnan(v["logprob"])]
+            for p in range(start, len(scored))
+        ]
+
 
 def _with_tail(log_probs, valid):
     # TRL's tail bucket: the mass outside the support, log(1 - sum p), as one more entry.
@@ -1078,7 +1162,7 @@ def _support_divergence(student, teacher, beta, valid):
     return beta * pt * (t - mixture) + (1 - beta) * ps * (s - mixture)
 
 
-def _support_scores(beta, temperature, add_tail):
+def _support_scores(beta, temperature, add_tail, entropies = False):
     def score(logits, support, teacher, valid):
         logs = nn.log_softmax(logits / temperature, axis = -1)
         valid = valid & (support < logs.shape[-1])  # a wider teacher's padded rows
@@ -1088,7 +1172,12 @@ def _support_scores(beta, temperature, add_tail):
             (student, full), (teacher, _) = _with_tail(student, valid), _with_tail(teacher, valid)
         else:
             student, teacher, full = _renormalized(student, valid), _renormalized(teacher, valid), valid
-        return _support_divergence(student, teacher, beta, full).sum(axis = -1)
+        divergence = _support_divergence(student, teacher, beta, full).sum(axis = -1)
+        if not entropies:
+            return divergence
+        logs, kept = mx.stop_gradient(logs), mx.where(full, teacher, 0.0)
+        return mx.stack([divergence, -(mx.exp(logs) * logs).sum(axis = -1),
+                         mx.nan_to_num(-mx.where(full, mx.exp(kept) * kept, 0.0).sum(axis = -1))], axis = -1)
 
     return score
 
@@ -1148,6 +1237,209 @@ def build_server_distillation_loss_fn(server, spec, top_k, add_tail, student_spe
     loss_fn._unsloth_gkd_hidden_route = student_spec is not None
     return loss_fn
 
+
+class SubBatches(list):
+    """One micro-batch split into parts that each get their own gradient call, accumulated by token count."""
+
+
+class AsyncTeacherScores(NamedTuple):
+    """Teacher support per position t (predicting token t + 1): candidate ids, their teacher logprobs, which are
+    real, the scored positions, each row's teacher index, the samples dropped for exceeding the token budget, and the
+    completion tokens the loss averages over (scored or not, as TRL's collator counts them)."""
+    ids: mx.array
+    logps: mx.array
+    valid: mx.array
+    mask: mx.array
+    teacher: mx.array
+    dropped: float
+    completion: float
+
+
+def _concurrently(calls, limit, stop):
+    """Run ``calls`` on at most ``limit`` daemon threads; the first error sets ``stop`` (ending the others' retries)
+    and is raised at once, so a request still in flight cannot hold the process after a failure."""
+    results, errors, gate = [None] * len(calls), [], threading.Semaphore(max(1, int(limit)))
+
+    def run(index, call):
+        try:
+            results[index] = call()
+        except BaseException as error:
+            errors.append(error)
+            stop.set()
+        finally:
+            gate.release()
+
+    threads = []
+    try:
+        for index, call in enumerate(calls):
+            gate.acquire()
+            if errors:
+                break
+            threads.append(threading.Thread(target = run, args = (index, call), daemon = True))
+            threads[-1].start()
+        for thread in threads:
+            while thread.is_alive() and not errors:
+                thread.join(0.05)
+    finally:
+        stop.set()  # an interrupt also ends the retries
+    if errors:
+        raise errors[0]
+    return results
+
+
+def make_async_distillation_sampler(sampler, teachers, tokenizer, args):
+    """Score rollouts on their servers and group them by padded token budget."""
+    import warnings
+
+    beta, top_k, temperature = float(args.beta), int(args.teacher_top_k), float(args.teacher_temperature)
+    budget = args.token_budget
+    logged = [0]
+
+    def sample(batch, visit):
+        staged, ends, staged_labels = np.array(batch[0]), np.array(batch[1])[:, 1], np.array(batch[2])
+        if any(end and staged_labels[row, end - 1] == -100 for row, end in enumerate(ends)):
+            raise RuntimeError("Unsloth: a distillation row reached the sampler without its staged teacher token.")
+        owner = [int(staged[row, end - 1]) if end else 0 for row, end in enumerate(ends)]
+        batch, sampled = sampler(batch, visit)
+        tokens, spans, labels = (np.array(a) for a in batch)
+        if not sampled:
+            labels = np.full(labels.shape, -100, dtype = labels.dtype)
+        supervised = labels != -100
+        starts = [int(np.argmax(row)) if row.any() else None for row in supervised]
+        oversize = [row for row, start in enumerate(starts) if start is not None and budget and spans[row, 1] > budget]
+        if oversize:
+            warnings.warn(f"Unsloth: dropping {len(oversize)} rollout sample(s) longer than token_budget={budget}. "
+                          "Raise token_budget to avoid dropping samples.", stacklevel = 2)
+        live = [row for row, start in enumerate(starts) if start is not None and row not in oversize]
+        if not live and not oversize:
+            raise ValueError("Unsloth: AsyncDistillation sampled no completion in this batch.")
+        # TRL prints each rollout whose running count (dropped ones included) is a multiple of log_completions_steps
+        rollouts = [row for row, start in enumerate(starts) if start is not None]
+        shown = [r for count, r in enumerate(rollouts, logged[0] + 1) if count % args.log_completions_steps == 0] \
+            if args.log_completions else []
+        if shown:
+            print("\n".join(
+                f"{tokenizer.decode(tokens[r, :starts[r]].tolist())!r} | {tokenizer.decode(tokens[r, starts[r]:spans[r, 1]].tolist())!r}"
+                for r in shown))
+        logged[0] += len(rollouts)
+
+        if not live:  # TRL's batcher pulls other rollouts; an MLX micro-batch has none, and trains on nothing
+            none = mx.zeros((1, 1, 1))
+            return (mx.array(tokens[:1, :2]), mx.array([[0, 0]]), mx.full((1, 2), -100), AsyncTeacherScores(
+                none.astype(mx.int32), none, none > 0, none[0] > 0, mx.array(owner[:1]), float(len(oversize)), 0.0)), True
+        stop = threading.Event()
+        scored = _concurrently([
+            lambda row = row: teachers[owner[row]].ranked_logprobs(
+                tokens[row, :spans[row, 1]].tolist(), starts[row], top_k, temperature, stop)
+            for row in live
+        ], args.max_concurrent_rollouts, stop)
+        rows, steps = tokens.shape[0], tokens.shape[1] - 1
+        width = max([top_k + 1] + [len(c) for positions in scored for c in positions])
+        ids = np.full((rows, steps, width), -1, dtype = np.int32)
+        lps = np.full((rows, steps, width), -np.inf, dtype = np.float32)
+        mask = np.zeros((rows, steps), dtype = bool)
+        for row, positions in zip(live, scored):
+            if len(positions) != spans[row, 1] - starts[row]:
+                raise ValueError("Unsloth: the teacher server returned the wrong number of completion logprobs.")
+            for offset, candidates in enumerate(positions):
+                step = starts[row] + offset - 1
+                mask[row, step] = supervised[row, step + 1]
+                if candidates:
+                    ids[row, step, :len(candidates)] = [c[0] for c in candidates]
+                    lps[row, step, :len(candidates)] = [c[1] for c in candidates]
+        valid = ids >= 0
+        if beta != 0:  # TRL narrows to the teacher's top-1 and the realized token, deduplicated (realized only at 1)
+            actual = tokens[:, 1:].astype(np.int32)
+            match = (ids == actual[..., None]) & valid
+            actual_lp = np.where(match, lps, -np.inf).max(axis = -1)
+            if beta == 1:
+                ids, lps, valid = actual[..., None], actual_lp[..., None], match.any(axis = -1)[..., None]
+            else:
+                ids = np.stack([ids[..., 0], actual], axis = -1)
+                lps = np.stack([lps[..., 0], actual_lp], axis = -1)
+                valid = np.stack([valid[..., 0], match.any(axis = -1) & (actual != ids[..., 0])], axis = -1)
+        mask &= valid.any(axis = -1)
+        teacher = np.array(owner, dtype = np.int32)
+        order = sorted(live, key = lambda row: -int(spans[row, 1]))
+        groups = []
+        for row in order:
+            if groups and (not budget or (len(groups[-1]) + 1) * int(spans[groups[-1][0], 1]) <= budget):
+                groups[-1].append(row)
+            else:
+                groups.append([row])
+        lps = np.where(valid, lps, 0.0)
+        parts = SubBatches()
+        for index, group in enumerate(groups):
+            group = sorted(group)
+            cut = int(spans[group, 1].max())
+            parts.append((
+                mx.array(tokens[group, :cut]), mx.array(spans[group]), mx.array(labels[group, :cut]),
+                AsyncTeacherScores(
+                    mx.array(np.maximum(ids[group, :cut - 1], 0)), mx.array(lps[group, :cut - 1]),
+                    mx.array(valid[group, :cut - 1]), mx.array(mask[group, :cut - 1]),
+                    mx.array(teacher[group]), float(len(oversize)) if index == 0 else 0.0,
+                    float(sum(supervised[row, 1:spans[row, 1]].sum() for row in group)),
+                ),
+            ))
+        return (parts if len(parts) > 1 else parts[0]), True
+
+    return sample
+
+
+def build_async_distillation_loss_fn(beta, temperature, add_tail, teacher_names, ga_token_mean = True, student_spec = None,
+                                     chunk_size = DEFAULT_CHUNK_SIZE):
+    """Compute the sparse divergence and per-teacher metrics for each sub-batch."""
+    names, score = list(teacher_names), _support_scores(float(beta), float(temperature), add_tail, entropies = True)
+
+    def loss_fn(model, batch, lengths, labels=None, scores=None):
+        positions, completion = np.flatnonzero(np.array(scores.mask)), mx.array(scores.completion, dtype = mx.int32)
+        if not positions.size:
+            return mx.zeros(()), completion, mx.zeros(5 + 3 * len(names)).at[4].add(scores.dropped)
+        aligned = [np.array(a).reshape(-1, a.shape[-1])[positions]  # a -inf candidate has p = 0, not NaN
+                   for a in (scores.ids, mx.maximum(scores.logps, -1e30), scores.valid)]
+        scored = scored_in_chunks(score_rows(model, student_spec, batch[:, :-1]), student_spec,
+                                  chunks_of(positions, *aligned, chunk_size = chunk_size), score)
+        held = mx.stop_gradient(scored)
+        owner = np.array(scores.teacher)[positions // scores.mask.shape[1], None] == np.arange(len(names))
+        per_teacher = mx.array(owner.astype(np.float32)).T @ mx.stack([mx.ones(len(held)), held[:, 0], held[:, 2]], axis = -1)
+        stats = mx.concatenate([held.sum(axis = 0), mx.array([positions.size, scores.dropped], dtype = mx.float32),
+                                per_teacher.reshape(-1)])
+        return scored[:, 0].sum() / mx.maximum(completion, 1), completion, stats
+
+    def per_micro_batch(tokens, stats):  # TRL logs each micro-batch's means; a teacher's share pools its tokens
+        mean = lambda x, n: mx.where(n > 0, x / mx.maximum(n, 1), 0.0)
+        count, teachers = stats[3], stats[5:].reshape(-1, 3)
+        return mx.concatenate([
+            mx.stack([mean(stats[0], count), mean(stats[1], count), mean(stats[2], count),
+                      (count > 0).astype(mx.float32), stats[4]]),
+            mx.stack([teachers[:, 0], mean(teachers[:, 1], teachers[:, 0]), mean(teachers[:, 2], teachers[:, 0]),
+                      (teachers[:, 0] > 0).astype(mx.float32), mx.broadcast_to(count, teachers[:, 0].shape)],
+                     axis = -1).reshape(-1),
+        ]).astype(mx.float32)
+
+    def report(summed):  # a metric no micro-batch measured is left out, where TRL logs None
+        values = {"batch/dropped_oversize_count": summed[4]}
+        if summed[3] > 0:
+            values.update(jsd = summed[0] / summed[3], entropy = summed[1] / summed[3],
+                          teacher_entropy = summed[2] / summed[3])
+        for index, name in enumerate(names if len(names) > 1 else ()):
+            tokens, jsd, entropy, measured, total = summed[5 + 5 * index: 10 + 5 * index]
+            if total > 0:
+                values[f"teacher/{name}/token_frac"] = tokens / total
+            if measured > 0:
+                values[f"teacher/{name}/jsd"], values[f"teacher/{name}/entropy"] = jsd / measured, entropy / measured
+        return values
+
+    loss_fn._unsloth_micro_batch_stats = per_micro_batch
+    loss_fn._unsloth_skip_empty_update = True
+    loss_fn._unsloth_micro_batch_mean = not ga_token_mean  # CUDA Unsloth's default weighs the window's tokens
+    loss_fn._unsloth_supervised_tokens = lambda batch: mx.array(sum(
+        part[3].completion for part in (batch if isinstance(batch, SubBatches) else [batch])), dtype = mx.int32)
+    loss_fn._unsloth_preference_metrics = ("jsd", "entropy", "teacher_entropy")
+    loss_fn._unsloth_preference_report = report
+    loss_fn._unsloth_gkd = True
+    loss_fn._unsloth_gkd_hidden_route = student_spec is not None
+    return loss_fn
 
 ADAPTER_OFF_TEACHER = "base"
 

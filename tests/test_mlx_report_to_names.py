@@ -88,11 +88,11 @@ def test_grpo_reports_only_public_reward_settings(fake_loggers, tmp_path):
 
 
 def test_wandb_config_names_servers_without_their_login(fake_loggers, tmp_path):
-    from unsloth_zoo.mlx.trainer import MLXServerDistillationConfig, _without_url_logins
+    from unsloth_zoo.mlx.trainer import MLXAsyncDistillationConfig, _without_url_logins
 
-    args = MLXServerDistillationConfig(output_dir="o", teacher_model_server_url="https://user:pass@host")
+    args = MLXAsyncDistillationConfig(output_dir="o", teacher_server_urls={"a": "https://user:pass@host"})
     assert "pass@" not in repr(args) + args.to_json_string() + str(args.to_sanitized_dict())
-    assert args.teacher_model_server_url == "https://user:pass@host"
+    assert args.teacher_server_urls["a"] == "https://user:pass@host"
     held = {"m": "https://me:p@s s@host:80/v1", "q": "http://h?to=a@b", "json": r'{"a": "http:\/\/me:pw\u0040a", "b": "http://b/x@y"}', "n": 3}
     assert _without_url_logins(held) == {"m": "https://host:80/v1", "q": "http://h?to=a@b", "json": '{"a": "http://a", "b": "http://b/x@y"}', "n": 3}
     _setup(str(tmp_path), run_name="http://me:pw@host")

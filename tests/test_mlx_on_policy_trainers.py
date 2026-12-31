@@ -116,16 +116,18 @@ def test_a_teacher_server_trains_a_vision_student_on_text():
         MLXServerDistillationTrainer(nn.Module(), tokenizer, args=config, tools=[print])
 
 
-@pytest.mark.parametrize("kind", ["Server"])
+@pytest.mark.parametrize("kind", ["Server", "Async"])
 def test_teacher_servers_score_the_training_loop(tmp_path, monkeypatch, kind):
     from unsloth_zoo.mlx import trainer as T, utils
     asked, updates, scored, sizes = [], [], lambda ids, start: len(ids) - start, [9, 2, 7, 3, 8, 4]
     server = SimpleNamespace(
-        base_url="http://a", sequence_logprobs=lambda rows, starts, *_: asked.append(list(map(len, rows))) or [
+        base_url="http://a", ranked_logprobs=lambda ids, start, *_: [[(3, -0.5)]] * scored(ids, start),
+        sequence_logprobs=lambda rows, starts, *_: asked.append(list(map(len, rows))) or [
             ([[-0.5]] * n, [[3]] * n, [-1.0] * n) for n in map(scored, rows, starts)])
     monkeypatch.setattr(distill, "TeacherServer", lambda *_, **__: server)
     monkeypatch.setattr(distill, "make_gkd_on_policy_sampler", lambda *_, **__: lambda batch, visit: (batch, True))
-    options = {"Server": {"teacher_model_server_url": "http://a", "loss_top_k": 1, "per_device_train_batch_size": 2, "max_steps": 3}}[kind]
+    options = {"Server": {"teacher_model_server_url": "http://a", "loss_top_k": 1, "per_device_train_batch_size": 2, "max_steps": 3},
+               "Async": {"token_budget": 6, "per_device_train_batch_size": 1, "max_steps": 6}}[kind]
     config = getattr(T, f"MLX{kind}DistillationConfig")(
         output_dir=str(tmp_path), beta=0.0, gradient_accumulation_steps=1, seed=3, save_steps=0, report_to="none", **options)
     trainer = getattr(T, f"MLX{kind}DistillationTrainer")(
@@ -135,6 +137,8 @@ def test_teacher_servers_score_the_training_loop(tmp_path, monkeypatch, kind):
     if kind == "Server":  # rows in drawn order: each micro-batch's mean weighs the same
         drawn = [sizes[i] + 1 for i in utils._length_grouped_permutation(6, 3)]
         assert asked == [drawn[:2], drawn[2:4], drawn[4:]] and len(updates) == 3
+    else:  # three rows exceed token_budget, and a step without a row updates nothing
+        assert trainer.state.global_step == 6 and len(updates) == 3
 
 
 def _image(color):
