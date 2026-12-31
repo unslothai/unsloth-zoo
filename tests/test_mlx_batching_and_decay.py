@@ -3736,3 +3736,282 @@ def test_vlm_batch_thread_ends_when_the_step_is_interrupted(error):
             raise error("in the step")
     assert finished == [4] and ahead.ready is None and not ahead.usable
     assert not any(thread.name == "unsloth-mlx-vision-batch" for thread in threading.enumerate())
+
+
+class _FreshPictures:
+    """Decodes each picture on each read, as a datasets.Dataset does, and remembers which ones are still in memory."""
+
+    def __init__(self, read, size):
+        self.read, self.size, self.seen = read, size, []
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, index):
+        import weakref
+        from PIL import Image
+        from unsloth_zoo.mlx.utils import _map_vlm_row
+
+        row = self.read(index)
+
+        def note(value):
+            if isinstance(value, Image.Image):
+                self.seen.append((weakref.ref(value), value.size))
+            return value
+
+        _map_vlm_row(row, note)
+        return row
+
+    def alive(self, larger_than):
+        return sum(picture() is not None and max(size) > larger_than for picture, size in self.seen)
+
+
+_PICTURE_ROWS = {
+    "column": lambda row, picture: {**row, "images": [picture]},
+    "one picture column": lambda row, picture: {**row, "image": picture},
+    "inline": lambda row, picture: {"messages": [
+        {"role": "user", "content": [{"type": "image", "image": picture}, {"type": "text", "text": "look"}]},
+        row["messages"][1]]},
+    "twice": lambda row, picture: {"messages": [
+        {"role": "user", "content": [{"type": "image", "image": picture}, {"type": "text", "text": "look"},
+                                     {"type": "image", "image": picture}]},
+        row["messages"][1]]},
+    "own size": lambda row, picture: {"messages": [
+        {"role": "user", "content": [{"type": "image", "image": picture, "max_pixels": 90 * 90},
+                                     {"type": "text", "text": "look"}]},
+        row["messages"][1]]},
+    "prompt and completion": lambda row, picture: {
+        "prompt": row["messages"][:1], "completion": row["messages"][1:], "images": [picture]},
+    "prompt and completion as text": lambda row, picture: {
+        "prompt": "<|vision_start|> <|image_pad|> <|vision_end|> look", "completion": "3", "images": [picture]},
+    "tuple": lambda row, picture: {**row, "images": (picture,)},
+    "list in a list": lambda row, picture: {**row, "images": [[picture]]},
+    "own size for the column": lambda row, picture: {"images": [picture], "messages": [
+        {"role": "user", "content": [{"type": "image", "image": picture}, {"type": "text", "text": "look"},
+                                     {"type": "image", "max_pixels": 90 * 90}]},
+        row["messages"][1]]},
+}
+# The batch uses their pictures at the original size, or at a size of their own.
+_ROWS_AT_ORIGINAL_SIZE = ("own size", "own size for the column", "tuple", "list in a list")
+
+
+def _large_picture(index, mode="RGB", size=(260, 200)):
+    from PIL import Image
+
+    noise = np.random.RandomState(index).randint(0, 255, (size[1], size[0], 4), dtype=np.uint8)
+    return Image.fromarray(noise).convert(mode)
+
+
+def _picture_plan(dataset, monkeypatch, original=False, **options):
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    with monkeypatch.context() as patch:
+        if original:
+            patch.setattr(utils_mod, "_vlm_rows_at_training_size", lambda image_size: lambda read: read())
+        return utils_mod._create_vlm_batch_plan(
+            dataset, _tiny_qwen_processor(), {"image_token_id": _QWEN_IDS["<|image_pad|>"]}, 2, 128,
+            **{"image_size": 100, **options})
+
+
+@pytest.mark.parametrize("size, mode, kept", [
+    ((260, 200), "RGB", 0), ((260, 200), "RGBA", 0), ((400, 300), "L", 0), ((60, 1500), "RGB", 0),
+    ((260, 200), "P", 1), ((260, 200), "1", 1), ((100, 60), "RGB", 1), ((9000, 40), "RGB", 1)])
+@pytest.mark.parametrize("shape", list(_PICTURE_ROWS))
+def test_vlm_training_keeps_pictures_at_training_size(monkeypatch, shape, size, mode, kept):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    text = _picture_rows(4)
+
+    def read(index):
+        return _PICTURE_ROWS[shape]({"messages": text[index]["messages"]}, _large_picture(index, mode, size))
+
+    def values(original):
+        dataset = _FreshPictures(read, 4)
+        plan = _picture_plan(dataset, monkeypatch, original)
+        return dataset.alive(0), [_batch_values(plan) for _ in range(2)] if min(size) > 40 else None
+
+    (alive, wanted), (left, got) = values(True), values(False)
+    assert alive == (8 if shape in ("twice", "own size for the column") else 4)
+    assert left == (alive if kept or shape in _ROWS_AT_ORIGINAL_SIZE else 0)
+    assert got == wanted
+
+
+@pytest.mark.parametrize("image_size, kept", [(100, 0), ((100, 80), 0), ("max", 4), (lambda image: image, 4)])
+def test_vlm_training_shrinks_only_where_the_size_is_known(monkeypatch, image_size, kept):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    rows = _picture_rows(4)
+    dataset = _FreshPictures(lambda i: {**rows[i], "images": [_large_picture(i)]}, 4)
+    plan = _picture_plan(dataset, monkeypatch, image_size=image_size)
+    assert dataset.alive(100) == kept
+    assert _batch_values(plan) == _batch_values(_picture_plan(dataset, monkeypatch, True, image_size=image_size))
+
+
+def test_vlm_training_shrinks_to_the_size_of_the_processor(monkeypatch):
+    """Every size of the pair, as Gemma 4 can shrink a picture twice."""
+    _skip_if_mlx_core_was_replaced()
+    from unsloth_zoo.mlx.utils import _resize_vlm_images, _vlm_rows_at_training_size
+    from unsloth_zoo.vlm_tokens import _shrink_to_processor_size
+    import functools
+    import unsloth_zoo.vlm_tokens as tokens_mod
+
+    def budget(_processor, width, height):
+        scale = (100 * 100 / (width * height)) ** 0.5
+        return max(16, round(width * scale / 16) * 16), max(16, round(height * scale / 16) * 16)
+
+    monkeypatch.setattr(tokens_mod, "_processor_image_size", budget)
+    image_size = functools.partial(_shrink_to_processor_size, types.SimpleNamespace(resample=3))
+    smaller = 0
+    for number in range(60):
+        size = 120 + 13 * number, 700 - 9 * number
+        fit = _vlm_rows_at_training_size(image_size)
+        picture = fit(lambda: {"image": _large_picture(number, size=size)})["image"]
+        smaller += picture.size != size
+        wanted, got = (_resize_vlm_images([p], image_size)[0] for p in (_large_picture(number, size=size), picture))
+        assert (wanted.size, wanted.tobytes()) == (got.size, got.tobytes())
+    assert smaller > 30
+
+
+def test_vlm_training_leaves_pictures_that_the_dataset_holds(monkeypatch):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    import unsloth_zoo.mlx.utils as utils_mod
+
+    rows = [{**row, "images": [_large_picture(i)]} for i, row in enumerate(_picture_rows(4))]
+    resize, calls = utils_mod._resize_vlm_images, []
+    monkeypatch.setattr(utils_mod, "_resize_vlm_images", lambda *a: calls.append(1) or resize(*a))
+    plan = _picture_plan(rows, monkeypatch)
+    assert [row.item["images"][0] for row in plan.rows] == [row["images"][0] for row in rows]
+    assert len(calls) == 2  # the first picture only
+
+    # One placeholder for missing pictures does not stop the others.
+    text, missing = _picture_rows(4), _large_picture(9)
+    dataset = _FreshPictures(lambda i: {**text[i], "images": [missing if i == 2 else _large_picture(i)]}, 4)
+    plan = _picture_plan(dataset, monkeypatch)
+    assert dataset.alive(100) == 1 and plan.rows[2].item["images"][0] is missing
+
+
+def test_vlm_training_takes_pictures_that_a_list_decodes_on_each_read():
+    from PIL import Image
+    from unsloth_zoo.mlx.utils import _vlm_rows_at_training_size
+
+    class Decoded(list):
+        def __iter__(self):
+            return (Image.new("RGB", (260, 200), color) for color in super().__iter__())
+
+    row = _vlm_rows_at_training_size(100)(lambda: {"images": Decoded(range(30))})
+    assert [picture.getpixel((0, 0))[0] for picture in row["images"]] == list(range(30))
+
+
+@pytest.mark.parametrize("draws", [False, True])
+def test_vlm_training_at_training_size_stops_and_resumes(monkeypatch, tmp_path, draws):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    from mlx.utils import tree_flatten
+    import unsloth_zoo.mlx.utils as utils_mod
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig
+
+    rows = _picture_rows(6)
+
+    def train(name, original, resume=None):
+        mx.random.seed(0)
+        np.random.seed(0)
+        model, proc = _tiny_qwen_model(), _tiny_qwen_processor(draws)
+        dataset = _FreshPictures(lambda i: {**rows[i], "images": [_large_picture(i)]}, 6)
+        with monkeypatch.context() as patch:
+            if original:
+                patch.setattr(utils_mod, "_vlm_rows_at_training_size", lambda image_size: lambda read: read())
+            trainer = MLXTrainer(
+                model=model, tokenizer=proc, processor=proc, train_dataset=dataset, args=MLXTrainingConfig(
+                    per_device_train_batch_size=1, gradient_accumulation_steps=2, max_steps=6, save_steps=3,
+                    logging_steps=1, learning_rate=1e-2, max_seq_length=128, image_size=112, compile=False,
+                    use_cce=False, seed=3407, report_to="none", output_dir=str(tmp_path / name)))
+            trainer.train(resume_from_checkpoint=resume)
+        return trainer._train_loss_history, dict(tree_flatten(model.trainable_parameters()))
+
+    losses, weights = train("before", True)
+    assert len(set(losses)) == 6 and train("after", False)[0] == losses
+    for name in ("before", "after"):  # "before" is a checkpoint of an older version
+        resumed, got = train("resumed", False, str(tmp_path / name / "checkpoint-3"))
+        assert resumed == losses
+        assert all(mx.array_equal(weights[key], got[key]).item() for key in weights)
+
+
+def test_vlm_training_reports_a_broken_picture_where_it_did_before(monkeypatch):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    import io
+    from PIL import Image
+
+    data = io.BytesIO()
+    _large_picture(0).save(data, "PNG")
+    rows = _picture_rows(4)
+
+    def read(index):
+        blob = data.getvalue()[:20000] if index == 2 else data.getvalue()
+        return {**rows[index], "images": [Image.open(io.BytesIO(blob))]}
+
+    errors = []
+    for original in (True, False):
+        plan = _picture_plan(_FreshPictures(read, 4), monkeypatch, original)
+        plan.materialize(0)
+        with pytest.raises(Exception) as raised:
+            plan.materialize(1)
+        errors.append((type(raised.value), str(raised.value)))
+    assert errors[0] == errors[1]
+
+
+@pytest.mark.parametrize("case", ["plain", "compiled", "responses only", "responses only, formatted", "formatted"])
+def test_vlm_training_at_training_size_ends_with_the_same_weights(monkeypatch, tmp_path, case):
+    _skip_if_mlx_core_was_replaced()
+    pytest.importorskip("torchvision")
+    datasets = pytest.importorskip("datasets")
+    import io
+    from mlx.utils import tree_flatten
+    import unsloth_zoo.mlx.utils as utils_mod
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    def encoded(index):
+        data = io.BytesIO()
+        _large_picture(index).save(data, "PNG")
+        return {"bytes": data.getvalue(), "path": None}
+
+    rows = _picture_rows(5)
+    table = datasets.Dataset.from_dict(
+        {"messages": [row["messages"] for row in rows], "images": [[encoded(i)] for i in range(5)]},
+        features=datasets.Features({
+            "messages": [{"role": datasets.Value("string"),
+                          "content": [{"type": datasets.Value("string"), "text": datasets.Value("string")}]}],
+            "images": [datasets.Image()]}))
+
+    def formatted(row):
+        return {**row, "images": [picture.rotate(90 * np.random.randint(4), expand=True) for picture in row["images"]]}
+
+    def train(original):
+        mx.random.seed(0)
+        np.random.seed(0)
+        model, proc = _tiny_qwen_model(), _tiny_qwen_processor()
+        with monkeypatch.context() as patch:
+            if original:
+                patch.setattr(utils_mod, "_vlm_rows_at_training_size", lambda image_size: lambda read: read())
+            plans, build = [], utils_mod.FiniteVLMBatchPlan.__init__
+            patch.setattr(utils_mod.FiniteVLMBatchPlan, "__init__",
+                          lambda self, *a, **k: plans.append(self) or build(self, *a, **k))
+            trainer = MLXTrainer(
+                model=model, tokenizer=proc, processor=proc, train_dataset=table,
+                formatting_func=formatted if "formatted" in case else None,
+                args=MLXTrainingConfig(
+                    per_device_train_batch_size=2, gradient_accumulation_steps=1, num_train_epochs=3, max_steps=-1,
+                    logging_steps=1, learning_rate=1e-2, max_seq_length=128, image_size=112, compile=case == "compiled",
+                    use_cce=False, seed=3407, report_to="none", output_dir=str(tmp_path / str(original))))
+            if "responses only" in case:
+                trainer = train_on_responses_only(
+                    trainer, instruction_part="<|im_start|> user", response_part="<|im_start|> assistant")
+            trainer.train()
+        sizes = {picture.size for row in plans[0].rows for picture in row.item["images"]}
+        return sizes, trainer._train_loss_history, dict(tree_flatten(model.trainable_parameters()))
+
+    (large, wanted, weights), (small, losses, got) = train(True), train(False)
+    assert max(max(size) for size in large) == 260 and max(max(size) for size in small) == 112
+    assert len(set(losses)) == 9 and losses == wanted
+    assert all(mx.array_equal(weights[name], got[name]).item() for name in weights)
