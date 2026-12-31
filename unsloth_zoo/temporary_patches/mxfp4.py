@@ -303,11 +303,46 @@ def _dense_packed_linear(module):
     return dense
 
 
-def _dense_packed_module(module):
-    from unsloth_zoo.mxfp4_stacked_experts import dense_expert_modules
+def _given_weight(key, given, live):
+    """What to decode for the packed `live` when a save is handed `given` for it; `live` itself if both are the same."""
+    # On "meta" an entry only names the weight, as in Transformers.
+    if given.is_meta or (given.device, given.shape, given.data_ptr()) == (live.device, live.shape, live.data_ptr()):
+        return live
+    if is_packed_expert_param(given):
+        return given if given.dim() >= 3 else live
+    if given.is_floating_point():
+        return given
+    if given.shape == live.shape and torch.equal(given, live.data.to(given.device)):
+        return live
+    raise ValueError(
+        f"Unsloth: `{key}` in the given state dict holds packed values without what is needed to read them, and they "
+        "are not those of the model, so they cannot be saved. Copy a state dict with "
+        "`copy.deepcopy(model.state_dict())`."
+    )
 
+
+def _module_with(module, name, values):
+    """`module`, or a shell of it that holds `values`, its entries in a given state dict. Copies no packed weight."""
     stacked = getattr(type(module), "_unsloth_mxfp4_stacked_experts", False)
-    return dense_expert_modules(module) if stacked else _dense_packed_linear(module)
+    if stacked:
+        values = module.finalize().finalized_values(values)
+    params = dict(module._parameters)
+    for leaf, value in values.items():
+        live = params.get(leaf)
+        if live is None:
+            continue
+        if stacked:
+            value = _given_weight(f"{name}.{leaf}", value, live)
+        elif value.is_meta or (value.device, value.data_ptr()) == (live.device, live.data_ptr()):
+            continue
+        elif not live.is_meta:
+            value = value.to(live.device)
+        params[leaf] = value if isinstance(value, nn.Parameter) else nn.Parameter(value, requires_grad = False)
+    if all(params[leaf] is live for leaf, live in module._parameters.items()):
+        return module
+    shell = copy.copy(module)
+    shell.__dict__["_parameters"] = params
+    return shell
 
 
 def _restore_modules(swaps):
@@ -315,8 +350,15 @@ def _restore_modules(swaps):
         setattr(parent, child, module)
 
 
-def _swap_out_packed_modules(model):
-    """Swap packed modules for the dense ones the checkpoint names, so the model's own code reloads the save."""
+def _swap_out_packed_modules(model, state_dict = None):
+    """Swap packed modules for the dense ones the checkpoint names, so the model's own code reloads the save.
+    They get the weights of `state_dict` where it has them."""
+    from unsloth_zoo.mxfp4_stacked_experts import dense_expert_modules
+
+    given = {}
+    for key, value in (state_dict or {}).items():
+        name, _, leaf = key.rpartition(".")
+        given.setdefault(name, {})[leaf] = value
     found = []
     for name, module in list(model.named_modules()):
         stacked = getattr(type(module), "_unsloth_mxfp4_stacked_experts", False)
@@ -329,11 +371,12 @@ def _swap_out_packed_modules(model):
                 "Unsloth: this model's MXFP4 experts still carry LoRA adapters. Call "
                 "`merge_and_unload()` before a full `save_pretrained`, or save the adapter alone."
             )
-        found.append((parent, child, module, name))
+        found.append((parent, child, module, name, stacked))
     swaps = []
     try:
-        for parent, child, module, name in found:
-            dense = _dense_packed_module(module)
+        for parent, child, module, name, stacked in found:
+            source = _module_with(module, name, given.get(name, {}))
+            dense = dense_expert_modules(source) if stacked else _dense_packed_linear(source)
             setattr(parent, child, dense)
             swaps.append((parent, child, module, name))
     except BaseException:
@@ -350,32 +393,17 @@ def _densified_module_names(model):
     return [name for name, module in model.named_modules() if _DENSIFIED_STATE in module.__dict__]
 
 
-def _same_tensor(a, b):
-    if a is None or b is None or a.shape != b.shape or a.dtype != b.dtype:
-        return False
-    return (a.device, a.data_ptr()) == (b.device, b.data_ptr()) or torch.equal(a, b.to(a.device))
-
-
 def _dense_state_dict(state_dict, swaps):
-    """`state_dict` with the 16-bit weights of its packed modules: its own, also when the model has others by now."""
-    swapped = {name: (parent, child, module) for parent, child, module, name in swaps}
-    given, out = {}, {}
-    for key, value in state_dict.items():
-        name, _, leaf = key.rpartition(".")
-        if name in swapped:
-            given.setdefault(name, {})[leaf] = value
-        else:
-            out[key] = value
-    if not given:
+    swapped = {name: (parent, child) for parent, child, _, name in swaps}
+    owners = {key.rpartition(".")[0] for key in state_dict} & swapped.keys()
+    # A linear layer given as 16-bit already has its checkpoint name.
+    owners = {name for name in owners if name + ".weight" not in state_dict}
+    if not owners:
         return state_dict
-    for name, values in given.items():
-        parent, child, module = swapped[name]
-        dense, live = getattr(parent, child), module.state_dict()
-        if not all(_same_tensor(value, live[leaf]) for leaf, value in values.items() if leaf in live):
-            module = copy.deepcopy(module)
-            module.load_state_dict(values, strict = False)
-            dense = _dense_packed_module(module)
-        out.update(dense.state_dict(prefix = name + "."))
+    out = {k: v for k, v in state_dict.items() if k.rpartition(".")[0] not in owners}
+    for name in owners:
+        parent, child = swapped[name]
+        out.update(getattr(parent, child).state_dict(prefix = name + "."))
     return out
 
 
@@ -443,20 +471,8 @@ def _config_for_dense_save(config, names):
     return restore
 
 
-def _given_expert_weights(name, given, live, dense):
-    """The 16-bit weights of `given`, the entry of a state dict handed to a save, for the packed stack `live`."""
-    if is_packed_expert_param(given):
-        same = (given.device, given.shape, given.data_ptr()) == (live.device, live.shape, live.data_ptr())
-        return dense if same or given.dim() < 3 else given.dequantize().cpu()
-    if given.is_floating_point():
-        return given
-    if given.shape == live.shape and torch.equal(given, live.data.to(given.device)):
-        return dense
-    raise ValueError(
-        f"Unsloth: `{name}` in the given state dict holds packed values without what is needed to read them, and they "
-        "are not those of the model, so they cannot be saved. Copy a state dict with "
-        "`copy.deepcopy(model.state_dict())`."
-    )
+def _decoded(weight):
+    return weight.dequantize().cpu() if is_packed_expert_param(weight) else weight
 
 
 _SAVE_LOCKS, _SAVE_LOCKS_GUARD = weakref.WeakKeyDictionary(), threading.Lock()
@@ -483,20 +499,24 @@ def patch_save_pretrained_mxfp4():
         with _one_save_of(self):
             return _save_pretrained_alone(self, *args, **kwargs)
 
+    def _bound(self, args, kwargs):
+        try:
+            bound = inspect.signature(original).bind(self, *args, **kwargs)
+        except TypeError:
+            return None, None
+        return bound, bound.arguments.get("state_dict", None)
+
     def _save_pretrained_alone(self, *args, **kwargs):
-        swaps = _swap_out_packed_modules(self)
+        bound, state_dict = _bound(self, args, kwargs)
+        swaps = _swap_out_packed_modules(self, state_dict)
         dense_names = [name for *_, name in swaps] + _densified_module_names(self)
         if not dense_names:
             return _save_pretrained_expert_params(self, *args, **kwargs)
         try:
             restore_config = _config_for_dense_save(self.config, dense_names)
             try:
-                try:
-                    bound = inspect.signature(original).bind(self, *args, **kwargs)
-                except TypeError:
-                    bound = None
-                if bound is not None and bound.arguments.get("state_dict", None) is not None:
-                    bound.arguments["state_dict"] = _dense_state_dict(bound.arguments["state_dict"], swaps)
+                if state_dict is not None:
+                    bound.arguments["state_dict"] = _dense_state_dict(state_dict, swaps)
                     args, kwargs = bound.args[1:], bound.kwargs
                 return _save_pretrained_expert_params(self, *args, **kwargs)
             finally:
@@ -505,12 +525,12 @@ def patch_save_pretrained_mxfp4():
             _restore_modules(swaps)
 
     def _save_pretrained_expert_params(self, *args, **kwargs):
-        packed = [
-            (module, name, param)
-            for module in self.modules()
-            for name, param in list(module._parameters.items())
-            if is_packed_expert_param(param)
-        ]
+        packed = {}
+        for prefix, module in self.named_modules(remove_duplicate = False):
+            for name, param in module._parameters.items():
+                if is_packed_expert_param(param):
+                    keys = packed.setdefault((id(module), name), (module, name, param, []))[-1]
+                    keys.append(f"{prefix}.{name}" if prefix else name)
         # Strip Mxfp4Dequantize even with nothing packed: reversing it raises, drops layers or renames experts.
         conversions = self.__dict__.get("_weight_conversions", None)
         if isinstance(conversions, (list, tuple)):
@@ -518,33 +538,23 @@ def patch_save_pretrained_mxfp4():
                 conversion for conversion in conversions
                 if not any(type(op).__name__ == "Mxfp4Dequantize" for op in getattr(conversion, "operations", ()) or ())
             ]
-        if not packed:
-            try:
-                return original(self, *args, **kwargs)
-            finally:
-                if isinstance(conversions, (list, tuple)):
-                    self._weight_conversions = conversions
-        names = {id(param): name for name, param in self.named_parameters(remove_duplicate = False)
-                 if is_packed_expert_param(param)}
-        dense = {}
         try:
-            for module, name, param in packed:
-                weight = param.dequantize().cpu()
-                dense[names.get(id(param))] = param, weight
-                module._parameters[name] = nn.Parameter(weight, requires_grad = False)
-            try:
-                bound = inspect.signature(original).bind(self, *args, **kwargs)
-            except TypeError:
-                return original(self, *args, **kwargs)
-            state_dict = bound.arguments.get("state_dict", None)
-            if state_dict is not None:
-                bound.arguments["state_dict"] = {
-                    key: _given_expert_weights(key, value, *dense[key]) if key in dense else value
-                    for key, value in state_dict.items()
-                }
-            return original(*bound.args, **bound.kwargs)
+            bound, state_dict = _bound(self, args, kwargs)
+            out = dict(state_dict or {})
+            for module, name, param, keys in packed.values():
+                sources = {key: _given_weight(key, out[key], param) for key in keys if key in out}
+                weights = {id(source): _decoded(source) for source in [*sources.values()] or [param]}
+                out.update((key, weights[id(source)]) for key, source in sources.items())
+                module._parameters[name] = nn.Parameter(next(iter(weights.values())), requires_grad = False)
+            # Experts that the model has as 16-bit by now, after a merge.
+            older = [key for key, value in out.items() if is_packed_expert_param(value)]
+            out.update((key, _decoded(out[key])) for key in older)
+            if state_dict is not None and (packed or older):
+                bound.arguments["state_dict"] = out
+                return original(*bound.args, **bound.kwargs)
+            return original(self, *args, **kwargs)
         finally:
-            for module, name, param in packed:
+            for module, name, param, _ in packed.values():
                 module._parameters[name] = param
             if isinstance(conversions, (list, tuple)):
                 self._weight_conversions = conversions

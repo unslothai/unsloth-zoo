@@ -603,6 +603,17 @@ class Mxfp4StackedExperts(nn.Module):
             self.register_parameter(f"{name}_proj", param)
         return self
 
+    def finalized_values(self, values):
+        """`values`, entries of a state dict of this module, under their names after `finalize`."""
+        values = dict(values)
+        for name in ("gate_up", "down"):
+            if f"{name}_blocks" in values and f"{name}_scales" in values:
+                blocks, scales = values.pop(f"{name}_blocks"), values.pop(f"{name}_scales")
+                values[f"{name}_proj"] = Mxfp4ExpertParam(
+                    blocks.data, mxfp4_scales = scales.data, mxfp4_dtype = self.mxfp4_dtype,
+                )
+        return values
+
     def finalize_packed(self):
         """`finalize` once all four raw tensors are loaded, else a no-op; expert parallel loading calls it per tensor."""
         raw = [self._parameters.get(f"{n}_{k}") for n in ("gate_up", "down") for k in ("blocks", "scales")]

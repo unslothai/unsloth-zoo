@@ -544,36 +544,70 @@ def _saved_tensors(folder):
     return {k: v for file in files for k, v in safetensors.load_file(os.path.join(folder, file)).items()}
 
 
+_EXPERTS = [f"model.layers.0.mlp.experts.{name}" for name in ("gate_up_proj", "down_proj")]
+
+
+def _dense_from(folder):
+    saved = _saved_tensors(folder)
+    return [saved[name] for name in _EXPERTS]
+
+
+def _equal(got, want):
+    return all(torch.equal(a, b) for a, b in zip(got, want, strict = True))
+
+
 def test_full_save_writes_the_experts_of_the_given_state_dict(tmp_path):
     mx.patch_save_pretrained_mxfp4()
     model, experts = _tiny_gpt_oss("cpu")
-    names = [f"model.layers.0.mlp.experts.{name}" for name in ("gate_up_proj", "down_proj")]
     packed = experts.gate_up_proj, experts.down_proj
     want = [param.dequantize() for param in packed]
     copied, codes = copy.deepcopy(model.state_dict()), {k: v.clone() for k, v in model.state_dict().items()}
     # Plain codes still say the same as the model here.
     model.save_pretrained(tmp_path / "codes", state_dict = codes)
+    assert _equal(_dense_from(tmp_path / "codes"), want)
     with torch.no_grad():
         for param in packed:
             param.data.zero_()
-    model.save_pretrained(tmp_path / "copied", state_dict = copied)
-    dense = {**copied, **{name: weight * 2 for name, weight in zip(names, want)}}
-    model.save_pretrained(tmp_path / "dense", state_dict = dense)
-    for folder, factor in (("codes", 1), ("copied", 1), ("dense", 2)):
-        saved = _saved_tensors(tmp_path / folder)
-        assert all(torch.equal(saved[name], weight * factor) for name, weight in zip(names, want)), folder
+    now = [param.dequantize() for param in packed]
+    doubled = [weight * 2 for weight in want]
+    named = {name: param.to("meta") for name, param in zip(_EXPERTS, packed)}
+    for folder, given, expected in (
+        ("copied", copied, want), ("dense", {**copied, **dict(zip(_EXPERTS, doubled))}, doubled),
+        ("meta", {**copied, **named}, now),
+    ):
+        model.save_pretrained(tmp_path / folder, state_dict = given)
+        assert _equal(_dense_from(tmp_path / folder), expected), folder
     # Codes without their scales, and the model has others by now: nothing can read them.
     with pytest.raises(ValueError, match = "deepcopy"):
         model.save_pretrained(tmp_path / "old_codes", state_dict = codes)
     assert not (tmp_path / "old_codes").exists()
     assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
+    # A merge left the model with 16-bit experts; the copy still has packed ones.
+    experts.gate_up_proj, experts.down_proj = (nn.Parameter(weight, requires_grad = False) for weight in now)
+    model.save_pretrained(tmp_path / "merged", state_dict = copied)
+    assert _equal(_dense_from(tmp_path / "merged"), want)
+
+
+def test_a_full_save_decodes_each_stack_once(tmp_path, monkeypatch):
+    mx.patch_save_pretrained_mxfp4()
+    model, experts = _tiny_gpt_oss("cpu")
+    older = copy.deepcopy(model.state_dict())
+    decoded, dequantize = [], Mxfp4ExpertParam.dequantize
+    monkeypatch.setattr(Mxfp4ExpertParam, "dequantize", lambda self, *a, **k: decoded.append(self) or dequantize(self, *a, **k))
+    live = [experts.gate_up_proj, experts.down_proj]
+    for folder, given, want in (
+        ("none", None, live), ("current", model.state_dict(), live), ("older", older, [older[name] for name in _EXPERTS]),
+    ):
+        decoded.clear()
+        model.save_pretrained(tmp_path / folder, state_dict = given)
+        assert len(decoded) == 2 and all(a is b for a, b in zip(decoded, want)), folder
 
 
 def test_two_full_saves_of_one_model_wait_for_each_other(tmp_path, monkeypatch):
     mx.patch_save_pretrained_mxfp4()
     model, experts = _tiny_gpt_oss("cpu")
     packed = experts.gate_up_proj, experts.down_proj
-    want = packed[0].dequantize()
+    want = [param.dequantize() for param in packed]
     inside, most, write_config = [], [], type(model.config).save_pretrained
 
     def slow(self, *args, **kwargs):
@@ -589,9 +623,45 @@ def test_two_full_saves_of_one_model_wait_for_each_other(tmp_path, monkeypatch):
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda name: model.save_pretrained(tmp_path / name), ["a", "b"]))
     assert most == [1, 1]
-    for name in ("a", "b"):
-        assert torch.equal(_saved_tensors(tmp_path / name)["model.layers.0.mlp.experts.gate_up_proj"], want)
+    assert all(_equal(_dense_from(tmp_path / name), want) for name in ("a", "b"))
     assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
+
+
+def test_a_save_inside_a_save_a_failed_one_and_two_models_do_not_hang(tmp_path, monkeypatch):
+    mx.patch_save_pretrained_mxfp4()
+    model, experts = _tiny_gpt_oss("cpu")
+    other, _ = _tiny_gpt_oss("cpu")
+    packed = experts.gate_up_proj, experts.down_proj
+    want = [param.dequantize() for param in packed]
+    write_config, todo = type(model.config).save_pretrained, []
+
+    def hooked(self, *args, **kwargs):
+        if todo:
+            todo.pop()()
+        return write_config(self, *args, **kwargs)
+
+    def run(save):
+        with ThreadPoolExecutor(1) as pool:
+            return pool.submit(save).result(timeout = 60)
+
+    def fail():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(type(model.config), "save_pretrained", hooked)
+    older = copy.deepcopy(model.state_dict())
+    for name, step in (
+        ("inner", lambda: model.save_pretrained(tmp_path / "inner", state_dict = older)),
+        ("other", lambda: run(lambda: other.save_pretrained(tmp_path / "other"))),
+    ):
+        todo.append(step)
+        model.save_pretrained(tmp_path / f"outer_{name}")
+        assert _equal(_dense_from(tmp_path / name), want) and _equal(_dense_from(tmp_path / f"outer_{name}"), want)
+    todo.append(fail)
+    with pytest.raises(OSError, match = "disk full"):
+        model.save_pretrained(tmp_path / "failed")
+    assert experts.gate_up_proj is packed[0] and experts.down_proj is packed[1]
+    run(lambda: model.save_pretrained(tmp_path / "after"))
+    assert _equal(_dense_from(tmp_path / "after"), want)
 
 
 @pytest.mark.skipif(not TRANSFORMERS_5, reason = "weight conversions are transformers 5")
