@@ -71,6 +71,23 @@ def test_default_budget_uses_the_given_device(monkeypatch):
     assert fake.queried == [1], fake.queried
 
 
+@pytest.mark.parametrize("unused,gb,rows", [(2 * GIB, 1.0, 512), (0, 0.0, 16)])
+def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, unused, gb, rows):
+    """The driver had almost nothing left: Gemma 4 E4B's loss ran in chunks of two rows, seven times as long."""
+    from unsloth_zoo.fused_losses import chunked_logprob, fused_linear
+    ce, tiled, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 8 * 1024 ** 2})
+    fake.memory_allocated = lambda device = None: 9 * GIB
+    fake.memory_reserved = lambda device = None: 9 * GIB + unused
+    fused_linear._budget_bytes.cache_clear()
+    try:
+        assert ce._free_target_gb() == pytest.approx(gb, abs = 0.01)
+        assert chunked_logprob._default_chunk_gb() == pytest.approx(gb, abs = 0.01)
+        assert fused_linear.fused_linear_rows(3344, 2560, 262_144) == rows
+        assert fused_linear.fused_linear_rows(5, 2560, 262_144) == 5
+    finally:
+        fused_linear._budget_bytes.cache_clear()
+
+
 def test_cpu_operand_budgets_from_host_ram(monkeypatch):
     _, tiled, fake = _mock(monkeypatch, {0: 2 * GIB, 1: 20 * GIB})
     psutil = pytest.importorskip("psutil")

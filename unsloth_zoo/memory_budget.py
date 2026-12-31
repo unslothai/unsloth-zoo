@@ -13,6 +13,7 @@ from unsloth_zoo.device_type import DEVICE_TYPE
 __all__ = [
     "get_max_flat_qlen",
     "_default_target_gb",
+    "_loss_target_gb",
     "_host_target_gb",
     "windows_spare_bytes",
     "cuda_free_bytes",
@@ -112,6 +113,21 @@ def cuda_reusable_bytes(index = None, windows_limit = False):
     if 0.0 < fraction < 1.0:
         usable = max(0, min(usable, int(total * fraction) - allocated))
     return usable, int(total)
+pass
+
+def _loss_target_gb(device = None):
+    """_default_target_gb with what torch holds but does not use. The driver has almost nothing left on a nearly full
+    card: the loss then ran in chunks of two rows for the rest of the run."""
+    target = _default_target_gb(device)
+    if DEVICE_TYPE not in ("cuda", "hip") or (device is not None and torch.device(device).type != "cuda"):
+        return target
+    try:
+        index = None if device is None else torch.device(device).index
+        if torch.cuda.memory_reserved(index) <= torch.cuda.memory_allocated(index):
+            return target
+        return max(target, cuda_reusable_bytes(index, windows_limit = True)[0] / 1024 / 1024 / 1024 * 0.5)
+    except Exception:
+        return target
 pass
 
 def _host_target_gb():

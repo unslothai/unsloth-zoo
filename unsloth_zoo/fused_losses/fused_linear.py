@@ -59,6 +59,8 @@ _CHUNK_GB = _env_float("UNSLOTH_LOGPROB_CHUNK_GB", 2.0)
 # Fewer than 512 rows starve the K = vocab GEMM.
 _MIN_LOGITS = 512 * 151936
 _MIN_ROWS = int(_env_float("UNSLOTH_FUSED_LINEAR_MIN_ROWS", 0))
+# Fewer rows save almost no memory (16 MiB at 262,144 tokens in the vocabulary), but the products take 7 times as long.
+_LEAST_ROWS = 16
 _MAX_ROWS = max(int(_env_float("UNSLOTH_FUSED_LINEAR_MAX_ROWS", 4096)), 1)
 _BLOCK = int(_env_float("UNSLOTH_FUSED_LINEAR_BLOCK", 4096))
 _SPLIT_COLS = max(int(_env_float("UNSLOTH_FUSED_LINEAR_SPLIT_COLS", 16384)), 0)
@@ -111,9 +113,9 @@ CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "ti
 @functools.cache
 def _budget_bytes(device):
     try:
-        from unsloth_zoo.memory_budget import _default_target_gb
+        from unsloth_zoo.memory_budget import _loss_target_gb
 
-        free = float(_default_target_gb(device))
+        free = float(_loss_target_gb(device))
     except Exception:
         free = 0.0
     gb = min(_CHUNK_GB, free) if free > 0 else _CHUNK_GB
@@ -143,7 +145,7 @@ def fused_linear_rows(n_rows, hidden_size, vocab_size, bytes_per_logit = 4, devi
         min_rows = min(max(min_rows, 512), _MAX_ROWS)
     rows = min(max(rows, min_rows), _MAX_ROWS)
     cap = _budget_bytes(device) // max(vocab_size * bytes_per_logit, 1)
-    rows = min(rows, max(cap, 2))
+    rows = min(rows, max(cap, _LEAST_ROWS))
     return max(min(rows, max(n_rows, 1)), 1)
 
 
