@@ -3326,6 +3326,43 @@ def keep_muse_video_like_vllm(config):
 pass
 
 
+def _abort_unfinished_requests(llm):
+    # All Unsloth Zoo code licensed under LGPLv3
+    engine = llm.llm_engine
+    ids = list(engine.output_processor.request_states)
+    if ids:
+        # From vLLM 0.14 on the ids kept here are internal ones, which abort_request has to be told.
+        internal = "internal" in inspect.signature(engine.abort_request).parameters
+        engine.abort_request(ids, **({"internal": True} if internal else {}))
+    # Stopped between the engine core and the output processor: only the core still knows the request.
+    core = getattr(engine.engine_core, "engine_core", None)
+    left = list(getattr(getattr(core, "scheduler", None), "requests", ()))
+    if left: engine.engine_core.abort_requests(left)
+pass
+
+
+def patch_vllm_stopped_generate(cls):
+    """Ctrl-C leaves its requests in vLLM (it aborts them only for an Exception while adding): the next call would
+    finish them first and return their answers too, or fail because the prefix cache is still in use."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def wrap(original):
+        @functools.wraps(original)
+        def unsloth_abort_when_stopped(self, *args, **kwargs):
+            try:
+                return original(self, *args, **kwargs)
+            except BaseException:
+                try: _abort_unfinished_requests(self)
+                except Exception as error: logger.warning(f"Unsloth: vLLM kept the requests of a stopped call: {error}")
+                raise
+        unsloth_abort_when_stopped._unsloth_abort_when_stopped = True
+        return unsloth_abort_when_stopped
+    for name in ("generate", "chat"):
+        original = getattr(cls, name, None)
+        if original is None or getattr(original, "_unsloth_abort_when_stopped", False): continue
+        setattr(cls, name, wrap(original))
+pass
+
+
 def patch_vllm(debug = True):
     # Disable vLLM multiprocessing so we can access model_executor.
     logger.info(f'Unsloth: Patching vLLM')
@@ -3364,6 +3401,7 @@ def patch_vllm(debug = True):
     vllm_lora_add.install()
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
+    patch_vllm_stopped_generate(vllm.LLM)
 pass
 
 
