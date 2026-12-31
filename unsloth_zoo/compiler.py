@@ -39,6 +39,8 @@ from .utils import (
     _get_dtype,
     is_main_process,
     current_rank,
+    rank_alone,
+    is_rank_alone,
     torch_distributed_is_initialized,
     distributed_function,
     distributed_any,
@@ -1144,7 +1146,7 @@ pass
 def get_compile_folder(use_tempfile=False):
     # tempfile.gettempdir() can differ by node: never broadcast rank 0's temp path.
     use_temp = UNSLOTH_COMPILE_USE_TEMP or use_tempfile
-    if torch_distributed_is_initialized():
+    if torch_distributed_is_initialized() and not is_rank_alone():
         # A rank can fall back before the process group exists, so converge that rank-local state.
         use_temp = distributed_any(use_temp)
     if use_temp:
@@ -2090,7 +2092,7 @@ pass
 def _cache_verification_error(
     function_location, expected_digest, visibility_timeout=None,
 ):
-    if not torch_distributed_is_initialized():
+    if is_rank_alone() or not torch_distributed_is_initialized():
         return None
     local_error = None
     try:
@@ -2196,6 +2198,19 @@ def _compile_versions_scope(function):
     return wrapper
 
 
+def _trl_trainers_rank_alone(function):
+    """One rank may fail to import a TRL trainer that the others build: broadcasts would then pair up across trainers."""
+    @functools.wraps(function)
+    def wrapper(name, new_source, model_location, *args, **kwargs):
+        if str(model_location).split(".", 1)[0] != "trl":
+            return function(name, new_source, model_location, *args, **kwargs)
+        with rank_alone():
+            return function(name, new_source, model_location, *args, **kwargs)
+
+    return wrapper
+
+
+@_trl_trainers_rank_alone
 def create_new_function(
     name,
     new_source,
