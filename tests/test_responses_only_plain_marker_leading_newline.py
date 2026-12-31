@@ -36,6 +36,7 @@ def _tokenizer(split = LLAMA3_SPLIT):
     tok.decoder = decoders.ByteLevel()
     questions = ["Explain gravity.", "Why is the sky blue?", "Name a color", "List two fruits!"]
     corpus = [_render([(q, "Mass attracts mass.")]) + "\n\n\n" for q in questions] * 50
+    corpus += [_render([("Name a color", "\nRed.")])] * 50
     trainer = trainers.BpeTrainer(
         vocab_size = 400, special_tokens = [EOS],
         initial_alphabet = pre_tokenizers.ByteLevel.alphabet(),
@@ -48,7 +49,9 @@ def _trained(tok, turns, instruction_part = INSTRUCTION_PART, response_part = RE
     masker = train_on_responses_only(
         None, instruction_part, response_part, tokenizer = tok, return_function = True,
     )
-    text = _render(turns).replace(INSTRUCTION_PART, instruction_part).replace(RESPONSE_PART, response_part)
+    text = _render(turns)
+    if instruction_part:
+        text = text.replace(INSTRUCTION_PART, instruction_part).replace(RESPONSE_PART, response_part)
     ids = tok(text, add_special_tokens = False).input_ids
     labels = masker({"input_ids": [ids]})["labels"][0]
     return tok.decode([t for t, lab in zip(ids, labels) if lab != -100])
@@ -97,3 +100,18 @@ def test_a_marker_that_drops_one_of_its_two_newlines_finds_every_answer():
     tok = _tokenizer(GPT2_SPLIT)
     turns = [("Explain gravity.", "Mass attracts mass."), ("Name a color", "Red.")]
     assert _trained(tok, turns) == "Mass attracts mass." + EOS + "Red." + EOS
+
+
+TEMPLATE = (
+    "Below are some instructions that describe some tasks.{% for m in messages %}{% if m['role'] == 'user' %}"
+    "{{ '\n\n### Instruction:\n' + m['content'] }}{% else %}{{ '\n\n### Response:\n' + m['content'] + eos_token }}"
+    "{% endif %}{% endfor %}{% if add_generation_prompt %}{{ '\n\n### Response:' }}{% endif %}"
+)
+
+
+@pytest.mark.parametrize("question", ["Name a color", "Explain gravity.", "1### Response:\n\nExplain gravity."])
+def test_auto_detection_trains_an_answer_that_starts_with_a_newline(question):
+    tok = _tokenizer()
+    tok.chat_template = TEMPLATE
+    text = _trained(tok, [(question, "\nMass attracts mass.")], None, None)
+    assert text.strip("\n") == "Mass attracts mass." + EOS

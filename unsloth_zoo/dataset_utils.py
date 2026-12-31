@@ -1227,8 +1227,10 @@ def train_on_responses_only(
     alternate_header = None
     if (_auto_parts or _adopted) and response_part.endswith("\n") and not A_right and len_A_must > 1:
         double = tokenizer(response_part + "\n", add_special_tokens = False).input_ids
+        if double[:len(A_left)] == A_left: double = double[len(A_left):]
         if double[:-1] == A_must[:-1] and double[-1] != A_must[-1]:
             alternate_header = double
+            led_markers += [(double, follows) for core, follows in led_markers if core == A_must]
 
     Q_first = Q_must[0]
     len_Q_must = len(Q_must)
