@@ -485,10 +485,17 @@ def get_peft_regex(
         qwen4_cores += [r"\bhyper_connection_mixer\." + re.escape(x)
                         for x in _scoped(["input_mix_weight_down", "input_mix_weight_up"])]
         candidate_branches += _linear_aware_branches(qwen4_cores)
-    # ShortConv replaces attention on LFM2 conv layers, so it follows the language / attention flags.
-    if (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_language_layers and finetune_attention_modules:
+    # ShortConv replaces attention on LFM2 conv layers (incl. LFM3-Omni's vision tower): follows the attention flag.
+    if (
+        (_config_model_types(model) & LFM2_MODEL_TYPES) and finetune_attention_modules
+        and (finetune_language_layers or finetune_vision_layers)
+    ):
+        in_vision = r".*(?:" + "|".join(vision_tags) + r").*\.layers\.)"
+        if finetune_language_layers and finetune_vision_layers: part = ""
+        elif finetune_language_layers:                          part = r"(?!" + in_vision
+        else:                                                   part = r"(?=" + in_vision
         lfm2_cores = [r"\blayers\.\d+\.conv\." + re.escape(x) for x in _scoped(list(LFM2_SHORTCONV_LEAVES))]
-        candidate_branches += _linear_aware_branches(lfm2_cores)
+        candidate_branches += [part + branch for branch in _linear_aware_branches(lfm2_cores)]
     # DeepSeek-V4.1 engram wkv: no attn/mlp ancestor, so it follows the language/mlp flags.
     _dsv41_engram = [
         name + ".wkv" for name, module in model.named_modules()

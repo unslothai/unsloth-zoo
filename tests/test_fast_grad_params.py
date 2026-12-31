@@ -18,7 +18,6 @@ from unsloth_zoo import fast_grad_params as F
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-LLAMA = "hf-internal-testing/tiny-random-LlamaForCausalLM"
 peft = pytest.importorskip("peft")
 transformers = pytest.importorskip("transformers")
 from peft import LoraConfig, get_peft_model  # noqa: E402
@@ -45,10 +44,25 @@ def _dataset(n = 96, t = 24, vocab = 256, labels = True):
     return Dataset.from_dict({"input_ids": ids, "labels": ids} if labels else {"input_ids": ids})
 
 
-def _llama(lora = True, seed = 0):
-    from transformers import AutoModelForCausalLM
+def _tiny_llama(seed = 0):
+    """Built here: one Hub rate limit failed all 23 tests that loaded a tiny model."""
+    from transformers import LlamaConfig, LlamaForCausalLM
     torch.manual_seed(seed)
-    model = AutoModelForCausalLM.from_pretrained(LLAMA, torch_dtype = torch.float32).to(DEV)
+    config = LlamaConfig(vocab_size = 32000, hidden_size = 16, intermediate_size = 64, num_hidden_layers = 2,
+                         num_attention_heads = 4, num_key_value_heads = 4, bos_token_id = 0, eos_token_id = 1)
+    return LlamaForCausalLM(config).to(DEV, torch.float32).eval()
+
+
+def _tokenizer():
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+    vocab = {"<s>": 0, "</s>": 1, "<unk>": 2}
+    return PreTrainedTokenizerFast(tokenizer_object = Tokenizer(models.WordLevel(vocab, unk_token = "<unk>")),
+                                   bos_token = "<s>", eos_token = "</s>", unk_token = "<unk>", pad_token = "</s>")
+
+
+def _llama(lora = True, seed = 0):
+    model = _tiny_llama(seed)
     if lora:
         model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj", "up_proj"]))
         with torch.no_grad():
@@ -72,11 +86,8 @@ def _train(model, out, kind = "hf", ga = 1, max_grad_norm = 1.0, steps = 10, eve
     from transformers import TrainerCallback, TrainingArguments, Trainer
     if kind == "sft":
         from trl import SFTConfig, SFTTrainer
-        from transformers import AutoTokenizer
         base, Args = SFTTrainer, SFTConfig
-        tok = AutoTokenizer.from_pretrained(LLAMA)
-        tok.pad_token = tok.eos_token
-        kw = dict(processing_class = tok, train_dataset = _dataset(labels = False))
+        kw = dict(processing_class = _tokenizer(), train_dataset = _dataset(labels = False))
         extra.setdefault("max_length", 64)
         # SFTConfig defaults bf16 on, which TrainingArguments refuses without bf16 support.
         extra.setdefault("bf16", torch.cuda.is_available() and torch.cuda.is_bf16_supported())
@@ -241,8 +252,7 @@ def test_moe_expert_lora_bitwise(tmp_path, stacked):
 
 
 def test_unflagged_model_unchanged(tmp_path):
-    from transformers import AutoModelForCausalLM
-    model = AutoModelForCausalLM.from_pretrained(LLAMA).to(DEV)
+    model = _tiny_llama()
     assert "zero_grad" not in model.__dict__
     before = dict(F.FAST_GRAD_CALLS)
     _train(model, tmp_path, steps = 2)

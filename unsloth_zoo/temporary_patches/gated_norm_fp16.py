@@ -16,6 +16,7 @@ from .common import (
     TEMPORARY_PATCHES,
     UNSLOTH_ENABLE_LOGGING,
 )
+from .fla_vendor import patch_gated_delta_l2norm
 from .utils import logger
 
 _PACKAGES = ("qwen3_5", "qwen3_5_moe", "qwen4_exp", "qwen4_moe", "qwen4")
@@ -383,3 +384,5 @@ def patch_gated_norm_fp16():
 
 
 TEMPORARY_PATCHES.append(patch_gated_norm_fp16)
+# Here, not in fla_vendor: at start, the patches above have already imported their models.
+TEMPORARY_PATCHES.append(patch_gated_delta_l2norm)

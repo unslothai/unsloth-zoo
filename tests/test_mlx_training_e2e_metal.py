@@ -1649,6 +1649,7 @@ def test_mlx_trainer_import_keeps_torch_unloaded():
     from pathlib import Path
 
     env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+    env.pop("UNSLOTH_FORCE_GPU_PATH", None)  # it switches MLX mode off, and only MLX mode does without torch
     code = (
         "import sys; "
         "import unsloth_zoo.mlx.trainer; "
