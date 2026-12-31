@@ -5054,6 +5054,9 @@ def sft_prepare_dataset(
         # Such a TRL collator reads no mask beside labels.
         if "labels" in targets and not trl_collator_applies_masks(): targets = ["labels"]
         dataset = _cut_tokenized_rows(dataset, column_names, args, max_seq_length, targets)
+    if dataset_name == "train" and _model is not None:
+        from unsloth_zoo.tokenizer_utils import warn_shared_output_rows
+        warn_shared_output_rows(_model, tokenizer, dataset)
     if packing:
         try:
             # A presence probe: TRL exports pack_dataset only on some versions.

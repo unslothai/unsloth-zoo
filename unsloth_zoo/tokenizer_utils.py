@@ -605,38 +605,30 @@ def _loaded_offloaded_weights(modules):
                 hook.execution_device = device
 
 
-def _added_tokens_of_rows(train_dataset, tokenizer, chat_template, rows = 8):
+def _added_tokens_of_rows(train_dataset, tokenizer, rows = 8):
     added, pad = set(tokenizer.added_tokens_decoder), tokenizer.pad_token_id
     if pad == tokenizer.eos_token_id:
         pad = None
     if isinstance(train_dataset, datasets.Dataset):
-        columns = [k for k in ("input_ids", "messages", "prompt", "completion", "text") if k in train_dataset.column_names]
-        if not columns:
+        columns = [k for k in ("input_ids", "labels", "attention_mask") if k in train_dataset.column_names]
+        if "input_ids" not in columns:
             return set(), set()
         first = train_dataset.with_format("arrow", columns = columns)[:rows].to_pylist()
     else:
         first = train_dataset[:rows]
     ends, others = set(), set()
     for row in first:
-        ids = row.get("input_ids")
-        if ids is None:
-            chat, text = row.get("messages"), row.get("text")
-            if "prompt" in row and "completion" in row:
-                pair = row["prompt"] + row["completion"]
-                chat, text = (pair, None) if isinstance(pair, list) else (None, pair)
-            if chat:
-                text = tokenizer.apply_chat_template(chat, tokenize = False, chat_template = chat_template)
-            if not isinstance(text, str):
-                continue
-            ids = tokenizer(text[-20_000:], add_special_tokens = False)["input_ids"]
-        elif hasattr(ids, "tolist"):
+        ids = row.get("labels", row["input_ids"])
+        if hasattr(ids, "tolist"):
             ids = ids.tolist()
+        if "attention_mask" in row:
+            ids = [i for i, keep in zip(ids, row["attention_mask"]) if keep]
         used = [i for i in ids if i != pad and i in added]
         if not used:
             continue
         others.update(set(used) - {used[0]})
         for i in reversed(ids):
-            if i == pad:
+            if i == pad or i == -100:
                 continue
             if i in added:
                 ends.add(i)
@@ -668,7 +660,7 @@ def _shared_output_rows(model, tokenizer, train_dataset):
     tied = rows.data_ptr() == inputs.data_ptr()
 
     def equals(token):
-        if token in trained or not 0 <= token < len(rows) or not rows[token].any():
+        if token in trained or not 0 <= token < len(rows):
             return 0
         matches = (rows[:, :16] == rows[token, :16]).all(1)
         if bias is not None:
@@ -680,7 +672,7 @@ def _shared_output_rows(model, tokenizer, train_dataset):
         return sum(int((rows[chunk] == rows[token]).all(1).sum()) for chunk in indices.split(1024) if len(chunk))
 
     inner = getattr(tokenizer, "tokenizer", tokenizer)
-    ends, others = _added_tokens_of_rows(train_dataset, inner, getattr(tokenizer, "chat_template", None))
+    ends, others = _added_tokens_of_rows(train_dataset, inner)
     shared = {token: count for token in sorted(ends) if (count := equals(token))}
     if not shared:
         return {}, None
@@ -778,7 +770,6 @@ def fix_untrained_tokens(model, tokenizer, train_dataset, IGNORED_TOKENIZER_NAME
             int(lm_head.out_features), int(lm_head.in_features))
     else:
         lm_head_matrix = lm_head.weight
-    warn_shared_output_rows(model, tokenizer, train_dataset)
     chat_template = getattr(tokenizer, "chat_template", None)
     tokenizer = tokenizer.tokenizer if hasattr(tokenizer, "tokenizer") else tokenizer
 

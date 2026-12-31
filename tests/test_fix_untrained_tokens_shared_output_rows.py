@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import logging
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -8,6 +9,7 @@ from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
 from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from unsloth_zoo import tokenizer_utils
+from unsloth_zoo.dataset_utils import sft_prepare_dataset
 
 START, END, THINK, PAD, FIRST_ADDED, VOCAB = 40, 41, 42, 6, 40, 64
 CHAT = "{% for m in messages %}{{ '<|im_start|>' + m['role'] + ' ' + m['content'] + '<|im_end|>\\n' }}{% endfor %}"
@@ -49,7 +51,10 @@ def _said(model, tokenizer, rows, caplog):
     logger.addHandler(caplog.handler)
     try:
         with caplog.at_level(logging.WARNING):
-            tokenizer_utils.fix_untrained_tokens(model, tokenizer, Dataset.from_list(rows))
+            data = Dataset.from_list(rows)
+            tokenizer_utils.fix_untrained_tokens(model, tokenizer, data)
+            args = SimpleNamespace(max_length = 256, dataset_num_proc = 1)
+            sft_prepare_dataset(SimpleNamespace(_unsloth_model_ref = model), data, tokenizer, args, False, None, "train")
     finally:
         logger.removeHandler(caplog.handler)
     return "".join(record.getMessage() for record in caplog.records if "trainable_token_indices" in record.getMessage())
@@ -81,21 +86,26 @@ def test_the_advice_lets_a_lora_learn_to_stop(tokenizer, caplog, tied, advice):
             model(input_ids = ids, labels = ids).loss.backward()
             optimizer.step()
             optimizer.zero_grad()
-        chance[name] = model(input_ids = ids).logits.softmax(-1)[0, -2, END].item()
+        probs = model(input_ids = ids).logits.softmax(-1)[0]
+        if not kwargs:
+            shared = probs[:, FIRST_ADDED:]
+            assert torch.equal(shared, shared[:, :1].expand_as(shared))
+        chance[name] = probs[-2, END].item()
     assert chance["as before"] <= 1 / 24 + 1e-6 and chance["advised"] > 0.5
     assert _said(model, tokenizer, [{"text": TEXT}], caplog) == ""
 
 
-def test_lora_gives_every_token_of_the_row_the_same_chance(tokenizer):
-    model = _lora(_model())
-    ids = tokenizer(TEXT, return_tensors = "pt")["input_ids"]
-    optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr = 1e-2)
-    for _ in range(5):
-        model(input_ids = ids, labels = ids).loss.backward()
-        optimizer.step()
-        optimizer.zero_grad()
-    chances = model(input_ids = ids).logits.softmax(-1)[0, :, FIRST_ADDED:]
-    assert torch.equal(chances, chances[:, :1].expand_as(chances))
+@pytest.mark.parametrize("row", [{"text": "hi yes"}, {"prompt": "hi ", "completion": "yes"}])
+def test_preparation_adds_shared_eos(tokenizer, caplog, row):
+    tokenizer.eos_token = "<|im_end|>"
+    assert "trainable_token_indices = [41]" in _said(_lora(_model()), tokenizer, [row], caplog)
+
+
+def test_zero_output_rows_with_trained_inputs(tokenizer, caplog):
+    model = _model(False)
+    with torch.no_grad():
+        model.lm_head.weight[FIRST_ADDED:].zero_()
+    assert "'lm_head': [41]" in _said(_lora(model), tokenizer, [{"text": TEXT}], caplog)
 
 
 @pytest.mark.parametrize("model", [
@@ -110,7 +120,7 @@ def test_nothing_is_said_when_the_token_can_be_learned(tokenizer, caplog, model)
 
 
 def test_metadata_is_not_training_text(tokenizer, caplog):
-    assert _said(_lora(_model()), tokenizer, [{"text": "hi yes", "source": TEXT}], caplog) == ""
+    assert _said(_lora(_model()), tokenizer, [{"text": "hi yes", "source": TEXT, "messages": TURNS}], caplog) == ""
 
 
 @pytest.mark.parametrize("offset, warn", [(15, False), (-15, True)])
@@ -139,7 +149,7 @@ def test_only_selected_rows_can_learn(tokenizer, caplog):
 
 def test_advice_keeps_untied_input_rows(tokenizer):
     model = _lora(_model(False), trainable_token_indices = {"embed_tokens": [3], "lm_head": [THINK]})
-    _, advice = tokenizer_utils._shared_output_rows(model, tokenizer, [{"text": TEXT}])
+    _, advice = tokenizer_utils._shared_output_rows(model, tokenizer, [{"input_ids": [3, END]}])
     fixed = _lora(_model(False), trainable_token_indices = advice)
     assert fixed.get_input_embeddings().token_adapter.token_indices["default"] == [3]
     assert fixed.get_output_embeddings().token_adapter.token_indices["default"] == [END, THINK]
@@ -147,15 +157,15 @@ def test_advice_keeps_untied_input_rows(tokenizer):
 
 def test_tensor_ids(tokenizer):
     rows = [{"input_ids": torch.tensor(ROW)}]
-    assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer, CHAT) == ({END}, {THINK})
+    assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer) == ({END}, {THINK})
 
 
 def test_pictures_are_not_decoded_to_look_for_tokens(tokenizer, monkeypatch):
-    from datasets import Features, Image, Value
-    row = {"text": TEXT, "image": {"bytes": b"no picture", "path": None}}
-    rows = Dataset.from_list([row], features = Features({"text": Value("string"), "image": Image()}))
+    from datasets import Image
+    row = {"input_ids": ROW, "image": {"bytes": b"no picture", "path": None}}
+    rows = Dataset.from_list([row]).cast_column("image", Image())
     monkeypatch.setattr(Image, "decode_example", lambda *a, **k: pytest.fail("decoded"))
-    assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer, CHAT)[0] == {END}
+    assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer)[0] == {END}
 
 
 @pytest.mark.parametrize("rows", [
@@ -167,7 +177,6 @@ def test_rows_of_another_kind_do_not_stop_the_training(tokenizer, rows):
 
 
 def test_the_cpu_trainer_says_it_too(tokenizer, monkeypatch):
-    from types import SimpleNamespace
     from unsloth_zoo.cpu.trainer import _make_cpu_sft_trainer
     said = []
     monkeypatch.setattr(tokenizer_utils, "warn_shared_output_rows", lambda *given: said.append(given))
