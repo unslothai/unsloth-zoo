@@ -6509,13 +6509,16 @@ def test_vlm_rendering_keeps_the_picture_part_when_only_answers_must_be_strings(
 
 @pytest.mark.parametrize("family,first,second", [
     ("phi3_v", "A <|image_1|> B <|image_2|>", "C<|image_3|>"),
+    ("phi4mm", "A <|image_1|> B <|image_2|>", "C<|image_3|>"),
     ("deepseek_vl_v2", "A <image>\n B <image>\n", "C<image>\n"),
     ("unlimited-ocr", "<image>A  B ", "<image>C"),
 ])
 def test_image_markers_stay_where_the_pictures_are(family, first, second):
     from types import SimpleNamespace
     from unsloth_zoo.mlx.utils import _vlm_token_messages
-    text = lambda t: {"type": "text", "text": t}
+    def text(t):
+        return {"type": "text", "text": t}
+
     messages = [{"role": "user", "content": [text("A "), {"type": "image"}, text(" B "), {"type": "image"}]},
                 {"role": "assistant", "content": "ok"},
                 {"role": "user", "content": [text("C"), {"type": "image"}]}]
@@ -6554,6 +6557,8 @@ def test_gemma3_pictures_stay_in_place(content, expected):
     assert _render_vlm_messages(processor, [{"role": "user", "content": parts}]) == expected
     no_picture = [{"type": "text", "text": "Question: "}, {"type": "text", "text": "why"}]
     assert _render_vlm_messages(processor, [{"role": "user", "content": no_picture}]) == "Question: why"
+    mixed = [{"role": "user", "content": parts}, {"role": "assistant", "content": no_picture}]
+    assert _render_vlm_messages(processor, mixed) == expected + "Question: why"
 
 
 @pytest.mark.parametrize("layout", ["nested", "decoder", "view"])

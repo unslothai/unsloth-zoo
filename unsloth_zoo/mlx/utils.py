@@ -5522,6 +5522,13 @@ def _processor_accepts_assistant_list_content(processor):
             return True
 
 
+@lru_cache(maxsize=64)
+def _vlm_single_image_marker(model_type):
+    from mlx_vlm.prompt_utils import get_message_json
+
+    return get_message_json(model_type, "", num_images=1)["content"]
+
+
 def _vlm_token_messages(processor, messages):
     model_type = getattr(processor, "_unsloth_model_type", None)
     if not model_type:
@@ -5555,14 +5562,18 @@ def _vlm_token_messages(processor, messages):
             native = None
         content = native.get("content") if isinstance(native, dict) else None
         if isinstance(content, str) and (not count or content != text):
-            if count and model_type != "unlimited-ocr":  # unlimited-ocr's single marker covers all pages.
-                # mlx-vlm puts all markers before or after the text, so place one per picture.
-                marker = get_message_json(model_type, "", role=message.get("role", "user"), num_images=1)["content"]
-                places = itertools.count(offset + 1)
-                if "<|image_" in marker or marker.strip() not in text:
+            if count and model_type != "unlimited-ocr":  # One marker covers all pages there.
+                marker = _vlm_single_image_marker(model_type)
+                numbered = marker == "<|image_1|>"
+                if numbered or marker.strip() not in text:
+                    markers = (
+                        (f"<|image_{n}|>" for n in range(offset + 1, image_offset + 1))
+                        if numbered else itertools.repeat(marker)
+                    )
                     content = "".join(
-                        re.sub(r"(?<=<\|image_)1(?=\|>)", str(next(places)), marker)
-                        if part["type"] == "image" else str(part.get("text", "")) for part in parts)
+                        next(markers) if part["type"] == "image" else str(part.get("text", ""))
+                        for part in parts
+                    )
             message = {**message, "content": content}
         rendered.append(message)
     return rendered
@@ -5616,8 +5627,10 @@ def _render_vlm_messages(
     image_tokens = {token for token in (image_token, getattr(processor, "boi_token", None),
                                         getattr(tokenizer, "boi_token", None)) if token}
 
-    # Gemma 3's template places the pictures itself, so it gets the raw messages first.
-    placed = list(messages) if image_count and getattr(processor, "_unsloth_model_type", None) == "gemma3" else None
+    placed = None
+    if image_count and getattr(processor, "_unsloth_model_type", None) == "gemma3":
+        placed = [original if _count_vlm_image_parts([original]) else rendered_turn
+                  for original, rendered_turn in zip(messages, render_messages)]
 
     def _candidates():
         # Built lazily: the later shapes allocate, and the first one renders for nearly every family.
