@@ -96,12 +96,12 @@ def _expert_copy_enabled(pair):
 # The routed kernels refused a step whose experts were in place: the later generates gather them.
 IN_PLACE_REFUSED = [False]
 # Architectures (major, minor) on which rollouts were timed with one cache for all layers.
-_TIMED_CARDS = {(8, 6), (12, 0)}
+_TIMED_CARDS = {"linux": {(8, 6), (12, 0)}, "win32": {(12, 0)}}
 
 
-def _timed_system():
-    """Linux but not WSL, which caps page-locked memory: the copies would take what training needs."""
-    return sys.platform == "linux" and "microsoft" not in platform.release().lower()
+def _timed_cards():
+    """None on WSL, which caps page-locked memory: the copies would take what training needs."""
+    return () if "microsoft" in platform.release().lower() else _TIMED_CARDS.get(sys.platform, ())
 
 
 def shares_the_card(device):
@@ -110,8 +110,7 @@ def shares_the_card(device):
     setting = os.environ.get("UNSLOTH_DECODE_EXPERTS_SHARE", "auto").strip().lower()
     if IN_PLACE_REFUSED[0] or setting in ("0", "off", "false", "no") or not torch.version.cuda:
         return False
-    return setting in ("1", "on", "true", "yes") or (
-        _timed_system() and torch.cuda.get_device_capability(device) in _TIMED_CARDS)
+    return setting in ("1", "on", "true", "yes") or torch.cuda.get_device_capability(device) in _timed_cards()
 
 
 def _id_argument(module):

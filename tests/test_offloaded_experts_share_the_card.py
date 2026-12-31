@@ -244,7 +244,7 @@ def test_who_does_not_lend(card, nf4, home, monkeypatch):
 @pytest.mark.parametrize("setting, system, timed, other", [
     (None, True, True, False), (None, False, False, False), ("0", True, False, False), ("1", False, True, True)])
 def test_only_timed_cards_share_by_default(monkeypatch, setting, system, timed, other):
-    monkeypatch.setattr(oe, "_timed_system", lambda: system)
+    monkeypatch.setattr(oe, "_timed_cards", lambda: {(8, 6), (12, 0)} if system else ())
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: d)
     monkeypatch.setattr(oe, "IN_PLACE_REFUSED", [False])
@@ -315,11 +315,12 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
 
 
 @pytest.mark.parametrize("system, release, timed", [
-    ("linux", "6.8.0-generic", True), ("linux", "5.15.167.4-microsoft-standard-WSL2", False), ("win32", "11", False)])
-def test_wsl_and_windows_were_not_timed(monkeypatch, system, release, timed):
+    ("linux", "6.8.0-generic", {(8, 6), (12, 0)}), ("linux", "5.15.167.4-microsoft-standard-WSL2", set()),
+    ("win32", "11", {(12, 0)}), ("darwin", "25.0", set())])
+def test_the_timed_cards_of_a_system(monkeypatch, system, release, timed):
     monkeypatch.setattr(oe, "sys", types.SimpleNamespace(platform = system))
     monkeypatch.setattr(oe, "platform", types.SimpleNamespace(release = lambda: release))
-    assert oe._timed_system() is timed
+    assert set(oe._timed_cards()) == timed
 
 
 @pytest.mark.parametrize("nested", [False, True])
