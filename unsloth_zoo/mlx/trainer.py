@@ -1966,7 +1966,6 @@ class MLXDPOConfig(MLXTrainingConfig):
     max_prompt_length: int | None = field(default=512, kw_only=True)
     max_completion_length: int | None = field(default=None, kw_only=True)
     truncation_mode: str = field(default="keep_end", kw_only=True)
-    # A referenced run also samples the frozen base policy.
     generate_during_eval: bool = field(default=False, kw_only=True)
     num_generation_prompts: int = field(default=8, kw_only=True)
     generation_max_tokens: int = field(default=128, kw_only=True)
@@ -3025,7 +3024,7 @@ class MLXTrainer:
     def _build_reference(self, model, *, resume_provenance):
         args = self.args
         model_adapter_name, ref_adapter_name = self._reference_adapter_names(args)
-        return build_reference_policy(
+        policy, provenance = build_reference_policy(
             model,
             reference_free=not self._uses_reference(args),
             resume_provenance=resume_provenance,
@@ -3039,7 +3038,16 @@ class MLXTrainer:
             force_use_ref_model=bool(getattr(args, "force_use_ref_model", False)),
             sync_ref_model=self._syncs_reference(args),
             objective_name=self.preference_kind.upper(),
+            start=getattr(self, "_reference_start", None) if resume_provenance is None else None,
         )
+        if resume_provenance is None and not hasattr(self, "_reference_start"):
+            self._keep_reference_start(policy, provenance)
+        return policy, provenance
+
+    def _keep_reference_start(self, policy, provenance):
+        """train() again scores DPO/KTO against the first run's start, as TRL's reference is made with the trainer."""
+        trained = provenance["kind"] == "starting_adapter"
+        self._reference_start = dict(zip(policy.paths, policy.values)) if trained else {}
 
     def __init__(
         self,
@@ -6262,6 +6270,8 @@ class MLXTrainer:
                     _reference = self._build_reference(
                         model, resume_provenance=resume_provenance,
                     )
+                    if _reference[0].paths:
+                        _reference[0].load(_resume_from)
 
                 # strict=False: the file holds only adapter weights, so base weights stay untouched.
                 _warn_resume_adapter_mismatch(
@@ -6271,8 +6281,8 @@ class MLXTrainer:
                     f"{_resume_from}/adapters.safetensors", strict=False,
                 )
                 load_optimizer_state(optimizer, _resume_from)
-                if _sync_reference:
-                    _reference[0].load(_resume_from)
+                if _reference is not None:
+                    self._keep_reference_start(*_reference)
                 _resume_step = int(ts.get("global_step", 0))
                 _resume_loss_scale = ts.get("loss_scale")
                 # A no-op resume never runs the loop body, so seed the reached step here.
@@ -7959,7 +7969,7 @@ class MLXTrainer:
                         # Best-effort: the adapter save already succeeded, so a resume-state failure is only logged.
                         try:
                             save_optimizer_state(optimizer, ckpt_dir)
-                            if _sync_reference:
+                            if getattr(_sampling_reference, "paths", ()):
                                 _sampling_reference.save(ckpt_dir)
                             save_trainer_state(
                                 {
