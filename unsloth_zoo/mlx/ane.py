@@ -1017,7 +1017,7 @@ def _split_call(base):
             if split.short_from is None or rows < split.short_from:
                 return fallback(self, x)
             tile, pad_from = tile // 2, split.short_from
-        if not split.serves(self):   # e.g. an adapter replaced a projection
+        if not split.serves(self):
             self.__dict__.pop(_STATE, None)
             split.close()
             return fallback(self, x)
@@ -1360,7 +1360,6 @@ def _stream_program(hidden, k, rows, weights):
 
 @functools.cache
 def _pack_kernel():
-    # Loop unrolling alone still leaves expensive dynamic indices on some Metal compilers.
     rotate = "".join(
         f"{{ float a = v[{i}], b = v[{i + d}]; v[{i}] = a + b; v[{i + d}] = a - b; }}\n"
         for d in (1, 2, 4, 8) for i in range(16) if not i & d
@@ -1452,7 +1451,6 @@ class _StreamSplit(_Split):
         (_, gate), (_, up), (_, down) = self.sources
         h, k = self.hidden, self.k
         weights = [*_stream_pack(down, h, k, self.bank.width, False), *_stream_pack(gate, k, h, h, True), *_stream_pack(up, k, h, h, True)]
-        # Submit packing first so the CPU copies overlap the lazy attention graph.
         mx.async_eval(weights)
         planes, finite = _surface_transpose(_rotate(x.astype(mx.float16)))
         mx.async_eval(planes, finite)
@@ -1543,7 +1541,6 @@ def _stream_refusal(costs, replaced):
 
 
 def _stream_reserve(hidden, k, tile):
-    # Both requests share weights. Reserve twice the surfaces for staging and program overhead.
     raw = 3 * hidden * k
     surfaces = raw + 64 * (2 * k + hidden) + 6 * tile * hidden
     return -(-(2 * surfaces) // raw)
@@ -1597,7 +1594,7 @@ def _attach_stream(mlps, count, k, tile, key, attention, attached, configure):
             split.short_from, split.pad_from = _stream_floors(tile, entry["gpu"], entry["savings"])
         if reason := _stream_refusal(costs, count):
             return reason
-        # Outside the publication lock: a route takes the projection's storage lock, which writers take first.
+        # Outside publication_lock: routing takes the projection's storage lock, which writers take first.
         if not all(s.route == _route(m, tile) == _route(m, tile // 2) for m, s in zip(mlps, pending)):
             return "GPU routes changed during calibration"
         with publication_lock:
@@ -1748,7 +1745,6 @@ def _prepare(model, tile, share):
         try:
             for start in range(0, len(mlps), per_bank):
                 if len(spill) > 1 and short and start <= boundary < start + per_bank and not _int8(route):
-                    # MLX visits layers in reverse. Keep the first layer on the GPU for accuracy.
                     candidates = mlps[boundary:] + spill[:-1]
                     refusal = _attach_stream(candidates, count, k, tile, key, attention, attached, configure)
                     if not refusal:

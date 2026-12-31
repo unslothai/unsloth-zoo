@@ -888,7 +888,7 @@ def test_streamed_ane_stays_within_resident_admission(admitted, wins, monkeypatc
         return routes.get(id(m), "stock/stock/stock")
 
     def policy(split, *args):
-        if admitted == 6:   # no short procedure on the resident bank
+        if admitted == 6:
             split.short_request = split.short_from = None
         return None if admitted == 6 else mx.bfloat16, None
 
