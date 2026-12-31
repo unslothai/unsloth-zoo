@@ -4531,7 +4531,7 @@ def _ensure_gpt_oss_16bit_sanitize() -> None:
         return
     cls = getattr(module, "Model", None)
     sanitize = getattr(cls, "sanitize", None)
-    if sanitize is None or hasattr(sanitize, "__wrapped__"):
+    if not isinstance(cls, type) or sanitize is None or hasattr(sanitize, "__wrapped__"):
         return
 
     @wraps(sanitize)
