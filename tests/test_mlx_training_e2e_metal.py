@@ -2439,6 +2439,29 @@ def test_report_to_sends_every_logged_metric(tmp_path, monkeypatch):
 
 
 @metal_only
+@pytest.mark.parametrize("compiled", [False, True])
+def test_fp16_accumulation_holds_grads_past_fp16_range(tmp_path, compiled):
+    def model_fn(dtype=None):
+        model = _norm_model(dtype=mx.float16)
+        model.embed.weight = mx.full(model.embed.weight.shape, 20000.0, dtype=mx.float16)
+        model.proj.weight = mx.full(model.proj.weight.shape, 1e-4, dtype=mx.float16)
+        return model
+
+    # Five targets of token 3 at ~-20000 each: the token-weighted sum passes 65504. SGD: fp16 Adam's v underflows.
+    def run(accum):
+        batches = FiniteTextBatchPlan([_FiniteTextRow(input_ids=(3,) * 6)], [(0,)] * accum, max_seq_length=8, pad_id=0)
+        return _norm_train(tmp_path, "none", compiled=compiled, accum=accum, optim="sgd", batches=batches, model_fn=model_fn,
+                           overrides={"fp16_loss_scaling": False})
+
+    (*_, snap), (*_, once) = run(2), run(1)
+    assert not [name for name, (_d, v) in snap.items() if not np.isfinite(v).all()], snap
+    assert {dtype for name, (dtype, _v) in snap.items() if name.startswith("param.")} == {"mlx.core.float16"}
+    for name, (_d, value) in once.items():  # the same batch twice averages to itself
+        if name.startswith("param."):
+            np.testing.assert_allclose(snap[name][1], value, rtol=2e-3)
+
+
+@metal_only
 def test_reporting_flag_never_changes_update_numerics(tmp_path):
     import numpy as np
 

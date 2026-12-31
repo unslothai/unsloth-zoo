@@ -6672,10 +6672,13 @@ class MLXTrainer:
             flat_grad = tree_flatten(grad)
             grad_norm = None
             final_items = []
+            param_dtypes = dict(tree_flatten(tree_map(lambda p: p.dtype, model.trainable_parameters())))
             for name, value in flat_grad:
                 scaled = value * _grad_leaf_scale(
                     name, safe_toks_f, None, value.dtype
                 )
+                if param_dtypes.get(name) == mx.float16 and scaled.dtype != mx.float16:
+                    scaled = scaled.astype(mx.float16)  # fp16 leaves accumulate in fp32
                 final_items.append((name, scaled))
             final_grad = tree_unflatten(final_items)
             _ls_finite = _loss_scale_finite(final_grad)
@@ -6755,22 +6758,20 @@ class MLXTrainer:
             grad = tree_map(lambda g: (g.astype(mx.float32) * inv).astype(g.dtype), grad)
             return (out[0] / scale.astype(out[0].dtype),) + tuple(out[1:]), grad
 
+        def _token_weighted(g, toks_f):
+            # fp16 holds neither a token count >= 65520 nor a grad x count past 65504: carry fp16 leaves in fp32.
+            return g.astype(mx.float32) * toks_f if g.dtype == mx.float16 else g * toks_f.astype(g.dtype)
+
         def _accumulate_weighted_grad(grad, toks_f, prev_state):
             if prev_state is not None:
                 prev_grad, prev_toks = prev_state
                 # Accumulated grads are state: stop_gradient keeps CCE-style VJPs from corrupting the bf16 accumulation graph.
                 prev_grad = tree_map(mx.stop_gradient, prev_grad)
                 prev_toks = mx.stop_gradient(prev_toks)
-                grad = tree_map(
-                    lambda g, p: p + g * toks_f.astype(g.dtype),
-                    grad, prev_grad,
-                )
+                grad = tree_map(lambda g, p: p + _token_weighted(g, toks_f), grad, prev_grad)
                 toks_f = toks_f + prev_toks
             else:
-                grad = tree_map(
-                    lambda g: g * toks_f.astype(g.dtype),
-                    grad,
-                )
+                grad = tree_map(lambda g: _token_weighted(g, toks_f), grad)
             return grad, toks_f
 
         def _scored(batch_data):
@@ -6830,7 +6831,9 @@ class MLXTrainer:
             """step_fn for a GRPO micro-step whose gradient is exactly zero: it still counts its one micro-step."""
             toks = mx.array(1, dtype=mx.int32)
             if prev_state is None:
-                grad, toks_f = tree_map(mx.zeros_like, model.trainable_parameters()), toks.astype(mx.float32)
+                weigh = (lambda g: g) if do_update and _direct_single_step_update else (lambda g: _token_weighted(g, toks))
+                grad = tree_map(lambda p: weigh(mx.zeros_like(p)), model.trainable_parameters())  # direct: no cast back
+                toks_f = toks.astype(mx.float32)
             else:
                 grad, toks_f = prev_state[0], prev_state[1] + 1
             loss, stats = mx.array(0.0, dtype=mx.float32), _empty_preference_stats(loss_fn, stats)
