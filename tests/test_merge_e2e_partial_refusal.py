@@ -750,3 +750,34 @@ def test_a_blocks_tensor_with_no_scales_partner_is_not_given_a_shape(tmp_path):
 
     _, disk_shapes = SU._disk_module_shapes(str(tmp_path), [shard])
     assert "model.layers.0.self_attn.q_proj" not in disk_shapes
+
+
+def _fuse_mlp_inputs(folder):
+    """Store gate_proj and up_proj as one tensor, as Molmo 3 files do."""
+    from safetensors.torch import load_file, save_file
+
+    path = os.path.join(folder, "model.safetensors")
+    tensors = load_file(path)
+    for layer in range(2):
+        mlp = f"model.layers.{layer}.mlp."
+        parts = [tensors.pop(f"{mlp}{name}.weight") for name in ("up_proj", "gate_proj")]
+        tensors[f"{mlp}ff_proj.weight"] = torch.cat(parts)
+    save_file(tensors, path, metadata = {"format": "pt"})
+
+
+@pytest.mark.parametrize("trained", [True, False])
+def test_a_trained_lora_without_a_tensor_to_change_is_refused_by_name(tmp_path, monkeypatch, trained):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    base_dir, out_dir = str(tmp_path / "base"), str(tmp_path / "merged")
+    peft_model = _attach_text_lora(_tiny_llama(base_dir), ("q_proj", "gate_proj", "up_proj"))
+    _fuse_mlp_inputs(base_dir)
+    if not trained:
+        for name, module in peft_model.named_modules():
+            if name.endswith(("gate_proj", "up_proj")): torch.nn.init.zeros_(module.lora_B["default"].weight)
+        H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+        return
+    with pytest.raises(PartialLoraMergeError, match = "4 of 6 trained LoRA module.*model.layers.0.mlp.gate_proj"):
+        H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)

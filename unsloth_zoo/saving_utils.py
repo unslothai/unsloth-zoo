@@ -9291,16 +9291,20 @@ def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
 pass
 
 
-def _unbacked_expert_loras(lora_weights, safetensor_keys_seen, model_class_name, count_packed_mxfp4 = True):
-    """Trained expert LoRAs no saved tensor backs; they cancel out of the module count, so report them here."""
+def _unbacked_trained_loras(lora_weights, safetensor_keys_seen, model_class_name,
+                            tie_word_embeddings = False, count_packed_mxfp4 = True):
+    """Trained LoRAs no saved tensor backs, by their names in the model; they cancel out of the module count."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, safetensor_keys_seen, model_class_name = model_class_name,
     )
-    backed = _backed_lora_keys(converted, safetensor_keys_seen, False, count_packed_mxfp4 = count_packed_mxfp4)
+    backed = _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
+                               count_packed_mxfp4 = count_packed_mxfp4)
+    placed = {id(converted[key]) for key in backed}
+    trained = lambda t: t is not None and (t.device.type == "meta" or bool(t.any()))  # noqa: E731
     return sorted(
-        key for key, stats in converted.items()
-        if isinstance(key, str) and ".experts" in key and key not in backed
-        and getattr(stats, "lora_B", None) is not None and bool(stats.lora_B.any())
+        key for key, stats in lora_weights.items()
+        if isinstance(key, str) and id(stats) not in placed
+        and (trained(getattr(stats, "lora_B", None)) or trained(getattr(stats, "lora_B_bias", None)))
     )
 pass
 
@@ -9548,20 +9552,24 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
             "your `transformers` version and this message. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
         )
         unresolved = {("", ""): dict.fromkeys(lora_keys)}
-    elif disk_keys and (lost_experts := _unbacked_expert_loras(
-        lora_weights, disk_keys, model_class_name, count_packed_mxfp4 = count_packed_mxfp4,
+    elif disk_keys and (lost := _unbacked_trained_loras(
+        lora_weights, disk_keys, model_class_name,
+        tie_word_embeddings = tie_word_embeddings, count_packed_mxfp4 = count_packed_mxfp4,
     )):
+        experts = [key for key in lost if ".experts" in key]
+        what = (f"the LoRA on {len(lost)} expert stacks" if len(experts) == len(lost)
+                else f"{len(lost)} of {total_lora_modules} trained LoRA module(s)")
         message = (
-            f"Unsloth: Refusing to write a partially merged model: the LoRA on {len(lost_experts)} expert stacks of "
-            f"{model_class_name} (first: `{lost_experts[0]}`) has no weight in this checkpoint it can be merged into, "
+            f"Unsloth: Refusing to write a partially merged model: {what} of {model_class_name} "
+            f"(first: `{(experts or lost)[0]}`) has no weight in this checkpoint it can be merged into, "
             "so the export would miss that training. "
-            + ("The checkpoint names its expert weights in a way Unsloth does not know. Please report it at "
-               "https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. "
-               if count_packed_mxfp4 else
-               'save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". ')
+            + ('save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". '
+               if experts and not count_packed_mxfp4 else
+               "The checkpoint names those weights in a way Unsloth does not know, or does not hold them. Please report it "
+               "at https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. ")
             + "model.save_pretrained still saves the adapter. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
         )
-        unresolved = {("", ""): dict.fromkeys(lost_experts)}
+        unresolved = {("", ""): dict.fromkeys(lost)}
     else:
         return unresolved
     if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1":
