@@ -1150,7 +1150,7 @@ _FEW_ROWS = None  # unsloth's kernel for a few rows: each routed expert is read 
 
 
 def _few_reads(few, packed):
-    """That kernel reads a view [E, N, row bytes] with gaps when its rows and experts lie multiples of 16 bytes apart."""
+    """Whether few reads a view [E, N, row bytes] with gaps: its row and expert strides must be multiples of 16 bytes."""
     return getattr(few, "READS_STRIDES", False) and packed.dim() == 3 and not (packed.stride(0) | packed.stride(1)) & 15
 
 
@@ -1261,7 +1261,6 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
         return out
     if addend is not None:
         addend = addend.contiguous()
-    # Gate and up of two types: packed is one half of the stack, [E, N, row bytes] with other bytes between its rows and experts.
     few = _few_rows(x, ggml_type, shape) if trans_b else None
     if few is not None and not _few_reads(few, packed):
         packed = packed.contiguous()
@@ -1609,8 +1608,7 @@ def grouped_addend(tensor):
 
 
 def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True) -> torch.Tensor:
-    """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x.
-    packed may be a view [E, N, row bytes] with gaps: kernels that read strides use it in place, the others get a copy."""
+    """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x; packed may be a view [E, N, row bytes] with gaps."""
     ggml_type = ggml_type_id(ggml_type)
     shape = [int(s) for s in shape]
     if len(shape) != 3:

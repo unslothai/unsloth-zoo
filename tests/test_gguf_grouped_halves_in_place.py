@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""Gate and up of two GGUF types share one stack, the narrower rows padded: each half is a view with gaps."""
-
 import types
 
 import pytest
@@ -14,7 +12,6 @@ from unsloth_zoo.gguf_kernels.testing import random_packed
 
 
 def _half(kind, E, N, K, other, second):
-    """(one half as a view into the stack, the same bytes without gaps)"""
     row = lambda t: K // GGML_BLOCK[t][0] * GGML_BLOCK[t][1]
     p = random_packed(kind, E * N, K, seed = 5, special = False).view(E, N, row(kind))
     stack = torch.zeros(E, 2 * N, max(row(kind), row(other)), dtype = torch.uint8)
@@ -60,7 +57,7 @@ def test_only_a_kernel_that_reads_gaps_gets_the_view(monkeypatch):
     ops.gguf_grouped_mm(_rows(2048), view, T.IQ1_S, (4, 32, 2048), COUNTS)
     few.READS_STRIDES = True
     ops.gguf_grouped_mm(_rows(2048), view, T.IQ1_S, (4, 32, 2048), COUNTS)
-    ops.gguf_grouped_mm(_rows(256), narrow, T.IQ1_S, (4, 32, 256), COUNTS)   # rows not 16 bytes apart
+    ops.gguf_grouped_mm(_rows(256), narrow, T.IQ1_S, (4, 32, 256), COUNTS)
     old, new, unaligned = seen
     assert old.is_contiguous() and unaligned.is_contiguous()
     assert new.data_ptr() == view.data_ptr() and new.stride() == view.stride()
