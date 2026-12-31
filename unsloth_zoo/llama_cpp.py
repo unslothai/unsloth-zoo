@@ -3952,7 +3952,7 @@ def _unsloth_large_tensors(limit = 1 << 29):
         n = self.shape[0]
         step = max(1, (limit >> 3) * n // self._meta.nbytes)
         starts = range(0, n, step)
-        logger.info("Unsloth: converting the next tensor in %d parts of rows to save RAM", len(starts))
+        logger.debug("Unsloth: converting the next tensor in %d parts of rows to save RAM", len(starts))
         return LazyChunkedTensor([lambda a = a: rows(a, min(a + step, n)).numpy() for a in starts], self.shape, self._dtype_map[self.dtype])
 
     Lazy.from_local_tensor = staticmethod(from_local_tensor)
@@ -3962,8 +3962,9 @@ def _unsloth_large_tensors(limit = 1 << 29):
 
 try:
     _unsloth_large_tensors()
-except Exception as _error:
-    print(f"Unsloth: this llama.cpp converter converts each tensor at once, so a large one needs more RAM ({type(_error).__name__}: {_error}).")
+except Exception:
+    # No exception text here: after a failed export it would read as a broken install and start a repair.
+    print("Unsloth: this llama.cpp converter converts each tensor at once, so a large one needs more RAM.")
 
 """
 

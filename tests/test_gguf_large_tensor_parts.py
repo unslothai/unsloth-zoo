@@ -4,6 +4,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -22,6 +23,7 @@ if __name__ == "__main__":
     from conversion.llama import LlamaModel
     from conversion.qwen import Qwen3MoeModel
     logging.basicConfig(level = logging.INFO, stream = sys.stdout)
+    if "--quiet" not in sys.argv: logger.setLevel(logging.DEBUG)
     largest, grouped = [0], gguf.quants._apply_over_grouped_rows
     def watched(func, arr, *args, **kwargs):
         largest[0] = max(largest[0], arr.nbytes)
@@ -100,17 +102,19 @@ def converter(tmp_path_factory):
     return script
 
 
-def _run(converter, name, change, cases, root):
+def _run(converter, name, change, cases, root, *flags):
     with open(converter, "rb") as f: content = f.read()
     head = content[: llama_cpp._MAIN_GUARD_PATTERN.search(content).start()]
     script = os.path.join(os.path.dirname(converter), f"{name}.py")
     with open(script, "wb") as f: f.write(change(head) + _DRIVER)
     out = root / name
     out.mkdir()
+    for c in cases:  # what an export that was killed half way leaves behind
+        if "split" not in c["id"]: (out / f"{c['id']}.gguf").write_bytes(b"GGUF" + b"\1" * 5000)
     todo = root / f"{name}.json"
     todo.write_text(json.dumps([{**c, "out": str(out / f"{c['id']}.gguf")} for c in cases]), encoding = "utf-8")
     env = {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONDONTWRITEBYTECODE": "1"}
-    result = subprocess.run([sys.executable, script, str(todo)], capture_output = True, text = True, encoding = "utf-8", errors = "replace", env = env)
+    result = subprocess.run([sys.executable, script, str(todo), *flags], capture_output = True, text = True, encoding = "utf-8", errors = "replace", env = env)
     assert result.returncode == 0, (result.stdout + result.stderr)[-6000:]
     logs = re.split(r"^CASE (\S+)\s*$", result.stdout, flags = re.MULTILINE)
     logs = {k: (v.count("parts of rows"), int(re.search(r"^LARGEST (\d+)", v, re.MULTILINE).group(1))) for k, v in zip(logs[1::2], logs[2::2])}
@@ -152,6 +156,37 @@ def test_a_converter_that_cannot_do_it_works_as_before(converter, tmp_path):
         files, logs, text = _run(converter, name, change, cases, tmp_path)
         assert text.count("converts each tensor at once") == 1 and logs["x"][0] == 0
         assert files == normal
+        # After a failed export these would start a reinstall, or name this line as the reason.
+        assert not llama_cpp._looks_like_converter_dep_error(text) and not llama_cpp._looks_like_gguf_skew(text)
+        assert "Error" not in text and "Exception" not in text
+
+
+def test_an_export_prints_what_it_printed_before(converter, tmp_path):
+    cls, model = _models(tmp_path)["gemma3n"]
+    cases = [{"id": "x", "kind": "q8_0", "model": model, "options": {}, "class": cls}]
+    seen = []
+    for name, limit in (("whole", b"1 << 60"), ("parts", b"32768")):
+        _, _, text = _run(converter, name, lambda s: s.replace(b"limit = 1 << 29", b"limit = " + limit), cases, tmp_path, "--quiet")
+        text = re.sub(r"^LARGEST .*$", "", text, flags = re.MULTILINE)
+        seen.append(text.replace(str(tmp_path / name), "OUT").replace(repr(str(tmp_path / name))[1:-1], "OUT"))
+    assert seen[0] == seen[1] and "per_layer_token_embd.weight" in seen[0]
+
+
+def test_patching_twice_is_patching_once(converter, tmp_path, monkeypatch):
+    with open(converter, "rb") as f: once = f.read()
+    tree = tmp_path / "tree"
+    shutil.copytree(os.path.dirname(converter), tree, ignore = shutil.ignore_patterns("__pycache__", "unsloth_*"))
+    source = next(tree / n for n in llama_cpp.LLAMA_CPP_CONVERTER_FILENAMES if (tree / n).is_file())
+    monkeypatch.setenv("UNSLOTH_LLAMA_CPP_SCRIPTS_DIR", str(tree))
+    before = once.replace(llama_cpp._LARGE_TENSORS_BLOCK, b"")
+    assert once.count(llama_cpp._LARGE_TENSORS_MARKER) == 1 and llama_cpp._LARGE_TENSORS_MARKER not in before
+    # Upstream's file, one that this version patched, and one that an older Unsloth patched.
+    for content in (source.read_bytes(), once, before):
+        source.write_bytes(content)
+        for _ in range(2):  # the second time is another export after a restart
+            llama_cpp._download_convert_hf_to_gguf.cache_clear()
+            with open(llama_cpp._download_convert_hf_to_gguf("unsloth_parts_test")[0], "rb") as f: assert f.read() == once
+    llama_cpp._download_convert_hf_to_gguf.cache_clear()
 
 
 def test_the_patch_is_idempotent_and_keeps_line_ends():
