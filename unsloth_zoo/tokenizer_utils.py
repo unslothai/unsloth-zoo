@@ -606,11 +606,9 @@ def _loaded_offloaded_weights(modules):
 
 
 def _added_tokens_of_rows(train_dataset, tokenizer, chat_template, rows = 8):
-    """Added tokens of the first rows: (those that end a row, the others but the first, which only opens a turn).
-    The trainer asks before it tokenizes, so a row can also be text or a chat."""
     added, pad = set(tokenizer.added_tokens_decoder), tokenizer.pad_token_id
     if pad == tokenizer.eos_token_id: pad = None
-    if isinstance(train_dataset, datasets.Dataset):  # as stored: reading a row would decode its pictures
+    if isinstance(train_dataset, datasets.Dataset):  # arrow: reading a row would decode its pictures
         first = train_dataset.with_format("arrow")[:rows].to_pylist()
     else:
         first = [train_dataset[i] for i in range(min(len(train_dataset), rows))]
@@ -637,7 +635,6 @@ pass
 
 
 def _shared_output_rows(model, tokenizer, train_dataset):
-    """({token that ends the rows: how many output rows equal its own}, `trainable_token_indices` that lets a LoRA learn it)"""
     from unsloth_zoo.fused_losses.packed_head import packed_lm_head
     embeddings, lm_head = _get_embedding_modules(model)
     if packed_lm_head(lm_head) is not None: return {}, None
@@ -660,11 +657,9 @@ pass
 
 
 def warn_shared_output_rows(model, tokenizer, train_dataset):
-    """A base model can have one output row for all the tokens it never trained (`<|im_end|>` in Qwen3-0.6B-Base: 291 rows).
-    Equal rows give equal logits, so a LoRA with a frozen head never learns to write `<|im_end|>`, and does not stop."""
     if train_dataset is None or isinstance(train_dataset, datasets.IterableDataset): return
     try: shared, learn = _shared_output_rows(model, tokenizer, train_dataset)
-    except Exception: return  # rows or a tokenizer of another kind: a warning must not stop the training
+    except Exception: return  # rows or tokenizers of another kind: never stop the training
     if not shared: return
     names = ", ".join(f"{name} (its output row is the same as {count} others)" for name, count in shared.items())
     logger.warning(

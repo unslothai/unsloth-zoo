@@ -1,5 +1,4 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Tokens that share one output row get equal logits, so a LoRA cannot learn them: fix_untrained_tokens says so."""
 import logging
 
 import pytest
@@ -102,7 +101,7 @@ def test_lora_gives_every_token_of_the_row_the_same_chance(tokenizer):
     lambda: _lora(_model(), modules_to_save = ["lm_head"]),
     lambda: _model(),
     lambda: _lora(_model(shared = [END])),
-    lambda: _lora(_model(shared = [START, THINK], like = START)),  # [INST] and [/INST] of Mistral 7B Instruct v0.3
+    lambda: _lora(_model(shared = [START, THINK], like = START)),
 ], ids = ["trained_row", "trained_head", "full_finetuning", "own_row", "tokens_that_end_no_row"])
 def test_nothing_is_said_when_the_token_can_be_learned(tokenizer, caplog, model):
     assert _said(model(), tokenizer, [{"text": TEXT_WITH_THINK}], caplog) == ""
