@@ -12463,7 +12463,6 @@ def cache_only_tail_entry(model, cache):
 
 @contextmanager
 def cache_only_tail(entry, keep = 0):
-    """Decline eager work after the last required projections so MLX can prune unread rows."""
     tail = None if entry is None else _CacheOnlyTail(entry, keep)
     token = _CACHE_ONLY_TAIL.set(tail)
     try:
