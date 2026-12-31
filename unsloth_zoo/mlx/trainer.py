@@ -10828,6 +10828,15 @@ def _warn_zero_reverse_kl(trainer, beta, tail, name, tail_name):
             f"token, and one renormalized token has divergence 0. Set {tail_name}=True or use beta < 1.", stacklevel=3)
 
 
+def _warn_untempered_teacher(trainer, temperature, name):
+    if temperature != 1 and not getattr(trainer, "_untempered_teacher_warned", False):
+        trainer._untempered_teacher_warned = True
+        warnings.warn(
+            f"Unsloth: vLLM's prompt_logprobs ignore the request's temperature, so {name}={temperature} applies to "
+            f"the student only and the loss compares it with the teacher at temperature 1. Use {name}=1.0 unless your "
+            "server applies it.", stacklevel=3)
+
+
 def _micro_batch_weighted(loss_fn, loss, toks, stats, grad):
     reduce = getattr(loss_fn, "_unsloth_micro_batch_stats", None)
     if reduce is not None:
@@ -10881,7 +10890,9 @@ class MLXServerDistillationTrainer(MLXDistillationTrainer):
         if args.beta > 0 and args.loss_top_k != 1:
             raise ValueError(f"loss_top_k must be 1 with beta>0 (got loss_top_k={args.loss_top_k}).")
         _warn_zero_reverse_kl(self, args.beta, args.loss_add_tail, "ServerDistillation", "loss_add_tail")
-        return super()._distillation_spec()._replace(report_entropy=False)
+        spec = super()._distillation_spec()
+        _warn_untempered_teacher(self, spec.loss_temperature, "temperature")
+        return spec._replace(report_entropy=False)
 
     def _resolve_distillation_teacher(self, model):
         from .distill import TeacherServer, forward_logits
@@ -10973,7 +10984,11 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
             raise ValueError("Unsloth MLX: AsyncDistillation needs a single beta for all teachers.") from exc
         if not 0.0 <= args.beta <= 1.0:
             raise ValueError(f"beta must be in [0.0, 1.0], got {args.beta}.")
+        args.teacher_temperature = float(args.teacher_temperature)
+        if not 0.0 < args.teacher_temperature < float("inf"):
+            raise ValueError(f"teacher_temperature must be finite and > 0, got {args.teacher_temperature}.")
         _warn_zero_reverse_kl(self, args.beta, args.add_tail_bucket, "AsyncDistillation", "add_tail_bucket")
+        _warn_untempered_teacher(self, args.teacher_temperature, "teacher_temperature")
         if args.router_aux_loss_coef:
             raise ValueError(
                 "Unsloth MLX: router_aux_loss_coef has no MLX meaning: mlx-lm models do not return router logits, "

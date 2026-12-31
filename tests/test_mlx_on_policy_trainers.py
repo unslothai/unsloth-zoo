@@ -114,6 +114,9 @@ def test_a_teacher_server_trains_a_vision_student_on_text():
             MLXServerDistillationTrainer(nn.Module(), tokenizer, args=config, **options)
     with pytest.raises(TypeError, match="takes no tools"):
         MLXServerDistillationTrainer(nn.Module(), tokenizer, args=config, tools=[print])
+    trainer.args = MLXServerDistillationConfig(output_dir="o", temperature=0.5)
+    with pytest.warns(UserWarning, match="ignore the request's temperature, so temperature=0.5"):
+        trainer._distillation_spec()
 
 
 @pytest.mark.parametrize("kind", ["Server", "Async"])

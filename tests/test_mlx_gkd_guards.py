@@ -748,10 +748,14 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         trainer._distillation_spec()  # warned once per trainer, as CUDA Unsloth does
-    for options, match in (({"router_aux_loss_coef": 0.01}, "router logits"), ({"beta": 1.5}, "beta")):
+    for options, match in (({"router_aux_loss_coef": 0.01}, "router logits"), ({"beta": 1.5}, "beta"),
+                           ({"teacher_temperature": 0.0}, "teacher_temperature"), ({"teacher_temperature": float("nan")}, "teacher_temperature")):
         trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", **options)
         with pytest.raises(ValueError, match=match):
             trainer._distillation_spec()
+    trainer.args = MLXAsyncDistillationConfig(output_dir="/tmp/a", teacher_temperature="2.0")
+    with pytest.warns(UserWarning, match="ignore the request's temperature, so teacher_temperature=2.0"):
+        assert trainer._distillation_spec().loss_temperature == 2.0
     with pytest.raises(TypeError, match="no evaluation"):
         MLXAsyncDistillationTrainer(None, None, [], [{"prompt": "x"}], args=config)
     # completions/* pool every rollout of the log (TRL's per-rollout rates and extrema); no parquet rows
