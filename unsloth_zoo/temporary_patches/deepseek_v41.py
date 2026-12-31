@@ -99,7 +99,7 @@ pass
 
 
 def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
-    """Must match what forward_triton_grouped_gemm sets in its first call; the weights may be 4-bit or in RAM."""
+    """Must match what forward_triton_grouped_gemm sets in its first call."""
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
     from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import _moe_uses_bnb4bit_expert_weights
 
@@ -176,7 +176,7 @@ def patch_deepseek_v41_gradient_checkpointing():
     def __call__(self, *args, **kwargs):
         shared = kwargs.get("shared")
         if self.training:
-            # A layer that is not checkpointed too: the graphs of its first call would also serve the recomputations.
+            # Non-checkpointed layers too: their first-call graphs would serve the recomputations.
             _warm_triton_moe_configs(self, args[0] if args else kwargs.get("hidden_states"))
         if not (self.gradient_checkpointing and self.training) or not stateful_call(*args, **kwargs):
             with _compressor_lora(self):
