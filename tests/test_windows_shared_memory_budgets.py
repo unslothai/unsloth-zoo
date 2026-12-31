@@ -72,7 +72,7 @@ def test_grpo_takes_smaller_batches_below_the_limit(card):
     assert 1 <= autotune_batch_and_chunks(**job)[0] < 32
 
 
-def test_a_full_windows_still_trains_in_small_chunks(card, monkeypatch):
+def test_a_full_windows_still_trains_in_small_chunks(card):
     from unsloth_zoo.fused_losses import chunked_logprob, cross_entropy_loss, fused_linear
     caches = (cross_entropy_loss._get_chunk_multiplier, fused_linear._budget_bytes)
 
@@ -88,9 +88,7 @@ def test_a_full_windows_still_trains_in_small_chunks(card, monkeypatch):
     try:
         usual = chunks()
         card(0)
-        with monkeypatch.context() as patch:  # nothing unused in torch either
-            patch.setattr(torch.cuda, "memory_reserved", lambda device = None: 7 * GIB)
-            full = chunks()
+        full = chunks()
     finally:
         for cached in caches:
             cached.cache_clear()

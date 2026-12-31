@@ -115,19 +115,24 @@ def cuda_reusable_bytes(index = None, windows_limit = False):
     return usable, int(total)
 pass
 
+# On a full card a loss chunk of this size costs nothing: the backward of the first layer needs far more than that.
+_LEAST_LOSS_GB = 1 / 32
+# What torch holds unused can be in pieces: a larger share of it makes torch give its blocks back and ask for new ones.
+_UNUSED_LOSS_GB = 1 / 4
+
 def _loss_target_gb(device = None):
-    """_default_target_gb with what torch holds but does not use. The driver has almost nothing left on a nearly full
-    card: the loss then ran in chunks of two rows for the rest of the run."""
+    """_default_target_gb, or part of what torch holds unused: on a nearly full card the driver has nothing left."""
     target = _default_target_gb(device)
     if DEVICE_TYPE not in ("cuda", "hip") or (device is not None and torch.device(device).type != "cuda"):
         return target
+    if target >= _UNUSED_LOSS_GB:
+        return target
     try:
         index = None if device is None else torch.device(device).index
-        if torch.cuda.memory_reserved(index) <= torch.cuda.memory_allocated(index):
-            return target
-        return max(target, cuda_reusable_bytes(index, windows_limit = True)[0] / 1024 / 1024 / 1024 * 0.5)
+        unused = int(torch.cuda.memory_reserved(index)) - int(torch.cuda.memory_allocated(index))
     except Exception:
         return target
+    return max(target, min(unused / 1024 / 1024 / 1024 * 0.5, _UNUSED_LOSS_GB), _LEAST_LOSS_GB)
 pass
 
 def _host_target_gb():

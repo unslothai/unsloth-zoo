@@ -59,8 +59,6 @@ _CHUNK_GB = _env_float("UNSLOTH_LOGPROB_CHUNK_GB", 2.0)
 # Fewer than 512 rows starve the K = vocab GEMM.
 _MIN_LOGITS = 512 * 151936
 _MIN_ROWS = int(_env_float("UNSLOTH_FUSED_LINEAR_MIN_ROWS", 0))
-# Fewer rows save almost no memory (16 MiB at 262,144 tokens in the vocabulary), but the products take 7 times as long.
-_LEAST_ROWS = 16
 _MAX_ROWS = max(int(_env_float("UNSLOTH_FUSED_LINEAR_MAX_ROWS", 4096)), 1)
 _BLOCK = int(_env_float("UNSLOTH_FUSED_LINEAR_BLOCK", 4096))
 _SPLIT_COLS = max(int(_env_float("UNSLOTH_FUSED_LINEAR_SPLIT_COLS", 16384)), 0)
@@ -110,8 +108,17 @@ CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "ti
          "bwd_single": 0, "flash": 0, "flash_tile": 0}
 
 
-@functools.cache
+# Bytes for one loss chunk, per device. From _ENOUGH_ROOM on it stays: the chunks of a run do not change.
+_ROOM, _FULL, _SHRINKING = {}, {}, set()
+_ENOUGH_ROOM = 256 * 1024**2
+
+
 def _budget_bytes(device):
+    """Asked again only while the card has little room: the first loss may see a card that is full for a moment. The room
+    only grows, in powers of two, so equal shapes keep equal chunks."""
+    have = _ROOM.get(device, 0)
+    if have >= _ENOUGH_ROOM or device in _SHRINKING or _FULL.get(device, 0) > 1:
+        return have
     try:
         from unsloth_zoo.memory_budget import _loss_target_gb
 
@@ -119,7 +126,30 @@ def _budget_bytes(device):
     except Exception:
         free = 0.0
     gb = min(_CHUNK_GB, free) if free > 0 else _CHUNK_GB
-    return max(int(gb * 1024**3), 1)
+    room = max(int(gb * 1024**3), 1)
+    if room < min(_ENOUGH_ROOM, int(_CHUNK_GB * 1024**3)):
+        room = 1 << (room.bit_length() - 1)
+    _ROOM[device] = max(have, room)
+    return _ROOM[device]
+
+
+def _forget_room():
+    _ROOM.clear()
+    _FULL.clear()
+    _SHRINKING.clear()
+
+
+_budget_bytes.cache_clear = _forget_room
+
+
+def _less_room(device):
+    """After an out of memory: a quarter of the room, False when the chunks cannot get smaller."""
+    room = min(_budget_bytes(device), 1024**3)
+    if room < 8 * 1024**2:
+        return False
+    _ROOM[device] = room // 4
+    _SHRINKING.add(device)
+    return True
 
 
 @functools.cache
@@ -145,7 +175,7 @@ def fused_linear_rows(n_rows, hidden_size, vocab_size, bytes_per_logit = 4, devi
         min_rows = min(max(min_rows, 512), _MAX_ROWS)
     rows = min(max(rows, min_rows), _MAX_ROWS)
     cap = _budget_bytes(device) // max(vocab_size * bytes_per_logit, 1)
-    rows = min(rows, max(cap, _LEAST_ROWS))
+    rows = min(rows, max(cap, 2))
     return max(min(rows, max(n_rows, 1)), 1)
 
 
@@ -1592,9 +1622,9 @@ def _rows_of(x, idx, a, b, n_keep, n_all):
 
 
 def _guarded(fn):
-    """Runs the Triton body; a Triton failure that is not OOM / dynamo falls back to torch on that device."""
-    @functools.wraps(fn)
-    def wrapper(hidden, *args, **kwargs):
+    """Runs the Triton body; a Triton failure that is not OOM / dynamo falls back to torch on that device. A full card
+    gets smaller chunks."""
+    def attempt(hidden, *args, **kwargs):
         device = args[0].device
         # No retry with ext_w: a retry would add into the caller's gradient a second time.
         if not _use_triton(device) or kwargs.get("ext_w") is not None:
@@ -1621,6 +1651,28 @@ def _guarded(fn):
         warnings.warn(f"Unsloth: fused linear Triton kernel failed on {device} ({err}); "
                       f"using the torch path.", stacklevel = 2)
         return out
+
+    @functools.wraps(fn)
+    def wrapper(hidden, *args, **kwargs):
+        if kwargs.get("ext_w") is not None:
+            return attempt(hidden, *args, **kwargs)
+        device, before = args[0].device, None
+        try:
+            while True:
+                try:
+                    return attempt(hidden, *args, **kwargs)
+                except out_of_memory_errors():
+                    if device.type != "cuda":
+                        raise
+                    before = _budget_bytes(device) if before is None else before
+                    if not _less_room(device):
+                        raise
+                # Out of the except block: the error's traceback held the tensors of the failed attempt.
+        finally:
+            if before is not None:
+                _SHRINKING.discard(device)
+                _FULL[device] = _FULL.get(device, 0) + 1
+                _ROOM[device] = max(_ROOM.get(device, 0), min(before, 32 * 1024**2))
     return wrapper
 
 

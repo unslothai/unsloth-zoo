@@ -71,21 +71,75 @@ def test_default_budget_uses_the_given_device(monkeypatch):
     assert fake.queried == [1], fake.queried
 
 
-@pytest.mark.parametrize("unused,gb,rows", [(2 * GIB, 1.0, 512), (0, 0.0, 16)])
-def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, unused, gb, rows):
-    """The driver had almost nothing left: Gemma 4 E4B's loss ran in chunks of two rows, seven times as long."""
-    from unsloth_zoo.fused_losses import chunked_logprob, fused_linear
-    ce, tiled, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 8 * 1024 ** 2})
+MIB = 1024**2
+
+
+@pytest.fixture
+def fused_linear():
+    from unsloth_zoo.fused_losses import fused_linear
+    fused_linear._budget_bytes.cache_clear()
+    yield fused_linear
+    fused_linear._budget_bytes.cache_clear()
+
+
+@pytest.mark.parametrize("unused,room,rows,tiles", [(2 * GIB, 256, 256, 4096), (200 * MIB, 64, 64, 1024), (0, 32, 32, 512)])
+def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, fused_linear, unused, room, rows, tiles):
+    """The driver had 3 MiB left: Gemma 4 E4B's loss ran in chunks of 24 rows, five times as long."""
+    from unsloth_zoo.fused_losses import chunked_logprob
+    import torch
+    ce, tiled, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 3 * MIB})
     fake.memory_allocated = lambda device = None: 9 * GIB
     fake.memory_reserved = lambda device = None: 9 * GIB + unused
-    fused_linear._budget_bytes.cache_clear()
-    try:
-        assert ce._free_target_gb() == pytest.approx(gb, abs = 0.01)
-        assert chunked_logprob._default_chunk_gb() == pytest.approx(gb, abs = 0.01)
-        assert fused_linear.fused_linear_rows(3344, 2560, 262_144) == rows
-        assert fused_linear.fused_linear_rows(5, 2560, 262_144) == 5
-    finally:
-        fused_linear._budget_bytes.cache_clear()
+    free = min(max(unused / 2, 32 * MIB), 256 * MIB) / GIB
+    assert ce._free_target_gb() == pytest.approx(free)
+    assert chunked_logprob._default_chunk_gb() == pytest.approx(free)
+    assert fused_linear._budget_bytes(None) == room * MIB
+    assert fused_linear.fused_linear_rows(4000, 2560, 262_144) == rows
+    assert fused_linear.fused_linear_rows(5, 2560, 262_144) == 5
+    monkeypatch.setattr(fused_linear, "_BWD_TILE_BYTES", 256 * MIB)
+    monkeypatch.setattr(fused_linear, "_FWD_TILE_COLS", 16384)
+    assert fused_linear._tiled_layout(9000, 262_144, 0, 4, None) == (tiles, 16384)
+
+
+def test_the_loss_asks_again_only_while_the_card_is_full(monkeypatch, fused_linear):
+    _, _, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 80 * MIB})
+    fake.memory_allocated = fake.memory_reserved = lambda device = None: 9 * GIB
+    rooms = []
+    for free in (80 * MIB, 60 * MIB, 200 * MIB, 90 * MIB, 3 * GIB, 10 * MIB):
+        fake.free_by_index[1] = free
+        rooms.append(fused_linear._budget_bytes(None) / MIB)
+    assert rooms == [32, 32, 64, 64, 1536, 1536]
+    assert len(fake.queried) == 5
+
+
+@pytest.mark.parametrize("fits,tried", [(100, [2048, 256, 64]), (1, [2048, 256, 64, 16, 4])])
+def test_a_loss_that_runs_out_of_memory_takes_smaller_chunks(monkeypatch, fused_linear, fits, tried):
+    import torch
+    _, _, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 60 * MIB})
+    fake.memory_allocated = fake.memory_reserved = lambda device = None: 9 * GIB
+    card = types.SimpleNamespace(device = torch.device("cuda", 1))
+    fused_linear._ROOM[card.device] = 2048 * MIB
+    monkeypatch.setattr(fused_linear, "_use_triton", lambda device: False)
+    rooms = []
+
+    @fused_linear._guarded
+    def loss(hidden, weight, ext_w = None):
+        rooms.append(fused_linear._budget_bytes(weight.device) / MIB)
+        if rooms[-1] > fits:
+            raise torch.OutOfMemoryError("CUDA out of memory.")
+        return "loss"
+
+    with pytest.raises(torch.OutOfMemoryError):
+        loss(None, card, ext_w = object())  # part of its sum may already be in the caller's gradient
+    assert rooms == [2048]
+    rooms.clear()
+    if fits > 4:
+        assert loss(None, card) == "loss"
+    else:
+        with pytest.raises(torch.OutOfMemoryError):
+            loss(None, card)
+    assert rooms == tried
+    assert fused_linear._budget_bytes(card.device) == max(rooms[-1], 32) * MIB
 
 
 def test_cpu_operand_budgets_from_host_ram(monkeypatch):
