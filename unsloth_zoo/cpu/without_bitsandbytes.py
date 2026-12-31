@@ -126,7 +126,7 @@ def use_16bit_without_package(model_name, dtype, auto_dtype, quant_method, token
 
     if os.environ.get("UNSLOTH_CPU_LOAD_IN_4BIT", "").strip().lower() in ("1", "true", "yes", "on"):
         return False, None, None
-    packed = quant_method is not None or loader._PREQUANTIZED_SUFFIX.search(model_name) is not None
+    packed = quant_method is not None or loader._names_prequantized_repo(model_name)
 
     def keep_4bit(size = None, available = None, name = model_name, dtype = dtype, at = revision, config = dict(kwargs)):
         if auto_dtype:  # the load keeps the dtype that the checkpoint was saved in

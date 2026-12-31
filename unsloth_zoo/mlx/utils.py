@@ -9592,10 +9592,10 @@ def _validate_mlx_training_row(target, item):
 
 
 def _check_one_modality(images, audio):
-    if len({(bool(row), bool(clips)) for row, clips in zip(images, audio)}) > 1:
+    if len({"image" if row else bool(clips) for row, clips in zip(images, audio)}) > 1:
         raise ValueError(
             "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
-            "Group rows with the same combination of images and audio."
+            "Group rows with images, rows with only audio, and text rows separately."
         )
 
 
@@ -17703,6 +17703,12 @@ def _restore_mlx_gguf_source_layout(path):
     return sum(map(len, shards.values()))
 
 
+def _mlx_lfm2_conv(name, tensor):
+    # LFM2 accepts either order on load, but llama.cpp squeezes axis 1.
+    return (name.endswith(".conv.conv.weight") and len(tensor.shape) == 3
+            and tensor.shape[1] > 1 and tensor.shape[2] == 1)
+
+
 def _prepare_mlx_gguf_export_directory(
     path, model=None, replay_sanitizers=True, norm_offsets=_UNMEASURED,
     relaid_out=None,
@@ -17748,6 +17754,10 @@ def _prepare_mlx_gguf_export_directory(
             new_name, tensor, changed = _rewrite_mlx_vlm_tensor_for_gguf(
                 name, tensor, sanitize_steps, offset
             )
+            if (config.get("model_type") in ("lfm2-vl", "lfm2_vl")
+                    and new_name.startswith("model.language_model.") and _mlx_lfm2_conv(new_name, tensor)):
+                tensor = tensor.transpose(0, 2, 1)
+                changed = True
             # The per-tensor replay cannot observe a checkpoint-wide gate, so apply the measured offset here.
             if (
                 norm_offsets
@@ -18029,6 +18039,9 @@ def _mlx_sanitizer_own_functions(found, package, mentioned):
         return (inspect.isfunction(value)
                 and (getattr(value, "__module__", "") or "").split(".")[0] == package)
 
+    if isinstance(found, types.ModuleType) and "sanitize" in mentioned:
+        helper = vars(found).get("sanitize")
+        return [helper] if owned(helper) else []
     if isinstance(found, type):
         return [value for name, value in vars(found).items()
                 if name in mentioned and owned(value)]
@@ -19153,6 +19166,8 @@ def _plan_mlx_moe_gguf_rewrite(model, files, source_norm_offsets=None,
     # Nor move an axis the pass before this one already moved back.
     layouts = {name: layout for name, layout in layouts.items()
                if name not in (source_layouts or ())}
+    if getattr(model, "model_type", None) in ("lfm2", "lfm2_moe", "lfm2-vl", "lfm2_vl"):
+        layouts.update((name, (1, 2)) for name, tensor in staged.items() if _mlx_lfm2_conv(name, tensor))
     # Never take away a name the converter already reads.
     plan = {name: names for name, names in plan.items()
             if not _kept_for_the_gguf_converter(name)}
@@ -21247,7 +21262,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             f"Unsloth MLX: {adapter_dir!r} has no LoRA tensor pairs."
         )
     by_name = dict(model.named_modules())
-    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name)
+    pairs, peft_paths = rename_to_mlx_tree(pairs, by_name, adapter_dir)
     full_state, full_state_paths = rename_to_mlx_tree(full_state, by_name)
     renamed = any(mlx != name for mlx, name in (peft_paths | full_state_paths).items())
     linear_types = (nn.Linear, nn.QuantizedLinear)
@@ -21277,7 +21292,7 @@ def attach_and_bind_peft_adapter(model, adapter_dir, cfg):
             )
             continue
         # alpha_pattern is written for the names in the adapter file.
-        scale = _effective_scale(cfg, peft_paths[path], rank)
+        scale = _effective_scale(cfg, peft_paths[path], pairs[path].get("file_rank", rank))
         mag = pairs[path].get("M")
         if use_dora and mag is None:
             unmatched.append(f"{path} (use_dora set but magnitude missing)")

@@ -577,6 +577,43 @@ def test_a_base_with_its_own_product(first):
     assert first == [True, True, False]
 
 
+class Linear4bit(nn.Linear):
+    """As bitsandbytes' layer after Unsloth's patch: named by its class, the method on the class."""
+    seen = []
+
+    def _unsloth_lora_add(self, rows):
+        self.seen.append(rows.dtype)
+
+        def add(delta):
+            with torch.autocast("cpu", enabled=False):
+                return torch.addmm(delta.to(rows.dtype), rows, self.weight.to(rows.dtype).t())
+
+        return add
+
+
+@pytest.mark.parametrize("compute", [torch.float32, BF16])
+@pytest.mark.parametrize("input_dtype", [torch.float32, BF16])
+@pytest.mark.parametrize("compiled", [False, True])
+def test_a_4bit_layer_loaded_in_float32_gets_its_input_unrounded(compiled, input_dtype, compute):
+    if compiled and COMPILED_KEEPS_PEFTS_ORDER:
+        pytest.skip("this torch keeps PEFT's order while compiling")
+    layer, x = _layer(size=1e-3, dtype=torch.float32), (_x(32).float() * 1.0001).to(input_dtype)
+    base = layer.base_layer
+    base.__class__, base.compute_dtype, Linear4bit.seen = Linear4bit, compute, []
+    keeps = compiled and compute is input_dtype is torch.float32
+    run = layer
+    if compiled:
+        run = torch.compile(layer, backend="aot_eager", fullgraph=True)
+        run.parameters = layer.parameters
+    want = _exact(layer, x)[0]
+    with _autocast():
+        got = _grads(run, x)
+    assert Linear4bit.seen and set(Linear4bit.seen) == {torch.float32 if keeps else BF16}
+    assert got[0].dtype is (torch.float32 if keeps else BF16) and got[1].dtype is input_dtype
+    error = (got[0].float() - want).norm() / want.norm()
+    assert error < 2e-5 if keeps else 1e-4 < error < 1e-2
+
+
 class _Packed(nn.Linear):
     """Like a packed GGUF or MXFP4 layer: reading `weight` unpacks the whole matrix."""
     _unsloth_mxfp4_packed_linear = True

@@ -7610,6 +7610,11 @@ def _forget_bitsandbytes_availability():
                 value.cache_clear()
 
 
+def _bnb_integration_namespaces(integration):
+    replace = getattr(integration, "_replace_with_bnb_linear", None)
+    return [vars(integration), getattr(replace, "__globals__", {})]
+
+
 @contextmanager
 def _package_or_own_bitsandbytes(load_in_8bit=False):
     """The package, or inside this block Unsloth's stand-in where it is missing (UNSLOTH_BNB_SHIM=0 turns that off)."""
@@ -7643,9 +7648,10 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
         _forget_bitsandbytes_availability()
         import bitsandbytes
         import transformers.integrations.bitsandbytes as integration
-        # Imported before this block, it skipped these.
-        for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
-            vars(integration).setdefault(name, value)
+        # Earlier imports skipped these names; on transformers 4 so did patching_utils' copy of the function.
+        for namespace in _bnb_integration_namespaces(integration):
+            for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
+                namespace.setdefault(name, value)
         yield
     finally:
         if cache is None:
@@ -7657,7 +7663,8 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
             _OWN_BITSANDBYTES_MODULES[name] = sys.modules.pop(name)
         integration = sys.modules.get("transformers.integrations.bitsandbytes")
         if integration is not None:
-            vars(integration).pop("bnb", None)
+            for namespace in _bnb_integration_namespaces(integration):
+                namespace.pop("bnb", None)
         if flag is not None:
             import_utils._bitsandbytes_available = flag
         _forget_bitsandbytes_availability()

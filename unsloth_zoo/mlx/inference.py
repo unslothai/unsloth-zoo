@@ -101,6 +101,12 @@ def _loaded_module(name):
     return attr if isinstance(attr, ModuleType) else None
 
 
+def _sparse_attention_native(target):
+    # functools.wraps copies the marker, but __wrapped__ identifies the immediate original.
+    marked = getattr(target, "_unsloth_sparse_attention_original", None)
+    return marked if marked is not None and getattr(target, "__wrapped__", None) is marked else target
+
+
 def _resolved_bindings(contract, *, report=True):
     """Resolve `{module: {dotted name: fingerprint(s)}}` to its bindings, or None; None pins only the name."""
     holds, found = True, {}
@@ -114,9 +120,7 @@ def _resolved_bindings(contract, *, report=True):
             target = getattr(holder, name, None)
             namespace = _class_namespace(holder) if isinstance(holder, type) else getattr(holder, "__dict__", None)
             target = _binding_target(namespace, name, target)
-            # A wrapper around the marked one inherits the marker via functools.wraps, so compare `__wrapped__` too.
-            marked = getattr(target, "_unsloth_sparse_attention_original", None)
-            source = marked if marked is not None and getattr(target, "__wrapped__", None) is marked else target
+            source = _sparse_attention_native(target)
             try:
                 # inspect follows __wrapped__ to the original source, so a wrapped target is refused.
                 accepted = (expected,) if isinstance(expected, str) else expected
@@ -7243,11 +7247,61 @@ def _routed_norm(x, weight, eps):
     return _centered_norm(x, weight, eps)
 
 
+class _ProjectedHalves(NamedTuple):
+    split: ane._Split
+    joined: mx.array
+    parts: tuple
+
+
+def _projection_format(proj, dtype):
+    if not isinstance(proj, nn.QuantizedLinear) or proj.training or proj.mode != "affine":
+        return None
+    call = _stock_call(proj, ane._TILE)
+    if (call not in (nn.QuantizedLinear.__call__, repack.RepackedLinear.__call__, repack.RepackedRecordLinear.__call__)
+            and call not in _ONE_ROW_STOCK_CALLS):
+        return None
+    route = prefill_route(proj, ane._TILE)
+    if route == "int8" or route != prefill_route(proj, ane._TILE // 2):
+        return None
+    return route, dtype, ane._logical_shape(proj), ane._dtype(proj), proj.group_size, proj.bits, type(proj).__name__
+
+
+def _project_attention(proj, x):
+    block = getattr(_CENTERED_NATIVE, "block", None)
+    split = vars(block).get(ane._STATE) if hasattr(type(block), "_unsloth_ane_native") else None
+    if (split is None or ane._ABANDONED or split.failed or split.group is None or split.overlap is None
+            or _INT8_PREFILL_CHECKS.get() is False or split.overlap != _projection_format(proj, x.dtype)):
+        return proj(x)
+    key = type(proj), _stock_call(proj, ane._TILE), split.overlap
+    verdicts = split.group.projections
+    verdict = verdicts.get(key)
+    if verdict is False:
+        return proj(x)
+    parts = tuple(proj(part) for part in mx.split(x, 2, axis = 1))
+    joined = mx.concatenate(parts, axis = 1)
+    if verdict is None:
+        full = proj(x)
+        verdicts[key] = verdict = mx.array_equal(joined.view(mx.uint8), full.view(mx.uint8)).item()
+        if not verdict:
+            return full
+    _CENTERED_NATIVE.block = _ProjectedHalves(split, joined, parts)
+    return joined
+
+
 def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
     block = getattr(_CENTERED_NATIVE, "block", None)
     args = residual, attention, post_weight, pre_weight
     if not _centered_joins(*args):
         return _centered_mlp_input(*args, post_eps, pre_eps)
+    if isinstance(block, _ProjectedHalves):
+        if block.joined is not attention:
+            return _centered_join(*args, post_eps, pre_eps)
+        rows = mx.split(residual, 2, axis = 1)
+        h, parts = zip(*(_centered_join(r, x, post_weight, pre_weight, post_eps, pre_eps)
+                         for r, x in zip(rows, block.parts)))
+        normed = mx.concatenate(parts, axis = 1)
+        _CENTERED_NATIVE.block = _ProjectedHalves(block.split, normed, parts)
+        return mx.concatenate(h, axis = 1), normed
     layout = None if block is None else _lane_block_table(block, attention)
     if layout is None or not _centered_joins(*args, layout = layout):
         return _centered_join(*args, post_eps, pre_eps)
@@ -7342,7 +7396,11 @@ def _centered_routed_class(base):
         outer_block = getattr(_CENTERED_NATIVE, "block", None)
         outer_norm = getattr(_VERIFY_STATE, "dense_simd_norm", None)
         block = self.get("mlp")
-        _CENTERED_NATIVE.block = block if block is not None and "_unsloth_lane_block" in vars(block) else None
+        if (block is not None and "_unsloth_lane_block" not in vars(block)
+                and not (ane._STATE in vars(block) and args and isinstance(args[0], mx.array)
+                         and args[0].shape[:2] == (1, ane._TILE))):
+            block = None
+        _CENTERED_NATIVE.block = block
         try:
             return routed(self, *args, **kwargs)
         finally:
@@ -7725,7 +7783,10 @@ def _gated_attention_class(base):
         gate = project("gate_proj")
         if output.dtype == gate.dtype == dtype:
             y = _lane_product(self.o_proj, gate, output, mx.sigmoid)
-            return self.o_proj(_attention_gate(output, gate)) if y is None else y
+            if y is not None:
+                return y
+            gated = _attention_gate(output, gate)
+            return _project_attention(self.o_proj, gated) if batch == 1 and length == ane._TILE else self.o_proj(gated)
         return self.o_proj(output * mx.sigmoid(gate))
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
@@ -16935,7 +16996,8 @@ class _ScopedMoEFFN:
             for p in projections[3:]:
                 if not isinstance(p, nn.Linear):
                     ns = vars(p)
-                    for key in ("_unsloth_lane_verify_scopes", "_repack_small_rows", "_unsloth_repacked_prefill_covered"):
+                    for key in ("_unsloth_lane_verify_scopes", "_repack_small_rows", "_repack_few_rows",
+                                "_unsloth_singleton_scopes", "_unsloth_repacked_prefill_covered"):
                         watch_dicts.append(ns)
                         watch_keys.append(key)
                         watch_vals.append(ns.get(key))
@@ -17124,13 +17186,16 @@ class _ScopedMoEFFN:
             lane = not low and p.__dict__.get("_unsloth_lane_qmm")
             lane_options = dispatch[:2] if lane else None
             if tile:
-                # Only lane or small-row calls: a tile's remaining routes read state the shared clone lacks.
+                # Only lane, small-row or few-row calls: a tile's remaining routes read state the shared clone lacks.
                 x, small = _Spec(((1, rows, k_in), dtype)), p._uses_small_rows(rows)
-                if (not p.__dict__.get("_unsloth_lane_qmm") or low or not p._direct(x) or not small and (
+                few = (not small and bool(vars(p).get("_repack_few_rows"))
+                       and not vars(p).get("_unsloth_singleton_scopes")
+                       and repack.few_rows_supported(rows, bits, gs, p.logical_shape[0], k_in))
+                if (not p.__dict__.get("_unsloth_lane_qmm") or low or not p._direct(x) or not (small or few) and (
                         not repack.lane_repacked_ready(p, x, p, verdicts)
                         or verdicts.get(_small_m_runtime_key(_LANE_QMM_ROUTE, rows, p.logical_shape[0], k_in, gs, bits, dtype, False)) is False)):
                     return None
-                proj_meta.append(("packed", small, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
+                proj_meta.append(("packed", small, few, bool(vars(p).get("_unsloth_repacked_prefill_covered")), lane_options))
                 continue
             if lane:
                 if k_in is None:
@@ -19417,6 +19482,10 @@ def _lane_rows(module, x, bindings, *, packed = False, prepared = None, draft_he
             not module.__dict__.get("_unsloth_lane_qmm") or
             isinstance(x, mx.array) and x.ndim and x.shape[-1] and _lane_low(module, x.size // x.shape[-1]))):
         return None
+    if (packed and module.__dict__.get("_repack_few_rows") and not _lane_chunked(x)
+            and not module.__dict__.get("_unsloth_singleton_scopes") and _verify_bindings_intact(bindings)
+            and repack.few_rows_supported(x.size // x.shape[-1], module.bits, module.group_size, *module.logical_shape)):
+        return module._few_row_forward(x)
     draft = getattr(_LANE_STATE, "draft_mlp_sums", None)
     if (draft is not None and x is draft[0] and not packed and not module.training and "bias" not in module
             and module.group_size == 64 and module.bits == 4 and _verify_bindings_intact(bindings)):
@@ -19575,6 +19644,9 @@ def _lane_projections(ps, x, bindings):
             with repack.read_repacked(p) as owner:
                 if owner is not None and owner._lane_direct(x):
                     if owner._uses_small_rows(M) or vars(owner).get("_unsloth_repacked_target") and _lane_low(owner, M):
+                        continue
+                    if (vars(owner).get("_repack_few_rows") and not vars(owner).get("_unsloth_singleton_scopes")
+                            and repack.few_rows_supported(M, owner.bits, owner.group_size, *owner.logical_shape)):
                         continue
                     if repack.lane_repacked_ready(p, x, owner, verdicts):
                         groups.setdefault((owner.group_size, owner.bits, "packed"), []).append((i, owner.repacked))
@@ -28363,6 +28435,141 @@ def exact_inkling2_decode_submit(model, *, _modules = None):
                         module.__class__ = type(module).__base__
 
 
+_INKLING2_HEAD_CONTRACT = {
+    _INKLING2_LANGUAGE: {"LanguageModel._logits_from_norm": "eda80c73e0d97ed4"},
+    **_DENSE_QMM_CONTRACT,
+}
+_PROMOTED_HEAD_LOCK = RLock()
+_PROMOTED_HEAD = "_unsloth_promoted_head"
+
+
+@functools.cache
+def _inkling2_head_forward(native):
+    tree = copy.deepcopy(_function_ast(native))
+    site, = (node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and ast.unparse(node) == "self.lm_head(h)")
+    site.func = ast.Name(id = "project", ctx = ast.Load())
+    site.args.insert(0, ast.Attribute(value = ast.Name(id = "self", ctx = ast.Load()),
+                                      attr = "lm_head", ctx = ast.Load()))
+    tree.args.args.append(ast.arg(arg = "project"))
+    return _function_from_ast(native, tree)
+
+
+def _stock_fp32_head(head):
+    base = type(head)
+    if base is not nn.QuantizedLinear and getattr(base, "__call__", None) not in _ONE_ROW_STOCK_CALLS:
+        return False
+    singleton = vars(base).get("_unsloth_singleton_native")
+    if singleton is not None:
+        base = singleton
+    # These scoped kernels decline FP32 inputs. Singleton splitting is checked per call.
+    if base is nn.QuantizedLinear or base is _dense_qmm_class(nn.QuantizedLinear.__call__):
+        return True
+    route = vars(base).get("_unsloth_nax_qmm_route")
+    return route is not None and base is _nax_qmm_classes(
+        route, nn.QuantizedLinear.__call__, nn.QuantizedEmbedding.as_linear).get(nn.QuantizedLinear)
+
+
+class _PromotedHeadTables:
+    def __init__(self, head):
+        self.head = head
+        self.head_type, self.call = type(head), type(head).__call__
+        self.singleton = "_unsloth_singleton_native" in vars(self.head_type)
+        self.depth, self.stale, self.held = 1, False, None
+
+    def project(self, head, x):
+        if (head is not self.head or type(head) is not self.head_type or type(head).__call__ is not self.call
+                or head.training or self.stale or x.dtype != mx.float32 or head.mode != "affine"
+                or mx.quantized_matmul is not repack._native_qmm
+                or self.singleton and x.ndim == 3 and x.shape[0] > 1 and x.shape[1] == 1):
+            return head(x)
+        scales, biases = head.get("scales"), head.get("biases")
+        if (type(scales) is not mx.array or type(biases) is not mx.array
+                or not all(a.dtype in (mx.bfloat16, mx.float16) for a in (scales, biases))):
+            return head(x)
+        try:
+            held = _first_use(self._tables, scales, biases)
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+            held = None
+        if held is None:
+            return head(x)
+        y = mx.quantized_matmul(x, head["weight"], *held, transpose = True,
+                                group_size = head.group_size, bits = head.bits, mode = head.mode)
+        return y + head["bias"] if "bias" in head else y
+
+    def _tables(self, scales, biases):
+        source = scales, biases
+        with _PROMOTED_HEAD_LOCK:
+            if self.stale:
+                return None
+            if self.held is None:
+                # Pin the old descriptors so an in-place MLX update cannot reuse their addresses.
+                snapshot = tuple(map(copy.copy, source))
+                storage = _verify_head_storage(snapshot)
+                promoted = tuple(a.astype(mx.float32) for a in snapshot)
+                mx.eval(promoted)
+                self.held = source, snapshot, storage, promoted
+                _FIRST_USE_WORK[0] += 1
+            live, snapshot, storage, promoted = self.held
+            if (scales is live[0] and biases is live[1] and all(a.dtype == old.dtype for a, old in zip(source, snapshot))
+                    and _verify_head_storage(source) == storage):
+                return promoted
+            self.held, self.stale = None, True
+
+
+@contextmanager
+def exact_inkling2_promoted_head(model, *, _modules = None):
+    """Retain the affine output projection's FP32 tables while inference scopes are held."""
+    changed = []
+    try:
+        with _PROMOTED_HEAD_LOCK:
+            base = getattr(_loaded_module(_INKLING2_LANGUAGE), "LanguageModel", None)
+            if base is not None and os.environ.get("UNSLOTH_MLX_INKLING2_PROMOTED_HEAD", "1") != "0":
+                bindings = None
+                for _, owner in _fusion_modules(model, _modules):
+                    if not isinstance(owner, base) or owner.training:
+                        continue
+                    attrs = vars(owner)
+                    tables = attrs.get(_PROMOTED_HEAD)
+                    if tables is not None:
+                        tables.depth += 1
+                        changed.append((attrs, tables, attrs["_logits_from_norm"]))
+                        continue
+                    if ("_logits_from_norm" in attrs or not _stock_fp32_head(head := owner.get("lm_head"))
+                            or head.training):
+                        continue
+                    if bindings is None:
+                        bindings = _resolved_bindings(_INKLING2_HEAD_CONTRACT)
+                        if not bindings:
+                            break
+                        native = getattr(base, "_logits_from_norm", None)
+                        if native is None:
+                            break
+                    if getattr(type(owner), "_logits_from_norm", None) is not native:
+                        continue
+                    tables = _PromotedHeadTables(head)
+                    forward = _inkling2_head_forward(native)
+
+                    def logits(self, h, tables = tables, forward = forward, bindings = bindings):
+                        if self.training or not _bindings_intact(bindings):
+                            return type(self)._logits_from_norm(self, h)
+                        return forward(self, h, tables.project)
+
+                    bound = MethodType(logits, owner)
+                    attrs.update({_PROMOTED_HEAD: tables, "_logits_from_norm": bound})
+                    changed.append((attrs, tables, bound))
+        yield model
+    finally:
+        with _PROMOTED_HEAD_LOCK:
+            for attrs, tables, bound in reversed(changed):
+                tables.depth -= 1
+                if tables.depth == 0:
+                    attrs.pop(_PROMOTED_HEAD, None)
+                    if attrs.get("_logits_from_norm") is bound:
+                        del attrs["_logits_from_norm"]
+
+
 @contextmanager
 def speculative_call(model, *, _modules = None):
     """Mark modules of a call that verifies drafts; paths that check the mark must be bitwise equal to stock."""
@@ -28467,9 +28674,8 @@ def _banded_source_matches(code, expected):
 
 
 def _banded_call_sites(original, code):
-    # Route the mask builder, the sink concatenation and SDPA of the per-tile `attend` closure through the helpers.
     tree = copy.deepcopy(_function_ast(code))
-    tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend")]
+    tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend", "_banded_full")]
     inner, = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "attend"]
     sites = []
     for index, stmt in reversed(list(enumerate(inner.body))):
@@ -28492,6 +28698,14 @@ def _banded_call_sites(original, code):
             inner.body.insert(index, ast.Assign(targets = [target], value = joined))
             sites.append(name)
     assert sites == ["mx.fast.scaled_dot_product_attention", "banded_additive_mask"]
+    split, = [i for i, stmt in enumerate(tree.body)
+              if isinstance(stmt, ast.If) and ast.unparse(stmt.test) == "step == length"]
+    tree.body[split:split] = ast.parse("""
+if step < length and not packed:
+    out = _banded_full(self, q, k, v, r, proj, sinks, padding, shape_ref, size, step)
+    if out is not None:
+        return out
+""").body
     return _function_from_ast(original, tree)
 
 
@@ -28543,9 +28757,9 @@ def _traced_arrays(*arrays):
     return _TRACED.seen
 
 
-def _transformed(q, k, v, kwargs, *, check_untraced_grad = True):
+def _transformed(q, k, v, kwargs, *, check_untraced_grad = True, extra = ()):
     """Whether grad, vjp, jvp, vmap, compile or export is tracing this call."""
-    arrays = (q, k, v)
+    arrays = (q, k, v, *extra)
     for operand in (kwargs["mask"], kwargs.get("sinks")):
         if isinstance(operand, mx.array):
             arrays += (operand,)
@@ -28570,7 +28784,7 @@ def _relative_reference(dispatch, builder, proof, kwargs):
     return reference
 
 
-def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
+def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs, *, split_step = None):
     # Past a class's first-use check neither the proven mask nor its sink-extended copy is evaluated.
     route = attention.relative_attention_route(q, k, v, proof.rel, proof.proj, proof.sinks, proof.sliding,
                                                proof.extent, proof.left_padding)
@@ -28579,29 +28793,54 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     verdict = _RELATIVE_VERDICTS.get((route, dispatch))
     if verdict is False or (verdict is None and _SCOPED_MOE_TRACE.get()):
         return None
+    extra = ()
+    if split_step is not None:
+        if k.shape[2] + route.block_q >= 2**31:
+            return None
+        for rows in (split_step, q.shape[2] % split_step or split_step):
+            tile = route._replace(align_q = rows % route.block_q == 0)
+            if rows < attention._RELATIVE_MIN_ROWS or not _RELATIVE_VERDICTS.get((tile, dispatch)):
+                return None
+        extra = tuple(a for a in (proof.rel, proof.proj, proof.left_padding) if a is not None)
     # Adapted or training layers keep the native path; the fused kernel serves frozen inference only.
-    if any(module.training or "lora_a" in module for module in layer.modules()) or _transformed(q, k, v, kwargs):
+    if (any(module.training or "lora_a" in module for module in layer.modules())
+            or _transformed(q, k, v, kwargs, extra = extra)):
         return None
-    if verdict is None:
-        probe = attention.relative_attention_probe_bytes(route, q.shape[0])
-        if probe > _RELATIVE_PROBE_BYTES:
-            _RELATIVE_VERDICTS[route, dispatch] = False
+    operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
+    scale = kwargs["scale"]
+    if verdict:
+        return attention.relative_attention(route, *operands, scale, proof.offset)
+
+    probe = attention.relative_attention_probe_bytes(route, q.shape[0])
+    if probe > _RELATIVE_PROBE_BYTES:
+        _RELATIVE_VERDICTS[route, dispatch] = False
+        return None
+
+    sample_q, sample_rel, sample_sinks, offset = q, proof.rel, proof.sinks, proof.offset
+    if split_step is not None:
+        # An unaligned tile shares this verdict, which another thread can publish after the read.
+        rows = route.block_q + q.shape[2] % route.block_q
+        if rows > split_step:
             return None
-        operands = (q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding)
-        if (q.nbytes + _RELATIVE_PROBE_TILE + probe
-                + sum(a.nbytes for a in operands if a is not None) > _RELATIVE_PROBE_BYTES):
-            return None
-    out = attention.relative_attention(route, q, k, v, proof.rel, proof.proj, proof.sinks, proof.left_padding,
-                                       kwargs["scale"], proof.offset)
-    if out is None or verdict:
-        return out
-    reference = dispatch(q, k, v, **kwargs)
+        offset += q.shape[2] - rows
+        sample_q, sample_rel, sample_sinks = q[:, :, -rows:], proof.rel[:, -rows:], proof.sinks[:, :, -rows:]
+        probe += 2 * q.shape[0] * q.shape[1] * rows * k.shape[2] * q.itemsize + sample_q.nbytes
+    sample = (sample_q, k, v, sample_rel, proof.proj, sample_sinks, proof.left_padding)
+    if (sample_q.nbytes + _RELATIVE_PROBE_TILE + probe
+            + sum(a.nbytes for a in sample if a is not None) > _RELATIVE_PROBE_BYTES):
+        return None
+
+    out = attention.relative_attention(route, *sample, scale, offset)
+    if out is None:
+        return None
+    native = _relative_reference(dispatch, builder, proof, kwargs)
+    reference = (dispatch(q, k, v, **kwargs) if split_step is None
+                 else native(sample_q, k, v, sample_rel, proof.proj, sample_sinks, offset, proof.left_padding))
     _staged_ready()
     mx.eval(reference)
     try:
         # On M5 (MLX 0.32.5 and 0.33.0), some NAX builds fail only on later blocks.
-        proven = attention.relative_attention_probe(route, q.shape[0], proof.proj, kwargs["scale"],
-                                                    _relative_reference(dispatch, builder, proof, kwargs))
+        proven = attention.relative_attention_probe(route, q.shape[0], proof.proj, scale, native)
         if proven:
             mx.eval(out)
     except RuntimeError as error:
@@ -28617,6 +28856,8 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs):
     if not verdict and out is not None:
         logger.warning("the fused relative attention differs from the native mask and attention for %s; the "
                        "native path stays in use", route)
+    if split_step is not None:
+        return attention.relative_attention(route, *operands, scale, proof.offset) if verdict else None
     return out if verdict else reference
 
 
@@ -28779,7 +29020,7 @@ def _banded_clipped_rel_hooks(cls, language, owns):
 
 def _banded_attention_route(cls, language, producer):
     original = vars(cls).get("_attention")
-    builder = getattr(language, "banded_additive_mask", None)
+    builder = _sparse_attention_native(getattr(language, "banded_additive_mask", None))
     kernel = producer._mask_v2_kernel
     roundup = producer._rup
     bindings = ((original, language, "1630b3e2354406bc"), (builder, producer, "f7d2dee70ee79de8"),
@@ -28805,7 +29046,8 @@ def _banded_attention_route(cls, language, producer):
                 and os.environ.get("UNSLOTH_MLX_PROVEN_BANDED_MASK", "1") != "0")
 
     def _mask_pins_ok(native):
-        return (native is builder and language.mx is producer.mx is mx and producer._mask_v2_kernel is kernel
+        return (_sparse_attention_native(native) is builder and language.mx is producer.mx is mx
+                and producer._mask_v2_kernel is kernel
                 and producer._rup is roundup and builder.__code__ is builder_code and roundup.__code__ is roundup_code
                 and (mx.where, mx.arange, mx.array) == _BANDED_MASK_OPS)
 
@@ -28813,17 +29055,20 @@ def _banded_attention_route(cls, language, producer):
         return (vars(cls).get("_attention") is route and original.__code__ is call_code
                 and original.__defaults__ is adapted.__defaults__ and original.__kwdefaults__ is adapted.__kwdefaults__)
 
+    def mask_inputs_match(native, rel, proj, offset, size, sliding, extent, left_padding, shape_ref):
+        return (_mask_pins_ok(native) and mx.default_device() == mx.gpu
+               and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
+               and all(type(n) is int for n in (offset, size, sliding, extent))
+               and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
+               and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
+               and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
+               and 0 < extent < 2**31 and 0 <= sliding < 2**31
+               and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],)))
+
     def produce(native, packed, rel, proj, offset, size, sliding, extent, *, left_padding, shape_ref):
-        # Last key: key 0 is outside the band, or bounded clipping keeps its self-key finite; single row is scope.
+        # A future or out-of-band key witnesses the mask, as does a bounded self-key on the single-row path.
         rel_bound = getattr(_BANDED_REL_STATE, "bound", None)
-        matched = (_mask_pins_ok(native) and mx.default_device() == mx.gpu
-                   and mx.metal.is_available() and all(type(a) is mx.array for a in (rel, proj, shape_ref))
-                   and all(type(n) is int for n in (offset, size, sliding, extent))
-                   and rel.dtype in (mx.bfloat16, mx.float32) and rel.ndim == shape_ref.ndim == 4
-                   and proj.shape == (rel.shape[3], extent) and size == shape_ref.shape[2]
-                   and 0 < rel.shape[1] and 0 <= offset and offset + rel.shape[1] <= size < 2**31
-                   and 0 < extent < 2**31 and 0 <= sliding < 2**31
-                   and (left_padding is None or type(left_padding) is mx.array and left_padding.shape == (rel.shape[0],)))
+        matched = mask_inputs_match(native, rel, proj, offset, size, sliding, extent, left_padding, shape_ref)
         proven = (matched
                   and (offset + rel.shape[1] < size or size - 1 >= (min(sliding, extent) if sliding else extent)
                        or (rel.shape[1] == 1 and rel_bound is not None
@@ -28897,6 +29142,25 @@ def _banded_attention_route(cls, language, producer):
                 return dispatch(q, k, v, **kwargs)
         return native(q, k, v, **kwargs)
 
+    def full(layer, q, k, v, rel, proj, sinks, padding, shape_ref, size, step):
+        if (os.environ.get("UNSLOTH_MLX_INKLING2_ATTN", "1") == "0"
+                or mx.concatenate is not _BANDED_CONCAT or not owns(layer)):
+            return None
+        dispatch = attention._unmasked_rows_dispatch(mx.fast.scaled_dot_product_attention)
+        sliding, extent = layer.sliding, layer.rel_extent
+        offset = size - q.shape[2]
+        if (dispatch is None or not mask_inputs_match(language.banded_additive_mask, rel, proj, offset, size,
+                                                      sliding, extent, padding, shape_ref)
+                or size - 1 < (min(sliding, extent) if sliding else extent)
+                or not all(type(a) is mx.array and a.ndim == 4 for a in (q, k, v, sinks))
+                or sinks.shape != (*q.shape[:3], 1) or rel.shape[:3] != (q.shape[0], q.shape[2], q.shape[1])
+                or k.shape[2] != size + 1):
+            return None
+        proof = _BandedProof(offset, rel, proj, sliding, extent, padding, sinks)
+        # The transform probe only needs a broadcastable array mask.
+        return _relative_attend(dispatch, builder, layer, proof, q, k, v,
+                                {"scale": layer.head_dim**-0.5, "mask": sinks}, split_step = step)
+
     @functools.wraps(original)
     def route(self, /, *args, **kwargs):
         clipped = getattr(_BANDED_REL_STATE, "clipped", None)
@@ -28913,7 +29177,7 @@ def _banded_attention_route(cls, language, producer):
             else:
                 _BANDED_REL_STATE.bound = None
             try:
-                return adapted(produce, join, attend, self, *args, **kwargs)
+                return adapted(produce, join, attend, full, self, *args, **kwargs)
             finally:
                 _BANDED_REL_STATE.bound = prev_bound
         return original(self, *args, **kwargs)
@@ -29032,6 +29296,7 @@ INFERENCE_SCOPES = [
     InferenceScope(exact_inkling2_attn_res),
     InferenceScope(exact_inkling2_message_controller),
     InferenceScope(exact_inkling2_decode_submit),
+    InferenceScope(exact_inkling2_promoted_head),
     InferenceScope(fused_short_conv),
     InferenceScope(fused_dynamic_conv),
 ]
@@ -29203,6 +29468,11 @@ def _sized_wired_limit(wired_limit, model, streams):
             resident.model_bytes = (resident.version(), tree_reduce(
                 lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc, model, 0))
         model_bytes = resident.model_bytes[1]
+        owner = getattr(model, "language_model", model)
+        tables = getattr(owner, "__dict__", {}).get(_PROMOTED_HEAD)
+        held = tables.held if tables is not None else None
+        if held is not None:
+            model_bytes += sum(a.nbytes for a in held[-1])
     return _wired_limit_of(model_bytes, streams)
 
 
