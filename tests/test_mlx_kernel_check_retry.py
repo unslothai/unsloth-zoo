@@ -35,6 +35,10 @@ def out_of_memory():
     sys.exit("[METAL] Command buffer execution failed: Insufficient Memory (00000008)")
 
 
+def innocent_victim():
+    sys.exit("[METAL] Command buffer execution failed: Innocent Victim (00000005:kIOGPUCommandBufferCallbackErrorInnocentVictim)")
+
+
 def crashes():
     os.abort()
 
@@ -55,7 +59,7 @@ def check_format(spec):
 
 @pytest.mark.parametrize(
     "check, stored",
-    [("killed", None), ("out_of_memory", None), ("crashes", False), ("wrong", False), ("right", True)],
+    [("killed", None), ("out_of_memory", None), ("innocent_victim", None), ("crashes", False), ("wrong", False), ("right", True)],
 )
 def test_what_is_remembered(check, stored, monkeypatch, tmp_path):
     (tmp_path / "kernel_checks.py").write_text(CHECKS)

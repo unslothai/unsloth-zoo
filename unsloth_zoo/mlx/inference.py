@@ -19627,7 +19627,7 @@ def _lane_projections(ps, x, bindings):
             if record.simd:
                 if M and record.bias is None and record.accepts(K, x_dtype):
                     reader = matmul.lane_qmms_reader(record.shape[0], K, record.group_size, record.bits, x_dtype, rows=M, nax_on=False)
-                    groups.setdefault((record.group_size, record.bits, ("records", reader)), []).append((i, record.weight))
+                    groups.setdefault((record.group_size, record.bits, ("records", reader, record.exact_rows)), []).append((i, record.weight))
             elif 2 <= M <= 16 and record.bias is None and record.accepts(K, x_dtype):
                 route = record.profile.route(M)
                 if len(route) >= 4 or repack.record_exact_rows_route(record.shape[0], K, record.bits, route, M, record.group_size):
@@ -19721,10 +19721,10 @@ def _lane_projections(ps, x, bindings):
         indices, weights = zip(*group)
         flat = x.reshape(M, K)
         if isinstance(reader, tuple) and reader[0] == "records":
-            ops = dense[1] if table == (group_size, _dense_simd_half(group_size, bits)) and M <= 8 else None
+            ops = dense[1] if reader[2] and table == (group_size, _dense_simd_half(group_size, bits)) and M <= 8 else None
             if ops is not None:
                 ops = tuple(map(mx.stop_gradient, ops))
-            ys = matmul.simd_record_products(mx.stop_gradient(flat), weights, bits, ops, group_size=group_size)
+            ys = matmul.simd_record_products(mx.stop_gradient(flat), weights, bits, ops, group_size=group_size, exact_rows=reader[2])
             attach = repack.repacked_input_derivative(group_size, bits=bits, simd=True)
             served.update({i: attach(x, y.reshape(*x.shape[:-1], -1), weight)
                            for i, y, weight in zip(indices, ys, weights)})

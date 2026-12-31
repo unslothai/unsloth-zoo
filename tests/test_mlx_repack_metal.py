@@ -1172,10 +1172,10 @@ def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path
         def __exit__(self, *args):
             return lock.__exit__(*args)
 
-    def paused_install(*args):
+    def paused_install(*args, **kwargs):
         prepared.set()
         assert publish.wait(60)
-        return install(*args)
+        return install(*args, **kwargs)
 
     with ThreadPoolExecutor(1) as pool:
         if warm_up == "preparing":
@@ -1184,8 +1184,8 @@ def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path
             packing = pool.submit(inference.pin_fast_verify, model, True)
             assert prepared.wait(60)
 
-        def restore_then_warm_up(target):   # the save takes its references next; packing declines shared arrays
-            restore(target)
+        def restore_then_warm_up(target, **kwargs):
+            restore(target, **kwargs)
             if warm_up == "preparing":
                 publish.set()
                 assert packing.result(60)
@@ -2024,7 +2024,7 @@ def test_repack_batch_cuts_evals_and_handles_partial_record_groups_and_rollback(
     with monkeypatch.context() as mp:
         mp.setattr(inference, "_lane_group_fields", lambda _: (("a", "b"),))
         mp.setattr(inference, "_lane_coverage", lambda *_: (None, None, [rb_root], rb_all))
-        mp.setattr(repack, "_install_one", lambda proj, *a: False if proj is rb_all[1] else orig_install(proj, *a))
+        mp.setattr(repack, "_install_one", lambda proj, *a, **k: False if proj is rb_all[1] else orig_install(proj, *a, **k))
         repack.repack_target(rb_root)
     assert counts[0] == 1 and [type(p) is repack.RepackedLinear for p in rb_all] == [False, False, True, True]
 
@@ -2484,3 +2484,390 @@ def test_simd_record_tail_compiles_at_packing(monkeypatch):
             warm = launch.call_args.kwargs["template"]
             matmul.simd_record_prefill(mx.zeros((87, 512), dtype), record.repacked, bits)
             assert launch.call_count == 2 and warm == launch.call_args.kwargs["template"]
+
+
+def test_draft_restore_retries_after_packing_and_rollback_oom(monkeypatch):
+    target, draft, layer = nn.Module().eval(), nn.Module(), nn.Module()
+    layer.self_attn, layer.mlp = nn.Module(), nn.Module()
+    p = layer.self_attn.o_proj = _qlinear(64, 32, freeze=True)
+    draft.layers = [layer]
+    draft.eval().freeze()
+    stock = tuple(mx.array(p[f]) for f in repack.STOCK_FIELDS)
+    mx.eval(*stock)
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setattr(matmul, "lane_qmm_available", lambda: True)
+    monkeypatch.setattr(nax, "kernel_probe_passed", lambda *a: True)
+    monkeypatch.setattr(repack, "verify_compatible", lambda: True)
+    monkeypatch.setattr(repack, "install_verify", lambda: True)
+    monkeypatch.setattr(matmul, "simd_record_supported", lambda *a: True)
+    monkeypatch.setattr(matmul, "simd_record_pack", lambda *a: mx.zeros((32, 9), mx.uint32))
+    monkeypatch.setattr(repack, "_warm_simd_prefill", Mock(side_effect=MemoryError))
+    unpack = Mock(side_effect=[MemoryError(), stock])
+    monkeypatch.setattr(matmul, "simd_record_unpack", unpack)
+    repack._repack_draft_simd(draft, target)
+    assert unpack.call_count == 1 and repack.simd_record(p)
+    assert not inference.pin_fast_verify(target, False)
+    assert unpack.call_count == 2 and type(p) is nn.QuantizedLinear
+    assert all(mx.array_equal(p[f], a).item() for f, a in zip(repack.STOCK_FIELDS, stock))
+
+
+def test_merged_draft_save_restores_shared_target_projection(monkeypatch, tmp_path):
+    target, draft = nn.Module().eval(), nn.Module().eval()
+    p = draft.o_proj = target.o_proj = _qlinear(64, 32, freeze=True)
+    stock = tuple(mx.array(p[f]) for f in repack.STOCK_FIELDS)
+    mx.eval(*stock)
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setattr(repack, "install_verify", lambda: True)
+    monkeypatch.setattr(matmul, "simd_record_supported", lambda *a: True)
+    monkeypatch.setattr(matmul, "simd_record_pack", lambda *a: mx.zeros((32, 9), mx.uint32))
+    monkeypatch.setattr(matmul, "simd_record_unpack", lambda *a: stock)
+    assert repack._repack_one(p, Counter(map(id, p.values())), head=False)
+    repack._register_repacked_draft(draft, target)
+    repack.restore_model(draft)
+    assert repack.simd_record(target.o_proj)
+    utils.save_merged_model(draft, SimpleNamespace(save_pretrained=lambda path: None), tmp_path)
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert set(saved) == {f"o_proj.{name}" for name in repack.STOCK_FIELDS}
+    assert all(mx.array_equal(saved[f"o_proj.{f}"], a).item() for f, a in zip(repack.STOCK_FIELDS, stock))
+
+
+def _simd_draft_fixture(bits=4, gs=64, dtype=mx.bfloat16, *, k=256, n_q=128, n_kv=64, n_ff=128, layers=2):
+    from mlx_vlm.speculative.drafters.dflash2.dflash2 import DFlash2DraftModel
+
+    draft = DFlash2DraftModel.__new__(DFlash2DraftModel)
+    nn.Module.__init__(draft)
+    draft.layers = []
+    for _ in range(layers):
+        layer = nn.Module()
+        layer.self_attn = nn.Module()
+        layer.self_attn.q_proj = _qlinear(k, n_q, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        layer.self_attn.k_proj = _qlinear(k, n_kv, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        layer.self_attn.v_proj = _qlinear(k, n_kv, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        layer.self_attn.o_proj = _qlinear(n_q, k, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        layer.mlp = nn.Module()
+        layer.mlp.gate_proj = _qlinear(k, n_ff, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        layer.mlp.up_proj = _qlinear(k, n_ff, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        layer.mlp.down_proj = _qlinear(n_ff, k, bits=bits, group_size=gs, dtype=dtype, freeze=True)
+        draft.layers.append(layer)
+    draft.eval().freeze()
+    mx.eval(draft.parameters())
+    return draft
+
+
+def _draft_projs(draft):
+    return tuple(
+        p for layer in draft.layers for p in (
+            layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj, layer.self_attn.o_proj,
+            layer.mlp.gate_proj, layer.mlp.up_proj, layer.mlp.down_proj,
+        )
+    )
+
+
+@lane_only
+@pytest.mark.parametrize("bits", [3, 4, 5, 6, 8])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("gs", [32, 64, 128])
+def test_simd_record_drafter_formats(bits, dtype, gs, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    k, n_q, n_ff = gs * 4, gs * 2, gs * 2
+    draft = _simd_draft_fixture(bits=bits, gs=gs, dtype=dtype, k=k, n_q=n_q, n_kv=64, n_ff=n_ff, layers=2)
+    projs = _draft_projs(draft)
+    layer = draft.layers[1]
+    snap = [tuple(np.array(p[f].view(mx.uint8)) for f in repack.STOCK_FIELDS) for p in projs]
+    x = mx.random.normal((40, k), key=mx.random.key(bits * 100 + gs)).astype(dtype)
+    qkv = (layer.self_attn.q_proj, layer.self_attn.k_proj, layer.self_attn.v_proj)
+    expected_single = {m: matmul.lane_qmm(x[:m], *(layer.mlp.gate_proj[f] for f in repack.STOCK_FIELDS), gs, bits)
+                       for m in (1, 2, 3, 4, 7, 8, 15, 16, 32)}
+    expected_joined = {m: matmul.lane_qmms(x[:m], [tuple(p[f] for f in repack.STOCK_FIELDS) for p in qkv], gs, bits)
+                       for m in (1, 2, 4, 8, 16)}
+    expected_tail = mx.concatenate([
+        matmul.lane_qmm(x[:32], *(layer.mlp.gate_proj[f] for f in repack.STOCK_FIELDS), gs, bits),
+        matmul.lane_qmm(x[32:33], *(layer.mlp.gate_proj[f] for f in repack.STOCK_FIELDS), gs, bits),
+    ])
+    expected_mlp16 = None
+    if (bits, gs, dtype) == (4, 64, mx.bfloat16):
+        sums = matmul._lane_sums_launch(16, k, 64, dtype, paired=True)(inputs=[x[:16]])[0]
+        launch = matmul._lane_simd_launch(16, (n_ff,), k, 64, 4, dtype, dtype, k // 64, None, input_sums=True)
+        g16, u16 = (launch(inputs=[x[:16], *(p[f] for f in repack.STOCK_FIELDS), sums])[0][None]
+                    for p in (layer.mlp.gate_proj, layer.mlp.up_proj))
+        d16 = matmul.lane_qmm((g16 + u16)[0], *(layer.mlp.down_proj[f] for f in repack.STOCK_FIELDS), 64, 4)[None]
+        expected_mlp16 = (g16, u16, d16)
+    mx.eval(*expected_single.values(), *[y for ys in expected_joined.values() for y in ys], expected_tail,
+            *(expected_mlp16 or ()))
+    target = nn.Module().eval()
+    repack.repack_draft(draft, target)
+    assert all(repack.simd_record(p) for p in projs)
+    with patch.object(inference._VERIFY_STATE, "lane_low", True, create=True), \
+            patch.object(matmul, "_record_vector", side_effect=AssertionError):
+        for m, ref_y in expected_single.items():
+            got = layer.mlp.gate_proj(x[:m])
+            assert mx.array_equal(got.view(mx.uint16), ref_y.view(mx.uint16)).item(), (bits, dtype, gs, m)
+        for m, ref_ys in expected_joined.items():
+            x3 = x[:m][None]
+            ctx = (patch.object(inference._VERIFY_STATE, "dense_simd_norm",
+                                (x3, (mx.zeros((1, 1, 1), dtype), mx.zeros((1, 1), mx.float32)),
+                                 (gs, inference._dense_simd_half(gs, bits))), create=True)
+                   if m == 8 and dtype == mx.bfloat16 else patch.object(inference._VERIFY_STATE, "dense_simd_norm", None, create=True))
+            with ctx:
+                got = inference._lane_projections(qkv, x3, inference._lane_bindings())
+            assert len(got) == 3
+            for i, ref_y in enumerate(ref_ys):
+                assert mx.array_equal(got[i][0].view(mx.uint16), ref_y.view(mx.uint16)).item(), (bits, dtype, gs, m, i)
+        tail = layer.mlp.gate_proj(x[:33].reshape(3, 11, k)).reshape(33, n_ff)
+        assert mx.array_equal(tail.view(mx.uint16), expected_tail.view(mx.uint16)).item()
+        if expected_mlp16 is not None:
+            def run_mlp(v):
+                g, u = layer.mlp.gate_proj(v), layer.mlp.up_proj(v)
+                return g, u, layer.mlp.down_proj(g + u)
+            with patch.object(matmul, "_lane_sums_launch", wraps=matmul._lane_sums_launch) as sums_launch:
+                got_triple = inference._draft_mlp(run_mlp, x[:16][None])
+                assert sums_launch.call_count == 1
+            for got, ref_y in zip(got_triple, expected_mlp16, strict=True):
+                assert mx.array_equal(got.view(mx.uint16), ref_y.view(mx.uint16)).item()
+    repack.restore_model(draft)
+    for p, before in zip(projs, snap, strict=True):
+        assert type(p) is nn.QuantizedLinear
+        for got, ref_a in zip((p.weight, p.scales, p.biases), before, strict=True):
+            assert np.array_equal(np.array(got.view(mx.uint8)), ref_a)
+
+
+@lane_only
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_simd_record_drafter_prefill_and_table(dtype, monkeypatch):
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    k, n_wide = 256, 1024
+    assert matmul._lane_stored_layout(16, (n_wide,), k, 64, 4, False).stored
+    assert repack._native_simd_qmm_splits(64, n_wide, k, 64) > 1
+    assert repack._native_simd_qmm_splits(512, n_wide, k, 64) == 1
+    draft = _simd_draft_fixture(bits=4, gs=64, dtype=dtype, k=k, n_q=n_wide, n_kv=n_wide, n_ff=n_wide, layers=1)
+    p = draft.layers[0].self_attn.k_proj
+    src = tuple(p[f] for f in repack.STOCK_FIELDS)
+    x = mx.random.normal((512, k), key=mx.random.key(73)).astype(dtype)
+    exp_table = matmul.lane_qmm(x[:16], *src, 64, 4)
+    exp_split = mx.quantized_matmul(x[:64], *src, transpose=True, group_size=64, bits=4)
+    exp_full = mx.quantized_matmul(x, *src, transpose=True, group_size=64, bits=4)
+    mx.eval(exp_table, exp_split, exp_full)
+    del src
+    repack.repack_draft(draft, nn.Module().eval())
+    assert repack.simd_record(p)
+    assert mx.array_equal(p(x[:16]).view(mx.uint16), exp_table.view(mx.uint16)).item()
+    rtol = 0.008 if dtype == mx.bfloat16 else 0.001
+    with patch.object(matmul, "simd_record_unpack", side_effect=AssertionError):
+        for m, exp in ((64, exp_split), (512, exp_full)):
+            got = p(x[:m][None])[0]
+            assert mx.allclose(got.astype(mx.float32), exp.astype(mx.float32), atol=0.0001, rtol=rtol).item()
+    repack.restore_model(draft)
+
+
+@lane_only
+def test_simd_record_drafter_lifecycle(monkeypatch, tmp_path):
+    import gc
+    from threading import Event, Thread
+    from weakref import ref
+
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    target = nn.Module().eval()
+    target.embed_tokens = nn.QuantizedEmbedding(64, 256, bits=4, group_size=64).eval().freeze()
+    target.lm_head = _qlinear(256, 96, bits=4, group_size=64, dtype=mx.bfloat16, freeze=True)
+    mx.eval(target.parameters())
+
+    draft = _simd_draft_fixture(layers=2)
+    draft.embed_tokens = target.embed_tokens
+    draft.lm_head = target.lm_head
+    projs = _draft_projs(draft)
+    layer1 = draft.layers[1]
+    copies = [np.array(p.weight) for p in projs]
+
+    monkeypatch.delenv("UNSLOTH_MLX_FAST_VERIFY", raising=False)
+    repack.repack_draft(draft, target)
+    assert all(type(p) is nn.QuantizedLinear for p in projs)
+
+    head_src = tuple(target.lm_head[f] for f in repack.STOCK_FIELDS)
+    head_rec = repack.RepackedRecordLinear(matmul.simd_record_pack(head_src, 4, 64), mx.bfloat16, bits=4, group_size=64)
+    vars(head_rec)["_repack_profile"] = repack._SIMD_PROFILE
+    assert repack._install_one(target.lm_head, head_src, head_rec)
+    del head_src, head_rec
+
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    for env in ("UNSLOTH_MLX_LANE_QMM", "UNSLOTH_MLX_VERIFY_QMV_ROWS"):
+        with monkeypatch.context() as mp:
+            mp.setenv(env, "0")
+            repack.repack_draft(draft, target)
+            assert all(type(p) is nn.QuantizedLinear for p in projs)
+    plain = nn.Module()
+    plain.layers = list(draft.layers)
+    repack.repack_draft(plain, target)
+    assert all(type(p) is nn.QuantizedLinear for p in projs)
+    draft.lora_a = draft.lora_b = mx.zeros(1)
+    repack.repack_draft(draft, target)
+    assert all(type(p) is nn.QuantizedLinear for p in projs)
+    del draft["lora_a"], draft["lora_b"]
+
+    bad_v = _qlinear(256, 64, bits=2, group_size=64, dtype=mx.bfloat16, freeze=True)
+    mx.eval(bad_v.parameters())
+    good_v = layer1.self_attn.v_proj
+    layer1.self_attn.v_proj = bad_v
+    repack.repack_draft(draft, target)
+    assert all(repack.simd_record(p) for p in projs[:7])
+    assert all(type(p) is nn.QuantizedLinear for p in (layer1.self_attn.q_proj, layer1.self_attn.k_proj, bad_v))
+    assert all(repack.simd_record(p) for p in (layer1.self_attn.o_proj, layer1.mlp.gate_proj, layer1.mlp.up_proj, layer1.mlp.down_proj))
+    repack.restore_model(draft)
+    assert repack.simd_record(target.lm_head)
+    layer1.self_attn.v_proj = good_v
+
+    pack = matmul.simd_record_pack
+    for msg, raises in (("failed draft pack", True), ("metal out of memory", False)):
+        calls = [0]
+        def fail_layer1(source, bits, gs, _msg=msg):
+            calls[0] += 1
+            if calls[0] == 10:
+                raise RuntimeError(_msg)
+            return pack(source, bits, gs)
+        with patch.object(matmul, "simd_record_pack", fail_layer1):
+            if raises:
+                with pytest.raises(RuntimeError, match="failed draft pack"):
+                    repack.repack_draft(draft, target)
+            else:
+                repack.repack_draft(draft, target)
+        assert all(type(p) is nn.QuantizedLinear for p in projs) and repack.simd_record(target.lm_head)
+
+    stock0 = tuple(np.array(projs[0][f].view(mx.uint8)) for f in repack.STOCK_FIELDS)
+    old_refs = [ref(p.weight) for p in projs]
+    repack.repack_draft(draft, target)
+    gc.collect()
+    assert all(repack.simd_record(p) for p in projs) and all(r() is None for r in old_refs)
+    assert draft.embed_tokens is target.embed_tokens and draft.lm_head is target.lm_head and repack.simd_record(target.lm_head)
+    for f, ref_a in zip(repack.STOCK_FIELDS, stock0, strict=True):
+        assert np.array_equal(np.array(projs[0][f].view(mx.uint8)), ref_a)
+    assert repack.simd_record(projs[0])
+    cloned = copy(projs[7])
+    assert type(cloned) is nn.QuantizedLinear and np.array_equal(np.array(cloned.weight), copies[7])
+    saved_path = tmp_path / "draft_part.safetensors"
+    projs[7].save_weights(str(saved_path))
+    assert np.array_equal(mx.load(str(saved_path))["weight"], copies[7]) and type(projs[7]) is nn.QuantizedLinear
+    repack.restore_model(draft)
+    assert repack.simd_record(target.lm_head)
+    for p, expected in zip(projs, copies, strict=True):
+        assert type(p) is nn.QuantizedLinear and np.array_equal(np.array(p.weight), expected)
+
+    def run_concurrent_restore(restore_fn, pause_at):
+        mid, resume, restored = Event(), Event(), Event()
+        calls = [0]
+        def slow_pack(source, bits, gs):
+            calls[0] += 1
+            if calls[0] == pause_at:
+                mid.set()
+                assert resume.wait(10)
+            return pack(source, bits, gs)
+        def run_restore():
+            assert mid.wait(10)
+            restore_fn()
+            restored.set()
+        t = Thread(target=run_restore)
+        t.start()
+        try:
+            with patch.object(matmul, "simd_record_pack", slow_pack):
+                t_pack = Thread(target=repack.repack_draft, args=(draft, target))
+                t_pack.start()
+                assert mid.wait(10)
+                assert not restored.wait(0.05)
+                resume.set()
+                t_pack.join(10)
+        finally:
+            resume.set()
+            t.join(10)
+        assert not t.is_alive() and not t_pack.is_alive()
+        assert all(type(p) is nn.QuantizedLinear for p in projs)
+
+    run_concurrent_restore(lambda: repack.restore_draft(draft), pause_at=1)
+
+    assert inference.pin_fast_verify(target, True)
+    repack.repack_draft(draft, target)
+    assert repack.simd_record(target.lm_head) and all(repack.simd_record(p) for p in projs)
+    vars(target).pop(inference._FAST_VERIFY_PIN, None)
+    with patch.object(repack, "restore_draft", side_effect=RuntimeError("metal out of memory")), pytest.raises(RuntimeError, match="out of memory"):
+        repack.restore_model(target)
+    assert all(repack.simd_record(p) for p in projs)
+    assert not inference.pin_fast_verify(target, False)
+    assert type(target.lm_head) is nn.QuantizedLinear and not inference._fast_verify_state(target).get("_unsloth_repacked_drafters")
+    for p, expected in zip(projs, copies, strict=True):
+        assert type(p) is nn.QuantizedLinear and np.array_equal(np.array(p.weight), expected)
+
+    vars(target).pop(inference._FAST_VERIFY_PIN, None)
+    vars(target).pop(inference._FAST_VERIFY_CALLER, None)
+    vars(target).pop(inference._FAST_VERIFY_RETIRED, None)
+    gc.collect()
+    assert not repack.has_tiles()
+    for restore in (lambda: repack.restore_draft(draft), lambda: repack.restore_model(target)):
+        run_concurrent_restore(restore, pause_at=1)
+    entered = Event()
+    with repack.conversion_lock:
+        with patch.object(repack, "verify_compatible", side_effect=lambda: entered.set() or True):
+            t_late = Thread(target=repack.repack_draft, args=(draft, target))
+            t_late.start()
+            assert entered.wait(10)
+            assert not inference.pin_fast_verify(target, False)
+    t_late.join(10)
+    assert not t_late.is_alive() and all(type(p) is nn.QuantizedLinear for p in projs)
+
+    inference.lane_drafter_projections(draft)
+    assert all(vars(type(p)).get("_unsloth_lane_native") is nn.QuantizedLinear for p in projs)
+    vars(target).pop(inference._FAST_VERIFY_PIN, None)
+    vars(target).pop(inference._FAST_VERIFY_CALLER, None)
+    vars(target).pop(inference._FAST_VERIFY_RETIRED, None)
+    calls = [0]
+    def fail_wrapped(source, bits, gs):
+        calls[0] += 1
+        if calls[0] == 10:
+            raise RuntimeError("wrapped fail")
+        return pack(source, bits, gs)
+    with patch.object(matmul, "simd_record_pack", fail_wrapped), pytest.raises(RuntimeError, match="wrapped fail"):
+        repack.repack_draft(draft, target)
+    for p, expected in zip(projs, copies, strict=True):
+        assert not repack.simd_record(p) and vars(type(p)).get("_unsloth_lane_native") is nn.QuantizedLinear
+        assert np.array_equal(np.array(p.weight), expected)
+
+    class _StubDrafter:
+        def __init__(self, m, t, **kw):
+            self.model, self._draft, self.fast_verify, self.predraft_rows, self.wide_rows, self.attention_tree = m, None, False, 0, 0, False
+    draft.candidate_selector = None
+    with patch.object(speculative, "ContextDrafter", _StubDrafter):
+        d1 = speculative._built(speculative.ContextDrafter, draft, target, fast_verify=True)
+        d2 = speculative._built(speculative.ContextDrafter, draft, target, fast_verify=True)
+        assert all(repack.simd_record(p) for p in projs) and vars(target)["_unsloth_drafter_leases"] == 2
+        with patch.object(repack, "_restore", side_effect=AssertionError):
+            with patch.object(mx, "eval", side_effect=AssertionError):
+                del d1
+                gc.collect()
+            assert all(repack.simd_record(p) for p in projs) and vars(target)["_unsloth_drafter_leases"] == 1
+            def fail_second(m, t, **kw):
+                raise RuntimeError("second wrap failed")
+            with patch.object(speculative, "ContextDrafter", fail_second), pytest.raises(RuntimeError, match="second wrap failed"):
+                speculative._built(speculative.ContextDrafter, draft, target, fast_verify=True)
+            assert all(repack.simd_record(p) for p in projs) and vars(target)["_unsloth_drafter_leases"] == 1
+            with patch.object(mx, "eval", side_effect=AssertionError):
+                del d2
+                gc.collect()
+            assert all(repack.simd_record(p) for p in projs)
+            assert "_unsloth_drafter_leases" not in vars(target) and inference._FAST_VERIFY_PIN not in vars(target)
+        d_off = speculative._built(speculative.ContextDrafter, draft, target, fast_verify=False)
+        for p, expected in zip(projs, copies, strict=True):
+            assert not repack.simd_record(p) and vars(type(p)).get("_unsloth_lane_native") is nn.QuantizedLinear
+            assert np.array_equal(np.array(p.weight), expected)
+        del d_off
+        gc.collect()
+        def fail_fresh(m, t, **kw):
+            assert all(repack.simd_record(p) for p in projs)
+            raise RuntimeError("fresh wrap failed")
+        with patch.object(speculative, "ContextDrafter", fail_fresh), pytest.raises(RuntimeError, match="fresh wrap failed"):
+            speculative._built(speculative.ContextDrafter, draft, target, fast_verify=True)
+        for p, expected in zip(projs, copies, strict=True):
+            assert not repack.simd_record(p) and np.array_equal(np.array(p.weight), expected)
+        with patch.object(speculative, "ContextDrafter", fail_fresh), patch.object(
+                repack, "_restore", side_effect=RuntimeError("no memory")), pytest.raises(RuntimeError, match="no memory"):
+            speculative._built(speculative.ContextDrafter, draft, target, fast_verify=True)
+        assert "_unsloth_drafter_leases" not in vars(target) and inference._FAST_VERIFY_PIN not in vars(target)
+        repack.restore_draft(draft)

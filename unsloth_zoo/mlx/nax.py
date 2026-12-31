@@ -207,8 +207,8 @@ def _run_probe(module, function, *args):
     if result.returncode == 0:
         return ""
     said = result.stderr or result.stdout or ""
-    # macOS kills a process when memory is short: that says nothing about the kernel. A Metal abort is another signal.
-    if result.returncode == -signal.SIGKILL or "insufficient memory" in said.lower():
+    message = said.lower()
+    if result.returncode == -signal.SIGKILL or "insufficient memory" in message or "innocentvictim" in message:
         return None
     lines = said.strip().splitlines()
     return lines[-1] if lines else f"exit code {result.returncode}"
@@ -236,7 +236,7 @@ def kernel_probe_passed(key: str, module: str, function: str, available = None, 
                         _store_probe(entry, passed)
                     if not passed:
                         logger.warning("kernel %s failed its probe (%s); the native path stays in use",
-                                       key, failure or "no answer: too slow or too little memory")
+                                       key, failure or "no answer: too slow, too little memory or a GPU reset")
                 _PROBES[entry] = passed
             return _PROBES[entry]
     except Exception as error:
