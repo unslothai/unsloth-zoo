@@ -124,7 +124,7 @@ def _taken(monkeypatch, arch, name = "NVIDIA GeForce RTX", mode = None, kind = T
 
 
 def test_which_products_go_to_the_kernel(monkeypatch):
-    for arch in ((8, 6),):
+    for arch in ((8, 6), (12, 0)):
         assert _taken(monkeypatch, arch)
         assert not _taken(monkeypatch, arch, mode = "0")
     assert not _taken(monkeypatch, (8, 6), kind = T.Q4_K)
@@ -138,7 +138,7 @@ def test_which_products_go_to_the_kernel(monkeypatch):
     # Few rows per expert of a type for which another kernel was faster.
     assert _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 32) and not _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 32 - 1)
     # Not timed there: only on request. Turing has a kernel of its own.
-    for arch, name in (((8, 0), "NVIDIA A100"), ((9, 0), "NVIDIA H100"), ((12, 0), "NVIDIA RTX PRO 6000"), ((8, 9), "NVIDIA GeForce RTX 4090"), ((12, 0), "NVIDIA GeForce RTX 5080")):
+    for arch, name in (((8, 0), "NVIDIA A100"), ((9, 0), "NVIDIA H100"), ((12, 0), "NVIDIA RTX PRO 6000"), ((8, 9), "NVIDIA GeForce RTX 4090")):
         assert not _taken(monkeypatch, arch, name)
         assert _taken(monkeypatch, arch, name, mode = "force")
     assert not _taken(monkeypatch, (7, 5), "Tesla T4", mode = "force")
@@ -294,3 +294,4 @@ def test_the_launch_hands_over_every_argument(monkeypatch):
 def test_few_rows_of_some_types_stay_with_the_triton_kernels():
     for kind, trans, rows in ((T.IQ1_S, False, 32), (T.IQ1_M, False, 1), (T.Q2_K, True, 32)):
         assert ce._FROM_ROWS[kind, trans] == rows and (kind, not trans) not in ce._FROM_ROWS
+    assert ce._from_rows(T.IQ2_S, False, True) == ce._from_rows(T.IQ1_M, False, True) == 8 and ce._from_rows(T.IQ2_S, False) == 0 and ce._from_rows(T.IQ2_S, True, True) == 1 and ce._from_rows(T.IQ1_S, False, True) == 32
