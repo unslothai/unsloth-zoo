@@ -7267,6 +7267,23 @@ def _mlx_lm_would_reject_prequant(method, quant_config):
     return method == "gptq" or (method == "awq" and _awq_group_size_is_full(quant_config))
 
 
+def _packed_experts_need_dense(local_path, config_data, method):
+    """mlx-lm stacks an expert list before it unpacks AWQ, and for some models (Qwen3 MoE) only the experts' `.weight`."""
+    from .hub_names import source_shapes
+
+    # vlm: all file names, as GPTQ files can be called gptq_model-*.safetensors.
+    if not any(re.search(r"\.experts\.\d+\..*\.qweight$", name) for name in source_shapes(local_path, vlm=True)):
+        return False
+    if method == "awq":
+        return True
+    try:
+        from mlx_lm.utils import _get_classes
+        # `for k in ["weight", "scales", "biases"]`: other uses of "scales" are not about experts.
+        return not re.search(r"""["']weight["'],[^\])]*["']scales["']""", inspect.getsource(_get_classes(config_data)[0].sanitize))
+    except Exception:
+        return True
+
+
 def _adapter_base_prefers_native_prequant(
     adapter_cfg,
     *,
@@ -7667,7 +7684,7 @@ def _one_weight_at_a_time_on_old_mps(device):
 
 
 def _unpack_bnb_experts(source, folder, device):
-    """Write a 4-bit checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
+    """Write a bitsandbytes checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
     import bitsandbytes as bnb
     import torch
     from safetensors import safe_open
@@ -7689,7 +7706,7 @@ def _unpack_bnb_experts(source, folder, device):
     for path, file in files.items():
         tensors = {}
         for name in file.keys():
-            if ".weight." in name:
+            if ".weight." in name or name.endswith((".SCB", ".weight_format")):
                 continue
             tensor = file.get_tensor(name)
             if name in states:
@@ -7697,6 +7714,8 @@ def _unpack_bnb_experts(source, folder, device):
                 state = {key: owner[part].get_tensor(part) for key, part in states[name].items()}
                 state = bnb.functional.QuantState.from_dict(state, device=torch.device(device))
                 tensor = bnb.functional.dequantize_4bit(tensor.to(device), state).cpu()
+            elif (scale := name.removesuffix("weight") + "SCB") in owner:
+                tensor = tensor.float() * owner[scale].get_tensor(scale).float().reshape(-1, 1) / 127
             # transformers keeps the router's correction bias in 32 bit.
             if tensor.is_floating_point() and not name.endswith("e_score_correction_bias"):
                 tensor = tensor.to(torch.float16)
@@ -7717,12 +7736,13 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, __version__ as transformers_version
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            if not load_in_8bit and _unpack_bnb_experts(source, tmpdir, device):
+            # transformers 4 unpacks 8-bit experts itself.
+            if not (load_in_8bit and transformers_version.startswith("4.")) and _unpack_bnb_experts(source, tmpdir, device):
                 _load_mlx_tokenizer(
                     source, token=token, trust_remote_code=trust_remote_code,
                 ).save_pretrained(tmpdir)
@@ -11095,7 +11115,8 @@ class FastMLXModel:
                 )
             # Dense / full-finetuning needs trainable fp16 weights, not mlx-lm's quantized base.
             _force_dense_dequant = not quantization_spec.enabled
-            if _force_dense_dequant or _mlx_lm_would_reject_prequant(
+            _experts_need_dense = _packed_experts_need_dense(local_path, config_data, hf_prequant_method)
+            if _force_dense_dequant or _experts_need_dense or _mlx_lm_would_reject_prequant(
                 hf_prequant_method, hf_prequant_config
             ):
                 if distributed_requested:
@@ -11110,6 +11131,7 @@ class FastMLXModel:
                 # A plain 4-bit request keeps GPTQ's own 4-bit codes (lossless MLX affine repack).
                 _gptq_affine = (
                     hf_prequant_method == "gptq"
+                    and not _experts_need_dense
                     and quantization_spec.source == "load_in_4bit"
                     and quantization_spec.mode == "affine"
                     and quantization_spec.quantize_modules is None
@@ -11135,8 +11157,8 @@ class FastMLXModel:
                     _reason = (
                         "a dense / 16-bit / full-finetuning load was requested"
                         if _force_dense_dequant
-                        else "mlx-lm cannot load it natively (act-order g_idx "
-                             "or full-group AWQ)"
+                        else "mlx-lm cannot load it natively (act-order g_idx, "
+                             "full-group AWQ or packed experts)"
                     )
                     warnings.warn(
                         f"Unsloth: '{model_name}' is a {hf_prequant_method.upper()} "
@@ -12069,6 +12091,9 @@ class FastMLXModel:
             _patch_mlx_saving(model, tokenizer)
 
             if dequant_temp_dir is not None:
+                # For merged saves, as for a bitsandbytes folder.
+                from .hub_names import source_shapes
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(dequant_temp_dir))
                 _eval_in_chunks(model.parameters())
                 shutil.rmtree(dequant_temp_dir, ignore_errors=True)
             return _finish_load(model, tokenizer)
