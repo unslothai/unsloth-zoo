@@ -1867,6 +1867,7 @@ def _mlx_lora_chat_template(adapter_dir, base_dir, repo, revision, token=None):
     current = _mlx_saved_chat_template(base_dir) if template and base_dir else None
     if template == current:
         return None
+    # Without a revision the base may have been repaired since the LoRA was trained.
     if (current and revision is None and not os.path.isdir(repo)
             and _mlx_was_a_template_of_the_base(template, repo, token)):
         print(f"Unsloth: this LoRA was saved with an earlier chat template of '{repo}'. Using the current one.")
