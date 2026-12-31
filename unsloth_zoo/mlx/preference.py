@@ -2658,7 +2658,7 @@ class ReferencePolicy:
             for index, path in enumerate(self.paths)
         ):
             raise ValueError(
-                "Unsloth MLX DPO: reference.safetensors does not match this "
+                f"Unsloth MLX {self.objective_name}: reference.safetensors does not match this "
                 "run's reference tensors."
             )
         for index, path in enumerate(self.paths):
@@ -4123,10 +4123,16 @@ def build_reference_policy(
     if ref_adapter_name is not None:
         provenance["kind"] = "reference_adapter"
         provenance["reference_adapter"] = os.path.normpath(str(ref_adapter_name))
-    follows_start = objective_name in ("DPO", "KTO") and ref_adapter_name is None and not sync_ref_model and start != {}
-    if follows_start and (resume_provenance or {}).get("kind") == "starting_adapter":
+    follows_start = objective_name in ("DPO", "KTO") and ref_adapter_name is None and not sync_ref_model
+    if follows_start and (start or (resume_provenance or {}).get("kind") == "starting_adapter"):
         provenance["kind"] = "starting_adapter"
     _check_provenance(resume_provenance, provenance, objective_name)
+    if provenance["kind"] == "starting_adapter":
+        if start and start.keys() != trainable.keys():
+            raise ValueError(f"Unsloth MLX {objective_name}: trainable tensors changed since the first run.")
+        return _snapshot_policy(
+            by_name, start or trainable, neftune=neftune, synced=True, objective_name=objective_name,
+        ), provenance
     # Held at its start value, as PEFT restores modules_to_save.
     extra = [name for name in trainable if name not in adapters]
     reloaded = sorted(
@@ -4143,14 +4149,10 @@ def build_reference_policy(
     trained = reloaded + (
         [name for name in extra if name not in reloaded] if delta else []
     )
-    if follows_start and (
-        delta or (trained and resume_provenance is None) or provenance["kind"] == "starting_adapter"
-    ):
-        # As TRL >= 1.0, which copies the adapter to "ref"; with its paths, checkpoints carry it.
+    if follows_start and start is None and resume_provenance is None and (delta or trained):
         provenance["kind"] = "starting_adapter"
-        held = start if start and start.keys() == trainable.keys() else trainable
         return _snapshot_policy(
-            by_name, held, neftune=neftune, synced=True, objective_name=objective_name,
+            by_name, trainable, neftune=neftune, synced=True, objective_name=objective_name,
         ), provenance
     if ref_adapter_name is None:
         if sync_ref_model:

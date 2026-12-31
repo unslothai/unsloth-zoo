@@ -412,18 +412,44 @@ def _losses(trainer, **train):
     return [entry["loss"] for entry in trainer.state.log_history if "loss" in entry][-3:]
 
 
-def test_dpo_after_sft_keeps_its_reference_over_a_resume(tmp_path):
+@pytest.mark.parametrize("kind,precompute", [("DPO", False), ("KTO", True)])
+def test_after_sft_keeps_its_reference_over_a_resume(tmp_path, kind, precompute):
     import math
 
-    trainer = _preference_trainer(tmp_path / "run", _llama(trained=True))
+    trainer = _preference_trainer(tmp_path / "run", _llama(trained=True), kind)
+    trainer.args.precompute_ref_log_probs = precompute
     losses = _losses(trainer)
-    assert losses[0] == pytest.approx(math.log(2), abs=1e-4)  # the run starts at its reference
+    assert losses[0] == pytest.approx(math.log(2) if kind == "DPO" else 0.5, abs=1e-4)
     assert trainer._preference_reference_provenance["kind"] == "starting_adapter"
-    # A fresh adapter: the checkpoint brings policy and reference.
-    resumed = _preference_trainer(tmp_path / "resumed", _llama(trained=False))
-    assert _losses(resumed, resume_from_checkpoint=str(tmp_path / "run" / "checkpoint-1"))[-2:] == pytest.approx(losses[1:], abs=1e-4)
-    first = dict(_llama(trained=True).model.layers[0].self_attn.q_proj.items())["lora_b"]
+    checkpoint = tmp_path / "run" / "checkpoint-1"
+    resumed = _preference_trainer(tmp_path / "resumed", _llama(trained=False), kind)
+    assert _losses(resumed, resume_from_checkpoint=str(checkpoint))[-2:] == pytest.approx(losses[1:], abs=1e-4)
+    first = _llama(trained=True).model.layers[0].self_attn.q_proj.lora_b
     assert mx.allclose(resumed._reference_start["model.layers.0.self_attn.q_proj.lora_b"], first).item()
+
+    (checkpoint / "reference.safetensors").rename(checkpoint / "missing")
+    fresh = _llama(trained=False)
+    with pytest.raises(RuntimeError, match="reference.safetensors"):
+        _preference_trainer(tmp_path / "incomplete", fresh, kind).train(resume_from_checkpoint=str(checkpoint))
+    assert not mx.any(fresh.model.layers[0].self_attn.q_proj.lora_b).item()
+
+
+def test_cached_reference_survives_resetting_the_live_adapter(tmp_path):
+    model = _llama(trained=True)
+    trainer = _preference_trainer(tmp_path, model)
+    trainer._build_reference(model, resume_provenance=None)
+    tokens = _batch()[0]
+    expected = model(tokens)
+    mx.eval(expected)
+    attention = model.model.layers[0].self_attn
+    for layer in (attention.q_proj, attention.v_proj):
+        layer.lora_b = mx.zeros_like(layer.lora_b)
+    policy, _ = trainer._build_reference(model, resume_provenance=None)
+    with policy.activate(model):
+        assert mx.allclose(model(tokens), expected).item()
+    model.model.embed_tokens.unfreeze()
+    with pytest.raises(ValueError, match="trainable tensors changed"):
+        trainer._build_reference(model, resume_provenance=None)
 
 
 @pytest.mark.parametrize("kind", ["DPO", "KTO"])

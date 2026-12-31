@@ -6229,6 +6229,8 @@ class MLXTrainer:
                     _reference = self._build_reference(
                         model, resume_provenance=resume_provenance,
                     )
+                    if _reference[0].paths:
+                        _reference[0].load(_resume_from)
 
                 # strict=False: the file holds only adapter weights, so base weights stay untouched.
                 _warn_resume_adapter_mismatch(
@@ -6238,8 +6240,6 @@ class MLXTrainer:
                     f"{_resume_from}/adapters.safetensors", strict=False,
                 )
                 load_optimizer_state(optimizer, _resume_from)
-                if _reference is not None and getattr(_reference[0], "paths", ()):
-                    _reference[0].load(_resume_from)
                 if _reference is not None:
                     self._keep_reference_start(*_reference)
                 _resume_step = int(ts.get("global_step", 0))
