@@ -451,6 +451,72 @@ def test_score_tail_honours_rows_per_chunk(monkeypatch):
     assert rows_seen and max(rows_seen) <= 4, rows_seen
 
 
+@pytest.mark.parametrize("empty", [False, True])
+def test_score_tail_only_projects_active_rows(empty):
+    from unittest.mock import patch
+
+    g = torch.Generator().manual_seed(13)
+    h = torch.randn(17, 8, generator = g).to(DEV).requires_grad_()
+    w = torch.randn(29, 8, generator = g).to(DEV)
+    ids = torch.randint(0, 29, (17, 3), generator = g).to(DEV)
+    ids[:, 2] = ids[:, 0]
+    target = ids[:, 0].clone()
+    target[2] = -100  # Valid score ids still require a tail.
+    mask = torch.zeros(17, device = DEV, dtype = torch.bool)
+    if not empty:
+        mask[[2, 6, 9, 11, 15]] = True
+    seen = []
+    project, tail_impl = fl._mm_fp32, fl._score_tail
+
+    def spy(x, *args, **kwargs):
+        seen.append(len(x))
+        return project(x, *args, **kwargs)
+
+    def tracked_tail(*args, **kwargs):
+        with patch.object(fl, "_mm_fp32", spy):
+            return tail_impl(*args, **kwargs)
+
+    with patch.object(fl, "_score_tail", tracked_tail):
+        _, _, tail = fl.fused_linear_logprobs(h, w, target, mask = mask, score_ids = ids,
+                                              return_score_tail = True, rows_per_chunk = 2)
+    assert sum(seen) == int(mask.sum()) and max(seen, default = 0) <= 2
+    tail.sum().backward()
+    ref_h = h.detach().double().requires_grad_()
+    lp = (ref_h @ w.double().t()).log_softmax(-1)
+    excluded = torch.zeros_like(lp, dtype = torch.bool).scatter_(1, ids, True)
+    ref = lp.masked_fill(excluded, -math.inf).logsumexp(-1)
+    torch.testing.assert_close(tail.double(), torch.where(mask, ref, 0.0), atol = 2e-6, rtol = 1e-5)
+    ref[mask].sum().backward()
+    torch.testing.assert_close(h.grad.double(), ref_h.grad, atol = 3e-6, rtol = 2e-5)
+
+
+@pytest.mark.parametrize("layout", ["contiguous", "transpose"])
+@pytest.mark.parametrize("bad", [math.nan, math.inf, -math.inf])
+def test_score_tail_preserves_skipped_rows_near_dense(layout, bad):
+    g = torch.Generator().manual_seed(13)
+    h = torch.randn(9, 8, generator = g).to(DEV)
+    w = torch.randn(29, 8, generator = g).to(DEV)
+    ids = torch.randint(0, 29, (9, 3), generator = g).to(DEV)
+    ids[:, -1] = ids[:, 0]
+    mask = torch.arange(9, device = DEV) != 4
+
+    def run(x):
+        if layout == "transpose":
+            x = x.t().contiguous().t()
+        x = x.requires_grad_()
+        tail = fl.fused_linear_logprobs(x, w, ids[:, 0], mask = mask, score_ids = ids,
+                                         return_score_tail = True, rows_per_chunk = 3)[2]
+        return tail, torch.autograd.grad(tail.sum(), x)[0]
+
+    clean = run(h.clone())
+    h[~mask] = bad
+    tail, grad = run(h)
+    torch.testing.assert_close(tail, clean[0], rtol = 0, atol = 0)
+    torch.testing.assert_close(grad, clean[1], rtol = 0, atol = 0)
+    assert tail[~mask].signbit().all() and not tail[~mask].count_nonzero()
+    assert torch.isfinite(grad).all() and not grad[~mask].count_nonzero()
+
+
 def _score_tail_reference(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits):
     x = fl._mm_fp32(hidden.to(compute_dtype), weight.to(compute_dtype).t())
     if half_logits:
