@@ -39,6 +39,8 @@ from .utils import (
     _get_dtype,
     is_main_process,
     current_rank,
+    rank_alone,
+    is_rank_alone,
     torch_distributed_is_initialized,
     distributed_function,
     distributed_any,
@@ -1144,7 +1146,7 @@ pass
 def get_compile_folder(use_tempfile=False):
     # tempfile.gettempdir() can differ by node: never broadcast rank 0's temp path.
     use_temp = UNSLOTH_COMPILE_USE_TEMP or use_tempfile
-    if torch_distributed_is_initialized():
+    if torch_distributed_is_initialized() and not is_rank_alone():
         # A rank can fall back before the process group exists, so converge that rank-local state.
         use_temp = distributed_any(use_temp)
     if use_temp:
@@ -2030,8 +2032,12 @@ def _compiled_cache_decision(function_location, write_new_source, overwrite, kee
     try:
         with open(function_location, "rb") as f:
             retained_digest = hashlib.sha256(f.read()).hexdigest()
-        if not keep_retained and retained_digest != generated_digest:
-            return True, generated_digest
+        if retained_digest != generated_digest:
+            if not keep_retained:
+                return True, generated_digest
+            # Another rank may be part-way through writing it; without the lock the first read stands.
+            with contextlib.suppress(Exception), get_lock(function_location), open(function_location, "rb") as f:
+                retained_digest = hashlib.sha256(f.read()).hexdigest()
         return False, retained_digest
     except Exception:
         # Unknown retained bytes cannot establish cross-rank agreement.
@@ -2090,7 +2096,7 @@ pass
 def _cache_verification_error(
     function_location, expected_digest, visibility_timeout=None,
 ):
-    if not torch_distributed_is_initialized():
+    if is_rank_alone() or not torch_distributed_is_initialized():
         return None
     local_error = None
     try:
@@ -2196,6 +2202,19 @@ def _compile_versions_scope(function):
     return wrapper
 
 
+def _trl_trainers_rank_alone(function):
+    """One rank may fail to import a TRL trainer that the others build: broadcasts would then pair up across trainers."""
+    @functools.wraps(function)
+    def wrapper(name, new_source, model_location, *args, **kwargs):
+        if str(model_location).split(".", 1)[0] != "trl":
+            return function(name, new_source, model_location, *args, **kwargs)
+        with rank_alone():
+            return function(name, new_source, model_location, *args, **kwargs)
+
+    return wrapper
+
+
+@_trl_trainers_rank_alone
 def create_new_function(
     name,
     new_source,

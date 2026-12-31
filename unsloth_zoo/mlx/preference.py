@@ -2601,8 +2601,8 @@ class ReferencePolicy:
             return mx.stop_gradient(scorer(reference, batch, lengths))
 
     def release(self):
-        """Drop a snapshot's arrays; a reference model is the caller's and stays."""
-        if self.model is None:
+        """Drop snapshot arrays unless checkpoints save them; a caller's reference model stays."""
+        if self.model is None and not self.paths:
             self.values.clear()
             self.targets = ()
         self.released = True
@@ -2648,8 +2648,8 @@ class ReferencePolicy:
         file = os.path.join(directory, "reference.safetensors")
         if not os.path.isfile(file):
             raise FileNotFoundError(
-                f"Unsloth MLX DPO: {directory!r} has no reference.safetensors; "
-                "a sync_ref_model run resumes its synced reference from it."
+                f"Unsloth MLX {self.objective_name}: {directory!r} has no reference.safetensors, "
+                "and this run resumes its reference from it."
             )
         self._require_synced()
         loaded = mx.load(file)
@@ -2658,7 +2658,7 @@ class ReferencePolicy:
             for index, path in enumerate(self.paths)
         ):
             raise ValueError(
-                "Unsloth MLX DPO: reference.safetensors does not match this "
+                f"Unsloth MLX {self.objective_name}: reference.safetensors does not match this "
                 "run's reference tensors."
             )
         for index, path in enumerate(self.paths):
@@ -3995,9 +3995,9 @@ def build_reference_policy(
     model, *, reference_free, resume_provenance, neftune=(),
     ref_adapter_name=None, model_adapter_name=None,
     ref_model=None, force_use_ref_model=False, sync_ref_model=False,
-    objective_name="DPO",
+    objective_name="DPO", start=None,
 ):
-    """Validate the reference and build its policy in TRL's order: ref_model, adapters off, start weights."""
+    """``start``: the trained tensors an earlier run started from; {} if that run started from a fresh adapter."""
     if reference_free:
         return None, {"kind": "reference_free"}
     if model_adapter_name not in (None, "default"):
@@ -4054,9 +4054,9 @@ def build_reference_policy(
             )
         if named_modules and not (force_use_ref_model or sync_ref_model):
             warnings.warn(
-                f"Unsloth MLX {objective_name}: this model carries adapters, so its "
-                "base is "
-                "already the reference and a ref_model doubles the memory. "
+                f"Unsloth MLX {objective_name}: this model carries adapters, so "
+                + ("the policy it starts from" if objective_name in ("DPO", "KTO") else "its base")
+                + " is already the reference and a ref_model doubles the memory. "
                 "Pass ref_model=None" + (
                     ", or force_use_ref_model=True to score against a different "
                     "model without this warning." if objective_name == "DPO" else "."
@@ -4123,7 +4123,16 @@ def build_reference_policy(
     if ref_adapter_name is not None:
         provenance["kind"] = "reference_adapter"
         provenance["reference_adapter"] = os.path.normpath(str(ref_adapter_name))
+    follows_start = objective_name in ("DPO", "KTO") and ref_adapter_name is None and not sync_ref_model
+    if follows_start and (start or (resume_provenance or {}).get("kind") == "starting_adapter"):
+        provenance["kind"] = "starting_adapter"
     _check_provenance(resume_provenance, provenance, objective_name)
+    if provenance["kind"] == "starting_adapter":
+        if start and start.keys() != trainable.keys():
+            raise ValueError(f"Unsloth MLX {objective_name}: trainable tensors changed since the first run.")
+        return _snapshot_policy(
+            by_name, start or trainable, neftune=neftune, synced=True, objective_name=objective_name,
+        ), provenance
     # Held at its start value, as PEFT restores modules_to_save.
     extra = [name for name in trainable if name not in adapters]
     reloaded = sorted(
@@ -4140,6 +4149,11 @@ def build_reference_policy(
     trained = reloaded + (
         [name for name in extra if name not in reloaded] if delta else []
     )
+    if follows_start and start is None and resume_provenance is None and (delta or trained):
+        provenance["kind"] = "starting_adapter"
+        return _snapshot_policy(
+            by_name, trainable, neftune=neftune, synced=True, objective_name=objective_name,
+        ), provenance
     if ref_adapter_name is None:
         if sync_ref_model:
             if delta or trained:

@@ -1067,7 +1067,9 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
             model_config = {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
-        _, args_class = _get_classes(config=config)
+        model_class, args_class = _get_classes(config=config)
+        if config.get("model_type") == "gpt_oss":
+            _ensure_gpt_oss_16bit_sanitize(model_class)
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
@@ -4542,6 +4544,25 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
     def patched_sanitize(self, weights):
         return sanitize(self, {k: v for k, v in weights.items() if "mtp." not in k})
 
+    cls.sanitize = patched_sanitize
+
+
+def _ensure_gpt_oss_16bit_sanitize(cls) -> None:
+    sanitize = getattr(cls, "sanitize", None)
+    if not isinstance(cls, type) or not callable(sanitize) or getattr(sanitize, "_unsloth_gpt_oss", False):
+        return
+
+    @wraps(sanitize)
+    def patched_sanitize(self, weights):
+        # mlx-lm already splits interleaved rows once the weights are [expert, out, in].
+        dense = [k for k in weights if k.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))]
+        if dense:
+            weights = weights.copy()
+            for name in dense:
+                weights[name + ".weight"] = weights.pop(name).swapaxes(-1, -2)
+        return sanitize(self, weights)
+
+    patched_sanitize._unsloth_gpt_oss = True
     cls.sanitize = patched_sanitize
 
 
@@ -12501,8 +12522,7 @@ class FastMLXModel:
                     targets.append((name, module.linear if isinstance(module, LoRALinear) else module))
                 validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
-        # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
-        restore_model(model)
+        restore_model(model, include_shared=True)
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
             # Refreeze the base: a stock mlx-lm adapter load leaves it trainable.
