@@ -8,6 +8,7 @@ import shutil
 import torch
 import json
 import re
+import types
 from .log import logger
 try:
     from transformers import PreTrainedConfig
@@ -98,8 +99,11 @@ def _normalize_dict_dtypes(obj):
 @functools.lru_cache(maxsize = 1)
 def _transformers_model_module_names() -> tuple:
     """Order matters: the caller takes the first name whose normalized form matches."""
-    import transformers.models
-    return tuple(dir(transformers.models))
+    import transformers.models as models
+    names = getattr(models, "__all__", None) if type(models).__name__ == "_LazyModule" else None
+    if names is None:
+        return tuple(dir(models))
+    return tuple(sorted({*types.ModuleType.__dir__(models), *names}))
 
 
 @functools.lru_cache(maxsize = 1)
