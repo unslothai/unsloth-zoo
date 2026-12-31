@@ -112,6 +112,16 @@ def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, fus
     assert fused_linear._tiled_layout(9000, 262_144, 0, 4, None) == (tiles, 16384)
 
 
+def test_a_card_without_a_free_byte_takes_the_smallest_chunks(monkeypatch, fused_linear):
+    """0 free bytes read as unknown: chunks of 2 GiB, or an error."""
+    from unsloth_zoo.fused_losses import chunked_logprob
+    ce, _, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 0})
+    fake.memory_allocated = fake.memory_reserved = lambda device = None: 9 * GIB
+    assert chunked_logprob.chunked_logprob_rows(262_144) == 2
+    assert ce.get_chunk_size(1, 64, 262_144) == 64
+    assert fused_linear._budget_bytes(None) == 32 * MIB
+
+
 def test_the_loss_asks_again_only_while_the_card_is_full(monkeypatch, fused_linear):
     _, _, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 80 * MIB})
     fake.memory_allocated = fake.memory_reserved = lambda device = None: 9 * GIB

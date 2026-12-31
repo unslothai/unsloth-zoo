@@ -118,9 +118,9 @@ pass
 # What torch holds unused can be in pieces: a larger share of it makes torch give its blocks back and ask for new ones.
 _UNUSED_LOSS_GB = 1 / 4
 
-def _loss_target_gb(device = None, least = 0.0):
+def _loss_target_gb(device = None, least = 1 / 1024):
     """_default_target_gb, or part of what torch holds unused: on a nearly full card the driver has nothing left.
-    `least` may not be there: only for a caller that takes less after an out of memory."""
+    A larger `least` may not be there: only for a caller that takes less after an out of memory."""
     target = _default_target_gb(device)
     if DEVICE_TYPE not in ("cuda", "hip") or (device is not None and torch.device(device).type != "cuda"):
         return target
