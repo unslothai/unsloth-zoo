@@ -957,9 +957,11 @@ def trained_base_weights(model):
         module = base.get_submodule(owner)
         # The merge always takes the tables from the model.
         if any(module is table for table in vocab): continue
+        # A quantized weight does not train, although a torchao load leaves `requires_grad` set.
+        if leaf == "weight" and check_if_quantized(module): continue
         if leaf == "bias":
             biases[owner.removesuffix(".base_layer")] = param
-        elif leaf == "weight" and not owner.endswith(".base_layer") and not check_if_quantized(module):
+        elif leaf == "weight" and not owner.endswith(".base_layer"):
             weights[owner] = module
         else:
             others.append(name)
