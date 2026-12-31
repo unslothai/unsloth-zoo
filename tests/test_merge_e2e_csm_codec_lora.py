@@ -75,6 +75,42 @@ def test_trained_codec_lora_is_merged_under_the_names_of_the_checkpoint(tmp_path
         torch.testing.assert_close(merged[key], H._ref_dense(base[key], a).to(torch.float32), atol = 1e-5, rtol = 1e-5)
 
 
+def _name(mapping, submodel_renames):
+    name = str.__new__(SU._MergeModelName, "CompositeForConditionalGeneration")
+    name.mapping, name.submodel_renames = mapping, submodel_renames
+    return name
+
+
+def _loras(*names):
+    weights = collections.defaultdict(lambda: SU.LoraStats(None, None, None, 0))
+    for name in names: weights[name] = _stats(torch.ones(16, 2))
+    return weights
+
+
+def test_renames_of_a_submodel_move_no_lora_that_has_a_place():
+    """With more old tower names than new ones in the file, the format check must not call the projector old."""
+    projector, tower = "model.projector.q_proj", [f"model.tower.layers.{i}.proj" for i in range(4)]
+    disk = [f"{projector}.weight", *(f"model.tower.resblocks.{i}.proj.weight" for i in range(4))]
+    name = _name({r"^projector\." : "model.projector."},
+                 {"model.tower" : {r"^model\.tower\.layers\." : ["model.tower.resblocks."]}})
+    converted = SU._convert_lora_keys_to_safetensor_format(_loras(projector, *tower), disk, name)
+    assert {f"{key}.weight" for key in converted} == set(disk)
+
+
+@pytest.mark.parametrize("other, refused", [("proj", False), ("renamed", True)])
+def test_renames_that_place_only_a_part_keep_the_refusal(monkeypatch, other, refused):
+    """Base refuses because of `down`; placing it alone would hide that `attn.proj` is not in the file."""
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    disk = {"tower.layers.0.down" : (16, 16), f"tower.layers.0.attn.{other}" : (16, 16)}
+    name = _name({}, {"tower" : {r"^tower\.encoder\.layers\." : ["tower.layers."]}})
+    lora = _loras("tower.encoder.layers.0.down", "tower.encoder.layers.0.attn.proj")
+    check = lambda: SU._check_lora_merge_is_complete(None, [], lora, name, disk = ({f"{k}.weight" for k in disk}, disk))
+    if refused:
+        with pytest.raises(SU.PartialLoraMergeError): check()
+    else:
+        assert check() == {}
+
+
 def _stats(lora_B, **kwargs):
     return SU.LoraStats(torch.nn.Linear(16, 16, bias = False), torch.ones(2, 16), lora_B, 1.0, **kwargs)
 

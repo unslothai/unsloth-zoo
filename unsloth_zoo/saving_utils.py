@@ -8606,17 +8606,21 @@ class _MergeModelName(str):
         name = super().__new__(cls, type(model).__name__)
         name.model_class = type(model)
         name.mapping = _get_checkpoint_conversion_mapping(name)
-        _add_submodel_renames(name.mapping, model)
+        name.submodel_renames = _add_submodel_renames(name.mapping, model)
         return name
 
 
 def _add_submodel_renames(mapping, model):
-    """Renames of a model inside the composite, as CLIP and SigLIP (drop vision_model) or CSM's Mimi codec."""
+    """CLIP and SigLIP drop vision_model on load, independently of the composite's renames.
+
+    Returns the other renames of each model inside: `{model : {pattern of the loaded name : [checkpoint names]}}`.
+    """
+    renames = {}
     try:
         from transformers import PreTrainedModel
         from transformers.conversion_mapping import get_checkpoint_conversion_mapping
     except ImportError:
-        return
+        return renames
     for name, module in model.named_modules():
         if not name or not isinstance(module, PreTrainedModel): continue
         transforms = get_checkpoint_conversion_mapping(type(module).__name__) or \
@@ -8625,11 +8629,48 @@ def _add_submodel_renames(mapping, model):
             prefix = getattr(transform, "prefix_to_remove", None)
             if isinstance(prefix, str) and prefix and not getattr(transform, "model_prefix", ""):
                 mapping.setdefault("^" + re.escape(f"{name}.{prefix}"), name)
-        if name == getattr(model, "base_model_prefix", ""): continue  # the composite's own renames hold these
         for source, target in _renamings_to_conversion_mapping(transforms).items():
-            # An unanchored rename would also hit the other parts of the composite.
+            # Only anchored literals: anything else could also hit the other parts of the composite.
             if re.fullmatch(r"\^(\w|\\\.)+", source):
-                mapping.setdefault("^" + re.escape(name + ".") + source[1:], f"{name}.{target}")
+                renames.setdefault(name, {}).setdefault("^" + re.escape(f"{name}.{target}"), []).append(
+                    f"{name}.{_pattern_literal_prefix(source)}")
+    return renames
+pass
+
+
+def _place_by_submodel_renames(converted, lora_weights, safetensor_keys, model_class_name, reverse_mapping):
+    """Only for LoRAs without a place: in the mapping, these renames would move or hide others."""
+    renames = getattr(model_class_name, "submodel_renames", None)
+    if not renames: return converted
+    reverse_mapping = {**{pattern : names for of_model in renames.values() for pattern, names in of_model.items()},
+                       **reverse_mapping}
+    key_set = {key for key in safetensor_keys if isinstance(key, str)}
+    valid_prefixes = _build_valid_prefixes(key_set)
+    original_of_stats = {id(stats) : original for original, stats in lora_weights.items()}
+    for key, stats in list(converted.items()):
+        if not isinstance(key, str) or _lora_key_has_backing(key, key_set, valid_prefixes = valid_prefixes): continue
+        placed = _reverse_renamed_backed_key(
+            original_of_stats.get(id(stats), key), reverse_mapping, key_set, valid_prefixes,
+        )
+        if placed is None or placed in converted: continue
+        del converted[key]
+        converted[placed] = stats
+    return converted
+pass
+
+
+def _drop_submodel_renames_unless_complete(lora_weights, disk_keys, model_class_name, **kwargs):
+    """All or nothing: placing only some LoRAs of a model can hide the rest from the refusal."""
+    renames = getattr(model_class_name, "submodel_renames", None)
+    if not renames: return
+    converted = _convert_lora_keys_to_safetensor_format(lora_weights, disk_keys, model_class_name = model_class_name)
+    backed = _backed_lora_keys(converted, disk_keys, **kwargs)
+    unplaced = {id(stats) for key, stats in converted.items() if key not in backed
+                and stats.lora_A is not None and stats.lora_B is not None and not _lora_adds_nothing(stats)}
+    inside = tuple(f"{name}." for name in renames)
+    if any(id(stats) in unplaced and isinstance(name, str) and name.startswith(inside)
+           for name, stats in lora_weights.items()):
+        model_class_name.submodel_renames = {}
 pass
 
 
@@ -9028,9 +9069,9 @@ def _convert_lora_keys_to_safetensor_format(
 
     if not forward_mapping:
         remapped = _infer_prefix_and_remap(lora_weights, safetensor_keys)
-        if remapped is not None:
-            return remapped
-        return defaultdict(lora_weights.default_factory, lora_weights)
+        if remapped is None:
+            remapped = defaultdict(lora_weights.default_factory, lora_weights)
+        return _place_by_submodel_renames(remapped, lora_weights, safetensor_keys, model_class_name, {})
 
     # Keep every source per target: `hunyuan_vl` maps `^model\.vit` and `^vit` onto `model.vision_tower`.
     reverse_mapping = collections.OrderedDict()
@@ -9100,9 +9141,12 @@ def _convert_lora_keys_to_safetensor_format(
         converted_lora_weights_output[converted_key_for_lookup] = lora_stats
         mapped_from_original[lora_key_module_name] = converted_key_for_lookup
 
-    return _splice_unbacked_with_inference(
+    converted_lora_weights_output = _splice_unbacked_with_inference(
         converted_lora_weights_output, mapped_from_original, lora_weights, safetensor_keys,
         key_set = shard_key_set, valid_prefixes = shard_valid_prefixes,
+    )
+    return _place_by_submodel_renames(
+        converted_lora_weights_output, lora_weights, safetensor_keys, model_class_name, reverse_mapping,
     )
 pass
 
@@ -9474,6 +9518,10 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
                                   count_packed_mxfp4 = True, disk = None, sources = None):
     """Must run before any staged shard is touched; on a push, config.json and the tokenizer are already uploaded."""
     disk_keys, disk_module_shapes = disk or _disk_module_shapes(save_directory, safetensors_list, sources = sources)
+    _drop_submodel_renames_unless_complete(
+        lora_weights, disk_keys, model_class_name,
+        tie_word_embeddings = tie_word_embeddings, count_packed_mxfp4 = count_packed_mxfp4,
+    )
     unresolved = _unresolved_lora_targets(
         lora_weights,
         disk_keys,
