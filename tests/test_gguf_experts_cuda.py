@@ -1,0 +1,243 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
+
+import ctypes
+import shutil
+import subprocess
+import types
+
+import pytest
+import torch
+
+from unsloth_zoo.gguf_kernels import GGML_BLOCK, GGMLType as T, dequantize_reference
+from unsloth_zoo.gguf_kernels import cuda_experts as ce, ops
+from unsloth_zoo.gguf_kernels.testing import random_packed
+
+KINDS = list(ce._TYPES)
+_HOST = r"""
+#include <cstring>
+#define DEV static inline
+typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64;
+static u32 PRMT(u32 a, u32 b, u32 s) {
+  const u64 v = ((u64)b << 32) | a; u32 r = 0;
+  for (int i = 0; i < 4; i++) r |= (u32)((v >> (8 * ((s >> (4 * i)) & 7))) & 255) << (8 * i);
+  return r;
+}
+#define POPC(v) __builtin_popcount(v)
+#define FUNNEL(lo, hi, by) ((u32)((((u64)(hi) << 32) | (lo)) >> ((by) & 31)))
+static u32 bits(float f) { u32 b; memcpy(&b, &f, 4); return b; }
+static float HALF(u32 h) {
+  const u32 e = (h >> 10) & 31, m = h & 1023; float f = e ? (1024 + m) * (1.0f / 1024) : m * (1.0f / 1024);
+  for (int i = 15; i < (int)(e ? e : 1); i++) f *= 2; for (int i = (int)(e ? e : 1); i < 15; i++) f *= 0.5f;
+  return h & 0x8000 ? -f : f;
+}
+static u32 F2H(float f) { const u32 b = bits(f); return (b + 0x7fffu + ((b >> 16) & 1u)) >> 16; }
+"""
+_RUN = r"""
+extern "C" void run(const u16* p, u16* out, int rows, int K, int stride, const u64* grid) {
+  for (int r = 0; r < rows; r++) {
+#if HOLD
+    held h;
+#endif
+    for (int c = 0; c < K; c += 32) {
+      raw f;
+#if HOLD
+      if (!(c & 255)) read_block(h, p + (long long)r * stride + (c / QK) * (BS / 2));
+      take(f, h);
+#else
+      fetch(f, p + (long long)r * stride, c);
+#endif
+      unpack((u32*)(out + (long long)r * K + c), f, grid);
+    }
+  }
+}
+"""
+
+
+@pytest.mark.parametrize("trans", [True, False])
+@pytest.mark.parametrize("kind", KINDS)
+def test_weights_have_the_bits_of_the_reference_decoder(tmp_path, kind, trans):
+    compiler = shutil.which("g++") or shutil.which("clang++")
+    if compiler is None:
+        pytest.skip("needs a C++ compiler")
+    source = ce._source(kind, trans, True)
+    defines = source[: source.index(ce._COMMON)]
+    (tmp_path / "a.cpp").write_text(defines + _HOST + ce._UNPACK + _RUN)
+    library = str(tmp_path / "a.so")
+    subprocess.run([compiler, "-O1", "-w", "-fno-strict-aliasing", "-ffp-contract=off", "-shared", "-fPIC", str(tmp_path / "a.cpp"), "-o", library], check = True)
+    rows, K = 65, 768   # an odd number of 256-value blocks per row, so rows start 2 past a multiple of 4
+    p = random_packed(kind, rows, K, seed = 3, special = False).contiguous()
+    got = torch.empty(rows, K, dtype = torch.int16)
+    grid = ce._grid(kind, torch.device("cpu"))
+    qk, bs = GGML_BLOCK[kind]
+    pointers = [ctypes.c_void_p(t.data_ptr()) for t in (p, got, grid)]
+    ctypes.CDLL(library).run(pointers[0], pointers[1], rows, K, K // qk * bs // 2, pointers[2])
+    want = dequantize_reference(p, kind, (rows, K), torch.bfloat16)
+    assert torch.equal(got.view(torch.bfloat16).float(), want.float())
+
+
+def _taken(monkeypatch, arch, name = "NVIDIA GeForce RTX", mode = None, kind = T.IQ1_S, N = 640, K = 2560, dtype = torch.bfloat16, rows = 100):
+    monkeypatch.setattr(ce, "_OK", {})
+    monkeypatch.setattr(ce, "_FAILED", set())
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "_compile_kernel", lambda *a, **k: None, raising = False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda index = None: arch)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda index = None: name)
+    monkeypatch.delenv("UNSLOTH_GGUF_EXPERTS_CUDA", raising = False)
+    if mode is not None:
+        monkeypatch.setenv("UNSLOTH_GGUF_EXPERTS_CUDA", mode)
+
+    class Rows:
+        is_contiguous = staticmethod(lambda: True)
+        device = torch.device("cuda:0")
+        shape = (rows, K)
+        data_ptr = staticmethod(lambda: 4096)
+
+    Rows.dtype = dtype
+    return ce.cuda_experts_take(Rows, Rows, kind, (8, N, K), True)
+
+
+def test_which_products_go_to_the_kernel(monkeypatch):
+    for arch in ((8, 6),):
+        assert _taken(monkeypatch, arch)
+        assert not _taken(monkeypatch, arch, mode = "0")
+    assert not _taken(monkeypatch, (8, 6), kind = T.Q4_K)
+    assert not _taken(monkeypatch, (8, 6), dtype = torch.float32)
+    assert not _taken(monkeypatch, (8, 6), N = 648)
+    assert _taken(monkeypatch, (8, 6), kind = T.Q2_0, N = 2560, K = 640) and not _taken(monkeypatch, (8, 6), kind = T.Q2_0, K = 672)
+    # Many rows per expert: decoding each expert once can be faster.
+    assert _taken(monkeypatch, (8, 6), rows = 8 * 256) and not _taken(monkeypatch, (8, 6), rows = 8 * 256 + 1)
+    assert _taken(monkeypatch, (8, 6), rows = 8 * 256 + 1, mode = "force")
+    # Few rows per expert of a type for which another kernel was faster.
+    assert _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 16) and not _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 16 - 1)
+    # Not timed there: only on request. Turing has a kernel of its own.
+    for arch, name in (((8, 0), "NVIDIA A100"), ((9, 0), "NVIDIA H100"), ((12, 0), "NVIDIA RTX PRO 6000"), ((8, 9), "NVIDIA GeForce RTX 4090"), ((12, 0), "NVIDIA GeForce RTX 5080")):
+        assert not _taken(monkeypatch, arch, name)
+        assert _taken(monkeypatch, arch, name, mode = "force")
+    assert not _taken(monkeypatch, (7, 5), "Tesla T4", mode = "force")
+    monkeypatch.setattr(ce, "_OK", {})
+    monkeypatch.delattr(torch.cuda, "_compile_kernel", raising = False)
+    assert not ce._card_ok(0)[0]
+
+
+def test_grouped_product_uses_it_and_falls_back(monkeypatch):
+    kind, shape = T.IQ2_S, (4, 32, 256)
+    p = random_packed(kind, 4 * 32, 256, seed = 1, special = False)
+    x = torch.randn(9, 256, generator = torch.Generator().manual_seed(0)).bfloat16()
+    counts = torch.tensor([3, 0, 5, 1], dtype = torch.int32)
+    plain = ops._grouped_impl(x, p, kind, shape, counts, True)
+    monkeypatch.setattr(ce, "cuda_experts_take", lambda *a: True)
+    seen = []
+    def product(x_, p_, kind_, shape_, counts_, trans, addend, out):
+        seen.append((kind_, shape_, trans, addend is not None))
+        out.fill_(7)
+        return True
+    monkeypatch.setattr(ce, "cuda_experts_mm", product)
+    assert (ops._grouped_impl(x, p, kind, shape, counts, True) == 7).all()
+    assert (ops._grouped_impl(x, p, kind, shape, counts, True, torch.zeros_like(plain)) == 7).all()
+    assert seen == [(kind, shape, True, False), (kind, shape, True, True)]
+    def broken(*a):
+        raise RuntimeError("no compiler")
+    monkeypatch.setattr(ce, "cuda_experts_mm", broken)
+    monkeypatch.setattr(ce, "_FAILED", set())
+    monkeypatch.setattr(ops, "_WARNED", set())
+    with pytest.warns(UserWarning, match = "using the torch path"):
+        assert torch.equal(ops._grouped_impl(x, p, kind, shape, counts, True), plain)
+    assert ce._FAILED == {(x.device.index, kind, True)}
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("kind", KINDS)
+def test_product_and_gradient_on_a_card(monkeypatch, kind, dtype):
+    if not torch.cuda.is_available() or not ce._card_ok(0)[0] or torch.cuda.get_device_capability(0)[0] < 8:
+        pytest.skip("needs an RTX 30 card or newer")
+    monkeypatch.setenv("UNSLOTH_GGUF_EXPERTS_CUDA", "force")
+    K = 640 if kind == T.Q2_0 else 512   # the width of its released experts, no multiple of 256
+    shape, counts = (64, 288, K), [0, 3, 64, 129, 65] + [9] * 59
+    before = ce.CUDA_EXPERTS_STATS["calls"]
+    p = random_packed(kind, 64 * 288, K, seed = 5, special = False).cuda(0)
+    x = (torch.randn(sum(counts), K, device = p.device) * 0.01).to(dtype).requires_grad_()
+    y = ops.gguf_grouped_mm(x, p, kind, shape, torch.tensor(counts, device = p.device))
+    dy = torch.randn_like(y).mul_(0.01)
+    dx, = torch.autograd.grad(y, x, dy)
+    assert ce.CUDA_EXPERTS_STATS["calls"] == before + 2 and not ce._FAILED
+    w = dequantize_reference(p.cpu(), kind, shape, dtype).double()
+    limit = 0.002 if dtype == torch.float16 else 0.004   # one rounding of the largest value
+    for result, arg, weights in ((y, x, w.mT), (dx, dy, w)):
+        ref = torch.cat([rows @ we for rows, we in zip(arg.detach().cpu().double().split(counts), weights)])
+        assert (result.detach().cpu().double() - ref).abs().max() <= limit * ref.abs().max()
+    lora = torch.randn_like(y).mul_(float(y.detach().abs().max()) * 1e-3)
+    with torch.no_grad(), ops.grouped_addend(lora) as box:
+        joined = ops.gguf_grouped_mm(x, p, kind, shape, torch.tensor(counts, device = p.device))
+    assert box.used
+    ref = torch.cat([rows @ we for rows, we in zip(x.detach().cpu().double().split(counts), w.mT)]) + lora.cpu().double()
+    assert (joined.cpu().double() - ref).abs().max() <= limit * ref.abs().max()
+
+
+def _half(kind, E, N, K, other, second, seed = 5):
+    """(one half of a stack whose gate and up rows have two types, as a view; the same bytes without gaps)"""
+    row = lambda t: K // GGML_BLOCK[t][0] * GGML_BLOCK[t][1]
+    p = random_packed(kind, E * N, K, seed = seed, special = False).view(E, N, row(kind)); wide = max(row(kind), row(other))
+    stack = torch.zeros(E, 2 * N, wide, dtype = torch.uint8)
+    view = stack[:, N * second : N * (second + 1), : row(kind)]
+    view.copy_(p)
+    return stack, view, p
+
+
+def test_half_a_stack_reaches_the_kernel_as_a_view(monkeypatch):
+    """Gate and up of two types: no copy in front of a kernel that reads strides."""
+    kind, shape = T.IQ1_S, (4, 32, 2048)
+    _, view, p = _half(kind, *shape, T.IQ2_XS, 1)
+    seen = []
+    monkeypatch.setattr(ops, "_few_rows", lambda *a: None)
+    monkeypatch.setattr(ce, "cuda_experts_take", lambda x, packed, *a: seen.append(packed) or False)
+    x, counts = torch.randn(9, 2048).bfloat16(), torch.tensor([3, 0, 5, 1], dtype = torch.int32)
+    got = [ops.gguf_grouped_mm(x, q, kind, shape, counts) for q in (view, p)]
+    assert torch.equal(*got) and seen[0].data_ptr() == view.data_ptr() and seen[0].stride() == view.stride()
+
+
+@pytest.mark.parametrize("second", [0, 1])
+@pytest.mark.parametrize("kind, other", [(T.IQ1_S, T.IQ2_XS), (T.IQ1_M, T.IQ2_XS), (T.IQ2_XXS, T.IQ2_S)])
+def test_half_a_stack_on_a_card(monkeypatch, kind, other, second):
+    if not torch.cuda.is_available() or not ce._card_ok(0)[0] or torch.cuda.get_device_capability(0)[0] < 8:
+        pytest.skip("needs an RTX 30 card or newer")
+    monkeypatch.setenv("UNSLOTH_GGUF_EXPERTS_CUDA", "force")
+    shape, counts = (6, 160, 512), torch.tensor([0, 3, 64, 129, 65, 200]).cuda(0)
+    stack, _, p = _half(kind, *shape, other, second)
+    row = p.shape[2]
+    view, p = stack.cuda(0)[:, 160 * second : 160 * (second + 1), :row], p.cuda(0)
+    for trans, inner in ((True, 512), (False, 160)):
+        x = torch.randn(461, inner, device = p.device).bfloat16()
+        want = ops.gguf_grouped_mm(x, p, kind, shape, counts, trans)
+        before = ce.CUDA_EXPERTS_STATS["calls"]
+        got = ops.gguf_grouped_mm(x, view, kind, shape, counts, trans)
+        assert ce.CUDA_EXPERTS_STATS["calls"] == before + 1 and torch.equal(got, want)
+
+
+def test_the_launch_hands_over_every_argument(monkeypatch):
+    """The slots are filled again for each launch, and a PyTorch without a function pointer launches by itself."""
+    seen = []
+
+    def launch(*args):
+        pointers = args[9]
+        seen.append((*args[1:9], *(ctypes.cast(pointers[i], ctypes.POINTER(kind))[0] for i, kind in enumerate((ctypes.c_uint64, ctypes.c_int)))))
+        return 0
+
+    library = types.SimpleNamespace(cuLaunchKernel = launch)
+    monkeypatch.setattr(torch.cuda._utils, "_get_gpu_runtime_library", lambda: library, raising = False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda *a: types.SimpleNamespace(cuda_stream = 5))
+    a, b = torch.zeros(4), torch.zeros(4)
+    ready = ce._Ready(types.SimpleNamespace(func = 1), 128, [a, 7])
+    ready(3, [a, 7])
+    ready(4, [b, -2])
+    assert seen == [(3, 1, 1, 128, 1, 1, 0, 5, a.data_ptr(), 7), (4, 1, 1, 128, 1, 1, 0, 5, b.data_ptr(), -2)]
+    calls = []
+    ce._Ready(lambda **k: calls.append(k), 128, [a, 7])(3, [a, 7])
+    assert calls == [{"grid": (3, 1, 1), "block": (128, 1, 1), "args": [a, 7]}] and len(seen) == 2
+
+
+def test_few_rows_of_some_types_stay_with_the_triton_kernels():
+    small, large = (256, 512, 2048), (512, 768, 4096)
+    assert ce._from_rows(T.IQ1_S, False, small) == 32 and ce._from_rows(T.IQ1_S, False, large) == 8
+    assert ce._from_rows(T.IQ1_S, True, small) == ce._from_rows(T.IQ2_XXS, False, small) == 0
+    assert ce._from_rows(T.Q2_K, True, large) == 16 and ce._from_rows(T.Q2_K, False, large) == 0
