@@ -62,3 +62,15 @@ def test_a_trained_weight_the_merge_reads_from_the_checkpoint_stops_it(tmp_path)
     with pytest.raises(RuntimeError, match="2 weights of the base model were trained beside the LoRA"):
         H.run_merge(model, base, str(tmp_path / "out"), save_dtype=torch.float32)
     assert not (tmp_path / "out").exists()
+
+
+def test_an_offloaded_layer_is_not_taken_for_a_trained_one(tmp_path):
+    from unsloth_zoo.saving_utils import trained_base_weights
+
+    model, _ = _model(tmp_path)
+    _train(model, "down_proj.weight")
+    names = sorted(trained_base_weights(model)[0])
+    assert [name.rpartition(".")[2] for name in names] == ["down_proj"] * 2
+    layer = model.get_base_model().get_submodule(names[0])
+    layer.weight = torch.nn.Parameter(layer.weight.to("meta"))
+    assert sorted(trained_base_weights(model)[0]) == names[1:]

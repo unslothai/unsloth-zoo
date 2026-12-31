@@ -943,7 +943,8 @@ _NO_BASE_WEIGHT = re.compile(
 
 
 def trained_base_weights(model):
-    """({name: module} whose weight trains, {name: bias} that trains, [other trained names]), all without those of the LoRA."""
+    """({name: module} whose weight trains, {name: bias} that trains, [other trained names]), all without those of the LoRA
+    and those offloaded from the model, which cannot train."""
     base = model.get_base_model() if isinstance(model, PeftModel) else model
     weights, biases, others = {}, {}, []
     vocab = []
@@ -951,7 +952,7 @@ def trained_base_weights(model):
         try: vocab.append(getattr(base, getter)())
         except Exception: pass
     for name, param in base.named_parameters():
-        if not param.requires_grad or not param.is_floating_point() or _NO_BASE_WEIGHT.search(f".{name}"): continue
+        if not param.requires_grad or param.is_meta or not param.is_floating_point() or _NO_BASE_WEIGHT.search(f".{name}"): continue
         owner, _, leaf = name.rpartition(".")
         module = base.get_submodule(owner)
         # The merge always takes the tables from the model.
