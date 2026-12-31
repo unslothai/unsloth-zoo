@@ -1825,6 +1825,74 @@ _TOKENIZER_SIDECAR_FILES = ("tokenizer.json", "tokenizer_config.json", "special_
                             "vocab.json", "merges.txt", "chat_template.jinja", "chat_template.json")
 
 
+def _mlx_adapter_chat_template(adapter_dir):
+    """The chat template saved beside a LoRA, {name: template} if it has several, None without one."""
+    if not adapter_dir:
+        return None
+    path = Path(adapter_dir)
+    # Older Transformers wrote it into the settings, a list if there are several.
+    saved = _read_json_file(path / "tokenizer_config.json").get("chat_template")
+    saved = saved or _read_json_file(path / "chat_template.json").get("chat_template")
+    if isinstance(saved, list):
+        saved = {entry["name"]: entry["template"] for entry in saved if isinstance(entry, dict)}
+    named = dict(saved) if isinstance(saved, dict) else {"default": saved}
+    files = {"default": path / "chat_template.jinja"}
+    files.update((file.stem, file) for file in (path / "additional_chat_templates").glob("*.jinja"))
+    named.update((name, file.read_text(encoding="utf-8")) for name, file in files.items() if file.is_file())
+    named = {name: text for name, text in named.items() if isinstance(text, str) and text.strip()}
+    return named["default"] if named.keys() == {"default"} else named or None
+
+
+def _mlx_adapter_changed_the_tokens(tokenizer, path):
+    """Whether a LoRA's tokenizer differs from its base's in more than the chat template."""
+    settings = _read_json_file(path / "tokenizer_config.json")
+    for name in ("bos_token", "eos_token", "pad_token", "unk_token"):
+        token = settings.get(name)
+        token = token.get("content") if isinstance(token, dict) else token
+        if token != getattr(tokenizer, name, None):
+            return True
+    added = _read_json_file(path / "tokenizer.json").get("added_tokens") or []
+    known = {index: token.content for index, token in tokenizer.added_tokens_decoder.items()}
+    return {token["id"]: token["content"] for token in added} != known
+
+
+def _load_mlx_lm_tokenizer(model_path, adapter_dir, tokenizer_config, config):
+    """The model's tokenizer, with the chat template, end token and added tokens its LoRA was trained with."""
+    from mlx_lm.utils import load_tokenizer
+
+    def load(path, **settings):
+        with _mlx_tokenizer_loading_scope(tokenizer_config.get("trust_remote_code", False)):
+            return load_tokenizer(
+                path, {**tokenizer_config, **settings}, eos_token_ids=config.get("eos_token_id", None),
+            )
+
+    # A chat format written in Python goes before any Jinja template.
+    if not adapter_dir or _read_json_file(Path(model_path) / "tokenizer_config.json").get("chat_template_type"):
+        return load(model_path)
+    path = Path(adapter_dir)
+    template = _mlx_adapter_chat_template(path)
+    # Given here and not set later: mlx-lm reads the thinking and tool markers from it.
+    tokenizer = load(model_path, **({"chat_template": template} if template else {}))
+    if not all((path / name).is_file() for name in ("tokenizer.json", "tokenizer_config.json")):
+        return tokenizer
+    try:
+        if not _mlx_adapter_changed_the_tokens(tokenizer, path):
+            return tokenizer
+        own = load(path)
+        rows = (config.get("text_config") or config).get("vocab_size") or 0
+        if max(own.get_vocab().values()) < max(rows, 1 + max(tokenizer.get_vocab().values())):
+            return own
+        reason = "it has more tokens than the model"
+    except Exception as error:
+        reason = f"{type(error).__name__}: {error}"
+    warnings.warn(
+        f"Unsloth: the tokenizer saved with this LoRA is not used ({reason}). "
+        "Using the base model's tokenizer with the LoRA's chat template.",
+        stacklevel=2,
+    )
+    return tokenizer
+
+
 def _tokenizer_compat_sidecars(local_path):
     """Tokenizer files in `tokenizer-compat/`, which Qwen4 ships for loaders without remote code; used when there is no root tokenizer.json."""
     compat = os.path.join(local_path, "tokenizer-compat")
@@ -2241,9 +2309,10 @@ def _load_mlx_lm_with_strict_fallback(
     mlx_load,
     mlx_load_kwargs,
     hf_token=None,
+    adapter_dir=None,
 ):
     """Load text models via mlx-lm, retrying strict=False only for registered extra-tensor mismatches, since its public load() does not expose strict=False."""
-    from mlx_lm.utils import load_model, load_tokenizer
+    from mlx_lm.utils import load_model
 
     tokenizer_config = mlx_load_kwargs.get("tokenizer_config") or {}
     model_config = mlx_load_kwargs.get("model_config") or {}
@@ -2279,12 +2348,7 @@ def _load_mlx_lm_with_strict_fallback(
             model_config=model_config,
         )
 
-    with _mlx_tokenizer_loading_scope(tokenizer_config.get("trust_remote_code", False)):
-        tokenizer = load_tokenizer(
-            model_path,
-            tokenizer_config,
-            eos_token_ids=config.get("eos_token_id", None),
-        )
+    tokenizer = _load_mlx_lm_tokenizer(model_path, adapter_dir, tokenizer_config, config)
     if want_config:
         return model, tokenizer, config
     return model, tokenizer
@@ -10900,6 +10964,8 @@ class FastMLXModel:
         apply_gelu_approx_finite_grad()
 
         chat_template = kwargs.pop("chat_template", None)
+        # A LoRA folder loads its base through this function, and brings its own tokenizer.
+        adapter_dir = kwargs.pop("_adapter_dir", None)
         patch_mode = normalize_mlx_patch_mode(kwargs.pop("patch_mode", patch_mode))
         q_bits = kwargs.pop("q_bits", None)
         q_group_size = kwargs.pop("q_group_size", None)
@@ -11078,6 +11144,7 @@ class FastMLXModel:
                     random_state=random_state,
                     float32_mixed_precision=float32_mixed_precision,
                     chat_template=chat_template,
+                    _adapter_dir=adapter_dir,
                     q_bits=q_bits,
                     q_group_size=q_group_size,
                     q_mode=q_mode,
@@ -11435,6 +11502,8 @@ class FastMLXModel:
                     model, tokenizer = FastMLXModel.from_pretrained(
                         base_model_id,
                         max_seq_length=max_seq_length,
+                        chat_template=chat_template,
+                        _adapter_dir=local_path,
                         dtype=dtype,
                         **_base_quant_flags,
                         full_finetuning=full_finetuning,
@@ -11910,6 +11979,11 @@ class FastMLXModel:
                 )
             _run_with_vlm_config_view(_fix_gemma3_text_rmsnorm_fp32, model)
 
+            adapter_template = _mlx_adapter_chat_template(adapter_dir) if chat_template is None else None
+            if adapter_template is not None:
+                for part in (processor, getattr(processor, "tokenizer", None)):
+                    if part is not None:
+                        part.chat_template = adapter_template
             processor = _run_with_vlm_config_view(
                 normalize_vlm_processor_chat_template,
                 processor,
@@ -12045,6 +12119,7 @@ class FastMLXModel:
                     mlx_load,
                     mlx_load_kwargs,
                     hf_token=token,
+                    adapter_dir=adapter_dir,
                 )
                 _apply_offload(
                     model, original_local_path or local_path, offload, target_dtype, max_seq_length,
@@ -12077,6 +12152,8 @@ class FastMLXModel:
                 is_vlm=False,
                 strict=False,
             )
+            if chat_template is not None and getattr(tokenizer, "has_chat_template", None) is False:
+                tokenizer.has_chat_template = True  # mlx-lm looked before the template was set
             model._is_vlm_model = False
             if mlx_lm_images:
                 from mlx_lm.processors import load_processor
