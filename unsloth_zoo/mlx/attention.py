@@ -2609,7 +2609,7 @@ INVARIANT_HALF_PROBE_KEY = "invariant_attention_half_gdn:" + hashlib.sha256(
     (_INVARIANT_HALF_SOURCE + _INVARIANT_HALF_WIDE_SOURCE + _INVARIANT_TAIL + _INVARIANT_HEADER
      + _INVARIANT_REDUCE + str(INVARIANT_KEYS)).encode()).hexdigest()[:12]
 
-# Cache length is common to all rows, but each row starts at first[b] and reads N - pads[b] keys.
+# Cache length is common to all rows; row b starts at first[b] and reads k_shape[2] - pads[b] keys.
 _BATCH_SOURCE = (_INVARIANT_SOURCE
     .replace("const int N = k_shape[2];", "const int start = first[b], N = k_shape[2] - pads[b];")
     .replace("splits = (N +", "splits = (k_shape[2] +")
@@ -2704,7 +2704,6 @@ def invariant_attention(queries, keys, values, scale, depth = None, path = None,
         start, stop = min(starts), min(lag) if lag else 0
         if start < 0 or stop < 0 or max(pads) > N - L:
             raise ValueError("Batch attention span outside the cache")
-        # Only trim columns unused by every row, even when their right edges differ.
         trim = start + stop
         if trim:
             N -= trim
@@ -4139,7 +4138,6 @@ _bind_array_inplace(_VerifyWindowMask, _mask_inplace)
 
 
 class _BatchArray(mx.array):
-    # Writes invalidate a tagged cache view, mask, or padding vector even when its Python identity survives.
     __slots__ = ()
 
     def __getitem__(self, key):

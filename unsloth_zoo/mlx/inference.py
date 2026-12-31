@@ -24016,7 +24016,6 @@ def _stock_follows_ragged_plan(queries, keys, values):
 
 
 def _batch_min_keys(groups):
-    # The first profitable length needs eight head/split groups and at least one full block.
     return max(attention.INVARIANT_KEYS, (7 // groups) * attention.INVARIANT_KEYS + 1)
 
 
@@ -24029,12 +24028,11 @@ def _batch_decode_delay(batch, heads, sharing, n, pads):
     return max(0, _batch_min_keys(groups) + low - n, high + 1 - n)
 
 
-_BATCH_MASK_BODIES = ("5a43f29692bfa568", "3426eff76ebc1c86",  # batch and ragged
-                      "f13f4dd5191de3bb", "43bb52d0a306494d", "fdd05faf89ada369")  # rotating
+_BATCH_MASK_BODIES = ("5a43f29692bfa568", "3426eff76ebc1c86",
+                      "f13f4dd5191de3bb", "43bb52d0a306494d", "fdd05faf89ada369")
 
 
 def _batch_cache_aligned(cache):
-    # A cache can start a forward aligned and then roll back individual rows.
     return (not getattr(cache, "_ragged", False) and getattr(cache, "_lengths", None) is None
             and getattr(cache, "_right_padding", None) is None)
 
@@ -24144,7 +24142,6 @@ class _BatchDecode:
                   or (getattr(c, "rotated", False) and stamp != _batch_stamp(c))):
                 continue
             candidates.append((i, c, pads, h, info))
-        # Settle joins, filters or all rings due to resume in one evaluation.
         if refresh:
             mx.eval(refresh)
         for i, c, pads, h, (sharing, via_padded) in candidates:
@@ -24167,7 +24164,7 @@ class _BatchDecode:
                     self.retried.add(i)
                     self.pending.setdefault(self.step + gap, []).append((i, None, None, (ref(c), c._offset + gap)))
                 continue
-            if delay and hasattr(c, "max_size") and n + delay > c.max_size:   # The ring turns before this is due.
+            if delay and hasattr(c, "max_size") and n + delay > c.max_size:
                 self.pending.setdefault(self.step + delay, []).append((i, None, None, (ref(c), c._offset + delay)))
                 continue
             if not _tag_batch_arrays(left):
@@ -24216,7 +24213,6 @@ class _BatchDecode:
         n, pads, _ = span
         if n != pair[0].shape[2]:
             return pair
-        # Normalize the storage before slicing so a shorter prefix does not copy every head.
         views = tuple(mx.contiguous(x)[:, :, :n] for x in (cache.keys, cache.values))
         if not _tag_batch_arrays(*views, cache.left_padding):
             return pair
