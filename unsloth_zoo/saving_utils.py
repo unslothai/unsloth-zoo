@@ -8611,10 +8611,6 @@ class _MergeModelName(str):
 
 
 def _add_submodel_renames(mapping, model):
-    """CLIP and SigLIP drop vision_model on load, independently of the composite's renames.
-
-    Returns the other renames of each model inside: `{model : {pattern of the loaded name : [checkpoint names]}}`.
-    """
     renames = {}
     try:
         from transformers import PreTrainedModel
@@ -8639,7 +8635,6 @@ pass
 
 
 def _place_by_submodel_renames(converted, lora_weights, safetensor_keys, model_class_name, reverse_mapping):
-    """Only for LoRAs without a place: in the mapping, these renames would move or hide others."""
     renames = getattr(model_class_name, "submodel_renames", None)
     if not renames: return converted
     reverse_mapping = {**{pattern : names for of_model in renames.values() for pattern, names in of_model.items()},

@@ -88,7 +88,6 @@ def _loras(*names):
 
 
 def test_renames_of_a_submodel_move_no_lora_that_has_a_place():
-    """With more old tower names than new ones in the file, the format check must not call the projector old."""
     projector, tower = "model.projector.q_proj", [f"model.tower.layers.{i}.proj" for i in range(4)]
     disk = [f"{projector}.weight", *(f"model.tower.resblocks.{i}.proj.weight" for i in range(4))]
     name = _name({r"^projector\." : "model.projector."},
@@ -118,7 +117,6 @@ def test_every_part_of_the_qwen2_5_omni_thinker_has_a_place():
 
 @pytest.mark.parametrize("other, refused", [("proj", False), ("renamed", True)])
 def test_renames_that_place_only_a_part_keep_the_refusal(monkeypatch, other, refused):
-    """Base refuses because of `down`; placing it alone would hide that `attn.proj` is not in the file."""
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
     disk = {"tower.layers.0.down" : (16, 16), f"tower.layers.0.attn.{other}" : (16, 16)}
     name = _name({}, {"tower" : {r"^tower\.encoder\.layers\." : ["tower.layers."]}})
