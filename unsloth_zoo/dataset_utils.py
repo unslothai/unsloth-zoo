@@ -896,6 +896,8 @@ class _ResponseMasker:
         self.arguments = arguments
         self.packing = packing
         self.finds_lost_reasoning = finds_lost_reasoning
+        # Only a row holding this text can have answers left out.
+        self.reasoning_opener = None
 
     def __call__(self, *args, **kwargs):
         return self.function(*args, **kwargs)
@@ -2197,7 +2199,7 @@ def train_on_responses_only(
         if is_trl_padding_free_collator(collator): collator_cut = getattr(collator, "max_length", None)
     if return_function:
         # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
-        return _ResponseMasker(_train_on_responses_only, dict(
+        masker = _ResponseMasker(_train_on_responses_only, dict(
             instruction_part   = _given_instruction_part,
             response_part      = _given_response_part,
             force_match        = force_match,
@@ -2207,6 +2209,8 @@ def train_on_responses_only(
             last_response_only = last_response_only,
             mask_out_tokens    = mask_out_tokens,
         ), lost_reasoning is not None, bool(_packing))
+        if lost_reasoning is not None: masker.reasoning_opener = lost_reasoning[1]
+        return masker
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
     if _num_proc_was_auto:
