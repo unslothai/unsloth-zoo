@@ -127,7 +127,7 @@ def test_a_merge_that_places_no_lora_module_refuses(tmp_path, remote_class, monk
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
 
     monkeypatch.setattr(SU, "_LoaderNames", lambda model: None)
-    with pytest.raises(PartialLoraMergeError, match = "14 of 14 trained LoRA"):
+    with pytest.raises(PartialLoraMergeError, match = "none of the 14 trained LoRA"):
         H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
 
     if os.path.isdir(out_dir):
@@ -160,7 +160,7 @@ def test_adapters_only_on_an_omitted_tower_still_save(monkeypatch, capsys):
     # The same layers refuse once the file holds a part of that tower, and a text layer always does.
     tower = {"model.vision_tower.patch_embed.weight": (3, 3)}
     disk = ({k + ".weight" for k in shapes} | set(tower), {**shapes, **tower})
-    with pytest.raises(PartialLoraMergeError, match = "2 of 2 .*vision_tower.layers.0.attn.q_proj"):
+    with pytest.raises(PartialLoraMergeError, match = "none of the 2 .*vision_tower.layers.0.attn.q_proj"):
         SU._check_lora_merge_is_complete(None, [], lora, "LlamaForCausalLM", disk = disk)
 
 

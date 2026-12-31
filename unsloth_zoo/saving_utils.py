@@ -9432,10 +9432,12 @@ pass
 def _lost_lora_message(lost, total_lora_modules, model_class_name, count_packed_mxfp4 = True):
     experts = [key for key in lost if ".experts" in key]
     what = (f"the LoRA on {len(lost)} expert stacks" if len(experts) == len(lost)
+            else f"none of the {total_lora_modules} trained LoRA module(s)" if len(lost) == total_lora_modules
             else f"{len(lost)} of {total_lora_modules} trained LoRA module(s)")
+    has = "matched a weight" if what.startswith("none") else "has no weight"
     return (
         f"Unsloth: Refusing to write a partially merged model: {what} of {model_class_name} "
-        f"(first: `{(experts or lost)[0]}`) has no weight in this checkpoint it can be merged into, "
+        f"(first: `{(experts or lost)[0]}`) {has} in this checkpoint it can be merged into, "
         "so the export would miss that training. "
         + ('save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". '
            if experts and not count_packed_mxfp4 else
