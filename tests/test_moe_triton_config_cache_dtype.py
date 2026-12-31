@@ -107,18 +107,24 @@ def _selection_prefix():
     fn.body = body + ast.parse("return gemm_hidden_states * 2").body
     fn.decorator_list = []
     ast.fix_missing_locations(fn)
-    calls = []
+    calls, traced_calls = [], []
 
     @torch.compiler.disable
     def tuner(**kwargs):
         calls.append(kwargs["dtype"])
         return (None, None, None)
 
+    @moe_utils._assume_constant_result
+    def traced(num_experts, hidden_dim, intermediate_dim, top_k, dtype, *rest):
+        traced_calls.append(dtype)
+        return (intermediate_dim, (None, None, None), (None, None, None))
+
     # Real module globals let new helpers in the prefix resolve; the stubs win.
     ns = {
         **vars(moe_utils),
         "torch": torch,
         "get_or_autotune_moe_kernels": tuner,
+        "_traced_triton_moe_configs": traced,
         "_triton_grouped_gemm_dims_supported": lambda *a: True,
         "_should_use_separated_lora": lambda: False,
         "take_moe_lora_stash": lambda *a: None,
@@ -127,14 +133,14 @@ def _selection_prefix():
         "_moe_weight_dtype_kwargs": lambda *a: {},
     }
     exec(compile(ast.Module(body = [fn], type_ignores = []), "<prefix>", "exec"), ns)
-    return ns[fn.name], calls
+    return ns[fn.name], calls, traced_calls
 
 
-def test_dtype_change_never_reselects_inside_compiled_forward(monkeypatch):
+def test_compiled_forward_follows_a_dtype_change_without_a_graph_break(monkeypatch):
     monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
     torch._dynamo.reset()
     torch._dynamo.utils.counters.clear()
-    forward, calls = _selection_prefix()
+    forward, calls, traced_calls = _selection_prefix()
     experts = _experts(E = 2, H = 32, I = 32)
     idx = torch.zeros(4, 1, dtype = torch.long)
     forward(experts, torch.ones(4, 32), idx, torch.ones(4, 1))
@@ -145,6 +151,7 @@ def test_dtype_change_never_reselects_inside_compiled_forward(monkeypatch):
     x = torch.ones(6, 32, dtype = torch.bfloat16, requires_grad = True)
     compiled(experts, x, torch.zeros(6, 1, dtype = torch.long), torch.ones(6, 1, dtype = torch.bfloat16)).sum().backward()
     assert dict(torch._dynamo.utils.counters["graph_break"]) == {}
+    assert set(traced_calls) == {torch.float32, torch.bfloat16}
     assert calls == [torch.float32, torch.float32]
     forward(experts, torch.ones(4, 32, dtype = torch.bfloat16), idx, torch.ones(4, 1, dtype = torch.bfloat16))
     assert calls == [torch.float32, torch.float32, torch.bfloat16, torch.bfloat16]
