@@ -191,11 +191,11 @@ def _store_probe(entry, passed):
         pass
 
 
-def _run_probe(module, function):
+def _run_probe(module, function, *args):
     # `-I` keeps the working directory off the child's path: it imports only what this process can.
     paths = [os.path.abspath(path) for path in sys.path if path]
     code = (f"import sys; sys.path[:] = {paths!r}; import importlib; "
-            f"getattr(importlib.import_module({module!r}), {function!r})()")
+            f"getattr(importlib.import_module({module!r}), {function!r})(*{args!r})")
     try:
         # Stored verdicts are about stock's float dispatch, which an inherited opt-in int8 qmm would replace.
         result = subprocess.run([sys.executable, "-I", "-c", code], capture_output = True, text = True,
@@ -219,18 +219,18 @@ def _probe_build():
     return f"{platform.mac_ver()[0]}|{_os_build()}|{mx.__version__}|{_gpu_architecture()}"
 
 
-def kernel_probe_passed(key: str, module: str, function: str, available = None) -> bool:
+def kernel_probe_passed(key: str, module: str, function: str, available = None, *, args = ()) -> bool:
     """Run the probe in a subprocess to isolate Metal build aborts."""
     try:
         if not (available or nax_available)():
             return False
         reader = "tensor" if nax_available() else "simd"
-        entry = f"{_probe_build()}|{reader}|{module}.{function}|{key}"
+        entry = f"{_probe_build()}|{reader}|{module}.{function}|{key}" + (repr(args) if args else "")
         with _PROBE_LOCK:
             if entry not in _PROBES:
                 passed = _stored_probes().get(entry)
                 if not isinstance(passed, bool):
-                    failure = _run_probe(module, function)
+                    failure = _run_probe(module, function, *args)
                     passed = failure == ""
                     if failure is not None:  # a check without an answer is repeated by the next process
                         _store_probe(entry, passed)

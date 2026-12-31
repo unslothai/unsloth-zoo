@@ -4,7 +4,7 @@
 # Evaluating `str | Path` annotations is a TypeError on Python 3.9.
 from __future__ import annotations
 
-__version__ = "2026.12.15"
+__version__ = "2026.12.16"
 
 import os
 import multiprocessing
@@ -543,6 +543,15 @@ if not _SKIP_GPU_INIT:
         if _alloc_key not in os.environ:
             os.environ[_alloc_key] = "roundup_power2_divisions:[32:256,64:128,256:64,>:32]"
         del _alloc_key
+
+    # NVIDIA vGPU guests can lack it too (unslothai/unsloth issue 1446). After device_type, which starts the driver.
+    if DEVICE_TYPE == "cuda" and not IS_HIP_RUNTIME and not IS_WSL_OR_WINDOWS:
+        from .integrated_device import drop_refused_expandable_segments
+        drop_refused_expandable_segments(
+            "PYTORCH_ALLOC_CONF" if IS_TORCH_2_10_OR_NEWER else "PYTORCH_CUDA_ALLOC_CONF",
+            roundup = os.environ.get("UNSLOTH_DISABLE_ALLOC_FALLBACK", "0") == "0",
+        )
+        del drop_refused_expandable_segments
 
     # CCE fails on torch 2.8 and above with OutOfResources on shared memory.
     if (major_torch >= 2 and minor_torch >= 8) or (major_torch > 2):

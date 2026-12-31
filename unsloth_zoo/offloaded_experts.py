@@ -6,6 +6,7 @@ import functools
 import inspect
 import itertools
 import os
+import platform
 import sys
 import time
 
@@ -32,6 +33,8 @@ _CHUNK = 16
 _WHOLE_ROUTES = 4
 # Decay of an expert's use count, per forward.
 _DECAY = 0.98
+# Fewer routed (token, expert) pairs in a forward stay with the scratch stack: the kernels have a path of their own there.
+_IN_PLACE_ROUTES = 17
 
 
 try:
@@ -88,6 +91,26 @@ def _expert_copy_enabled(pair):
         and not torch._C._is_torch_function_mode_enabled() and not torch._C._are_functorch_transforms_active()
         and not is_cpp_fake_tensor(pair)
     )
+
+
+# The routed kernels refused a step whose experts were in place: the later generates gather them.
+IN_PLACE_REFUSED = [False]
+# Architectures (major, minor) on which rollouts were timed with one cache for all layers.
+_TIMED_CARDS = {"linux": {(8, 6), (12, 0)}, "win32": {(12, 0)}}
+
+
+def _timed_cards():
+    """None on WSL, which caps page-locked memory: the copies would take what training needs."""
+    return () if "microsoft" in platform.release().lower() else _TIMED_CARDS.get(sys.platform, ())
+
+
+def shares_the_card(device):
+    """Whether several rows are written with one cache for all layers and their experts read in place.
+    UNSLOTH_DECODE_EXPERTS_SHARE: 0 never, 1 on every CUDA card; else only on the cards and systems it was timed on."""
+    setting = os.environ.get("UNSLOTH_DECODE_EXPERTS_SHARE", "auto").strip().lower()
+    if IN_PLACE_REFUSED[0] or setting in ("0", "off", "false", "no") or not torch.version.cuda:
+        return False
+    return setting in ("1", "on", "true", "yes") or torch.cuda.get_device_capability(device) in _timed_cards()
 
 
 def _id_argument(module):
@@ -238,18 +261,27 @@ def _whole(block, k):
     return raw.view(dtype).view(shape)
 
 
+def _point(block, views):
+    for p, t in zip(block.params, views):
+        if t is not None:
+            p.data = t
+
+
 class _Layer:
     __slots__ = ("module", "argument", "experts", "source", "scratch", "cache", "slot", "owner", "count",
-                 "filled", "row_bytes", "whole", "home")
+                 "filled", "row_bytes", "whole", "home", "lent", "params", "table", "address", "spill")
 
 
 class OffloadedExperts:
-    """Built by BlockSwap.lift_experts; `close` undoes it. `room`: {card: bytes it may take in all}."""
+    """Built by BlockSwap.lift_experts; `close` undoes it. `room`: {card: bytes it may take in all}.
 
-    def __init__(self, blocks, room, stacks):
+    The last `lent` blocks are the expert stacks of layers that are not offloaded: while single tokens are written, their
+    memory joins the cache of all layers. `order`: the place of each block's layer in the model."""
+
+    def __init__(self, blocks, room, stacks, lent = 0, order = None):
         import numpy as np
         self.np = np
-        self.blocks, self.layers, self.hooks = blocks, [], []
+        self.blocks, self.stacks, self.layers, self.hooks = blocks, stacks, [], []
         self.streams = {b.home: b.streams[b.home] for b in blocks}
         self.stats = dict.fromkeys(("forwards", "whole", "hits", "misses", "bytes", "admitted", "ids_s", "copy_s"), 0)
         self.staging, self.staged, self.readers = None, 0, None
@@ -257,56 +289,49 @@ class OffloadedExperts:
         self.serial = next(_SERIAL)
         self.cut = None   # set while a decode step is captured
         self.views = []
-        plan = plan_scratch(blocks, stacks, room)
+        own = len(blocks) - lent
+        plan = plan_scratch(blocks[:own], stacks[:own], room)
         if plan is None:
             raise MemoryError("no room for the experts' scratch stack")
         self.scratch_stacks, left, whole = plan
-        self.per_slot = {}   # a card with only dense layers is not in it
-        for b, s in zip(blocks, stacks):
-            for m, ks in s.items():
-                self.per_slot[b.home] = self.per_slot.get(b.home, 0) + sum(
-                    _spec(b, k)[2] // m.num_experts for k in ks)
         # Bytes the cache may take on a card; the caller replaces it when it knows a generate's other needs.
         self.spare = left.get
         self.slots, self.cached, self.prompt_peak = dict.fromkeys(whole, 0), False, 0
-        scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(self.scratch_stacks[d])]
-                   for d, n in whole.items()}
+        # `lending`: the caller calls `rest` after each generate.
+        self.lent, self.borrowed, self.may_borrow = blocks[own:], False, False
+        self.whole_bytes, self.tables = whole, {}
         self.following, turn, last = {}, 0, None   # layer with experts -> the next one
         for i, (b, s) in enumerate(zip(blocks, stacks)):
-            if s:
+            if s and i < own:
                 if turn and self.scratch_stacks[b.home] > 1:
                     self.following[last] = i
                 last, turn = i, turn + 1
             views = [None] * len(b.params)
-            taken, at = set(_weights_of(s)), 0
+            taken = set(_weights_of(s))
             for k in range(len(b.params)):
-                if k not in taken:
+                if k not in taken and i < own:
                     views[k] = _whole(b, k)
             entry = []
             for m, ks in s.items():
                 n, e = m.num_experts, _Layer()
                 e.module, e.argument, e.experts = m, _id_argument(m), n
-                e.source, e.scratch, e.cache, e.row_bytes = [], [], [], []
-                for k in ks:
-                    shape, dtype, nbytes = _spec(b, k)
-                    raw = scratch[b.home][turn % self.scratch_stacks[b.home]][at:at + nbytes]
-                    at += -(-nbytes // 256) * 256
-                    view = raw.view(dtype).view(shape)
-                    for i, part in zip(k, view) if isinstance(k, tuple) else ((k, view),):
-                        views[i] = part
-                    row = nbytes // n
-                    e.source.append(_source(b, k, n))
-                    e.scratch.append(_words(raw.view(n, row)))
-                    e.row_bytes.append(row)
+                e.source, e.scratch, e.cache = [_source(b, k, n) for k in ks], [], []
+                e.row_bytes = [_spec(b, k)[2] // n for k in ks]
+                e.params = [None if isinstance(k, tuple) else b.params[k] for k in ks]
                 e.home = b.home
                 e.slot = np.full(n, -1, dtype = np.int64)   # expert -> its slot in the cache
                 e.owner = np.full(0, -1, dtype = np.int64)  # slot -> expert
                 e.count = np.zeros(n, dtype = np.float64)
-                e.filled, e.whole = False, None
+                e.filled, e.whole, e.lent = False, None, i >= own
+                e.table = e.address = None
+                e.spill = []
                 entry.append(e)
             self.layers.append(entry)
             self.views.append(views)
-        self.first = next(e for entry in self.layers for e in entry)
+        self._lay_scratch()
+        self.lending(False)
+        order = list(range(len(blocks))) if order is None else order
+        self.first = next(e for i in sorted(range(len(blocks)), key = order.__getitem__) for e in self.layers[i])
         self.marked = [b.params[k] for b, s in zip(blocks, stacks) for k in _weights_of(s)]
         for p in self.marked:
             p._unsloth_routed_rows_only = True   # a decoded copy of the whole stack must not outlive this
@@ -318,6 +343,34 @@ class OffloadedExperts:
                 else:
                     self.hooks.append(e.module.register_forward_pre_hook(self._hook(e), with_kwargs = True))
 
+    def lending(self, on):
+        """Whether the next generates may borrow the whole stacks and leave the experts of a token in place."""
+        self.may_borrow = on = on and all(map(shares_the_card, self.streams))
+        self.per_slot = {}   # a card with only dense layers is not in it
+        for entry in self.layers:
+            for e in entry:
+                if on or not e.lent:
+                    self.per_slot[e.home] = self.per_slot.get(e.home, 0) + sum(e.row_bytes)
+
+    def _lay_scratch(self):
+        """New scratch stacks, and the views of them that each layer's weights are."""
+        scratch = {d: [torch.empty(n, dtype = torch.uint8, device = d) for _ in range(self.scratch_stacks[d])]
+                   for d, n in self.whole_bytes.items()}
+        turn = 0
+        for i, (b, stacks, entry) in enumerate(zip(self.blocks, self.stacks, self.layers)):
+            turn += bool(stacks) and i < len(self.blocks) - len(self.lent)
+            at = 0
+            for e, ks in zip(entry, stacks.values()):
+                e.scratch = []
+                for k in ks:
+                    shape, dtype, nbytes = _spec(b, k)
+                    raw = scratch[b.home][turn % self.scratch_stacks[b.home]][at:at + nbytes]
+                    at += -(-nbytes // 256) * 256
+                    view = raw.view(dtype).view(shape)
+                    for part_of, part in zip(k, view) if isinstance(k, tuple) else ((k, view),):
+                        self.views[i][part_of] = part
+                    e.scratch.append(_words(raw.view(e.experts, nbytes // e.experts)))
+
     def many(self, tokens):
         return tokens * self.top_k >= _WHOLE_ROUTES * max(e.experts for entry in self.layers for e in entry)
 
@@ -326,15 +379,32 @@ class OffloadedExperts:
         if not self.top_k or self.many(tokens):
             self.drop_cache()
 
-    def make_cache(self):
+    def make_cache(self, routes = 0):
+        """`routes`: the (token, expert) pairs of the forward that asks."""
         np = self.np
         self.cached = True
         for d in self.slots:
             self.prompt_peak = max(self.prompt_peak, torch.cuda.max_memory_allocated(d))
+        if self.may_borrow:
+            with torch.inference_mode(False), torch.no_grad():
+                placed = self._placed_tables(routes)
+                if placed is None:
+                    self.lending(False)
+                else:
+                    self._borrow(placed)
         torch.cuda.empty_cache()
         for d in self.per_slot:
-            mine = [e for entry in self.layers for e in entry if e.home == d]
+            mine = [e for entry in self.layers for e in entry if e.home == d and (self.may_borrow or not e.lent)]
+            spill = min(routes, max(e.experts for e in mine)) if self.borrowed else 0
             slots = max(0, int(self.spare(d) // self.per_slot[d]))
+            if self.borrowed:
+                # The spill rows, and two slots for what the allocator loses between so many blocks.
+                slots = max(0, slots + -spill // len(mine) - 2)
+                with torch.inference_mode(False):
+                    rows = [torch.empty((spill, n), dtype = torch.uint8, device = d)
+                            for n in map(max, zip(*(e.row_bytes for e in mine)))]
+                for e in mine:
+                    e.spill = [t.view(-1)[:spill * n].view(spill, n) for t, n in zip(rows, e.row_bytes)]
             while slots:
                 try:
                     with torch.inference_mode(False):
@@ -348,17 +418,98 @@ class OffloadedExperts:
                 for e, cache in zip(mine, made):
                     e.cache, e.owner = cache, np.full(min(slots, e.experts), -1, dtype = np.int64)
 
-    def drop_cache(self):
+    def _placed_tables(self, routes):
+        """Tables of all modules for experts that stay where they lie; None: a token gathers them in the scratch stacks."""
+        if routes < _IN_PLACE_ROUTES:
+            return None
+        from unsloth_zoo.temporary_patches import moe_routed
+        out = []
+        for entry in self.layers:
+            for e in entry:
+                state = None
+                if len(e.source) == 2 and not isinstance(e.source[0], list) and moe_routed.routed_mode() == "1" \
+                        and routes <= moe_routed.nf4_slot_limit(e.experts):
+                    state = moe_routed.prepare_stacked_nf4(e.module)
+                if state is None or state.get("own_gate"):
+                    return None
+                weights = [state[k]["w"].data_ptr() for k in ("gate_up", "down")]
+                held = [p.data_ptr() for p in e.params]
+                if sorted(weights) != sorted(held):
+                    return None
+                table = self.tables.get(id(e.module))
+                if table is None:
+                    with torch.inference_mode(False):
+                        table = self.tables[id(e.module)] = torch.empty((2, e.experts), dtype = torch.int64, device = e.home).zero_()
+                placed = moe_routed.placed_nf4(state, table)
+                if placed is None:
+                    return None
+                out.append((e, placed, [weights.index(x) for x in held], table))
+        return out
+
+    def _borrow(self, placed):
+        """The whole stacks go, those of the lent layers and the scratch stacks: the cache gets their memory."""
+        from . import block_swap
+        from unsloth_zoo.temporary_patches.moe_routed import PLACED_EXPERTS
+        for d in self.streams:
+            torch.cuda.synchronize(d)
+        self.borrowed, self.serial = True, next(_SERIAL)
+        block_swap._forget_stack_views(self.blocks)
+        shapes = [[p.shape for p in e.params] for e, *_ in placed]
+        for b in self.lent:
+            b.evict()
+        self.views = [[None] * len(b.params) for b in self.blocks]
+        for (e, tables, rows, table), was in zip(placed, shapes):
+            for p, shape in zip(e.params, was):   # LoRA code asks for the shape
+                p.data = torch.empty(1, dtype = p.dtype, device = e.home).zero_().expand(shape)
+            e.scratch, e.table = [], (table, [tables[("gate_up", "down")[row]] for row in rows], rows)
+            e.address = self.np.zeros((2, e.experts), dtype = self.np.int64)
+            e.module.__dict__[PLACED_EXPERTS] = tables
+
+    def rest(self, scratch = True):
+        """After a generate: whole stacks again, the lent layers in memory of their own."""
+        if self.borrowed:
+            self.drop_cache(scratch)
+
+    def _give_back(self, scratch):
+        from . import block_swap
+        from unsloth_zoo.temporary_patches.moe_routed import PLACED_EXPERTS
+        for d in self.streams:
+            torch.cuda.synchronize(d)
+        self.serial = next(_SERIAL)
+        block_swap._forget_stack_views(self.blocks)
+        for entry in self.layers:
+            for e in entry:
+                e.module.__dict__.pop(PLACED_EXPERTS, None)
+                e.spill, e.table, e.address = [], None, None
+        torch.cuda.empty_cache()
+        with torch.inference_mode(False), torch.no_grad():
+            for b in self.lent:
+                b.come_back()
+                b.marks = block_swap._marks(b)
+            for d in self.streams:
+                torch.cuda.synchronize(d)
+            if scratch:
+                self._lay_scratch()
+                for b, views in zip(self.blocks[:len(self.blocks) - len(self.lent)], self.views):
+                    _point(b, views)
+        if scratch:
+            block_swap._rebuild_nf4_tables(self.blocks)
+        self.borrowed = False   # last: a stop in here leaves the rest to the next generate or to `close`
+
+    def drop_cache(self, scratch = True):
         self.slots = dict.fromkeys(self.slots, 0)
         for entry in self.layers:
             for e in entry:
                 e.slot[:] = -1
                 e.cache, e.owner = [], e.owner[:0]
         self.cached = False   # last: make_cache must not replace a cache whose slots still count
+        if self.borrowed:
+            self._give_back(scratch)
 
     def close(self):
         for h in self.hooks:
             h.remove()
+        self.rest(scratch = False)
         for p in self.marked:
             p.__dict__.pop("_unsloth_routed_rows_only", None)
         if self.readers is not None:
@@ -367,7 +518,8 @@ class OffloadedExperts:
             for e in entry:
                 e.module.__dict__.pop(FILL_EXPERTS, None)
                 e.cache, e.scratch, e.source = [], [], []   # a kept decode graph still refers to the layer
-        self.hooks, self.layers, self.views, self.staging, self.readers = [], [], [], None, None
+        self.hooks, self.layers, self.views, self.staging, self.readers, self.lent, self.tables = [], [], [], None, None, [], {}
+        self.blocks = self.marked = ()   # the RAM of lent layers is free once their blocks are
 
     def _hook(self, e):
         name, position = e.argument
@@ -392,6 +544,8 @@ class OffloadedExperts:
             return   # the first layer of the first forward tells
         if not self.many(tokens):
             return
+        if self.borrowed:
+            self.drop_cache()   # a long forward without `prepare`
         self._fetch_whole(i)
         for e in entry:
             torch.cuda.current_stream(self.blocks[i].home).wait_event(e.whole)
@@ -420,6 +574,9 @@ class OffloadedExperts:
         return all(e.filled for e in self.layers[i])
 
     def fill(self, e, ids):
+        if self.may_borrow and (torch.is_grad_enabled() or e.module.training):
+            self.rest()   # the routed kernels leave such a forward to the whole stacks
+            self.lending(False)
         cut = self.cut
         if cut is None or not torch.cuda.is_current_stream_capturing():
             return self._fill(e, ids)
@@ -429,8 +586,10 @@ class OffloadedExperts:
     @torch.no_grad()
     def _fill(self, e, ids):
         np = self.np
+        if self.borrowed and (not e.spill or ids.numel() > len(e.spill[0])):   # no spill rows: a stop while they were made
+            self.drop_cache()
         if e is self.first and not self.cached and self.top_k and not self.many(ids.numel() // self.top_k):
-            self.make_cache()
+            self.make_cache(ids.numel())
         if torch.compiler.is_compiling():
             raise RuntimeError("Unsloth: offloaded experts are read eagerly.")
         start = time.perf_counter()
@@ -441,6 +600,10 @@ class OffloadedExperts:
         want = np.flatnonzero(used)
         slots = e.slot[want]
         hit, miss = want[slots >= 0], want[slots < 0]
+        if e.lent and not self.borrowed:   # its own whole stack
+            e.count = e.count * _DECAY + np.minimum(used * (e.experts / max(1, used.sum())), 4.0)
+            e.filled = True
+            return
         if e.whole is not None:
             # Prompt use counts are scaled to match those of later decode steps.
             e.count = e.count * _DECAY + np.minimum(used * (e.experts / max(1, used.sum())), 4.0)
@@ -451,12 +614,15 @@ class OffloadedExperts:
             return
         e.count *= _DECAY
         e.count[want] += 1
-        if len(miss):
-            self._read(e, miss)
-        if len(hit):
-            self._copy(e.scratch, hit, e.cache, e.slot[hit])
-        if len(miss) and len(e.owner):
-            self._admit(e, miss)
+        if self.borrowed:
+            self._place(e, hit, miss)
+        else:
+            if len(miss):
+                self._read(e, miss)
+            if len(hit):
+                self._copy(e.scratch, hit, e.cache, e.slot[hit])
+            if len(miss) and len(e.owner):
+                self._admit(e, miss)
         e.filled = True
         s = self.stats
         s["forwards"] += 1
@@ -466,23 +632,55 @@ class OffloadedExperts:
         s["ids_s"] += read - start
         s["copy_s"] += time.perf_counter() - read
 
-    def _admit(self, e, miss):
+    def _choose(self, e, miss, keep = ()):
+        """The missed experts that get a slot, and their slots; the experts `keep` stay."""
         np = self.np
         miss = miss[np.argsort(-e.count[miss], kind = "stable")]
         order = np.where(e.owner >= 0, e.count[e.owner], -1.0)
+        if len(keep):
+            order[e.slot[keep]] = np.inf
         slots = np.argsort(order, kind = "stable")[:len(miss)]
         miss = miss[:len(slots)]
         better = e.count[miss] > order[slots]
         miss, slots = miss[better], slots[better]
-        if not len(miss):
-            return
         old = e.owner[slots]
         e.slot[old[old >= 0]] = -1
         # A generate stopped during the copy must not leave slots that promise weights they do not hold.
         e.owner[slots] = -1
-        self._copy(e.cache, slots, e.scratch, miss)
+        return miss, slots
+
+    def _hold(self, e, miss, slots):
         e.owner[slots], e.slot[miss] = miss, slots
         self.stats["admitted"] += len(miss)
+
+    def _admit(self, e, miss):
+        miss, slots = self._choose(e, miss)
+        if len(miss):
+            self._copy(e.cache, slots, e.scratch, miss)
+            self._hold(e, miss, slots)
+
+    def _place(self, e, hit, miss):
+        """Missed experts go straight into their slots, or into the spill rows for this token only; no expert moves."""
+        self.stats["in_place"] = self.stats.get("in_place", 0) + 1
+        if not len(miss):
+            return
+        kept, slots = self._choose(e, miss, hit) if len(e.owner) else (miss[:0], miss[:0])
+        spilled, to, at = 0, {}, dict(zip(kept.tolist(), slots.tolist()))
+        for x in miss.tolist():
+            slot = at.get(x, -1)
+            if slot < 0:
+                rows, slot, spilled = e.spill, spilled, spilled + 1
+            else:
+                rows = e.cache
+            to[x] = [t.view(torch.uint8)[slot:slot + 1] for t in rows]
+        self._read(e, miss, to)
+        from unsloth_zoo.temporary_patches.moe_routed import place_nf4
+        table, kinds, rows = e.table
+        for x, parts in to.items():
+            for tb, row, part in zip(kinds, rows, parts):
+                e.address[row, x] = place_nf4(tb, x, part.data_ptr())
+        table.copy_(torch.from_numpy(e.address.copy()), non_blocking = True)
+        self._hold(e, kept, slots)
 
     def _copy(self, dst, to, src, at):
         device = dst[0].device
@@ -499,11 +697,12 @@ class OffloadedExperts:
             for a in range(0, pair.shape[1], _CHUNK):
                 d.index_copy_(0, pair[0, a:a + _CHUNK], s.index_select(0, pair[1, a:a + _CHUNK]))
 
-    def _read(self, e, miss):
+    def _read(self, e, miss, to = None):
+        """Rows `miss` into the scratch stacks, or into to[expert][stack]."""
         np = self.np
         reads = []
-        for source, card in zip(e.source, e.scratch):
-            card = card.view(torch.uint8)
+        for j, source in enumerate(e.source):
+            card = None if to is not None else e.scratch[j].view(torch.uint8)
             if isinstance(source, list):
                 if isinstance(source[0], _DiskRows):
                     reads += [(source[x], card[x:x + 1], 0) for x in miss.tolist()]
@@ -514,7 +713,10 @@ class OffloadedExperts:
                         rows = self._stage(rows.numel()).view_as(rows).copy_(rows)
                     card[x:x + 1].copy_(rows, non_blocking = True)
             elif isinstance(source, _DiskRows):
-                reads += [(source, card, x) for x in miss.tolist()]
+                reads += [(source, card[x:x + 1] if to is None else to[x][j], x) for x in miss.tolist()]
+            elif source.pinned and to is not None:
+                for x in miss.tolist():
+                    to[x][j].copy_(source.rows[x:x + 1], non_blocking = True)
             elif source.pinned:
                 for run in np.split(miss, np.flatnonzero(np.diff(miss) != 1) + 1):
                     a, b = int(run[0]), int(run[-1]) + 1
@@ -524,8 +726,8 @@ class OffloadedExperts:
                 for part in np.array_split(miss, -(-len(miss) * row // (_STAGING_BYTES // 2))):
                     buf = self._stage(len(part) * row).view(len(part), row)
                     torch.index_select(source.rows, 0, torch.from_numpy(part), out = buf)
-                    for j, x in enumerate(part.tolist()):
-                        card[x].copy_(buf[j], non_blocking = True)
+                    for i, x in enumerate(part.tolist()):
+                        (card[x] if to is None else to[x][j][0]).copy_(buf[i], non_blocking = True)
         while reads:
             batch, used = [], 0
             while reads and (not batch or used + reads[-1][0].window(reads[-1][2])[1] <= _STAGING_BYTES // 2):
@@ -550,7 +752,7 @@ class OffloadedExperts:
                         jobs.append((source, lo + skip, row, view[start:start + source.row]))
                     else:
                         jobs.append((source, lo, part, None))
-                    copies.append((card[x], row))
+                    copies.append((card[0], row))
                     if len(jobs) == chunk or at == used:
                         queued.append((pool.submit(_read_jobs, jobs), copies))
                         jobs, copies = [], []

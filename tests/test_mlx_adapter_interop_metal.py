@@ -560,6 +560,8 @@ def test_helpers_import_without_torch(tmp_path):
     out = subprocess.run(
         [sys.executable, "-c", script], capture_output=True, text=True,
         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        # The variable switches MLX mode off, and only MLX mode does without torch.
+        env={k: v for k, v in os.environ.items() if k != "UNSLOTH_FORCE_GPU_PATH"},
     )
     assert out.returncode == 0 and "OK" in out.stdout, out.stderr[-2000:]
 
@@ -608,6 +610,269 @@ def test_save_lora_adapters_peft_format(tmp_path, base_dir):
     np.testing.assert_allclose(
         _peft_logits(reexported), _mlx_logits(model), atol=5e-3,
     )
+
+
+class _Tokenizer:
+    def save_pretrained(self, folder):
+        (Path(folder) / "tokenizer.json").write_text("{}")
+
+
+@pytest.mark.parametrize("lora", [
+    {},
+    {"use_dora": True, "rank_pattern": {"layers.0.self_attn.q_proj": 2}, "alpha_pattern": {"v_proj": 3}},
+    {"modules_to_save": ["lm_head"]},
+], ids=["plain", "dora_ranks", "head"])
+def test_save_pretrained_and_push_write_the_peft_format(tmp_path, base_dir, monkeypatch, recwarn, lora):
+    import huggingface_hub
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = str(tmp_path / "peft")
+    _make_peft_adapter(base_dir, peft_dir, **lora)
+    model, _ = FastMLXModel.from_pretrained(peft_dir, load_in_4bit=False, max_seq_length=64)
+
+    def in_peft(folder):
+        assert (Path(folder) / "adapter_model.safetensors").exists()
+        assert not (Path(folder) / "adapters.safetensors").exists()
+        base = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=torch.float32)
+        return _peft_logits(peft.PeftModel.from_pretrained(base, str(folder)))
+
+    out = tmp_path / "exported"
+    for _ in range(2):
+        model.save_pretrained(str(out), _Tokenizer(), adapter_format="peft")
+    assert (out / "tokenizer.json").exists()
+    np.testing.assert_allclose(in_peft(out), _mlx_logits(model), atol=5e-3)
+    assert not [w for w in recwarn if "adapter_format" in str(w.message)]
+
+    pushed = {}
+
+    class Api:
+        def __init__(self, token=None):
+            pass
+
+        def upload_folder(self, folder_path, allow_patterns, **kwargs):
+            pushed.update(kwargs, allowed=allow_patterns)
+            pushed["logits"] = in_peft(folder_path)
+
+    monkeypatch.setattr(huggingface_hub, "HfApi", Api)
+    monkeypatch.setattr(utils, "_ensure_hub_repo_visibility", lambda *args: None)
+    monkeypatch.setattr("unsloth_zoo.hub_card.prepare_mlx_card", lambda *args: False)
+    model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+    np.testing.assert_allclose(pushed["logits"], _mlx_logits(model), atol=5e-3)
+    assert "adapter_model.safetensors" in pushed["allowed"] and "adapters.safetensors" not in pushed["allowed"]
+    assert pushed["delete_patterns"] == ["adapters.safetensors"]
+
+    mlx_format = tmp_path / "mlx_format"
+    model.save_pretrained(str(mlx_format), _Tokenizer())
+    assert (mlx_format / "adapters.safetensors").exists() and not (mlx_format / "adapter_model.safetensors").exists()
+    with pytest.raises(ValueError, match="another folder"):
+        model.save_pretrained(str(mlx_format), _Tokenizer(), adapter_format="peft")
+    with pytest.raises(ValueError, match="adapter_format"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="bogus")
+
+
+def test_what_peft_cannot_hold_is_neither_saved_nor_pushed(tmp_path, base_dir, monkeypatch):
+    import huggingface_hub
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    model, _ = FastMLXModel.from_pretrained(base_dir, load_in_4bit=False, max_seq_length=64)
+    model = FastMLXModel.get_peft_model(model, r=4, target_modules=["q_proj"], modules_to_save=["lm_head"])
+    monkeypatch.setattr(huggingface_hub, "HfApi", lambda **kwargs: pytest.fail("reached the Hub"))
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.save_pretrained(str(tmp_path / "x"), _Tokenizer(), adapter_format="peft")
+    assert not (tmp_path / "x").exists()
+    with pytest.raises(ValueError, match="cannot represent"):
+        model.push_to_hub("user/repo", tokenizer=_Tokenizer(), adapter_format="peft")
+
+
+def test_an_interrupted_peft_save_keeps_the_earlier_adapter(tmp_path, base_dir, monkeypatch):
+    from unsloth_zoo.mlx import utils
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    peft_dir = tmp_path / "peft"
+    _make_peft_adapter(base_dir, str(peft_dir))
+    model, _ = FastMLXModel.from_pretrained(str(peft_dir), load_in_4bit=False, max_seq_length=64)
+    before = {file.name: file.read_bytes() for file in peft_dir.iterdir()}
+    first = model.model.layers[0].self_attn.q_proj
+    first.lora_b, first.scale = first.lora_b * 2, first.scale * 2
+
+    for file in peft_dir.iterdir():
+        file.chmod(0o600)
+    copied, copy = [], utils.shutil.copyfile
+
+    def disk_full(source, target):
+        if copied:
+            Path(target).write_bytes(b"half")
+            raise OSError("No space left on device")
+        copy(source, target)
+        copied.append(Path(target).stat().st_mode & 0o777)
+
+    monkeypatch.setattr(utils.shutil, "copyfile", disk_full)
+    with pytest.raises(OSError, match="No space"):
+        model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert {file.name: file.read_bytes() for file in peft_dir.iterdir()} == before
+    monkeypatch.setattr(utils.shutil, "copyfile", copy)
+    model.save_pretrained(str(peft_dir), _Tokenizer(), adapter_format="peft")
+    assert (peft_dir / "adapter_model.safetensors").read_bytes() != before["adapter_model.safetensors"]
+    if os.name != "nt":
+        assert copied == [0o600] and (peft_dir / "adapter_model.safetensors").stat().st_mode & 0o777 == 0o600
+
+
+@pytest.fixture(scope="module")
+def granite_dir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("tiny-granite4-base")
+    torch.manual_seed(0)
+    transformers.GraniteMoeHybridForCausalLM(transformers.GraniteMoeHybridConfig(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=96, shared_intermediate_size=96,
+        num_hidden_layers=LAYERS, layer_types=["attention"] * LAYERS, num_attention_heads=4, num_key_value_heads=2,
+        num_local_experts=0, num_experts_per_tok=0, position_embedding_type="rope", max_position_embeddings=128,
+        tie_word_embeddings=False, use_cache=False,
+    )).to(torch.float32).save_pretrained(path)
+    # Newer Transformers writes "full_attention"; mlx-lm needs "attention".
+    config = path / "config.json"
+    data = json.loads(config.read_text(encoding="utf-8"))
+    data["layer_types"] = ["attention"] * LAYERS
+    config.write_text(json.dumps(data), encoding="utf-8")
+    return str(path)
+
+
+def _granite_with_peft(granite_dir, adapter):
+    base = transformers.GraniteMoeHybridForCausalLM.from_pretrained(granite_dir, dtype=torch.float32)
+    wrapped = peft.PeftModel.from_pretrained(base, adapter).eval()
+    bound = sum("lora_A" in name for name, _ in wrapped.named_parameters())
+    return _peft_logits(wrapped), bound
+
+
+def _granite_lora(granite_dir, targets, **options):
+    from unsloth_zoo.mlx.loader import FastMLXModel, _patch_mlx_saving
+    model, _ = load_model(Path(granite_dir))
+    _patch_mlx_saving(model, None)
+    return FastMLXModel.get_peft_model(
+        model, r=4, lora_alpha=8, target_modules=targets, use_gradient_checkpointing=False, **options)
+
+
+_GRANITE_TARGETS = ["q_proj", "gate_proj", "up_proj", "down_proj"]
+
+
+@pytest.mark.parametrize("targets,options,modules", [
+    (_GRANITE_TARGETS, {}, 3),
+    (_GRANITE_TARGETS, {"use_dora": True}, 3),
+    (["gate_proj"], {}, 1),
+    (["up_proj"], {}, 1),
+], ids=["lora", "dora", "gate only", "up only"])
+def test_granite_mlp_lora_reaches_peft_and_comes_back(tmp_path, granite_dir, targets, options, modules):
+    model = _granite_lora(granite_dir, targets, **options)
+    mx.random.seed(0)
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            module.lora_b = mx.random.normal(module.lora_b.shape) * (0.1 if "gate" in name else 0.05)
+            if "up_proj" in name:
+                module.scale = 1.0
+                model._unsloth_lora_module_scales = {**(getattr(model, "_unsloth_lora_module_scales", None) or {}), name: 1.0}
+    trained = _mlx_logits(model)
+    model.save_lora_adapters(str(tmp_path / "peft"), adapter_format="peft")
+
+    served, bound = _granite_with_peft(granite_dir, str(tmp_path / "peft"))
+    np.testing.assert_allclose(served, trained, atol=2e-4)
+    assert bound == modules * LAYERS
+    with open(tmp_path / "peft" / "adapter_config.json") as f:
+        config = json.load(f)
+    tensors = st_load_file(tmp_path / "peft" / "adapter_model.safetensors")
+    assert {v.shape[0] for k, v in tensors.items() if "lora_A" in k} == {config["r"]}
+    assert "rank_pattern" not in config and "alpha_pattern" not in config
+
+    again, _ = load_model(Path(granite_dir))
+    attach_and_bind_peft_adapter(again, str(tmp_path / "peft"), config)
+    np.testing.assert_allclose(_mlx_logits(again), trained, atol=2e-4)
+    assert {m.lora_a.shape[1] for _, m in again.named_modules() if hasattr(m, "lora_a")} == {4}
+    assert {name for name, m in again.named_modules() if hasattr(m, "lora_a")} == {
+        name for name, m in model.named_modules() if hasattr(m, "lora_a")
+    }
+
+
+@pytest.mark.parametrize("options", [{}, {"use_dora": True}, {"use_rslora": True, "alpha_pattern": {"input_linear": 3}}],
+                         ids=["lora", "dora", "rslora"])
+def test_granite_mlp_lora_from_peft_loads(tmp_path, granite_dir, options):
+    from unsloth_zoo.mlx.utils import save_lora_adapters
+    base = transformers.GraniteMoeHybridForCausalLM.from_pretrained(granite_dir, dtype=torch.float32)
+    torch.manual_seed(1)
+    wrapped = peft.get_peft_model(base, peft.LoraConfig(
+        r=4, lora_alpha=8, task_type="CAUSAL_LM", init_lora_weights=False,
+        target_modules=["q_proj", "shared_mlp.input_linear", "shared_mlp.output_linear"], **options)).eval()
+    wrapped.save_pretrained(tmp_path / "peft")
+    model, _ = load_model(Path(granite_dir))
+    with open(tmp_path / "peft" / "adapter_config.json") as f:
+        attach_and_bind_peft_adapter(model, str(tmp_path / "peft"), json.load(f))
+    np.testing.assert_allclose(_mlx_logits(model), _peft_logits(wrapped), atol=2e-4)
+    save_lora_adapters(model, str(tmp_path / "again"), adapter_format="peft")
+    with open(tmp_path / "again" / "adapter_config.json") as f:
+        assert json.load(f)["r"] == 4
+    np.testing.assert_allclose(_granite_with_peft(granite_dir, str(tmp_path / "again"))[0], _peft_logits(wrapped), atol=2e-4)
+
+
+@pytest.mark.parametrize("source", ["peft", "mlx", "live"])
+def test_granite_adapter_directories_keep_the_names_vllm_metal_looks_up(tmp_path, granite_dir, source):
+    from unsloth_zoo.mlx.vllm_utils import _peft_dir
+    model = _granite_lora(granite_dir, _GRANITE_TARGETS + ["lm_head"])
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            module.lora_b = mx.random.normal(module.lora_b.shape)
+    saved = None if source == "live" else str(tmp_path / "saved")
+    if saved:
+        model.save_lora_adapters(saved, adapter_format=source)
+        if source == "peft":
+            assert any("shared_mlp.input_linear" in k for k in st_load_file(Path(saved) / PEFT_WEIGHTS_FILE))
+    path = _peft_dir(saved, model)
+
+    with open(Path(path) / "adapter_config.json") as f:
+        assert json.load(f)["r"] == 4
+    tensors = st_load_file(Path(path) / "adapter_model.safetensors")
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_b"):
+            found = [tensors.pop(f"base_model.model.{name}.lora_{x}.weight").float().numpy() for x in "AB"]
+            np.testing.assert_allclose(found[1] @ found[0], np.array((module.lora_a @ module.lora_b).T), atol=1e-5)
+    assert not tensors
+
+
+@pytest.mark.parametrize("trained", [(), ("0.mlp.gate_proj", "0.mlp.up_proj", "1.mlp.gate_proj")],
+                         ids=["fresh", "one half in layer 1"])
+def test_granite_untrained_loras_keep_their_rank(tmp_path, granite_dir, trained):
+    model = _granite_lora(granite_dir, _GRANITE_TARGETS)
+    for name, module in model.named_modules():
+        if name.endswith(trained) and hasattr(module, "lora_b"):
+            module.lora_b = mx.random.normal(module.lora_b.shape) * 0.1
+    model.save_lora_adapters(str(tmp_path / "peft"), adapter_format="peft")
+    assert any("shared_mlp.input_linear" in k for k in st_load_file(tmp_path / "peft" / PEFT_WEIGHTS_FILE))
+    again, _ = load_model(Path(granite_dir))
+    with open(tmp_path / "peft" / "adapter_config.json") as f:
+        attach_and_bind_peft_adapter(again, str(tmp_path / "peft"), json.load(f))
+    np.testing.assert_allclose(_mlx_logits(again), _mlx_logits(model), atol=2e-4)
+    assert {m.lora_a.shape[1] for _, m in again.named_modules() if hasattr(m, "lora_a")} == {4}
+    restored = dict(again.named_modules())
+    convert_peft_dir_to_mlx(tmp_path / "peft", tmp_path / "native", json.loads(
+        (Path(granite_dir) / "config.json").read_text(encoding="utf-8")))
+    native = mx.load(str(tmp_path / "native" / MLX_WEIGHTS_FILE))
+    for name, module in model.named_modules():
+        if hasattr(module, "lora_a"):
+            assert mx.array_equal(restored[name].lora_a, module.lora_a)
+            assert mx.array_equal(native[name + ".lora_a"], module.lora_a)
+
+
+def test_granite_peft_adapter_with_a_full_head_loads_for_vllm_metal(tmp_path, granite_dir):
+    from unsloth_zoo.mlx.vllm_utils import _peft_dir
+    base = transformers.GraniteMoeHybridForCausalLM.from_pretrained(granite_dir, dtype=torch.float32)
+    peft.get_peft_model(base, peft.LoraConfig(
+        r=4, target_modules=["q_proj", "input_linear"], modules_to_save=["lm_head"])).save_pretrained(tmp_path / "peft")
+    path = _peft_dir(str(tmp_path / "peft"), load_model(Path(granite_dir))[0])
+    weights = st_load_file(Path(path) / PEFT_WEIGHTS_FILE)
+    assert "base_model.model.lm_head.weight" in weights
+    assert "base_model.model.model.layers.0.mlp.gate_proj.lora_A.weight" in weights
+
+
+def test_granite_dora_on_half_an_mlp_module_is_refused(tmp_path, granite_dir):
+    model = _granite_lora(granite_dir, ["gate_proj"], use_dora=True)
+    with pytest.raises(ValueError, match="only one of gate_proj and up_proj"):
+        model.save_lora_adapters(str(tmp_path / "peft"), adapter_format="peft")
 
 
 def test_peft_export_includes_lm_head_on_mirrored_layout(tmp_path, base_dir):

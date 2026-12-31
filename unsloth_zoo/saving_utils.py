@@ -284,12 +284,18 @@ def create_huggingface_repo(
     )
     # create_repo with exist_ok=True keeps an existing public repo public: refuse before the first upload.
     if private:
+        _is_private = _error = None
         try:
             _is_private = getattr(api.repo_info(repo_id = repo_id, repo_type = "model"), "private", None)
         except Exception as exc:
-            _is_private = None
-            print(f"Unsloth: Could not confirm the visibility of {repo_id} ({exc}); continuing.")
-        if _is_private is False:
+            _error = exc
+        if _is_private is None:
+            raise RuntimeError(
+                f"Unsloth: private=True was requested, but the Hugging Face Hub did not say whether {repo_id!r} is "
+                "private. Stopping the upload so private weights are not published. Check your connection and token, "
+                "then try again."
+            ) from _error
+        if not _is_private:
             raise RuntimeError(
                 f"Unsloth: private=True was requested but the Hugging Face repo {repo_id!r} already exists and is "
                 "public. Refusing to upload so private weights are not published. Make the repo private on the Hub, "
@@ -331,7 +337,6 @@ from huggingface_hub import (
 from safetensors import safe_open
 from safetensors.torch import save_file
 from .safetensors_pread import pread_backend_kwargs
-from collections import OrderedDict
 from tqdm import tqdm as ProgressBar
 import os, shutil, re, functools
 
@@ -5248,12 +5253,12 @@ def _export_shard_entries(save_directory):
 pass
 
 
-def _keep_previous_export_shards(filenames, save_directory, new_sizes, metadata = {"files" : {}, "shards" : None}, scratch = 0):
+def _keep_previous_export_shards(filenames, save_directory, new_sizes, metadata = {"files" : {}, "shards" : None}):
     """Hard-link all previous shards or none, so a failed refresh can restore them; a partial rollback is mixed."""
     if metadata is None:
         return {}
     try:
-        if shutil.disk_usage(save_directory).free < sum(new_sizes.values()) + scratch + _REFRESH_DISK_MARGIN:
+        if shutil.disk_usage(save_directory).free < sum(new_sizes.values()) + _REFRESH_DISK_MARGIN:
             return {}
         backup_dir = tempfile.mkdtemp(prefix = _PREVIOUS_EXPORT_PREFIX, dir = save_directory)
     except OSError:
@@ -5414,11 +5419,24 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
 pass
 
 
-_EXPORT_WEIGHT_SHARD = re.compile(r"model-\d{5}-of-\d{5}\.safetensors|pytorch_model-\d{5}-of-\d{5}\.bin")
+# temp_split_*: earlier versions left these pieces behind when a split on a T4 failed.
+_EXPORT_WEIGHT_SHARD = re.compile(
+    r"model-\d{5}-of-\d{5}\.safetensors|pytorch_model-\d{5}-of-\d{5}\.bin|temp_split_[0-9a-f]{8}_\d{3}\.safetensors"
+)
 _EXPORT_WEIGHT_FILES = (
     "model.safetensors", "model.safetensors.index.json",
     "pytorch_model.bin", "pytorch_model.bin.index.json",
 )
+
+
+def _export_weight_stamps(save_directory):
+    if not os.path.isdir(save_directory): return {}
+    stats = {
+        f: os.lstat(os.path.join(save_directory, f)) for f in os.listdir(save_directory)
+        if f in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(f)
+    }
+    return {f: (s.st_ino, s.st_size, s.st_mtime_ns) for f, s in stats.items()}
+pass
 
 
 def _remove_previous_export_weights(save_directory, filenames):
@@ -5468,6 +5486,53 @@ def _refuse_unreadable_names(names, model, where):
             f"{unread[0]}. Save the LoRA adapter with `save_pretrained` instead, it is not affected. Please report this at "
             "https://github.com/unslothai/unsloth/issues."
         )
+
+
+# Transformers 5.4.0 to 5.5.4 saved Qwen3.5 / 3.6 with nested names under language_model; no other reader takes them, so the merge renames them back.
+_NESTED_QWEN3_5_NAME = re.compile(r"^model\.(?:language_model\.)+(?=visual\.|language_model\.)")
+
+
+def _usual_qwen3_5_name(name):
+    return _NESTED_QWEN3_5_NAME.sub("model.", name)
+
+
+def _has_nested_qwen3_5_names(paths, model):
+    model_type = getattr(getattr(model, "config", None), "model_type", None)
+    if model_type not in ("qwen3_5", "qwen3_5_moe", "qwen3_5_text", "qwen3_5_moe_text"):
+        return False
+    return any(_usual_qwen3_5_name(name) != name for name in _names_in(paths))
+
+
+def _write_usual_qwen3_5_names(save_directory, filenames, model):
+    paths = [os.path.join(save_directory, filename) for filename in filenames]
+    if not _has_nested_qwen3_5_names(paths, model):
+        return False
+    headers, names = {}, set()
+    for path in paths:
+        length_of_header, header = _read_shard_header(path)
+        names.update(header)
+        header = {_usual_qwen3_5_name(name): value for name, value in header.items()}
+        header = json.dumps(header, ensure_ascii = False, separators = (",", ":")).encode("utf-8").ljust(length_of_header)
+        if len(header) != length_of_header:
+            raise RuntimeError(f"Unsloth: the header of `{path}` grew while its tensors were renamed.")
+        headers[path] = header
+    if len({_usual_qwen3_5_name(name) for name in names}) != len(names):
+        return False  # it has both names of a tensor, and Transformers reads the usual one
+    for path in paths:
+        _assert_shard_is_inside(path, save_directory)
+        _ensure_shard_writable(path)
+    # The index goes first: only a nested name left in a file makes the next run finish an interrupted one.
+    index_path = os.path.join(save_directory, "model.safetensors.index.json")
+    if os.path.isfile(index_path):
+        with open(index_path, "r", encoding = "utf-8") as f:
+            index = json.load(f)
+        index["weight_map"] = {_usual_qwen3_5_name(name): file for name, file in index["weight_map"].items()}
+        _export_index_atomically(index_path, index_path, json.dumps(index, indent = 4).encode("utf-8"))
+    for path, header in headers.items():
+        with open(path, "r+b") as f:
+            f.seek(8)
+            f.write(header)
+    return True
 
 
 def _remove_previous_remote_weights(hf_api, repo_id, filenames):
@@ -6971,10 +7036,6 @@ def merge_and_overwrite_lora(
                 or os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") == "0"
                 or os.environ.get("UNSLOTH_PUSH_ONE_SHARD", "1") == "0"
                 or any(_has_directory_component(f) for f in safetensors_list)
-                or (not _push_packed_mxfp4 and should_split_shards(
-                    DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0),
-                    config, safetensors_list, max_size_in_bytes,
-                ))
             ): return False
             base = find_lora_base_model(model)
             if _push_from_mxfp4 and any(getattr(m, "modules_to_save", None) is not None for m in base.modules()): return False
@@ -7229,6 +7290,7 @@ def merge_and_overwrite_lora(
             merged_model.config.quantization_config = quantization_config
 
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
+        _earlier_weights = _export_weight_stamps(save_directory)
         try:
             merged_model.save_pretrained(save_directory = save_directory)
             add_transformers_4_config_keys(Path(save_directory) / "config.json")
@@ -7236,6 +7298,10 @@ def merge_and_overwrite_lora(
         except Exception as e:
              merged_model.config.quantization_config = loaded_config
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
+        if not (is_local_path and os.path.samefile(model_name, save_directory)):
+            # Transformers only removes numbered shards, and loads an older `model.safetensors` before the new index.
+            _written = [f for f, stamp in _export_weight_stamps(save_directory).items() if _earlier_weights.get(f) != stamp]
+            if _written: _remove_previous_export_weights(save_directory, _written)
         fix_tokenizer_config_json(tokenizer, save_directory)
 
         if push_to_hub:
@@ -7326,8 +7392,6 @@ def merge_and_overwrite_lora(
     )
 
     import subprocess
-    is_t4 = DEVICE_TYPE == "cuda" and "Tesla T4" in torch.cuda.get_device_name(0)
-    needs_splitting = should_split_shards(is_t4, config, safetensors_list, max_size_in_bytes) if save_method == "merged_16bit" else False
     _hf_cache_dir = _get_hf_cache_dir()
     copied_all_from_cache = False
     copied_tokenizer_model_from_cache = False
@@ -7352,7 +7416,7 @@ def merge_and_overwrite_lora(
         if (safe_tensor_index_files or _exports_in_place) and os.path.exists(_local_index_path):
             _validated_index_bytes = _reject_unsafe_shard_index(_local_index_path)
     _index_copied = False
-    if not _is_quant_dequant and not needs_splitting:
+    if not _is_quant_dequant:
         if is_local_path:
             os.makedirs(save_directory, exist_ok = True)
             local_index_path = os.path.join(model_name, "model.safetensors.index.json")
@@ -7405,7 +7469,6 @@ def merge_and_overwrite_lora(
         (save_method == "merged_16bit" or _push_packed_mxfp4)
         # FP8, NVFP4 and MXFP4 rebuild each output shard from its source.
         and (_fp8_only or _native_mxfp4 or _stacked_mxfp4 or not (base_model_is_quantized or _is_quant_dequant or _ct_dequant or _ct_packed_format is not None))
-        and not needs_splitting
         and not upcast_to_float32
         and os.environ.get("UNSLOTH_MERGE_SINGLE_PASS", "1") != "0"
     )
@@ -7429,8 +7492,6 @@ def merge_and_overwrite_lora(
     # Outside low disk mode a failed refresh restores the previous export when the disk can hold both.
     _previous_export = _keep_previous_export_shards(
         sorted(_stale_shards), save_directory, _new_sizes, _previous_metadata,
-        # Splitting writes a shard's pieces beside it before removing it.
-        scratch = max(_new_sizes.values(), default = 0) if needs_splitting else 0,
     ) if _stale_shards and not low_disk_space_usage else {}
     try:
         if not is_local_path and _hf_cache_dir is not None:
@@ -7548,12 +7609,7 @@ def merge_and_overwrite_lora(
             if _replaces_link_entry:
                 _assert_shard_is_inside(file_path, save_directory)
 
-            if needs_splitting:
-                resulting_files = split_safetensor_file(filename, save_directory, max_shard_size_gb=1.5)
-            else:
-                resulting_files = [filename]
-
-            final_safetensors_list.extend(resulting_files)
+            final_safetensors_list.append(filename)
         pass
     except BaseException:
         if _previous_export:
@@ -7596,9 +7652,6 @@ def merge_and_overwrite_lora(
         if _tokenizer_model_digest is not None and _tokenizer_model_digest != _uploaded_tokenizer_model:
             upload_items("tokenizer.model")
 
-    if needs_splitting:
-        final_safetensors_list = renumber_safetensor_files(final_safetensors_list, save_directory)
-
     is_final_safetensors_list_sharded = is_hf_sharded_safetensors(final_safetensors_list)
     # FP8 dequant drops companion scale keys, so a sharded index must be rebuilt too.
     _quant_dequant_index = (
@@ -7606,7 +7659,7 @@ def merge_and_overwrite_lora(
     ) or (base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit") or _ct_dequant
     # from_pretrained does not find a nested single shard without a root index; read off the FINAL list.
     _final_has_nested_shard = any(_has_directory_component(_f) for _f in final_safetensors_list)
-    regenerate_index = (_quant_dequant_index or needs_splitting) and (len(final_safetensors_list) > 1 or is_final_safetensors_list_sharded or _final_has_nested_shard) and save_method != "mxfp4"
+    regenerate_index = _quant_dequant_index and (len(final_safetensors_list) > 1 or is_final_safetensors_list_sharded or _final_has_nested_shard) and save_method != "mxfp4"
     weight_map = {}
 
     safetensor_keys_seen = set()
@@ -7806,8 +7859,9 @@ def merge_and_overwrite_lora(
     ) if save_method == "merged_16bit" else {}
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
-        # Stacks are made of several shards: upload after that.
-        _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model)
+        # Stacks are made of several shards, and the index holds every name: upload after that.
+        _defer_low_disk = has_single_experts(_merge_inputs, _merge_base_model) or _has_nested_qwen3_5_names(
+            _merge_inputs, _merge_base_model)
         if not _defer_low_disk and not _is_quant_dequant:
             # The merge keeps the names of a 16-bit base, so stop before the first shard upload.
             _refuse_unreadable_names(_names_in(_merge_inputs), _merge_base_model, save_directory)
@@ -7888,6 +7942,10 @@ def merge_and_overwrite_lora(
         for filename, _stacked_keys in stack_per_expert_weights(save_directory, final_safetensors_list, _merge_base_model).items():
             weight_map = {key: name for key, name in weight_map.items() if name != filename}
             weight_map.update(dict.fromkeys(_stacked_keys, filename))
+    if save_method == "merged_16bit" and not _uploaded_names and _write_usual_qwen3_5_names(
+        save_directory, final_safetensors_list, _merge_base_model,
+    ):
+        weight_map = {_usual_qwen3_5_name(key): name for key, name in weight_map.items()}
     if save_method == "merged_16bit":
         _written_files = [os.path.join(save_directory, f) for f in final_safetensors_list]
         _refuse_unreadable_names(
@@ -7943,7 +8001,6 @@ def merge_and_overwrite_lora(
 
     if not low_disk_space_usage and push_to_hub:
 
-        # final_safetensors_list, not safetensors_list: a T4 re-split removed the original shards.
         for filename in final_safetensors_list:
             upload_items(filename)
         upload_items()
@@ -8945,6 +9002,21 @@ def _convert_lora_keys_to_safetensor_format(
     model_class_name="PreTrainedModel"
 ):
     import re
+
+    if model_class_name.startswith("Qwen3_5"):
+        nested = [m for m in map(_NESTED_QWEN3_5_NAME.match, safetensor_keys) if m]
+        usual = [_usual_qwen3_5_name(key) for key in safetensor_keys]
+        # With both names of a tensor in the file, the LoRA belongs to the usual one.
+        if nested and len(set(usual)) == len(set(safetensor_keys)):
+            # Expert LoRAs find no prefix in a shard without another LoRA target, so match by the usual names.
+            in_file = {f"model.{m.string[m.end():].partition('.')[0]}." : m[0] for m in nested}
+            converted = _convert_lora_keys_to_safetensor_format(
+                lora_weights, usual, model_class_name,
+            )
+            def name_in_file(key):
+                prefix = next((p for p in in_file if isinstance(key, str) and key.startswith(p)), None)
+                return key if prefix is None else in_file[prefix] + key[len("model."):]
+            return defaultdict(converted.default_factory, {name_in_file(k): v for k, v in converted.items()})
 
     forward_mapping = (model_class_name.mapping if isinstance(model_class_name, _MergeModelName)
                        else _get_checkpoint_conversion_mapping(model_class_name))
@@ -10607,130 +10679,6 @@ def _choose_mxfp4_processing_strategy(blocks_tensor, scales_tensor):
     )
 
     return (best_fallback['device_type'], best_fallback['device_id'], fallback_chunk_size)
-pass
-
-def should_split_shards(is_t4, model_config, safetensors_list, max_size_in_bytes=0):
-    if not is_t4:
-        return False
-
-    if hasattr(model_config, 'model_type'):
-        if model_config.model_type.lower() == 'gpt_oss':
-            return True
-
-    # Avoids OOM during the merge on T4.
-    MAX_SINGLE_SHARD_BYTES = 5 * 1024 * 1024 * 1024
-    if len(safetensors_list) == 1 and max_size_in_bytes > MAX_SINGLE_SHARD_BYTES:
-        return True
-
-    return False
-pass
-
-def split_safetensor_file(filename, save_directory, max_shard_size_gb=2):
-    file_path = os.path.join(save_directory, filename)
-
-    if not os.path.exists(file_path):
-        return [filename]
-
-    file_size = os.path.getsize(file_path)
-    max_shard_size_bytes = max_shard_size_gb * 1024 * 1024 * 1024
-
-    if file_size <= max_shard_size_bytes:
-        return [filename]
-
-    print(f"Splitting {filename} (size: {file_size / (1024**3):.2f} GB)...")
-
-    try:
-        shards = split_safetensors_to_shards(file_path, max_shard_size_gb)
-
-        import uuid
-        temp_base = str(uuid.uuid4())[:8]
-        temp_filenames = []
-
-        for i, shard in enumerate(shards):
-            temp_filename = f"temp_split_{temp_base}_{i:03d}.safetensors"
-            temp_file_path = os.path.join(save_directory, temp_filename)
-            precreate_private_temp(temp_file_path, file_path)  # restricted weights stay private while written
-            save_file(shard, temp_file_path, metadata={"format": "pt"})
-            keep_mode(temp_file_path, file_path)
-            temp_filenames.append(temp_filename)
-
-            shard_size = sum(tensor.numel() * tensor.element_size() for tensor in shard.values())
-            if UNSLOTH_ENABLE_LOGGING:
-                logger.info(f"Created temp chunk: {temp_filename} (size: {shard_size / (1024**3):.2f} GB)")
-
-        os.remove(file_path)
-        if UNSLOTH_ENABLE_LOGGING:
-            logger.info(f"Removed original file: {filename}")
-
-        return temp_filenames
-
-    except Exception as e:
-        print(f"Error splitting {filename}: {e}")
-        return [filename]
-pass
-
-def renumber_safetensor_files(file_list, save_directory):
-    if len(file_list) <= 1:
-        if len(file_list) == 1 and file_list[0] != "model.safetensors":
-            old_path = os.path.join(save_directory, file_list[0])
-            new_path = os.path.join(save_directory, "model.safetensors")
-            if os.path.exists(old_path):
-                os.rename(old_path, new_path)
-                if UNSLOTH_ENABLE_LOGGING:
-                    logger.info(f"Renamed {file_list[0]} -> model.safetensors")
-            return ["model.safetensors"]
-        return file_list
-
-    total_files = len(file_list)
-    clean_names = [f"model-{i+1:05d}-of-{total_files:05d}.safetensors" for i in range(total_files)]
-
-    if UNSLOTH_ENABLE_LOGGING:
-        logger.info("Unsloth: Renumbering safetensor files with sequential numbering...")
-
-    rename_pairs = list(zip(file_list, clean_names))
-
-    # Two passes: one pass could overwrite a shard whose name is another's target before it moves.
-    staged = []
-    for old_name, new_name in rename_pairs:
-        old_path = os.path.join(save_directory, old_name)
-        if os.path.exists(old_path) and old_name != new_name:
-            temp_path = os.path.join(save_directory, f"renaming_{new_name}")
-            os.rename(old_path, temp_path)
-            staged.append((old_name, new_name, temp_path))
-
-    for old_name, new_name, temp_path in staged:
-        os.rename(temp_path, os.path.join(save_directory, new_name))
-        if UNSLOTH_ENABLE_LOGGING:
-            logger.info(f"Renamed {old_name} -> {new_name}")
-
-    return clean_names
-pass
-
-def split_safetensors_to_shards(file_path, max_shard_size_gb=2):
-    max_shard_size = max_shard_size_gb * 1024 * 1024 * 1024
-
-    with safe_open(file_path, framework="pt", device="cpu") as f:
-        all_tensors = {key: f.get_tensor(key) for key in f.keys()}
-
-    shards = []
-    current_shard = OrderedDict()
-    current_size = 0
-
-    for key, tensor in all_tensors.items():
-        tensor_size = tensor.numel() * tensor.element_size()
-
-        if current_size + tensor_size > max_shard_size and current_shard:
-            shards.append(current_shard)
-            current_shard = OrderedDict()
-            current_size = 0
-
-        current_shard[key] = tensor
-        current_size += tensor_size
-
-    if current_shard:
-        shards.append(current_shard)
-
-    return shards
 pass
 
 def _resized_layout(header_metadata, res_t, cast_to = None):

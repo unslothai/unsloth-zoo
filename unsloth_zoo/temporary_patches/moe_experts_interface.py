@@ -375,11 +375,82 @@ def _on_a_card_with_slow_grouped_mm(module, backward = False) -> bool:
     return _grouped_mm_measured_slow(weight.device.index, weight.dtype)
 
 
+_MEMORY_BANDWIDTH = {}
+
+
+def _memory_bandwidth(index) -> float:
+    """Bytes per second from the memory clock and bus width, as transformers 5.27 reads them; 0 when torch hides them."""
+    if index not in _MEMORY_BANDWIDTH:
+        bandwidth = 0.0
+        try:
+            card = torch.cuda.get_device_properties(index)
+            transfers = 2
+            if torch.version.cuda is None:   # ROCm reports the clock of GDDR6 and HBM3 at a fraction of the data rate
+                generation = (card.major, card.minor)
+                if generation >= (10, 0) and not getattr(card, "is_integrated", False):
+                    transfers = 16
+                elif (9, 4) <= generation < (10, 0):
+                    transfers = 4
+            bandwidth = transfers * card.memory_clock_rate * 1e3 * card.memory_bus_width / 8
+        except Exception:
+            pass
+        _MEMORY_BANDWIDTH[index] = bandwidth
+    return _MEMORY_BANDWIDTH[index]
+
+
+# Seconds for one kernel launch from Python (transformers 5.27) and for one expert of a grouped_mm loop, measured on the
+# slow host of a T4: a faster host only switches later than it could.
+_LAUNCH, _LOOP = 12e-6, 40e-6
+_FEW_ANSWERS = 4
+
+
+def _folds_lora_or_offloads(module) -> bool:
+    """Both make the stacks anew for each call, which the estimate does not know."""
+    if "parametrizations" in module.__dict__.get("_modules", ()) \
+            or any(type(module._parameters.get(name)) is torch.Tensor for name in _EXPERT_STACK_NAMES):
+        return True
+    hook = module.__dict__.get("_hf_hook")
+    return any(getattr(h, "offload", False) for h in getattr(hook, "hooks", (hook,)))
+
+
+def _has_grouped_mm_kernel(weight) -> bool:
+    return _moe_utils_module()._triton_grouped_mm_class_on(weight.device.index, *weight.shape[1:], weight.shape[0])
+
+
+def _grouped_mm_writes_faster(module, hidden_states, top_k_index) -> bool:
+    """transformers 5.0 to 5.26 write every token with batched_mm, which copies one expert per token and slot and reads
+    it back. grouped_mm reads each expert once, but loops over them on the host. Same estimate as transformers 5.27."""
+    if torch.compiler.is_compiling():
+        return False
+    # Of the NVIDIA cards only the T4 was timed.
+    if torch.version.cuda is not None and (
+        hidden_states.shape[0] <= _FEW_ANSWERS or not _on_a_card_with_slow_grouped_mm(module)
+    ):
+        return False
+    weight = module._parameters.get("down_proj")
+    if weight is None or weight.device.type != "cuda" or _folds_lora_or_offloads(module):
+        return False
+    bandwidth = _memory_bandwidth(weight.device.index)
+    if not bandwidth:
+        return False
+    experts, rows = weight.shape[0], hidden_states.shape[0] * top_k_index.shape[-1]
+    stacks = [module._parameters.get(name) for name in _EXPERT_STACK_NAMES]
+    read_one = sum(p.numel() * p.dtype.itemsize for p in stacks if p is not None) / experts / bandwidth
+    batched = 3 * rows * read_one
+    grouped = experts * (1 - (1 - 1 / experts) ** rows) * read_one   # the experts hit by evenly routed tokens
+    if batched <= max(84 * _LAUNCH, grouped):
+        return False
+    if 82 * _LAUNCH + experts * _LOOP + grouped < batched:
+        return True
+    # Asked last and only where it decides: about 40 us on the host of a T4.
+    return _has_grouped_mm_kernel(weight) and _triton_serves_grouped_mm(module, hidden_states, top_k_index)
+
+
 def _batched_mm_is_faster(module, hidden_states, top_k_index) -> bool:
     if _TRANSFORMERS_BATCHED_MM is None or torch.is_grad_enabled():
         return False
     if _DECODING_DEPTH:
-        return True
+        return not _grouped_mm_writes_faster(module, hidden_states, top_k_index)
     if _TRANSFORMERS_CHOOSER is None or not _on_a_card_with_slow_grouped_mm(module):
         return False
     if _TRANSFORMERS_CHOOSER(module, hidden_states, top_k_index) != "batched_mm":

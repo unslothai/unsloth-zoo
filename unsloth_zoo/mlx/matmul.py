@@ -2367,42 +2367,213 @@ def simd_record_products(x, weights, bits, operands=None, residual=None, group_s
 @functools.cache
 def _record_tile(layout):
     header = nax._mlx_kernel_header("steel/gemm/loader.h") + nax._mlx_kernel_header("steel/gemm/mma.h")
-    src = layout.constants + "constexpr int BK=128*V/BN, LD=BK+8;" + """
+    src = layout.constants + """
+    static_assert((BM==32||BM==64)&&(BN==32||BN==64),"BlockMMA tile");
+    constexpr int BK=128*V/BN, LD=BK+8;
     threadgroup X wa[BN*LD],xa[BM*LD];
-    const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W;
+    const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W,M=x_shape[0];
     const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;
     uint col=threadgroup_position_in_grid.x,row=threadgroup_position_in_grid.y;
+    const uint tiles=(M+BM-1)/BM;
+    const bool short_tail=BM==64 && BN==64 && M%BM && M%BM<=32;
     if(threadgroups_per_grid.y==1){
         const uint width=N/BN,start=col/(4*width)*4,pos=col%(4*width);
-        const uint height=min(4u,(uint(x_shape[0])+BM-1)/BM-start);
-        row=start+pos%height;
-        col=pos/height;
+        const uint height=min(4u,tiles-start);
+        if(short_tail && start+height==tiles){
+            row=col/width;
+            col%=width;
+        }else{
+            row=start+pos%height;
+            col=pos/height;
+        }
     }
     const uint n0=BN*col,m0=BM*row;
     const uint n=n0+tid/(BK/V);
-    mlx::steel::BlockMMA<X,U,BM,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
     const uint part=threadgroup_position_in_grid.z, span=K/threadgroups_per_grid.z;
-    const short rows=min(uint(BM),uint(x_shape[0])-m0);
-    mlx::steel::BlockLoader<X,BM,BK,LD,1,128> load(x+ulong(m0)*K+part*span,K,xa,sg,lane);
+    const short rows=min(uint(BM),M-m0);
+    """
+    block = """
+    mlx::steel::BlockMMA<X,U,H,BN,BK,2,2,false,true,LD,LD> mma(sg,lane);
+    mlx::steel::BlockLoader<X,H,BK,LD,1,128> load(x+ulong(m0)*K+part*span,K,xa,sg,lane);
     for(uint k=part*span;k<(part+1)*span;k+=BK){
         const uint g=G-K/S+k/S,chunk=(k%S)/V+tid%(BK/V);
         """ + layout.read() + """
         threadgroup_barrier(mem_flags::mem_threadgroup);
         threadgroup X *v=wa+LD*(tid/(BK/V))+V*(tid%(BK/V));
         """ + layout.expand("X") + """
-        if(rows==BM)load.load_unsafe();
+        if(rows==H)load.load_unsafe();
         else load.load_safe(short2(BK,rows));
         threadgroup_barrier(mem_flags::mem_threadgroup);
         mma.mma(xa,wa);
         load.next();
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    device U *dst=y+(ulong(part)*x_shape[0]+m0)*N+n0;
-    if(rows==BM)mma.store_result(dst,N);
+    device U *dst=y+(ulong(part)*M+m0)*N+n0;
+    if(rows==H)mma.store_result(dst,N);
     else mma.store_result_safe(dst,N,short2(BN,rows));
     """
+    src += ("if(short_tail && rows<=32){constexpr int H=32;" + block
+            + "}else{constexpr int H=BM;" + block + "}")
     return mx.fast.metal_kernel(name=f"lane_record_prefill_{layout.bits}_{layout.group}", input_names=["x", "w"], output_names=["y"],
                                 header=header, source=src)
+
+
+@functools.cache
+def _record_wide_tile(layout):
+    if layout.span != 16:
+        raise ValueError("wide prefill tile requires 16-code spans")
+    header = "#pragma clang fp reassociate(off)\n" + nax._QMM_HEADER
+    rw = max(1, (layout.span * layout.bits + 31) // 32)
+    expand = "".join(
+        f"*((threadgroup vec<X,4>*)(v+{i}))=vec<X,4>("
+        + ",".join(f"X(float({layout.value(i + j)})*s_f+b_f)" for j in range(4))
+        + ");\n"
+        for i in range(0, 16, 4)
+    )
+
+    def mpp_block(sub_rows, full):
+        a_ext = f"{sub_rows}" if full else "int(max(rows_sg,1u))"
+        a_slice = f"a.template slice<32,{sub_rows}>(int(k),0)" if full else "a.slice(int(k),0)"
+        guard = "" if full else "if(r<rows_sg)"
+        run_guard = "" if full else "if(rows_sg)"
+        return (
+            "{"
+            f"constexpr int R={sub_rows};"
+            "const uint m_sg=m0+sg_m*R,rows_sg=m_sg<M?min(uint(R),M-m_sg):0u;"
+            f"tensor<device X,dextents<int,2>,tensor_inline> a((device X*)x+ulong(min(m_sg,M-1))*K,dextents<int,2>{{int(K),{a_ext}}},array<int,2>{{1,int(K)}});"
+            "tensor<threadgroup X,dextents<int,2>,tensor_inline> bt0(col_wa,dextents<int,2>{32,32},array<int,2>{1,32}),bt1(col_wa+2048,dextents<int,2>{32,32},array<int,2>{1,32});"
+            "auto b0=bt0.template slice<32,32>(0,0),b1=bt1.template slice<32,32>(0,0);"
+            "constexpr auto desc=matmul2d_descriptor(R,32,32,false,true,false,matmul2d_descriptor::mode::multiply_accumulate);"
+            "matmul2d<desc,execution_simdgroups<1>> op;"
+            f"auto a0={a_slice.replace('int(k)','0')};"
+            "auto acc=op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a0)>,metal::remove_addrspace_t<decltype(b0)>,float>();"
+            '_Pragma("unroll") for(ushort i=0;i<acc.get_capacity();++i)acc[i]=0.0f;'
+            f"alignas(16) uint raw[{rw}]={{}}; thread uchar *data=(thread uchar*)raw; vec<T,2> sb;"
+            "{const uint g=G-K/S,chunk=sub;" + layout.access() + "sb=as_type<vec<T,2>>(w[(n/32*G+g+1)*(32*W)-32+n%32]);}"
+            "for(uint k=0;k<K;k+=32){"
+            "const uint step=(k>>5)&1;"
+            "threadgroup X *v=wa+step*2048+32*(tid/2)+V*sub;"
+            "const float s_f=float(sb.x),b_f=float(sb.y);" + expand
+            + "threadgroup_barrier(mem_flags::mem_threadgroup);"
+            "const uint kn=k+32;"
+            "if(kn<K){const uint g=G-K/S+kn/S,chunk=(kn%S)/V+sub;" + layout.access()
+            + "if(!(kn%S))sb=as_type<vec<T,2>>(w[(n/32*G+g+1)*(32*W)-32+n%32]);}"
+            f"{run_guard}{{auto as={a_slice};if(step)op.run(as,b1,acc);else op.run(as,b0,acc);}}"
+            "}"
+            "threadgroup U *sums=reinterpret_cast<threadgroup U*>(wa);"
+            "for(uint turn=0;turn<4;++turn){"
+            "threadgroup_barrier(mem_flags::mem_threadgroup);"
+            "if(turn!=sg||!rows_sg)continue;"
+            '_Pragma("unroll") for(ushort i=0;i<acc.get_capacity();++i){'
+            "if(!acc.is_valid_element(i))continue;"
+            "const auto idx=acc.get_multidimensional_index(i);"
+            "sums[uint(idx[1])*32+uint(idx[0])]=U(float(acc[i]));}"
+            "simdgroup_barrier(mem_flags::mem_threadgroup);"
+            "device U *dst=y+ulong(m_sg)*N+n0+sg_n*32;"
+            f"for(uint r=0;r<{sub_rows};++r){guard}dst[ulong(r)*N+lane]=sums[r*32+lane];"
+            "}}"
+        )
+
+    src = (
+        layout.constants
+        + "alignas(16) threadgroup X wa[2*64*32];\n"
+        + "const uint K=x_shape[1],N=w_shape[0],G=w_shape[1]/W,M=x_shape[0];\n"
+        + "const uint tid=thread_index_in_threadgroup,sg=simdgroup_index_in_threadgroup,lane=thread_index_in_simdgroup;\n"
+        + "uint col=threadgroup_position_in_grid.x,row=threadgroup_position_in_grid.y;\n"
+        + "const uint tiles=(M+95)/96;\n"
+        + "const bool short_tail=M%96 && M%96<=64;\n"
+        + "if(threadgroups_per_grid.y==1){"
+        + "const uint width=N/64,start=col/(2*width)*2,pos=col%(2*width),height=min(2u,tiles-start);"
+        + "if(short_tail && start+height==tiles){row=col/width;col%=width;}else{row=start+pos%height;col=pos/height;}}\n"
+        + "const uint sg_m=sg/2,sg_n=sg%2,n0=64*col,m0=96*row,sub=tid%2,n=n0+tid/2,rows=min(96u,M-m0);\n"
+        + "threadgroup X *col_wa=wa+sg_n*1024;\n"
+        + "if(rows==96)" + mpp_block(48, True)
+        + "else if(rows<=32)" + mpp_block(16, False)
+        + "else if(rows<=64)" + mpp_block(32, False)
+        + "else " + mpp_block(48, False)
+    )
+    return mx.fast.metal_kernel(name=f"lane_record_wide_{layout.bits}_{layout.group}", input_names=["x", "w"], output_names=["y"],
+                                header=header, source=src)
+
+
+_RECORD_WIDE_READY = set()
+
+
+def probe_simd_record_wide(*specs):
+    if specs and isinstance(specs[0], int):
+        specs = (specs,)
+    for bits, group_size, dtype_name in specs:
+        dtype = getattr(mx, dtype_name)
+        layout = _LaneRecord(bits, group_size)
+        k = 3 * group_size
+        x = mx.random.normal((173, k), key=mx.random.key(bits + 11)).astype(dtype)
+        w = mx.random.normal((128, k), key=mx.random.key(group_size + 19)).astype(dtype)
+        packed = simd_record_pack(mx.quantize(w, group_size=group_size, bits=bits), bits, group_size).reshape(128, -1)
+        base = _record_tile(layout)
+        wide = _record_wide_tile(layout)
+        for out_dt, z in ((mx.float32, x[:173]), (dtype, x[:173]), (dtype, x[:149]), (dtype, x[:121]), (dtype, x[:109, group_size:])):
+            m = z.shape[0]
+            ref = base(
+                inputs=[z, packed], template=[("T", dtype), ("X", dtype), ("U", out_dt), ("BM", 64), ("BN", 64)],
+                grid=(128 * 2 * -(-m // 64), 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(m, 128)], output_dtypes=[out_dt])[0]
+            got = wide(
+                inputs=[z, packed], template=[("T", dtype), ("X", dtype), ("U", out_dt)],
+                grid=(128 * 2 * -(-m // 96), 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(m, 128)], output_dtypes=[out_dt])[0]
+            assert _settled_equal(got, ref), (bits, group_size, dtype_name, m)
+
+
+RECORD_WIDE_PROBE_KEY = "record_wide:" + hashlib.sha256(
+    (nax._QMM_HEADER + inspect.getsource(_LaneRecord) + inspect.getsource(_record_wide_tile) + inspect.getsource(_record_tile)
+     + inspect.getsource(probe_simd_record_wide)).encode()
+).hexdigest()[:12]
+
+
+def compile_simd_record_wides(formats):
+    pending = tuple(sorted(
+        {(b, gs, dt) for b, gs, dt in formats
+         if gs >= 64 and dt in (mx.bfloat16, mx.float16) and (b, gs, dt) not in _RECORD_WIDE_READY},
+        key=lambda t: (t[0], t[1], str(t[2])),
+    ))
+    if not pending:
+        return
+    specs = tuple((b, gs, "bfloat16" if dt == mx.bfloat16 else "float16") for b, gs, dt in pending)
+    if nax.kernel_probe_passed(RECORD_WIDE_PROBE_KEY, __name__, "probe_simd_record_wide", lane_qmm_available, args=specs):
+        admitted = pending
+    elif len(pending) > 1:
+        admitted = tuple(
+            item for item, spec in zip(pending, specs)
+            if nax.kernel_probe_passed(RECORD_WIDE_PROBE_KEY, __name__, "probe_simd_record_wide", lane_qmm_available, args=(spec,))
+        )
+    else:
+        return
+    for b, gs, dt in admitted:
+        layout = _LaneRecord(b, gs)
+        try:
+            mx.eval(_record_wide_tile(layout)(
+                inputs=[mx.zeros((1, gs), dt), mx.zeros((64, layout.words), mx.uint32)],
+                template=[("T", dt), ("X", dt), ("U", dt)],
+                grid=(128, 1, 1), threadgroup=(128, 1, 1),
+                output_shapes=[(1, 64)], output_dtypes=[dt])[0])
+            _RECORD_WIDE_READY.add((b, gs, dt))
+        except (RuntimeError, ValueError) as error:
+            _unless_failed_buffer(error)
+
+
+def compile_simd_record_wide(bits, group_size, dtype):
+    compile_simd_record_wides(((bits, group_size, dtype),))
+    return (bits, group_size, dtype) in _RECORD_WIDE_READY
+
+
+@functools.cache
+def _compile_record_tile(bits, group_size, dtype, bm, bn, out):
+    layout = _LaneRecord(bits, group_size)
+    mx.eval(_record_tile(layout)(
+        inputs=[mx.zeros((1, group_size), dtype), mx.zeros((bn, layout.words), mx.uint32)],
+        template=[("T", dtype), ("X", dtype), ("U", out), ("BM", bm), ("BN", bn)],
+        grid=(128, 1, 1), threadgroup=(128, 1, 1),
+        output_shapes=[(1, bn)], output_dtypes=[out])[0])
 
 
 def record_prefill_grid(m, n, group_size):
@@ -2414,22 +2585,49 @@ def record_prefill_grid(m, n, group_size):
             return (threads, 1, 1)
 
 
-def simd_record_prefill(x, w, b, group_size=64):
+def _simd_record_plan(m, n, k, bits, group_size, dtype, x_dtype):
     from .repack import _native_simd_qmm_splits
 
+    parts = _native_simd_qmm_splits(m, n, k, group_size)
+    grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
+    # Small grids leave cores idle. Use the same 512 small-tile budget as split-K.
+    if grid and grid[0] <= 128 * 128:
+        return False, 32, 32, 1, (128 * (n // 32) * -(-m // 32), 1, 1), x_dtype
+    if (grid and x_dtype == dtype and (bits, group_size, dtype) in _RECORD_WIDE_READY
+            and (tiles := (n // 64) * -(-m // 96)) > 256):
+        return True, 96, 64, 1, (128 * tiles, 1, 1), x_dtype
+    bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
+    bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64
+    if bn == 64 and 64 < m <= 96 and (threads := 128 * (n // 32) * 3) < 1 << 31:
+        bn = 32
+        grid = (threads, 1, 1)
+    out = x_dtype if parts == 1 else mx.float32
+    return False, bm, bn, parts, grid or (128 * (n // bn), -(-m // bm), parts), out
+
+
+def warm_simd_record_prefill(n, k, bits, group_size, dtype, *, probe=True):
+    if probe and group_size >= 64 and n % 64 == 0:
+        compile_simd_record_wide(bits, group_size, dtype)
+    for m in (1024, 2048):
+        wide, bm, bn, _, _, out = _simd_record_plan(m, n, k, bits, group_size, dtype, dtype)
+        if not wide:
+            _compile_record_tile(bits, group_size, dtype, bm, bn, out)
+
+
+def simd_record_prefill(x, w, b, group_size=64):
     dtype = _record_dtype(w)
     if x.dtype != dtype:
         x = x.astype(mx.result_type(x.dtype, dtype))
     m, n = x.shape[0], w.shape[0]
-    parts = _native_simd_qmm_splits(m, n, x.shape[1], group_size)
+    wide, bm, bn, parts, grid, out = _simd_record_plan(m, n, x.shape[1], b, group_size, dtype, x.dtype)
     layout = _LaneRecord(b, group_size)
-    grid = record_prefill_grid(m, n, group_size) if parts == 1 else None
-    bm = 32 if not grid and (parts > 1 or 0 < m % 64 <= 32) else 64
-    bn = 32 if parts > 1 or n % 64 or group_size == 32 else 64
-    out = x.dtype if parts == 1 else mx.float32
+    if wide:
+        return _record_wide_tile(layout)(
+            inputs=[x, w.reshape(n, -1)], template=[("T", dtype), ("X", x.dtype), ("U", out)],
+            grid=grid, threadgroup=(128, 1, 1), output_shapes=[(m, n)], output_dtypes=[out])[0]
     y, = _record_tile(layout)(
         inputs=[x, w.reshape(n, -1)], template=[("T", dtype), ("X", x.dtype), ("U", out), ("BM", bm), ("BN", bn)],
-        grid=grid or (128 * (n // bn), -(-m // bm), parts), threadgroup=(128, 1, 1),
+        grid=grid, threadgroup=(128, 1, 1),
         output_shapes=[(m, n) if parts == 1 else (parts, m, n)], output_dtypes=[out])
     return y if parts == 1 else mx.sum(y, axis=0).astype(x.dtype)
 

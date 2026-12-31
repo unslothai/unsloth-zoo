@@ -25,6 +25,7 @@ import contextlib
 import traceback
 import re
 import pathlib
+from contextvars import ContextVar
 from typing import Optional
 from filelock import FileLock
 import ast
@@ -241,11 +242,27 @@ def current_rank():
     return os.environ.get("RANK", "0")
 pass
 
+_RANK_ALONE = ContextVar("unsloth_rank_alone", default = False)
+
+@contextlib.contextmanager
+def rank_alone():
+    """Each rank does this work for itself, as before init_process_group: a rank that skips it holds nobody up."""
+    token = _RANK_ALONE.set(True)
+    try:
+        yield
+    finally:
+        _RANK_ALONE.reset(token)
+pass
+
+def is_rank_alone():
+    return _RANK_ALONE.get()
+pass
+
 def distributed_function(n = 1, function = None, *args, **kwargs):
     assert function is not None
 
     # torchrun may run this before init_process_group(): https://github.com/unslothai/unsloth/issues/3703
-    if not torch_distributed_is_initialized():
+    if is_rank_alone() or not torch_distributed_is_initialized():
         out = function(*args, **kwargs)
         return out if n == 1 else out
 
@@ -310,7 +327,7 @@ pass
 
 def distributed_any(value):
     """Every rank has to call this."""
-    if not torch_distributed_is_initialized():
+    if is_rank_alone() or not torch_distributed_is_initialized():
         return bool(value)
 
     # Not all_gather_object: its NCCL buffers land on cuda:0 before set_device.

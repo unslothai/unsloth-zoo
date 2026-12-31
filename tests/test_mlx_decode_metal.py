@@ -3576,6 +3576,148 @@ def _inkling2_loop_model(hidden = 128, normalize_values = True):
     return ink, cfg, model
 
 
+@pytest.fixture
+def inkling2_quantized_head(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language", reason = "mlx-vlm < 0.8.1 has no Inkling 2")
+
+    monkeypatch.setenv("UNSLOTH_MLX_INKLING2_PROMOTED_HEAD", "1")
+    model = ink.LanguageModel.__new__(ink.LanguageModel)
+    nn.Module.__init__(model)
+    model.model = nn.Module()
+    model.model.embed_norm = nn.RMSNorm(64)
+    model.model.embed_norm.weight = mx.ones((64,), mx.bfloat16)
+    model.config = SimpleNamespace(final_logit_softcapping = 12.0, unpadded_vocab_size = 63)
+    dense = nn.Linear(64, 64, bias = True)
+    dense.weight = dense.weight.astype(mx.bfloat16)
+    dense.bias = dense.bias.astype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear.from_linear(dense, group_size = 32, bits = 4)
+    model.eval()
+    mx.eval(model.parameters())
+    return model, mx.random.normal((1, 3, 64)).astype(mx.bfloat16)
+
+
+def test_inkling2_promoted_head_reuses_tables_outside_saved_parameters(inkling2_quantized_head, tmp_path, monkeypatch):
+    from mlx.utils import tree_flatten
+    from mlx_vlm.generate.common import wired_limit
+
+    model, h = inkling2_quantized_head
+    head = model.lm_head
+    original = dict(tree_flatten(model.parameters()))
+    reference = model._logits_from_norm(h)
+    last_row = model._logits_from_norm(h[:, -1:])
+    mx.eval(reference, last_row)
+    qmm, operands = mx.quantized_matmul, []
+
+    def record_qmm(x, weight, scales, biases, **kwargs):
+        operands.append((scales, biases))
+        return qmm(x, weight, scales, biases, **kwargs)
+
+    @contextlib.contextmanager
+    def record_operands():
+        with monkeypatch.context() as patch_qmm:
+            patch_qmm.setattr(mx, "quantized_matmul", record_qmm)
+            patch_qmm.setattr(decode.repack, "_native_qmm", record_qmm)
+            yield
+
+    decode.serve_inference_only(model)
+    try:
+        with decode.inference_scopes(model, ("batch",), fast_verify = False):
+            with record_operands():
+                got = model._logits_from_norm(h)
+                tables = vars(model)[decode._PROMOTED_HEAD].held[-1]
+                got_last = model._logits_from_norm(h[:, -1:])
+            assert len(operands) == 2
+            assert all(scales is tables[0] and biases is tables[1] for scales, biases in operands)
+            assert all(a.dtype == mx.float32 for a in tables)
+            _equal(got, reference)
+            _equal(got_last, last_row)
+            assert vars(model)[decode._PROMOTED_HEAD].held[-1] is tables
+            current = dict(tree_flatten(model.parameters()))
+            assert current.keys() == original.keys()
+            assert all(current[key] is value for key, value in original.items())
+            monkeypatch.setattr(decode, "_wired_limit_of", lambda size, streams: size)
+            assert decode._sized_wired_limit(wired_limit, model, None) == sum(
+                a.nbytes for a in (*original.values(), *tables))
+            path = str(tmp_path / "model.safetensors")
+            mx.save_safetensors(path, current)
+            saved = mx.load(path)
+            assert saved.keys() == original.keys()
+            for name in ("scales", "biases"):
+                assert saved[f"lm_head.{name}"].dtype == mx.bfloat16
+                _equal(saved[f"lm_head.{name}"], head[name])
+        with decode.inference_scopes(model, ("batch",), fast_verify = False):
+            assert vars(model)[decode._PROMOTED_HEAD].held[-1] is tables
+    finally:
+        decode.release_inference_only(model)
+    assert decode._PROMOTED_HEAD not in vars(model)
+    assert "_logits_from_norm" not in vars(model)
+
+    with contextlib.ExitStack() as first:
+        first.enter_context(decode.exact_inkling2_promoted_head(model))
+        _equal(model._logits_from_norm(h), reference)
+        tables = vars(model)[decode._PROMOTED_HEAD].held[-1]
+        with decode.exact_inkling2_promoted_head(model):
+            first.close()
+            with record_operands():
+                _equal(model._logits_from_norm(h[:, -1:]), last_row)
+            assert len(operands) == 3
+            scales, biases = operands[-1]
+            assert scales is tables[0] and biases is tables[1]
+            assert vars(model)[decode._PROMOTED_HEAD].held[-1] is tables
+    assert decode._PROMOTED_HEAD not in vars(model)
+    assert "_logits_from_norm" not in vars(model)
+
+
+@pytest.mark.parametrize("field", ["scales", "biases"])
+def test_inkling2_promoted_head_falls_back_after_in_place_edit(inkling2_quantized_head, field):
+    model, h = inkling2_quantized_head
+    native = type(model)._logits_from_norm
+    head = model.lm_head
+    source = head[field]
+    with decode.exact_inkling2_promoted_head(model):
+        before = model._logits_from_norm(h)
+        mx.eval(before)
+        state = vars(model)[decode._PROMOTED_HEAD]
+        assert state.held is not None
+        source[23, 1] = source[23, 1] + 0.5
+        assert head[field] is source
+        reference = native(model, h)
+        got = model._logits_from_norm(h)
+        _equal(got, reference)
+        assert not bool(mx.array_equal(before[..., 23], reference[..., 23]).item())
+        assert state.held is None and state.stale
+
+
+def test_inkling2_promoted_head_defers_to_training_and_replaced_head(inkling2_quantized_head, monkeypatch):
+    from mlx_lm.tuner.lora import LoRALinear
+    from mlx_vlm.models.inkling2 import language
+
+    model, h = inkling2_quantized_head
+    native = type(model)._logits_from_norm
+    head = model.lm_head
+    with decode.exact_inkling2_promoted_head(model):
+        before = model._logits_from_norm(h)
+        mx.eval(before)
+        model.train()
+        model.lm_head.eval()
+        model.lm_head.biases[:, 1] = model.lm_head.biases[:, 1] + 0.5
+        _equal(model._logits_from_norm(h), native(model, h))
+        assert not vars(model)[decode._PROMOTED_HEAD].stale
+        model.lm_head = LoRALinear.from_base(model.lm_head, r = 4)
+        model.lm_head.lora_b = mx.ones_like(model.lm_head.lora_b)
+        model.eval()
+        expected = native(model, h)
+        _equal(model._logits_from_norm(h), expected)
+        assert not bool(mx.array_equal(expected, before).item())
+
+    monkeypatch.setattr(language, "LanguageModel", type("LanguageModel", (nn.Module,), {}))
+    missing_method = language.LanguageModel().eval()
+    missing_method.lm_head = head
+    for candidate in (model, missing_method):
+        with decode.exact_inkling2_promoted_head(candidate):
+            assert decode._PROMOTED_HEAD not in vars(candidate)
+
+
 def test_exact_inkling2_attn_res_matches_stock_and_fuses_via_inference_scopes(monkeypatch):
     ink, cfg, model = _inkling2_loop_model(hidden = 256, normalize_values = True)
     ids_b2 = mx.array([[1, 5], [3, 7]], mx.int32)
@@ -3648,6 +3790,106 @@ def test_exact_inkling2_attn_res_state_limit_and_gemv_boundary(monkeypatch):
     with decode.exact_inkling2_attn_res(wide):
         mx.eval(wide([], mx.ones((1, 1, 2 * H))))
     assert launched == [limit] * 4 and list(decode._ATTN_RES_VERIFIED.values()) == [True]
+
+
+@pytest.mark.parametrize("count, norm_dtype, probe", [
+    (4, mx.float32, "real"), (4, mx.float32, "reject"),
+    pytest.param(4, mx.bfloat16, "real", id = "bf16-real"),
+    pytest.param(4, mx.bfloat16, "rounding", id = "bf16-rounding"),
+    (1, None, "real"), (decode._ATTN_RES_MAX_STATES, None, "real"),
+])
+def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatch, count, norm_dtype, probe):
+    bad_kernel = probe == "reject"
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden, rows = 512, 40
+    normalize_values = norm_dtype is not None or count == 1
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = normalize_values), 1).eval()
+    ar.query = mx.random.normal((hidden,), key = mx.random.key(13)) * 0.25
+    keys = mx.random.split(mx.random.key(24), count)
+    blocks = [mx.random.normal((1, rows, hidden), key = key).astype(mx.bfloat16) for key in keys[:-1]]
+    partial = mx.random.normal((1, rows, hidden), key = keys[-1]) * 4
+    out_dtype = norm_dtype or mx.float32
+    norm, expected = None, ar(blocks, partial)
+    if norm_dtype is not None:
+        norm = nn.RMSNorm(hidden, eps = 1e-5).eval()
+        norm.weight = 0.5 + mx.arange(hidden, dtype = mx.float32) / hidden
+        expected = norm(expected[..., 0, :]).astype(out_dtype)
+    launch, calls, verdicts = decode._attn_res_prefill_launch, [], {}
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+    native = ink._attention_residual
+    low_precision = out_dtype == mx.bfloat16
+    if low_precision:
+        short_blocks, short_partial = [b[:, :1] for b in blocks], partial[:, :1]
+        short = decode._try_fused_attn_res(native, ar, short_blocks, short_partial, norm, out_dtype)
+        assert short is not None
+        _equal(short, norm(ar(short_blocks, short_partial)[..., 0, :]).astype(out_dtype))
+
+    def instrument(blocks, partial, query, normalize_values, weight, eps, dtype):
+        result = launch(blocks, partial, query, normalize_values, weight, eps, dtype)
+        flat = result.reshape(-1, hidden)
+        calls.append(flat.shape[0])
+        if bad_kernel:
+            return mx.concatenate([flat[:1], flat[1:] + 0.01]).reshape(result.shape)
+        if probe == "rounding" and flat.shape[0] == 2:
+            stock = native(mx.stack([*blocks, partial], axis = -2), query, normalize_values)
+            stock = mx.fast.rms_norm(stock[..., 0, :], weight, eps).astype(dtype).reshape(-1, hidden)
+            bits = stock.view(mx.uint16).at[1, 0].add(1)
+            return bits.view(dtype).reshape(result.shape)
+        return result
+
+    monkeypatch.setattr(decode, "_attn_res_prefill_launch", instrument)
+    for _ in range(2):
+        got = decode._try_fused_attn_res(native, ar, blocks, partial, norm, out_dtype)
+        if bad_kernel:
+            assert got is None
+        else:
+            assert got is not None and got.dtype == out_dtype
+            np.testing.assert_allclose(np.array(got.astype(mx.float32)), np.array(expected.astype(mx.float32)),
+                                       atol = 2e-6, rtol = mx.finfo(out_dtype).eps if low_precision else 2e-6)
+    assert calls == ([2] if bad_kernel else [2, rows, rows])
+    assert list(verdicts.values()) == ([True] if low_precision else []) + [not bad_kernel]
+
+
+@pytest.mark.parametrize("transform", ["grad", "query_grad", "vjp", "jvp", "vmap", "compile", "export"])
+def test_inkling2_attn_res_prefill_falls_back_under_transforms(monkeypatch, tmp_path, transform):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden, rows = 512, 40
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), 1).eval()
+    keys = mx.random.split(mx.random.key(19), 3)
+    ar.query = mx.random.normal((hidden,), key = keys[0])
+    blocks = [mx.random.normal((1, rows, hidden), key = keys[1])]
+    partial = mx.random.normal((1, rows, hidden), key = keys[2])
+    # Compile would fuse a captured lazy array's own graph into the first of the two traces.
+    mx.eval(ar.query, blocks, partial)
+    fn = lambda x: ar(blocks, x).sum()
+    sig = mx.ones_like(partial)
+    verdicts = {}
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+
+    def transformed():
+        if transform == "grad":
+            return mx.grad(fn)(partial)
+        if transform == "query_grad":
+            return nn.value_and_grad(ar, lambda: fn(partial))()[1]["query"]
+        if transform == "vjp":
+            return mx.vjp(fn, [partial], [mx.array(1.0)])[1][0]
+        if transform == "jvp":
+            return mx.jvp(fn, [partial], [sig])[1][0]
+        if transform == "vmap":
+            return mx.vmap(fn)(mx.stack([partial, -partial]))
+        if transform == "compile":
+            return mx.compile(lambda x: fn(x))(partial)
+        path = str(tmp_path / "attn_res.mlxfn")
+        mx.export_function(path, fn, partial)
+
+    expected = transformed()
+    with decode.exact_inkling2_attn_res(ar):
+        mx.eval(fn(partial))
+        assert list(verdicts.values()) == [True]
+        monkeypatch.setattr(decode, "_attn_res_prefill_launch", lambda *args: pytest.fail("Metal launch while tracing"))
+        got = transformed()
+        if expected is not None:
+            _equal(got.reshape(-1), expected.reshape(-1))
 
 
 def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
