@@ -139,7 +139,7 @@ def test_t4_merge_equals_the_merge_on_other_cards_and_writes_the_shard_once(tmp_
     # A folder that an older version filled on a T4: its pieces and their index must not stay.
     t4 = tmp_path / "t4"
     t4.mkdir()
-    names = [f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)]
+    names = [f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)] + ["temp_split_0a1b2c3d_000.safetensors"]
     for name in names: save_file({"old": torch.zeros(2)}, str(t4 / name))
     (t4 / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {"old": names[0]}}))
     _as_t4_with_large_single_shard(monkeypatch)

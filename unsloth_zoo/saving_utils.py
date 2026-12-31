@@ -5419,7 +5419,10 @@ def _check_disk_for_dequantized_export(save_directory, filenames, output_dtype, 
 pass
 
 
-_EXPORT_WEIGHT_SHARD = re.compile(r"model-\d{5}-of-\d{5}\.safetensors|pytorch_model-\d{5}-of-\d{5}\.bin")
+# temp_split_*: earlier versions left these pieces behind when a split on a T4 failed.
+_EXPORT_WEIGHT_SHARD = re.compile(
+    r"model-\d{5}-of-\d{5}\.safetensors|pytorch_model-\d{5}-of-\d{5}\.bin|temp_split_[0-9a-f]{8}_\d{3}\.safetensors"
+)
 _EXPORT_WEIGHT_FILES = (
     "model.safetensors", "model.safetensors.index.json",
     "pytorch_model.bin", "pytorch_model.bin.index.json",
