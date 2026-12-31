@@ -160,6 +160,12 @@ def test_tensor_ids(tokenizer):
     assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer) == ({END}, {THINK})
 
 
+@pytest.mark.parametrize("fields", [{"assistant_masks": [0, 1, 1, 0, 0]}, {"seq_lengths": [3, 2]}])
+def test_shared_stop_before_a_different_suffix(tokenizer, caplog, fields):
+    row = {"input_ids": [3, 4, END, 3, tokenizer.eos_token_id], **fields}
+    assert "trainable_token_indices = [41]" in _said(_lora(_model()), tokenizer, [row], caplog)
+
+
 def test_pictures_are_not_decoded_to_look_for_tokens(tokenizer, monkeypatch):
     from datasets import Image
     row = {"input_ids": ROW, "image": {"bytes": b"no picture", "path": None}}
@@ -185,4 +191,4 @@ def test_the_cpu_trainer_says_it_too(tokenizer, monkeypatch):
         def __init__(self, model = None, args = None, **kwargs):
             self.model, self.processing_class, self.train_dataset = model, tokenizer, ["rows"]
     _make_cpu_sft_trainer(SFT)(model = None, args = SimpleNamespace(dataset_num_proc = None))
-    assert said == [(None, tokenizer, ["rows"])]
+    assert said == [(None, tokenizer, ["rows"], False)]
