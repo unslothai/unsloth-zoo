@@ -257,6 +257,7 @@ def test_vl_merge_refuses_when_the_bridge_is_unavailable(tmp_path, monkeypatch):
     _skip_unless_vl_available()
     base_dir, out_dir, base_tensors, peft_model, _ = _stage_tiny_vl(str(tmp_path))
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
+    monkeypatch.setattr(SU, "_LoaderNames", lambda model: None)
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
 
     with pytest.raises(PartialLoraMergeError) as excinfo:
@@ -281,6 +282,7 @@ def test_partial_merge_escape_hatch_downgrades_the_refusal(tmp_path, monkeypatch
     _skip_unless_vl_available()
     base_dir, out_dir, base_tensors, peft_model, _ = _stage_tiny_vl(str(tmp_path))
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
+    monkeypatch.setattr(SU, "_LoaderNames", lambda model: None)
     monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
 
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)

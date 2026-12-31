@@ -126,6 +126,7 @@ def test_a_merge_that_places_no_lora_module_refuses(tmp_path, remote_class, monk
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
 
+    monkeypatch.setattr(SU, "_LoaderNames", lambda model: None)
     with pytest.raises(PartialLoraMergeError, match = "none of the"):
         H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
 
@@ -146,12 +147,14 @@ def _lora(out_features, in_features):
     return SU.LoraStats(module, torch.zeros(2, in_features), torch.ones(out_features, 2), 1.0)
 
 
-def test_adapters_only_on_an_omitted_tower_still_save(monkeypatch):
-    """Every target is in a component the export omits."""
+def test_trained_adapters_on_a_tower_the_file_lacks_refuse(monkeypatch):
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
     lora = _lora_weights({f"model.vision_tower.layers.{i}.attn.q_proj": _lora(48, 48) for i in range(2)})
     shapes = {f"model.layers.{i}.self_attn.q_proj": (32, 32) for i in range(2)}
     disk = ({k + ".weight" for k in shapes}, shapes)
+    with pytest.raises(PartialLoraMergeError, match = "vision_tower.layers.0.attn.q_proj"):
+        SU._check_lora_merge_is_complete(None, [], lora, "LlamaForCausalLM", disk = disk)
+    for stats in lora.values(): stats.lora_B.zero_()  # not trained: nothing is lost
     assert SU._check_lora_merge_is_complete(None, [], lora, "LlamaForCausalLM", disk = disk) == {}
 
 
@@ -179,11 +182,12 @@ def test_the_merged_class_wins_over_a_same_named_remote_class(remote_class, monk
 
 
 @pytest.mark.parametrize("tower", ["vision_tower", "vit", "visual.clip"])
-def test_an_omitted_tower_sharing_names_and_shapes_with_the_text_model_still_saves(monkeypatch, tower):
+def test_a_tower_sharing_names_and_shapes_with_the_text_model_is_not_merged_into_it(monkeypatch, tower):
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
     lora = _lora_weights({
         f"model.{tower}.layers.{i}.self_attn.q_proj": _lora(32, 32) for i in range(2)
     })
     shapes = {f"model.language_model.layers.{i}.self_attn.q_proj": (32, 32) for i in range(2)}
     disk = ({k + ".weight" for k in shapes}, shapes)
-    assert SU._check_lora_merge_is_complete(None, [], lora, "LlamaForCausalLM", disk = disk) == {}
+    with pytest.raises(PartialLoraMergeError, match = "has no weight in this checkpoint"):
+        SU._check_lora_merge_is_complete(None, [], lora, "LlamaForCausalLM", disk = disk)

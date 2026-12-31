@@ -824,6 +824,7 @@ class LoraStats:
     delta_transposed : object = None  # ParamWrapper: True if PEFT's per-expert delta is (B_e @ A_e).T, None if unknown
     bias_already_merged : bool = False  # active adapter's lora_B_bias was already merged into base_layer.bias
     merged_other_lora_biases : tuple = ()  # (alpha, lora_B_bias) for other merged adapters with lora_bias=True
+    parts : tuple = ()              # the LoRAs this one puts together for a tensor the file stores fused
 pass
 
 
@@ -8607,7 +8608,95 @@ class _MergeModelName(str):
         name.model_class = type(model)
         name.mapping = _get_checkpoint_conversion_mapping(name)
         name.submodel_renames = _add_submodel_renames(name.mapping, model)
+        name.loader_names = _LoaderNames(model)
         return name
+
+
+class _LoaderNames:
+    """Which layers Transformers fills from a tensor of the file: one by another name, or several cut from its rows (qkv)."""
+    def __init__(self, model):
+        self.places, self.splits = {}, []
+        self.renames, self.config = [], getattr(model, "config", None)
+        try:
+            from transformers.conversion_mapping import get_model_conversion_mapping
+            from transformers.core_model_loading import WeightConverter, rename_source_key
+            for transform in get_model_conversion_mapping(model):
+                if not isinstance(transform, WeightConverter): self.renames.append(transform)
+                elif len(transform.source_patterns) == 1 and len(transform.target_patterns) > 1 and \
+                    all(type(op).__name__ in ("Chunk", "Split", "Interleave", "PermuteForRope")
+                        and getattr(op, "dim", 0) == 0 for op in transform.operations):
+                    self.splits.append((transform, [op.reverse_op for op in transform.operations[::-1]]))
+        except Exception:
+            self.renames, self.splits = [], []  # an older Transformers cuts nothing at load
+            return
+        self.rename = rename_source_key
+        self.rows = {name : module.out_features for name, module in model.named_modules()
+                     if isinstance(getattr(module, "out_features", None), int)}
+
+    def layers_of(self, key):
+        """(split or None, names of the layers filled from `key`), or None."""
+        if key not in self.places:
+            self.places[key] = None
+            for split in (*self.splits, None):
+                full, source = self.rename(key, self.renames, [] if split is None else [split[0]])
+                if split is not None and source is None: continue
+                names = [full] if split is None else \
+                    [full.replace(split[0].target_patterns[0], target, 1) for target in split[0].target_patterns]
+                if all(name.endswith(".weight") for name in names):
+                    names = [name[: -len(".weight")] for name in names]
+                    # Transformers adds the prefix of the base model where the file has none.
+                    names = next(([p + n for n in names] for p in ("", "model.") if all(p + n in self.rows for n in names)), None)
+                    if names is not None: self.places[key] = split, names
+                break
+        return self.places[key]
+
+    def put_together(self, split, names, stats):
+        """One LoRA for the fused tensor; None if a part is not a plain LoRA."""
+        split, operations = split
+        lora_A, lora_B = [], []
+        for name, part in zip(names, stats):
+            if part is None: continue
+            if part.lora_A is None or part.lora_B is None or part.magnitude is not None or part.lora_B_bias is not None \
+                or part.merged_other_lora_biases or part.lora_B.ndim != 2 or part.lora_B.shape[0] != self.rows[name]:
+                return None
+            B = part.lora_B.float()
+            rows = {target : B if n == name else B.new_zeros(self.rows[n], B.shape[1])
+                    for target, n in zip(split.target_patterns, names)}
+            for op in operations:
+                rows = op.convert(rows, source_patterns = split.target_patterns, target_patterns = split.source_patterns,
+                                  config = self.config)
+            (B,) = rows.values()
+            lora_A.append(part.lora_A.float())
+            lora_B.append(B * part.alpha)
+        return LoraStats(
+            module = None, lora_A = torch.cat(lora_A), lora_B = torch.cat(lora_B, dim = 1), alpha = 1.0,
+            parts = tuple(part for part in stats if part is not None),
+        )
+
+
+def _place_by_loader_names(converted, lora_weights, safetensor_keys, model_class_name):
+    loader = getattr(model_class_name, "loader_names", None)
+    if loader is None or not (loader.renames or loader.splits): return converted
+    key_set = {key for key in safetensor_keys if isinstance(key, str)}
+    valid_prefixes = _build_valid_prefixes(key_set)
+    unplaced = {id(stats) : key for key, stats in converted.items()
+                if isinstance(key, str) and not _lora_key_has_backing(key, key_set, valid_prefixes = valid_prefixes)}
+    if not unplaced: return converted
+    for key in sorted(key_set):  # the loader's order: one rename may wait for another
+        module_key = key.removesuffix(".weight")
+        place = loader.layers_of(key) if module_key not in converted else None
+        if place is None: continue
+        split, names = place
+        stats = [lora_weights[name] if name in lora_weights else None for name in names]
+        # A LoRA with a tensor of its own (a file that holds both names) stays there.
+        if not any(stats) or any(part is not None and id(part) not in unplaced for part in stats): continue
+        whole = stats[0] if split is None else loader.put_together(split, names, stats)
+        if whole is None: continue
+        for part in stats:
+            if part is not None: del converted[unplaced.pop(id(part))]
+        converted[module_key] = whole
+    return converted
+pass
 
 
 def _add_submodel_renames(mapping, model):
@@ -9066,7 +9155,8 @@ def _convert_lora_keys_to_safetensor_format(
         remapped = _infer_prefix_and_remap(lora_weights, safetensor_keys)
         if remapped is None:
             remapped = defaultdict(lora_weights.default_factory, lora_weights)
-        return _place_by_submodel_renames(remapped, lora_weights, safetensor_keys, model_class_name, {})
+        placed = _place_by_submodel_renames(remapped, lora_weights, safetensor_keys, model_class_name, {})
+        return _place_by_loader_names(placed, lora_weights, safetensor_keys, model_class_name)
 
     # Keep every source per target: `hunyuan_vl` maps `^model\.vit` and `^vit` onto `model.vision_tower`.
     reverse_mapping = collections.OrderedDict()
@@ -9140,9 +9230,10 @@ def _convert_lora_keys_to_safetensor_format(
         converted_lora_weights_output, mapped_from_original, lora_weights, safetensor_keys,
         key_set = shard_key_set, valid_prefixes = shard_valid_prefixes,
     )
-    return _place_by_submodel_renames(
+    placed = _place_by_submodel_renames(
         converted_lora_weights_output, lora_weights, safetensor_keys, model_class_name, reverse_mapping,
     )
+    return _place_by_loader_names(placed, lora_weights, safetensor_keys, model_class_name)
 pass
 
 
@@ -9270,6 +9361,7 @@ def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
     def _backed(key):
         if not isinstance(key, str):
             return False
+        if getattr(converted[key], "parts", ()): return key in safetensor_keys_seen or f"{key}.weight" in safetensor_keys_seen
         # all backing cases mirror the merge loop via the shared helper.
         if _lora_key_has_backing(key, safetensor_keys_seen, count_packed_mxfp4 = count_packed_mxfp4, valid_prefixes = valid_prefixes):
             return True
@@ -9299,7 +9391,7 @@ def _unbacked_trained_loras(lora_weights, safetensor_keys_seen, model_class_name
     )
     backed = _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
                                count_packed_mxfp4 = count_packed_mxfp4)
-    placed = {id(converted[key]) for key in backed}
+    placed = {id(part) for key in backed for part in (converted[key], *getattr(converted[key], "parts", ()))}
     trained = lambda t: t is not None and (t.device.type == "meta" or bool(t.any()))  # noqa: E731
     return sorted(
         key for key, stats in lora_weights.items()
