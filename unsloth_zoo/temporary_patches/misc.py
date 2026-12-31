@@ -1710,7 +1710,7 @@ def patch_modernbert_attention_mask():
         return
 
     original_update = getattr(ModernBertModel, "_update_attention_mask", None)
-    if original_update is None:
+    if original_update is None or getattr(original_update, "_unsloth_contiguous_mask", False):
         return
 
     def _update_attention_mask_contiguous(self, attention_mask, output_attentions=False):
@@ -1721,6 +1721,7 @@ def patch_modernbert_attention_mask():
             sliding_window_mask = sliding_window_mask.contiguous()
         return global_attention_mask, sliding_window_mask
 
+    _update_attention_mask_contiguous._unsloth_contiguous_mask = True
     ModernBertModel._update_attention_mask = _update_attention_mask_contiguous
 pass
 TEMPORARY_PATCHES.append(patch_modernbert_attention_mask)

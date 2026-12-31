@@ -85,12 +85,14 @@ def patch_PixtralAttention():
         return attn_output, None
 
     # Accept params v5 removed, but keep the original __signature__ for transformers._validate_model_kwargs.
-    _original_forward = target_cls.forward
+    # Not an early return: the run after compiling picks up the compiled apply_rotary_pos_emb.
+    _original_forward = getattr(target_cls.forward, "_unsloth_original_forward", target_cls.forward)
     _original_forward_signature = inspect.signature(_original_forward)
     _full_forward = forward
     def forward(self, *args, **kwargs):
         return _full_forward(self, *args, **kwargs)
     forward.__signature__ = _original_forward_signature
+    forward._unsloth_original_forward = _original_forward
 
     patch_function(
         target_cls,

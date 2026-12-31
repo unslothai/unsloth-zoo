@@ -1521,7 +1521,6 @@ def patch_peft_param_wrapper_fp4_expert_shape():
 
     _original_get_param = ParamWrapper.get_param
 
-    # wraps(): keeps the marks of the other two get_param patches, or the three wrap each other again at every load.
     @functools.wraps(_original_get_param)
     def _patched_get_param(self):
         param = _original_get_param(self)
