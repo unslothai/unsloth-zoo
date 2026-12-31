@@ -8,6 +8,7 @@ import importlib.util
 import inspect
 import itertools
 import os
+import re
 from collections.abc import Mapping
 from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
@@ -370,6 +371,54 @@ def _hidden_chunked_jsd_sum(beta, temperature, chunk_size, student, teacher, can
         )
 
     return forward
+
+
+def score_rows(model, spec, inputs):
+    """(flattened rows, head arrays) ``row_scores`` turns into logits: head inputs, or the logits when spec is None."""
+    rows, head = (forward_logits(model, inputs), ()) if spec is None else _head_inputs(model, spec, inputs)
+    return rows.reshape(-1, rows.shape[-1]), head
+
+
+def row_scores(rows, head, spec):
+    return (rows if spec is None else _project(rows, head, spec)[0]).astype(mx.float32)
+
+
+def scored_in_chunks(student, spec, chunks, score):
+    """``score(logits, *rest)`` for each (positions, *rest) of ``chunks`` at those rows of ``student``, concatenated.
+    One chunk's logits are alive at a time: the backward pass scores each chunk again."""
+    trainable, sizes = spec is not None and spec.trainable, []
+
+    @mx.custom_function
+    def forward(rows, head):
+        parts = []
+        for positions, *rest in chunks:
+            part = mx.depends(rows[positions], parts[-1]) if parts else rows[positions]
+            parts.append(score(row_scores(part, head, spec), *rest))
+        sizes[:] = [part.shape[0] for part in parts]
+        return parts[0] if len(parts) == 1 else mx.concatenate(parts)
+
+    @forward.vjp
+    def backward(primals, cotangent, _outputs):
+        rows, head = primals
+        grads, start = [mx.zeros(rows.shape), *(mx.zeros(a.shape) for a in head if trainable)], 0
+        for (positions, *rest), size in zip(chunks, sizes):
+            inputs = [rows[positions], *(head if trainable else ())]
+            inputs[0] = mx.depends(inputs[0], grads)
+            _, found = mx.vjp(
+                lambda part, *weights, rest = rest: score(row_scores(part, weights or head, spec), *rest),
+                inputs, [cotangent[start:start + size]])
+            grads = [grads[0].at[positions].add(found[0]), *(a + b for a, b in zip(grads[1:], found[1:]))]
+            start += size
+        return grads[0].astype(rows.dtype), tuple(
+            grads[1 + i].astype(a.dtype) if trainable else mx.zeros_like(a) for i, a in enumerate(head))
+
+    return forward(*student)
+
+
+def chunks_of(positions, *aligned, chunk_size = DEFAULT_CHUNK_SIZE):
+    """Host arrays of flattened positions and values aligned with them, cut into ``scored_in_chunks`` chunks."""
+    step = chunk_size or max(len(positions), 1)
+    return [tuple(mx.array(a[start:start + step]) for a in (positions, *aligned)) for start in range(0, len(positions), step)]
 
 
 def generalized_jsd_loss(
@@ -921,6 +970,183 @@ def make_gkd_on_policy_sampler(model, tokenizer, args, rollout_context = nullcon
 
     sample.writes = lambda visit: teacher_writes or student_writes(visit)
     return sample
+
+
+def _fetch(session, url, payload, login, seconds):
+    import io
+    from urllib.error import HTTPError
+
+    reply = session.request("GET" if payload is None else "POST", url, json = payload, auth = login, timeout = seconds)
+    if reply.status_code >= 400:
+        raise HTTPError(url, reply.status_code, reply.reason, reply.headers, io.BytesIO(reply.content))
+    return reply.content
+
+
+_URL_LOGIN = re.compile("(?<=://)[^/?#]*@")
+
+
+class TeacherServer:
+    """TRL's ``VLLMClient.get_sequence_logprobs`` over HTTP: a vLLM teacher server scores token sequences through
+    ``/v1/completions`` with ``prompt_logprobs``."""
+
+    def __init__(self, base_url, connection_timeout = 60.0, request_timeout = 600.0, attempts = 6):
+        import time
+        from urllib.parse import unquote, urlparse
+
+        import requests
+
+        # an error may repeat the URL, so the URL's login is sent apart from it
+        parsed, login = urlparse(_URL_LOGIN.sub("", base_url)), _URL_LOGIN.search(base_url)
+        self.base_url = f"{parsed.scheme or 'http'}://{parsed.netloc}{parsed.path}".rstrip("/")
+        self.login = login and tuple(unquote(part) for part in login[0][:-1].partition(":")[::2])
+        self.request_timeout, self.attempts = request_timeout, 1
+        self.fetch = functools.partial(_fetch, requests.Session())
+        deadline = time.monotonic() + connection_timeout
+        while True:
+            try:
+                self.fetch(self.base_url + "/health", None, self.login, connection_timeout)
+                break
+            except OSError as error:
+                if time.monotonic() >= deadline:
+                    raise ConnectionError(f"Unsloth: the teacher server at {self.base_url} is not up: {error}") from error
+                time.sleep(2.0)
+        self.attempts = attempts
+        self.model = self._request("/v1/models")["data"][0]["id"]
+
+    def _request(self, path, payload = None):
+        import json
+        import time
+        from urllib.error import HTTPError
+
+        for attempt in range(self.attempts):
+            try:
+                body = self.fetch(self.base_url + path, payload, self.login, self.request_timeout)
+                return json.loads(body) if body else {}
+            except OSError as error:  # TRL's retry: transport errors and 5xx back off, 4xx raise
+                if attempt >= self.attempts - 1 or (isinstance(error, HTTPError) and 400 <= error.code < 500):
+                    if isinstance(error, HTTPError):  # vLLM's reason, as TRL's client reports it
+                        try:
+                            error.msg = f"{error.msg}: {error.read().decode(errors = 'replace')[:2000]}"
+                        except Exception:
+                            pass
+                    raise
+                time.sleep(min(2 ** min(attempt, 4), 16))
+
+    def sequence_logprobs(self, sequences, prompt_lengths, top_k, temperature):
+        """Per sequence, per token from its prompt length: (top-k logprobs by rank, padded with -inf; their ids;
+        the logprob of the token itself, -inf when the server left it out)."""
+        import math
+
+        choices = self._request("/v1/completions", {
+            "model": self.model, "prompt": [list(map(int, s)) for s in sequences], "max_tokens": 1,
+            "temperature": temperature, "prompt_logprobs": top_k,
+        })["choices"]
+        rows = []
+        for choice, sequence, start in zip(choices, sequences, prompt_lengths, strict = True):
+            values, ids, actual = [], [], []
+            for position in range(start, len(choice["prompt_logprobs"])):
+                scored = choice["prompt_logprobs"][position] or {}
+                ranked = sorted(scored.items(), key = lambda item: item[1]["rank"])[:top_k]
+                lp = [-math.inf if math.isnan(v["logprob"]) else v["logprob"] for _, v in ranked]
+                values.append(lp + [-math.inf] * (top_k - len(lp)))
+                ids.append([int(t) for t, _ in ranked] + [0] * (top_k - len(ranked)))
+                own = scored.get(str(int(sequence[position])))
+                actual.append(-math.inf if own is None or math.isnan(own["logprob"]) else own["logprob"])
+            rows.append((values, ids, actual))
+        return rows
+
+
+def _with_tail(log_probs, valid):
+    # TRL's tail bucket: the mass outside the support, log(1 - sum p), as one more entry.
+    total = mx.minimum(mx.logsumexp(mx.where(valid, log_probs, -mx.inf), axis = -1, keepdims = True), -1e-7)
+    return mx.concatenate([log_probs, mx.log(-mx.expm1(total))], axis = -1), \
+        mx.concatenate([valid, mx.ones(valid.shape[:-1] + (1,), dtype = mx.bool_)], axis = -1)
+
+
+def _renormalized(log_probs, valid):
+    return log_probs - mx.logsumexp(mx.where(valid, log_probs, -mx.inf), axis = -1, keepdims = True)
+
+
+def _support_divergence(student, teacher, beta, valid):
+    s, t = mx.where(valid, student, 0.0), mx.where(valid, teacher, 0.0)
+    ps, pt = mx.where(valid, mx.exp(s), 0.0), mx.where(valid, mx.exp(t), 0.0)
+    if beta == 0:
+        return pt * (t - s)
+    if beta == 1:
+        return ps * (s - t)
+    mixture = mx.where(valid, mx.log(mx.maximum((1 - beta) * ps + beta * pt, 1.1754944e-38)), 0.0)
+    return beta * pt * (t - mixture) + (1 - beta) * ps * (s - mixture)
+
+
+def _support_scores(beta, temperature, add_tail):
+    def score(logits, support, teacher, valid):
+        logs = nn.log_softmax(logits / temperature, axis = -1)
+        valid = valid & (support < logs.shape[-1])  # a wider teacher's padded rows
+        student = mx.where(valid, mx.take_along_axis(logs, mx.where(valid, support, 0), axis = -1), -mx.inf)
+        teacher = mx.where(valid, teacher, -mx.inf)
+        if add_tail:
+            (student, full), (teacher, _) = _with_tail(student, valid), _with_tail(teacher, valid)
+        else:
+            student, teacher, full = _renormalized(student, valid), _renormalized(teacher, valid), valid
+        return _support_divergence(student, teacher, beta, full).sum(axis = -1)
+
+    return score
+
+
+def build_server_distillation_loss_fn(server, spec, top_k, add_tail, student_spec = None):
+    """Score the teacher support and sampled token, optionally with a tail bucket."""
+    beta, temperature = float(spec.beta), float(spec.loss_temperature)
+    width, score = top_k if beta == 0 else 1, _support_scores(beta, temperature, add_tail)
+
+    def loss_fn(model, batch, lengths, labels=None):
+        ids, spans = np.array(batch), np.array(lengths)
+        targets = np.array(labels) if labels is not None else None
+        rows, steps = ids.shape[0], ids.shape[1] - 1
+        mask = np.zeros((rows, steps), dtype = bool)
+        lps = np.zeros((rows, steps, width), dtype = np.float32)
+        top = np.zeros((rows, steps, width), dtype = np.int32)
+        own = np.zeros((rows, steps), dtype = np.float32)
+        requests = []
+        for row in range(rows):
+            end = int(spans[row, 1])
+            supervised = np.nonzero(targets[row, :end] != -100)[0] if targets is not None else np.arange(int(spans[row, 0]), end)
+            if end and len(supervised):
+                requests.append((row, ids[row, :end].tolist(), int(supervised[0])))
+        if requests:
+            scored = server.sequence_logprobs([r[1] for r in requests], [r[2] for r in requests], width, temperature)
+            for (row, sequence, start), (values, tokens, actual) in zip(requests, scored):
+                if len(values) != len(sequence) - start:
+                    raise ValueError("Unsloth: the teacher server returned the wrong number of completion logprobs.")
+                for offset in range(len(values)):
+                    position = start + offset
+                    if targets is not None and targets[row, position] == -100:
+                        continue
+                    mask[row, position - 1] = True
+                    lps[row, position - 1], top[row, position - 1], own[row, position - 1] = values[offset], tokens[offset], actual[offset]
+        if beta > 0 and not np.isfinite(own[mask]).all():
+            raise ValueError("Unsloth: the teacher server is missing actual-token logprobs for the reverse-KL term.")
+        if beta < 1 and not np.isfinite(lps[mask][..., 0]).all():
+            raise ValueError("Unsloth: the teacher server is missing top-1 logprobs for the forward-KL term.")
+        positions = np.flatnonzero(mask)
+        if not positions.size:
+            return mx.zeros(()), mx.array(0)
+        top, lps, own, sampled = (a.reshape(rows * steps, -1)[positions] for a in (top, lps, own, ids[:, 1:]))
+        if beta == 0:
+            support, teacher = top, lps
+        else:
+            support, teacher = (sampled, own) if beta == 1 else (np.hstack([top, sampled]), np.hstack([lps, own]))
+        valid = np.isfinite(teacher)
+        if 0 < beta < 1:
+            valid[:, 1] = sampled[:, 0] != top[:, 0]
+        chunks = chunks_of(positions, support, np.where(valid, teacher, 0.0), valid, chunk_size = spec.chunk_size)
+        losses = scored_in_chunks(score_rows(model, student_spec, batch[:, :-1]), student_spec, chunks, score)
+        return losses.sum() / positions.size, mx.array(positions.size)
+
+    loss_fn._unsloth_micro_batch_mean = True  # TRL weighs each micro-batch's mean equally
+    loss_fn._unsloth_supervised_tokens = lambda batch: (batch[2][:, 1:] != -100).sum()
+    loss_fn._unsloth_gkd = True
+    loss_fn._unsloth_gkd_hidden_route = student_spec is not None
+    return loss_fn
 
 
 ADAPTER_OFF_TEACHER = "base"

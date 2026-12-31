@@ -1576,6 +1576,8 @@ _MLX_CONFIG_OPTIONAL_COPY_FIELDS = (
 
 def _reporting_args(args):
     values = vars(args).copy()
+    if "teacher_model_server_url" in values:
+        values["teacher_model_server_url"] = _without_url_logins(values["teacher_model_server_url"])
     options = values.get("model_init_kwargs")
     if options is not None:
         private = {"token", "use_auth_token", "hub_token", "api_key", "headers", "proxies"}
@@ -1842,6 +1844,7 @@ class MLXTrainingConfig:
             "vllm_server_base_url", "vllm_server_host", "vllm_server_port", "vllm_server_timeout",
             "vllm_group_port", "vllm_gpu_memory_utilization", "vllm_max_model_length",
             "vllm_tensor_parallel_size", "max_tool_calling_iterations", "log_unique_prompts",
+            "teacher_model_server_url", "loss_top_k", "loss_add_tail", "reverse_kl_top_1_mode",
         }
         _field_names = {field.name for field in config_fields}
         copied_all_fields = (_field_names - _appended_fields) <= set(provided)
@@ -2124,6 +2127,17 @@ class MLXDistillationConfig(MLXTrainingConfig):
     log_completions: bool = field(default=False, kw_only=True)
     num_completions_to_print: int | None = field(default=None, kw_only=True)
     log_unique_prompts: bool = field(default=False, kw_only=True)
+
+
+@dataclass(init=False)
+class MLXServerDistillationConfig(MLXDistillationConfig):
+    """TRL's ServerDistillationConfig: the teacher is a vLLM server scoring the student's completions."""
+
+    teacher_model_server_url: str | None = field(default=None, kw_only=True, repr=False)
+    vllm_server_port: int = field(default=8001, kw_only=True)
+    loss_top_k: int = field(default=1, kw_only=True)
+    loss_add_tail: bool = field(default=True, kw_only=True)
+    reverse_kl_top_1_mode: str = field(default="sampled", kw_only=True)
 
 
 def _shape_guard_report(
@@ -5042,8 +5056,8 @@ class MLXTrainer:
                     run_name = None
                 wandb_run = wandb.init(
                     project=os.environ.get("WANDB_PROJECT", "unsloth-mlx"),
-                    name=run_name,
-                    config={k: v for k, v in _reporting_args(self.args).items()
+                    name=_without_url_logins(run_name),
+                    config={k: _without_url_logins(v) for k, v in _reporting_args(self.args).items()
                             if not k.startswith("_")},
                 )
             except Exception as e:
@@ -5853,7 +5867,7 @@ class MLXTrainer:
             loss_fn = None
         elif _distill_spec is not None:
             import psutil as _psutil
-            from .distill import build_gkd_loss_fn, make_gkd_on_policy_sampler, teacher_context
+            from .distill import make_gkd_on_policy_sampler, teacher_context
             _spec = _distill_spec
             _vision = {}
             if is_vlm:
@@ -5883,7 +5897,7 @@ class MLXTrainer:
                 p.size * (_live_grads * p.itemsize + 8)
                 for _, p in tree_flatten(model.trainable_parameters())
             )
-            loss_fn = build_gkd_loss_fn(
+            loss_fn = self._build_distillation_loss(
                 _teacher, _spec,
                 vocab_size = _teacher_vocab,
                 batch_size = _gkd_batch_size,
@@ -8990,6 +9004,11 @@ class MLXTrainer:
 
         return hook
 
+    def _build_distillation_loss(self, teacher, spec, **options):
+        from .distill import build_gkd_loss_fn
+
+        return build_gkd_loss_fn(teacher, spec, **options)
+
     def _resolve_distillation_teacher(self, model):
         from .distill import (
             adapter_off_teacher, assert_tokenizers_compatible, forward_logits, is_adapter_off_teacher, load_teacher,
@@ -9487,9 +9506,12 @@ class MLXTrainer:
                 return batches, None
         else:
             chat_tmpl = getattr(args, "chat_template", None)
-            if args.streaming:
+            as_drawn = getattr(self, "_averages_micro_batches", False)  # length grouping would reweigh rows
+            if args.streaming and (not as_drawn or _is_mlx_lazy_text_source(train_dataset)):
                 text_dataset_order = _resolve_text_dataset_order(args)
                 _reject_group_by_length(text_dataset_order, "streaming")
+                if as_drawn and text_dataset_order in (None, "default"):
+                    text_dataset_order = "sequential"
                 expected_rows_per_pass = None
                 require_replayable = bool(
                     getattr(self, "_resume_from_checkpoint", None)
@@ -9621,20 +9643,20 @@ class MLXTrainer:
                     comm_group=comm_group,
                 )
                 text_dataset_order = _resolve_text_dataset_order(args)
-                if text_dataset_order != "default":
+                if text_dataset_order != "default" or as_drawn:
                     batch_kwargs["dataset_order"] = text_dataset_order
                     batch_kwargs["grad_accum"] = args.gradient_accumulation_steps
                     if (
                         args.max_steps <= 0
                         and args.num_train_epochs > 0
                         and text_dataset_order in (
-                            "torch_randperm", "length_grouped",
+                            "torch_randperm", "length_grouped", "default",
                         )
                     ):
                         batch_kwargs["num_epochs"] = args.num_train_epochs
                         self._prepared_batches_include_epochs = True
                     batch_kwargs["completion_only_loss"] = text_completion_only_loss
-                    batch_kwargs["length_sorted_windows"] = _should_length_sort_windows(
+                    batch_kwargs["length_sorted_windows"] = not as_drawn and _should_length_sort_windows(
                         args, world_size=self.distributed_world_size,
                     )
                     batches = _create_ordered_text_plan(**batch_kwargs)
@@ -10138,6 +10160,7 @@ def _adopt_chat_template(tokenizer, *processors):
 class MLXGKDTrainer(MLXTrainer):
     config_class = MLXGKDConfig
     _stages_text_rows = True
+    _takes_images = True  # False: a vision student trains on text rows alone
 
     def __init__(self, model, tokenizer, train_dataset=None, eval_dataset=None, dataset_text_field=None,
                  max_seq_length=None, packing=None, data_collator=None, args=None, formatting_func=None,
@@ -10158,6 +10181,15 @@ class MLXGKDTrainer(MLXTrainer):
                 return {name: prepare(split) for name, split in dataset.items()}
             if dataset is None:
                 return None
+            if formatting_func is not None and not self._takes_images:
+                def remote(row):
+                    if isinstance(row, collections.abc.Mapping):
+                        _refuse_images(row)
+                    elif isinstance(row, (list, tuple)):
+                        _refuse_images({"messages": list(row)})
+                    return formatting_func(row)
+
+                return self._distillation_dataset(dataset, tokenizer, config, remote)
             if formatting_func is not None and self._image_prompts is not None:
                 def normalize(value):
                     if isinstance(value, collections.abc.Mapping):
@@ -10524,6 +10556,7 @@ def _warn_prompt_room(rows, args):
 
 class MLXDistillationTrainer(MLXGKDTrainer):
     config_class = MLXDistillationConfig
+    _accepts_tools = True
 
     def __init__(self, model, tokenizer, train_dataset=None, *args, tools=None, **kwargs):
         config = kwargs.get("args", args[5] if len(args) > 5 else None)
@@ -10532,6 +10565,8 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         if tools:
             from .distill import ToolLoop
 
+            if not self._accepts_tools:
+                raise TypeError(f"Unsloth: {type(self).__name__.removeprefix('MLX')} takes no tools, as in TRL.")
             settings = config or self.config_class()
             reader = _adopt_chat_template(_resolve_response_mask_tokenizer(tokenizer), kwargs.get("processor"), tokenizer,
                                           getattr(model, "_processor", None))
@@ -10545,7 +10580,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
     def _distillation_dataset(self, dataset, tokenizer, args, formatting_func=None):
         loop = self._tool_loop
         options = getattr(args, "chat_template_kwargs", None) if loop is None else {**loop.template_kwargs, "tools": loop.tools}
-        if self._image_prompts is None:
+        if self._image_prompts is None or not self._takes_images:
             return _warn_prompt_room(_distillation_prompt_rows(dataset, tokenizer, options, formatting_func), args)
         prompts = self._image_prompts
         prompts.options = dict(options or {})
@@ -10567,7 +10602,7 @@ class MLXDistillationTrainer(MLXGKDTrainer):
 
     def _distillation_batch_hook(self, sampler, teacher, mode="train"):
         recorded = self._recorded_sampler(sampler, mode)
-        if recorded is None or self._image_prompts is None:
+        if recorded is None or self._image_prompts is None or not self._takes_images:
             return recorded
 
         def hook(batch, visit):
@@ -10720,6 +10755,14 @@ class MLXDistillationTrainer(MLXGKDTrainer):
         return {**params, **_vllm_request_options(self.args)}
 
 
+def _warn_zero_reverse_kl(trainer, beta, tail, name, tail_name):
+    if beta == 1 and not tail and not getattr(trainer, "_zero_reverse_kl_warned", False):  # once, as CUDA Unsloth warns
+        trainer._zero_reverse_kl_warned = True
+        warnings.warn(
+            f"Unsloth: {name} with beta=1 and {tail_name}=False trains nothing: reverse KL scores only the sampled "
+            f"token, and one renormalized token has divergence 0. Set {tail_name}=True or use beta < 1.", stacklevel=3)
+
+
 def _micro_batch_weighted(loss_fn, loss, toks, stats, grad):
     reduce = getattr(loss_fn, "_unsloth_micro_batch_stats", None)
     if reduce is not None:
@@ -10727,6 +10770,66 @@ def _micro_batch_weighted(loss_fn, loss, toks, stats, grad):
     if getattr(loss_fn, "_unsloth_micro_batch_mean", False):
         toks = (toks > 0).astype(toks.dtype)
     return loss, toks, stats, grad
+
+
+def _without_url_logins(value):
+    from .distill import _URL_LOGIN
+
+    if isinstance(value, dict):
+        return {key: _without_url_logins(held) for key, held in value.items()}
+    if isinstance(value, str) and value.lstrip().startswith("{"):  # JSON may escape the URL's characters
+        try:
+            return json.dumps(_without_url_logins(json.loads(value)))
+        except ValueError:
+            pass
+    return _URL_LOGIN.sub("", value) if isinstance(value, str) else value
+
+
+class MLXServerDistillationTrainer(MLXDistillationTrainer):
+    """TRL's ServerDistillationTrainer: DistillationTrainer with the teacher's logprobs fetched from the vLLM server
+    at teacher_model_server_url, over its top-loss_top_k tokens (top-1 and the sampled token when beta > 0)."""
+
+    config_class = MLXServerDistillationConfig
+    _averages_micro_batches = True  # so moving a row between them changes its weight
+    _accepts_tools = _takes_images = False
+
+    def __init__(self, *args, **kwargs):
+        if kwargs.get("teacher_model") is not None:
+            raise TypeError("Unsloth: ServerDistillationTrainer's teacher is the server at teacher_model_server_url.")
+        config = kwargs.get("args", args[8] if len(args) > 8 else None)
+        url = getattr(config, "teacher_model_server_url", None)
+        if not isinstance(url, str) or not url.strip():
+            raise ValueError("teacher_model_server_url must be set for ServerDistillationTrainer.")
+        super().__init__(*args, **{**kwargs, "teacher_model": url})
+
+    def _distillation_spec(self):
+        args = self.args
+        if args.reverse_kl_top_1_mode not in ("sampled", "argmax"):
+            raise ValueError("reverse_kl_top_1_mode must be one of: 'sampled', 'argmax'")
+        if args.reverse_kl_top_1_mode == "argmax":
+            raise ValueError(
+                "reverse_kl_top_1_mode='argmax' is not supported by ServerDistillationTrainer because the server "
+                "cannot provide teacher logprobs for arbitrary student-selected tokens."
+            )
+        if args.beta == 0 and args.loss_top_k < 1:
+            raise ValueError(f"loss_top_k must be positive with beta=0 (got loss_top_k={args.loss_top_k}).")
+        if args.beta > 0 and args.loss_top_k != 1:
+            raise ValueError(f"loss_top_k must be 1 with beta>0 (got loss_top_k={args.loss_top_k}).")
+        _warn_zero_reverse_kl(self, args.beta, args.loss_add_tail, "ServerDistillation", "loss_add_tail")
+        return super()._distillation_spec()._replace(report_entropy=False)
+
+    def _resolve_distillation_teacher(self, model):
+        from .distill import TeacherServer, forward_logits
+
+        vocab = forward_logits(model, mx.zeros((1, 8), dtype=mx.int32)).shape[-1]
+        server = TeacherServer(self.args.teacher_model_server_url)
+        return server, None, vocab, f"the teacher server at {server.base_url}"
+
+    def _build_distillation_loss(self, teacher, spec, **options):
+        from .distill import _gkd_head_spec, build_server_distillation_loss_fn
+
+        return build_server_distillation_loss_fn(
+            teacher, spec, int(self.args.loss_top_k), bool(self.args.loss_add_tail), _gkd_head_spec(options["student_model"]))
 
 
 def _noted_rows(dataset, encode, streamed):
