@@ -87,6 +87,10 @@ def test_phi4_distillation_takes_one_kind_of_media_per_batch():
     assert sft._switches_modality()
     with pytest.raises(ValueError, match="one set of decoder weights"):
         utils._processor_vlm_inputs(processor, ["a", "b"], [[], [object()]], None)
+    utils._check_one_modality([[1], [1]], [[], [1]])
+    for images, audio in (([[1], []], [[], [1]]), ([[1], []], [[1], [1]]), ([[], []], [[1], []])):
+        with pytest.raises(ValueError, match="one set of decoder weights"):
+            utils._check_one_modality(images, audio)
 
 
 def test_staged_media_counts_the_towers_it_is_first_to_read(monkeypatch):
