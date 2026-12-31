@@ -5294,6 +5294,12 @@ def test_centered_chunk_keeps_cache_and_only_skips_unread_queries(monkeypatch):
         assert set(joined) == {1} and events[:3] == [(43, False), (43, False), (1, None)] and token == actual
         for a, b in zip((scores, *expected), (merged, *arrays), strict = True):
             _equal(a, b)
+        near = lambda a, b: mx.allclose(a.astype(mx.float32), b.astype(mx.float32), atol = 5e-2, rtol = 2e-2).item()
+        token, scores, expected = run(stock, 86)
+        actual, merged, arrays = run(overlapped, 86)
+        assert 43 not in joined and events[:2] == [(43, False), (1, False)]
+        assert abs(scores[actual].item() - scores[token].item()) < 5e-2 and near(scores, merged)
+        assert all(near(a[..., :-1, :], b[..., :-1, :]) for a, b in zip(expected, arrays, strict = True))
         for taps, skipped in (([0, 1], False), ([0, 2], None)):
             args = dict(inputs_embeds = embeds, capture_layer_ids = taps, logits_to_keep = 1)
             consumer = ar.SpeculativePrefill(None, None)
@@ -5307,6 +5313,25 @@ def test_centered_chunk_keeps_cache_and_only_skips_unread_queries(monkeypatch):
                 for a, b in zip(output.hidden_states, result.hidden_states, strict = True):
                     _equal(a, b)
                 checked or _equal(result.logits, output.logits)
+        prompts, owner = mx.random.randint(0, 64, (2, 18), key = mx.random.key(9)), type("_O", (), {})()
+        caches = importlib.import_module("mlx_vlm.models.cache")
+        entry = lambda cache, **kwargs: decode.last_token_tail_entry(model, cache, {"logits_to_keep": 1, **kwargs})
+        for use_rope in (True, False):
+            monkeypatch.setattr(last.self_attn, "use_rope", use_rope)
+            full, kept = ([caches.BatchRotatingKVCache(8, [0, 3]) if l.is_sliding else caches.BatchKVCache([0, 3]) for l in model.model.layers] for _ in "ab")
+            assert entry(kept, capture_layer_ids = [0, 1]) is kept[-1]
+            assert not any(entry(kept, **kwargs) for kwargs in ({"capture_layer_ids": [0, 2]}, {"return_hidden": True}, {"logits_to_keep": 2}))
+            for taps, served in (((0, 1), kept[-1]), ((0, 2), None)):
+                decode.request_layer_taps(model, taps, owner)
+                found = entry(kept)
+                decode.release_layer_taps(owner)
+                assert found is served
+            expected = model(prompts, cache = full, logits_to_keep = 1).logits
+            events.clear()
+            with decode.cache_only_tail(kept[-1], keep = 1):
+                assert near(expected, model(prompts, cache = kept, logits_to_keep = 1).logits) and events == [(1, False)]
+            for a, b in zip([x for c in full for x in (c.keys, c.values)], [x for c in kept for x in (c.keys, c.values)], strict = True):
+                _equal(a, b)
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
