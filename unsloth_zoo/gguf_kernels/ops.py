@@ -380,7 +380,9 @@ def _build_graph_table(index):
     # At trace time, never inside the compiled graph.
     if not hasattr(_GRAPH_TABLES, f"cuda_{index}"):
         tab = _table(torch.device("cuda", index))
-        tab._dynamo_static_indices = {0}  # as torch._dynamo.mark_static, which acts on the graph while tracing
+        # As torch._dynamo.mark_static and mark_static_address, which act on the graph while tracing.
+        tab._dynamo_static_indices = {0}
+        tab._dynamo_static_input_type = "unguarded"  # or CUDA graphs copy the table at every replay
         setattr(_GRAPH_TABLES, f"cuda_{index}", tab)
 
 
