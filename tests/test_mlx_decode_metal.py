@@ -3792,6 +3792,106 @@ def test_exact_inkling2_attn_res_state_limit_and_gemv_boundary(monkeypatch):
     assert launched == [limit] * 4 and list(decode._ATTN_RES_VERIFIED.values()) == [True]
 
 
+@pytest.mark.parametrize("count, norm_dtype, probe", [
+    (4, mx.float32, "real"), (4, mx.float32, "reject"),
+    pytest.param(4, mx.bfloat16, "real", id = "bf16-real"),
+    pytest.param(4, mx.bfloat16, "rounding", id = "bf16-rounding"),
+    (1, None, "real"), (decode._ATTN_RES_MAX_STATES, None, "real"),
+])
+def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatch, count, norm_dtype, probe):
+    bad_kernel = probe == "reject"
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden, rows = 512, 40
+    normalize_values = norm_dtype is not None or count == 1
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = normalize_values), 1).eval()
+    ar.query = mx.random.normal((hidden,), key = mx.random.key(13)) * 0.25
+    keys = mx.random.split(mx.random.key(24), count)
+    blocks = [mx.random.normal((1, rows, hidden), key = key).astype(mx.bfloat16) for key in keys[:-1]]
+    partial = mx.random.normal((1, rows, hidden), key = keys[-1]) * 4
+    out_dtype = norm_dtype or mx.float32
+    norm, expected = None, ar(blocks, partial)
+    if norm_dtype is not None:
+        norm = nn.RMSNorm(hidden, eps = 1e-5).eval()
+        norm.weight = 0.5 + mx.arange(hidden, dtype = mx.float32) / hidden
+        expected = norm(expected[..., 0, :]).astype(out_dtype)
+    launch, calls, verdicts = decode._attn_res_prefill_launch, [], {}
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+    native = ink._attention_residual
+    low_precision = out_dtype == mx.bfloat16
+    if low_precision:
+        short_blocks, short_partial = [b[:, :1] for b in blocks], partial[:, :1]
+        short = decode._try_fused_attn_res(native, ar, short_blocks, short_partial, norm, out_dtype)
+        assert short is not None
+        _equal(short, norm(ar(short_blocks, short_partial)[..., 0, :]).astype(out_dtype))
+
+    def instrument(blocks, partial, query, normalize_values, weight, eps, dtype):
+        result = launch(blocks, partial, query, normalize_values, weight, eps, dtype)
+        flat = result.reshape(-1, hidden)
+        calls.append(flat.shape[0])
+        if bad_kernel:
+            return mx.concatenate([flat[:1], flat[1:] + 0.01]).reshape(result.shape)
+        if probe == "rounding" and flat.shape[0] == 2:
+            stock = native(mx.stack([*blocks, partial], axis = -2), query, normalize_values)
+            stock = mx.fast.rms_norm(stock[..., 0, :], weight, eps).astype(dtype).reshape(-1, hidden)
+            bits = stock.view(mx.uint16).at[1, 0].add(1)
+            return bits.view(dtype).reshape(result.shape)
+        return result
+
+    monkeypatch.setattr(decode, "_attn_res_prefill_launch", instrument)
+    for _ in range(2):
+        got = decode._try_fused_attn_res(native, ar, blocks, partial, norm, out_dtype)
+        if bad_kernel:
+            assert got is None
+        else:
+            assert got is not None and got.dtype == out_dtype
+            np.testing.assert_allclose(np.array(got.astype(mx.float32)), np.array(expected.astype(mx.float32)),
+                                       atol = 2e-6, rtol = mx.finfo(out_dtype).eps if low_precision else 2e-6)
+    assert calls == ([2] if bad_kernel else [2, rows, rows])
+    assert list(verdicts.values()) == ([True] if low_precision else []) + [not bad_kernel]
+
+
+@pytest.mark.parametrize("transform", ["grad", "query_grad", "vjp", "jvp", "vmap", "compile", "export"])
+def test_inkling2_attn_res_prefill_falls_back_under_transforms(monkeypatch, tmp_path, transform):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden, rows = 512, 40
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), 1).eval()
+    keys = mx.random.split(mx.random.key(19), 3)
+    ar.query = mx.random.normal((hidden,), key = keys[0])
+    blocks = [mx.random.normal((1, rows, hidden), key = keys[1])]
+    partial = mx.random.normal((1, rows, hidden), key = keys[2])
+    # Compile would fuse a captured lazy array's own graph into the first of the two traces.
+    mx.eval(ar.query, blocks, partial)
+    fn = lambda x: ar(blocks, x).sum()
+    sig = mx.ones_like(partial)
+    verdicts = {}
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+
+    def transformed():
+        if transform == "grad":
+            return mx.grad(fn)(partial)
+        if transform == "query_grad":
+            return nn.value_and_grad(ar, lambda: fn(partial))()[1]["query"]
+        if transform == "vjp":
+            return mx.vjp(fn, [partial], [mx.array(1.0)])[1][0]
+        if transform == "jvp":
+            return mx.jvp(fn, [partial], [sig])[1][0]
+        if transform == "vmap":
+            return mx.vmap(fn)(mx.stack([partial, -partial]))
+        if transform == "compile":
+            return mx.compile(lambda x: fn(x))(partial)
+        path = str(tmp_path / "attn_res.mlxfn")
+        mx.export_function(path, fn, partial)
+
+    expected = transformed()
+    with decode.exact_inkling2_attn_res(ar):
+        mx.eval(fn(partial))
+        assert list(verdicts.values()) == [True]
+        monkeypatch.setattr(decode, "_attn_res_prefill_launch", lambda *args: pytest.fail("Metal launch while tracing"))
+        got = transformed()
+        if expected is not None:
+            _equal(got.reshape(-1), expected.reshape(-1))
+
+
 def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
     ink, _, model = _inkling2_loop_model(hidden = 256)
     layer = model.layers[1]

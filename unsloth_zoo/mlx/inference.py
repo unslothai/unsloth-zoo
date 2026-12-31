@@ -25771,8 +25771,135 @@ def _attn_res_launch(blocks, partial, query, normalize_values, norm_weight, norm
     )[0]
 
 
-def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normalize_values, norm_eps):
+@functools.cache
+def _attn_res_prefill_kernel(count, fuse_norm):
+    block_names = [f"b{i}" for i in range(count - 1)]
+    block_ptrs = ", ".join(block_names) or "nullptr"
+    unused_norm = "" if fuse_norm else "const device float* nw = nullptr;"
+    state_slots = 1 << (_ATTN_RES_MAX_STATES - 1).bit_length()
+    terms = [f"exps[{i}]" for i in range(state_slots)]
+    while len(terms) > 2:
+        terms = [f"({left} + {right})" for left, right in zip(terms[::2], terms[1::2])]
+    softmax_sum = " + ".join(terms)
+    return mx.fast.metal_kernel(
+        name = f"unsloth_inkling2_attn_res_prefill_L{count}_fn{int(fuse_norm)}",
+        input_names = [*block_names, "partial", "query", *(["nw"] if fuse_norm else []), "cfg"],
+        output_names = ["out"],
+        source = f"""
+        constexpr uint L = {count};
+        constexpr bool FUSE_NORM = {str(fuse_norm).lower()};
+        const device BT* blocks[] = {{{block_ptrs}}};
+        {unused_norm}
+        """ + """
+        constexpr uint steps = H / 256;
+        uint tid = thread_position_in_threadgroup.x;
+        uint sg = simdgroup_index_in_threadgroup;
+        uint lane = thread_index_in_simdgroup;
+        size_t offset = size_t(threadgroup_position_in_grid.y) * H;
+        float q[steps];
+        #pragma unroll
+        for (uint i = 0; i < steps; ++i) q[i] = query[tid + i * 256];
+
+        threadgroup float square_sums[L][8], dot_sums[L][8], inv[L], weights[L];
+        #pragma unroll
+        for (uint state = 0; state < L; ++state) {
+            float sq0 = 0, sq1 = 0, dot0 = 0, dot1 = 0;
+            #pragma unroll
+            for (uint i = 0; i < steps; ++i) {
+                size_t idx = offset + tid + i * 256;
+                float v = state < L - 1 ? float(blocks[state][idx]) : float(partial[idx]);
+                if (i % 2 == 0) {
+                    sq0 = fma(v, v, sq0);
+                    dot0 = fma(v, q[i], dot0);
+                } else {
+                    sq1 = fma(v, v, sq1);
+                    dot1 = fma(v, q[i], dot1);
+                }
+            }
+            float sq = simd_sum(sq0 + sq1), dot = simd_sum(dot0 + dot1);
+            if (lane == 0) {
+                square_sums[state][sg] = sq;
+                dot_sums[state][sg] = dot;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float score[L], max_score = -INFINITY;
+            #pragma unroll
+            for (uint state = 0; state < L; ++state) {
+                auto sq = square_sums[state];
+                auto dot = dot_sums[state];
+                float ss = ((sq[0] + sq[1]) + (sq[2] + sq[3])) + ((sq[4] + sq[5]) + (sq[6] + sq[7]));
+                float ds = ((dot[0] + dot[1]) + (dot[2] + dot[3])) + ((dot[4] + dot[5]) + (dot[6] + dot[7]));
+                inv[state] = metal::precise::rsqrt(ss / float(H) + cfg[0]);
+                score[state] = ds * (inv[state] * cfg[2]);
+                max_score = max(max_score, score[state]);
+            }
+            """ + f"""float exps[{state_slots}] = {{}};
+            #pragma unroll
+            for (uint state = 0; state < L; ++state)
+                exps[state] = metal::precise::exp(score[state] - max_score);
+            float sum = {softmax_sum};
+            """ + """#pragma unroll
+            for (uint state = 0; state < L; ++state) weights[state] = exps[state] / sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float mixed[steps], squares = 0;
+        #pragma unroll
+        for (uint i = 0; i < steps; ++i) {
+            size_t idx = offset + tid + i * 256;
+            float value = 0;
+            #pragma unroll
+            for (uint state = 0; state < L; ++state) {
+                float v = state < L - 1 ? float(blocks[state][idx]) : float(partial[idx]);
+                value = fma(weights[state], NORM_V ? v * inv[state] : v, value);
+            }
+            if constexpr (FUSE_NORM) {
+                mixed[i] = value;
+                squares = fma(value, value, squares);
+            } else {
+                out[idx] = OUTT(value);
+            }
+        }
+        threadgroup float norms[8], norm;
+        if constexpr (FUSE_NORM) {
+            float norm_sum = simd_sum(squares);
+            if (lane == 0) norms[sg] = norm_sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                float total = simd_sum(lane < 8 ? norms[lane] : 0.0f);
+                if (lane == 0) norm = metal::precise::rsqrt(total / float(H) + cfg[1]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            #pragma unroll
+            for (uint i = 0; i < steps; ++i) {
+                uint col = tid + i * 256;
+                out[offset + col] = OUTT((mixed[i] * norm) * float(nw[col]));
+            }
+        }
+        """,
+    )
+
+
+def _attn_res_prefill_launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype):
+    count = len(blocks) + 1
+    hidden = partial.shape[-1]
+    fuse_norm = norm_weight is not None
+    bt = blocks[0].dtype if blocks else partial.dtype
+    out_shape = partial.shape if fuse_norm else (*partial.shape[:-1], 1, hidden)
+    return _attn_res_prefill_kernel(count, fuse_norm)(
+        inputs = [*blocks, partial, query, *([norm_weight] if fuse_norm else []), _attn_res_cfg(hidden, norm_eps)],
+        template = [("BT", bt), ("OUTT", out_dtype), ("H", hidden), ("NORM_V", bool(normalize_values))],
+        grid = (256, partial.size // hidden, 1), threadgroup = (256, 1, 1),
+        output_shapes = [out_shape], output_dtypes = [out_dtype],
+    )[0]
+
+
+def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normalize_values, norm_eps, *, prefill = False):
     key = (count, hidden, bt, pt, nwt, out_dtype, bool(normalize_values), float(norm_eps))
+    if prefill:
+        key += ("prefill",)
     verdict = _ATTN_RES_VERIFIED.get(key)
     if verdict is not None:
         return verdict
@@ -25781,7 +25908,7 @@ def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normali
         if verdict is not None:
             return verdict
         try:
-            v_rows = min(2, hidden // (16 * count))
+            v_rows = 2 if prefill else min(2, hidden // (16 * count))
             keys = mx.random.split(mx.random.key(hidden ^ (count * 31)), count + 2)
             blocks = [(mx.random.normal((v_rows, 1, hidden), key = keys[i]) * 2.0).astype(bt) for i in range(count - 1)]
             partial = (mx.random.normal((v_rows, 1, hidden), key = keys[count - 1]) * 2.0).astype(pt)
@@ -25790,8 +25917,18 @@ def _attn_res_verified(native_fn, count, hidden, bt, pt, nwt, out_dtype, normali
             native = native_fn(mx.stack([*blocks, partial], axis = -2), query, normalize_values)
             if nw is not None:
                 native = mx.fast.rms_norm(native[..., 0, :], nw, norm_eps).astype(out_dtype)
-            fused = _attn_res_launch(blocks, partial, query, normalize_values, nw, norm_eps, out_dtype)
-            verdict = bool(_settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()))
+            if prefill:
+                fused = _attn_res_prefill_launch(blocks, partial, query, normalize_values, nw, norm_eps, out_dtype)
+                native = native.astype(mx.float32)
+                magnitude = mx.abs(native)
+                # Allow FP32 reduction error and one output rounding step at low precision.
+                tol = 2.0 ** -18 * mx.max(magnitude, axis = -1, keepdims = True)
+                if out_dtype != mx.float32:
+                    tol = tol + mx.finfo(out_dtype).eps * magnitude
+                verdict = bool(_settled(mx.all(mx.abs(fused.astype(mx.float32) - native) <= tol).item()))
+            else:
+                fused = _attn_res_launch(blocks, partial, query, normalize_values, nw, norm_eps, out_dtype)
+                verdict = bool(_settled(mx.array_equal(fused.view(mx.uint8), native.view(mx.uint8)).item()))
         except ValueError:  # inside a graph transformation: fall back without caching failure
             return False
         except RuntimeError as error:
@@ -25812,8 +25949,12 @@ def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype =
     hidden = partial.shape[-1]
     rows = partial.size // hidden
     count = len(blocks) + 1
-    # Matches MLX rms_single_row (H <= 4096) and gemv BN=8 SN=32 (H > 64 and H >= 16 * rows * L).
-    if hidden <= 64 or hidden > 4096 or count > _ATTN_RES_MAX_STATES or hidden < 16 * rows * count:
+    if hidden <= 64 or hidden > 4096 or count > _ATTN_RES_MAX_STATES:
+        return None
+    # MLX uses the decode kernel's BN=8, SN=32 GEMV when H >= 16 * rows * count.
+    prefill = hidden < 16 * rows * count
+    # Require a whole hidden tile and a sequence beyond the GEMV cutoff even for one state.
+    if prefill and (hidden % 256 or 16 * partial.shape[-2] <= hidden):
         return None
     query = getattr(ar, "query", None)
     if not isinstance(query, mx.array) or query.dtype != mx.float32 or query.shape not in ((hidden,), (1, hidden)):
@@ -25836,11 +25977,15 @@ def _try_fused_attn_res(native_fn, ar, blocks, partial, norm = None, out_dtype =
         norm_eps = float(norm.eps)
     else:
         out_dtype = mx.float32
+    if prefill and _traced_arrays(partial, query, *blocks, *(() if norm_weight is None else (norm_weight,))):
+        return None
     normalize_values = bool(ar.normalize_values)
     nwt = norm_weight.dtype if norm_weight is not None else None
-    if not _attn_res_verified(native_fn, count, hidden, bt, partial.dtype, nwt, out_dtype, normalize_values, norm_eps):
+    if not _attn_res_verified(native_fn, count, hidden, bt, partial.dtype, nwt, out_dtype, normalize_values, norm_eps,
+                              prefill = prefill):
         return None
-    return _attn_res_launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype)
+    launch = _attn_res_prefill_launch if prefill else _attn_res_launch
+    return launch(blocks, partial, query, normalize_values, norm_weight, norm_eps, out_dtype)
 
 
 _MC_PRE_HEADER = """
@@ -27257,7 +27402,11 @@ def _inkling2_scope(model, modules, tag, switch, contract, leaf_name, leaf_fusio
 
 @contextmanager
 def exact_inkling2_attn_res(model, *, _modules = None):
-    """Fuse single-query Inkling 2 `AttentionResidual` calls into one bitwise-identical Metal kernel."""
+    """Fuse single-query Inkling 2 `AttentionResidual` calls (and downstream `RMSNorm` when no loop
+    messages intervene). Decode is bitwise-identical, while prefill uses a tolerance-checked FP32 kernel.
+
+    `UNSLOTH_MLX_INKLING2_ATTN_RES=0` disables this scope.
+    """
     with _inkling2_scope(model, _modules, "attn_res", "UNSLOTH_MLX_INKLING2_ATTN_RES",
                          _INKLING2_ATTN_RES_CONTRACT, "AttentionResidual", _inkling2_ar_fusion):
         yield model
