@@ -28274,7 +28274,6 @@ def _banded_source_matches(code, expected):
 
 
 def _banded_call_sites(original, code):
-    # Try full attention before splitting and route each tile's mask, sink concatenation and SDPA through the helpers.
     tree = copy.deepcopy(_function_ast(code))
     tree.args.args[:0] = [ast.arg(arg = name) for name in ("_banded_produce", "_banded_join", "_banded_attend", "_banded_full")]
     inner, = [stmt for stmt in tree.body if isinstance(stmt, ast.FunctionDef) and stmt.name == "attend"]
@@ -28398,7 +28397,6 @@ def _relative_attend(dispatch, builder, layer, proof, q, k, v, kwargs, *, split_
     if split_step is not None:
         if k.shape[2] + route.block_q >= 2**31:
             return None
-        # Keep vector tails and any unverified tile class on their original path.
         for rows in (split_step, q.shape[2] % split_step or split_step):
             tile = route._replace(align_q = rows % route.block_q == 0)
             if rows < attention._RELATIVE_MIN_ROWS or not _RELATIVE_VERDICTS.get((tile, dispatch)):
