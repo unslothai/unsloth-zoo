@@ -261,6 +261,8 @@ def _recorder_targets(model, layers):
                     if _recording_on(model, key):
                         specs.extend(value if isinstance(value, list) else [value])
     classes = set()
+    if not specs:
+        return classes
     for layer in layers:
         for m in layer.modules():
             for spec in specs:
@@ -391,21 +393,54 @@ except ImportError:
     _dict_version = None
 
 
+_OWN_WRITES = weakref.WeakSet()   # first layers of decoders whose layers wrote per-call state only into themselves
+
+
 class _CallState:
     """Tensor-bearing attributes set per model call are swapped per micro-batch; plain counters stay shared."""
     def __init__(self, layers):
-        seen, self.modules = set(), []
+        seen, self.modules, self.owned = {}, [], []
         for layer in layers:
+            own = []
             for mod in layer.modules():
-                if id(mod) not in seen:
-                    seen.add(id(mod))
+                i = seen.setdefault(id(mod), len(self.modules))
+                if i == len(self.modules):
                     self.modules.append(mod)
+                own.append(i)
+            self.owned.append(own)
+        # A decoder's first window looks at every module at every change of turn: with thousands of expert modules per
+        # layer that took seconds. If no layer wrote into another one, later windows look at the layers that just ran.
+        self.first, self.strays = (layers[0] if len(layers) else None), False
+        self.local = self.first is not None and self.first in _OWN_WRITES
         self.start = [{k: v for k, v in mod.__dict__.items() if k not in _MODULE_INTERNALS} for mod in self.modules]
         self.views, self.keys = {}, set()
         # Never refresh a version: a newly assigned empty list can gain tensors later without a dict write.
-        self.versions = None
+        self.versions, self.written = None, set()
         if _dict_version is not None and os.environ.get("UNSLOTH_LAYER_MAJOR_DICT_GUARD", "1") != "0":
-            self.versions = [_dict_version(mod.__dict__) for mod in self.modules]
+            self.versions = list(map(_dict_version, map(vars, self.modules)))
+
+    def _written(self, l):
+        """Modules written to since the window began, after decoder layer `l` ran (None: after the whole call)."""
+        if self.versions is None:
+            return range(len(self.modules))
+        near = () if l is None else [i for own in self.owned[max(l - 1, 0):l + 1] for i in own]
+        if self.local and l is not None:
+            self.written.update(i for i in near if _dict_version(self.modules[i].__dict__) != self.versions[i])
+        else:
+            now = list(map(_dict_version, map(vars, self.modules)))
+            for i in self.written:
+                now[i] = self.versions[i]
+            if now != self.versions:
+                new = {i for i, (a, b) in enumerate(zip(now, self.versions)) if a != b}
+                self.strays = self.strays or not new.issubset(near)
+                self.written |= new
+        return sorted(self.written)
+
+    def settled(self):
+        """After a call: a reason to abandon the window if a layer wrote into another one unseen."""
+        if self.strays and self.first is not None:
+            _OWN_WRITES.discard(self.first)
+        return "a decoder layer wrote per-call state into another decoder layer" if self.strays and self.local else None
 
     def _value(self, m, k):
         view = self.views.get(m)
@@ -413,15 +448,10 @@ class _CallState:
             return view[k]
         return self.start[k[0]].get(k[1], _MISSING)
 
-    def record(self, m):
-        """Call while micro-batch m's view is still live."""
-        for i, mod in enumerate(self.modules):
-            d = mod.__dict__
-            if self.versions is not None and self.versions[i] is not None:
-                if _dict_version(d) == self.versions[i]:
-                    continue
-                self.versions[i] = None
-            for key, value in d.items():
+    def record(self, m, l = None):
+        """Call while micro-batch m's view is still live, after its call of decoder layer `l` (None: after its last one)."""
+        for i in self._written(l):
+            for key, value in self.modules[i].__dict__.items():
                 if key in _MODULE_INTERNALS:
                     continue
                 k = (i, key)
@@ -1265,7 +1295,8 @@ class _Window:
         self.error = None
         self.abort_reason = None
         self.held = set()
-        self.signatures = [self._call_signature(l) for l in range(self.L)]
+        self.signatures = None   # taken once swap_ids is known
+        self.layer_modules = [list(layer.modules()) for layer in self.layers]
         self.layer_devices = [{p.device for p in layer.parameters() if p.is_cuda} for layer in self.layers]
         # Layers whose standard forward runs under grad mode: the no-grad forward must match its recompute.
         self.check_values = [False] * self.L
@@ -1287,14 +1318,19 @@ class _Window:
             _set_state(obj, items)
         self.state_originals.clear()
 
-    def _call_signature(self, l):
+    def _call_signature(self, l, candidates = None):
         from torch.nn.modules import module as nn_module
         sig = [len(getattr(nn_module, "_global_forward_hooks", ())), len(getattr(nn_module, "_global_forward_pre_hooks", ()))]
-        for mod in self.layers[l].modules():
+        for mod in self.layer_modules[l]:
             # transformers 5.x may install its per-thread capture hooks inside the window, so they are not counted.
-            hooks = sum(not _is_capture_hook(h) for h in mod._forward_hooks.values())
+            swapped = id(mod) in self.swap_ids
+            hooks = mod._forward_hooks
+            # Only these modules can hold per-call recorders. Keep their traversal order.
+            if candidates is not None and (hooks or swapped):
+                candidates.append(mod)
+            hooks = sum(not _is_capture_hook(h) for h in hooks.values()) if hooks else 0
             # A swapped module's capture wrappers belong to the micro-batch whose turn it is.
-            forward = _unwrapped_forward(mod) if id(mod) in self.swap_ids else mod.__dict__.get("forward")
+            forward = _unwrapped_forward(mod) if swapped else mod.__dict__.get("forward")
             sig += (hooks, len(mod._forward_pre_hooks), id(forward))
         return tuple(sig)
 
@@ -1317,10 +1353,12 @@ class _Window:
                 return j
         return None
 
-    def _swap_forwards(self, out_m, in_m):
+    def _swap_forwards(self, out_m, in_m, l = None):
         """Each micro-batch's model call must see only its own capture wrappers."""
         if self.call_state is not None:
-            self.call_state.record(out_m)
+            self.call_state.record(out_m, l)
+            if l is None and self.abort_reason is None:
+                self.abort_reason = self.call_state.settled()
             if in_m is not None and in_m != out_m:
                 self.call_state.load(in_m)
         if not self.swap_modules or in_m is None or in_m == out_m:
@@ -1338,7 +1376,7 @@ class _Window:
             self.rng_cursor[m] = rng_snapshot(self.rng_devices)
         with self.cv:
             nxt = self._next_alive(m)
-            self._swap_forwards(m, nxt)
+            self._swap_forwards(m, nxt, self.next_layer[m] - 1)
             self.turn = nxt
             self.cv.notify_all()
 
@@ -1412,7 +1450,8 @@ class _Window:
         if _saved_tensor_hooks_active():
             # The window's decoder replay would bypass these hooks.
             self._abort("saved-tensor hooks are active inside the micro-batch")
-        if self._call_signature(l) != self.signatures[l]:
+        candidates = []
+        if self._call_signature(l, candidates) != self.signatures[l]:
             # Per-call output recorders would collect every interleaved micro-batch's outputs.
             self._abort("a decoder layer's forward or hooks changed during the window (output recorders)")
         if l == 0 and h.requires_grad:
@@ -1440,7 +1479,7 @@ class _Window:
         if m == 0 and self.swapper is not None:
             self.swapper.hold(l)
             self.held.add(l)
-        collectors = self._collectors(layer)
+        collectors = self._collectors(candidates)
         before = [_record_counts(c) for c, _ in collectors]
         with ExitStack() as forward:
             # Entered inside the stack: a context that fails to enter leaves none of the earlier ones behind.
@@ -1546,21 +1585,21 @@ class _Window:
         shared.append(entry)
         return entry[0]
 
-    def _collectors(self, layer):
+    def _collectors(self, candidates):
         """[(collector, recorders)] recording this thread's micro-batch; recorders is None for transformers 5.x."""
         out = []
         active = _capture_collector()
         if active is not None:
             out.append((active, None))
         me = threading.get_ident()
-        for mod in layer.modules():
+        for mod in candidates:
             for hook in mod._forward_hooks.values():
                 rec = getattr(hook, "_unsloth_router_recorder", None)
                 if rec is not None and rec[0] == me and isinstance(rec[1], list):
                     out.append(({"router_logits": rec[1]}, [(mod, "router_logits", "hook")]))
         if self.swap_ids:
             found = {}
-            for mod in layer.modules():
+            for mod in candidates:
                 if id(mod) not in self.swap_ids:
                     continue
                 # check_model_inputs stacks one capture wrapper per recorded key on the instance forward.
@@ -1580,10 +1619,13 @@ class _Window:
         """Turn auxiliary outputs into leaves where standard training differentiates them; returns {position: leaf}."""
         records, recorders, replace, made, originals = [], [], {}, {}, {}
         # Turning a tensor from before the call into a leaf in place would change it outside the window.
+        # Recorders only accept tensors requiring grad and reject leaves.
+        # Only tuple extras under no_grad can need this in-place alias check.
+        check_alias = extras and not grads
         existing = {id(x)}
-        if layer is not None:
+        if check_alias and layer is not None:
             existing.update(id(t) for t in (*layer.parameters(), *layer.buffers()))
-        pending = [args] if args is not None else []
+        pending = [args] if check_alias and args is not None else []
         while pending:
             o = pending.pop()
             if isinstance(o, torch.Tensor):
@@ -2244,8 +2286,7 @@ def _execute_window(layers, micro_fns, swapper, model, n, watched, roll_back, ag
             for m, _ in forwards_before.values())):
         first = 0
     try:
-        swapped = [m for o in owners for m in o.modules() if type(m) in classes]
-        forwards = list({id(m): m for m in swapped}.values())
+        forwards = [m for m, _ in forwards_before.values() if type(m) in classes] if classes else []
         holder = []
         try:
             with _collector_mirror_scope():
@@ -2447,6 +2488,8 @@ def _execute_window_body(layers, micro_fns, swapper, model, n, watched, roll_bac
     if not agreement.vote(True):
         w.saved = w.outs = w.h0 = w.graphs = None
         return roll_back(_DISAGREE)
+    if not w.call_state.strays and w.call_state.versions is not None and w.call_state.first is not None:
+        _OWN_WRITES.add(w.call_state.first)
     if w.call_state.keys:
         w.call_state.load(n - 1)   # standard accumulation ends with the last micro-batch's per-call caches
     return w.results, None

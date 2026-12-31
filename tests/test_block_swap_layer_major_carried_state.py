@@ -257,3 +257,85 @@ def test_deepseek_v41_layer_major_matches_standard(gc):
     _assert_engaged_and_equal(*out, model, layers, len(batches))
     grads = _grads(model)
     assert all(grads[k].abs().sum() > 0 for k in names if ".compressor." in k and "lora_B" in k)
+
+
+class _Writer(torch.nn.Module):
+    """Keeps a per-call tensor on itself and, if asked, on another layer."""
+    def __init__(self):
+        super().__init__()
+        self.lin = torch.nn.Linear(8, 8)
+        self.experts = torch.nn.ModuleList([torch.nn.Linear(2, 2) for _ in range(5)])
+        self.other, self.walks = [None], [0]
+
+    def named_modules(self, *args, **kwargs):
+        self.walks[0] += 1
+        return super().named_modules(*args, **kwargs)
+
+    def forward(self, x):
+        self.cache = x.detach() * 2
+        if self.other[0] is not None:
+            self.other[0].experts[0].note = x.detach()
+        out = torch.tanh(self.lin(x)) + self.cache
+        return out
+
+
+def _writer_window(layers, n = 4):
+    def fn(m):
+        x = torch.randn(2, 5, 8, generator = torch.Generator().manual_seed(m)).requires_grad_(True)
+        for layer in layers:
+            x = layer(x)
+        loss = x.square().sum()
+        loss.backward()
+        return loss.detach()
+
+    for layer in layers:
+        layer.walks[0] = 0
+    layers.zero_grad(set_to_none = True)
+    losses = [fn(m) for m in range(n)]
+    base = [p.grad.clone() for p in layers.parameters() if p.grad is not None]
+    layers.zero_grad(set_to_none = True)
+    results, why = lm.run_layer_major(layers, [functools.partial(fn, m) for m in range(n)], model = layers)
+    if why is None:
+        assert all(torch.equal(a, b) for a, b in zip(losses, results))
+        assert all(torch.equal(a, p.grad) for a, p in zip(base, (p for p in layers.parameters() if p.grad is not None)))
+    return why
+
+
+def test_later_windows_look_only_at_the_layers_that_ran():
+    if lm._dict_version is None:
+        pytest.skip("no dict version guard")
+    torch.manual_seed(0)
+    layers = torch.nn.ModuleList([_Writer() for _ in range(4)])
+    assert _writer_window(layers) is None and layers[0] in lm._OWN_WRITES
+    state = lm._CallState(layers)
+    assert state.local and not state.strays
+    layers[2].cache = torch.ones(2)
+    layers[0].experts[0].note = torch.ones(2)
+    state.record(0, 2)
+    assert {key for _, key in state.keys} == {"cache"}   # layer 0 did not run: the last look finds it
+    state.record(0)
+    assert state.strays and state.settled() and layers[0] not in lm._OWN_WRITES
+
+
+def test_a_layer_that_writes_into_another_one_keeps_the_full_look():
+    if lm._dict_version is None:
+        pytest.skip("no dict version guard")
+    torch.manual_seed(0)
+    layers = torch.nn.ModuleList([_Writer() for _ in range(4)])
+    layers[3].other[0] = layers[0]
+    for _ in range(2):
+        assert _writer_window(layers) is None and layers[0] not in lm._OWN_WRITES
+    layers[3].other[0] = None
+    assert _writer_window(layers) is None and layers[0] in lm._OWN_WRITES
+    layers[3].other[0] = layers[0]   # starts only now: the window is abandoned, the next one looks everywhere again
+    assert "another decoder layer" in _writer_window(layers)
+    assert _writer_window(layers) is None
+
+
+def test_a_window_walks_each_layers_modules_a_fixed_number_of_times():
+    layers = torch.nn.ModuleList([_Writer() for _ in range(3)])
+    walks = []
+    for n in (2, 6):
+        assert _writer_window(layers, n) is None
+        walks.append([layer.walks[0] for layer in layers])
+    assert walks[0] == walks[1], walks   # not once more per micro-batch
