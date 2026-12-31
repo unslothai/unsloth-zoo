@@ -37,6 +37,25 @@ def source_shapes(folder, *, vlm=False):
     return shapes
 
 
+def transformers_shapes(config, *, vlm=False):
+    """The names and shapes that transformers saves this model in; nothing is allocated for it."""
+    import torch
+    import transformers
+
+    config = {key: value for key, value in config.items() if key not in ("quantization", "quantization_config")}
+    model_class = transformers.AutoModelForImageTextToText if vlm else transformers.AutoModelForCausalLM
+    with torch.device("meta"):
+        model = model_class.from_config(transformers.AutoConfig.for_model(**config))
+    state = model.state_dict()
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+    except ImportError:
+        pass  # transformers 4 has the names of the files
+    else:
+        state = revert_weight_conversion(model, state)
+    return {name: tuple(value.shape) for name, value in state.items()}
+
+
 def _lines(value):
     found, constants = [], set()
     for axis in range(max(value.ndim, 1)):

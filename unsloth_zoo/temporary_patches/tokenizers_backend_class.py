@@ -15,8 +15,9 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 
-from unsloth_zoo.tokenizers_from_transformers_5 import patch_tokenizers_backend_class
+from unsloth_zoo.tokenizers_from_transformers_5 import patch_named_tokenizers_from_transformers_5, patch_tokenizers_backend_class
 
 from .common import TEMPORARY_PATCHES
 
 TEMPORARY_PATCHES.append(patch_tokenizers_backend_class)
+TEMPORARY_PATCHES.append(patch_named_tokenizers_from_transformers_5)

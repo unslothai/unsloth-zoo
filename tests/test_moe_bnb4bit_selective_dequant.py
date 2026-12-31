@@ -212,7 +212,8 @@ def test_default_capped_plan_is_sync_free_and_bit_exact(nested, T, monkeypatch):
     monkeypatch.setattr(torch.Tensor, "item", item)
     monkeypatch.setattr(torch.Tensor, "tolist", tolist)
 
-    assert host_reads == []
+    # Without a grouped kernel the experts run one by one, and the loop reads where each expert's rows end.
+    assert host_reads == ([] if DEVICE == "cuda" and not torch.version.hip else ["tolist"] * 2)
     assert torch.equal(out, base_out)
     for got, want in zip(grads, base_grads):
         assert torch.equal(got, want)

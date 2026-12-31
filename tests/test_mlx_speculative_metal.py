@@ -3887,7 +3887,7 @@ def test_sized_tree_warmup_prices_and_settles_without_device_queries(monkeypatch
     output = SimpleNamespace(logits=mx.zeros((1, 1, 2)), hidden_states=[None])
     lm = Mock(return_value=output, _unsloth_tree_verify=True)
     drafter = SimpleNamespace(max_depth=7, trained_depth=7, extended_depth=7,
-                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False)
+                              tree_widths=(3, 4, 5, 8), sized_trees=True, fast_verify=False, attention_tree=False)
     lm._unsloth_warm_drafter = lambda: drafter
     engine = Mock(lm=lm, _exact=False, _invariant=True, _rows=[Mock()], _stream=mx.default_stream(mx.gpu))
     monkeypatch.setattr(S, "SpeculativeEngine", lambda *_, **__: engine)

@@ -221,14 +221,14 @@ def test_forward_native_moe_loop_lora_dtype_precast_no_loop_alloc(dtype):
     top_k_weights = torch.softmax(torch.randn(num_tokens, top_k), dim=-1).to(dtype)
 
     out = forward_native_moe_loop(experts, hidden_states, top_k_index, top_k_weights)
-    ref = _naive_forward(experts, hidden_states, top_k_index, top_k_weights,
-                         experts._unsloth_lora_gate_up_proj,
-                         experts._unsloth_lora_down_proj)
-
-    atol = 1e-4 if dtype == torch.float32 else 1e-1
-    rtol = 1e-4 if dtype == torch.float32 else 1e-1
-    torch.testing.assert_close(out, ref, atol=atol, rtol=rtol)
     assert out.dtype == dtype
+    # Against float32: a 16-bit reference has rounding errors of its own, as large as those of the loop.
+    experts.float()
+    as_float = lambda lora: (lora[0].float(), lora[1].float(), lora[2])
+    ref = _naive_forward(experts, hidden_states.float(), top_k_index, top_k_weights.float(),
+                         as_float(experts._unsloth_lora_gate_up_proj),
+                         as_float(experts._unsloth_lora_down_proj))
+    assert (out.float() - ref).norm() <= (1e-5 if dtype == torch.float32 else 2e-2) * ref.norm()
 
 
 class GptOssExperts(nn.Module):
