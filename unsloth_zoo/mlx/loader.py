@@ -1067,7 +1067,9 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
             model_config = {**model_config, **grid}
         if config.get("model_file") is not None:
             return model_config
-        _, args_class = _get_classes(config=config)
+        model_class, args_class = _get_classes(config=config)
+        if config.get("model_type") == "gpt_oss":
+            _ensure_gpt_oss_16bit_sanitize(model_class)
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
@@ -4545,35 +4547,22 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
     cls.sanitize = patched_sanitize
 
 
-def _ensure_gpt_oss_16bit_sanitize() -> None:
-    """mlx-lm reads only MXFP4 experts. In 16 bit they are [expert, in, out], with gate and up rows in turns."""
-    try:
-        module = importlib.import_module("mlx_lm.models.gpt_oss")
-    except (Exception, SystemExit):
-        return
-    cls = getattr(module, "Model", None)
+def _ensure_gpt_oss_16bit_sanitize(cls) -> None:
     sanitize = getattr(cls, "sanitize", None)
-    if not isinstance(cls, type) or sanitize is None or hasattr(sanitize, "__wrapped__"):
+    if not isinstance(cls, type) or not callable(sanitize) or getattr(sanitize, "_unsloth_gpt_oss", False):
         return
 
     @wraps(sanitize)
     def patched_sanitize(self, weights):
-        dense = {k: v for k, v in weights.items() if k.endswith((".experts.gate_up_proj", ".experts.down_proj"))}
-        if not dense:
-            return sanitize(self, weights)
-        import mlx.core as mx
+        # mlx-lm already splits interleaved rows once the weights are [expert, out, in].
+        dense = [k for k in weights if k.endswith((".mlp.experts.gate_up_proj", ".mlp.experts.down_proj"))]
+        if dense:
+            weights = weights.copy()
+            for name in dense:
+                weights[name + ".weight"] = weights.pop(name).swapaxes(-1, -2)
+        return sanitize(self, weights)
 
-        weights = sanitize(self, {k: v for k, v in weights.items() if k not in dense})
-        for name, value in dense.items():
-            head, _, projection = name.rpartition(".")
-            rows = value.swapaxes(-1, -2)
-            if projection == "down_proj":
-                weights[f"{name}.weight"] = rows
-            else:
-                weights[f"{head}.gate_proj.weight"] = mx.contiguous(rows[..., ::2, :])
-                weights[f"{head}.up_proj.weight"] = mx.contiguous(rows[..., 1::2, :])
-        return weights
-
+    patched_sanitize._unsloth_gpt_oss = True
     cls.sanitize = patched_sanitize
 
 
@@ -12029,7 +12018,6 @@ class FastMLXModel:
                     )
             _ensure_safe_text_wrapper_sanitize(model_type)
             _ensure_qwen3_5_mtp_norm_sanitize()
-            _ensure_gpt_oss_16bit_sanitize()
 
             mlx_load_kwargs = dict(
                 tokenizer_config=extra_kwargs if extra_kwargs else None,

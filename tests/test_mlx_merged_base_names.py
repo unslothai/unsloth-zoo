@@ -219,12 +219,16 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
     from transformers import AutoModelForCausalLM, GptOssConfig
 
     torch.manual_seed(0)
+    mx.random.seed(0)
     reference = AutoModelForCausalLM.from_config(GptOssConfig(
         hidden_size = 64, num_hidden_layers = 2, intermediate_size = 96, num_attention_heads = 4, num_key_value_heads = 2, head_dim = 16,
         num_local_experts = 4, num_experts_per_tok = 2, vocab_size = 64, max_position_embeddings = 128, sliding_window = 64,
         layer_types = ["sliding_attention", "full_attention"], pad_token_id = None, eos_token_id = 1, bos_token_id = None,
     )).float().eval()
     weights = {name: value.contiguous() for name, value in reference.state_dict().items()}
+    for name, value in weights.items():
+        if name.endswith(("experts.gate_up_proj_bias", "experts.down_proj_bias")):
+            value.normal_(std = 0.02)
     for name in [name for name in weights if name.endswith(("experts.gate_up_proj", "experts.down_proj"))]:
         # Blocks of 32 four-bit floats along a row, with one power of two each.
         experts, inputs, rows = weights[name].shape
@@ -236,6 +240,8 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
         if packed:
             del weights[name]
             weights.update({f"{name}_blocks": codes[..., ::2] | codes[..., 1::2] << 4, f"{name}_scales": scales})
+        else:
+            weights[name] = weights[name].bfloat16()
     base = tmp_path / "base"
     base.mkdir()
     save_file(weights, base / "model.safetensors", metadata = {"format": "pt"})
@@ -251,11 +257,17 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
         with torch.no_grad():
             return model(torch.tensor(ids)).logits.float().numpy()
 
+    def mlx_logits(model):
+        if mx.default_device() == mx.cpu:
+            model.set_dtype(mx.float32)
+        return np.array(model(mx.array(ids)).astype(mx.float32))
+
     model, tokenizer, loader = _lora(base, scale = 0.0)
-    assert np.allclose(np.array(model(mx.array(ids)).astype(mx.float32)), torch_logits(reference), atol = 0.02)
+    expected = torch_logits(reference)
+    assert np.allclose(mlx_logits(model), expected, atol = 0.02)
     _shift(model)
-    live = np.array(model(mx.array(ids)).astype(mx.float32))
-    assert abs(live - torch_logits(reference)).max() > 0.2
+    live = mlx_logits(model)
+    assert abs(live - expected).max() > 0.2
     # The GGUF export saves without base_names, and llama.cpp reads the same names.
     for folder, base_names in (tmp_path / "merged", True), (tmp_path / "gguf", False):
         utils.save_merged_model(model, tokenizer, folder, dequantize = True, base_names = base_names)
@@ -264,10 +276,10 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
         assert np.allclose(torch_logits(merged.eval()), live, atol = 0.05)
         assert set(load_file(folder / "model.safetensors")) == set(reference.state_dict())
     again, _ = loader.from_pretrained(str(tmp_path / "merged"), max_seq_length = 64, load_in_4bit = False)
-    assert np.allclose(np.array(again(mx.array(ids)).astype(mx.float32)), live, atol = 0.05)
+    assert np.allclose(mlx_logits(again), live, atol = 0.05)
     # A distillation teacher loads without FastMLXModel, which patched mlx-lm above.
     from mlx_lm.models import gpt_oss
     from unsloth_zoo.mlx.distill import load_teacher
     monkeypatch.setattr(gpt_oss.Model, "sanitize", gpt_oss.Model.sanitize.__wrapped__)
     teacher, _ = load_teacher(str(tmp_path / "merged"))
-    assert np.allclose(np.array(teacher(mx.array(ids)).astype(mx.float32)), live, atol = 0.05)
+    assert np.allclose(mlx_logits(teacher), live, atol = 0.05)

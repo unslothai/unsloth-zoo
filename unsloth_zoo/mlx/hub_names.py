@@ -174,23 +174,19 @@ def base_layout(shapes, sanitize, parameters, trained=()):
     return layout
 
 
-def gpt_oss_layout(parameters):
-    """transformers keeps gate and up of the experts in one tensor, a row of each in turn; mlx-lm splits them."""
-    layout, shapes = {}, {}
-    for name in sorted(parameters):
-        shape, order, turns = tuple(parameters[name].shape), None, None
-        head, experts, leaf = name.partition(".mlp.experts.")
-        source = name
-        if experts:
-            projection, _, kind = leaf.partition(".")
-            if projection in ("gate_proj", "up_proj"):
-                projection, turns, shape = "gate_up_proj", len(shape), (shape[0], 2 * shape[1], *shape[2:])
-            if kind == "weight":
-                order, shape = [0, 2, 1], (shape[0], shape[2], shape[1])
-            source = f"{head}{experts}{projection}" + ("_bias" if kind == "bias" else "")
-        layout.setdefault(source, []).append((name, None, order, turns, 0, 1, 1, 0.0))
-        shapes[source] = shape
-    return layout, shapes
+def restore_gpt_oss_experts(weights):
+    for name in tuple(weights):
+        if not name.endswith(".mlp.experts.gate_proj.weight"):
+            continue
+        prefix = name.removesuffix("gate_proj.weight")
+        gate = weights.pop(name).swapaxes(-1, -2)
+        up = weights.pop(prefix + "up_proj.weight").swapaxes(-1, -2)
+        weights[prefix + "gate_up_proj"] = mx.stack([gate, up], axis=-1).flatten(-2)
+        weights[prefix + "down_proj"] = weights.pop(prefix + "down_proj.weight").swapaxes(-1, -2)
+        gate_bias = weights.pop(prefix + "gate_proj.bias")
+        up_bias = weights.pop(prefix + "up_proj.bias")
+        weights[prefix + "gate_up_proj_bias"] = mx.stack([gate_bias, up_bias], axis=-1).flatten(-2)
+        weights[prefix + "down_proj_bias"] = weights.pop(prefix + "down_proj.bias")
 
 
 def to_base(weights, layout, shapes):
@@ -206,8 +202,7 @@ def to_base(weights, layout, shapes):
             if abs(added) > 1e-3:
                 value = (value.astype(mx.float32) - added).astype(value.dtype)
             parts.append(value)
-        join = pieces[0][3]
-        value = parts[0] if len(parts) == 1 else (mx.stack if join == parts[0].ndim else mx.concatenate)(parts, axis=join)
+        value = parts[0] if len(parts) == 1 else mx.concatenate(parts, axis=pieces[0][3])
         restored[source] = value if tuple(value.shape) == shapes[source] else value.reshape(shapes[source])
     weights.clear()
     return restored

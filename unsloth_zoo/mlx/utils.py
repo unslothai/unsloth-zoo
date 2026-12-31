@@ -19977,12 +19977,15 @@ def _check_disk_for_merge(path, size, replaced):
         )
 
 
-def _save_model_files(path, model, blocks=None, layout=None):
+def _save_model_files(path, model, blocks=None, layout=None, *, gpt_oss=False):
     """mlx-lm's save_model, computing a few layers at a time instead of a 5 GB file. Takes the arrays out of `model`."""
     from mlx_lm.utils import get_total_parameters, make_shards
 
     path, weights = Path(path), dict(mlx.utils.tree_flatten(model.parameters()))
-    if layout:
+    if gpt_oss:
+        from .hub_names import restore_gpt_oss_experts
+        restore_gpt_oss_experts(weights)
+    elif layout:
         from .hub_names import to_base
         weights = to_base(weights, *layout)
         blocks = {name: blocks[pieces[0][0]] for name, pieces in layout[0].items() if pieces[0][0] in (blocks or {})}
@@ -20014,7 +20017,7 @@ def _save_model_files(path, model, blocks=None, layout=None):
             _inherit_target_permissions(target, earlier[0])
             keep_mode(target, earlier[0], add=stat.S_IWUSR)
         try:
-            _write_safetensors(target, shard, blocks, **({"form": "pt"} if layout else {}))
+            _write_safetensors(target, shard, blocks, **({"form": "pt"} if layout or gpt_oss else {}))
         except BaseException:
             for tmp_file in replaced.values():
                 tmp_file.unlink(missing_ok=True)
@@ -20147,15 +20150,15 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
         if (dtype := getattr(m, "_unsloth_full_module_dtype", None)) is not None:
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
-    layout = None
-    if not _model_has_quantized_module(model):
-        if (_get_model_config(model) or {}).get("model_type") == "gpt_oss":
-            from .hub_names import gpt_oss_layout
-            layout = gpt_oss_layout(dict(mlx.utils.tree_flatten(model.parameters())))  # llama.cpp needs these names too
-        elif base_names:
-            layout = _base_layout(model, blocks, trained)
-    written = _save_model_files(path, model, blocks, **({"layout": layout} if layout else {}))
     config = _get_model_config(model)
+    gpt_oss = (config or {}).get("model_type") == "gpt_oss"
+    options = {}
+    if (base_names or gpt_oss) and not _model_has_quantized_module(model):
+        if gpt_oss:
+            options["gpt_oss"] = True
+        elif layout := _base_layout(model, blocks, trained):
+            options["layout"] = layout
+    written = _save_model_files(path, model, blocks, **options)
 
     if config:
         is_vlm = _is_vlm_model(model) or _has_vision_config(config)
