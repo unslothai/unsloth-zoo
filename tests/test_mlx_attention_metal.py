@@ -3310,9 +3310,220 @@ def test_split_tree_attention_takes_nax_only_where_it_was_faster(monkeypatch, ce
     monkeypatch.setattr(attention.nax, "nax_available", lambda: c["on"])
     monkeypatch.setattr(attention, "_SPLIT_TREE_PROBES", {":nax": c["probe"]})
     monkeypatch.setattr(attention, "_split_tree_nax", lambda *args: "nax")
-    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask: "steel")
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *args, mask, tree_rows: "steel")
     q, k = mx.zeros((1, 4, c["T"], c["D"]), c["dtype"]), mx.zeros((1, 2, c["S"], c["D"]), c["dtype"])
     assert attention.split_tree_attention(q, k, k, 1.0, None) == ("nax" if taken else "steel")
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("batch, heads, kv, rows, dim", [
+    (1, 32, 2, 8, 128), (1, 32, 2, 16, 128), (1, 8, 8, 8, 64), (2, 16, 4, 8, 256), (2, 12, 3, 4, 64),
+])
+def test_specialized_steel_tree_mask(monkeypatch, batch, heads, kv, rows, dim, dtype):
+    from unsloth_zoo.mlx import matmul
+
+    if not matmul.lane_qmm_available() or not attention.split_verify_attention_available():
+        pytest.skip(reason="requires Metal SIMD attention and lane kernels")
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    kernels = attention._split_verify_kernels
+    calls = []
+
+    def trace(masked=False, tree_rows=0):
+        calls.append(tree_rows)
+        return kernels(masked, tree_rows)
+
+    for length in (256, 259):
+        q = _split_rn((batch, rows, heads, dim), 10, dtype).transpose(0, 2, 1, 3)
+        k, v = (_split_rn((batch, kv, length + 7, dim), seed, dtype)[:, :, :length] for seed in (11, 12))
+        scale = dim ** -0.5
+        key, row = mx.arange(length)[None, :], mx.arange(rows)[:, None]
+        chain = (key >= 35 + row) & (key <= length - rows + row)
+        tree = (key >= 35 + row) & ((key <= length - rows) | (key == length - rows + row))
+        tree[2] = False
+        tree[rows - 1] = key[0] == length - 1
+        for mask in (chain, tree):
+            if batch > 1:
+                mask = mx.stack([mask, mask[::-1]])
+            expected = attention.split_verify_attention(q, k, v, scale, mask=mask)
+            with monkeypatch.context() as mp:
+                mp.setattr(attention, "_split_verify_kernels", trace)
+                actual = attention.split_tree_attention(q, k, v, scale, mask)
+                assert rows in calls
+                calls.clear()
+                assert mx.array_equal(actual.view(mx.uint16), expected.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_specialized_steel_tree_warms_only_during_load(monkeypatch, passed):
+    monkeypatch.setattr(nax, "nax_available", lambda: False)
+    monkeypatch.setattr(attention, "_TREE_PIPELINES", set())
+    calls, evaluated = [], []
+    evaluate = mx.eval
+
+    def probe(key, module, function, available, *, args):
+        calls.append(function)
+        return passed
+
+    def launch(*args, mask, tree_rows=0):
+        calls.append((tree_rows, mask.shape[-1]))
+        return mx.array(tree_rows)
+
+    def eval_output(out):
+        evaluate(out)
+        evaluated.append(out.item())
+
+    monkeypatch.setattr(mx, "eval", eval_output)
+    monkeypatch.setattr(nax, "kernel_probe_passed", probe)
+    monkeypatch.setattr(attention, "split_verify_attention", launch)
+    q = mx.zeros((1, 8, 8, 128), mx.float16)
+
+    def attend(rows, length):
+        k = mx.zeros((1, 1, length, 128), q.dtype)
+        return attention.split_tree_attention(q[:, :, :rows], k, k, 1.0, mx.ones((rows, length), mx.bool_))
+
+    mx.eval(attend(8, 63))
+    assert calls == [(0, 63)]
+    with attention.warm_tree_attention():
+        mx.eval(attend(8, 63))
+    assert calls == [(0, 63), (0, 63), "probe_split_tree_steel"] + ([(8, 64), (8, 65)] if passed else [])
+    assert evaluated == ([0, 0, 8, 8] if passed else [0, 0])
+    calls.clear()
+    evaluate(attend(8, 96), attend(8, 97), attend(4, 97))
+    assert calls == [(8 if passed else 0, 96), (8 if passed else 0, 97), (0, 97)]
+
+
+def test_specialized_steel_tree_source(monkeypatch):
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(nax, "_mlx_kernel_header", lambda *_: "// steel")
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kwargs: kwargs)
+    kernel, _ = attention._split_verify_kernels.__wrapped__(True, 8)
+    assert "#define TREE_ROWS 8" in kernel["header"]
+    assert "@MASK_" not in kernel["source"] and "true, true>" in kernel["source"]
+
+
+@pytest.mark.parametrize("heads, kv, rows, mask_batch, has_nax", [
+    (32, 2, 7, True, False), (24, 4, 8, True, False), (8, 8, 8, False, False), (8, 8, 8, True, True),
+])
+def test_specialized_steel_tree_geometry(monkeypatch, heads, kv, rows, mask_batch, has_nax):
+    monkeypatch.setattr(nax, "nax_available", lambda: has_nax)
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    q = mx.zeros((2, heads, rows, 128), mx.float16)
+    k = mx.zeros((2, kv, 35, 128), mx.float16)
+    mask = mx.ones((2, rows, 35) if mask_batch else (rows, 35), mx.bool_)
+    assert attention._split_tree_steel_rows(q, k, mask) == 0
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("batch,heads,kv,rows,dim", [
+    (1, 24, 4, 8, 256), (1, 24, 4, 16, 256), (2, 12, 3, 4, 128), (2, 4, 4, 8, 64),
+])
+def test_specialized_invariant_tree_keeps_path_bits(monkeypatch, dtype, batch, heads, kv, rows, dim):
+    from unsloth_zoo.mlx import matmul
+
+    if not matmul.lane_qmm_available() or nax.nax_available():
+        pytest.skip(reason="requires non-NAX Metal lane kernels")
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    kernels = attention._invariant_kernels
+    calls = []
+
+    def trace(half_weights=False, wide=False, tree_rows=0):
+        calls.append(tree_rows)
+        return kernels(half_weights, wide, tree_rows)
+
+    q = _split_rn((batch, rows, heads, dim), 13, dtype).transpose(0, 2, 1, 3)
+    scale = dim ** -0.5
+    for prefix in (270, 529):
+        length = prefix + rows
+        k, v = (_split_rn((batch, kv, length + 9, dim), seed, dtype)[:, :, :length] for seed in (14, 15))
+        for parents in ([i - 1 for i in range(rows)], [-1, *[(i - 1) // 2 for i in range(1, rows)]]):
+            paths = []
+            for i, parent in enumerate(parents):
+                paths.append((paths[parent] if parent >= 0 else []) + [i])
+            path = mx.array([p + [0] * (rows - len(p)) for p in paths], mx.int32)
+            depth = mx.array([len(p) - 1 for p in paths], mx.int32)
+            want = attention.invariant_attention(q, k, v, scale, depth, path, tree_rows=0)
+            with monkeypatch.context() as mp:
+                mp.setattr(attention, "_invariant_kernels", trace)
+                got = attention.invariant_attention(q, k, v, scale, depth, path)
+                assert rows in calls
+                calls.clear()
+                assert mx.array_equal(got.view(mx.uint16), want.view(mx.uint16)).item()
+
+
+@pytest.mark.parametrize("rows, has_tree, frag", [(7, True, 8), (8, False, 8), (8, True, 16)])
+def test_specialized_invariant_tree_fallback(monkeypatch, rows, has_tree, frag):
+    class Fallback(Exception):
+        pass
+
+    def original_only(*args, tree_rows=0):
+        assert tree_rows == 0
+        raise Fallback
+
+    monkeypatch.setattr(attention, "_invariant_kernels", original_only)
+    monkeypatch.setattr(attention, "_invariant_frag", lambda: frag)
+    monkeypatch.setattr(attention, "_tree_pipeline_ready", lambda *_: True)
+    q = mx.zeros((1, 4, rows, 128), mx.float16)
+    k = mx.zeros((1, 4, rows + 272, 128), mx.float16)
+    tree = (mx.arange(rows), mx.zeros((rows, rows), mx.int32)) if has_tree else ()
+    with pytest.raises(Fallback):
+        attention.invariant_attention(q, k, k, 1.0, *tree)
+
+
+@pytest.mark.parametrize("passed", [False, True])
+def test_specialized_invariant_tree_warms_only_during_load(monkeypatch, passed):
+    monkeypatch.setattr(attention, "_TREE_PIPELINES", set())
+    monkeypatch.setattr(attention, "_invariant_frag", lambda: 8)
+    calls = []
+
+    def child(key, module, probe, available, *, args):
+        calls.append((probe, args))
+        return passed
+
+    def warm(signatures, *, compare):
+        calls.append(compare)
+
+    class Launched(Exception):
+        pass
+
+    def kernels(*args, tree_rows=0):
+        calls.append(tree_rows)
+        raise Launched
+
+    monkeypatch.setattr(nax, "kernel_probe_passed", child)
+    monkeypatch.setattr(attention, "probe_invariant_tree", warm)
+    monkeypatch.setattr(attention, "_invariant_kernels", kernels)
+
+    def attend(rows, dtype=mx.float16, keys=259):
+        q = mx.zeros((1, 8, rows, 256), dtype)
+        k = mx.zeros((1, 2, keys, 256), dtype)
+        with pytest.raises(Launched):
+            attention.invariant_attention(q, k, k, 1.0, mx.arange(rows, dtype=mx.int32),
+                                          mx.zeros((rows, rows), mx.int32))
+
+    attend(8)
+    assert calls == [0]
+    with attention.warm_tree_attention():
+        attend(8)
+    assert calls == [0, 0, ("warm", ((("float16", 8, 256, 4),),))] + ([False] if passed else [])
+    calls.clear()
+    attend(8, keys=512)
+    attend(8, mx.bfloat16)
+    attend(16)
+    assert calls == [8 if passed else 0, 0, 0]
+
+
+def test_specialized_invariant_tree_source(monkeypatch):
+    monkeypatch.setattr(mx.fast, "metal_kernel", lambda **kwargs: kwargs)
+    prefix, _, reduce = attention._invariant_kernels.__wrapped__(tree_rows=8)
+    assert all(fragment in prefix["source"] for fragment in (
+        "constexpr int L = 8;", "const bool full = k0 + S <= _invariant_bound(N - L);",
+        "for (int f = f0; f < f0 + FM;", "full ? S : _invariant_bound",
+    ))
+    assert all(fragment in reduce["source"] for fragment in (
+        "float4 num = 0.0f;", "(const device float4*)partials", "(const device float4*)tail",
+        "(device vec<T, 4>*)out",
+    ))
 
 
 @pytest.mark.parametrize("batch, rows, keys, on, pays", [

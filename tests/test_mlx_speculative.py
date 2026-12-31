@@ -3321,8 +3321,9 @@ def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, na
         assert I.split_tree_widths(*args, (3, 8, 16)) == (3, 8)
     assert asked[1:] == [("tree16", "probe_wide_split_tree_attention")]
     monkeypatch.setattr(attention, "split_verify_attention_supported", lambda *_: True)
-    monkeypatch.setattr(attention, "split_verify_attention", lambda *_, mask: mask)
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *_, mask, tree_rows: mask)
     monkeypatch.setattr(attention, "_split_tree_nax", lambda *_: "nax")
+    monkeypatch.setattr(attention, "_split_tree_steel_rows", lambda *_: 0)
     queries = S.mx.zeros((1, 32, 16, 128), dtype=S.mx.bfloat16)
     launched = lambda: [I._split_tree_attention(queries[:, :, :rows], keys, keys, 1.0, "split") for rows in (8, 16)]
     served = "nax" if nax_passes else "split"
