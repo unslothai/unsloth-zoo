@@ -605,21 +605,23 @@ def _loaded_offloaded_weights(modules):
                 hook.execution_device = device
 
 
-def _target_sequences(row, trainer):
+def _target_sequences(row, trainer, pad):
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
     from unsloth_zoo.dataset_utils import trl_collator_applies_masks
     collator = getattr(trainer, "data_collator", None)
     lengths = row.get("seq_lengths")
     # Never run a user collator just to inspect the labels.
     if type(collator) is DataCollatorForLanguageModeling:
-        ids = collator([row])["labels"][0].tolist()
+        batch = collator([row])
+        inputs, ids = batch["input_ids"][0].tolist(), batch["labels"][0].tolist()
         limit = getattr(collator, "max_length", None)
         if lengths is not None and limit and not getattr(collator, "padding_free", False):
             from unsloth_zoo.cpu.trainer import _clip_packed_lengths
             keep_end = getattr(collator, "truncation_mode", "keep_start") == "keep_end"
             lengths = _clip_packed_lengths(row, limit, keep_end)["seq_lengths"]
     else:
-        ids = row.get("labels", row["input_ids"])
+        inputs = row["input_ids"]
+        ids = row.get("labels", inputs)
         if hasattr(ids, "tolist"):
             ids = ids.tolist()
         masks = ["attention_mask"]
@@ -632,8 +634,12 @@ def _target_sequences(row, trainer):
                 ids = [i if keep else -100 for i, keep in zip(ids, row[key])]
     start = 0
     for length in lengths if lengths is not None else [len(ids)]:
-        yield ids[start:start + length]
-        start += length
+        stop = start + length
+        while start < stop and inputs[start] == pad:
+            start += 1
+        if start + 1 < stop:
+            yield int(inputs[start]), ids[start + 1:stop]
+        start = stop
 
 
 def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
@@ -653,15 +659,13 @@ def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
     else:
         first = train_dataset[:rows]
     ends, others = set(), set()
-    sequences = (ids for row in first for ids in _target_sequences(row, trainer))
-    for ids in itertools.islice(sequences, rows):
-        start = next((j for j, i in enumerate(ids) if i != pad), len(ids))
-        targets = ids[start + 1:]
+    sequences = (seq for row in first for seq in _target_sequences(row, trainer, pad))
+    for opening, targets in itertools.islice(sequences, rows):
         used = added.intersection(targets)
         used.discard(pad)
         if not used:
             continue
-        others.update(used - {ids[start]})
+        others.update(used - {opening})
         for i in reversed(targets):
             if i == pad or i == -100:
                 continue
