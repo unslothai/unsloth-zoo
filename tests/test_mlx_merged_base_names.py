@@ -282,3 +282,27 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
     monkeypatch.setattr(gpt_oss.Model, "sanitize", gpt_oss.Model.sanitize.__wrapped__)
     teacher, _ = load_teacher(str(tmp_path / "merged"))
     assert np.allclose(mlx_logits(teacher), live, atol = 0.05)
+
+
+@pytest.mark.parametrize("truncate", [False, True])
+def test_gpt_oss_turns_positions_as_transformers_does(tmp_path, truncate):
+    import numpy as np
+    from mlx_lm.models import gpt_oss
+    from transformers import GptOssConfig
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRotaryEmbedding
+
+    # The settings of openai/gpt-oss-20b, which say truncate = False.
+    scaling = {"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "original_max_position_embeddings": 4096, "truncate": truncate}
+    config = dict(
+        hidden_size = 32, num_hidden_layers = 2, intermediate_size = 32, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 64,
+        num_local_experts = 2, num_experts_per_tok = 1, vocab_size = 64, sliding_window = 64, rope_theta = 150000.0,
+        layer_types = ["sliding_attention", "full_attention"],
+    )
+    base = gpt_oss.Model(gpt_oss.ModelArgs.from_dict(config))
+    folder = _save(tmp_path / "base", dict(tree_flatten(base.parameters())), model_type = "gpt_oss", rope_scaling = scaling, **config)
+    model = _lora(folder)[0]
+    expected = GptOssRotaryEmbedding(GptOssConfig(**config, rope_scaling = scaling, max_position_embeddings = 131072)).inv_freq.numpy()
+    ropes = [module._freqs for name, module in model.named_modules() if name.endswith("self_attn.rope")]
+    assert len(ropes) == 2
+    for freqs in ropes:
+        assert np.allclose(1 / np.array(freqs), expected, rtol = 1e-5, atol = 0)

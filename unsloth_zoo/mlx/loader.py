@@ -1070,6 +1070,7 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         model_class, args_class = _get_classes(config=config)
         if config.get("model_type") == "gpt_oss":
             _ensure_gpt_oss_16bit_sanitize(model_class)
+            _ensure_gpt_oss_yarn_range(model_class)
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
@@ -4679,6 +4680,35 @@ def _ensure_gpt_oss_16bit_sanitize(cls) -> None:
 
     patched_sanitize._unsloth_gpt_oss = True
     cls.sanitize = patched_sanitize
+
+
+def _ensure_gpt_oss_yarn_range(cls) -> None:
+    """gpt-oss configs set truncate = False, but mlx-lm <= 0.32.2 always rounds the range of rotary frequencies YaRN scales."""
+    import mlx.core as mx
+
+    module = sys.modules[cls.__module__]
+    build = getattr(module, "initialize_rope", None)
+    if not callable(build) or getattr(build, "_unsloth_yarn_range", False):
+        return
+
+    @wraps(build)
+    def initialize_rope(dims, base, *args, scaling_config = None, **kwargs):
+        rope = build(dims, base, *args, scaling_config = scaling_config, **kwargs)
+        scaling = scaling_config or {}
+        if (scaling.get("rope_type") or scaling.get("type")) != "yarn" or scaling.get("truncate", True):
+            return rope
+        original = scaling.get("original_max_position_embeddings", 4096)
+        low, high = (
+            dims * math.log(original / (turns * 2 * math.pi)) / (2 * math.log(base))
+            for turns in (scaling.get("beta_fast", 32), scaling.get("beta_slow", 1))
+        )
+        low, high = max(low, 0), min(high, dims - 1)
+        ramp = mx.clip((mx.arange(dims // 2) - low) / max(high - low, 0.001), 0, 1)
+        rope._freqs = base ** (mx.arange(0, dims, 2) / dims) / (1 - ramp + ramp / scaling["factor"])
+        return rope
+
+    initialize_rope._unsloth_yarn_range = True
+    module.initialize_rope = initialize_rope
 
 
 # No installed mlx-vlm wrapper demands more than two.
