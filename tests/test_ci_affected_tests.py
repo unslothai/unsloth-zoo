@@ -61,6 +61,10 @@ def test_files_of_the_workflow_are_left_out() -> None:
     done = affected.already_run((ROOT / affected.WORKFLOW).read_text(encoding = "utf-8"))
     assert "tests/test_upstream_signatures.py" in done and len(done) > 100
     assert "tests/security" in done and "tests" not in done
+    # A failure in the advisory gate is only a warning.
+    assert not {"tests/test_rl_replacements_cpu.py", "tests/test_temporary_patches_imports.py"} & done
+    warns = "run_gate cpu-advisory python -m pytest \\\n  tests/test_x.py \\\n  -v\nrun_gate tokens python -m pytest tests/test_y.py -v"
+    assert affected.already_run(warns) == {"tests/test_y.py"}
     assert affected.already_run("# tests/test_only_in_a_comment.py") == set()
     # Only three of its tests run here.
     assert "tests/test_cpu_heap_reuse.py" not in done

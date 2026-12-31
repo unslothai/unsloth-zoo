@@ -3,6 +3,7 @@
 
 import gc
 import weakref
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -291,3 +292,45 @@ def test_a_lifted_layer_still_moves_inputs_to_its_card():
     b.home = torch.device("meta")
     args, kwargs = sw._enter(0, (torch.ones(1, 2),), {"mask": torch.ones(1)})
     assert args[0].device.type == kwargs["mask"].device.type == "meta"
+
+
+def _encode(sw):
+    def encode_region(raw, device, out):
+        return raw // 2, SimpleNamespace(nbytes = raw.numel() // 2)
+
+    codec = SimpleNamespace(
+        CHUNK = 8, max_aux_nbytes = lambda n: n, self_check = lambda d: (True, True, None), encode_region = encode_region,
+        DeviceDecoder = lambda *a, **k: None, write_parts = lambda out, parts: out.copy_(parts[:out.numel()]))
+    with patch.object(mod, "_codec", lambda: codec), patch.object(mod, "_host_free", lambda: (1 << 40, 1 << 40)), \
+            patch.object(mod._Block, "compressible", lambda self: True), \
+            patch.object(mod.BlockSwap, "_auto_codec_fits", lambda *a: True), \
+            patch.object(mod.BlockSwap, "_sync_copies", lambda self: None), \
+            patch.object(mod.BlockSwap, "_build_decoders", lambda self: None):
+        assert sw._encode_host_blocks() == 1
+
+
+@pytest.mark.parametrize("change", [_promote, _encode])
+def test_a_layer_whose_host_copy_moves_gets_its_lent_weight_back_first(change):
+    layer, sw, b = _swap(False)
+    sw.pos = {0: 0}
+    with _card_on_cpu():
+        b.slot = sw._new_slot(b.sig)
+    card, host = b.slot[1][0], b.host[0]
+    card.copy_(host)
+    layer.weight.data, b.resident = card, True
+    left = []
+
+    class Follower:
+        def arrived(self):
+            assert sw.host_copy(0, layer.weight) is host
+            card.fill_(7)
+            layer.weight.data = host
+
+        def left(self):
+            left.append(b.host[0] is host and torch.equal(host, torch.ones(2, 2)))
+
+    sw.follow(0, Follower())
+    mod._follower_arrives(b)
+    change(sw)
+    assert left == [True] and not b.lent
+    assert layer.weight.data_ptr() == card.data_ptr() and torch.equal(layer.weight, torch.ones(2, 2))

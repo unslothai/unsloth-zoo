@@ -34,7 +34,8 @@ class TinyTokenizer:
     def __call__(self, text, **_kwargs): return {"input_ids": self.encode(text)}
 
 class TinyProcessor:
-    tokenizer = TinyTokenizer()
+    # Not callable: rows without media go to a callable tokenizer instead of the processor.
+    tokenizer = type("PadOnly", (), {"pad_token_id": 2, "eos_token_id": 2})()
     image_processor = object()
     def __call__(self, text, **_kwargs):
         raw_rows = []

@@ -25,16 +25,17 @@ INST = (
 
 
 def _new_tok():
-    from transformers import AutoTokenizer
-    for repo in ("hf-internal-testing/llama-tokenizer", "Qwen/Qwen2.5-0.5B-Instruct"):
-        try:
-            tok = AutoTokenizer.from_pretrained(repo, local_files_only=True)
-        except Exception:
-            continue
-        tok.add_special_tokens({"additional_special_tokens": [
-            "<|im_start|>", "<|im_end|>", "[INST]", "[/INST]"]})
-        return tok
-    return None
+    # Built here: a tokenizer looked up in the Hub cache left every test skipped where nothing was cached.
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+    letters = sorted(pre_tokenizers.ByteLevel.alphabet())
+    core = Tokenizer(models.BPE(vocab = {letter: i for i, letter in enumerate(letters)}, merges = []))
+    core.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space = False)
+    core.decoder = decoders.ByteLevel()
+    tok = PreTrainedTokenizerFast(tokenizer_object = core, bos_token = "<s>", eos_token = "</s>")
+    tok.add_special_tokens({"additional_special_tokens": [
+        "<|im_start|>", "<|im_end|>", "[INST]", "[/INST]"]})
+    return tok
 
 
 def _new_tok_with(template):
@@ -46,13 +47,8 @@ def _new_tok_none():
 
 
 def _load():
-    if _new_tok() is None:
-        pytest.skip("no tokenizer cached offline")
-    try:
-        import unsloth_zoo.mlx.trainer as T
-        from unsloth_zoo.dataset_utils import get_chat_template_parts
-    except ImportError as e:
-        pytest.skip(f"unsloth_zoo unavailable: {e}")
+    import unsloth_zoo.mlx.trainer as T
+    from unsloth_zoo.dataset_utils import get_chat_template_parts
     return T, get_chat_template_parts
 
 
