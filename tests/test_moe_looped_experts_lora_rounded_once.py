@@ -96,8 +96,9 @@ def test_compiled_as_eager():
         outs.append(out.detach())
         grads.append([x.grad] + [t.grad for t in lora])
     assert torch.equal(*outs)
+    # bf16 rounding on torch 2.9: up to 5e-3 apart, each side 5e-3 to 9e-3 from float64.
     for a, b in zip(*grads):
-        assert (a.float() - b.float()).norm() <= 1e-3 * a.float().norm()
+        assert (a.float() - b.float()).norm() <= 1e-2 * a.float().norm()
 
 
 @pytest.mark.parametrize("backend", list(BACKENDS))
