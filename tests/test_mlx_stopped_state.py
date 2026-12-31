@@ -17,6 +17,7 @@ if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
 
 from transformers import TrainerCallback  # noqa: E402
 
+from unsloth_zoo.mlx.grpo import AdaptiveEntropy  # noqa: E402
 from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig  # noqa: E402
 from unsloth_zoo.mlx.utils import (  # noqa: E402
     FiniteTextBatchPlan, _FiniteTextRow, save_optimizer_state, save_trainable_adapters, save_trainer_state,
@@ -37,13 +38,18 @@ class _DropoutLM(nn.Module):
 
 
 class _Stop(TrainerCallback):
-    """Stops at the end of update 2, or after the first micro-batch of update 3."""
+    """Stops at the end of update 2, after the first micro-batch of update 3, or (None) not at all."""
 
-    def __init__(self, inside_the_window):
-        self.inside_the_window = inside_the_window
+    def __init__(self, inside_the_window, best_step = None):
+        self.inside_the_window, self.best_step = inside_the_window, best_step
 
     def on_step_end(self, args, state, control, **kwargs):
-        if state.global_step == 2 and not self.inside_the_window:
+        mx.random.uniform()
+        if state.global_step == 1 and self.best_step:
+            save_trainable_adapters(self.trainer.model, f"{args.output_dir}/best")
+            self.trainer._best_step, self.trainer._best_metric = self.best_step, 0.5
+            args.load_best_model_at_end = True
+        if state.global_step == 2 and self.inside_the_window is False:
             self.trainer.stop_requested = True
 
     def on_substep_end(self, args, state, control, **kwargs):
@@ -53,13 +59,14 @@ class _Stop(TrainerCallback):
 
 def _run(output, stop = None, resume = None, compile = False):
     mx.random.seed(5)
+    stop, scheduled = stop or _Stop(None), stop is None
     trainer = MLXTrainer(
         _DropoutLM(),
         SimpleNamespace(pad_token_id = 99, eos_token_id = 2),
         [],
         args = MLXTrainingConfig(
             max_steps = 4,
-            save_steps = 0 if stop else 2,
+            save_steps = 2 if scheduled else 0,
             gradient_accumulation_steps = 2,
             learning_rate = 1e-2,
             compile = compile,
@@ -70,16 +77,16 @@ def _run(output, stop = None, resume = None, compile = False):
             logging_steps = 1,
             output_dir = str(output),
         ),
-        callbacks = [stop] if stop else [],
+        callbacks = [stop],
     )
-    if stop:
-        stop.trainer = trainer
+    stop.trainer = trainer
+    trainer.args.include_num_input_tokens_seen = True
     rows = tuple(_FiniteTextRow(tuple(range(1, 11)), offset = 1, labels = None) for _ in range(8))
     trainer._batches = FiniteTextBatchPlan(
         rows, tuple((index,) for index in range(8)), max_seq_length = 64, pad_id = 99
     )
     trainer.save_model = lambda *_args, **_kwargs: None
-    trainer.train(resume_from_checkpoint = resume)
+    assert trainer.train(resume_from_checkpoint = resume)["compile_scope"] == ("full_step" if compile else "none")
     return trainer
 
 
@@ -102,8 +109,8 @@ def test_a_stopped_run_goes_on_like_one_that_did_not_stop(
     state = stopped.stopped_state
     scheduled = json.loads((tmp_path / "whole" / "checkpoint-2" / "trainer_state.json").read_text())
     assert state["global_step"] == 2 and state.keys() == scheduled.keys()
-    for name in ("mlx_rng_keys", "best_step", "es_patience_counter", "train_loss_token_total"):
-        assert json.loads(json.dumps(state[name])) == scheduled[name]
+    for name in scheduled.keys() - {"log_history"}:
+        assert json.loads(json.dumps(state[name])) == scheduled[name], name
 
     checkpoint = tmp_path / "stopped" / "checkpoint-2"
     checkpoint.mkdir(parents = True)
@@ -120,3 +127,19 @@ def test_the_state_of_a_stopped_run_has_the_best_step(tmp_path):
     state = trainer._resume_state([(1, 2)], 4.0, 8)
     assert (state["best_step"], state["best_metric"], state["es_patience_counter"]) == (1, 0.5, 3)
     assert state["mlx_rng_keys"] == [(1, 2)] and state["train_loss_token_total"] == 8
+
+
+@pytest.mark.parametrize("best_step", [1, 2])
+def test_no_state_when_the_adapter_went_back_to_an_earlier_best_step(tmp_path, best_step):
+    state = _run(tmp_path / "run", stop = _Stop(False, best_step)).stopped_state
+    assert state is None if best_step == 1 else state["best_step"] == 2
+
+
+def test_the_state_of_a_grpo_run_has_its_entropy_and_resampling_in_the_file_order(tmp_path):
+    trainer = _run(tmp_path / "run")
+    state = trainer._resume_state([(1, 2)], 4.0, 8, {"epoch": 1}, AdaptiveEntropy(0.1, 0.2))
+    assert state["no_positive_resampling"] == {"epoch": 1}
+    assert state["grpo_entropy"] == {"coefficient": 0.1, "last_entropy": 0.2}
+    names = list(state)
+    assert names.index("no_positive_resampling") == names.index("num_input_tokens_seen") - 1
+    assert names[-3:] == ["mlx_rng_keys", "grpo_entropy", "preference_reference"]

@@ -3425,8 +3425,7 @@ class MLXTrainer:
         words = _mlx_rng_key(key) or (-1, -1)
         return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
 
-    def _resume_state(self, rng_keys, loss_token_sum, loss_token_total):
-        """What a checkpoint needs beside the adapter and the optimizer to go on as if it had not stopped."""
+    def _resume_state(self, rng_keys, loss_token_sum, loss_token_total, npr=None, adaptive=None):
         loss_scaler = self._fp16_loss_scaler
         return {
             "global_step": self._global_step,
@@ -3438,6 +3437,7 @@ class MLXTrainer:
             "best_step": self._best_step,
             "es_patience_counter": self._es_patience_counter,
             **({"loss_scale": loss_scaler.state_dict()} if loss_scaler is not None else {}),
+            **({"no_positive_resampling": npr} if npr is not None else {}),
             # Keeps a token-budget stopping callback from restarting at 0 on resume.
             "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
             # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
@@ -3450,6 +3450,7 @@ class MLXTrainer:
             "stateful_callbacks": self._export_callback_states(),
             "log_history": list(self.state.log_history),
             "mlx_rng_keys": rng_keys,
+            **({"grpo_entropy": dict(vars(adaptive))} if adaptive is not None else {}),
             "preference_reference": getattr(self, "_preference_reference_provenance", None),
         }
 
@@ -8082,6 +8083,15 @@ class MLXTrainer:
                     )
                     self._early_stopped = True
 
+        def _npr_state():
+            return batches.npr_state() if isinstance(batches, GRPOBatchPlan) else None
+
+        def _finished_step():
+            """What an accumulation window moves before its update: a stop inside the window drops it."""
+            return _mlx_rng_array(), _npr_state(), {
+                "epoch": self.state.epoch, "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
+            }
+
         def _run_checkpoint(current_step):
             # Fold the unlogged window into the written totals only, so _run_training_log does not double count.
             ckpt_loss_sum = float(self._train_loss_token_sum)
@@ -8113,15 +8123,7 @@ class MLXTrainer:
                             if getattr(_sampling_reference, "paths", ()):
                                 _sampling_reference.save(ckpt_dir)
                             save_trainer_state(
-                                {
-                                    **self._resume_state(rng_keys, ckpt_loss_sum, ckpt_loss_total),
-                                    **(
-                                        {"no_positive_resampling": npr}
-                                        if isinstance(batches, GRPOBatchPlan) and (npr := batches.npr_state()) is not None
-                                        else {}
-                                    ),
-                                    **({"grpo_entropy": vars(adaptive)} if adaptive is not None else {}),
-                                },
+                                self._resume_state(rng_keys, ckpt_loss_sum, ckpt_loss_total, _npr_state(), adaptive),
                                 ckpt_dir,
                             )
                             checkpoint_complete = True
@@ -8219,7 +8221,7 @@ class MLXTrainer:
                 raise fast_forward_error
 
         self._restore_rng_key(ts.get("mlx_rng_keys"))
-        _step_rng_key = _mlx_rng_array()
+        _last_step = _finished_step()
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""
@@ -8831,8 +8833,6 @@ class MLXTrainer:
             current_step = self._global_step + 1
             self._global_step = current_step
             self.state.global_step = current_step
-            # A stop inside the next accumulation window drops its micro-batches, so their random numbers count for nothing.
-            _step_rng_key = _mlx_rng_array()
             accum_progress = 0
             if _sync_reference and current_step % _sync_every == 0:
                 _sampling_reference.sync(model, _sync_alpha)
@@ -8900,6 +8900,7 @@ class MLXTrainer:
                 self.control.should_epoch_stop = False
             # Advance before the stop check: the post-loop on_epoch_end reads microstep to detect an open epoch.
             microstep = it
+            _last_step = _finished_step()
             # Propagate callback stops to every rank before breaking, so none waits at the next collective.
             if _sync_stop():
                 break
@@ -8930,11 +8931,15 @@ class MLXTrainer:
 
         # Any rank: a stop can reach one of them after the loop, and gathering the keys needs all.
         if self._distributed_any_flag(self.stop_requested):
-            _rng_keys = self._distributed_rng_keys(_step_rng_key)
+            _rng_key, _npr, _counters = _last_step
+            _rng_keys = self._distributed_rng_keys(_rng_key)
             try:
-                self.stopped_state = self._resume_state(
-                    _rng_keys, float(self._train_loss_token_sum), int(self._train_loss_token_total),
-                )
+                self.stopped_state = {
+                    **self._resume_state(
+                        _rng_keys, float(self._train_loss_token_sum), int(self._train_loss_token_total), _npr, adaptive,
+                    ),
+                    **_counters,
+                }
             except Exception as e:
                 _main_print(f"Unsloth: a resume of this stopped run starts its best-model tracking anew ({e}).")
 
@@ -8964,6 +8969,8 @@ class MLXTrainer:
             if os.path.exists(_best_path):
                 try:
                     model.load_weights(_best_path, strict=False)
+                    if self._best_step != completed_steps:
+                        self.stopped_state = None  # the adapter is no longer that of the last step
                     _main_print(
                         f"Unsloth: Restored best model from step {self._best_step} "
                         f"({self._resolved_best_metric_name()}={self._best_metric:.4f})."
