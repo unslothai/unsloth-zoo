@@ -125,7 +125,8 @@ print("OUT " + json.dumps(got))
     ("2.16.0", True, None, None), ("2.16.0", True, "0", "0"),
 ])
 def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps, before, during):
-    import contextlib
+    import types
+    from unittest import mock
     import torch
     import transformers
     from unsloth_zoo.mlx import loader
@@ -139,7 +140,9 @@ def test_old_torch_copies_one_weight_at_a_time_to_mps(monkeypatch, version, mps,
         monkeypatch.setenv("HF_DEACTIVATE_ASYNC_LOAD", before)
     monkeypatch.setattr(torch, "__version__", version)
     monkeypatch.setattr(torch.backends.mps, "is_available", lambda: mps)
-    monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: contextlib.nullcontext())
+    # The real one puts the package or the stand-in in place for the whole block.
+    package = {"bitsandbytes": types.ModuleType("bitsandbytes")}
+    monkeypatch.setattr(loader, "_package_or_own_bitsandbytes", lambda *a: mock.patch.dict(sys.modules, package))
     monkeypatch.setattr(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained)
     with pytest.raises(OSError, match = "stop here"):
         loader._dequantize_bnb_to_tempdir("x", token = None, trust_remote_code = False)
