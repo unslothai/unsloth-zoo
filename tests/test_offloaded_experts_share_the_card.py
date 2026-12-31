@@ -362,6 +362,88 @@ def test_buffers_of_our_own_training_do_not_take_the_copies_back(
     assert sw.lent_ram_is_needed() is needed
 
 
+class _Machine:
+    """RAM readings of a PC whose other programs and page-locked training buffers grow, in GiB."""
+
+    def __init__(self, monkeypatch, sw, total, others):
+        from unsloth_zoo import memory_budget
+        self.sw, self.total, self.others, self.buffers, self.copies, self.clock = sw, total, others, 0, 1.5, 0.0
+        monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+        gb = lambda n: int(n * (1 << 30))
+        monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (gb(total), gb(self.free())))
+        monkeypatch.setattr(mod, "_pinned_ram", lambda: gb(self.buffers + self.lent()))
+        monkeypatch.setattr(mod, "_ram_is_short", _RAM_IS_SHORT)
+        monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = "linux"))
+        monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic = lambda: self.clock))
+
+    def lent(self):
+        return self.copies * len(self.sw.__dict__.get("_lent") or ())
+
+    def free(self):
+        return self.total - self.others - self.buffers - self.lent()
+
+
+def _train(sw, layers, x, each = lambda: None):
+    sw.unlift()
+    sw._fetch = lambda *a, **k: None   # the copies to the card need its events
+    sw._input_hooked, sw._forward_task = {}, {}
+    for i, b in enumerate(sw.blocks):
+        b.marks = None
+        each()
+        sw._enter(i, (x,), {})
+
+
+@pytest.mark.parametrize("total, others", [(16, 5), (32, 14), (64, 36)])
+def test_a_program_that_grows_during_a_training_step_gets_the_ram(card, nf4, home, monkeypatch, total, others):
+    layers, sw = _model(Placed, (1, 2))
+    pc, x = _Machine(monkeypatch, sw, total, others), torch.randn(4, _HIDDEN)
+    floor = max(total / 8, 3)
+    freed = []
+    monkeypatch.setattr(gradient_checkpointing, "_empty_host_cache", lambda: freed.append(1))
+
+    def rollout():
+        sw.lift_experts({_CARD: 1 << 20}, lend = True)
+        sw._experts.spare = lambda d: 6 * sw._experts.per_slot[d]
+        for _ in range(3):
+            _run(sw, layers, x)
+        borrowed = sw._experts.borrowed and len(sw._experts.lent) == 3 and sw._experts.report()["in_place"] > 0
+        sw._experts.rest()
+        return borrowed
+
+    with torch.no_grad():
+        assert rollout()
+        pc.buffers = pc.free() - floor - 0.5   # the first steps page-lock their buffers
+        for _ in range(3):   # every layer of every later rollout keeps the fast path
+            _train(sw, layers, x)
+            pc.clock += 60
+            assert pc.free() > floor and rollout()
+
+        def grow():
+            pc.others += 0.4
+            pc.clock += 2
+        kept = {n: p.clone() for n, p in layers.named_parameters() if n.startswith(("0.", "3.", "4."))}
+        _train(sw, layers, x, grow)
+        assert not sw.__dict__.get("_lent") and freed == [1] and pc.free() > floor
+        now = dict(layers.named_parameters())
+        assert all(torch.equal(now[n], p) for n, p in kept.items())
+
+
+def test_the_ram_is_read_once_a_second_and_only_while_copies_are_held(card, nf4, home, monkeypatch):
+    layers, sw = _model(Placed, (1, 2))
+    pc, x, reads = _Machine(monkeypatch, sw, 32, 8), torch.randn(4, _HIDDEN), []
+    monkeypatch.setattr(mod, "_ram_is_low", lambda: reads.append(1) or False)
+    with torch.no_grad():
+        _train(sw, layers, x)
+        assert not reads
+        sw._lend_experts([oe.expert_stacks(b) for b in sw.blocks])
+        for _ in range(3):
+            _train(sw, layers, x)
+        assert len(reads) == 1
+        pc.clock += 1
+        _train(sw, layers, x)
+        assert len(reads) == 2
+
+
 @pytest.mark.parametrize("system, layers_locked, needed", [("linux", 30, False), ("win32", 20, False), ("win32", 30, True)])
 def test_windows_takes_the_copies_back_once_half_of_the_ram_is_page_locked(monkeypatch, system, layers_locked, needed):
     from unsloth_zoo import memory_budget
