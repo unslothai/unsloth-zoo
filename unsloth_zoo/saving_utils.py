@@ -5429,6 +5429,16 @@ _EXPORT_WEIGHT_FILES = (
 )
 
 
+def _export_weight_stamps(save_directory):
+    if not os.path.isdir(save_directory): return {}
+    stats = {
+        f: os.lstat(os.path.join(save_directory, f)) for f in os.listdir(save_directory)
+        if f in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(f)
+    }
+    return {f: (s.st_ino, s.st_size, s.st_mtime_ns) for f, s in stats.items()}
+pass
+
+
 def _remove_previous_export_weights(save_directory, filenames):
     """transformers loads a stale `model.safetensors` before a new sharded index."""
     keep = set(filenames)
@@ -7280,6 +7290,7 @@ def merge_and_overwrite_lora(
             merged_model.config.quantization_config = quantization_config
 
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
+        _earlier_weights = _export_weight_stamps(save_directory)
         try:
             merged_model.save_pretrained(save_directory = save_directory)
             add_transformers_4_config_keys(Path(save_directory) / "config.json")
@@ -7287,6 +7298,10 @@ def merge_and_overwrite_lora(
         except Exception as e:
              merged_model.config.quantization_config = loaded_config
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
+        if not (is_local_path and os.path.samefile(model_name, save_directory)):
+            # Transformers only removes numbered shards, and loads an older `model.safetensors` before the new index.
+            _written = [f for f, stamp in _export_weight_stamps(save_directory).items() if _earlier_weights.get(f) != stamp]
+            if _written: _remove_previous_export_weights(save_directory, _written)
         fix_tokenizer_config_json(tokenizer, save_directory)
 
         if push_to_hub:

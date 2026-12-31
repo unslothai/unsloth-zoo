@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
+import functools
 import json
 import os
 
@@ -160,3 +161,25 @@ def test_push_without_split_uploads_the_original_shard(hub_events, tmp_path):
     shard_uploads = [x for kind, x in events if kind == "file" and x.endswith(".safetensors")]
     assert shard_uploads == ["model.safetensors"]
     assert set(_final_folder_shards(snapshots)) == {"model.safetensors"}
+
+
+@pytest.mark.parametrize("earlier, now", [("40KB", "5GB"), ("5GB", "40KB"), ("40KB", "20KB")])
+def test_four_bit_save_leaves_no_weights_of_an_earlier_export(tmp_path, monkeypatch, earlier, now):
+    from transformers import AutoModelForCausalLM, LlamaForCausalLM
+    monkeypatch.setattr(saving_utils, "_active_merge_device", lambda: "cpu")
+    base, out = _tiny_llama_dir(str(tmp_path / "base")), tmp_path / "out"
+    AutoModelForCausalLM.from_pretrained(base).save_pretrained(out, max_shard_size = earlier)
+    model = _peft_model(base)
+    model.config.quantization_config = {"quant_method": "bitsandbytes", "load_in_4bit": True}
+    monkeypatch.setattr(
+        LlamaForCausalLM, "save_pretrained",
+        functools.partialmethod(LlamaForCausalLM.save_pretrained, max_shard_size = now),
+    )
+    merge_and_overwrite_lora(
+        lambda *a, **k: base, model, tokenizer = None, save_directory = str(out), save_method = "merged_4bit",
+    )
+    index = out / "model.safetensors.index.json"
+    if now == "5GB": expected = {"model.safetensors"}
+    else: expected = set(json.loads(index.read_text())["weight_map"].values())
+    assert _shards_on_disk(str(out)) == expected
+    assert index.exists() == (now != "5GB")
