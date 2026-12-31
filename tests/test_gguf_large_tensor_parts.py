@@ -146,13 +146,17 @@ def test_a_converter_that_cannot_do_it_works_as_before(converter, tmp_path):
     cases = [{"id": "x", "kind": "q8_0", "model": model, "options": {}, "class": cls}]
     normal, logs, text = _run(converter, "normal", lambda s: s, cases, tmp_path)
     assert logs["x"][0] == 0 and "converts each tensor at once" not in text  # below 512 MB nothing changes
-    # Neither an older gguf-py nor an unexpected prepare_tensors may stop the export.
+    # Neither an older gguf-py nor a class that upstream changed may stop the export.
+    loader = b"conversion.base.LazyTorchTensor.from_local_tensor"
     broken = {
         "old": (b"del gguf.lazy.LazyChunkedTensor\n", b""),
         "other": (b"import conversion.base\n_kept, conversion.base.ModelBase.prepare_tensors = conversion.base.ModelBase.prepare_tensors, len\n", b"conversion.base.ModelBase.prepare_tensors = _kept\n"),
+        "loader": (b"import conversion.base\n_kept = conversion.base.LazyTorchTensor.__dict__['from_local_tensor']\n" + loader + b" = classmethod(lambda cls, t, name: None)\n", loader + b" = _kept\n"),
+        "writer": (b"import gguf.lazy\ngguf.lazy.LazyChunkedTensor.tofile = lambda self, file: file.write(b'other')\n", b""),
+        "no_to": (b"import conversion.base\nconversion.base.LazyTorchTensor.__getattr__, _kept = None, conversion.base.LazyTorchTensor.__getattr__\n", b"conversion.base.LazyTorchTensor.__getattr__ = _kept\n"),
     }
     for name, (before, after) in broken.items():
-        change = lambda s: s.replace(llama_cpp._LARGE_TENSORS_MARKER, before + llama_cpp._LARGE_TENSORS_MARKER) + after
+        change = lambda s: s.replace(llama_cpp._LARGE_TENSORS_MARKER, before + llama_cpp._LARGE_TENSORS_MARKER).replace(b"limit = 1 << 29", b"limit = 32768") + after
         files, logs, text = _run(converter, name, change, cases, tmp_path)
         assert text.count("converts each tensor at once") == 1 and logs["x"][0] == 0
         assert files == normal

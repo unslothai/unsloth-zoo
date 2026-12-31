@@ -3884,10 +3884,11 @@ _LARGE_TENSORS_MARKER = b"# UNSLOTH_LARGE_TENSORS_APPLIED"
 _LARGE_TENSORS_BLOCK = b"""\
 # UNSLOTH_LARGE_TENSORS_APPLIED
 def _unsloth_large_tensors(limit = 1 << 29):
-    import inspect
+    import inspect, tempfile
     from dataclasses import replace
     import torch
     from conversion.base import LazyTorchTensor as Lazy, ModelBase as Base, logger
+    from gguf import quants, utility
     from gguf.lazy import LazyChunkedTensor
     if "LazyChunkedTensor" not in inspect.getsource(Base.prepare_tensors):
         raise ImportError("prepare_tensors takes no LazyChunkedTensor")
@@ -3908,9 +3909,9 @@ def _unsloth_large_tensors(limit = 1 << 29):
             first = () if use_self is None else (use_self,)
             return lambda *args, **kwargs: fn(*cls.to_eager(first + args), **kwargs)
 
-    def from_local_tensor(t):
-        tensor, span = load(t), t.data_range
-        if span.size < limit or len(t.shape) < 2: return tensor
+    def from_local_tensor(t, *args, **kwargs):
+        tensor, span = load(t, *args, **kwargs), t.data_range
+        if span.size < limit or len(t.shape) < 2 or args or kwargs: return tensor
         size = span.size // t.shape[0]
         def rows(a, b):
             part = replace(span, offset = span.offset + a * size, size = (b - a) * size)
@@ -3955,9 +3956,31 @@ def _unsloth_large_tensors(limit = 1 << 29):
         logger.debug("Unsloth: converting the next tensor in %d parts of rows to save RAM", len(starts))
         return LazyChunkedTensor([lambda a = a: rows(a, min(a + step, n)).numpy() for a in starts], self.shape, self._dtype_map[self.dtype])
 
-    Lazy.from_local_tensor = staticmethod(from_local_tensor)
-    Lazy.to, Lazy.numpy, Lazy.__getitem__ = to, to_numpy, first_rows
-    Lazy.__torch_function__ = classmethod(torch_function)
+    def check():
+        # The converter is updated without Unsloth: the first bytes of this script, as a table, must be the same both ways.
+        table = utility.LocalTensor("U8", (100, 32), utility.LocalTensorRange(Path(__file__), 0, 3200))
+        whole, pad = Lazy.to_eager(load(table)).to(torch.float32), torch.zeros((5, 32))
+        lazy = Lazy.from_local_tensor(table).to(torch.float32)
+        for tensor, expected in ((lazy[:40], whole[:40]), (torch.cat([lazy.to(device = "cpu"), pad], dim = 0), torch.cat([whole, pad]))):
+            with tempfile.TemporaryFile() as file:
+                tensor.numpy().quantize(gguf.GGMLQuantizationType.Q8_0).tofile(file)
+                file.seek(0)
+                if file.read() != quants.quantize(expected.numpy(), gguf.GGMLQuantizationType.Q8_0).tobytes(): raise ValueError("the parts differ")
+
+    new = {
+        "from_local_tensor": staticmethod(from_local_tensor), "to": to, "numpy": to_numpy, "__getitem__": first_rows,
+        "__torch_function__": classmethod(torch_function),
+    }
+    old, real_limit = {k: Lazy.__dict__.get(k) for k in new}, limit
+    for k, v in new.items(): setattr(Lazy, k, v)
+    try:
+        limit = 3200  # parts of 3 rows
+        check()
+    except Exception:
+        for k, v in old.items(): delattr(Lazy, k) if v is None else setattr(Lazy, k, v)
+        raise
+    finally:
+        limit = real_limit
 
 
 try:
