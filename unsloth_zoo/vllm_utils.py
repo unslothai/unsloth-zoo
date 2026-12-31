@@ -34,6 +34,7 @@ import sys
 import traceback
 import warnings
 import shutil
+import signal
 import torch
 from torch import __version__ as torch_version
 import json
@@ -3326,18 +3327,35 @@ def keep_muse_video_like_vllm(config):
 pass
 
 
-def _abort_unfinished_requests(llm):
+def _vllm_request_ids(engine):
+    # The engine core can know a request the output processor already dropped, when stopped between the two.
+    states = getattr(getattr(engine, "output_processor", None), "request_states", ())
+    core = getattr(getattr(engine, "engine_core", None), "engine_core", None)
+    return {*states, *getattr(getattr(core, "scheduler", None), "requests", ())}
+pass
+
+
+def _abort_vllm_requests(engine, kept):
     # All Unsloth Zoo code licensed under LGPLv3
-    engine = llm.llm_engine
-    ids = list(engine.output_processor.request_states)
-    if ids:
-        # From vLLM 0.14 on the ids kept here are internal ones, which abort_request has to be told.
-        internal = "internal" in inspect.signature(engine.abort_request).parameters
-        engine.abort_request(ids, **({"internal": True} if internal else {}))
-    # Stopped between the engine core and the output processor: only the core still knows the request.
-    core = getattr(engine.engine_core, "engine_core", None)
-    left = list(getattr(getattr(core, "scheduler", None), "requests", ()))
-    if left: engine.engine_core.abort_requests(left)
+    # A second Ctrl-C would leave the abort half done: ignore it until then (only the main thread gets one).
+    main = threading.current_thread() is threading.main_thread()
+    handler = signal.getsignal(signal.SIGINT) if main else None
+    if handler is not None: signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        ids = _vllm_request_ids(engine) - kept
+        if ids:
+            # From vLLM 0.14 on these ids are internal ones, which abort_request has to be told.
+            internal = "internal" in inspect.signature(engine.abort_request).parameters
+            engine.abort_request(list(ids), **({"internal": True} if internal else {}))
+        left = _vllm_request_ids(engine) - kept
+        if left: engine.engine_core.abort_requests(list(left))
+        # n > 1: aborting every child keeps the entry of its parent.
+        parents = getattr(engine.output_processor, "parent_requests", {})
+        for name in [k for k, parent in parents.items() if kept.isdisjoint(parent.child_requests)]: del parents[name]
+    except Exception as error:
+        logger.warning(f"Unsloth: vLLM kept the requests of a stopped call: {error}")
+    finally:
+        if handler is not None: signal.signal(signal.SIGINT, handler)
 pass
 
 
@@ -3348,15 +3366,16 @@ def patch_vllm_stopped_generate(cls):
     def wrap(original):
         @functools.wraps(original)
         def unsloth_abort_when_stopped(self, *args, **kwargs):
+            engine = getattr(self, "llm_engine", None)
+            kept = _vllm_request_ids(engine)  # added by the user before this call
             try:
                 return original(self, *args, **kwargs)
             except BaseException:
-                try: _abort_unfinished_requests(self)
-                except Exception as error: logger.warning(f"Unsloth: vLLM kept the requests of a stopped call: {error}")
+                _abort_vllm_requests(engine, kept)
                 raise
         unsloth_abort_when_stopped._unsloth_abort_when_stopped = True
         return unsloth_abort_when_stopped
-    for name in ("generate", "chat"):
+    for name in ("generate", "chat", "beam_search"):
         original = getattr(cls, name, None)
         if original is None or getattr(original, "_unsloth_abort_when_stopped", False): continue
         setattr(cls, name, wrap(original))
