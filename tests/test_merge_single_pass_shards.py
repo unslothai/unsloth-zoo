@@ -657,7 +657,6 @@ def test_mxfp4_reads_packed_shard_from_source(tmp_path, monkeypatch, source):
     if source == "cache":
         name = _fake_cached_hub(monkeypatch, tmp_path, base)
         monkeypatch.setattr(S, "determine_base_model_source", lambda *a, **kw: (name, False, "hub", True, "mxfp4"))
-    monkeypatch.setattr(S, "should_split_shards", lambda *a, **kw: False)
     calls = _count_shard_copies(monkeypatch)
     monkeypatch.setenv("UNSLOTH_MERGE_SINGLE_PASS", "0")
     H.run_merge(model, name, str(tmp_path / "copied"), save_dtype = torch.bfloat16)

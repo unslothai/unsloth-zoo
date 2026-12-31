@@ -24,6 +24,8 @@ def _setup(monkeypatch, existing_private):
 
         def repo_info(self, repo_id, repo_type = None, **kw):
             calls.append(("repo_info", repo_id))
+            if existing_private == "error":
+                raise OSError("network down")
             return SimpleNamespace(private = existing_private)
 
         def file_exists(self, repo_id, filename, **kw):
@@ -53,7 +55,14 @@ def test_private_true_refuses_existing_public_repo(monkeypatch):
     assert not any(c[0] == "update_repo_settings" for c in calls), calls
 
 
-@pytest.mark.parametrize("private, existing_private", [(True, True), (False, False), (None, False)])
+def test_private_true_stops_when_the_hub_does_not_answer(monkeypatch):
+    model, calls = _setup(monkeypatch, existing_private = "error")
+    with pytest.raises(RuntimeError, match = "did not say whether"):
+        saving_utils.create_huggingface_repo(model, "user/existing", private = True, token = "t")
+    assert not any(c[0] == "card_push" for c in calls), calls
+
+
+@pytest.mark.parametrize("private, existing_private", [(True, True), (False, False), (None, False), (None, "error")])
 def test_allowed_pushes_unchanged(monkeypatch, private, existing_private):
     model, calls = _setup(monkeypatch, existing_private = existing_private)
     saving_utils.create_huggingface_repo(model, "user/repo", private = private, token = "t")

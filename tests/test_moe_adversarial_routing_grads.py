@@ -223,6 +223,13 @@ def _setup(device, monkeypatch, backend):
             return plain_backward(ctx, grad_output)
         monkeypatch.setattr(MU, "_base_is_recomputable", recomputable)
         monkeypatch.setattr(MU._GroupedMMRecompute, "backward", staticmethod(backward))
+        plain_first = MU._GroupedAddMM.backward   # the same step where the base product starts from the LoRA (bf16)
+
+        def lora_first(ctx, grad_output):
+            if ctx.weight_provider is not None:   # the frozen weight was not kept
+                ENGAGED["recompute"] = ENGAGED.get("recompute", 0) + 1
+            return plain_first(ctx, grad_output)
+        monkeypatch.setattr(MU._GroupedAddMM, "backward", staticmethod(lora_first))
     if extra == "det_gather":
         # gather_routed_rows uses _RoutedRowGather only under torch.compile, so force it eagerly.
         plain = MU.gather_routed_rows
