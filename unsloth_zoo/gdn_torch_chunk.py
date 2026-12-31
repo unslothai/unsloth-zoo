@@ -127,8 +127,7 @@ def _chunked(q, k, v, g, beta, scale, initial_state, output_final_state, mm_dtyp
         padded = torch.arange(N * C, device = q.device)
         real = padded < T
         src = padded.clamp(max = T - 1)
-        # torch < 2.14 Inductor CPU can write the backward of a gather to wrong places with two or more threads.
-        # Appending a whole chunk and slicing keeps T == N * C out of the guards too.
+        # torch < 2.14 Inductor CPU writes a gather's backward to wrong places with 2+ threads; append C zeros, not pad, to avoid guards on T.
         on_cpu = q.device.type == "cpu"
 
         def chunk_padded(x, dim, real):

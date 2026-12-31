@@ -205,7 +205,6 @@ def test_inductor_backward_column_slices_across_lengths(packed):
 
 
 def test_inductor_on_the_cpu_matches_fp64_with_several_threads():
-    """torch 2.13 gave wrong k / v gradients here, only with two or more threads."""
     torch._dynamo.reset()
     threads = torch.get_num_threads()
 
