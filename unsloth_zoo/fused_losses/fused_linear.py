@@ -108,18 +108,15 @@ CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "ti
          "bwd_single": 0, "flash": 0, "flash_tile": 0}
 
 
-# Bytes for one loss chunk, per device. From _ENOUGH_ROOM on it stays: the chunks of a run do not change.
 _ROOM, _FULL, _SHRINKING = {}, {}, set()
 _ENOUGH_ROOM = 256 * 1024**2
-# Only where an out of memory takes smaller chunks (_smaller_when_full).
 _LEAST_ROOM = 32 * 1024**2
 # Chunks over the whole vocabulary lose far more speed below this than tiles of it do (T4: 4 to 5 times at 32 MiB).
 _LEAST_WIDE_ROOM = 128 * 1024**2
 
 
 def _budget_bytes(device):
-    """Asked again only while the card has little room: the first loss may see a card that is full for a moment. The room
-    only grows, in powers of two, so equal shapes keep equal chunks."""
+    """Asked again while small: the first loss may see a full card. Below _ENOUGH_ROOM, powers of two keep chunks equal."""
     have, most = _ROOM.get(device, 0), int(_CHUNK_GB * 1024**3)
     if have >= min(_ENOUGH_ROOM, most) or device in _SHRINKING or _FULL.get(device, 0) > 1:
         return have
@@ -154,7 +151,6 @@ _budget_bytes.cache_clear = _forget_room
 
 
 def _less_room(device):
-    """After an out of memory: a quarter of the room, False when the chunks cannot get smaller."""
     room = min(_wide_room(device), 1024**3)
     if room < 8 * 1024**2:
         return False
@@ -1633,8 +1629,7 @@ def _rows_of(x, idx, a, b, n_keep, n_all):
 
 
 def _smaller_when_full(run):
-    """After an out of memory, runs again from zero with a quarter of the room. Not once a part of the sum is in ext_w,
-    the caller's gradient."""
+    """No out-of-memory retry once a part of the sum is in ext_w, the caller's gradient."""
     @functools.wraps(run)
     def wrapper(hidden, *args, **kwargs):
         weight, ext_w, before = args[0], kwargs.get("ext_w"), None
@@ -1660,8 +1655,6 @@ def _smaller_when_full(run):
 
 
 def _guarded(fn):
-    """Runs the Triton body; a Triton failure that is not OOM / dynamo falls back to torch on that device. A full card
-    gets smaller chunks."""
     def attempt(hidden, *args, **kwargs):
         device = args[0].device
         # No retry with ext_w: a retry would add into the caller's gradient a second time.

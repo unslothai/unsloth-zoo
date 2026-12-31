@@ -86,13 +86,12 @@ def fused_linear():
 
 @pytest.mark.parametrize("unused,room,rows,tiles", [(2 * GIB, 256, 256, 4096), (200 * MIB, 64, 64, 1024), (0, 32, 32, 512)])
 def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, fused_linear, unused, room, rows, tiles):
-    """The driver had 3 MiB left: Gemma 4 E4B's loss ran in chunks of 24 rows, five times as long."""
     from unsloth_zoo.fused_losses import chunked_logprob
     import torch
     ce, tiled, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 3 * MIB})
     fake.memory_allocated = lambda device = None: 9 * GIB
     fake.memory_reserved = lambda device = None: 9 * GIB + unused
-    free = min(max(unused, 3 * MIB) / 2, 256 * MIB) / GIB  # no 32 MiB here: these take no smaller chunks when it fails
+    free = min(max(unused, 3 * MIB) / 2, 256 * MIB) / GIB
     assert ce._free_target_gb() == pytest.approx(free)
     assert chunked_logprob._default_chunk_gb() == pytest.approx(free)
     assert fused_linear._budget_bytes(None) == room * MIB
@@ -101,11 +100,11 @@ def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, fus
     assert fused_linear.fused_linear_rows(4000, 2560, 262_144, device = card) == max(rows, 128)
     assert fused_linear.fused_linear_rows(5, 2560, 262_144, device = card) == 5
     with monkeypatch.context() as patch:
-        patch.setattr(fused_linear, "_CHUNK_GB", 1 / 64)  # set by the user
+        patch.setattr(fused_linear, "_CHUNK_GB", 1 / 64)
         fused_linear._budget_bytes.cache_clear()
         assert fused_linear.fused_linear_rows(4000, 2560, 262_144, device = card) == 16
     fused_linear._budget_bytes.cache_clear()
-    fused_linear._FULL[card] = 1  # 128 rows did not fit
+    fused_linear._FULL[card] = 1
     assert fused_linear.fused_linear_rows(4000, 2560, 262_144, device = card) == rows
     monkeypatch.setattr(fused_linear, "_BWD_TILE_BYTES", 256 * MIB)
     monkeypatch.setattr(fused_linear, "_FWD_TILE_COLS", 16384)
@@ -113,7 +112,6 @@ def test_the_loss_on_a_full_card_counts_what_torch_holds_unused(monkeypatch, fus
 
 
 def test_a_card_without_a_free_byte_takes_the_smallest_chunks(monkeypatch, fused_linear):
-    """0 free bytes read as unknown: chunks of 2 GiB, or an error."""
     from unsloth_zoo.fused_losses import chunked_logprob
     ce, _, fake = _mock(monkeypatch, {0: 80 * GIB, 1: 0})
     fake.memory_allocated = fake.memory_reserved = lambda device = None: 9 * GIB
@@ -132,7 +130,7 @@ def test_the_loss_asks_again_only_while_the_card_is_full(monkeypatch, fused_line
     assert rooms == [32, 32, 64, 64, 1536, 1536]
     assert len(fake.queried) == 5
     fused_linear._budget_bytes.cache_clear()
-    monkeypatch.setattr(fused_linear, "_CHUNK_GB", 1 / 16)  # set by the user: this much is enough
+    monkeypatch.setattr(fused_linear, "_CHUNK_GB", 1 / 16)
     fake.free_by_index[1] = 3 * GIB
     assert [fused_linear._budget_bytes(None) / MIB for _ in range(3)] == [64] * 3
     assert len(fake.queried) == 6
@@ -165,8 +163,6 @@ def test_a_loss_that_runs_out_of_memory_takes_smaller_chunks(monkeypatch, fused_
 
 
 class _Card:
-    """Runs a loss body on the CPU as if its head were on a card, and lets it run out of memory."""
-
     def __init__(self, monkeypatch, fl):
         import torch
         self.fl, self.device, self.fails, self.tried, self.buffers = fl, torch.device("cuda", 1), None, [], []
@@ -194,7 +190,6 @@ class _Card:
             monkeypatch.setitem(fl._OPS, name, self.on_card(fl._OPS[name]))
 
     def on_card(self, body):
-        # The body checks its targets first (ce_impl) or is the guarded function itself.
         fn = self.fl._ce_impl.__wrapped__ if body is self.fl._ce_checked else body.__wrapped__
 
         def attempt(hidden, card, *args, **kwargs):
@@ -246,7 +241,6 @@ def test_a_loss_after_an_out_of_memory_equals_one_clean_pass(monkeypatch, fused_
     card.start(None, room = 4)
     want = _a_loss(fused_linear, kind)
     assert set(card.tried) == {4}
-    # Every larger room fails: in its first product, or in the second, when part of the result is written.
     gc.disable()
     try:
         card.start(lambda room, call: room > 4 and call == (2 if room == 16 else 1))

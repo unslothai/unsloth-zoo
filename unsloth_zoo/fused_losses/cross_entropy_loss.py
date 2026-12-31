@@ -214,7 +214,6 @@ _CE_TARGET_GB_CAP = 4.0
 
 
 def _free_target_gb(device = None):
-    """Half the memory available on `device`, capped; _loss_target_gb also handles CPU and MPS."""
 
     # Absolute import: relative imports break remote-code saves via dynamic_module_utils.
     from unsloth_zoo.memory_budget import _loss_target_gb  # noqa: PLC0415  (avoids an import cycle)
