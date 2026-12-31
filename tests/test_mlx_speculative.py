@@ -1764,7 +1764,6 @@ def test_controller_does_not_spend_two_plain_steps_calibrating_a_two_token_tail(
     controller.min_rows = 8
     for _ in range(4):
         stats = controller.new_reply()
-        # Tree rounds drain the controller's wider warmup depths while leaving plain_cost empty.
         controller.record_round(
             RoundPlan("round", rows=(RowPlan("draft", 7),), tree=8, controller_depth=15),
             [RowState(stats, can_draft=True, remaining=100)], [2], seconds=0.063,
@@ -3477,6 +3476,23 @@ def test_attention_tree_predraft_uses_the_rows_it_can_verify(width):
     block_size(16)
 
 
+@pytest.fixture
+def tree_accept(monkeypatch):
+    mx = S.mx
+    if mx.metal.is_available():
+        return
+
+    def walk(tree, target):
+        path = [0]
+        for i, (parent, token) in enumerate(zip(tree.parent.tolist(), tree.tokens.tolist())):
+            if parent == path[-1] and token == target[parent].item():
+                path.append(i)
+        return mx.array(path + [0] * (tree.tokens.size - len(path))), mx.array([len(path) - 1, path[-1]])
+
+    monkeypatch.setattr(I, "draft_tree_accept", walk)
+
+
+@pytest.mark.usefixtures("tree_accept")
 @pytest.mark.parametrize("remaining, short, offered", [(10, True, True), (9, False, True), (8, False, True), (10, True, False)])
 def test_attention_tree_round_predrafts_the_offered_width(remaining, short, offered):
     mx = S.mx
@@ -3520,9 +3536,11 @@ def test_attention_tree_round_predrafts_the_offered_width(remaining, short, offe
         drafter._draft.head_shape.assert_called_once_with(1, 7, None, hidden)
 
 
+@pytest.mark.usefixtures("tree_accept")
+@pytest.mark.parametrize("stop", [None, 4])
 @pytest.mark.parametrize("remaining, branch, taken, compare", [
     (None, 0, 8, True), (8, 0, 8, True), (7, 0, 7, True), (3, 0, 3, True), (8, 1, 7, True), (8, 2, 6, True), (4, 5, 3, True), (8, 0, 8, False), (8, 1, 7, False)])
-def test_attention_tree_round_cuts_the_commit_at_the_reply_limit(monkeypatch, remaining, branch, taken, compare):
+def test_attention_tree_round_cuts_the_commit_at_the_reply_limit(monkeypatch, remaining, branch, taken, compare, stop):
     mx, indices = S.mx, S.mx.arange(8)
     # A chain, its last `branch` rows moved beside row 1.
     depth, parent = (mx.where(indices < 8 - branch, chain, other) for chain, other in ((indices, 1), (indices - 1, 0)))
@@ -3537,14 +3555,19 @@ def test_attention_tree_round_cuts_the_commit_at_the_reply_limit(monkeypatch, re
     row.draft, row.state.remaining = S.ContextRow([]), remaining
     row.proposer, row.state.copy_available = SimpleNamespace(propose=lambda *_: [2]), 1
     row.max_tokens = None if remaining is None else row.emitted + remaining
-    engine._verify_tree = lambda inputs, block, size: (mx.zeros((1, size(), 16)), mx.zeros((1, 8, 2)), Mock())
+    if stop is not None:
+        row.stop_tokens = {stop}
+        taken = min(taken, stop - 1)
+    txn = Mock()
+    engine._verify_tree = lambda inputs, block, size: (mx.zeros((1, size(), 16)), mx.zeros((1, 8, 2)), txn)
     engine._greedy_tree_target = lambda _, logits: mx.arange(2, 2 + logits.shape[0])
     assert engine._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=8), [row.state]) == [list(range(2, 2 + taken))]
-    assert row.finished == (taken == remaining) and row.draft_n == 7
+    txn.commit.assert_called_once_with([taken])
+    assert row.finished == (stop is not None or taken == remaining) and row.draft_n == 7
     assert budget._emitted.value == 8 - branch
     assert budget._copyable[0].value == (8 - branch if compare else None)
     assert budget.calibration._hits[:7 - branch, 0].tolist() == [1] * (7 - branch)
-    assert drafter.predraft.called == (not row.finished or not compare)
+    assert drafter.predraft.called == (not compare or remaining is None or remaining > 8 - branch)
     ends = row.finished or compare and remaining == taken + 1
     drafter.prefetch.assert_called_once_with([None if ends else row.draft])
 

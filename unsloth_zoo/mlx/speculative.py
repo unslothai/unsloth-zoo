@@ -969,7 +969,7 @@ class DraftController:
             if any(row.source == "draft" for row in warmup):
                 return RoundPlan("round", rows = warmup, split = True)
         if room > 2 and (bucket not in self.plain_cost or self.plain_cost[bucket].count < 2):
-            return RoundPlan("plain", min(max(self.min_window, 3), room))  # long enough to time a running step
+            return RoundPlan("plain", min(max(self.min_window, 3), room))
 
         rounds = {}
         for width in range(2, self.max_width + 1):
@@ -2738,7 +2738,6 @@ class SpeculativeEngine:
         return replace(plan, tree = rows)
 
     def _drafts_trees(self) -> bool:
-        # Tree rounds account the drafter's trained depth, so a controller capped below it keeps its chain.
         return not (self._attention_tree_refused or self.controller.fixed_depth
                     or self.controller.max_depth < getattr(self.drafter, "trained_depth", 0))
 
