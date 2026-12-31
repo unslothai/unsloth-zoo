@@ -121,3 +121,22 @@ def test_auto_detection_trains_an_answer_that_starts_with_a_newline(question):
     tok.chat_template = TEMPLATE
     text = _trained(tok, [(question, "\nMass attracts mass.")], None, None)
     assert text.strip("\n") == "Mass attracts mass." + EOS
+
+
+def test_markers_with_more_newlines_than_the_template_use_the_ones_of_the_template():
+    tok = _tokenizer()
+    tok.chat_template = TEMPLATE.replace("\\n\\n###", "\\n###")
+    turns = [("Explain gravity.", "Mass attracts mass."), ("Name a color", "Red.")]
+    chat = [{"role": r, "content": c} for turn in turns for r, c in zip(("user", "assistant"), turn)]
+    ids = tok(tok.apply_chat_template(chat, tokenize = False), add_special_tokens = False).input_ids
+    masker = train_on_responses_only(None, INSTRUCTION_PART, RESPONSE_PART, tokenizer = tok, return_function = True)
+    labels = masker({"input_ids": [ids]})["labels"][0]
+    assert tok.decode([i for i in labels if i != -100]) == "Mass attracts mass." + EOS + "Red." + EOS
+
+
+def test_plain_markers_of_a_native_tokenizer_need_their_newline_too(monkeypatch):
+    from unsloth_zoo import dataset_utils
+
+    monkeypatch.setattr(dataset_utils, "_response_tokenizer", lambda tok: (tok, {EOS: tok.eos_token_id}))
+    turns = [("Quote ### Response:\nExplain gravity.", "Mass attracts mass."), ("1### Response:\nExplain gravity.", "Red.")]
+    assert _trained(_tokenizer(GPT2_SPLIT), turns) == "Mass attracts mass." + EOS + "Red." + EOS
