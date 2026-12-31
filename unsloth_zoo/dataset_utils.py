@@ -215,6 +215,15 @@ def _follows_newline(marker, tokenizer):
 pass
 
 
+def _tell_apart(marker, part, other, tokenizer):
+    """Only the newline tells "\\nUser:" from "\\nSuperUser:": keep it when one marker holds the text of the other."""
+    core, left, right = marker
+    if (part.strip() in other or other.strip() in part) and _follows_newline(marker, tokenizer):
+        return left + core, [], right
+    return marker
+pass
+
+
 _MARKER_EDGE_PROBES = ("\\", "{", "a", "A", "1", "(", ".", "<", "}", ">", "\n")
 
 
@@ -1144,9 +1153,12 @@ def train_on_responses_only(
                 def _count(marker, spaces):
                     at, wrong = _find_marker(marker, _probe_ids, spaces, tokenizer, _follows_newline(marker, tokenizer))
                     return len(at) - len(wrong)
-                for given, found in zip((instruction_part, response_part), _detected):
+                for given, found, other, found_other in zip(
+                    (instruction_part, response_part), _detected, (response_part, instruction_part), _detected[::-1]):
                     marker, spaces = _free_final_spaces(_find_common_token_ids(given, tokenizer, True), given, tokenizer)
                     core = _seen.get(found) or _find_common_token_ids(found, tokenizer, True)
+                    marker = _tell_apart(marker, given, other, tokenizer)
+                    core = _tell_apart(core, found, found_other, tokenizer)
                     if _count(marker, spaces) < _count(core, 0):
                         contextual[found] = core
                         tail = given[len(given.rstrip()):]
@@ -1195,12 +1207,11 @@ def train_on_responses_only(
         else: Q_spaces = A_spaces = 0
 
     # "1### Response:" in a question is not the marker "\n### Response:".
+    if force_match:
+        Q_must, Q_left, Q_right = _tell_apart((Q_must, Q_left, Q_right), instruction_part, response_part, tokenizer)
+        A_must, A_left, A_right = _tell_apart((A_must, A_left, A_right), response_part, instruction_part, tokenizer)
     A_follows = _follows_newline((A_must, A_left, A_right), tokenizer) if force_match else None
     Q_follows = _follows_newline((Q_must, Q_left, Q_right), tokenizer) if force_match else None
-    # One marker holds the text of the other ("\nUser:", "\nSuperUser:"): only the newline tells them apart.
-    if instruction_part.strip() in response_part or response_part.strip() in instruction_part:
-        if A_follows: A_must, A_left, A_follows = A_left + A_must, [], None
-        if Q_follows: Q_must, Q_left, Q_follows = Q_left + Q_must, [], None
     checked_markers = []
     if Q_spaces or A_spaces or Q_follows or A_follows:
         checked_markers = [((Q_must,), Q_spaces, Q_follows), ((A_must,), A_spaces, A_follows)]

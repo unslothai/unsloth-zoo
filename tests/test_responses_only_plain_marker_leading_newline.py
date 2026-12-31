@@ -153,3 +153,11 @@ def test_a_question_that_starts_with_the_marker_is_user_text():
     # The marker needs two newlines. The one here is the end of the instruction marker.
     turns = [("### Response:\nExplain gravity.", "Mass attracts mass.")]
     assert _trained(_tokenizer(GPT2_SPLIT), turns) == "Mass attracts mass." + EOS
+
+
+def test_the_template_decides_for_markers_that_hold_each_other_too():
+    tok = _tokenizer()
+    tok.chat_template = TEMPLATE.replace("### Instruction:\n", "User:").replace("### Response:\n", "SuperUser:").replace("### Response:", "SuperUser:")
+    ids = tok("Intro.\n\nUser:Name a color\n\nSuperUser:Red." + EOS, add_special_tokens = False).input_ids
+    masker = train_on_responses_only(None, "\nUser:", "\nSuperUser:", tokenizer = tok, return_function = True)
+    assert tok.decode([i for i in masker({"input_ids": [ids]})["labels"][0] if i != -100]) == "Red." + EOS
