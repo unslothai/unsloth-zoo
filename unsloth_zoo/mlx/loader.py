@@ -12501,8 +12501,7 @@ class FastMLXModel:
                     targets.append((name, module.linear if isinstance(module, LoRALinear) else module))
                 validate_mlx_qat_targets(language_targets, qat_scheme, tower_targets)
 
-        # Fast Verify's packed projections are not LoRA bases: wrap the stock layouts.
-        restore_model(model)
+        restore_model(model, include_shared=True)
         if has_adapters:
             print("Unsloth: Already have LoRA adapters! We shall skip this step.")
             # Refreeze the base: a stock mlx-lm adapter load leaves it trainable.

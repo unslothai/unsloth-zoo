@@ -179,12 +179,12 @@ def restore_draft(model):
                     _restore(module)
 
 
-def restore_model(model):
+def restore_model(model, *, include_shared=False):
     with conversion_lock:
         if has_tiles() and hasattr(model, "named_modules"):
             draft = vars(model).get("_unsloth_repacked_draft_owner", False)
             for _, module in model.named_modules():
-                if not (draft and vars(module).get("_unsloth_repacked_target")):
+                if include_shared or not draft or not vars(module).get("_unsloth_repacked_target"):
                     _restore(module)
             if not draft:
                 drafters = inference._fast_verify_state(model).get("_unsloth_repacked_drafters", [])

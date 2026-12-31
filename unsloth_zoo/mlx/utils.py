@@ -20093,7 +20093,7 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
 
     refuse_released_vision(model, "saving")
     with repack.conversion_lock:
-        repack.restore_model(model)   # Fast Verify layouts are not a checkpoint format
+        repack.restore_model(model, include_shared=True)
         model.eval()
         try:
             with _mlx_module_state_restored(list(model.modules()) if isinstance(model, nn.Module) else ()):

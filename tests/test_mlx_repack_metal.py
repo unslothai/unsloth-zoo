@@ -1184,8 +1184,8 @@ def test_merged_save_writes_stock_layouts_beside_a_warm_up(monkeypatch, tmp_path
             packing = pool.submit(inference.pin_fast_verify, model, True)
             assert prepared.wait(60)
 
-        def restore_then_warm_up(target):   # the save takes its references next; packing declines shared arrays
-            restore(target)
+        def restore_then_warm_up(target, **kwargs):
+            restore(target, **kwargs)
             if warm_up == "preparing":
                 publish.set()
                 assert packing.result(60)
@@ -2510,6 +2510,26 @@ def test_draft_restore_retries_after_packing_and_rollback_oom(monkeypatch):
     assert not inference.pin_fast_verify(target, False)
     assert unpack.call_count == 2 and type(p) is nn.QuantizedLinear
     assert all(mx.array_equal(p[f], a).item() for f, a in zip(repack.STOCK_FIELDS, stock))
+
+
+def test_merged_draft_save_restores_shared_target_projection(monkeypatch, tmp_path):
+    target, draft = nn.Module().eval(), nn.Module().eval()
+    p = draft.o_proj = target.o_proj = _qlinear(64, 32, freeze=True)
+    stock = tuple(mx.array(p[f]) for f in repack.STOCK_FIELDS)
+    mx.eval(*stock)
+    monkeypatch.setenv("UNSLOTH_MLX_NAX", "0")
+    monkeypatch.setattr(repack, "install_verify", lambda: True)
+    monkeypatch.setattr(matmul, "simd_record_supported", lambda *a: True)
+    monkeypatch.setattr(matmul, "simd_record_pack", lambda *a: mx.zeros((32, 9), mx.uint32))
+    monkeypatch.setattr(matmul, "simd_record_unpack", lambda *a: stock)
+    assert repack._repack_one(p, Counter(map(id, p.values())), head=False)
+    repack._register_repacked_draft(draft, target)
+    repack.restore_model(draft)
+    assert repack.simd_record(target.o_proj)
+    utils.save_merged_model(draft, SimpleNamespace(save_pretrained=lambda path: None), tmp_path)
+    saved = mx.load(str(tmp_path / "model.safetensors"))
+    assert set(saved) == {f"o_proj.{name}" for name in repack.STOCK_FIELDS}
+    assert all(mx.array_equal(saved[f"o_proj.{f}"], a).item() for f, a in zip(repack.STOCK_FIELDS, stock))
 
 
 def _simd_draft_fixture(bits=4, gs=64, dtype=mx.bfloat16, *, k=256, n_q=128, n_kv=64, n_ff=128, layers=2):
