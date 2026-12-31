@@ -18,6 +18,7 @@ import threading
 import importlib
 import importlib.util
 
+from unsloth_zoo.model_patches_on_import import is_waiting
 from unsloth_zoo.rocm_build import is_rocm_torch
 from .common import (
     TEMPORARY_PATCHES,
@@ -923,7 +924,7 @@ def _glm5_record_kda_bound(bound):
 def _install_glm5_kda_safe_gate():
     module = sys.modules.get(_GLM5_NEXT_MODULE)
     if module is None:
-        if "transformers.modeling_utils" not in sys.modules:
+        if "transformers.modeling_utils" not in sys.modules or is_waiting(patch_glm5_kda_safe_gate):
             return False
         try:
             if importlib.util.find_spec("transformers.models.glm5_next") is None:
@@ -1594,19 +1595,65 @@ def _on_cpu(args, kwargs):
     return getattr(getattr(q, "device", None), "type", None) == "cpu"
 
 
+_GDN_AUTOCAST = os.environ.get("UNSLOTH_GDN_AUTOCAST", "1") != "0"
+
+
+def _rocm_cards_without_bf16():
+    # gfx10* cards (RDNA 1 and 2): bf16 kernels end the process in LLVM (unslothai/unsloth issue 7922).
+    import torch
+    try:
+        if not is_rocm_torch(torch) or not torch.cuda.is_available():
+            return frozenset()
+        return frozenset(i for i in range(torch.cuda.device_count()) if _hip_gfx_arch(torch, i).startswith("gfx10"))
+    except Exception:
+        return frozenset()
+
+
+def _autocast_bf16(q, no_bf16 = frozenset()):
+    import torch
+    return (
+        getattr(q, "dtype", None) == torch.float32
+        and q.device.type == "cuda"
+        and torch.is_autocast_enabled("cuda")
+        and torch.get_autocast_dtype("cuda") == torch.bfloat16
+        and _GDN_AUTOCAST
+        and q.device.index not in no_bf16
+        and _core_lowers_too()
+    )
+
+
+def _core_lowers_too():
+    # An older unsloth compares its compiled kernel in float32 with this one: bf16 here would switch the compiled one off.
+    core = sys.modules.get("unsloth.models._block_compile")
+    return core is None or hasattr(core, "_GDN_AUTOCAST")
+
+
+def _run_under_autocast(original, a):
+    """fla's kernels ignore autocast, and in float32 their backward is about 100 times slower than in bf16."""
+    import torch
+    lowered = {name: a[name].to(torch.bfloat16) for name in ("q", "k", "v", "beta") if a.get(name) is not None}
+    out, final_state = original(**{**a, **lowered})
+    return out.to(torch.float32), final_state
+
+
 def _make_cpu_gated_delta_rule(original, recurrent):
     """Plain Python so torch.compile traces it; updated=() avoids copying fla's disable marker."""
     names = [
         n for n, p in inspect.signature(original).parameters.items()
         if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)
     ]
+    no_bf16 = _rocm_cards_without_bf16()
 
     @functools.wraps(original, updated = ())
     def gated_delta_rule(*args, **kwargs):
+        a = {**dict(zip(names, args)), **kwargs}
         if not _on_cpu(args, kwargs):
+            if (
+                not recurrent and a.get("initial_state") is None and not a.get("output_final_state")
+                and _autocast_bf16(a.get("q"), no_bf16)
+            ):
+                return _run_under_autocast(original, a)
             return original(*args, **kwargs)
-        a = dict(zip(names, args))
-        a.update(kwargs)
         extra = {}
         if recurrent:
             if a.pop("gk", None) is not None or a.pop("gv", None) is not None or a.get("g") is None:
@@ -2110,6 +2157,20 @@ def _patch_vendor_fla(phase=None):
 
 
 TEMPORARY_PATCHES.append(patch_vendor_fla)
+
+
+def patch_glm5_kda_safe_gate():
+    if not _gpu_lacks_dot_instructions():
+        _install_glm5_kda_safe_gate()
+        _install_kda_cpu_torch_path()
+
+
+TEMPORARY_PATCHES.append(patch_glm5_kda_safe_gate)
+
+
+def patch_gated_delta_l2norm():
+    _patch_l2norm_fp32_on_torch_path(_REPAIR_MODELING)
+
 
 # Early import-time run; UNSLOTH_VENDORED_FLA_NO_AUTORUN=1 skips only this one.
 if not _flag("UNSLOTH_VENDORED_FLA_NO_AUTORUN"):

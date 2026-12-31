@@ -128,8 +128,8 @@ def _is_collect(node):
 @pytest.mark.parametrize(
     "name,expected",
     [
-        # Order: graph capture, convert_vllm_to_huggingface, _release_failed_vllm_engine, load_vllm.
-        ("vllm_utils.py", [2, 3, 3, 3]),
+        # Order: graph capture, convert_vllm_to_huggingface, _release_failed_vllm_engine, load_vllm (start, end).
+        ("vllm_utils.py", [2, 3, 3, 3, 3]),
         ("tokenizer_utils.py", [3, 3]),
     ],
 )
