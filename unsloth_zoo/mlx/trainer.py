@@ -3323,7 +3323,7 @@ class MLXTrainer:
         self._last_eval_metrics = {}
         self.last_generation_samples = []
         self._early_stopped = False
-        self.stopped_state = None  # for the checkpoint that the caller writes after a stop
+        self.stopped_state = None
         self._best_metric = None
         self._best_step = None
         self._es_patience_counter = 0
@@ -3438,7 +3438,6 @@ class MLXTrainer:
             "es_patience_counter": self._es_patience_counter,
             **({"loss_scale": loss_scaler.state_dict()} if loss_scaler is not None else {}),
             **({"no_positive_resampling": npr} if npr is not None else {}),
-            # Keeps a token-budget stopping callback from restarting at 0 on resume.
             "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
             # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
             "callback_best_metric": (
@@ -8087,7 +8086,7 @@ class MLXTrainer:
             return batches.npr_state() if isinstance(batches, GRPOBatchPlan) else None
 
         def _finished_step():
-            """What an accumulation window moves before its update: a stop inside the window drops it."""
+            """State at the last finished update; a stop mid-window reverts to it."""
             return _mlx_rng_array(), _npr_state(), {
                 "epoch": self.state.epoch, "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
             }
@@ -8970,7 +8969,7 @@ class MLXTrainer:
                 try:
                     model.load_weights(_best_path, strict=False)
                     if self._best_step != completed_steps:
-                        self.stopped_state = None  # the adapter is no longer that of the last step
+                        self.stopped_state = None
                     _main_print(
                         f"Unsloth: Restored best model from step {self._best_step} "
                         f"({self._resolved_best_metric_name()}={self._best_metric:.4f})."

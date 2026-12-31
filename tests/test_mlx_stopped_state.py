@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""After a stop, Studio writes the checkpoint itself: it has to hold what a scheduled one holds."""
-
 import json
 from types import SimpleNamespace
 
@@ -11,7 +9,6 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 nn = pytest.importorskip("mlx.nn")
 
-# Other tests' mlx stub defeats importorskip.
 if "mlx_simulation" in (getattr(mx, "__file__", "") or ""):
     pytest.skip("mlx.core is the tests/mlx_simulation stub, not real MLX", allow_module_level = True)
 
@@ -38,7 +35,6 @@ class _DropoutLM(nn.Module):
 
 
 class _Stop(TrainerCallback):
-    """Stops at the end of update 2, after the first micro-batch of update 3, or (None) not at all."""
 
     def __init__(self, inside_the_window, best_step = None):
         self.inside_the_window, self.best_step = inside_the_window, best_step
