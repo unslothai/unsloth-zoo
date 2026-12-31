@@ -6974,6 +6974,37 @@ def test_repacked_vocabulary_keeps_target_logits_in_fp32(rows, rejected):
 
 
 @nax_only
+@pytest.mark.parametrize("bits, group, compact", [(3, 128, False), (5, 64, False), (2, 64, True), (5, 64, True)])
+def test_a_target_head_of_any_lane_width_scores_verify_rows_accurately(bits, group, compact):
+    stock = nn.QuantizedLinear(1024, 128, bias = False, group_size = group, bits = bits)
+    stock.set_dtype(mx.bfloat16)
+    source = tuple(stock[k] for k in repack.STOCK_FIELDS)
+    if compact:
+        head = repack.RepackedRecordLinear(repack.record_pack(source, bits), mx.bfloat16, group_size = group, bits = bits)
+        route = (4, "contiguous", "spread", "inline", 32)
+        vars(head)["_repack_profile"] = repack.RepackProfile((4, 1), repack._SMALL_ROWS, route, route, one = repack._SMALL_ROWS)
+    else:
+        head, stock.__class__ = stock, inference._lane_module_class(type(stock))
+    head._unsloth_lane_qmm = True
+    target = inference._fp32_target_head(head.eval(), inference._resolved_bindings(inference._NAX_QMM_CONTRACT))
+    assert isinstance(target, inference._TargetHeadFP32)   # without it a model gets no row-invariant forward
+    x = mx.random.normal((1, 8, 1024), key = mx.random.key(17)).astype(mx.bfloat16)
+    exact = mx.quantized_matmul(x[0].astype(mx.float32), source[0], *(a.astype(mx.float32) for a in source[1:]), group_size = group, bits = bits)
+
+    def scores(dtype):
+        for rows in (3, 6, 8):
+            y = target(x[:, :rows])
+            assert y.dtype == dtype
+            assert (mx.abs(y[0].astype(mx.float32) - exact[:rows]).max() < 0.01 * mx.abs(exact).max()).item(), rows
+
+    if compact:
+        with patch.object(repack, "record_prefill", side_effect = AssertionError("verify rows read by the prefill reader")):
+            scores(mx.bfloat16)
+        head._to_stock()
+    scores(mx.float32)
+
+
+@nax_only
 @pytest.mark.parametrize("rows", [1, 6, 9])
 def test_repacked_vocabulary_argmax_matches_native_without_a_weight_borrow(rows):
     from mlx_vlm.speculative.ops import linear

@@ -20671,7 +20671,7 @@ class _TargetHeadFP32(nn.Module):
         self._training = head.training
         self._bindings = bindings
         self._head_type, self._head_call = type(head), type(head).__call__
-        self._stock_call = nn.QuantizedLinear.__call__ if type(head) is repack.RepackedLinear else None
+        self._stock_call = nn.QuantizedLinear.__call__ if isinstance(head, repack.RepackedLinear) else None
         self._layout = (head.group_size, head.bits, head.mode)
         self._scopes = 0
 
@@ -20742,6 +20742,8 @@ class _TargetHeadFP32(nn.Module):
 
     def _served(self, p, x):
         """(output, whether the lane kernel produced it): the stock head's until x's shape is admitted."""
+        if (record := repack.read_record(p)) is not None:   # not a lane tile: only its own reader decodes it
+            return record.project(x, verify = True), True
         with repack.read_repacked(p) as owner:
             if owner is not None and owner._lane_direct(x):
                 flat = x.reshape(-1, x.shape[-1])
@@ -20917,8 +20919,8 @@ def _ranked_head_fallback(head, flat, req, keys):
 
 
 def _fp32_target_head(head, bindings):
-    if (isinstance(head, nn.Module) and not head.training and "bias" not in head
-            and getattr(head, "bits", None) in (4, 8) and vars(head).get("_unsloth_lane_qmm")):
+    if (isinstance(head, nn.Module) and not head.training and "bias" not in head and vars(head).get("_unsloth_lane_qmm")
+            and (nax.nax_available() or head.bits in (4, 8))):
         return _TargetHeadFP32(head, bindings)
 
 
