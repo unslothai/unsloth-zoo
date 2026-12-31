@@ -3918,7 +3918,6 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size, groups):
     import numpy as np
     from unsloth_zoo.mlx import nax
 
-    # Exact integer activations. The final bias block ends within or between four-group runs.
     rng = np.random.default_rng(bits)
     E, N, K, G, span = 3, 320, groups * group_size, groups, min(group_size, 64)
     assert nax.int8_qmm_supported(N, K, group_size, bits, "affine") and nax.int8_prefill_expert_min_rows(E, bits)

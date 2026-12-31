@@ -2767,7 +2767,7 @@ def _overlapped_prefill(generate_step):
                 and any(ast.unparse(k) == "cache=prompt_cache" for k in call.keywords)):
             call.args = [call.func, *call.args]
             call.func = ast.Name("_unsloth_chunk", ast.Load())
-            if _pinned_body(body, "715fa5761fd6671e"):  # Only speculative_prefill.append sees the chunk.
+            if _pinned_body(body, "715fa5761fd6671e"):
                 call.keywords.insert(0, ast.keyword("_consumer", ast.Name("speculative_prefill", ast.Load())))
             tree.body.insert(start, ast.parse(f"from {__name__} import _prefill_chunk as _unsloth_chunk").body[0])
             break

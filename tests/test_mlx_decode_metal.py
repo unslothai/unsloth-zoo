@@ -4971,7 +4971,6 @@ def test_centered_chunk_keeps_cache_and_only_skips_unread_queries(monkeypatch):
     with decode.inference_scopes(model):
         stock = ar.generate_step
         overlapped = generate._overlapped_prefill(stock)
-        # 87 rows: two full chunks, whose output nobody reads, then the last token.
         token, scores, expected = run(stock, 87)
         assert 43 in joined
         actual, merged, arrays = run(overlapped, 87)
