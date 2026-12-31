@@ -125,3 +125,13 @@ def test_every_training_layer_is_set_before_it_runs(tuned, monkeypatch, checkpoi
     layer(x, shared = {}).sum().backward()
     assert layer.seen == [True] * (2 if checkpointed else 1)
     assert torch.equal(x.grad, torch.full_like(x, 2.0))
+
+
+def test_a_failed_preparation_says_so(tuned, monkeypatch):
+    lines = []
+    monkeypatch.setattr(deepseek_v41, "logger", types.SimpleNamespace(warning_once = lines.append))
+    experts = _Experts(torch.bfloat16)
+    del experts.intermediate_dim
+    _warm(experts, torch.zeros(3, H, dtype = torch.bfloat16))
+    _warm(experts, torch.zeros(3, H, dtype = torch.bfloat16))
+    assert len(lines) == 1 and "AttributeError" in lines[0] and "CheckpointError" in lines[0]

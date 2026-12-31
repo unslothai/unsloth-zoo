@@ -90,9 +90,12 @@ def _warm_triton_moe_configs(layer, hidden_states):
         backend = get_forward_moe_backend().__globals__
         if backend["select_moe_backend"]() == "unsloth_triton":
             _set_triton_moe_configs(experts, backend, hidden_states, int(getattr(getattr(mlp, "gate", None), "top_k", 1)))
-    except Exception:
-        # Warming may fail: the first traced call then tunes the configs.
-        pass
+    except Exception as error:
+        # The first traced call then tunes the configs, and its graph differs from the recomputation's.
+        logger.warning_once(
+            "Unsloth: the kernels of the DeepSeek-V4.1 experts could not be set up before compiling "
+            f"({type(error).__name__}: {error}). If training stops with a CheckpointError, set UNSLOTH_COMPILE_DISABLE=1."
+        )
 pass
 
 
