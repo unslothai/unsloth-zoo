@@ -4959,7 +4959,16 @@ def lora_first_forward(self, x, args, kwargs):
         and x.numel() < torch_lora_first_min_rows * x.shape[-1]
     ):
         return None
-    x2 = x.reshape(-1, x.shape[-1]).to(dtype)
+    x2 = x.reshape(-1, x.shape[-1])
+    # A compiled 4-bit layer of a model loaded in float32 multiplies in float32 and returns x's dtype.
+    if not (
+        compiling
+        and x.dtype is torch_float32
+        and type(base).__qualname__ == "Linear4bit"
+        and base.compute_dtype is torch_float32
+        and "_unsloth_lora_add" not in base.__dict__
+    ):
+        x2 = x2.to(dtype)
     if add is not None:
         add = add(x2)
         if add is None:
