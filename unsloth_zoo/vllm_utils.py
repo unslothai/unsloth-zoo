@@ -3328,7 +3328,7 @@ pass
 
 
 def _vllm_request_ids(engine):
-    # The engine core can know a request the output processor already dropped, when stopped between the two.
+    # Both: a stop can land between the output processor and the engine core.
     states = getattr(getattr(engine, "output_processor", None), "request_states", ())
     core = getattr(getattr(engine, "engine_core", None), "engine_core", None)
     return {*states, *getattr(getattr(core, "scheduler", None), "requests", ())}
@@ -3337,19 +3337,19 @@ pass
 
 def _abort_vllm_requests(engine, kept):
     # All Unsloth Zoo code licensed under LGPLv3
-    # A second Ctrl-C would leave the abort half done: ignore it until then (only the main thread gets one).
+    # A second Ctrl-C would leave the abort half done.
     main = threading.current_thread() is threading.main_thread()
     handler = signal.getsignal(signal.SIGINT) if main else None
     if handler is not None: signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         ids = _vllm_request_ids(engine) - kept
         if ids:
-            # From vLLM 0.14 on these ids are internal ones, which abort_request has to be told.
+            # vLLM >= 0.14 has to be told that these are internal ids.
             internal = "internal" in inspect.signature(engine.abort_request).parameters
             engine.abort_request(list(ids), **({"internal": True} if internal else {}))
         left = _vllm_request_ids(engine) - kept
         if left: engine.engine_core.abort_requests(list(left))
-        # n > 1: aborting every child keeps the entry of its parent.
+        # n > 1: aborting the children keeps the parent.
         parents = getattr(engine.output_processor, "parent_requests", {})
         for name in [k for k, parent in parents.items() if kept.isdisjoint(parent.child_requests)]: del parents[name]
         # Stopped between a forward and its sampling: vLLM before 0.34 then fails every later step ("State error").
@@ -3366,8 +3366,7 @@ pass
 
 
 def patch_vllm_stopped_generate(cls = None):
-    """Ctrl-C leaves its requests in vLLM (it aborts them only for an Exception while adding): the next call would
-    finish them first and return their answers too, or fail because the prefix cache is still in use."""
+    """Ctrl-C leaves its requests in vLLM: the next call would answer them too, or fail on the used prefix cache."""
     # All Unsloth Zoo code licensed under LGPLv3
     if cls is None:
         # patch_vllm() also runs without vLLM.
@@ -3377,7 +3376,7 @@ def patch_vllm_stopped_generate(cls = None):
         @functools.wraps(original)
         def unsloth_abort_when_stopped(self, *args, **kwargs):
             engine = getattr(self, "llm_engine", None)
-            kept = _vllm_request_ids(engine)  # added by the user before this call
+            kept = _vllm_request_ids(engine)
             try:
                 return original(self, *args, **kwargs)
             except BaseException:
