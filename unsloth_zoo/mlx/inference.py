@@ -7691,6 +7691,7 @@ def _gated_attention_class(base):
                 and _gated_prologue_verified(self, dtype, rope))
 
     def last_row(self, x, mask, tail, rope):
+        """The output of x's last row once every row is in the cache, or None before the cache changes."""
         batch, length, _ = x.shape
         head_dim, dtype, cache = self.head_dim, x.dtype, tail.entry
         joined = _int8_products(self, ("k_proj", "v_proj"), x) if length > matmul.LANE_QMM_MAX_ROWS else {}
@@ -12419,6 +12420,7 @@ def centered_chunk_tail(model, consumer, kwargs):
 
 
 def last_token_tail_entry(model, cache, kwargs):
+    """Final layer cache entry when only row -1 of the forward's output is read."""
     if kwargs.get("logits_to_keep") != 1 or kwargs.get("return_hidden") or kwargs.get("return_shared_kv"):
         return None
     return _centered_tail_entry(model, cache, kwargs, _CENTERED_FINAL_CONTRACT, gated_attn = True)
@@ -12459,6 +12461,7 @@ def cache_only_tail_entry(model, cache):
 
 @contextmanager
 def cache_only_tail(entry, keep = 0):
+    """Decline eager work after the last required projections so MLX can prune unread rows."""
     tail = None if entry is None else _CacheOnlyTail(entry, keep)
     token = _CACHE_ONLY_TAIL.set(tail)
     try:

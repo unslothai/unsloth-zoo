@@ -6944,6 +6944,7 @@ def test_prompt_step_contracts_match_the_supported_mlx_vlm():
 
 
 def _merge_lm(caches=None, record=lambda _: None, fail=()):
+    """A model whose caches and scores show the rows of every forward; int8 checks of the forwards in `fail` fail."""
     from mlx_vlm.models.base import LanguageModelOutput
     from mlx_vlm.models.cache import ArraysCache, KVCache, QuantizedKVCache, RotatingKVCache
 
@@ -6980,6 +6981,7 @@ def _merge_lm(caches=None, record=lambda _: None, fail=()):
 
 
 def _run_merge_step(fn, lm, n, step, cache=None, off=0, dtype="float32", at=None, **kw):
+    """(token, scores, cache, rows of each forward, checkpoints taken `at` these lengths)"""
     lm.calls.clear(), lm.seen_ids.clear()
     marks = []
     embeds = ((mx.arange(off * 64, (off + n) * 64, dtype=mx.float32).reshape(1, n, 64) % 97) / 100.0).astype(getattr(mx, dtype))
@@ -7060,7 +7062,7 @@ def test_merged_last_token_rotating_buffers_and_fallbacks():
     assert mx.array_equal(batched.values, batched.keys + 1).item()
     assert mx.get_active_memory() - before <= 4 * (batched.keys.nbytes + batched.values.nbytes)
 
-    ignores = _merge_lm()   # the wrapper below hides logits_to_keep, so the merge is declined
+    ignores = _merge_lm()
     forward = type(ignores).__call__
     type(ignores).__call__ = lambda self, *args, **kw: forward(self, *args, **kw)
     run = functools.partial(_run_merge_step, generate._overlapped_prefill(pytest.importorskip("mlx_vlm.generate.ar").generate_step))

@@ -2896,6 +2896,7 @@ def _patch_merge_last_token(tree, loop) -> bool:
 
 @functools.cache
 def _overlapped_prefill(generate_step):
+    """Submit the last chunk before the first-token step, merge the last token when safe, and check int8 per chunk."""
     from .inference import _function_from_ast, _pinned_body
 
     body = getattr(generate_step, "__wrapped__", None)
