@@ -605,15 +605,21 @@ def _loaded_offloaded_weights(modules):
                 hook.execution_device = device
 
 
-def _target_sequences(row, completion_only_loss):
-    from unsloth_zoo.dataset_utils import trl_collator_applies_masks
-    ids = row.get("labels", row["input_ids"])
+def _target_sequences(row, trainer):
+    from unsloth_zoo.dataset_utils import trl_collator_applies_masks, trl_collator_ignores_labels
+    collator = getattr(trainer, "data_collator", None)
+    use_labels = "labels" in row and not trl_collator_ignores_labels(collator)
+    ids = row["labels" if use_labels else "input_ids"]
     if hasattr(ids, "tolist"):
         ids = ids.tolist()
     masks = ["attention_mask"]
-    if "labels" not in row or trl_collator_applies_masks():
+    apply_masks = not use_labels
+    if use_labels and ("assistant_masks" in row or "completion_mask" in row):
+        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+        apply_masks = (collator is None or isinstance(collator, DataCollatorForLanguageModeling)) and trl_collator_applies_masks()
+    if apply_masks:
         masks.append("assistant_masks")
-        if completion_only_loss:
+        if getattr(collator, "completion_only_loss", getattr(trainer, "completion_only_loss", False)):
             masks.append("completion_mask")
     for key in masks:
         if key in row:
@@ -624,7 +630,7 @@ def _target_sequences(row, completion_only_loss):
         start += length
 
 
-def _added_tokens_of_rows(train_dataset, tokenizer, completion_only_loss = False, rows = 8):
+def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
     added, pad = set(tokenizer.added_tokens_decoder), tokenizer.pad_token_id
     if pad == tokenizer.eos_token_id:
         pad = None
@@ -637,7 +643,7 @@ def _added_tokens_of_rows(train_dataset, tokenizer, completion_only_loss = False
     else:
         first = train_dataset[:rows]
     ends, others = set(), set()
-    sequences = (ids for row in first for ids in _target_sequences(row, completion_only_loss))
+    sequences = (ids for row in first for ids in _target_sequences(row, trainer))
     for ids in itertools.islice(sequences, rows):
         used = [i for i in ids if i != pad and i in added]
         if not used:
@@ -653,7 +659,7 @@ def _added_tokens_of_rows(train_dataset, tokenizer, completion_only_loss = False
     return ends, others - ends
 
 
-def _shared_output_rows(model, tokenizer, train_dataset, completion_only_loss = False):
+def _shared_output_rows(model, tokenizer, train_dataset, trainer = None):
     from unsloth_zoo.fused_losses.packed_head import packed_lm_head
     embeddings, output = _get_embedding_modules(model)
     if packed_lm_head(output) is not None:
@@ -688,7 +694,7 @@ def _shared_output_rows(model, tokenizer, train_dataset, completion_only_loss = 
         return sum(int((rows[chunk] == rows[token]).all(1).sum()) for chunk in indices.split(1024) if len(chunk))
 
     inner = getattr(tokenizer, "tokenizer", tokenizer)
-    ends, others = _added_tokens_of_rows(train_dataset, inner, completion_only_loss)
+    ends, others = _added_tokens_of_rows(train_dataset, inner, trainer)
     shared = {token: count for token in sorted(ends) if (count := equals(token))}
     if not shared:
         return {}, None
@@ -705,11 +711,11 @@ def _shared_output_rows(model, tokenizer, train_dataset, completion_only_loss = 
 
 
 @_maybe_inference_mode
-def warn_shared_output_rows(model, tokenizer, train_dataset, completion_only_loss = False):
+def warn_shared_output_rows(model, tokenizer, train_dataset, trainer = None):
     if not isinstance(train_dataset, (datasets.Dataset, list, tuple)):
         return
     try:
-        shared, learn = _shared_output_rows(model, tokenizer, train_dataset, completion_only_loss)
+        shared, learn = _shared_output_rows(model, tokenizer, train_dataset, trainer)
     except Exception:
         return
     if not shared:

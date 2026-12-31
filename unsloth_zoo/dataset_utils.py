@@ -5056,7 +5056,7 @@ def sft_prepare_dataset(
         dataset = _cut_tokenized_rows(dataset, column_names, args, max_seq_length, targets)
     if dataset_name == "train" and _model is not None:
         from unsloth_zoo.tokenizer_utils import warn_shared_output_rows
-        warn_shared_output_rows(_model, tokenizer, dataset, getattr(self, "completion_only_loss", do_prompt_completion))
+        warn_shared_output_rows(_model, tokenizer, dataset, self)
     if packing:
         try:
             # A presence probe: TRL exports pack_dataset only on some versions.
