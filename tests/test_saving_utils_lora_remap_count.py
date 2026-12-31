@@ -399,7 +399,6 @@ def test_non_lora_scaled_module_not_misclassified():
     non_lora = nn.Linear(8, 8, bias=False)
     non_lora.scaling = 0.125
     non_lora.active_adapter = "default"
-    non_lora.requires_grad_(False)  # As PEFT leaves the base: a trained layer is merged on its own.
     inner.add_module("attn_like", non_lora)
     model = _PeftLike(inner)
 
