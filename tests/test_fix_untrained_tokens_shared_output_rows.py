@@ -183,6 +183,14 @@ def test_seq2seq_uses_explicit_labels(tokenizer, caplog):
     assert "trainable_token_indices = [41]" in _said(_lora(_model()), tokenizer, [row], caplog)
 
 
+def test_supervised_stop_can_share_the_pad_id(tokenizer, caplog):
+    tokenizer.pad_token = "<|im_end|>"
+    model = _lora(_model())
+    for target in (END, -100):
+        row = {"input_ids": [3, 4, END], "labels": [-100, 4, target]}
+        assert bool(_said(model, tokenizer, [row], caplog)) == (target == END)
+
+
 def test_stop_matches_the_collated_target(tokenizer):
     from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
     fields = DataCollatorForLanguageModeling.__dataclass_fields__

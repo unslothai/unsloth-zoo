@@ -623,6 +623,8 @@ def _target_sequences(row, trainer, pad, collator):
         ids = row.get("labels", inputs)
         if hasattr(ids, "tolist"):
             ids = ids.tolist()
+        if "labels" not in row and pad is not None:
+            ids = [-100 if i == pad else i for i in ids]
         masks = ["attention_mask"]
         if "labels" not in row or (collator is None and trl_collator_applies_masks()):
             masks.append("assistant_masks")
@@ -634,7 +636,7 @@ def _target_sequences(row, trainer, pad, collator):
     start = 0
     for length in lengths if lengths is not None else [len(ids)]:
         stop = start + length
-        while start < stop and inputs[start] == pad:
+        while start < stop and inputs[start] == pad and ids[start] == -100:
             start += 1
         if start + 1 < stop:
             yield int(inputs[start]), ids[start + 1:stop]
@@ -665,12 +667,11 @@ def _added_tokens_of_rows(train_dataset, tokenizer, trainer = None, rows = 8):
     sequences = (seq for row in first for seq in _target_sequences(row, trainer, pad, collator))
     for opening, targets in itertools.islice(sequences, rows):
         used = added.intersection(targets)
-        used.discard(pad)
         if not used:
             continue
         others.update(used - {opening})
         for i in reversed(targets):
-            if i == pad or i == -100:
+            if i == -100:
                 continue
             if i in added:
                 ends.add(i)
