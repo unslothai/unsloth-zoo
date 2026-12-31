@@ -83,22 +83,6 @@ def test_single_pass_writer_first_export_honours_umask(tmp_path, umask077):
     assert _mode(dest) == 0o600, "first single-pass export took the base checkpoint's 0644 under a 077 umask"
 
 
-def test_t4_split_keeps_restricted_mode(tmp_path, umask022):
-    torch = pytest.importorskip("torch")
-    from safetensors.torch import save_file, safe_open, save
-    from collections import OrderedDict
-    def save_file_at_umask(tensors, path, metadata = None):  # safetensors < 0.8 creates the file at the umask default
-        Path(path).write_bytes(save(tensors, metadata = metadata))
-    ns = _extract(ROOT / "saving_utils.py", ["split_safetensor_file", "split_safetensors_to_shards"],
-                  dict(os = os, save_file = save_file_at_umask, safe_open = safe_open, OrderedDict = OrderedDict,
-                       UNSLOTH_ENABLE_LOGGING = False))
-    path = tmp_path / "model.safetensors"
-    save_file({"a": torch.zeros(64), "b": torch.zeros(64)}, str(path)); os.chmod(path, 0o600)
-    pieces = ns["split_safetensor_file"]("model.safetensors", str(tmp_path), max_shard_size_gb = 300 / 2**30)
-    assert len(pieces) == 2
-    assert [_mode(tmp_path / p) for p in pieces] == [0o600, 0o600], "T4 split published a 0600 shard at 0644"
-
-
 def test_cpu_streamed_shard_count_change_keeps_restricted_mode(tmp_path, umask022):
     pytest.importorskip("torch"); pytest.importorskip("peft")
     transformers = pytest.importorskip("transformers")

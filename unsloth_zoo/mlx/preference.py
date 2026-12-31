@@ -34,6 +34,7 @@ from .utils import (
     _AudioClip,
     _assert_audio_runs_intact,
     _assert_text_carries_no_audio_delimiters,
+    _check_one_modality,
     _extract_vlm_audio,
     _extract_vlm_media,
     _split_audio_past_the_window,
@@ -193,15 +194,7 @@ def _phi_image_prompt(processor, inputs):
 def _prompt_inputs(processor, texts, media_rows, model_config=None):
     audio = [[item for item in row if isinstance(item, _AudioClip)] for row in media_rows]
     if _config_get(model_config, "_unsloth_switches_modality"):
-        modalities = {
-            (len(row) > len(clips), bool(clips))
-            for row, clips in zip(media_rows, audio)
-        }
-        if len(modalities) > 1:
-            raise ValueError(
-                "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
-                "Group rows with the same combination of images and audio."
-            )
+        _check_one_modality([len(row) > len(clips) for row, clips in zip(media_rows, audio)], audio)
     if any(audio):
         _assert_text_carries_no_audio_delimiters(texts, audio, processor)
     inputs = _processor_vlm_inputs(
