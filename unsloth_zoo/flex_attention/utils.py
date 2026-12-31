@@ -570,6 +570,7 @@ def _triton_block_ptr_removed():
     # Unwrap only Triton's @builtin: a shim made with functools.wraps also points __wrapped__ at the removed stub.
     try:
         import inspect
+        import linecache
         import triton.language as _tl
         import triton.language.core as _core
     except Exception:
@@ -587,7 +588,9 @@ def _triton_block_ptr_removed():
             fn = fn.__wrapped__
             continue
         try:
-            return _raises_removed_error(inspect.getsource(code))
+            # Not inspect.getsource(code): it first resolves the path of every imported module.
+            lines = linecache.getlines(code.co_filename)[code.co_firstlineno - 1 :]
+            return _raises_removed_error("".join(inspect.getblock(lines)))
         except Exception:
             return False
     return False

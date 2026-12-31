@@ -18,6 +18,7 @@ import threading
 import importlib
 import importlib.util
 
+from unsloth_zoo.model_patches_on_import import is_waiting
 from unsloth_zoo.rocm_build import is_rocm_torch
 from .common import (
     TEMPORARY_PATCHES,
@@ -923,7 +924,7 @@ def _glm5_record_kda_bound(bound):
 def _install_glm5_kda_safe_gate():
     module = sys.modules.get(_GLM5_NEXT_MODULE)
     if module is None:
-        if "transformers.modeling_utils" not in sys.modules:
+        if "transformers.modeling_utils" not in sys.modules or is_waiting(patch_glm5_kda_safe_gate):
             return False
         try:
             if importlib.util.find_spec("transformers.models.glm5_next") is None:
@@ -2156,6 +2157,20 @@ def _patch_vendor_fla(phase=None):
 
 
 TEMPORARY_PATCHES.append(patch_vendor_fla)
+
+
+def patch_glm5_kda_safe_gate():
+    if not _gpu_lacks_dot_instructions():
+        _install_glm5_kda_safe_gate()
+        _install_kda_cpu_torch_path()
+
+
+TEMPORARY_PATCHES.append(patch_glm5_kda_safe_gate)
+
+
+def patch_gated_delta_l2norm():
+    _patch_l2norm_fp32_on_torch_path(_REPAIR_MODELING)
+
 
 # Early import-time run; UNSLOTH_VENDORED_FLA_NO_AUTORUN=1 skips only this one.
 if not _flag("UNSLOTH_VENDORED_FLA_NO_AUTORUN"):
