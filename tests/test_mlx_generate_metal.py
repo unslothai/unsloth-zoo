@@ -954,7 +954,7 @@ def test_int8_prefill_replays_with_evicted_rotating_rows(monkeypatch):
     assert seen == [(4, 4, rows.tolist(), (-rows).tolist())] * 2 and ring.offset == 8
 
 
-@metal_only
+@real_mlx_only
 @pytest.mark.parametrize("looped", [False, True])
 def test_int8_prefill_retries_inkling2_after_window_updates(looped, monkeypatch):
     from mlx.utils import tree_flatten, tree_unflatten
@@ -962,7 +962,7 @@ def test_int8_prefill_retries_inkling2_after_window_updates(looped, monkeypatch)
 
     lang = pytest.importorskip("mlx_vlm.models.inkling2.language")
     if not hasattr(lang, "AttentionSinkKVCache"):
-        pytest.skip("requires Inkling 2's sink cache")
+        pytest.skip(reason="requires mlx-vlm with Inkling 2's attention sink cache")
     model = lang.LanguageModel(lang.TextConfig(
         hidden_size=32, num_hidden_layers=4, vocab_size=64, unpadded_vocab_size=64,
         num_attention_heads=2, num_key_value_heads=1, head_dim=16, swa_num_attention_heads=2,
@@ -975,7 +975,7 @@ def test_int8_prefill_retries_inkling2_after_window_updates(looped, monkeypatch)
         (name, 0.1 * mx.random.normal(weight.shape, key=mx.random.key(i)))
         for i, (name, weight) in enumerate(tree_flatten(model.parameters()))
     ]))
-    model.set_dtype(mx.bfloat16)
+    model.set_dtype(mx.bfloat16 if _METAL else mx.float32)
     model.eval()
     mx.eval(model.parameters())
     cache, control = model.make_cache(), model.make_cache()
