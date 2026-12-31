@@ -9592,10 +9592,10 @@ def _validate_mlx_training_row(target, item):
 
 
 def _check_one_modality(images, audio):
-    if len({(bool(row), bool(clips)) for row, clips in zip(images, audio)}) > 1:
+    if len({"image" if row else bool(clips) for row, clips in zip(images, audio)}) > 1:
         raise ValueError(
             "Unsloth MLX: Phi-4 chooses one set of decoder weights per batch. "
-            "Group rows with the same combination of images and audio."
+            "Group rows with images, rows with only audio, and text rows separately."
         )
 
 
