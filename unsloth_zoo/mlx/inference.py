@@ -7243,11 +7243,61 @@ def _routed_norm(x, weight, eps):
     return _centered_norm(x, weight, eps)
 
 
+class _ProjectedHalves(NamedTuple):
+    split: ane._Split
+    joined: mx.array
+    parts: tuple
+
+
+def _projection_format(proj, dtype):
+    if not isinstance(proj, nn.QuantizedLinear) or proj.training or proj.mode != "affine":
+        return None
+    call = _stock_call(proj, ane._TILE)
+    if (call not in (nn.QuantizedLinear.__call__, repack.RepackedLinear.__call__, repack.RepackedRecordLinear.__call__)
+            and call not in _ONE_ROW_STOCK_CALLS):
+        return None
+    route = prefill_route(proj, ane._TILE)
+    if route == "int8" or route != prefill_route(proj, ane._TILE // 2):
+        return None
+    return route, dtype, ane._logical_shape(proj), ane._dtype(proj), proj.group_size, proj.bits, type(proj).__name__
+
+
+def _project_attention(proj, x):
+    block = getattr(_CENTERED_NATIVE, "block", None)
+    split = vars(block).get(ane._STATE) if hasattr(type(block), "_unsloth_ane_native") else None
+    if (split is None or ane._ABANDONED or split.failed or split.group is None or split.overlap is None
+            or _INT8_PREFILL_CHECKS.get() is False or split.overlap != _projection_format(proj, x.dtype)):
+        return proj(x)
+    key = type(proj), _stock_call(proj, ane._TILE), split.overlap
+    verdicts = split.group.projections
+    verdict = verdicts.get(key)
+    if verdict is False:
+        return proj(x)
+    parts = tuple(proj(part) for part in mx.split(x, 2, axis = 1))
+    joined = mx.concatenate(parts, axis = 1)
+    if verdict is None:
+        full = proj(x)
+        verdicts[key] = verdict = mx.array_equal(joined.view(mx.uint8), full.view(mx.uint8)).item()
+        if not verdict:
+            return full
+    _CENTERED_NATIVE.block = _ProjectedHalves(split, joined, parts)
+    return joined
+
+
 def _routed_mlp_input(residual, attention, post_weight, pre_weight, post_eps, pre_eps):
     block = getattr(_CENTERED_NATIVE, "block", None)
     args = residual, attention, post_weight, pre_weight
     if not _centered_joins(*args):
         return _centered_mlp_input(*args, post_eps, pre_eps)
+    if isinstance(block, _ProjectedHalves):
+        if block.joined is not attention:
+            return _centered_join(*args, post_eps, pre_eps)
+        rows = mx.split(residual, 2, axis = 1)
+        h, parts = zip(*(_centered_join(r, x, post_weight, pre_weight, post_eps, pre_eps)
+                         for r, x in zip(rows, block.parts)))
+        normed = mx.concatenate(parts, axis = 1)
+        _CENTERED_NATIVE.block = _ProjectedHalves(block.split, normed, parts)
+        return mx.concatenate(h, axis = 1), normed
     layout = None if block is None else _lane_block_table(block, attention)
     if layout is None or not _centered_joins(*args, layout = layout):
         return _centered_join(*args, post_eps, pre_eps)
@@ -7342,7 +7392,11 @@ def _centered_routed_class(base):
         outer_block = getattr(_CENTERED_NATIVE, "block", None)
         outer_norm = getattr(_VERIFY_STATE, "dense_simd_norm", None)
         block = self.get("mlp")
-        _CENTERED_NATIVE.block = block if block is not None and "_unsloth_lane_block" in vars(block) else None
+        if (block is not None and "_unsloth_lane_block" not in vars(block)
+                and not (ane._STATE in vars(block) and args and isinstance(args[0], mx.array)
+                         and args[0].shape[:2] == (1, ane._TILE))):
+            block = None
+        _CENTERED_NATIVE.block = block
         try:
             return routed(self, *args, **kwargs)
         finally:
@@ -7725,7 +7779,10 @@ def _gated_attention_class(base):
         gate = project("gate_proj")
         if output.dtype == gate.dtype == dtype:
             y = _lane_product(self.o_proj, gate, output, mx.sigmoid)
-            return self.o_proj(_attention_gate(output, gate)) if y is None else y
+            if y is not None:
+                return y
+            gated = _attention_gate(output, gate)
+            return _project_attention(self.o_proj, gated) if batch == 1 and length == ane._TILE else self.o_proj(gated)
         return self.o_proj(output * mx.sigmoid(gate))
 
     return type(f"_Centered{base.__name__}", (base,), {"__call__": invoke, "_unsloth_centered_native": base,
