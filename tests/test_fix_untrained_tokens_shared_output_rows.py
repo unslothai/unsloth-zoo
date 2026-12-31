@@ -137,6 +137,14 @@ def test_only_selected_rows_can_learn(tokenizer, caplog):
     assert "same as 22 others" in said and "trainable_token_indices = [41, 42]" in said
 
 
+def test_advice_keeps_untied_input_rows(tokenizer):
+    model = _lora(_model(False), trainable_token_indices = {"embed_tokens": [3], "lm_head": [THINK]})
+    _, advice = tokenizer_utils._shared_output_rows(model, tokenizer, [{"text": TEXT}])
+    fixed = _lora(_model(False), trainable_token_indices = advice)
+    assert fixed.get_input_embeddings().token_adapter.token_indices["default"] == [3]
+    assert fixed.get_output_embeddings().token_adapter.token_indices["default"] == [END, THINK]
+
+
 def test_tensor_ids(tokenizer):
     rows = [{"input_ids": torch.tensor(ROW)}]
     assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer, CHAT) == ({END}, {THINK})

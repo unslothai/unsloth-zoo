@@ -650,13 +650,15 @@ def _shared_output_rows(model, tokenizer, train_dataset):
     embeddings, output = _get_embedding_modules(model)
     if packed_lm_head(output) is not None:
         return {}, None
-    adapter = getattr(output, "token_adapter", None)
-    lm_head = output
-    trained = set()
-    if adapter is not None:
-        for name in adapter.active_adapters:
-            trained.update(adapter.token_indices[name])
-        lm_head = adapter.base_layer
+
+    def selected(module):
+        adapter = getattr(module, "token_adapter", None)
+        if adapter is None:
+            return set()
+        return {i for name in adapter.active_adapters for i in adapter.token_indices.get(name, ())}
+
+    lm_head = getattr(getattr(output, "token_adapter", None), "base_layer", output)
+    trained = selected(output)
     if any(p.requires_grad for p in lm_head.parameters()):
         return {}, None
     inputs = getattr(getattr(embeddings, "token_adapter", None), "base_layer", embeddings).weight
@@ -682,11 +684,15 @@ def _shared_output_rows(model, tokenizer, train_dataset):
     shared = {token: count for token in sorted(ends) if (count := equals(token))}
     if not shared:
         return {}, None
-    learn = sorted({*trained, *shared, *filter(equals, others)})
-    if not tied:
+    learn = {*trained, *shared, *filter(equals, others)}
+    if tied:
+        learn = sorted(learn | selected(embeddings))
+    else:
         base = model.get_base_model() if hasattr(model, "get_base_model") else model
-        name = next(name for name, module in base.named_modules() if module is output)
-        learn = {name: learn}
+        names = {id(module): name for name, module in base.named_modules() if module is output or module is embeddings}
+        learn = {names[id(output)]: sorted(learn)}
+        if inputs_to_keep := selected(embeddings):
+            learn[names[id(embeddings)]] = sorted(inputs_to_keep)
     return {inner.convert_ids_to_tokens(token): count for token, count in shared.items()}, learn
 
 
