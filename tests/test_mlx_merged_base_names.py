@@ -230,7 +230,6 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
         if name.endswith(("experts.gate_up_proj_bias", "experts.down_proj_bias")):
             value.normal_(std = 0.02)
     for name in [name for name in weights if name.endswith(("experts.gate_up_proj", "experts.down_proj"))]:
-        # Blocks of 32 four-bit floats along a row, with one power of two each.
         experts, inputs, rows = weights[name].shape
         codes = torch.randint(0, 16, (experts, rows, inputs // 32, 32), dtype = torch.uint8)
         scales = torch.randint(123, 126, codes.shape[:3], dtype = torch.uint8)
