@@ -394,7 +394,6 @@ def _exported_for_llama_cpp(folder, model, config):
     return params, mx.load(str(folder / "model.safetensors"))
 
 
-@metal_only
 @pytest.mark.parametrize("package,model_type", [*(("mlx_lm", name) for name in _HYBRIDS), ("mlx_vlm", "lfm2_moe")])
 def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, model_type):
     module = pytest.importorskip(f"{package}.models.{model_type}")
@@ -415,7 +414,6 @@ def test_hybrid_models_export_the_tensors_llama_cpp_reads(tmp_path, package, mod
         assert _bytes_identical(restored[name], value), name
 
 
-@metal_only
 def test_lfm2_vl_exports_the_convolution_llama_cpp_reads(tmp_path):
     vl = pytest.importorskip("mlx_vlm.models.lfm2_vl")
     text = dict(_LFM2, **_LFM2_FF, model_type="lfm2", intermediate_size=48)
