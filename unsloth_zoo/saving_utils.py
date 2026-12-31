@@ -8611,7 +8611,7 @@ class _MergeModelName(str):
 
 
 def _add_submodel_renames(mapping, model):
-    """CLIP and SigLIP drop vision_model on load, independently of the composite's renames."""
+    """Renames of a model inside the composite, as CLIP and SigLIP (drop vision_model) or CSM's Mimi codec."""
     try:
         from transformers import PreTrainedModel
         from transformers.conversion_mapping import get_checkpoint_conversion_mapping
@@ -8625,6 +8625,11 @@ def _add_submodel_renames(mapping, model):
             prefix = getattr(transform, "prefix_to_remove", None)
             if isinstance(prefix, str) and prefix and not getattr(transform, "model_prefix", ""):
                 mapping.setdefault("^" + re.escape(f"{name}.{prefix}"), name)
+        if name == getattr(model, "base_model_prefix", ""): continue  # the composite's own renames hold these
+        for source, target in _renamings_to_conversion_mapping(transforms).items():
+            # An unanchored rename would also hit the other parts of the composite.
+            if re.fullmatch(r"\^(\w|\\\.)+", source):
+                mapping.setdefault("^" + re.escape(name + ".") + source[1:], f"{name}.{target}")
 pass
 
 
