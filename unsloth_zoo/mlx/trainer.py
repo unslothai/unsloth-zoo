@@ -3323,7 +3323,7 @@ class MLXTrainer:
         self._last_eval_metrics = {}
         self.last_generation_samples = []
         self._early_stopped = False
-        self.stopped_state = None
+        self.stopped_state = None  # read by Studio's Stop and Save
         self._best_metric = None
         self._best_step = None
         self._es_patience_counter = 0
