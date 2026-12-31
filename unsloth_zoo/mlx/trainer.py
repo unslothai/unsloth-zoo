@@ -3439,7 +3439,7 @@ class MLXTrainer:
             **({"loss_scale": loss_scaler.state_dict()} if loss_scaler is not None else {}),
             **({"no_positive_resampling": npr} if npr is not None else {}),
             "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
-            # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
+            # HF's TrainerState watermark; can be set while best_metric/best_step are null.
             "callback_best_metric": (
                 None if self.state.best_metric is None else float(self.state.best_metric)
             ),
@@ -8928,7 +8928,7 @@ class MLXTrainer:
         if steps > 0:
             _run_training_log(self._global_step, None)
 
-        # Any rank: a stop can reach one of them after the loop, and gathering the keys needs all.
+        # All ranks must reach this: the any-flag and key gather are collective.
         if self._distributed_any_flag(self.stop_requested):
             _rng_key, _npr, _counters = _last_step
             _rng_keys = self._distributed_rng_keys(_rng_key)
