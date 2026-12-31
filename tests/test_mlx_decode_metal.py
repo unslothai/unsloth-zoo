@@ -3722,6 +3722,8 @@ def test_inkling2_attn_res_falls_back_under_transforms(monkeypatch, tmp_path, tr
     ar.query = mx.random.normal((queries, hidden) if queries == 3 else (hidden,), key = keys[0])
     blocks = [mx.random.normal((1, rows, hidden), key = keys[1])]
     partial = mx.random.normal((1, rows, hidden), key = keys[2])
+    # Compile would fuse a captured lazy array's own graph into the first of the two traces.
+    mx.eval(ar.query, blocks, partial)
     fn = lambda x: ar(blocks, x).sum()
     sig = mx.ones_like(partial)
     verdicts = {}
