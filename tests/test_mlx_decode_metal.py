@@ -3793,13 +3793,15 @@ def test_exact_inkling2_attn_res_state_limit_and_gemv_boundary(monkeypatch):
 
 
 @pytest.mark.parametrize("count, norm_dtype, probe", [
-    (4, mx.float32, "real"), (4, mx.float32, "reject"),
+    (4, mx.float32, "real"),
+    pytest.param(4, mx.float32, 0, id = "reject-first-row"),
+    pytest.param(4, mx.float32, 1, id = "reject-last-row"),
     pytest.param(4, mx.bfloat16, "real", id = "bf16-real"),
     pytest.param(4, mx.bfloat16, "rounding", id = "bf16-rounding"),
     (1, None, "real"), (decode._ATTN_RES_MAX_STATES, None, "real"),
 ])
 def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatch, count, norm_dtype, probe):
-    bad_kernel = probe == "reject"
+    bad_kernel = isinstance(probe, int)
     ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
     hidden, rows = 512, 40
     normalize_values = norm_dtype is not None or count == 1
@@ -3814,7 +3816,7 @@ def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatc
         norm = nn.RMSNorm(hidden, eps = 1e-5).eval()
         norm.weight = 0.5 + mx.arange(hidden, dtype = mx.float32) / hidden
         expected = norm(expected[..., 0, :]).astype(out_dtype)
-    launch, calls, verdicts = decode._attn_res_prefill_launch, [], {}
+    launch, calls, verdicts = decode._attn_res_parallel_launch, [], {}
     monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
     native = ink._attention_residual
     low_precision = out_dtype == mx.bfloat16
@@ -3829,7 +3831,7 @@ def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatc
         flat = result.reshape(-1, hidden)
         calls.append(flat.shape[0])
         if bad_kernel:
-            return mx.concatenate([flat[:1], flat[1:] + 0.01]).reshape(result.shape)
+            return flat.at[probe, :].add(0.01).reshape(result.shape)
         if probe == "rounding" and flat.shape[0] == 2:
             stock = native(mx.stack([*blocks, partial], axis = -2), query, normalize_values)
             stock = mx.fast.rms_norm(stock[..., 0, :], weight, eps).astype(dtype).reshape(-1, hidden)
@@ -3837,7 +3839,7 @@ def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatc
             return bits.view(dtype).reshape(result.shape)
         return result
 
-    monkeypatch.setattr(decode, "_attn_res_prefill_launch", instrument)
+    monkeypatch.setattr(decode, "_attn_res_parallel_launch", instrument)
     for _ in range(2):
         got = decode._try_fused_attn_res(native, ar, blocks, partial, norm, out_dtype)
         if bad_kernel:
@@ -3850,13 +3852,16 @@ def test_inkling2_attn_res_prefill_checks_all_rows_and_caches_verdict(monkeypatc
     assert list(verdicts.values()) == ([True] if low_precision else []) + [not bad_kernel]
 
 
-@pytest.mark.parametrize("transform", ["grad", "query_grad", "vjp", "jvp", "vmap", "compile", "export"])
-def test_inkling2_attn_res_prefill_falls_back_under_transforms(monkeypatch, tmp_path, transform):
+@pytest.mark.parametrize("transform", ["grad", "query_grad", "block_grad", "vjp", "jvp", "vmap", "compile", "export"])
+@pytest.mark.parametrize("route, hidden, rows, queries", [
+    ("prefill", 512, 40, 1), (None, 256, 1, 1),
+    ("single_query_decode", 1024, 1, 1), ("three_queries", 256, 1, 3),
+], ids = ["prefill", "bitwise-decode", "parallel-decode", "three-queries"])
+def test_inkling2_attn_res_falls_back_under_transforms(monkeypatch, tmp_path, transform, route, hidden, rows, queries):
     ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
-    hidden, rows = 512, 40
-    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), 1).eval()
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), queries).eval()
     keys = mx.random.split(mx.random.key(19), 3)
-    ar.query = mx.random.normal((hidden,), key = keys[0])
+    ar.query = mx.random.normal((queries, hidden) if queries == 3 else (hidden,), key = keys[0])
     blocks = [mx.random.normal((1, rows, hidden), key = keys[1])]
     partial = mx.random.normal((1, rows, hidden), key = keys[2])
     # Compile would fuse a captured lazy array's own graph into the first of the two traces.
@@ -3871,6 +3876,8 @@ def test_inkling2_attn_res_prefill_falls_back_under_transforms(monkeypatch, tmp_
             return mx.grad(fn)(partial)
         if transform == "query_grad":
             return nn.value_and_grad(ar, lambda: fn(partial))()[1]["query"]
+        if transform == "block_grad":
+            return mx.grad(lambda b: ar([b], partial).sum())(blocks[0])
         if transform == "vjp":
             return mx.vjp(fn, [partial], [mx.array(1.0)])[1][0]
         if transform == "jvp":
@@ -3885,11 +3892,79 @@ def test_inkling2_attn_res_prefill_falls_back_under_transforms(monkeypatch, tmp_
     expected = transformed()
     with decode.exact_inkling2_attn_res(ar):
         mx.eval(fn(partial))
-        assert list(verdicts.values()) == [True]
-        monkeypatch.setattr(decode, "_attn_res_prefill_launch", lambda *args: pytest.fail("Metal launch while tracing"))
+        assert [(k[8:] or (None,), v) for k, v in verdicts.items()] == [((route,), True)]
+        for name in ("_attn_res_launch", "_attn_res_parallel_launch"):
+            monkeypatch.setattr(decode, name, lambda *args: pytest.fail("Metal launch while tracing"))
         got = transformed()
         if expected is not None:
             _equal(got.reshape(-1), expected.reshape(-1))
+
+
+@pytest.mark.parametrize("queries, bad_query", [(1, None), (1, 0), (3, None), (3, 0), (3, 1), (3, 2)])
+def test_inkling2_attn_res_single_row(monkeypatch, queries, bad_query):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden = 1024 if queries == 1 else 256
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), queries)
+    ar.eval()
+    keys = mx.random.split(mx.random.key(37), 5)
+    ar.query = mx.random.normal((queries, hidden), key = keys[0])
+    blocks = [mx.random.normal((1, 1, hidden), key = k).astype(mx.bfloat16) for k in keys[1:4]]
+    partial = mx.random.normal((1, 1, hidden), key = keys[4])
+    expected = ar(blocks, partial)
+    launch, verdicts, calls = decode._attn_res_parallel_launch, {}, []
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", verdicts)
+
+    def instrument(*args):
+        result = launch(*args)
+        calls.append(result.shape)
+        if bad_query is not None:
+            return result.at[..., bad_query, :].add(0.01)
+        return result
+
+    monkeypatch.setattr(decode, "_attn_res_parallel_launch", instrument)
+    with decode.exact_inkling2_attn_res(ar):
+        for _ in range(2):
+            got = ar(blocks, partial)
+            if bad_query is not None:
+                _equal(got, expected)
+            else:
+                np.testing.assert_allclose(np.array(got), np.array(expected), atol = 2e-6, rtol = 2e-6)
+        rows = [mx.concatenate([state, -state], axis = 1) for state in (*blocks, partial)]
+        _equal(ar(rows[:-1], rows[-1]), ink._attention_residual(mx.stack(rows, axis = -2), ar.query, True))
+    assert calls == [(1, 1, queries, hidden)] * (3 if bad_query is None else 1)
+    key = "single_query_decode" if queries == 1 else "three_queries"
+    assert [v for k, v in verdicts.items() if k[-1] == key] == [bad_query is None]
+
+
+def test_inkling2_attn_res_single_row_with_norm(monkeypatch):
+    ink = pytest.importorskip("mlx_vlm.models.inkling2.language")
+    hidden = 1024
+    ar = ink.AttentionResidual(SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = True), 1).eval()
+    keys = mx.random.split(mx.random.key(43), 4)
+    ar.query = mx.random.normal((hidden,), key = keys[0])
+    blocks = [mx.random.normal((1, 1, hidden), key = keys[1]).astype(mx.bfloat16)]
+    partial = mx.random.normal((1, 1, hidden), key = keys[2])
+    norm = nn.RMSNorm(hidden, eps = 1e-5).eval()
+    norm.weight = 1 + mx.random.normal((hidden,), key = keys[3]).astype(mx.bfloat16) * 0.25
+    expected = norm(ar(blocks, partial)[..., 0, :]).astype(mx.bfloat16)
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
+    calls = _rec_calls(monkeypatch, "_attn_res_parallel_launch")
+    args = ink._attention_residual, ar, blocks, partial, norm, mx.bfloat16
+    got = decode._try_fused_attn_res(*args)
+    assert len(calls) == 2 and calls[-1] is got
+    assert got.shape == partial.shape and got.dtype == mx.bfloat16
+    np.testing.assert_allclose(np.array(got.astype(mx.float32)), np.array(expected.astype(mx.float32)),
+                               atol = 2e-6, rtol = mx.finfo(mx.bfloat16).eps)
+    reference_grad = nn.value_and_grad(norm, lambda: norm(ar(blocks, partial)[..., 0, :]).sum())()[1]["weight"]
+
+    def loss():
+        fused = decode._try_fused_attn_res(*args)
+        assert fused is None
+        return norm(ar(blocks, partial)[..., 0, :]).sum()
+
+    got_grad = nn.value_and_grad(norm, loss)()[1]["weight"]
+    _equal(got_grad, reference_grad)
+    assert len(calls) == 2
 
 
 def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
@@ -3972,8 +4047,8 @@ def test_exact_inkling2_attn_res_edge_cases_and_fallbacks(monkeypatch):
             mp.setattr(decode, "_ATTN_RES_VERIFIED", {})
             compiled = mx.compile(lambda inp, b0: layer(inp, [b0]))
             _equal(compiled(x, blks[0]), ref)
-            assert decode._ATTN_RES_VERIFIED and all(decode._ATTN_RES_VERIFIED.values())
             _equal(compiled(x, blks[0]), ref)
+            assert not decode._ATTN_RES_VERIFIED
         with monkeypatch.context() as mp:
             mp.setattr(decode, "_ATTN_RES_VERIFIED", {})
             mp.setattr(decode, "_attn_res_launch", lambda *a, **k: mx.full((*a[1].shape[:-1], a[1].shape[-1]) if a[4] is not None else (*a[1].shape[:-1], 1, a[1].shape[-1]), float("nan"), a[6]))
@@ -5839,13 +5914,13 @@ def test_centered_decoder_nests_and_turns_off(monkeypatch):
         assert type(layer) is glimmer.DecoderLayer and type(layer.self_attn) is glimmer.Attention
 
 
-def _inkling2_compile_lm(quant = False, seed = 101):
+def _inkling2_compile_lm(quant = False, seed = 101, hidden = 256):
     cfg_mod = pytest.importorskip("mlx_vlm.models.inkling2.config")
     lang_mod = pytest.importorskip("mlx_vlm.models.inkling2.language")
     if not hasattr(lang_mod.Attention, "_attention"):
         pytest.skip(reason = "compiled visits need mlx-vlm 0.8.5's tiled attention")
     cfg = cfg_mod.TextConfig(
-        model_type = "inkling2_loop_text", hidden_size = 256, num_hidden_layers = 7, vocab_size = 64,
+        model_type = "inkling2_loop_text", hidden_size = hidden, num_hidden_layers = 7, vocab_size = 64,
         unpadded_vocab_size = 64, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 128,
         swa_num_attention_heads = 2, swa_num_key_value_heads = 1, swa_head_dim = 128, d_rel = 16, rel_extent = 8,
         sliding_window_size = 4, intermediate_size = 64, n_routed_experts = 32, num_experts_per_tok = 2,
@@ -5900,7 +5975,7 @@ _INKLING2_COMPILE_TABLES = (
 
 
 @contextlib.contextmanager
-def _saved_compile_env(monkeypatch, seed, quant = False, clear = False):
+def _saved_compile_env(monkeypatch, seed, quant = False, clear = False, hidden = 256):
     from unsloth_zoo.mlx import attention, compile as mlx_compile
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention)
     monkeypatch.setattr(mx.fast, "_unsloth_safe_sdpa_mask_patch", False, raising = False)
@@ -5909,7 +5984,7 @@ def _saved_compile_env(monkeypatch, seed, quant = False, clear = False):
     for name in _INKLING2_COMPILE_TABLES:
         monkeypatch.setattr(decode, name, {} if clear else dict(getattr(decode, name)))
     monkeypatch.setattr(decode, "_INKLING2_COMPILE_DISABLED_SEEN", False)
-    yield _inkling2_compile_lm(quant = quant, seed = seed)
+    yield _inkling2_compile_lm(quant = quant, seed = seed, hidden = hidden)
 
 
 def _prime_compile_cache(lm):
@@ -5941,9 +6016,15 @@ def _no_compiled(monkeypatch):
         yield mp
 
 
-def _assert_eager_eq(monkeypatch, run_fn, got):
+@contextlib.contextmanager
+def _switched_off(monkeypatch, name):
     with monkeypatch.context() as mp:
-        mp.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+        mp.setenv(f"UNSLOTH_MLX_INKLING2_{name}", "0")
+        yield
+
+
+def _assert_eager_eq(monkeypatch, run_fn, got):
+    with _switched_off(monkeypatch, "COMPILE"):
         _equal(got, run_fn())
 
 
@@ -5955,10 +6036,20 @@ def test_inkling2_compiled_visit_parity(monkeypatch, quant):
         prefill = mx.array([[3, 7, 11]], mx.int32)
         toks = [mx.array([[5 + i]], mx.int32) for i in range(6)]
         t1 = mx.array([[19]], mx.int32)
-        ref_cache = lm.make_cache()
-        ref_pre = model(prefill, cache = ref_cache)
-        ref_outs = [model(t, cache = ref_cache) for t in toks]
-        mx.eval(ref_pre, *ref_outs)
+
+        def run():
+            cache = lm.make_cache()
+            outs = [model(t, cache = cache) for t in (prefill, *toks)]
+            mx.eval(outs)
+            return outs, cache
+        stock, stock_cache = run()
+        with _switched_off(monkeypatch, "ATTN_RES"), decode.inference_scopes(lm):  # those kernels only match stock within a tolerance
+            outs, cache = run()
+        for out, ref_out in zip(outs, stock):
+            _equal(out, ref_out)
+        _assert_inkling2_caches_equal(cache, stock_cache)
+        with decode.inference_scopes(lm), _switched_off(monkeypatch, "COMPILE"):
+            (ref_pre, *ref_outs), ref_cache = run()
         hits = _rec_calls(monkeypatch, "_inkling2_try_compiled_visit")
         verifies = _rec_calls(monkeypatch, "_inkling2_verify_visit")
         with decode.inference_scopes(lm):
@@ -6008,6 +6099,103 @@ def test_inkling2_compiled_visit_parity(monkeypatch, quant):
             mp_re.setattr(mx, "eval", _fail_compiled)
             _equal(model(t1, cache = _clone_inkling2_cache(lm, cache)), ref_t1)
         assert len(hits) == n_visits and {type(h) for h in hits} == {mx.array}
+
+
+@pytest.mark.parametrize("reject_norm", [None, "both", "attention"], ids = ["parallel-norm", "bitwise-norm", "mixed-norm"])
+def test_inkling2_compiled_visit_residual_with_norm(monkeypatch, reject_norm):
+    hidden = 1024
+    attn_eps = 2e-5
+    monkeypatch.setattr(decode, "_ATTN_RES_VERIFIED", {})
+    verified = decode._attn_res_verified
+    launch = decode._attn_res_parallel_launch
+    verify_visit = decode._inkling2_verify_visit
+    traced_residuals = set()
+    checking_norm = False
+
+    def check_verdict(native, count, width, bt, pt, nwt, *args, mode = None):
+        if (mode == "single_query_decode" and nwt is not None
+                and (reject_norm == "both" or (reject_norm == "attention" and args[-1] == attn_eps))):
+            return False
+        return verified(native, count, width, bt, pt, nwt, *args, mode = mode)
+
+    def launch_parallel(blocks, partial, query, normalize, weight, eps, dtype):
+        if query.size == hidden:
+            assert not checking_norm or weight is not None
+        if decode._traced_arrays(partial, query, *blocks):
+            traced_residuals.add((query.size // hidden, eps if weight is not None else None))
+        return launch(blocks, partial, query, normalize, weight, eps, dtype)
+
+    def check_visit(layer, x, blocks, kv, conv, messages, kv_state):
+        nonlocal checking_norm
+        checking_norm = reject_norm is not None and messages is None
+        try:
+            return verify_visit(layer, x, blocks, kv, conv, messages, kv_state)
+        finally:
+            checking_norm = False
+
+    monkeypatch.setattr(decode, "_attn_res_verified", check_verdict)
+    monkeypatch.setattr(decode, "_attn_res_parallel_launch", launch_parallel)
+    monkeypatch.setattr(decode, "_inkling2_verify_visit", check_visit)
+    with _saved_compile_env(monkeypatch, 101, clear = True, hidden = hidden) as lm, decode.inference_scopes(lm):
+        for layer in lm.model.layers:
+            if layer.is_sliding:
+                monkeypatch.setattr(layer.input_layernorm, "eps", attn_eps)
+        base = lm.make_cache()
+        mx.eval(lm.model(mx.array([[3, 7, 11]], mx.int32), cache = base))
+        token = mx.array([[5]], mx.int32)
+        ref_cache, got_cache = (_clone_inkling2_cache(lm, base) for _ in range(2))
+        with monkeypatch.context() as eager:
+            eager.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+            expected = lm.model(token, cache = ref_cache)
+            mx.eval(expected)
+        visits = _rec_calls(monkeypatch, "_inkling2_collect_visit")
+        hits = _rec_calls(monkeypatch, "_inkling2_try_compiled_visit")
+        _equal(lm.model(token, cache = got_cache), expected)
+        _assert_inkling2_caches_equal(got_cache, ref_cache)
+        sliding = [(v.cfg, hit) for v, hit in zip(visits, hits)
+                   if v is not None and v.cfg.is_sliding and v.cfg.has_attn_in and not v.cfg.has_messages]
+        assert sliding
+        for cfg, hit in sliding:
+            assert cfg.attn_fast_residual == (reject_norm is None)
+            assert cfg.mlp_fast_residual == (reject_norm != "both")
+            assert hit is not None
+        assert ((1, attn_eps) in traced_residuals) == (reject_norm is None)
+        assert any(q == 1 and eps not in (None, attn_eps) for q, eps in traced_residuals) == (reject_norm != "both")
+        assert (3, None) in traced_residuals
+        assert any(v is not None and v.cfg.attn_fast_qkv_residual and hit is not None for v, hit in zip(visits, hits))
+        assert any(k[-1] == "single_query_decode" and k[4] is None and v
+                   for k, v in decode._ATTN_RES_VERIFIED.items())
+        if reject_norm is None:
+            layers = [lm.model.layers[i] for i in lm.model.layer_indices]
+            warm = list(zip(layers, visits, hits, strict = True))
+            assert all(hit is not None for _, _, hit in warm)
+            targets = [next(layer for layer, v, _ in warm if v.cfg.has_attn_in
+                            and (v.cfg.is_sliding, v.cfg.has_messages) == kind)
+                       for kind in ((True, False), (True, True), (False, False))]
+            for layer in targets:
+                for name in ("attention_input", "mlp_input"):
+                    orig = layer[name]
+                    stock = type(orig).__mro__[1](
+                        SimpleNamespace(hidden_size = hidden, attn_res_normalize_values = orig.normalize_values),
+                        orig.query.size // hidden,
+                    ).eval()
+                    stock.query = orig.query
+                    ref_cache, got_cache = (_clone_inkling2_cache(lm, base) for _ in range(2))
+                    visits.clear()
+                    hits.clear()
+                    with monkeypatch.context() as swap:
+                        swap.setitem(layer, name, stock)
+                        with monkeypatch.context() as eager:
+                            eager.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+                            expected = lm.model(token, cache = ref_cache)
+                            mx.eval(expected)
+                        _equal(lm.model(token, cache = got_cache), expected)
+                    _assert_inkling2_caches_equal(got_cache, ref_cache)
+                    for visited, visit, hit in zip(layers, visits, hits, strict = True):
+                        if visited is layer:
+                            assert visit is None and hit is None
+                        else:
+                            assert hit is not None
 
 
 def test_inkling2_compiled_visit_nvfp4_and_mxfp8(monkeypatch):
@@ -6213,9 +6401,10 @@ def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
             kv._written += 3
             kv.keys[..., kv._end :, :] = kv.values[..., kv._end :, :] = 1
         c_ref_after = _clone_inkling2_cache(lm, primed[0])
-        ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
-        ref_after = model(t_after, cache = c_ref_after)
-        mx.eval(ref_next, ref_after)
+        with decode.inference_scopes(lm), _switched_off(monkeypatch, "COMPILE"):
+            ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
+            ref_after = model(t_after, cache = c_ref_after)
+            mx.eval(ref_next, ref_after)
         bad_kernel = mx.fast.metal_kernel(name = "test_inkling2_bad_m", input_names = ["x"], output_names = ["y"], source = "bad")
         with decode.inference_scopes(lm):
             _equal(primed[2](), ref_next)
