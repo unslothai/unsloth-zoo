@@ -880,6 +880,30 @@ def test_sliding_prefill_chunks_run_on_the_native_window(window_spy, monkeypatch
         assert _divergence(got, want) < MAX_DIVERGENCE
 
 
+def test_sliding_prefill_window_tag_skips_band_window_sync(window_spy, monkeypatch):
+    import importlib
+    from unsloth_zoo.mlx import attention, inference
+    for runtime in ("mlx_vlm", "mlx_lm"):
+        mod = importlib.import_module(f"{runtime}.models.cache")
+        inference.install_split_verify_masks()
+        for dt in (mx.bfloat16, mx.float16):
+            q, k0, v0, k1, v1 = (mx.random.normal(s, key=mx.random.key(i)).astype(dt) for i, s in enumerate(
+                [(1, 4, 1024, 128), (1, 1, 512, 128), (1, 1, 512, 128), (1, 1, 1024, 128), (1, 1, 1024, 128)]))
+            for cache in (mod.RotatingKVCache(max_size=300), mod.KVCache()):
+                cache.update_and_fetch(k0, v0)
+                mask = cache.make_mask(1024, window_size=300, return_array=False)
+                keys, values = cache.update_and_fetch(k1, v1)
+                assert isinstance(mask, attention._VerifyWindowMask)
+                window_spy.clear()
+                with monkeypatch.context() as mp:
+                    mp.setattr(attention, "_band_window", lambda *_: pytest.fail("_band_window sync called"))
+                    got = mx.fast.scaled_dot_product_attention(q, keys, values, scale=128 ** -0.5, mask=mask)
+                want = mx.fast.scaled_dot_product_attention(q, keys, values, scale=128 ** -0.5, mask=mask[:])
+                assert window_spy[0]["window_size"] == 300 and _bitwise(got, want)
+                mask[-1, 0] = True
+                assert mask._unsloth_window is None
+
+
 def test_safe_sdpa_patch_installed_during_training_survives_its_release(monkeypatch):
     from unsloth_zoo.mlx import compile as patches, utils
     monkeypatch.setattr(mx.fast, "scaled_dot_product_attention", mx.fast.scaled_dot_product_attention)

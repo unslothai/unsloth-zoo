@@ -10251,9 +10251,10 @@ pass
 
 def _strip_fp8_suffix(model_name):
     """Uses the last FP8 marker, so an `fp8` inside a path or base name is not mistaken for it."""
-    low = str(model_name).lower()
+    low = str(model_name).rstrip("/\\").lower()
     idx = max(low.rfind("-fp8"), low.rfind("_fp8"))
-    if idx <= 0:
+    # A marker in the parent (models-fp8/lesson) does not name a sibling of lesson.
+    if idx <= max(low.rfind("/"), low.rfind("\\")) + 1:
         return None
     return model_name[:idx] or None
 pass
