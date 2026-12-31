@@ -176,10 +176,15 @@ print("OUT " + json.dumps(float(np.linalg.norm(got - want) / np.linalg.norm(want
     assert _run(tmp_path, load) < 0.05
 
 
+# A load takes about 5 seconds. One hung until the CI job ended, which left no word on where.
+STUCK_SECONDS = 300
+
+
 def _run(tmp_path, body, **env):
+    watch = f"import faulthandler; faulthandler.dump_traceback_later({STUCK_SECONDS}, exit = True)\n"
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     full = {k: v for k, v in os.environ.items() if not k.startswith(("UNSLOTH_BNB", "UNSLOTH_FORCE_GPU_PATH", "BNB_"))}
     full.update(HF_HUB_OFFLINE = "1", PYTHONPATH = os.pathsep.join([root, os.environ.get("PYTHONPATH", "")]), **env)
-    p = subprocess.run([sys.executable, "-c", HIDE + body], env = full, cwd = tmp_path, capture_output = True, text = True, timeout = 900)
+    p = subprocess.run([sys.executable, "-c", watch + HIDE + body], env = full, cwd = tmp_path, capture_output = True, text = True, timeout = STUCK_SECONDS + 60)
     assert p.returncode == 0, p.stdout[-3000:] + p.stderr[-9000:]
     return json.loads([line for line in p.stdout.splitlines() if line.startswith("OUT ")][-1][4:])
