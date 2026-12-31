@@ -3169,7 +3169,7 @@ def test_num_input_tokens_seen_persisted_and_restored_across_resume():
     from unsloth_zoo.mlx.trainer import MLXTrainer
 
     ti = inspect.getsource(MLXTrainer._train_inner)
-    assert '"num_input_tokens_seen": int(' in ti
+    assert '"num_input_tokens_seen": int(' in inspect.getsource(MLXTrainer._resume_state)
     assert 'ts.get("num_input_tokens_seen"' in ti
     assert "_resume_num_input_tokens_seen = int(" in ti
     ics = inspect.getsource(MLXTrainer._init_callback_state)

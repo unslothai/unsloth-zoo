@@ -11388,10 +11388,16 @@ def _warn_unrewindable_key(kind, message):
             pass
 
 
-def _mlx_rng_key():
-    """Current MLX PRNG key as two 32-bit words, or None if it is unreadable or not two words."""
+def _mlx_rng_array():
     try:
-        words = mx.random.state[0].tolist()
+        return mx.random.state[0]
+    except Exception:
+        return None
+
+
+def _mlx_rng_key(key=None):
+    try:
+        words = (mx.random.state[0] if key is None else key).tolist()
     except Exception:
         return None
     if len(words) != 2:
