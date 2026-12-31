@@ -1154,7 +1154,7 @@ def train_on_responses_only(
                         final_spaces[found] = len(tail) if found + tail in _probe_text else 0
                         given = found
                     _parts.append(given)
-                _adopted = _parts[1] != response_part
+                _adopted = response_part != _detected[1]
                 instruction_part, response_part = _parts
             if response_part.strip() == "</think>" and _detected[1].strip().endswith("<think>"):
                 header = _detected[1].strip().removesuffix("<think>").rstrip()
