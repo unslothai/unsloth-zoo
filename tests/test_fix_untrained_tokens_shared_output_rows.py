@@ -171,6 +171,18 @@ def test_seq2seq_uses_explicit_labels(tokenizer, caplog):
     assert "trainable_token_indices = [41]" in _said(_lora(_model()), tokenizer, [row], caplog)
 
 
+def test_stop_matches_the_collated_target(tokenizer):
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+    fields = DataCollatorForLanguageModeling.__dataclass_fields__
+    kwargs = {"max_length": 2} if "max_length" in fields else {}
+    collator = DataCollatorForLanguageModeling(pad_token_id = PAD, **kwargs)
+    trainer = SimpleNamespace(data_collator = collator)
+    for ids in ([3, END, 4], [3, 4, END]):
+        row = {"input_ids": ids}
+        ends, _ = tokenizer_utils._added_tokens_of_rows([row], tokenizer, trainer)
+        assert (END in ends) == (collator([row])["labels"][0, -1].item() == END)
+
+
 def test_pictures_are_not_decoded_to_look_for_tokens(tokenizer, monkeypatch):
     from datasets import Image
     row = {"input_ids": ROW, "image": {"bytes": b"no picture", "path": None}}

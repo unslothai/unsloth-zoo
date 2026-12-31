@@ -624,8 +624,18 @@ def _target_sequences(row, trainer):
     for key in masks:
         if key in row:
             ids = [i if keep else -100 for i, keep in zip(ids, row[key])]
+    lengths = row.get("seq_lengths")
+    limit = getattr(collator, "max_length", None)
+    if limit and len(ids) > limit and not getattr(collator, "padding_free", False):
+        from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+        if isinstance(collator, DataCollatorForLanguageModeling):
+            keep_end = getattr(collator, "truncation_mode", "keep_start") == "keep_end"
+            ids = ids[-limit:] if keep_end else ids[:limit]
+            if lengths is not None:
+                from unsloth_zoo.cpu.trainer import _clip_packed_lengths
+                lengths = _clip_packed_lengths(row, limit, keep_end)["seq_lengths"]
     start = 0
-    for length in row.get("seq_lengths", [len(ids)]):
+    for length in lengths if lengths is not None else [len(ids)]:
         yield ids[start:start + length]
         start += length
 
