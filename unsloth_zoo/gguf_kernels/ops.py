@@ -1150,7 +1150,7 @@ _FEW_ROWS = None  # unsloth's kernel for a few rows: each routed expert is read 
 
 
 def _few_reads(few, packed):
-    """Whether few reads a view [E, N, row bytes] with gaps: its row and expert strides must be multiples of 16 bytes."""
+    """Whether few can read this gapped view: row and expert strides must be multiples of 16 bytes."""
     return getattr(few, "READS_STRIDES", False) and packed.dim() == 3 and not (packed.stride(0) | packed.stride(1)) & 15
 
 
@@ -1608,7 +1608,8 @@ def grouped_addend(tensor):
 
 
 def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True) -> torch.Tensor:
-    """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x; packed may be a view [E, N, row bytes] with gaps."""
+    """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x.
+    packed may be a view [E, N, row bytes] with gaps."""
     ggml_type = ggml_type_id(ggml_type)
     shape = [int(s) for s in shape]
     if len(shape) != 3:
