@@ -1891,7 +1891,8 @@ class FastCPUModel:
         model._unsloth_full_finetuning = bool(full_finetuning) and adapter_name is None
         if full_finetuning:
             for param in model.parameters():
-                param.requires_grad_(True)
+                if param.is_floating_point() or param.is_complex():  # NemoChonk keeps packed tables as integers
+                    param.requires_grad_(True)
             if getattr(model, "_unsloth_cpu_image_text", False):
                 _freeze_outside_text_model(model)
             FastCPUModel._prepare(model, use_gradient_checkpointing)
