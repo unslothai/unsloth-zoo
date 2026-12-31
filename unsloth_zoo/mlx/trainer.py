@@ -11030,8 +11030,7 @@ class MLXAsyncDistillationTrainer(MLXDistillationTrainer):
         vocab = forward_logits(model, mx.zeros((1, 8), dtype=mx.int32)).shape[-1]
         timeout = float(self.args.vllm_server_timeout)
         servers = {
-            name: TeacherServer(url, connection_timeout=timeout, request_timeout=timeout, attempts=30, health=False,
-                                total_timeout=True)
+            name: TeacherServer(url, connection_timeout=timeout, request_timeout=timeout, attempts=30, health=False)
             for name, url in self._gkd_teacher.items()
         }
         return servers, None, vocab, "the teacher servers " + ", ".join(

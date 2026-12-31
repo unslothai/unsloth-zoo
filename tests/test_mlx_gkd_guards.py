@@ -773,8 +773,8 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
                                                           "completions/max_length": 3.0, "completions/clipped_ratio": 1.0}
     assert getattr(trainer, "_distillation_completions", None) is None
 
-    # "cut": a body shorter than its Content-Length; "open": one read in time but for its end
-    replies, paths, logins, cookies = [503, 503, "cut", 200, 400, "open", "cut", 400, 308, 200], [], [], set()
+    # "cut": a body shorter than its Content-Length; "late": one after the request's timeout
+    replies, paths, logins, cookies = [503, 503, "cut", 200, 400, "late", "cut", 400, 308, 200], [], [], set()
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -790,16 +790,14 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
 
         def _send(self, code, payload):
             body = json.dumps(payload).encode()
+            time.sleep(0.5 * (code == "late"))
             self.send_response(200 if isinstance(code, str) else code)
             self.send_header("Set-Cookie", "held=1")
             if code == 308:
                 self.send_header("Location", self.path)
-            if code != "open":
-                self.send_header("Content-Length", str(len(body) + 9 * (code == "cut")))
+            self.send_header("Content-Length", str(len(body) + 9 * (code == "cut")))
             self.end_headers()
-            for piece in (body[:9], body[9:]):
-                self.wfile.write(piece)
-                time.sleep(0.08 * (code == "open"))
+            self.wfile.write(body)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -815,17 +813,17 @@ def test_async_distillation_follows_trls_config_and_teacher_wire(monkeypatch):
             client.ranked_logprobs([1, 4], 1, 2, 1.0)
         with pytest.raises(ValueError, match="max_model_len=6"):  # refused before it is sent
             client.ranked_logprobs([1] * 6, 1, 2, 1.0)
-        late = TeacherServer(client.base_url.replace("//", "//:p%C3%A9 %26@"), request_timeout=0.12, attempts=1, health=False, total_timeout=True)
+        late = TeacherServer(client.base_url.replace("//", "//:p%C3%A9 %26@"), request_timeout=0.2, attempts=1, health=False)
         assert late.base_url == client.base_url  # which is printed, without the password
-        with pytest.raises(TimeoutError):
+        with pytest.raises(OSError, match="timed out"):
             late.ranked_logprobs([1, 4], 1, 2, 1.0)
-        for match in ("ClientPayloadError", "400: .*prompt_logprobs"):  # a transport error, which is retried, and vLLM's reply
+        for match in ("IncompleteRead", "400: .*prompt_logprobs"):  # a transport error, which is retried, and vLLM's reply
             with pytest.raises(Exception, match=match):
                 late.ranked_logprobs([1, 4], 1, 2, 1.0)
         assert late.ranked_logprobs([1, 4], 1, 2, 1.0) == [[(8, -0.5), (4, -2.0)]]  # after a redirect
         assert cookies == {"held=1"}  # from its first reply, on either client
         assert replies == [] and logins[2:] == [None, "Basic OnDpICY="]
-        assert TeacherServer(client.base_url, health=False, total_timeout=True).fetch.args[0] is not late.fetch.args[0]  # own cookies
+        assert TeacherServer(client.base_url, health=False).fetch.args[0] is not late.fetch.args[0]  # own cookies
     finally:
         server.shutdown()
         server.server_close()

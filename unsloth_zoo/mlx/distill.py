@@ -11,7 +11,6 @@ import os
 import re
 from collections.abc import Mapping
 import threading
-from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from typing import NamedTuple
 
@@ -984,57 +983,6 @@ def _fetch(session, url, payload, login, seconds):
     return reply.content
 
 
-class _DaemonPool(ThreadPoolExecutor):
-    """The event loop's pool for name lookups; Python waits at exit for the threads of any other."""
-
-    def submit(self, call, *args):
-        done = Future()
-        done.set_running_or_notify_cancel()
-
-        def run():
-            try:
-                done.set_result(call(*args))
-            except BaseException as error:
-                done.set_exception(error)
-
-        threading.Thread(target = run, daemon = True).start()
-        return done
-
-
-@functools.lru_cache(maxsize = 1)
-def _request_loop():
-    import asyncio
-
-    loop = asyncio.new_event_loop()
-    loop.set_default_executor(_DaemonPool(1))
-    threading.Thread(target = loop.run_forever, daemon = True).start()
-    return loop
-
-
-def _fetch_within(cookies, url, payload, login, seconds):
-    import asyncio
-    import io
-    from urllib.error import HTTPError
-
-    import aiohttp
-
-    async def exchange():
-        async with aiohttp.ClientSession(timeout = aiohttp.ClientTimeout(total = seconds), cookie_jar = cookies) as session:
-            auth = login and aiohttp.BasicAuth(*login)
-            async with session.request("GET" if payload is None else "POST", url, json = payload, auth = auth) as reply:
-                body = await reply.read()
-                if reply.status >= 400:
-                    raise HTTPError(url, reply.status, reply.reason, reply.headers, io.BytesIO(body))
-                return body
-
-    try:
-        return asyncio.run_coroutine_threadsafe(exchange(), _request_loop()).result()
-    except asyncio.TimeoutError:
-        raise TimeoutError(f"no complete reply within {seconds}s") from None
-    except aiohttp.ClientError as error:
-        raise OSError(f"{type(error).__name__}: {error}") from error
-
-
 _URL_LOGIN = re.compile("(?<=://)[^/?#]*@")
 
 
@@ -1042,8 +990,7 @@ class TeacherServer:
     """TRL's ``VLLMClient.get_sequence_logprobs`` over HTTP: a vLLM teacher server scores token sequences through
     ``/v1/completions`` with ``prompt_logprobs``."""
 
-    def __init__(self, base_url, connection_timeout = 60.0, request_timeout = 600.0, attempts = 6, health = True,
-                 total_timeout = False):
+    def __init__(self, base_url, connection_timeout = 60.0, request_timeout = 600.0, attempts = 6, health = True):
         import time
         from urllib.parse import unquote, urlparse
 
@@ -1054,11 +1001,10 @@ class TeacherServer:
         self.base_url = f"{parsed.scheme or 'http'}://{parsed.netloc}{parsed.path}".rstrip("/")
         self.login = login and tuple(unquote(part) for part in login[0][:-1].partition(":")[::2])
         self.request_timeout, self.attempts = request_timeout, 1
-        if total_timeout:
-            import aiohttp
-            self.fetch = functools.partial(_fetch_within, aiohttp.CookieJar(loop = _request_loop()))
-        else:
-            self.fetch = functools.partial(_fetch, requests.Session())
+        session = requests.Session()
+        for scheme in ("http://", "https://"):  # one connection per concurrent request; the default keeps 10
+            session.mount(scheme, requests.adapters.HTTPAdapter(pool_maxsize = 512))
+        self.fetch = functools.partial(_fetch, session)
         deadline = time.monotonic() + connection_timeout
         while health:  # without it, /v1/models and its retries are the readiness wait, as TRL's async worker
             try:
