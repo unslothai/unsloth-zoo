@@ -3996,14 +3996,14 @@ def _packed_codes(codes, bits):   # MLX's layout: a little-endian bitstream of `
 
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+@pytest.mark.parametrize("groups", [17, 20])
 @nax_only
-def test_nax_int8_prefill_partial_is_exact(bits, group_size):
+def test_nax_int8_prefill_partial_is_exact(bits, group_size, groups):
     import numpy as np
     from unsloth_zoo.mlx import nax
 
-    # Integer activations peak at 127 per activation group (or per row for rowwise W8A8) and quantize exactly in bf16; 17 quant groups span a full and a partial block.
     rng = np.random.default_rng(bits)
-    E, N, K, G, span = 3, 320, 17 * group_size, 17, min(group_size, 64)
+    E, N, K, G, span = 3, 320, groups * group_size, groups, min(group_size, 64)
     assert nax.int8_qmm_supported(N, K, group_size, bits, "affine") and nax.int8_prefill_expert_min_rows(E, bits)
     peaks = (np.arange(0, K, span)[:, None] + [0, 11, 22]).ravel()
     codes = rng.integers(0, 1 << bits, (E, N, K), dtype = np.uint8)
@@ -4034,6 +4034,27 @@ def test_nax_int8_prefill_partial_is_exact(bits, group_size):
     y = nax.int8_qmm(x, w[0], s[0], b[0], bits)
     rows = mx.isnan(y).any(axis = 1)
     assert rows.tolist() == [i == 70 for i in range(131)]
+
+
+@nax_only
+def test_int8_activation_quads():
+    import numpy as np
+    from unsloth_zoo.mlx import nax
+
+    rng = np.random.default_rng(94)
+    codes = rng.integers(-126, 127, (3, 67, 64), dtype=np.int8)
+    codes[:, :, -1] = -127
+    scales = rng.choice([1, 2, 4, 8], codes.shape[:2])
+    x = mx.array((codes * scales[:, :, None]).reshape(3, -1), mx.bfloat16)
+    for bits in (4, 5):
+        q, s, high, low, valid = nax._int8_quantize_activations(x, 64, bits, bounded=True)
+        order = [0, 2, 4, 6, 1, 3, 5, 7] if bits == 4 else list(range(8))
+        assert mx.all(valid).item() and np.array_equal(np.asarray(s), scales.T)
+        assert np.array_equal(np.asarray(q).reshape(-1, 8), codes.reshape(-1, 8)[:, order])
+        sums = high.astype(mx.float32) + low.astype(mx.float32)
+        assert np.array_equal(np.asarray(sums), np.pad(codes.sum(-1) * scales, ((0, 0), (0, 13))))
+    x[1, -1], x[2, 7 * 64 + 23] = mx.inf, mx.nan
+    assert mx.all(nax._int8_quantize_activations(x, 64, 4)[-1], axis=1).tolist() == [True, False, False]
 
 
 @nax_only

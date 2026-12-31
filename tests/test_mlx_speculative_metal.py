@@ -5499,12 +5499,12 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
         return tokens + marks, [a for _, a in tree_flatten(([entry.state for entry in cache], hidden, copies)) if isinstance(a, mx.array)], list(calls)
 
     chunks = -(-(len(ids[0]) - 2) // 16) + 1
-    with patch.object(generate, "_checked_int8_prefill", wraps=generate._checked_int8_prefill) as checked:
+    with patch.object(generate, "_int8_prefill", wraps=generate._int8_prefill) as checked:
         stock, overlapped = run(False), run(True)
         assert not checked.called
         with patch.object(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=True)):
             assert run(True)[0] == stock[0]
-        assert checked.call_count == chunks and all(c.args == (model.language_model, False) for c in checked.call_args_list)
+        assert checked.call_count == chunks and all(c.args[:2] == (model.language_model, False) for c in checked.call_args_list)
     # Earlier chunks still wait and release; the last is submitted, and released once the first-token step is.
     assert chunks > 2 and stock[2][:2 * chunks] == ["eval", "clear_cache"] * chunks
     assert overlapped[2][:2 * chunks + 1] == ["eval", "clear_cache"] * (chunks - 1) + ["async_eval"] * 2 + ["clear_cache"]

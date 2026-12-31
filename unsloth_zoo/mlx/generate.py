@@ -2732,18 +2732,23 @@ def vlm_prefill_progress(callback: Callable[[int, int], None]):
 _CHUNK_SETTLE = "mx.eval([c.state for c in prompt_cache])"
 
 
-def _prefill_chunk(model, /, *args, **kwargs):
-    from .inference import _INT8_PREFILL_CHECKS
+def _prefill_chunk(model, /, *args, _consumer=None, **kwargs):
+    from .inference import _INT8_PREFILL_CHECKS, cache_only_tail, centered_chunk_tail
 
-    if _INT8_PREFILL_CHECKS.get() is True:
-        return _checked_int8_prefill(model, False, *args, **kwargs)
-    return model(*args, **kwargs)
+    checks = _INT8_PREFILL_CHECKS.get()
+    entry = None
+    if _consumer is not None and checks in (None, True):
+        entry = centered_chunk_tail(model._target if type(model) is _ForwardWidth else model, _consumer, kwargs)
+    if checks is True:
+        return _int8_prefill(model, False, None, args, kwargs.pop("cache"), kwargs, tail = entry)
+    with cache_only_tail(entry) if entry is not None and checks is None else nullcontext():
+        return model(*args, **kwargs)
 
 
 @functools.cache
 def _overlapped_prefill(generate_step):
     """Submit the last chunk before the first-token step and check int8 per chunk. Return None if the source differs."""
-    from .inference import _function_from_ast
+    from .inference import _function_from_ast, _pinned_body
 
     body = getattr(generate_step, "__wrapped__", None)
     if not isinstance(body, types.FunctionType) or body.__closure__:
@@ -2775,6 +2780,8 @@ def _overlapped_prefill(generate_step):
                 and any(ast.unparse(k) == "cache=prompt_cache" for k in call.keywords)):
             call.args = [call.func, *call.args]
             call.func = ast.Name("_unsloth_chunk", ast.Load())
+            if _pinned_body(body, "715fa5761fd6671e"):
+                call.keywords.insert(0, ast.keyword("_consumer", ast.Name("speculative_prefill", ast.Load())))
             tree.body.insert(start, ast.parse(f"from {__name__} import _prefill_chunk as _unsloth_chunk").body[0])
             break
     tree.body.insert(start, ast.parse("_unsloth_release = False").body[0])
@@ -3192,7 +3199,7 @@ def _roll_back_int8(cache, original, state) -> None:
         target.__dict__.update(fields)
 
 
-def _int8_prefill(model, cache_only, unread, args, cache, kwargs):
+def _int8_prefill(model, cache_only, unread, args, cache, kwargs, *, tail = None):
     import mlx.core as mx
     from .inference import _INT8_PREFILL_CHECKS, _int8_checks_pass, cache_only_tail, cache_only_tail_entry
     from .nax import _W8A8_ACT_CACHE
@@ -3201,7 +3208,7 @@ def _int8_prefill(model, cache_only, unread, args, cache, kwargs):
     if state is None:
         with cache_only_tail(None):
             return model(*args, cache=cache, **kwargs)
-    entry = cache_only_tail_entry(model._target if type(model) is _ForwardWidth else model, cache) if cache_only else None
+    entry = cache_only_tail_entry(model._target if type(model) is _ForwardWidth else model, cache) if cache_only else tail
     original = tuple(cache)
     checks = []
     accepted = False

@@ -492,6 +492,30 @@ def test_staged_prefill_linear_grid(bits, dtype):
 
 
 @nax_only
+@pytest.mark.parametrize("packed,n,linear", [(True, 192, True), (True, 576, True), (False, 192, True), (False, 576, False)])
+def test_int8_last_row_band(monkeypatch, packed, n, linear):
+    x = mx.random.normal((321, 512), key=mx.random.key(17)).astype(mx.bfloat16)
+    w = mx.random.normal((n, 512), key=mx.random.key(19)).astype(x.dtype)
+    stock = mx.quantize(w, group_size=64, bits=4)
+    expected = mx.concatenate([nax.int8_qmm(part, *stock, 4, fallback=False) for part in mx.split(x, [160])])
+    if packed:
+        tile = matmul.lane_pack(*stock, 64)
+        run = lambda: repack._repacked_int8_qmm(x, tile, 64, 4, record=False, check_finite=True)
+    else:
+        run = lambda: nax._int8_qmm(x, *stock, 64, 4, nax._INT8_QMM_SIMDGROUPS[4], check_finite=True)
+    kernels = nax._int8_qmm_kernels
+    launch = Mock(wraps=kernels(packed, True)[1])
+    monkeypatch.setattr(nax, "_int8_qmm_kernels", lambda packed=False, check_finite=False:
+                        (None, launch) if check_finite else kernels(packed, check_finite))
+    y, (_, valid) = run()
+    assert launch.call_args.kwargs["grid"] == ((n * 11, 1, 1) if linear else (n, 11, 1))
+    assert mx.array_equal(y, expected).item() and mx.all(valid).item()
+    x[-1] = mx.nan
+    _, (_, valid) = run()
+    assert mx.all(valid[:-1]).item() and not mx.any(valid[-1]).item()
+
+
+@nax_only
 @pytest.mark.parametrize("bits", [2, 3, 5, 6])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 def test_repack_record_codec_and_readers(bits, group_size):
