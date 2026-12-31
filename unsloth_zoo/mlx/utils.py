@@ -5522,6 +5522,13 @@ def _processor_accepts_assistant_list_content(processor):
             return True
 
 
+@lru_cache(maxsize=64)
+def _vlm_single_image_marker(model_type):
+    from mlx_vlm.prompt_utils import get_message_json
+
+    return get_message_json(model_type, "", num_images=1)["content"]
+
+
 def _vlm_token_messages(processor, messages):
     model_type = getattr(processor, "_unsloth_model_type", None)
     if not model_type:
@@ -5555,11 +5562,18 @@ def _vlm_token_messages(processor, messages):
             native = None
         content = native.get("content") if isinstance(native, dict) else None
         if isinstance(content, str) and (not count or content != text):
-            if count and offset and content.endswith(text):
-                prefix = content[:-len(text)] if text else content
-                prefix = re.sub(r"<\|image_(\d+)\|>",
-                                lambda match: f"<|image_{int(match[1]) + offset}|>", prefix)
-                content = prefix + text
+            if count and model_type != "unlimited-ocr":  # One marker covers all pages there.
+                marker = _vlm_single_image_marker(model_type)
+                numbered = marker == "<|image_1|>"
+                if numbered or marker.strip() not in text:
+                    markers = (
+                        (f"<|image_{n}|>" for n in range(offset + 1, image_offset + 1))
+                        if numbered else itertools.repeat(marker)
+                    )
+                    content = "".join(
+                        next(markers) if part["type"] == "image" else str(part.get("text", ""))
+                        for part in parts
+                    )
             message = {**message, "content": content}
         rendered.append(message)
     return rendered
@@ -5613,8 +5627,15 @@ def _render_vlm_messages(
     image_tokens = {token for token in (image_token, getattr(processor, "boi_token", None),
                                         getattr(tokenizer, "boi_token", None)) if token}
 
+    placed = None
+    if image_count and getattr(processor, "_unsloth_model_type", None) == "gemma3":
+        placed = [original if _count_vlm_image_parts([original]) else rendered_turn
+                  for original, rendered_turn in zip(messages, render_messages)]
+
     def _candidates():
         # Built lazily: the later shapes allocate, and the first one renders for nearly every family.
+        if placed is not None:
+            yield placed
         yield render_messages
         marked = _mark_vlm_image_parts(render_messages, image_token)
         yield marked
@@ -5641,7 +5662,7 @@ def _render_vlm_messages(
             continue
         if not isinstance(text, str) or not text.strip():
             continue
-        if rendered is None:
+        if rendered is None and candidate is not placed:
             rendered = text
         if not all(_vlm_render_preserves_content(text, source) for source in (messages, candidate)):
             continue
