@@ -5439,7 +5439,7 @@ def _prepare_one(projection, owners, *, head, grouped=False, verifier=None):
             return None
         gs = projection.group_size
         if gs >= 64 and n % 64 == 0 and _native_simd_qmm_splits(96, n, groups * gs, gs) == 1:
-            matmul.compile_simd_record_tail(projection.bits, gs, dtype)
+            matmul._compile_record_tile(projection.bits, gs, dtype, 32, 32, dtype)
         tile = matmul.simd_record_pack(source, projection.bits, projection.group_size)
         record = RepackedRecordLinear(tile, dtype, projection.get("bias"), bits=projection.bits, group_size=projection.group_size)
         vars(record)["_repack_profile"] = _SIMD_PROFILE

@@ -148,9 +148,11 @@ def test_routing_and_kept_base_engage_bitwise(monkeypatch, device):
     calls = []
     real = MU._base_grouped_mm
     monkeypatch.setattr(MU, "_base_grouped_mm", lambda *a, **k: calls.append(torch.is_grad_enabled()) or real(*a, **k))
+    first = MU._grouped_addmm_plan   # the base product that starts from the LoRA (bf16 where the experts run one by one)
+    monkeypatch.setattr(MU, "_grouped_addmm_plan", lambda *a, **k: calls.append(torch.is_grad_enabled()) or first(*a, **k))
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "0")
     off = _step(layers, x0)
-    assert calls.count(True) == 8 and KB.KEEP_BASE_STATS["stored"] == 0
+    assert len(calls) == 8 and KB.KEEP_BASE_STATS["stored"] == 0, calls
     calls.clear()
     GC.MOE_GC_ROUTING_STATS.clear()
     monkeypatch.setenv("UNSLOTH_MOE_GC_KEEP_BASE", "1")

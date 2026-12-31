@@ -373,7 +373,7 @@ def _grouped_mm_eager(inputs, weight, offsets):
         inputs, weight = _match_grouped_mm_dtypes(inputs, weight)
     inputs = inputs.contiguous()
     # The separated LoRA delta also routes here, even where torch lacks or refuses _grouped_mm.
-    if not _grouped_mm_supported_on(inputs.device):
+    if inputs.dtype == torch.float64 or not _grouped_mm_supported_on(inputs.device):
         return _manual_grouped_mm(inputs, weight, offsets)
     try:
         return _grouped_mm_native(inputs, weight, offsets)
@@ -674,6 +674,10 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
     (8, 9):  {"lora": -1, "many": 1024, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (8, 6):  {"lora": -1, "many": 2048, "mid": 2048, "few": 32,  "dw": 0,   "dw_few": 0},
     (7, 5):  {"lora": 128, "many": 0,   "mid": 0,    "few": 0,   "dw": 0,   "dw_few": 0},
+    # torch has a kernel of its own here: the base GEMM alone stays on it, base + LoRA in one GEMM is faster than two.
+    # "lora_few": the LoRA products of a layer with under 64 experts. Past 256 rows, base and LoRA are both torch's.
+    (9, 0):  {"lora": -1, "lora_few": 256, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0,
+              "fold_many": -1, "fold_mid": 256, "fold_few": 256, "dx_many": -1, "dx_mid": 64, "dx_few": 32},
 }
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # (12,) is every gfx12 card: LoRA only. Auto base GEMMs also need K-major weights; Triton loses on N-major.
@@ -896,14 +900,41 @@ def _triton_grouped_mm_layout_declines(device, weight):
 
 
 def _triton_grouped_mm_rows_ok(device, M, E, K, N):
-    if torch.compiler.is_compiling() or not isinstance(M, int):   # a SymInt: AOT / make_fx tracing too
-        return _triton_grouped_mm_class_on(device.index, K, N, E)
     kind = _triton_grouped_mm_kind(K, N, E, device.index)
+    if kind == "lora" and E < 64 and not is_rocm_torch(torch) \
+            and "lora_few" in _TRITON_GROUPED_MM_AUTO_ROWS.get(_triton_grouped_mm_capability(device.index), ()):
+        kind = "lora_few"
+    if not isinstance(M, int) or (torch.compiler.is_compiling() and kind != "lora_few"):   # a SymInt: AOT / make_fx too
+        return _triton_grouped_mm_class_on(device.index, K, N, E)
     limit = _triton_grouped_mm_max_rows(device.index, kind)
-    if kind == "lora" and limit > 0 and _triton_grouped_mm_lora_rank_scaled():
+    if kind in ("lora", "lora_few") and limit > 0 and _triton_grouped_mm_lora_rank_scaled():
         # Triton's LoRA cost grows with the rank, the per-expert loop's does not; ceil so no row is over budget.
         M = (M * max(min(K, N), 16) + 15) // 16
     return _rows_within(limit, M, E)
+
+
+@_assume_constant_result
+def _triton_lora_fold_limit(index, part, K, N, E):
+    """Row limit of the LoRA fold (part "fold") or its input gradient ("dx"); None: the card uses the base GEMM's."""
+    if index is None or is_rocm_torch(torch):
+        return None
+    kind = f"{part}_{_triton_grouped_mm_kind(K, N, E, index)}"
+    if kind not in _TRITON_GROUPED_MM_AUTO_ROWS.get(_triton_grouped_mm_capability(index), ()):
+        return None
+    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return 0
+    return _triton_grouped_mm_max_rows(index, kind)
+
+
+def _triton_lora_fold_rows_ok(device, M, E, K, N, part = "fold", experts = None, at_run = False):
+    """M rows for E experts; experts: of the whole layer, when only E are decoded now. at_run: in a traced op's body."""
+    limit = _triton_lora_fold_limit(device.index, part, K, N, experts or E)
+    if limit is not None:
+        # A length known at trace time picks the route; else the op's body checks the rows.
+        return _rows_within(limit, M, E) if isinstance(M, int) else limit != 0
+    if at_run and _triton_grouped_mm_max_rows(device.index, _triton_grouped_mm_kind(K, N, E, device.index)) == 0:
+        return True   # the traced gate has checked the class
+    return _triton_grouped_mm_rows_ok(device, M, E, K, N)
 
 
 def _triton_grouped_mm_class_on(index, K, N, E):
@@ -1721,6 +1752,175 @@ def _add_expert_bias(output, bias, expert_ids):
     return rows.add_(output)
 
 
+def _triton_takes_addend(inputs, weight):
+    """Unsloth's Triton grouped kernel runs this product anyway, and it can start from the LoRA term."""
+    return (
+        inputs.device.type == "cuda" and not _triton_grouped_mm_layout_declines(inputs.device, weight)
+        and _triton_grouped_mm_max_rows(inputs.device.index, "lora") != 0
+        and (_triton_lora_fold_rows_ok(inputs.device, inputs.shape[0], *weight.shape) or _cuda_capturing(inputs.device))
+    )
+
+
+def _grouped_addmm_impl(inputs, weight, offsets, addend, in_place = False):
+    """addend + inputs @ weight[expert] for rows sorted by expert, rounded once. in_place: into the addend's memory."""
+    weight = weight.to(inputs.dtype)
+    addend = addend.to(inputs.dtype).contiguous()
+    if _triton_takes_addend(inputs, weight):
+        from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+        if mg.triton_grouped_available(inputs.device):
+            return mg.generic_grouped_addmm(inputs.contiguous(), weight, offsets, addend, in_place)
+    _count_grouped_mm_sync("loop")
+    rows, start = [], 0
+    for end in offsets.tolist():
+        rows.append(max(end - start, 0))
+        start = max(start, end)
+    rows.append(addend.shape[0] - start)
+    with torch.no_grad(), torch.autocast(device_type = inputs.device.type, enabled = False):
+        out = addend if in_place else addend.clone()
+        # Views made in one call each: a Python slice per expert costs more than the launch.
+        for n, x, w, y in zip(rows, inputs.split(rows), weight.unbind(0), out.split(rows)):
+            if n:
+                y.addmm_(x, w)
+        if rows[-1]:
+            out[start:] = 0
+    return out
+
+
+def _register_grouped_addmm_op():
+    """Opaque for torch.compile: the loop reads the expert bounds on the host, so CUDA graphs must not capture it."""
+    if not hasattr(torch, "library") or not hasattr(torch.library, "custom_op"):
+        return None
+    try:
+        return torch.ops.unsloth_zoo.grouped_addmm_v1.default
+    except (AttributeError, RuntimeError):
+        pass
+    tags = {}
+    if hasattr(torch, "Tag") and hasattr(torch.Tag, "cudagraph_unsafe"):
+        import inspect
+        if "tags" in inspect.signature(torch.library.custom_op).parameters:
+            tags = {"tags": (torch.Tag.cudagraph_unsafe,)}
+    try:
+        @torch.library.custom_op("unsloth_zoo::grouped_addmm_v1", mutates_args = (), **tags)
+        def grouped_addmm_v1(
+            inputs: torch.Tensor, weight: torch.Tensor, offsets: torch.Tensor, addend: torch.Tensor,
+        ) -> torch.Tensor:
+            return _grouped_addmm_impl(inputs, weight, offsets, addend)
+
+        @grouped_addmm_v1.register_fake
+        def _(inputs, weight, offsets, addend):
+            return inputs.new_empty((inputs.shape[0], weight.shape[-1]))
+
+        return torch.ops.unsloth_zoo.grouped_addmm_v1.default
+    except Exception:
+        return None
+
+
+_GROUPED_ADDMM_OP = _register_grouped_addmm_op()
+
+
+def _grouped_addmm(inputs, weight, offsets, addend):
+    """Outside torch.compile the result takes the addend's place, so that no second output is held beside the weight."""
+    if torch.compiler.is_compiling():
+        return _GROUPED_ADDMM_OP(inputs, weight, offsets, addend)
+    return _grouped_addmm_impl(inputs, weight, offsets, addend, True)
+
+
+def _grouped_addmm_plan(inputs, offsets, weight_provider, plan, addend):
+    if plan is None:
+        return _grouped_addmm(inputs, weight_provider(), offsets, addend)
+    if not torch.compiler.is_compiling():
+        addend = addend.to(inputs.dtype).contiguous()
+        for experts, lo, hi, ends in plan.chunks:
+            _grouped_addmm(inputs[lo:hi], weight_provider(experts), ends, addend[lo:hi])
+        return addend
+    parts = [_grouped_addmm(inputs[lo:hi], weight_provider(experts), ends, addend[lo:hi])
+             for experts, lo, hi, ends in plan.chunks]
+    return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+
+class _GroupedAddMM(torch.autograd.Function):
+    """addend + inputs @ frozen weight[expert]; backward is dX and the gradient of the addend, which is overwritten."""
+
+    @staticmethod
+    def forward(ctx, inputs, addend, offsets, weight_provider, recompute, plan):
+        with torch.no_grad():
+            weight = None if recompute else weight_provider()
+            out = _grouped_addmm_plan(
+                inputs, offsets, weight_provider if weight is None else lambda: weight, plan if recompute else None, addend,
+            )
+        if out is addend:
+            ctx.mark_dirty(addend)
+        ctx.save_for_backward(offsets, weight if ctx.needs_input_grad[0] else None)
+        ctx.weight_provider, ctx.plan = weight_provider if weight is None else None, plan if recompute else None
+        return out
+
+    @staticmethod
+    def backward(ctx, grad):
+        offsets, weight = ctx.saved_tensors
+        to_inputs = None
+        if ctx.needs_input_grad[0]:
+            if ctx.plan is not None:
+                to_inputs = _selective_grouped_mm(grad.contiguous(), ctx.weight_provider, ctx.plan, True)
+            else:
+                transposed = getattr(ctx.weight_provider, "transposed", None)
+                weight_t = weight.transpose(-2, -1) if weight is not None else (
+                    transposed() if transposed is not None else ctx.weight_provider().transpose(-2, -1)
+                )
+                to_inputs = _grouped_mm_with_backward_fix(grad.contiguous(), weight_t, offsets)
+        return to_inputs, grad if ctx.needs_input_grad[1] else None, None, None, None, None
+
+
+@_assume_constant_result
+def _grouped_mm_is_a_loop(device_type, device_index, dtype):
+    """torch._grouped_mm (or its stand-in here) multiplies one expert after the other on this device."""
+    device = torch.device(device_type, device_index) if device_index is not None else torch.device(device_type)
+    return _torch_grouped_mm_takes_fallback(device, dtype, dtype, 1) or not _check_torch_grouped_mm_supported()
+
+
+def _lora_starts_base_mm(inputs, source) -> bool:
+    """Whether the base product may start from the LoRA term, so that a small LoRA is not rounded away: bf16 products
+    that run expert by expert or on Unsloth's Triton kernel. float16 is 8 times finer, and torch's own grouped kernels
+    (H100) cannot do it. UNSLOTH_LORA_FIRST_PEFT=0 adds the term to the rounded product."""
+    if inputs.dtype != torch.bfloat16 or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return False
+    if inputs.device.type not in ("cpu", "cuda") or type(inputs) not in _PLAIN_TENSOR_TYPES:
+        return False
+    param = source
+    while hasattr(param, "base_layer"):
+        param = param.base_layer
+    if getattr(param, "requires_grad", True):
+        return False   # a trained base needs its own gradient
+    if torch.compiler.is_compiling():
+        if _GROUPED_ADDMM_OP is None or _exporting():
+            return False
+    elif _raw_triton_launch_traced() or _functorch_transform_active() or _cuda_capturing(inputs.device):
+        return False
+    return _grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype)
+
+
+def base_mm_from_lora(inputs, offsets, weight_provider, recompute, plan, lora_term, source, N):
+    """lora_term() + base product of N columns, rounded once, or None where that would be slower: the caller adds the term."""
+    if _lora_starts_base_mm(inputs, source):
+        return _GroupedAddMM.apply(inputs, lora_term(), offsets, weight_provider, recompute, plan)
+    if (
+        torch.compiler.is_compiling() or inputs.device.type != "cuda" or inputs.dtype not in (torch.bfloat16, torch.float16)
+        or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0" or not _base_is_recomputable(source)
+        or type(inputs) not in _PLAIN_TENSOR_TYPES or _raw_triton_launch_traced() or _functorch_transform_active()
+        or _triton_grouped_mm_max_rows(inputs.device.index, "lora") == 0
+        or _triton_grouped_mm_needs_k_major(inputs.device.index)
+    ):
+        return None
+    parts = [(inputs.shape[0], offsets.shape[0])]
+    if recompute and plan is not None:
+        parts = [(hi - lo, ends.shape[0]) for _, lo, hi, ends in plan.chunks]
+    if not all(_triton_lora_fold_rows_ok(inputs.device, rows, experts, inputs.shape[1], N) for rows, experts in parts):
+        return None
+    from unsloth_zoo.temporary_patches import moe_grouped_fp16 as mg
+    if not mg.triton_grouped_available(inputs.device):
+        return None
+    return _GroupedAddMM.apply(inputs, lora_term(), offsets, weight_provider, recompute, plan)
+
+
 def _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan = None):
     if recompute:
         if plan is not None:
@@ -1775,6 +1975,9 @@ def _moe_base_and_lora(inputs, offsets, weight_provider, recompute, plan, lora, 
         out = _lora_fold_base_mm(inputs, offsets, weight_provider, recompute, lora, source, plan)
         if out is not None:
             return out, None
+        if _lora_starts_base_mm(inputs, source):
+            delta = _separated_lora_delta(inputs, lora, offsets)
+            return _GroupedAddMM.apply(inputs, delta, offsets, weight_provider, recompute, plan), None
     return _base_grouped_mm(inputs, offsets, weight_provider, recompute, plan), lora
 
 
@@ -2416,7 +2619,9 @@ def _mxfp4_base_grouped_mm(inputs, offsets, counts, weight_provider, recompute, 
         weight_provider.transposed = lambda: param.dequantize(
             inputs.dtype, token_counts = counts, transpose = not transpose_b,
         )
-    # From _mxfp4_fused_max_rows rows per expert on: unpacked first, and the LoRA term is added to the rounded product.
+    # From _mxfp4_fused_max_rows rows per expert on: unpacked first.
+    if addend is not None and _lora_starts_base_mm(inputs, param):
+        return _GroupedAddMM.apply(inputs, addend, offsets, weight_provider, recompute, None)
     out = _base_grouped_mm(inputs, offsets, weight_provider, recompute)
     return out if addend is None else out + addend
 
@@ -3020,7 +3225,9 @@ from functools import lru_cache, wraps
 
 
 def _unsloth_importing():
-    return bool(getattr(getattr(sys.modules.get("unsloth"), "__spec__", None), "_initializing", False))
+    from unsloth_zoo.model_patches_on_import import is_patching
+
+    return is_patching() or bool(getattr(getattr(sys.modules.get("unsloth"), "__spec__", None), "_initializing", False))
 
 
 _SELECTED_MOE_BACKEND = None
@@ -7121,7 +7328,7 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, X, W, weight_provider, m_sizes, gather_indices, topk, permute_x, permute_y,
-                config_fwd, config_dX, is_first_gemm):
+                config_fwd, config_dX, is_first_gemm, addend = None):
         from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
         ctx.weight_provider = weight_provider
         ctx.topk, ctx.permute_x, ctx.permute_y, ctx.config_dX = topk, permute_x, permute_y, config_dX
@@ -7132,12 +7339,18 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
                 X=X, W=W, m_sizes=m_sizes, topk=topk, gather_indices=gather_indices, permute_x=permute_x,
                 permute_y=permute_y, autotune=False, kernel_config_fwd=config_fwd, kernel_config_bwd_dX=config_dX,
                 kernel_config_bwd_dW=None, is_first_gemm=is_first_gemm, dX_only=True,
+                **({} if addend is None else {"addend": addend}),
             )
 
     @staticmethod
     def backward(ctx, dY):
         from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm_dX
         m_sizes, gather_indices = ctx.saved_tensors
+        to_addend = None
+        if len(ctx.needs_input_grad) > 11 and ctx.needs_input_grad[11]:
+            to_addend = dY.index_select(0, gather_indices.view(-1)) if ctx.permute_y else dY
+        if not ctx.needs_input_grad[0]:
+            return (None,) * 11 + (to_addend,)
         config = {}
         c = ctx.config_dX
         if c is not None:
@@ -7154,7 +7367,7 @@ class _TritonGroupedGemmRecompute(torch.autograd.Function):
             )
         if ctx.topk > 1 and ctx.permute_x:
             dX = dX.view(ctx.rows, ctx.topk, -1).sum(dim=1)
-        return (dX,) + (None,) * 10
+        return (dX,) + (None,) * 10 + (to_addend,)
 
 
 def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
@@ -7164,7 +7377,24 @@ def _triton_base_grouped_gemm(X, W, weight_provider, **kwargs):
     return _TritonGroupedGemmRecompute.apply(
         X, W, weight_provider, kwargs["m_sizes"], kwargs["gather_indices"], kwargs["topk"], kwargs["permute_x"],
         kwargs["permute_y"], kwargs["kernel_config_fwd"], kwargs["kernel_config_bwd_dX"], kwargs["is_first_gemm"],
+        *((kwargs["addend"],) if "addend" in kwargs else ()),
     )
+
+
+_GROUPED_GEMM_TAKES_ADDEND = {}
+
+
+@_assume_constant_result
+def _grouped_gemm_joins_lora():
+    """The kernel adds the LoRA term before it rounds (newer unsloth). UNSLOTH_LORA_FIRST_PEFT=0 adds it afterwards."""
+    if os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return False
+    from unsloth.kernels.moe.grouped_gemm.interface import grouped_gemm
+    joins = _GROUPED_GEMM_TAKES_ADDEND.get(grouped_gemm)
+    if joins is None:
+        import inspect
+        joins = _GROUPED_GEMM_TAKES_ADDEND[grouped_gemm] = "addend" in inspect.signature(grouped_gemm).parameters
+    return joins
 
 
 def forward_triton_grouped_gemm(
@@ -7286,23 +7516,8 @@ def forward_triton_grouped_gemm(
     else:
         w1 = self.gate_up_proj
 
-    first_gemm_output = _triton_base_grouped_gemm(
-        X=gemm_hidden_states,
-        W=w1,
-        weight_provider=w1_provider,
-        m_sizes=token_counts_by_expert,
-        topk=top_k,
-        gather_indices=gather_indices,
-        permute_x=True,
-        permute_y=False,
-        autotune=False,
-        kernel_config_fwd=fwd_config_1,
-        kernel_config_bwd_dX=bwd_dX_config_1,
-        kernel_config_bwd_dW=bwd_dW_config_1,
-        is_first_gemm=True,
-    )
-
     # permute_x=True leaves first_gemm_output expert-sorted, so the LoRA input is gathered to match.
+    addend, gate_up_lora_delta = {}, None
     if gate_up_lora is not None:
         first_weight, second_weight, scaling = gate_up_lora
         # float32 operands make torch._grouped_mm raise, which compiled code cannot fall back from.
@@ -7317,6 +7532,28 @@ def forward_triton_grouped_gemm(
             scaling,
             grouped_mm_func=native_moe_grouped_mm,
         )
+        if gate_up_lora_delta.dtype == gemm_hidden_states.dtype and _grouped_gemm_joins_lora():
+            addend["addend"] = gate_up_lora_delta
+            gate_up_lora_delta = None
+
+    first_gemm_output = _triton_base_grouped_gemm(
+        X=gemm_hidden_states,
+        W=w1,
+        weight_provider=w1_provider,
+        m_sizes=token_counts_by_expert,
+        topk=top_k,
+        gather_indices=gather_indices,
+        permute_x=True,
+        permute_y=False,
+        autotune=False,
+        kernel_config_fwd=fwd_config_1,
+        kernel_config_bwd_dX=bwd_dX_config_1,
+        kernel_config_bwd_dW=bwd_dW_config_1,
+        is_first_gemm=True,
+        **addend,
+    )
+    del addend
+    if gate_up_lora_delta is not None:
         first_gemm_output = first_gemm_output + gate_up_lora_delta
 
     if first_gemm_output.dtype != compute_dtype:
@@ -7354,23 +7591,8 @@ def forward_triton_grouped_gemm(
     else:
         w2 = self.down_proj
 
-    second_gemm_output = _triton_base_grouped_gemm(
-        X=intermediate,
-        W=w2,
-        weight_provider=w2_provider,
-        m_sizes=token_counts_by_expert,
-        topk=top_k,
-        gather_indices=gather_indices,
-        permute_x=False,
-        permute_y=True,
-        autotune=False,
-        kernel_config_fwd=fwd_config_2,
-        kernel_config_bwd_dX=bwd_dX_config_2,
-        kernel_config_bwd_dW=bwd_dW_config_2,
-        is_first_gemm=False,
-    )
-
     # intermediate is already expert-sorted, so the down LoRA uses the same offsets.
+    addend, lora_delta = {}, None
     if down_lora is not None:
         first_weight, second_weight, scaling = down_lora
 
@@ -7385,7 +7607,29 @@ def forward_triton_grouped_gemm(
             scaling,
             grouped_mm_func=native_moe_grouped_mm
         )
+        if lora_delta.dtype == intermediate.dtype and _grouped_gemm_joins_lora():
+            addend["addend"] = lora_delta
+            lora_delta = None
 
+    second_gemm_output = _triton_base_grouped_gemm(
+        X=intermediate,
+        W=w2,
+        weight_provider=w2_provider,
+        m_sizes=token_counts_by_expert,
+        topk=top_k,
+        gather_indices=gather_indices,
+        permute_x=False,
+        permute_y=True,
+        autotune=False,
+        kernel_config_fwd=fwd_config_2,
+        kernel_config_bwd_dX=bwd_dX_config_2,
+        kernel_config_bwd_dW=bwd_dW_config_2,
+        is_first_gemm=False,
+        **addend,
+    )
+    del addend
+
+    if lora_delta is not None:
         # second_gemm_output is in token order but lora_delta is expert-sorted, so scatter it with index_add_.
         if lora_delta.dtype == second_gemm_output.dtype:
             second_gemm_output.index_add_(0, gather_indices, lora_delta)
@@ -7415,6 +7659,18 @@ def forward_triton_grouped_gemm(
         final_hidden_states = final_hidden_states.view(batch_size, seq_len, hidden_dim)
 
     return final_hidden_states
+
+
+def _loop_linear(rows, weight, lora, place):
+    """rows @ weight.T plus the expert's LoRA. The product starts from the LoRA term: added to the rounded product, a
+    small LoRA is rounded away in bf16."""
+    if lora is None:
+        return F.linear(rows, weight)
+    first, second, scaling = lora
+    delta = ((rows @ first[place]) @ second[place]) * scaling
+    if rows.dtype != torch.bfloat16 or delta.dtype != rows.dtype or os.environ.get("UNSLOTH_LORA_FIRST_PEFT", "1") == "0":
+        return F.linear(rows, weight) + delta
+    return torch.addmm(delta, rows, weight.T)
 
 
 def _loop_lora(lora, routed, every, device):
@@ -7514,12 +7770,9 @@ def forward_native_moe_loop(
             gate_up_weight = _loop_expert_weight(self.gate_up_proj, expert_idx, current_state.dtype)
             if grouped_mm_format or gate_up_weight.shape[-1] != current_state.shape[-1]:
                 gate_up_weight = gate_up_weight.T
-            gate_up = F.linear(current_state, gate_up_weight)
-            if gate_up_lora is not None:
-                first_weight, second_weight, scaling = gate_up_lora
-                lora_delta = current_state @ first_weight[gate_up_at[expert_idx]]
-                lora_delta = lora_delta @ second_weight[gate_up_at[expert_idx]]
-                gate_up = gate_up + lora_delta * scaling
+            gate_up = _loop_linear(
+                current_state, gate_up_weight, gate_up_lora, None if gate_up_lora is None else gate_up_at[expert_idx],
+            )
             gate_up_bias = getattr(self, "gate_up_proj_bias", None)
             if gate_up_bias is not None:
                 gate_up = gate_up + gate_up_bias[expert_idx].to(gate_up.dtype)
@@ -7552,12 +7805,9 @@ def forward_native_moe_loop(
             down_weight = _loop_expert_weight(self.down_proj, expert_idx, current_hidden_states.dtype)
             if grouped_mm_format or down_weight.shape[-1] != current_hidden_states.shape[-1]:
                 down_weight = down_weight.T
-            down = F.linear(current_hidden_states, down_weight)
-            if down_lora is not None:
-                first_weight, second_weight, scaling = down_lora
-                lora_delta = current_hidden_states @ first_weight[down_at[expert_idx]]
-                lora_delta = lora_delta @ second_weight[down_at[expert_idx]]
-                down = down + lora_delta * scaling
+            down = _loop_linear(
+                current_hidden_states, down_weight, down_lora, None if down_lora is None else down_at[expert_idx],
+            )
             down_bias = getattr(self, "down_proj_bias", None)
             if down_bias is not None:
                 down = down + down_bias[expert_idx].to(down.dtype)

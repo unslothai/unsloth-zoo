@@ -77,8 +77,7 @@ def lora_fold_decline_reason(inputs, first, second, source):
             return "base_dtype"
     if mu._triton_grouped_mm_max_rows(inputs.device.index, "lora") == 0:
         return "policy"
-    # The fold replaces the base GEMM, so it engages only where that GEMM already takes the generic kernel.
-    if not mu._triton_grouped_mm_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
+    if not mu._triton_lora_fold_rows_ok(inputs.device, inputs.shape[0], E, K, second.shape[2]):
         return "policy"
     if not compiling and mu._raw_triton_launch_traced():
         return "traced"
@@ -95,22 +94,30 @@ def lora_fold_decline_reason(inputs, first, second, source):
     return None
 
 
-def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale):
+def _fold_mm_impl(inputs, weight, offsets, lora_in, lora_w, scale, part = "fold", experts = None):
     mg = _mg()
     mu = _mu()
-    if mu._triton_grouped_mm_rows_ok_at_run(inputs, *weight.shape) or mu._cuda_capturing(inputs.device):
+    if mu._triton_lora_fold_rows_ok(inputs.device, inputs.shape[0], *weight.shape, part, experts, True) or mu._cuda_capturing(inputs.device):
         if mg.triton_grouped_available(inputs.device):
             return mg.generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
         mg.GENERIC_CALLS["fallback"] += 1
-    # Separated fallback; autocast off keeps the inputs' dtype.
+    return _separated_mm(inputs, weight, offsets, lora_in, lora_w, scale)
+
+
+def _separated_mm(inputs, weight, offsets, lora_in, lora_w, scale):
+    mu = _mu()
+    # Autocast off keeps the inputs' dtype.
     with torch.autocast(device_type = inputs.device.type, enabled = False):
-        base = mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
+        joins = inputs.dtype == torch.bfloat16 and not mu._cuda_capturing(inputs.device) \
+            and mu._grouped_mm_is_a_loop(inputs.device.type, inputs.device.index, inputs.dtype)
+        base = None if joins else mu._grouped_mm_eager_all_rows(inputs, weight, offsets)
         E, r, N = lora_w.shape
         if mu._triton_grouped_mm_class_on(inputs.device.index, r, N, E):
             delta = mu._grouped_mm_triton_op_impl(lora_in, lora_w, offsets)
         else:
             delta = mu._grouped_mm_eager_all_rows(lora_in, lora_w, offsets)
-        # In place on the fresh base, one pass: base + scale * delta rounds once.
+        if joins:
+            return mu._grouped_addmm_impl(inputs, weight, offsets, delta.mul_(scale), True)   # rounds once
         out = base.add_(delta, alpha = scale)
         # The rank kernel and torch._grouped_mm leave rows past offsets[-1] unwritten: zero them (no host read).
         out.masked_fill_((offsets.new_ones(out.shape[0]).cumsum(0) > offsets[-1]).unsqueeze(-1), 0)
@@ -127,11 +134,22 @@ def _fold_mm(inputs, weight, offsets, lora_in, lora_w, scale):
     return _mg().generic_grouped_mm_lora(inputs, weight, offsets, lora_in, lora_w, scale)
 
 
-def _fold_plan(inputs, weight_of, plan, lora_in, lora_w, scale):
+def _dx_mm(grad, weight_t, offsets, u, first_t, scale, experts = None):
+    """The input gradient [dY | s U] @ [W^T ; A^T]: one GEMM, or two where torch's own kernel wins."""
+    E, N, K = weight_t.shape
+    if _mu()._triton_lora_fold_limit(grad.device.index, "dx", N, K, experts or E) is None:
+        return _fold_mm(grad, weight_t, offsets, u, first_t, scale)
+    if torch.compiler.is_compiling():
+        return _DX_OP(grad, weight_t, offsets, u, first_t, scale, experts or E)
+    return _fold_mm_impl(grad, weight_t, offsets, u, first_t, scale, "dx", experts)
+
+
+def _fold_plan(inputs, weight_of, plan, lora_in, lora_w, scale, dx = False):
     """_fold_mm with only a few experts decoded at a time."""
     out = inputs.new_empty((inputs.shape[0], lora_w.shape[-1])) if len(plan.chunks) > 1 else None
     for experts, lo, hi, offsets in plan.chunks:
-        part = _fold_mm(inputs[lo:hi], weight_of(experts), offsets, lora_in[lo:hi], lora_w[experts], scale)
+        args = inputs[lo:hi], weight_of(experts), offsets, lora_in[lo:hi], lora_w[experts], scale
+        part = _dx_mm(*args, lora_w.shape[0]) if dx else _fold_mm(*args)
         if out is None:
             return part
         out[lo:hi] = part
@@ -162,6 +180,31 @@ def _register_fold_op():
 
 
 _FOLD_OP = _register_fold_op()
+
+
+def _register_dx_op():
+    if _FOLD_OP is None:
+        return None
+    try:
+        return torch.ops.unsloth_zoo.grouped_mm_lora_fold_dx_v1.default
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        @torch.library.custom_op("unsloth_zoo::grouped_mm_lora_fold_dx_v1", mutates_args = ())
+        def grouped_mm_lora_fold_dx_v1(grad: torch.Tensor, weight_t: torch.Tensor, offsets: torch.Tensor, u: torch.Tensor,
+                                       first_t: torch.Tensor, scale: float, experts: int) -> torch.Tensor:
+            return _fold_mm_impl(grad, weight_t, offsets, u, first_t, scale, "dx", experts)
+
+        @grouped_mm_lora_fold_dx_v1.register_fake
+        def _(grad, weight_t, offsets, u, first_t, scale, experts):
+            return grad.new_empty((grad.shape[0], first_t.shape[-1]))
+
+        return torch.ops.unsloth_zoo.grouped_mm_lora_fold_dx_v1.default
+    except Exception:
+        return None
+
+
+_DX_OP = _register_dx_op()
 
 
 def _wgrad(inputs, grad, offsets):
@@ -230,9 +273,9 @@ class _GroupedLoraFold(torch.autograd.Function):
             if need_x:
                 first_t = first.transpose(-2, -1)
                 if ctx.plan is None:
-                    gx = _fold_mm(g, _weight_t(ctx.weight_provider, weight), offsets, u, first_t, post)
+                    gx = _dx_mm(g, _weight_t(ctx.weight_provider, weight), offsets, u, first_t, post)
                 else:
-                    gx = _fold_plan(g, lambda e: ctx.weight_provider(e).transpose(-2, -1), ctx.plan, u, first_t, post)
+                    gx = _fold_plan(g, lambda e: ctx.weight_provider(e).transpose(-2, -1), ctx.plan, u, first_t, post, True)
                 if not torch.compiler.is_compiling():
                     LORA_FOLD_STATS["backward"] += 1
             if need_a:

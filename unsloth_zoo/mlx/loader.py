@@ -31,7 +31,7 @@ import warnings
 import weakref
 from collections import Counter
 from collections.abc import Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from fnmatch import fnmatch
 from functools import lru_cache, wraps
@@ -46,6 +46,11 @@ from unsloth_zoo.lora_init_seed import seed_default_lora_init
 from .inference import inference_scopes
 from .repack import holds_layouts, restore_model
 from unsloth_zoo.pillow_gray16 import patch_pillow_gray16
+from unsloth_zoo.tokenizers_from_transformers_5 import (
+    coerce_list_extra_special_tokens as _coerce_list_extra_special_tokens,
+    patch_named_tokenizers_from_transformers_5,
+    patch_tokenizers_backend_class,
+)
 patch_pillow_gray16()
 
 _vlm_model_types_cache = None
@@ -984,9 +989,27 @@ def _rope_backfills(config, parameters):
     return {k: v for k, v in values.items() if v is not None and k in parameters and config.get(k) is None}
 
 
+def _renamed_backfills(config, parameters):
+    """num_experts is read from num_local_experts even when transformers' attribute_map does not list it."""
+    names = {}
+    try:
+        from transformers import CONFIG_MAPPING
+        names = {key: name for key, name in CONFIG_MAPPING[config["model_type"]].attribute_map.items()
+                 if key in parameters and parameters[key].default is inspect.Parameter.empty}
+    except Exception:
+        pass
+    names["num_experts"] = "num_local_experts"
+    return {key: config[name] for key, name in names.items() if key in parameters and name not in parameters
+            and config.get(key) is None and config.get(name) is not None}
+
+
+def _transformers_5_backfills(config, parameters):
+    return {**_renamed_backfills(config, parameters), **_rope_backfills(config, parameters)}
+
+
 def _mlx_lm_backfills(config, args_class):
     parameters = inspect.signature(args_class).parameters
-    filled = _rope_backfills(config, parameters)
+    filled = _transformers_5_backfills(config, parameters)
     for key, derive in _MLX_LM_CONFIG_BACKFILLS.items():
         parameter = parameters.get(key)
         if parameter is None or parameter.default is not inspect.Parameter.empty or key in config:
@@ -1006,7 +1029,7 @@ def _mlx_lm_backfills(config, args_class):
 
 
 def _text_config_backfill(text_config, args_class):
-    filled = _rope_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
+    filled = _transformers_5_backfills(text_config, inspect.signature(args_class).parameters) if args_class else {}
     return {"text_config": {**text_config, **filled}} if filled else {}
 
 
@@ -1018,7 +1041,7 @@ def _mlx_vlm_rope_backfill(model_name, config):
         filled = _text_config_backfill(config["text_config"], getattr(package, "TextConfig", None))
     else:
         args_class = getattr(package, "ModelConfig", None)
-        filled = _rope_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
+        filled = _transformers_5_backfills(config, inspect.signature(args_class).parameters) if args_class else {}
     return _with_backfills(model_name, config, config, filled)
 
 
@@ -7244,6 +7267,23 @@ def _mlx_lm_would_reject_prequant(method, quant_config):
     return method == "gptq" or (method == "awq" and _awq_group_size_is_full(quant_config))
 
 
+def _packed_experts_need_dense(local_path, config_data, method):
+    """mlx-lm stacks an expert list before it unpacks AWQ, and for some models (Qwen3 MoE) only the experts' `.weight`."""
+    from .hub_names import source_shapes
+
+    # vlm: all file names, as GPTQ files can be called gptq_model-*.safetensors.
+    if not any(re.search(r"\.experts\.\d+\..*\.qweight$", name) for name in source_shapes(local_path, vlm=True)):
+        return False
+    if method == "awq":
+        return True
+    try:
+        from mlx_lm.utils import _get_classes
+        # `for k in ["weight", "scales", "biases"]`: other uses of "scales" are not about experts.
+        return not re.search(r"""["']weight["'],[^\])]*["']scales["']""", inspect.getsource(_get_classes(config_data)[0].sanitize))
+    except Exception:
+        return True
+
+
 def _adapter_base_prefers_native_prequant(
     adapter_cfg,
     *,
@@ -7570,6 +7610,11 @@ def _forget_bitsandbytes_availability():
                 value.cache_clear()
 
 
+def _bnb_integration_namespaces(integration):
+    replace = getattr(integration, "_replace_with_bnb_linear", None)
+    return [vars(integration), getattr(replace, "__globals__", {})]
+
+
 @contextmanager
 def _package_or_own_bitsandbytes(load_in_8bit=False):
     """The package, or inside this block Unsloth's stand-in where it is missing (UNSLOTH_BNB_SHIM=0 turns that off)."""
@@ -7603,9 +7648,10 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
         _forget_bitsandbytes_availability()
         import bitsandbytes
         import transformers.integrations.bitsandbytes as integration
-        # Imported before this block, it skipped these.
-        for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
-            vars(integration).setdefault(name, value)
+        # Earlier imports skipped these names; on transformers 4 so did patching_utils' copy of the function.
+        for namespace in _bnb_integration_namespaces(integration):
+            for name, value in dict(bnb=bitsandbytes, torch=torch, nn=torch.nn, Conv1D=Conv1D).items():
+                namespace.setdefault(name, value)
         yield
     finally:
         if cache is None:
@@ -7617,7 +7663,8 @@ def _package_or_own_bitsandbytes(load_in_8bit=False):
             _OWN_BITSANDBYTES_MODULES[name] = sys.modules.pop(name)
         integration = sys.modules.get("transformers.integrations.bitsandbytes")
         if integration is not None:
-            vars(integration).pop("bnb", None)
+            for namespace in _bnb_integration_namespaces(integration):
+                namespace.pop("bnb", None)
         if flag is not None:
             import_utils._bitsandbytes_available = flag
         _forget_bitsandbytes_availability()
@@ -7643,13 +7690,74 @@ def _one_weight_at_a_time_on_old_mps(device):
             os.environ["HF_DEACTIVATE_ASYNC_LOAD"] = before
 
 
+def _unpack_bnb_experts(source, folder, device):
+    """Write a bitsandbytes checkpoint as per-expert 16-bit tensors under their own names; False for other kinds. transformers 5 stacks experts before unpacking and fails."""
+    import bitsandbytes as bnb
+    import torch
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    files = {path.name: safe_open(path, "pt") for path in sorted(Path(source).glob("model*.safetensors"))}
+    owner = {name: file for file in files.values() for name in file.keys()}
+    if not any(re.search(r"\.experts\.\d+\.", name) for name in owner):
+        return False
+    config = json.loads((Path(source) / "config.json").read_text(encoding="utf-8"))
+    if "auto_map" in config:
+        return False
+    states = {}
+    for name in owner:
+        weight, found, key = name.partition(".weight.")
+        if found:
+            states.setdefault(f"{weight}.weight", {})[key] = name
+    weight_map = {}
+    for path, file in files.items():
+        tensors = {}
+        for name in file.keys():
+            if ".weight." in name or name.endswith((".SCB", ".weight_format")):
+                continue
+            tensor = file.get_tensor(name)
+            if name in states:
+                # A weight's state can sit in another shard.
+                state = {key: owner[part].get_tensor(part) for key, part in states[name].items()}
+                state = bnb.functional.QuantState.from_dict(state, device=torch.device(device))
+                tensor = bnb.functional.dequantize_4bit(tensor.to(device), state).cpu()
+            elif (scale := name.removesuffix("weight") + "SCB") in owner:
+                tensor = tensor.float() * owner[scale].get_tensor(scale).float().reshape(-1, 1) / 127
+            # transformers keeps the router's correction bias in 32 bit.
+            if tensor.is_floating_point() and not name.endswith("e_score_correction_bias"):
+                tensor = tensor.to(torch.float16)
+            tensors[name] = tensor.contiguous()
+            weight_map[name] = path
+        save_file(tensors, os.path.join(folder, path), metadata={"format": "pt"})
+    if len(files) > 1:
+        index = {"metadata": {}, "weight_map": weight_map}
+        (Path(folder) / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
+    config = {k: v for k, v in config.items() if k not in ("quantization_config", "dtype")}
+    (Path(folder) / "config.json").write_text(json.dumps({**config, "torch_dtype": "float16"}), encoding="utf-8")
+    if (generation := Path(source) / "generation_config.json").exists():
+        shutil.copy(generation, folder)
+    return True
+
+
 def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit=False):
     """Raises if bitsandbytes or its dequant is unavailable, so the caller can fall back."""
     with _BNB_IMPORT_LOCK, _lifted_bitsandbytes_stub(), _package_or_own_bitsandbytes(load_in_8bit):
         import torch
-        from transformers import AutoModelForCausalLM
+        from transformers import AutoModelForCausalLM, __version__ as transformers_version
 
         device = "mps" if torch.backends.mps.is_available() else "cpu"
+        tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
+        try:
+            # transformers 4 unpacks 8-bit experts itself.
+            if not (load_in_8bit and transformers_version.startswith("4.")) and _unpack_bnb_experts(source, tmpdir, device):
+                _load_mlx_tokenizer(
+                    source, token=token, trust_remote_code=trust_remote_code,
+                ).save_pretrained(tmpdir)
+                return tmpdir
+        except BaseException:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
+        os.rmdir(tmpdir)
 
         # Pass torch_dtype, not dtype: transformers 4.x raises TypeError on dtype.
         with _one_weight_at_a_time_on_old_mps(device):
@@ -7680,12 +7788,12 @@ def _dequantize_bnb_to_tempdir(source, *, token, trust_remote_code, load_in_8bit
         _strip_quant_meta(model.config)
         tmpdir = tempfile.mkdtemp(prefix="unsloth_bnb_dequant_")
         try:
-            # transformers 5.x save_pretrained raises reverting leftover quantized-weight conversions, so clear them.
             try:
-                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             except Exception:
-                pass
-            model.save_pretrained(tmpdir, safe_serialization=True)
+                # transformers 5 can raise reverting leftover quantized-weight conversions. Only then: without them it writes MoE names mlx-lm cannot read.
+                model._weight_conversions = []
+                model.save_pretrained(tmpdir, safe_serialization=True)
             # Needed by the downstream mlx-lm load.
             _load_mlx_tokenizer(
                 source, token=token, trust_remote_code=trust_remote_code,
@@ -8581,23 +8689,36 @@ def _ensure_vlm_processor_inputs_patched():
         vlm_utils.process_inputs = adapted
 
 
-def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, **kwargs):
+def _mlx_save_pretrained(self, save_directory, tokenizer=None, save_method=None, **kwargs):
+    """The LoRA adapter, or the whole model without one."""
+    if save_method is None:
+        from .utils import collect_mlx_lora_adapter_tensors
+        save_method = "lora" if collect_mlx_lora_adapter_tensors(self) else "merged_16bit"
+    _mlx_save_pretrained_merged(self, save_directory, tokenizer, save_method, **kwargs)
+
+
+def _mlx_save_pretrained_merged(self, save_directory, tokenizer=None, save_method=None, **kwargs):
     # A merged save refuses a released tower itself; an adapter save does not need it.
     _refuse_offloaded(self, "saving", needs_vision=False)
     from .utils import collect_mlx_lora_adapter_tensors, save_pretrained_merged
     tokenizer = tokenizer or self._tokenizer
-    if "save_method" not in kwargs and not collect_mlx_lora_adapter_tensors(self):
-        kwargs["save_method"] = "merged_16bit"
+    if save_method is None:
+        save_method = "merged_16bit"
+        if collect_mlx_lora_adapter_tensors(self):  # it saved only the adapter before
+            print(
+                "Unsloth: save_pretrained_merged merges the LoRA and saves the whole model in 16 bit. "
+                "For the adapter alone, use save_method = 'lora' or model.save_pretrained(...)."
+            )
     kwargs = _mlx_supported_kwargs(
         kwargs,
         (
-            "save_method", "push_to_hub", "token", "private", "tags",
+            "push_to_hub", "token", "private", "tags",
             "repo_id", "commit_message", "commit_description",
-            "create_pr", "revision",
+            "create_pr", "revision", "adapter_format",
         ),
         context="save_pretrained_merged",
     )
-    save_pretrained_merged(self, tokenizer, save_directory, **kwargs)
+    save_pretrained_merged(self, tokenizer, save_directory, save_method=save_method, **kwargs)
 
 
 def _mlx_supported_kwargs(kwargs, supported, context=None):
@@ -8622,12 +8743,12 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         kwargs,
         (
             "token", "private", "tags", "commit_message",
-            "commit_description", "create_pr", "revision",
+            "commit_description", "create_pr", "revision", "adapter_format",
         ),
         context="push_to_hub",
     )
     if save_directory is not None:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             save_directory,
             tokenizer=tokenizer,
@@ -8637,7 +8758,7 @@ def _mlx_push_to_hub(self, repo_id, *args, **kwargs):
         )
         return
     with tempfile.TemporaryDirectory() as tmp_dir:
-        _mlx_save_pretrained_merged(
+        _mlx_save_pretrained(
             self,
             tmp_dir,
             tokenizer=tokenizer,
@@ -8661,15 +8782,37 @@ def _mlx_save_pretrained_gguf(self, save_directory, tokenizer=None,
                          quantization_method=quantization_method, **kwargs)
 
 
-def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, save_directory=None, **kwargs):
-    _refuse_offloaded(self, "saving")
-    from .utils import push_to_hub_merged
+def _mlx_push_to_hub_merged(self, repo_id, tokenizer=None, *args, save_method=None, save_directory=None, **kwargs):
+    """The third argument is save_method, as on CUDA. Any other name there is the folder, as before."""
+    from .utils import check_adapter_format, mlx_save_method, push_to_hub_merged
+    for value in args:
+        if value is None:
+            continue
+        if save_method is None and isinstance(value, str) and mlx_save_method(value, is_name=True):
+            save_method = value
+            if os.path.isdir(str(value)):
+                print(f"Unsloth: {value!r} is taken as save_method. For the folder of that name, use save_directory = {value!r}.")
+        elif save_directory is None and isinstance(value, (str, os.PathLike)):
+            save_directory = value
+        else:
+            raise TypeError(f"push_to_hub_merged() got an unexpected positional argument: {value!r}")
+    method = None if save_method is None else mlx_save_method(save_method)
+    _refuse_offloaded(self, "saving", needs_vision=method != "lora")
     tokenizer = tokenizer or self._tokenizer
+    kwargs = _mlx_supported_kwargs(
+        kwargs,
+        ("token", "private", "tags", "commit_message", "commit_description", "create_pr", "revision", "adapter_format"),
+        context="push_to_hub_merged",
+    )
+    if method == "lora":
+        with nullcontext(save_directory) if save_directory else tempfile.TemporaryDirectory() as folder:
+            _mlx_save_pretrained_merged(self, folder, tokenizer, "lora", push_to_hub=True, repo_id=repo_id, **kwargs)
+        return
+    check_adapter_format(kwargs.pop("adapter_format", "mlx"), method or "merged_16bit")
     # Without save_directory, save afresh: a save left in repo_id by an earlier push is an older model.
     if not save_directory:
         kwargs["_always_save"] = True
-    save_directory = save_directory or repo_id
-    push_to_hub_merged(self, tokenizer, save_directory, repo_id=repo_id, **kwargs)
+    push_to_hub_merged(self, tokenizer, save_directory or repo_id, repo_id=repo_id, save_method=method, **kwargs)
 
 
 def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
@@ -9275,7 +9418,7 @@ def _patch_mlx_saving(model, tokenizer):
     model.generate               = types.MethodType(_mlx_generate, model)
     from .generate import fast_generate
     model.fast_generate          = types.MethodType(fast_generate, model)
-    model.save_pretrained        = types.MethodType(_mlx_save_pretrained_merged, model)
+    model.save_pretrained        = types.MethodType(_mlx_save_pretrained, model)
     model.save_pretrained_merged = types.MethodType(_mlx_save_pretrained_merged, model)
     model.save_pretrained_gguf   = types.MethodType(_mlx_save_pretrained_gguf, model)
     model.push_to_hub            = types.MethodType(_mlx_push_to_hub, model)
@@ -10294,32 +10437,6 @@ def _remap_unsloth_bnb_hub_id_for_mlx(model_name, revision):
     return model_name, revision, None
 
 
-def _coerce_list_extra_special_tokens():
-    # The MLX path skips unsloth's TEMPORARY_PATCHES; old transformers crash on a list extra_special_tokens, v5 accepts it, so coerce only on failure.
-    try:
-        from transformers.tokenization_utils_base import PreTrainedTokenizerBase
-    except Exception:
-        return
-    init = PreTrainedTokenizerBase.__init__
-    if getattr(init, "_unsloth_extra_special_tokens_patched", False):
-        return
-
-    def patched_init(*args, **kwargs):
-        if not isinstance(kwargs.get("extra_special_tokens"), list):
-            return init(*args, **kwargs)
-        try:
-            return init(*args, **kwargs)
-        except AttributeError as e:
-            if "keys" not in str(e):
-                raise
-            kwargs["extra_special_tokens"] = {}
-            return init(*args, **kwargs)
-
-    patched_init._unsloth_extra_special_tokens_patched = True
-    patched_init._unsloth_original_init = init
-    PreTrainedTokenizerBase.__init__ = patched_init
-
-
 _LAZY_WEIGHTS_ENV = "UNSLOTH_MLX_LAZY_WEIGHTS"
 
 
@@ -10672,6 +10789,8 @@ class FastMLXModel:
         """
         _warn_block_swap(kwargs)
         _coerce_list_extra_special_tokens()
+        patch_tokenizers_backend_class()
+        patch_named_tokenizers_from_transformers_5()
         _mlx_active_distributed_groups(pipeline_group, tensor_group)
         from .offload import offload_setting
         offload = _settle_offload(
@@ -10956,6 +11075,9 @@ class FastMLXModel:
                         else {}
                     ),
                 )
+                # For merged saves: the checkpoint's own shapes are packed. As an item it would be walked in every compiled step.
+                from .hub_names import source_shapes
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(_dequant_dir))
             finally:
                 # MLX has materialized its weights by now, so the fp16 scratch copy (several GB) is no longer needed.
                 shutil.rmtree(_dequant_dir, ignore_errors=True)
@@ -11000,7 +11122,8 @@ class FastMLXModel:
                 )
             # Dense / full-finetuning needs trainable fp16 weights, not mlx-lm's quantized base.
             _force_dense_dequant = not quantization_spec.enabled
-            if _force_dense_dequant or _mlx_lm_would_reject_prequant(
+            _experts_need_dense = _packed_experts_need_dense(local_path, config_data, hf_prequant_method)
+            if _force_dense_dequant or _experts_need_dense or _mlx_lm_would_reject_prequant(
                 hf_prequant_method, hf_prequant_config
             ):
                 if distributed_requested:
@@ -11015,6 +11138,7 @@ class FastMLXModel:
                 # A plain 4-bit request keeps GPTQ's own 4-bit codes (lossless MLX affine repack).
                 _gptq_affine = (
                     hf_prequant_method == "gptq"
+                    and not _experts_need_dense
                     and quantization_spec.source == "load_in_4bit"
                     and quantization_spec.mode == "affine"
                     and quantization_spec.quantize_modules is None
@@ -11040,8 +11164,8 @@ class FastMLXModel:
                     _reason = (
                         "a dense / 16-bit / full-finetuning load was requested"
                         if _force_dense_dequant
-                        else "mlx-lm cannot load it natively (act-order g_idx "
-                             "or full-group AWQ)"
+                        else "mlx-lm cannot load it natively (act-order g_idx, "
+                             "full-group AWQ or packed experts)"
                     )
                     warnings.warn(
                         f"Unsloth: '{model_name}' is a {hf_prequant_method.upper()} "
@@ -11974,6 +12098,9 @@ class FastMLXModel:
             _patch_mlx_saving(model, tokenizer)
 
             if dequant_temp_dir is not None:
+                # For merged saves, as for a bitsandbytes folder.
+                from .hub_names import source_shapes
+                object.__setattr__(model, "_unsloth_base_shapes", source_shapes(dequant_temp_dir))
                 _eval_in_chunks(model.parameters())
                 shutil.rmtree(dequant_temp_dir, ignore_errors=True)
             return _finish_load(model, tokenizer)
