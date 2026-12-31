@@ -607,67 +607,100 @@ def _loaded_offloaded_weights(modules):
 
 def _added_tokens_of_rows(train_dataset, tokenizer, chat_template, rows = 8):
     added, pad = set(tokenizer.added_tokens_decoder), tokenizer.pad_token_id
-    if pad == tokenizer.eos_token_id: pad = None
-    if isinstance(train_dataset, datasets.Dataset):  # arrow: reading a row would decode its pictures
-        first = train_dataset.with_format("arrow")[:rows].to_pylist()
+    if pad == tokenizer.eos_token_id:
+        pad = None
+    if isinstance(train_dataset, datasets.Dataset):
+        columns = [k for k in ("input_ids", "messages", "prompt", "completion", "text") if k in train_dataset.column_names]
+        if not columns:
+            return set(), set()
+        first = train_dataset.with_format("arrow", columns = columns)[:rows].to_pylist()
     else:
-        first = [train_dataset[i] for i in range(min(len(train_dataset), rows))]
+        first = train_dataset[:rows]
     ends, others = set(), set()
     for row in first:
-        if "input_ids" in row:
-            found = [list(row["input_ids"])]
-        else:
-            if row.get("completion"):
-                row = {"messages" if isinstance(row["completion"], list) else "text": row["prompt"] + row["completion"]}
-            chat = row.get("messages")
-            texts = [tokenizer.apply_chat_template(chat, tokenize = False, chat_template = chat_template)] if chat else \
-                [value for value in row.values() if isinstance(value, str)]
-            found = [tokenizer(text[-20_000:], add_special_tokens = False)["input_ids"] for text in texts]
-        for ids in found:
-            ids = [i for i in ids if i != pad]
-            used = [i for i in ids if i in added]
-            others.update(set(used) - set(used[:1]))
-            for i in reversed(ids):
-                if i in added: ends.add(i)
-                elif tokenizer.decode([i]).strip(): break
+        ids = row.get("input_ids")
+        if ids is None:
+            chat, text = row.get("messages"), row.get("text")
+            if "prompt" in row and "completion" in row:
+                pair = row["prompt"] + row["completion"]
+                chat, text = (pair, None) if isinstance(pair, list) else (None, pair)
+            if chat:
+                text = tokenizer.apply_chat_template(chat, tokenize = False, chat_template = chat_template)
+            if not isinstance(text, str):
+                continue
+            ids = tokenizer(text[-20_000:], add_special_tokens = False)["input_ids"]
+        elif hasattr(ids, "tolist"):
+            ids = ids.tolist()
+        used = [i for i in ids if i != pad and i in added]
+        if not used:
+            continue
+        others.update(set(used) - {used[0]})
+        for i in reversed(ids):
+            if i == pad:
+                continue
+            if i in added:
+                ends.add(i)
+            elif tokenizer.decode([i]).strip():
+                break
     return ends, others - ends
-pass
 
 
 def _shared_output_rows(model, tokenizer, train_dataset):
     from unsloth_zoo.fused_losses.packed_head import packed_lm_head
     embeddings, lm_head = _get_embedding_modules(model)
-    if packed_lm_head(lm_head) is not None: return {}, None
-    rows, inputs = lm_head.weight, embeddings.weight
-    if any(w.is_meta or w.dim() != 2 or not w.is_floating_point() or _storage_free(w) for w in (rows, inputs)): return {}, None
+    if packed_lm_head(lm_head) is not None:
+        return {}, None
+    adapter = getattr(lm_head, "token_adapter", None)
+    trained = set()
+    if adapter is not None:
+        for name in adapter.active_adapters:
+            trained.update(adapter.token_indices[name])
+        lm_head = adapter.base_layer
+    if any(p.requires_grad for p in lm_head.parameters()):
+        return {}, None
+    inputs = getattr(getattr(embeddings, "token_adapter", None), "base_layer", embeddings).weight
+    rows, bias = lm_head.weight, getattr(lm_head, "bias", None)
+    if any(w.is_meta or w.dim() != 2 or not w.is_floating_point() or _storage_free(w) for w in (rows, inputs)):
+        return {}, None
     tied = rows.data_ptr() == inputs.data_ptr()
-    if any(p.requires_grad for head in ((lm_head, embeddings) if tied else (lm_head,)) for p in head.parameters()): return {}, None
 
     def equals(token):
-        if token >= rows.shape[0] or not rows[token].any(): return 0  # fix_untrained_tokens handles rows of zeros
-        near = rows[(rows[:, :16] == rows[token, :16]).all(1)]
-        return int((near == rows[token]).all(1).sum()) - 1
+        if token in trained or not 0 <= token < len(rows) or not rows[token].any():
+            return 0
+        matches = (rows[:, :16] == rows[token, :16]).all(1)
+        if bias is not None:
+            matches &= bias == bias[token]
+        if trained:
+            matches[list(trained)] = False
+        matches[token] = False
+        indices = matches.nonzero().flatten()
+        return sum(int((rows[chunk] == rows[token]).all(1).sum()) for chunk in indices.split(1024) if len(chunk))
+
     inner = getattr(tokenizer, "tokenizer", tokenizer)
     ends, others = _added_tokens_of_rows(train_dataset, inner, getattr(tokenizer, "chat_template", None))
     shared = {token: count for token in sorted(ends) if (count := equals(token))}
-    if not shared: return {}, None
-    learn = sorted({*shared, *filter(equals, others)})
+    if not shared:
+        return {}, None
+    learn = sorted({*trained, *shared, *filter(equals, others)})
     return {inner.convert_ids_to_tokens(token): count for token, count in shared.items()}, learn if tied else {"lm_head": learn}
-pass
 
 
+@_maybe_inference_mode
 def warn_shared_output_rows(model, tokenizer, train_dataset):
-    if train_dataset is None or isinstance(train_dataset, datasets.IterableDataset): return
-    try: shared, learn = _shared_output_rows(model, tokenizer, train_dataset)
-    except Exception: return  # rows or tokenizers of another kind: never stop the training
-    if not shared: return
+    if not isinstance(train_dataset, (datasets.Dataset, list, tuple)):
+        return
+    try:
+        shared, learn = _shared_output_rows(model, tokenizer, train_dataset)
+    except Exception:
+        return
+    if not shared:
+        return
     names = ", ".join(f"{name} (its output row is the same as {count} others)" for name, count in shared.items())
     logger.warning(
-        f"Unsloth: Your rows end in a token that your base model never trained: {names}. LoRA cannot tell equal rows apart, so "
-        f"the model cannot learn to write it, and its answers may never end. To fix this, add "
-        f"`trainable_token_indices = {learn}` to `FastLanguageModel.get_peft_model`."
+        f"Unsloth: Some training examples end with a token that shares a frozen output row: {names}. "
+        f"LoRA cannot distinguish these tokens, so answers may not stop. Include these rows in "
+        f"`trainable_token_indices = {learn}` in `FastLanguageModel.get_peft_model`."
     )
-pass
 
 
 @_maybe_inference_mode

@@ -33,7 +33,8 @@ def _model(tied = True, shared = range(FIRST_ADDED, VOCAB), like = END):
         vocab_size = VOCAB, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
         num_key_value_heads = 2, head_dim = 16, tie_word_embeddings = tied, _name_or_path = "test/base",
     ))
-    with torch.no_grad(): model.lm_head.weight[list(shared)] = model.lm_head.weight[like].clone()
+    with torch.no_grad():
+        model.lm_head.weight[list(shared)] = model.lm_head.weight[like].clone()
     return model
 
 
@@ -47,10 +48,11 @@ def _said(model, tokenizer, rows, caplog):
     logger = tokenizer_utils.logger
     logger.addHandler(caplog.handler)
     try:
-        with caplog.at_level(logging.WARNING): tokenizer_utils.fix_untrained_tokens(model, tokenizer, Dataset.from_list(rows))
+        with caplog.at_level(logging.WARNING):
+            tokenizer_utils.fix_untrained_tokens(model, tokenizer, Dataset.from_list(rows))
     finally:
         logger.removeHandler(caplog.handler)
-    return "".join(record.getMessage() for record in caplog.records if "never trained" in record.getMessage())
+    return "".join(record.getMessage() for record in caplog.records if "trainable_token_indices" in record.getMessage())
 
 
 ROW = [START, 1, 3, END, START, 2, THINK, 4, END]
@@ -107,8 +109,27 @@ def test_nothing_is_said_when_the_token_can_be_learned(tokenizer, caplog, model)
     assert _said(model(), tokenizer, [{"text": TEXT_WITH_THINK}], caplog) == ""
 
 
-def test_nothing_is_said_about_plain_text(tokenizer, caplog):
-    assert _said(_lora(_model()), tokenizer, [{"text": "hi yes"}], caplog) == ""
+def test_metadata_is_not_training_text(tokenizer, caplog):
+    assert _said(_lora(_model()), tokenizer, [{"text": "hi yes", "source": TEXT}], caplog) == ""
+
+
+def test_bias_distinguishes_equal_weights(tokenizer, caplog):
+    model = _model()
+    bias = torch.zeros(VOCAB)
+    bias[END] = 15
+    model.lm_head.bias = torch.nn.Parameter(bias)
+    assert _said(_lora(model), tokenizer, [{"text": TEXT}], caplog) == ""
+
+
+def test_only_selected_rows_can_learn(tokenizer, caplog):
+    model = _lora(_model(), trainable_token_indices = [THINK])
+    said = _said(model, tokenizer, [{"text": TEXT}], caplog)
+    assert "same as 22 others" in said and "trainable_token_indices = [41, 42]" in said
+
+
+def test_tensor_ids(tokenizer):
+    rows = [{"input_ids": torch.tensor(ROW)}]
+    assert tokenizer_utils._added_tokens_of_rows(rows, tokenizer, CHAT) == ({END}, {THINK})
 
 
 def test_pictures_are_not_decoded_to_look_for_tokens(tokenizer, monkeypatch):
