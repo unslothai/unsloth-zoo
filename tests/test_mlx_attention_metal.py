@@ -2667,10 +2667,10 @@ def test_relative_probe_refuses_exactly_the_builds_that_differ_from_stock(monkey
         seen, reference = [], _relative_reference(sliding, extent)
         accepted = attention.relative_attention_probe(route, batch, proj, route.head_dim ** -0.5,
                                                       lambda *args: seen.append(args) or reference(*args))
-        q, k, v, rel, _, sinks = seen[0][:6]
+        q, k, v, rel, proj, sinks = seen[0][:6]
         mask = q.nbytes // q.shape[3] * k.shape[2]
         assert attention.relative_attention_probe_bytes(route, batch) == (
-            3 * q.nbytes + k.nbytes + v.nbytes + rel.nbytes + sinks.nbytes + 2 * mask)
+            3 * q.nbytes + k.nbytes + v.nbytes + rel.nbytes + proj.nbytes + sinks.nbytes + 2 * mask)
         return accepted
 
     for D, d_rel, (tokens, history, sliding, extent, options), own in builds + inkling:
@@ -2856,7 +2856,10 @@ def test_relative_inference_replaces_the_mask_after_a_bitwise_probe(banded_case,
                 _, tiled = run(0, 2, **geometry)
             _, whole = run(0, 1, **geometry)
             assert mx.array_equal(whole.view(mx.uint8), tiled.view(mx.uint8)).item()
-        run(0, 1, tokens = 40, size = 70)
+        _, before = run(0, 1, tokens = 40, size = 70)
+        layer.rel_proj[:, 3] = layer.rel_proj[:, 3] + 4
+        _, after = run(0, 1, tokens = 40, size = 70)
+        assert not mx.array_equal(before.view(mx.uint8), after.view(mx.uint8)).item()
         run(2, 2, tokens = 40, size = 70, padding = None)
         base = nn.Linear(case.inputs()[0].shape[-1], 2)
         base.set_dtype(mx.bfloat16)
