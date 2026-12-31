@@ -824,6 +824,7 @@ class LoraStats:
     delta_transposed : object = None  # ParamWrapper: True if PEFT's per-expert delta is (B_e @ A_e).T, None if unknown
     bias_already_merged : bool = False  # active adapter's lora_B_bias was already merged into base_layer.bias
     merged_other_lora_biases : tuple = ()  # (alpha, lora_B_bias) for other merged adapters with lora_bias=True
+    parts : tuple = ()              # the LoRAs this one puts together for a tensor the file stores fused
 pass
 
 
@@ -1255,15 +1256,15 @@ _SAFETENSORS_DTYPE_NAMES = {v : k for k, v in SAFETENSORS_DTYPES.items()}
 def _get_bias_overrides(biases, safetensor_keys, model_class_name):
     if not biases: return {}
     # Lookup-only `.weight` aliases so the module-name remap also covers bias-only shards.
-    bias_keys = [key for key in safetensor_keys if key.endswith(".bias")]
+    bias_keys = [key for key in safetensor_keys if key.endswith((".bias", ".in_proj_bias"))]
     if not bias_keys: return {}
     converted = _convert_lora_keys_to_safetensor_format(
-        biases, [key[:-len(".bias")] + ".weight" for key in bias_keys],
+        biases, [key[:-len("bias")] + "weight" for key in bias_keys],
         model_class_name = model_class_name,
     )
     overrides = {}
     for key in bias_keys:
-        module_key = key[:-len(".bias")]
+        module_key = (key[:-len("bias")] + "weight").removesuffix(".weight")
         bias = converted.get(module_key)
         if bias is None and module_key.endswith(".linear"):
             bias = converted.get(module_key[:-len(".linear")])
@@ -4212,6 +4213,7 @@ def prepare_saving(
     decodes_shards = False,
     source_size = 0,
     created_folders = None,
+    check_loras = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
     from huggingface_hub.serialization._base import parse_size_to_int
@@ -4222,6 +4224,21 @@ def prepare_saving(
 
     temp_file = None
     username, repo_id, hf_api = None, None, None
+
+    if output_dtype is None: output_dtype = _get_dtype(dtype_from_config(model.config))
+    # output_dtype is interpolated into generated source; raise, since -O strips asserts.
+    if output_dtype not in (torch.float32, torch.float16, torch.float64, torch.bfloat16):
+        raise ValueError(f"Unsloth: Unsupported output dtype `{output_dtype}`.")
+    assert(type(torch.bfloat16) is torch.dtype)
+    element_size = torch.tensor([], dtype = output_dtype).element_size()
+
+    lora_weights, state_dict = create_lora_statistics(
+        model,
+        merge_into_original = merge_into_original,
+        return_state_dict = True,
+    )
+    # Before the repository and the folder exist: a refusal leaves nothing behind.
+    if check_loras is not None: check_loras(lora_weights)
 
     if push_to_hub:
         if token is None: token = get_token()
@@ -4237,19 +4254,6 @@ def prepare_saving(
             use_temp_file = True
         pass
     pass
-
-    if output_dtype is None: output_dtype = _get_dtype(dtype_from_config(model.config))
-    # output_dtype is interpolated into generated source; raise, since -O strips asserts.
-    if output_dtype not in (torch.float32, torch.float16, torch.float64, torch.bfloat16):
-        raise ValueError(f"Unsloth: Unsupported output dtype `{output_dtype}`.")
-    assert(type(torch.bfloat16) is torch.dtype)
-    element_size = torch.tensor([], dtype = output_dtype).element_size()
-
-    lora_weights, state_dict = create_lora_statistics(
-        model,
-        merge_into_original = merge_into_original,
-        return_state_dict = True,
-    )
     save_size = _save_size_in_bytes(state_dict, element_size, safe_serialization)
     if merges_in_place:
         # The shards are already there: at most one is rewritten beside itself at a time.
@@ -6831,7 +6835,7 @@ def merge_and_overwrite_lora(
 
         # Per repo: an mxfp4 save can move on to a second one.
         _hub_files = _hub_index_path = None
-        _absent = []
+        _absent, _weight_map = [], {}
 
         if not os.path.isdir(model_name):
             # Pin the listing to the fetch commit so shard names and sizes match the files.
@@ -6960,7 +6964,6 @@ def merge_and_overwrite_lora(
                     total_size_in_bytes = sum(_hub_shard_sizes.values())
 
             try:
-                _weight_map = {}
                 if _hub_files is None or "model.safetensors.index.json" in _hub_files:
                     from huggingface_hub import hf_hub_download as _hf_hub_download
                     _idx_path = _hf_hub_download(
@@ -7074,6 +7077,21 @@ def merge_and_overwrite_lora(
             if not room: _stand_ins.clear()
             return room
 
+        _source_headers = None
+        def _headers_of_the_base():
+            nonlocal _source_headers
+            if _source_headers is None: _source_headers = [
+                _read_shard_header(os.path.join(model_name, f))[1] for f in safetensors_list
+            ] if is_local_path else _hub_headers_before_download(
+                model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
+            return _source_headers
+        def _check_loras(loras):
+            if save_method == "merged_16bit" and _compressed_packed_format(model_name, token, _config_commit) == "mxfp4-pack-quantized": return
+            _refuse_lost_loras_before_download(
+                loras, _weight_map, _headers_of_the_base, find_lora_base_model(model),
+                count_packed_mxfp4 = not (base_model_is_quantized and quant_type == "mxfp4" and save_method == "mxfp4"),
+            )
+
         (
             username, repo_id, hf_api, token,
             output_dtype, element_size,
@@ -7081,6 +7099,7 @@ def merge_and_overwrite_lora(
             temp_file, save_directory, new_use_temp_file,
             low_disk_space_usage, max_shard_size_in_bytes,
         ) = _prepare_shard_merge(
+            check_loras = None if save_method in _MERGES_FROM_LOADED_WEIGHTS else _check_loras,
             model = model,
             save_directory = save_directory,
             push_to_hub = push_to_hub,
@@ -7176,8 +7195,7 @@ def merge_and_overwrite_lora(
                 mxfp4 = _stacked_mxfp4 or (base_model_is_quantized and quant_type == "mxfp4"),
             )
             # gpt-oss' own MXFP4 is known, so its push asks the Hub for nothing more.
-            _source_headers = [_read_shard_header(os.path.join(model_name, f))[1] for f in safetensors_list] if is_local_path \
-                else None if base_model_is_quantized and quant_type == "mxfp4" else _hub_headers_before_download(model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
+            if is_local_path or not (base_model_is_quantized and quant_type == "mxfp4"): _headers_of_the_base()
             if _source_headers is not None:
                 _refuse_kept_codes(_source_headers)
                 _refuse_kept_codes = None
@@ -8607,7 +8625,112 @@ class _MergeModelName(str):
         name.model_class = type(model)
         name.mapping = _get_checkpoint_conversion_mapping(name)
         name.submodel_renames = _add_submodel_renames(name.mapping, model)
+        name.loader_names = _LoaderNames(model)
         return name
+
+
+class _LoaderNames:
+    """Which layers Transformers fills from a tensor of the file: one by another name, or several cut from its rows (qkv)."""
+    def __init__(self, model):
+        self.places, self.renames, self.converters, self.config = {}, [], [], getattr(model, "config", None)
+        self.modules = dict(model.named_modules())
+        try:
+            from transformers.conversion_mapping import get_model_conversion_mapping
+            from transformers.core_model_loading import WeightConverter, rename_source_key
+            for transform in get_model_conversion_mapping(model):
+                if not isinstance(transform, WeightConverter):
+                    self.renames.append(transform)
+                    continue
+                cuts_rows = len(transform.source_patterns) == 1 and all(
+                    type(op).__name__ in ("Chunk", "Split", "Interleave", "PermuteForRope")
+                    and getattr(op, "dim", 0) == 0 for op in transform.operations)
+                self.converters.append(
+                    (transform, [op.reverse_op for op in transform.operations[::-1]] if cuts_rows else None))
+        except Exception:
+            self.renames, self.converters = [], []  # an older Transformers cuts nothing at load
+            return
+        self.rename, self.prefix = rename_source_key, getattr(model, "base_model_prefix", None) or None
+        self.rows = {name : module.out_features for name, module in self.modules.items()
+                     if isinstance(getattr(module, "out_features", None), int)}
+        self.weights = {f"{name}.weight" : True for name in self.rows}
+
+    def layers_of(self, key):
+        """(split or None, names of the layers filled from `key`), or None."""
+        if key not in self.places: self.places[key] = self._layers_of(key)
+        return self.places[key]
+
+    def _layers_of(self, key):
+        name, split, targets = key, None, [""]
+        for rename in self.renames: name, _ = rename.rename_source_key(name)
+        for converter, operations in self.converters:
+            name, source = converter.rename_source_key(name)
+            if source is None: continue
+            if operations is None: return None
+            split, targets = (converter, operations), converter.target_patterns
+            break
+        name, _ = self.rename(name, [], [], self.prefix, self.weights)
+        names = [name.replace(targets[0], target, 1) for target in targets]
+        if any(name not in self.weights for name in names):
+            names = [f"model.{name}" for name in names]
+            if any(name not in self.weights for name in names): return None
+        return split, [name[: -len(".weight")] for name in names]
+
+    def fuse(self, split, rows):
+        split, operations = split
+        rows = dict(zip(split.target_patterns, rows))
+        for op in operations:
+            rows = op.convert(rows, source_patterns = split.target_patterns, target_patterns = split.source_patterns,
+                              config = self.config)
+        return next(iter(rows.values()))
+
+    def put_together(self, split, names, parts):
+        """One LoRA, or one trained bias, for the fused tensor; None if a part is not a plain LoRA."""
+        first = next(part for part in parts if part is not None)
+        is_lora = isinstance(first, LoraStats)
+        if not is_lora or any(part is not None and part.lora_B_bias is not None for part in parts):
+            biases = [getattr(self.modules[name], "bias", None) if is_lora or part is None else part
+                      for name, part in zip(names, parts)]
+            if any(bias is None or bias.device.type == "meta" or bias.shape != (self.rows[name],)
+                   for name, bias in zip(names, biases)): return None
+            if not is_lora: return self.fuse(split, [bias.to(first.device) for bias in biases])
+        lora_A, lora_B = [], []
+        for name, part in zip(names, parts):
+            if part is None: continue
+            if part.lora_A is None or part.lora_B is None or part.magnitude is not None \
+                or part.lora_B.ndim != 2 or part.lora_B.shape[0] != self.rows[name]:
+                return None
+            B = part.lora_B.to(first.lora_B.device).float() * part.alpha
+            lora_A.append(part.lora_A.to(first.lora_A.device).float())
+            lora_B.append(self.fuse(split, [B if n == name else B.new_zeros(self.rows[n], B.shape[1]) for n in names]))
+        return LoraStats(
+            module = None, lora_A = torch.cat(lora_A), lora_B = torch.cat(lora_B, dim = 1), alpha = 1.0,
+            parts = tuple(part for part in parts if part is not None),
+        )
+
+
+def _place_by_loader_names(converted, lora_weights, safetensor_keys, model_class_name):
+    loader = getattr(model_class_name, "loader_names", None)
+    if loader is None or not (loader.renames or loader.converters): return converted
+    key_set = {key for key in safetensor_keys if isinstance(key, str)}
+    valid_prefixes = _build_valid_prefixes(key_set)
+    unplaced = {id(stats) : key for key, stats in converted.items()
+                if isinstance(key, str) and not _lora_key_has_backing(key, key_set, valid_prefixes = valid_prefixes)}
+    if not unplaced: return converted
+    for key in sorted(key_set):
+        module_key = key.removesuffix(".weight")
+        place = loader.layers_of(key) if module_key not in converted else None
+        if place is None: continue
+        split, names = place
+        stats = [lora_weights[name] if name in lora_weights else None for name in names]
+        # A LoRA with a tensor of its own (a file that holds both names) stays there.
+        if all(part is None for part in stats) or any(part is not None and id(part) not in unplaced for part in stats): continue
+        whole = stats[0] if split is None else loader.put_together(split, names, stats)
+        if whole is None: continue
+        for part in stats:
+            if part is not None: del converted[unplaced.pop(id(part))]
+        converted[module_key] = whole
+    return converted
+pass
 
 
 def _add_submodel_renames(mapping, model):
@@ -9066,7 +9189,8 @@ def _convert_lora_keys_to_safetensor_format(
         remapped = _infer_prefix_and_remap(lora_weights, safetensor_keys)
         if remapped is None:
             remapped = defaultdict(lora_weights.default_factory, lora_weights)
-        return _place_by_submodel_renames(remapped, lora_weights, safetensor_keys, model_class_name, {})
+        placed = _place_by_submodel_renames(remapped, lora_weights, safetensor_keys, model_class_name, {})
+        return _place_by_loader_names(placed, lora_weights, safetensor_keys, model_class_name)
 
     # Keep every source per target: `hunyuan_vl` maps `^model\.vit` and `^vit` onto `model.vision_tower`.
     reverse_mapping = collections.OrderedDict()
@@ -9140,9 +9264,10 @@ def _convert_lora_keys_to_safetensor_format(
         converted_lora_weights_output, mapped_from_original, lora_weights, safetensor_keys,
         key_set = shard_key_set, valid_prefixes = shard_valid_prefixes,
     )
-    return _place_by_submodel_renames(
+    placed = _place_by_submodel_renames(
         converted_lora_weights_output, lora_weights, safetensor_keys, model_class_name, reverse_mapping,
     )
+    return _place_by_loader_names(placed, lora_weights, safetensor_keys, model_class_name)
 pass
 
 
@@ -9270,6 +9395,7 @@ def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
     def _backed(key):
         if not isinstance(key, str):
             return False
+        if getattr(converted[key], "parts", ()): return key in safetensor_keys_seen or f"{key}.weight" in safetensor_keys_seen
         # all backing cases mirror the merge loop via the shared helper.
         if _lora_key_has_backing(key, safetensor_keys_seen, count_packed_mxfp4 = count_packed_mxfp4, valid_prefixes = valid_prefixes):
             return True
@@ -9291,17 +9417,111 @@ def _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
 pass
 
 
-def _unbacked_expert_loras(lora_weights, safetensor_keys_seen, model_class_name, count_packed_mxfp4 = True):
-    """Trained expert LoRAs no saved tensor backs; they cancel out of the module count, so report them here."""
+def _unbacked_trained_loras(lora_weights, safetensor_keys_seen, model_class_name,
+                            tie_word_embeddings = False, count_packed_mxfp4 = True):
+    """{trained LoRA no saved tensor backs: the merged layer it shares a tied weight with, or None}."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, safetensor_keys_seen, model_class_name = model_class_name,
     )
-    backed = _backed_lora_keys(converted, safetensor_keys_seen, False, count_packed_mxfp4 = count_packed_mxfp4)
-    return sorted(
-        key for key, stats in converted.items()
-        if isinstance(key, str) and ".experts" in key and key not in backed
-        and getattr(stats, "lora_B", None) is not None and bool(stats.lora_B.any())
+    backed = _backed_lora_keys(converted, safetensor_keys_seen, tie_word_embeddings,
+                               count_packed_mxfp4 = count_packed_mxfp4)
+    placed = {id(part) for key in backed for part in (converted[key], *getattr(converted[key], "parts", ()))}
+    trained = lambda t: t is not None and (t.device.type == "meta" or bool(t.any()))  # noqa: E731
+    lost = sorted(
+        key for key, stats in lora_weights.items()
+        if isinstance(key, str) and id(stats) not in placed
+        and (trained(getattr(stats, "lora_B", None)) or trained(getattr(stats, "lora_B_bias", None)))
     )
+    if not lost: return {}
+    merged = {_weight_id(stats) : key for key, stats in lora_weights.items() if isinstance(key, str) and id(stats) in placed}
+    return {key : merged.get(_weight_id(lora_weights[key]) or key) for key in lost}
+pass
+
+
+def _weight_id(stats):
+    module = getattr(stats, "module", None)
+    module = getattr(module, "original_module", None) or module
+    # Not `.weight`, which decodes a packed GGUF table.
+    weight = (getattr(module, "_parameters", None) or {}).get("weight")
+    return None if weight is None else id(weight)
+pass
+
+
+def _same_lora(stats, other):
+    return stats.alpha == other.alpha and all(
+        a is not None and b is not None and a.shape == b.shape and a.device.type != "meta" and torch.equal(a, b.to(a.device))
+        for a, b in ((stats.lora_A, other.lora_A), (stats.lora_B, other.lora_B)))
+pass
+
+
+def _trained_loras_without_a_weight(lora_weights, disk_keys, model_class_name, say = False, **kwargs):
+    """Without a tower of which the file holds nothing, and without tied layers: one weight holds one training."""
+    lost = _unbacked_trained_loras(lora_weights, disk_keys, model_class_name, **kwargs)
+    if not lost: return []
+    # A file can hold the projector and leave the tower to another repository, as LLaVA does.
+    words_of = lambda key: frozenset(re.split(r"[._]", key.lower())) & (_TOWER_WORDS | _PROJECTOR_WORDS)  # noqa: E731
+    in_file = {words_of(key) for key in disk_keys if isinstance(key, str)}
+    in_towers = frozenset().union(*(words for words in in_file if not words & _PROJECTOR_WORDS))
+    in_file = frozenset().union(*in_file)
+    def left_out(key):
+        words = words_of(key)
+        kinds = frozenset().union(*(kind for kind in (_VISION_WORDS, _AUDIO_WORDS) if words & kind))
+        held = in_file if words & _PROJECTOR_WORDS else in_towers
+        return bool(words) and not (held & kinds if kinds else held)
+    tied = [key for key, merged in lost.items() if merged is not None]
+    towers = [key for key in lost if key not in tied and left_out(key)]
+    if say:
+        for key in tied:
+            if _same_lora(lora_weights[key], lora_weights[lost[key]]): continue
+            print(
+                f"Unsloth: the LoRA of `{key}` is not merged, as the layer shares its weight with `{lost[key]}`, whose "
+                "training that weight gets. PEFT trains one LoRA for both with ensure_weight_tying = True."
+            )
+        if towers: print(
+            f"Unsloth: the LoRA of {len(towers)} layer(s) is not merged, as the base checkpoint has no weights for them: "
+            f"{', '.join(towers[:8])}{', ...' if len(towers) > 8 else ''}. The LoRA saved with model.save_pretrained(...) keeps them."
+        )
+    return [key for key in lost if key not in tied and key not in towers]
+pass
+
+
+def _lost_lora_message(lost, total_lora_modules, model_class_name, count_packed_mxfp4 = True):
+    experts = [key for key in lost if ".experts" in key]
+    what = (f"the LoRA on {len(lost)} expert stacks" if len(experts) == len(lost)
+            else f"none of the {total_lora_modules} trained LoRA module(s)" if len(lost) == total_lora_modules
+            else f"{len(lost)} of {total_lora_modules} trained LoRA module(s)")
+    has = "matched a weight" if what.startswith("none") else "has no weight"
+    return (
+        f"Unsloth: Refusing to write a partially merged model: {what} of {model_class_name} "
+        f"(first: `{(experts or lost)[0]}`) {has} in this checkpoint it can be merged into, "
+        "so the export would miss that training. "
+        + ('save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". '
+           if experts and not count_packed_mxfp4 else
+           "The checkpoint names those weights in a way Unsloth does not know. Please report it "
+           "at https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. ")
+        + "What you can do now: save the LoRA alone with `model.save_pretrained(...)`, or set "
+        "UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 to write the model without that training."
+    )
+pass
+
+
+def _refuse_lost_loras_before_download(lora_weights, names, read_headers, base_model, count_packed_mxfp4):
+    if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1": return
+    model_class_name = _MergeModelName(base_model)
+    def lost_with(names):
+        names = {re.sub(r"\.(weight_packed|qweight)$", ".weight", name) for name in names}
+        _drop_submodel_renames_unless_complete(
+            lora_weights, names, model_class_name, tie_word_embeddings = tied, count_packed_mxfp4 = count_packed_mxfp4)
+        return _trained_loras_without_a_weight(
+            lora_weights, names, model_class_name, tie_word_embeddings = tied, count_packed_mxfp4 = count_packed_mxfp4)
+    tied = bool(getattr(base_model.config, "tie_word_embeddings", False))
+    if names and not lost_with(names): return
+    headers = read_headers()
+    names = {name for header in headers or () for name in header if name != "__metadata__"}
+    lost = lost_with(names) if names else []
+    if not lost: return
+    total = sum(getattr(stats, "lora_B", None) is not None for stats in lora_weights.values())
+    raise PartialLoraMergeError(_lost_lora_message(lost, total, model_class_name, count_packed_mxfp4) + " Nothing was written.")
 pass
 
 
@@ -9436,6 +9656,11 @@ _TOWER_WORDS = frozenset((
 ))
 
 
+_VISION_WORDS = frozenset(("vision", "visual", "vit", "clip", "siglip", "image", "img", "merger", "patch"))
+_AUDIO_WORDS = frozenset(("audio", "speech", "whisper"))
+_PROJECTOR_WORDS = frozenset(("projector", "projection", "merger", "connector", "aligner", "resampler", "qformer", "perceiver", "newline"))
+
+
 def _tower_words(prefix_parts):
     # Whole name components (`model.vit`, `vision_tower`): a substring test misses `vit` / `clip` towers.
     tokens = re.split(r"[._]", ".".join(prefix_parts).lower())
@@ -9548,20 +9773,12 @@ def _check_lora_merge_is_complete(save_directory, safetensors_list, lora_weights
             "your `transformers` version and this message. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
         )
         unresolved = {("", ""): dict.fromkeys(lora_keys)}
-    elif disk_keys and (lost_experts := _unbacked_expert_loras(
-        lora_weights, disk_keys, model_class_name, count_packed_mxfp4 = count_packed_mxfp4,
+    elif disk_keys and (lost := _trained_loras_without_a_weight(
+        lora_weights, disk_keys, model_class_name, say = True,
+        tie_word_embeddings = tie_word_embeddings, count_packed_mxfp4 = count_packed_mxfp4,
     )):
-        message = (
-            f"Unsloth: Refusing to write a partially merged model: the LoRA on {len(lost_experts)} expert stacks of "
-            f"{model_class_name} (first: `{lost_experts[0]}`) has no weight in this checkpoint it can be merged into, "
-            "so the export would miss that training. "
-            + ("The checkpoint names its expert weights in a way Unsloth does not know. Please report it at "
-               "https://github.com/unslothai/unsloth-zoo/issues with your model name and `transformers` version. "
-               if count_packed_mxfp4 else
-               'save_method = "mxfp4" keeps the packed experts as they are: use save_method = "merged_16bit". ')
-            + "model.save_pretrained still saves the adapter. UNSLOTH_ALLOW_PARTIAL_LORA_MERGE=1 writes it anyway."
-        )
-        unresolved = {("", ""): dict.fromkeys(lost_experts)}
+        message = _lost_lora_message(lost, total_lora_modules, model_class_name, count_packed_mxfp4)
+        unresolved = {("", ""): dict.fromkeys(lost)}
     else:
         return unresolved
     if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1":
