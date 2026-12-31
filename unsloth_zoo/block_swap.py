@@ -305,6 +305,24 @@ def _ram_is_short():
         return True
 
 
+def _pinned_ram():
+    """Page-locked bytes torch holds for this process; None where it does not say (torch < 2.7)."""
+    from .gradient_checkpointing import _host_allocator_held_bytes
+    return _host_allocator_held_bytes()
+
+
+def _training_took(before):
+    """Whether this process's own page-locked buffers, grown from `before` bytes, are why less than a quarter of the RAM
+    is free. Training uses them again in every step, no other program asked for them. An eighth stays free in any case."""
+    try:
+        from .memory_budget import spare_host_ram_bytes
+        now = _pinned_ram()
+        return (before is not None and now is not None and spare_host_ram_bytes(held = now - before) > 0
+                and spare_host_ram_bytes(1 / _TRAINING_SHARE) > 0)
+    except Exception:
+        return False
+
+
 def _swap_used():
     try:
         import psutil
@@ -3218,7 +3236,9 @@ class BlockSwap:
             return False
         if _swap_used() > self._swap_before + _SWAP_GROWTH:
             self._lends_no_more = True   # the copies are page-locked, so memory of other programs went to the disk
-        return self.__dict__.get("_lends_no_more", False) or _ram_is_short()
+        if self.__dict__.get("_lends_no_more", False):
+            return True
+        return _ram_is_short() and not _training_took(self.__dict__.get("_pinned_before"))
 
     def _return_lent_ram(self):
         if not self.__dict__.pop("_lent", None):
@@ -3269,6 +3289,7 @@ class BlockSwap:
             b.pack({home: buf})
             b.marks = _marks(b)
             lent[i] = b
+            self._pinned_before = _pinned_ram()
         return dict(lent)
 
     def lift_experts(self, budgets, lend = False):

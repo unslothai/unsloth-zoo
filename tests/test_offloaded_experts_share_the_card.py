@@ -54,6 +54,9 @@ class Placed(Experts):
 Placed.forward.__signature__ = __import__("inspect").signature(Experts.forward)
 
 
+_RAM_IS_SHORT = mod._ram_is_short
+
+
 @pytest.fixture
 def nf4(monkeypatch):
     def prepare(m, hidden_dim = None):
@@ -336,6 +339,23 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
         assert all(map(torch.equal, got[1], first[1]))
     now = dict(layers.named_parameters())
     assert all(torch.equal(now[n], p) for n, p in kept.items())
+
+
+@pytest.mark.parametrize("free, pinned, needed", [
+    (17, 2, False), (15, 2, False), (15, 0.5, True), (13, 2, True), (13, 4, False), (7, 40, True), (15, None, True)])
+def test_buffers_of_our_own_training_do_not_take_the_copies_back(card, nf4, home, monkeypatch, free, pinned, needed):
+    """64 GB of RAM, a quarter is 16: what training page-locked since the copies were made counts as free, down to 8."""
+    from unsloth_zoo import memory_budget
+    layers, sw = _model(Placed, (1, 2))
+    held = [None if pinned is None else 1 << 30]
+    monkeypatch.setattr(mod, "_pinned_ram", lambda: held[0])
+    assert len(sw._lend_experts([oe.expert_stacks(b) for b in sw.blocks])) == 3
+    if pinned is not None:
+        held[0] += int(pinned * (1 << 30))
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (64 << 30, free << 30))
+    monkeypatch.setattr(mod, "_ram_is_short", _RAM_IS_SHORT)
+    assert sw.lent_ram_is_needed() is needed
 
 
 @pytest.mark.parametrize("system, release, timed", [
