@@ -5874,9 +5874,15 @@ def _no_compiled(monkeypatch):
         yield mp
 
 
-def _assert_eager_eq(monkeypatch, run_fn, got):
+@contextlib.contextmanager
+def _switched_off(monkeypatch, name):
     with monkeypatch.context() as mp:
-        mp.setenv("UNSLOTH_MLX_INKLING2_COMPILE", "0")
+        mp.setenv(f"UNSLOTH_MLX_INKLING2_{name}", "0")
+        yield
+
+
+def _assert_eager_eq(monkeypatch, run_fn, got):
+    with _switched_off(monkeypatch, "COMPILE"):
         _equal(got, run_fn())
 
 
@@ -5888,10 +5894,20 @@ def test_inkling2_compiled_visit_parity(monkeypatch, quant):
         prefill = mx.array([[3, 7, 11]], mx.int32)
         toks = [mx.array([[5 + i]], mx.int32) for i in range(6)]
         t1 = mx.array([[19]], mx.int32)
-        ref_cache = lm.make_cache()
-        ref_pre = model(prefill, cache = ref_cache)
-        ref_outs = [model(t, cache = ref_cache) for t in toks]
-        mx.eval(ref_pre, *ref_outs)
+
+        def run():
+            cache = lm.make_cache()
+            outs = [model(t, cache = cache) for t in (prefill, *toks)]
+            mx.eval(outs)
+            return outs, cache
+        stock, stock_cache = run()
+        with _switched_off(monkeypatch, "ATTN_RES"), decode.inference_scopes(lm):  # those kernels only match stock within a tolerance
+            outs, cache = run()
+        for out, ref_out in zip(outs, stock):
+            _equal(out, ref_out)
+        _assert_inkling2_caches_equal(cache, stock_cache)
+        with decode.inference_scopes(lm), _switched_off(monkeypatch, "COMPILE"):
+            (ref_pre, *ref_outs), ref_cache = run()
         hits = _rec_calls(monkeypatch, "_inkling2_try_compiled_visit")
         verifies = _rec_calls(monkeypatch, "_inkling2_verify_visit")
         with decode.inference_scopes(lm):
@@ -6243,9 +6259,10 @@ def test_inkling2_compiled_visit_retrace_and_rollback(monkeypatch):
             kv._written += 3
             kv.keys[..., kv._end :, :] = kv.values[..., kv._end :, :] = 1
         c_ref_after = _clone_inkling2_cache(lm, primed[0])
-        ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
-        ref_after = model(t_after, cache = c_ref_after)
-        mx.eval(ref_next, ref_after)
+        with decode.inference_scopes(lm), _switched_off(monkeypatch, "COMPILE"):
+            ref_next = model(mx.array([[12]], mx.int32), cache = c_ref_after)
+            ref_after = model(t_after, cache = c_ref_after)
+            mx.eval(ref_next, ref_after)
         bad_kernel = mx.fast.metal_kernel(name = "test_inkling2_bad_m", input_names = ["x"], output_names = ["y"], source = "bad")
         with decode.inference_scopes(lm):
             _equal(primed[2](), ref_next)
