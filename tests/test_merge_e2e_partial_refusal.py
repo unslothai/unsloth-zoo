@@ -755,7 +755,6 @@ def test_a_blocks_tensor_with_no_scales_partner_is_not_given_a_shape(tmp_path):
 
 
 def _fuse_mlp_inputs(folder):
-    """Store gate_proj and up_proj as one tensor, as Molmo 3 files do."""
     from safetensors.torch import load_file, save_file
 
     path = os.path.join(folder, "model.safetensors")
@@ -781,7 +780,6 @@ def test_a_trained_lora_without_a_tensor_to_change_is_refused_by_name(tmp_path, 
         return
     with pytest.raises(PartialLoraMergeError, match = "4 of 6 trained LoRA module.*model.layers.0.mlp.gate_proj"):
         H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
-    # The names are checked first: no config, tokenizer or copied weights.
     assert not os.path.isdir(out_dir) or not os.listdir(out_dir)
     monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
@@ -801,9 +799,9 @@ def test_an_index_that_misses_a_name_is_checked_against_the_files(tmp_path, monk
 
     check = lambda index, found: SU._refuse_lost_loras_before_download(lora_weights, index, headers(found), base, True)
     check(names, None)
-    assert not read  # a complete index answers alone
+    assert not read
     check(index, [names])
-    check(index, None)  # the Hub does not answer: the files are checked after the download
+    check(index, None)
     assert len(read) == 2
     with pytest.raises(PartialLoraMergeError, match = "2 of 4 trained .*layers.1.*Nothing was written"):
         check(index, [index])

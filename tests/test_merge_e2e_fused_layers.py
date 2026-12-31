@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2026-present the Unsloth AI Inc. team. All rights reserved.
 
-"""LoRAs on layers that Transformers cuts from one tensor of the file, or fills from a tensor of another name."""
-
 import glob
 import os
 
@@ -56,8 +54,8 @@ def _read(folder):
     [
         ("nomic_bert", "NomicBertModel", "Wqkv.weight"),
         ("gte", "GteModel", "qkv_proj.weight"),
-        ("sarvam_moe", "Glm4MoeForCausalLM", "query_key_value.weight"),  # heads of unequal size, renamed o_proj
-        ("step3p7", "Step3p7ForConditionalGeneration", "in_proj_weight"),  # rows permuted for the rotary embedding
+        ("sarvam_moe", "Glm4MoeForCausalLM", "query_key_value.weight"),
+        ("step3p7", "Step3p7ForConditionalGeneration", "in_proj_weight"),
     ],
 )
 @pytest.mark.parametrize("dora", [False, True])

@@ -824,7 +824,7 @@ class LoraStats:
     delta_transposed : object = None  # ParamWrapper: True if PEFT's per-expert delta is (B_e @ A_e).T, None if unknown
     bias_already_merged : bool = False  # active adapter's lora_B_bias was already merged into base_layer.bias
     merged_other_lora_biases : tuple = ()  # (alpha, lora_B_bias) for other merged adapters with lora_bias=True
-    parts : tuple = ()              # the LoRAs this one puts together for a tensor the file stores fused
+    parts : tuple = ()
 pass
 
 
@@ -7182,7 +7182,6 @@ def merge_and_overwrite_lora(
                 _refuse_kept_codes(_source_headers)
                 _refuse_kept_codes = None
     if save_method not in _MERGES_FROM_LOADED_WEIGHTS and _ct_packed_format != "mxfp4-pack-quantized":
-        # Before hours of download and merge: every trained LoRA must have a weight in the base.
         def _headers_of_the_base():
             if _source_headers is not None: return _source_headers
             if is_local_path: return [_read_shard_header(os.path.join(model_name, f))[1] for f in safetensors_list]
@@ -8622,7 +8621,6 @@ class _MergeModelName(str):
 
 
 class _LoaderNames:
-    """Which layers Transformers fills from a tensor of the file: one by another name, or several cut from its rows (qkv)."""
     def __init__(self, model):
         self.places, self.splits = {}, []
         self.renames, self.config = [], getattr(model, "config", None)
@@ -8643,7 +8641,6 @@ class _LoaderNames:
                      if isinstance(getattr(module, "out_features", None), int)}
 
     def layers_of(self, key):
-        """(split or None, names of the layers filled from `key`), or None."""
         if key not in self.places:
             self.places[key] = None
             for split in (*self.splits, None):
@@ -8653,14 +8650,12 @@ class _LoaderNames:
                     [full.replace(split[0].target_patterns[0], target, 1) for target in split[0].target_patterns]
                 if all(name.endswith(".weight") for name in names):
                     names = [name[: -len(".weight")] for name in names]
-                    # Transformers adds the prefix of the base model where the file has none.
                     names = next(([p + n for n in names] for p in ("", "model.") if all(p + n in self.rows for n in names)), None)
                     if names is not None: self.places[key] = split, names
                 break
         return self.places[key]
 
     def put_together(self, split, names, stats):
-        """One LoRA for the fused tensor; None if a part is not a plain LoRA."""
         split, operations = split
         lora_A, lora_B = [], []
         for name, part in zip(names, stats):
@@ -8691,7 +8686,7 @@ def _place_by_loader_names(converted, lora_weights, safetensor_keys, model_class
     unplaced = {id(stats) : key for key, stats in converted.items()
                 if isinstance(key, str) and not _lora_key_has_backing(key, key_set, valid_prefixes = valid_prefixes)}
     if not unplaced: return converted
-    for key in sorted(key_set):  # the loader's order: one rename may wait for another
+    for key in sorted(key_set):
         module_key = key.removesuffix(".weight")
         place = loader.layers_of(key) if module_key not in converted else None
         if place is None: continue
@@ -9394,7 +9389,6 @@ pass
 
 def _unbacked_trained_loras(lora_weights, safetensor_keys_seen, model_class_name,
                             tie_word_embeddings = False, count_packed_mxfp4 = True):
-    """Trained LoRAs no saved tensor backs, by their names in the model; they cancel out of the module count."""
     converted = _convert_lora_keys_to_safetensor_format(
         lora_weights, safetensor_keys_seen, model_class_name = model_class_name,
     )
@@ -9450,7 +9444,6 @@ pass
 
 
 def _refuse_lost_loras_before_download(lora_weights, names, read_headers, base_model, count_packed_mxfp4):
-    """`names`: tensor names of an index, which may miss some; `read_headers()` gives those of the files, or None."""
     if os.environ.get("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE") == "1": return
     model_class_name = _MergeModelName(base_model)
     def lost_with(names):
