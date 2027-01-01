@@ -224,7 +224,7 @@ def test_the_cpu_trainer_trains_every_turn(tokenizer, tmp_path):
     rows["beside text"] = [dict(row, text = "plain text") for row in _rows("conversations", *SHAPES[1])][:4]
     path = str(Path(dataset_utils.__file__).parents[1])
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": os.pathsep.join([path, os.environ.get("PYTHONPATH", "")])}
-    # From a folder: conftest gives each test an empty HF_HOME, so NAME would be downloaded again.
+    # A folder, not NAME: conftest's per-test empty HF_HOME would make the subprocess download NAME again.
     folder = str(tmp_path / "tokenizer")
     tokenizer.save_pretrained(folder)
     run = subprocess.run([sys.executable, "-c", _CPU, folder, str(tmp_path)], input = json.dumps(rows), capture_output = True,
