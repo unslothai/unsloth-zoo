@@ -2626,12 +2626,13 @@ def _read_chats_before_trl(dataset, processing_class, args, formatting_func, tem
         [name for name in ("messages", "conversations") if name in first][:1]
     if not columns or not all(isinstance(first[name], list) and first[name] and isinstance(first[name][0], dict) for name in columns):
         return dataset
+    # TRL reads `conversations` with these keys only, else it trains the text column.
+    if columns == ["conversations"] and not {"from", "value"} <= first["conversations"][0].keys(): return dataset
     options = {} if template is None else {"chat_template": template}
     read = _ChatReader(lambda turns, row: processing_class.apply_chat_template(
         [{k: v for k, v in turn.items() if v is not None} for turn in turns],
         **{**options, **(row.get("chat_template_kwargs") or {}), "tools": _row_tools(row) or None, "tokenize": False},
     ), template or getattr(processing_class, "chat_template", None))
-    # TRL reads the keys of `conversations` itself.
     row = _check_row if columns == ["conversations"] else _read_row
     settings = {"columns": columns, "read": read, "renamed": from_other_keys}
     if isinstance(dataset, IterableDataset): return dataset.map(row, fn_kwargs = settings)

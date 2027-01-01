@@ -71,6 +71,8 @@ SAME = {
     "calls": (_rows(messages = CALLS), _rows(messages = LINKED)),
     "pair, cut after the call": (_pairs(CALLS, 2), _pairs(LINKED, 2)),
     "pair, a call in each half": (_pairs(TWO_CALLS, 3), _pairs(TWO_LINKED, 3)),
+    "text beside conversations": (
+        _rows(text = [q + a for q, a in TEXTS], conversations = _chats(odd = "narrator")), _rows(text = [q + a for q, a in TEXTS])),
     "messages of None": (_rows(messages = NONE, conversations = SHAREGPT), _rows(messages = PLAIN)),
     "pair of None": (_rows(prompt = NONE, completion = NONE, conversations = PLAIN), _rows(messages = PLAIN)),
 }
@@ -256,6 +258,8 @@ def _mlx(tokenizer, rows, route):
 @pytest.mark.parametrize("route", ["texts", "distillation"])
 def test_mlx_trains_every_turn_or_names_the_role(tokenizer, mlx_utils, route):
     for name, (rows, plain) in SAME.items():
+        # Distillation trains the chat, not the text beside it.
+        if route == "distillation" and "text" in rows[0]: continue
         expected = _mlx(tokenizer, plain, route)
         assert len(expected) == len(TEXTS) and _mlx(tokenizer, rows, route) == expected, name
     for name, (rows, role) in STOPS.items():
