@@ -5977,7 +5977,7 @@ class _HostLoad:
             if i in self.stacked and i not in self.waiting and all(
                     _PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
                     if any(t.device.type == "meta" for t in _tensors(p))):
-                # Only the stacks are missing, and they come last: the loaded rest leaves the card now.
+                # Stacks load last, so the loaded rest leaves the card now.
                 self.waiting.add(i)
                 with torch.no_grad():
                     for p in params:
@@ -6141,7 +6141,6 @@ _PACKED_STACK = ".unsloth_packed_"
 
 
 def _leave_packed_stacks_empty(state):
-    """Keep the selected layers' empty stacks off the card: transformers would otherwise create them there."""
     mu = importlib.import_module("transformers.modeling_utils")
     get_device = getattr(mu, "get_device", None)
     if not callable(get_device):

@@ -82,7 +82,6 @@ def test_layers_without_stacks_cost_no_second_walk(monkeypatch):
 
 
 def test_packing_a_layer_stays_within_the_cpu_limit(monkeypatch):
-    """A torch thread per core waits at every copy when the container may use fewer cores."""
     from unsloth_zoo import dataset_num_proc, host_copy
 
     for name in host_copy._OMP_BINDING:
@@ -108,7 +107,7 @@ def test_bound_openmp_threads_are_limited_by_the_quota_only(monkeypatch, quota, 
     from unsloth_zoo import dataset_num_proc, host_copy
 
     monkeypatch.setenv("OMP_PROC_BIND", "true")
-    monkeypatch.setattr(dataset_num_proc, "_usable_cpus", lambda: 1)   # the mask of a pinned thread
+    monkeypatch.setattr(dataset_num_proc, "_usable_cpus", lambda: 1)
     monkeypatch.setattr(dataset_num_proc, "_cgroup_cpu_quota", lambda: quota)
     before = torch.get_num_threads()
     try:
