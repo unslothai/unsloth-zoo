@@ -1,0 +1,155 @@
+# SPDX-License-Identifier: LGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+
+"""ShareGPT turns as role / content messages. No torch import: Apple Silicon installs have none."""
+
+import json as _json
+
+
+def _normalize_role_alias(role):
+    """Module level, not a closure: `dataset.map(num_proc = ...)` has to pickle it."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    return role.strip().lower()
+pass
+
+
+_ROLE_KEY_NAMES = ("role", "from")
+_CONTENT_KEY_NAMES = ("content", "value", "text")
+# Columns that may hold a row's system prompt, first present wins; Studio reads the same three.
+_SYSTEM_COLUMN_NAMES = ("system", "system_prompt", "system_instruction")
+
+
+# ShareGPT's tool roles. Not `tool`: there the call before it is plain text, which templates may miss.
+_TOOL_ROLE_NAMES = ("function_call", "observation")
+
+
+# ShareGPT's role names and the ones chat templates know.
+_CHAT_ROLE_ALIASES = {
+    "system" : "system", "user" : "user", "human" : "user", "input" : "user",
+    "assistant" : "assistant", "gpt" : "assistant", "output" : "assistant",
+}
+
+
+def _tool_calls_from_text(text):
+    """ShareGPT's function_call text, one JSON call or a list of them, as OpenAI tool_calls."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        calls = _json.loads(text)
+        calls = calls if isinstance(calls, list) else [calls]
+        functions = []
+        for call in calls:
+            arguments = call.get("arguments")
+            if arguments is None:
+                if "parameters" in call: raise ValueError
+                arguments = {}
+            if not isinstance(_json.loads(arguments) if isinstance(arguments, str) else arguments, dict):
+                raise ValueError
+            if not isinstance(arguments, str):
+                # A string: Arrow would give each call the argument names of all others.
+                arguments = _json.dumps(arguments, ensure_ascii = False)
+            if not isinstance(call["name"], str) or not call["name"].strip():
+                raise ValueError
+            functions.append({"name" : call["name"], "arguments" : arguments})
+        if not functions:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+        raise ValueError(
+            f"Unsloth: A `function_call` turn must be JSON with a `name` and `arguments`, but found {text[:200]!r}. "
+            f"Fix these rows or leave them out with `dataset.filter`."
+        ) from None
+    return functions
+pass
+
+
+def _link_tool_turns(convo):
+    """Turns function_call into assistant tool_calls and observation into tool turns, linked by id in order."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    n_calls = 0
+    after_call = False
+    has_call = False
+    for i, turn in enumerate(convo):
+        has_call = has_call or bool(turn.get("tool_calls"))
+        if turn["role"] in ("observation", "tool"):
+            call = "function_call" if turn["role"] == "observation" else "tool_calls"
+            if not (after_call if call == "function_call" else has_call):
+                raise ValueError(
+                    f"Unsloth: A result turn has no `{call}` turn before it: {turn['content'][:200]!r}. "
+                    f"Fix these rows or leave them out with `dataset.filter`."
+                )
+            continue
+        after_call = turn["role"] == "function_call"
+        if not after_call:
+            continue
+        # Nine letters or digits, as Mistral's templates require.
+        calls = [
+            {"id" : f"call{n_calls + j:05d}", "type" : "function", "function" : function}
+            for j, function in enumerate(_tool_calls_from_text(turn["content"]), 1)
+        ]
+        n_calls += len(calls)
+        turn.update(role = "assistant", content = "", tool_calls = calls)
+        results = []
+        for later in convo[i + 1:]:
+            if later["role"] != "observation": break
+            results.append(later)
+        # One result for several calls belongs to no single one.
+        if len(results) == len(calls):
+            for result, call in zip(results, calls): result["tool_call_id"] = call["id"]
+    for turn in convo:
+        if turn["role"] == "observation": turn["role"] = "tool"
+pass
+
+
+def _is_other_role_name(role):
+    """True for a role that `standardize_data_formats` renames: most chat templates leave such a turn out."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if type(role) is not str: return False
+    name = _normalize_role_alias(role)
+    return name in _TOOL_ROLE_NAMES or _CHAT_ROLE_ALIASES.get(name, role) != role
+pass
+
+
+def _standardize_turns(turns, row):
+    """One row's turns as `standardize_data_formats` writes them, or `turns` itself if they need nothing."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not all(isinstance(turn, dict) for turn in turns): return turns
+    sharegpt = any(turn.get("role") is None and turn.get("from") is not None for turn in turns)
+    if not sharegpt and not any(
+        _is_other_role_name(turn.get("role")) or (turn.get("content") is None and turn.get("value") is not None)
+        for turn in turns
+    ): return turns
+    messages = []
+    for turn in turns:
+        turn = {key : value for key, value in turn.items() if value is not None}
+        role = turn.pop("from", None)
+        role = turn.pop("role", role)
+        name = _normalize_role_alias(role) if type(role) is str else role
+        if sharegpt and name not in _CHAT_ROLE_ALIASES and name not in (*_TOOL_ROLE_NAMES, "tool"):
+            raise TypeError(f"Unsloth: {[name]} are not in aliases. Please update aliases.")
+        text = turn.pop("text", None) if sharegpt else None
+        content = turn.pop("value", text)
+        if content is None:
+            if sharegpt and "content" not in turn and "tool_calls" not in turn:
+                raise RuntimeError("Unsloth: Cannot standardize non text datasets!")
+            content = ""
+        role = name if name in _TOOL_ROLE_NAMES else _CHAT_ROLE_ALIASES.get(name, role)
+        messages.append({"role" : role, "content" : content, **turn})
+    if any(message["role"] in _TOOL_ROLE_NAMES for message in messages): _link_tool_turns(messages)
+    system = next((row[name] for name in _SYSTEM_COLUMN_NAMES if name in row), None) if sharegpt else None
+    if isinstance(system, str) and system.strip() and not any(message["role"] == "system" for message in messages):
+        # to_sharegpt with a merged_prompt may already have put the system text here.
+        first = messages[0]["content"]
+        if isinstance(first, str) and first.lstrip().startswith(system.strip()): return messages
+        messages.insert(0, {"role" : "system", "content" : system})
+    return messages
+pass
+
+
+def _standardize_named_turns(row):
+    """For a stream's `map`: the ten rows looked at first do not show which role names come later."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    turns = row["conversations"]
+    if not turns or not any(
+        isinstance(turn, dict) and any(_is_other_role_name(turn.get(key)) for key in _ROLE_KEY_NAMES) for turn in turns
+    ): return {"conversations" : turns}
+    return {"conversations" : _standardize_turns(turns, row)}
+pass

@@ -10230,7 +10230,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
     from .distill import chatml_row
     from .utils import (
         _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _normalize_mlx_messages,
-        _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
+        _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
     )
 
     field = getattr(config, "dataset_text_field", "text")
@@ -10242,6 +10242,10 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         turns = _normalize_mlx_messages(prompt, is_vlm=False)
         return tokenizer.apply_chat_template(turns, add_generation_prompt=True, tokenize=False,
                                              **_vlm_row_template_options(row, turns))
+
+    def chat(row):
+        messages = _row_chat(row if row.get("messages") else {**row, "messages": None})
+        return None if messages is None else _normalize_mlx_messages(messages, is_vlm=False)
 
     def prompt_length(row, ids, prompt, messages):
         prompt = prompt_text(row, prompt)
@@ -10276,9 +10280,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         if _looks_like_mlx_chat_messages(row.get(field)) and field != "messages":
             row = {**row, "messages": row[field]}
         _refuse_images(row)
-        messages = row.get("messages") or row.get("conversations")
-        if messages is not None:
-            messages = _normalize_mlx_messages(messages, is_vlm=False)
+        messages = chat(row) if "input_ids" not in row else None
         prompt = row.get("prompt", row.get("original_prompt_text"))
         if "input_ids" not in row:
             if messages is None and "completion" in row and "prompt" in row and tokenizer is not None:
@@ -10310,9 +10312,11 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         labelled = tokens.get("labels", [])[:1] == [-100]
         if mask is not None:
             tokens["labels"] = _apply_mlx_text_label_masks(tokens["labels"] if labelled else ids, completion_mask=mask)
-        elif not labelled and (prompt is not None or messages is not None):
-            cut = prompt_length(row, ids, prompt, messages)
-            tokens["labels"] = [-100] * cut + ids[cut:]
+        elif not labelled:
+            messages = chat(row)
+            if prompt is not None or messages is not None:
+                cut = prompt_length(row, ids, prompt, messages)
+                tokens["labels"] = [-100] * cut + ids[cut:]
         return truncate(tokens)
 
     return _encoded_rows(dataset, encode, formatting_func)
@@ -10490,7 +10494,7 @@ def _vision_distillation_rows(trainer, dataset, args, limit, plain=None):
         return image_row(row)
 
     def encode(row, read, once):
-        turns = _chatml(row) if isinstance(row, collections.abc.Mapping) else row
+        turns = _chatml(row, rename_only=True) if isinstance(row, collections.abc.Mapping) else row
         if plain is not None and not (_row_has_images(turns) or _raw_row_has_audio(turns)):
             return plain(row)
         if "input_ids" in row or not any(key in row for key in ("prompt", "messages", "conversations")):
@@ -10565,7 +10569,7 @@ def _refuse_images(row):
     from .distill import _chatml
     from .utils import _raw_row_has_audio, _row_has_images
 
-    row = _chatml(row)
+    row = _chatml(row, rename_only=True)
     if _row_has_images(row) or _raw_row_has_audio(row):
         raise ValueError("Unsloth: this row holds images, video or audio. Use a vision student and a local teacher.")
 
@@ -11185,7 +11189,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             num_epochs=None, return_dataset=False,
                             comm_group=None, distributed_pad_mode="cycle",
                             return_plan=False, grad_accum=None,
-                            length_sorted_windows=False):
+                            length_sorted_windows=False, completion_only_loss=None,
+                            dataset_name="train_dataset"):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len]."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
@@ -11199,23 +11204,18 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     pad_id = getattr(tokenizer, "pad_token_id", None)
     pad_id = 0 if pad_id is None else int(pad_id)
 
+    from .utils import _mlx_answers_in_prompt, _mlx_prompt_length_in_text, _tokenize_mlx_prompt_completion_row
+    response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
     for item in dataset:
-        if formatting_func is not None:
-            result = formatting_func(item)
-            texts = collect_mlx_texts(
-                tokenizer, result, dataset_text_field=dataset_text_field,
-                is_vlm=False,
-            )
-        else:
-            texts = collect_mlx_texts(
-                tokenizer, item, dataset_text_field=dataset_text_field,
-                is_vlm=False,
-            )
-
-        for text in texts:
+        row = formatting_func(item) if formatting_func is not None else item
+        # An answer in the prompt is history, which the text alone no longer tells.
+        pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
+        for text in collect_mlx_texts(
+            tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
+        ):
             if text:
-                all_texts.append(text)
+                all_texts.append((text, pair))
 
     from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
     finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
@@ -11228,11 +11228,21 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
     # HF fast tokenizers are thread-safe.
-    def _process_text(text):
+    def _process_text(source):
+        text, pair = source
         encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
         if append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
             encoded.append(eos_id)
+        history = 0
+        if pair is not None:
+            history = _mlx_prompt_length_in_text(tokenizer, pair, text, encoded, dataset_text_field=dataset_text_field)
+            if history is None:
+                # Another text beside the pair: train the pair, as without response masking.
+                encoded, kept = _tokenize_mlx_prompt_completion_row(
+                    tokenizer, pair, dataset_text_field=dataset_text_field, append_eos=append_eos, completion_only_loss=True,
+                )
+                history = next((i for i, label in enumerate(kept) if label != -100), len(kept))
         cut = encoded[:max_seq_length]
         if len(cut) < 2:
             return None
@@ -11241,6 +11251,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             # Only the end of a chat tells which of its answers lost their reasoning.
             whole, left_out = _mask_row(encoded)
             labels = [label if kept != -100 else -100 for label, kept in zip(labels, whole)]
+        if history:
+            labels = [-100] * min(history, len(labels)) + list(labels[history:])
         return (cut, labels, left_out)
 
     # Truncation can leave a row all -100, and mean cross_entropy is NaN on 0/0.
@@ -11268,7 +11280,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     if n_removed > 0:
         print(
             f"Unsloth: Removed {n_removed} out of {n_before_filter} samples "
-            f"from train_dataset where all labels were -100 "
+            f"from {dataset_name} where all labels were -100 "
             f"(no response found after truncation). "
             f"This prevents NaN loss during training."
         )
@@ -11277,6 +11289,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         raise ValueError(
             "No training data found after tokenization. "
             "Check your dataset, formatting_func and max_seq_length."
+            + (f" None of the {n_removed} rows of {dataset_name} has an answer to train "
+               f"in its first {max_seq_length} tokens." if n_removed else "")
         )
 
     # Order must match create_ordered_batches so train_on_responses_only sees the same stream.
@@ -11556,7 +11570,7 @@ def _prepare_response_labeled_eval_batches(
     )
     comm_group = getattr(trainer, "distributed_world", None)
 
-    def _create(eval_dataset):
+    def _create(eval_dataset, name=None):
         batches, response_masked_dataset = _create_labeled_batches(
             dataset=eval_dataset,
             tokenizer=tokenizer,
@@ -11582,6 +11596,8 @@ def _prepare_response_labeled_eval_batches(
             comm_group=comm_group,
             distributed_pad_mode="empty",
             return_plan=True,
+            completion_only_loss=_text_completion_only_loss_arg(args),
+            dataset_name="eval_dataset" if name is None else f"eval_dataset[{name!r}]",
         )
         return batches, response_masked_dataset
 
@@ -11592,12 +11608,12 @@ def _prepare_response_labeled_eval_batches(
             for key, value in trainer.eval_dataset.items():
                 if _is_mlx_lazy_text_source(value):
                     continue
-                _unused_batches, split_dataset = _create(value)
+                _unused_batches, split_dataset = _create(value, key)
                 trainer.eval_dataset[key] = split_dataset
             return False
         eval_batches = {}
         for key, value in trainer.eval_dataset.items():
-            split_batches, split_dataset = _create(value)
+            split_batches, split_dataset = _create(value, key)
             eval_batches[key] = split_batches
             trainer.eval_dataset[key] = split_dataset
     else:
@@ -11778,6 +11794,7 @@ def train_on_responses_only(
             length_sorted_windows=_should_length_sort_windows(
                 args, world_size=getattr(trainer, "distributed_world_size", 1),
             ),
+            completion_only_loss=_text_completion_only_loss_arg(args),
         )
         trainer.train_dataset = response_masked_dataset
         trainer._mlx_train_dataset_for_batches = response_masked_dataset

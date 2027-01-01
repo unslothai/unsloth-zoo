@@ -25,8 +25,8 @@ def _extract(path, names, namespace):
 
 def _with_keep_mode(ns):
     try:
-        from unsloth_zoo.private_staging import keep_mode
-        ns["keep_mode"] = keep_mode
+        from unsloth_zoo.private_staging import keep_mode, new_weights_staging
+        ns.update(keep_mode = keep_mode, new_weights_staging = new_weights_staging)
     except ImportError:
         pass
     return ns
