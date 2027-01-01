@@ -18,7 +18,9 @@ from .utils import _get_dtype, Version
 from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from unsloth_zoo.out_of_memory import is_out_of_memory
-from .private_staging import clear_weights_staging, keep_mode, new_weights_staging, precreate_private_temp, weights_staging
+from .private_staging import (
+    STAGING_NOT_TO_PUSH, clear_weights_staging, keep_mode, new_weights_staging, precreate_private_temp, weights_staging,
+)
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import has_single_experts, shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
 from .saved_names import names_transformers_cannot_read
@@ -1470,7 +1472,9 @@ def _staged_shard(save_directory, filename):
     """Path for a shard until it is complete. `_removes_unfinished_shards` removes its folder, Studio after a kill."""
     staging = new_weights_staging(save_directory)
     _STAGING_OF_THREAD.folders = [*getattr(_STAGING_OF_THREAD, "folders", ()), staging]
-    return os.path.join(staging, os.path.basename(filename))
+    path = os.path.join(staging, os.path.basename(filename))
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # the shard keeps this mode
+    return path
 pass
 
 
@@ -7309,7 +7313,7 @@ def merge_and_overwrite_lora(
         if empty:
             raise RuntimeError(f"Unsloth: the weights of {sorted(empty)} were never downloaded, so they are not uploaded.")
         if filename is None:
-            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md"], **extras)
+            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md", *STAGING_NOT_TO_PUSH], **extras)
         else:
             hf_api.upload_file(
                 path_or_fileobj = os.path.join(save_directory, filename),

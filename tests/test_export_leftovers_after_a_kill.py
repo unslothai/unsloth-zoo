@@ -46,7 +46,12 @@ def test_only_folders_of_dead_processes_go(tmp_path):
     host, day = staging._host(), 24 * 3600
     gone = [_folder(tmp_path, host, _dead_pid()), _folder(tmp_path, "0" * 8, 1, age = 2 * day)]
     kept = [_folder(tmp_path, host, os.getpid()), _folder(tmp_path, "0" * 8, 2)]
-    for name in (".unsloth-merged-mine", ".unsloth-previous-1", "merged"):
+    kept.append(_folder(tmp_path, "0" * 8, 3, age = 2 * day))
+    (kept[-1] / "download").mkdir()
+    (kept[-1] / "download" / "part").write_bytes(b"still written")
+    for path in (kept[-1] / "download", kept[-1]):
+        os.utime(path, (time.time() - 2 * day,) * 2)
+    for name in (".unsloth-merged-mine", ".unsloth-previous-1", "merged", f".unsloth-merged-h{host}-{_dead_pid()}-my notes"):
         kept.append(tmp_path / name)
         kept[-1].mkdir()
     for name in ("model.safetensors", "notes.unsloth-tmp", ".unsloth-merged-h00000000-1-file"):
@@ -62,16 +67,71 @@ def test_only_folders_of_dead_processes_go(tmp_path):
     staging.clear_weights_staging(tmp_path / "missing")
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason = "containers with their own process numbers")
+def test_a_container_with_the_same_host_name_is_another_computer(tmp_path, monkeypatch):
+    here, readlink = staging._host(), os.readlink
+    for other in ("pid:[1]", OSError("no /proc")):
+        def namespace(path, *args, **kwargs):
+            if path != "/proc/self/ns/pid": return readlink(path, *args, **kwargs)
+            if isinstance(other, OSError): raise other
+            return other
+        staging._host.cache_clear()
+        with monkeypatch.context() as m:
+            m.setattr(os, "readlink", namespace)
+            theirs = _folder(tmp_path, staging._host(), _dead_pid())
+        staging._host.cache_clear()
+        assert staging._host() == here
+        staging.clear_weights_staging(tmp_path)
+        assert theirs.is_dir()
+
+
+def test_uploads_leave_the_folder_out():
+    from huggingface_hub.utils import filter_repo_objects
+    from unsloth_zoo.mlx.push_files import files_not_to_push
+
+    names = ["model.safetensors", "config.json", "sub/model.safetensors"]
+    staged = [".unsloth-merged-h00000000-1-abc/model.safetensors", "sub/.unsloth-merged-h00000000-1-abc/model.safetensors"]
+    for patterns in (list(staging.STAGING_NOT_TO_PUSH), files_not_to_push(".", set())):
+        assert list(filter_repo_objects(names + staged, ignore_patterns = patterns)) == names
+
+
+@pytest.mark.skipif(os.name == "nt", reason = "Windows keeps only the read-only bit")
+def test_a_rewritten_shard_stays_private(tmp_path):
+    from unsloth_zoo import saving_utils as S
+
+    shard = tmp_path / "model.safetensors"
+    save_file({"a.weight": torch.ones(4), "a.weight_scale": torch.ones(1)}, shard)
+    shard.chmod(0o600)
+    S._drop_resolved_fp8_scales_after_rewrite(str(tmp_path), [shard.name], {"a.weight"})
+    assert list(load_file(shard)) == ["a.weight"] and shard.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "nt", reason = "only Windows limits a path to 260 characters")
+def test_long_paths_on_windows(tmp_path):
+    folder = str(tmp_path)
+    while len(folder) < 200: folder = os.path.join(folder, "a" * 20)
+    os.makedirs(folder)
+    with staging.weights_staging(folder) as made:
+        assert made.startswith("\\\\?\\") and os.path.dirname(made)[4:] == folder
+        new = os.path.join(made, "model-00001-of-00002.safetensors")
+        Path(new).write_bytes(b"whole")
+        os.replace(new, os.path.join(folder, "model.safetensors"))
+    assert os.listdir(folder) == ["model.safetensors"]
+
+
 def test_a_link_with_such_a_name_is_left_alone(tmp_path):
     target = tmp_path / "data"
     target.mkdir()
     link = tmp_path / f".unsloth-merged-h{staging._host()}-{_dead_pid()}-abc"
     try:
         link.symlink_to(target, target_is_directory = True)
-    except OSError:
-        pytest.skip("no symbolic links here")
+        old = tmp_path / ".model.safetensors.unsloth-tmp"
+        old.symlink_to(target / "missing")
+        os.utime(old, (time.time() - 48 * 3600,) * 2, follow_symlinks = False)
+    except (OSError, NotImplementedError):
+        pytest.skip("this system makes no symbolic links")
     staging.clear_weights_staging(tmp_path)
-    assert link.is_symlink() and target.is_dir()
+    assert link.is_symlink() and old.is_symlink() and target.is_dir()
 
 
 def test_the_folder_goes_after_an_error(tmp_path):
