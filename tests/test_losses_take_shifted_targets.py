@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Context parallelism cuts rows after shifting targets: every rewritten loss must use `shift_labels`, or each cut loses one target."""
+"""Context parallelism cuts rows after it shifted the targets: every rewritten loss must use `shift_labels`, or each
+cut loses one target."""
 
 import textwrap
 
@@ -22,10 +23,12 @@ _HEAD = """
         loss = None
         if labels is not None:
 """
+# transformers 4.57 to 5.5 Qwen3VLForConditionalGeneration, Qwen3_5, Glm4v: no kwargs for the loss.
 NO_KWARGS = _HEAD + """            loss = self.loss_function(logits=logits, labels=labels, vocab_size=self.config.text_config.vocab_size)
 
         return loss, logits
 """
+# transformers 5.5 Gemma4ForConditionalGeneration, and Gemma 3 up to 5.16: an own loss with the mask.
 OWN_LOSS = _HEAD + """            # Upcast to float if we need to compute the loss to avoid potential precision issues
             logits = logits.float()
             shift_logits = logits[..., :-1, :]
