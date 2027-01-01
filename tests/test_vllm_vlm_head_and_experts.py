@@ -39,9 +39,9 @@ def _qwen3_vl_moe():
 
 
 @pytest.mark.parametrize("make,outer,text", [
-    (_mistral3, True, False),  # Mistral Small 3.2 as transformers 5 reads it
+    (_mistral3, True, False),
     (_mistral3, False, False),
-    (_qwen3_vl_moe, False, True),  # Qwen3-VL-30B-A3B as transformers 5 reads it
+    (_qwen3_vl_moe, False, True),
 ])
 def test_rebuilt_vision_model_matches(monkeypatch, make, outer, text):
     if int(transformers.__version__.split(".")[0]) < 5:
