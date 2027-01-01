@@ -5857,9 +5857,9 @@ pass
 
 
 def _vllm_online_fp8_gemma4_ignore(config):
-    """Like our 4-bit checkpoints. Transformers casts pixels to input_proj's dtype, so an FP8 weight would round them to 8 bits."""
+    """Like our 4-bit checkpoints. Transformers casts pixels to the dtype of input_proj / patch_dense, so FP8 would round them to 8 bits."""
     if not _is_gemma4_config(config): return []
-    return [r"re:.*\.per_layer_model_projection$", r"re:.*\.embedding_projection$", r"re:.*\.patch_embedder\.input_proj$"]
+    return [r"re:.*\.per_layer_model_projection$", r"re:.*\.embedding_projection$", r"re:.*\.patch_embedder\.input_proj$", r"re:.*\.patch_dense$"]
 pass
 
 

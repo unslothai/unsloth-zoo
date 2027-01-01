@@ -80,6 +80,7 @@ def test_fp8_on_the_fly_leaves_gemma4_projections_in_16_bit():
         ("language_model.model.per_layer_model_projection", True),
         ("embed_vision.embedding_projection", True),
         ("vision_tower.patch_embedder.input_proj", True),
+        ("vision_embedder.patch_dense", True),
         ("language_model.model.layers.0.per_layer_projection", False),
         ("language_model.model.layers.0.self_attn.o_proj", False),
     ):
