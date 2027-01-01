@@ -12,7 +12,7 @@ import numpy as np
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
 
-__all__ = ["Parts", "fast_copies_to_ram", "model_to_ram", "to_ram"]
+__all__ = ["Parts", "fast_copies_to_ram", "model_to_ram", "threads_within_cpu_limit", "to_ram"]
 
 _PART = 8 << 20
 _PARTS = 4  # 32 MiB in all
@@ -23,6 +23,22 @@ _LOCK = threading.Lock()
 _COPYING = threading.Lock()
 _USERS = 0
 _BUFFER = None  # (page-locked bytes, registration, threads), or False once refused
+
+
+@contextmanager
+def threads_within_cpu_limit():
+    """For copies from RAM to RAM: torch takes a thread per core, and above a container's CPU limit they only wait."""
+    from .dataset_num_proc import _usable_cpus
+    threads = torch.get_num_threads()
+    usable = _usable_cpus() or threads
+    if threads <= usable:
+        yield
+        return
+    torch.set_num_threads(usable)
+    try:
+        yield
+    finally:
+        torch.set_num_threads(threads)
 
 
 @contextmanager

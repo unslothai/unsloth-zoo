@@ -79,3 +79,23 @@ def test_layers_without_stacks_cost_no_second_walk(monkeypatch):
         state.on_param(model, "model.layers.1.input_layernorm.weight")
         assert len(walks) == 1
         state.layers = None
+
+
+def test_packing_a_layer_stays_within_the_cpu_limit(monkeypatch):
+    """A torch thread per core waits at every copy when the container may use fewer cores."""
+    from unsloth_zoo import dataset_num_proc, host_copy
+
+    monkeypatch.setattr(dataset_num_proc, "_usable_cpus", lambda: 2)
+    before, used, copy = torch.get_num_threads(), [], host_copy.to_ram
+    layer = torch.nn.Linear(8, 4, bias = False)
+    block = types.SimpleNamespace(params = [layer.weight], devices = ["cpu"], layout = [0], host = [])
+    monkeypatch.setattr(host_copy, "to_ram", lambda *a: used.append(torch.get_num_threads()) or copy(*a))
+    try:
+        torch.set_num_threads(3)
+        block_swap._Block.pack(block, {"cpu": torch.zeros(128, dtype = torch.uint8)})
+        assert used == [2] and torch.equal(block.host[0], layer.weight) and torch.get_num_threads() == 3
+        with pytest.raises(RuntimeError, match = "stop"), host_copy.threads_within_cpu_limit():
+            raise RuntimeError("stop")
+        assert torch.get_num_threads() == 3
+    finally:
+        torch.set_num_threads(before)

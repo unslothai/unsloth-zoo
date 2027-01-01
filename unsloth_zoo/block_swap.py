@@ -202,7 +202,7 @@ def _disk():
 
 
 class _PlainCopies:
-    fast_copies_to_ram = nullcontext
+    fast_copies_to_ram = threads_within_cpu_limit = nullcontext
 
     @staticmethod
     def to_ram(t, out = None):
@@ -1441,7 +1441,7 @@ class _Block:
     def pack(self, regions):
         """Copy the weights into host `regions` {device: uint8 view}; host[i] become views into them."""
         self.host_buf = regions
-        with torch.no_grad():
+        with torch.no_grad(), _copies().threads_within_cpu_limit():
             for p, d, off in zip(self.params, self.devices, self.layout):
                 view = regions[d][off:off + p.data.nbytes].view(p.dtype).view(p.shape)
                 _copies().to_ram(p.data, view)
@@ -1465,8 +1465,9 @@ class _Block:
             # Outside inference mode: the encoder writes its output over this scratch.
             with _no_inference_mode(), torch.no_grad():
                 raw = torch.zeros(self.nbytes(), dtype = torch.uint8)
-                for p, off in zip(self.params, self.layout):
-                    raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                with _copies().threads_within_cpu_limit():
+                    for p, off in zip(self.params, self.layout):
+                        raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
             if self._store_encoded(raw, encode_device, store, None):
                 return
             del raw
@@ -1528,9 +1529,10 @@ class _Block:
             for d, need in self.sizes.items():
                 # Zeroed padding: alignment gaps then cost no escapes.
                 raw = torch.zeros(need, dtype = torch.uint8)
-                for p, pd, off in zip(self.params, self.devices, self.layout):
-                    if pd == d:
-                        raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                with _copies().threads_within_cpu_limit():
+                    for p, pd, off in zip(self.params, self.devices, self.layout):
+                        if pd == d:
+                            raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
                 # Encoded chunks go straight into the arena (never larger than the raw region they replace).
                 dst = arena[used:used + need]
                 enc = None
