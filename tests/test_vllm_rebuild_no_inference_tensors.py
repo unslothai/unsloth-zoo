@@ -12,6 +12,19 @@ import torch
 transformers = pytest.importorskip("transformers")
 
 
+def _stack_experts(sd):
+    """vLLM hands the experts over stacked; transformers 4 state dicts hold one Linear per expert."""
+    blocks = {k.split(".experts.")[0] for k in sd if ".experts.0." in k}
+    for p in blocks:
+        n = sum(k.startswith(f"{p}.experts.") and k.endswith(".down_proj.weight") for k in sd)
+        gate, up, down = (
+            [sd.pop(f"{p}.experts.{e}.{x}_proj.weight") for e in range(n)] for x in ("gate", "up", "down")
+        )
+        sd[f"{p}.experts.gate_up_proj"] = torch.stack([torch.cat(pair) for pair in zip(gate, up)])
+        sd[f"{p}.experts.down_proj"] = torch.stack(down)
+    return sd
+
+
 def _tiny_qwen3_next():
     if getattr(transformers, "Qwen3NextConfig", None) is None:
         pytest.skip("transformers has no Qwen3Next")
@@ -24,7 +37,7 @@ def _tiny_qwen3_next():
     )
     torch.manual_seed(0)
     hf = transformers.Qwen3NextForCausalLM(config).to(torch.bfloat16)
-    quant_state_dict = {k: v.detach().clone() for k, v in hf.state_dict().items() if "rotary_emb" not in k}
+    quant_state_dict = _stack_experts({k: v.detach().clone() for k, v in hf.state_dict().items() if "rotary_emb" not in k})
     # vLLM's GDN holds A_log in float32, the rest in the model dtype.
     key = "model.layers.0.linear_attn.A_log"
     quant_state_dict[key] = quant_state_dict[key].float()
