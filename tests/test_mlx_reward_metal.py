@@ -116,6 +116,8 @@ def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs(
     chat = [{"chosen": [{"role": "user", "content": "t5"}], "rejected": [{"role": "user", "content": "t6"}],
              "tools": "[]", "chat_template_kwargs": {"tools": None}}]
     assert prepare_reward_dataset(chat, tokenizer, eos_token = "t9") == [{"chosen_ids": [5, 9], "rejected_ids": [6, 9]}]
+    parts = [{side: [{"role": "user", "content": [{"type": "text", "text": chat[0][side][0]["content"]}]}] for side in ("chosen", "rejected")}]
+    assert prepare_reward_dataset(parts, tokenizer, eos_token = "t9") == [{"chosen_ids": [5, 9], "rejected_ids": [6, 9]}]
     chat[0]["chat_template_kwargs"] = {"truncation": True, "max_length": 1}
     assert prepare_reward_dataset(chat, tokenizer, max_length = 1) == [{"chosen_ids": [5], "rejected_ids": [6]}]
     # Some processors hold the chat template that their tokenizer lacks.

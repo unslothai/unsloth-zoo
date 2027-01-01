@@ -1191,6 +1191,8 @@ def _encode(tokenizer, value, row, eos_token=None):
             text = utils._render_vlm_messages(tokenizer, value, **kwargs)
             limits = {name: kwargs[name] for name in ("truncation", "max_length") if name in kwargs}
             return list(hf(text=text, add_special_tokens=False, **limits)["input_ids"])
+        # Text templates expect strings where a message holds a list of text parts.
+        value = [utils._normalize_mlx_messages([m])[0] if isinstance(m.get("content"), list) else m for m in value]
         ids = hf.apply_chat_template(value, tokenize=True, **kwargs)
         return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
     return list(hf(text=value)["input_ids"])
