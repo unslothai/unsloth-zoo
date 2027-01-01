@@ -41,6 +41,18 @@ def test_folder_with_and_without_the_file(monkeypatch, tmp_path):
     assert _has_file_settings(_rebuilt(monkeypatch, (str(tmp_path / "merged"), None, None)))
 
 
+@pytest.mark.parametrize("text", ['{"eos_token_id": [2', "[1, 2]", "null", '{"max_new_tokens": -4}'])
+def test_a_broken_file_does_not_stop_the_load(monkeypatch, tmp_path, text):
+    (tmp_path / "generation_config.json").write_text(text)
+    assert _rebuilt(monkeypatch, (str(tmp_path), None, None)).generation_config.eos_token_id == 2
+
+
+def test_a_file_without_a_stop_id_keeps_the_one_of_config_json(monkeypatch, tmp_path):
+    (tmp_path / "generation_config.json").write_text('{"do_sample": true, "temperature": 0.6}')
+    config = _rebuilt(monkeypatch, (str(tmp_path), None, None)).generation_config
+    assert (config.eos_token_id, config.temperature) == (2, 0.6)
+
+
 def test_repo_in_the_cache_at_a_revision_without_network(monkeypatch, tmp_path):
     repo = tmp_path / "models--someone--model"
     for sha, temperature in (("a" * 40, 0.6), ("b" * 40, 0.9)):

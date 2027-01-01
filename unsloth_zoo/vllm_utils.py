@@ -4637,19 +4637,23 @@ pass
 
 
 def _read_checkpoint_generation_config(new_model, quant_state_dict):
-    """from_pretrained reads generation_config.json (sampling defaults, second stop ids); a model built from config.json
-    does not know it. Only files already on disk: vLLM has just read the same one."""
+    """A model built from config.json lacks generation_config.json (sampling defaults, more stop ids). Reads the disk only."""
     source = getattr(quant_state_dict, "_unsloth_checkpoint_source", None)
-    if not source or not source[0] or getattr(new_model, "generation_config", None) is None: return new_model
+    built = getattr(new_model, "generation_config", None)
+    if not source or not source[0] or built is None: return new_model
     from transformers import GenerationConfig
     for cache_dir in dict.fromkeys((source[2], None)):  # vLLM's download_dir holds the weights, not always this file
         try:
-            new_model.generation_config = GenerationConfig.from_pretrained(
+            read = GenerationConfig.from_pretrained(
                 source[0], revision = source[1], cache_dir = cache_dir, local_files_only = True,
             )
-            break
-        except OSError:
-            continue  # an optional file
+        except Exception:
+            continue  # missing is OSError, but some malformed files raise TypeError or ValueError
+        # A file that names no stop id must not take away the one from config.json.
+        for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            if getattr(read, key, None) is None: setattr(read, key, getattr(built, key, None))
+        new_model.generation_config = read
+        break
     return new_model
 pass
 
