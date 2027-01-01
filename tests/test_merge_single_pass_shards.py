@@ -1162,7 +1162,8 @@ def test_16bit_push_of_mxfp4_counts_the_packed_and_the_16bit_shard(tmp_path, mon
     downloads.clear()
     def measure(src, dst, *a, **k):
         folder = Path(dst).resolve().parent
-        if Path(dst).name in expected and Path(src).resolve().parent.parent == folder:
+        arrived = source == "cold" and not Path(dst).exists()  # a download, not yet the merge
+        if Path(dst).name in expected and Path(src).resolve().parent.parent == folder and not arrived:
             held.append(sum(p.stat().st_size for p in folder.rglob("*.safetensors")))
         return replace(src, dst, *a, **k)
     monkeypatch.setattr(os, "replace", measure)
