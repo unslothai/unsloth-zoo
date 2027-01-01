@@ -383,6 +383,9 @@ class _ReplayState:
         self.visits = {}
         self.r3_off = False
         self.visit_map = None
+        # Tokens of training forwards since the last rollout, with and without recorded routes.
+        self.replayed_in_training = 0
+        self.unmatched_in_training = 0
 
 
 _STATE = _ReplayState()
@@ -874,6 +877,32 @@ def _with_prompt_starts(args, kwargs):
     return args, kwargs, starts
 
 
+def _stop_without_routes(reason):
+    raise RuntimeError(
+        f"Unsloth: {ROUTING_REPLAY_ENV}=1, but {reason}. Training would go on without replay, so it stops here. "
+        f"Unset {ROUTING_REPLAY_ENV} to train without it."
+    )
+
+
+def _check_last_rollout_was_replayed():
+    """Called before the next rollout: one chunk may match nothing, a whole rollout of training forwards may not."""
+    unmatched, _STATE.unmatched_in_training = _STATE.unmatched_in_training, 0
+    replayed, _STATE.replayed_in_training = _STATE.replayed_in_training, 0
+    if unmatched and not replayed and not _STATE.r3_off:
+        _stop_without_routes(f"none of the {unmatched} tokens trained since the last rollout is in vLLM's recorded routes")
+
+
+def _check_rollout_has_routes(outputs_list, recorded):
+    # The last sampled token is never forwarded, so a one token completion can have no row of its own.
+    expected = [c for o in outputs_list for c in (getattr(o, "outputs", None) or ()) if len(c.token_ids or ()) > 1]
+    if not expected:
+        return
+    # record_routed_experts appended this call's rows last.
+    rows = next(reversed(_STATE.generations.values()))[-1][0].values() if recorded else ()
+    if not any(bool((r >= 0).any()) for r in rows):
+        _stop_without_routes(f"vLLM returned no expert choices for any of the {len(expected)} completions")
+
+
 def wrap_vllm_generate(llm):
     generate = getattr(llm, "generate", None)
     if generate is None or getattr(generate, "_unsloth_routing_replay", False):
@@ -881,6 +910,7 @@ def wrap_vllm_generate(llm):
 
     @functools.wraps(generate)
     def generate_with_routing_record(*args, **kwargs):
+        _check_last_rollout_was_replayed()
         _r2_new_rollout()
         try:
             args, kwargs, _ = _with_prompt_starts(args, kwargs)
@@ -891,9 +921,12 @@ def wrap_vllm_generate(llm):
             return outputs
         try:
             outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-            record_routed_experts(outputs_list, prompt_starts = _prompt_starts(args, kwargs, len(outputs_list)))
+            if not outputs_list:
+                return outputs
+            recorded = record_routed_experts(outputs_list, prompt_starts = _prompt_starts(args, kwargs, len(outputs_list)))
         except Exception as error:
-            warnings.warn(f"Unsloth: routing replay could not record routed experts: {error}")
+            _stop_without_routes(f"the expert choices could not be recorded ({type(error).__name__}: {error})")
+        _check_rollout_has_routes(outputs_list, recorded)
         return outputs
 
     generate_with_routing_record._unsloth_routing_replay = True
@@ -1072,6 +1105,9 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         r2_replayed += len(cols) if from_r2 else 0
     _count("replayed_tokens", replayed)
     _count("unmatched_tokens", unmatched)
+    if torch.is_grad_enabled() and _STATE.generations:
+        _STATE.replayed_in_training += replayed
+        _STATE.unmatched_in_training += unmatched
     if r2_replayed:
         _count("r2_replayed_tokens", r2_replayed)
     if out is None:
