@@ -20521,7 +20521,9 @@ def _save_peft_adapter_into(model, save_directory):
         except BaseException:
             # The new weights are in place: another rank or scale needs the new config too.
             if config.exists() and not weights.exists():
-                os.replace(config, folder / parts[config].name)
+                target = folder / parts[config].name
+                _inherit_target_permissions(config, target)
+                os.replace(config, target)
             raise
         finally:
             for part in parts:

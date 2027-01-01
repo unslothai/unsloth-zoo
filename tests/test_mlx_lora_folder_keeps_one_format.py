@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 import json
+import os
 import shutil
 import types
 from pathlib import Path
@@ -328,6 +329,7 @@ def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatc
     from unsloth_zoo.mlx import utils
 
     folder, _ = old
+    for path in folder.glob("adapter_*"): path.chmod(0o640)
     model, _ = _load(folder) if rank == 4 else _lora(base, r = rank, lora_alpha = 4)
     _train(model)
     replace = utils.os.replace
@@ -340,6 +342,8 @@ def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatc
         with pytest.raises(KeyboardInterrupt):
             model.save_pretrained(str(folder))
     assert _same(_peft_logits(base, folder), _logits(model)) and not list(folder.glob("*.tmp*"))
+    if os.name != "nt":
+        assert {path.stat().st_mode & 0o777 for path in folder.glob("adapter_*")} == {0o640}
 
 
 LOADS = {
@@ -363,6 +367,9 @@ def test_a_peft_lora_reloads_on_the_base_it_was_trained_on(base, old, tmp_path, 
     want = _logits(model)
     assert _same(_logits(load(folder)), want) and _same(_logits(load(folder, **LOADS[how])), want)
     assert _same(_logits(load(folder, quantization_config = None, q_bits = None)), want)
+    # Notebooks write out the defaults.
+    off = dict.fromkeys(["load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning", "force_requantize"], False)
+    assert _same(_logits(load(folder, **off)), want)
     assert _same(_logits(load(folder, load_in_4bit = True)), want) == (how == "4bit")
     assert _same(_logits(load(folder, load_in_4bit = False)), want) == (how == "full")
     if how == "full":
