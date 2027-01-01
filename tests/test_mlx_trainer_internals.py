@@ -2552,6 +2552,53 @@ def test_tokenized_rows_can_be_masked():
     ]
 
 
+@pytest.mark.parametrize("formatting_func", [None, lambda row: row["text"]], ids=["column", "formatting_func"])
+def test_masking_reads_the_text_of_rows_that_have_tokens_too(formatting_func):
+    from unsloth_zoo.mlx.trainer import _create_labeled_batches, train_on_responses_only
+
+    tokenizer = _StreamingTextTokenizer()
+    mask = train_on_responses_only(
+        None, instruction_part="10", response_part="20", tokenizer=tokenizer, return_function=True)
+    padded = {"text": "10 1 20 2", "input_ids": [10, 1, 20, 2, 0, 0, 0], "labels": [10, 1, 20, 2, 0, 0, 0]}
+    for rows, expected in (([padded], [10, 1, 20, 2]), ([{"input_ids": [10, 5, 20, 6]}], [10, 5, 20, 6])):
+        batches = _create_labeled_batches(rows, tokenizer, mask, 1, 8, formatting_func=formatting_func)
+        assert _rows_and_labels(batches) == [(expected, [-100] * 3 + expected[3:])]
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_sampled_vision_rows_are_prepared_once(monkeypatch, streamed):
+    from unsloth_zoo.mlx import trainer as trainer_module
+
+    class Rows:
+        def __init__(self, names):
+            self.names = names
+
+        def __iter__(self):
+            return iter([{"prompt": name} for name in self.names])
+
+    prepared = []
+
+    def prepare(_trainer, rows, *_):
+        return trainer_module._encoded_rows(
+            rows, lambda row: prepared.append(row) or {"input_ids": [1, 2, len(row["prompt"])]})
+
+    monkeypatch.setattr(trainer_module, "_vision_distillation_rows", prepare)
+    monkeypatch.setattr(trainer_module, "_is_vlm_model", lambda model: True)
+    monkeypatch.setattr(trainer_module.MLXGKDTrainer, "_take_processor", lambda *_: (_StreamingTextTokenizer(), None))
+    source = Rows if streamed else lambda names: list(Rows(names))
+    trainer = trainer_module.MLXTrainer(
+        _MinimalTextModel(), None, source(["a"]),
+        args=trainer_module.MLXTrainingConfig(
+            streaming=streamed, max_steps=1, teacher_model_name_or_path="base", gkd_lmbda=1.0),
+    )
+    view = trainer_module._MLXIterableTokenizedDatasetView if streamed else trainer_module._MLXTokenizedDatasetView
+    assert isinstance(trainer.train_dataset, view)
+    assert [row["input_ids"] for row in trainer.train_dataset] == [[1, 2, 1]] and prepared == [{"prompt": "a"}]
+    trainer.train_dataset = source(["bcd"])
+    assert [row["input_ids"] for row in trainer._train_dataset_for_batches()] == [[1, 2, 3]]
+    assert prepared == [{"prompt": "a"}, {"prompt": "bcd"}]
+
+
 def test_response_only_fractional_epochs_match_transformers_step_budget():
     from unsloth_zoo.mlx.trainer import (
         MLXTrainer, MLXTrainingConfig, _resolve_training_steps,

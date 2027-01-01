@@ -3231,7 +3231,7 @@ class MLXTrainer:
         ):
             config = getattr(self.model, "_config", {})
             model_type = config.get("model_type") if isinstance(config, dict) else None
-            self.train_dataset = _MLXTokenizedDatasetView(
+            self._train_dataset = _MLXTokenizedDatasetView(
                 self.train_dataset,
                 self.tokenizer,
                 self.args.max_seq_length,
@@ -3346,8 +3346,11 @@ class MLXTrainer:
     _stage_new_rows = None
 
     def _staged(self, dataset):
-        if self._stage_new_rows is None or dataset is None:
+        # The lazy view only ever wraps rows that are prepared already.
+        if self._stage_new_rows is None or dataset is None or isinstance(dataset, _MLXIterableTokenizedDatasetView):
             return dataset
+        if isinstance(dataset, _MLXTokenizedDatasetView):
+            dataset = dataset._dataset
         if isinstance(dataset, dict):
             return {name: self._staged(split) for name, split in dataset.items()}
         return dataset if _rows_have_labels(dataset) else self._stage_new_rows(dataset)
@@ -11248,7 +11251,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             length_sorted_windows=False, completion_only_loss=None,
                             dataset_name="train_dataset", keep_labels=False):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len].
-    Rows may be tokenized; `keep_labels` trains the labels they bring as they are, else the mask is added."""
+    Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -11267,17 +11270,23 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
     for item in dataset:
-        if isinstance(item, collections.abc.Mapping) and item.get("input_ids") is not None:
-            all_texts.append((_tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss), None))
-            continue
-        row = formatting_func(item) if formatting_func is not None else item
-        # An answer in the prompt is history, which the text alone no longer tells.
-        pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
-        for text in collect_mlx_texts(
-            tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
-        ):
-            if text:
-                all_texts.append((text, pair))
+        tokenized = isinstance(item, collections.abc.Mapping) and item.get("input_ids") is not None
+        texts = []
+        if not (tokenized and keep_labels and item.get("labels") is not None):
+            try:
+                row = formatting_func(item) if formatting_func is not None else item
+            except KeyError:  # it reads a column that tokenized rows no longer have
+                if not tokenized:
+                    raise
+            else:
+                # An answer in the prompt is history, which the text alone no longer tells.
+                pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
+                texts = [(text, pair) for text in collect_mlx_texts(
+                    tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
+                ) if text]
+        if tokenized and not texts:
+            texts = [(_tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss), None)]
+        all_texts.extend(texts)
 
     from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
     finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
