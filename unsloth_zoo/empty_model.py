@@ -1124,10 +1124,14 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.mlp.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
             "model.layers.{kk}.mlp.experts.down_proj_scale_inv",
 
-            # Mixtral, transformers < 5 only (mlp in 5.x)
+            # Mixtral on transformers < 5 (mlp in 5.x), Granite MoE
             "model.layers.{kk}.block_sparse_moe.gate.weight",
+            "model.layers.{kk}.block_sparse_moe.router.weight", # Granite MoE
             "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj",
             "model.layers.{kk}.block_sparse_moe.experts.down_proj",
+            "model.layers.{kk}.shared_mlp.input_linear", # Granite 4
+            "model.layers.{kk}.shared_mlp.output_linear",
+            "model.layers.{kk}.mlp.gate.moe_statics.e_score_correction_bias", # Ernie 4.5 MoE
 
             # Gemma-4: experts and router are siblings of mlp, else left as 1-wide placeholders.
             "model.language_model.layers.{kk}.experts.gate_up_proj",
@@ -1597,6 +1601,23 @@ def vision_tower_census(new_model, reference_model, tower_paths):
     return problems
 
 
+def unfilled_layer_weights(new_model, reference_model):
+    """Names of text layer weights that kept create_empty_model's 1-wide size, so vLLM's weights never reached them."""
+    if reference_model is None: return []
+    rebuilt = dict(new_model.named_parameters())
+    names = []
+    for name, expected in reference_model.named_parameters():
+        if expected.ndim < 2 or not re.search(r"(^|\.)layers\.\d+\.", name): continue
+        if re.search(r"vision|visual|audio|mtp", name): continue
+        got = rebuilt.get(name)
+        if got is None or hasattr(got, "_unsloth_vllm_tp"): continue
+        # bitsandbytes packs 4-bit weights; the logical shape lives on quant_state
+        shape = tuple(getattr(getattr(got, "quant_state", None), "shape", None) or got.shape)
+        if len(shape) == expected.ndim and any(x <= 1 < y for x, y in zip(shape, expected.shape)):
+            names.append(name)
+    return names
+
+
 def vllm_moe_expert_weights(experts, where, config = None, gated = True):
     """With gated = False (Nemotron-H relu2), w13 holds only up_proj."""
     found = _vllm_moe_routed_weights(experts, where, config, gated)
@@ -1973,7 +1994,10 @@ def extract_moe_layers(
         # DeepSeek-V3 noaux_tc router bias (an HF buffer, a float32 vLLM parameter)
         bias = getattr(gate, "e_score_correction_bias", None)
         if bias is not None:
-            store(f"{prefix}.gate.e_score_correction_bias", bias.data)
+            if getattr(config, "model_type", None) == "ernie4_5_moe":
+                store(f"{prefix}.gate.moe_statics.e_score_correction_bias", bias.data[None])
+            else:
+                store(f"{prefix}.gate.e_score_correction_bias", bias.data)
 
     shared_expert_gate = getattr(moe_block, "shared_expert_gate", None)
     if shared_expert_gate is not None:

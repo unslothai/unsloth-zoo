@@ -42,9 +42,20 @@ def _vllm_mixtral_from_hf(hf):
         attn.qkv_proj = _linear(torch.cat([q, k, v]), [q.shape[0], k.shape[0], v.shape[0]])
         attn.o_proj = _linear(sd[f"{p}.self_attn.o_proj.weight"])
         layer.self_attn = attn
+        if f"{p}.shared_mlp.input_linear.weight" in sd:
+            layer.shared_mlp = torch.nn.Module()
+            for name in ("input_linear", "output_linear"):
+                setattr(layer.shared_mlp, name, _linear(sd[f"{p}.shared_mlp.{name}.weight"]))
+        layer.input_layernorm = _linear(sd[f"{p}.input_layernorm.weight"])
+        layer.post_attention_layernorm = _linear(sd[f"{p}.post_attention_layernorm.weight"])
+        layers.append(layer)
+        layer.block_sparse_moe = None
+        if not any(".experts." in k and k.startswith(p + ".") for k in sd):
+            continue
         moe = torch.nn.Module()
-        moe.gate = _linear(sd[f"{p}.{hf_moe}.gate.weight"])
-        w13, w2 = _hf_experts(sd, f"{p}.{hf_moe}", config.num_local_experts)
+        router = f"{p}.{hf_moe}.gate.weight"
+        moe.gate = _linear(sd[router if router in sd else f"{p}.{hf_moe}.router.weight"])
+        w13, w2 = _hf_experts(sd, f"{p}.{hf_moe}", getattr(config, "num_local_experts", 0))
         routed = torch.nn.Module()
         routed.w13_weight = torch.nn.Parameter(w13.clone(), requires_grad = False)
         routed.w2_weight = torch.nn.Parameter(w2.clone(), requires_grad = False)
@@ -52,13 +63,10 @@ def _vllm_mixtral_from_hf(hf):
         moe.experts = torch.nn.Module()
         moe.experts.routed_experts = routed
         layer.block_sparse_moe = moe
-        layer.input_layernorm = _linear(sd[f"{p}.input_layernorm.weight"])
-        layer.post_attention_layernorm = _linear(sd[f"{p}.post_attention_layernorm.weight"])
-        layers.append(layer)
     model.layers = layers
     model.norm = _linear(sd["model.norm.weight"])
     root.model = model
-    root.lm_head = _linear(sd["lm_head.weight"])
+    root.lm_head = _linear(sd["lm_head.weight"]) if "lm_head.weight" in sd else model.embed_tokens
     root.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
     engine = types.SimpleNamespace(model_executor = types.SimpleNamespace(
         driver_worker = types.SimpleNamespace(model_runner = types.SimpleNamespace(model = root))))
@@ -132,10 +140,141 @@ def test_per_expert_w1_w2_w3_modules_alias_stacked_rows():
         assert expert.w2.weight.data_ptr() == w2[e].data_ptr()
 
 
-def test_other_block_sparse_moe_models_are_left_alone(monkeypatch):
+def _tiny_granite(monkeypatch, kind = "GraniteMoe", **overrides):
+    transformers = pytest.importorskip("transformers")
+    if int(transformers.__version__.split(".")[0]) < 5:
+        pytest.skip("transformers 4 names Granite's experts input_linear / output_linear")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 0))
+    kwargs = dict(
+        vocab_size = 64, hidden_size = 16, intermediate_size = 8, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 2, num_local_experts = 4, num_experts_per_tok = 2, max_position_embeddings = 64,
+        tie_word_embeddings = False,
+    )
+    config = getattr(transformers, kind + "Config")(**{**kwargs, **overrides})
+    config.architectures = [kind + "ForCausalLM"]
+    torch.manual_seed(0)
+    hf = getattr(transformers, kind + "ForCausalLM")(config).float().eval()
+    with torch.no_grad():
+        for param in hf.parameters():
+            param.normal_(0, 0.3)
+    return hf, config
+
+
+def _assert_rebuilds(monkeypatch, hf, config):
+    from unsloth_zoo import vllm_utils
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    llm, root = _vllm_mixtral_from_hf(hf)
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
+    storages = {t.untyped_storage().data_ptr() for t in root.parameters()}
+    shapes = {n: p.shape for n, p in hf.named_parameters()}
+    for name, param in rebuilt.named_parameters():
+        assert param.shape == shapes[name], name
+        assert param.untyped_storage().data_ptr() in storages, name
+    ids = torch.randint(1, config.vocab_size, (1, 12), generator = torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-5, atol = 1e-5)
+
+
+@pytest.mark.parametrize("kind,overrides", [
+    ("GraniteMoe", {}),
+    ("GraniteMoe", dict(tie_word_embeddings = True)),
+    ("GraniteMoeShared", dict(shared_intermediate_size = 12)),
+    ("GraniteMoeHybrid", dict(shared_intermediate_size = 12, layer_types = ["attention"] * 2, position_embedding_type = "rope", mamba_n_heads = 4)),
+    # Granite 4.0 Micro: no experts, only shared_mlp
+    ("GraniteMoeHybrid", dict(shared_intermediate_size = 12, layer_types = ["attention"] * 2, num_local_experts = 0, position_embedding_type = "rope", mamba_n_heads = 4)),
+])
+def test_granite_moe_shares_all_weights_with_vllm(monkeypatch, kind, overrides):
+    _assert_rebuilds(monkeypatch, *_tiny_granite(monkeypatch, kind, **overrides))
+
+
+def test_weights_that_vllm_never_handed_over_are_refused(monkeypatch):
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny_granite(monkeypatch)
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    llm, _ = _vllm_mixtral_from_hf(hf)
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    del quant_state_dict["model.layers.1.block_sparse_moe.router.weight"]
+    with pytest.raises(NotImplementedError, match = r"layers\.1\.block_sparse_moe\.router\.weight got no weights"):
+        vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float32)
+
+
+def test_only_a_shrunk_weight_counts_as_unfilled():
+    from unsloth_zoo.empty_model import unfilled_layer_weights
+
+    def model(**weights):
+        root = torch.nn.Module()
+        root.layers = torch.nn.ModuleList([torch.nn.Module()])
+        for name, value in weights.items():
+            setattr(root.layers[0], name, value)
+        return root
+
+    def weight(*shape, **attributes):
+        param = torch.nn.Parameter(torch.zeros(*shape), requires_grad = False)
+        for name, value in attributes.items():
+            setattr(param, name, value)
+        return param
+
+    full = dict(score = weight(16, 1), proj = weight(8, 16), norm = weight(16))
+    assert unfilled_layer_weights(model(**full), model(**full)) == []
+    assert unfilled_layer_weights(model(**{**full, "proj": weight(8, 1)}), model(**full)) == ["layers.0.proj"]
+    for fine in (
+        weight(64, 1, quant_state = types.SimpleNamespace(shape = torch.Size([8, 16]))),  # packed by bitsandbytes
+        weight(1, 16, _unsloth_vllm_tp = (0, (8, 16))),  # one rank's share of a tensor parallel layer
+        weight(128),  # packed into another layout
+    ):
+        assert unfilled_layer_weights(model(**{**full, "proj": fine}), model(**full)) == []
+    # Quantized or LoRA layers keep other names; a head or an embedding is no layer weight.
+    assert unfilled_layer_weights(model(score = weight(16, 1), proj_packed = weight(2, 2)), model(**full)) == []
+    outside = model(**full)
+    outside.lm_head = weight(8, 1)
+    reference = model(**full)
+    reference.lm_head = weight(8, 16)
+    assert unfilled_layer_weights(outside, reference) == []
+    assert unfilled_layer_weights(model(proj = weight(8, 1)), None) == []
+
+
+def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Ernie4_5_MoeForCausalLM") or int(transformers.__version__.split(".")[0]) < 5:
+        pytest.skip("needs transformers 5 Ernie 4.5 MoE")
+    from unsloth_zoo import vllm_utils
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 0))
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    config = transformers.Ernie4_5_MoeConfig(
+        vocab_size = 64, hidden_size = 16, intermediate_size = 8, moe_intermediate_size = 8, num_hidden_layers = 2,
+        num_attention_heads = 4, num_key_value_heads = 2, moe_num_experts = 4, moe_k = 2, moe_layer_start_index = 0,
+        moe_layer_end_index = 1, moe_num_shared_experts = 1, tie_word_embeddings = False,
+    )
+    config.architectures = ["Ernie4_5_MoeForCausalLM"]
+    bias = (62.85 + torch.arange(4.0) * 1e-3)[None]
+    sd = {
+        name: bias if name.endswith("e_score_correction_bias") else torch.randn(param.shape)
+        for name, param in transformers.Ernie4_5_MoeForCausalLM(config).named_parameters()
+    }
+    llm, root = _vllm_mixtral_from_hf(types.SimpleNamespace(config = config, state_dict = lambda: sd))
+    for kk, layer in enumerate(root.model.layers):
+        layer.mlp = layer.block_sparse_moe
+        del layer.block_sparse_moe
+        layer.mlp.gate.e_score_correction_bias = torch.nn.Parameter(bias[0].clone(), requires_grad = False)
+        layer.mlp.shared_experts = shared = torch.nn.Module()
+        gate, up, down = (sd[f"model.layers.{kk}.mlp.shared_experts.{x}_proj.weight"] for x in ("gate", "up", "down"))
+        shared.gate_up_proj = _linear(torch.cat([gate, up]), [gate.shape[0], up.shape[0]])
+        shared.down_proj = _linear(down)
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16)
+    for name, param in rebuilt.named_parameters():
+        if name.endswith("e_score_correction_bias"):
+            assert param.dtype == torch.float32 and torch.equal(param, bias), name
+        else:
+            assert torch.equal(param, sd[name].to(param.dtype)), name
+
+
+def test_unknown_block_sparse_moe_models_are_refused(monkeypatch):
+    # Skipped silently, the trained model kept empty router and expert weights and failed in its first step.
     from unsloth_zoo import vllm_utils
     hf, config = _tiny(monkeypatch)
     llm, _ = _vllm_mixtral_from_hf(hf)
     config.model_type = "phimoe"
-    state_dict, _ = vllm_utils._get_vllm_state_dict(llm, return_state_dict = True, config = config)
-    assert not [k for k in state_dict if ".experts." in k or ".gate." in k]
+    with pytest.raises(NotImplementedError, match = "fast_inference cannot rebuild layer 0"):
+        vllm_utils._get_vllm_state_dict(llm, return_state_dict = True, config = config)
