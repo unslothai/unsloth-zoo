@@ -5189,16 +5189,24 @@ def _raise_vlm_chat_template_error(processor):
     )
 
 
+def _row_chat(row):
+    """A row's `messages` or `conversations` or None, with ShareGPT's keys and role names as role / content messages."""
+    from unsloth_zoo.sharegpt_turns import _standardize_turns
+    turns = row.get("messages")
+    if turns is None:
+        turns = row.get("conversations")
+    elif isinstance(turns, list) and not any(isinstance(turn, dict) and turn.get("from") is not None for turn in turns):
+        return turns
+    return _standardize_turns(turns, row) if isinstance(turns, list) else turns
+
+
 def _select_vlm_messages_or_raw(item):
     if isinstance(item, str):
         return item
     if not isinstance(item, dict):
         return item
-    for key in ("messages", "conversations"):
-        value = item.get(key)
-        if value is not None:
-            return value
-    return item
+    turns = _row_chat(item)
+    return item if turns is None else turns
 
 
 def _select_mlx_messages_or_raw(item):
@@ -5206,11 +5214,8 @@ def _select_mlx_messages_or_raw(item):
         return item
     if not isinstance(item, dict):
         return item
-    for key in ("messages", "conversations"):
-        value = item.get(key)
-        if value is not None:
-            return value
-    return item
+    turns = _row_chat(item)
+    return item if turns is None else turns
 
 
 def _clean_vlm_none_keys(obj):
