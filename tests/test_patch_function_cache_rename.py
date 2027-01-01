@@ -190,3 +190,10 @@ def test_a_written_class_runs_the_library_forward_without_the_kernels_state():
     written = type("Attention", (), {"forward": _replacement([]), "__module__": "unsloth_compiled_module_test"})
     assert U.patch_function(written, "forward", _replacement([]), match_level = "relaxed")
     assert _stash(written)(written(), 5, None, None) == 5
+
+
+def test_every_compiled_loss_takes_targets_shifted_by_the_caller():
+    from unsloth_zoo import compiler
+
+    for template in (getattr(compiler, f"cross_entropy_replacement_{i}") for i in (1, 2, 3)):
+        assert "shift_labels         = explicit_shift_labels is None" in template

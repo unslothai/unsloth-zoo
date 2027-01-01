@@ -3453,6 +3453,12 @@ RETURN_HIDDEN_STATES = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1
 
 n_items = None
 all_locals = locals()
+# Context parallelism hands over targets shifted before the rows were cut; ours would lose one at every cut.
+explicit_shift_labels = None
+for __name in ('loss_kwargs', 'kwargs', 'lm_kwargs'):
+    if explicit_shift_labels is None and type(all_locals.get(__name, None)) is dict:
+        explicit_shift_labels = all_locals[__name].get("shift_labels", None)
+        if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
 if 'loss_kwargs' in all_locals:
     __kwargs = all_locals['loss_kwargs']
     if type(__kwargs) is dict:
@@ -3495,7 +3501,7 @@ elif labels is None:
         logits = logits / (\\4)
         logits = torch.tanh(logits)
         logits = logits * (\\4)
-elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and getattr(self.lm_head, "bias", None) is None:
+elif ((\\2) == () and (\\3) == ()) and (UNSLOTH_ENABLE_CCE and HAS_CUT_CROSS_ENTROPY) and not lm_head_on_old_cuda_arch(lm_head_weight_meta(self.lm_head)) and NOT_RETURN_LOGITS and _can_fuse_loss(self.loss_function) and labels is not None and not requires_grad_ and not lm_head_needs_module_forward(self.lm_head) and explicit_shift_labels is None and getattr(self.lm_head, "bias", None) is None:
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     loss = fused_linear_cross_entropy(
         hidden_states      = _hidden_states,
@@ -3510,13 +3516,14 @@ else:
     # ========= NEW fused =========
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     torch._dynamo.mark_dynamic(_hidden_states, 1)
-    torch._dynamo.mark_dynamic(labels, 1)
+    _labels = labels if explicit_shift_labels is None else explicit_shift_labels
+    torch._dynamo.mark_dynamic(_labels, _labels.dim() - 1)
     loss = unsloth_fused_ce_loss(
         trainer              = None,
         hidden_states        = _hidden_states,
         lm_head_weight       = lm_head_weight,
         lm_head_bias         = lm_head_bias,
-        labels               = labels,
+        labels               = _labels,
         mask                 = None,
         n_items              = n_items,
         scaling              = getattr(self, "accelerator_scaler", None),
@@ -3526,6 +3533,7 @@ else:
         logit_scale_multiply = (\\2) if (\\2) != () else 0,
         logit_scale_divide   = (\\3) if (\\3) != () else 0,
         logit_softcapping    = (\\4) if (\\4) != () else 0,
+        shift_labels         = explicit_shift_labels is None,
     )
 """.replace("__DYNAMO__RECOMPILING__", __DYNAMO__RECOMPILING__)
 
@@ -3682,6 +3690,12 @@ NOT_RETURN_LOGITS = os.environ.get('UNSLOTH_RETURN_LOGITS', '0') == '0'
 RETURN_HIDDEN_STATES = os.environ.get("UNSLOTH_RETURN_HIDDEN_STATES", "0") == "1"
 
 all_locals = locals()
+# Context parallelism hands over targets shifted before the rows were cut; ours would lose one at every cut.
+explicit_shift_labels = None
+for __name in ('loss_kwargs', 'kwargs', 'lm_kwargs'):
+    if explicit_shift_labels is None and type(all_locals.get(__name, None)) is dict:
+        explicit_shift_labels = all_locals[__name].get("shift_labels", None)
+        if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
 n_items = None
 if 'loss_kwargs' in all_locals:
     __kwargs = all_locals['loss_kwargs']
@@ -3731,11 +3745,13 @@ else:
     # ========= NEW fused =========
     _hidden_states, lm_head_weight = lm_head_fake_quantize(self.lm_head, hidden_states\\1)
     torch._dynamo.mark_dynamic(_hidden_states, 1)
-    torch._dynamo.mark_dynamic(labels, 1)
+    _labels = labels if explicit_shift_labels is None else explicit_shift_labels
+    torch._dynamo.mark_dynamic(_labels, _labels.dim() - 1)
     if attention_mask is not None:
         torch._dynamo.mark_dynamic(attention_mask, 1)
     # Prefix tuning makes the mask longer than the labels; the stock forward keeps its tail.
     _mask = \\6
+    if explicit_shift_labels is not None: _mask = None  # padding has no target there
     if _mask is not None and _mask.shape[-1] > labels.shape[-1]:
         _mask = _mask[..., -labels.shape[-1]:]
     loss = unsloth_fused_ce_loss(
@@ -3743,7 +3759,7 @@ else:
         hidden_states        = _hidden_states,
         lm_head_weight       = lm_head_weight,
         lm_head_bias         = lm_head_bias,
-        labels               = labels,
+        labels               = _labels,
         mask                 = _mask,
         n_items              = n_items,
         scaling              = getattr(self, "accelerator_scaler", None),
@@ -3753,6 +3769,7 @@ else:
         logit_scale_multiply = (\\2) if (\\2) != () else 0,
         logit_scale_divide   = (\\3) if (\\3) != () else 0,
         logit_softcapping    = (\\4) if (\\4) != () else 0,
+        shift_labels         = explicit_shift_labels is None,
     )
 """.replace("__DYNAMO__RECOMPILING__", __DYNAMO__RECOMPILING__)
 
