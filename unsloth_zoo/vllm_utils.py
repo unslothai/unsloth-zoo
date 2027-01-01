@@ -11784,7 +11784,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
             except Exception:
                 _saved_peft_config = None
         if _saved_peft_config is not None and _init_changes_the_base(_saved_peft_config.get("init_lora_weights", None)):
-            # Only the LoRA in training still knows what its init took out of the base. The folder holds one adapter.
+            # Only the LoRA in training still knows what its init took out of the base.
             if len(_active_lora_adapters(model)) > 1 or not _saved_adapter_matches_live(model, save_directory):
                 _refuse_changed_base(repr(_saved_peft_config["init_lora_weights"]), source = save_directory)
             return _build_lora_request(model, _saved_adapter_config_directory(), True, lora_request_id)
