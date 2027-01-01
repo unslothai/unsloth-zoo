@@ -233,6 +233,17 @@ class _ChatReader:
 pass
 
 
+def _read_pair(read, prompt, completion):
+    """Reads prompt and completion as the one chat they are: a call and its result may stand on both sides."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not (isinstance(prompt, list) and isinstance(completion, list)):
+        return tuple(read(half) if isinstance(half, list) else half for half in (prompt, completion))
+    chat = prompt + completion
+    turns = read(chat)
+    return (prompt, completion) if turns is chat else (turns[:len(prompt)], turns[len(prompt):])
+pass
+
+
 def _role_and_content(turn):
     # All Unsloth Zoo code licensed under LGPLv3
     turn = {key : value for key, value in turn.items() if value is not None}

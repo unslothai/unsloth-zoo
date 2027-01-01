@@ -40,8 +40,8 @@ def _rows(**columns):
     return [dict(zip(columns, row)) for row in zip(*columns.values())]
 
 
-def _pairs(chats):
-    return _rows(prompt = [chat[:1] for chat in chats], completion = [chat[1:] for chat in chats])
+def _pairs(chats, n = 1):
+    return _rows(prompt = [chat[:n] for chat in chats], completion = [chat[n:] for chat in chats])
 
 
 NONE = [None] * len(TEXTS)
@@ -58,6 +58,8 @@ LINKED = [[
     {"role": "tool", "content": "Seen.", "tool_call_id": "call00001"}, {"role": "assistant", "content": a},
 ] for q, a in TEXTS]
 
+TWO_CALLS = [chat[:3] + chat[1:] for chat in CALLS]
+TWO_LINKED = [chat[:3] + json.loads(json.dumps(chat[1:]).replace("call00001", "call00002")) for chat in LINKED]
 SAME = {
     "human and gpt": (_rows(messages = NAMED), _rows(messages = PLAIN)),
     "other case": (_rows(messages = _chats("User", "Assistant")), _rows(messages = PLAIN)),
@@ -68,6 +70,8 @@ SAME = {
     "pair": (_pairs(NAMED), _pairs(PLAIN)),
     "pair, last row": (_pairs(LATE), _pairs(PLAIN)),
     "calls": (_rows(messages = CALLS), _rows(messages = LINKED)),
+    "pair, cut after the call": (_pairs(CALLS, 2), _pairs(LINKED, 2)),
+    "pair, a call in each half": (_pairs(TWO_CALLS, 3), _pairs(TWO_LINKED, 3)),
     "messages of None": (_rows(messages = NONE, conversations = SHAREGPT), _rows(messages = PLAIN)),
     "pair of None": (_rows(prompt = NONE, completion = NONE, conversations = PLAIN), _rows(messages = PLAIN)),
 }

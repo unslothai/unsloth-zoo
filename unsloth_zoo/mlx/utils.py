@@ -5340,6 +5340,13 @@ def _normalize_mlx_messages(messages, *, is_vlm=False, target=None, row=None):
     return normalized
 
 
+def _normalize_mlx_pair(target, prompt, completion, row):
+    from unsloth_zoo.sharegpt_turns import _read_pair
+    halves = map(_clean_vlm_none_keys, (prompt, completion))
+    halves = [[half] if isinstance(half, dict) and "role" in half and "content" in half else half for half in halves]
+    return [_normalize_mlx_messages(half) for half in _read_pair(partial(_read_mlx_turns, target, row=row), *halves)]
+
+
 def _normalize_vlm_messages(messages, processor=None, row=None):
     return _normalize_mlx_messages(messages, is_vlm=True, target=processor, row=row)
 
@@ -5749,7 +5756,9 @@ def _vlm_row_template_options(row, messages):
 
 
 def _vlm_prompt_completion(row, processor=None):
-    prompt, completion = (_read_mlx_turns(processor, row.get(key, ""), is_vlm=True, row=row) for key in ("prompt", "completion"))
+    from unsloth_zoo.sharegpt_turns import _read_pair
+    read = partial(_read_mlx_turns, processor, is_vlm=True, row=row)
+    prompt, completion = _read_pair(read, row.get("prompt", ""), row.get("completion", ""))
     if processor is not None and isinstance(prompt, list):
         turns = completion if isinstance(completion, list) else []
         turns = _place_vlm_column_images(processor, row, prompt + turns)
@@ -6074,8 +6083,7 @@ def _tokenize_mlx_conversational_prompt_completion(
     state=None,
 ):
     row = {"tools": tools, "chat_template_kwargs": chat_template_kwargs}
-    prompt_messages = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer, row=row)
-    completion_messages = _normalize_mlx_messages(completion, is_vlm=False, target=tokenizer, row=row)
+    prompt_messages, completion_messages = _normalize_mlx_pair(tokenizer, prompt, completion, row)
     template_kwargs = dict(chat_template_kwargs or {})
     prompt_ids = _apply_mlx_chat_template_ids(
         tokenizer,
@@ -6356,7 +6364,7 @@ def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_
     """How many tokens of `text` belong to the pair's prompt; None when `text` does not start with it."""
     prompt, completion = row["prompt"], row["completion"]
     if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
-        prompt, completion = (_normalize_mlx_messages(half, target=tokenizer, row=row) for half in (prompt, completion))
+        prompt, completion = _normalize_mlx_pair(tokenizer, prompt, completion, row)
         options = {"tools": _mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}), "tokenize": False}
         options.pop("continue_final_message", None)  # refused beside add_generation_prompt
         render = partial(tokenizer.apply_chat_template, **options)

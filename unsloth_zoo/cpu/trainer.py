@@ -2561,6 +2561,9 @@ def _conversations_beside_trl(dataset, args, formatting_func):
 
 
 def _read_row(row, columns, read, renamed):
+    if len(columns) == 2:
+        from unsloth_zoo.sharegpt_turns import _read_pair
+        return dict(zip(columns, _read_pair(lambda turns: read(turns, renamed, row), *(row[name] for name in columns))))
     return {name: read(row[name], renamed, row) if isinstance(row[name], list) else row[name] for name in columns}
 
 

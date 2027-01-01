@@ -4743,7 +4743,7 @@ def sft_prepare_dataset(
             if training_chat_template is not None:
                 _shared_template_kwargs["chat_template"] = training_chat_template
 
-            from unsloth_zoo.sharegpt_turns import _ChatReader
+            from unsloth_zoo.sharegpt_turns import _ChatReader, _read_pair
 
             def _with_parts(messages):
                 if not is_vlm: return messages
@@ -4761,14 +4761,20 @@ def sft_prepare_dataset(
                 _template_text(training_chat_template or chat_template),
             )
 
-            def _clean_messages(messages, row = None):
+            def _without_none(messages):
                 # Arrow fills missing keys with None, which `is defined` template checks then index.
-                messages = [
+                return [
                     {k: v for k, v in message.items() if v is not None}
                     if isinstance(message, dict) else message
                     for message in messages
                 ]
-                return _with_parts(read_turns(messages, from_other_keys, row))
+
+            def _clean_messages(messages, row = None):
+                return _with_parts(read_turns(_without_none(messages), from_other_keys, row))
+
+            def _clean_pair(row):
+                halves = _without_none(row["prompt"]), _without_none(row["completion"])
+                return map(_with_parts, _read_pair(lambda turns: read_turns(turns, row = row), *halves))
 
             stops = _ChatStops(tokenizer, lambda messages: processing_class.apply_chat_template(
                 _clean_messages(messages), tokenize = False, **_shared_template_kwargs,
@@ -4827,8 +4833,7 @@ def sft_prepare_dataset(
                     template_kwargs = {**(example.get("chat_template_kwargs") or {}), **_shared_template_kwargs}
                     # Llama renders tool instructions even for an empty list.
                     tools = _row_tools(example) or None
-                    prompt = _clean_messages(example["prompt"], example)
-                    completion = _clean_messages(example["completion"], example)
+                    prompt, completion = _clean_pair(example)
                     prompt_ids = processing_class.apply_chat_template(
                         prompt, tokenize=True,
                         add_generation_prompt=True, return_dict=False,
@@ -4867,8 +4872,7 @@ def sft_prepare_dataset(
                 groups = []
                 batch_rows = list(range(len(rows)))
                 if _is_conv:
-                    prompts = [_clean_messages(row["prompt"], row) for row in rows]
-                    completions = [_clean_messages(row["completion"], row) for row in rows]
+                    prompts, completions = zip(*map(_clean_pair, rows))
                     pcs = [prompt + completion for prompt, completion in zip(prompts, completions)]
                     groups = _shared_calls(rows, prompts, pcs)
                     if not groups: batch_rows = []
