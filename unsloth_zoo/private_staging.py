@@ -3,11 +3,28 @@
 
 """Stdlib only: torch may be absent on the MLX path."""
 
+import contextlib
+import functools
+import hashlib
 import os
+import platform
+import re
 import shutil
 import stat
+import sys
+import tempfile
+import time
 
-__all__ = ["precreate_private_temp", "current_umask", "keep_mode", "copy_keep_mode", "copytree_keep_mode"]
+__all__ = ["precreate_private_temp", "current_umask", "keep_mode", "copy_keep_mode", "copytree_keep_mode",
+           "new_weights_staging", "clear_weights_staging", "weights_staging", "STAGING_NOT_TO_PUSH"]
+
+# Studio removes folders with this prefix when it stops an export, and after a crash at its next start.
+_STAGING = ".unsloth-merged-"
+_STAGING_OWNER = re.compile(re.escape(_STAGING) + r"h([0-9a-f]{8})-([0-9]+)-[a-z0-9_]+")
+# For upload_folder(ignore_patterns = ...), which sends names with a leading dot.
+STAGING_NOT_TO_PUSH = (_STAGING + "*", "*/" + _STAGING + "*")
+_LEFT_BY_EARLIER_RELEASES = re.compile(r"\.model[^/]*\.safetensors(\.index\.json)?\.unsloth-tmp")
+_OTHER_HOST_SECONDS = 24 * 3600
 
 
 def precreate_private_temp(temporary, final):
@@ -26,6 +43,97 @@ def precreate_private_temp(temporary, final):
     except OSError:
         return
     os.close(fd)
+
+
+@functools.lru_cache(maxsize = None)
+def _host():
+    """Names whoever can look up our process number. Containers and cloned machines share host names, but not those."""
+    name = platform.node()
+    if sys.platform == "linux":
+        try:
+            with open("/proc/sys/kernel/random/boot_id", encoding = "ascii") as f:
+                name += f.read() + os.readlink("/proc/self/ns/pid")
+        except (OSError, ValueError):
+            name += os.urandom(8).hex()  # unknown: only the age of a folder counts
+    return hashlib.sha256(name.encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def _pid_alive(pid):
+    if os.name == "nt":  # os.kill(pid, 0) would end the process there
+        try:
+            import psutil
+            return psutil.pid_exists(pid)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass
+    return True
+
+
+def _long_path(path):
+    """Our folder's name adds 45 characters, and Windows needs this prefix for paths over 260."""
+    if os.name != "nt" or len(os.path.abspath(path)) < 150 or str(path).startswith("\\\\?\\"):
+        return path
+    path = os.path.abspath(path)
+    return "\\\\?\\UNC" + path[1:] if path.startswith("\\\\") else "\\\\?\\" + path
+
+
+def _last_written(folder):
+    def unreadable(error):
+        raise error
+    paths = [folder]
+    for root, folders, files in os.walk(folder, onerror = unreadable):
+        paths += [os.path.join(root, name) for name in (*folders, *files)]
+    return max(os.lstat(path).st_mtime for path in paths)
+
+
+def new_weights_staging(folder):
+    """A private folder inside `folder` for weights that are not complete yet. The name says which process owns it."""
+    clear_weights_staging(folder)
+    return tempfile.mkdtemp(prefix = f"{_STAGING}h{_host()}-{os.getpid()}-", dir = _long_path(folder))
+
+
+def clear_weights_staging(folder):
+    """Removes the staging folders that killed processes left in `folder`, and nothing else. A process of another
+    computer or container cannot be asked, so its folder goes when it is a day old; so do the files of earlier releases."""
+    folder = _long_path(folder)
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        owner = _STAGING_OWNER.fullmatch(name)
+        path = os.path.join(folder, name)
+        if _LEFT_BY_EARLIER_RELEASES.fullmatch(name):
+            with contextlib.suppress(OSError):
+                left = os.lstat(path)
+                if stat.S_ISREG(left.st_mode) and time.time() - left.st_mtime > _OTHER_HOST_SECONDS:
+                    os.unlink(path)
+            continue
+        if owner is None or os.path.islink(path) or not os.path.isdir(path):
+            continue
+        if owner[1] == _host():
+            abandoned = not _pid_alive(int(owner[2]))
+        else:
+            try:
+                abandoned = time.time() - _last_written(path) > _OTHER_HOST_SECONDS
+            except OSError:
+                continue
+        if abandoned:
+            shutil.rmtree(path, ignore_errors = True)
+
+
+@contextlib.contextmanager
+def weights_staging(folder):
+    staging = new_weights_staging(folder)
+    try:
+        yield staging
+    finally:
+        shutil.rmtree(staging, ignore_errors = True)
 
 
 def current_umask():

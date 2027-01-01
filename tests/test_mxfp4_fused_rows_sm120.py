@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on GeForce RTX 40, 192 elsewhere (no GPU needed)."""
-
 import os
 import subprocess
 import sys
@@ -11,6 +9,7 @@ import types
 
 import pytest
 import torch
+import torch.utils.checkpoint
 
 import unsloth_zoo.mxfp4_gemm as mg
 import unsloth_zoo.temporary_patches.moe_utils as mu
@@ -57,6 +56,89 @@ def test_other_archs_keep_192(arch, capability):
 @pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 4060 Laptop GPU"])
 def test_rtx40_fuses_below_384(arch, rows, want, name):
     assert fused(arch((8, 9), name = name), rows) is want
+
+
+@pytest.mark.parametrize("rows, want", [(191, True), (192, True), (256, True), (319, True), (320, False), (1024, False)])
+@pytest.mark.parametrize("name", ["NVIDIA GeForce RTX 3090", "NVIDIA GeForce RTX 3060"])
+def test_rtx30_fuses_below_320(arch, rows, want, name):
+    assert fused(arch((8, 6), name = name), rows) is want
+
+
+@pytest.mark.parametrize("name", [
+    "NVIDIA RTX A6000", "NVIDIA RTX A4000", "NVIDIA A10G", "NVIDIA GeForce RTX 3060 Laptop GPU", "NVIDIA GeForce RTX 3080 Ti Laptop GPU",
+])
+def test_other_sm86_cards_keep_192(arch, name):
+    param = arch((8, 6), name = name)
+    assert fused(param, 191)
+    assert not fused(param, 192)
+    assert not fused(param, 319)
+
+
+def test_rtx30_switches_win(arch, monkeypatch):
+    param = arch((8, 6), name = "NVIDIA GeForce RTX 3060")
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_MAX_ROWS", "192")
+    assert fused(param, 191) and not fused(param, 192)
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_MAX_ROWS", "1024")
+    assert fused(param, 1023) and not fused(param, 1024)
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "1")
+    assert fused(param, 4096)
+    for mode in ("0", "dequant"):
+        monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", mode)
+        assert not fused(param, 1)
+
+
+def _run_chain(monkeypatch, counts, checkpoint, layers = 3):
+    from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
+    cuda, calls = torch.device("cuda", 0), []
+    gen = torch.Generator().manual_seed(0)
+    counts = torch.tensor(counts, dtype = torch.int32)
+    offsets, owner = counts.cumsum(0).to(torch.int32), torch.repeat_interleave(torch.arange(len(counts)), counts)
+
+    def kernel(x, blocks, scales, counts, transpose_b = True, addend = None):
+        calls.append(transpose_b)
+        weight = mxfp4_dequantize_torch(blocks, scales.cpu_scales, dtype = x.dtype)
+        weight = weight.transpose(-2, -1) if transpose_b else weight
+        out = x.new_zeros(x.shape[0], weight.shape[2])
+        for e in owner.unique().tolist():
+            out = out.index_add(0, (owner == e).nonzero()[:, 0], x[owner == e] @ weight[e])
+        return out if addend is None else out + addend
+
+    monkeypatch.setattr(mg, "mxfp4_expert_grouped_mm", kernel)
+    params = []
+    for _ in range(layers):
+        blocks = torch.randint(0, 256, (len(counts), 32, 1, 16), dtype = torch.uint8, generator = gen)
+        scales = torch.randint(118, 124, (len(counts), 32, 1), dtype = torch.uint8, generator = gen)
+        params.append(types.SimpleNamespace(
+            device = cuda, shape = blocks.shape, data = blocks, mxfp4_scales = types.SimpleNamespace(device = cuda, cpu_scales = scales),
+        ))
+
+    def layer(x, param):
+        for transpose_b in (True, False):
+            def provider(transpose = transpose_b):
+                return mxfp4_dequantize_torch(param.data, param.mxfp4_scales.cpu_scales, transpose = transpose)
+            param.dequantize = lambda dtype, token_counts = None, transpose = None: provider(transpose)
+            x = mu._mxfp4_base_grouped_mm(x, offsets, counts, provider, True, (param, transpose_b))
+        return x / x.detach().abs().amax().clamp_min(1e-6)
+
+    start = x = torch.randn(len(owner), 32, generator = gen).to(torch.bfloat16).requires_grad_()
+    for param in params:
+        x = torch.utils.checkpoint.checkpoint(layer, x, param, use_reentrant = False) if checkpoint else layer(x, param)
+    x.float().square().sum().backward()
+    return x.detach().float(), start.grad.float(), len(calls)
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+@pytest.mark.parametrize("counts", [[256] * 2, [765, 0, 2]], ids = ["even", "one_expert_takes_all"])
+def test_rtx30_runs_the_kernel_in_every_layer(arch, monkeypatch, counts, checkpoint):
+    arch((8, 6), name = "NVIDIA GeForce RTX 3060")
+    out, grad, calls = _run_chain(monkeypatch, counts, checkpoint)
+    assert calls == (12 if checkpoint else 6)
+    arch((8, 6), name = "NVIDIA GeForce RTX 3060 Laptop GPU")
+    want, want_grad, calls = _run_chain(monkeypatch, counts, checkpoint)
+    assert calls == 0
+    for got, ref in ((out, want), (grad, want_grad)):
+        assert ref.abs().max() > 0
+        torch.testing.assert_close(got, ref, rtol = 2e-2, atol = 2e-2 * ref.abs().max().item())
 
 
 @pytest.mark.parametrize("name", ["NVIDIA L4", "NVIDIA L40S", "NVIDIA RTX 4000 Ada Generation", "NVIDIA RTX 6000 Ada Generation"])

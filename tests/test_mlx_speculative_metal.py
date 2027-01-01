@@ -7868,6 +7868,21 @@ def test_sampled_top_k_orders_ties_across_partial_simd_groups():
         assert values[:, 0].tolist() == [[row[i] for i in order] for row, order in zip(rows, expected)]
 
 
+def _lowest_ids_of_top_k(logprobs, top_k):
+    """apply_top_k, but of equal scores the lowest ids stay: which ones argpartition keeps depends on the MLX version."""
+    rows = [sorted(range(len(row)), key = row.__getitem__, reverse = True)[:top_k] for row in logprobs.tolist()]
+    kept = mx.array(rows)
+    return mx.put_along_axis(mx.full(logprobs.shape, -mx.inf, logprobs.dtype), kept, mx.take_along_axis(logprobs, kept, axis = -1), axis = -1)
+
+
+def _top_p_with_ties(sample_utils, logprobs, top_p):
+    """apply_top_p, but mlx-lm before 0.32 cuts some scores equal to the last one kept, and needs exact sums to 1."""
+    exact = logprobs.astype(mx.float32)
+    kept = sample_utils.apply_top_p(exact - mx.logsumexp(exact, axis = -1, keepdims = True), top_p) > -mx.inf
+    least = mx.min(mx.where(kept, logprobs, mx.array(mx.inf, logprobs.dtype)), axis = -1, keepdims = True)
+    return mx.where(logprobs >= least, logprobs, mx.array(-mx.inf, logprobs.dtype))
+
+
 def test_sampled_top_k_logits_matches_stock_sampler():
     from mlx_lm import sample_utils
     from unsloth_zoo.mlx import inference, speculative as S
@@ -7880,7 +7895,11 @@ def test_sampled_top_k_logits_matches_stock_sampler():
         logits = logits.at[0].multiply(0)  # all tied
         logits[1, 3:], logits[2, 4100] = -mx.inf, 60.0   # three tokens left; one holds all the mass
         logits[3] = -mx.inf   # none left
-        positions = mx.array([0, 1, 1, 2, 5, 5, 6, 7, 10, 11, 11, 12, 13, 14, 15, 16], mx.int32)
+        # top_p cuts inside the top k only when a few tokens, here often tied, hold the mass.
+        peaked = mx.full((48, 4101), -20.0, dtype)
+        peaked[:, 4090:] = (mx.random.randint(0, 7, (48, 11)) / 2).astype(dtype)
+        logits = mx.concatenate([logits, peaked])
+        positions = mx.array([0, 1, 1, 2, 5, 5, 6, 7, 10, 11, 11, 12, 13, 14, 15, 16, *range(17, 65)], mx.int32)
         for params in (
             SamplingParams(temperature = 1.0, top_p = 0.95, top_k = 20, seed = 42),
             SamplingParams(temperature = 0.7, top_p = 0.8, min_p = 0.05, top_k = 12, seed = 7),
@@ -7899,10 +7918,10 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             lp = logits - mx.logsumexp(logits, axis = -1, keepdims = True)
             filtered = lp
             if 0 < params.top_p < 1:
-                filtered = sample_utils.apply_top_p(filtered, params.top_p)
+                filtered = _top_p_with_ties(sample_utils, filtered, params.top_p)
             if params.min_p:
                 filtered = sample_utils.apply_min_p(filtered, params.min_p, 1)
-            filtered = sample_utils.apply_top_k(filtered, params.top_k)
+            filtered = _lowest_ids_of_top_k(filtered, params.top_k)
             ref_tok = mx.vmap(lambda r, k: mx.random.categorical(r * (1 / params.temperature), key = k))(filtered, ref_keys)
             ref_sc = mx.take_along_axis(lp, ref_tok[:, None], axis = -1)[:, 0]
             got_tok, got_sc = inference._sampled_top_k_logits(

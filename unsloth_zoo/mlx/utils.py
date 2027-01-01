@@ -48,7 +48,7 @@ from packaging.version import Version as _Version
 
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
-from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.private_staging import keep_mode, precreate_private_temp, weights_staging
 from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
@@ -5189,28 +5189,66 @@ def _raise_vlm_chat_template_error(processor):
     )
 
 
-def _select_vlm_messages_or_raw(item):
+_MLX_CHAT_READERS = weakref.WeakKeyDictionary()
+
+
+def _read_mlx_turns(target, turns, *, is_vlm=False, renamed=False, row=None):
+    from unsloth_zoo.sharegpt_turns import _ChatReader
+    if target is None or not isinstance(turns, list):
+        return turns
+    if not isinstance(row, Mapping): row = None
+    template = getattr(target, "chat_template", None) or getattr(_get_processor_tokenizer(target), "chat_template", None)
+    try:
+        known, readers = _MLX_CHAT_READERS[target]
+        if known == template and is_vlm in readers: return readers[is_vlm](turns, renamed, row)
+    except (KeyError, TypeError):
+        known, readers = None, {}
+    if known != template: readers = {}
+    try: owner = weakref.ref(target)
+    except TypeError: owner = lambda: target
+    read = readers[is_vlm] = _ChatReader(lambda turns, row: _render_mlx_messages(owner(), turns, is_vlm=is_vlm, row=row), template)
+    try: _MLX_CHAT_READERS[target] = template, readers
+    except TypeError: pass
+    return read(turns, renamed, row)
+
+
+def _row_chat(row, target=None, *, is_vlm=False):
+    from unsloth_zoo.sharegpt_turns import _standardize_turns
+    turns = row.get("messages")
+    if turns is None:
+        turns = row.get("conversations")
+    elif isinstance(turns, list) and not any(isinstance(turn, dict) and turn.get("from") is not None for turn in turns):
+        return _read_mlx_turns(target, turns, is_vlm=is_vlm, row=row)
+    if isinstance(turns, list):
+        turns = _read_mlx_turns(target, _standardize_turns(turns, row), is_vlm=is_vlm, renamed=True, row=row)
+    return turns
+
+
+def _no_chat_error(row):
+    names = [name for name in ("messages", "conversations") if name in row]
+    if names:
+        return ValueError(
+            f"Unsloth MLX: a row holds no chat, its {' and '.join(f'`{name}`' for name in names)} "
+            f"{'are' if len(names) > 1 else 'is'} empty: {str(row)[:200]}. Leave such rows out with `dataset.filter`."
+        )
+
+
+def _select_vlm_messages_or_raw(item, processor=None):
     if isinstance(item, str):
         return item
     if not isinstance(item, dict):
         return item
-    for key in ("messages", "conversations"):
-        value = item.get(key)
-        if value is not None:
-            return value
-    return item
+    turns = _row_chat(item, processor, is_vlm=True)
+    return item if turns is None else turns
 
 
-def _select_mlx_messages_or_raw(item):
+def _select_mlx_messages_or_raw(item, target=None, *, is_vlm=False):
     if isinstance(item, str):
         return item
     if not isinstance(item, dict):
         return item
-    for key in ("messages", "conversations"):
-        value = item.get(key)
-        if value is not None:
-            return value
-    return item
+    turns = _row_chat(item, target, is_vlm=is_vlm)
+    return item if turns is None else turns
 
 
 def _clean_vlm_none_keys(obj):
@@ -5226,12 +5264,13 @@ def _clean_vlm_none_keys(obj):
     return obj
 
 
-def _normalize_mlx_messages(messages, *, is_vlm=False):
+def _normalize_mlx_messages(messages, *, is_vlm=False, target=None, row=None):
     if isinstance(messages, str):
         return messages
     messages = _clean_vlm_none_keys(messages)
     if isinstance(messages, dict) and "role" in messages and "content" in messages:
         messages = [messages]
+    messages = _read_mlx_turns(target, messages, is_vlm=is_vlm, row=row)
     if not isinstance(messages, list):
         kind = "VLM" if is_vlm else "text"
         raise TypeError(
@@ -5301,8 +5340,15 @@ def _normalize_mlx_messages(messages, *, is_vlm=False):
     return normalized
 
 
-def _normalize_vlm_messages(messages):
-    return _normalize_mlx_messages(messages, is_vlm=True)
+def _normalize_mlx_pair(target, prompt, completion, row):
+    from unsloth_zoo.sharegpt_turns import _read_pair
+    halves = map(_clean_vlm_none_keys, (prompt, completion))
+    halves = [[half] if isinstance(half, dict) and "role" in half and "content" in half else half for half in halves]
+    return [_normalize_mlx_messages(half) for half in _read_pair(partial(_read_mlx_turns, target, row=row), *halves)]
+
+
+def _normalize_vlm_messages(messages, processor=None, row=None):
+    return _normalize_mlx_messages(messages, is_vlm=True, target=processor, row=row)
 
 
 def _collapse_vlm_assistant_content(messages):
@@ -5606,7 +5652,7 @@ def _render_vlm_messages(
 ):
     if isinstance(messages, str):
         return messages
-    messages = _normalize_vlm_messages(messages)
+    messages = _normalize_vlm_messages(messages, processor, {"chat_template_kwargs": template_options})
     normalize_vlm_processor_chat_template(processor, strict=False)
     tokenizer = _get_processor_tokenizer(processor)
     renderer = processor if callable(getattr(processor, "apply_chat_template", None)) else tokenizer
@@ -5710,7 +5756,9 @@ def _vlm_row_template_options(row, messages):
 
 
 def _vlm_prompt_completion(row, processor=None):
-    prompt, completion = row.get("prompt", ""), row.get("completion", "")
+    from unsloth_zoo.sharegpt_turns import _read_pair
+    read = partial(_read_mlx_turns, processor, is_vlm=True, row=row)
+    prompt, completion = _read_pair(read, row.get("prompt", ""), row.get("completion", ""))
     if processor is not None and isinstance(prompt, list):
         turns = completion if isinstance(completion, list) else []
         turns = _place_vlm_column_images(processor, row, prompt + turns)
@@ -5730,7 +5778,7 @@ def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
 
     tokenizer = _get_processor_tokenizer(target)
     normalize_mlx_chat_template(tokenizer, is_vlm=False, strict=True)
-    messages = _normalize_mlx_messages(messages, is_vlm=False)
+    messages = _normalize_mlx_messages(messages, is_vlm=False, target=target, row=row)
     if isinstance(messages, str):
         return messages
     template_kwargs = {"add_generation_prompt": False}
@@ -5781,7 +5829,7 @@ def render_mlx_chat_example(
         if isinstance(value, str) and value:
             return value
 
-    messages = _select_mlx_messages_or_raw(item)
+    messages = _select_mlx_messages_or_raw(item, target, is_vlm=is_vlm)
     if messages is not item:
         return _render_mlx_messages(target, messages, is_vlm=is_vlm, row=item)
 
@@ -5815,6 +5863,8 @@ def render_mlx_chat_example(
         if prompt is not None or completion is not None:
             return (prompt or "") + (completion or "")
 
+    if item.get(dataset_text_field) is None and (error := _no_chat_error(item)):
+        raise error
     return None
 
 
@@ -6032,8 +6082,8 @@ def _tokenize_mlx_conversational_prompt_completion(
     completion_only_loss=None,
     state=None,
 ):
-    prompt_messages = _normalize_mlx_messages(prompt, is_vlm=False)
-    completion_messages = _normalize_mlx_messages(completion, is_vlm=False)
+    row = {"tools": tools, "chat_template_kwargs": chat_template_kwargs}
+    prompt_messages, completion_messages = _normalize_mlx_pair(tokenizer, prompt, completion, row)
     template_kwargs = dict(chat_template_kwargs or {})
     prompt_ids = _apply_mlx_chat_template_ids(
         tokenizer,
@@ -6297,17 +6347,56 @@ def _tokenize_mlx_prompt_completion_row(
     )
 
 
+def _mlx_answers_in_prompt(row, response_part=None):
+    """Whether a pair's prompt may hold answers; `response_part` opens one in plain text."""
+    if not isinstance(row, Mapping) or "prompt" not in row or "completion" not in row:
+        return False
+    prompt = row["prompt"]
+    if _looks_like_mlx_chat_value(prompt):
+        return isinstance(prompt, list) and any(turn.get("role") not in ("system", "developer", "user", "tool") for turn in prompt)
+    if not isinstance(prompt, str):
+        return False
+    marker = (response_part or "").strip()
+    return not marker or marker in prompt.rstrip().removesuffix(marker)
+
+
+def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_field="text"):
+    """How many tokens of `text` belong to the pair's prompt; None when `text` does not start with it."""
+    prompt, completion = row["prompt"], row["completion"]
+    if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
+        prompt, completion = _normalize_mlx_pair(tokenizer, prompt, completion, row)
+        options = {"tools": _mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}), "tokenize": False}
+        options.pop("continue_final_message", None)  # refused beside add_generation_prompt
+        render = partial(tokenizer.apply_chat_template, **options)
+        rendered = render(prompt, add_generation_prompt=True)
+        if text.startswith(rendered):
+            prompt = rendered
+        else:
+            full_text, end = _split_rendered_chat(render, rendered, prompt, completion)
+            prompt = full_text[:end]
+    else:
+        prompt = _render_mlx_prompt_completion_texts(tokenizer, row, dataset_text_field=dataset_text_field)[0]
+    if not text.startswith(prompt):
+        return None
+    # Encoding only the completion is the cheaper way to find where the prompt ends.
+    tail = list(encode_mlx_text(tokenizer, text[len(prompt):], add_special_tokens=False))
+    for end in (len(input_ids), len(input_ids) - 1):        # an EOS may have been added
+        if tail and input_ids[max(end - len(tail), 0):end] == tail:
+            return end - len(tail)
+    return _mlx_prompt_completion_boundary(encode_mlx_text(tokenizer, prompt), input_ids, strict=False)
+
+
 ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
 
 
 def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_generation_prompt=False):
     messages = (
         item if _looks_like_mlx_chat_messages(item)
-        else _select_mlx_messages_or_raw(item)
+        else _select_mlx_messages_or_raw(item, tokenizer)
     )
     if messages is item and not _looks_like_mlx_chat_messages(messages):
         return None
-    messages = _normalize_mlx_messages(messages, is_vlm=False)
+    messages = _normalize_mlx_messages(messages, is_vlm=False, target=tokenizer, row=item)
     if isinstance(messages, str):
         return None
     template_kwargs = (
@@ -10434,7 +10523,7 @@ def _collate_formatted_vlm_rows(formatted_items, processor, max_seq_length, imag
     all_suffixes = []
 
     for item in formatted_items:
-        raw = _select_vlm_messages_or_raw(item)
+        raw = _select_vlm_messages_or_raw(item, processor)
         if raw is not item:
             read = _read_vlm_image_column(item, raw, processor, reject_mlx_valued)
             raw, item = _place_vlm_column_images(processor, read, raw), read
@@ -15656,6 +15745,9 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
         raise
 
     adapter_config = _enrich_mlx_adapter_config(model, adapter_config or {})
+    # After the new weights are in place: an interrupt here loses neither LoRA.
+    if _holds_peft_adapter(path):
+        _move_aside_lora_adapter(path, "earlier_peft_adapter", keep="adapters.safetensors")
     if adapter_config:
         with open(path / "adapter_config.json", "w", encoding="utf-8") as f:
             json.dump(adapter_config, f, indent=2)
@@ -17718,9 +17810,10 @@ def _restore_mlx_gguf_source_layout(path):
     for file in files:
         tensors, shards[file.name] = shards[file.name], sorted(shards[file.name])
         if tensors:
-            tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-            mx.save_safetensors(str(tmp_file), tensors, metadata={"format": "mlx"})
-            os.replace(tmp_file, file)
+            with weights_staging(file.parent) as staging:
+                tmp_file = Path(staging, file.name)
+                mx.save_safetensors(str(tmp_file), tensors, metadata={"format": "mlx"})
+                os.replace(tmp_file, file)
         else:
             file.unlink()
         del tensors
@@ -17812,11 +17905,12 @@ def _prepare_mlx_gguf_export_directory(
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
             unread.clear()
             copies = _copied_tensors(file, copied)
-            _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
-            os.replace(tmp_file, file)
+            with weights_staging(file.parent) as staging:
+                tmp_file = Path(staging, file.name)
+                _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
+                os.replace(tmp_file, file)
             rewritten += file_rewritten
 
     index_path = path / "model.safetensors.index.json"
@@ -19264,13 +19358,14 @@ def _prepare_moe_gguf_export_directory(
                 for expert, expert_name in enumerate(expert_names):
                     updated[expert_name] = tensor[expert]
             name_map[name] = expert_names
-        tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
         held = {id(value): name for name, value in tensors.items()}
         kept = {name: held[id(value)] for name, value in updated.items() if id(value) in held}
         copies = _copied_tensors(file, kept.values())
         tensors.clear()
-        _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
-        os.replace(tmp_file, file)
+        with weights_staging(file.parent) as staging:
+            tmp_file = Path(staging, file.name)
+            _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
+            os.replace(tmp_file, file)
 
     index_path = path / "model.safetensors.index.json"
     if name_map and index_path.exists():
@@ -20080,16 +20175,30 @@ _LORA_ADAPTER_FILES = (
 )
 
 
-def _move_aside_lora_adapter(directory):
+_PEFT_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+
+
+def _holds_peft_adapter(directory):
+    return any((Path(directory) / name).is_file() for name in _PEFT_WEIGHT_FILES)
+
+
+def _adapter_format_in(files):
+    """MLX wins when both are present: an earlier version wrote MLX files into a PEFT LoRA's folder."""
+    if "adapters.safetensors" in files:
+        return "mlx"
+    return None if set(files).isdisjoint(_PEFT_WEIGHT_FILES) else "peft"
+
+
+def _move_aside_lora_adapter(directory, folder_name="lora_adapter_before_merge", keep=None):
     """Move an earlier adapter aside rather than delete it: it may be the only copy."""
-    if not (directory / "adapter_config.json").is_file():
+    if not (directory / "adapter_config.json").is_file() and not _holds_peft_adapter(directory):
         return
-    target, suffix = directory / "lora_adapter_before_merge", 1
+    target, suffix = directory / folder_name, 1
     while os.path.lexists(target):
         suffix += 1
-        target = directory / f"lora_adapter_before_merge_{suffix}"
+        target = directory / f"{folder_name}_{suffix}"
     target.mkdir(mode=0o700)
-    moved = [directory / name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
+    moved = [directory / name for name in _LORA_ADAPTER_FILES if name != keep and (directory / name).is_file()]
     # Resolve the entire chain before moving any of its targets.
     links = {p: p.resolve(strict=True) for p in moved if p.is_symlink()}
     for source, dest in links.items():
@@ -20357,7 +20466,7 @@ def _push_lora_adapters_to_hub(
             create_pr=create_pr,
             revision=revision,
             allow_patterns=_lora_allow_patterns,
-            # A repo holding both formats does not load; the stale weights are deleted.
+            # PEFT files do not load beside MLX weights. MLX files load beside PEFT weights, so those stay.
             **({"delete_patterns": [stale]} if adapter_format == "peft" else {}),
         )
     except (AttributeError, TypeError) as exc:
@@ -20396,7 +20505,9 @@ def _save_peft_adapter_into(model, save_directory):
         _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
         folder.mkdir(parents=True, exist_ok=True)
         # Both files arrive before either replaces the earlier adapter: a disk can fill up halfway.
-        parts = {folder / f"{file.name}.tmp": file for file in staged.iterdir()}
+        # Weights first: an interrupt between the two must keep the new weights.
+        files = sorted(staged.iterdir(), key=lambda file: file.name == "adapter_config.json")
+        parts = {folder / f"{file.name}.tmp": file for file in files}
         try:
             for part, file in parts.items():
                 precreate_private_temp(part, folder / file.name)
@@ -20408,6 +20519,39 @@ def _save_peft_adapter_into(model, save_directory):
         finally:
             for part in parts:
                 part.unlink(missing_ok=True)
+
+
+def _hub_adapter_format(repo_id, token=None, revision=None):
+    from huggingface_hub import HfApi
+    from huggingface_hub.utils import RepositoryNotFoundError, RevisionNotFoundError
+    try:
+        api = HfApi(token=token)
+        owner = "" if "/" in repo_id else f"{api.whoami()['name']}/"
+        return _adapter_format_in(api.list_repo_files(owner + repo_id, revision=revision))
+    except (RepositoryNotFoundError, RevisionNotFoundError):
+        return None
+    except Exception as error:
+        print(f"Unsloth: Could not check whether {repo_id} holds a LoRA already: {error}")
+        return None
+
+
+def _save_adapter_in_the_format_there(model, folder, save_mlx, peft_repo=None):
+    folder = Path(folder)
+    here = _adapter_format_in(os.listdir(folder)) if folder.is_dir() else None
+    place = {"peft": str(folder), "mlx": None}.get(here, peft_repo)
+    if place is not None:
+        try:
+            _save_peft_adapter_into(model, folder)
+        except Exception as error:
+            print(f"Unsloth: {place} holds a PEFT LoRA, but this LoRA is saved in the MLX format: {error}")
+        else:
+            print(
+                f"Unsloth: Saved the LoRA in the PEFT format, because {place} holds a PEFT LoRA. "
+                "For the MLX format use model.save_pretrained(..., adapter_format = 'mlx')."
+            )
+            return "peft"
+    save_mlx()
+    return "mlx"
 
 
 _CUDA_SAVE_METHODS = ("fp8", "mxfp4", "nvfp4", "mxfp8", "lora_server")
@@ -20430,7 +20574,7 @@ def mlx_save_method(value, is_name=False):
 
 
 def check_adapter_format(adapter_format, method):
-    if adapter_format not in ("mlx", "peft"):
+    if adapter_format not in (None, "mlx", "peft"):
         raise ValueError(f"Unsloth MLX: adapter_format={adapter_format!r}; expected 'mlx' or 'peft'.")
     if adapter_format == "peft" and method != "lora":
         warnings.warn(f"Unsloth: adapter_format='peft' has no effect with save_method={method!r}, which saves no adapter.")
@@ -20450,10 +20594,10 @@ def save_pretrained_merged(
     commit_description=None,
     create_pr=False,
     revision=None,
-    adapter_format="mlx",
+    adapter_format=None,
 ):
     """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
-    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read."""
+    adapter_format: "mlx" or "peft". Default: PEFT if the folder holds a PEFT LoRA, or no LoRA and the Hub repo holds one; else MLX."""
     method = mlx_save_method(save_method or "lora")
     check_adapter_format(adapter_format, method)
 
@@ -20481,12 +20625,20 @@ def save_pretrained_merged(
             )
             for key in trainable
         )
+        save_mlx = partial(save_trainable_adapters if has_non_lora_trainable else save_lora_adapters, model, save_directory)
+        here = there = None
+        repo = repo_id or Path(save_directory).name
+        if push_to_hub and adapter_format != "peft":
+            there = _hub_adapter_format(repo, token, revision)
         if adapter_format == "peft":
             _save_peft_adapter_into(model, save_directory)
-        elif has_non_lora_trainable:
-            save_trainable_adapters(model, save_directory)
+        elif adapter_format == "mlx":
+            save_mlx()
         else:
-            save_lora_adapters(model, save_directory)
+            here = _adapter_format_in(os.listdir(save_directory)) if os.path.isdir(save_directory) else None
+            adapter_format = _save_adapter_in_the_format_there(
+                model, save_directory, save_mlx, repo if there == "peft" else None,
+            )
         try:
             _save_tokenizer(tokenizer, save_directory)
         except Exception:
@@ -20500,7 +20652,14 @@ def save_pretrained_merged(
         )
 
     if push_to_hub:
-        if method == "lora":
+        if method == "lora" and here and there and here != there:
+            # The folder and the repo each keep their format.
+            with tempfile.TemporaryDirectory() as fresh:
+                save_pretrained_merged(
+                    model, tokenizer, fresh, "lora", push_to_hub=True, token=token, private=private, tags=tags, repo_id=repo,
+                    commit_message=commit_message, commit_description=commit_description, create_pr=create_pr, revision=revision,
+                )
+        elif method == "lora":
             # push_to_hub_merged would save a merged model here and overwrite adapters.safetensors.
             _push_lora_adapters_to_hub(
                 save_directory,
@@ -20514,6 +20673,11 @@ def save_pretrained_merged(
                 revision=revision,
                 adapter_format=adapter_format,
             )
+            if there == "peft" and adapter_format == "mlx":
+                print(
+                    f"Unsloth: The weights of the PEFT LoRA in {repo} were left there, but adapter_config.json is now that of "
+                    "the new LoRA in the MLX format, so PEFT cannot load this repo. The commit before holds the earlier LoRA."
+                )
         else:
             push_to_hub_merged(
                 model, tokenizer, save_directory,

@@ -233,6 +233,20 @@ def test_it_keeps_the_set_that_makes_steps_fastest(host, monkeypatch, both_ms, o
     assert KO._STATE.phase == ("on" if kinds else "off") and set(sets[14:]) == {kinds or ()}
 
 
+@pytest.mark.parametrize("short", range(5, 14))
+def test_the_trial_ends_at_any_step_when_the_ram_is_gone(host, monkeypatch, short):
+    monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")
+    layers, x = _model(2)
+    now = [0.0]
+    for step in range(short + 2):
+        if step == short:
+            host.ram = 0
+        KO.step_begin(1000, clock = lambda: now[0])
+        _run(layers, x)
+        now[0] += 0.005
+    assert KO._STATE.phase == "off"
+
+
 @pytest.mark.parametrize("gain, phase", [(0.0, "off"), (0.3, "on")])
 def test_steps_that_vary_by_themselves_must_gain_more_than_that(host, monkeypatch, gain, phase):
     monkeypatch.setenv("UNSLOTH_GC_KEEP_OUTPUTS", "auto")

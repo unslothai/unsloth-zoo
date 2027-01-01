@@ -650,3 +650,23 @@ def test_every_merged_export_frees_the_rollout_packs_first(monkeypatch, tmp_path
     with pytest.raises(Stop) as stop:
         run.get(export, lambda: loader.push_to_hub_merged(model, "user/repo"))()
     assert stop.value.args == (False, False, False)
+
+
+def test_tables_only_save_pretrained_writes_are_in_the_merge(tmp_path):
+    from peft import LoraConfig, get_peft_model
+    from transformers import LlamaConfig, LlamaForCausalLM
+    from unsloth_zoo.cpu.loader import _save_merged
+
+    class WithTables(LlamaForCausalLM):
+        def save_pretrained(self, directory, *args, state_dict = None, **kwargs):
+            state_dict = dict(self.state_dict() if state_dict is None else state_dict)
+            state_dict["model.engram_tables.1.weight"] = torch.ones(4, 8)
+            return super().save_pretrained(directory, *args, state_dict = state_dict, **kwargs)
+
+    model = WithTables(LlamaConfig(vocab_size = 32, hidden_size = 16, intermediate_size = 16, num_hidden_layers = 1,
+                                   num_attention_heads = 2)).to(torch.bfloat16)
+    model.model.engram_tables = torch.nn.ModuleDict()
+    lora = get_peft_model(model, LoraConfig(r = 2, target_modules = ["q_proj"]))
+    _save_merged(lora, str(tmp_path), "merged_16bit")
+    tensors, _ = _read_checkpoint(str(tmp_path))
+    assert "model.engram_tables.1.weight" in tensors and not any("lora" in name for name in tensors)

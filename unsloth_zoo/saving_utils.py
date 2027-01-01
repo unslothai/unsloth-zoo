@@ -18,7 +18,9 @@ from .utils import _get_dtype, Version
 from .host_copy import Parts, fast_copies_to_ram, to_ram
 from .hf_utils import dtype_from_config
 from unsloth_zoo.out_of_memory import is_out_of_memory
-from .private_staging import keep_mode, precreate_private_temp
+from .private_staging import (
+    STAGING_NOT_TO_PUSH, clear_weights_staging, keep_mode, new_weights_staging, precreate_private_temp, weights_staging,
+)
 from .device_type import DEVICE_TYPE, DEVICE_TYPE_TORCH, device_empty_cache
 from .expert_stacks import has_single_experts, shards_left_to_the_second_pass, stack_per_expert_weights, stacked_layout
 from .saved_names import names_transformers_cannot_read
@@ -599,6 +601,7 @@ pass
 def _with_live_vocab_rows(W, live, chunk = 8192):
     # Edits W in place: callers pass a private buffer. float8 and int live weights are skipped as scaled codes.
     if not live.dtype.is_floating_point or live.element_size() < 2: return W
+    if not live.dim(): return W if torch.equal(W.to(live.dtype), live.detach().to(W.device)) else live.detach().to(W.device, W.dtype)
     rows, old = live.shape[0], W.shape[0]
     out = W if rows == old else W[:rows] if rows < old else torch.cat([W, W.new_zeros(rows - old, *W.shape[1:])])
     for i in range(0, min(rows, old), chunk):
@@ -933,6 +936,104 @@ def _get_lora_scaling(module):
         return module.scaling[active_adapter]
     except Exception:
         return 0.0
+pass
+
+
+_NO_BASE_WEIGHT = re.compile(
+    r"\.lora_|\.modules_to_save\.|\.original_module\.|\.trainable_tokens_|\.token_adapter\.|_unsloth_mtp_head\."
+)
+
+
+def trained_base_weights(model):
+    """({name: module} of trained weights, {name: bias} of trained biases, [other names]); skips adapter, save-owned and offloaded params."""
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    weights, biases, others = {}, {}, []
+    vocab = []
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        try: vocab.append(getattr(base, getter)())
+        except Exception: pass
+    for name, param in base.named_parameters():
+        if not param.requires_grad or param.is_meta or not param.is_floating_point() or _NO_BASE_WEIGHT.search(f".{name}"): continue
+        owner, _, leaf = name.rpartition(".")
+        module = base.get_submodule(owner)
+        if any(module is table for table in vocab): continue
+        # A quantized weight does not train, although a torchao load leaves `requires_grad` set.
+        if (leaf == "weight" and check_if_quantized(module)) or type(param).__module__.startswith("torchao."): continue
+        if leaf == "bias":
+            biases[owner.removesuffix(".base_layer")] = param
+        elif leaf == "weight" and not owner.endswith(".base_layer"):
+            weights[owner] = module
+        else:
+            others.append(name)
+    return weights, biases, others
+pass
+
+
+def _refuse_trained_weights_the_merge_leaves_out(names):
+    if names: raise RuntimeError(
+        f"Unsloth: {len(names)} weights of the base model were trained beside the LoRA, for example `{names[0]}`, and "
+        "this merge reads them from the original checkpoint, so it would leave their training out. Nothing was written. "
+        "Update Unsloth, or save with `model.merge_and_unload().save_pretrained(...)`."
+    )
+pass
+
+
+def _trained_tensors(model, state_dict):
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    weights, biases, others = trained_base_weights(model)
+    params = {f"{name}.weight" : module.weight for name, module in weights.items()}
+    params.update((f"{name}.bias", bias) for name, bias in biases.items())
+    params.update((name, base.get_parameter(name)) for name in others if ".base_layer." not in name)
+    if not params: return {}
+    tied = defaultdict(set)
+    for name, param in base.named_parameters(remove_duplicate = False): tied[id(param)].add(name)
+    # Block swapping empties the parameters; the state dict has their values.
+    return {name : {
+        n : (state_dict[n] if isinstance(state_dict.get(n), torch.Tensor) else param).detach()
+        for n in (name, *sorted(tied[id(param)] - {name, name.replace(".bias", ".base_layer.bias")}))
+    } for name, param in params.items()}
+pass
+
+
+_NEW_HEAD = re.compile(r"[^.]+(\.\d+)?(\.[^.\d]+)*")
+
+
+def _place_trained_tensors(model, tensors, headers, model_class_name):
+    stored = {}
+    for key, entry in ((k, v) for header in headers for k, v in header.items() if k != "__metadata__"):
+        stored[re.sub(r"\.(weight_packed|qweight)$", ".weight", key)] = (
+            tuple(entry["shape"]) if entry["dtype"] in ("BF16", "F16", "F32", "F64") else None)
+    placed, left = {}, {}
+    # Renames key layers by their weight, so a bias is looked up as its layer's weight.
+    for leaf in (".weight", ".bias", ""):
+        def layer(name): return name.removesuffix(leaf) if leaf else name
+        mine = lambda name: name.endswith(leaf) if leaf else not name.endswith((".weight", ".bias"))
+        as_weights = {f"{layer(key)}.weight" : key for key in stored if mine(key)}
+        names = {id(tensor) : name for name, same in tensors.items() for n, tensor in same.items() if mine(n)}
+        if not names: continue
+        converted = _convert_lora_keys_to_safetensor_format(
+            defaultdict(lambda: None, {layer(n) : tensor for same in tensors.values() for n, tensor in same.items() if mine(n)}),
+            list(as_weights), model_class_name = model_class_name,
+        )
+        # Those gone from `converted` are part of a bias that the checkpoint stores fused.
+        left.update(dict.fromkeys((names[id(tensor)] for tensor in converted.values() if id(tensor) in names), False))
+        for key, tensor in converted.items():
+            found = as_weights.get(f"{key}.weight") or as_weights.get(f"{key}.linear.weight")
+            name = names.get(id(tensor))
+            if found is None: continue
+            if stored[found] in (None, tuple(tensor.shape)):
+                placed[found] = tensor
+                left.pop(name, None)
+            elif name in left: left[name] = True
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    backbone, heads = getattr(base, "base_model_prefix", ""), {}
+    for name, other_shape in list(left.items()):
+        owner, _, leaf = name.rpartition(".")
+        if not other_shape and leaf in ("weight", "bias") and _NEW_HEAD.fullmatch(owner) \
+            and backbone in base._modules and not name.startswith(f"{backbone}."):
+            heads[owner] = base.get_submodule(owner)
+            del left[name]
+    return placed, heads, list(left)
 pass
 
 
@@ -1330,6 +1431,8 @@ pass
 def _get_vocab_overrides(vocab_modules, safetensor_keys, model_class_name, bias_overrides = ()):
     # A bias the trained-bias overrides already write (lora_bias, bias="all") stays theirs.
     if not vocab_modules: return {}
+    placed = {k: v for k, v in vocab_modules.items() if isinstance(v, torch.Tensor)}
+    vocab_modules = {k: v for k, v in vocab_modules.items() if k not in placed}
     overrides = dict(_convert_lora_keys_to_safetensor_format(
         defaultdict(lambda: None, {n: w for n, (w, _) in vocab_modules.items() if w is not None}),
         safetensor_keys, model_class_name = model_class_name,
@@ -1337,6 +1440,7 @@ def _get_vocab_overrides(vocab_modules, safetensor_keys, model_class_name, bias_
     biases = defaultdict(lambda: None, {n: b for n, (_, b) in vocab_modules.items() if b is not None})
     for key, bias in _get_bias_overrides(biases, safetensor_keys, model_class_name).items():
         if key not in bias_overrides: overrides[key] = bias
+    overrides.update((k.removesuffix(".weight"), v) for k, v in placed.items() if k not in bias_overrides)
     return overrides
 pass
 
@@ -1361,17 +1465,32 @@ def _expert_lora(lora_weights, prefix, down):
 pass
 
 _SHARDS_BEING_WRITTEN = []
+_STAGING_OF_THREAD = threading.local()
+
+
+def _staged_shard(save_directory, filename):
+    """Path for a shard until it is complete. `_removes_unfinished_shards` removes its folder, Studio after a kill."""
+    staging = new_weights_staging(save_directory)
+    _STAGING_OF_THREAD.folders = [*getattr(_STAGING_OF_THREAD, "folders", ()), staging]
+    path = os.path.join(staging, os.path.basename(filename))
+    os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # the shard keeps this mode
+    return path
+pass
 
 
 def _removes_unfinished_shards(func):
     @functools.wraps(func)
     def merge(*args, **kwargs):
+        earlier = len(getattr(_STAGING_OF_THREAD, "folders", ()))
         try:
             return func(*args, **kwargs)
         except BaseException:
             for shard in list(_SHARDS_BEING_WRITTEN):
                 if shard.thread == threading.get_ident(): shard.discard()
             raise
+        finally:
+            folders = getattr(_STAGING_OF_THREAD, "folders", [])
+            while len(folders) > earlier: shutil.rmtree(folders.pop(), ignore_errors = True)
     return merge
 pass
 
@@ -3098,9 +3217,8 @@ def _merge_and_overwrite_lora_mxfp4(save_directory, filename, lora_weights, outp
             shape = _merged_shape(shape, vocab_overrides.get(lora_key), lora_stats)
             if key in bias_overrides: shape = tuple(bias_overrides[key].shape)
             expected[key] = (output_dtype or dtype, shape)
-        # In the same directory for the atomic rename.
-        with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
-            temp_filename_safetensors = tmpfile.name
+        # Inside the same directory for the atomic rename.
+        temp_filename_safetensors = _staged_shard(save_directory, filename)
         tensors = _ShardOnDisk(temp_filename_safetensors, expected, {"format": "pt"})
 
         for key in safetensor_keys:
@@ -3754,8 +3872,7 @@ def _drop_resolved_fp8_scales_after_rewrite(save_directory, filenames, prerewrit
         if not drop:
             continue
         path = os.path.join(save_directory, filename)
-        with tempfile.NamedTemporaryFile(suffix = ".safetensors", dir = save_directory, delete = False) as tmp:
-            tmp_path = tmp.name
+        tmp_path = _staged_shard(save_directory, filename)
         kept = {k: _stored_as(v) for k, v in header.items() if k != "__metadata__" and k not in drop}
         # In the order it has: a stack of experts is behind the other tensors.
         tensors = _ShardOnDisk(tmp_path, kept, {"format": "pt"}, in_order = True)
@@ -3922,8 +4039,7 @@ def _fp8_shard_decoder(save_directory, filename, lora_weights, output_dtype, mod
             if name in bias_overrides:
                 shape = tuple(bias_overrides[name].shape)
             expected[name], stored[name] = (dtype, shape), key
-        with tempfile.NamedTemporaryFile(suffix=".safetensors", dir=save_directory, delete=False) as tmpfile:
-            temp_filename_safetensors = tmpfile.name
+        temp_filename_safetensors = _staged_shard(save_directory, filename)
         # The model loads stacked experts (Gemma 4), so per-expert tensors are written as stacks.
         tensors = _ShardOnDisk(
             temp_filename_safetensors, expected, {"format": "pt"},
@@ -4238,7 +4354,7 @@ def prepare_saving(
         return_state_dict = True,
     )
     # Before the repository and the folder exist: a refusal leaves nothing behind.
-    if check_loras is not None: check_loras(lora_weights)
+    if check_loras is not None: check_loras(lora_weights, state_dict)
 
     if push_to_hub:
         if token is None: token = get_token()
@@ -5110,30 +5226,12 @@ def _materialize_shard_that_resolves_outside(file_path, save_directory):
     target = os.path.realpath(file_path)
     if not os.path.isfile(target):
         return
-    # Copy beside, then os.replace: unlinking first loses the link on failure; mkstemp adds 8 name chars.
-    _staging_directory = os.path.dirname(file_path) or os.curdir
-    try:
-        _name_max = os.pathconf(_staging_directory, "PC_NAME_MAX")
-    except (AttributeError, OSError, ValueError):
-        _name_max = 255
-    _marker = ".unsloth-materializing-"
-    _budget = max(0, _name_max - len(_marker) - 8)
-    _staging_fd, staging = tempfile.mkstemp(
-        dir = _staging_directory,
-        prefix = os.path.basename(file_path)[:_budget] + _marker,
-    )
-    try:
-        with os.fdopen(_staging_fd, "wb") as _staging_file, open(target, "rb") as _source:
-            shutil.copyfileobj(_source, _staging_file)
+    # Copy first, then os.replace: unlinking first loses the link on failure.
+    with weights_staging(os.path.dirname(file_path) or os.curdir) as staging:
+        staging = os.path.join(staging, os.path.basename(file_path))
+        shutil.copyfile(target, staging)
         shutil.copystat(target, staging)
         os.replace(staging, file_path)
-    except BaseException:
-        if os.path.exists(staging):
-            try:
-                os.remove(staging)
-            except OSError:
-                pass
-        raise
     print(
         f"Unsloth: Copied {os.path.basename(file_path)} out of the link it pointed at, "
         f"so the merge does not write outside {save_directory}"
@@ -5678,7 +5776,7 @@ pass
 def _download_shard_over_previous_export(repo_id, filename, save_directory, cache_dir, token, revision = None):
     # Download beside the output, then rename over the old shard: a failed download keeps it.
     file_path = os.path.join(save_directory, filename)
-    staging_dir = tempfile.mkdtemp(dir = save_directory, prefix = ".unsloth-fetch-")
+    staging_dir = new_weights_staging(save_directory)
     try:
         hf_hub_download(
             repo_id = repo_id,
@@ -5702,21 +5800,11 @@ def _ensure_shard_writable(file_path):
     # Permission bits only: never carry a setuid/setgid bit onto the private copy.
     mode = (st.st_mode & 0o777) | stat.S_IWUSR
     if st.st_nlink > 1:
-        _fd, staging = tempfile.mkstemp(
-            dir = os.path.dirname(file_path) or os.curdir, prefix = ".unsloth-private-",
-        )
-        try:
-            with os.fdopen(_fd, "wb") as _staging_file, open(file_path, "rb") as _source:
-                shutil.copyfileobj(_source, _staging_file)
+        with weights_staging(os.path.dirname(file_path) or os.curdir) as staging:
+            staging = os.path.join(staging, os.path.basename(file_path))
+            shutil.copyfile(file_path, staging)
             os.chmod(staging, mode)
             os.replace(staging, file_path)
-        except BaseException:
-            if os.path.exists(staging):
-                try:
-                    os.remove(staging)
-                except OSError:
-                    pass
-            raise
     elif not st.st_mode & stat.S_IWUSR:
         os.chmod(file_path, mode)
 pass
@@ -6064,8 +6152,9 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
         elif suffix == suffixes[0]: expected[base + ".weight"] = (dtype, tuple(plan["logical"][base]))
     with safe_open(path, framework = "pt", device = "cpu") as f:
         metadata = f.metadata() or {"format": "pt"}
-        precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
-        tensors = _ShardOnDisk(path + ".unsloth_tmp", expected, metadata)
+        temporary = _staged_shard(save_directory, filename)
+        precreate_private_temp(temporary, path)  # restricted weights stay private while written
+        tensors = _ShardOnDisk(temporary, expected, metadata)
         for key in keys:
             base, suffix = split(key)
             if base is None:
@@ -6090,8 +6179,8 @@ def _rewrite_compressed_int_shard(save_directory, filename, plan, output_dtype =
             state = {k: v.to(device) for k, v in state.items()}
             tensors[base + ".weight"] = _decompress_int_packed(state, bases[base]).to(dtype)
     tensors.save()
-    keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)
-    os.replace(path + ".unsloth_tmp", path)
+    keep_mode(temporary, path, add = stat.S_IWUSR)
+    os.replace(temporary, path)
 pass
 
 
@@ -6390,8 +6479,9 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
         elif not dropped(key): expected[key] = (kind, shape)
     with safe_open(path, framework = "pt", device = "cpu") as f:
         metadata = f.metadata() or {"format": "pt"}
-        precreate_private_temp(path + ".unsloth_tmp", path)  # restricted weights stay private while written
-        tensors = _ShardOnDisk(path + ".unsloth_tmp", expected, metadata)
+        temporary = _staged_shard(save_directory, filename)
+        precreate_private_temp(temporary, path)  # restricted weights stay private while written
+        tensors = _ShardOnDisk(temporary, expected, metadata)
         for key in keys:
             base, _, suffix = key.rpartition(".")
             if dropped(key):
@@ -6423,8 +6513,8 @@ def _rewrite_compressed_mxfp4_shard(save_directory, filename, plan, output_dtype
             tensors[base + ".weight"] = weight.to(dtype)
             del weight
     tensors.save()
-    keep_mode(path + ".unsloth_tmp", path, add = stat.S_IWUSR)
-    os.replace(path + ".unsloth_tmp", path)
+    keep_mode(temporary, path, add = stat.S_IWUSR)
+    os.replace(temporary, path)
 pass
 
 
@@ -6479,7 +6569,7 @@ def _decode_stacked_mxfp4_shards(save_directory, filenames, output_dtype = None,
             if key in where: key, kind, shape = key[:-6] + "proj", dtype, (*shape[:2], shape[2] * shape[3] * 2)
             expected[key] = (kind, shape)
         source, final = paths[filename], os.path.join(save_directory, filename)
-        temporary = final + ".unsloth_tmp"
+        temporary = _staged_shard(save_directory, filename)
         with safe_open(source, framework = "pt", device = "cpu") as f:
             precreate_private_temp(temporary, source)
             tensors = _ShardOnDisk(temporary, expected, f.metadata() or {"format": "pt"})
@@ -6772,10 +6862,15 @@ def merge_and_overwrite_lora(
     max_size_in_bytes = 0
     total_size_in_bytes = 0
     config = model.config
+    clear_weights_staging(save_directory)
 
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
     if save_method in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel):
         _refuse_packed_quant_base(getattr(config, "quantization_config", None), getattr(config, "_name_or_path", ""), save_method)
+    _keeps_all_training = save_method not in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel) \
+        and not getattr(get_model_name, "is_temporary_copy", False)
+    if _keeps_all_training:
+        _refuse_trained_weights_the_merge_leaves_out([n for n in trained_base_weights(model)[2] if ".base_layer." in n])
 
     for loop_iteration in range(2):
         if not isinstance(model, PeftModel) and not without_adapter:
@@ -7085,7 +7180,11 @@ def merge_and_overwrite_lora(
             ] if is_local_path else _hub_headers_before_download(
                 model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
             return _source_headers
-        def _check_loras(loras):
+        def _check_loras(loras, state_dict):
+            _trained = _trained_tensors(model, state_dict) if _keeps_all_training else {}
+            _base_headers = _headers_of_the_base() if _trained else None
+            if _base_headers: _refuse_trained_weights_the_merge_leaves_out(
+                _place_trained_tensors(model, _trained, _base_headers, _MergeModelName(find_lora_base_model(model)))[2])
             if save_method == "merged_16bit" and _compressed_packed_format(model_name, token, _config_commit) == "mxfp4-pack-quantized": return
             _refuse_lost_loras_before_download(
                 loras, _weight_map, _headers_of_the_base, find_lora_base_model(model),
@@ -7214,7 +7313,7 @@ def merge_and_overwrite_lora(
         if empty:
             raise RuntimeError(f"Unsloth: the weights of {sorted(empty)} were never downloaded, so they are not uploaded.")
         if filename is None:
-            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md"], **extras)
+            hf_api.upload_folder(folder_path = save_directory, ignore_patterns = ["README.md", *STAGING_NOT_TO_PUSH], **extras)
         else:
             hf_api.upload_file(
                 path_or_fileobj = os.path.join(save_directory, filename),
@@ -7684,7 +7783,7 @@ def merge_and_overwrite_lora(
     counted_lora_modules_global = set()
 
     _merge_base_model = find_lora_base_model(model)
-    _merge_model_class_name = _MergeModelName(_merge_base_model)
+    _merge_model_class_name = _MergeModelName(model if without_adapter else _merge_base_model)
     _merge_tie_word_embeddings = bool(
         getattr(_merge_base_model.config, "tie_word_embeddings", False)
     )
@@ -7787,6 +7886,20 @@ def merge_and_overwrite_lora(
             _rewrite_compressed_int_shard(save_directory, _fn, _int_rewrite, output_dtype)
         _int_rewrite = None
 
+    _trained = _trained_tensors(model, _state_dict_tensors(model) if without_adapter else state_dict) \
+        if save_method not in _MERGES_FROM_LOADED_WEIGHTS else {}
+    if _trained:
+        _trained, _new_heads, _lost = _place_trained_tensors(model, _trained, [
+            _read_shard_header(_deferred_sources.get(f) or os.path.join(save_directory, f))[1] for f in final_safetensors_list
+        ], _merge_model_class_name)
+        if _lost and _keeps_all_training:
+            warnings.warn(f"Unsloth: the merged model lacks the training of {len(_lost)} base weights, for example `{_lost[0]}`.")
+        for name, module in _new_heads.items():
+            lora_weights[name].module = types.SimpleNamespace(
+                modules_to_save = {"default" : module}, active_adapters = ["default"],
+                weight = module.weight, bias = getattr(module, "bias", None), parameters = module.parameters,
+            )
+
     _decoded_by_merge, _decode_block_size = set(), None
     # The dense FP8 rewrite cannot fuse per-expert adapters, so dequantize to 16bit before merging them.
     if (base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit"
@@ -7873,8 +7986,9 @@ def merge_and_overwrite_lora(
         and ("all" in bias_modes or key[:-len(".bias")] in bias_modules)
     })
     _vocab_modules = _untargeted_vocab_modules(
-        _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
+        model if without_adapter else _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method == "merged_16bit" else {}
+    _vocab_modules.update(_trained)
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
         # Stacks are made of several shards, and the index holds every name: upload after that.
@@ -8229,22 +8343,14 @@ def _copy_file_from_source(src_path: Union[str, Path], target_dir_str: str, file
     if not os.access(src_path, os.R_OK):
          raise PermissionError(f"No read permission for source file: {src_path}")
     # copy2 onto a read-only dst fails, so stage, os.replace, and add owner-write.
-    _staging = None
     try:
-        _fd, _staging = tempfile.mkstemp(
-            dir = os.path.dirname(dst_path) or os.curdir, prefix = ".unsloth-copy-",
-        )
-        os.close(_fd)
-        shutil.copy2(str(src_path), _staging)
-        # Re-export keeps the existing mode; a first copy takes the source's mode, less umask.
-        keep_mode(_staging, dst_path, source_mode = stat.S_IMODE(os.stat(_staging).st_mode), add = stat.S_IWUSR)
-        os.replace(_staging, dst_path)
+        with weights_staging(os.path.dirname(dst_path) or os.curdir) as _staging:
+            _staging = os.path.join(_staging, os.path.basename(dst_path))
+            shutil.copy2(str(src_path), _staging)
+            # Re-export keeps the existing mode; a first copy takes the source's mode, less umask.
+            keep_mode(_staging, dst_path, source_mode = stat.S_IMODE(os.stat(_staging).st_mode), add = stat.S_IWUSR)
+            os.replace(_staging, dst_path)
     except Exception as e:
-        if _staging is not None and os.path.exists(_staging):
-            try:
-                os.remove(_staging)
-            except OSError:
-                pass
         raise IOError(f"Failed to copy {src_path} to {dst_path}: {e}") from e
 pass
 
@@ -9475,7 +9581,7 @@ def _trained_loras_without_a_weight(lora_weights, disk_keys, model_class_name, s
             if _same_lora(lora_weights[key], lora_weights[lost[key]]): continue
             print(
                 f"Unsloth: the LoRA of `{key}` is not merged, as the layer shares its weight with `{lost[key]}`, whose "
-                "training that weight gets. PEFT trains one LoRA for both with ensure_weight_tying = True."
+                "training that weight gets. PEFT 0.19 or newer trains one LoRA for both with ensure_weight_tying = True."
             )
         if towers: print(
             f"Unsloth: the LoRA of {len(towers)} layer(s) is not merged, as the base checkpoint has no weights for them: "
@@ -11093,8 +11199,8 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
     except OSError:
         original_mode = None
 
-    fd, tmp_path = tempfile.mkstemp(dir=temp_dir, suffix=".safetensors.tmp")
-    os.close(fd)
+    staging = new_weights_staging(temp_dir)
+    tmp_path = os.path.join(staging, os.path.basename(filename_original))
 
     try:
         _stream_rewrite_resized_shard(
@@ -11117,7 +11223,6 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
         for attempt in range(max_retries):
             try:
                 os.replace(tmp_path, filename_original)
-                tmp_path = None
                 break
             except OSError as e:
                 winerror  = getattr(e, "winerror", None)
@@ -11157,11 +11262,7 @@ def _stream_rewrite_resized_shard_and_replace(filename_original, temp_dir, heade
                     f"Model merge failed while rewriting {filename_original}: {e}"
                 ) from e
     finally:
-        if tmp_path is not None and os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+        shutil.rmtree(staging, ignore_errors = True)
 
 
 def _on_an_ssd(fd):
@@ -11211,10 +11312,9 @@ class _SinglePassShardWriter:
             self.size = os.fstat(self._src.fileno()).st_size
             self.length_of_header = int.from_bytes(self._src.read(8), "little")
             self.header_metadata = json.loads(self._src.read(self.length_of_header))
-            _fd, self._staging = tempfile.mkstemp(
-                dir = os.path.dirname(destination) or os.curdir, prefix = ".unsloth-copy-",
-            )
-            self._out = os.fdopen(_fd, "w+b")
+            self._staging = new_weights_staging(os.path.dirname(destination) or os.curdir)
+            self._new_file = os.path.join(self._staging, os.path.basename(destination))
+            self._out = open(self._new_file, "w+b")
         except BaseException:
             self.close()
             raise
@@ -11327,7 +11427,7 @@ class _SinglePassShardWriter:
         self._out.seek(start)
         data = bytearray(stop - start)
         if self._out.readinto(data) != len(data):
-            raise RuntimeError(f"Unsloth: unexpected EOF reading {self._staging}")
+            raise RuntimeError(f"Unsloth: unexpected EOF reading {self._new_file}")
         return data
 
     def commit(self):
@@ -11342,14 +11442,13 @@ class _SinglePassShardWriter:
         os.fsync(self._out.fileno())
         self._out.close()
         self._src.close()
-        shutil.copystat(self.source_path, self._staging)
-        st = os.stat(self._staging)
+        shutil.copystat(self.source_path, self._new_file)
+        st = os.stat(self._new_file)
         if self._written:
-            os.utime(self._staging, ns = (st.st_atime_ns, time.time_ns()))
+            os.utime(self._new_file, ns = (st.st_atime_ns, time.time_ns()))
         # Re-export keeps the earlier output's mode, else a shard the user restricted to 0600 may become 0644.
-        keep_mode(self._staging, self.destination, source_mode = stat.S_IMODE(st.st_mode), add = stat.S_IWUSR)
-        os.replace(self._staging, self.destination)
-        self._staging = None
+        keep_mode(self._new_file, self.destination, source_mode = stat.S_IMODE(st.st_mode), add = stat.S_IWUSR)
+        os.replace(self._new_file, self.destination)
 
     def close(self):
         if self._disk is not None: self._disk.shutdown()  # its sync must not meet a closed file
@@ -11358,8 +11457,7 @@ class _SinglePassShardWriter:
                 try: handle.close()
                 except Exception: pass
         if self._staging is not None:
-            try: os.remove(self._staging)
-            except OSError: pass
+            shutil.rmtree(self._staging, ignore_errors = True)
             self._staging = None
 pass
 

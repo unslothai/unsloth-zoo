@@ -23,7 +23,7 @@ from unsloth_zoo.utils import is_activation_checkpointing as _is_activation_chec
 from unsloth_zoo.utils import _is_out_of_memory
 from unsloth_zoo.lora_init_seed import seed_default_lora_init
 
-from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.private_staging import clear_weights_staging, keep_mode, precreate_private_temp, weights_staging
 from .runtime import (
     allow_heap_trim, available_ram, cpu_bf16_crashes, cpu_bf16_supported, cpu_bnb_4bit_supported, cpu_fp16_supported,
     kept_beside_steps, patch_bnb_cpu_dequant_4bit, room_for, room_for_copies,
@@ -3856,10 +3856,25 @@ def _decode_packed_embedding(module, dtype):
         vars(module).pop(name, None)
 
 
+def _stored_codes(module, name):
+    """Return a compressed layer's tensor in its file dtype, and whether transformers upcast its codes to float32."""
+    value = getattr(module, name).detach()
+    status = getattr(module, "quantization_status", None)
+    if value.dtype != torch.float32 or getattr(status, "value", status) != "compressed":
+        return value, False
+    weights = getattr(getattr(module, "quantization_scheme", None), "weights", None)
+    kind = getattr(getattr(weights, "type", None), "value", getattr(weights, "type", None))
+    if kind != "float" or weights.num_bits != (8 if name == "weight" else 4):
+        return value, False
+    codes = value.to(torch.float8_e4m3fn)
+    return (codes, True) if torch.equal(codes.to(value.dtype), value) else (value, False)
+
+
 def _dequantize_compressed_linears(model):
     """Decode FP8 / NVFP4 compressed-tensors layers to dense; False, and nothing changed, for any other format."""
     if not _is_compressed_tensors(model):
         return False
+    from unsloth_zoo.grouped_linear_lora import is_grouped_linear
     # Lazy: saving_utils loads the GPU patch modules, which a dense CPU load must not.
     from unsloth_zoo.saving_utils import _FP8_WEIGHT_DTYPES, _fp8_block_size_of, _fp8_dequantize_weight, _nvfp4_dequantize
 
@@ -3869,8 +3884,9 @@ def _dequantize_compressed_linears(model):
     layers = [(name, module) for name, module in layers if not _is_packed_embedding(module)]
     for _, module in layers:
         packed = getattr(module, "weight_packed", None)
-        if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
-                else packed.dtype != torch.uint8 or module.weight_scale.dtype != torch.float8_e4m3fn):
+        if not isinstance(module, torch.nn.Linear) or (
+                _stored_codes(module, "weight")[0].dtype not in _FP8_WEIGHT_DTYPES if packed is None
+                else packed.dtype != torch.uint8 or _stored_codes(module, "weight_scale")[0].dtype != torch.float8_e4m3fn):
             return False
 
     dtype, quant = _model_dtype(model), model.config.quantization_config
@@ -3888,16 +3904,20 @@ def _dequantize_compressed_linears(model):
     block_size = _fp8_block_size_of(quant)
     while layers:  # popped, so each layer is freed once decoded
         name, module = layers.pop()
-        scale = module.weight_scale.detach()
         if getattr(module, "weight_packed", None) is not None:
+            scale, kept_fp32 = _stored_codes(module, "weight_scale")
             weight = _nvfp4_dequantize(module.weight_packed, scale, getattr(module, "weight_global_scale", None))
         else:
-            tensors = _Tensors({"weight": module.weight.detach(),
+            scale = module.weight_scale.detach()
+            codes, kept_fp32 = _stored_codes(module, "weight")
+            tensors = _Tensors({"weight": codes,
                                 "weight.weight_scale": scale.float() if scale.is_floating_point() else scale})
             weight, _ = _fp8_dequantize_weight(tensors, tensors, "weight", block_size)
         layer = torch.nn.Linear(weight.shape[1], weight.shape[0], bias = module.bias is not None, device = "meta")
-        layer.weight = torch.nn.Parameter(weight.detach().to(dtype))
+        layer.weight = torch.nn.Parameter(weight.detach().to(torch.float32 if kept_fp32 else dtype))
         layer.bias = module.bias
+        if is_grouped_linear(module):
+            layer.__class__, layer.n_groups = type(module), module.n_groups
         layer.train(module.training)
         model.set_submodule(name, layer)
     hook = vars(model).pop("ct_decompress_hook", None)
@@ -4183,6 +4203,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
             return None
     if getattr(hf, "_checkpoint_conversion_mapping", None):
         return None  # transformers 4.x VLMs: save_pretrained renames keys back to the checkpoint layout
+    if any(hasattr(module, "engram_tables") for module in hf.modules()):
+        return None  # DeepSeek V4.1: only its save_pretrained writes the tables
     if table_keys is None:
         table_keys = {}
     if token_tables is None:
@@ -4887,10 +4909,10 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
     # New shard names take the mode of an earlier export's weights in this folder.
     earlier = [os.path.join(save_directory, f) for f in sorted(os.listdir(save_directory))
                if f == "model.safetensors" or _STALE_SHARD.fullmatch(f)]
-    try:
+    with weights_staging(save_directory) as staging:
         with torch.no_grad():
             for name, shard in shards:
-                temporary = os.path.join(save_directory, f".{name}.unsloth-tmp")
+                temporary = os.path.join(staging, name)
                 staged.append((temporary, os.path.join(save_directory, name)))
                 # A new shard name is kept private while written, like the earlier export's.
                 precreate_private_temp(temporary, next((p for p in (staged[-1][1], *earlier) if os.path.isfile(p)), staged[-1][1]))
@@ -4902,7 +4924,7 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
             total_parameters += sum(torch.Size(w.quant_state.shape).numel() - w.numel() for w in packed.values())
             index = {"metadata": {"total_parameters": total_parameters, **split_metadata},
                      "weight_map": {entry[0]: name for name, shard in shards for entry in shard}}
-            temporary = os.path.join(save_directory, ".model.safetensors.index.json.unsloth-tmp")
+            temporary = os.path.join(staging, "model.safetensors.index.json")
             staged.append((temporary, os.path.join(save_directory, "model.safetensors.index.json")))
             precreate_private_temp(temporary, staged[-1][1])
             with open(temporary, "w", encoding = "utf-8") as f:
@@ -4910,10 +4932,6 @@ def _stream_merged_save(model, save_directory, save_method, max_shard_size = Non
         for temporary, final in staged:
             keep_mode(temporary, final, like = earlier)
             os.replace(temporary, final)
-    finally:
-        for temporary, _ in staged:
-            if os.path.exists(temporary):
-                os.remove(temporary)
     _remove_stale_weights(save_directory, names)
     config = copy.deepcopy(hf.config)
     if packed:
@@ -4951,6 +4969,7 @@ def _save_merged(model, save_directory, save_method, grid = None, **kwargs):
         # An unknown name would silently save the model's native dtype.
         raise ValueError(f"Unsloth (CPU): unknown internal save_method {save_method!r}.")
     release_mapped_tables(save_directory)
+    clear_weights_staging(save_directory)
     if save_method != "lora":
         _release_rollout_packs(model)  # they would sit beside the export; the next rollout packs again
     # merge_and_overwrite_lora writes nothing without an adapter.
@@ -5103,7 +5122,8 @@ def _pushes_merged(model, save_method, token = None, written = None):
             _release_rollout_packs(model)
         yield _merged_copy(model, save_method)[0]
         return
-    with tempfile.TemporaryDirectory() as merged:
+    with tempfile.TemporaryDirectory(prefix = ".unsloth-merged-") as merged:
+        merged = os.path.join(merged, "model")  # Studio marks the folder above as its own
         _save_merged(model, merged, save_method, token = token)
         if written is not None:
             written.extend(os.listdir(merged))
@@ -5114,13 +5134,14 @@ def _pushes_merged(model, save_method, token = None, written = None):
             release_mapped_tables(directory)
             names = os.listdir(merged)
             earlier = [os.path.join(directory, name) for name in _weight_file_stats(directory)]
-            for name in names:
-                source, final = os.path.join(merged, name), os.path.join(directory, name)
-                temporary = final + ".unsloth-tmp"
-                keep_mode(source, final, like = earlier)
-                precreate_private_temp(temporary, next((p for p in (final, *earlier) if os.path.isfile(p)), final))
-                shutil.move(source, temporary)
-                os.replace(temporary, final)
+            with weights_staging(directory) as staging:
+                for name in names:
+                    source, final = os.path.join(merged, name), os.path.join(directory, name)
+                    temporary = os.path.join(staging, name)
+                    keep_mode(source, final, like = earlier)
+                    precreate_private_temp(temporary, next((p for p in (final, *earlier) if os.path.isfile(p)), final))
+                    shutil.move(source, temporary)
+                    os.replace(temporary, final)
             _remove_stale_weights(directory, [name for name in names if name.endswith(".safetensors")])
         vars(base)["save_pretrained"] = save_pretrained
         try:

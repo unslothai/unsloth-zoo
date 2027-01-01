@@ -127,7 +127,9 @@ def _kept_forward(module, kind, own, room):
 class kept_training_weights:
 
     def __init__(self, model, trainer = None):
-        self.model, self.trainer, self._patched, self._room = model, trainer, [], _Room()
+        # model_init makes train() replace this model: wait for the new one, do not hold this one.
+        self._waits = getattr(trainer, "model_init", None) is not None
+        self.model, self.trainer, self._patched, self._room = None if self._waits else model, trainer, [], _Room()
 
     def _count_steps(self):
         original, self._own = getattr(self.trainer, "training_step", None), vars(self.trainer).get("training_step")
@@ -140,6 +142,11 @@ class kept_training_weights:
 
         @functools.wraps(original)
         def training_step(*args, **kwargs):
+            if self._waits:
+                self._waits, self.model = False, getattr(self.trainer, "model", None)
+                if isinstance(self.model, torch.nn.Module):
+                    self.model.train()  # as the step does first; in eval mode some layers are not ours to keep
+                    self._keep_from_now()
             self._room.step += 1
             allow_heap_trim()
             if ram_is_short():
@@ -161,16 +168,19 @@ class kept_training_weights:
             if kept is not None and kept[2] is not None:
                 _drop(kept)
 
+    def _keep_from_now(self):
+        for module in self.model.modules():
+            kind = _kind(module)
+            if kind is not None and "forward" not in module.__dict__ and _wanted(kind):
+                module.forward = _kept_forward(module, kind, module.forward, self._room)
+                self._patched.append(module)
+
     def __enter__(self):
         release_answer_weights()
         _TRAINING[0] += 1
         if isinstance(self.model, torch.nn.Module):
-            for module in self.model.modules():
-                kind = _kind(module)
-                if kind is not None and "forward" not in module.__dict__ and _wanted(kind):
-                    module.forward = _kept_forward(module, kind, module.forward, self._room)
-                    self._patched.append(module)
-        else:
+            self._keep_from_now()
+        elif not self._waits:
             self.trainer = None
         from .runtime import kept_beside_steps
         kept_beside_steps.reset(training = True)

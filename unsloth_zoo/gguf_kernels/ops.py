@@ -6,6 +6,7 @@
 import contextlib
 import operator
 import os
+import sys
 import threading
 from typing import List, Optional
 
@@ -423,6 +424,37 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
     return out
 
 
+# Doubled for 256-value blocks; on a T4 larger pieces were hardly faster and need more temporary memory.
+_TORCH_UNPACK_VALUES = 1 << 21
+
+
+def _unpack_in_pieces(decode, packed, ggml_type, shape, dtype):
+    K, row_bytes = shape[-1], ggml_row_bytes(ggml_type, shape[-1])
+    packed = packed.reshape(-1, row_bytes)
+    values = _TORCH_UNPACK_VALUES * (2 if GGML_BLOCK[ggml_type][0] == 256 else 1)
+    rows, step = packed.shape[0], max(1, values // K)
+    if rows <= step:
+        return decode(packed, ggml_type, shape, dtype)
+    out = torch.empty((rows, K), dtype = dtype, device = packed.device)
+    for start in range(0, rows, step):
+        part = packed[start:start + step]
+        out[start:start + step] = decode(part, ggml_type, (part.shape[0], K), dtype)
+    return out.reshape(shape)
+
+
+def _dequantize_without_triton(packed, ggml_type, shape, dtype):
+    """Unsloth's decoders read whole fields of a block: the same bits as one value at a time, in less time and memory."""
+    unsloth = sys.modules.get("unsloth.kernels.gguf_reference")
+    if unsloth is not None and packed.numel():
+        try:
+            if unsloth.is_supported(ggml_type):
+                return _unpack_in_pieces(unsloth.dequantize_gguf, packed, ggml_type, shape, dtype)
+        except Exception as err:  # another Unsloth version: some refuse a weight of one block
+            if not _launch_ok(err):
+                raise
+    return dequantize_reference(packed, ggml_type, shape, dtype)
+
+
 def _dequantize_impl(packed, ggml_type, shape, dtype):
     if ggml_type in _PASSTHROUGH:
         out = dequantize_reference(packed, ggml_type, shape, dtype)
@@ -435,7 +467,7 @@ def _dequantize_impl(packed, ggml_type, shape, dtype):
             if not _launch_ok(err):
                 raise
             _warn_fallback("dequantize", err)
-    return dequantize_reference(packed, ggml_type, shape, dtype)
+    return _dequantize_without_triton(packed, ggml_type, shape, dtype)
 
 
 @torch.library.custom_op("unsloth_zoo::gguf_dequantize", mutates_args = ())
@@ -1267,6 +1299,21 @@ def _sm75_packed(x, packed, ggml_type, out, counts, trans_b):
         return False
 
 
+def _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out):
+    from . import cuda_experts as ce
+
+    if not ce.cuda_experts_take(x, packed, ggml_type, shape, trans_b) or not _env_on("UNSLOTH_GGUF_TRITON") or not _env_on("UNSLOTH_GGUF_FUSED"):
+        return False
+    try:
+        return ce.cuda_experts_mm(x.contiguous(), packed, ggml_type, shape, counts, trans_b, addend, out)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        ce._FAILED.add((x.device.index, ggml_type, trans_b))
+        _warn_fallback("CUDA grouped GEMM", err)
+        return False
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
@@ -1287,11 +1334,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     ):
         GROUPED_ADDEND_STATS["kernel"] += addend is not None
         return out
-    packed = packed.contiguous()
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
-                _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
+                _gemv_grouped_launch(x.contiguous(), packed.contiguous(), ggml_type, out, counts.to(torch.int32).contiguous(),
                                      M, N, K, E, addend)
             GROUPED_ADDEND_STATS["kernel"] += addend is not None
             return out
@@ -1299,6 +1345,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
             if not _launch_ok(err):
                 raise
             _warn_fallback("grouped GEMV", err)
+    if _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out):
+        GROUPED_ADDEND_STATS["kernel"] += addend is not None
+        return out
+    packed = packed.contiguous()
     # FMA tile kernel only under CUDA graph capture, where host counts are unavailable.
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):
