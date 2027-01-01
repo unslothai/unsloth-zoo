@@ -11249,7 +11249,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             length_sorted_windows=False, completion_only_loss=None,
                             dataset_name="train_dataset", keep_labels=False):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len].
-    Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
+    Tokenized rows with text train the text, unless their labels leave out answer tokens. `keep_labels` trains the
+    labels rows bring as they are, else the mask is added."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -11265,13 +11266,47 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     from .utils import (
         _mlx_answers_in_prompt, _mlx_prompt_length_in_text, _tokenize_mlx_pretokenized_row, _tokenize_mlx_prompt_completion_row,
     )
+    from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
+    finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
+
+    def _mask_row(encoded):
+        result = mask_fn({"input_ids": [encoded]}, **({"count": True} if finds_lost_reasoning else {}))
+        labels = result["labels"]
+        if hasattr(labels, "tolist"):
+            labels = labels.tolist()
+        return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
+
+    def _excluded_answer_tokens(tokens):
+        """Whether the row's own labels leave out tokens that the response mask trains, padding at the ends aside."""
+        ids, given = tokens
+        if given is None or -100 not in given:
+            return False
+
+        def padding(ids, given):
+            n = next((i for i, pair in enumerate(zip(ids, given)) if pair != (ids[0], -100)), len(ids))
+            return n if n > 1 or ids[0] == pad_id else 0
+
+        start, stop = padding(ids, given), len(ids) - padding(ids[::-1], given[::-1])
+        if -100 not in given[start:stop]:
+            return False
+        return any(own == -100 != label for own, label in zip(given[start:stop], _mask_row(ids[start:stop])[0]))
+
     response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
     for item in dataset:
         tokenized = isinstance(item, collections.abc.Mapping) and item.get("input_ids") is not None
         own_labels = tokenized and keep_labels and item.get("labels") is not None
-        texts = []
-        if not own_labels:
+        texts, tokens = [], None
+        if tokenized and not own_labels and any(
+            item.get(name) is not None for name in ("labels", "assistant_masks", "completion_mask")
+        ) and not (completion_only_loss is not False and _mlx_answers_in_prompt(item, response_part)):
+            try:
+                tokens = _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
+            except (TypeError, ValueError):  # no label per token, such as the class of a text
+                tokens = None
+            if tokens is not None and not _excluded_answer_tokens(tokens):
+                tokens = None  # the text says the same, without padding
+        if not own_labels and tokens is None:
             try:
                 row = formatting_func(item) if formatting_func is not None else item
             except KeyError:  # it reads a column that tokenized rows no longer have
@@ -11284,19 +11319,9 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                     tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
                 ) if text]
         if tokenized and not texts:
-            tokens = _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
+            tokens = tokens or _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
             texts = [((*tokens, own_labels), None)]
         all_texts.extend(texts)
-
-    from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
-    finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
-
-    def _mask_row(encoded):
-        result = mask_fn({"input_ids": [encoded]}, **({"count": True} if finds_lost_reasoning else {}))
-        labels = result["labels"]
-        if hasattr(labels, "tolist"):
-            labels = labels.tolist()
-        return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
     # HF fast tokenizers are thread-safe.
     def _process_text(source):
