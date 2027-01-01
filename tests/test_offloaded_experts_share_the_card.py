@@ -179,6 +179,40 @@ def test_a_merge_between_rollouts_stays_when_no_ram_is_left_for_new_copies(card,
     assert not set(sw._lent) & set(merged)
 
 
+def test_the_ram_of_old_copies_is_used_for_the_new_ones(card, nf4, home, monkeypatch):
+    layers, sw = _model(Placed, (1, 2))
+    x, freed = torch.randn(4, _HIDDEN), []
+
+    def rollout():
+        sw.lift_experts({_CARD: 1 << 20}, lend = True)
+        ex = sw._experts
+        ex.spare = lambda d: 6 * ex.per_slot[d]
+        out = [_run(sw, layers, x) for _ in range(3)][-1]
+        in_place = ex.report()["in_place"]
+        ex.rest()
+        sw.unlift()
+        return in_place, out
+
+    with torch.no_grad():
+        before = rollout()[0]
+        copies = [weakref.ref(t) for b in sw._lent.values() for t in b.host_buf.values()]
+        # A PC whose RAM the copies filled: torch keeps dropped ones page-locked until its cache is emptied.
+        monkeypatch.setattr(gradient_checkpointing, "_empty_host_cache", lambda: freed.append(all(r() is None for r in copies)))
+        monkeypatch.setattr(mod, "_spare_ram", lambda: (1 << 30) * len(freed))
+        assert rollout()[0] == before and not freed
+        for i in (0, 3, 4):
+            layers[i].experts.up.data = layers[i].experts.up.data + 1
+        want, merged = x, [Layer(s) for s in range(5)]
+        for i, layer in enumerate(merged):
+            if i in (0, 3, 4):
+                layer.experts.up.add_(1)
+            want = layer(want)
+        for _ in range(2):
+            in_place, out = rollout()
+            assert in_place == before and torch.equal(out, want)
+            assert sorted(sw._lent) == [0, 3, 4] and freed == [True]
+
+
 def test_an_interrupted_generate_gives_the_lent_layers_back(card, nf4, home):
     layers, sw = _model(Placed, (1, 2))
     kept = {n: p.clone() for n, p in layers[0].named_parameters()}

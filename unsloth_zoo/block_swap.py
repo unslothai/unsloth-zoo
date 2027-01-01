@@ -3361,7 +3361,8 @@ class BlockSwap:
         if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1:
             return {}
         home, lent = self.blocks[0].home, self.__dict__.setdefault("_lent", {})
-        for i in [i for i, b in lent.items() if i in self.pos or not _still_lends(b, layers[i])]:
+        stale = [i for i, b in lent.items() if i in self.pos or not _still_lends(b, layers[i])]
+        for i in stale:
             del lent[i]   # all of them before new copies are made: without RAM for those, the old ones would come back
         if not lent:
             self._swap_before = _swap_used()
@@ -3375,6 +3376,9 @@ class BlockSwap:
             b = _Block(layers[i], self.streams, self.device, {id(p) for p in probe.params if not any(p is q for q in own)})
             if {tuple(tuple(b.sig[k][:2]) for k in ks) for ks in expert_stacks(b).values()} != shapes:
                 continue
+            if stale and b.nbytes() > _spare_ram():
+                _empty_pinned_cache()   # torch still holds the RAM of the dropped copies
+                stale = ()
             if b.nbytes() > _spare_ram() or _pow2_ceil(b.nbytes()) > _lock_room(
                     self.__dict__.get("pinned_bytes", 0) + sum(_pow2_ceil(o.nbytes()) for o in lent.values())):
                 break
