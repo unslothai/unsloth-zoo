@@ -268,6 +268,7 @@ def glm5_next_select_compressed(indexer, hidden_states, q_resid, attention_mask,
     from unsloth_zoo.flex_attention import sparse_blocks as sb
 
     m = _MODELING["modeling"]
+    scorer = getattr(indexer, "selector", indexer)  # transformers >= 5.28 moved the scoring there
     batch_size, seq_len = hidden_states.shape[:2]
     group_size, head_dim = indexer.index_kpool, indexer.head_dim
     tail = cache.get_compression_tail(indexer.layer_idx) if cache is not None else None
@@ -307,9 +308,9 @@ def glm5_next_select_compressed(indexer, hidden_states, q_resid, attention_mask,
     if score:
         q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, head_dim)
         keys_f = k.float()  # [B, G, D]; einsum, not matmul with [B, 1, D, G] keys (copied per query row for B > 1)
-        w_dtype = indexer.weights_proj.weight.dtype
+        w_dtype = scorer.weights_proj.weight.dtype
         x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
-        head_weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
+        head_weights = scorer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
         per_row = batch_size * (indexer.n_heads * num_groups + mask.shape[-1] // 4)
     else:
         window = torch.arange(group_budget, device = device)
@@ -320,7 +321,7 @@ def glm5_next_select_compressed(indexer, hidden_states, q_resid, attention_mask,
         first, complete = first_group[:, start:end], complete_groups[:, start:end]
         if score:
             scores = torch.einsum("bshd,bgd->bshg", q[:, start:end].float(), keys_f)
-            scores = F.relu(scores * indexer.softmax_scale)
+            scores = F.relu(scores * scorer.softmax_scale)
             scores = torch.matmul(head_weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
             invalid = (candidates < first) | (candidates >= complete)
             scores = scores.masked_fill(invalid, float("-inf"))
@@ -333,7 +334,7 @@ def glm5_next_select_compressed(indexer, hidden_states, q_resid, attention_mask,
         indices = (selected[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
         if indices.shape[-1] < budget:
             indices = F.pad(indices, (0, budget - indices.shape[-1]), value = -1)
-        if indexer.index_kpool_always_select_tail:
+        if scorer.index_kpool_always_select_tail:
             tail_ids = complete * group_size + offsets[:-1]
             indices = torch.cat((indices, tail_ids.masked_fill(tail_ids >= query_counts[:, start:end], -1)), dim = -1)
         indices = (
@@ -629,7 +630,9 @@ def patch_glm5_next_sparse():
     if not (_is_transformers_function(attn.forward) and _is_transformers_function(indexer.forward)):
         return
     attn_source, indexer_source = _source(attn.forward), _source(indexer.forward)
-    if _needles_match(indexer_source, _COMPRESSED_INDEXER_NEEDLES):
+    from .sparse_attention import selector_source
+    scoring = selector_source(indexer_source, m, "Glm5NextTextIndexerSelector")
+    if _needles_match(indexer_source + scoring, _COMPRESSED_INDEXER_NEEDLES):
         _install_compressed_indexer(m, indexer)
         return
     mask_source = _source(getattr(attn, "build_attention_mask_from_topk", None))

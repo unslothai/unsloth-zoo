@@ -420,6 +420,7 @@ def minimax_m3_flex_eligible(module, query, key, attention_mask, kwargs):
 @torch.no_grad()
 def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attention_mask, past_key_values, apply_rope, model_type = "dsa"):
     """DSA indexer forward with query-chunked scoring (upstream: 16 GiB fp32 at S = T = 8192): [B, S, topk] int32."""
+    scorer = getattr(indexer, "selector", indexer)  # transformers >= 5.28 moved the scoring there
     batch_size, seq_len, _ = hidden_states.shape
     cos, sin = position_embeddings
     q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, indexer.head_dim)
@@ -433,10 +434,10 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
         k = past_key_values.update_indexer(k, indexer.layer_idx)
     # einsum, not matmul with k as [B, 1, D, T]: for B > 1 that broadcast copies the keys once per query row.
     k_f = k.float()  # [B, T, D]
-    w_dtype = indexer.weights_proj.weight.dtype
+    w_dtype = scorer.weights_proj.weight.dtype
     # Cast only when needed: on macOS unsloth wraps Tensor.to, which fullgraph compile cannot trace.
     x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
-    weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
+    weights = scorer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
     topk = min(indexer.index_topk, k.shape[1])
     attention_mask = _broadcast_mask(attention_mask, batch_size, seq_len, k.shape[1])
     ranges = _q_ranges(seq_len, batch_size * indexer.n_heads * k.shape[1])
@@ -445,10 +446,10 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
         out = torch.empty((batch_size, seq_len, topk), device = q.device, dtype = torch.int32)
     for start, end in ranges:
         scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
-        if isinstance(indexer.softmax_scale, (float, int)):
-            scores.mul_(indexer.softmax_scale)
+        if isinstance(scorer.softmax_scale, (float, int)):
+            scores.mul_(scorer.softmax_scale)
         else:
-            scores = scores * indexer.softmax_scale
+            scores = scores * scorer.softmax_scale
         scores.relu_()
         index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
         del scores
@@ -467,6 +468,7 @@ def dsa_select_topk(indexer, hidden_states, q_resid, position_embeddings, attent
 
 
 def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddings, attention_mask, cache, apply_rope, modeling, model_type = "dsa"):
+    scorer = getattr(indexer, "selector", indexer)  # transformers >= 5.28 moved the scoring there
     batch_size, seq_len, _ = hidden_states.shape
     cos, sin = position_embeddings
     q = indexer.wq_b(q_resid).view(batch_size, seq_len, indexer.n_heads, indexer.head_dim)
@@ -481,9 +483,9 @@ def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddi
     if cache is not None:
         k = cache.update_compressed_states(k, indexer.layer_idx, attention_mask, seq_len)
     k_f = k.float()  # [B, T, D]; einsum, not matmul with [B, 1, D, T] keys (copied per query row for B > 1)
-    w_dtype = indexer.weights_proj.weight.dtype
+    w_dtype = scorer.weights_proj.weight.dtype
     x = hidden_states if hidden_states.dtype == w_dtype else hidden_states.to(w_dtype)
-    weights = indexer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
+    weights = scorer.weights_proj(x).float() * (indexer.n_heads ** -0.5)
 
     # select_indexer_tokens: per-row visible rank bounds over the whole call (cummax runs along the queries).
     mask = torch.atleast_2d(attention_mask)
@@ -501,7 +503,7 @@ def dsa_select_topk_compressed(indexer, hidden_states, q_resid, position_embeddi
         out = torch.empty((batch_size, seq_len, budget), device = q.device, dtype = torch.int32)
     for start, end in ranges:
         scores = torch.einsum("bshd,btd->bsht", q[:, start:end].float(), k_f)
-        scores = F.relu(scores * indexer.softmax_scale)
+        scores = F.relu(scores * scorer.softmax_scale)
         index_scores = torch.matmul(weights[:, start:end].unsqueeze(-2), scores).squeeze(-2)
         del scores
         invalid = (candidates < first_token[:, start:end]) | (candidates >= query_counts[:, start:end])
