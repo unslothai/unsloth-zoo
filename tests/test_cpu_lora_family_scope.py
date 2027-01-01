@@ -198,10 +198,14 @@ def test_nemotron_h_mixer_blocks_follow_their_class():
     if not hasattr(transformers, "NemotronHConfig"):
         pytest.skip("this transformers has no Nemotron-H")
     from unsloth_zoo.cpu.loader import FastCPUModel
-    config = transformers.NemotronHConfig(
-        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_attention_heads = 4, num_key_value_heads = 2,
-        head_dim = 8, layers_block_type = ["mamba", "attention", "mlp"], mamba_num_heads = 4, mamba_head_dim = 8,
-        ssm_state_size = 8, n_groups = 1, chunk_size = 16, use_mamba_kernels = False, max_position_embeddings = 32)
+    try:
+        config = transformers.NemotronHConfig(
+            vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_attention_heads = 4, num_key_value_heads = 2,
+            head_dim = 8, layers_block_type = ["mamba", "attention", "mlp"], mamba_num_heads = 4, mamba_head_dim = 8,
+            ssm_state_size = 8, n_groups = 1, chunk_size = 16, use_mamba_kernels = False, max_position_embeddings = 32)
+    except Exception as error:
+        if "got ['mamba', 'attention', 'mlp']" not in str(error): raise
+        pytest.skip("this transformers refuses Nemotron-H's mlp layers")
     targets = ["q_proj", "o_proj", "up_proj", "down_proj", "in_proj"]  # newer PEFT refuses Mamba's out_proj
     peft_model = FastCPUModel.get_peft_model(transformers.NemotronHForCausalLM(config), r = 4, target_modules = targets,
                                              finetune_mlp_modules = False, use_gradient_checkpointing = False)

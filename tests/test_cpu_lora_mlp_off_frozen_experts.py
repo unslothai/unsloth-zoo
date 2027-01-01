@@ -83,6 +83,9 @@ def test_mlp_off_keeps_stacked_experts_frozen(arch, targets):
     ("mixtral", ["q_proj", "k_proj", "v_proj", "o_proj", "w1", "w2", "w3"]),
 ])
 def test_mlp_on_still_trains_stacked_experts(arch, targets):
+    import peft
+    if arch == "mixtral" and int(peft.__version__.split(".")[1]) < 19 and peft.__version__.startswith("0."):
+        pytest.skip(reason = "PEFT 0.18 does not turn Mixtral's w1, w2, w3 into its expert stacks")
     assert len(_expert_wrappers(_peft(_model(arch), target_modules = list(targets)))) > 0
 
 
