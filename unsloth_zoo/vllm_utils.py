@@ -11691,6 +11691,20 @@ def _join_active_loras(model, names, peft_config, state_dict):
 pass
 
 
+def _check_lora_keeps_the_base(peft_config, source):
+    """PiSSA, OLoRA, CorDA and LoRA-GA take the first adapter out of the base weights; vLLM has only the original ones."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    init = (peft_config.get if isinstance(peft_config, dict) else partial(getattr, peft_config))("init_lora_weights", None)
+    if not isinstance(init, str) or init.lower().split("_niter_")[0] not in ("pissa", "olora", "corda", "lora_ga"): return
+    raise NotImplementedError(
+        f"Unsloth: fast_inference=True cannot sample from a LoRA with init_lora_weights={init!r} in {source}. This init "
+        "changes the base weights, but vLLM still has the original ones, so its rollouts would come from another "
+        "model than the one in training.\n"
+        "Load the model with fast_inference=False, or use init_lora_weights=True in get_peft_model."
+    )
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11718,6 +11732,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         # Each adapter by its own config: target_parameters may differ between joined ones.
         rescales = {}
         for name, part in zip(active, parts):
+            _check_lora_keeps_the_base(model.peft_config[name], "the training model")
             rescales.update(_lora_pattern_rescales(model.peft_config[name], part, exclude))
         state_dict, peft_config = _vllm_lora_payload(model, state_dict, peft_config, "the training model", rescales)
         lora_request = LoRARequest(str(lora_request_id), lora_request_id, lora_tensors = state_dict, lora_config = peft_config)
@@ -11730,6 +11745,7 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
+        if _saved_peft_config is not None: _check_lora_keeps_the_base(_saved_peft_config, save_directory)
         # Path loading skips the expert rename, lone-pair padding and rescale: send tensors when any applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0
