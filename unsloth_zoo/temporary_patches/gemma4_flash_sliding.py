@@ -36,6 +36,14 @@ def _force_banded():
     return os.environ.get("UNSLOTH_BANDED_SDPA", "0") == "1"
 
 
+def _count(engaged, message, w):
+    if torch.compiler.is_compiling():   # a traced count is a guard that fails at every step: recompiles
+        return
+    engaged[0] += 1
+    if engaged[0] == 1:
+        logger.info_once("Unsloth: " + message % w)
+
+
 def _sdpa_maybe_flash_sliding(module, query, key, value, attention_mask,
                               dropout=0.0, scaling=None, is_causal=None, **kwargs):
     # Forced float32 full finetuning gives Gemma4VisionAttention fp32 q / k but fp16 v.
@@ -78,12 +86,7 @@ def _sdpa_maybe_flash_sliding(module, query, key, value, attention_mask,
                         causal=True,
                         window_size=(w - 1, 0),
                     )
-                    _ENGAGED[0] += 1
-                    if _ENGAGED[0] == 1:
-                        logger.info_once(
-                            f"Unsloth: FlashAttention-2 sliding window engaged for gemma-4 "
-                            f"(window={w})."
-                        )
+                    _count(_ENGAGED, "FlashAttention-2 sliding window engaged for gemma-4 (window=%s).", w)
                     return out, None                      # (B, S, H, D), no weights
                 except Exception as e:
                     logger.warning_once(f"Unsloth: gemma-4 FA2 sliding fell back to banded SDPA ({e})")
@@ -95,12 +98,7 @@ def _sdpa_maybe_flash_sliding(module, query, key, value, attention_mask,
                         dropout_p=dropout if module.training else 0.0,
                         is_causal=True, scale=scaling, enable_gqa=True,
                     )
-                    _CAUSAL_ENGAGED[0] += 1
-                    if _CAUSAL_ENGAGED[0] == 1:
-                        logger.info_once(
-                            f"Unsloth: causal SDPA engaged for gemma-4 sliding layers "
-                            f"(seq_len <= window={w})."
-                        )
+                    _count(_CAUSAL_ENGAGED, "causal SDPA engaged for gemma-4 sliding layers (seq_len <= window=%s).", w)
                     return out.transpose(1, 2).contiguous(), None
                 except Exception as e:
                     logger.warning_once(f"Unsloth: gemma-4 causal SDPA fell back to masked SDPA ({e})")
@@ -113,12 +111,7 @@ def _sdpa_maybe_flash_sliding(module, query, key, value, attention_mask,
                     query, key, value, w, scaling,
                     dropout if module.training else 0.0, ng,
                 )
-                _BANDED_ENGAGED[0] += 1
-                if _BANDED_ENGAGED[0] == 1:
-                    logger.info_once(
-                        f"Unsloth: banded sliding SDPA engaged for gemma-4 "
-                        f"(window={w})."
-                    )
+                _count(_BANDED_ENGAGED, "banded sliding SDPA engaged for gemma-4 (window=%s).", w)
                 return out, None                      # (B, S, H, D), no weights
             except Exception as e:
                 logger.warning_once(f"Unsloth: gemma-4 banded sliding fell back to SDPA ({e})")
