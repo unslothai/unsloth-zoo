@@ -24,7 +24,7 @@ import pytest
 ADAPTER = {
     name: name.encode() for name in (
         "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
-        "unsloth_gguf.json", "mtp_head.safetensors",
+        "unsloth_base_precision.json", "unsloth_gguf.json", "frozen_tables.json", "mtp_head.safetensors", "mtp_head.json",
     )
 }
 SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
