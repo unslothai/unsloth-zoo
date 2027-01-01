@@ -2082,7 +2082,7 @@ def extract_nemotron_h_mixer(mixer, prefix, state_dict, quant_state_dict, get_st
     elif hasattr(mixer, "experts"):
         gate = getattr(mixer.gate, "base_layer", mixer.gate)
         store(f"{prefix}.gate.weight", gate.weight.data)
-        store(f"{prefix}.gate.e_score_correction_bias", mixer.gate.e_score_correction_bias.data)
+        store(f"{prefix}.gate.e_score_correction_bias", gate.e_score_correction_bias.data)
         if mixer.shared_experts is not None:
             for name in ("up_proj", "down_proj"):
                 get_state_dict(f"{prefix}.shared_experts.{name}", 0, state_dict, getattr(mixer.shared_experts, name), slice_weights = False)
