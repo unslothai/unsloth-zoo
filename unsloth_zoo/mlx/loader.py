@@ -1068,6 +1068,8 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         if config.get("model_file") is not None:
             return model_config
         model_class, args_class = _get_classes(config=config)
+        if config.get("model_type") == "falcon_h1":
+            _ensure_falcon_h1_key_multiplier(model_class)
         if config.get("model_type") == "gpt_oss":
             _ensure_gpt_oss_16bit_sanitize(model_class)
         filled = _mlx_lm_backfills(config, args_class)
@@ -4660,6 +4662,24 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
         return sanitize(self, {k: v for k, v in weights.items() if "mtp." not in k})
 
     cls.sanitize = patched_sanitize
+
+
+def _ensure_falcon_h1_key_multiplier(cls) -> None:
+    """mlx-lm <= 0.32.2 never applies key_multiplier (0.39 for 0.5B, 0.03 for 7B), also in the models it converted."""
+    attention = getattr(sys.modules[cls.__module__], "FalconH1Attention", None)
+    if attention is None or getattr(attention.__init__, "_unsloth_key_multiplier", False):
+        return
+    build = attention.__init__
+
+    @wraps(build)
+    def __init__(self, args):
+        build(self, args)
+        if not hasattr(self, "key_multiplier"):  # mlx-lm's own fix (ml-explore/mlx-lm#2150) sets it
+            self.key_multiplier = args.key_multiplier
+            self.scale *= args.key_multiplier
+
+    __init__._unsloth_key_multiplier = True
+    attention.__init__ = __init__
 
 
 def _ensure_gpt_oss_16bit_sanitize(cls) -> None:

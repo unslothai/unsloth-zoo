@@ -5,6 +5,7 @@
 
 import json
 import os
+import shutil
 import sys
 
 import numpy as np
@@ -56,6 +57,54 @@ def base_dir(tmp_path_factory):
         "hf-internal-testing/llama-tokenizer"
     ).save_pretrained(path)
     return str(path)
+
+
+def test_falcon_h1_attention_applies_its_key_multiplier(tmp_path, monkeypatch):
+    """mlx-lm drops key_multiplier from a transformers checkpoint, so the models it converted lack it too."""
+    from mlx.utils import tree_flatten
+    from unsloth_zoo.mlx.loader import _mlx_lm_config_backfill
+    from unsloth_zoo.mlx.utils import save_merged_model
+    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
+    monkeypatch.setattr("unsloth_zoo.mlx.utils._save_tokenizer", lambda *args: None)
+    torch.manual_seed(0)
+    model = transformers.FalconH1ForCausalLM(transformers.FalconH1Config(
+        vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, num_hidden_layers=LAYERS, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=16, max_position_embeddings=128, mamba_d_ssm=64, mamba_n_heads=4, mamba_d_head=16,
+        mamba_d_state=16, mamba_expand=1, tie_word_embeddings=False, key_multiplier=0.1, attention_out_multiplier=0.5,
+        embedding_multiplier=2.0, lm_head_multiplier=0.5, mlp_multipliers=[0.5, 0.25], ssm_out_multiplier=0.5,
+    )).to(torch.float32).eval()
+    with torch.no_grad():
+        for name, weight in model.named_parameters():
+            if "self_attn" in name:
+                weight.mul_(20)  # far from uniform attention, so its scale shows
+    model.save_pretrained(tmp_path / "hf")
+    ids = torch.randint(3, VOCAB, (1, 60))
+    with torch.no_grad():
+        expected = model(ids).logits.numpy()
+
+    def load(path):
+        return load_model(path, model_config=_mlx_lm_config_backfill("tiny", str(path), {}))[0]
+
+    loaded = load(tmp_path / "hf")
+    (tmp_path / "mlx").mkdir()
+    shutil.copy(tmp_path / "hf" / "config.json", tmp_path / "mlx")
+    mx.save_safetensors(str(tmp_path / "mlx" / "model.safetensors"), dict(tree_flatten(loaded.parameters())), {"format": "mlx"})
+    for ours in (loaded, load(tmp_path / "mlx")):
+        np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-3)
+
+    # A merged model carries the multiplier in its keys, for an mlx-lm that ignores it; packed scales cannot.
+    config = json.loads((tmp_path / "hf" / "config.json").read_text())
+    for mode, bits, kept in ((None, None, 1.0), ("affine", 8, 1.0), ("mxfp4", 4, 0.1)):
+        ours, folder = load(tmp_path / "mlx"), tmp_path / str(mode)
+        ours._config = dict(config)
+        if mode:
+            ours._config["quantization"] = {"group_size": 32, "bits": bits, "mode": mode}
+            nn.quantize(ours, **ours._config["quantization"])
+        before = np.array(ours(mx.array(ids.numpy())))
+        save_merged_model(ours, None, folder)
+        assert json.loads((folder / "config.json").read_text())["key_multiplier"] == kept
+        for after in (ours, load(folder)):
+            np.testing.assert_allclose(np.array(after(mx.array(ids.numpy()))), before, atol=1e-4)
 
 
 @pytest.mark.parametrize("scaling", [None, {
