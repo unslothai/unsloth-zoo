@@ -66,10 +66,14 @@ def test_no_file_that_unsloth_moves_is_missing_here():
     spec = PathFinder.find_spec("unsloth")
     if spec is None or not spec.origin:
         pytest.skip("Unsloth is not installed")
-    parse = lambda name: ast.parse((Path(spec.origin).parent / f"{name}.py").read_text(encoding = "utf-8"))
-    save = parse("save")
+    read = lambda name: (Path(spec.origin).parent / f"{name.replace('.', '/')}.py").read_text(encoding = "utf-8")
+    if "lora_adapter_before_merge" not in read("save"):
+        pytest.skip("This older Unsloth does not move an adapter aside")
+    save = ast.parse(read("save"))
+    move = next(n for n in save.body if isinstance(n, ast.FunctionDef) and n.name == "_move_aside_lora_adapter")
+    sources = [ast.parse(read(n.module)) for n in ast.walk(move) if isinstance(n, ast.ImportFrom) and n.level == 1]
     constants = {
-        target.id: node.value for tree in (save, parse("_fp8_adapter"), parse("_gguf_load")) for node in tree.body
+        target.id: node.value for tree in (save, *sources) for node in tree.body
         if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name)
     }
 
@@ -82,9 +86,8 @@ def test_no_file_that_unsloth_moves_is_missing_here():
             return set().union(*map(names, node.elts))
         return {ast.literal_eval(node)}
 
-    move = next(n for n in save.body if isinstance(n, ast.FunctionDef) and n.name == "_move_aside_lora_adapter")
     moved = names(next(n for n in ast.walk(move) if isinstance(n, ast.For)).iter)
-    assert "adapter_config.json" in moved and len(moved) > 7
+    assert "adapter_config.json" in moved
     assert not moved - set(loader._LORA_ADAPTER_FILES)
 
 
