@@ -92,7 +92,6 @@ def _drop_stacked_weight_maps(mapper):
 pass
 
 def _split_gate_up_lora(adapter_manager, lora_model):
-    """vLLM's GLM-4 class packs gate_proj + up_proj, but transformers and its adapters have one gate_up_proj."""
     packed = getattr(adapter_manager, "packed_modules", None)
     if not isinstance(packed, dict): return
     for name, parts in packed.items():

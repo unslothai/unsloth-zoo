@@ -684,8 +684,7 @@ def _vllm_vocab_head_view(proj, prefix, weight, group):
 pass
 
 
-# One linear in transformers. vLLM's own Phi-3 class said so in packed_modules_mapping; since vLLM 0.35 its Transformers
-# backend runs Phi-3 and says nothing, and vLLM's GLM-4 class splits gate / up for itself.
+# HF checkpoints fuse these; vLLM 0.35+ stopped reporting Phi-3's fusion in packed_modules_mapping, hence this table.
 HF_FUSED_PROJECTIONS = {"phi3": ("qkv_proj", "gate_up_proj"), "glm": ("gate_up_proj",), "glm4": ("gate_up_proj",)}
 
 

@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Phi-3 and GLM-4 keep q / k / v or gate / up in one linear; since vLLM 0.35 its model no longer says so."""
-
 import types
 
 import pytest
@@ -19,7 +17,6 @@ def _linear(weight, output_sizes = None):
 
 
 def _vllm_from_hf(hf, split):
-    """split: vLLM's fused layers carry the sizes of their parts (a native class or a fuser), else one plain linear."""
     sd = hf.state_dict()
     used = {"lm_head.weight", "model.norm.weight", "model.embed_tokens.weight"}
     root = torch.nn.Module()
