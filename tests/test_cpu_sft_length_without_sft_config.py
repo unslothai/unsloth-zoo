@@ -8,11 +8,13 @@ import sys
 
 import pytest
 
+from _old_peft_torchao import SOURCE as OLD_PEFT
+
 torch = pytest.importorskip("torch")
 pytest.importorskip("trl")
 pytest.importorskip("datasets")
 
-_SCRIPT = r'''
+_SCRIPT = OLD_PEFT + r'''
 import json, sys
 import torch
 from datasets import Dataset

@@ -88,13 +88,17 @@ def _tiny_nemotron_h(monkeypatch, vocab_size = 64, moe_latent_size = None):
     if not hasattr(transformers, "NemotronHConfig"):
         pytest.skip("transformers has no Nemotron-H")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 0))
-    config = transformers.NemotronHConfig(
-        vocab_size = vocab_size, moe_latent_size = moe_latent_size, hidden_size = 16, intermediate_size = 32, num_attention_heads = 4,
-        num_key_value_heads = 2, head_dim = 4, mamba_num_heads = 4, mamba_head_dim = 4, n_groups = 1,
-        ssm_state_size = 8, conv_kernel = 4, expand = 1, n_routed_experts = 4, num_experts_per_tok = 2,
-        moe_intermediate_size = 8, moe_shared_expert_intermediate_size = 8, n_shared_experts = 1,
-        layers_block_type = ["mamba", "attention", "moe", "mlp"], tie_word_embeddings = False,
-    )
+    try:
+        config = transformers.NemotronHConfig(
+            vocab_size = vocab_size, moe_latent_size = moe_latent_size, hidden_size = 16, intermediate_size = 32, num_attention_heads = 4,
+            num_key_value_heads = 2, head_dim = 4, mamba_num_heads = 4, mamba_head_dim = 4, n_groups = 1,
+            ssm_state_size = 8, conv_kernel = 4, expand = 1, n_routed_experts = 4, num_experts_per_tok = 2,
+            moe_intermediate_size = 8, moe_shared_expert_intermediate_size = 8, n_shared_experts = 1,
+            layers_block_type = ["mamba", "attention", "moe", "mlp"], tie_word_embeddings = False,
+        )
+    except Exception as error:
+        if "got ['mamba', 'attention', 'moe', 'mlp']" not in str(error): raise
+        pytest.skip("this transformers refuses Nemotron-H's mlp layers")
     torch.manual_seed(0)
     hf = transformers.NemotronHForCausalLM(config)
     for param in hf.parameters():

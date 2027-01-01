@@ -29,6 +29,11 @@ def _config(repo):
         pytest.skip(reason = "this transformers version does not have the model")
     if not hasattr(config.get_text_config(), "output_router_logits"):
         pytest.skip(reason = "this transformers version has no router loss for the model")
+    if repo == NESTED["qwen3_5_moe"]:
+        from transformers.conversion_mapping import get_checkpoint_conversion_mapping
+        rules = get_checkpoint_conversion_mapping("qwen3_5_moe_text") or []
+        if not any("experts" in str(rule.source_patterns) for rule in rules):
+            pytest.skip(reason = "this tiny checkpoint has one tensor per expert, which this transformers version does not read")
     return config
 
 

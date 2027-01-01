@@ -58,7 +58,8 @@ def _packed(n = N):
 
 def _load(setter, param):
     model, info = _Model(), _info()
-    setter(model, "experts.gate_up_proj", param, info, _DequantizeQuantizer())
+    extra = [None] if "distributed_operation" in inspect.signature(setter).parameters else []
+    setter(model, "experts.gate_up_proj", param, info, *extra, _DequantizeQuantizer())
     return model, info
 
 

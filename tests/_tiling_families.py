@@ -79,7 +79,12 @@ def build(family, dtype = torch.float32, seed = 0, **overrides):
     if family == "nemotron_h":
         # 5.x reads layers_block_type, older spellings read hybrid_override_pattern.
         kwargs.pop("layers_block_type", None)
-    config = cfg_cls(**kwargs)
+    try:
+        config = cfg_cls(**kwargs)
+    except KeyError as error:
+        if family == "nemotron_h" and error.args == ("-",):
+            return None  # Transformers 5.3 to 5.5 have no mlp layers in Nemotron-H
+        raise
     config._attn_implementation = "eager"
     torch.manual_seed(seed)
     model = model_cls(config).to(dtype)

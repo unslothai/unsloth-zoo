@@ -152,11 +152,13 @@ def test_gemma4_clippable_linear_takes_lora_on_its_inner_linear():
     import os
     import subprocess
     import sys
+
+    from _old_peft_torchao import SOURCE as OLD_PEFT
     pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", UNSLOTH_IS_PRESENT = "1")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env["PYTHONPATH"] = os.pathsep.join([root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
-    proc = subprocess.run([sys.executable, "-c", _GEMMA4_PROBE], env = env, capture_output = True, text = True,
+    proc = subprocess.run([sys.executable, "-c", OLD_PEFT + _GEMMA4_PROBE], env = env, capture_output = True, text = True,
                           timeout = 600)
     line = [ln for ln in proc.stdout.splitlines() if ln.startswith("PROBE ")]
     assert line, proc.stderr[-3000:]

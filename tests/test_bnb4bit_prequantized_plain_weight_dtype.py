@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 import torch
 
@@ -121,6 +123,9 @@ def test_keep_in_fp32_modules_stay_float32(tmp_path, ckpt):
     _check(model, raw, lambda name: torch.float32 if name.endswith("norm.weight") else torch.float16)
 
 
+_NO_TP_PLAN = {"tp_plan": None} if "tp_plan" in inspect.signature(convert_and_load_state_dict_in_model).parameters else {}
+
+
 def test_unquantized_fused_expert_passthrough_loads_in_slot_dtype():
 
     class _Model(torch.nn.Module):
@@ -139,7 +144,7 @@ def test_unquantized_fused_expert_passthrough_loads_in_slot_dtype():
     config = LoadStateDictConfig(
         device_map = {"": "cpu"}, hf_quantizer = quantizer, dtype = torch.bfloat16, weight_mapping = mapping,
     )
-    info, _ = convert_and_load_state_dict_in_model(model, sd, config)
+    info, _ = convert_and_load_state_dict_in_model(model, sd, config, **_NO_TP_PLAN)
     assert not info.conversion_errors, info.conversion_errors
     loaded = model.experts.gate_up_proj
     assert loaded.dtype == torch.bfloat16, loaded.dtype

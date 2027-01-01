@@ -4499,6 +4499,12 @@ def _init_data_collator(trainer):
         frame = frame.f_back
 
 
+def _without_tensors(value):
+    """Transformers 5.5.4 lets a processor return tensors by default."""
+    return value.tolist() if hasattr(value, "tolist") else value
+pass
+
+
 class _LabelsWhereGiven:
     """transformers' language modeling collator, but rows that have labels keep them. Pickles for `spawn` workers."""
     def __init__(self, collator, labelled):
@@ -4560,7 +4566,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
-    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns, _without_tensors
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.dataset_utils import _fit_training_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
@@ -4944,6 +4950,7 @@ def sft_prepare_dataset(
                         tools=tools,
                         **template_kwargs,
                     )
+                    prompt_ids = _without_tensors(prompt_ids)
                     if prompt_ids and isinstance(prompt_ids[0], list):
                         prompt_ids = prompt_ids[0]
                     pc_processed = processing_class.apply_chat_template(
@@ -4953,6 +4960,7 @@ def sft_prepare_dataset(
                         tools=tools,
                         **template_kwargs,
                     )
+                    pc_processed = {k: _without_tensors(v) for k, v in pc_processed.items()}
                     if isinstance(pc_processed.get("input_ids", [None])[0], list):
                         pc_processed = {k: v[0] for k, v in pc_processed.items()}
                     pc_ids = pc_processed["input_ids"]
@@ -5065,12 +5073,12 @@ def sft_prepare_dataset(
                     return_assistant_tokens_mask = assistant_only_loss and not marker_masks,
                     **template_kwargs,
                 )
-                input_ids = processed["input_ids"]
+                input_ids = _without_tensors(processed["input_ids"])
                 if input_ids and isinstance(input_ids[0], list):
                     input_ids = input_ids[0]
                 masks = labels = None
                 if assistant_only_loss and not marker_masks:
-                    masks = processed["assistant_masks"]
+                    masks = _without_tensors(processed["assistant_masks"])
                     if masks and isinstance(masks[0], list):
                         masks = masks[0]
                 input_ids, masks = _end_answer(messages, input_ids, masks, example.get("chat_template_kwargs"))
