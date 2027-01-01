@@ -283,6 +283,44 @@ def test_trainer_train_keeps_them(monkeypatch, tmp_path):
     assert seen == [[True] * 14] and not any("forward" in m.__dict__ for m in trainer.model.modules())
 
 
+def test_model_init_keeps_the_weights_of_the_model_that_trains(monkeypatch):
+    """Trainer.train() replaces its model by a new one before the steps."""
+    from unsloth_zoo.cpu import trainer as cpu_trainer
+
+    class Trainer:
+        def __init__(self, model_init):
+            self.model_init, self.model, self.alive = model_init, model_init(), []
+
+        def training_step(self, model):
+            model.train()
+            out = _steps(model, model.adapters, count = 1)
+            self.kept = [getattr(m.forward, "_unsloth_kept_weight", [None] * 3)[2] is not None for m in _packed(model)]
+            return out
+
+        def train(self):
+            first = weakref.ref(self.model)
+            self.model = self.model_init()
+            gc.collect()
+            self.alive.append(first() is not None)
+            return sum((self.training_step(self.model) for _ in range(5)), [])
+
+    def model_init():
+        model, adapters = _lora("gguf")
+        model.adapters = adapters
+        return model.eval()
+
+    want = _steps(*_lora("gguf"))
+    cpu_trainer._patch_cpu_heap_reuse(Trainer)
+    trainer = Trainer(model_init)
+    for _ in range(2):
+        got = trainer.train()
+        assert all(torch.equal(a, b) for a, b in zip(got, want)) and len(got) == len(want)
+        assert all(trainer.kept) and len(trainer.kept) == 14
+        assert not any("forward" in m.__dict__ for m in trainer.model.modules())
+    assert trainer.alive == [False, False] and "training_step" not in vars(trainer)
+    assert dd._TRAINING_BYTES[0] == 0
+
+
 def _grpo_like_run(model, adapters, rounds = 5):
     out, held, layers = [], [], _packed(model)
 

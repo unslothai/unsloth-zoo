@@ -1975,6 +1975,8 @@ class _checkpointing_by_batch:
 
     def _find(self):
         trainer, model = self.trainer, getattr(self.trainer, "model", None)
+        if getattr(trainer, "model_init", None) is not None:
+            return None  # train() replaces this model
         owner = next((klass for klass in type(trainer).__mro__ if klass.__module__.startswith("trl.")), None)
         name = owner.__module__.rsplit(".", 1)[-1] if owner is not None else ""
         if name in _AUTO_GC_ROWS:
