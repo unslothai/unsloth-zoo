@@ -7235,7 +7235,27 @@ class MLXTrainer:
                     _compile_scope = "ddp_local_grad"
             else:
                 try:
-                    step_fn = reads_batch_rows(model, _recomputing(compile_step(step_fn, model, inputs=state, outputs=state), state))
+                    if os.environ.get("UNSLOTH_MSP_SPLIT") == "1":
+                        def _grad_of(batch_data, kept=0):
+                            with checkpointed_layers(_num_layers - kept):
+                                lvalue, toks, stats, grad = _scored(batch_data)
+                            return lvalue, toks, stats, grad
+                        _grad_state = [live_state(model), mx.random.state, *_extra_compile_state]
+                        _grad_step = reads_batch_rows(model, _recomputing(compile_step(_grad_of, model, inputs=_grad_state, outputs=_grad_state), _grad_state))
+                        _add = mx.compile(_accumulate_weighted_grad)
+                        _update_step = compile_step(
+                            lambda grad, toks_f: (_apply_update_direct if _direct_single_step_update else _apply_update)(grad, toks_f),
+                            model, inputs=state, outputs=state)
+                        def step_fn(batch_data, prev_state, do_update, kept=0):
+                            lvalue, toks, stats, grad = _grad_step(batch_data, kept)
+                            toks_f = toks.astype(mx.float32)
+                            if not _direct_single_step_update:
+                                grad, toks_f = _add(grad, toks_f, prev_state)
+                            if do_update:
+                                return lvalue, toks, stats, None, _update_step(grad, toks_f)
+                            return lvalue, toks, stats, (grad, toks_f), None
+                    else:
+                        step_fn = reads_batch_rows(model, _recomputing(compile_step(step_fn, model, inputs=state, outputs=state), state))
                 except (ValueError, RuntimeError, TypeError) as e:
                     if not _compile_fallback_allowed():
                         _strict_compile_error(e)

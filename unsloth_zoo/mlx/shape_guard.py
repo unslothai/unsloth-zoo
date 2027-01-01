@@ -338,6 +338,9 @@ def phase_for_microstep(compile_scope, gradient_accumulation_steps, index):
         raise ValueError("microstep index must be a non-negative integer")
     position = index % gradient_accumulation_steps
     if compile_scope == FULL_STEP_SCOPE:
+        import os
+        if os.environ.get("UNSLOTH_MSP_SPLIT") == "1":
+            return "single"
         if gradient_accumulation_steps == 1:
             return "single"
         if position == 0:
