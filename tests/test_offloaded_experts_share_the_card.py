@@ -149,6 +149,36 @@ def test_answers_are_those_of_whole_layers(card, nf4, home, offloaded, slots, ki
     assert all(l.experts.read for l in layers)
 
 
+@pytest.mark.parametrize("merged", [(0, 4), (4,), (0, 3, 4)])
+def test_a_merge_between_rollouts_stays_when_no_ram_is_left_for_new_copies(card, nf4, home, monkeypatch, merged):
+    layers, sw = _model(Placed, (1, 2))
+    x = torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(0))
+
+    def rollout():
+        assert sw.lift_experts({_CARD: 1 << 20}, lend = True)
+        ex = sw._experts
+        ex.spare = lambda d: 6 * ex.per_slot[d]
+        _run(sw, layers, x)
+        out = _run(sw, layers, x)
+        ex.rest()
+        sw.unlift()
+        return out
+
+    with torch.no_grad():
+        rollout()
+        assert sorted(sw._lent) == [0, 3, 4]
+        for i in merged:   # as merge_and_unload writes 4-bit experts: new bytes for the same parameter
+            layers[i].experts.up.data = layers[i].experts.up.data + 1
+        kept = {n: p.clone() for i in (0, 3, 4) for n, p in layers[i].named_parameters(prefix = str(i))}
+        monkeypatch.setattr(mod, "_spare_ram", lambda: 0)
+        first = rollout()
+        for i in (0, 3, 4):
+            for n, p in layers[i].named_parameters(prefix = str(i)):
+                assert torch.equal(p, kept[n]), n
+        assert torch.equal(rollout(), first)
+    assert not set(sw._lent) & set(merged)
+
+
 def test_an_interrupted_generate_gives_the_lent_layers_back(card, nf4, home):
     layers, sw = _model(Placed, (1, 2))
     kept = {n: p.clone() for n, p in layers[0].named_parameters()}
@@ -164,7 +194,7 @@ def test_an_interrupted_generate_gives_the_lent_layers_back(card, nf4, home):
 
 def test_a_generate_stopped_anywhere_leaves_no_wrong_expert(card, nf4, home):
     C, B = oe.OffloadedExperts, mod._Block
-    codes = {f.__code__ for f in (C.make_cache, C._borrow, C._choose, C._place, C._hold, C._read, C.rest, C.drop_cache, C._give_back, B.come_back)}
+    codes = {f.__code__ for f in (C.make_cache, C._borrow, C._choose, C._place, C._hold, C._read, C.rest, C.drop_cache, C._give_back, B.evict, B.come_back)}
     xs = [torch.randn(4, _HIDDEN, generator = torch.Generator().manual_seed(s)) for s in range(5)]
     left = [0]
 

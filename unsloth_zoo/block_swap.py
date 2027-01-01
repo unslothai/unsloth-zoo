@@ -1694,9 +1694,9 @@ class _Block:
         _follower_leaves(self)
         if self.disk_state:
             self.tier.cancel(self)
+        self.resident = False   # first: a stop in here leaves a block that come_back fills again
         for p, e in zip(self.params, self.empties):
             p.data = e
-        self.resident = False
         self.pending = False
         freed, self.slot = self.slot, None
         return freed
@@ -3361,15 +3361,13 @@ class BlockSwap:
         if self.__dict__.get("_lends_no_more") or not layers or None in layers or len(shapes) != 1:
             return {}
         home, lent = self.blocks[0].home, self.__dict__.setdefault("_lent", {})
-        for i in set(lent) & set(self.pos):
-            del lent[i]
+        for i in [i for i, b in lent.items() if i in self.pos or not _still_lends(b, layers[i])]:
+            del lent[i]   # all of them before new copies are made: without RAM for those, the old ones would come back
         if not lent:
             self._swap_before = _swap_used()
         for i in (i for i in range(len(layers)) if i not in self.pos):
-            b = lent.get(i)
-            if _still_lends(b, layers[i]):
+            if i in lent:
                 continue
-            lent.pop(i, None)
             probe = _Block(layers[i], self.streams, self.device)
             own = {probe.params[k] for ks in expert_stacks(probe).values() for k in ks if not isinstance(k, tuple)}
             if not own or any(_device_of(p) != home or p.requires_grad for p in own):
