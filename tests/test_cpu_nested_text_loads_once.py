@@ -51,6 +51,7 @@ def test_nested_text_weights_load_once(monkeypatch, tmp_path, name, save):
     assert (tmp_path / "model.safetensors.index.json").exists() == bool(save)
     model, loads = _load(monkeypatch, tmp_path)
     assert type(model).__name__ == "LlamaForCausalLM"
+    # Transformers 5.5 saves Llava under model.language_model.model, which takes two loads of the same weights.
     assert loads == ([False, True] if _named_twice(tmp_path) else [True]), loads
     _same_logits(model, full)
 

@@ -69,6 +69,7 @@ def test_decode_updates_match_transformers(device, dtype):
 @verified
 @pytest.mark.parametrize("shape", [(), (1,)], ids = str)
 def test_every_layer_takes_the_fast_update_for_both_counter_shapes(shape):
+    # Transformers 5.4 to 5.12 keep cumulative_length in shape (1,), newer versions in a scalar.
     g, n = torch.Generator().manual_seed(2), 6
     ref, fast = (cache_utils.Cache(layers = [
         cache_utils.StaticSlidingWindowLayer(12, 4) if i % 2 == 0 else cache_utils.StaticLayer(12) for i in range(n)]) for _ in range(2))

@@ -756,7 +756,7 @@ def test_a_fully_trained_custom_code_model_saves_its_modeling_file(tmp_path, mon
     training_utils._wrap_forward_in_bf16_autocast(model, torch.bfloat16)
     try:
         pickle.dumps(empty)
-    except AttributeError as error:
+    except AttributeError as error:  # Transformers 5.5 keeps a local class of `kernels` in every Llama model
         assert "_create_func_module" in str(error)
     else:
         assert type(pickle.loads(pickle.dumps(model))) is type(model)

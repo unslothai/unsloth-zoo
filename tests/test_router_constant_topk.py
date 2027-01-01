@@ -73,6 +73,7 @@ def test_generated_routers(name, router):
             compiler.transformers = old
     ast.parse(compiled)
     assert "len(range(self." in compiled
+    # Zoo's own forward of the whole block has the constant counts already.
     assert "len(range(" not in eager or "def patched_moe_forward" in eager
 
 

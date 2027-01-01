@@ -24,6 +24,7 @@ def _gemma4_text_config():
 def test_heterogeneous_head_dim_reads_do_not_raise():
     config = _gemma4_text_config()
     assert empty_model._global_config_value(config, "head_dim", None) == 256
+    # Before Transformers 5.15 `head_dim` is an ordinary value: that of the local layers.
     per_layer = getattr(config, "per_layer_config", None) is not None
     assert vllm_utils._config_get(config, "head_dim") == (512 if per_layer else 256)
 

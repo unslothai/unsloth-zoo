@@ -31,6 +31,7 @@ def _load(key):
 
 
 def _skip_joined_outputs():
+    """Transformers 5.5 returns the states of all images as one tensor, so every image is encoded."""
     import transformers
     last = vision_dedup.DEDUP_STATS["last_fallback"] or ""
     if int(transformers.__version__.split(".")[1]) < 8 and last.startswith("unmappable output: tensor"):
