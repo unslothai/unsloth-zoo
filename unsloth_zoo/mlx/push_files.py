@@ -67,7 +67,7 @@ def forget_earlier_upload(folder):
 
 
 def files_not_to_push(folder, weight_files):
-    return ["lora_adapter_before_merge*", *STAGING_NOT_TO_PUSH, *(_stale(os.listdir(folder), weight_files) if weight_files else ())]
+    return ["lora_adapter_before_merge*", "earlier_peft_adapter*", *STAGING_NOT_TO_PUSH, *(_stale(os.listdir(folder), weight_files) if weight_files else ())]
 
 
 def remove_stale_remote_files(api, repo_id, weight_files, index, revision=None, create_pr=False):

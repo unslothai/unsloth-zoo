@@ -187,19 +187,27 @@ def test_training_into_a_peft_folder_checkpoints_and_resumes(base, old):
 @pytest.fixture
 def hub(tmp_path, monkeypatch):
     """A Hub repo as the folder tmp_path / "hub": an upload copies the files that go up and deletes by delete_patterns."""
+    from huggingface_hub.utils import RepositoryNotFoundError, filter_repo_objects
+
     repo = tmp_path / "hub"
 
     class Api:
+        listed, uploads, error = [], [], None
+
         def __init__(self, token = None): pass
+
+        def whoami(self): return {"name": "me"}
 
         def create_repo(self, repo_id, **kwargs): return types.SimpleNamespace(repo_id = repo_id)
 
-        def list_repo_files(self, *args, **kwargs):
-            if not repo.exists(): raise ValueError("404")
+        def list_repo_files(self, repo_id, revision = None):
+            self.listed.append((repo_id, revision))
+            if self.error: raise self.error
+            if not repo.exists(): raise RepositoryNotFoundError("404", response = types.SimpleNamespace(headers = {}, request = None))
             return [path.name for path in repo.iterdir()]
 
         def upload_folder(self, folder_path, allow_patterns = None, delete_patterns = None, **kwargs):
-            from huggingface_hub.utils import filter_repo_objects
+            self.uploads.append({"delete_patterns": delete_patterns, **kwargs})
             repo.mkdir(exist_ok = True)
             here = [path.name for path in repo.iterdir()]
             for name in filter_repo_objects(here, allow_patterns = delete_patterns) if delete_patterns else (): (repo / name).unlink()
@@ -220,21 +228,136 @@ PUSHES = {
 
 
 @pytest.mark.parametrize("push", PUSHES)
-def test_a_hub_repo_holds_one_format(base, old, hub, push):
+def test_a_hub_repo_keeps_its_format(base, old, hub, push):
+    """ "mine" has the MLX LoRA of the first push when the repo has a PEFT LoRA, and the other way round at the end."""
     model, tokenizer = _lora(base)
     PUSHES[push](model, tokenizer)
     assert detect_adapter_format(hub) == "mlx" and _same(_logits(_load(hub)[0]), _logits(model))
     shutil.rmtree(hub)
-    shutil.rmtree("mine", ignore_errors = True)
     shutil.copytree(old[0], hub)
     _train(model)
     PUSHES[push](model, tokenizer)
     assert detect_adapter_format(hub) == "peft"
     assert _same(_logits(_load(hub)[0]), _logits(model)) and _same(_peft_logits(base, hub), _logits(model))
-    _train(model)
+    if push == "save_pretrained":
+        assert detect_adapter_format("mine") == "mlx" and _same(_logits(_load("mine")[0]), _logits(model))
+
+    shutil.rmtree(hub)
+    model.save_pretrained(str(hub))
     shutil.rmtree("mine", ignore_errors = True)
-    PUSHES[push](model, tokenizer, adapter_format = "mlx")
+    shutil.copytree(old[0], "mine")
+    _train(model)
+    PUSHES[push](model, tokenizer)
     assert detect_adapter_format(hub) == "mlx" and _same(_logits(_load(hub)[0]), _logits(model))
+    assert all(upload["delete_patterns"] in (None, ["adapters.safetensors"]) for upload in huggingface_hub.HfApi.uploads)
+    if push == "save_pretrained":
+        assert detect_adapter_format("mine") == "peft" and _same(_peft_logits(base, "mine"), _logits(model))
+
+
+@pytest.mark.parametrize("why", ["on request", "peft cannot hold it", "the repo could not be read"])
+def test_a_push_in_the_mlx_format_deletes_no_peft_lora(base, old, hub, capsys, monkeypatch, why):
+    import unsloth_zoo.mlx.peft_interop as interop
+
+    shutil.copytree(old[0], hub)
+    weights = (hub / "adapter_model.safetensors").read_bytes()
+    model, tokenizer = _lora(base)
+    if why == "the repo could not be read": huggingface_hub.HfApi.error = OSError("503")
+    if why == "peft cannot hold it":
+        def refuse(*args, **kwargs): raise ValueError("PEFT cannot hold this LoRA")
+        monkeypatch.setattr(interop, "convert_mlx_dir_to_peft", refuse)
+    model.push_to_hub("me/lora", create_pr = True, revision = "other", **({"adapter_format": "mlx"} if why == "on request" else {}))
+    assert huggingface_hub.HfApi.listed == [("me/lora", "other")]
+    upload, = huggingface_hub.HfApi.uploads
+    assert upload["create_pr"] and upload["revision"] == "other" and upload["delete_patterns"] is None
+    assert (hub / "adapter_model.safetensors").read_bytes() == weights
+    out = capsys.readouterr().out
+    assert ("Could not check whether me/lora holds a LoRA already: 503" if huggingface_hub.HfApi.error else "in me/lora were left there") in out
+    assert _same(_logits(_load(hub)[0]), _logits(model))
+    _train(model)
+    huggingface_hub.HfApi.error = None
+    model.push_to_hub("lora")
+    assert huggingface_hub.HfApi.listed[-1] == ("me/lora", None) and (hub / "adapter_model.safetensors").read_bytes() == weights
+    assert _same(_logits(_load(hub)[0]), _logits(model))
+
+
+def test_the_hub_is_read_only_for_a_push(base, old, hub, tmp_path):
+    model, tokenizer = _lora(base)
+    for save in SAVES.values():
+        save(model, tokenizer, old[0])
+    model.save_pretrained(str(tmp_path / "new"))
+    assert not huggingface_hub.HfApi.listed
+    model.push_to_hub("me/lora", adapter_format = "peft")
+    assert not huggingface_hub.HfApi.listed and detect_adapter_format(hub) == "peft"
+
+
+def _adapter_files(folder):
+    return {str(file.relative_to(folder)): file.read_bytes() for file in folder.rglob("adapter*") if file.is_file()}
+
+
+@pytest.mark.parametrize("fails", ["disk full", "interrupt at the first move", "interrupt at the second move"])
+def test_a_save_that_stops_halfway_loses_no_lora(base, old, monkeypatch, fails):
+    from unsloth_zoo.mlx import utils
+
+    folder, before = old
+    files = _adapter_files(folder)
+    model, _ = _load(folder)  # the folder is also where the LoRA comes from
+    _train(model)
+    with monkeypatch.context() as patch:
+        if fails == "disk full":
+            def full(*args, **kwargs): raise OSError("No space left on device")
+            patch.setattr(utils.mx, "save_safetensors", full)
+            error = OSError
+        else:
+            moves, replace, error = [], utils.os.replace, KeyboardInterrupt
+
+            def stop(source, target):
+                if Path(target).parent.name == "earlier_peft_adapter":
+                    moves.append(target)
+                    if len(moves) == (1 if "first" in fails else 2): raise KeyboardInterrupt
+                replace(source, target)
+            patch.setattr(utils.os, "replace", stop)
+        with pytest.raises(error):
+            model.save_pretrained(str(folder), adapter_format = "mlx")
+    now = _adapter_files(folder)
+    assert set(files.values()) <= set(now.values())
+    if fails == "disk full":
+        assert now == files
+    else:
+        written = mx.load(str(folder / "adapters.safetensors"))
+        assert all(mx.array_equal(written[k], v).item() for k, v in tree_flatten(model.trainable_parameters()) if "lora_" in k)
+    model.save_pretrained(str(folder))
+    assert set(files.values()) <= set(_adapter_files(folder).values()) or detect_adapter_format(folder) == "peft"
+    assert _same(_logits(_load(folder)[0]), _logits(model))
+
+
+def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatch):
+    from unsloth_zoo.mlx import utils
+
+    folder, _ = old
+    model, _ = _load(folder)
+    _train(model)
+    replace = utils.os.replace
+
+    def stop(source, target):
+        replace(source, target)
+        if Path(target).parent == folder: raise KeyboardInterrupt
+    with monkeypatch.context() as patch:
+        patch.setattr(utils.os, "replace", stop)
+        with pytest.raises(KeyboardInterrupt):
+            model.save_pretrained(str(folder))
+    assert _same(_peft_logits(base, folder), _logits(model)) and not list(folder.glob("*.tmp*"))
+
+
+def test_a_merged_push_leaves_the_earlier_lora_out(base, old):
+    from huggingface_hub.utils import filter_repo_objects
+    from unsloth_zoo.mlx.push_files import files_not_to_push
+
+    folder, _ = old
+    _lora(base)[0].save_pretrained(str(folder), adapter_format = "mlx")
+    names = [str(file.relative_to(folder)) for file in folder.rglob("*") if file.is_file()]
+    assert any(name.startswith("earlier_peft_adapter") for name in names)
+    left = filter_repo_objects(names, ignore_patterns = files_not_to_push(folder, set()))
+    assert not [name for name in left if name.startswith("earlier_peft_adapter")]
 
 
 def test_a_new_folder_is_saved_as_before(base, tmp_path, capsys):
