@@ -19,6 +19,7 @@ NAME = "model.per_layer_model_projection"
 
 
 def _weights():
+    torch.manual_seed(0)
     config = transformers.Gemma4TextConfig(
         vocab_size = 64, vocab_size_per_layer_input = 64, hidden_size = 32, hidden_size_per_layer_input = 8,
         intermediate_size = 32, num_hidden_layers = 2, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
@@ -51,6 +52,7 @@ def test_a_4bit_projection(monkeypatch):
         assert packed.quant_state is not None
     except (AssertionError, RuntimeError, AttributeError) as error:
         pytest.skip(f"bitsandbytes does not quantize on the CPU here: {error}")
+    expected = bnb.functional.dequantize_4bit(packed.data, packed.quant_state)
     weights[f"{NAME}.weight"] = packed.data
     weights[f"{NAME}.weight.quant_state"] = packed.quant_state
     bnb_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4")
@@ -58,7 +60,7 @@ def test_a_4bit_projection(monkeypatch):
     assert isinstance(layer, bnb.nn.Linear4bit)
     assert (layer.in_features, layer.out_features) == (dense.shape[1], dense.shape[0])
     decoded = bnb.functional.dequantize_4bit(layer.weight.data, layer.weight.quant_state)
-    assert (decoded.float() - dense.float()).norm() < 0.2 * dense.float().norm()
+    assert torch.equal(decoded, expected)
     with torch.no_grad():
         assert torch.isfinite(model(input_ids = torch.arange(3, 11)[None]).logits).all()
 
@@ -103,6 +105,24 @@ def test_an_fp8_picture_merger_keeps_its_scale(monkeypatch):
         assert type(layer) is not torch.nn.Linear, name
         assert torch.allclose(layer.weight.data.float() * layer.weight_scale.data.float(), weight, rtol = 0.1, atol = 1e-3)
         assert torch.equal(layer.bias.data, weights[f"{name}.bias"])
+
+
+@pytest.mark.parametrize("packed", [torch.uint8, torch.float8_e4m3fn, torch.bfloat16])
+def test_picture_features_are_not_cast_to_a_packed_weight(packed):
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder
+
+    class Projection(torch.nn.Module):
+        weight = torch.zeros(1, dtype = packed)
+        def forward(self, x):
+            self.seen = x
+            return x
+
+    embedder = Gemma4MultimodalEmbedder(transformers.Gemma4VisionConfig(hidden_size = 32), transformers.Gemma4TextConfig(hidden_size = 32))
+    embedder.embedding_projection = projection = Projection()
+    x = torch.randn(2, 4, 32, dtype = torch.bfloat16)
+    embedder(x)
+    assert projection.seen.dtype == torch.bfloat16
+    assert torch.allclose(projection.seen.float().pow(2).mean(-1), torch.ones(2, 4), atol = 0.05)
 
 
 def test_fp8_linear_attention_of_qwen3_5_is_split_by_rows():

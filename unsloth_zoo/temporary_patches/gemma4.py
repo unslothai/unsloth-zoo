@@ -1157,6 +1157,8 @@ def patch_Gemma4MultimodalEmbedder_forward():
         # Promoting a half projector needs autocast some backends refuse, or a rebuild Dynamo cannot trace.
         weight = getattr(projection, "weight", None)
         compute_dtype = torch.float32 if weight is None else weight.dtype
+        # A packed 4-bit (uint8) or FP8 weight does not say what to compute in; a cast to it would destroy the features.
+        if compute_dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64): compute_dtype = old_dtype
         # Enclosing bf16 autocast downcasts even float32 operands; autocast rejects meta and some custom backends.
         try:
             autocast_off = torch.autocast(device_type = emb_norm.device.type, enabled = False)
