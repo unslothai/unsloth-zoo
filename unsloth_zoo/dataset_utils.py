@@ -895,7 +895,6 @@ pass
 
 
 def _rows_holding(dataset, pair):
-    """How many tokenized rows hold this pair of token ids next to each other. 0 if that cannot be read from Arrow."""
     import numpy as np
     first, second = pair
     try:
@@ -1520,7 +1519,6 @@ def train_on_responses_only(
     harmony_final = None
     if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
         harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
-    # An answer that starts with reasoning (or a comment) trains from there on. Markers given by hand keep the final answer only.
     harmony_reasoning = untrained_reasoning = None
     if harmony_final and A_must[:len(harmony_final)] == harmony_final and \
         os.environ.get("UNSLOTH_TRAIN_GPT_OSS_REASONING", "1").strip().lower() not in ("0", "false", "no", "off"):
@@ -1941,7 +1939,6 @@ def train_on_responses_only(
         return pad is not None and pad in (row[1], row[-1])
 
     def _with_reasoning(row, spans):
-        """gpt-oss: one span for every answer that does not start with the final channel, from its first channel to its end."""
         start_id, (opening, channels, final) = harmony_call[1], harmony_reasoning
         skip, size, end_id = len(harmony_call[2]), len(opening), token_ids["<|end|>"]
         stops = (end_id, token_ids["<|return|>"], harmony_call[0])
