@@ -663,6 +663,8 @@ def _hf_reward_kind(name, revision=None, token=None):
     return "transformers" if _is_classifier(name, revision, token) else None
 
 
+# PEFT adds these to every SEQ_CLS adapter's modules_to_save, whether or not the model has them.
+_PEFT_HEADS = ("score", "classifier", "pre_classifier")
 # mlx-lm's download patterns leave out adapter weights.
 _CLASSIFIER_FILES = ["*.json", "*.safetensors", "*.py", "*.txt", "*.jinja", "*.tiktoken", "tokenizer.model"]
 
@@ -712,7 +714,7 @@ def _causal_copy(source, kind, scratch, token=None):
     else:
         if kind == "peft":
             rewritten["task_type"] = "CAUSAL_LM"
-            rewritten["modules_to_save"] = [m for m in config.get("modules_to_save") or () if m not in ("score", "classifier")] or None
+            rewritten["modules_to_save"] = [m for m in config.get("modules_to_save") or () if m not in _PEFT_HEADS] or None
         name, revision = config.get("base_model_name_or_path"), _adapter_base_revision(config) or config.get("revision")
         if name and _is_classifier(name, revision, token):
             base = (name, revision, _download(name, revision, token))
@@ -1022,7 +1024,7 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
     elif isinstance(target, str) and target != "all-linear":
         target = _pattern_targets(model, target)
     # A SEQ_CLS task saves the score head with the adapters; the reward head trains and saves on its own here.
-    keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in ("score", "classifier")]
+    keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in _PEFT_HEADS]
     if train_embeddings and "embed_tokens" not in keep:
         # TRL trains a cloned template's new token rows; MLX trains the embedding they live in.
         keep.append("embed_tokens")

@@ -417,7 +417,7 @@ def test_trainer_builds_the_model_from_trls_options(tmp_path, monkeypatch):
     half = MLXRewardConfig(output_dir = "o", max_steps = 1, model_init_kwargs = {"torch_dtype": "float16"})
     resumed = MLXRewardTrainer(str(tmp_path / "full"), args = half, train_dataset = rows)
     assert {v.dtype for _, v in tree_flatten(resumed.model.parameters())} == {mx.float32}, "full fine-tuning keeps float32 weights, as from a language model"
-    lora = LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], task_type = "SEQ_CLS", modules_to_save = ["score"])
+    lora = LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], task_type = "SEQ_CLS", modules_to_save = ["score", "classifier", "pre_classifier"])
     adapted = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = lora, quantization_config = BitsAndBytesConfig(load_in_4bit = True))
     assert names(adapted) == {"score.weight"} | {k for k in names(adapted) if ".lora_" in k} and len(names(adapted)) == 3
     assert isinstance(adapted.model.model.model.layers[0].mlp.up_proj, nn.QuantizedLinear)
@@ -567,7 +567,7 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
     assert [d for d in downloads if d[1] == reward._CLASSIFIER_FILES] == [("v1", reward._CLASSIFIER_FILES, "t")] * 2, "the pinned revision and token, at load and reload"
     assert np.allclose(mlx_scores(reloaded), mlx_scores(tuned.model), atol = 1e-4), "LoRA over a classifier reloads"
 
-    adapted = get_peft_model(classifier, LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "SEQ_CLS"))
+    adapted = get_peft_model(classifier, LoraConfig(r = 4, target_modules = ["q_proj"], task_type = "SEQ_CLS", modules_to_save = ["pre_classifier"]))  # as newer PEFT adds
     torch.nn.init.normal_(adapted.base_model.model.model.layers[0].self_attn.q_proj.lora_B["default"].weight)
     adapted.peft_config["default"].base_model_name_or_path = base
     adapted.save_pretrained(tmp_path / "peft")
