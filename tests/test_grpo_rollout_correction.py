@@ -824,8 +824,32 @@ def test_k1_limits_are_the_inverse_of_trainer_over_vllm_limits():
     gap, mask = torch.tensor([[0.005], [-0.005], [-0.02]]).expand(3, 8), torch.ones(3, 8)
     kept = lambda limits: rr.grpo_rollout_rs_keep(gap, mask, rr.grpo_parse_rollout_rs("seq_mean_k1", limits))[:, 0].tolist()
     assert kept("0.999_1.0101") == [False, True, False] and kept("0.99_1.001") == [True, False, False]
-    with pytest.raises(ValueError, match = "0.999_1.0101"):
+    with pytest.raises(ValueError, match = "0.999_1.0101.*0.001 for seq_mean_k3"):
         rr.grpo_parse_rollout_rs("seq_mean_k1", "")
+    assert rr.grpo_parse_rollout_rs("seq_mean_k3", "0.001") == (("seq_mean_k3", None, 0.001),)
+
+
+@pytest.mark.parametrize("mode", ["token_truncate", "sequence_truncate", "geometric_truncate"])
+@pytest.mark.parametrize("gap", [-math.inf, -200.0, -0.5, 0.5, 200.0, math.inf])
+def test_without_rejection_no_mismatch_counts_as_rejected(monkeypatch, mode, gap):
+    seen = _seen_warnings(monkeypatch)
+    new, old, _, mask, adv = _data(rows = 4, seed = 1)
+    _, flat = _loss(new, old, old - gap, mask, adv, mode, None, 3.0)
+    metrics = rr.grpo_rollout_mismatch_metrics(rr.grpo_rollout_mismatch_stats(old, old - gap, mask, flat))
+    assert metrics["sampling/importance_sampling_rejected_frac"] == 0.0
+    rr._grpo_warn_rejected(None, metrics)
+    assert not seen
+
+
+def test_only_the_main_process_warns(monkeypatch):
+    import types
+
+    seen = _seen_warnings(monkeypatch)
+    metrics = {"sampling/importance_sampling_rejected_frac": 1.0, "sampling/rollout_chi2_token": 9.0}
+    for main in (False, True):
+        accelerator = types.SimpleNamespace(sync_gradients = True, is_main_process = main)
+        rr.grpo_warn_rollout_mismatch(types.SimpleNamespace(accelerator = accelerator), metrics)
+        assert len(seen) == 2 * main
 
 
 @pytest.mark.parametrize("mode", ["sequence_mask", "sequence_truncate", "token_mask"])

@@ -3475,7 +3475,8 @@ def grpo_parse_rollout_rs(options, thresholds):
     if thresholds is None or not str(thresholds).strip():
         raise ValueError(
             "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD, for example 0.95_1.05 for seq_mean_k1. "
-            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here."
+            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here. "
+            "k2 and k3 take one upper limit on the divergence, for example 0.001 for seq_mean_k3."
         )
     specs = [x.strip() for x in str(thresholds).split(",") if x.strip()]
     if len(specs) not in (1, len(names)):
@@ -3753,27 +3754,22 @@ def _grpo_warn_rejected(trainer, metrics):
     whole_step = getattr(getattr(trainer, "accelerator", None), "sync_gradients", True)
     if level <= getattr(trainer, "_unsloth_grpo_rejected_warned", 0) or not whole_step:
         return
-    try:
-        trainer._unsloth_grpo_rejected_warned = level
-    except Exception:
-        pass
+    trainer._unsloth_grpo_rejected_warned = level
     share = "every GRPO answer token" if level == 2 else f"{rejected:.0%} of the GRPO answer tokens"
     effect = "these steps learn nothing from their answers" if level == 2 else "only the rest is learned from"
-    message = (
+    logger.warning(
         f"Unsloth: {share} since the last log was rejected because the trainer and vLLM differ too much "
         f"(KL per token {metrics.get('sampling/rollout_kl_k3/mean', 0.0):.4f}), so {effect}. Check the rollout "
         "precision, sampling penalties and the weight sync, or widen UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD "
         "(the clip limits for a *_mask correction mode)."
     )
-    try:
-        logger.warning(message)
-    except Exception:
-        import warnings as _warnings
-        _warnings.warn(message)
 
 
 def grpo_warn_rollout_mismatch(trainer, metrics):
     """Thresholds are verl's rule of thumb: ESS below 0.3 or token chi2 above 1."""
+    # The metrics are already pooled over every rank.
+    if not getattr(getattr(trainer, "accelerator", None), "is_main_process", True):
+        return
     _grpo_warn_rejected(trainer, metrics)
     if getattr(trainer, "_unsloth_grpo_mismatch_warned", False):
         return

@@ -410,7 +410,8 @@ def parse_rollout_rs(options, thresholds):
     if not str(thresholds or "").strip():
         raise ValueError(
             "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD, for example 0.95_1.05 for seq_mean_k1. "
-            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here."
+            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here. "
+            "k2 and k3 take one upper limit on the divergence, for example 0.001 for seq_mean_k3."
         )
     specs = [spec.strip() for spec in str(thresholds).split(",") if spec.strip()]
     if len(specs) not in (1, len(names)):
