@@ -78,3 +78,20 @@ def test_rebuilt_vision_model_matches(monkeypatch, make, outer, text):
     ids = torch.randint(10, 64, (1, 12), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
         torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-4, atol = 1e-4)
+
+
+@pytest.mark.parametrize("own_head", [True, False])
+def test_new_tokens_keep_the_head_of_mistral_small_3(own_head):
+    if int(transformers.__version__.split(".")[0]) < 5:
+        pytest.skip("transformers 4 asks the text config")
+    from unsloth_zoo.patching_utils import _untie_config_of_separate_head
+    config = _mistral3()
+    config.tie_word_embeddings, config.text_config.tie_word_embeddings = True, False
+    model = transformers.Mistral3ForConditionalGeneration._from_config(config, dtype = torch.float32)
+    if own_head:
+        model.lm_head.weight = torch.nn.Parameter(torch.randn_like(model.lm_head.weight))
+    head = model.lm_head.weight.detach().clone()
+    assert _untie_config_of_separate_head(model) is own_head
+    model.resize_token_embeddings(70, mean_resizing = False)
+    assert torch.equal(model.lm_head.weight[:64], head)
+    assert (model.lm_head.weight is model.get_input_embeddings().weight) is not own_head
