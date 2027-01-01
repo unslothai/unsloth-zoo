@@ -2607,6 +2607,15 @@ def test_labels_that_leave_out_padding_or_the_prompt_train_the_text(labels, left
     assert _rows_and_labels(trainer._batches) == [([10, 5, 20, 6, 7], [-100, -100, -100, 6, 7])]
 
 
+@pytest.mark.parametrize("bos, pad, kept", [(None, 0, []), (0, 0, [0]), (None, 99, [99] * 8)])
+def test_left_padding_does_not_push_the_answer_out_of_a_kept_row(monkeypatch, bos, pad, kept):
+    """Only pad tokens go: two equal tokens may also open a prompt."""
+    monkeypatch.setattr(_StreamingTextTokenizer, "bos_token_id", bos, raising=False)
+    row = {**_CHAT, "input_ids": [pad] * 8 + [10, 5, 20, 6, 7], "labels": [-100] * 8 + [10, 5, 20, -100, 7]}
+    trainer = _trainer_on_old_rows(rows=[row], max_seq_length=8 if pad == 0 else 16)
+    assert _rows_and_labels(trainer._batches) == [(kept + [10, 5, 20, 6, 7], [-100] * (len(kept) + 4) + [7])]
+
+
 @pytest.mark.parametrize("labels", [3, [3]])
 def test_labels_that_are_not_one_per_token_do_not_stop_the_text(labels):
     trainer = _trainer_on_old_rows(rows=[{**_CHAT, "labels": labels}])

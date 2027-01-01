@@ -11275,10 +11275,10 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             labels = labels.tolist()
         return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
-    def _excluded_answer_tokens(tokens):
-        ids, given = tokens
+    def _tokens_to_keep(ids, given):
+        """The row without its left padding if its labels leave out answer tokens, else None: the text trains."""
         if given is None or -100 not in given:
-            return False
+            return None
 
         def padding(ids, given):
             n = next((i for i, pair in enumerate(zip(ids, given)) if pair != (ids[0], -100)), len(ids))
@@ -11286,8 +11286,14 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
 
         start, stop = padding(ids, given), len(ids) - padding(ids[::-1], given[::-1])
         if -100 not in given[start:stop]:
-            return False
-        return any(own == -100 != label for own, label in zip(given[start:stop], _mask_row(ids[start:stop])[0]))
+            return None
+        if not any(own == -100 != label for own, label in zip(given[start:stop], _mask_row(ids[start:stop])[0])):
+            return None
+        if ids[0] != pad_id:
+            start = 0
+        elif start and pad_id == getattr(tokenizer, "bos_token_id", None):
+            start -= 1
+        return ids[start:], given[start:]
 
     response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
@@ -11301,9 +11307,9 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             try:
                 tokens = _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
             except (TypeError, ValueError):
-                tokens = None
-            if tokens is not None and not _excluded_answer_tokens(tokens):
-                tokens = None
+                pass
+            else:
+                tokens = _tokens_to_keep(*tokens)
         if not own_labels and tokens is None:
             try:
                 row = formatting_func(item) if formatting_func is not None else item
