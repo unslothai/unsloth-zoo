@@ -240,7 +240,8 @@ def own_remote_code_cache(tmp_path, monkeypatch):
 import os as _os
 
 _HIDDEN_STATES_FLAG = "UNSLOTH_RETURN_HIDDEN_STATES"
-_RESTORED_ENV = (_HIDDEN_STATES_FLAG, "UNSLOTH_MODEL_NAME")
+# The merge tests go offline: left set, a later test's subprocess cannot download either.
+_RESTORED_ENV = (_HIDDEN_STATES_FLAG, "UNSLOTH_MODEL_NAME", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE")
 
 
 @_pytest.fixture(autouse = True)
