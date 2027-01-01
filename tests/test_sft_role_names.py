@@ -23,8 +23,7 @@ OWN_NAMES = (
     "{% for m in messages %}{% if m['role'] == 'human' %}Q: {{ m['content'] }}\n"
     "{% elif m['role'] == 'gpt' %}A: {{ m['content'] + eos_token }}\n{% endif %}{% endfor %}"
 )
-# A row's own options decide here whether `developer` is shown, and here whether anything is rendered.
-BY_OPTION = OWN_NAMES.replace("== 'human'", "== 'user' or seen and m['role'] == 'developer'").replace("'gpt'", "'assistant'")
+BY_OPTION =OWN_NAMES.replace("== 'human'", "== 'user' or seen and m['role'] == 'developer'").replace("'gpt'", "'assistant'")
 NEEDS_TOOLS = "{% if not tools %}{{ raise_exception('no tools') }}{% endif %}" + BY_OPTION
 ANY_ROLE = "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}\n{% endfor %}"
 
@@ -182,7 +181,6 @@ def test_gpu_stops_at_messages_after_a_row_of_none(tokenizer, stream):
 
 
 def test_the_stop_token_follows_a_renamed_answer(tokenizer):
-    # This template writes no end after the last answer, so one is added there.
     template = (
         "{% for m in messages %}{% if m['role'] == 'user' %}<|im_start|>{{ m['content'] }}"
         "{% elif m['role'] == 'assistant' %}<|im_end|>{{ m['content'] }}{% endif %}{% endfor %}"

@@ -4747,7 +4747,6 @@ def sft_prepare_dataset(
 
             def _with_parts(messages):
                 if not is_vlm: return messages
-                # Processor templates index content parts, not plain strings.
                 return [
                     {**message, "content": [{"type": "text", "text": message["content"]}]}
                     if isinstance(message, dict) and isinstance(message.get("content"), str) else message

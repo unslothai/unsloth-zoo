@@ -159,14 +159,12 @@ _TEMPLATE_ROLES = ("system", "user", "assistant", "tool")
 
 
 class _ChatReader:
-    """`human` is user and `gpt` assistant unless the template has those names itself; a turn it leaves out stops the run."""
     # All Unsloth Zoo code licensed under LGPLv3
     def __init__(self, render, template):
         self.render, self.template = render, template
-        # Dicts, which pickle in one order, so that the cache of `dataset.map` is found again.
+        # Dicts, not sets: they pickle in one order, so `dataset.map` finds its cache again.
         self.checked = dict.fromkeys(("system", "tool"), True)
         self.shown = dict.fromkeys(_TEMPLATE_ROLES, True)
-        # Other roles may depend on a row's tools and template options: kept for the last ones only.
         self.options, self.others = "", {}
 
     def __call__(self, turns, renamed = False, row = None):
@@ -186,7 +184,6 @@ class _ChatReader:
         names = [turn.get("role") for turn in turns]
         quotes = lambda name: f"'{name}'" in template or f'"{name}"' in template
         aliases = [i for i, name in enumerate(names) if self._means_another(name)]
-        # All or none: a template may know `human` and read every other name as the answer.
         keep = any(quotes(names[i]) for i in aliases) and \
             not any(turns[i].get("content") and self._leaves_out(turns, i, row) for i in aliases)
         if not keep and (aliases or any(
@@ -197,7 +194,6 @@ class _ChatReader:
         for i, turn in enumerate(turns):
             role = turn.get("role")
             if role in known or not (turn.get("content") or turn.get("tool_calls")): continue
-            # A template that knows only `human` may read `user` as the answer.
             if role == "user" and quotes("human") and not quotes("user") or self._leaves_out(turns, i, row):
                 raise ValueError(
                     f"Unsloth: Your chat template leaves out turns with the role {role!r}, so they would not be trained, "
@@ -216,7 +212,6 @@ class _ChatReader:
         place = role, min(i, 2)
         if place in self.others: return self.others[place]
         left_out = self._same_without(turns, i, row)
-        # None: nothing was rendered, which says nothing about the next row.
         if left_out is not None and (turns[i].get("content") or turns[i].get("tool_calls")):
             if role not in _TEMPLATE_ROLES: self.others[place] = left_out
             elif not left_out: self.checked[role] = True
@@ -227,7 +222,6 @@ class _ChatReader:
         # `render` may come back here for the same turns.
         self.checked = self.shown = {**self.shown, **{turn.get("role") : True for turn in turns}}
         try:
-            # A template can refuse a chat that is empty or does not start with a user.
             for start in ([], [{"role" : "user", "content" : "Hi"}]):
                 try:
                     text = self.render(start + turns, row)
@@ -240,7 +234,6 @@ pass
 
 
 def _read_pair(read, prompt, completion):
-    """Reads prompt and completion as the one chat they are: a call and its result may stand on both sides."""
     # All Unsloth Zoo code licensed under LGPLv3
     if not (isinstance(prompt, list) and isinstance(completion, list)):
         return tuple(read(half) if isinstance(half, list) else half for half in (prompt, completion))
