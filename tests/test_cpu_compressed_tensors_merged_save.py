@@ -183,6 +183,52 @@ def test_lora_trains_and_merges(load, tmp_path, monkeypatch, family, kind, froze
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))
+def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kind):
+    decoded = _checkpoint(tmp_path / "base", "llama", kind)
+    monkeypatch.setattr(transformers.LlamaForCausalLM, "_keep_in_fp32_modules_strict", ["q_proj"], raising = False)
+    model = load(tmp_path / "base", dtype = torch.bfloat16)
+    params = dict(model.named_parameters())
+    kept = params["model.layers.0.self_attn.q_proj.weight"].dtype
+    # transformers 4 keeps a quantized layer's codes in FP8 and decodes them to bfloat16, not float32.
+    assert Version(transformers.__version__).major < 5 or kept == torch.float32
+    assert set(params) == set(decoded) and not hasattr(model.config, "quantization_config")
+    for key, value in decoded.items():
+        assert params[key].dtype == (kept if ".q_proj." in key else torch.bfloat16), key
+        torch.testing.assert_close(params[key].detach().float(), value, rtol = 2 ** -6, atol = 0)
+    with torch.no_grad(), torch.autocast("cpu", torch.bfloat16):
+        before = model(input_ids = torch.arange(1, 9)[None]).logits
+        peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"])
+        torch.testing.assert_close(peft_model(input_ids = torch.arange(1, 9)[None]).logits, before)
+
+
+@pytest.mark.parametrize("kind", list(_KINDS))
+def test_grouped_layers_still_compute_in_groups(load, tmp_path, monkeypatch, kind):
+    class GroupedLinear(torch.nn.Linear):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.n_groups = 2
+
+        def forward(self, x):
+            weight = self.weight.view(self.n_groups, -1, self.in_features)
+            return torch.einsum("...gi,goi->...go", x.unflatten(-1, (self.n_groups, -1)), weight).flatten(-2)
+
+    init = transformers.models.llama.modeling_llama.LlamaMLP.__init__
+
+    def grouped(self, config):
+        init(self, config)
+        self.up_proj = GroupedLinear(config.hidden_size // 2, config.intermediate_size, bias = False)
+
+    monkeypatch.setattr(transformers.models.llama.modeling_llama.LlamaMLP, "__init__", grouped)
+    decoded = _checkpoint(tmp_path / "base", "llama", kind)
+    model = load(tmp_path / "base", dtype = torch.float32)
+    layer = model.model.layers[0].mlp.up_proj
+    assert type(layer) is GroupedLinear and layer.n_groups == 2
+    x = torch.randn(3, 64)
+    want = torch.einsum("bgi,goi->bgo", x.view(3, 2, 32), decoded["model.layers.0.mlp.up_proj.weight"].view(2, 32, 32))
+    torch.testing.assert_close(layer(x), want.flatten(-2))
+
+
+@pytest.mark.parametrize("kind", list(_KINDS))
 def test_full_finetuning_loads_plain_weights(load, tmp_path, kind):
     decoded = _checkpoint(tmp_path / "base", "llama", kind)
     params = dict(load(tmp_path / "base", full_finetuning = True).named_parameters())
