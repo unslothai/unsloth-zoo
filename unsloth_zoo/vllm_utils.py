@@ -3277,6 +3277,29 @@ def set_vllm_untruncated_logprobs(on, llm = None):
 pass
 
 
+def patch_vllm_expanded_prompts():
+    """TRL 0.29.1+ sends expanded picture tokens; vLLM must not expand them again, or sampling uses a longer prompt than training."""
+    if os.environ.get("UNSLOTH_VLLM_KEEP_EXPANDED_PROMPTS", "1") == "0": return False
+    try:
+        from vllm.multimodal.processing import BaseMultiModalProcessor as processor
+        original, _ = processor._apply_prompt_updates, processor._find_mm_placeholders
+    except Exception:
+        return False
+    if hasattr(original, "_unsloth_keeps_expanded"): return True
+
+    @functools.wraps(original)
+    def _apply_prompt_updates(self, token_ids, mm_prompt_updates, *args, **kwargs):
+        found = self._find_mm_placeholders(token_ids, mm_prompt_updates)
+        if found and all(len(found.get(name, ())) == len(items) for name, items in mm_prompt_updates.items()):
+            return token_ids, found
+        return original(self, token_ids, mm_prompt_updates, *args, **kwargs)
+
+    _apply_prompt_updates._unsloth_keeps_expanded = True
+    processor._apply_prompt_updates = _apply_prompt_updates
+    return True
+pass
+
+
 def patch_vllm_muse_glimmer_positions(config):
     """Muse Glimmer 1.0 looks up picture positions as (width, height), 1.5 as (height, width)."""
     if getattr(config, "model_type", None) != "muse_glimmer": return False
@@ -3476,6 +3499,7 @@ def patch_vllm(debug = True):
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
     patch_vllm_stopped_generate()
+    patch_vllm_expanded_prompts()
 pass
 
 
