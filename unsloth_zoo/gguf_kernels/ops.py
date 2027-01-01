@@ -1268,7 +1268,6 @@ def _sm75_packed(x, packed, ggml_type, out, counts, trans_b):
 
 
 def _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out):
-    """The byte-permute kernel for 1-bit and 2-bit types (cuda_experts.py); False: the other routes. UNSLOTH_GGUF_EXPERTS_CUDA=0 turns it off."""
     from . import cuda_experts as ce
 
     if not ce.cuda_experts_take(x, packed, ggml_type, shape, trans_b) or not _env_on("UNSLOTH_GGUF_TRITON") or not _env_on("UNSLOTH_GGUF_FUSED"):

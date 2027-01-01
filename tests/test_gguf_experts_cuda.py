@@ -65,7 +65,7 @@ def test_weights_have_the_bits_of_the_reference_decoder(tmp_path, kind, trans):
     (tmp_path / "a.cpp").write_text(defines + _HOST + ce._UNPACK + _RUN)
     library = str(tmp_path / "a.so")
     subprocess.run([compiler, "-O1", "-w", "-fno-strict-aliasing", "-ffp-contract=off", "-shared", "-fPIC", str(tmp_path / "a.cpp"), "-o", library], check = True)
-    rows, K = 65, 768   # an odd number of 256-value blocks per row, so rows start 2 past a multiple of 4
+    rows, K = 65, 768   # an odd number of blocks per row: rows start 2 past a multiple of 4
     p = random_packed(kind, rows, K, seed = 3, special = False).contiguous()
     got = torch.empty(rows, K, dtype = torch.int16)
     grid = ce._grid(kind, torch.device("cpu"))
@@ -77,7 +77,7 @@ def test_weights_have_the_bits_of_the_reference_decoder(tmp_path, kind, trans):
 
 
 def test_a_stored_nan_stays_one(tmp_path):
-    """The hardware's NaN is 0x7fffffff: rounding it with integers alone gives -0, which hides a diverged run."""
+    # CUDA's NaN, 0x7fffffff, rounds to -0 with integers alone, which hides a diverged run.
     compiler = shutil.which("g++") or shutil.which("clang++")
     if compiler is None:
         pytest.skip("needs a C++ compiler")
@@ -131,13 +131,10 @@ def test_which_products_go_to_the_kernel(monkeypatch):
     assert not _taken(monkeypatch, (8, 6), dtype = torch.float32)
     assert not _taken(monkeypatch, (8, 6), N = 648)
     assert _taken(monkeypatch, (8, 6), kind = T.Q2_0, N = 2560, K = 640) and not _taken(monkeypatch, (8, 6), kind = T.Q2_0, K = 672)
-    # Many rows per expert: decoding each expert once can be faster.
     assert _taken(monkeypatch, (8, 6), rows = 8 * 256) and not _taken(monkeypatch, (8, 6), rows = 8 * 256 + 1)
     assert _taken(monkeypatch, (8, 6), rows = 8 * 256 + 1, mode = "force")
     assert _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 128) and not _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 128 + 1)
-    # Few rows per expert of a type for which another kernel was faster.
     assert _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 32) and not _taken(monkeypatch, (8, 6), kind = T.Q2_K, rows = 8 * 32 - 1)
-    # Not timed there: only on request. Turing has a kernel of its own.
     for arch, name in (((8, 0), "NVIDIA A100"), ((9, 0), "NVIDIA H100"), ((12, 0), "NVIDIA RTX PRO 6000"), ((8, 9), "NVIDIA GeForce RTX 4090"), ((12, 0), "NVIDIA GeForce RTX 5080"),
                        ((8, 6), "NVIDIA RTX A6000"), ((8, 6), "NVIDIA A10G"), ((8, 6), "NVIDIA GeForce RTX 3060 Laptop GPU")):
         assert not _taken(monkeypatch, arch, name)
@@ -180,7 +177,7 @@ def test_product_and_gradient_on_a_card(monkeypatch, kind, dtype):
     if not torch.cuda.is_available() or not ce._card_ok(0)[0] or torch.cuda.get_device_capability(0)[0] < 8:
         pytest.skip("needs an RTX 30 card or newer")
     monkeypatch.setenv("UNSLOTH_GGUF_EXPERTS_CUDA", "force")
-    K = 640 if kind == T.Q2_0 else 512   # the width of its released experts, no multiple of 256
+    K = 640 if kind == T.Q2_0 else 512
     shape, counts = (64, 288, K), [0, 3, 64, 129, 65] + [9] * 59
     before = ce.CUDA_EXPERTS_STATS["calls"]
     p = random_packed(kind, 64 * 288, K, seed = 5, special = False).cuda(0)
@@ -190,7 +187,7 @@ def test_product_and_gradient_on_a_card(monkeypatch, kind, dtype):
     dx, = torch.autograd.grad(y, x, dy)
     assert ce.CUDA_EXPERTS_STATS["calls"] == before + 2 and not ce._FAILED
     w = dequantize_reference(p.cpu(), kind, shape, dtype).double()
-    limit = 0.002 if dtype == torch.float16 else 0.004   # one rounding of the largest value
+    limit = 0.002 if dtype == torch.float16 else 0.004
     for result, arg, weights in ((y, x, w.mT), (dx, dy, w)):
         ref = torch.cat([rows @ we for rows, we in zip(arg.detach().cpu().double().split(counts), weights)])
         assert (result.detach().cpu().double() - ref).abs().max() <= limit * ref.abs().max()
@@ -210,7 +207,6 @@ def test_product_and_gradient_on_a_card(monkeypatch, kind, dtype):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 def test_every_layer_of_a_chain_uses_the_kernel(monkeypatch, dtype):
-    """Outputs of one layer feed the next, forward and backward, with the limits as they are set."""
     if not torch.cuda.is_available() or not ce._card_ok(0)[0] or not ce._card_ok(0)[1]:
         pytest.skip("needs an RTX 30 card")
     monkeypatch.delenv("UNSLOTH_GGUF_EXPERTS_CUDA", raising = False)
@@ -231,7 +227,6 @@ def test_every_layer_of_a_chain_uses_the_kernel(monkeypatch, dtype):
 
 
 def _half(kind, E, N, K, other, second, seed = 5):
-    """(one half of a stack whose gate and up rows have two types, as a view; the same bytes without gaps)"""
     row = lambda t: K // GGML_BLOCK[t][0] * GGML_BLOCK[t][1]
     p = random_packed(kind, E * N, K, seed = seed, special = False).view(E, N, row(kind)); wide = max(row(kind), row(other))
     stack = torch.zeros(E, 2 * N, wide, dtype = torch.uint8)
@@ -241,7 +236,6 @@ def _half(kind, E, N, K, other, second, seed = 5):
 
 
 def test_half_a_stack_reaches_the_kernel_as_a_view(monkeypatch):
-    """Gate and up of two types: no copy in front of a kernel that reads strides."""
     kind, shape = T.IQ1_S, (4, 32, 2048)
     _, view, p = _half(kind, *shape, T.IQ2_XS, 1)
     seen = []
@@ -271,7 +265,6 @@ def test_half_a_stack_on_a_card(monkeypatch, kind, other, second):
 
 
 def test_the_launch_hands_over_every_argument(monkeypatch):
-    """The slots are filled again for each launch, and a PyTorch without a function pointer launches by itself."""
     seen = []
 
     def launch(*args):
