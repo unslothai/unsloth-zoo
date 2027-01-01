@@ -3856,6 +3856,21 @@ def _decode_packed_embedding(module, dtype):
         vars(module).pop(name, None)
 
 
+def _stored_codes(module, name):
+    """A tensor of a compressed layer in the dtype of the file, and whether the load had turned it into float32.
+    transformers does so with the FP8 codes and the NVFP4 scales of the layers a model keeps in float32."""
+    value = getattr(module, name).detach()
+    status = getattr(module, "quantization_status", None)
+    if value.dtype != torch.float32 or getattr(status, "value", status) != "compressed":
+        return value, False
+    weights = getattr(getattr(module, "quantization_scheme", None), "weights", None)
+    kind = getattr(getattr(weights, "type", None), "value", getattr(weights, "type", None))
+    if kind != "float" or weights.num_bits != (8 if name == "weight" else 4):
+        return value, False
+    codes = value.to(torch.float8_e4m3fn)
+    return (codes, True) if torch.equal(codes.to(value.dtype), value) else (value, False)
+
+
 def _dequantize_compressed_linears(model):
     """Decode FP8 / NVFP4 compressed-tensors layers to dense; False, and nothing changed, for any other format."""
     if not _is_compressed_tensors(model):
@@ -3869,8 +3884,9 @@ def _dequantize_compressed_linears(model):
     layers = [(name, module) for name, module in layers if not _is_packed_embedding(module)]
     for _, module in layers:
         packed = getattr(module, "weight_packed", None)
-        if not isinstance(module, torch.nn.Linear) or (module.weight.dtype not in _FP8_WEIGHT_DTYPES if packed is None
-                else packed.dtype != torch.uint8 or module.weight_scale.dtype != torch.float8_e4m3fn):
+        if not isinstance(module, torch.nn.Linear) or (
+                _stored_codes(module, "weight")[0].dtype not in _FP8_WEIGHT_DTYPES if packed is None
+                else packed.dtype != torch.uint8 or _stored_codes(module, "weight_scale")[0].dtype != torch.float8_e4m3fn):
             return False
 
     dtype, quant = _model_dtype(model), model.config.quantization_config
@@ -3888,15 +3904,17 @@ def _dequantize_compressed_linears(model):
     block_size = _fp8_block_size_of(quant)
     while layers:  # popped, so each layer is freed once decoded
         name, module = layers.pop()
-        scale = module.weight_scale.detach()
         if getattr(module, "weight_packed", None) is not None:
+            scale, kept_fp32 = _stored_codes(module, "weight_scale")
             weight = _nvfp4_dequantize(module.weight_packed, scale, getattr(module, "weight_global_scale", None))
         else:
-            tensors = _Tensors({"weight": module.weight.detach(),
+            scale = module.weight_scale.detach()
+            codes, kept_fp32 = _stored_codes(module, "weight")
+            tensors = _Tensors({"weight": codes,
                                 "weight.weight_scale": scale.float() if scale.is_floating_point() else scale})
             weight, _ = _fp8_dequantize_weight(tensors, tensors, "weight", block_size)
         layer = torch.nn.Linear(weight.shape[1], weight.shape[0], bias = module.bias is not None, device = "meta")
-        layer.weight = torch.nn.Parameter(weight.detach().to(dtype))
+        layer.weight = torch.nn.Parameter(weight.detach().to(torch.float32 if kept_fp32 else dtype))
         layer.bias = module.bias
         layer.train(module.training)
         model.set_submodule(name, layer)
