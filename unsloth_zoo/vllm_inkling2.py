@@ -259,9 +259,9 @@ def _hf_model_class(config, is_vision_model):
 pass
 
 
-def _hf_config(model_class, model_name):
+def _hf_config(model_class, model_name, **where):
     """The checkpoint's config without the release's ModelOpt marker (a plain load drops it too)."""
-    config = model_class.config_class.from_pretrained(model_name)
+    config = model_class.config_class.from_pretrained(model_name, **where)
     try:
         from unsloth.models.inkling2 import drop_inkling2_quantization_config
         drop_inkling2_quantization_config(config, verbose = False)
@@ -303,7 +303,10 @@ pass
 
 def _convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model, model_name, device):
     """transformers' Inkling 2 from the checkpoint, with each tensor vLLM holds identically replaced by a view of its storage."""
-    model_name = model_name or getattr(config, "model_name", None) or getattr(config, "_name_or_path", None)
+    # What vLLM loaded: the same revision and folder, or the weights below differ.
+    name, revision, cache_dir = getattr(quant_state_dict, "_unsloth_checkpoint_source", None) or (None, None, None)
+    model_name = model_name or name or getattr(config, "model_name", None) or getattr(config, "_name_or_path", None)
+    where = {k: v for k, v in (("revision", revision), ("cache_dir", cache_dir)) if v is not None}
     if not model_name: _refuse("the checkpoint path is unknown (config.model_name / _name_or_path unset)")
     views = quant_state_dict
     if device is None:
@@ -311,7 +314,7 @@ def _convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vi
     _register_expert_dequantization()
     model_class = _hf_model_class(config, is_vision_model)
     model = model_class.from_pretrained(
-        model_name, config = _hf_config(model_class, model_name), dtype = dtype, device_map = {"": "cpu"},
+        model_name, config = _hf_config(model_class, model_name, **where), dtype = dtype, device_map = {"": "cpu"}, **where,
     )
     prefix = _text_model(model)
     shared, shared_bytes, copied, copied_bytes, kept = [], 0, [], 0, {}
