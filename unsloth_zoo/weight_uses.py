@@ -37,4 +37,3 @@ class WeightUses:
     def restore(self):
         for optimizer, calls in self.counted:
             optimizer._calls = dict(calls)
-pass

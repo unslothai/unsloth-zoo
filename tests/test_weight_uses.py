@@ -38,11 +38,13 @@ class _Optimizer:
 
 class _Failing(_Model):
     """Its forward of one kind fails once its graph is there, or returns other values."""
-    fails = wrong = None
+    fails = wrong = fails_check = None
 
     def forward(self, **kwargs):
         out = super().forward(**kwargs)
         if self.calls[-1][0] == self.fails and torch.is_grad_enabled():
+            raise RuntimeError("no kernel")
+        if self.calls[-1][0] == self.fails_check and not torch.is_grad_enabled():
             raise RuntimeError("no kernel")
         if self.calls[-1][0] == self.wrong:
             out.logits = out.logits * -50
@@ -79,6 +81,19 @@ def test_a_dropped_forward_is_no_use(monkeypatch, case, kinds):
     optimizer = _Optimizer(model, monkeypatch)
     _run(mini_batch = 1, model = model, result = result)
     assert [kind for kind, _ in model.calls] == kinds
+    assert optimizer.uses() == {"": 1, "emb": 1, "mix": 1}
+
+
+@pytest.mark.parametrize("how", ["wrong", "fails_check"])
+def test_the_packed_forward_counts_when_its_check_rejects_the_shared_one(monkeypatch, how):
+    """The loss still reads the packed forward here: forgetting it would step a weight twice."""
+    monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
+    _verified(monkeypatch)
+    model = _Failing()
+    setattr(model, how, "grouped")
+    optimizer = _Optimizer(model, monkeypatch)
+    _run(mini_batch = 1, model = model)
+    assert [kind for kind, _ in model.calls] == ["packed", *["padded"] * ROWS, "grouped"]
     assert optimizer.uses() == {"": 1, "emb": 1, "mix": 1}
 
 
