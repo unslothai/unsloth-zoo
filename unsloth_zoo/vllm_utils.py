@@ -4172,8 +4172,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 state_dict[key] = param.data
                 quant_state_dict[key] = param.data
 
-    # LM Head: tied when vLLM's head is its embedding, whatever the outer and the text config say.
-    embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
+    embed_key =f"{vllm_text_model_prefix}.{embed_name}.weight"
     # Older vLLM ties with lm_head = embed_tokens, which named_modules hides as a duplicate.
     lm_layer = next((mod for name, mod in vllm_internals.named_modules(remove_duplicate = False)
                      if name == "lm_head" or name.endswith(".lm_head")), None)
@@ -4798,7 +4797,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     continue
                 if attr_name in ("gate_up_proj", "down_proj") and raw_value.ndim == 3 and \
                     getattr(parent, "_unsloth_grouped_mm_format", False):
-                    # Qwen3-VL-MoE multiplies X @ W, [expert, in, out]; vLLM's w13 / w2 are [expert, out, in].
+                    # Grouped-mm experts multiply X @ W with W [expert, in, out]; vLLM's w13 / w2 are [expert, out, in].
                     raw_value = raw_value.transpose(1, 2)
                 if attr_name in getattr(parent, "_buffers", {}):
                     parent._buffers[attr_name] = raw_value

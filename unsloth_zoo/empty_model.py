@@ -721,8 +721,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
         norm = torch.nn.Parameter(norm, requires_grad = False)
         getattr(language_model, norm_name).weight = norm
 
-    # LM Head: vLLM's weights decide whether it is tied. The outer and the text flag may differ either way (Qwen3-VL-MoE,
-    # Mistral Small 3), because transformers fills in a flag the checkpoint leaves out.
+    # vLLM's weights decide whether the head is tied, not the config flags (transformers fills in flags the checkpoint omits).
     has_head = any(key.startswith("lm_head.") for key in quant_state_dict)
     lmhead_key = "lm_head.weight" if has_head else embed_tokens_key
 

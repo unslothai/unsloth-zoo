@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""The training copy of a vision model keeps vLLM's own output head, and its experts in the layout training uses."""
-
 import pytest
 import torch
 
@@ -59,7 +57,7 @@ def test_rebuilt_vision_model_matches(monkeypatch, make, outer, text):
     config.architectures = [name]
     torch.manual_seed(0)
     hf = getattr(transformers, name)._from_config(config, dtype = torch.float32).eval()
-    hf.lm_head.weight = torch.nn.Parameter(torch.randn_like(hf.lm_head.weight))  # the checkpoint has its own head
+    hf.lm_head.weight = torch.nn.Parameter(torch.randn_like(hf.lm_head.weight))
     with torch.no_grad():
         for param in hf.parameters():
             param.normal_(0, 0.05)
@@ -67,14 +65,14 @@ def test_rebuilt_vision_model_matches(monkeypatch, make, outer, text):
     for key, value in hf.state_dict().items():
         if key.endswith((".experts.gate_up_proj", ".experts.down_proj")):
             assert hf.get_submodule(key.rpartition(".")[0])._unsloth_grouped_mm_format
-            value = value.transpose(1, 2).contiguous()  # vLLM keeps [expert, out, in]
+            value = value.transpose(1, 2).contiguous()
         shared[key] = value
     rebuilt = vllm_utils.convert_vllm_to_huggingface(dict(shared), config, dtype = torch.float32, is_vision_model = True)
     expected = dict(hf.named_parameters())
     for key, param in rebuilt.named_parameters():
         assert torch.equal(param, expected[key]), key
         if ".experts." in key:
-            assert param.data_ptr() == shared[key].data_ptr(), key  # a view, no copy
+            assert param.data_ptr() == shared[key].data_ptr(), key
     ids = torch.randint(10, 64, (1, 12), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
         torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-4, atol = 1e-4)

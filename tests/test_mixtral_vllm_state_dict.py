@@ -316,7 +316,6 @@ def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
 @pytest.mark.parametrize("vllm_ties", [False, True])
 @pytest.mark.parametrize("flag", [False, True])
 def test_vllm_decides_whether_the_head_is_tied(monkeypatch, vllm_ties, flag):
-    # transformers fills in the flag of a config that leaves it out, and can be wrong about it.
     from unsloth_zoo import vllm_utils
     hf, config = _tiny(monkeypatch)
     llm, root = _vllm_mixtral_from_hf(hf)
@@ -338,7 +337,7 @@ def test_every_way_vllm_ties_the_head_stays_tied(monkeypatch, kind):
         root.lm_head = root.model.embed_tokens
     elif kind == "no lm_head":
         del root.lm_head
-    else:  # the packed int4 weight has another shape and dtype
+    else:
         root.lm_head = torch.nn.Module()
         root.lm_head.weight = torch.nn.Parameter(
             torch.zeros(table.shape[0], table.shape[1] // 8, dtype = torch.int32), requires_grad = False)

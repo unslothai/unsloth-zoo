@@ -840,8 +840,7 @@ def _expose_nested_lm_head(model):
 
 
 def _untie_config_of_separate_head(model):
-    """Mistral Small 3: transformers 5 reads "tied" on the outer config and "not tied" on the text config. The load keeps
-    the checkpoint's own head, but every later tie_weights (resize_token_embeddings) would put the embeddings there."""
+    """Untie Mistral Small 3's outer config (tied there, untied in text) so tie_weights keeps the head it loaded."""
     config = getattr(model, "config", None)
     text_config = getattr(config, "text_config", None)
     if getattr(config, "tie_word_embeddings", None) is not True or getattr(text_config, "tie_word_embeddings", None) is not False:
