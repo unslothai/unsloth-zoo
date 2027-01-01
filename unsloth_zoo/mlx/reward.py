@@ -1501,7 +1501,8 @@ class MLXRewardTrainer(_MLXStepTrainer):
     ):
         args = args if args is not None else MLXRewardConfig()
         if model_init is not None:
-            # As transformers: model_init builds the model even when one is passed.
+            # As transformers: model_init builds the model even when one is passed, from the run's seed.
+            mx.random.seed(args.seed)
             model = model_init(*[None][: len(inspect.signature(model_init).parameters)])
         if model is None:
             raise ValueError("Unsloth MLX RewardTrainer: pass a model (or model_init).")

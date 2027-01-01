@@ -429,6 +429,11 @@ def test_trainer_builds_the_model_from_trls_options(tmp_path, monkeypatch):
     assert np.allclose(*(np.array(m(mx.array([rows[0]["chosen_ids"]]))) for m in (again.model, adapted.model)), atol = 1e-5), "a saved reward model loads by name"
     built = MLXRewardTrainer("org/unused", args = args, train_dataset = rows, processing_class = _Tokenizer(), model_init = lambda trial: _decoder())
     assert isinstance(built.model, MLXRewardModel)
+    draws = []
+    for earlier in (1, 2):
+        mx.random.seed(earlier)
+        MLXRewardTrainer(None, args = args, train_dataset = rows, processing_class = _Tokenizer(), model_init = lambda: draws.append(mx.random.uniform().item()) or _decoder())
+    assert draws[0] == draws[1], "model_init draws from the run's seed"
     with pytest.raises(ValueError, match = "through adapters"):
         MLXRewardTrainer(base, args = args, train_dataset = rows, quantization_config = BitsAndBytesConfig(load_in_8bit = True))
     with pytest.raises(ValueError, match = "either on the trainer"):
