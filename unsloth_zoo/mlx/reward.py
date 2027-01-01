@@ -388,6 +388,8 @@ def encode_media(row, processor, model, side=None, eos_token=None):
     if eos_token:
         options["eos_token"] = eos_token
     options.update(row.get("chat_template_kwargs") or {})
+    for name in ("tokenize", "add_generation_prompt"):  # the renderer sets these
+        options.pop(name, None)
     text = utils._render_vlm_messages(processor, messages, add_generation_prompt=side is None, **options)
     if audio:
         utils._assert_text_carries_no_audio_delimiters([text], [audio], processor)

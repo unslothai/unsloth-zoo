@@ -210,7 +210,7 @@ def test_media_pairs_follow_both_sides_and_their_own_pixels(tmp_path):
     pair = dict(prompt = prompt, chosen = "t3", rejected = "t4")
     with pytest.raises(ValueError, match = "missing image"):
         trainer._prepare([pair])
-    filled = trainer._prepare([dict(pair, image = red), dict(pair, image = blue)])
+    filled = trainer._prepare([dict(pair, image = red, chat_template_kwargs = {"add_generation_prompt": False}), dict(pair, image = blue)])
     assert filled[0]["chosen_ids"].count(60) == 4 and "image" not in prompt[0]["content"][0]
     assert not mx.array_equal(*(row["pixel_values"] for row in step.collate(filled)["media"][:2])).item()
     prompt[0]["content"].insert(0, {"type": "image"})
