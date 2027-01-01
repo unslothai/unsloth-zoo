@@ -184,6 +184,7 @@ class _ChatReader:
         names = [turn.get("role") for turn in turns]
         quotes = lambda name: f"'{name}'" in template or f'"{name}"' in template
         aliases = [i for i, name in enumerate(names) if self._means_another(name)]
+        # All or none: a template may know `human` and read every other name as the answer.
         keep = any(quotes(names[i]) for i in aliases) and \
             not any(turns[i].get("content") and self._leaves_out(turns, i, row) for i in aliases)
         if not keep and (aliases or any(

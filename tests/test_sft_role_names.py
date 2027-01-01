@@ -23,7 +23,7 @@ OWN_NAMES = (
     "{% for m in messages %}{% if m['role'] == 'human' %}Q: {{ m['content'] }}\n"
     "{% elif m['role'] == 'gpt' %}A: {{ m['content'] + eos_token }}\n{% endif %}{% endfor %}"
 )
-BY_OPTION =OWN_NAMES.replace("== 'human'", "== 'user' or seen and m['role'] == 'developer'").replace("'gpt'", "'assistant'")
+BY_OPTION = OWN_NAMES.replace("== 'human'", "== 'user' or seen and m['role'] == 'developer'").replace("'gpt'", "'assistant'")
 NEEDS_TOOLS = "{% if not tools %}{{ raise_exception('no tools') }}{% endif %}" + BY_OPTION
 ANY_ROLE = "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}\n{% endfor %}"
 
