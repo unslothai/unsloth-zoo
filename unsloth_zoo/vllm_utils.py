@@ -4641,14 +4641,20 @@ def _read_checkpoint_generation_config(new_model, quant_state_dict):
     source = getattr(quant_state_dict, "_unsloth_checkpoint_source", None)
     built = getattr(new_model, "generation_config", None)
     if not source or not source[0] or built is None: return new_model
+    from huggingface_hub import try_to_load_from_cache
     from transformers import GenerationConfig
-    for cache_dir in dict.fromkeys((source[2], None)):  # vLLM's download_dir holds the weights, not always this file
+    from transformers.utils import hub
+    name, revision, download_dir = source
+    # vLLM's download_dir holds the weights, not always this file.
+    for cache_dir in dict.fromkeys((download_dir, getattr(hub, "TRANSFORMERS_CACHE", None))):
         try:
-            read = GenerationConfig.from_pretrained(
-                source[0], revision = source[1], cache_dir = cache_dir, local_files_only = True,
-            )
+            folder = name
+            if not os.path.isdir(name):
+                # Not through from_pretrained: hf_hub_download can ask the Hub even with local_files_only.
+                folder = os.path.dirname(try_to_load_from_cache(name, "generation_config.json", cache_dir, revision))
+            read = GenerationConfig.from_pretrained(folder, local_files_only = True)
         except Exception:
-            continue  # missing is OSError, but some malformed files raise TypeError or ValueError
+            continue  # missing or malformed: an optional file
         # A file that names no stop id must not take away the one from config.json.
         for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
             if getattr(read, key, None) is None: setattr(read, key, getattr(built, key, None))
