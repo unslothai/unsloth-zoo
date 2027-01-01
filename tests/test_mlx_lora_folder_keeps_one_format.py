@@ -362,7 +362,7 @@ def test_a_peft_lora_reloads_on_the_base_it_was_trained_on(base, old, tmp_path, 
     assert detect_adapter_format(folder) == "peft"
     want = _logits(model)
     assert _same(_logits(load(folder)), want) and _same(_logits(load(folder, **LOADS[how])), want)
-    # What the caller names still decides.
+    assert _same(_logits(load(folder, quantization_config = None, q_bits = None)), want)
     assert _same(_logits(load(folder, load_in_4bit = True)), want) == (how == "4bit")
     assert _same(_logits(load(folder, load_in_4bit = False)), want) == (how == "full")
     if how == "full":

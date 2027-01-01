@@ -2104,7 +2104,7 @@ def _raise_mlx_remote_code_refusal(model_path, error, *, tokenizer_only=False):
 
 # mlx-lm < 0.32 and mlx-vlm exec a config.json `model_file` unchecked, so trust is scoped here and handed to releases that take their own `trust_remote_code`.
 _MLX_MODEL_FILE_TRUST = contextvars.ContextVar("unsloth_mlx_model_file_trust", default=False)
-# The arguments the caller of from_pretrained named: load_in_4bit=True is also the default.
+# What the caller of from_pretrained named and did not leave at None: load_in_4bit=True is also the default.
 _MLX_LOAD_ARGUMENTS = contextvars.ContextVar("unsloth_mlx_load_arguments", default=frozenset())
 _MLX_QUANTIZATION_ARGUMENTS = frozenset((
     "load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8", "load_in_mxfp4", "load_in_nvfp4", "full_finetuning",
@@ -2206,7 +2206,9 @@ def _scoped_mlx_model_file_trust(from_pretrained):
         except TypeError:
             given = kwargs
         token = _MLX_MODEL_FILE_TRUST.set(bool(given.get("trust_remote_code", False)))
-        arguments = _MLX_LOAD_ARGUMENTS.set(frozenset(given) | frozenset(kwargs))
+        arguments = _MLX_LOAD_ARGUMENTS.set(frozenset(
+            name for name, value in {**given, **kwargs}.items() if value is not None
+        ))
         try:
             return from_pretrained(*args, **kwargs)
         finally:
