@@ -14,6 +14,19 @@ pytest.importorskip("peft")
 transformers = pytest.importorskip("transformers")
 
 
+def _stack_experts(sd):
+    """vLLM hands the experts over stacked; transformers 4 state dicts hold one Linear per expert."""
+    blocks = {k.split(".experts.")[0] for k in sd if ".experts.0." in k}
+    for p in blocks:
+        n = sum(k.startswith(f"{p}.experts.") and k.endswith(".down_proj.weight") for k in sd)
+        gate, up, down = (
+            [sd.pop(f"{p}.experts.{e}.{x}_proj.weight") for e in range(n)] for x in ("gate", "up", "down")
+        )
+        sd[f"{p}.experts.gate_up_proj"] = torch.stack([torch.cat(pair) for pair in zip(gate, up)])
+        sd[f"{p}.experts.down_proj"] = torch.stack(down)
+    return sd
+
+
 def _tiny_glm4_moe():
     if getattr(transformers, "Glm4MoeConfig", None) is None:
         pytest.skip(reason = "transformers has no Glm4Moe (added in 4.54)")
@@ -25,7 +38,7 @@ def _tiny_glm4_moe():
     )
     torch.manual_seed(0)
     hf = transformers.Glm4MoeForCausalLM(config).to(torch.float16)
-    quant_state_dict = {k: v.detach().clone() for k, v in hf.state_dict().items() if "rotary_emb" not in k}
+    quant_state_dict = _stack_experts({k: v.detach().clone() for k, v in hf.state_dict().items() if "rotary_emb" not in k})
     return config, quant_state_dict
 
 
@@ -47,11 +60,9 @@ def test_bf16_request_over_vllm_fp16_keeps_every_weight_shared(monkeypatch):
         for name in ("gate_up_proj", "down_proj"):
             shared = quant_state_dict[f"model.layers.1.mlp.experts.{name}"]
             assert getattr(experts, name).data_ptr() == shared.data_ptr(), name
-    # transformers 4.x keeps per-expert Linears; vLLM never hands those keys over.
     copied = [
         name for name, param in model.named_parameters()
         if name in quant_state_dict and param.data_ptr() != quant_state_dict[name].data_ptr()
-        and (stacked or ".mlp.experts." not in name)
     ]
     assert copied == []
     assert model._unsloth_vllm_dtype == torch.float16
