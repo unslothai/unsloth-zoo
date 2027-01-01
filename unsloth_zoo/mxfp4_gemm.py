@@ -1291,7 +1291,7 @@ def _packed_default_max_rows(capability):
 
 
 # Cards measured on their own, NVFP4 experts only; other sm_89 cards differ.
-_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160, "NVIDIA GeForce RTX 3060": 160}
+_NVFP4_CARD_MAX_ROWS = {"NVIDIA GeForce RTX 4090": 192, "NVIDIA GeForce RTX 3090": 160}
 
 
 def packed_grouped_mm_max_rows(device = None, fmt = None):
