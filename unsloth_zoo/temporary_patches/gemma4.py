@@ -1177,6 +1177,32 @@ pass
 TEMPORARY_PATCHES.append(patch_Gemma4MultimodalEmbedder_forward)
 
 
+def patch_Gemma4VisionPatchEmbedder_packed_input_proj():
+    """Transformers below 5.13 casts pixels to input_proj's dtype, uint8 once it is packed in 4 bit. vLLM runs this class too."""
+    try:
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionPatchEmbedder
+    except ImportError:
+        return
+    original = Gemma4VisionPatchEmbedder.forward
+    if getattr(original, "_unsloth_packed_input_proj", False): return
+    try:
+        source = "".join(inspect.getsource(original).split())
+    except (OSError, TypeError) as e:
+        return raise_error("Gemma4VisionPatchEmbedder.forward", e)
+    if "pixel_values.to(self.input_proj.weight.dtype)" not in source: return
+
+    @functools.wraps(original)
+    def forward(self, pixel_values, pixel_position_ids, padding_positions):
+        if self.input_proj.weight.dtype.is_floating_point:
+            return original(self, pixel_values, pixel_position_ids, padding_positions)
+        pixel_values = (2 * (pixel_values - 0.5)).to(self.position_embedding_table.dtype)
+        return self.input_proj(pixel_values) + self._position_embeddings(pixel_position_ids, padding_positions)
+    forward._unsloth_packed_input_proj = True
+    Gemma4VisionPatchEmbedder.forward = forward
+pass
+TEMPORARY_PATCHES.append(patch_Gemma4VisionPatchEmbedder_packed_input_proj)
+
+
 def patch_Gemma4_static_cache_backport(phase = "post_compile"):
     """With a static cache, transformers skips Gemma's bidirectional image mask at prefill on older unsloth. #6028"""
     if phase != "post_compile": return

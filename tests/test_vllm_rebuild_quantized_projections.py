@@ -10,12 +10,10 @@ import pytest
 import torch
 
 transformers = pytest.importorskip("transformers")
-if not hasattr(transformers, "Gemma4ForCausalLM"):
-    pytest.skip("needs Gemma 4", allow_module_level = True)
-
 from unsloth_zoo import empty_model, vllm_utils
 
 NAME = "model.per_layer_model_projection"
+needs_gemma4 = pytest.mark.skipif(not hasattr(transformers, "Gemma4ForCausalLM"), reason = "Transformers below 5.5 has no Gemma 4")
 
 
 def _weights():
@@ -36,12 +34,14 @@ def _rebuilt(monkeypatch, config, weights, bnb_config = None):
     return model, model.get_submodule(NAME)
 
 
+@needs_gemma4
 def test_a_16_bit_projection_stays_a_plain_linear(monkeypatch):
     config, weights = _weights()
     _, layer = _rebuilt(monkeypatch, config, weights)
     assert type(layer) is torch.nn.Linear and torch.equal(layer.weight, weights[f"{NAME}.weight"])
 
 
+@needs_gemma4
 def test_a_4bit_projection(monkeypatch):
     bnb = pytest.importorskip("bitsandbytes")
     config, weights = _weights()
@@ -65,6 +65,7 @@ def test_a_4bit_projection(monkeypatch):
         assert torch.isfinite(model(input_ids = torch.arange(3, 11)[None]).logits).all()
 
 
+@needs_gemma4
 def test_an_fp8_projection_keeps_its_scale(monkeypatch):
     config, weights = _weights()
     dense = weights[f"{NAME}.weight"].float()
@@ -107,6 +108,7 @@ def test_an_fp8_picture_merger_keeps_its_scale(monkeypatch):
         assert torch.equal(layer.bias.data, weights[f"{name}.bias"])
 
 
+@needs_gemma4
 @pytest.mark.parametrize("packed", [torch.uint8, torch.float8_e4m3fn, torch.bfloat16])
 def test_picture_features_are_not_cast_to_a_packed_weight(packed):
     from transformers.models.gemma4.modeling_gemma4 import Gemma4MultimodalEmbedder
@@ -123,6 +125,25 @@ def test_picture_features_are_not_cast_to_a_packed_weight(packed):
     embedder(x)
     assert projection.seen.dtype == torch.bfloat16
     assert torch.allclose(projection.seen.float().pow(2).mean(-1), torch.ones(2, 4), atol = 0.05)
+
+
+@needs_gemma4
+def test_pixels_are_not_cast_to_a_packed_patch_layer():
+    from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionPatchEmbedder
+
+    class Packed(torch.nn.Module):
+        weight = torch.zeros(1, dtype = torch.uint8)
+        def forward(self, x):
+            return x.to(torch.bfloat16) @ dense.T
+
+    config = transformers.Gemma4VisionConfig(hidden_size = 32, patch_size = 4, position_embedding_size = 16)
+    embedder = Gemma4VisionPatchEmbedder(config).to(torch.bfloat16)
+    dense = embedder.input_proj.weight.detach()
+    inputs = torch.rand(1, 4, 48), torch.zeros(1, 4, 2, dtype = torch.long), torch.zeros(1, 4, dtype = torch.bool)
+    with torch.no_grad():
+        expected = embedder(*inputs)
+        embedder.input_proj = Packed()
+        assert torch.allclose(embedder(*inputs).float(), expected.float(), atol = 1e-2)
 
 
 def test_fp8_linear_attention_of_qwen3_5_is_split_by_rows():
@@ -154,6 +175,7 @@ def test_packed_layers_outside_the_decoder_are_found():
     assert vllm_utils._quantized_linears_outside_layers(model, state, {"merger"}) == []
 
 
+@needs_gemma4
 def test_fp8_on_the_fly_leaves_gemma4_projections_in_16_bit():
     config, _ = _weights()
     ignored = [x[3:] for x in vllm_utils._vllm_online_fp8_gemma4_ignore(config)]
