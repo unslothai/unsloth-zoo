@@ -2573,6 +2573,55 @@ def test_masking_reads_the_text_of_rows_that_have_tokens_too(formatting_func):
         assert _rows_and_labels(batches) == [(expected, [-100] * 3 + expected[3:])]
 
 
+_CHAT = {"text": "10 5 20 6 7", "input_ids": [10, 5, 20, 6, 7]}
+
+
+@pytest.mark.parametrize("field, given", [
+    ("labels", [10, 5, 20, -100, 7]), ("labels", [-100, -100, -100, -100, 7]), ("assistant_masks", [0, 0, 0, 0, 1]),
+    ("completion_mask", [1, 1, 1, 0, 1]),
+])
+@pytest.mark.parametrize("formatting_func", [None, lambda row: row["text"]], ids=["column", "formatting_func"])
+def test_tokens_left_out_by_the_rows_own_labels_stay_out_beside_the_text(field, given, formatting_func):
+    """6 is left out by the row, 10 5 20 by the response mask."""
+    rows = [{**_CHAT, field: given}]
+    trainer = _trainer_on_old_rows(rows=rows, eval_dataset=rows, completion_only_loss=field == "completion_mask")
+    expected = [([10, 5, 20, 6, 7], [-100, -100, -100, -100, 7])]
+    assert _rows_and_labels(trainer._batches) == _rows_and_labels(trainer._eval_batches_labeled) == expected
+    from unsloth_zoo.mlx.trainer import _create_labeled_batches
+    batches = _create_labeled_batches(
+        rows, trainer._mlx_response_mask_tokenizer, trainer._mlx_response_mask_fn, 1, 8,
+        formatting_func=formatting_func, completion_only_loss=field == "completion_mask")
+    assert _rows_and_labels(batches) == expected
+
+
+@pytest.mark.parametrize("labels", [
+    [10, 5, 20, 6, 7, -100, -100], [-100, -100, -100, 6, 7, -100, -100], [-100, -100, -100, 6, 7, 0, 0],
+])
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("pad", [0, 99])
+def test_labels_that_leave_out_padding_or_the_prompt_train_the_text(labels, left, pad):
+    ids = [10, 5, 20, 6, 7, pad, pad]
+    if left:
+        ids, labels = ids[-2:] + ids[:-2], labels[-2:] + labels[:-2]
+    trainer = _trainer_on_old_rows(rows=[{**_CHAT, "input_ids": ids, "labels": labels}])
+    assert _rows_and_labels(trainer._batches) == [([10, 5, 20, 6, 7], [-100, -100, -100, 6, 7])]
+
+
+@pytest.mark.parametrize("bos, pad, kept", [(None, 0, []), (0, 0, [0]), (None, 99, [99] * 8)])
+def test_left_padding_does_not_push_the_answer_out_of_a_kept_row(monkeypatch, bos, pad, kept):
+    """Only pad tokens go: two equal tokens may also open a prompt."""
+    monkeypatch.setattr(_StreamingTextTokenizer, "bos_token_id", bos, raising=False)
+    row = {**_CHAT, "input_ids": [pad] * 8 + [10, 5, 20, 6, 7], "labels": [-100] * 8 + [10, 5, 20, -100, 7]}
+    trainer = _trainer_on_old_rows(rows=[row], max_seq_length=8 if pad == 0 else 16)
+    assert _rows_and_labels(trainer._batches) == [(kept + [10, 5, 20, 6, 7], [-100] * (len(kept) + 4) + [7])]
+
+
+@pytest.mark.parametrize("labels", [3, [3]])
+def test_labels_that_are_not_one_per_token_do_not_stop_the_text(labels):
+    trainer = _trainer_on_old_rows(rows=[{**_CHAT, "labels": labels}])
+    assert _rows_and_labels(trainer._batches) == [([10, 5, 20, 6, 7], [-100, -100, -100, 6, 7])]
+
+
 @pytest.mark.parametrize("streamed", [True, False])
 def test_sampled_vision_rows_are_prepared_once(monkeypatch, streamed):
     from unsloth_zoo.mlx import trainer as trainer_module
