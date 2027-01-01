@@ -240,4 +240,6 @@ def test_the_listing_of_a_repo_the_save_moved_away_from_is_dropped(saves):
 
 
 if __name__ == "__main__":
+    from _old_peft_torchao import SOURCE
+    exec(SOURCE)
     _worker(sys.argv[1])

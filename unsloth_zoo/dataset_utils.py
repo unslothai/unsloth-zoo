@@ -4524,7 +4524,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
-    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns, _without_tensors
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
