@@ -95,7 +95,7 @@ def test_requested_only_for_engines_load_vllm_builds():
     assert request_lines and min(request_lines) > return_args_line
     src = ast.get_source_segment(VLLM_UTILS.read_text(encoding = "utf-8-sig"), fn)
     assert "_vllm_replayssm_mode()" in src
-    assert '"VLLM_USE_V2_MODEL_RUNNER" not in os.environ' in src
+    assert '"VLLM_USE_V2_MODEL_RUNNER" not in os.environ and not _vllm_at_least(0, 34)' in src
     assert 'replayssm_mode == "auto" and replayssm_type in _REPLAYSSM_GDN_MODEL_TYPES' in src
 
 
@@ -104,6 +104,19 @@ def _vllm_root():
     if spec is None or not spec.submodule_search_locations:
         return None
     return pathlib.Path(list(spec.submodule_search_locations)[0])
+
+
+@pytest.mark.skipif(_vllm_root() is None, reason = "needs vLLM")
+def test_vllm_034_refuses_the_v1_runner(monkeypatch):
+    # The version load_vllm tests for is the one from which vLLM itself stops at VLLM_USE_V2_MODEL_RUNNER=0.
+    from unsloth_zoo.routing_replay import _vllm_at_least
+    from vllm.platforms.interface import Platform
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    if _vllm_at_least(0, 34):
+        with pytest.raises(ValueError, match = "Model Runner V1 has been removed"):
+            Platform.validate_environ(False)
+    else:
+        Platform.validate_environ(False)
 
 
 def _vllm_has_replayssm():
@@ -138,7 +151,8 @@ def test_refusal_matcher_matches_vllm_replayssm_errors():
             if "replayssm" in text.lower():
                 messages.append(text)
     assert messages, "vLLM's ReplaySSM config validation moved; re-check _is_vllm_replayssm_refusal"
-    assert any("Model Runner V1" in m for m in messages)
+    from unsloth_zoo.routing_replay import _vllm_at_least
+    assert _vllm_at_least(0, 34) or any("Model Runner V1" in m for m in messages)
     assert all(NS["_is_vllm_replayssm_refusal"](m) for m in messages)
 
 

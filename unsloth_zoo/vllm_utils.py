@@ -8728,7 +8728,9 @@ def load_vllm(
                     "Set UNSLOTH_VLLM_REPLAYSSM=0 to turn it off."
                 )
                 # vLLM 0.31's Triton ReplaySSM needs Model Runner V1. Keep the env var set: vLLM caches it once the engine is up.
-                if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ:
+                # vLLM 0.34 has only V2 and refuses to start with the env var at 0.
+                from .routing_replay import _vllm_at_least
+                if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ and not _vllm_at_least(0, 34):
                     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
                     replayssm_set_runner = True
                     _UNSLOTH_SET_V1_RUNNER = True
