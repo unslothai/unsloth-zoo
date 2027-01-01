@@ -5964,7 +5964,7 @@ def _selective_scan(hidden_states, dt, A, B, C, D = None, z = None, delta_bias =
     else:
         run = _scan_channels
         if torch.is_grad_enabled():
-            # Not the patched checkpoint: it would move every chunk to RAM and back.
+            # Not the patched checkpoint: it can move each chunk to RAM and back.
             from unsloth_zoo.gradient_checkpointing import _torch_checkpoint
             run = functools.partial(_torch_checkpoint(), run, use_reentrant = False, preserve_rng_state = False)
         parts = [run(x, d, a, B, C) for x, d, a in zip(hidden_states.split(step, 1), dt.split(step, 1), A.split(step))]
