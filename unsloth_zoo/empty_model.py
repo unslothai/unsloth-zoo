@@ -1210,6 +1210,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.pre_feedforward_layernorm_2",
             "model.layers.{kk}.post_feedforward_layernorm_1",
             "model.layers.{kk}.post_feedforward_layernorm_2",
+            "model.layers.{kk}.post_self_attn_layernorm",
+            "model.layers.{kk}.post_mlp_layernorm",
             "model.layers.{kk}.self_attn.q_norm",
             "model.layers.{kk}.self_attn.k_norm",
             "model.visual.blocks.{kk}.norm1",
