@@ -110,13 +110,20 @@ def _tiny_nemotron_h(monkeypatch, vocab_size = 64, moe_latent_size = None):
 
 
 # 60: padded rows are trimmed; latent size: Super / Ultra experts
-@pytest.mark.parametrize("vocab_size, moe_latent_size", [(64, None), (60, None), (64, 12)])
-def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_latent_size):
+@pytest.mark.parametrize("vocab_size, moe_latent_size, wrapped", [
+    (64, None, False), (60, None, False), (64, 12, False), (64, None, True),
+])
+def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_latent_size, wrapped):
     from unsloth_zoo import vllm_utils
     hf, config = _tiny_nemotron_h(monkeypatch, vocab_size, moe_latent_size)
-    state_dict, _ = vllm_utils._get_vllm_state_dict(
-        _vllm_nemotron_h_from_hf(hf), return_state_dict = True, config = config,
-    )
+    llm = _vllm_nemotron_h_from_hf(hf)
+    if wrapped:  # vLLM 0.11.2's LoRA wrapper does not pass the router bias on
+        for layer in llm.llm_engine.model_executor.driver_worker.model_runner.model.model.layers:
+            if hasattr(layer.mixer, "gate"):
+                wrapper = torch.nn.Module()
+                wrapper.base_layer = layer.mixer.gate
+                layer.mixer.gate = wrapper
+    state_dict, _ = vllm_utils._get_vllm_state_dict(llm, return_state_dict = True, config = config)
     expected = hf.state_dict()
     assert set(expected) - set(state_dict) == set()
     for key, value in expected.items():

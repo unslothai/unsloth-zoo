@@ -687,6 +687,14 @@
       "reason": "Imports a vLLM model module named in the fixed _REPLAYSSM_MAMBA2_MODELS table."
     },
     {
+      "file": "unsloth_zoo/vllm_utils.py",
+      "rule": "dynamic-import",
+      "sink": "import_module",
+      "digest": "ebe737f7f7773a19",
+      "count": 1,
+      "reason": "Imports a transformers modeling module only after model_type is checked against the three names in GRANITE_MOE_MODEL_TYPES."
+    },
+    {
       "file": "unsloth_zoo_downloads/hf_xet_fallback.py",
       "rule": "dynamic-import",
       "sink": "import_module",

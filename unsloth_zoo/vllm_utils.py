@@ -3642,6 +3642,14 @@ pass
 GRANITE_MOE_MODEL_TYPES = ("granitemoe", "granitemoeshared", "granitemoehybrid")
 
 
+def granite_moe_has_fused_experts(model_type):
+    """transformers 5.13 replaced Granite's *ParallelExperts (input_linear / output_linear) by *Experts (gate_up_proj)."""
+    if model_type not in GRANITE_MOE_MODEL_TYPES: return False
+    module = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+    return any(name.endswith("Experts") and not name.endswith("ParallelExperts") for name in vars(module))
+pass
+
+
 def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
     try:
@@ -4102,11 +4110,12 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             continue
         if not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
             # Without its experts and router the trained model would keep empty stand-ins for them.
-            if getattr(text_config, "model_type", None) not in GRANITE_MOE_MODEL_TYPES or \
-                Version("transformers") < Version("5.0.0"):
+            model_type = getattr(text_config, "model_type", None)
+            if not granite_moe_has_fused_experts(model_type):
+                upgrade = "upgrade transformers to 5.13 or newer, or " if model_type in GRANITE_MOE_MODEL_TYPES else ""
                 raise NotImplementedError(
                     f"Unsloth: fast_inference cannot rebuild layer {kk}'s {type(block_sparse_moe).__name__} from vLLM; "
-                    "set fast_inference = False."
+                    f"{upgrade}set fast_inference = False."
                 )
             prefix = f"{vllm_text_model_prefix}.layers.{kk}.block_sparse_moe"
             share_fused_experts(
@@ -4807,10 +4816,12 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     exec(f"new_model.{layer_name_br} = layer")
                     _refresh_placeholder_dims(parent, attr_name, raw_value)
                     # Ernie keeps its router bias as a parameter; in 16 bit its experts would all get the same bias.
-                    # transformers 4 also feeds its router (a Linear beside moe_statics) float32 inputs.
+                    # Its router weight is float32 in vLLM too: rounded, it can choose other experts.
                     if attr_name == "e_score_correction_bias" or (
-                        layer_name.endswith(".mlp.gate.weight")
-                        and hasattr(new_model.get_submodule(layer_name[:-len(".gate.weight")]), "moe_statics")
+                        layer_name.endswith(".mlp.gate.weight") and any(
+                            hasattr(new_model.get_submodule(layer_name[:-len(end)]), "moe_statics")
+                            for end in (".weight", ".gate.weight")  # the gate owns it in transformers 5, the MLP in 4
+                        )
                     ):
                         loaded_buffers.append((parent, attr_name, raw_value.float()))
                 continue
