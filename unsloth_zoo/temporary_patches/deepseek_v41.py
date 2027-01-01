@@ -98,6 +98,19 @@ def _warm_triton_moe_configs(layer, hidden_states):
 pass
 
 
+def _run_mxfp4_experts_once(experts, backend, hidden_states, top_k):
+    """The first call checks the kernels and notes the layouts: while compiling, that splits the layer into more graphs."""
+    device = experts.gate_up_proj.device
+    x = torch.zeros(1, int(experts.hidden_dim), device = device, dtype = hidden_states.dtype)
+    index = torch.zeros(1, top_k, device = device, dtype = torch.long)
+    try:
+        with torch.no_grad():
+            backend["forward_triton_grouped_gemm"](experts, x, index, torch.zeros(1, top_k, device = device))
+    except Exception:
+        pass  # The first compiled call does it then.
+pass
+
+
 def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
     """Must match what forward_triton_grouped_gemm sets in its first call."""
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
@@ -121,9 +134,10 @@ def _set_triton_moe_configs(experts, backend, hidden_states, top_k):
         weights = [getattr(experts, name) for name in ("gate_up_proj", "down_proj")]
         dtypes = tuple(weight.dtype for weight in weights)
         # Other packed stacks (FP8, MXFP4) never reach these kernels in a compiled call.
-        if any(backend["is_mxfp4_expert_param"](weight) for weight in weights) or not all(
-            weight in (torch.bfloat16, torch.float16, torch.float32) for weight in dtypes
-        ):
+        if any(backend["is_mxfp4_expert_param"](weight) for weight in weights):
+            _run_mxfp4_experts_once(experts, backend, hidden_states, top_k)
+            return
+        if not all(weight in (torch.bfloat16, torch.float16, torch.float32) for weight in dtypes):
             return
         dtype = backend["_triton_moe_compute_dtype"](experts, hidden_states)
         kwargs = [
