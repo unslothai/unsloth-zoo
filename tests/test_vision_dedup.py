@@ -30,6 +30,11 @@ def _load(key):
     return proc, model
 
 
+@pytest.fixture(autouse = True)
+def _no_fallback_of_an_earlier_test(monkeypatch):
+    monkeypatch.setitem(vision_dedup.DEDUP_STATS, "last_fallback", None)
+
+
 def _skip_joined_outputs():
     """Transformers 5.5 returns the states of all images as one tensor, so every image is encoded."""
     import transformers

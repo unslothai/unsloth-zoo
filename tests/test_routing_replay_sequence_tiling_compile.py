@@ -86,9 +86,11 @@ def _r3_step(model, forced, ids, grad):
 
 
 def _needs_a_router_with_logits(model):
-    """torch.compile stops on the formula of Transformers 5.2 to 5.7 routers in a checkpointed tile of dynamic length."""
-    if any(layer.mlp.gate._unsloth_replay_formula == "probs_renorm" for layer in model.model.layers):
-        pytest.skip("torch.compile does not take the formula of this transformers version's router here")
+    """torch.compile before 2.15 stops on the formula of Transformers 5.2 to 5.7 routers in a checkpointed tile of dynamic length."""
+    if tuple(map(int, torch.__version__.split(".")[:2])) < (2, 15) and any(
+        layer.mlp.gate._unsloth_replay_formula == "probs_renorm" for layer in model.model.layers
+    ):
+        pytest.skip("this torch.compile does not take the formula of this transformers version's router")
 
 
 def _r3_run(forced, compiled, grad, backend = "eager", dynamic = False, steps = 2):
