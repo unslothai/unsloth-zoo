@@ -189,6 +189,26 @@ def test_granite_moe_shares_all_weights_with_vllm(monkeypatch, kind, overrides):
     _assert_rebuilds(monkeypatch, *_tiny_granite(monkeypatch, kind, **overrides))
 
 
+def test_granite_fp8_experts_share_weights_and_scales(monkeypatch):
+    fp8 = pytest.importorskip("transformers.integrations.finegrained_fp8")
+    if not hasattr(fp8, "FP8Experts"):
+        pytest.skip("transformers without FP8Experts")
+    from test_vllm_fp8_moe_sharing import E, H, I, _fp8_routed
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny_granite(monkeypatch, hidden_size = H, intermediate_size = I, num_local_experts = E)
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    llm, root = _vllm_mixtral_from_hf(hf)
+    for layer in root.model.layers:
+        layer.block_sparse_moe.experts.routed_experts = _fp8_routed()
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16)
+    for layer, source in zip(rebuilt.model.layers, root.model.layers):
+        experts, routed = layer.block_sparse_moe.experts, source.block_sparse_moe.experts.routed_experts
+        for name, key in (("gate_up_proj", "w13_weight"), ("down_proj", "w2_weight")):
+            assert getattr(experts, name).data_ptr() == getattr(routed, key).data_ptr()
+            assert getattr(experts, f"{name}_scale_inv").data_ptr() == getattr(routed, f"{key}_scale_inv").data_ptr()
+
+
 def test_weights_that_vllm_never_handed_over_are_refused(monkeypatch):
     from unsloth_zoo import vllm_utils
     hf, config = _tiny_granite(monkeypatch)

@@ -1129,6 +1129,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.block_sparse_moe.router.weight", # Granite MoE
             "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj",
             "model.layers.{kk}.block_sparse_moe.experts.down_proj",
+            "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
+            "model.layers.{kk}.block_sparse_moe.experts.down_proj_scale_inv",
             "model.layers.{kk}.shared_mlp.input_linear", # Granite 4
             "model.layers.{kk}.shared_mlp.output_linear",
             "model.layers.{kk}.mlp.gate.moe_statics.e_score_correction_bias", # Ernie 4.5 MoE
