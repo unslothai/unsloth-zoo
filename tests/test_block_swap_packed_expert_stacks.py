@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""Empty packed expert stacks of layers that load into host RAM are never created on the card."""
 
 import sys
 import types
@@ -36,10 +35,9 @@ def test_stacks_of_host_layers_never_start_on_the_card(monkeypatch, fills, place
     with block_swap.load_layers_to_host([0, 2]) as state:
         state.bind(_model())
         assert [where(f"model.layers.{i}.{STACK}") for i in range(3)] == [place, 0, place]
-        # Everything else keeps its place: the swap moves weights only, so a buffer has to stay on the card.
         assert where("model.layers.0.self_attn.some_buffer") == 0
         assert where("lm_head.weight") == 0
-        state.layers = None   # nothing was loaded: no layer to move at the end
+        state.layers = None
     assert mu.get_device is before
 
 
@@ -72,7 +70,6 @@ def test_a_layer_moves_when_its_experts_are_filled():
 
 
 def test_layers_without_stacks_cost_no_second_walk(monkeypatch):
-    """A layer of separate experts has hundreds of weights, and each of them asks whether it is whole."""
     model = _model()
     layer = model.model.layers[1]
     walks, walk = [], layer.named_parameters
@@ -81,4 +78,4 @@ def test_layers_without_stacks_cost_no_second_walk(monkeypatch):
         monkeypatch.setattr(layer, "named_parameters", lambda *a, **k: walks.append(1) or walk(*a, **k))
         state.on_param(model, "model.layers.1.input_layernorm.weight")
         assert len(walks) == 1
-        state.layers = None   # nothing was loaded: no layer to move at the end
+        state.layers = None
