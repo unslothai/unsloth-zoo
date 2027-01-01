@@ -173,6 +173,64 @@ def test_a_failed_growth_leaves_the_old_swap_working(device, monkeypatch, where)
     assert _same(want, _step(layers, device))
 
 
+def test_a_failed_growth_on_a_full_card_leaves_no_weight_empty(device, monkeypatch):
+    layers = _layers(device)
+    want = _step(layers, device)
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    before = {i: layers[i].base.weight.detach().cpu().clone() for i in (1, 2, 5)}
+    pack, seen, to, copies = _mod._Block.pack, [], torch.Tensor.to, []
+
+    def stop(self, regions):
+        seen.append(self)
+        if len(seen) == 3:
+            raise ValueError("no host RAM")
+        return pack(self, regions)
+
+    def full(self, *args, **kwargs):
+        if kwargs.get("copy"):
+            copies.append(self)
+            if len(copies) > 2:
+                raise torch.OutOfMemoryError("CUDA out of memory")
+        return to(self, *args, **kwargs)
+    monkeypatch.setattr(_mod._Block, "pack", stop)
+    monkeypatch.setattr(torch.Tensor, "to", full)
+    with pytest.raises(ValueError, match = "no host RAM"):
+        swap.extend(layers, [1, 2, 5])
+    monkeypatch.setattr(torch.Tensor, "to", to)
+    assert len(copies) == 4 and swap.indices == [3, 7]
+    assert all(torch.equal(layers[i].base.weight.cpu(), w) for i, w in before.items())
+    assert layers[1].base.weight.device == device and layers[2].base.weight.device.type == "cpu"
+    layers[2].to(device)
+    assert _same(want, _step(layers, device))
+    swap.remove()
+
+
+def test_a_failed_growth_without_room_for_the_old_pool_keeps_the_old_swap(device, monkeypatch):
+    layers = _layers(device)
+    want = _step(layers, device)
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    chunks = len(swap._chunks)
+
+    def full(self, sig):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+    with monkeypatch.context() as m:
+        m.setattr(BlockSwap, "_new_slot", full)
+        with pytest.raises(torch.OutOfMemoryError):
+            swap.extend(layers, [1, 5])
+    assert swap.indices == [3, 7] and len(swap._chunks) == chunks
+    for _ in range(2):
+        assert _same(want, _step(layers, device))
+    swap.remove()
+
+
+def test_a_failed_growth_leaves_weights_from_host_ram_there():
+    """The caller kept them there because the card had no room for them."""
+    weight, host = nn.Parameter(torch.empty(0), requires_grad = False), torch.arange(3.0)
+    b = types.SimpleNamespace(params = [weight], host = [host], devices = [torch.device("meta")], resident = False)
+    _mod._undo_pack(b, [torch.device("cpu")])
+    assert b.resident and torch.equal(weight, host) and weight.data_ptr() != host.data_ptr()
+
+
 @pytest.mark.parametrize("depth", [1, 2, "auto"])
 @pytest.mark.parametrize("wide", [(1,), (1, 2)])
 def test_a_swap_that_shrinks_again_is_the_one_before_it_grew(device, depth, wide):
