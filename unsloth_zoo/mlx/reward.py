@@ -770,7 +770,7 @@ def _load_sequence_classifier(name, kind, num_labels, kwargs):
     pad = config.get("pad_token_id")
     reward_model = MLXRewardModel(model, num_labels=int(head.shape[0]), pad_token_id=pad)
     reward_model.score.weight = head.astype(mx.float32)
-    if reward_model.pad_token_id is None:  # as trained: TRL pads with the tokenizer's pad (without one, no pad at all)
+    if kind == "peft" and pad is None:  # adapters do not record the pad they trained with: TRL's is the tokenizer's
         reward_model.pad_token_id = _hf_tokenizer(tokenizer).pad_token_id
     reward_model.eval()
     return reward_model, tokenizer

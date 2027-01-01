@@ -607,6 +607,9 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
     assert files() == kept and not list((tmp_path / "export").glob(".unsloth-*")), "a failed save keeps the earlier one, or its files when restoring fails"
     model.eval()
     assert np.array_equal(mlx_scores(model), before)
+    unpadded = MLXRewardModel(model.model)
+    unpadded.save_pretrained_merged(tmp_path / "unpadded", _Tokenizer())
+    assert load_reward_model(str(tmp_path / "unpadded"), dtype = "float32")[0].pad_token_id is None, "a classifier without a pad reads the last token"
     exported = AutoModelForSequenceClassification.from_pretrained(tmp_path / "export", torch_dtype = torch.float32).eval()
     assert np.allclose(torch_scores(exported), before, atol = 1e-4), "the export loads in transformers"
     load_reward_model(str(tmp_path / "export"), dtype = "float32")[0].save_pretrained(tmp_path / "native", _Tokenizer())
