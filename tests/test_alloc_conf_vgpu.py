@@ -48,6 +48,8 @@ _PRELUDE = _FAKE_DRIVER + textwrap.dedent(
 
 _CUDA_STARTS = """
 _driver.codes.pop("cuDeviceGetCount", None)
+# The CUDA 13 kernels of unsloth_zoo_downloads queue a call too.
+_queued = [call for call in _queued if call.__module__ == "unsloth_zoo.integrated_device"]
 for call in _queued: call()
 print("STARTED:" + json.dumps([len(_queued), os.environ.get("PYTORCH_ALLOC_CONF"), _settings]))
 """
