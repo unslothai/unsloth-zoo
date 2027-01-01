@@ -777,6 +777,8 @@ def _cold_hub(monkeypatch, tmp_path, base):
     from unsloth_zoo import saving_utils as S
 
     name, downloads = _fake_cached_hub(monkeypatch, tmp_path, base), []
+    for file in (tmp_path / "hub").rglob("*"):
+        if file.is_file(): os.chmod(file, 0o644)  # Windows does not delete read-only files
     shutil.rmtree(tmp_path / "hub")
     shards = {p.name: p.stat().st_size for p in sorted(Path(base).glob("*.safetensors"), reverse = True)}
 
