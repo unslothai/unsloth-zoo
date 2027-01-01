@@ -476,14 +476,16 @@ def test_custom_collators_and_pad_multiples_train_as_native_batches(tmp_path):
         trainer.train()
         return [log["loss"] for log in trainer.state.log_history if "loss" in log]
 
-    from trl.trainer import utils as trl_utils
+    try:
+        from trl.trainer.utils import RewardDataCollatorWithPadding as own
+    except ImportError:  # newer TRL has none
+        own = None
 
     native = losses("native")
     assert np.allclose(losses("multiple", pad_to_multiple_of = 16), native, atol = 1e-5)
     assert _trainer(tmp_path / "m", pad_to_multiple_of = 16)._step().collate(_pairs(2, 0))["input_ids"].shape[1] % 16 == 0
     width = lambda name, **k: _trainer(tmp_path / name, **k)._step().collate(_pairs(2, 0))["input_ids"].shape
     assert width("auto", pad_to_multiple_of = "auto") == width("plain"), "TRL's auto pads nothing here"
-    own = getattr(trl_utils, "RewardDataCollatorWithPadding", None)  # newer TRL has none
     for name, collator in (("0.23", left_pad("0.23")), ("1.x", left_pad("1.x")), *([("trl", own(_Tokenizer()))] if own else [])):
         assert np.allclose(losses(name, collator), native, atol = 1e-5), name
     weights = []
