@@ -1162,8 +1162,8 @@ def test_16bit_push_of_mxfp4_counts_the_packed_and_the_16bit_shard(tmp_path, mon
     downloads.clear()
     def measure(src, dst, *a, **k):
         folder = Path(dst).resolve().parent
-        if Path(dst).name in expected and Path(src).resolve().parent == folder:
-            held.append(sum(p.stat().st_size for p in folder.iterdir() if p.is_file() and ".safetensors" in p.name))
+        if Path(dst).name in expected and Path(src).resolve().parent.parent == folder:
+            held.append(sum(p.stat().st_size for p in folder.rglob("*.safetensors")))
         return replace(src, dst, *a, **k)
     monkeypatch.setattr(os, "replace", measure)
     with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):
