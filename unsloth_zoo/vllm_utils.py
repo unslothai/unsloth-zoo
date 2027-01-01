@@ -3702,11 +3702,21 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     if tp_group is not None:
         _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model)
 
+    model_config = getattr(llm_engine, "model_config", None)
+    load_config = getattr(getattr(llm_engine, "vllm_config", None), "load_config", None)
+    checkpoint_source = (
+        getattr(model_config, "model", None) or getattr(config, "_name_or_path", None),
+        getattr(model_config, "revision", None),
+        getattr(load_config, "download_dir", None),
+    )
+
     if is_deepseek_v41_config(config):
         quant_state_dict = get_deepseek_v41_vllm_state_dict(vllm_internals, config)
+        quant_state_dict._unsloth_checkpoint_source = checkpoint_source
         return (quant_state_dict if return_state_dict else None), quant_state_dict
     if is_inkling2_config(config):
         quant_state_dict = get_inkling2_vllm_state_dict(vllm_internals, config)
+        quant_state_dict._unsloth_checkpoint_source = checkpoint_source
         return (quant_state_dict if return_state_dict else None), quant_state_dict
 
     model_type = getattr(config, "model_type", "causal_lm")
@@ -4225,13 +4235,6 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
         state_dict["lm_head.weight"] = lm_weight
         quant_state_dict["lm_head.weight"] = lm_weight
 
-    model_config = getattr(llm_engine, "model_config", None)
-    load_config = getattr(getattr(llm_engine, "vllm_config", None), "load_config", None)
-    checkpoint_source = (
-        getattr(model_config, "model", None) or getattr(config, "_name_or_path", None),
-        getattr(model_config, "revision", None),
-        getattr(load_config, "download_dir", None),
-    )
     verify_vllm_moe_experts_match_checkpoint(
         quant_state_dict,
         checkpoint_source[0],
