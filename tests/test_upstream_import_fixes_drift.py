@@ -219,6 +219,8 @@ def test_transformers_and_accelerate_is_wandb_available_callable():
 
 def test_peft_transformers_weight_conversion_importable_and_signature():
     pytest.importorskip("peft")
+    if _safe_version(importlib_version("peft")) < _PkgVersion("0.19.0"):
+        pytest.skip("PEFT < 0.19 has no transformers_weight_conversion")
     try:
         from peft.utils import transformers_weight_conversion as twc
     except Exception as exc:

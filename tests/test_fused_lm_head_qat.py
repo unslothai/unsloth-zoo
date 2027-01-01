@@ -18,7 +18,7 @@ from unsloth_zoo import compiler  # noqa: E402
 from unsloth_zoo.fused_losses import unsloth_fused_ce_loss, unsloth_fused_lm_head_loss  # noqa: E402
 from unsloth_zoo.fused_losses.forward_install import _can_fuse_loss  # noqa: E402
 
-V, H = 64, 32
+V, H = 64, 128  # torchao 0.16 takes groups of 128 whatever group_size says
 
 
 def _base_config(scheme):

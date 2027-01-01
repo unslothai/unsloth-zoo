@@ -9600,7 +9600,7 @@ def _trained_loras_without_a_weight(lora_weights, disk_keys, model_class_name, s
             if _same_lora(lora_weights[key], lora_weights[lost[key]]): continue
             print(
                 f"Unsloth: the LoRA of `{key}` is not merged, as the layer shares its weight with `{lost[key]}`, whose "
-                "training that weight gets. PEFT trains one LoRA for both with ensure_weight_tying = True."
+                "training that weight gets. PEFT 0.19 or newer trains one LoRA for both with ensure_weight_tying = True."
             )
         if towers: print(
             f"Unsloth: the LoRA of {len(towers)} layer(s) is not merged, as the base checkpoint has no weights for them: "
