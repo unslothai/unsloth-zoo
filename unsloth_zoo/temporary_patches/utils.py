@@ -2111,6 +2111,31 @@ def keep_layer_checkpointing(cls, attr_name, replaced):
 pass
 
 
+_REPLACED_FUNCTIONS = {}
+
+
+def _library_function(target_obj, attr_name, current):
+    """The function that stood at target_obj.attr_name before any patch_function call. Every load patches
+    again, by then over our own replacement, or over a class the compiler wrote from its source."""
+    name, module = (getattr(target_obj, key, None) for key in ("__name__", "__module__"))
+    if str(module).startswith("unsloth_compiled_module_"):
+        return _REPLACED_FUNCTIONS.get((name, attr_name), current)
+    if getattr(current, "_unsloth_replacement", False):
+        return _REPLACED_FUNCTIONS.get((module, name, attr_name), current)
+    return current
+pass
+
+
+def _remember_replaced(target_obj, attr_name, library_func, new_func):
+    name, module = (getattr(target_obj, key, None) for key in ("__name__", "__module__"))
+    _REPLACED_FUNCTIONS[(name, attr_name)] = _REPLACED_FUNCTIONS[(module, name, attr_name)] = library_func
+    try:
+        new_func._unsloth_replacement = True
+    except AttributeError:
+        pass
+pass
+
+
 def patch_function(
     target_obj: Any,
     attr_name: str,
@@ -2162,9 +2187,10 @@ def patch_function(
         new_func = adapt_cache_kwarg(new_func, _old_cache_name)
     pass
 
+    library_func = _library_function(target_obj, attr_name, original_func)
     if store_original:
         unique_name = _get_unique_storage_name(target_obj, attr_name)
-        setattr(target_obj, unique_name, original_func)
+        setattr(target_obj, unique_name, library_func)
     pass
 
     if not force:
@@ -2176,6 +2202,7 @@ def patch_function(
     pass
     try:
         setattr(target_obj, attr_name, new_func)
+        _remember_replaced(target_obj, attr_name, library_func, new_func)
         keep_layer_checkpointing(target_obj, attr_name, original_func)
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: Patched {target_obj.__name__}.{attr_name}.")
