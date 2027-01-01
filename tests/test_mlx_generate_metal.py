@@ -282,7 +282,7 @@ def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
         assert ordered(mx.zeros((1, 32768))) is None
     ids = mx.arange(32768)[None]
     rows = []
-    for dtype in (mx.float32, mx.bfloat16):
+    for dtype in (mx.float32, mx.float16, mx.bfloat16):
         for logits in (ids % 19, mx.where(ids % 14999 == 8, 5., -mx.inf), mx.where(ids == 21, 12., 0.),
                        mx.where(ids >= 24107, (24107 - ids) * .2, -mx.inf)):
             row = (logits - mx.logsumexp(logits.astype(mx.float32), axis=-1, keepdims=True)).astype(dtype)
@@ -310,31 +310,39 @@ def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
 
 
 @metal_only
-def test_bfloat16_filter_preserves_tied_bins_and_raw_values():
+def test_16bit_filter_preserves_tied_bins_and_raw_values():
     if mx.__version__ != "0.33.0":
         pytest.skip("requires the checked Metal sampling order")
-    from unsloth_zoo.mlx.matmul import filter_bfloat16
+    from unsloth_zoo.mlx.matmul import filter_16bit
 
     bits = mx.array([0x7FC1, 0xFFC2, 0x8000, 0, 0x8000, 0x7F80, 0], dtype=mx.uint16)
     x = mx.concatenate([bits, mx.full((65530,), 0xFF80, dtype=mx.uint16)])[None]
     expected = mx.array([0xFF80, 0xFF80, 0x8000, 0, 0x8000, 0x7F80, 0xFF80], dtype=mx.uint16)
-    result = filter_bfloat16(x.view(mx.bfloat16), .95, 4)
+    result = filter_16bit(x.view(mx.bfloat16), .95, 4)
     assert mx.array_equal(result[0, :7].view(mx.uint16), expected).item()
     assert mx.all(result[0, 7:] == -mx.inf).item()
     raw = mx.array([0x8002, 1, 127, 0xFFC3], dtype=mx.uint16)
     x = mx.tile(raw, (1, 8192)).view(mx.bfloat16)
-    result = filter_bfloat16(x, .95, 2).view(mx.uint16)
+    result = filter_16bit(x, .95, 2).view(mx.uint16)
     assert result[0, :4].tolist() == [0x8000, 0, 0xFF80, 0xFF80]
     nan_row = mx.broadcast_to(x[:, 3:4], x.shape)
-    assert filter_bfloat16(nan_row, .95, 1).view(mx.uint16)[0, :2].tolist() == [0x7FC0, 0xFF80]
+    assert filter_16bit(nan_row, .95, 1).view(mx.uint16)[0, :2].tolist() == [0x7FC0, 0xFF80]
+    raw[3] = 0x7E03  # fp16 keeps its subnormals and NaN payloads
+    x = mx.tile(raw, (1, 8192)).view(mx.float16)
+    assert filter_16bit(x, .95, 2).view(mx.uint16)[0, :8].tolist() == [0xFC00, 0xFC00, 127, 0xFC00] * 2
+    nan_row = mx.broadcast_to(x[:, 3:4], x.shape)
+    assert filter_16bit(nan_row, .95, 1).view(mx.uint16)[0, :2].tolist() == [0x7E03, 0xFC00]
+    x = mx.concatenate([mx.array([0x8002, 0x8000, 0], dtype=mx.uint16), mx.full((32768,), 0xFC00, dtype=mx.uint16)])[None]
+    assert filter_16bit(x.view(mx.float16), .95, 2).view(mx.uint16)[0, :4].tolist() == [0xFC00, 0x8000, 0, 0xFC00]
     ids = mx.arange(131074)[None, ::2]
     logits = mx.where(ids == 12, 4., mx.where(ids % 997 == 0, 0., -mx.inf)).astype(mx.bfloat16)
     row = mx.stack([logits, -logits], axis=-1).reshape(1, -1)[:, ::2]
-    assert mx.array_equal(filter_bfloat16(row, .25, 128), mx.where(ids == 12, 4., -mx.inf)).item()
+    assert mx.array_equal(filter_16bit(row, .25, 128), mx.where(ids == 12, 4., -mx.inf)).item()
 
 
 @metal_only
-def test_sampling_block_carries_match_exclusive_mass_and_stable_ranks(monkeypatch):
+@pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
+def test_sampling_block_carries_match_exclusive_mass_and_stable_ranks(monkeypatch, dtype):
     if mx.__version__ != "0.33.0":
         pytest.skip("requires the checked Metal sampling order")
     import numpy as np
@@ -350,22 +358,22 @@ def test_sampling_block_carries_match_exclusive_mass_and_stable_ranks(monkeypatc
         row = -(8. + (mx.arange(n)[None] % 137) / 64)
         row[:, ::1631] = -3.
         row[:, -8:] = -mx.arange(1, 9) / 4
-        row = row.astype(mx.bfloat16)
+        row = row.astype(getattr(mx, dtype))
         probs = mx.exp(mx.sort(row).astype(mx.float32))
         above = mx.cumsum(probs, axis=-1, reverse=True, inclusive=False)
         cut = np.float32((above[0, -8] / (above[0, 0] + probs[0, 0])).item())
         for p in (np.nextafter(cut, np.float32(0)), cut, np.nextafter(cut, np.float32(1)), .95):
             with monkeypatch.context() as native:
                 native.setattr(matmul, "_uses_full_scan_blocks", lambda: False)
-                expected = matmul.filter_bfloat16(row, float(p), 20)
+                expected = matmul.filter_16bit(row, float(p), 20)
             if checked_order:
                 stock = utils.apply_top_k(utils.apply_top_p(row, float(p)), 20)
                 assert mx.array_equal(expected, stock).item(), (n, p)
-            actual = matmul.filter_bfloat16(row, float(p), 20)
+            actual = matmul.filter_16bit(row, float(p), 20)
             assert mx.array_equal(actual, expected).item(), (n, p)
     assert scan.call_count == 20
     monkeypatch.setattr(matmul, "_uses_full_scan_blocks", lambda: False)
-    assert mx.array_equal(matmul.filter_bfloat16(row, .95, 20), expected).item()
+    assert mx.array_equal(matmul.filter_16bit(row, .95, 20), expected).item()
     assert scan.call_count == 20
 
 

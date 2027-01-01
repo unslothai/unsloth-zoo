@@ -885,16 +885,16 @@ def _ordered_filter(module, params, factory):
     if not bindings:
         return None
 
-    from .matmul import filter_bfloat16, top_p_offset
+    from .matmul import filter_16bit, top_p_offset
 
     def apply(x):
         if (not isinstance(x, mx.array) or x.ndim != 2 or x.shape[0] != 1 or x.shape[1] < 32768
-                or x.dtype not in (mx.bfloat16, mx.float32) or mx.default_device() != mx.gpu
+                or x.dtype not in (mx.bfloat16, mx.float16, mx.float32) or mx.default_device() != mx.gpu
                 or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1) or not _bindings_intact(bindings)):
             return None
         k = params.top_k
-        if x.dtype == mx.bfloat16 and x.size < 2**31:
-            return filter_bfloat16(x, params.top_p, k)
+        if x.dtype != mx.float32 and x.size < 2**31:
+            return filter_16bit(x, params.top_p, k)
         order = mx.argsort(-x, axis=-1)
         ascending = mx.take_along_axis(x, order[..., ::-1], axis=-1)
         cutoff = mx.take_along_axis(ascending, top_p_offset(ascending, params.top_p), axis=-1)

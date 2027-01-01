@@ -4631,10 +4631,11 @@ def top_p_offset(ascending, top_p):
 
 
 _SAMPLE_KEY = """
+template <bool FP16>
 inline uint order_key(ushort raw) {
-    // Reversed argsort(-x) puts NaNs first and treats signed zeros as ties.
-    if ((raw & 0x7fffu) > 0x7f80u) return 0;
-    if ((raw & 0x7fffu) < 0x80u) return 0x8000u;
+    // Reversed argsort(-x) puts NaNs first and treats signed zeros as ties. Only bf16 flushes subnormals.
+    if ((raw & 0x7fffu) > (FP16 ? 0x7c00u : 0x7f80u)) return 0;
+    if ((raw & 0x7fffu) < (FP16 ? 1u : 0x80u)) return 0x8000u;
     return raw ^ ((raw & 0x8000u) ? 0xffffu : 0x8000u);
 }
 """
@@ -4648,7 +4649,7 @@ def _sample_filter_kernels():
         uint tid = thread_index_in_threadgroup;
         uint group = threadgroup_position_in_grid.x;
         // Combine frequent log probabilities locally to avoid device contention.
-        constexpr uint base = 0x3c80u;
+        constexpr uint base = FP16 ? 0x3400u : 0x3c80u;
         threadgroup atomic_uint local_bins[1024];
         for (uint j = tid; j < 1024; j += 256)
             atomic_store_explicit(local_bins + j, 0u, memory_order_relaxed);
@@ -4656,7 +4657,7 @@ def _sample_filter_kernels():
         for (uint j = 0; j < ITEMS; ++j) {
             uint i = (group * ITEMS + j) * 256 + tid;
             if (i < x_shape[1]) {
-                uint key = order_key(x[i]);
+                uint key = order_key<FP16>(x[i]);
                 if (key - base < 1024u)
                     atomic_fetch_add_explicit(local_bins + (key - base), 1u, memory_order_relaxed);
                 else
@@ -4679,7 +4680,7 @@ def _sample_filter_kernels():
             if (cdf[mid - 1] <= i) level = mid;
         }
         values[i] = ushort(level ^ (level >= 0x8000u ? 0x8000u : 0xffffu));
-        uint key = order_key(x[i]);
+        uint key = order_key<FP16>(x[i]);
         uint edge = x_shape[1] - K;
         boundary[i] = cdf[key] > edge && (key == 0 || cdf[key - 1] < edge);
     """)
@@ -4687,7 +4688,7 @@ def _sample_filter_kernels():
         name="unsloth_sampling_mask", input_names=["x", "cdf", "dropped", "rank", "offsets"], output_names=["out"],
         header=_SAMPLE_KEY, source="""
         uint i = thread_position_in_grid.x;
-        uint key = order_key(x[i]);
+        uint key = order_key<FP16>(x[i]);
         uint edge = x_shape[1] - K;
         uint end = cdf[key];
         // Top-p retains whole bins. Only top-k can split one, in original index order.
@@ -4695,8 +4696,8 @@ def _sample_filter_kernels():
         bool keep = end > uint(dropped[0]) && end > edge &&
                     ((key && cdf[key - 1] >= edge) || position <= end - edge);
         // Match the BF16 select's canonical NaNs and signed flush-to-zero.
-        uint value = key == 0 ? 0x7fc0u : (key == 0x8000u ? x[i] & 0x8000u : x[i]);
-        out[i] = ushort(keep ? value : 0xff80u);
+        uint value = !FP16 && key == 0 ? 0x7fc0u : (key == 0x8000u ? x[i] & 0x8000u : x[i]);
+        out[i] = ushort(keep ? value : (FP16 ? 0xfc00u : 0xff80u));
     """)
     return count, expand, mask
 
@@ -4723,7 +4724,7 @@ def _sample_scan_kernels():
         uint n = x_shape[1], edge = n - K, start = t * 4, block = t / 1024;
         uint4 split;
         _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
-            uint key = start + j < n ? order_key(x[start + j]) : 0u;
+            uint key = start + j < n ? order_key<FP16>(x[start + j]) : 0u;
             split[j] = start + j < n && cdf[key] > edge && (!key || cdf[key - 1] < edge);
         }
         uint4 level = uint4(0), target = uint4(n - 1 - start) - uint4(0, 1, 2, 3);
@@ -4736,7 +4737,7 @@ def _sample_scan_kernels():
         float4 q;
         _Pragma("unroll") for (uint j = 0; j < 4; ++j) {
             uint code = level[j] ^ (level[j] >= 0x8000u ? 0x8000u : 0xffffu);
-            q[j] = start + j < n ? metal::precise::exp(as_type<float>(code << 16)) : 0.f;
+            q[j] = start + j < n ? metal::precise::exp(FP16 ? float(as_type<half>(ushort(code))) : as_type<float>(code << 16)) : 0.f;
             if (start + j == n - 1) least[0] = q[j];
             if (j) {
                 q[j] += q[j - 1];
@@ -4792,13 +4793,13 @@ def _sample_scan_kernels():
     return partials, carry, discard
 
 
-def _sample_scan_blocks(raw, cdf, top_p, top_k):
+def _sample_scan_blocks(raw, cdf, top_p, top_k, fp16):
     partials, carry, discard = _sample_scan_kernels()
     blocks = (raw.size + 4095) // 4096
     grid = (blocks * 1024, 1, 1)
     group = (256, 1, 1)
     sums, prefix, rank, stats, least = partials(
-        inputs=[cdf, raw], grid=grid, threadgroup=group, template=[("K", top_k)],
+        inputs=[cdf, raw], grid=grid, threadgroup=group, template=[("K", top_k), ("FP16", fp16)],
         output_shapes=[(blocks * 4096,), (blocks * 1024,), (blocks * 4096,), (blocks, 33, 2), (1,)],
         output_dtypes=[mx.float32, mx.float32, mx.uint16, mx.float32, mx.float32])
     bases, limit, offsets = carry(
@@ -4809,25 +4810,25 @@ def _sample_scan_blocks(raw, cdf, top_p, top_k):
     return dropped, rank, offsets
 
 
-def filter_bfloat16(x, top_p, top_k):
+def filter_16bit(x, top_p, top_k):
     count, expand, mask = _sample_filter_kernels()
-    raw = x.view(mx.uint16)
+    raw, fp16 = x.view(mx.uint16), x.dtype == mx.float16
     items = 8
     groups = (x.size + 256 * items - 1) // (256 * items)
     bins, = count(inputs=[raw], grid=(groups * 256, 1, 1), threadgroup=(256, 1, 1),
                   output_shapes=[(65536,)], output_dtypes=[mx.uint32], init_value=0,
-                  template=[("ITEMS", items)])
+                  template=[("ITEMS", items), ("FP16", fp16)])
     cdf = mx.cumsum(bins)
     blocks = 32768 <= x.size <= 1048576 and _uses_full_scan_blocks()
-    launch = dict(grid=(x.size, 1, 1), threadgroup=(256, 1, 1), template=[("K", top_k)])
+    launch = dict(grid=(x.size, 1, 1), threadgroup=(256, 1, 1), template=[("K", top_k), ("FP16", fp16)])
     if blocks:
-        dropped, rank, offsets = _sample_scan_blocks(raw, cdf, top_p, top_k)
+        dropped, rank, offsets = _sample_scan_blocks(raw, cdf, top_p, top_k, fp16)
     else:
         values, boundary = expand(inputs=[cdf, raw], output_shapes=[x.shape, x.shape],
                                   output_dtypes=[mx.uint16, mx.uint32], **launch)
-        dropped = top_p_offset(values.view(mx.bfloat16), top_p)
+        dropped = top_p_offset(values.view(x.dtype), top_p)
         rank = offsets = mx.cumsum(boundary, axis=-1)
     launch["template"].append(("BLOCKS", blocks))
     out, = mask(inputs=[raw, cdf, dropped, rank, offsets], output_shapes=[x.shape],
                 output_dtypes=[mx.uint16], **launch)
-    return out.view(mx.bfloat16)
+    return out.view(x.dtype)
