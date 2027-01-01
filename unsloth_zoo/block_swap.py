@@ -5825,6 +5825,9 @@ class _HostLoad:
         self.layers, self.indices, self.prefixes = None, [], {}
         self.done, self.done_bytes = set(), []
         self.stacked, self.waiting = set(), set()
+        # Per waiting layer: bytes in host RAM now, and with its packed stacks (only if it left the card).
+        self.waiting_bytes, self.waiting_full, self.rest_stays = {}, {}, False
+        self.rest_own = None   # every chosen layer fits: bytes still to copy
         self.moved_storages = set()
         self.ratios = {}   # loaded bytes / declared meta bytes, per moved layer
         self.embedding_prefixes, self.embeddings, self.embedding_bytes = {}, [], []
@@ -5977,10 +5980,13 @@ class _HostLoad:
             if i in self.stacked and i not in self.waiting and all(
                     _PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
                     if any(t.device.type == "meta" for t in _tensors(p))):
-                # Stacks load last, so the loaded rest leaves the card now.
+                # Stacks load last, so the loaded rest leaves the card now, if host RAM has room for it.
                 self.waiting.add(i)
+                fits = self._rest_fits(i, params)
+                self.waiting_bytes[i] = sum(p.nbytes for p in params
+                                            if p.device.type != "meta" and (fits or p.device.type == "cpu"))
                 with torch.no_grad():
-                    for p in params:
+                    for p in params if fits else ():
                         if p.device.type not in ("cpu", "meta"):
                             p.data = _copies().to_ram(p.data)
             return
@@ -6027,17 +6033,54 @@ class _HostLoad:
             # Now in host RAM, so out of what other local ranks must hold back for this one.
             _publish_host_pending(max(0, own - copied))
 
+    def _rest_fits(self, i, params):
+        """Whether host RAM takes the loaded part of layer i before its packed stacks; else it stays on the card until then."""
+        if self.rest_stays:
+            return False
+        loaded = [p for p in params if p.device.type != "meta"]
+        size, in_ram = sum(p.nbytes for p in loaded), sum(p.nbytes for p in loaded if p.device.type == "cpu")
+        if self.rest_own is not None and not self.disk:
+            # The first check counted all layers.
+            self.rest_own = max(0, self.rest_own - (size - in_ram))
+            _publish_host_pending(self.rest_own)
+            return True
+        to_come = self._layers_to_come(size, i)
+        kept = self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
+        on_host = sum(self.done_bytes) + sum(self.embedding_bytes) + in_ram + self._pending_embedding_cpu_bytes()
+        try:
+            if self.disk:
+                raise ValueError("spilling")
+            own = _check_host_fit(kept + to_come, on_host + self.cpu_to_come)
+            self.rest_own = None if own is None else max(0, own - (size - in_ram))
+        except ValueError:
+            # Some layers will go to disk: only those that _ram_or_disk will keep in host RAM move there now.
+            largest, whole = max(to_come + self.disk_sizes), [n for j, n in self.waiting_full.items() if j not in self.done]
+            try:
+                own = _check_host_fit(kept + whole + [to_come[0], 2 * _disk().staging_slot_bytes(largest), largest],
+                                      on_host + sum(self._waiting_elsewhere(i)))
+            except ValueError:
+                self.rest_stays = True
+                return False
+        if own is not None:
+            _publish_host_pending(max(0, own - (size - in_ram)))
+        self.waiting_full[i] = to_come[0]
+        return True
+
+    def _waiting_elsewhere(self, i):
+        return [nbytes for j, nbytes in self.waiting_bytes.items() if j != i and j not in self.done]
+
     def _ram_or_disk(self, i, layer, params, size, on_host):
         """Returns the host fit, "disk" once spilled, or False when the disk tier cannot be used."""
         mod = _disk()
         if mod.disk_tier_reason() is not None or any(p.device.type == "meta" and not _has_disk_ref(p) for p in params):
             return False
         largest = max([size] + self.disk_sizes)
-        staging = 2 * mod.staging_slot_bytes(largest)
+        staging, waiting = 2 * mod.staging_slot_bytes(largest), self._waiting_elsewhere(i)
         try:
             # Streamed tables cannot go to disk: they keep their room.
-            return _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
-                                   + [size, staging, largest], on_host + self._pending_embedding_cpu_bytes())
+            return _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes() + waiting
+                                   + [size, staging, largest],
+                                   on_host + sum(waiting) + self._pending_embedding_cpu_bytes())
         except ValueError:
             pass
         self._spill_layer(i, layer)
