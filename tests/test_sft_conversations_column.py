@@ -139,10 +139,20 @@ def test_rows_that_are_not_understood_stop(tokenizer):
     late[-1]["conversations"][0]["from"] = "narrator"
     with pytest.raises(TypeError, match = "narrator"):
         _prepare(tokenizer, late)
+    for first in ({"value": None}, {"from": None}):
+        rows = _rows("conversations", *SHAPES[1])
+        rows[0]["conversations"][0].update(first)
+        with pytest.raises(RuntimeError, match = "non text"):
+            _prepare(tokenizer, rows)
     # LLaVA rows need a vision collator: their <image> is no text to learn.
     for rows in (_rows("conversations", *SHAPES[1], image = lambda i: "a.png"), [{"conversations": ["a", "b"]}], [{"conversations": []}]):
         with pytest.raises(RuntimeError, match = "formatting_func"):
             _prepare(tokenizer, rows)
+
+
+def test_the_helpers_keep_the_cache_key_of_standardized_data():
+    for name in ("_normalize_role_alias", "_link_tool_turns", "_tool_calls_from_text"):
+        assert getattr(dataset_utils, name).__module__ == dataset_utils.__name__
 
 
 def test_other_columns_keep_their_place(tokenizer, monkeypatch):
@@ -165,17 +175,30 @@ import datasets, torch, transformers, trl
 
 name, rows = sys.argv[1], json.load(sys.stdin)
 tokenizer = transformers.AutoTokenizer.from_pretrained(name)
-def ids(data, stream = False, **options):
+def ids(data, stream = False, formatting_func = None, **options):
     data = datasets.Dataset.from_list(data)
     model = transformers.AutoModelForCausalLM.from_pretrained(name, dtype = torch.float32)
     args = trl.SFTConfig(output_dir = sys.argv[2], use_cpu = True, bf16 = False, report_to = [], max_steps = 1, max_length = 256,
                          per_device_train_batch_size = 2, **options)
     trainer = trl.SFTTrainer(model = model, args = args, train_dataset = data.to_iterable_dataset() if stream else data,
-                             eval_dataset = data, processing_class = tokenizer)
+                             eval_dataset = data, processing_class = tokenizer, formatting_func = formatting_func)
     return [[list(r["input_ids"]) for r in d] for d in (trainer.train_dataset, trainer.eval_dataset)]
 out = {k: ids(v) for k, v in rows.items()}
 out["stream"], out["packed"] = ids(rows["from-human"], stream = True), ids(rows["from-human"], packing = True)
 out["packed messages"] = ids(rows["messages"], packing = True)
+formatted = lambda row: "From " + row["conversations"][0]["value"]
+human, both = rows["from-human"], [dict(row, **chat) for row, chat in zip(rows["from-human"], rows["messages"])]
+out["formatted"] = [ids(human, formatting_func = formatted), ids(human, True, formatted), ids(both, formatting_func = formatted),
+                    ids(human, formatting_func = formatted, dataset_text_field = "body")]
+out["beside messages"], out["beside a prompt"] = ids(both), ids([dict(row, prompt = "hint") for row in human])
+pairs = [{"prompt": "One plus", "completion": " one"}] * 4
+out["pairs"], out["beside pairs"] = ids(pairs), ids([dict(row, **pair) for row, pair in zip(human, pairs)])
+out["refused"] = []
+for name in ("from", "value"):
+    bad = json.loads(json.dumps(human))
+    bad[0]["conversations"][0][name] = None
+    try: ids(bad)
+    except Exception as e: out["refused"].append(str(e))
 print("RESULT" + json.dumps(out))
 """
 
@@ -193,6 +216,9 @@ def test_the_cpu_trainer_trains_every_turn(tokenizer, tmp_path):
     expected, text, packed = out.pop("messages"), out.pop("text"), out.pop("packed messages")
     assert "It is 6.<|im_end|>" in tokenizer.decode(expected[0][3]) and expected[0] == expected[1]
     assert out.pop("beside text") == text and out.pop("packed") == packed
+    assert out.pop("beside pairs") == out.pop("pairs") and len(out.pop("refused")) == 2
+    for both in out.pop("formatted"):
+        assert [tokenizer.decode(row) for row in both[0]] == [f"From {q}<|im_end|>" for q, _ in TEXTS] and both[0] == both[1]
     assert {k: v == expected for k, v in out.items()} == dict.fromkeys(out, True)
 
 
@@ -214,6 +240,24 @@ def test_mlx_reads_the_same_text(tokenizer, mlx_utils, shape):
             expected = mlx_utils.collect_mlx_texts(tokenizer, row)
             assert "plus" in expected[0] and mlx_utils.collect_mlx_texts(tokenizer, other) == expected
     assert list(_chatml_rows(_rows("conversations", *shape), tokenizer)) == list(_chatml_rows(_rows(), tokenizer))
+
+
+def test_mlx_reads_chats_without_torch(mlx_utils, monkeypatch):
+    # Apple Silicon installs have no torch, which dataset_utils imports.
+    for name in ("torch", "unsloth_zoo.dataset_utils"): monkeypatch.setitem(sys.modules, name, None)
+    monkeypatch.delitem(sys.modules, "unsloth_zoo.sharegpt_turns")
+    expected = _rows()[0]["messages"]
+    assert mlx_utils._row_chat(_rows()[0]) == expected
+    for shape in SHAPES: assert mlx_utils._row_chat(_rows("conversations", *shape)[0]) == expected
+
+
+def test_mlx_text_keys_and_missing_text(mlx_utils):
+    expected = _rows()[0]["messages"]
+    assert mlx_utils._row_chat(_rows("conversations", "from", "text", "human", "gpt")[0]) == expected
+    row = _rows("conversations", *SHAPES[1])[0]
+    row["conversations"][1]["value"] = None
+    with pytest.raises(RuntimeError, match = "non text"):
+        mlx_utils._row_chat(row)
 
 
 def test_mlx_system_column_tools_and_unknown_roles(tokenizer, mlx_utils):

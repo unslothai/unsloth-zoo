@@ -1776,7 +1776,7 @@ def check_vision_teacher(student, teacher):
 
 
 def _chatml(example):
-    from ..dataset_utils import _standardize_turns
+    from ..sharegpt_turns import _standardize_turns
     row = dict(example)
     for key in ("prompt", "completion", "messages", "conversations"):
         if isinstance(row.get(key), list):
