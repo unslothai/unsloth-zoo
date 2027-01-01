@@ -53,7 +53,42 @@ def test_both_backends_move_the_same_side_files():
     assert set(loader._LORA_ADAPTER_FILES) == set(mlx) - {"adapters.safetensors"}
     assert set(loader._LORA_ADAPTER_FILES[3:]) == {
         "unsloth_base_precision.json", "unsloth_gguf.json", "frozen_tables.json", "mtp_head.safetensors", "mtp_head.json",
+        "unsloth_lora_init.json",
     }
+
+
+def test_no_file_that_unsloth_moves_is_missing_here():
+    """Read from the source, as a name that only Unsloth knows would stay beside the merged weights."""
+    import ast
+    from importlib.machinery import PathFinder
+    from pathlib import Path
+    from unsloth_zoo.cpu import loader
+    spec = PathFinder.find_spec("unsloth")
+    if spec is None or not spec.origin:
+        pytest.skip("Unsloth is not installed")
+    read = lambda name: (Path(spec.origin).parent / f"{name.replace('.', '/')}.py").read_text(encoding = "utf-8")
+    if "lora_adapter_before_merge" not in read("save"):
+        pytest.skip("This older Unsloth does not move an adapter aside")
+    save = ast.parse(read("save"))
+    move = next(n for n in save.body if isinstance(n, ast.FunctionDef) and n.name == "_move_aside_lora_adapter")
+    sources = [ast.parse(read(n.module)) for n in ast.walk(move) if isinstance(n, ast.ImportFrom) and n.level == 1]
+    constants = {
+        target.id: node.value for tree in (save, *sources) for node in tree.body
+        if isinstance(node, ast.Assign) for target in node.targets if isinstance(target, ast.Name)
+    }
+
+    def names(node):
+        if isinstance(node, ast.Name):
+            return names(constants[node.id])
+        if isinstance(node, ast.BinOp):
+            return names(node.left) | names(node.right)
+        if isinstance(node, ast.Tuple):
+            return set().union(*map(names, node.elts))
+        return {ast.literal_eval(node)}
+
+    moved = names(next(n for n in ast.walk(move) if isinstance(n, ast.For)).iter)
+    assert "adapter_config.json" in moved
+    assert not moved - set(loader._LORA_ADAPTER_FILES)
 
 
 def test_failed_merged_save_keeps_the_adapter_in_place(tmp_path, monkeypatch):
