@@ -745,8 +745,9 @@ def test_rollback_never_writes_through_a_link_named_like_a_restore_file(tmp_path
     assert victim.read_bytes() == b"outside file"
     assert not os.path.islink(out / "config.json")
     assert (out / "config.json").read_bytes() == b"previous config"
-    assert os.stat(out / "config.json").st_mode & 0o777 == 0o640
-    assert os.readlink(out / "config.json.unsloth-restore") == str(victim)
+    if os.name != "nt":  # Windows keeps only the read-only bit
+        assert os.stat(out / "config.json").st_mode & 0o777 == 0o640
+    assert os.readlink(out / "config.json.unsloth-restore").removeprefix("\\\\?\\") == str(victim)  # Windows adds the prefix
     assert sorted(os.listdir(out)) == ["config.json", "config.json.unsloth-restore", "model.safetensors"]
 
 

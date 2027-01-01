@@ -7,9 +7,10 @@ import json
 import os
 import re
 import stat
-import tempfile
 
 import torch
+
+from .private_staging import weights_staging
 
 __all__ = ["stack_per_expert_weights"]
 
@@ -176,8 +177,8 @@ def shards_left_to_the_second_pass(headers, model):
     return {name for name, found in keys.items() if found and stacked_layout(headers[name], model, others[name]) is None}
 
 
-def _write(save_directory, filename, headers, stacks, handles):
-    """Writes `filename` with `stacks` replacing its per-expert tensors, to a temporary file beside it."""
+def _write(save_directory, filename, headers, stacks, handles, staging):
+    """Writes `filename` with `stacks` replacing its per-expert tensors, into the folder `staging`."""
     header, _ = headers[filename]
     items, out_header, _ = _stacked(header, stacks)
     encoded = json.dumps(out_header, separators = (",", ":")).encode()
@@ -188,32 +189,26 @@ def _write(save_directory, filename, headers, stacks, handles):
         start, stop = source_header[source[1]]["data_offsets"]
         return handles[source[0]], data + start, data + stop
 
-    with tempfile.NamedTemporaryFile(suffix = ".safetensors", dir = os.path.dirname(os.path.join(save_directory, filename)),
-                                     delete = False) as out:
-        try:
-            out.write(len(encoded).to_bytes(8, "little") + encoded)
-            for key, dtype, shape, stack in items:
-                if stack is None:
-                    _copy(*position((filename, key)), out)
-                    continue
-                transposed, sources = stack
-                if not transposed:
-                    for source in sources:  # rows of gate, then rows of up, expert by expert: the stack's own order
-                        _copy(*position(source), out)
-                    continue
-                step = len(sources) // shape[0]
-                for e in range(0, len(sources), step):
-                    parts = []
-                    for source in sources[e : e + step]:
-                        handle, start, stop = position(source)
-                        handle.seek(start)
-                        rows = headers[source[0]][0][source[1]]["shape"]
-                        parts.append(torch.frombuffer(bytearray(handle.read(stop - start)), dtype = _DTYPES[dtype]).view(rows))
-                    out.write(torch.cat(parts).t().contiguous().view(torch.uint8).numpy().tobytes())
-        except BaseException:
-            out.close()
-            os.remove(out.name)
-            raise
+    with open(os.path.join(staging, os.path.basename(filename)), "wb") as out:
+        out.write(len(encoded).to_bytes(8, "little") + encoded)
+        for key, dtype, shape, stack in items:
+            if stack is None:
+                _copy(*position((filename, key)), out)
+                continue
+            transposed, sources = stack
+            if not transposed:
+                for source in sources:  # rows of gate, then rows of up, expert by expert: the stack's own order
+                    _copy(*position(source), out)
+                continue
+            step = len(sources) // shape[0]
+            for e in range(0, len(sources), step):
+                parts = []
+                for source in sources[e : e + step]:
+                    handle, start, stop = position(source)
+                    handle.seek(start)
+                    rows = headers[source[0]][0][source[1]]["shape"]
+                    parts.append(torch.frombuffer(bytearray(handle.read(stop - start)), dtype = _DTYPES[dtype]).view(rows))
+                out.write(torch.cat(parts).t().contiguous().view(torch.uint8).numpy().tobytes())
     os.chmod(out.name, stat.S_IMODE(os.stat(os.path.join(save_directory, filename)).st_mode))
     return out.name
 
@@ -245,10 +240,11 @@ def stack_per_expert_weights(save_directory, filenames, model):
             handles[filename] = open(os.path.join(save_directory, filename), "rb")
         for filename in changed:
             stacks = [(name, item) for name, item in plan.items() if item[0] == filename]
-            written = _write(save_directory, filename, headers, stacks, handles)
-            # A stack goes to the first shard with a part of it, so no later shard reads this one.
-            handles.pop(filename).close()
-            os.replace(written, os.path.join(save_directory, filename))
+            with weights_staging(save_directory) as staging:
+                written = _write(save_directory, filename, headers, stacks, handles, staging)
+                # A stack goes to the first shard with a part of it, so no later shard reads this one.
+                handles.pop(filename).close()
+                os.replace(written, os.path.join(save_directory, filename))
     finally:
         for handle in handles.values():
             handle.close()

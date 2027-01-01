@@ -1113,24 +1113,23 @@ def test_a_failed_materialization_leaves_the_input_checkpoint_intact(tmp_path):
     os.symlink(target, link)
 
     boom = RuntimeError("no space left on device")
-    real_copyfileobj = shutil.copyfileobj
-    def failing_copyfileobj(src, dst, *a, **k):
-        dst.write(src.read(4))
-        dst.flush()
+    real_copyfile = shutil.copyfile
+    def failing_copyfile(src, dst, *a, **k):
+        with open(src, "rb") as source, open(dst, "wb") as copy:
+            copy.write(source.read(4))
         raise boom
-    shutil.copyfileobj = failing_copyfileobj
+    shutil.copyfile = failing_copyfile
     try:
         with pytest.raises(RuntimeError):
             saving_utils._materialize_shard_that_resolves_outside(link, output)
     finally:
-        shutil.copyfileobj = real_copyfileobj
+        shutil.copyfile = real_copyfile
 
     assert os.path.islink(link), "the link was removed before the copy succeeded"
     assert os.path.realpath(link) == os.path.realpath(target)
     with open(target, "rb") as f:
         assert f.read() == b"the real weights", "the link target was modified"
-    leftovers = [n for n in os.listdir(output) if ".unsloth-materializing" in n]
-    assert leftovers == [], f"a staging file was left behind: {leftovers}"
+    assert os.listdir(output) == ["model.safetensors"], "a staging file was left behind"
 
 
 @pytest.mark.parametrize("name", [
