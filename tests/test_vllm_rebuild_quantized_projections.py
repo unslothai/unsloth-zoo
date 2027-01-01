@@ -4,6 +4,7 @@
 
 import re
 from collections import OrderedDict
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,7 +13,7 @@ transformers = pytest.importorskip("transformers")
 if not hasattr(transformers, "Gemma4ForCausalLM"):
     pytest.skip("needs Gemma 4", allow_module_level = True)
 
-from unsloth_zoo import vllm_utils
+from unsloth_zoo import empty_model, vllm_utils
 
 NAME = "model.per_layer_model_projection"
 
@@ -102,6 +103,27 @@ def test_an_fp8_picture_merger_keeps_its_scale(monkeypatch):
         assert type(layer) is not torch.nn.Linear, name
         assert torch.allclose(layer.weight.data.float() * layer.weight_scale.data.float(), weight, rtol = 0.1, atol = 1e-3)
         assert torch.equal(layer.bias.data, weights[f"{name}.bias"])
+
+
+def test_fp8_linear_attention_of_qwen3_5_is_split_by_rows():
+    """vLLM keeps row FP8 weights as (in, out), here two fused layers that training holds apart."""
+    def fused(*sizes):
+        dense = torch.randn(sum(sizes), 16)
+        scale = dense.abs().amax(1, keepdim = True) / 448
+        weight = (dense / scale).to(torch.float8_e4m3fn).T.contiguous()
+        return dense, SimpleNamespace(weight = weight, weight_scale = scale, output_sizes = list(sizes))
+    qkvz, in_proj_qkvz = fused(4, 4, 16, 16)
+    ba, in_proj_ba = fused(2, 2)
+    gdn = SimpleNamespace(
+        in_proj_qkvz = in_proj_qkvz, in_proj_ba = in_proj_ba, out_proj = None, conv1d = SimpleNamespace(weight = torch.zeros(1)),
+        dt_bias = torch.zeros(1), A_log = torch.zeros(1),
+    )
+    state = {}
+    empty_model.extract_gdn_layers(gdn, "gdn", {}, state, lambda *a, **k: None)
+    for name, dense in (("qkv", qkvz[:24]), ("z", qkvz[24:]), ("b", ba[:2]), ("a", ba[2:])):
+        weight, scale = state[f"gdn.in_proj_{name}.weight"], state[f"gdn.in_proj_{name}.weight_scale"]
+        assert weight.shape == dense.shape, name
+        assert torch.allclose(weight.float() * scale, dense, rtol = 0.1, atol = 1e-2), name
 
 
 def test_packed_layers_outside_the_decoder_are_found():
