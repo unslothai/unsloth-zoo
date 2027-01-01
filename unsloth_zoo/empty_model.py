@@ -1997,8 +1997,9 @@ def extract_moe_layers(
 
     # Store the router WEIGHT: a bare "...mlp.gate" rebuilds HF's TopKRouter as a Linear.
     gate = getattr(moe_block, "gate", None)
+    gate = getattr(gate, "base_layer", gate)  # an older vLLM's LoRA wrapper does not pass the bias on
     if gate is not None:
-        gate_weight = getattr(getattr(gate, "base_layer", gate), "weight", None)
+        gate_weight = getattr(gate, "weight", None)
         if gate_weight is not None:
             store(f"{prefix}.gate.weight", gate_weight.data)
         # DeepSeek-V3 noaux_tc router bias (an HF buffer, a float32 vLLM parameter)
@@ -2081,7 +2082,7 @@ def extract_nemotron_h_mixer(mixer, prefix, state_dict, quant_state_dict, get_st
     elif hasattr(mixer, "experts"):
         gate = getattr(mixer.gate, "base_layer", mixer.gate)
         store(f"{prefix}.gate.weight", gate.weight.data)
-        store(f"{prefix}.gate.e_score_correction_bias", mixer.gate.e_score_correction_bias.data)
+        store(f"{prefix}.gate.e_score_correction_bias", gate.e_score_correction_bias.data)
         if mixer.shared_experts is not None:
             for name in ("up_proj", "down_proj"):
                 get_state_dict(f"{prefix}.shared_experts.{name}", 0, state_dict, getattr(mixer.shared_experts, name), slice_weights = False)
