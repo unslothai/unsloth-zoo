@@ -95,3 +95,42 @@ def test_new_tokens_keep_the_head_of_mistral_small_3(own_head):
     model.resize_token_embeddings(70, mean_resizing = False)
     assert torch.equal(model.lm_head.weight[:64], head)
     assert (model.lm_head.weight is model.get_input_embeddings().weight) is not own_head
+
+
+class _LongTokenizer:
+    chat_template, pad_token_id = None, 0
+
+    def __len__(self):
+        return 70
+
+
+@pytest.mark.parametrize("offloaded", [(), ("lm_head",), ("lm_head", "model.language_model.embed_tokens")])
+@pytest.mark.parametrize("own_head", [True, False])
+def test_loaded_mistral_small_3_grows_saves_and_reloads_its_head(tmp_path, own_head, offloaded):
+    if int(transformers.__version__.split(".")[0]) < 5:
+        pytest.skip("the tiny configs use transformers 5 names")
+    pytest.importorskip("bitsandbytes")
+    hooks = pytest.importorskip("accelerate.hooks")
+    from unsloth_zoo.patching_utils import patch_model_and_tokenizer
+    config = _mistral3()
+    config.tie_word_embeddings, config.text_config.tie_word_embeddings = True, False
+    cls = transformers.Mistral3ForConditionalGeneration
+    model = cls._from_config(config, dtype = torch.float32)
+    if own_head:
+        model.lm_head.weight = torch.nn.Parameter(torch.randn_like(model.lm_head.weight))
+    head = model.lm_head.weight.detach().clone()
+    model.save_pretrained(tmp_path / "base")
+    model = cls.from_pretrained(tmp_path / "base", dtype = torch.float32)
+    for name in offloaded:
+        module = model.get_submodule(name)
+        weights = {key: value.clone() for key, value in module.state_dict().items()}
+        hooks.attach_align_device_hook(module, execution_device = "cpu", offload = True, weights_map = weights)
+    model, _ = patch_model_and_tokenizer(model, _LongTokenizer())
+    assert model.config.tie_word_embeddings is not own_head
+    if offloaded:
+        return
+    assert torch.equal(model.lm_head.weight[:64], head)
+    model.save_pretrained(tmp_path / "grown")
+    again = cls.from_pretrained(tmp_path / "grown", dtype = torch.float32)
+    assert again.lm_head.weight.shape[0] == 70 and torch.equal(again.lm_head.weight[:64], head)
+    assert (again.lm_head.weight is again.get_input_embeddings().weight) is not own_head

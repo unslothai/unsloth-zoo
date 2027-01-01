@@ -4174,12 +4174,19 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     # LM Head: tied when vLLM's head is its embedding, whatever the outer and the text config say.
     embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
-    lm_layer = next((mod for name, mod in vllm_internals.named_modules() if name == "lm_head" or name.endswith(".lm_head")), None)
-    head_weight = getattr(getattr(lm_layer, "base_layer", lm_layer), "weight", None)
+    # Older vLLM ties with lm_head = embed_tokens, which named_modules hides as a duplicate.
+    lm_layer = next((mod for name, mod in vllm_internals.named_modules(remove_duplicate = False)
+                     if name == "lm_head" or name.endswith(".lm_head")), None)
+    lm_base = getattr(lm_layer, "base_layer", lm_layer)
     embed_weight = getattr(getattr(embed_tokens, "base_layer", embed_tokens), "weight", None)
-    if head_weight is not None and (embed_weight is None or head_weight.data_ptr() != embed_weight.data_ptr()):
+    # vLLM >= 0.36 can quantize a tied head online: a packed copy beside the embedding, marked as tied.
+    head_is_tied = getattr(lm_base, "online_lm_head_tied_weight", False) or (
+        getattr(lm_base, "_unsloth_nvfp4_ct", None) is None and embed_weight is not None
+        and getattr(lm_base, "weight", embed_weight).data_ptr() == embed_weight.data_ptr()
+    )
+    if lm_layer is not None and not head_is_tied:
         get_state_dict("lm_head", 0, state_dict, lm_layer, slice_weights=False)
-    elif head_weight is None and not any(getattr(c, "tie_word_embeddings", False) for c in (config, text_config)):
+    elif lm_layer is None and not any(getattr(c, "tie_word_embeddings", False) for c in (config, text_config)):
         raise RuntimeError("Unsloth: could not find lm_head in vLLM internals")
     elif embed_key in state_dict:
         lm_weight = state_dict[embed_key]

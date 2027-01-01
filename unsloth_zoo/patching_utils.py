@@ -850,7 +850,12 @@ def _untie_config_of_separate_head(model):
         head, table = model.get_output_embeddings().weight, model.get_input_embeddings().weight
     except (AttributeError, NotImplementedError):
         return False
-    if head is table or "meta" in (head.device.type, table.device.type) or head.data_ptr() == table.data_ptr():
+    if "meta" in (head.device.type, table.device.type):
+        # Offloaded: transformers 5 drops the key of a head the checkpoint has of its own.
+        tied_keys = getattr(model, "all_tied_weights_keys", None)
+        if tied_keys is None or any(key.endswith("lm_head.weight") for key in tied_keys):
+            return False
+    elif head is table or head.data_ptr() == table.data_ptr():
         return False
     config.tie_word_embeddings = False
     return True
