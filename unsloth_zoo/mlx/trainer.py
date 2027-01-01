@@ -7771,7 +7771,8 @@ class MLXTrainer:
             if isinstance(batches, GRPOBatchPlan):
                 if adaptive is not None:
                     logs["entropy_coef"] = adaptive.coefficient
-                batches.warn_rollout_mismatch(logs)
+                if is_main_process:
+                    batches.warn_rollout_mismatch(logs)
                 logs.update(batches.pop_metrics())
                 if args.log_completions and batches.completions is not None:
                     _main_print(format_completions(
