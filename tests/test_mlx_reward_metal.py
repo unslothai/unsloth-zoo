@@ -403,6 +403,10 @@ def test_trainer_builds_the_model_from_trls_options(tmp_path, monkeypatch):
     full = MLXRewardTrainer(base, args = args, train_dataset = rows)
     assert names(full) == {k for k, _ in tree_flatten(full.model.parameters())}, "a name with no peft_config trains every weight"
     assert full.model.model.model.embed_tokens.weight.dtype == mx.float32 and full.model.model._unsloth_full_finetuning
+    full.save_model(str(tmp_path / "full"))
+    half = MLXRewardConfig(output_dir = "o", max_steps = 1, model_init_kwargs = {"torch_dtype": "float16"})
+    resumed = MLXRewardTrainer(str(tmp_path / "full"), args = half, train_dataset = rows)
+    assert {v.dtype for _, v in tree_flatten(resumed.model.parameters())} == {mx.float32}, "full fine-tuning keeps float32 weights, as from a language model"
     lora = LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj"], task_type = "SEQ_CLS", modules_to_save = ["score"])
     adapted = MLXRewardTrainer(base, args = args, train_dataset = rows, peft_config = lora, quantization_config = BitsAndBytesConfig(load_in_4bit = True))
     assert names(adapted) == {"score.weight"} | {k for k in names(adapted) if ".lora_" in k} and len(names(adapted)) == 3

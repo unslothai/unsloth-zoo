@@ -876,7 +876,10 @@ def _load_named_model(name, args, quantization_config=None, peft_config=None):
     if dtype not in (None, "auto"):
         kwargs["dtype"] = dtype
     kwargs.setdefault("trust_remote_code", bool(getattr(args, "trust_remote_code", False)))
-    if _is_reward_folder(name, kwargs.get("revision"), kwargs.get("token")):
+    source = (name, kwargs.get("revision"), kwargs.get("token"))
+    if _is_reward_folder(*source):
+        if peft_config is None and _read_config(name, "adapter_config.json", *source[1:]) is None:
+            kwargs = {"full_finetuning": True, **kwargs}
         return load_reward_model(name, **kwargs)
     kwargs = {"load_in_4bit": False, "full_finetuning": peft_config is None, **kwargs}
     model, tokenizer = FastMLXModel.from_pretrained(os.fspath(name), **kwargs)
