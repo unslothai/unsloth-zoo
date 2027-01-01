@@ -3278,7 +3278,7 @@ pass
 
 
 def patch_vllm_expanded_prompts():
-    """TRL 1.0 and newer send pictures with token ids that hold all their picture tokens already. vLLM would expand the
+    """TRL 0.29.1 and newer send pictures with token ids that hold all their picture tokens already. vLLM would expand the
     first of them once more, so the answers were sampled for a longer prompt than the one that is trained."""
     if os.environ.get("UNSLOTH_VLLM_KEEP_EXPANDED_PROMPTS", "1") == "0": return False
     try:
@@ -3286,7 +3286,7 @@ def patch_vllm_expanded_prompts():
         original, _ = processor._apply_prompt_updates, processor._find_mm_placeholders
     except Exception:
         return False
-    if hasattr(original, "__wrapped__"): return True
+    if hasattr(original, "_unsloth_keeps_expanded"): return True
 
     @functools.wraps(original)
     def _apply_prompt_updates(self, token_ids, mm_prompt_updates, *args, **kwargs):
@@ -3295,6 +3295,7 @@ def patch_vllm_expanded_prompts():
             return token_ids, found
         return original(self, token_ids, mm_prompt_updates, *args, **kwargs)
 
+    _apply_prompt_updates._unsloth_keeps_expanded = True
     processor._apply_prompt_updates = _apply_prompt_updates
     return True
 pass

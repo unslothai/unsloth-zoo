@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 """TRL sends pictures with token ids that hold all their picture tokens already: vLLM must not expand them once more."""
 
+import functools
 import sys
 import types
 
@@ -70,6 +71,15 @@ def test_a_prompt_with_only_one_of_two_expanded_goes_to_vllm(monkeypatch):
     assert vllm_utils.patch_vllm_expanded_prompts()
     processor()._apply_prompt_updates(_prompt(4, 1), {"image": [4, 9]})
     assert processor.calls == 1
+
+
+def test_a_method_that_vllm_wraps_itself_is_still_patched(monkeypatch):
+    processor = _processor(monkeypatch)
+    original = processor._apply_prompt_updates
+    processor._apply_prompt_updates = functools.wraps(original)(lambda self, *args: original(self, *args))
+    assert vllm_utils.patch_vllm_expanded_prompts()
+    assert processor()._apply_prompt_updates(_prompt(4), {"image": [4]})[0] == _prompt(4)
+    assert processor.calls == 0
 
 
 def test_switch_leaves_vllm_alone(monkeypatch):
