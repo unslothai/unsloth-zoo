@@ -3342,11 +3342,10 @@ class MLXTrainer:
         name = getattr(self.args, "metric_for_best_model", None) or "eval_loss"
         return name if name.startswith("eval_") else f"eval_{name}"
 
-    # Prepares raw rows assigned after __init__, in trainers whose __init__ prepares theirs.
     _stage_new_rows = None
 
     def _staged(self, dataset):
-        # The lazy view only ever wraps rows that are prepared already.
+        # The lazy view tokenizes as it iterates, so it is never staged.
         if self._stage_new_rows is None or dataset is None or isinstance(dataset, _MLXIterableTokenizedDatasetView):
             return dataset
         if isinstance(dataset, _MLXTokenizedDatasetView):
@@ -3361,13 +3360,11 @@ class MLXTrainer:
 
     @train_dataset.setter
     def train_dataset(self, dataset):
-        # A batch plan belongs to the dataset it was made from.
         if dataset is not getattr(self, "_train_dataset", dataset):
             dataset = self._staged(dataset)
             self._batches = None
             self._prepared_batches_include_epochs = False
         self._train_dataset = dataset
-        # The view only adds input_ids to look at; batches are made from the rows under it.
         self._mlx_train_dataset_for_batches = (
             dataset._dataset if isinstance(dataset, _MLXTokenizedDatasetView) else dataset
         )
@@ -3389,7 +3386,7 @@ class MLXTrainer:
             splits.keys() != self.eval_dataset.keys()
             or any(splits[key] is not split for key, split in self.eval_dataset.items())
         ):
-            return None  # a split was replaced in the dictionary
+            return None
         return batches
 
     def _train_dataset_for_batches(self):
@@ -5002,7 +4999,7 @@ class MLXTrainer:
                 comm_group=self.distributed_world,
             )
         if getattr(self, "_mlx_response_mask_fn", None) is not None and not _rows_have_labels(eval_dataset):
-            return _label_eval_rows(self, eval_dataset)[0]  # assigned after train_on_responses_only
+            return _label_eval_rows(self, eval_dataset)[0]
         batch_factory = _create_text_batch_plan if args.use_cce else create_batches
         return batch_factory(
             **common,
@@ -9571,7 +9568,7 @@ class MLXTrainer:
             and getattr(self, "_mlx_response_mask_fn", None) is not None
             and not (args.streaming and _is_mlx_lazy_text_source(train_dataset))
         ):
-            _label_train_rows(self, keep_labels=True)  # assigned after train_on_responses_only
+            _label_train_rows(self, keep_labels=True)
 
         if self._batches is not None:
             return self._batches, None
@@ -11250,8 +11247,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             return_plan=False, grad_accum=None,
                             length_sorted_windows=False, completion_only_loss=None,
                             dataset_name="train_dataset", keep_labels=False):
-    """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len].
-    Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
+    """Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -11275,11 +11271,10 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         if not (tokenized and keep_labels and item.get("labels") is not None):
             try:
                 row = formatting_func(item) if formatting_func is not None else item
-            except KeyError:  # it reads a column that tokenized rows no longer have
+            except KeyError:
                 if not tokenized:
                     raise
             else:
-                # An answer in the prompt is history, which the text alone no longer tells.
                 pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
                 texts = [(text, pair) for text in collect_mlx_texts(
                     tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
@@ -11623,7 +11618,6 @@ def _check_vlm_all_masked(batches, max_check=100, comm_group=None, world_size=1)
 
 
 def _rows_have_labels(dataset):
-    """Whether rows are tokenized with labels, as those train_on_responses_only leaves. A lazy source is not read."""
     names = getattr(dataset, "column_names", None)
     if not isinstance(names, (list, tuple)):
         sized = hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__")
@@ -11671,7 +11665,6 @@ def _label_eval_rows(trainer, dataset, name=None):
 
 
 def _label_train_rows(trainer, keep_labels=False):
-    """Replaces trainer.train_dataset with its masked rows and keeps the batch plan made from them."""
     args = trainer.args
     num_epochs = (
         args.num_train_epochs
