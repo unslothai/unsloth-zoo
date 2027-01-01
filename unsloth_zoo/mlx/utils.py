@@ -5191,7 +5191,7 @@ def _raise_vlm_chat_template_error(processor):
 
 def _row_chat(row):
     """A row's `messages` or `conversations` or None, with ShareGPT's keys and role names as role / content messages."""
-    from ..sharegpt_turns import _standardize_turns
+    from unsloth_zoo.sharegpt_turns import _standardize_turns
     turns = row.get("messages")
     if turns is None:
         turns = row.get("conversations")
