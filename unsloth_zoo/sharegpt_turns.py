@@ -153,3 +153,77 @@ def _standardize_named_turns(row):
     ): return {"conversations" : turns}
     return {"conversations" : _standardize_turns(turns, row)}
 pass
+
+
+_TEMPLATE_ROLES = ("system", "user", "assistant", "tool")
+
+
+class _ChatReader:
+    """Hands a chat template the turns it knows: `human` becomes user and `gpt` assistant, unless the template has these
+    names itself. A turn that the template leaves out would not be trained, so it stops the run.
+    `renamed` says that the chat came from other keys: there user and assistant are checked once too."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    def __init__(self, render, template):
+        self.render, self.template = render, str(template or "")
+        # Dicts, which pickle in one order, so that the cache of `dataset.map` is found again.
+        self.checked = dict.fromkeys(("system", "tool"), True)
+        self.shown = dict.fromkeys(_TEMPLATE_ROLES, True)
+
+    def __call__(self, turns, renamed = False):
+        known = self.checked if renamed else self.shown
+        for turn in turns:
+            if not isinstance(turn, dict) or turn.get("role") not in known: return self._read(turns, renamed)
+        return turns
+
+    def _read(self, turns, renamed):
+        if not all(isinstance(turn, dict) for turn in turns): return turns
+        if any(turn.get("role") is None and turn.get("from") is not None for turn in turns):
+            turns, renamed = [_role_and_content(turn) for turn in turns], True
+        names = [turn.get("role") for turn in turns]
+        if any(self._means_another(name) for name in names) or any(
+            type(name) is str and _normalize_role_alias(name) in _TOOL_ROLE_NAMES and self._leaves_out(turns, i)
+            for i, name in enumerate(names)
+        ): turns, renamed = _standardize_turns(turns, {}), True
+        known = self.checked if renamed else self.shown
+        for i, turn in enumerate(turns):
+            role = turn.get("role")
+            if role in known or not (turn.get("content") or turn.get("tool_calls")): continue
+            if self._leaves_out(turns, i):
+                raise ValueError(
+                    f"Unsloth: Your chat template leaves out turns with the role {role!r}, so they would not be trained, "
+                    f"for example: {str(turn.get('content') or turn['tool_calls'])[:200]!r}. Rename the role, leave these "
+                    f"rows out with `dataset.filter`, or use a chat template that reads `role` and `content` and knows it."
+                )
+            self.checked[role] = self.shown[role] = True
+        return turns
+
+    def _means_another(self, name):
+        if type(name) is not str or _CHAT_ROLE_ALIASES.get(_normalize_role_alias(name), name) == name: return False
+        return not any(quote + name + quote in self.template for quote in ("'", '"'))
+
+    def _leaves_out(self, turns, i):
+        """True if the chat reads the same without turn `i`."""
+        known = self.checked, self.shown
+        # `render` may come back here for the same turns.
+        self.checked = self.shown = {**self.shown, **{turn.get("role") : True for turn in turns}}
+        try:
+            # A template can refuse a chat that is empty or does not start with a user.
+            for start in ([], [{"role" : "user", "content" : "Hi"}]):
+                try: return self.render(start + turns) == self.render(start + turns[:i] + turns[i + 1:])
+                except Exception: continue
+            return False
+        finally:
+            self.checked, self.shown = known
+pass
+
+
+def _role_and_content(turn):
+    """A `from` / `value` turn with the keys of a chat template."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    turn = {key : value for key, value in turn.items() if value is not None}
+    if "role" not in turn and "from" in turn: turn["role"] = turn.pop("from")
+    if "content" not in turn:
+        key = next((key for key in ("value", "text") if key in turn), None)
+        if key is not None: turn["content"] = turn.pop(key)
+    return turn
+pass
