@@ -6393,6 +6393,9 @@ def _replayssm_ring_hooks(model_cls, n_groups_field):
     )
     shape_fn = model_cls.get_mamba_state_shape_from_config.__func__
     dtype_fn = model_cls.get_mamba_state_dtype_from_config.__func__
+    takes_spec = "num_speculative_tokens" in inspect.signature(
+        MambaStateShapeCalculator.append_replayssm_ring
+    ).parameters
 
     def get_mamba_state_shape_from_config(cls, vllm_config):
         shapes = shape_fn(cls, vllm_config)
@@ -6405,6 +6408,8 @@ def _replayssm_ring_hooks(model_cls, n_groups_field):
             tp_world_size = vllm_config.parallel_config.tensor_parallel_size,
             logical_window = cache_config.replayssm_buffer_len,
             backend = vllm_config.mamba_config.backend,
+            # Speculation lengthens the layers' ring; a shorter one here would size the KV page too small.
+            **({"num_speculative_tokens": vllm_config.num_speculative_tokens} if takes_spec else {}),
         )
 
     def get_mamba_state_dtype_from_config(cls, vllm_config):
