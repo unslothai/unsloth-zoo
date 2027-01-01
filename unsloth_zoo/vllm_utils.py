@@ -4172,7 +4172,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 state_dict[key] = param.data
                 quant_state_dict[key] = param.data
 
-    embed_key =f"{vllm_text_model_prefix}.{embed_name}.weight"
+    embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
     # Older vLLM ties with lm_head = embed_tokens, which named_modules hides as a duplicate.
     lm_layer = next((mod for name, mod in vllm_internals.named_modules(remove_duplicate = False)
                      if name == "lm_head" or name.endswith(".lm_head")), None)

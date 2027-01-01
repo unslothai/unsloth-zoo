@@ -850,9 +850,8 @@ def _untie_config_of_separate_head(model):
     except (AttributeError, NotImplementedError):
         return False
     if "meta" in (head.device.type, table.device.type):
-        # Offloaded: transformers 5 drops the key of a head the checkpoint has of its own.
-        tied_keys = getattr(model, "all_tied_weights_keys", None)
-        if tied_keys is None or any(key.endswith("lm_head.weight") for key in tied_keys):
+        # Offloaded: transformers 5 empties this when the checkpoint has its own head.
+        if getattr(model, "all_tied_weights_keys", None) != {}:
             return False
     elif head is table or head.data_ptr() == table.data_ptr():
         return False
