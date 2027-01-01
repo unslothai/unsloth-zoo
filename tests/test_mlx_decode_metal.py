@@ -33,25 +33,27 @@ def _equal(a, b):
     assert np.array_equal(np.array(a.view(mx.uint8)), np.array(b.view(mx.uint8)))
 
 
-@pytest.mark.parametrize("mode", ["plain", "off", "absent", "different", "dtype", "shape", "multi", "verify"])
-def test_qwen4_pending_tail_submits_each_parent_only_for_matching_plain_root(monkeypatch, mode):
-    rows = 4 if mode == "verify" else 1
+@pytest.mark.parametrize("mode", ["plain", "off", "absent", "different", "dtype", "shape", "multi", "verify", "verify_no_nax"])
+def test_qwen4_pending_tail_submits_each_parent_only_for_a_matching_root(monkeypatch, mode):
+    verify = mode.startswith("verify"); rows = 4 if verify else 1
     x, branch, hidden, weights = [mx.zeros((1, rows, width), mx.bfloat16) for width in (8, 4, 8, 2)]
     events = []
     monkeypatch.setattr(decode, "_submit", lambda *roots: events.append(roots))
-    if mode == "verify":
-        monkeypatch.setattr(decode, "_verify_nax_gpu", lambda: True)
+    if verify:
+        monkeypatch.setattr(decode, "_verify_nax_gpu", lambda: mode == "verify")
         monkeypatch.setattr(decode.offload.STAGED_FILLS, "plain_step", False, raising = False)
         for key, value in (("lane", True), ("serving", True), ("plain_decode", False)):
             monkeypatch.setattr(decode._VERIFY_STATE, key, value, raising = False)
     if mode == "absent":
         monkeypatch.delattr(decode.offload.STAGED_FILLS, "submit_after", raising = False)
     else:
-        monkeypatch.setattr(decode.offload.STAGED_FILLS, "submit_after", {"off": 0, "verify": 1}.get(mode, 40), raising = False)
+        monkeypatch.setattr(decode.offload.STAGED_FILLS, "submit_after", {"off": 0, "verify": 1, "verify_no_nax": 1}.get(mode, 40), raising = False)
     monkeypatch.setattr(decode._QWEN4_LAST_INJECT, "slot", (x, branch.astype(mx.float32) if mode == "dtype" else branch, hidden, weights[..., :1] if mode == "shape" else weights), raising = False)
     roots = (hidden,) if mode == "different" else (x, hidden) if mode == "multi" else (x,); decode._HELD_MX.async_eval(*roots)
-    assert events == [(branch, hidden, weights) if mode == "plain" else roots]
-    if mode == "verify":
+    assert events == [(branch, hidden, weights) if mode in ("plain", "verify") else roots]
+    if verify:
+        folds = [shape for shape in [(1, n, 8) for n in range(1, 10)] + [(2, 4, 8)] if decode._qwen4_fold_verify_tail(mx.zeros(shape))]
+        assert folds == ([(1, n, 8) for n in range(3, 9)] if mode == "verify" else [])
         module = nn.Module().eval()
         module.block_inject_weight = weights
         module.input_mix_weight_down = nn.Identity()
@@ -60,7 +62,7 @@ def test_qwen4_pending_tail_submits_each_parent_only_for_matching_plain_root(mon
         module._unsloth_qwen4_fast_hc_plan = lambda root, fold: events.append((root, fold)) or root
         forward = SimpleNamespace(_unsloth_qwen4_fast_hc_native = lambda *_: pytest.fail("missed verify read"))
         assert decode._qwen4_fast_hc_read(forward, module, x) is x
-        assert events[-1][0] is x and events[-1][1] is None
+        assert events[-1][0] is x and (events[-1][1] == (branch, weights, hidden) if mode == "verify" else events[-1][1] is None)
 
 
 @pytest.mark.parametrize("after, pending", [(None, True), (0, True), (2, True), (2, False)])
@@ -2673,7 +2675,14 @@ def test_fast_qwen4_hc_attention_tail(monkeypatch, staged):
         injected = forward._inject(branch, x, weights)
         decode._HELD_MX.async_eval(injected)
         _assert_same(forward._hyper_connection(module, injected), read(injected, None))
-        assert events == ([(branch, x, weights), (branch, weights, x)] if staged else [(injected,), None])
+        route = lambda root: [(branch, x, weights), (branch, weights, x)] if staged else [(root,), None]
+        assert events == route(injected)
+        # A declined read still gets the injected stream, though only its parents were submitted.
+        monkeypatch.setitem(vars(module), "_unsloth_qwen4_fast_hc_plan", lambda v, f: events.append(f))
+        injected = forward._inject(branch, x, weights)
+        decode._HELD_MX.async_eval(injected)
+        _assert_same(forward._hyper_connection(module, injected), module._unsloth_qwen4_decode_plan.bounded(module, injected, None))
+        assert events[2:] == route(injected)
 
 
 @_needs_qwen4
