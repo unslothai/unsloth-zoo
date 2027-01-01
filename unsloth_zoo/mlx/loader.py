@@ -8965,7 +8965,13 @@ def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
                      quantization_method=quantization_method, **kwargs)
 
 
-def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format="mlx"):
+def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format=None):
+    if adapter_format is None:
+        from .utils import _save_adapter_in_the_format_there
+        _save_adapter_in_the_format_there(
+            self, path, lambda: _mlx_save_lora_adapters(self, path, adapter_config=adapter_config, adapter_format="mlx"),
+        )
+        return
     # Validate first: the trainable-tensor writer ignores adapter_format.
     if adapter_format not in ("mlx", "peft"):
         raise ValueError(

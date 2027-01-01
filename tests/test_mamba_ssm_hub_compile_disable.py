@@ -199,6 +199,23 @@ def test_scan_gradients_match_the_plain_loop(monkeypatch, model_type, dynamic):
             torch.testing.assert_close(a, b, rtol = 1e-3, atol = 1e-2)
 
 
+def test_scan_chunks_skip_the_patched_checkpoint(monkeypatch):
+    checkpoint, calls = torch.utils.checkpoint.checkpoint, []
+    original = getattr(torch.utils.checkpoint, "_unsloth_pristine_checkpoint", checkpoint)
+
+    def unsloth_offloaded_gradient_checkpoint(function, *args, **kwargs):
+        calls.append(1)
+        return original(function, *args, **kwargs)
+
+    monkeypatch.setattr(torch.utils.checkpoint, "_unsloth_pristine_checkpoint", original, raising = False)
+    monkeypatch.setattr(torch.utils.checkpoint, "checkpoint", unsloth_offloaded_gradient_checkpoint)
+    monkeypatch.setattr(compiler, "_SCAN_CHUNK_ELEMENTS", 3 * 2 * 16 * 4)
+    draw = lambda *shape: torch.rand(*shape).requires_grad_(True)
+    inputs = (draw(2, 8, 16), draw(2, 8, 16), draw(8, 4), draw(2, 4, 16), draw(2, 4, 16))
+    compiler._selective_scan(inputs[0], inputs[1], -inputs[2], *inputs[3:]).sum().backward()
+    assert all(t.grad is not None for t in inputs) and not calls
+
+
 class _CountOps(torch.utils._python_dispatch.TorchDispatchMode):
     count = 0
 

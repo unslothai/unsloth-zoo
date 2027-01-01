@@ -347,7 +347,7 @@ jobs:
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_vllm.py -v -rs
 
-      - name: Install PEFT and Unsloth for the last three files
+      - name: Install PEFT and Unsloth for the last four files
         if: matrix.part == 2
         # Last: the files above must run without PEFT or accelerate, which pyproject omits on Apple Silicon.
         env:
@@ -368,6 +368,10 @@ jobs:
       - name: tests/test_mlx_loads_vision_peft_lora.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_loads_vision_peft_lora.py -v -rs
+
+      - name: tests/test_mlx_lora_folder_keeps_one_format.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_lora_folder_keeps_one_format.py -v -rs
 
       - name: tests/test_mlx_adapter_interop_metal.py
         if: matrix.part == 2

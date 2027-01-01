@@ -9929,14 +9929,11 @@ class MLXTrainer:
                 )
                 for key in trainable
             )
-            if has_non_lora_trainable:
-                save_trainable_adapters(
-                    self.model, output_dir, adapter_config=adapter_config,
-                )
-            else:
-                save_lora_adapters(
-                    self.model, output_dir, adapter_config=adapter_config,
-                )
+            from .utils import _save_adapter_in_the_format_there
+            save = save_trainable_adapters if has_non_lora_trainable else save_lora_adapters
+            _save_adapter_in_the_format_there(
+                self.model, output_dir, lambda: save(self.model, output_dir, adapter_config=adapter_config),
+            )
             _processor = self.processor or getattr(self.model, "_processor", None)
             sources = (
                 getattr(self.model, "_config_src_path", None),
