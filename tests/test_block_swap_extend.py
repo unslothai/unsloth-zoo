@@ -205,6 +205,24 @@ def test_a_failed_growth_on_a_full_card_leaves_no_weight_empty(device, monkeypat
     swap.remove()
 
 
+def test_a_failed_growth_without_room_for_the_old_pool_keeps_the_old_swap(device, monkeypatch):
+    layers = _layers(device)
+    want = _step(layers, device)
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    chunks = len(swap._chunks)
+
+    def full(self, sig):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+    with monkeypatch.context() as m:
+        m.setattr(BlockSwap, "_new_slot", full)
+        with pytest.raises(torch.OutOfMemoryError):
+            swap.extend(layers, [1, 5])
+    assert swap.indices == [3, 7] and len(swap._chunks) == chunks
+    for _ in range(2):
+        assert _same(want, _step(layers, device))
+    swap.remove()
+
+
 def test_a_failed_growth_leaves_weights_from_host_ram_there():
     """The caller kept them there because the card had no room for them."""
     weight, host = nn.Parameter(torch.empty(0), requires_grad = False), torch.arange(3.0)
