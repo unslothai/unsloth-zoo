@@ -3457,7 +3457,10 @@ def grpo_parse_is_clip(spec, mode):
     return lower, upper
 
 def grpo_parse_rollout_rs(options, thresholds):
-    """Parse verl rollout_rs strings into (option, lower_log, upper); k1 takes ratio bounds, returned in log space."""
+    """Parse verl rollout_rs strings into (option, lower_log, upper); k1 takes ratio bounds, returned in log space.
+
+    k1 bounds limit vLLM / trainer: limits published for trainer / vLLM swap and invert, 0.99_1.001 -> 0.999_1.0101.
+    """
     if options is None or not str(options).strip():
         return None
     names = []
@@ -3470,7 +3473,10 @@ def grpo_parse_rollout_rs(options, thresholds):
     if not names:
         return None
     if thresholds is None or not str(thresholds).strip():
-        raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD.")
+        raise ValueError(
+            "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD, for example 0.95_1.05 for seq_mean_k1. "
+            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here."
+        )
     specs = [x.strip() for x in str(thresholds).split(",") if x.strip()]
     if len(specs) not in (1, len(names)):
         raise ValueError(f"Unsloth: give one rollout rejection threshold or {len(names)}, got {len(specs)}.")
@@ -3739,8 +3745,36 @@ pass
 RL_REPLACEMENTS["grpo_rollout_stats_reduce"] = grpo_rollout_stats_reduce
 
 
+def _grpo_warn_rejected(trainer, metrics):
+    """Warn once when at least half of the answer tokens are rejected, and once more when all of them are."""
+    rejected = metrics.get("sampling/importance_sampling_rejected_frac", None) or 0.0
+    level = 2 if rejected >= 1.0 else 1 if rejected >= 0.5 else 0
+    # Decide on whole steps: the metrics pool micro-batches, and the first one can be rejected by chance.
+    whole_step = getattr(getattr(trainer, "accelerator", None), "sync_gradients", True)
+    if level <= getattr(trainer, "_unsloth_grpo_rejected_warned", 0) or not whole_step:
+        return
+    try:
+        trainer._unsloth_grpo_rejected_warned = level
+    except Exception:
+        pass
+    share = "every GRPO answer token" if level == 2 else f"{rejected:.0%} of the GRPO answer tokens"
+    effect = "these steps learn nothing from their answers" if level == 2 else "only the rest is learned from"
+    message = (
+        f"Unsloth: {share} since the last log was rejected because the trainer and vLLM differ too much "
+        f"(KL per token {metrics.get('sampling/rollout_kl_k3/mean', 0.0):.4f}), so {effect}. Check the rollout "
+        "precision, sampling penalties and the weight sync, or widen UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD "
+        "(the clip limits for a *_mask correction mode)."
+    )
+    try:
+        logger.warning(message)
+    except Exception:
+        import warnings as _warnings
+        _warnings.warn(message)
+
+
 def grpo_warn_rollout_mismatch(trainer, metrics):
     """Thresholds are verl's rule of thumb: ESS below 0.3 or token chi2 above 1."""
+    _grpo_warn_rejected(trainer, metrics)
     if getattr(trainer, "_unsloth_grpo_mismatch_warned", False):
         return
     ess = metrics.get("sampling/importance_sampling_ess", None)

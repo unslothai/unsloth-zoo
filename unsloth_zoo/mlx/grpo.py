@@ -408,7 +408,10 @@ def parse_rollout_rs(options, thresholds):
     if not names:
         return None
     if not str(thresholds or "").strip():
-        raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD.")
+        raise ValueError(
+            "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD, for example 0.95_1.05 for seq_mean_k1. "
+            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here."
+        )
     specs = [spec.strip() for spec in str(thresholds).split(",") if spec.strip()]
     if len(specs) not in (1, len(names)):
         raise ValueError(f"Unsloth: give one rollout rejection threshold or {len(names)}, got {len(specs)}.")
@@ -2726,6 +2729,19 @@ class GRPOBatchPlan:
 
     def warn_rollout_mismatch(self, metrics):
         """CUDA Unsloth's grpo_warn_rollout_mismatch: once a run, on verl's rule of thumb for too large a mismatch."""
+        warned, rejected = getattr(self, "_rejected_warned", 0), metrics.get("sampling/importance_sampling_rejected_frac", 0.0)
+        level = 2 if rejected >= 1.0 else 1 if rejected >= 0.5 else 0
+        if level > warned:
+            self._rejected_warned = level
+            share = "every answer token" if level == 2 else f"{rejected:.0%} of the answer tokens"
+            effect = "these steps learn nothing from their answers" if level == 2 else "only the rest is learned from"
+            warnings.warn(
+                f"Unsloth MLX GRPO: {share} since the last log was rejected because the trainer and the rollouts differ too "
+                f"much (KL per token {metrics.get('sampling/rollout_kl_k3/mean', 0.0):.4f}), so {effect}. Check the sampling "
+                "penalties and filters, and quantized KV cache settings, or widen UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD (the clip "
+                "limits for a *_mask correction mode).",
+                stacklevel=2,
+            )
         ess, chi2 = metrics.get("sampling/importance_sampling_ess", 0.0), metrics.get("sampling/rollout_chi2_token", 0.0)
         found = [f"importance sampling ESS {ess:.3f} < 0.3"] * (0.0 < ess < 0.3) + [f"token chi2 {chi2:.3f} > 1.0"] * (chi2 > 1.0)
         if found and not self._mismatch_warned:

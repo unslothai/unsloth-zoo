@@ -4390,6 +4390,13 @@ def test_grpo_warns_on_a_large_mismatch_and_on_truncation_as_unsloth_cuda(monkey
         reasons = lambda text: re.search(r"mismatch \((.*?)\)", text)[1]  # noqa: E731
         assert [reasons(m) for m in ours] == [reasons(m) for m in theirs] and not caught(GRPOBatchPlan.warn_rollout_mismatch, run, metrics)
     assert not caught(GRPOBatchPlan.warn_rollout_mismatch, plan(), {})
+    theirs, run, trainer = [], plan(), types.SimpleNamespace()
+    for share, count in ((0.49, 0), (0.6, 1), (0.9, 0), (1.0, 1), (1.0, 0)):
+        metrics = {"sampling/importance_sampling_rejected_frac": share, "sampling/rollout_kl_k3/mean": 0.02}
+        theirs.clear()
+        cuda.grpo_warn_rollout_mismatch(trainer, metrics)
+        ours = caught(GRPOBatchPlan.warn_rollout_mismatch, run, metrics)
+        assert len(ours) == len(theirs) == count and all("KL per token 0.0200" in m for m in ours + theirs)
     monkeypatch.delenv("UNSLOTH_GRPO_TRUNCATION_WARN", raising=False)
     truncation = lambda run, rate, step=0: setattr(run._trainer_state, "global_step", step) or caught(GRPOBatchPlan._warn_truncation, run, rate)  # noqa: E501, E731
     assert not truncation(run := plan(), 0.1) and "mask_truncated_completions=True" in truncation(run, 0.25, 3)[0]
