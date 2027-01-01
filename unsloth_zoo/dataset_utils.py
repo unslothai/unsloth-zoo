@@ -894,6 +894,23 @@ def _tell_lost_reasoning(counts, where = "", cut = 0):
 pass
 
 
+def _rows_holding(dataset, pair):
+    import numpy as np
+    first, second = pair
+    try:
+        rows = 0
+        for table in dataset.select_columns("input_ids").with_format("arrow").iter(batch_size = 1000):
+            for column in table["input_ids"].chunks:
+                ids, ends = column.flatten().to_numpy(), np.cumsum(column.value_lengths().to_numpy())
+                at = np.flatnonzero((ids[:-1] == first) & (ids[1:] == second))
+                row = np.searchsorted(ends, at, side = "right")
+                rows += len(np.unique(row[at + 1 < ends[row]]))
+        return rows
+    except Exception:
+        return 0
+pass
+
+
 class _ResponseMasker:
     """Pickles as its arguments and rebuilds the masking closure on load, for spawn DataLoader workers."""
 
@@ -916,7 +933,9 @@ pass
 
 def _rebuild_response_masker(arguments, packing = False):
     trainer = _SimpleNamespace(args = _SimpleNamespace(packing = True)) if packing else None
-    return train_on_responses_only(trainer, **arguments)
+    _validating_parts.quiet = True
+    try: return train_on_responses_only(trainer, **arguments)
+    finally: _validating_parts.quiet = False
 pass
 
 
@@ -1500,6 +1519,18 @@ def train_on_responses_only(
     harmony_final = None
     if all(token in token_ids for token in ("<|start|>", "<|channel|>", "<|end|>", "<|return|>", "<|call|>")):
         harmony_final = tokenizer("<|start|>assistant<|channel|>final", add_special_tokens = False).input_ids
+    harmony_reasoning = untrained_reasoning = None
+    if harmony_final and A_must[:len(harmony_final)] == harmony_final and \
+        os.environ.get("UNSLOTH_TRAIN_GPT_OSS_REASONING", "1").strip().lower() not in ("0", "false", "no", "off"):
+        opening, final = harmony_final[:-1], harmony_final[-1]
+        analysis, commentary = (tokenizer(f"<|channel|>{name}", add_special_tokens = False).input_ids for name in ("analysis", "commentary"))
+        if harmony_call is not None and (_auto_parts or _given_response_part is None):
+            harmony_reasoning = (opening, (analysis[1], commentary[1]), final)
+            if not getattr(_validating_parts, "on", False) and not getattr(_validating_parts, "quiet", False):
+                print("Unsloth: Answers with reasoning are trained from their reasoning on. Set the environment variable "
+                      "UNSLOTH_TRAIN_GPT_OSS_REASONING=0 to train only the final answers.")
+        elif not return_function:
+            untrained_reasoning = analysis[:2]
 
     # GLM: the start of the next message ends an earlier answer.
     next_starts = ()
@@ -1907,6 +1938,32 @@ def train_on_responses_only(
         if pad == eos_token_id: return [pad, pad] in (row[:2], row[-2:])
         return pad is not None and pad in (row[1], row[-1])
 
+    def _with_reasoning(row, spans):
+        start_id, (opening, channels, final) = harmony_call[1], harmony_reasoning
+        skip, size, end_id = len(harmony_call[2]), len(opening), token_ids["<|end|>"]
+        stops = (end_id, token_ids["<|return|>"], harmony_call[0])
+        def find(token, start, end):
+            try: return row.index(token, start, end)
+            except ValueError: return end
+        starts, turns, k, i = [], [], 0, find(start_id, 0, len(row))
+        while i < len(row):
+            starts.append(i)
+            i = find(start_id, i + 1, len(row))
+        while k < len(starts):
+            first = last = starts[k]
+            k += 1
+            if row[first : first + size] != opening or not any(row[first + size : first + size + 1] == [channel] for channel in channels): continue
+            # An inner message ends in <|end|>; the final answer, <|call|> and <|return|> end the turn.
+            while k < len(starts) and row[starts[k] - 1] == end_id and \
+                row[starts[k] : starts[k] + skip] == opening[:skip] and row[last : last + size + 1] != opening + [final]:
+                last = starts[k]
+                k += 1
+            limit = starts[k] if k < len(starts) else len(row)
+            end = min(find(token, last + skip, limit) for token in stops)
+            turns.append((first + skip, min(end + 1, limit)))
+        if not turns: return spans
+        return sorted(turns + [(a, b) for a, b in spans if not any(x <= a < y for x, y in turns)])
+
     def _train_on_rows(examples, whole_chats = True, exclude = True):
         input_ids_ = examples["input_ids"]
         use_tensors = False
@@ -2102,6 +2159,8 @@ def train_on_responses_only(
                     if s >= 0 and k < c and list(input_ids[s : k]) == assistant_ids:
                         spans.append((k, c + 1))
                 spans.sort()
+            if harmony_reasoning is not None:
+                spans = _with_reasoning(input_ids if is_list else list(input_ids), spans)
 
             if part_spans and len(spans) > 1:
                 joined = [spans[0]]
@@ -2197,7 +2256,8 @@ def train_on_responses_only(
     if not last_response_only and not getattr(_validating_parts, "on", False) and \
         os.environ.get("UNSLOTH_TRAIN_ALL_ANSWERS", "0").strip().lower() not in ("1", "true", "yes", "on"):
         _told_lost_reasoning.clear()
-        lost_reasoning = _find_lost_reasoning()
+        # gpt-oss: an earlier answer without its reasoning trains only its text, which does not teach to skip reasoning.
+        lost_reasoning = None if harmony_reasoning is not None else _find_lost_reasoning()
         reasoning_head = lost_reasoning and lost_reasoning[0][0]
         if getattr(_args, "truncation_mode", None) != "keep_end":
             max_length = getattr(_args, "max_length", None) or getattr(_args, "max_seq_length", None)
@@ -3036,6 +3096,7 @@ def train_on_responses_only(
                 dict(instruction_part = instruction_part, response_part = response_part)
             _nested = dict(force_match = force_match, tokenizer = coll_proc, return_function = True,
                            last_response_only = last_response_only, mask_out_tokens = mask_out_tokens)
+            _validating_parts.quiet = True
             try:
                 masker = train_on_responses_only(None, **_nested, **parts)
             except ValueError:
@@ -3043,6 +3104,7 @@ def train_on_responses_only(
                 if not _auto_parts or hasattr(coll_tok, "_unsloth_input_part"): raise
                 masker = train_on_responses_only(
                     None, **_nested, instruction_part = instruction_part, response_part = response_part)
+            finally: _validating_parts.quiet = False
             from .vision_utils import _own_collator
             # Another trainer may use the same collator and train on every token.
             trainer.data_collator = _own_collator(data_collator)
@@ -3083,6 +3145,9 @@ def train_on_responses_only(
         with rank_zero_first(dataset):
             raw = dataset
             dataset, masked = _maybe_tokenize_dataset(dataset)
+            # Counting would read a whole stream before training starts.
+            if untrained_reasoning and dataset_name == "train_dataset" and not isinstance(dataset, IterableDataset):
+                reasoning_rows.append(_rows_holding(dataset, untrained_reasoning))
             if dataset is not raw: packed = {"packed": False}
             if isinstance(dataset, IterableDataset):
                 dataset = dataset.map(_train_on_responses_only, batch_size = _iterable_batch_size(dataset), batched = True,
@@ -3103,7 +3168,7 @@ def train_on_responses_only(
             return _filter_fully_masked(dataset, dataset_name)
     pass
 
-    left_out_counts, cut_counts = [], []
+    left_out_counts, cut_counts, reasoning_rows = [], [], []
     # Map both splits before assigning: a raise on eval must not leave train half-masked for a retry.
     _new_train = _new_eval = None
     if hasattr(trainer, "train_dataset") and trainer.train_dataset is not None:
@@ -3128,6 +3193,12 @@ def train_on_responses_only(
         pass
     pass
     _tell_lost_reasoning(left_out_counts, cut = sum(cut_counts))
+    if any(reasoning_rows):
+        rows = sum(reasoning_rows)
+        print(
+            f"Unsloth: The reasoning of {rows:,} row{'s' * (rows != 1)} is not trained: your response_part keeps only the final answer. "
+            "Leave instruction_part and response_part out to train it."
+        )
     if _new_train is not None:
         trainer.train_dataset = _new_train
     if _new_eval is not None:

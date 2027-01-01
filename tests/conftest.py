@@ -240,7 +240,9 @@ def own_remote_code_cache(tmp_path, monkeypatch):
 import os as _os
 
 _HIDDEN_STATES_FLAG = "UNSLOTH_RETURN_HIDDEN_STATES"
-_RESTORED_ENV = (_HIDDEN_STATES_FLAG, "UNSLOTH_MODEL_NAME")
+# Importing unsloth_zoo sets all three offline vars when any one is enabled, so restore all three.
+_OFFLINE_ENV = ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE")
+_RESTORED_ENV = (_HIDDEN_STATES_FLAG, "UNSLOTH_MODEL_NAME", *_OFFLINE_ENV)
 
 
 @_pytest.fixture(autouse = True)
