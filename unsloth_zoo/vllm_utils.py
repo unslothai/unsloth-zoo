@@ -4786,9 +4786,13 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     layer = torch.nn.Parameter(raw_value, requires_grad = False)
                     exec(f"new_model.{layer_name_br} = layer")
                     _refresh_placeholder_dims(parent, attr_name, raw_value)
-                    if attr_name == "e_score_correction_bias":
-                        # Ernie keeps its router bias as a parameter; in 16 bit its experts would all get the same bias.
-                        loaded_buffers.append((parent, attr_name, raw_value))
+                    # Ernie keeps its router bias as a parameter; in 16 bit its experts would all get the same bias.
+                    # transformers 4 also feeds its router (a Linear beside moe_statics) float32 inputs.
+                    if attr_name == "e_score_correction_bias" or (
+                        layer_name.endswith(".mlp.gate.weight")
+                        and hasattr(new_model.get_submodule(layer_name[:-len(".gate.weight")]), "moe_statics")
+                    ):
+                        loaded_buffers.append((parent, attr_name, raw_value.float()))
                 continue
             elif fp8_weight_scale is not None:
                 if quant_method not in ("fp8", "fbgemm_fp8", "compressed-tensors"):

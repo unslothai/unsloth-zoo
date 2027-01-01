@@ -29,7 +29,7 @@ import functools
 import itertools
 import inspect
 from copy import deepcopy
-from .utils import get_quant_type
+from .utils import get_quant_type, Version
 from .log import logger
 from .hf_utils import HAS_TORCH_DTYPE, dtype_from_config, set_dtype_in_config
 from .vllm_qwen4_exp import is_qwen4_exp_config, qwen4_exp_empty_config_attrs
@@ -1132,6 +1132,7 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.shared_mlp.input_linear", # Granite 4
             "model.layers.{kk}.shared_mlp.output_linear",
             "model.layers.{kk}.mlp.gate.moe_statics.e_score_correction_bias", # Ernie 4.5 MoE
+            "model.layers.{kk}.mlp.moe_statics.e_score_correction_bias", # transformers < 5
 
             # Gemma-4: experts and router are siblings of mlp, else left as 1-wide placeholders.
             "model.language_model.layers.{kk}.experts.gate_up_proj",
@@ -1605,15 +1606,22 @@ def unfilled_layer_weights(new_model, reference_model):
     """Names of text layer weights that kept create_empty_model's 1-wide size, so vLLM's weights never reached them."""
     if reference_model is None: return []
     rebuilt = dict(new_model.named_parameters())
+    # transformers 5.5.0 gives Gemma-4's KV-shared layers a k_proj / v_proj that it never reads.
+    unused = tuple(
+        f"{name}.{proj}.weight" for name, module in reference_model.named_modules()
+        if getattr(module, "is_kv_shared_layer", False) for proj in ("k_proj", "v_proj")
+    )
     names = []
     for name, expected in reference_model.named_parameters():
-        if expected.ndim < 2 or not re.search(r"(^|\.)layers\.\d+\.", name): continue
-        if re.search(r"vision|visual|audio|mtp", name): continue
+        if expected.ndim < 2 or name in unused: continue
+        if not re.match(r"(model\.)?((language|text)_model\.)?layers\.\d+\.", name): continue
         got = rebuilt.get(name)
         if got is None or hasattr(got, "_unsloth_vllm_tp"): continue
         # bitsandbytes packs 4-bit weights; the logical shape lives on quant_state
         shape = tuple(getattr(getattr(got, "quant_state", None), "shape", None) or got.shape)
-        if len(shape) == expected.ndim and any(x <= 1 < y for x, y in zip(shape, expected.shape)):
+        # An expert parallel rank may hold a single expert.
+        first = 1 if ".experts." in name and expected.ndim == 3 else 0
+        if len(shape) == expected.ndim and any(x <= 1 < y for x, y in zip(shape[first:], expected.shape[first:])):
             names.append(name)
     return names
 
@@ -1995,7 +2003,8 @@ def extract_moe_layers(
         bias = getattr(gate, "e_score_correction_bias", None)
         if bias is not None:
             if getattr(config, "model_type", None) == "ernie4_5_moe":
-                store(f"{prefix}.gate.moe_statics.e_score_correction_bias", bias.data[None])
+                owner = "moe_statics" if Version("transformers") < Version("5.0.0") else "gate.moe_statics"
+                store(f"{prefix}.{owner}.e_score_correction_bias", bias.data[None])
             else:
                 store(f"{prefix}.gate.e_score_correction_bias", bias.data)
 

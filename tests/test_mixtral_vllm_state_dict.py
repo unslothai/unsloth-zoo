@@ -20,8 +20,9 @@ def _linear(weight, output_sizes = None):
 def _hf_experts(sd, m, n_experts):
     if f"{m}.experts.gate_up_proj" in sd:
         return sd[f"{m}.experts.gate_up_proj"], sd[f"{m}.experts.down_proj"]
-    w13 = torch.stack([torch.cat([sd[f"{m}.experts.{e}.w1.weight"], sd[f"{m}.experts.{e}.w3.weight"]]) for e in range(n_experts)])
-    w2 = torch.stack([sd[f"{m}.experts.{e}.w2.weight"] for e in range(n_experts)])
+    w1, w2, w3 = ("w1", "w2", "w3") if f"{m}.experts.0.w1.weight" in sd else ("gate_proj", "down_proj", "up_proj")
+    w13 = torch.stack([torch.cat([sd[f"{m}.experts.{e}.{w1}.weight"], sd[f"{m}.experts.{e}.{w3}.weight"]]) for e in range(n_experts)])
+    w2 = torch.stack([sd[f"{m}.experts.{e}.{w2}.weight"] for e in range(n_experts)])
     return w13, w2
 
 
@@ -55,7 +56,7 @@ def _vllm_mixtral_from_hf(hf):
         moe = torch.nn.Module()
         router = f"{p}.{hf_moe}.gate.weight"
         moe.gate = _linear(sd[router if router in sd else f"{p}.{hf_moe}.router.weight"])
-        w13, w2 = _hf_experts(sd, f"{p}.{hf_moe}", getattr(config, "num_local_experts", 0))
+        w13, w2 = _hf_experts(sd, f"{p}.{hf_moe}", getattr(config, "num_local_experts", None) or config.moe_num_experts)
         routed = torch.nn.Module()
         routed.w13_weight = torch.nn.Parameter(w13.clone(), requires_grad = False)
         routed.w2_weight = torch.nn.Parameter(w2.clone(), requires_grad = False)
@@ -224,20 +225,37 @@ def test_only_a_shrunk_weight_counts_as_unfilled():
         weight(128),  # packed into another layout
     ):
         assert unfilled_layer_weights(model(**{**full, "proj": fine}), model(**full)) == []
+    # An expert parallel rank with one expert is filled; a 1-wide stack is not.
+    def stack(*shape):
+        root = model()
+        root.layers[0].experts = torch.nn.Module()
+        root.layers[0].experts.down_proj = weight(*shape)
+        return root
+    assert unfilled_layer_weights(stack(1, 16, 8), stack(4, 16, 8)) == []
+    assert unfilled_layer_weights(stack(4, 1, 1), stack(4, 16, 8)) == ["layers.0.experts.down_proj"]
+    # transformers 5.5.0 builds k_proj / v_proj in Gemma-4's KV-shared layers and never reads them.
+    def attention(width, shared):
+        root = model()
+        root.layers[0].self_attn = attn = torch.nn.Module()
+        attn.k_proj, attn.is_kv_shared_layer = _linear(torch.zeros(8, width)), shared
+        return root
+    assert unfilled_layer_weights(attention(1, True), attention(16, True)) == []
+    assert unfilled_layer_weights(attention(1, False), attention(16, False)) == ["layers.0.self_attn.k_proj.weight"]
     # Quantized or LoRA layers keep other names; a head or an embedding is no layer weight.
     assert unfilled_layer_weights(model(score = weight(16, 1), proj_packed = weight(2, 2)), model(**full)) == []
     outside = model(**full)
     outside.lm_head = weight(8, 1)
     reference = model(**full)
     reference.lm_head = weight(8, 16)
+    outside.vision_tower, reference.vision_tower = model(proj = weight(8, 1)), model(**full)
     assert unfilled_layer_weights(outside, reference) == []
     assert unfilled_layer_weights(model(proj = weight(8, 1)), None) == []
 
 
 def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
     transformers = pytest.importorskip("transformers")
-    if not hasattr(transformers, "Ernie4_5_MoeForCausalLM") or int(transformers.__version__.split(".")[0]) < 5:
-        pytest.skip("needs transformers 5 Ernie 4.5 MoE")
+    if not hasattr(transformers, "Ernie4_5_MoeForCausalLM"):
+        pytest.skip("this transformers has no Ernie 4.5 MoE")
     from unsloth_zoo import vllm_utils
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 0))
     monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
@@ -263,11 +281,16 @@ def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
         shared.down_proj = _linear(down)
     _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
     rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16)
+    biases = 0
     for name, param in rebuilt.named_parameters():
         if name.endswith("e_score_correction_bias"):
+            biases += 1
             assert param.dtype == torch.float32 and torch.equal(param, bias), name
         else:
             assert torch.equal(param, sd[name].to(param.dtype)), name
+    assert biases == config.num_hidden_layers
+    with torch.no_grad():
+        assert rebuilt(input_ids = torch.arange(1, 13)[None]).logits.isfinite().all()
 
 
 def test_unknown_block_sparse_moe_models_are_refused(monkeypatch):
