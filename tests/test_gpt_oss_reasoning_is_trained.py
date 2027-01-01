@@ -123,6 +123,17 @@ def test_tool_calls_keep_their_reasoning(tokenizer):
     assert "TOOLRESULT" not in kept and "QUESTION" not in kept and "THOUGHT<|end|>" in kept and kept.endswith("ANSWER<|return|>")
 
 
+@pytest.mark.parametrize("last_response_only", [False, True])
+def test_reasoning_on_both_sides_of_a_tool_result(tokenizer, last_response_only):
+    second = {**CALL, "thinking": "SECOND"}
+    kept = _trained(tokenizer, _ids(tokenizer, [USER, CALL, RESULT, second]), last_response_only = last_response_only)
+    turn = '<|channel|>analysis<|message|>{}<|end|><|start|>assistant to=functions.weather<|channel|>commentary json<|message|>{{"city": "Paris"}}<|call|>'
+    assert kept == ("" if last_response_only else turn.format("THINKCALL")) + turn.format("SECOND")
+    # The template drops the reasoning of a call once the final answer is there.
+    kept = _trained(tokenizer, _ids(tokenizer, [USER, CALL, RESULT, _answer("ANSWER", thinking = "THOUGHT")]), last_response_only = last_response_only)
+    assert kept.endswith(WHOLE) and ("<|call|>" in kept) != last_response_only
+
+
 def test_cut_and_packed_rows(tokenizer):
     ids = _ids(tokenizer, [USER, _answer("ANSWER", thinking = "one two three four five six")])
     cut = ids[: ids.index(tokenizer.convert_tokens_to_ids("<|channel|>")) + 6]
