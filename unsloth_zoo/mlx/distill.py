@@ -57,6 +57,7 @@ from .utils import (
     _is_vlm_model,
     _normalize_mlx_messages,
     _raw_row_has_audio,
+    _row_chat,
     _resize_vlm_images,
     _row_has_images,
     encode_mlx_text,
@@ -1599,7 +1600,7 @@ def place_column_images(row, processor = None):
     key = "messages" if row.get("messages") is not None else "conversations"
     if "prompt" in row and "completion" in row:
         key = "prompt"
-    turns = row.get(key)
+    turns = row["prompt"] if key == "prompt" else _row_chat(row)
     if key == "prompt" and isinstance(turns, str) and isinstance(row["completion"], list):
         turns = [{"role": "user", "content": turns}]
     if not isinstance(turns, list):
@@ -1775,11 +1776,11 @@ def check_vision_teacher(student, teacher):
 
 
 def _chatml(example):
-    names, row = {"from": "role", "value": "content"}, dict(example)
+    from ..dataset_utils import _standardize_turns
+    row = dict(example)
     for key in ("prompt", "completion", "messages", "conversations"):
         if isinstance(row.get(key), list):
-            row[key] = [{names.get(name, name): held for name, held in turn.items()} if isinstance(turn, dict) else turn
-                        for turn in row[key]]
+            row[key] = _standardize_turns(row[key], row if key == "conversations" else {})
     if row.get("conversations") is not None:
         row["messages"] = row.pop("conversations")
     return row

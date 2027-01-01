@@ -10230,7 +10230,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
     from .distill import chatml_row
     from .utils import (
         _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _normalize_mlx_messages,
-        _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
+        _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
     )
 
     field = getattr(config, "dataset_text_field", "text")
@@ -10276,7 +10276,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         if _looks_like_mlx_chat_messages(row.get(field)) and field != "messages":
             row = {**row, "messages": row[field]}
         _refuse_images(row)
-        messages = row.get("messages") or row.get("conversations")
+        messages = _row_chat(row if row.get("messages") else {**row, "messages": None})
         if messages is not None:
             messages = _normalize_mlx_messages(messages, is_vlm=False)
         prompt = row.get("prompt", row.get("original_prompt_text"))

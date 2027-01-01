@@ -3691,6 +3691,92 @@ def standardize_data_formats(
 pass
 
 
+# ShareGPT's role names and the ones chat templates know.
+_CHAT_ROLE_ALIASES = {
+    "system" : "system", "user" : "user", "human" : "user", "input" : "user",
+    "assistant" : "assistant", "gpt" : "assistant", "output" : "assistant",
+}
+_MEDIA_COLUMN_NAMES = ("image", "images", "video", "videos", "audio", "audios")
+
+
+def _is_other_role_name(role):
+    """True for a role that `standardize_data_formats` renames: most chat templates leave such a turn out."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if type(role) is not str: return False
+    name = _normalize_role_alias(role)
+    return name in _TOOL_ROLE_NAMES or _CHAT_ROLE_ALIASES.get(name, role) != role
+pass
+
+
+def _first_conversation_turn(row):
+    """The first turn of a text row's `conversations`, or None if these are no chat turns."""
+    turns = row.get("conversations")
+    if not isinstance(turns, list) or not turns or not isinstance(turns[0], dict): return None
+    # LLaVA rows mark their pictures as plain text, which only a vision collator can place.
+    if any(name in row for name in _MEDIA_COLUMN_NAMES): return None
+    turn = turns[0]
+    has = lambda names: any(turn.get(name) is not None for name in names)
+    return turn if has(_ROLE_KEY_NAMES) and has(_CONTENT_KEY_NAMES + ("tool_calls",)) else None
+pass
+
+
+def _has_other_role_names(dataset, key):
+    import itertools
+    import pyarrow as pa
+
+    in_turn = lambda turn: _is_other_role_name(turn.get(key))
+    if isinstance(dataset, IterableDataset):
+        return any(in_turn(turn) for row in itertools.islice(dataset, 10) for turn in row["conversations"])
+    def in_arrow(values):
+        if not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)): return None
+        return any(map(_is_other_role_name, values.unique().to_pylist()))
+    return _any_turn(dataset, key, in_arrow, in_turn)
+pass
+
+
+def _standardize_turns(turns, row):
+    """One row's turns as `standardize_data_formats` writes them, or `turns` itself if they need nothing."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not all(isinstance(turn, dict) for turn in turns): return turns
+    sharegpt = any(turn.get("role") is None and turn.get("from") is not None for turn in turns)
+    if not sharegpt and not any(
+        _is_other_role_name(turn.get("role")) or (turn.get("content") is None and turn.get("value") is not None)
+        for turn in turns
+    ): return turns
+    messages = []
+    for turn in turns:
+        turn = {key : value for key, value in turn.items() if value is not None}
+        role = turn.pop("from", None)
+        role = turn.pop("role", role)
+        name = _normalize_role_alias(role) if type(role) is str else role
+        if sharegpt and name not in _CHAT_ROLE_ALIASES and name not in (*_TOOL_ROLE_NAMES, "tool"):
+            raise TypeError(f"Unsloth: {[name]} are not in aliases. Please update aliases.")
+        content = turn.pop("value", "")
+        role = name if name in _TOOL_ROLE_NAMES else _CHAT_ROLE_ALIASES.get(name, role)
+        messages.append({"role" : role, "content" : content, **turn})
+    if any(message["role"] in _TOOL_ROLE_NAMES for message in messages): _link_tool_turns(messages)
+    system = next((row[name] for name in _SYSTEM_COLUMN_NAMES if name in row), None) if sharegpt else None
+    if isinstance(system, str) and system.strip() and not any(message["role"] == "system" for message in messages):
+        messages.insert(0, {"role" : "system", "content" : system})
+    return messages
+pass
+
+
+def _conversations_as_messages(dataset, num_proc = None):
+    """`conversations` as `messages`: role / content turns as they are, ShareGPT's keys and role names standardized."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    first = next(iter(dataset))
+    turn = _first_conversation_turn(first)
+    if (
+        turn.get("role") is None or "content" not in turn
+        or any(isinstance(first.get(name), str) for name in _SYSTEM_COLUMN_NAMES)
+        or _has_other_role_names(dataset, "role")
+    ):
+        dataset = standardize_data_formats(dataset, num_proc = num_proc)
+    return dataset.rename_column("conversations", "messages")
+pass
+
+
 from datasets import (Dataset, Features, IterableDataset, Value,)
 from datasets.formatting.formatting import LazyBatch
 from .datasets_video_reader import patch_datasets_missing_video_reader
@@ -4448,6 +4534,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
@@ -4525,6 +4612,12 @@ def sft_prepare_dataset(
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         "role" in _first_messages[0]:
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
+        do_messages = True
+    elif dataset_text_field not in column_names and formatting_func is None and "messages" not in column_names and \
+        _first_conversation_turn(next(iter(dataset))) is not None:
+        dataset = _conversations_as_messages(dataset, getattr(args, "dataset_num_proc", None))
+        source_column_names = list(next(iter(dataset)).keys())
+        column_names = set(source_column_names)
         do_messages = True
     elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
         # As in TRL, the formatter wins over a text column that is already there.

@@ -2520,6 +2520,28 @@ def _drop_prompt_without_completion(dataset, processing_class, args, formatting_
     return dataset.remove_columns("prompt")
 
 
+def _conversations_beside_trl(dataset, args, formatting_func):
+    """TRL reads `from` / `value` turns but keeps names like human and gpt, whose turns most templates leave out."""
+    from unsloth_zoo.dataset_utils import (
+        _conversations_as_messages, _first_conversation_turn, _has_other_role_names,
+    )
+    if formatting_func is not None or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
+        return dataset
+    first = next(iter(dataset), {})
+    if any(name in first for name in ("input_ids", "prompt", "completion", "messages")):
+        return dataset
+    turn = _first_conversation_turn(first)
+    if turn is None:
+        return dataset
+    reads = "from" in turn and "value" in turn
+    if reads and not _has_other_role_names(dataset, "from"):
+        return dataset
+    if (getattr(args, "dataset_text_field", None) or "text") in first:
+        # As on the GPU route, the text column wins.
+        return dataset.remove_columns("conversations") if reads else dataset
+    return _conversations_as_messages(dataset, args.dataset_num_proc)
+
+
 _SFT_TOKEN_COLUMNS = ("input_ids", "attention_mask", "labels", "completion_mask", "assistant_masks",
                       "token_type_ids", "position_ids", "special_tokens_mask")
 
@@ -2900,6 +2922,8 @@ def _make_cpu_sft_trainer(base):
 
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
             from unsloth_zoo.dataset_utils import rank_zero_first
+            with rank_zero_first(dataset):
+                dataset = _conversations_beside_trl(dataset, args, formatting_func)
             _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name)
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
