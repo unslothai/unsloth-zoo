@@ -91,6 +91,18 @@ LATER[3] = LATER[3][1:] + [{"role": "developer", "content": "Be short."}] + PLAI
 OPTION_STOPS["first turn only"] = _rows(
     messages = LATER, chat_template_kwargs = [{"chat_template": BY_OPTION.replace("seen and", "loop.first and")}] * len(TEXTS),
 ), "developer.*Be short"
+QUESTION_OR_ANSWER = (
+    "{% for m in messages %}{% if m['role'] == 'user' %}Q: {{ m['content'] }}\n"
+    "{% else %}A: {{ m['content'] + eos_token }}\n{% endif %}{% endfor %}"
+)
+for knows, user, assistant in ((("human",), "human", "gpt"), (("gpt", "human"), "human", "gpt"), (("input",), "input", "output")):
+    template = QUESTION_OR_ANSWER.replace("== 'user'", "== 'human'" if "human" in knows else "== 'input'")
+    if "gpt" in knows: template = template.replace("{% else %}", "{% elif m['role'] == 'gpt' %}")
+    for kind, make in (("messages", lambda chats: _rows(messages = chats)), ("pair", _pairs)):
+        SAME[f"template with {' and '.join(knows)}, {kind}"] = tuple(
+            [{**row, "chat_template_kwargs": {"chat_template": t}} for row in make(chats)]
+            for chats, t in ((_chats(user, assistant), template), (PLAIN, QUESTION_OR_ANSWER))
+        )
 STOPS = {
     **OPTION_STOPS,
     "messages": (_rows(messages = _chats(odd = "narrator")), "narrator"),
@@ -157,7 +169,7 @@ def test_a_template_that_shows_the_role_keeps_it(tokenizer):
 
 def test_a_template_with_other_keys_stops(tokenizer):
     keys = _with_template(tokenizer, OWN_NAMES.replace("'role'", "'from'").replace("'content'", "'value'"))
-    for template in (keys, _with_template(tokenizer, OWN_NAMES)):
+    for template in (keys, *(_with_template(tokenizer, text) for text in (OWN_NAMES, QUESTION_OR_ANSWER.replace("'user'", "'human'")))):
         with pytest.raises(ValueError, match = "user"):
             _gpu(template, _rows(conversations = SHAREGPT))
 

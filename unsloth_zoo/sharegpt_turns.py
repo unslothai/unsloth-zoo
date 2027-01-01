@@ -184,15 +184,21 @@ class _ChatReader:
             turns, renamed = [_role_and_content(turn) for turn in turns], True
         template = str(own.get("chat_template") or self.template or "")
         names = [turn.get("role") for turn in turns]
-        if any(self._means_another(name, template) for name in names) or any(
+        quotes = lambda name: f"'{name}'" in template or f'"{name}"' in template
+        aliases = [i for i, name in enumerate(names) if self._means_another(name)]
+        # All or none: a template may know `human` and read every other name as the answer.
+        keep = any(quotes(names[i]) for i in aliases) and \
+            not any(turns[i].get("content") and self._leaves_out(turns, i, row) for i in aliases)
+        if not keep and (aliases or any(
             type(name) is str and _normalize_role_alias(name) in _TOOL_ROLE_NAMES and self._leaves_out(turns, i, row)
             for i, name in enumerate(names)
-        ): turns, renamed = _standardize_turns(turns, {}), True
+        )): turns, renamed = _standardize_turns(turns, {}), True
         known = self.checked if renamed else self.shown
         for i, turn in enumerate(turns):
             role = turn.get("role")
             if role in known or not (turn.get("content") or turn.get("tool_calls")): continue
-            if self._leaves_out(turns, i, row):
+            # A template that knows only `human` may read `user` as the answer.
+            if role == "user" and quotes("human") and not quotes("user") or self._leaves_out(turns, i, row):
                 raise ValueError(
                     f"Unsloth: Your chat template leaves out turns with the role {role!r}, so they would not be trained, "
                     f"for example: {str(turn.get('content') or turn['tool_calls'])[:200]!r}. Rename the role, leave these "
@@ -200,9 +206,9 @@ class _ChatReader:
                 )
         return turns
 
-    def _means_another(self, name, template):
-        if type(name) is not str or _CHAT_ROLE_ALIASES.get(_normalize_role_alias(name), name) == name: return False
-        return not any(quote + name + quote in template for quote in ("'", '"'))
+    @staticmethod
+    def _means_another(name):
+        return type(name) is str and _CHAT_ROLE_ALIASES.get(_normalize_role_alias(name), name) != name
 
     def _leaves_out(self, turns, i, row):
         role = turns[i].get("role")
