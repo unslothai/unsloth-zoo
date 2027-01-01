@@ -1639,6 +1639,7 @@ except ImportError:
     LANCZOS = None  # no pillow: resize is never reached, every image path needs PIL first
 from .dataset_utils import _ChatStops, _response_tokenizer, _tell_chat_stops
 from .dataset_utils import train_on_responses_only as _train_on_responses_only
+from .sharegpt_turns import _ChatReader, _read_pair
 
 
 def _resolve_processor_model_name(processor, model = None):
@@ -2115,7 +2116,7 @@ class UnslothVisionDataCollator:
         "completion_only_loss", "pad_to_multiple_of", "size_func",
         "_seen_supervised", "_warned_unsupervised", "audio_call_kwarg",
         "chat_template_kwargs", "split_generation_prompt", "_full_length_audio", "_processor_sizes_images", "_chat_stops",
-        "_followed",
+        "_followed", "_chat_reader",
     )
 
     def __init__(
@@ -2331,7 +2332,29 @@ class UnslothVisionDataCollator:
     def _collate(self, examples):
         if self.formatting_func is not None:
             examples = [self.formatting_func(example) for example in examples]
+        examples = [self._read_chat(example) for example in examples]
         return collate_image_column_rows(self._collate_rows, examples, self._known_picture_rows, _tell_image_column)
+
+    def _read_chat(self, example):
+        if not isinstance(example, Mapping): return example
+        options = getattr(self, "chat_template_kwargs", None) or {}
+        template = options.get("chat_template") or getattr(self.processor, "chat_template", None) or ""
+        if isinstance(template, Mapping): template = "\n".join(map(str, template.values()))
+        read = getattr(self, "_chat_reader", None)
+        # A trainer's copy renders with its own settings, and a template can be set later.
+        if read is None or read.template != template or read.render.__self__ is not self:
+            self._chat_reader = read = _ChatReader(self._render_turns, template)
+        names = ("prompt", "completion") if "prompt" in example and "completion" in example else \
+            [name for name in ("messages", "conversations") if name in example][:1]
+        old = [example[name] for name in names]
+        new = _read_pair(lambda turns: read(turns, row = example), *old) if len(old) == 2 else \
+            [read(turns, row = example) if isinstance(turns, list) else turns for turns in old]
+        return example if all(a is b for a, b in zip(old, new)) else {**example, **dict(zip(names, new))}
+
+    def _render_turns(self, turns, row):
+        turns = self._clean_none_keys([dict(turn) for turn in turns])
+        if getattr(self, "assistant_single_content", False): turns = self._collapse_assistant_content(turns)
+        return self._render_row(turns, example = row, tokenize = False)
 
     def _collate_rows(self, examples):
         if "prompt" in examples[0] and "completion" in examples[0]:
