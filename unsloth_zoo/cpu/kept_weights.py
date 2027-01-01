@@ -127,7 +127,7 @@ def _kept_forward(module, kind, own, room):
 class kept_training_weights:
 
     def __init__(self, model, trainer = None):
-        # train() replaces this model by a new one of model_init: wait for it, and do not hold this one.
+        # model_init makes train() replace this model: wait for the new one, do not hold this one.
         self._waits = getattr(trainer, "model_init", None) is not None
         self.model, self.trainer, self._patched, self._room = None if self._waits else model, trainer, [], _Room()
 

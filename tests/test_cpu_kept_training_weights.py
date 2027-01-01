@@ -284,7 +284,6 @@ def test_trainer_train_keeps_them(monkeypatch, tmp_path):
 
 
 def test_model_init_keeps_the_weights_of_the_model_that_trains(monkeypatch):
-    """Trainer.train() replaces its model by a new one before the steps."""
     from unsloth_zoo.cpu import trainer as cpu_trainer
 
     class Trainer:
