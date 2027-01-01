@@ -108,21 +108,60 @@ CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "ti
          "bwd_single": 0, "flash": 0, "flash_tile": 0}
 
 
-@functools.cache
-def _budget_bytes(device):
-    try:
-        from unsloth_zoo.memory_budget import _default_target_gb
+_ROOM, _FULL, _SHRINKING = {}, {}, set()
+_ENOUGH_ROOM = 256 * 1024**2
+_LEAST_ROOM = 32 * 1024**2
+# Chunks over the whole vocabulary lose far more speed below this than tiles of it do (T4: 4 to 5 times at 32 MiB).
+_LEAST_WIDE_ROOM = 128 * 1024**2
 
-        free = float(_default_target_gb(device))
+
+def _budget_bytes(device):
+    """Asked again while small: the first loss may see a full card. Below _ENOUGH_ROOM, powers of two keep chunks equal."""
+    have, most = _ROOM.get(device, 0), int(_CHUNK_GB * 1024**3)
+    if have >= min(_ENOUGH_ROOM, most) or device in _SHRINKING or _FULL.get(device, 0) > 1:
+        return have
+    try:
+        from unsloth_zoo.memory_budget import _loss_target_gb
+
+        free = float(_loss_target_gb(device, _LEAST_ROOM / 1024**3))
     except Exception:
         free = 0.0
     gb = min(_CHUNK_GB, free) if free > 0 else _CHUNK_GB
-    return max(int(gb * 1024**3), 1)
+    room = max(int(gb * 1024**3), 1)
+    if room < min(_ENOUGH_ROOM, most):
+        room = 1 << (room.bit_length() - 1)
+    _ROOM[device] = max(have, room)
+    return _ROOM[device]
+
+
+def _wide_room(device):
+    room = _budget_bytes(device)
+    if device in _FULL or device in _SHRINKING or getattr(device, "type", None) != "cuda":
+        return room
+    return max(room, min(_LEAST_WIDE_ROOM, int(_CHUNK_GB * 1024**3)))
+
+
+def _forget_room():
+    _ROOM.clear()
+    _FULL.clear()
+    _SHRINKING.clear()
+
+
+_budget_bytes.cache_clear = _forget_room
+
+
+def _less_room(device):
+    room = min(_wide_room(device), 1024**3)
+    if room < 8 * 1024**2:
+        return False
+    _ROOM[device] = room // 4
+    _SHRINKING.add(device)
+    return True
 
 
 @functools.cache
 def _flash_ce_ok(device):
-    # CE chunks beat the tiled pass on Turing.
+    # CE chunks beat the tiled pass on Turing, but not in little memory.
     return device.type == "cuda" and torch.cuda.get_device_capability(device)[0] >= 8
 
 
@@ -142,7 +181,7 @@ def fused_linear_rows(n_rows, hidden_size, vocab_size, bytes_per_logit = 4, devi
             min_rows //= 2
         min_rows = min(max(min_rows, 512), _MAX_ROWS)
     rows = min(max(rows, min_rows), _MAX_ROWS)
-    cap = _budget_bytes(device) // max(vocab_size * bytes_per_logit, 1)
+    cap = _wide_room(device) // max(vocab_size * bytes_per_logit, 1)
     rows = min(rows, max(cap, 2))
     return max(min(rows, max(n_rows, 1)), 1)
 
@@ -1589,10 +1628,34 @@ def _rows_of(x, idx, a, b, n_keep, n_all):
     return x.index_select(0, idx[a:b])
 
 
-def _guarded(fn):
-    """Runs the Triton body; a Triton failure that is not OOM / dynamo falls back to torch on that device."""
-    @functools.wraps(fn)
+def _smaller_when_full(run):
+    """No out-of-memory retry once a part of the sum is in ext_w, the caller's gradient."""
+    @functools.wraps(run)
     def wrapper(hidden, *args, **kwargs):
+        weight, ext_w, before = args[0], kwargs.get("ext_w"), None
+        device = weight.device
+        version = None if ext_w is None else ext_w._version
+        try:
+            while True:
+                try:
+                    return run(hidden, *args, **kwargs)
+                except out_of_memory_errors():
+                    if device.type != "cuda" or _capturing(weight) or (ext_w is not None and ext_w._version != version):
+                        raise
+                    before = _budget_bytes(device) if before is None else before
+                    if not _less_room(device):
+                        raise
+                # Out of the except block: the error's traceback held the tensors of the failed attempt.
+        finally:
+            if before is not None:
+                _SHRINKING.discard(device)
+                _FULL[device] = _FULL.get(device, 0) + 1
+                _ROOM[device] = max(_ROOM.get(device, 0), min(before, _LEAST_ROOM))
+    return wrapper
+
+
+def _guarded(fn):
+    def attempt(hidden, *args, **kwargs):
         device = args[0].device
         # No retry with ext_w: a retry would add into the caller's gradient a second time.
         if not _use_triton(device) or kwargs.get("ext_w") is not None:
@@ -1619,7 +1682,8 @@ def _guarded(fn):
         warnings.warn(f"Unsloth: fused linear Triton kernel failed on {device} ({err}); "
                       f"using the torch path.", stacklevel = 2)
         return out
-    return wrapper
+
+    return functools.wraps(fn)(_smaller_when_full(attempt))
 
 
 @_guarded
@@ -1663,7 +1727,8 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
         sum_all = torch.empty(n_keep, **f32) if eps != 0.0 else None
         # Frozen head, no label smoothing: the log-prob op's tiled forward (no [rows, V] buffer).
         if (_FLASH and fp32_logits and not _IS_HIP and compute_dtype in _HALF and eps == 0.0 and rows <= 0
-                and n_keep >= _flash_min_rows(device) and not need_w and not need_b and _tiled_vocab(V) and _use_triton(device) and _flash_ce_ok(device)):
+                and n_keep >= _flash_min_rows(device) and not need_w and not need_b and _tiled_vocab(V) and _use_triton(device)
+                and (_flash_ce_ok(device) or _budget_bytes(device) < _ENOUGH_ROOM)):
             gscale = 1.0
             if need_h and compute_dtype == torch.float16:
                 gscale = 2.0 ** max(math.floor(math.log2(16384.0 / max(abs(scale), 1e-30))), 0)
@@ -2297,6 +2362,7 @@ def _score_dupes(ids, valid, gall = None):
     return g_id, write, scored
 
 
+@_smaller_when_full
 def _score_tail(hidden, weight, bias, ids, inset, inv_t, scale, cap, compute_dtype, half_logits = False, rows = 0):
     """log(1 - sum p) over the distinct score ids (inset), without cancellation; 0 for rows without ids."""
     N = hidden.shape[0]

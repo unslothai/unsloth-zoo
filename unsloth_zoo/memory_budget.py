@@ -13,6 +13,7 @@ from unsloth_zoo.device_type import DEVICE_TYPE
 __all__ = [
     "get_max_flat_qlen",
     "_default_target_gb",
+    "_loss_target_gb",
     "_host_target_gb",
     "windows_spare_bytes",
     "cuda_free_bytes",
@@ -112,6 +113,23 @@ def cuda_reusable_bytes(index = None, windows_limit = False):
     if 0.0 < fraction < 1.0:
         usable = max(0, min(usable, int(total * fraction) - allocated))
     return usable, int(total)
+pass
+
+_UNUSED_LOSS_GB = 1 / 4
+
+def _loss_target_gb(device = None, least = 1 / 1024):
+    """A larger `least` may not be there: only for a caller that takes less after an out of memory."""
+    target = _default_target_gb(device)
+    if DEVICE_TYPE not in ("cuda", "hip") or (device is not None and torch.device(device).type != "cuda"):
+        return target
+    if target >= _UNUSED_LOSS_GB:
+        return target
+    try:
+        index = None if device is None else torch.device(device).index
+        unused = int(torch.cuda.memory_reserved(index)) - int(torch.cuda.memory_allocated(index))
+    except Exception:
+        return max(target, least)
+    return max(target, min(unused / 1024 / 1024 / 1024 * 0.5, _UNUSED_LOSS_GB), least)
 pass
 
 def _host_target_gb():
