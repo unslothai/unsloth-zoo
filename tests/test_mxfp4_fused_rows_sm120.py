@@ -11,7 +11,9 @@ import types
 
 import pytest
 import torch
+import torch.utils.checkpoint
 
+import unsloth_zoo.memory_budget as mb
 import unsloth_zoo.mxfp4_gemm as mg
 import unsloth_zoo.temporary_patches.moe_utils as mu
 
@@ -27,7 +29,9 @@ def arch(monkeypatch):
         monkeypatch.setattr(mu, "is_rocm_torch", lambda torch_module = None: rocm)
         monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_GEMM", raising = False)
         monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_MAX_ROWS", raising = False)
-        return types.SimpleNamespace(device = torch.device("cuda", 0), shape = (E, 64, 2, 16))
+        monkeypatch.setattr(mu, "_MXFP4_SHORT_OF_MEMORY", set())
+        monkeypatch.setattr(mb, "cuda_reusable_bytes", lambda index = None: (1 << 40, 1 << 40))
+        return types.SimpleNamespace(device = torch.device("cuda", 0), shape = torch.Size((E, 64, 2, 16)))
     return make
 
 
@@ -255,3 +259,77 @@ def test_non_cuda_device_keeps_192_without_cuda(monkeypatch, device):
     monkeypatch.setattr(torch.cuda, "current_device", no_cuda)
     monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
     assert mu._mxfp4_fused_max_rows(torch.device(device)) == 192
+
+
+def _run_chain(monkeypatch, counts, checkpoint, layers = 3):
+    """Outputs, gradients and kernel calls of up / down products in `layers` layers. The kernel is a CPU stand-in."""
+    from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
+    cuda, calls = torch.device("cuda", 0), []
+    gen = torch.Generator().manual_seed(0)
+    counts = torch.tensor(counts, dtype = torch.int32)
+    offsets, owner = counts.cumsum(0).to(torch.int32), torch.repeat_interleave(torch.arange(len(counts)), counts)
+
+    def kernel(x, blocks, scales, counts, transpose_b = True, addend = None):
+        calls.append(transpose_b)
+        weight = mxfp4_dequantize_torch(blocks, scales.cpu_scales, dtype = x.dtype)
+        weight = weight.transpose(-2, -1) if transpose_b else weight
+        out = x.new_zeros(x.shape[0], weight.shape[2])
+        for e in owner.unique().tolist():
+            out = out.index_add(0, (owner == e).nonzero()[:, 0], x[owner == e] @ weight[e])
+        return out if addend is None else out + addend
+
+    monkeypatch.setattr(mg, "mxfp4_expert_grouped_mm", kernel)
+    params = []
+    for _ in range(layers):
+        blocks = torch.randint(0, 256, (len(counts), 32, 1, 16), dtype = torch.uint8, generator = gen)
+        scales = torch.randint(118, 124, (len(counts), 32, 1), dtype = torch.uint8, generator = gen)
+        params.append(types.SimpleNamespace(
+            device = cuda, shape = blocks.shape, data = blocks, mxfp4_scales = types.SimpleNamespace(device = cuda, cpu_scales = scales),
+        ))
+
+    def layer(x, param):
+        for transpose_b in (True, False):
+            def provider(transpose = transpose_b):
+                return mxfp4_dequantize_torch(param.data, param.mxfp4_scales.cpu_scales, transpose = transpose)
+            param.dequantize = lambda dtype, token_counts = None, transpose = None: provider(transpose)
+            x = mu._mxfp4_base_grouped_mm(x, offsets, counts, provider, True, (param, transpose_b))
+        return x / x.detach().abs().amax().clamp_min(1e-6)
+
+    start = x = torch.randn(len(owner), 32, generator = gen).to(torch.bfloat16).requires_grad_()
+    for param in params:
+        x = torch.utils.checkpoint.checkpoint(layer, x, param, use_reentrant = False) if checkpoint else layer(x, param)
+    x.float().square().sum().backward()
+    return x.detach().float(), start.grad.float(), len(calls)
+
+
+def test_packed_when_unpacked_experts_do_not_fit(arch, monkeypatch):
+    param = arch((8, 0))
+    need = 2 * E * 64 * 64
+    free = [int(1.5 * need)]
+    monkeypatch.setattr(mb, "cuda_reusable_bytes", lambda index = None: (free[0], 1 << 40))
+    assert fused(param, 191) and not fused(param, 192)
+    free[0] -= 1
+    assert fused(param, 192)
+    free[0] = 1 << 40   # the plan that left no room stays
+    assert fused(param, 192)
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "dequant")
+    assert not fused(param, 192)
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_memory_runs_short_between_two_layers(arch, monkeypatch, checkpoint):
+    arch((8, 0))
+    asked = []
+
+    def reusable(index = None):
+        asked.append(index)
+        return (1 << 40 if len(asked) < 4 else 0), 1 << 40
+
+    monkeypatch.setattr(mb, "cuda_reusable_bytes", reusable)
+    out, grad, calls = _run_chain(monkeypatch, [200, 200], checkpoint)
+    assert len(asked) == 4 and calls > 0
+    arch((8, 0))
+    want, want_grad, calls = _run_chain(monkeypatch, [200, 200], checkpoint)
+    assert calls == 0
+    for got, ref in ((out, want), (grad, want_grad)):
+        torch.testing.assert_close(got, ref, rtol = 2e-2, atol = 2e-2 * ref.abs().max().item())
