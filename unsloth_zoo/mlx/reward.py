@@ -145,7 +145,7 @@ def _check_transformers_layout(folder, model_type):
             "Unsloth MLX: save_pretrained_merged checks the export against transformers' classifier, which needs torch; "
             "install torch, or use save_pretrained, which load_reward_model reads."
         ) from error
-    from transformers import AutoConfig, AutoModelForSequenceClassification
+    from transformers import AutoConfig, AutoModelForSequenceClassification, __version__ as transformers_version
 
     with torch.device("meta"):
         reference = AutoModelForSequenceClassification.from_config(AutoConfig.from_pretrained(folder))
@@ -155,13 +155,15 @@ def _check_transformers_layout(folder, model_type):
             header = json.loads(file.read(int.from_bytes(file.read(8), "little")))
         written.update({name: tuple(entry["shape"]) for name, entry in header.items() if name != "__metadata__"})
     wrong = sorted(name for name, value in reference.named_parameters() if written.get(name) != tuple(value.shape))
-    if wrong:  # transformers 5 packs some tensors as it loads them, such as experts, so its loader decides
+    if wrong and int(transformers_version.split(".")[0]) >= 5:
+        # It packs some tensors as it loads them, such as experts, so its loader decides.
         from transformers.utils import is_accelerate_available
 
         # Without accelerate, which Apple Silicon installs leave out, it has to read the weights.
         device = {"device_map": "meta"} if is_accelerate_available() else {}
         _, info = AutoModelForSequenceClassification.from_pretrained(
-            folder, torch_dtype="auto", output_loading_info=True, ignore_mismatched_sizes=True, **device,
+            folder, torch_dtype="auto", output_loading_info=True, ignore_mismatched_sizes=True,
+            use_kernels=False, **device,  # kernels refuses the meta device
         )
         wrong = sorted([*info["missing_keys"], *(key if isinstance(key, str) else key[0] for key in info["mismatched_keys"])])
     if wrong:
