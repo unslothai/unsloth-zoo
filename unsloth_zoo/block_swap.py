@@ -5967,9 +5967,15 @@ class _HostLoad:
                 weight.data = _copies().to_ram(weight.data)
         self.embeddings.append(module)
         self.embedding_bytes.append(weight.nbytes)
-        if own is not None:
-            # Now in host RAM, so out of what other local ranks must hold back for this one.
-            _publish_host_pending(max(0, own - copied))
+        self._publish_left(own, copied)
+
+    def _publish_left(self, own, copied):
+        # Now in host RAM, so out of what other local ranks must hold back for this one.
+        left = None if own is None else max(0, own - copied)
+        if self.rest_own is not None:
+            self.rest_own = left
+        if left is not None:
+            _publish_host_pending(left)
 
     def evict(self, i, force = False):
         if i in self.done:
@@ -6008,6 +6014,7 @@ class _HostLoad:
             own = _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes() + to_come,
                                   on_host + self.cpu_to_come + self._pending_embedding_cpu_bytes())
         except ValueError:
+            self.rest_own = None
             own = self._ram_or_disk(i, layer, params, size, on_host)
             if own is False:
                 raise
@@ -6029,9 +6036,7 @@ class _HostLoad:
         for kind, r in self._kind_sample(i).items():
             self.kind_ratios.setdefault(kind, {})[i] = r
         self.last_done = i
-        if own is not None:
-            # Now in host RAM, so out of what other local ranks must hold back for this one.
-            _publish_host_pending(max(0, own - copied))
+        self._publish_left(own, copied)
 
     def _rest_fits(self, i, params):
         """Whether host RAM takes the loaded part of layer i before its packed stacks; else it stays on the card until then."""
@@ -6039,10 +6044,10 @@ class _HostLoad:
             return False
         loaded = [p for p in params if p.device.type != "meta"]
         size, in_ram = sum(p.nbytes for p in loaded), sum(p.nbytes for p in loaded if p.device.type == "cpu")
-        if self.rest_own is not None and not self.disk:
-            # The first check counted all layers.
-            self.rest_own = max(0, self.rest_own - (size - in_ram))
-            _publish_host_pending(self.rest_own)
+        if self.rest_own is not None:
+            # An earlier check counted all layers.
+            self.waiting_full[i] = sum(p.nbytes for p in params)
+            self._publish_left(self.rest_own, size - in_ram)
             return True
         to_come = self._layers_to_come(size, i)
         kept = self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
@@ -6050,9 +6055,11 @@ class _HostLoad:
         try:
             if self.disk:
                 raise ValueError("spilling")
-            own = _check_host_fit(kept + to_come, on_host + self.cpu_to_come)
-            self.rest_own = None if own is None else max(0, own - (size - in_ram))
+            own = self.rest_own = _check_host_fit(kept + to_come, on_host + self.cpu_to_come)
         except ValueError:
+            if _disk().disk_tier_reason() is not None:
+                self.rest_stays = True
+                return False
             # Some layers will go to disk: only those that _ram_or_disk will keep in host RAM move there now.
             largest, whole = max(to_come + self.disk_sizes), [n for j, n in self.waiting_full.items() if j not in self.done]
             try:
@@ -6061,8 +6068,7 @@ class _HostLoad:
             except ValueError:
                 self.rest_stays = True
                 return False
-        if own is not None:
-            _publish_host_pending(max(0, own - (size - in_ram)))
+        self._publish_left(own, size - in_ram)
         self.waiting_full[i] = to_come[0]
         return True
 
