@@ -4203,6 +4203,8 @@ def _stream_merge_source(model, table_keys = None, token_tables = None, expert_a
             return None
     if getattr(hf, "_checkpoint_conversion_mapping", None):
         return None  # transformers 4.x VLMs: save_pretrained renames keys back to the checkpoint layout
+    if any(hasattr(module, "engram_tables") for module in hf.modules()):
+        return None  # DeepSeek V4.1: only its save_pretrained writes the tables
     if table_keys is None:
         table_keys = {}
     if token_tables is None:
