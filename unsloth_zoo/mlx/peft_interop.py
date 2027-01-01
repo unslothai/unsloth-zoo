@@ -859,6 +859,25 @@ def _peft_full_state_path(path, model_type=None):
     return path
 
 
+_BASE_QUANTIZATION = "unsloth_mlx_base_quantization"
+_BASE_QUANTIZATION_KEYS = (
+    "base_quantization_config", "base_quantization_policy", "base_quantized_source", "base_resolved_quantization_map",
+    "base_resolved_quantization_map_supports_switch", "base_resolved_quantization_map_supports_scaled_nvfp4",
+    "requires_unsloth_mlx_runtime_quantization",
+)
+
+
+def saved_base_quantization(adapter_dir):
+    """How the Mac had quantized the base of this PEFT LoRA ({} or no map: not at all), or None when it was not saved on one."""
+    from safetensors import safe_open
+    weights = os.path.join(adapter_dir, PEFT_WEIGHTS_FILE)
+    if not os.path.exists(weights):
+        return None
+    with safe_open(weights, framework="np") as f:
+        saved = (f.metadata() or {}).get(_BASE_QUANTIZATION)
+    return None if saved is None else json.loads(saved)
+
+
 def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     """model_type maps an mlx-vlm text decoder to the same family's transformers path."""
     for _path, _kind in (module_types or {}).items():
@@ -959,12 +978,18 @@ def convert_mlx_dir_to_peft(src, dst, module_types=None, model_type=None):
     global_scale = float(lora_params.get("scale", cfg.get("scale", 1.0)))
     dropout = float(lora_params.get("dropout", cfg.get("dropout", 0.0)) or 0.0)
 
+    metadata = {}
     if model_type == "granitemoehybrid":
-        from functools import partial
         scale_map = dict(scale_map)
         spans = _fuse_granite_mlp(pairs, peft_names, scale_map, global_scale, concat)
         if spans:
-            save_file = partial(save_file, metadata={"unsloth_granite_ranks": json.dumps(spans)})
+            metadata["unsloth_granite_ranks"] = json.dumps(spans)
+    if "requires_unsloth_mlx_runtime_quantization" in cfg:
+        # In the weight file: PEFT warns about config keys it does not know, and a later save replaces both at once.
+        metadata[_BASE_QUANTIZATION] = json.dumps({key: cfg[key] for key in _BASE_QUANTIZATION_KEYS if key in cfg})
+    if metadata:
+        from functools import partial
+        save_file = partial(save_file, metadata={"format": "pt", **metadata})
     out = {}
     ranks, alphas = {}, {}
     if _ft == "dora" and dropout > 0:
