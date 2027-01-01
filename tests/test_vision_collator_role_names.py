@@ -143,9 +143,20 @@ def test_tool_calls_are_not_lost(processor):
     got = _batch(collator, {"messages": chat})
     decode = collator.processor.tokenizer.decode
     assert got == _batch(collator, {"messages": linked}) and "CALL crop" in decode(got["input_ids"][0])
-    shown =decode(_batch(_collator(processor, ANY_ROLE), {"messages": chat})["input_ids"][0])
+    shown = decode(_batch(_collator(processor, ANY_ROLE), {"messages": chat})["input_ids"][0])
     assert f"<|im_start|>function_call\n{call}" in shown and "<|im_start|>observation\nSeen." in shown
     assert "<|im_start|>assistant\nThe square." in shown
+
+
+def test_a_picture_as_tool_result_stays(processor):
+    def chat(**more):
+        turns = _chat("human", "gpt", picture = False)
+        result = [{"type": "image", "image": PICTURE, **more}]
+        turns[1:1] = [{"role": "function_call", "content": '{"name": "crop"}'}, {"role": "observation", "content": result}]
+        return {"messages": turns}
+    collator = _collator(processor, TWO_ROLES)
+    expected = _batch(collator, chat())
+    assert "pixel_values" in expected and _batch(collator, chat(text = "")) == expected
 
 
 def test_plain_chats_are_handed_on(processor):
