@@ -2,8 +2,6 @@
 # Unsloth Zoo - Utilities for Unsloth
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Auto cutoff for the fused MXFP4 expert GEMM: 768 rows per expert on sm_120, 384 on GeForce RTX 40, 320 on GeForce RTX 30 desktop cards, 192 elsewhere (no GPU needed)."""
-
 import os
 import subprocess
 import sys
@@ -90,7 +88,6 @@ def test_rtx30_switches_win(arch, monkeypatch):
 
 
 def _run_chain(monkeypatch, counts, checkpoint, layers = 3):
-    """Outputs, gradients and kernel calls of up / down products in `layers` layers. The kernel is a CPU stand-in."""
     from unsloth_zoo.mxfp4_dequant import mxfp4_dequantize_torch
     cuda, calls = torch.device("cuda", 0), []
     gen = torch.Generator().manual_seed(0)

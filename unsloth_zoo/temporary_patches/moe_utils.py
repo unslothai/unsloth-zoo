@@ -2529,7 +2529,7 @@ def _mxfp4_layout_transpose(param, proj_type, hidden_dim, model_type, transposed
     return None
 
 
-# Auto cutoff, rows per expert: dequantize + grouped GEMM from here on. Other cards, and RTX 30 laptop cards, keep 192: not timed.
+# Unpack first from this many rows per expert on. Untimed cards, RTX 30 laptops included, keep 192.
 _MXFP4_AUTO_MAX_ROWS = {(12, 0): 768, (8, 9): 384, (8, 6): 320}
 _MXFP4_AUTO_NAMES = {(8, 9): "NVIDIA GeForce RTX 40", (8, 6): "NVIDIA GeForce RTX 30"}
 
