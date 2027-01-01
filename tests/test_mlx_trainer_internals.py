@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 import tempfile
 import types
 
@@ -2279,7 +2280,6 @@ def test_train_on_responses_only_masks_unsized_text_lazily():
 
 
 class _PairTokenizer(_StreamingTextTokenizer):
-    """A chat whose next answer is opened by 20, as add_generation_prompt does."""
     chat_template = "{{ messages }}"
 
     def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, return_dict=False, **_kwargs):
@@ -2331,6 +2331,40 @@ def test_a_pair_cut_inside_its_prompt_is_left_out():
     )
     train_on_responses_only(trainer, instruction_part="10", response_part="20")
     assert [list(row["labels"]) for row in trainer.train_dataset] == [[-100, -100, -100, 4]]
+
+
+def test_cut_pairs_do_not_count_as_steps():
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    long, short = (_PAIRS[k][0] for k in ("chat", "no history"))
+
+    def plan(rows):
+        trainer = MLXTrainer(
+            _MinimalTextModel(), _PairTokenizer(), rows, args=MLXTrainingConfig(
+                max_steps=-1, num_train_epochs=2, per_device_train_batch_size=1, max_seq_length=6, dataset_order="sequential"),
+        )
+        train_on_responses_only(trainer, instruction_part="10", response_part="20")
+        batches = trainer._batches
+        return [[part.tolist() for part in batch] for batch in batches], trainer._callback_batches_per_epoch(batches)
+
+    steps, per_epoch = plan([long, short, long, short, short])
+    assert (len(steps), per_epoch) == (6, 3)
+    assert steps == plan([short] * 3)[0]
+
+
+@pytest.mark.parametrize("split", ["train_dataset", "eval_dataset", "eval_dataset['held_out']"])
+def test_a_split_whose_completions_are_all_cut_is_named(split):
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    cut, kept = ([_PAIRS[k][0]] for k in ("chat", "no history"))
+    held_out = {"held_out": cut} if "held_out" in split else cut
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _PairTokenizer(), cut if split == "train_dataset" else kept,
+        eval_dataset=None if split == "train_dataset" else held_out,
+        args=MLXTrainingConfig(max_steps=1, per_device_train_batch_size=1, max_seq_length=6),
+    )
+    with pytest.raises(ValueError, match=re.escape(f"None of the 1 rows of {split} has an answer to train in its first 6 tokens")):
+        train_on_responses_only(trainer, instruction_part="10", response_part="20")
 
 
 @pytest.mark.parametrize("lazy", [False, True])

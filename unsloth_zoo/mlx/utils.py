@@ -6298,7 +6298,7 @@ def _tokenize_mlx_prompt_completion_row(
 
 
 def _mlx_answers_in_prompt(row, response_part=None):
-    """Whether the prompt of a prompt/completion row may hold answers; `response_part` opens one in plain text."""
+    """Whether a pair's prompt may hold answers; `response_part` opens one in plain text."""
     if not isinstance(row, Mapping) or "prompt" not in row or "completion" not in row:
         return False
     prompt = row["prompt"]
@@ -6311,7 +6311,7 @@ def _mlx_answers_in_prompt(row, response_part=None):
 
 
 def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_field="text"):
-    """How many tokens of `text` belong to the prompt of its prompt/completion row; None when `text` does not start with it."""
+    """How many tokens of `text` belong to the pair's prompt; None when `text` does not start with it."""
     prompt, completion = row["prompt"], row["completion"]
     if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
         prompt, completion = _normalize_mlx_messages(prompt), _normalize_mlx_messages(completion)
@@ -6328,7 +6328,7 @@ def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_
         prompt = _render_mlx_prompt_completion_texts(tokenizer, row, dataset_text_field=dataset_text_field)[0]
     if not text.startswith(prompt):
         return None
-    # The completion is the short part: when the row ends with its tokens, the rest is the prompt.
+    # Encoding only the completion is the cheaper way to find where the prompt ends.
     tail = list(encode_mlx_text(tokenizer, text[len(prompt):], add_special_tokens=False))
     for end in (len(input_ids), len(input_ids) - 1):        # an EOS may have been added
         if tail and input_ids[max(end - len(tail), 0):end] == tail:

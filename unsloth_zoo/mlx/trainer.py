@@ -11185,7 +11185,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             num_epochs=None, return_dataset=False,
                             comm_group=None, distributed_pad_mode="cycle",
                             return_plan=False, grad_accum=None,
-                            length_sorted_windows=False, completion_only_loss=None):
+                            length_sorted_windows=False, completion_only_loss=None,
+                            dataset_name="train_dataset"):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len]."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
@@ -11204,7 +11205,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     all_texts = []
     for item in dataset:
         row = formatting_func(item) if formatting_func is not None else item
-        # An answer in the prompt is history. The text alone no longer tells it from the completion.
+        # An answer in the prompt is history, which the text alone no longer tells.
         pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
         for text in collect_mlx_texts(
             tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
@@ -11233,7 +11234,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         if pair is not None:
             history = _mlx_prompt_length_in_text(tokenizer, pair, text, encoded, dataset_text_field=dataset_text_field)
             if history is None:
-                # The text is not this pair's: train the pair, as without response masking.
+                # Another text beside the pair: train the pair, as without response masking.
                 encoded, kept = _tokenize_mlx_prompt_completion_row(
                     tokenizer, pair, dataset_text_field=dataset_text_field, append_eos=append_eos, completion_only_loss=True,
                 )
@@ -11275,7 +11276,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     if n_removed > 0:
         print(
             f"Unsloth: Removed {n_removed} out of {n_before_filter} samples "
-            f"from train_dataset where all labels were -100 "
+            f"from {dataset_name} where all labels were -100 "
             f"(no response found after truncation). "
             f"This prevents NaN loss during training."
         )
@@ -11284,6 +11285,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         raise ValueError(
             "No training data found after tokenization. "
             "Check your dataset, formatting_func and max_seq_length."
+            + (f" None of the {n_removed} rows of {dataset_name} has an answer to train "
+               f"in its first {max_seq_length} tokens." if n_removed else "")
         )
 
     # Order must match create_ordered_batches so train_on_responses_only sees the same stream.
@@ -11563,7 +11566,7 @@ def _prepare_response_labeled_eval_batches(
     )
     comm_group = getattr(trainer, "distributed_world", None)
 
-    def _create(eval_dataset):
+    def _create(eval_dataset, name=None):
         batches, response_masked_dataset = _create_labeled_batches(
             dataset=eval_dataset,
             tokenizer=tokenizer,
@@ -11590,6 +11593,7 @@ def _prepare_response_labeled_eval_batches(
             distributed_pad_mode="empty",
             return_plan=True,
             completion_only_loss=_text_completion_only_loss_arg(args),
+            dataset_name="eval_dataset" if name is None else f"eval_dataset[{name!r}]",
         )
         return batches, response_masked_dataset
 
@@ -11600,12 +11604,12 @@ def _prepare_response_labeled_eval_batches(
             for key, value in trainer.eval_dataset.items():
                 if _is_mlx_lazy_text_source(value):
                     continue
-                _unused_batches, split_dataset = _create(value)
+                _unused_batches, split_dataset = _create(value, key)
                 trainer.eval_dataset[key] = split_dataset
             return False
         eval_batches = {}
         for key, value in trainer.eval_dataset.items():
-            split_batches, split_dataset = _create(value)
+            split_batches, split_dataset = _create(value, key)
             eval_batches[key] = split_batches
             trainer.eval_dataset[key] = split_dataset
     else:
