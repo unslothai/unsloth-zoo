@@ -37,7 +37,7 @@ from .vllm_qwen4_exp import is_qwen4_exp_config, qwen4_exp_empty_config_attrs
 # get_model_type returns the vision name, which transformers 5 renamed to qwen3_vl_vision.
 _CLAMP_BOUND_SUFFIXES = (".input_min", ".input_max", ".output_min", ".output_max")
 QWEN_VL_MERGED_QKV_TYPES = (
-    "qwen2_5_vl", "qwen3_vl", "qwen3_vl_vision",
+    "qwen2_5_vl", "qwen3_vl", "qwen3_vl_vision", "qwen3_vl_moe", "qwen3_vl_moe_vision",
     "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
     # Qwen3.8-Flash-Next: the checkpoint's vision_config says qwen4_exp, transformers' default qwen4_exp_vision
     "qwen4_exp", "qwen4_exp_vision",
@@ -721,12 +721,9 @@ def set_additional_modules(new_model, quant_state_dict, config):
         norm = torch.nn.Parameter(norm, requires_grad = False)
         getattr(language_model, norm_name).weight = norm
 
-    # LM Head: prefer text_config, as tie_word_embeddings can differ from config (e.g. Mistral3).
-    text_config = getattr(config, "text_config", config)
-    if getattr(text_config, "tie_word_embeddings", False):
-        lmhead_key = embed_tokens_key
-    else:
-        lmhead_key = "lm_head.weight"
+    # vLLM's weights decide whether the head is tied, not the config flags (transformers fills in flags the checkpoint omits).
+    has_head = any(key.startswith("lm_head.") for key in quant_state_dict)
+    lmhead_key = "lm_head.weight" if has_head else embed_tokens_key
 
     if lmhead_key in quant_state_dict:
         tagged = quant_state_dict[lmhead_key]
@@ -749,7 +746,8 @@ def set_additional_modules(new_model, quant_state_dict, config):
         else:
             new_model.lm_head = layer
 
-        if getattr(config, "tie_word_embeddings", False):
+        head_is_tied = weight.data_ptr() == _unwrap_tensor(quant_state_dict[embed_tokens_key]).data_ptr()
+        if head_is_tied and getattr(config, "tie_word_embeddings", False):
             if hasattr(new_model, "tie_weights"):
                 new_model.tie_weights()
             elif hasattr(language_model, "tie_weights"):

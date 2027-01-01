@@ -67,7 +67,7 @@ def _vllm_mixtral_from_hf(hf):
     model.layers = layers
     model.norm = _linear(sd["model.norm.weight"])
     root.model = model
-    root.lm_head = _linear(sd["lm_head.weight"]) if "lm_head.weight" in sd else model.embed_tokens
+    root.lm_head = model.embed_tokens if config.tie_word_embeddings else _linear(sd["lm_head.weight"])
     root.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
     engine = types.SimpleNamespace(model_executor = types.SimpleNamespace(
         driver_worker = types.SimpleNamespace(model_runner = types.SimpleNamespace(model = root))))
@@ -311,6 +311,50 @@ def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
     assert biases == config.num_hidden_layers
     with torch.no_grad():
         assert rebuilt(input_ids = torch.arange(1, 13)[None]).logits.isfinite().all()
+
+
+@pytest.mark.parametrize("vllm_ties", [False, True])
+@pytest.mark.parametrize("flag", [False, True])
+def test_vllm_decides_whether_the_head_is_tied(monkeypatch, vllm_ties, flag):
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny(monkeypatch)
+    llm, root = _vllm_mixtral_from_hf(hf)
+    if vllm_ties:
+        root.lm_head.weight = root.model.embed_tokens.weight
+    config.tie_word_embeddings = flag
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    assert quant_state_dict["lm_head.weight"].data_ptr() == root.lm_head.weight.data_ptr()
+
+
+@pytest.mark.parametrize("kind", ["same module", "quantized beside the embedding", "no lm_head"])
+def test_every_way_vllm_ties_the_head_stays_tied(monkeypatch, kind):
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny(monkeypatch)
+    llm, root = _vllm_mixtral_from_hf(hf)
+    table = root.model.embed_tokens.weight
+    config.tie_word_embeddings = kind == "no lm_head"
+    if kind == "same module":
+        root.lm_head = root.model.embed_tokens
+    elif kind == "no lm_head":
+        del root.lm_head
+    else:
+        root.lm_head = torch.nn.Module()
+        root.lm_head.weight = torch.nn.Parameter(
+            torch.zeros(table.shape[0], table.shape[1] // 8, dtype = torch.int32), requires_grad = False)
+        root.lm_head.online_lm_head_tied_weight = True
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    assert quant_state_dict["lm_head.weight"].data_ptr() == table.data_ptr()
+    assert quant_state_dict["lm_head.weight"].dtype == table.dtype
+
+
+def test_a_missing_head_of_an_untied_model_stops(monkeypatch):
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny(monkeypatch)
+    llm, root = _vllm_mixtral_from_hf(hf)
+    del root.lm_head
+    config.tie_word_embeddings = False
+    with pytest.raises(RuntimeError, match = "could not find lm_head"):
+        vllm_utils._get_vllm_state_dict(llm, config = config)
 
 
 def test_unknown_block_sparse_moe_models_are_refused(monkeypatch):
