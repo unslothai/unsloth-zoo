@@ -593,6 +593,34 @@ def test_unset_runner_keeps_routing_replay_on_v2(runner_env, monkeypatch, capsys
     assert "UNSLOTH_VLLM_REPLAYSSM=1 ignored: routing replay" in capsys.readouterr().out
 
 
+@pytest.mark.parametrize("version, pinned", [
+    ("0.31.0", "0"), ("0.32.0", "0"), ("0.33.0", "0"), ("0.33.0rc3", "0"),
+    ("0.34.0rc0", None), ("0.34.0", None), ("0.34.1rc1.dev12+gabcdef.cu130", None), ("0.36.0", None), ("1.0.0", None),
+])
+def test_replayssm_asks_for_the_v1_runner_only_below_vllm_034(runner_env, monkeypatch, version, pinned):
+    vu, versions = runner_env
+    versions["vllm"] = version
+    monkeypatch.delenv("UNSLOTH_VLLM_REPLAYSSM", raising = False)
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "")  # recorded, so the value the block sets is undone
+    monkeypatch.delenv("VLLM_USE_V2_MODEL_RUNNER")
+    args = {"model": "m"}
+    ns = _run_block(vu, monkeypatch, args)
+    assert args["use_replayssm"] is True
+    assert os.environ.get("VLLM_USE_V2_MODEL_RUNNER") == pinned
+    assert ns["_UNSLOTH_SET_V1_RUNNER"] is ns["block_locals"]["replayssm_set_runner"] is (pinned == "0")
+
+
+@pytest.mark.parametrize("version", ["0.33.0", "0.36.0"])
+@pytest.mark.parametrize("value", ["0", "1"])
+def test_replayssm_never_changes_a_runner_the_user_chose(runner_env, monkeypatch, version, value):
+    vu, versions = runner_env
+    versions["vllm"] = version
+    monkeypatch.delenv("UNSLOTH_VLLM_REPLAYSSM", raising = False)
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", value)
+    ns = _run_block(vu, monkeypatch, {"model": "m"})
+    assert os.environ["VLLM_USE_V2_MODEL_RUNNER"] == value and ns["_UNSLOTH_SET_V1_RUNNER"] is False
+
+
 def test_routing_replay_is_off_without_prefix_caching(runner_env, monkeypatch):
     vu, _ = runner_env
     args = dict(_replay_args(), enable_prefix_caching = False, async_scheduling = False)
