@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""Image chats with other role names train every turn; a turn the chat template leaves out stops the run."""
-
 import copy
 import pickle
 from types import SimpleNamespace
@@ -21,8 +19,7 @@ PART = (
     "{% if m['content'] is string %}{{ m['content'] }}{% else %}{% for p in m['content'] %}{% if p['type'] == 'image' %}"
     "<|vision_start|><|image_pad|><|vision_end|>{% else %}{{ p['text'] }}{% endif %}{% endfor %}{% endif %}<|im_end|>\n"
 )
-# Prints any role, as Qwen2.5-VL, Gemma 4 and Llama 3.2 Vision do; knows two names only, as Qwen3-VL does.
-ANY_ROLE = "{% for m in messages %}<|im_start|>{{ m['role'] }}\n" + PART + "{% endfor %}"
+ANY_ROLE ="{% for m in messages %}<|im_start|>{{ m['role'] }}\n" + PART + "{% endfor %}"
 CALLS = "{% for c in m['tool_calls'] or [] %}CALL {{ c['function']['name'] }} {% endfor %}"
 TWO_ROLES = (
     "{% for m in messages %}{% if m['role'] in ['user', 'assistant', 'tool'] %}<|im_start|>{{ m['role'] }}\n"
@@ -126,8 +123,7 @@ def test_the_template_in_use_decides(processor):
         collator = _collator(processor, TWO_ROLES, chat_template_kwargs = settings)
         row = named if settings else {**named, "chat_template_kwargs": {"chat_template": OWN_NAMES}}
         assert _batch(collator, row) == expected
-    # Set after the first batch, as `get_chat_template` on the processor does.
-    renamed = _batch(collator, plain)
+    renamed =_batch(collator, plain)
     assert _batch(collator, named) == renamed != expected
     collator.processor.chat_template = OWN_NAMES
     assert _batch(collator, named) == expected
@@ -147,8 +143,7 @@ def test_tool_calls_are_not_lost(processor):
     got = _batch(collator, {"messages": chat})
     decode = collator.processor.tokenizer.decode
     assert got == _batch(collator, {"messages": linked}) and "CALL crop" in decode(got["input_ids"][0])
-    # This one shows no `tool_calls`, so the call keeps its own name.
-    shown = decode(_batch(_collator(processor, ANY_ROLE), {"messages": chat})["input_ids"][0])
+    shown =decode(_batch(_collator(processor, ANY_ROLE), {"messages": chat})["input_ids"][0])
     assert f"<|im_start|>function_call\n{call}" in shown and "<|im_start|>observation\nSeen." in shown
     assert "<|im_start|>assistant\nThe square." in shown
 

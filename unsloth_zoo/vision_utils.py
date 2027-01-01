@@ -2336,13 +2336,12 @@ class UnslothVisionDataCollator:
         return collate_image_column_rows(self._collate_rows, examples, self._known_picture_rows, _tell_image_column)
 
     def _read_chat(self, example):
-        """`human` / `gpt` turns as the chat template knows them; stops at a turn that the template leaves out."""
         if not isinstance(example, Mapping): return example
         options = getattr(self, "chat_template_kwargs", None) or {}
         template = options.get("chat_template") or getattr(self.processor, "chat_template", None) or ""
         if isinstance(template, Mapping): template = "\n".join(map(str, template.values()))
         read = getattr(self, "_chat_reader", None)
-        # A trainer's copy of the collator renders with its own settings, and a template can be set later.
+        # A trainer's copy renders with its own settings, and a template can be set later.
         if read is None or read.template != template or read.render.__self__ is not self:
             self._chat_reader = read = _ChatReader(self._render_turns, template)
         names = ("prompt", "completion") if "prompt" in example and "completion" in example else \

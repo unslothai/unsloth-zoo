@@ -33,7 +33,6 @@ _CHAT_ROLE_ALIASES = {
 
 
 def _single_text(content):
-    """In chats with images the turns are lists of parts."""
     # All Unsloth Zoo code licensed under LGPLv3
     if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) and isinstance(content[0].get("text"), str):
         return content[0]["text"]

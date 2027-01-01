@@ -104,7 +104,6 @@ for knows, user, assistant in ((("human",), "human", "gpt"), (("gpt", "human"), 
             [{**row, "chat_template_kwargs": {"chat_template": t}} for row in make(chats)]
             for chats, t in ((_chats(user, assistant), template), (PLAIN, QUESTION_OR_ANSWER))
         )
-# Without `tool_calls` in the template, a call keeps its own name and is not lost.
 SAME["calls, template without calls"] = tuple(
     _rows(messages = chats, chat_template_kwargs = [{"chat_template": ANY_ROLE}] * len(TEXTS))
     for chats in (CALLS, [[{**turn, "role": {"human": "user", "gpt": "assistant"}.get(turn["role"], turn["role"])} for turn in chat] for chat in CALLS])
