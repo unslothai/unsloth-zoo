@@ -108,7 +108,6 @@ def _vllm_root():
 
 @pytest.mark.skipif(_vllm_root() is None, reason = "needs vLLM")
 def test_vllm_034_refuses_the_v1_runner(monkeypatch):
-    # The version load_vllm tests for is the one from which vLLM itself stops at VLLM_USE_V2_MODEL_RUNNER=0.
     from unsloth_zoo.routing_replay import _vllm_at_least
     from vllm.platforms.interface import Platform
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
@@ -159,7 +158,7 @@ def test_refusal_matcher_matches_vllm_replayssm_errors():
 @needs_replayssm_vllm
 def test_nemotron_h_declares_supports_replayssm():
     old = ("model_executor", "models", "nemotron_h.py")
-    moved = ("models", "nemotron_h", "common", "model.py")  # vLLM 0.36
+    moved = ("models", "nemotron_h", "common", "model.py")
     tree = _vllm_ast(*(old if _vllm_root().joinpath(*old).is_file() else moved))
     bases = {
         getattr(b, "id", getattr(b, "attr", None))
@@ -249,7 +248,6 @@ def test_mamba2_hybrid_hooks_count_the_ring(model_type):
 @needs_ring_helpers
 @pytest.mark.parametrize("model_type", sorted(_HF_CONFIGS))
 def test_mamba2_hybrid_hooks_count_the_speculative_ring(model_type):
-    # MambaMixer2.get_state_shape passes num_speculative_tokens; the class hook must size the same ring.
     import importlib
     import transformers
     from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator

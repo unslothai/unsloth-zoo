@@ -6408,7 +6408,7 @@ def _replayssm_ring_hooks(model_cls, n_groups_field):
             tp_world_size = vllm_config.parallel_config.tensor_parallel_size,
             logical_window = cache_config.replayssm_buffer_len,
             backend = vllm_config.mamba_config.backend,
-            # Speculation lengthens the layers' ring; a shorter one here would size the KV page too small.
+            # Speculation lengthens the layers' ring; omitting it undersizes the KV page.
             **({"num_speculative_tokens": vllm_config.num_speculative_tokens} if takes_spec else {}),
         )
 
@@ -8733,7 +8733,7 @@ def load_vllm(
                     "Set UNSLOTH_VLLM_REPLAYSSM=0 to turn it off."
                 )
                 # vLLM 0.31's Triton ReplaySSM needs Model Runner V1. Keep the env var set: vLLM caches it once the engine is up.
-                # vLLM 0.34 has only V2 and refuses to start with the env var at 0.
+                # vLLM 0.34 has only V2 and refuses VLLM_USE_V2_MODEL_RUNNER=0.
                 from .routing_replay import _vllm_at_least
                 if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ and not _vllm_at_least(0, 34):
                     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
