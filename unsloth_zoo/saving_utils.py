@@ -937,15 +937,13 @@ def _get_lora_scaling(module):
 pass
 
 
-# Trained parameters that belong to the adapter, or that the save writes by itself.
 _NO_BASE_WEIGHT = re.compile(
     r"\.lora_|\.modules_to_save\.|\.original_module\.|\.trainable_tokens_|\.token_adapter\.|_unsloth_mtp_head\."
 )
 
 
 def trained_base_weights(model):
-    """({name: module} whose weight trains, {name: bias} that trains, [other trained names]), all without those of the LoRA
-    and those offloaded from the model, which cannot train."""
+    """({name: module} of trained weights, {name: bias} of trained biases, [other names]); skips adapter, save-owned and offloaded params."""
     base = model.get_base_model() if isinstance(model, PeftModel) else model
     weights, biases, others = {}, {}, []
     vocab = []
@@ -956,7 +954,6 @@ def trained_base_weights(model):
         if not param.requires_grad or param.is_meta or not param.is_floating_point() or _NO_BASE_WEIGHT.search(f".{name}"): continue
         owner, _, leaf = name.rpartition(".")
         module = base.get_submodule(owner)
-        # The merge always takes the tables from the model.
         if any(module is table for table in vocab): continue
         # A quantized weight does not train, although a torchao load leaves `requires_grad` set.
         if (leaf == "weight" and check_if_quantized(module)) or type(param).__module__.startswith("torchao."): continue
@@ -980,7 +977,6 @@ pass
 
 
 def _trained_tensors(model, state_dict):
-    """{name: {name or tied name: tensor}} of what trained_base_weights finds, without the weights under a LoRA."""
     base = model.get_base_model() if isinstance(model, PeftModel) else model
     weights, biases, others = trained_base_weights(model)
     params = {f"{name}.weight" : module.weight for name, module in weights.items()}
@@ -997,23 +993,20 @@ def _trained_tensors(model, state_dict):
 pass
 
 
-# `score`, `classifier.0` or `classifier.dense`, but no layer of a stack; it sits beside the backbone.
 _NEW_HEAD = re.compile(r"[^.]+(\.\d+)?(\.[^.\d]+)*")
 
 
 def _place_trained_tensors(model, tensors, headers, model_class_name):
-    """({name in the checkpoint: tensor}, {name: module} of the heads it lacks, [other names it lacks])."""
     stored = {}
     for key, entry in ((k, v) for header in headers for k, v in header.items() if k != "__metadata__"):
         stored[re.sub(r"\.(weight_packed|qweight)$", ".weight", key)] = (
             tuple(entry["shape"]) if entry["dtype"] in ("BF16", "F16", "F32", "F64") else None)
     placed, left = {}, {}
-    # The renames know layers by their weight, so a bias is looked up as one.
+    # Renames key layers by their weight, so a bias is looked up as its layer's weight.
     for leaf in (".weight", ".bias", ""):
         def layer(name): return name.removesuffix(leaf) if leaf else name
         mine = lambda name: name.endswith(leaf) if leaf else not name.endswith((".weight", ".bias"))
         as_weights = {f"{layer(key)}.weight" : key for key in stored if mine(key)}
-        # Each name has a tensor object of its own, which tells its key after the renames.
         names = {id(tensor) : name for name, same in tensors.items() for n, tensor in same.items() if mine(n)}
         if not names: continue
         converted = _convert_lora_keys_to_safetensor_format(
@@ -1436,7 +1429,6 @@ pass
 def _get_vocab_overrides(vocab_modules, safetensor_keys, model_class_name, bias_overrides = ()):
     # A bias the trained-bias overrides already write (lora_bias, bias="all") stays theirs.
     if not vocab_modules: return {}
-    # Tensors from _place_trained_tensors have the checkpoint's name already.
     placed = {k: v for k, v in vocab_modules.items() if isinstance(v, torch.Tensor)}
     vocab_modules = {k: v for k, v in vocab_modules.items() if k not in placed}
     overrides = dict(_convert_lora_keys_to_safetensor_format(
@@ -6886,7 +6878,6 @@ def merge_and_overwrite_lora(
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
     if save_method in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel):
         _refuse_packed_quant_base(getattr(config, "quantization_config", None), getattr(config, "_name_or_path", ""), save_method)
-    # A temporary copy of the base holds its current weights.
     _keeps_all_training = save_method not in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel) \
         and not getattr(get_model_name, "is_temporary_copy", False)
     if _keeps_all_training:
@@ -7912,10 +7903,9 @@ def merge_and_overwrite_lora(
         _trained, _new_heads, _lost = _place_trained_tensors(model, _trained, [
             _read_shard_header(_deferred_sources.get(f) or os.path.join(save_directory, f))[1] for f in final_safetensors_list
         ], _merge_model_class_name)
-        if _lost and _keeps_all_training:  # the Hub gave no headers before the download
+        if _lost and _keeps_all_training:
             warnings.warn(f"Unsloth: the merged model lacks the training of {len(_lost)} base weights, for example `{_lost[0]}`.")
         for name, module in _new_heads.items():
-            # Written like a `modules_to_save` copy.
             lora_weights[name].module = types.SimpleNamespace(
                 modules_to_save = {"default" : module}, active_adapters = ["default"],
                 weight = module.weight, bias = getattr(module, "bias", None), parameters = module.parameters,

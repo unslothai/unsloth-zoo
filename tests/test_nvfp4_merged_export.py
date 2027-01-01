@@ -470,7 +470,7 @@ def test_an_fp8_checkpoint_without_an_adapter_ignores_its_16bit_sibling(resolved
     json.dump({**config, "quantization_config": quant}, open(os.path.join(own, "config.json"), "w"))
     out = str(tmp_path / "out")
     model = _loaded(sibling, own)
-    model.load_state_dict(decoded, strict = False)  # What a load of the FP8 folder holds.
+    model.load_state_dict(decoded, strict = False)
     saving_utils.merge_and_overwrite_lora(
         lambda *a, **k: str(tmp_path / resolved), model = model, tokenizer = None, save_directory = out,
         save_method = "merged_16bit", output_dtype = torch.bfloat16, without_adapter = True,

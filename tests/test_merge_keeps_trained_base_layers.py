@@ -130,7 +130,7 @@ def test_a_model_without_a_lora_writes_only_names_of_its_checkpoint(tmp_path, fa
         with torch.no_grad(): [p.add_(1) for p in norms]
     model.save_pretrained(tmp_path / "want")
     got, want = _plain_save(model, base, tmp_path / "out"), H.read_safetensors_dir(str(tmp_path / "want"))
-    if family != "mixtral": assert got.keys() == want.keys()  # the merge stacks its experts
+    if family != "mixtral": assert got.keys() == want.keys()
     both = got.keys() & want.keys()
     assert sum("norm" in name for name in both) >= len(norms)
     assert all(torch.equal(got[name], want[name]) for name in both)
