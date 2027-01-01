@@ -15,7 +15,7 @@ import transformers
 from packaging.version import Version
 from safetensors.torch import load_file, save_file
 
-from unsloth_zoo.cpu import FastCPUModel
+from unsloth_zoo.cpu import FastCPUModel, loader
 from unsloth_zoo.cpu.runtime import cpu_bf16_supported
 
 _E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
@@ -115,10 +115,11 @@ def load(monkeypatch):
     return _load
 
 
-@pytest.fixture(params = [True, False], ids = ["bf16_cpu", "no_bf16_cpu"])
-def native_bf16(request, monkeypatch):
-    """Without native bfloat16, weights asked for in bfloat16 are float32, and float32 ones are rounded to bfloat16."""
-    monkeypatch.setenv("UNSLOTH_CPU_BF16", str(int(request.param)))
+@pytest.fixture(params = ["bf16", "float32", "bf16_storage"])
+def cpu(request, monkeypatch):
+    """Without native bfloat16 a CPU computes in float32; one without AVX-512 also stores frozen Linears in bfloat16."""
+    monkeypatch.setenv("UNSLOTH_CPU_BF16", str(int(request.param == "bf16")))
+    monkeypatch.setattr(loader, "_fp32_frozen_storage_pays", lambda: request.param == "float32")
     cpu_bf16_supported.cache_clear()
     yield request.param
     cpu_bf16_supported.cache_clear()
@@ -193,7 +194,7 @@ def test_lora_trains_and_merges(load, tmp_path, monkeypatch, family, kind, froze
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))
-def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kind, native_bf16):
+def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kind, cpu):
     decoded = _checkpoint(tmp_path / "base", "llama", kind)
     monkeypatch.setattr(transformers.LlamaForCausalLM, "_keep_in_fp32_modules_strict", ["q_proj"], raising = False)
     model = load(tmp_path / "base", dtype = torch.bfloat16)
@@ -202,9 +203,9 @@ def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kin
     # transformers 4 keeps a quantized layer's codes in FP8 and decodes them to bfloat16, not float32.
     assert Version(transformers.__version__).major < 5 or kept == torch.float32
     assert set(params) == set(decoded) and not hasattr(model.config, "quantization_config")
-    others = torch.bfloat16 if native_bf16 else torch.float32
     for key, value in decoded.items():
-        assert params[key].dtype == (kept if ".q_proj." in key else others), key
+        in_bf16 = cpu == "bf16" or cpu == "bf16_storage" and "_proj." in key
+        assert params[key].dtype == (kept if ".q_proj." in key else torch.bfloat16 if in_bf16 else torch.float32), key
         torch.testing.assert_close(params[key].detach().float(), value, rtol = 2 ** -6, atol = 0)
     with torch.no_grad(), torch.autocast("cpu", torch.bfloat16):
         before = model(input_ids = torch.arange(1, 9)[None]).logits
@@ -213,7 +214,7 @@ def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kin
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))
-def test_grouped_layers_still_compute_in_groups(load, tmp_path, monkeypatch, kind, native_bf16):
+def test_grouped_layers_still_compute_in_groups(load, tmp_path, monkeypatch, kind, cpu):
     class GroupedLinear(torch.nn.Linear):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
@@ -236,7 +237,7 @@ def test_grouped_layers_still_compute_in_groups(load, tmp_path, monkeypatch, kin
     assert type(layer) is GroupedLinear and layer.n_groups == 2
     weight = layer.weight.detach()
     torch.testing.assert_close(
-        weight, decoded["model.layers.0.mlp.up_proj.weight"], rtol = 0 if native_bf16 else 2 ** -8, atol = 0)
+        weight, decoded["model.layers.0.mlp.up_proj.weight"], rtol = 0 if cpu == "bf16" else 2 ** -8, atol = 0)
     x = torch.randn(3, 64)
     want = torch.einsum("bgi,goi->bgo", x.view(3, 2, 32), weight.view(2, 32, 32))
     torch.testing.assert_close(layer(x), want.flatten(-2))
