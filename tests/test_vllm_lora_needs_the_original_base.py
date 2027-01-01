@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""vLLM keeps the original base weights. A LoRA whose init changed them is sent relative to the original ones, or not."""
 
 import sys
 import types
@@ -25,14 +24,13 @@ def _no_engine(monkeypatch):
     module = types.ModuleType("vllm.lora.request")
     module.LoRARequest = _Request
     monkeypatch.setitem(sys.modules, "vllm.lora.request", module)
-    monkeypatch.setattr(vu, "_check_lora_is_servable", lambda *a, **k: None)  # needs vLLM's own model
+    monkeypatch.setattr(vu, "_check_lora_is_servable", lambda *a, **k: None)
     monkeypatch.setattr(vu, "_vllm_lora_scales_per_module", lambda: True)
     monkeypatch.setattr(vu, "_LIVE_LORA_CONFIGS", {}, raising = False)
     monkeypatch.setattr(vu, "LORA_REQUEST_ID", 5, raising = False)
 
 
 def _trained(init, second = None, known = True, most = 16, **settings):
-    """A real PEFT model after one change of its LoRA. known: Unsloth kept the first adapter, as get_peft_model does."""
     torch.manual_seed(0)
     base = torch.nn.Sequential(*[torch.nn.Linear(16, 16, bias = False) for _ in range(2)])
     original = [layer.weight.detach().clone() for layer in base]
@@ -55,7 +53,6 @@ def _trained(init, second = None, known = True, most = 16, **settings):
 
 
 def _vllm_computes(request, original):
-    """Each layer as vLLM has it: the original weight and what the request says about the LoRA."""
     c, out = request.config, []
     for i, W in enumerate(original):
         A, B = (request.tensors[f"base_model.model.{i}.lora_{x}.weight"] for x in "AB")
@@ -85,7 +82,7 @@ def test_vllm_gets_the_model_in_training(tmp_path, init, settings):
     request = vu.load_lora(model, str(tmp_path / "live"), load_tensors = True)
     assert request.config["init_lora_weights"] is True and request.config["r"] == 8
     _same_model(request, model, original)
-    assert vu.get_peft_config(str(tmp_path / "live"))["r"] == 4  # the training config is not changed
+    assert vu.get_peft_config(str(tmp_path / "live"))["r"] == 4
     model.base_model.model[1].scaling["default"] *= 0.5
     _same_model(vu.load_lora(model, str(tmp_path / "live"), load_tensors = True), model, original)
 
@@ -106,12 +103,12 @@ def test_two_joined_loras(tmp_path):
     request = vu.load_lora(model, str(tmp_path / "live"), load_tensors = True)
     assert len(request.tensors) == 4 and request.config["r"] == 8
     _same_model(request, model, original)
-    model.save_pretrained(tmp_path / "saved")  # the folder itself holds only the first one
+    model.save_pretrained(tmp_path / "saved")
     with pytest.raises(NotImplementedError, match = STOP.format("pissa")):
         vu.load_lora(model, str(tmp_path / "saved"))
 
 
-@pytest.mark.parametrize("settings", [{}, {"rank_pattern": {"0": 2, "1": 2}}])  # vLLM checks r, not the tensors
+@pytest.mark.parametrize("settings", [{}, {"rank_pattern": {"0": 2, "1": 2}}])
 def test_the_rank_vllm_needs_is_named(tmp_path, settings):
     model, _ = _trained("olora", most = 7, **settings)
     with pytest.raises(NotImplementedError, match = r"(?s)olora.*max_lora_rank=8 .*fast_inference=False.*init_lora_weights=True"):
@@ -130,7 +127,7 @@ def test_stops_when_the_first_adapter_is_not_known(tmp_path, init, live):
 @pytest.mark.parametrize("init", ["corda", "astra", "loftq", "lora_ga"])
 def test_stops_for_every_init_that_changes_the_base(tmp_path, init):
     model, _ = _trained(True, known = False)
-    model.peft_config["default"].init_lora_weights = init  # the real ones need scipy or sample data
+    model.peft_config["default"].init_lora_weights = init
     model.save_pretrained(tmp_path / "lora")
     for live in (True, False):
         with pytest.raises(NotImplementedError, match = STOP.format(init)):

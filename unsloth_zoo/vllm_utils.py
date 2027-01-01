@@ -11707,13 +11707,11 @@ pass
 
 
 def _init_changes_the_base(init):
-    """These inits take the first adapter out of the base weights. vLLM keeps the original ones."""
     return isinstance(init, str) and init.lower().split("_niter_")[0] in ("pissa", "olora", "corda", "astra", "loftq", "lora_ga")
 pass
 
 
 def _lora_for_the_original_base(model, active, state_dict, peft_config):
-    """Same model for vLLM: W + s * B @ A - s0 * B0 @ A0 as a plain LoRA of twice the rank, made by Unsloth."""
     # All Unsloth Zoo code licensed under LGPLv3
     # An inactive adapter changed the base as well.
     changed = {name for name, config in model.peft_config.items() if _init_changes_the_base(getattr(config, "init_lora_weights", None))}
