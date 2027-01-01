@@ -352,6 +352,11 @@ def test_head_saves_need_a_tokenizer_and_leave_the_model_as_it_was(tmp_path):
     quantized.freeze()
     MLXRewardModel(quantized, pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
     assert isinstance(quantized.layers[0].self_attn.q_proj, nn.QuantizedLinear) and quantized.training, "saving left the live model as it was"
+    # A private save stays private, also when the new weights have another name.
+    (head := tmp_path / "head" / "reward_head.safetensors").chmod(0o600)
+    (tmp_path / "head" / "model.safetensors").chmod(0o640)
+    MLXRewardModel(_decoder(), pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
+    assert head.stat().st_mode & 0o777 == 0o600 and (tmp_path / "head" / "adapters.safetensors").stat().st_mode & 0o777 == 0o600
 
 
 def test_head_saves_and_refuses_a_model_of_another_width(tmp_path, monkeypatch):

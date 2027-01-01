@@ -105,7 +105,13 @@ def _replacing_saved_model(folder, model, keep_source=True):
         try:
             # A save that writes full weights needs none of the folder's own.
             keep = keep_source and not any(scratch.glob("model*.safetensors"))
-            stale = _stale_saved_files(folder, model, keep, (scratch / "tokenizer_config.json").is_file())
+            stale = list(_stale_saved_files(folder, model, keep, (scratch / "tokenizer_config.json").is_file()))
+            # Weights may replace weights of other names, and must not become readable to more users.
+            weights = [path for path in stale if path.suffix == ".safetensors"]
+            for item in scratch.iterdir():
+                earlier = [path for path in {folder / item.name, *(weights if item.suffix == ".safetensors" else ())} if path.exists()]
+                if earlier:
+                    utils._inherit_target_permissions(item, min(earlier, key=lambda path: path.stat().st_mode & 0o077))
             for item in [*stale, *(folder / i.name for i in scratch.iterdir())]:
                 if item.exists() and item.name not in aside:
                     os.replace(item, backup / item.name)
