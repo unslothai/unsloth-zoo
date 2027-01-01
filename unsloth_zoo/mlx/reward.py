@@ -183,7 +183,9 @@ def _save_language_model(model, folder, tokenizer=None):
         save(folder) if save is not None else save_trainable_adapters(model, folder)
     elif not lora or unbound:
         from .generate import _restore_training_flags, _snapshot_training_flags
+        from .loader import _refuse_offloaded
 
+        _refuse_offloaded(model, "saving full weights", needs_vision=False)
         if tokenizer is None:
             raise ValueError("Unsloth MLX: saving full weights needs the model's tokenizer.")
         # Weights as they are: the bound save_pretrained writes 16-bit by dequantizing the live model.
@@ -585,8 +587,10 @@ class MLXRewardModel(nn.Module):
 
     def _export(self, folder, tokenizer, architecture):
         from .generate import _restore_training_flags, _snapshot_training_flags
+        from .loader import _refuse_offloaded
         from .utils import save_merged_model
 
+        _refuse_offloaded(self.model, "saving full weights", needs_vision=False)
         modes = _snapshot_training_flags([module for _, module in self.model.named_modules()])
         try:
             save_merged_model(self.model, tokenizer, folder, dequantize=True, base_names=architecture is not None)

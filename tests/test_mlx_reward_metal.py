@@ -361,6 +361,12 @@ def test_head_saves_need_a_tokenizer_and_leave_the_model_as_it_was(tmp_path):
     with pytest.raises(ValueError, match = "tokenizer"):
         MLXRewardModel(_decoder(lora = False)).save_pretrained(tmp_path / "untokenized")
     assert not any((tmp_path / "untokenized").iterdir()), "refused before writing"
+    offloaded = MLXRewardModel(_decoder(lora = False), pad_token_id = PAD)
+    offloaded.model._unsloth_offload = {"embeddings": True}
+    for save in (offloaded.save_pretrained, offloaded.save_pretrained_merged):
+        with pytest.raises(ValueError, match = "inference only; saving full weights"):
+            save(tmp_path / "offloaded", _Tokenizer())
+    assert not any(tmp_path.glob("offloaded/*")), "nothing is written without the weights on disk"
     nn.quantize(quantized := _decoder(lora = False), group_size = 32)
     quantized.freeze()
     MLXRewardModel(quantized, pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
