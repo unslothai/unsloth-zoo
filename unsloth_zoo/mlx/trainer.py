@@ -10243,6 +10243,10 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         return tokenizer.apply_chat_template(turns, add_generation_prompt=True, tokenize=False,
                                              **_vlm_row_template_options(row, turns))
 
+    def chat(row):
+        messages = _row_chat(row if row.get("messages") else {**row, "messages": None})
+        return None if messages is None else _normalize_mlx_messages(messages, is_vlm=False)
+
     def prompt_length(row, ids, prompt, messages):
         prompt = prompt_text(row, prompt)
         bos = getattr(tokenizer, "bos_token_id", None)
@@ -10276,9 +10280,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         if _looks_like_mlx_chat_messages(row.get(field)) and field != "messages":
             row = {**row, "messages": row[field]}
         _refuse_images(row)
-        messages = _row_chat(row if row.get("messages") else {**row, "messages": None})
-        if messages is not None:
-            messages = _normalize_mlx_messages(messages, is_vlm=False)
+        messages = chat(row) if "input_ids" not in row else None
         prompt = row.get("prompt", row.get("original_prompt_text"))
         if "input_ids" not in row:
             if messages is None and "completion" in row and "prompt" in row and tokenizer is not None:
@@ -10310,9 +10312,11 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         labelled = tokens.get("labels", [])[:1] == [-100]
         if mask is not None:
             tokens["labels"] = _apply_mlx_text_label_masks(tokens["labels"] if labelled else ids, completion_mask=mask)
-        elif not labelled and (prompt is not None or messages is not None):
-            cut = prompt_length(row, ids, prompt, messages)
-            tokens["labels"] = [-100] * cut + ids[cut:]
+        elif not labelled:
+            messages = chat(row)
+            if prompt is not None or messages is not None:
+                cut = prompt_length(row, ids, prompt, messages)
+                tokens["labels"] = [-100] * cut + ids[cut:]
         return truncate(tokens)
 
     return _encoded_rows(dataset, encode, formatting_func)
@@ -10490,7 +10494,7 @@ def _vision_distillation_rows(trainer, dataset, args, limit, plain=None):
         return image_row(row)
 
     def encode(row, read, once):
-        turns = _chatml(row) if isinstance(row, collections.abc.Mapping) else row
+        turns = _chatml(row, rename_only=True) if isinstance(row, collections.abc.Mapping) else row
         if plain is not None and not (_row_has_images(turns) or _raw_row_has_audio(turns)):
             return plain(row)
         if "input_ids" in row or not any(key in row for key in ("prompt", "messages", "conversations")):
@@ -10565,7 +10569,7 @@ def _refuse_images(row):
     from .distill import _chatml
     from .utils import _raw_row_has_audio, _row_has_images
 
-    row = _chatml(row)
+    row = _chatml(row, rename_only=True)
     if _row_has_images(row) or _raw_row_has_audio(row):
         raise ValueError("Unsloth: this row holds images, video or audio. Use a vision student and a local teacher.")
 

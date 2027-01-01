@@ -1775,11 +1775,17 @@ def check_vision_teacher(student, teacher):
             "teacher of the student's model type.")
 
 
-def _chatml(example):
+def _chatml(example, rename_only = False):
+    """`rename_only` is for media checks, which also see columns that are not trained."""
     from unsloth_zoo.sharegpt_turns import _standardize_turns
-    row = dict(example)
+    names, row = {"from": "role", "value": "content"}, dict(example)
     for key in ("prompt", "completion", "messages", "conversations"):
-        if isinstance(row.get(key), list):
+        if not isinstance(row.get(key), list):
+            continue
+        if rename_only:
+            row[key] = [{names.get(name, name): held for name, held in turn.items()} if isinstance(turn, dict) else turn
+                        for turn in row[key]]
+        else:
             row[key] = _standardize_turns(row[key], row if key == "conversations" else {})
     if row.get("conversations") is not None:
         row["messages"] = row.pop("conversations")

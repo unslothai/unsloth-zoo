@@ -217,7 +217,6 @@ print("RESULT" + json.dumps(out))
 
 
 def test_the_cpu_trainer_trains_every_turn(tokenizer, tmp_path):
-    pytest.importorskip("trl")
     rows = {"messages": _rows(), "text": [{"text": "plain text"}] * 4}
     rows.update({f"{shape[0]}-{shape[2]}": _rows("conversations", *shape) for shape in SHAPES[:5]})
     rows["beside text"] = [dict(row, text = "plain text") for row in _rows("conversations", *SHAPES[1])][:4]
@@ -225,6 +224,8 @@ def test_the_cpu_trainer_trains_every_turn(tokenizer, tmp_path):
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": os.pathsep.join([path, os.environ.get("PYTHONPATH", "")])}
     run = subprocess.run([sys.executable, "-c", _CPU, NAME, str(tmp_path)], input = json.dumps(rows), capture_output = True,
                          text = True, env = env, timeout = 600)
+    if "No module named 'trl'" in run.stderr:
+        pytest.skip(reason = "TRL is not installed, as on a Mac")
     assert "RESULT" in run.stdout, run.stderr[-3000:]
     out = json.loads(run.stdout.split("RESULT")[1].splitlines()[0])
     expected, text, packed = out.pop("messages"), out.pop("text"), out.pop("packed messages")
@@ -263,6 +264,24 @@ def test_mlx_reads_chats_without_torch(mlx_utils, monkeypatch):
     expected = _rows()[0]["messages"]
     assert mlx_utils._row_chat(_rows()[0]) == expected
     for shape in SHAPES: assert mlx_utils._row_chat(_rows("conversations", *shape)[0]) == expected
+
+
+def test_mlx_checks_only_the_chats_it_trains(tokenizer, mlx_utils):
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+    unused = [{"from": "narrator", "value": None}]
+    ids = tokenizer("Hi there")["input_ids"]
+    for extra in ({"labels": [-100] + ids[1:]}, {"completion_mask": [0] + [1] * (len(ids) - 1)}):
+        row = {"input_ids": ids, **extra}
+        assert list(_chatml_rows([{**row, "conversations": unused}], tokenizer)) == list(_chatml_rows([row], tokenizer))
+    with pytest.raises(TypeError, match = "narrator"):
+        list(_chatml_rows([{"conversations": unused}], tokenizer))
+
+
+def test_mlx_does_not_repeat_a_merged_system_prompt(tokenizer, mlx_utils):
+    rows = _rows("conversations", *SHAPES[1], system = lambda i: "Be brief. ")
+    for row in rows: row["conversations"][0]["value"] = " Be brief.\n" + row["conversations"][0]["value"]
+    standard = dataset_utils.standardize_data_formats(datasets.Dataset.from_list(rows))
+    assert [mlx_utils._row_chat(row) for row in rows] == standard["conversations"][:]
 
 
 def test_mlx_text_keys_and_missing_text(mlx_utils):

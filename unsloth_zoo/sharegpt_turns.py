@@ -136,6 +136,9 @@ def _standardize_turns(turns, row):
     if any(message["role"] in _TOOL_ROLE_NAMES for message in messages): _link_tool_turns(messages)
     system = next((row[name] for name in _SYSTEM_COLUMN_NAMES if name in row), None) if sharegpt else None
     if isinstance(system, str) and system.strip() and not any(message["role"] == "system" for message in messages):
+        # to_sharegpt with a merged_prompt may already have put the system text here.
+        first = messages[0]["content"]
+        if isinstance(first, str) and first.lstrip().startswith(system.strip()): return messages
         messages.insert(0, {"role" : "system", "content" : system})
     return messages
 pass
