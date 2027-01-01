@@ -608,31 +608,47 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
         assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "hf"), dtype = "float32")[0]), mlx_scores(tuned.model), atol = 1e-4), f"{save.__name__} over the classifier"
 
 
+class _Weights(nn.Module):
+    def __init__(self, weight, **attributes):
+        super().__init__()
+        self.w = mx.array(weight)
+        for name, value in attributes.items():
+            setattr(self, name, value)
+
+
 @pytest.mark.parametrize("name", SUPPORTED_MLX_OPTIMIZERS)
 def test_every_mlx_optimizer_decays_as_torch_and_updates_float16(name):
     from unsloth_zoo.mlx.reward import build_optimizer
 
     weight, grad = np.array([[0.5, -1.0], [2.0, 0.25]], np.float32), np.array([[0.1, 0.0], [-0.3, 0.2]], np.float32)
     optimizer = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
-    optimizer.learning_rate, params = 0.1, {"w": mx.array(weight)}
+    optimizer.learning_rate, params = 0.1, _Weights(weight)
     assert ("8bit" in name) == hasattr(optimizer, "is_quantizable"), "8-bit options keep packed moments"
     for _ in range(2):
-        params = optimizer.apply_gradients({"w": mx.array(grad)}, params)
+        optimizer.update(params, {"w": mx.array(grad)})
     reference = {"adamw": torch.optim.AdamW, "adam": torch.optim.Adam, "sgd": torch.optim.SGD, "rmsprop": torch.optim.RMSprop, "adamax": torch.optim.Adamax, "adadelta": torch.optim.Adadelta, "adagrad": lambda *a, **k: torch.optim.Adagrad(*a, eps = 1e-10, **k)}
     if name in reference:
         expected = reference[name]([tensor := torch.tensor(weight, requires_grad = True)], lr = 0.1, weight_decay = 0.5)
         for _ in range(2):
             tensor.grad = torch.tensor(grad)
             expected.step()
-        assert np.allclose(np.array(params["w"]), tensor.detach().numpy(), atol = 1e-5), name
+        assert np.allclose(np.array(params.w), tensor.detach().numpy(), atol = 1e-5), name
     if name == "muon":
         plain, expected = optim.Muon(0.1, weight_decay = 0.0), mx.array(weight)
         for _ in range(2): expected = plain.apply_gradients({"w": mx.array(grad)}, {"w": expected * 0.95})["w"]  # noqa: E701
-        assert np.allclose(np.array(params["w"]), np.array(expected), atol = 1e-5), "Muon decays decoupled, as MLX SFT"
+        assert np.allclose(np.array(params.w), np.array(expected), atol = 1e-5), "Muon decays decoupled, as MLX SFT"
+        experts, moe = np.stack([weight, 3 * weight[::-1]]), build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
+        moe.learning_rate, stacked, alone = 0.1, _Weights(experts, num_experts = 2), [_Weights(expert) for expert in experts]
+        moe.update(stacked, {"w": mx.array(np.stack([grad, -2 * grad]))})
+        for model, gradient in zip(alone, (grad, -2 * grad)):
+            single = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
+            single.learning_rate = 0.1
+            single.update(model, {"w": mx.array(gradient)})
+        assert np.allclose(np.array(stacked.w), np.stack([np.array(model.w) for model in alone]), atol = 1e-5), "each expert is its own matrix"
     half = build_optimizer(MLXRewardConfig(output_dir = "o", optim = name), 0.5)
     half.learning_rate = 0.1
-    updated = half.apply_gradients({"w": mx.zeros((2, 2), mx.float16)}, {"w": mx.array(weight).astype(mx.float16)})["w"]
-    assert updated.dtype == mx.float16 and np.isfinite(np.array(updated)).all(), "a zero float16 gradient stays finite"
+    half.update(model := _Weights(weight.astype(np.float16)), {"w": mx.zeros((2, 2), mx.float16)})
+    assert model.w.dtype == mx.float16 and np.isfinite(np.array(model.w)).all(), "a zero float16 gradient stays finite"
 
 
 def test_reward_trainer_builds_the_configured_optimizer_without_decaying_norms(tmp_path):

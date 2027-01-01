@@ -1298,7 +1298,7 @@ def build_optimizer(args, weight_decay):
     import mlx.optimizers as optim
 
     from .optimizers_quantized import QuantizedMomentAdam, QuantizedMomentAdamW
-    from .trainer import _BiasCorrectedAdamax, _hf_optim_args, _normalize_mlx_optimizer_name, _resolve_adam_epsilon
+    from .trainer import _BiasCorrectedAdamax, _hf_optim_args, _PerExpertMuon, _normalize_mlx_optimizer_name, _resolve_adam_epsilon
 
     name, decay = _normalize_mlx_optimizer_name(args.optim), float(weight_decay or 0.0)
     beta1, beta2 = getattr(args, "adam_beta1", None), getattr(args, "adam_beta2", None)
@@ -1309,7 +1309,7 @@ def build_optimizer(args, weight_decay):
         "adamw": lambda: optim.AdamW(0.0, weight_decay=decay, bias_correction=True, **betas, **eps),
         "adamw_8bit": lambda: QuantizedMomentAdamW(0.0, weight_decay=decay, bias_correction=True, **betas, **eps),
         "adafactor": lambda: optim.Adafactor(0.0, relative_step=False, scale_parameter=False, weight_decay=decay),
-        "muon": lambda: optim.Muon(0.0, weight_decay=0.0),
+        "muon": lambda: _PerExpertMuon(0.0, weight_decay=0.0),
         "lion": lambda: optim.Lion(0.0, weight_decay=decay, **betas),
         "sgd": lambda: optim.SGD(0.0, weight_decay=decay),
     }
@@ -1323,13 +1323,17 @@ def build_optimizer(args, weight_decay):
     }
     optimizer = (native_decay.get(name) or l2_decay[name])()
     apply = optimizer.apply_single
-    # MLX's Muon would couple its decay into the momentum; it decays the parameter itself instead.
-    l2, shrink = (decay if name in l2_decay else 0.0), (decay if name == "muon" else 0.0)
+    l2 = decay if name in l2_decay else 0.0
+    if name == "muon":
+        # It knows stacked experts by identity, so it gets the parameter itself. Its own decay would enter the momentum.
+        optimizer.apply_single = lambda gradient, parameter, state: (
+            apply(gradient, parameter, state).astype(mx.float32)
+            - optimizer.learning_rate.astype(mx.float32) * decay * parameter.astype(mx.float32)).astype(parameter.dtype)
+        return optimizer
     # eps (1e-8) underflows to zero in float16, so a zero gradient would divide zero by zero.
     wide = lambda value: value.astype(mx.float32) if value.dtype == mx.float16 else value
-    decayed = lambda value: (value.astype(mx.float32) * (1 - optimizer.learning_rate.astype(mx.float32) * shrink)).astype(value.dtype)
     optimizer.apply_single = lambda gradient, parameter, state: apply(
-        wide(gradient) + l2 * wide(parameter), decayed(wide(parameter)) if shrink else wide(parameter), state).astype(parameter.dtype)
+        wide(gradient) + l2 * wide(parameter), wide(parameter), state).astype(parameter.dtype)
     return optimizer
 
 
