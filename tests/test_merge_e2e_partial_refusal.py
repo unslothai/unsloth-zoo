@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import os
 import collections
+import importlib.metadata
 
 import pytest
 import torch
+from packaging.version import Version
 
 import _merge_e2e_helpers as H
 
@@ -616,14 +618,20 @@ def test_the_lora_of_a_tied_head_is_no_reason_to_stop(tmp_path, monkeypatch, cap
     except TypeError: pytest.skip("this PEFT ties no LoRA")
     table, head = peft_model.base_model.model.model.embed_tokens, peft_model.base_model.model.lm_head
     if not hasattr(table, "lora_embedding_B"): pytest.skip("this PEFT ties no LoRA of an embedding")
-    with torch.no_grad(): table.lora_embedding_B["default"].fill_(0.1)
-    if one_lora_for_both and not torch.allclose(head.get_delta_weight("default"), table.get_delta_weight("default")):
-        pytest.skip("this PEFT ties only modules_to_save")
+    with torch.no_grad():
+        lora_A = table.lora_embedding_A["default"]
+        lora_A.copy_(torch.linspace(0.01, 0.1, lora_A.numel()).reshape(lora_A.shape))  # zero, unless PEFT shares the head's
+        table.lora_embedding_B["default"].fill_(0.1)
+    # PEFT 0.18 ties only modules_to_save: the merge must then say which of the two LoRAs it drops.
+    shared = torch.allclose(head.get_delta_weight("default"), table.get_delta_weight("default"))
+    assert shared is (one_lora_for_both and Version(importlib.metadata.version("peft")) >= Version("0.19.0"))
     want = table.base_layer.weight + table.get_delta_weight("default")
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
     torch.testing.assert_close(H.read_safetensors_dir(out_dir)["model.embed_tokens.weight"], want.data)
-    said = "`lm_head` is not merged, as the layer shares its weight with `model.embed_tokens`" in capsys.readouterr().out
-    assert said is not one_lora_for_both
+    printed = capsys.readouterr().out
+    said = "`lm_head` is not merged, as the layer shares its weight with `model.embed_tokens`" in printed
+    assert said is not shared
+    assert ("PEFT 0.19 or newer trains one LoRA for both" in printed) is said
 
 
 def _one_unplaced_lora(hidden = _H):
