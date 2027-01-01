@@ -7,8 +7,12 @@ import json
 import os
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
+import torch
+
+from unsloth_zoo.compiler import make_no_update_causal_mask
 
 _CHILD = r'''
 import contextlib, copy, importlib, io, json, sys
@@ -100,3 +104,68 @@ def test_compiled_decoder_ignores_future_tokens(tmp_path, model_type, class_name
     if attn == "sdpa":
         # Removal must still engage so SDPA keeps the memory saving.
         assert payload["patched"], payload
+
+
+LEFT, RIGHT, GAP, FULL = [0, 0, 1, 1], [1, 1, 0, 0], [1, 0, 1, 1], [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("by_name", [False, True])
+@pytest.mark.parametrize("mask, kept", [
+    (torch.tensor([FULL, LEFT]), True), (torch.tensor([FULL, GAP]), True), (torch.zeros(2, 1, 4, 4), True),
+    (torch.tensor([FULL, RIGHT]), False), (torch.tensor([FULL, FULL]), False), (None, False),
+], ids = ["left", "gap", "4d", "right", "full", "none"])
+def test_only_masks_that_change_the_answer_are_built(mask, kept, by_name):
+    class Model:
+        config = SimpleNamespace(_attn_implementation = "sdpa")
+
+        def _update_causal_mask(self, attention_mask, inputs_embeds):
+            return "built"
+
+    build = make_no_update_causal_mask(Model._update_causal_mask)
+    got = build(Model(), attention_mask = mask, inputs_embeds = None) if by_name else build(Model(), mask, None)
+    assert got == ("built" if kept else None)
+
+
+@pytest.fixture(params = ["Nemotron", "Olmoe"])
+def patched_model(request, monkeypatch):
+    import transformers
+    torch.manual_seed(0)
+    config = getattr(transformers, f"{request.param}Config")(
+        vocab_size = 64, hidden_size = 32, intermediate_size = 64, num_hidden_layers = 2, num_attention_heads = 4,
+        num_key_value_heads = 4, max_position_embeddings = 64, attn_implementation = "sdpa",
+    )
+    model = getattr(transformers, f"{request.param}ForCausalLM")(config).eval()
+    backbone = type(model.model)
+    if not hasattr(backbone, "_update_causal_mask"):
+        pytest.skip("this transformers builds the mask outside the model class")
+    monkeypatch.setattr(backbone, "_update_causal_mask", make_no_update_causal_mask(backbone._update_causal_mask))
+    return model
+
+
+def test_a_left_padded_row_answers_as_it_does_alone(patched_model):
+    model, row = patched_model, torch.randint(3, 64, (1, 5))
+    padded = torch.cat([torch.zeros(1, 7, dtype = torch.long), row], 1)
+    mask = (padded != 0).long()
+    options = dict(max_new_tokens = 8, do_sample = False, pad_token_id = 0, eos_token_id = None)
+    with torch.no_grad():
+        want, got = model(row).logits[:, -1], model(padded, attention_mask = mask).logits[:, -1]
+    torch.testing.assert_close(got, want, atol = 1e-4, rtol = 1e-4)
+    alone = model.generate(row, attention_mask = torch.ones_like(row), **options)
+    assert model.generate(padded, attention_mask = mask, **options)[:, 12:].tolist() == alone[:, 5:].tolist()
+
+
+def test_several_tokens_after_a_cache_read_the_whole_text(patched_model):
+    ids = torch.randint(3, 64, (2, 12))
+    with torch.no_grad():
+        want = patched_model(ids).logits[:, 8:]
+        cache = patched_model(ids[:, :8], use_cache = True).past_key_values
+        got = patched_model(ids[:, 8:], attention_mask = torch.ones_like(ids), past_key_values = cache).logits
+    torch.testing.assert_close(got, want, atol = 1e-4, rtol = 1e-4)
+
+
+def test_a_compiled_model_has_no_graph_break(patched_model):
+    ids = torch.randint(3, 64, (2, 12))
+    run = torch.compile(lambda mask: patched_model.model(ids, attention_mask = mask)[0], backend = "eager", fullgraph = True)
+    with torch.no_grad():
+        want = patched_model.model(ids)[0]
+        torch.testing.assert_close(run(torch.ones_like(ids)), want, atol = 1e-4, rtol = 1e-4)

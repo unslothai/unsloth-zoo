@@ -806,13 +806,28 @@ def no_update_causal_mask(*args, **kwargs):
 _MASK_FREE_ATTENTION = ("sdpa", "flash_attention_2", "flash_attention_3")
 
 
+def _needs_its_mask(mask, inputs = None):
+    """Causal attention without a mask reads pads that come before a token, and misplaces a chunk after a cache."""
+    if not isinstance(mask, torch.Tensor):
+        return False
+    if mask.dim() != 2 or torch.compiler.is_compiling():
+        return True
+    shape = getattr(inputs, "shape", inputs)
+    if isinstance(shape, tuple) and len(shape) > 1 and 1 < shape[1] < mask.shape[1]:
+        return True
+    real = mask != 0
+    return bool((real[:, 1:] & ~real[:, :-1]).any())
+
+
 def make_no_update_causal_mask(original):
     if getattr(original, "_unsloth_no_causal_mask", False):
         return original
 
     @functools.wraps(original)
     def _update_causal_mask(self, *args, **kwargs):
-        if getattr(getattr(self, "config", None), "_attn_implementation", None) in _MASK_FREE_ATTENTION:
+        mask = args[0] if args else kwargs.get("attention_mask")
+        if getattr(getattr(self, "config", None), "_attn_implementation", None) in _MASK_FREE_ATTENTION \
+            and not _needs_its_mask(mask, args[1] if len(args) > 1 else None):
             return None
         return original(self, *args, **kwargs)
 
