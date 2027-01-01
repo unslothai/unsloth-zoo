@@ -2282,7 +2282,9 @@ def test_train_on_responses_only_masks_unsized_text_lazily():
 class _PairTokenizer(_StreamingTextTokenizer):
     chat_template = "{{ messages }}"
 
-    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, return_dict=False, **_kwargs):
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, return_dict=False, continue_final_message=False, **_kwargs):
+        if add_generation_prompt and continue_final_message:
+            raise ValueError("continue_final_message and add_generation_prompt are not compatible")
         ids = super().apply_chat_template(messages, tokenize=True) + [20] * bool(add_generation_prompt)
         if not tokenize:
             return " ".join(map(str, ids))
@@ -2300,6 +2302,8 @@ _PAIRS = {  # row, trained when the completion alone counts, trained with comple
     "with its text": ({"prompt": _HISTORY, "completion": _turns((1, 4)), "text": "10 1 20 2 10 3 20 4"}, [4], [2, 4]),
     "another text": ({"prompt": _HISTORY, "completion": _turns((1, 4)), "text": "10 9 20 2 10 3 20 4"}, [4], [2, 4]),
     "plain text": ({"prompt": "10 1 20 2 10 3 20 ", "completion": "4"}, [4], [2, 4]),
+    "own options": ({"prompt": _HISTORY, "completion": _turns((1, 4)),
+                     "chat_template_kwargs": {"tokenize": True, "tools": [], "continue_final_message": True}}, [4], [2, 4]),
     "no history": ({"prompt": _turns((0, 1)), "completion": _turns((1, 4))}, [4], [4]),
     "messages": ({"messages": _HISTORY + _turns((1, 4))}, [2, 4], [2, 4]),
 }

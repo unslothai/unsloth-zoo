@@ -6315,9 +6315,9 @@ def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_
     prompt, completion = row["prompt"], row["completion"]
     if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
         prompt, completion = _normalize_mlx_messages(prompt), _normalize_mlx_messages(completion)
-        render = partial(
-            tokenizer.apply_chat_template, tokenize=False, tools=_mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}),
-        )
+        options = {"tools": _mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}), "tokenize": False}
+        options.pop("continue_final_message", None)  # refused beside add_generation_prompt
+        render = partial(tokenizer.apply_chat_template, **options)
         rendered = render(prompt, add_generation_prompt=True)
         if text.startswith(rendered):
             prompt = rendered
