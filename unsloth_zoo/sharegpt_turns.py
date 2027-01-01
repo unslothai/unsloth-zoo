@@ -139,3 +139,14 @@ def _standardize_turns(turns, row):
         messages.insert(0, {"role" : "system", "content" : system})
     return messages
 pass
+
+
+def _standardize_named_turns(row):
+    """For a stream's `map`: the ten rows looked at first do not show which role names come later."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    turns = row["conversations"]
+    if not turns or not any(
+        isinstance(turn, dict) and any(_is_other_role_name(turn.get(key)) for key in _ROLE_KEY_NAMES) for turn in turns
+    ): return {"conversations" : turns}
+    return {"conversations" : _standardize_turns(turns, row)}
+pass

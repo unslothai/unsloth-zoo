@@ -2529,7 +2529,7 @@ def _conversations_beside_trl(dataset, args, formatting_func):
     whose turns most templates leave out. Returns the dataset and the formatting_func that is still to run."""
     from datasets import Dataset
     from unsloth_zoo.dataset_utils import (
-        _conversations_as_messages, _first_conversation_turn, _has_other_role_names,
+        _conversations_as_messages, _first_conversation_turn, _has_other_role_names, _standardize_named_turns,
     )
     unchanged = dataset, formatting_func
     if (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
@@ -2540,7 +2540,9 @@ def _conversations_beside_trl(dataset, args, formatting_func):
         return unchanged
     reads = "from" in turn and "value" in turn
     if reads and not _has_other_role_names(dataset, "from"):
-        return unchanged
+        if isinstance(dataset, Dataset) or formatting_func is not None:
+            return unchanged
+        return dataset.map(_standardize_named_turns), None
     # As on the GPU route, every other source of text wins.
     field = getattr(args, "dataset_text_field", None) or "text"
     pair = "prompt" in first and "completion" in first

@@ -23,7 +23,7 @@ import torch
 from .prompt_completion_boundary import _find_run, _prompt_completion_boundary
 from .sharegpt_turns import (
     _CONTENT_KEY_NAMES, _ROLE_KEY_NAMES, _SYSTEM_COLUMN_NAMES, _TOOL_ROLE_NAMES,
-    _is_other_role_name, _link_tool_turns, _normalize_role_alias, _tool_calls_from_text,
+    _is_other_role_name, _link_tool_turns, _normalize_role_alias, _standardize_named_turns, _tool_calls_from_text,
 )
 from .chat_stops import _ChatStops, _added_tokens, _response_tokenizer, _tell_chat_stops
 # The datasets cache key of standardize_data_formats holds these names and their module.
@@ -3651,10 +3651,12 @@ def _conversations_as_messages(dataset, num_proc = None):
     turn = _first_conversation_turn(first)
     if (
         turn.get("role") is None or "content" not in turn
-        or any(isinstance(first.get(name), str) for name in _SYSTEM_COLUMN_NAMES)
+        or any(name in first for name in _SYSTEM_COLUMN_NAMES)
         or _has_other_role_names(dataset, "role")
     ):
         dataset = standardize_data_formats(dataset, num_proc = num_proc)
+    elif isinstance(dataset, IterableDataset):
+        dataset = dataset.map(_standardize_named_turns)
     return dataset.rename_column("conversations", "messages")
 pass
 

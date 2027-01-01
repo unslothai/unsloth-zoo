@@ -86,6 +86,18 @@ def test_a_system_column_becomes_the_system_turn(tokenizer, shape):
     assert _ids(tokenizer, rows) == expected
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_names_and_system_text_that_come_late(tokenizer, stream):
+    late = lambda rows: datasets.Dataset.from_list(rows).to_iterable_dataset() if stream else rows
+    for keys in (("from", "value"), ("role", "content")):
+        rows = _rows("conversations", *keys)
+        rows[-1] = _rows("conversations", *keys, "human", "gpt")[-1]
+        assert _ids(tokenizer, late(rows)) == _ids(tokenizer, _rows())
+    rows, messages = _rows("conversations", system = lambda i: "Be brief." if i == 11 else None), _rows()
+    messages[-1]["messages"].insert(0, {"role": "system", "content": "Be brief."})
+    assert _ids(tokenizer, late(rows)) == _ids(tokenizer, messages)
+
+
 @pytest.mark.parametrize("shape", SHAPES[1:5], ids = "-".join)
 def test_assistant_only_loss_and_responses_only(tokenizer, shape):
     rows = _rows("conversations", *shape)
@@ -193,6 +205,7 @@ out["formatted"] = [ids(human, formatting_func = formatted), ids(human, True, fo
 out["beside messages"], out["beside a prompt"] = ids(both), ids([dict(row, prompt = "hint") for row in human])
 pairs = [{"prompt": "One plus", "completion": " one"}] * 4
 out["pairs"], out["beside pairs"] = ids(pairs), ids([dict(row, **pair) for row, pair in zip(human, pairs)])
+out["late names"] = ids(rows["from-user"][:-1] + human[-1:], stream = True)
 out["refused"] = []
 for name in ("from", "value"):
     bad = json.loads(json.dumps(human))
@@ -204,6 +217,7 @@ print("RESULT" + json.dumps(out))
 
 
 def test_the_cpu_trainer_trains_every_turn(tokenizer, tmp_path):
+    pytest.importorskip("trl")
     rows = {"messages": _rows(), "text": [{"text": "plain text"}] * 4}
     rows.update({f"{shape[0]}-{shape[2]}": _rows("conversations", *shape) for shape in SHAPES[:5]})
     rows["beside text"] = [dict(row, text = "plain text") for row in _rows("conversations", *SHAPES[1])][:4]
