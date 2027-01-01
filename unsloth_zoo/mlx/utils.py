@@ -15693,6 +15693,9 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
     try:
         precreate_private_temp(tmp_file, target)
         mx.save_safetensors(str(tmp_file), tensors)
+        # The config written below replaces the one that the PEFT weights need.
+        if _holds_peft_adapter(path):
+            _move_aside_lora_adapter(path, "earlier_peft_adapter")
         _inherit_target_permissions(tmp_file, target)
         os.replace(tmp_file, target)
     except BaseException:
@@ -20127,14 +20130,21 @@ _LORA_ADAPTER_FILES = (
 )
 
 
-def _move_aside_lora_adapter(directory):
+_PEFT_WEIGHT_FILES = ("adapter_model.safetensors", "adapter_model.bin")
+
+
+def _holds_peft_adapter(directory):
+    return any((Path(directory) / name).is_file() for name in _PEFT_WEIGHT_FILES)
+
+
+def _move_aside_lora_adapter(directory, folder_name="lora_adapter_before_merge"):
     """Move an earlier adapter aside rather than delete it: it may be the only copy."""
-    if not (directory / "adapter_config.json").is_file():
+    if not (directory / "adapter_config.json").is_file() and not _holds_peft_adapter(directory):
         return
-    target, suffix = directory / "lora_adapter_before_merge", 1
+    target, suffix = directory / folder_name, 1
     while os.path.lexists(target):
         suffix += 1
-        target = directory / f"lora_adapter_before_merge_{suffix}"
+        target = directory / f"{folder_name}_{suffix}"
     target.mkdir(mode=0o700)
     moved = [directory / name for name in _LORA_ADAPTER_FILES if (directory / name).is_file()]
     # Resolve the entire chain before moving any of its targets.
@@ -20368,9 +20378,9 @@ def _push_lora_adapters_to_hub(
     keep_card = prepare_mlx_card(api, repo_id, revision, save_directory, tags, adapter_format)
 
     # Allow-list: never push stale merged-model artifacts or GGUF exports to the adapter repo.
-    weights, stale = "adapters.safetensors", "adapter_model.safetensors"
+    weights, stale = "adapters.safetensors", list(_PEFT_WEIGHT_FILES)
     if adapter_format == "peft":
-        weights, stale = stale, weights
+        weights, stale = "adapter_model.safetensors", ["adapters.safetensors"]
     _lora_allow_patterns = [
         weights,
         "adapter_config.json",
@@ -20405,7 +20415,7 @@ def _push_lora_adapters_to_hub(
             revision=revision,
             allow_patterns=_lora_allow_patterns,
             # A repo holding both formats does not load; the stale weights are deleted.
-            **({"delete_patterns": [stale]} if adapter_format == "peft" else {}),
+            delete_patterns=stale,
         )
     except (AttributeError, TypeError) as exc:
         if _caller_wants_commit_metadata:
@@ -20457,6 +20467,40 @@ def _save_peft_adapter_into(model, save_directory):
                 part.unlink(missing_ok=True)
 
 
+def _hub_holds_peft_adapter(repo_id, token=None, revision=None):
+    from huggingface_hub import HfApi
+    try:
+        files = set(HfApi(token=token).list_repo_files(repo_id, revision=revision))
+    except Exception:  # no such repo yet, or an upload that will say itself what is wrong
+        return False
+    return not files.isdisjoint(_PEFT_WEIGHT_FILES) and "adapters.safetensors" not in files
+
+
+def _save_adapter_in_the_format_there(model, folder, save_mlx, repo_id=None, token=None, revision=None):
+    """Saves the LoRA into `folder` and returns its format: PEFT where a PEFT LoRA is, in the folder or the Hub repo,
+    else MLX through `save_mlx`. A LoRA that PEFT cannot hold is saved in the MLX format: a training must not end unsaved."""
+    folder = Path(folder)
+    place = None
+    if not (folder / "adapters.safetensors").exists():
+        if _holds_peft_adapter(folder):
+            place = str(folder)
+        elif repo_id is not None and _hub_holds_peft_adapter(repo_id, token, revision):
+            place = repo_id
+    if place is not None:
+        try:
+            _save_peft_adapter_into(model, folder)
+        except Exception as error:
+            print(f"Unsloth: {place} holds a PEFT LoRA, but this LoRA is saved in the MLX format: {error}")
+        else:
+            print(
+                f"Unsloth: Saved the LoRA in the PEFT format, because {place} holds a PEFT LoRA. "
+                "For the MLX format use model.save_pretrained(..., adapter_format = 'mlx')."
+            )
+            return "peft"
+    save_mlx()
+    return "mlx"
+
+
 _CUDA_SAVE_METHODS = ("fp8", "mxfp4", "nvfp4", "mxfp8", "lora_server")
 
 
@@ -20477,7 +20521,7 @@ def mlx_save_method(value, is_name=False):
 
 
 def check_adapter_format(adapter_format, method):
-    if adapter_format not in ("mlx", "peft"):
+    if adapter_format not in (None, "mlx", "peft"):
         raise ValueError(f"Unsloth MLX: adapter_format={adapter_format!r}; expected 'mlx' or 'peft'.")
     if adapter_format == "peft" and method != "lora":
         warnings.warn(f"Unsloth: adapter_format='peft' has no effect with save_method={method!r}, which saves no adapter.")
@@ -20497,10 +20541,11 @@ def save_pretrained_merged(
     commit_description=None,
     create_pr=False,
     revision=None,
-    adapter_format="mlx",
+    adapter_format=None,
 ):
     """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
-    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read."""
+    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read. Default: peft where the folder
+    or the Hub repo holds a PEFT LoRA, else mlx."""
     method = mlx_save_method(save_method or "lora")
     check_adapter_format(adapter_format, method)
 
@@ -20528,12 +20573,16 @@ def save_pretrained_merged(
             )
             for key in trainable
         )
+        save_mlx = partial(save_trainable_adapters if has_non_lora_trainable else save_lora_adapters, model, save_directory)
         if adapter_format == "peft":
             _save_peft_adapter_into(model, save_directory)
-        elif has_non_lora_trainable:
-            save_trainable_adapters(model, save_directory)
+        elif adapter_format == "mlx":
+            save_mlx()
         else:
-            save_lora_adapters(model, save_directory)
+            adapter_format = _save_adapter_in_the_format_there(
+                model, save_directory, save_mlx,
+                (repo_id or Path(save_directory).name) if push_to_hub else None, token, revision,
+            )
         try:
             _save_tokenizer(tokenizer, save_directory)
         except Exception:
