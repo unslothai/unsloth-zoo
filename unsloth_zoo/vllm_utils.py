@@ -11708,7 +11708,7 @@ pass
 
 def _init_changes_the_base(init):
     """These inits take the first adapter out of the base weights. vLLM keeps the original ones."""
-    return isinstance(init, str) and init.lower().split("_niter_")[0] in ("pissa", "olora", "corda", "loftq", "lora_ga")
+    return isinstance(init, str) and init.lower().split("_niter_")[0] in ("pissa", "olora", "corda", "astra", "loftq", "lora_ga")
 pass
 
 
@@ -11724,7 +11724,8 @@ def _lora_for_the_original_base(model, active, state_dict, peft_config):
         except ImportError: pass
         else: converted = lora_on_original_base(model, active, state_dict, peft_config)
     if converted is not None:
-        rank = max(v.shape[0] for k, v in converted[0].items() if ".lora_A." in k)
+        # vLLM checks r itself, also when rank_pattern lowers every layer.
+        rank = max(converted[1]["r"], *(v.shape[0] for k, v in converted[0].items() if ".lora_A." in k))
         most = _vllm_max_lora_rank(model)
         if most is None or rank <= most: return converted
     _refuse_changed_base(", ".join(sorted({repr(model.peft_config[n].init_lora_weights) for n in changed})), rank)
@@ -11785,8 +11786,8 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
             except Exception:
                 _saved_peft_config = None
         if _saved_peft_config is not None and _init_changes_the_base(_saved_peft_config.get("init_lora_weights", None)):
-            # Only the LoRA in training still knows what its init took out of the base.
-            if not _saved_adapter_matches_live(model, save_directory):
+            # Only the LoRA in training still knows what its init took out of the base. The folder holds one adapter.
+            if len(_active_lora_adapters(model)) > 1 or not _saved_adapter_matches_live(model, save_directory):
                 _refuse_changed_base(repr(_saved_peft_config["init_lora_weights"]), source = save_directory)
             return _build_lora_request(model, _saved_adapter_config_directory(), True, lora_request_id)
         # Path loading skips the expert rename, lone-pair padding and rescale: send tensors when any applies.

@@ -106,10 +106,14 @@ def test_two_joined_loras(tmp_path):
     request = vu.load_lora(model, str(tmp_path / "live"), load_tensors = True)
     assert len(request.tensors) == 4 and request.config["r"] == 8
     _same_model(request, model, original)
+    model.save_pretrained(tmp_path / "saved")  # the folder itself holds only the first one
+    with pytest.raises(NotImplementedError, match = STOP.format("pissa")):
+        vu.load_lora(model, str(tmp_path / "saved"))
 
 
-def test_the_rank_vllm_needs_is_named(tmp_path):
-    model, _ = _trained("olora", most = 7)
+@pytest.mark.parametrize("settings", [{}, {"rank_pattern": {"0": 2, "1": 2}}])  # vLLM checks r, not the tensors
+def test_the_rank_vllm_needs_is_named(tmp_path, settings):
+    model, _ = _trained("olora", most = 7, **settings)
     with pytest.raises(NotImplementedError, match = r"(?s)olora.*max_lora_rank=8 .*fast_inference=False.*init_lora_weights=True"):
         vu.load_lora(model, str(tmp_path / "live"), load_tensors = True)
 
@@ -121,6 +125,16 @@ def test_stops_when_the_first_adapter_is_not_known(tmp_path, init, live):
     model.save_pretrained(tmp_path / "lora")
     with pytest.raises(NotImplementedError, match = STOP.format(init)):
         vu.load_lora(model, str(tmp_path / "lora"), load_tensors = live)
+
+
+@pytest.mark.parametrize("init", ["corda", "astra", "loftq", "lora_ga"])
+def test_stops_for_every_init_that_changes_the_base(tmp_path, init):
+    model, _ = _trained(True, known = False)
+    model.peft_config["default"].init_lora_weights = init  # the real ones need scipy or sample data
+    model.save_pretrained(tmp_path / "lora")
+    for live in (True, False):
+        with pytest.raises(NotImplementedError, match = STOP.format(init)):
+            vu.load_lora(model, str(tmp_path / "lora"), load_tensors = live)
 
 
 def test_stops_when_another_lora_changed_the_base(tmp_path):
