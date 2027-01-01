@@ -208,7 +208,7 @@ def _load_lora_from_disk(monkeypatch, tmp_path, names):
     checked = {}
     monkeypatch.setattr(vu, "_check_lora_is_servable",
                         lambda model, keys, source, peft_config: checked.setdefault("keys", list(keys)))
-    monkeypatch.setattr(vu, "get_peft_config", lambda save_directory: "PEFT_CONFIG")
+    monkeypatch.setattr(vu, "get_peft_config", lambda save_directory: {"r": 2, "lora_alpha": 2})
 
     class FakeLoRARequest:
         def __init__(self, name, int_id, path = None, lora_tensors = None, lora_config = None):
@@ -230,7 +230,7 @@ def test_a_saved_gemma4_adapter_is_remapped_on_the_default_path(monkeypatch, tmp
         "base_model.model.model.language_model.embed_tokens.lora_embedding_A",
         "base_model.model.model.language_model.embed_tokens.lora_embedding_B",
     }
-    assert request.path is None and request.lora_config == "PEFT_CONFIG"
+    assert request.path is None and request.lora_config == {"r": 2, "lora_alpha": 2}
     assert set(request.lora_tensors) == expected
     assert set(checked) == expected
     assert torch.equal(

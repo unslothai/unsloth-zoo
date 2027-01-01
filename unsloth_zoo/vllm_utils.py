@@ -9216,18 +9216,27 @@ def _live_lora_config(model, save_directory):
 pass
 
 
+def _vllm_max_lora_rank(model):
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        engine = model.vllm_engine.llm_engine
+        lora_config = getattr(getattr(engine, "vllm_config", None), "lora_config", None) \
+            or getattr(engine, "lora_config", None)
+        return lora_config.max_lora_rank
+    except Exception:
+        return None
+pass
+
+
 def _check_lora_rank_fits(model, save_directory):
     """vLLM raises this inside its step and keeps the request scheduled, failing every later generate."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         # Only r, as vLLM's validate_legal: a rank_pattern entry may match no saved tensor.
         r = get_peft_config(save_directory).get("r", None)
-        engine = model.vllm_engine.llm_engine
-        lora_config = getattr(getattr(engine, "vllm_config", None), "lora_config", None) \
-            or getattr(engine, "lora_config", None)
-        max_lora_rank = lora_config.max_lora_rank
     except Exception:
         return
+    max_lora_rank = _vllm_max_lora_rank(model)
     if isinstance(r, int) and isinstance(max_lora_rank, int) and r > max_lora_rank:
         raise ValueError(
             f"Unsloth: The LoRA adapter in {save_directory} has r = {r} (its adapter_config.json), "
@@ -11210,8 +11219,14 @@ pass
 def _merged_rollout_config_directory(request):
     # Never the load_lora(path) folder: it may be read-only, and a rewrite changes the request's stamp.
     # All Unsloth Zoo code licensed under LGPLv3
-    global _SAVED_ADAPTER_CONFIG_DIRECTORY
     if not isinstance(request, _SavedAdapterMergedRequest): return request.save_directory
+    return _saved_adapter_config_directory()
+pass
+
+
+def _saved_adapter_config_directory():
+    # All Unsloth Zoo code licensed under LGPLv3
+    global _SAVED_ADAPTER_CONFIG_DIRECTORY
     if _SAVED_ADAPTER_CONFIG_DIRECTORY is None:
         import tempfile
         _SAVED_ADAPTER_CONFIG_DIRECTORY = tempfile.mkdtemp(prefix = "unsloth_saved_adapter_config_")
@@ -11694,6 +11709,41 @@ def _join_active_loras(model, names, peft_config, state_dict):
 pass
 
 
+def _init_changes_the_base(init):
+    return isinstance(init, str) and init.lower().split("_niter_")[0] in ("pissa", "olora", "corda", "astra", "loftq", "lora_ga")
+pass
+
+
+def _lora_for_the_original_base(model, active, state_dict, peft_config):
+    # All Unsloth Zoo code licensed under LGPLv3
+    # An inactive adapter changed the base as well.
+    changed = {name for name, config in model.peft_config.items() if _init_changes_the_base(getattr(config, "init_lora_weights", None))}
+    if not changed: return state_dict, peft_config
+    converted = rank = None
+    if changed.issubset(active):
+        try: from unsloth.models._utils import lora_on_original_base
+        except ImportError: pass
+        else: converted = lora_on_original_base(model, active, state_dict, peft_config)
+    if converted is not None:
+        # vLLM checks r itself, also when rank_pattern lowers every layer.
+        rank = max(converted[1]["r"], *(v.shape[0] for k, v in converted[0].items() if ".lora_A." in k))
+        most = _vllm_max_lora_rank(model)
+        if most is None or rank <= most: return converted
+    _refuse_changed_base(", ".join(sorted({repr(model.peft_config[n].init_lora_weights) for n in changed})), rank)
+pass
+
+
+def _refuse_changed_base(init, rank = None, source = "the training model"):
+    # All Unsloth Zoo code licensed under LGPLv3
+    raise NotImplementedError(
+        f"Unsloth: fast_inference=True cannot sample from the LoRA in {source}. Its init_lora_weights={init} changed the "
+        "base weights, but vLLM has the original ones, so the samples would come from another model than the one in "
+        "training.\n" + (f"Load the model with max_lora_rank={rank} (vLLM needs twice the rank for it), or with "
+        if rank else "Load the model with ") + "fast_inference=False, or use init_lora_weights=True in get_peft_model."
+    )
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11705,6 +11755,9 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         peft_config = _live_lora_config(model, save_directory)
         state_dict = _lora_tensors_for_vllm(model, reuse_gathered)
         active = _active_lora_adapters(model)
+        state_dict, peft_config = _lora_for_the_original_base(
+            model, active if len(active) > 1 else [_lora_adapter_name(model)], state_dict, peft_config,
+        )
         if len(active) > 1:
             peft_config, state_dict, parts = _join_active_loras(model, active, peft_config, state_dict)
         else:
@@ -11733,6 +11786,11 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
+        if _saved_peft_config is not None and _init_changes_the_base(_saved_peft_config.get("init_lora_weights", None)):
+            # Only the LoRA in training still knows what its init took out of the base.
+            if len(_active_lora_adapters(model)) > 1 or not _saved_adapter_matches_live(model, save_directory):
+                _refuse_changed_base(repr(_saved_peft_config["init_lora_weights"]), source = save_directory)
+            return _build_lora_request(model, _saved_adapter_config_directory(), True, lora_request_id)
         # Path loading skips the expert rename, lone-pair padding and rescale: send tensors when any applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0
