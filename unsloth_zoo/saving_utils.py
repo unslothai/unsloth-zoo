@@ -599,6 +599,7 @@ pass
 def _with_live_vocab_rows(W, live, chunk = 8192):
     # Edits W in place: callers pass a private buffer. float8 and int live weights are skipped as scaled codes.
     if not live.dtype.is_floating_point or live.element_size() < 2: return W
+    if not live.dim(): return W if torch.equal(W.to(live.dtype), live.detach().to(W.device)) else live.detach().to(W.device, W.dtype)
     rows, old = live.shape[0], W.shape[0]
     out = W if rows == old else W[:rows] if rows < old else torch.cat([W, W.new_zeros(rows - old, *W.shape[1:])])
     for i in range(0, min(rows, old), chunk):
@@ -933,6 +934,104 @@ def _get_lora_scaling(module):
         return module.scaling[active_adapter]
     except Exception:
         return 0.0
+pass
+
+
+_NO_BASE_WEIGHT = re.compile(
+    r"\.lora_|\.modules_to_save\.|\.original_module\.|\.trainable_tokens_|\.token_adapter\.|_unsloth_mtp_head\."
+)
+
+
+def trained_base_weights(model):
+    """({name: module} of trained weights, {name: bias} of trained biases, [other names]); skips adapter, save-owned and offloaded params."""
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    weights, biases, others = {}, {}, []
+    vocab = []
+    for getter in ("get_input_embeddings", "get_output_embeddings"):
+        try: vocab.append(getattr(base, getter)())
+        except Exception: pass
+    for name, param in base.named_parameters():
+        if not param.requires_grad or param.is_meta or not param.is_floating_point() or _NO_BASE_WEIGHT.search(f".{name}"): continue
+        owner, _, leaf = name.rpartition(".")
+        module = base.get_submodule(owner)
+        if any(module is table for table in vocab): continue
+        # A quantized weight does not train, although a torchao load leaves `requires_grad` set.
+        if (leaf == "weight" and check_if_quantized(module)) or type(param).__module__.startswith("torchao."): continue
+        if leaf == "bias":
+            biases[owner.removesuffix(".base_layer")] = param
+        elif leaf == "weight" and not owner.endswith(".base_layer"):
+            weights[owner] = module
+        else:
+            others.append(name)
+    return weights, biases, others
+pass
+
+
+def _refuse_trained_weights_the_merge_leaves_out(names):
+    if names: raise RuntimeError(
+        f"Unsloth: {len(names)} weights of the base model were trained beside the LoRA, for example `{names[0]}`, and "
+        "this merge reads them from the original checkpoint, so it would leave their training out. Nothing was written. "
+        "Update Unsloth, or save with `model.merge_and_unload().save_pretrained(...)`."
+    )
+pass
+
+
+def _trained_tensors(model, state_dict):
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    weights, biases, others = trained_base_weights(model)
+    params = {f"{name}.weight" : module.weight for name, module in weights.items()}
+    params.update((f"{name}.bias", bias) for name, bias in biases.items())
+    params.update((name, base.get_parameter(name)) for name in others if ".base_layer." not in name)
+    if not params: return {}
+    tied = defaultdict(set)
+    for name, param in base.named_parameters(remove_duplicate = False): tied[id(param)].add(name)
+    # Block swapping empties the parameters; the state dict has their values.
+    return {name : {
+        n : (state_dict[n] if isinstance(state_dict.get(n), torch.Tensor) else param).detach()
+        for n in (name, *sorted(tied[id(param)] - {name, name.replace(".bias", ".base_layer.bias")}))
+    } for name, param in params.items()}
+pass
+
+
+_NEW_HEAD = re.compile(r"[^.]+(\.\d+)?(\.[^.\d]+)*")
+
+
+def _place_trained_tensors(model, tensors, headers, model_class_name):
+    stored = {}
+    for key, entry in ((k, v) for header in headers for k, v in header.items() if k != "__metadata__"):
+        stored[re.sub(r"\.(weight_packed|qweight)$", ".weight", key)] = (
+            tuple(entry["shape"]) if entry["dtype"] in ("BF16", "F16", "F32", "F64") else None)
+    placed, left = {}, {}
+    # Renames key layers by their weight, so a bias is looked up as its layer's weight.
+    for leaf in (".weight", ".bias", ""):
+        def layer(name): return name.removesuffix(leaf) if leaf else name
+        mine = lambda name: name.endswith(leaf) if leaf else not name.endswith((".weight", ".bias"))
+        as_weights = {f"{layer(key)}.weight" : key for key in stored if mine(key)}
+        names = {id(tensor) : name for name, same in tensors.items() for n, tensor in same.items() if mine(n)}
+        if not names: continue
+        converted = _convert_lora_keys_to_safetensor_format(
+            defaultdict(lambda: None, {layer(n) : tensor for same in tensors.values() for n, tensor in same.items() if mine(n)}),
+            list(as_weights), model_class_name = model_class_name,
+        )
+        # Those gone from `converted` are part of a bias that the checkpoint stores fused.
+        left.update(dict.fromkeys((names[id(tensor)] for tensor in converted.values() if id(tensor) in names), False))
+        for key, tensor in converted.items():
+            found = as_weights.get(f"{key}.weight") or as_weights.get(f"{key}.linear.weight")
+            name = names.get(id(tensor))
+            if found is None: continue
+            if stored[found] in (None, tuple(tensor.shape)):
+                placed[found] = tensor
+                left.pop(name, None)
+            elif name in left: left[name] = True
+    base = model.get_base_model() if isinstance(model, PeftModel) else model
+    backbone, heads = getattr(base, "base_model_prefix", ""), {}
+    for name, other_shape in list(left.items()):
+        owner, _, leaf = name.rpartition(".")
+        if not other_shape and leaf in ("weight", "bias") and _NEW_HEAD.fullmatch(owner) \
+            and backbone in base._modules and not name.startswith(f"{backbone}."):
+            heads[owner] = base.get_submodule(owner)
+            del left[name]
+    return placed, heads, list(left)
 pass
 
 
@@ -1330,6 +1429,8 @@ pass
 def _get_vocab_overrides(vocab_modules, safetensor_keys, model_class_name, bias_overrides = ()):
     # A bias the trained-bias overrides already write (lora_bias, bias="all") stays theirs.
     if not vocab_modules: return {}
+    placed = {k: v for k, v in vocab_modules.items() if isinstance(v, torch.Tensor)}
+    vocab_modules = {k: v for k, v in vocab_modules.items() if k not in placed}
     overrides = dict(_convert_lora_keys_to_safetensor_format(
         defaultdict(lambda: None, {n: w for n, (w, _) in vocab_modules.items() if w is not None}),
         safetensor_keys, model_class_name = model_class_name,
@@ -1337,6 +1438,7 @@ def _get_vocab_overrides(vocab_modules, safetensor_keys, model_class_name, bias_
     biases = defaultdict(lambda: None, {n: b for n, (_, b) in vocab_modules.items() if b is not None})
     for key, bias in _get_bias_overrides(biases, safetensor_keys, model_class_name).items():
         if key not in bias_overrides: overrides[key] = bias
+    overrides.update((k.removesuffix(".weight"), v) for k, v in placed.items() if k not in bias_overrides)
     return overrides
 pass
 
@@ -4238,7 +4340,7 @@ def prepare_saving(
         return_state_dict = True,
     )
     # Before the repository and the folder exist: a refusal leaves nothing behind.
-    if check_loras is not None: check_loras(lora_weights)
+    if check_loras is not None: check_loras(lora_weights, state_dict)
 
     if push_to_hub:
         if token is None: token = get_token()
@@ -6776,6 +6878,10 @@ def merge_and_overwrite_lora(
     without_adapter = without_adapter and save_method == "merged_16bit" and not isinstance(model, PeftModel)
     if save_method in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel):
         _refuse_packed_quant_base(getattr(config, "quantization_config", None), getattr(config, "_name_or_path", ""), save_method)
+    _keeps_all_training = save_method not in _MERGES_FROM_LOADED_WEIGHTS and isinstance(model, PeftModel) \
+        and not getattr(get_model_name, "is_temporary_copy", False)
+    if _keeps_all_training:
+        _refuse_trained_weights_the_merge_leaves_out([n for n in trained_base_weights(model)[2] if ".base_layer." in n])
 
     for loop_iteration in range(2):
         if not isinstance(model, PeftModel) and not without_adapter:
@@ -7085,7 +7191,11 @@ def merge_and_overwrite_lora(
             ] if is_local_path else _hub_headers_before_download(
                 model_name, safetensors_list, _stand_ins, _hub_shard_sizes, _hub_revision, token)
             return _source_headers
-        def _check_loras(loras):
+        def _check_loras(loras, state_dict):
+            _trained = _trained_tensors(model, state_dict) if _keeps_all_training else {}
+            _base_headers = _headers_of_the_base() if _trained else None
+            if _base_headers: _refuse_trained_weights_the_merge_leaves_out(
+                _place_trained_tensors(model, _trained, _base_headers, _MergeModelName(find_lora_base_model(model)))[2])
             if save_method == "merged_16bit" and _compressed_packed_format(model_name, token, _config_commit) == "mxfp4-pack-quantized": return
             _refuse_lost_loras_before_download(
                 loras, _weight_map, _headers_of_the_base, find_lora_base_model(model),
@@ -7684,7 +7794,7 @@ def merge_and_overwrite_lora(
     counted_lora_modules_global = set()
 
     _merge_base_model = find_lora_base_model(model)
-    _merge_model_class_name = _MergeModelName(_merge_base_model)
+    _merge_model_class_name = _MergeModelName(model if without_adapter else _merge_base_model)
     _merge_tie_word_embeddings = bool(
         getattr(_merge_base_model.config, "tie_word_embeddings", False)
     )
@@ -7787,6 +7897,20 @@ def merge_and_overwrite_lora(
             _rewrite_compressed_int_shard(save_directory, _fn, _int_rewrite, output_dtype)
         _int_rewrite = None
 
+    _trained = _trained_tensors(model, _state_dict_tensors(model) if without_adapter else state_dict) \
+        if save_method not in _MERGES_FROM_LOADED_WEIGHTS else {}
+    if _trained:
+        _trained, _new_heads, _lost = _place_trained_tensors(model, _trained, [
+            _read_shard_header(_deferred_sources.get(f) or os.path.join(save_directory, f))[1] for f in final_safetensors_list
+        ], _merge_model_class_name)
+        if _lost and _keeps_all_training:
+            warnings.warn(f"Unsloth: the merged model lacks the training of {len(_lost)} base weights, for example `{_lost[0]}`.")
+        for name, module in _new_heads.items():
+            lora_weights[name].module = types.SimpleNamespace(
+                modules_to_save = {"default" : module}, active_adapters = ["default"],
+                weight = module.weight, bias = getattr(module, "bias", None), parameters = module.parameters,
+            )
+
     _decoded_by_merge, _decode_block_size = set(), None
     # The dense FP8 rewrite cannot fuse per-expert adapters, so dequantize to 16bit before merging them.
     if (base_model_is_quantized and quant_type == "fp8" and save_method == "merged_16bit"
@@ -7873,8 +7997,9 @@ def merge_and_overwrite_lora(
         and ("all" in bias_modes or key[:-len(".bias")] in bias_modules)
     })
     _vocab_modules = _untargeted_vocab_modules(
-        _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
+        model if without_adapter else _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method == "merged_16bit" else {}
+    _vocab_modules.update(_trained)
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
         # Stacks are made of several shards, and the index holds every name: upload after that.
