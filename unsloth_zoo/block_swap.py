@@ -5822,6 +5822,7 @@ class _HostLoad:
         self.n, self.placement, self.want_embeddings = n, placement, embeddings
         self.layers, self.indices, self.prefixes = None, [], {}
         self.done, self.done_bytes = set(), []
+        self.waiting = set()   # layers that wait for their packed expert stacks only
         self.moved_storages = set()
         self.ratios = {}   # loaded bytes / declared meta bytes, per moved layer
         self.embedding_prefixes, self.embeddings, self.embedding_bytes = {}, [], []
@@ -5969,6 +5970,14 @@ class _HostLoad:
         layer = self.layers[i]
         params = [t for p in layer.parameters() for t in _tensors(p)]
         if not force and any(p.device.type == "meta" for p in params):
+            if i not in self.waiting and all(_PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
+                                             if any(t.device.type == "meta" for t in _tensors(p))):
+                # Only its expert stacks are missing, and they come last: what has loaded leaves the card now.
+                self.waiting.add(i)
+                with torch.no_grad():
+                    for p in params:
+                        if p.device.type not in ("cpu", "meta"):
+                            p.data = _copies().to_ram(p.data)
             return
         # Counted once per storage: a param another selected layer already moved costs nothing more.
         counted = {id(t) for p in _counted_params(layer) for t in _tensors(p)
@@ -6123,6 +6132,43 @@ def _read_tables_on_host(state):
     return [(mu, "convert_and_load_state_dict_in_model", load), (core, "get_device", get_device)]
 
 
+# unsloth gives a mixture-of-experts model empty packed expert stacks under this name and fills them after the load.
+_PACKED_STACK = ".unsloth_packed_"
+
+
+def _leave_packed_stacks_empty(state):
+    """transformers would create the empty stacks of every layer on the card at once, selected layers included."""
+    mu = importlib.import_module("transformers.modeling_utils")
+    get_device = getattr(mu, "get_device", None)
+    if not callable(get_device):
+        return []
+
+    @functools.wraps(get_device)
+    def stack_device(*args, **kwargs):
+        name = kwargs.get("param_name", args[1] if len(args) > 1 else None)
+        if isinstance(name, str) and _PACKED_STACK in name and any(name.startswith(p) for p in state.prefixes):
+            loader = sys.modules.get("unsloth.models.packed_expert_loader")
+            # An unsloth that fills a stack where it finds it needs it in host RAM.
+            return "meta" if getattr(loader, "FILLS_HOST_LAYERS", False) else "cpu"
+        return get_device(*args, **kwargs)
+
+    mu.get_device = stack_device
+    return [(mu, "get_device", get_device)]
+
+
+def loads_to_host(model, name):
+    """True while a load puts the decoder layer of module `name` into host RAM."""
+    return any(state.model_ref is not None and state.model_ref() is model
+               and any(f"{name}.".startswith(p) for p in state.prefixes) for state in list(_ACTIVE_HOST_LOADS))
+
+
+def packed_experts_filled(model, name):
+    """unsloth filled the expert stacks of module `name`: its layer is whole and moves before the next one is read."""
+    for state in list(_ACTIVE_HOST_LOADS):
+        if state.model_ref is not None and state.model_ref() is model:
+            state.on_param(model, f"{name}.")
+
+
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
     with _copies().fast_copies_to_ram(), _load_layers_to_host(n, placement, embeddings) as state:
@@ -6156,6 +6202,7 @@ def _load_layers_to_host(n, placement, embeddings):
             return out
         core.set_param_for_module = set_param_for_module
         patched.append((core, "set_param_for_module", original))
+        patched += _leave_packed_stacks_empty(state)
         if embeddings:
             patched += _read_tables_on_host(state)
     else:
