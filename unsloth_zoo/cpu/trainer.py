@@ -2636,13 +2636,11 @@ def _read_chats_before_trl(dataset, processing_class, args, formatting_func, tem
     if row is _check_row: names.discard(None)
     row(first, **settings)
     if names <= set(_TEMPLATE_ROLES): return dataset
-    same_options = {"tools", "chat_template_kwargs"}.isdisjoint(first)
     for example in dataset:
         new = row(example, **settings)
         if any(new[name] is not example[name] for name in new):
             return dataset.map(_read_row, fn_kwargs = settings, num_proc = args.dataset_num_proc,
                                features = _read_features(dataset, columns, names))
-        if same_options and names <= {*read.shown, *read.others}: break
     return dataset
 
 

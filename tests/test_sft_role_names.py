@@ -4,6 +4,7 @@
 import copy
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -81,6 +82,11 @@ for name, template in (("option", BY_OPTION), ("option and tools", NEEDS_TOOLS))
     SAME[f"{name}, calls"] = _rows(messages = CALLS, **extra), _rows(messages = LINKED, **extra)
     OPTION_STOPS[name] = _rows(messages = _chats("developer"), **{**extra, "chat_template_kwargs": hidden}), "developer"
     OPTION_STOPS[f"{name}, pair"] = _rows(**{k: [row[k] for row in _pairs(_chats(odd = "narrator"))] for k in ("prompt", "completion")}, **extra), "narrator"
+LATER = [[{"role": "developer", "content": "Be kind."}] + chat for chat in PLAIN]
+LATER[3] = LATER[3][1:] + [{"role": "developer", "content": "Be short."}] + PLAIN[0]
+OPTION_STOPS["first turn only"] = _rows(
+    messages = LATER, chat_template_kwargs = [{"chat_template": BY_OPTION.replace("seen and", "loop.first and")}] * len(TEXTS),
+), "developer.*Be short"
 STOPS = {
     **OPTION_STOPS,
     "messages": (_rows(messages = _chats(odd = "narrator")), "narrator"),
@@ -214,7 +220,7 @@ def test_cpu_trains_every_turn_or_names_the_role(tokenizer, tmp_path):
         assert all(a in tokenizer.decode(ids) for (_, a), (ids, _) in zip(TEXTS, expected)) and len(expected) == len(TEXTS)
         wrong += [(name, kind) for kind, got in zip(("data", "stream"), out[f"same {name}"]) if got != expected]
     for name, (_, role) in STOPS.items():
-        wrong += [(name, kind) for kind, got in zip(("data", "stream"), out[f"stops {name}"]) if role not in str(got)]
+        wrong += [(name, kind) for kind, got in zip(("data", "stream"), out[f"stops {name}"]) if not re.search(role, str(got))]
     assert wrong == [] and all("None in the first row" in str(got) for got in out["first None"])
 
 

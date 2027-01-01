@@ -206,11 +206,13 @@ class _ChatReader:
 
     def _leaves_out(self, turns, i, row):
         role = turns[i].get("role")
-        if role in self.others: return self.others[role]
+        # gpt-oss reads `developer` in the first turn only.
+        place = role, min(i, 2)
+        if place in self.others: return self.others[place]
         left_out = self._same_without(turns, i, row)
         # None: nothing was rendered, which says nothing about the next row.
         if left_out is not None and (turns[i].get("content") or turns[i].get("tool_calls")):
-            if role not in _TEMPLATE_ROLES: self.others[role] = left_out
+            if role not in _TEMPLATE_ROLES: self.others[place] = left_out
             elif not left_out: self.checked[role] = True
         return left_out
 
