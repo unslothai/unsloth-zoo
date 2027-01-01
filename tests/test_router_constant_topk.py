@@ -110,8 +110,9 @@ def test_fused_router_recognizes_generated_forwards(tmp_path, monkeypatch):
         form = generated_form(name, router, module, "0")
         assert generated_form(name, router, module, "1") == form, router
         recognized += form is not None
-    if not recognized:
-        pytest.skip("the fused router takes none of this transformers version's routers")
+    if not recognized and (5, 2) <= tuple(map(int, transformers.__version__.split(".")[:2])) < (5, 7):
+        pytest.skip("the fused router takes none of this transformers version's generated routers")
+    assert recognized
 
 
 class _Router(torch.nn.Module):
