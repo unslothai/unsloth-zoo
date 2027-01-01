@@ -1188,12 +1188,20 @@ def _encode(tokenizer, value, row, eos_token=None):
     return list(hf(text=value)["input_ids"])
 
 
+class _PreparedRow(dict):
+    """A row `prepare_reward_dataset` returned, which it passes through when given again."""
+
+
 def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None, keep_columns=False, model=None):
     """TRL RewardTrainer's preprocessing: rows of ``chosen_ids``, ``rejected_ids`` and ``margin`` when given, and the
     dataset's other columns under ``columns`` when `keep_columns`."""
     eos = eos_token or _hf_tokenizer(tokenizer).eos_token
     rows = []
     for row in dataset:
+        if isinstance(row, _PreparedRow):
+            if max_length is None or max(len(row["chosen_ids"]), len(row["rejected_ids"])) <= max_length:
+                rows.append(row)
+            continue
         row = dict(row)
         columns = next(((c, r) for c, r in _TOKENIZED_COLUMNS if c in row and r in row), None)
         media = has_media(row)
@@ -1223,7 +1231,7 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
             chosen, rejected = (_encode(tokenizer, part, row, eos_token) for part in pair)
         if max_length is not None and max(len(chosen), len(rejected)) > max_length:
             continue
-        item = {"chosen_ids": chosen, "rejected_ids": rejected}
+        item = _PreparedRow(chosen_ids=chosen, rejected_ids=rejected)
         if media:
             item["media"] = row
         if row.get("margin") is not None:

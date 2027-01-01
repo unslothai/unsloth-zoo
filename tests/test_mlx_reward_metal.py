@@ -202,6 +202,7 @@ def test_media_pairs_follow_both_sides_and_their_own_pixels(tmp_path):
     batch = step.collate(trainer.train_dataset)
     assert batch["input_ids"].shape == (4, 16)
     assert trainer.processing_class.chat_template == template.read_text()
+    assert np.array_equal(trainer.predict(trainer.train_dataset).predictions, trainer.predict(rows).predictions), "prepared rows keep their media"
     for content in batch["media"]:
         assert content["input_ids"][0, 0].item() == 6
         assert content["attention_mask"].tolist() == [[1] * 9 + [0] * 7]
@@ -230,8 +231,9 @@ def test_media_pairs_follow_both_sides_and_their_own_pixels(tmp_path):
     _, grads = step(batch)
     assert any("vision_tower" in name and mx.abs(value).max().item() for name, value in tree_flatten(grads))
     trainer.args.max_length = 3
-    with pytest.raises(ValueError, match = "max_length"):
-        trainer.predict(rows)
+    for given in (rows, trainer.train_dataset):
+        with pytest.raises(ValueError, match = "max_length"):
+            trainer.predict(given)
     trainer.processing_class.tokenizer.chat_template = "t2 t3"
     with pytest.raises(ValueError, match = "placeholder"):
         trainer._prepare(rows)
