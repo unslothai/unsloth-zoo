@@ -4499,6 +4499,11 @@ def _init_data_collator(trainer):
         frame = frame.f_back
 
 
+def _without_tensors(value):
+    """Lists also from a processor that returns tensors by default, as Transformers 5.5.4 lets it."""
+    return value.tolist() if hasattr(value, "tolist") else value
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4910,6 +4915,7 @@ def sft_prepare_dataset(
                         tools=tools,
                         **template_kwargs,
                     )
+                    prompt_ids = _without_tensors(prompt_ids)
                     if prompt_ids and isinstance(prompt_ids[0], list):
                         prompt_ids = prompt_ids[0]
                     pc_processed = processing_class.apply_chat_template(
@@ -4919,6 +4925,7 @@ def sft_prepare_dataset(
                         tools=tools,
                         **template_kwargs,
                     )
+                    pc_processed = {k: _without_tensors(v) for k, v in pc_processed.items()}
                     if isinstance(pc_processed.get("input_ids", [None])[0], list):
                         pc_processed = {k: v[0] for k, v in pc_processed.items()}
                     pc_ids = pc_processed["input_ids"]
@@ -5031,12 +5038,12 @@ def sft_prepare_dataset(
                     return_assistant_tokens_mask = assistant_only_loss and not marker_masks,
                     **template_kwargs,
                 )
-                input_ids = processed["input_ids"]
+                input_ids = _without_tensors(processed["input_ids"])
                 if input_ids and isinstance(input_ids[0], list):
                     input_ids = input_ids[0]
                 masks = labels = None
                 if assistant_only_loss and not marker_masks:
-                    masks = processed["assistant_masks"]
+                    masks = _without_tensors(processed["assistant_masks"])
                     if masks and isinstance(masks[0], list):
                         masks = masks[0]
                 input_ids, masks = _end_answer(messages, input_ids, masks, example.get("chat_template_kwargs"))

@@ -669,16 +669,17 @@ def test_rollout_split_into_many_generate_calls_is_kept_whole(replay):
     model = _model()
     sequences = [([5, 6, 7], [30, 31, 32]), ([8, 9], [40, 41, 42]), ([10, 11], [50, 51]), ([12], [60, 61, 62])]
     forced = _forced_rows(model, sequences, shift = 1)
+    with torch.no_grad():  # before the hooks: they would read its router's logits as this Transformers' own router returns them
+        references = [_reference_forced_forward(model, p + c, f) for (p, c), f in zip(sequences, forced)]
     _install(model)
     llm = SimpleNamespace(calls = iter([[_request(p, c, f.numpy())] for (p, c), f in zip(sequences, forced)]))
     llm.generate = lambda *a, **k: next(llm.calls)
     rr.wrap_vllm_generate(llm)
     for _ in sequences:
         llm.generate([])
-    for (p, c), f in zip(sequences, forced):
+    for (p, c), expected in zip(sequences, references):
         with torch.no_grad():
             out = model(input_ids = torch.tensor([p + c])).logits
-            expected = _reference_forced_forward(model, p + c, f)
         torch.testing.assert_close(out, expected, rtol = 1e-5, atol = 1e-6)
     assert rr.routing_replay_stats()["unmatched_tokens"] == 0
 

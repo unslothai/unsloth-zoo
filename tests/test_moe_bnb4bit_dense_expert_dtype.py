@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import inspect
+
 import pytest
 import torch
 
@@ -41,6 +43,10 @@ from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import (
 NUM_EXPERTS, HIDDEN, INTER = 2, 8, 2
 
 
+# Transformers 5.5 wants a plan for tensor parallelism, newer versions have no such argument.
+_NO_TP_PLAN = {"tp_plan": None} if "tp_plan" in inspect.signature(convert_and_load_state_dict_in_model).parameters else {}
+
+
 class _Model(torch.nn.Module):
     base_model_prefix = ""
 
@@ -59,7 +65,7 @@ class _Model(torch.nn.Module):
 
 def _layout(kind, quantizer):
     if kind == "per_expert":
-        conv = WeightConverter("experts.*.gate_proj.weight", "experts.gate_up_proj", [MergeModulelist(dim = 0)])
+        conv = WeightConverter("experts.*.gate_proj.weight", "experts.gate_up_proj", operations = [MergeModulelist(dim = 0)])
         twin = _bnb4bit_per_expert_conversions([conv], quantizer)[0]
         sd = {
             f"experts.{e}.gate_proj.weight": torch.full((2 * INTER, HIDDEN), 0.25 * (e + 1), dtype = torch.float32)
@@ -67,7 +73,7 @@ def _layout(kind, quantizer):
         }
         return [twin, conv], sd
     if kind == "fused":
-        conv = WeightConverter("experts.gate_up_proj", "experts.gate_up_proj", [Transpose(1, 2)])
+        conv = WeightConverter("experts.gate_up_proj", "experts.gate_up_proj", operations = [Transpose(1, 2)])
         twin = _bnb4bit_per_expert_conversions([conv], quantizer)[0]
         sd = {"experts.gate_up_proj": torch.ones(NUM_EXPERTS, HIDDEN, 2 * INTER, dtype = torch.float32)}
         return [twin, conv], sd
@@ -88,7 +94,7 @@ def test_dense_expert_fallback_loads_in_model_dtype(kind, dtype):
     config = LoadStateDictConfig(
         device_map = {"": "cpu"}, hf_quantizer = quantizer, dtype = dtype, weight_mapping = mapping,
     )
-    info, _ = convert_and_load_state_dict_in_model(model, sd, config)
+    info, _ = convert_and_load_state_dict_in_model(model, sd, config, **_NO_TP_PLAN)
 
     assert not info.conversion_errors, info.conversion_errors
     assert "experts.gate_up_proj" not in info.missing_keys
@@ -138,7 +144,7 @@ def test_quantized_fused_expert_keeps_fp32_quant_metadata():
             )
 
     quantizer = Bnb4BitHfQuantizer(bnb_config, pre_quantized = True)
-    conv = WeightConverter("experts.gate_up_proj", "experts.gate_up_proj", [Transpose(1, 2)])
+    conv = WeightConverter("experts.gate_up_proj", "experts.gate_up_proj", operations = [Transpose(1, 2)])
     twin = _bnb4bit_per_expert_conversions([conv], quantizer)[0]
     sd = {"experts.gate_up_proj": packed}
     sd.update({f"experts.gate_up_proj.{k}": v for k, v in qs.as_dict(packed = True).items()})
@@ -146,7 +152,7 @@ def test_quantized_fused_expert_keeps_fp32_quant_metadata():
     config = LoadStateDictConfig(
         device_map = {"": "cpu"}, hf_quantizer = quantizer, dtype = torch.bfloat16, weight_mapping = [twin, conv],
     )
-    info, _ = convert_and_load_state_dict_in_model(model, sd, config)
+    info, _ = convert_and_load_state_dict_in_model(model, sd, config, **_NO_TP_PLAN)
     assert not info.conversion_errors, info.conversion_errors
     loaded = model.experts.gate_up_proj
     assert isinstance(loaded, bnb.nn.Params4bit)

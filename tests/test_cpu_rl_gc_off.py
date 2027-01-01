@@ -26,7 +26,10 @@ def _tiny(tmp_path):
     # A real checkpoint path: TRL builds the implicit reference from config._name_or_path.
     model.save_pretrained(tmp_path / "fixture")
     tok.save_pretrained(tmp_path / "fixture")
-    return transformers.LlamaForCausalLM.from_pretrained(tmp_path / "fixture"), tok
+    model = transformers.LlamaForCausalLM.from_pretrained(tmp_path / "fixture")
+    if not hasattr(model, "warnings_issued"):
+        model.warnings_issued = {}  # Unsloth's loaders do this too: TRL before 1.0 writes to it, Transformers 5.1 dropped it
+    return model, tok
 
 
 @pytest.mark.parametrize("choice, expected", [(False, False), ("unsloth", False), (True, True)])
