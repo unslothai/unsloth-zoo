@@ -5070,10 +5070,9 @@ _QWEN4_TILED_HC_SOURCE = """
         for (uint k = 0; k < 64; k += 16) {
             #pragma unroll
             for (uint j = 0; j < fragment_cols / 8; ++j) {
-                const uint word = j * 8 < COLUMNS ? codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4] : 0;
-                const uchar4 q = as_type<uchar4>(word);
+                const float4 q = j * 8 < COLUMNS ? four_codes<BITS>(codes, metadata_at(j, g) * 16 + (k + col_in_lane) / 4) : float4(0);
                 #pragma unroll
-                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(float(q[i]), scale[j], bias[j]));
+                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(q[i], scale[j], bias[j]));
             }
             auto a = lhs(g * 64 + k);
             mm.run(a, rhs, result);
@@ -5224,9 +5223,9 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
         for (uint k = 0; k < 64; k += 16) {
             #pragma unroll
             for (uint j = 0; j < fragment_cols / 8; ++j) {
-                const uchar4 q = as_type<uchar4>(codes[metadata_at(j, g) * 16 + (k + col_in_lane) / 4]);
+                const float4 q = four_codes<BITS>(codes, metadata_at(j, g) * 16 + (k + col_in_lane) / 4);
                 #pragma unroll
-                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(float(q[i]), scale[j], bias[j]));
+                for (uint i = 0; i < 4; ++i) rhs[4 * j + i] = half(fma(q[i], scale[j], bias[j]));
             }
             auto a = lhs(k);
             mm.run(a, rhs, result);
@@ -5263,7 +5262,7 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
         #pragma unroll
         for (uint part = 0; part < DOWN_SPLITS; ++part)
             sum += tile_out[part * 8 * COLUMNS + i] * inv[part / SPS][i / COLUMNS];
-        const float low = float(bfloat(sum)) * 0.25f;
+        const float low = float(N(sum)) * 0.25f;
         activated[i / COLUMNS * WIDTH + tile * COLUMNS + i % COLUMNS] = bfloat(low / (1.0f + fast::exp(-low)));
     }
     for (uint i = rows * COLUMNS + tid; i < TILE_ROWS * COLUMNS; i += THREADS)
@@ -5272,8 +5271,9 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
     threadgroup float dots[DOWN_SPLITS][8 * 4];
     const uint first = tile * SLICE;
     const auto injection_weight = [&](uint j, uint k) {
-        const uint g = j * (K / IGS) + k / IGS;
-        return fma(float(((const device uint8_t*)wi)[j * K + k]), float(si[g]), float(bi[g]));
+        const uint g = j * (K / IGS) + k / IGS, at = j * K + k;
+        const float q = BITS == 8 ? float(((const device uint8_t*)wi)[at]) : four_codes<BITS>((const device uint*)wi, at / 4)[at % 4];
+        return fma(q, float(si[g]), float(bi[g]));
     };
     float injection[4];
     if (INJECT && SLICE == THREADS) {
@@ -5284,7 +5284,7 @@ _QWEN4_TILED_HC_NORM_DOWN_SOURCE = """
         float dot[4] = {};
         for (uint k = first + tid; k < first + SLICE; k += THREADS) {
             const bfloat h = fold(r, k);
-            const bfloat nv = bfloat((float(h) * inv[first / G][r]) * (1.0f + float(w[k])));
+            const N nv = N((float(h) * inv[first / G][r]) * (1.0f + float(w[k])));
             normed[r * K + k] = nv;
             if (FOLD) hidden[r * K + k] = h;
             if (INJECT) {
@@ -5321,7 +5321,19 @@ def _qwen4_tiled_hc_kernels():
 
 @functools.cache
 def _qwen4_tiled_hc_build_kernels():
-    header = "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\nusing namespace mpp::tensor_ops;"
+    header = """#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+template <int BITS> inline float4 four_codes(const device uint* codes, uint at) {
+    if (BITS == 8) return float4(as_type<uchar4>(codes[at]));
+    const device uchar* p = (const device uchar*)codes + at * BITS / 2;
+    uint word = p[0];
+    if (BITS > 2) word |= uint(p[1]) << 8;
+    if (BITS == 5) word |= uint(p[2]) << 16;
+    // Every second group of four 3- or 5-bit codes begins in the high half of a byte.
+    word >>= (at * BITS % 2) * 4;
+    return float4((uint4(word) >> (uint4(0, 1, 2, 3) * uint(BITS))) & ((1u << BITS) - 1));
+}
+"""
     inputs = ["x", "codes", "scales", "biases", "active_rows"]
     down = mx.fast.metal_kernel(
         name = "unsloth_qwen4_hc_tiled_down", header = header, source = _QWEN4_TILED_HC_DOWN_SOURCE,
@@ -5348,7 +5360,7 @@ def _qwen4_tiled_hc_down_operands(down):
     weight, scales, biases = operands
     groups = scales.shape[-1]
     packed = (
-        mx.contiguous(weight.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups, 16).transpose(0, 2, 1, 3)),
+        mx.contiguous(weight.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups, 2 * down.bits).transpose(0, 2, 1, 3)),
         mx.contiguous(scales.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups).transpose(0, 2, 1)),
         mx.contiguous(biases.reshape(-1, _QWEN4_TILED_HC_DOWN_COLUMNS, groups).transpose(0, 2, 1)),
     )
@@ -5361,7 +5373,7 @@ def _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, p
     return kernels[1](
         inputs = [low_rows, up.weight, up.scales, up.biases, rows, normed, inj_parts],
         template = [("K", rank), ("WIDTH", width), ("COLUMNS", _QWEN4_TILED_HC_UP_COLUMNS), ("DOWN", False),
-                    ("TILE_ROWS", padded_rows), ("INJECT", inject), ("PARTS", parts)],
+                    ("TILE_ROWS", padded_rows), ("INJECT", inject), ("PARTS", parts), ("BITS", up.bits)],
         grid = (128 * (width // _QWEN4_TILED_HC_UP_COLUMNS), 1, 1), threadgroup = (128, 1, 1),
         output_shapes = [(1, rows, width), (1, rows, 4) if inject else (1,)],
         output_dtypes = [mx.bfloat16, mx.bfloat16],
@@ -5376,7 +5388,7 @@ def _qwen4_tiled_hc_project(normed, inj_parts, down, up, inject, kernels, rows):
     low_rows = kernels[0](
         inputs = [normed.reshape(padded_rows, 4 * width), *_qwen4_tiled_hc_down_operands(down), rows],
         template = [("K", 4 * width), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("DOWN", True),
-                    ("TILE_ROWS", padded_rows)],
+                    ("TILE_ROWS", padded_rows), ("BITS", down.bits)],
         grid = (256 * (rank // _QWEN4_TILED_HC_DOWN_COLUMNS), 1, 1), threadgroup = (256, 1, 1),
         output_shapes = [(padded_rows, rank)], output_dtypes = [mx.bfloat16],
     )[0]
@@ -5401,15 +5413,16 @@ def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injectio
     branch, weights = folded or (_QWEN4_TILED_HC_UNUSED, _QWEN4_TILED_HC_UNUSED)
     inject = injection is not None
     wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (_QWEN4_TILED_HC_UNUSED,) * 3
+    norm_dtype = mx.bfloat16 if down.bits == 8 else mx.float32
     low_rows, normed, inj_parts, hidden = kernels[2](
         inputs = [x, branch, weights, norm, *constants, *_qwen4_tiled_hc_down_operands(down), wi, si, bi, rows],
         template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("TILE_ROWS", padded_rows),
                     ("DOWN_SPLITS", _QWEN4_TILED_HC_FUSED_SPLITS), ("FOLD", folded is not None), ("INJECT", inject),
-                    ("IGS", injection.group_size if inject else 64)],
+                    ("IGS", injection.group_size if inject else 64), ("BITS", down.bits), ("N", norm_dtype)],
         grid = (32 * _QWEN4_TILED_HC_FUSED_SPLITS * tiles, 1, 1), threadgroup = (32 * _QWEN4_TILED_HC_FUSED_SPLITS, 1, 1),
         output_shapes = [(padded_rows, rank), (1, rows, k), (rows, tiles, 4) if inject else (1,),
                          (1, rows, k) if folded is not None else (1,)],
-        output_dtypes = [mx.bfloat16, mx.bfloat16, mx.float32, mx.bfloat16],
+        output_dtypes = [mx.bfloat16, norm_dtype, mx.float32, mx.bfloat16],
     )
     mixed, gates = _qwen4_tiled_hc_up(low_rows, normed, inj_parts, up, inject, kernels, rows, padded_rows, tiles)
     return mixed, hidden if folded is not None else None, gates if inject else None
@@ -5726,6 +5739,9 @@ def _qwen4_fast_hc_plan(module):
     tiled = (_qwen4_tiled_hc_kernels() if wide is not None
              and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
     fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
+    # Not 4-bit: its tiles raised the logits' error and gained no reliable speed.
+    low_bit = (_qwen4_tiled_hc_kernels() if wide is not None and (g, lr) == (2048, 256) and down.bits in (2, 3, 5)
+               and all((p.bits, p.group_size) == (down.bits, 64) for p in (down, up, projection if inject else up)) else None)
     sg = (_qwen4_sg_hc_kernels() if tiled is None and narrow and _qwen4_sg_hc_fits(g, lr)
           and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64)
           and (not inject or projection.bits == 8) else None)
@@ -5758,14 +5774,14 @@ def _qwen4_fast_hc_plan(module):
         # The fused and SIMD-group tiles read the norm weight and folded branch as bf16 vectors.
         bf16 = n.weight.dtype == mx.bfloat16 and (folded is None or folded[0].dtype == mx.bfloat16)
         use_sg = sg is not None and rows in _QWEN4_SG_HC_ROWS and bf16
-        if not (use_tiled or use_wide or use_sg) and (not narrow or rows > 9):
-            return None
-        use_fused = use_tiled and fused and bf16
+        use_fused = bf16 and (use_tiled and fused or low_bit is not None and x.shape[0] == 1 and 5 <= rows <= 8)
         verdict_key = (*key, rows, folded is not None, use_wide, use_tiled, use_fused, use_sg)
-        # A fused tile that failed to build or verify keeps the three-launch tile.
+        # A fused tile that failed to build or verify keeps the read this size takes without it.
         if use_fused and _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             use_fused = False
             verdict_key = verdict_key[:-2] + (False, use_sg)
+        if not (use_tiled or use_wide or use_sg or use_fused) and (not narrow or rows > 9):
+            return None
         if _QWEN4_FAST_HC_VERDICTS.get(verdict_key) is False:
             return None
         branch, weights, hidden = folded or (unused, unused, x)
@@ -5775,7 +5791,7 @@ def _qwen4_fast_hc_plan(module):
         elif use_fused:
             try:
                 mixed, h, injection = _qwen4_tiled_hc_fused_project(
-                    hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled)
+                    hidden, folded[:2] if folded else None, n.weight, constants, d, u, projection if inject else None, tiled or low_bit)
             except (RuntimeError, ValueError) as error:
                 _unless_failed_buffer(error)
                 _QWEN4_FAST_HC_VERDICTS[verdict_key] = False
@@ -5839,7 +5855,7 @@ def _qwen4_fast_hc_plan(module):
                 return launch(x, folded) if use_fused else None
         return output
 
-    launch._min_rows = 1 if narrow else (min((wide_min, *_QWEN4_TILED_HC_ROWS)) if tiled is not None else wide_min)
+    launch._min_rows = 1 if narrow else min((wide_min, *(_QWEN4_TILED_HC_ROWS if tiled else (5,) if low_bit else ())))
     launch._max_rows = max((wide_rows if wide is not None else 9, *(_QWEN4_SG_HC_ROWS if sg is not None else ())))
     return launch
 
