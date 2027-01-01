@@ -4,6 +4,7 @@
 
 """Remote-code MoE experts (w1 / w2 / w3 Linears, Kimi-K3) kept as one packed MXFP4 stack per projection."""
 
+import copy
 import os
 
 import pytest
@@ -667,6 +668,53 @@ def test_an_explicit_state_dict_is_saved_under_the_checkpoint_names(tmp_path):
     assert "layers.0.experts.3.w1.weight" in implicit
     assert explicit.keys() == implicit.keys()
     assert all(torch.equal(explicit[k], implicit[k]) for k in implicit)
+
+
+class _PackedLinear(nn.Module):
+    _unsloth_mxfp4_packed_linear = True
+
+    def __init__(self):
+        super().__init__()
+        self.in_features, self.out_features = H, I
+        self.weight_packed = nn.Parameter(torch.randint(1, 99, (I, H), dtype = torch.uint8), requires_grad = False)
+        self.bias = nn.Parameter(torch.ones(I), requires_grad = False)
+
+    def dequantize_weight(self):
+        return self.weight_packed.to(torch.bfloat16)
+
+
+def test_a_full_save_writes_the_packed_modules_of_the_given_state_dict(tmp_path):
+    model = _tiny_pretrained()
+    linear = model.layers[0].proj = _PackedLinear()
+    model.save_pretrained(str(tmp_path / "before"))
+    old = copy.deepcopy(model.state_dict())
+    codes = {k: v.clone() for k, v in old.items()}
+    raw = {}
+    for key, value in old.items():
+        if key.endswith("_proj"):
+            raw |= {key[:-4] + "blocks": value.data, key[:-4] + "scales": value.mxfp4_scales}
+        else:
+            raw[key] = value
+    stacks = [layer.experts for layer in model.layers]
+    with torch.no_grad():
+        stacks[0].gate_up_proj.mxfp4_scales.add_(1)
+        stacks[1].down_proj.data.zero_()
+        linear.weight_packed.zero_()
+    model.save_pretrained(str(tmp_path / "live"))
+    before, live = _saved(str(tmp_path / "before")), _saved(str(tmp_path / "live"))
+    for key in ("layers.0.experts.3.w1.weight", "layers.1.experts.3.w2.weight", "layers.0.proj.weight"):
+        assert not torch.equal(live[key], before[key])
+    dense = {k: v for k, v in old.items() if k != "layers.0.proj.weight_packed"}
+    dense["layers.0.proj.weight"] = before["layers.0.proj.weight"]
+    dense["layers.1.experts.down_proj"] = old["layers.1.experts.down_proj"].dequantize()
+    for name, state_dict in (("old", old), ("raw", raw), ("dense", dense)):
+        model.save_pretrained(str(tmp_path / name), state_dict = state_dict)
+        given = _saved(str(tmp_path / name))
+        assert given.keys() == before.keys() and all(torch.equal(given[k], before[k]) for k in before), name
+    with pytest.raises(ValueError, match = "deepcopy"):
+        model.save_pretrained(str(tmp_path / "codes"), state_dict = codes)
+    assert not (tmp_path / "codes").exists()
+    assert [layer.experts for layer in model.layers] == stacks and model.layers[0].proj is linear
 
 
 def _write_expert_shards(root, ckpt, files, prefix = "model.experts"):
