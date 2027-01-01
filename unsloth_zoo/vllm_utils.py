@@ -4636,6 +4636,24 @@ def _normal_tensors_after_rebuild(new_model, quant_state_dict):
 pass
 
 
+def _read_checkpoint_generation_config(new_model, quant_state_dict):
+    """from_pretrained reads generation_config.json (sampling defaults, second stop ids); a model built from config.json
+    does not know it. Only files already on disk: vLLM has just read the same one."""
+    source = getattr(quant_state_dict, "_unsloth_checkpoint_source", None)
+    if not source or not source[0] or getattr(new_model, "generation_config", None) is None: return new_model
+    from transformers import GenerationConfig
+    for cache_dir in dict.fromkeys((source[2], None)):  # vLLM's download_dir holds the weights, not always this file
+        try:
+            new_model.generation_config = GenerationConfig.from_pretrained(
+                source[0], revision = source[1], cache_dir = cache_dir, local_files_only = True,
+            )
+            break
+        except OSError:
+            continue  # an optional file
+    return new_model
+pass
+
+
 @torch.inference_mode
 def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16, bnb_config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -4645,12 +4663,16 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     dtype = _shared_weight_dtype(quant_state_dict, dtype)
     if is_deepseek_v41_config(config):
         return _normal_tensors_after_rebuild(
-            convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype), quant_state_dict,
+            _read_checkpoint_generation_config(
+                convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype), quant_state_dict,
+            ), quant_state_dict,
         )
     if is_inkling2_config(config):
         return _normal_tensors_after_rebuild(
-            convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model = is_vision_model),
-            quant_state_dict,
+            _read_checkpoint_generation_config(
+                convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model = is_vision_model),
+                quant_state_dict,
+            ), quant_state_dict,
         )
     config = _native_config_for_vllm_rebuild(config)
     set_dtype_in_config(config, dtype)
@@ -4973,7 +4995,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     # patch_model_and_tokenizer reads this: the loader's dtype may differ (see _shared_weight_dtype).
     new_model._unsloth_vllm_dtype = dtype
     new_model._unsloth_vllm_nvfp4_layers = nvfp4_layers
-    return _normal_tensors_after_rebuild(new_model, quant_state_dict)
+    return _normal_tensors_after_rebuild(_read_checkpoint_generation_config(new_model, quant_state_dict), quant_state_dict)
 pass
 
 
