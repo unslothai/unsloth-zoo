@@ -681,6 +681,8 @@ _TRITON_GROUPED_MM_AUTO_ROWS = {
     (9, 0):  {"lora": -1, "lora_few": 256, "many": 0, "mid": 0, "few": 0, "dw": 0, "dw_few": 0,
               "fold_many": -1, "fold_mid": 256, "fold_few": 256, "dx_many": -1, "dx_mid": 64, "dx_few": 32},
 }
+# Limits for cards with at most this many processors: torch's loop catches up earlier on an RTX 5060 Ti (36).
+_TRITON_GROUPED_MM_SMALL_CARD_ROWS = {(12, 0): (36, {"dw": 128})}
 _TRITON_GROUPED_MM_LARGE_EXPERT = 24 << 20
 # (12,) is every gfx12 card: LoRA only. Auto base GEMMs also need K-major weights; Triton loses on N-major.
 _TRITON_GROUPED_MM_AUTO_ROWS_ROCM = {
@@ -697,6 +699,14 @@ def _triton_grouped_mm_capability(index):
     if cap is None:
         cap = _TRITON_GROUPED_MM_CAPABILITY[index] = tuple(torch.cuda.get_device_capability(index))
     return cap
+
+
+def _processors(index):
+    """Streaming multiprocessors: 36 on an RTX 5060 Ti, 170 on an RTX 5090; 0 where unknown."""
+    try:
+        return int(torch.cuda.get_device_properties(index).multi_processor_count)
+    except Exception:
+        return 0
 
 
 @_assume_constant_result
@@ -744,6 +754,9 @@ def _triton_grouped_mm_policy(index, kind, mode, disabled, override, standin = F
         else:
             table = _TRITON_GROUPED_MM_AUTO_ROWS
         limit = (table.get(cap) or table.get(cap[:1]) or {}).get(kind, 0)
+        most, rows = (None, {}) if rocm else _TRITON_GROUPED_MM_SMALL_CARD_ROWS.get(cap, (None, {}))
+        if kind in rows and 0 < _processors(index) <= most:
+            limit = rows[kind]
     if limit != 0 and override:
         try:
             limit = int(override)
