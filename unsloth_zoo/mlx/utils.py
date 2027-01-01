@@ -48,7 +48,7 @@ from packaging.version import Version as _Version
 
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
-from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.private_staging import keep_mode, precreate_private_temp, weights_staging
 from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
@@ -17718,9 +17718,10 @@ def _restore_mlx_gguf_source_layout(path):
     for file in files:
         tensors, shards[file.name] = shards[file.name], sorted(shards[file.name])
         if tensors:
-            tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-            mx.save_safetensors(str(tmp_file), tensors, metadata={"format": "mlx"})
-            os.replace(tmp_file, file)
+            with weights_staging(file.parent) as staging:
+                tmp_file = Path(staging, file.name)
+                mx.save_safetensors(str(tmp_file), tensors, metadata={"format": "mlx"})
+                os.replace(tmp_file, file)
         else:
             file.unlink()
         del tensors
@@ -17812,11 +17813,12 @@ def _prepare_mlx_gguf_export_directory(
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
             unread.clear()
             copies = _copied_tensors(file, copied)
-            _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
-            os.replace(tmp_file, file)
+            with weights_staging(file.parent) as staging:
+                tmp_file = Path(staging, file.name)
+                _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
+                os.replace(tmp_file, file)
             rewritten += file_rewritten
 
     index_path = path / "model.safetensors.index.json"
@@ -19264,13 +19266,14 @@ def _prepare_moe_gguf_export_directory(
                 for expert, expert_name in enumerate(expert_names):
                     updated[expert_name] = tensor[expert]
             name_map[name] = expert_names
-        tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
         held = {id(value): name for name, value in tensors.items()}
         kept = {name: held[id(value)] for name, value in updated.items() if id(value) in held}
         copies = _copied_tensors(file, kept.values())
         tensors.clear()
-        _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
-        os.replace(tmp_file, file)
+        with weights_staging(file.parent) as staging:
+            tmp_file = Path(staging, file.name)
+            _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
+            os.replace(tmp_file, file)
 
     index_path = path / "model.safetensors.index.json"
     if name_map and index_path.exists():

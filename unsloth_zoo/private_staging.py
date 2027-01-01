@@ -3,11 +3,24 @@
 
 """Stdlib only: torch may be absent on the MLX path."""
 
+import contextlib
+import hashlib
 import os
+import platform
+import re
 import shutil
 import stat
+import tempfile
+import time
 
-__all__ = ["precreate_private_temp", "current_umask", "keep_mode", "copy_keep_mode", "copytree_keep_mode"]
+__all__ = ["precreate_private_temp", "current_umask", "keep_mode", "copy_keep_mode", "copytree_keep_mode",
+           "new_weights_staging", "clear_weights_staging", "weights_staging"]
+
+# Studio removes folders with this prefix when it stops an export, and after a crash at its next start.
+_STAGING = ".unsloth-merged-"
+_STAGING_OWNER = re.compile(re.escape(_STAGING) + r"h([0-9a-f]{8})-([0-9]+)-")
+_LEFT_BY_EARLIER_RELEASES = re.compile(r"\.model[^/]*\.safetensors(\.index\.json)?\.unsloth-tmp")
+_OTHER_HOST_SECONDS = 24 * 3600
 
 
 def precreate_private_temp(temporary, final):
@@ -26,6 +39,70 @@ def precreate_private_temp(temporary, final):
     except OSError:
         return
     os.close(fd)
+
+
+def _host():
+    return hashlib.sha256(platform.node().encode("utf-8", "replace")).hexdigest()[:8]
+
+
+def _pid_alive(pid):
+    try:
+        import psutil
+        return psutil.pid_exists(pid)
+    except ImportError:
+        if os.name == "nt":  # os.kill(pid, 0) would end the process there
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass
+    return True
+
+
+def new_weights_staging(folder):
+    """A private folder inside `folder` for weights that are not complete yet. The name says which process owns it."""
+    clear_weights_staging(folder)
+    return tempfile.mkdtemp(prefix = f"{_STAGING}h{_host()}-{os.getpid()}-", dir = folder)
+
+
+def clear_weights_staging(folder):
+    """Removes the staging folders that killed processes left in `folder`, and nothing else. A process of another
+    computer cannot be asked, so its folder goes when it is a day old; so do the files of earlier releases."""
+    try:
+        names = os.listdir(folder)
+    except OSError:
+        return
+    for name in names:
+        owner = _STAGING_OWNER.match(name)
+        path = os.path.join(folder, name)
+        if _LEFT_BY_EARLIER_RELEASES.fullmatch(name):
+            with contextlib.suppress(OSError):
+                if time.time() - os.lstat(path).st_mtime > _OTHER_HOST_SECONDS:
+                    os.unlink(path)
+            continue
+        if owner is None or os.path.islink(path) or not os.path.isdir(path):
+            continue
+        if owner[1] == _host():
+            abandoned = not _pid_alive(int(owner[2]))
+        else:
+            try:
+                newest = max(os.lstat(p).st_mtime for p in (path, *(e.path for e in os.scandir(path))))
+            except OSError:
+                continue
+            abandoned = time.time() - newest > _OTHER_HOST_SECONDS
+        if abandoned:
+            shutil.rmtree(path, ignore_errors = True)
+
+
+@contextlib.contextmanager
+def weights_staging(folder):
+    staging = new_weights_staging(folder)
+    try:
+        yield staging
+    finally:
+        shutil.rmtree(staging, ignore_errors = True)
 
 
 def current_umask():
