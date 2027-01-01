@@ -2109,7 +2109,7 @@ _MLX_LOAD_ARGUMENTS = contextvars.ContextVar("unsloth_mlx_load_arguments", defau
 _MLX_QUANTIZATION_ARGUMENTS = frozenset((
     "load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8", "load_in_mxfp4", "load_in_nvfp4", "full_finetuning",
     "q_bits", "q_group_size", "q_mode", "mlx_quantization_config", "quantization_config", "quant_predicate",
-    "quantize_modules", "quantize_embeddings", "force_requantize",
+    "quantize_modules", "modules_to_quantize", "mlx_quantize_modules", "quantize_embeddings", "force_requantize",
 ))
 
 

@@ -369,6 +369,14 @@ def test_a_peft_lora_reloads_on_the_base_it_was_trained_on(base, old, tmp_path, 
         assert _same(_peft_logits(base, folder), want)
 
 
+@pytest.mark.parametrize("name", ["quantize_modules", "modules_to_quantize", "mlx_quantize_modules"])
+def test_the_modules_the_caller_names_decide(old, name):
+    folder, want = old
+    model = FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, dtype = "float32", **{name: ["q_proj"]})[0]
+    quantized = {path.split(".")[-2] for path, module in model.named_modules() if hasattr(module, "bits")}
+    assert quantized == {"q_proj"} and not _same(_logits(model), want)
+
+
 def test_a_peft_lora_from_elsewhere_loads_in_4bit_as_before(base, old):
     folder, _ = old
     weights = folder / "adapter_model.safetensors"
