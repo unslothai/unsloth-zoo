@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -117,6 +118,15 @@ def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs(
     assert prepare_reward_dataset(chat, tokenizer, eos_token = "t9") == [{"chosen_ids": [5, 9], "rejected_ids": [6, 9]}]
     chat[0]["chat_template_kwargs"] = {"truncation": True, "max_length": 1}
     assert prepare_reward_dataset(chat, tokenizer, max_length = 1) == [{"chosen_ids": [5], "rejected_ids": [6]}]
+    # Some processors hold the chat template that their tokenizer lacks.
+    template, tokenizer.chat_template, chat[0]["chat_template_kwargs"] = tokenizer.chat_template, None, {}
+    processor = SimpleNamespace(tokenizer = tokenizer, chat_template = template)
+    processor.apply_chat_template = lambda messages, **kwargs: tokenizer.apply_chat_template(messages, chat_template = template, **kwargs)
+    assert prepare_reward_dataset(chat, processor, eos_token = "t9") == [{"chosen_ids": [5, 9], "rejected_ids": [6, 9]}]
+    chat[0]["chat_template_kwargs"] = {"truncation": True, "max_length": 1}
+    assert prepare_reward_dataset(chat, processor, eos_token = "t9") == [{"chosen_ids": [5], "rejected_ids": [6]}]
+    bare = SimpleNamespace(apply_chat_template = lambda messages, **kwargs: [len(messages)], convert_tokens_to_ids = None, eos_token = None)
+    assert prepare_reward_dataset(chat, bare) == [{"chosen_ids": [1], "rejected_ids": [1]}], "a tokenizer need not expose its template"
 
 
 

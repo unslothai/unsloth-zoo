@@ -1174,6 +1174,10 @@ def _encode(tokenizer, value, row, eos_token=None):
         tools = row.get("tools")
         tools = json.loads(tools) if isinstance(tools, str) else tools
         kwargs = {"tools": tools, **({"eos_token": eos_token} if eos_token else {}), **(row.get("chat_template_kwargs") or {})}
+        if not getattr(hf, "chat_template", None) and utils._has_chat_template(tokenizer):  # some processors keep the template to themselves
+            text = utils._render_vlm_messages(tokenizer, value, **kwargs)
+            limits = {name: kwargs[name] for name in ("truncation", "max_length") if name in kwargs}
+            return list(hf(text=text, add_special_tokens=False, **limits)["input_ids"])
         ids = hf.apply_chat_template(value, tokenize=True, **kwargs)
         return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
     return list(hf(text=value)["input_ids"])
