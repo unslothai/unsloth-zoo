@@ -114,12 +114,14 @@ def _stash(cls):
     return vars(cls)[U._get_unique_storage_name(cls, "forward")]
 
 
-def test_every_load_keeps_the_library_forward_as_the_original():
+@pytest.mark.parametrize("fullgraph", [None, False, True])
+def test_every_load_keeps_the_library_forward_as_the_original(fullgraph, monkeypatch):
     # Ulysses context parallelism runs the kept forward: our own replacement there refused Gemma 3.
+    monkeypatch.setattr(U, "UNSLOTH_COMPILE_DISABLE", False)
     cls = _stock_class()
     stock = cls.forward
     for _ in range(3):
-        assert U.patch_function(cls, "forward", _replacement([]))
+        assert U.patch_function(cls, "forward", _replacement([]), fullgraph = fullgraph)
         assert _stash(cls) is stock
     assert U.restore_original(cls, "forward") and cls.forward is stock
 

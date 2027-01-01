@@ -2169,11 +2169,13 @@ def patch_function(
         return False
 
     original_func = getattr(target_obj, attr_name)
+    library_func = _library_function(target_obj, attr_name, original_func)
 
     if fullgraph is not None and type(fullgraph) is bool and not UNSLOTH_COMPILE_DISABLE:
         # A bare `.__wrapped__` drops a bound method's receiver and fails on an OptimizedModule.
         new_func = unwrap_already_compiled(new_func)
         original_func = unwrap_already_compiled(original_func)
+        library_func = unwrap_already_compiled(library_func)
         _eager_func = new_func
         # torch 2.11+ refuses to re-compile a compiled bound method; eager is still correct.
         try:
@@ -2204,7 +2206,6 @@ def patch_function(
         new_func = adapt_cache_kwarg(new_func, _old_cache_name)
     pass
 
-    library_func = _library_function(target_obj, attr_name, original_func)
     if store_original:
         unique_name = _get_unique_storage_name(target_obj, attr_name)
         setattr(target_obj, unique_name, library_func)
