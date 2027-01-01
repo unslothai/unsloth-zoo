@@ -627,6 +627,31 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
         assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "hf"), dtype = "float32")[0]), mlx_scores(tuned.model), atol = 1e-4), f"{save.__name__} over the classifier"
 
 
+def test_merged_expert_models_load_in_transformers(tmp_path, monkeypatch):
+    import transformers.utils
+    from transformers import AutoModelForSequenceClassification, Qwen3MoeConfig, Qwen3MoeForCausalLM
+
+    from unsloth_zoo.mlx.loader import FastMLXModel
+
+    config = Qwen3MoeConfig(vocab_size = VOCAB, hidden_size = 32, num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
+        intermediate_size = 64, moe_intermediate_size = 32, num_experts = 4, num_experts_per_tok = 2, max_position_embeddings = 128)
+    Qwen3MoeForCausalLM(config).save_pretrained(tmp_path / "base")
+    _Tokenizer().save_pretrained(tmp_path / "base")
+    model = MLXRewardModel(FastMLXModel.from_pretrained(str(tmp_path / "base"), dtype = "float32", load_in_4bit = False)[0], pad_token_id = PAD)
+    model.eval()
+    model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+    exported = AutoModelForSequenceClassification.from_pretrained(tmp_path / "export", torch_dtype = torch.float32).eval()
+    ids = [[2, 3, 4], [5, 6, 7]]
+    assert np.allclose(np.array(model(mx.array(ids))), exported(torch.tensor(ids)).logits.detach().numpy(), atol = 1e-5)
+    with monkeypatch.context() as patch:
+        patch.setattr(transformers.utils, "is_accelerate_available", lambda: False)
+        patch.setattr(transformers.integrations.accelerate, "is_accelerate_available", lambda: False)
+        model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+    del model.model.model.layers[0].mlp.gate["weight"]
+    with pytest.raises(NotImplementedError, match = "transformers' layout"):
+        model.save_pretrained_merged(tmp_path / "export", _Tokenizer())
+
+
 class _Weights(nn.Module):
     def __init__(self, weight, **attributes):
         super().__init__()

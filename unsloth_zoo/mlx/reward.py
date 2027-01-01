@@ -155,6 +155,15 @@ def _check_transformers_layout(folder, model_type):
             header = json.loads(file.read(int.from_bytes(file.read(8), "little")))
         written.update({name: tuple(entry["shape"]) for name, entry in header.items() if name != "__metadata__"})
     wrong = sorted(name for name, value in reference.named_parameters() if written.get(name) != tuple(value.shape))
+    if wrong:  # transformers 5 packs some tensors as it loads them, such as experts, so its loader decides
+        from transformers.utils import is_accelerate_available
+
+        # Without accelerate, which Apple Silicon installs leave out, it has to read the weights.
+        device = {"device_map": "meta"} if is_accelerate_available() else {}
+        _, info = AutoModelForSequenceClassification.from_pretrained(
+            folder, torch_dtype="auto", output_loading_info=True, ignore_mismatched_sizes=True, **device,
+        )
+        wrong = sorted([*info["missing_keys"], *(key if isinstance(key, str) else key[0] for key in info["mismatched_keys"])])
     if wrong:
         raise NotImplementedError(
             f"Unsloth MLX: a {model_type} export does not match transformers' layout ({', '.join(wrong[:3])}, ...)."
@@ -578,7 +587,7 @@ class MLXRewardModel(nn.Module):
 
         modes = _snapshot_training_flags([module for _, module in self.model.named_modules()])
         try:
-            save_merged_model(self.model, tokenizer, folder, dequantize=True)
+            save_merged_model(self.model, tokenizer, folder, dequantize=True, base_names=architecture is not None)
             _resave_tokenizer(folder, tokenizer)
         finally:
             _restore_training_flags(modes)
