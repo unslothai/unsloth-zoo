@@ -303,19 +303,23 @@ pass
 
 def _convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model, model_name, device):
     """transformers' Inkling 2 from the checkpoint, with each tensor vLLM holds identically replaced by a view of its storage."""
-    # What vLLM loaded: the same revision and folder, or the weights below differ.
+    # The weights below must be the revision and folder vLLM loaded.
     name, revision, cache_dir = getattr(quant_state_dict, "_unsloth_checkpoint_source", None) or (None, None, None)
     model_name = model_name or name or getattr(config, "model_name", None) or getattr(config, "_name_or_path", None)
-    where = {k: v for k, v in (("revision", revision), ("cache_dir", cache_dir)) if v is not None}
+    where = {} if revision is None else {"revision": revision}
     if not model_name: _refuse("the checkpoint path is unknown (config.model_name / _name_or_path unset)")
     views = quant_state_dict
     if device is None:
         device = next(iter(views.values())).device if len(views) else torch.device("cuda")
     _register_expert_dequantization()
     model_class = _hf_model_class(config, is_vision_model)
-    model = model_class.from_pretrained(
-        model_name, config = _hf_config(model_class, model_name, **where), dtype = dtype, device_map = {"": "cpu"}, **where,
-    )
+    hf_config = _hf_config(model_class, model_name, **where)
+    if cache_dir is not None:
+        # vLLM's download_dir holds only weights: a lookup of generation_config.json there fails without network.
+        # _read_checkpoint_generation_config reads the file afterwards.
+        from transformers import GenerationConfig
+        where.update(cache_dir = cache_dir, generation_config = GenerationConfig.from_model_config(hf_config))
+    model = model_class.from_pretrained(model_name, config = hf_config, dtype = dtype, device_map = {"": "cpu"}, **where)
     prefix = _text_model(model)
     shared, shared_bytes, copied, copied_bytes, kept = [], 0, [], 0, {}
     tensors = dict(model.named_parameters())

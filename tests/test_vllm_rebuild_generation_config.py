@@ -72,6 +72,11 @@ def _no_network(monkeypatch, tmp_path):
     monkeypatch.setattr("socket.socket.connect", lambda *a: pytest.fail("asked the network"))
 
 
+def _usual_cache(monkeypatch, folder):
+    for name in ("huggingface_hub.constants.HF_HUB_CACHE", "huggingface_hub.file_download.HF_HUB_CACHE", "transformers.utils.hub.TRANSFORMERS_CACHE"):
+        monkeypatch.setattr(name, str(folder), raising = False)
+
+
 def test_repo_in_the_cache_at_a_revision_without_network(monkeypatch, tmp_path):
     _cached(tmp_path, "a" * 40, 0.6)
     _cached(tmp_path, "b" * 40, 0.9)
@@ -85,8 +90,7 @@ def test_repo_in_the_cache_at_a_revision_without_network(monkeypatch, tmp_path):
 
 def test_download_dir_without_the_file_falls_back_to_the_usual_cache(monkeypatch, tmp_path):
     usual, weights = tmp_path / "usual", tmp_path / "weights"
-    for name in ("huggingface_hub.constants.HF_HUB_CACHE", "huggingface_hub.file_download.HF_HUB_CACHE", "transformers.utils.hub.TRANSFORMERS_CACHE"):
-        monkeypatch.setattr(name, str(usual), raising = False)
+    _usual_cache(monkeypatch, usual)
     _cached(usual, "a" * 40, 0.6)
     _no_network(monkeypatch, tmp_path)
     temperature = lambda: _rebuilt(monkeypatch, ("someone/model", None, str(weights))).generation_config.temperature
@@ -120,7 +124,7 @@ def test_deepseek_v41_from_the_engine(monkeypatch, tmp_path):
 
 def test_muse_glimmer_from_the_engine(monkeypatch, tmp_path):
     rebuild = pytest.importorskip("test_fast_inference_vlm_rebuild")
-    if not hasattr(transformers, "MuseGlimmerForConditionalGeneration"): pytest.skip("needs Transformers 5")
+    if not hasattr(transformers, "MuseGlimmerForConditionalGeneration"): pytest.skip(reason = "Muse Glimmer needs Transformers 5")
     config = rebuild._muse_glimmer_config()
     engine_model = rebuild._vllm_muse_glimmer(rebuild._randomize(transformers.MuseGlimmerForConditionalGeneration(config)))
     engine_model = engine_model.llm_engine.model_executor.driver_worker.model_runner.model
@@ -129,23 +133,36 @@ def test_muse_glimmer_from_the_engine(monkeypatch, tmp_path):
 
 
 def test_inkling2_copy_is_the_revision_and_folder_vllm_loaded(monkeypatch, tmp_path):
-    from test_inkling2_vllm import _config, _fake_vllm, _Tiny
-    from unsloth_zoo import vllm_inkling2
-    _cached(tmp_path, "a" * 40, 0.6)
-    _cached(tmp_path, "b" * 40, 0.9)
+    """vLLM's layout, offline: only the weights in download_dir, the json files in the usual cache."""
+    if not hasattr(transformers, "Inkling2ForConditionalGeneration"): pytest.skip(reason = "this Transformers has no Inkling 2")
+    usual, weights = tmp_path / "usual", tmp_path / "weights"
+    _usual_cache(monkeypatch, usual)
     _no_network(monkeypatch, tmp_path)
-    engine_model, calls = _fake_vllm(split = (4, 2, 4, 2, 2, 2, 8)), []
-
-    def load(name, config = None, dtype = None, device_map = None, **where):
-        calls.append((name, where))
-        model = _Tiny()
-        model.lm_head.weight.data = engine_model.lm_head.weight.data[:10].clone()
-        model.generation_config = transformers.GenerationConfig(eos_token_id = 2)
-        return model
-    hf = SimpleNamespace(from_pretrained = load, config_class = SimpleNamespace(from_pretrained = load))
-    monkeypatch.setattr(vllm_inkling2, "_hf_model_class", lambda config, is_vision_model: hf)
-    config = _config()
+    monkeypatch.setattr("huggingface_hub.constants.HF_HUB_OFFLINE", True)
+    config = transformers.Inkling2Config(
+        text_config = dict(
+            vocab_size = 64, unpadded_vocab_size = 64, hidden_size = 32, num_hidden_layers = 2, num_attention_heads = 2,
+            num_key_value_heads = 1, head_dim = 16, swa_num_attention_heads = 2, swa_num_key_value_heads = 1,
+            swa_head_dim = 16, d_rel = 4, rel_extent = 16, moe_intermediate_size = 16, n_routed_experts = 4,
+            num_experts_per_tok = 2, eos_token_id = 2, layer_types = ["hybrid_sliding", "hybrid"],
+        ),
+        vision_config = dict(
+            hidden_size = 32, num_hidden_layers = 1, num_attention_heads = 2, projection_hidden_dim = 32, text_hidden_size = 32,
+        ),
+        image_token_id = 60,
+    )
+    config.architectures = ["Inkling2ForConditionalGeneration"]
+    views = {}
+    for sha, temperature in (("a" * 40, 0.6), ("b" * 40, 0.9)):
+        _cached(usual, sha, temperature)
+        model = transformers.Inkling2ForConditionalGeneration(config)
+        views[sha] = OrderedDict((k, v.clone()) for k, v in model.model.language_model.state_dict().items())
+        folder = weights / "models--someone--model" / "snapshots" / sha
+        model.save_pretrained(folder)
+        (folder / "config.json").rename(usual / folder.relative_to(weights) / "config.json")
+        (folder / "generation_config.json").unlink()
+    monkeypatch.setattr(vllm_utils, "get_inkling2_vllm_state_dict", lambda *a: views["a" * 40])
     config._name_or_path = "someone/other"
-    model = _from_engine(monkeypatch, config, engine_model, "someone/model", "a" * 40, str(tmp_path))
-    assert calls == [("someone/model", {"revision": "a" * 40, "cache_dir": str(tmp_path)})] * 2
+    model = _from_engine(monkeypatch, config, None, "someone/model", "a" * 40, str(weights), is_vision_model = True)
     assert _has_file_settings(model)
+    assert len(model._unsloth_inkling2_vllm_sharing["shared"]) == len(views["a" * 40])
