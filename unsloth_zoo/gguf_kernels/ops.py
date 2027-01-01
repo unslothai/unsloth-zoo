@@ -424,27 +424,35 @@ def _dequant_traced(packed, ggml_type, shape, dtype):
     return out
 
 
-# Values unpacked at a time without Triton, twice as many of formats with blocks of 256: on a T4 larger pieces were
-# hardly faster, and need more temporary memory.
+# Doubled for 256-value blocks; on a T4 larger pieces were hardly faster and need more temporary memory.
 _TORCH_UNPACK_VALUES = 1 << 21
 
 
-def _dequantize_without_triton(packed, ggml_type, shape, dtype):
-    """Unsloth's decoders read whole fields of a block: the same bits as one value at a time, in less time and memory."""
-    unsloth = sys.modules.get("unsloth.kernels.gguf_reference")
-    if unsloth is None or not unsloth.is_supported(ggml_type):
-        return dequantize_reference(packed, ggml_type, shape, dtype)
+def _unpack_in_pieces(decode, packed, ggml_type, shape, dtype):
     K, row_bytes = shape[-1], ggml_row_bytes(ggml_type, shape[-1])
     packed = packed.reshape(-1, row_bytes)
     values = _TORCH_UNPACK_VALUES * (2 if GGML_BLOCK[ggml_type][0] == 256 else 1)
     rows, step = packed.shape[0], max(1, values // K)
     if rows <= step:
-        return unsloth.dequantize_gguf(packed, ggml_type, shape, dtype)
+        return decode(packed, ggml_type, shape, dtype)
     out = torch.empty((rows, K), dtype = dtype, device = packed.device)
     for start in range(0, rows, step):
         part = packed[start:start + step]
-        out[start:start + step] = unsloth.dequantize_gguf(part, ggml_type, (part.shape[0], K), dtype)
+        out[start:start + step] = decode(part, ggml_type, (part.shape[0], K), dtype)
     return out.reshape(shape)
+
+
+def _dequantize_without_triton(packed, ggml_type, shape, dtype):
+    """Unsloth's decoders read whole fields of a block: the same bits as one value at a time, in less time and memory."""
+    unsloth = sys.modules.get("unsloth.kernels.gguf_reference")
+    if unsloth is not None and packed.numel():
+        try:
+            if unsloth.is_supported(ggml_type):
+                return _unpack_in_pieces(unsloth.dequantize_gguf, packed, ggml_type, shape, dtype)
+        except Exception as err:  # another Unsloth version: some refuse a weight of one block
+            if not _launch_ok(err):
+                raise
+    return dequantize_reference(packed, ggml_type, shape, dtype)
 
 
 def _dequantize_impl(packed, ggml_type, shape, dtype):

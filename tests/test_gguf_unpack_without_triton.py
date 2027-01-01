@@ -62,9 +62,62 @@ def test_linear_and_expert_products_unpack_the_same_way(unsloth_decoder):
     assert len(unsloth_decoder) > 2
 
 
-def test_works_without_unsloth(monkeypatch):
+def test_every_layer_of_a_chain_uses_unsloths_decoder(unsloth_decoder, monkeypatch):
+    monkeypatch.setattr(ops, "dequantize_reference", lambda *args, **kwargs: pytest.fail("took the slow way"))
+    monkeypatch.setattr(ops, "_TORCH_UNPACK_VALUES", 100 * 512)
+    kinds = [kind for kind in _KINDS if 512 % GGML_BLOCK[kind][0] == 0]
+    x = start = torch.randn(4, 512, requires_grad = True)
+    for kind in kinds:
+        x = gguf_linear(x, _packed(kind, 512, 512), kind, (512, 512))
+        x = gguf_grouped_mm(x, _packed(kind, 3 * 512, 512), kind, (3, 512, 512), torch.tensor([1, 0, 3]))
+        x = torch.nan_to_num(x).clamp(-1, 1)
+    forward = list(unsloth_decoder)
+    x.sum().backward()
+    assert start.grad is not None
+    for kind in kinds:
+        assert forward.count(kind) >= 6 and unsloth_decoder.count(kind) > forward.count(kind)
+
+
+def _refuses(*args, **kwargs):
+    raise RuntimeError("self.storage_offset() must be divisible by 2")
+
+
+_OTHER_UNSLOTHS = {
+    "missing": None,
+    "empty module": types.SimpleNamespace(),
+    "no is_supported": types.SimpleNamespace(dequantize_gguf = _refuses),
+    "no dequantize_gguf": types.SimpleNamespace(is_supported = lambda kind: True),
+    "unknown format": types.SimpleNamespace(is_supported = lambda kind: False),
+    "other signature": types.SimpleNamespace(is_supported = lambda kind: True, dequantize_gguf = lambda packed: packed),
+    "refuses the weight": types.SimpleNamespace(is_supported = lambda kind: True, dequantize_gguf = _refuses),
+}
+
+
+@pytest.mark.parametrize("name", _OTHER_UNSLOTHS)
+def test_works_without_a_usable_unsloth(monkeypatch, name):
     packed = _packed(ops.T.Q4_K, 24, 512)
     want = dequantize_reference(packed, ops.T.Q4_K, (24, 512))
-    for module in (None, types.SimpleNamespace(is_supported = lambda kind: False)):
-        monkeypatch.setitem(sys.modules, "unsloth.kernels.gguf_reference", module)
-        assert torch.equal(_bits(dequantize_gguf(packed, ops.T.Q4_K, (24, 512), torch.float32)), _bits(want))
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.gguf_reference", _OTHER_UNSLOTHS[name])
+    assert torch.equal(_bits(dequantize_gguf(packed, ops.T.Q4_K, (24, 512), torch.float32)), _bits(want))
+
+
+def test_out_of_memory_is_not_hidden(monkeypatch):
+    def decode(*args, **kwargs):
+        raise torch.OutOfMemoryError("CUDA out of memory")
+    module = types.SimpleNamespace(is_supported = lambda kind: True, dequantize_gguf = decode)
+    monkeypatch.setitem(sys.modules, "unsloth.kernels.gguf_reference", module)
+    with pytest.raises(torch.OutOfMemoryError):
+        dequantize_gguf(_packed(ops.T.Q4_K, 24, 512), ops.T.Q4_K, (24, 512), torch.float32)
+
+
+@pytest.mark.parametrize("kind", _KINDS, ids = [GGML_TYPE_NAMES[k] for k in _KINDS])
+def test_views_and_empty_weights(unsloth_decoder, kind):
+    packed = _packed(kind, 5, 512)
+    padded = torch.zeros(6, packed.shape[1] + 3, dtype = torch.uint8)
+    padded[1:, 3:] = packed
+    want = dequantize_reference(packed, kind, (5, 512))
+    for view in (padded[1:, 3:], packed.t().contiguous().t(), packed.flatten()):
+        got = dequantize_gguf(view, kind, (5, 512), torch.float32)
+        assert torch.equal(got.isnan(), want.isnan()) and torch.equal(_bits(got), _bits(want))
+    assert unsloth_decoder == [kind] * 3
+    assert dequantize_gguf(packed[:0], kind, (0, 512), torch.float32).shape == (0, 512)
