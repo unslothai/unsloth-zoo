@@ -38,9 +38,9 @@ _MIN_ROWS = int(_env_float("UNSLOTH_LOGPROB_MIN_ROWS", 512))
 
 def _default_chunk_gb(device = None):
     try:
-        from unsloth_zoo.memory_budget import _default_target_gb
+        from unsloth_zoo.memory_budget import _loss_target_gb
 
-        free = float(_default_target_gb(device))
+        free = float(_loss_target_gb(device))
     except Exception:
         return _CHUNK_GB
     return min(_CHUNK_GB, free) if free > 0 else _CHUNK_GB

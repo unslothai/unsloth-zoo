@@ -168,6 +168,18 @@ _apply_upstream_import_fixes_for_tests()
 import pytest as _pytest
 
 
+_DYNAMO_RULES = [None]
+
+
+@_pytest.fixture(autouse = True)
+def _dynamo_rules_come_from_the_real_torch():
+    """Built under a mocked torch function, the rules keep the mock as a torch op for every later test."""
+    rules = getattr(sys.modules.get("torch._dynamo.trace_rules"), "get_torch_obj_rule_map", None)
+    if hasattr(rules, "cache_clear") and rules() is not _DYNAMO_RULES[0]:
+        rules.cache_clear()
+        _DYNAMO_RULES[0] = rules()
+
+
 @_pytest.fixture(autouse = True)
 def _isolate_xet_health_state(tmp_path_factory, monkeypatch):
     state_dir = tmp_path_factory.mktemp("xet_health_home")

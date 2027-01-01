@@ -5,6 +5,8 @@
 
 import json as _json
 
+from .chat_stops import _not_the_users_chats
+
 
 def _normalize_role_alias(role):
     """Module level, not a closure: `dataset.map(num_proc = ...)` has to pickle it."""
@@ -28,6 +30,13 @@ _CHAT_ROLE_ALIASES = {
     "system" : "system", "user" : "user", "human" : "user", "input" : "user",
     "assistant" : "assistant", "gpt" : "assistant", "output" : "assistant",
 }
+
+
+def _single_text(content):
+    # All Unsloth Zoo code licensed under LGPLv3
+    part = content[0] if isinstance(content, list) and len(content) == 1 and isinstance(content[0], dict) else {}
+    return part["text"] if part.get("type", "text") == "text" and isinstance(part.get("text"), str) else content
+pass
 
 
 def _tool_calls_from_text(text):
@@ -69,6 +78,7 @@ def _link_tool_turns(convo):
     has_call = False
     for i, turn in enumerate(convo):
         has_call = has_call or bool(turn.get("tool_calls"))
+        if turn["role"] in _TOOL_ROLE_NAMES: turn["content"] = _single_text(turn["content"])
         if turn["role"] in ("observation", "tool"):
             call = "function_call" if turn["role"] == "observation" else "tool_calls"
             if not (after_call if call == "function_call" else has_call):
@@ -190,7 +200,7 @@ class _ChatReader:
         if not keep and (aliases or any(
             type(name) is str and _normalize_role_alias(name) in _TOOL_ROLE_NAMES and self._leaves_out(turns, i, row)
             for i, name in enumerate(names)
-        )): turns, renamed = _standardize_turns(turns, {}), True
+        )): turns, renamed = self._renamed(turns, row), True
         known = self.checked if renamed else self.shown
         for i, turn in enumerate(turns):
             role = turn.get("role")
@@ -202,6 +212,19 @@ class _ChatReader:
                     f"rows out with `dataset.filter`, or use a chat template that reads `role` and `content` and knows it."
                 )
         return turns
+
+    def _renamed(self, turns, row):
+        messages = _standardize_turns(turns, {})
+        call = next((i for i, turn in enumerate(messages) if turn.get("tool_calls")), None)
+        if call is None: return messages
+        if "tool_calls" not in self.others:
+            without = {key : value for key, value in messages[call].items() if key != "tool_calls"}
+            self.others["tool_calls"] = self._same_without(messages, call, row, without)
+        if not self.others["tool_calls"]: return messages
+        # The template shows no `tool_calls`: where it shows the turn under its own name, the call is not lost.
+        tools = [i for i, turn in enumerate(turns) if _normalize_role_alias(str(turn.get("role"))) in _TOOL_ROLE_NAMES]
+        if any(self._leaves_out(turns, i, row) for i in tools): return messages
+        return [turn if i in tools else _standardize_turns([turn], {})[0] for i, turn in enumerate(turns)]
 
     @staticmethod
     def _means_another(name):
@@ -218,16 +241,17 @@ class _ChatReader:
             elif not left_out: self.checked[role] = True
         return left_out
 
-    def _same_without(self, turns, i, row):
+    def _same_without(self, turns, i, row, other = None):
         known, text = (self.checked, self.shown), None
         # `render` may come back here for the same turns.
         self.checked = self.shown = {**self.shown, **{turn.get("role") : True for turn in turns}}
         try:
-            for start in ([], [{"role" : "user", "content" : "Hi"}]):
-                try:
-                    text = self.render(start + turns, row)
-                    return text == self.render(start + turns[:i] + turns[i + 1:], row)
-                except Exception: continue
+            with _not_the_users_chats():
+                for start in ([], [{"role" : "user", "content" : "Hi"}]):
+                    try:
+                        text = self.render(start + turns, row)
+                        return text == self.render(start + turns[:i] + [other][:other is not None] + turns[i + 1:], row)
+                    except Exception: continue
             return None if text is None else False
         finally:
             self.checked, self.shown = known
