@@ -1131,6 +1131,16 @@ def _restore_raw_weights(b):
         p.data = t
 
 
+def _undo_pack(b, came_from):
+    """Each weight goes back to where pack() took it from, or to host RAM when its card has no room: never left empty."""
+    for p, h, d in zip(b.params, b.host, came_from):
+        try:
+            p.data = h.to(d, copy = True)
+        except out_of_memory_errors():
+            p.data = h.clone()
+    b.resident = True
+
+
 def _own_slot_weights(b):
     """All copies first, then rebind; on OOM the weights keep viewing the slot."""
     try:
@@ -2600,7 +2610,8 @@ class BlockSwap:
         self._plan_pools()
 
     def extend(self, layers, more):
-        """Swap layers `more` too, in place, between steps only; returns the layers added, [] when it cannot grow."""
+        """Swap layers `more` too, in place, between steps only; returns the layers added, [] when it cannot grow.
+        After an error the old swap goes on, and each weight is where it was, or in host RAM if its card is full."""
         if self.lifted:
             self.unlift()
         more = sorted({int(i) % len(layers) for i in more} - set(self.indices))
@@ -2623,6 +2634,7 @@ class BlockSwap:
             return []
         packed, chunks, pinned_before = [], len(self._chunks), self.pinned_bytes
         kept, blocks = self.blocks, dict(zip(self.indices, self.blocks))
+        came_from = [[p.data.device for p in b.params] for b in new]
         fences = next((b.fences for b in kept if b.fences is not None), {})
         _begin_host_session()
         try:
@@ -2652,11 +2664,12 @@ class BlockSwap:
             regrouped = self.blocks is not kept
             if regrouped:
                 self.free, self._slab_views = {}, {}
-            for b in packed:
-                _restore_raw_weights(b)
-                b.resident = True
+            with _no_inference_mode():
+                for b, devices in zip(packed, came_from):
+                    _undo_pack(b, devices)
             if regrouped:
-                self._serve(blocks)
+                self._regroup(blocks)
+                self._refill_pool()
             del self._chunks[chunks:]
             self.pinned_bytes = pinned_before
             self._arm(forward = True)
