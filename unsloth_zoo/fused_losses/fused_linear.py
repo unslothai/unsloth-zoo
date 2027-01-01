@@ -105,7 +105,7 @@ _LP_BWD_OP = "fused_linear_logprobs_bwd_v4"
 _CE_OP = "fused_linear_ce_v2"
 
 CALLS = {"ce": 0, "logprobs": 0, "logprobs_bwd": 0, "triton": 0, "torch": 0, "tiled": 0, "exact_top": 0,
-         "bwd_single": 0, "flash": 0, "flash_tile": 0}
+         "bwd_single": 0, "flash": 0, "flash_tile": 0, "int8_head": 0}
 
 
 @functools.cache
@@ -1403,6 +1403,15 @@ def _row_forward(device, x, dz_out, tgt, bias, exact, coef, scalars, want, write
     return out, dz
 
 
+# Address of a frozen head -> its INT8 products (unsloth.kernels.int8_head); empty unless switched on.
+INT8_HEADS = {}
+
+
+def _int8_head(w, fp32_logits, bias = None):
+    head = INT8_HEADS.get(w.data_ptr()) if INT8_HEADS and fp32_logits and bias is None else None
+    return head if head is not None and tuple(head.wq.shape) == tuple(w.shape) else None
+
+
 def _tiled_layout(n_keep, V, cap_rows, bpl, device):
     """(rows, vocab tile), identical for no-grad, frozen and trainable passes of one shape."""
     budget = min(_BWD_TILE_BYTES, _budget_bytes(device))
@@ -1433,6 +1442,9 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
     top1_round = _top1_round(torch.float32 if fp32_logits else compute_dtype, compute_dtype) if want_top1 and top1_half \
         else 0
     R, tile = _tiled_layout(n_keep, V, cap_rows, bpl, device)
+    int8 = _int8_head(w, fp32_logits, bias) if not exact_mode else None
+    if int8 is not None:
+        tile = min(tile, _SPLIT_COLS)
     splits = -(-V // _SPLIT_COLS)
     buf = _Buffers(R, tile, device, fp32_logits, compute_dtype, _FWD_PAD)
     flags = dict(HAS_BIAS = bias is not None, HAS_SCALE = scale != 1.0, HAS_CAP = cap != 0.0,
@@ -1449,20 +1461,27 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
         h = _rows_of(hidden, idx, a, b, n_keep, N).to(compute_dtype)
         t = targets[a:b] if n_keep == N else targets.index_select(0, idx[a:b])
         part = torch.empty((8, splits, n), **f32)
+        codes = int8.hidden(h) if int8 is not None else None
         top = block_top[a:b] if block_top is not None else part
         if u is not None:
             acc[:n].zero_()
             m_run[:n].fill_(-float("inf"))
         for first in range(0, V, tile):
             last = min(first + tile, V)
-            x = _logits_into(h, w[first:last], buf.buf[:n, : last - first], fp32_logits)
+            if int8 is not None:
+                # Its kernels write rows without a gap; p goes over the logits in half the bytes of each row.
+                x = buf.buf.view(-1)[: n * (last - first)].view(n, last - first)
+                int8.logits(codes, first, last, x)
+                p = x.view(compute_dtype)[:, : last - first]
+            else:
+                x = _logits_into(h, w[first:last], buf.buf[:n, : last - first], fp32_logits)
+                p = buf.buf.view(compute_dtype)[:n, : last - first]
             bias_t = bias[first:last] if bias is not None else None
 
             def run():
                 if (_FLASH_TILE and _flash_tile_card(device) and u is not None and _SPLIT_COLS == 16384 and last - first == 16384
                         and _split_block() == 2048 and bias_t is None and scale == 1.0 and cap == 0.0
                         and not (want_sum or want_lssp or want_top1) and block_top is None):
-                    p = buf.buf.view(compute_dtype)[:n, : last - first]
                     _fl_flash_tile_kernel[(n,)](
                         x, x.stride(0), p, p.stride(0), last - first, n, first, first // _SPLIT_COLS, splits * n, part, t,
                         m_run, acc, acc.stride(0), H, scal[0], float(gscale), WANT_ENT = want_ent,
@@ -1482,7 +1501,6 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
                 if u is None:
                     return
                 n_split = -(-(last - first) // _SPLIT_COLS)
-                p = buf.buf.view(compute_dtype)[:n, : last - first]
                 _fl_flash_p_kernel[(n,)](
                     x, x.stride(0), p, p.stride(0), last - first, n, first, first // _SPLIT_COLS, n_split,
                     splits * n, part, t, bias_t if bias_t is not None else part, m_run, acc, acc.stride(0), H,
@@ -1492,8 +1510,10 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
                     num_warps = _num_warps(), enable_fp_fusion = True,
                 )
             _launch(device, run)
-            if u is not None:
-                _dz_w_acc(acc[:n], buf.buf.view(compute_dtype)[:n, : last - first], w[first:last])
+            if u is not None and int8 is not None:
+                int8.grad(p, first, last, acc[:n])
+            elif u is not None:
+                _dz_w_acc(acc[:n], p, w[first:last])
         exact = _exact_target(h, w, bias, t) if exact_mode else None
         o = {k: outs[k][a:b] for k in ("logp", "lse", "ent", "sum", "lssp", "top1", "lpt") if outs.get(k) is not None}
         lse = o["lse"]
@@ -1522,6 +1542,8 @@ def _tiled_forward(device, hidden, idx, n_keep, w, bias, targets, exact_mode, sc
     CALLS["tiled"] += 1
     if u is not None:
         CALLS["flash"] += 1
+    if int8 is not None:
+        CALLS["int8_head"] += 1
 
 
 def _row_backward(device, x, dz_out, tgt, bias_slice, lse, lpt, ent, g, ge, scalars, col0, n_total, smooth = (1.0, 0.0),
@@ -1663,7 +1685,7 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
         sum_all = torch.empty(n_keep, **f32) if eps != 0.0 else None
         # Frozen head, no label smoothing: the log-prob op's tiled forward (no [rows, V] buffer).
         if (_FLASH and fp32_logits and not _IS_HIP and compute_dtype in _HALF and eps == 0.0 and rows <= 0
-                and n_keep >= _flash_min_rows(device) and not need_w and not need_b and _tiled_vocab(V) and _use_triton(device) and _flash_ce_ok(device)):
+                and (n_keep >= _flash_min_rows(device) or _int8_head(w, fp32_logits, full_bias) is not None) and not need_w and not need_b and _tiled_vocab(V) and _use_triton(device) and _flash_ce_ok(device)):
             gscale = 1.0
             if need_h and compute_dtype == torch.float16:
                 gscale = 2.0 ** max(math.floor(math.log2(16384.0 / max(abs(scale), 1e-30))), 0)
@@ -1773,7 +1795,8 @@ def _logprobs_impl(hidden, weight, bias, targets, mask, temperature, mul, div, c
         if want_u and compute_dtype == torch.float16:
             u_scale = 2.0 ** max(math.floor(math.log2(16384.0 / max(abs(inv_t * scale), 1e-30))), 0)
         # Decided without want_u / tiled, so every pass kind of one shape takes the same route.
-        flash = _FLASH and fp32_logits and not _IS_HIP and compute_dtype in _HALF and n_keep >= _flash_min_rows(device)
+        flash = _FLASH and fp32_logits and not _IS_HIP and compute_dtype in _HALF and (
+            n_keep >= _flash_min_rows(device) or _int8_head(w, fp32_logits, bias) is not None)
         if (tiled or flash) and rows <= 0 and _tiled_vocab(V) and _use_triton(device):
             full = n_keep == N
             dst = {"logp": logps, "lse": lse, "ent": ent if want_ent else None, "sum": mean if want_mean else None,
