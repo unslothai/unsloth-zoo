@@ -8,6 +8,7 @@ import sys
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from _old_peft_torchao import SOURCE as OLD_PEFT  # noqa: E402
 from _tiny_qwen3 import tiny_snapshot  # noqa: E402
 
 # Run in a fresh CPU process: conftest's CUDA spoof makes unsloth swap in its GPU SFTTrainer.
@@ -246,7 +247,7 @@ if __name__ == "__main__":
 def test_chunked_sft_scoring_matches_the_dense_trl_path(tmp_path):
     model_dir = tiny_snapshot()
     script = tmp_path / "check.py"
-    script.write_text(_SCRIPT)
+    script.write_text(OLD_PEFT + _SCRIPT)
     tree = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     # About 52-row chunks at 152K vocabulary: several per batch, the last ragged.
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "4", UNSLOTH_CPU_CE_CHUNK_ELEMENTS = "8000000",

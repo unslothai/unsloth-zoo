@@ -7,6 +7,8 @@ import sys
 
 import pytest
 
+from _old_peft_torchao import SOURCE as OLD_PEFT
+
 _MERGE = r"""
 import sys
 from importlib.machinery import PathFinder
@@ -61,5 +63,5 @@ def test_an_expert_lora_merges_without_bitsandbytes(package):
     if not is_transformers_v5_moe_quantization_available(): pytest.skip("Transformers 4 has no expert stacks")
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, PYTHONPATH = root, UNSLOTH_IS_PRESENT = "1", CUDA_VISIBLE_DEVICES = "")
-    run = subprocess.run([sys.executable, "-c", _MERGE, package], capture_output = True, text = True, env = env, timeout = 600)
+    run = subprocess.run([sys.executable, "-c", _MERGE.replace("import torch, unsloth_zoo\n", "import torch, unsloth_zoo\n" + OLD_PEFT), package], capture_output = True, text = True, env = env, timeout = 600)
     assert run.returncode == 0 and "merged" in run.stdout, run.stderr[-2000:]
