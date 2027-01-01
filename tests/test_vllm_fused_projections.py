@@ -80,3 +80,34 @@ def test_fused_projections_reach_training_whole(monkeypatch, kind, split):
     ids = torch.randint(3, config.vocab_size, (1, 12), generator = torch.Generator().manual_seed(0))
     with torch.no_grad():
         torch.testing.assert_close(rebuilt(input_ids = ids).logits, hf(input_ids = ids).logits, rtol = 1e-5, atol = 1e-5)
+
+
+def test_glm4_adapter_reaches_both_halves_of_vllms_gate_up_proj(monkeypatch):
+    from unsloth_zoo import vllm_lora_worker_manager as wm
+    A, B, seen = torch.randn(4, 16), torch.randn(48, 4), {}
+    glm, phi = "model.layers.0.mlp.gate_up_proj", "model.layers.1.mlp.gate_up_proj"
+
+    def load(lora_model_id, peft_helper, dtype, weights_mapper, lora_dir = None, device = None,
+             expected_lora_modules = None, model_vocab_size = None):
+        seen["expected"] = expected_lora_modules
+        return types.SimpleNamespace(id = lora_model_id, loras = {
+            name: types.SimpleNamespace(module_name = name, lora_a = A, lora_b = B, scaling = 2.0) for name in (glm, phi)
+        })
+
+    helper = types.SimpleNamespace(validate_legal = lambda config: None)
+    monkeypatch.setattr(wm, "PEFTHelper", types.SimpleNamespace(from_local_dir = lambda *a: helper), raising = False)
+    monkeypatch.setattr(wm, "get_adapter_absolute_path", lambda path: path, raising = False)
+    parts = [glm.replace("gate_up_proj", name) for name in ("gate_proj", "up_proj")]
+    manager = object.__new__(wm.WorkerLoRAManager)
+    manager._adapter_manager = types.SimpleNamespace(
+        model = types.SimpleNamespace(), supported_lora_modules = ["gate_up_proj", "down_proj"],
+        packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}, packed_modules = {glm: parts},
+    )
+    manager.max_position_embeddings, manager.vocab_size = 64, 64
+    manager.lora_config = types.SimpleNamespace(lora_dtype = None)
+    manager._lora_model_cls = types.SimpleNamespace(from_local_checkpoint = load)
+    loras = manager._load_adapter(types.SimpleNamespace(lora_path = "x", lora_tensors = None, lora_int_id = 1)).loras
+    assert "gate_up_proj" in seen["expected"]
+    assert set(loras) == {phi, *parts} and loras[phi].lora_b is B
+    for part, rows in zip(parts, (B[:24], B[24:])):
+        assert loras[part].lora_a is A and torch.equal(loras[part].lora_b, rows) and loras[part].scaling == 2.0

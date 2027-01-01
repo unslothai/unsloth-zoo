@@ -59,6 +59,7 @@ except ImportError:
 
 logger = init_logger(__name__)
 
+import copy
 import inspect
 import os
 import functools
@@ -88,6 +89,21 @@ def _drop_stacked_weight_maps(mapper):
         except Exception:
             pass
     return mapper
+pass
+
+def _split_gate_up_lora(adapter_manager, lora_model):
+    """vLLM's GLM-4 class packs gate_proj + up_proj, but transformers and its adapters have one gate_up_proj."""
+    packed = getattr(adapter_manager, "packed_modules", None)
+    if not isinstance(packed, dict): return
+    for name, parts in packed.items():
+        if name.rpartition(".")[2] != "gate_up_proj" or len(parts) != 2: continue
+        layer = lora_model.loras.get(name)
+        if layer is None or not isinstance(layer.lora_b, torch.Tensor): continue
+        del lora_model.loras[name]
+        for part, lora_b in zip(parts, layer.lora_b.chunk(2)):
+            half = copy.copy(layer)
+            half.module_name, half.lora_b = part, lora_b
+            lora_model.loras[part] = half
 pass
 
 def _tensors_vllm_may_scale(tensors, lora_dtype, factors = None):
@@ -206,6 +222,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 if module in packed_modules_mapping:
                     expected_lora_modules.extend(
                         packed_modules_mapping[module])
+                    if module == "gate_up_proj": expected_lora_modules.append(module)
                 else:
                     expected_lora_modules.append(module)
 
@@ -257,6 +274,7 @@ class WorkerLoRAManager(AbstractWorkerManager):
                 kwargs["embedding_padding_modules"] = self.embedding_padding_modules
 
             lora = load_method(**kwargs)
+            _split_gate_up_lora(self._adapter_manager, lora)
             if getattr(lora_request, "is_3d_lora_weight", False): lora.is_3d_lora_weight = True
 
         except FileNotFoundError as e:
