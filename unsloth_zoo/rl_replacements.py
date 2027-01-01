@@ -5580,6 +5580,9 @@ def grpo_accumulated_loss(
             _pg_warm = None
         _pg_warm_src = None
 
+        # A packed or PrefixGrouper forward that is dropped below must not hold the gradients until the step.
+        from unsloth_zoo.weight_uses import WeightUses
+        _uses_before = WeightUses(unwrapped_model)
         # ---- Sequence packing (default-on; disable with UNSLOTH_GRPO_SEQ_PACKING=0) ----
         # One block-diagonal [1, sum L] forward replaces the padded loop, verified against per-row forwards.
         _sc_pack_head = None
@@ -6053,6 +6056,7 @@ def grpo_accumulated_loss(
                     # Free the packed graph before the grad forward: holding both can OOM when PrefixGrouper alone would fit.
                     _pack_hidden = _pack_sel = _pack_result = None
                     _pack_ent = _pack_entropies = None
+                    _uses_before.restore()
                     _pg_phase_verify = False   # packed freed: an OOM below is PG-alone
                     _pg_result = _pg_grad_forward(defer = _fused_route, entropy = _need_entropy)
                     if isinstance(_pg_result, tuple):
@@ -6107,6 +6111,7 @@ def grpo_accumulated_loss(
             _pg_layout = None
             _pack_ent = _pack_entropies = None
             _fused_pack = None
+            _uses_before.restore()
             if _pack_T is not None:
                 _pack_keep = _pack_lengths = _pack_flat_ids = _pack_pos = _pack_psl = None
                 _pack_nz_idx = _pack_within = _pack_cstart = _pack_ctgt = _pack_tgt = None
