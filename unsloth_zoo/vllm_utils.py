@@ -4172,18 +4172,25 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 state_dict[key] = param.data
                 quant_state_dict[key] = param.data
 
-    # LM Head
-    if not getattr(text_config, "tie_word_embeddings", False):
-        lm_layer = next((mod for name, mod in vllm_internals.named_modules() if name == "lm_head" or name.endswith(".lm_head")), None)
-        if lm_layer is None:
-            raise RuntimeError("Unsloth: could not find lm_head in vLLM internals")
+    embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
+    # Older vLLM ties with lm_head = embed_tokens, which named_modules hides as a duplicate.
+    lm_layer = next((mod for name, mod in vllm_internals.named_modules(remove_duplicate = False)
+                     if name == "lm_head" or name.endswith(".lm_head")), None)
+    lm_base = getattr(lm_layer, "base_layer", lm_layer)
+    embed_weight = getattr(getattr(embed_tokens, "base_layer", embed_tokens), "weight", None)
+    # vLLM >= 0.36 can quantize a tied head online: a packed copy beside the embedding, marked as tied.
+    head_is_tied = getattr(lm_base, "online_lm_head_tied_weight", False) or (
+        getattr(lm_base, "_unsloth_nvfp4_ct", None) is None and embed_weight is not None
+        and getattr(lm_base, "weight", embed_weight).data_ptr() == embed_weight.data_ptr()
+    )
+    if lm_layer is not None and not head_is_tied:
         get_state_dict("lm_head", 0, state_dict, lm_layer, slice_weights=False)
-    else:
-        embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
-        if embed_key in state_dict:
-            lm_weight = state_dict[embed_key]
-            state_dict["lm_head.weight"] = lm_weight
-            quant_state_dict["lm_head.weight"] = lm_weight
+    elif lm_layer is None and not any(getattr(c, "tie_word_embeddings", False) for c in (config, text_config)):
+        raise RuntimeError("Unsloth: could not find lm_head in vLLM internals")
+    elif embed_key in state_dict:
+        lm_weight = state_dict[embed_key]
+        state_dict["lm_head.weight"] = lm_weight
+        quant_state_dict["lm_head.weight"] = lm_weight
 
     model_config = getattr(llm_engine, "model_config", None)
     load_config = getattr(getattr(llm_engine, "vllm_config", None), "load_config", None)
@@ -4788,6 +4795,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     # transformers < 5 keeps the experts as a ModuleList of gated MLPs
                     _set_per_expert_linears(parent, attr_name, raw_value, layer_name)
                     continue
+                if attr_name in ("gate_up_proj", "down_proj") and raw_value.ndim == 3 and \
+                    getattr(parent, "_unsloth_grouped_mm_format", False):
+                    # Grouped-mm experts multiply X @ W with W [expert, in, out]; vLLM's w13 / w2 are [expert, out, in].
+                    raw_value = raw_value.transpose(1, 2)
                 if attr_name in getattr(parent, "_buffers", {}):
                     parent._buffers[attr_name] = raw_value
                     loaded_buffers.append((parent, attr_name, raw_value))

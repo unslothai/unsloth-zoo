@@ -101,6 +101,7 @@ def test_qwen3_vl_vision_still_takes_the_merged_qkv_path():
     assert "qwen3_vl" in QWEN_VL_MERGED_QKV_TYPES
     assert "qwen3_vl_vision" in QWEN_VL_MERGED_QKV_TYPES
     assert "qwen2_5_vl" in QWEN_VL_MERGED_QKV_TYPES
+    assert {"qwen3_vl_moe", "qwen3_vl_moe_vision"} <= set(QWEN_VL_MERGED_QKV_TYPES)
 
 
 def test_plain_causal_lm_still_returns_an_int():

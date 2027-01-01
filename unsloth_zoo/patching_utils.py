@@ -839,6 +839,26 @@ def _expose_nested_lm_head(model):
     return True
 
 
+def _untie_config_of_separate_head(model):
+    """Untie Mistral Small 3's outer config (tied there, untied in text) so tie_weights keeps the head it loaded."""
+    config = getattr(model, "config", None)
+    text_config = getattr(config, "text_config", None)
+    if getattr(config, "tie_word_embeddings", None) is not True or getattr(text_config, "tie_word_embeddings", None) is not False:
+        return False
+    try:
+        head, table = model.get_output_embeddings().weight, model.get_input_embeddings().weight
+    except (AttributeError, NotImplementedError):
+        return False
+    if "meta" in (head.device.type, table.device.type):
+        # Offloaded: transformers 5 empties this when the checkpoint has its own head.
+        if getattr(model, "all_tied_weights_keys", None) != {}:
+            return False
+    elif head is table or head.data_ptr() == table.data_ptr():
+        return False
+    config.tie_word_embeddings = False
+    return True
+
+
 def patch_model_and_tokenizer(
     model,
     tokenizer,
@@ -852,6 +872,7 @@ def patch_model_and_tokenizer(
     import gc
     _attach_tower_input_hooks(model)
     _expose_nested_lm_head(model)
+    _untie_config_of_separate_head(model)
 
     m = model
     while hasattr(m, "model"):
