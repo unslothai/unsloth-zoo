@@ -92,6 +92,24 @@ def test_other_packed_experts_are_not_tuned(tuned):
     assert tuned == []
 
 
+def test_mxfp4_experts_run_once_outside_of_the_graphs(tuned, monkeypatch):
+    seen = []
+
+    def forward(experts, x, index, weights):
+        seen.append((tuple(x.shape), x.dtype, tuple(index.shape), torch.is_grad_enabled(), torch.compiler.is_compiling()))
+        raise RuntimeError("a failure here leaves it to the first compiled call")
+
+    monkeypatch.setattr(moe_utils, "forward_triton_grouped_gemm", forward)
+    monkeypatch.setattr(moe_utils, "is_mxfp4_expert_param", lambda weight: weight.dtype == torch.uint8)
+    lines = []
+    monkeypatch.setattr(deepseek_v41, "logger", types.SimpleNamespace(warning_once = lines.append))
+    experts = _Experts(torch.uint8)
+    for _ in range(2):
+        _warm(experts, torch.zeros(3, H, dtype = torch.bfloat16))
+    assert seen == [((1, H), torch.bfloat16, (1, TOP_K), False, False)]
+    assert tuned == [] and lines == []
+
+
 @pytest.mark.parametrize("weights_on, prepared_for", [("cuda:1", "cuda:1"), ("cpu", "cpu")])
 def test_the_card_of_the_weights_is_used(tuned, weights_on, prepared_for):
     experts = types.SimpleNamespace(num_experts = E, hidden_dim = H, intermediate_dim = I)

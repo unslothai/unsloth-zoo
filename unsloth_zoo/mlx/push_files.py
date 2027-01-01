@@ -19,6 +19,8 @@ import json
 import os
 import re
 
+from unsloth_zoo.private_staging import STAGING_NOT_TO_PUSH
+
 _INDEX = "model.safetensors.index.json"
 _MODELOPT = "hf_quant_config.json"
 MLX_WEIGHT = re.compile(r"model(\.safetensors)?(-\d{5}(-of-\d{5})?)?(\.tmp)?\.safetensors")
@@ -65,7 +67,7 @@ def forget_earlier_upload(folder):
 
 
 def files_not_to_push(folder, weight_files):
-    return ["lora_adapter_before_merge*", *(_stale(os.listdir(folder), weight_files) if weight_files else ())]
+    return ["lora_adapter_before_merge*", *STAGING_NOT_TO_PUSH, *(_stale(os.listdir(folder), weight_files) if weight_files else ())]
 
 
 def remove_stale_remote_files(api, repo_id, weight_files, index, revision=None, create_pr=False):

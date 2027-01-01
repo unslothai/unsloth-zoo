@@ -1987,6 +1987,52 @@ def test_adapter_changed_after_load_lora_serves_the_folder(_saved_dir, _isolate)
     assert isinstance(load_lora(model, _saved_dir), vllm_utils._SavedAdapterMergedRequest)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_saved_folder_is_compared_again_after_a_hotswap(_saved_dir, _isolate, compiled):
+    from peft.utils.hotswap import hotswap_adapter_from_state_dict
+    from unsloth_zoo.temporary_patches.moe_lora_factor_swap import _wrap_hotswap
+
+    model, llm, _ = _make_model()
+    _save_adapter(model, _saved_dir)
+    held = load_lora(model, _saved_dir)
+    assert isinstance(held, vllm_utils._SavedAdapterMergedRequest)
+    if compiled:
+        model.compile(backend = "eager")  # older PEFT writes in place only then
+    swap = _wrap_hotswap(inspect.unwrap(hotswap_adapter_from_state_dict))
+    saved = {k: v.clone() for k, v in model.state_dict().items() if ".lora_" in k}
+    other = {k: v + 0.1 for k, v in saved.items()}
+    swap(model, {k: v.clone() for k, v in other.items()}, "default", config = model.peft_config["default"])
+    live = model.state_dict()
+    assert all(torch.equal(live[k], v) for k, v in other.items())
+    for request in (held, load_lora(model, _saved_dir)):
+        llm.generate(["hi"], lora_request = request)
+        assert isinstance(llm.calls[-1][1], _isolate.LoRARequest)
+        assert llm.calls[-1][1].lora_path == _saved_dir
+    swap(model, {k: v.clone() for k, v in saved.items()}, "default", config = model.peft_config["default"])
+    assert isinstance(load_lora(model, _saved_dir), vllm_utils._SavedAdapterMergedRequest)
+
+
+def test_hotswap_counts_exactly_the_written_weights():
+    from peft.utils.hotswap import hotswap_adapter_from_state_dict
+    from unsloth_zoo.temporary_patches.moe_lora_factor_swap import _wrap_hotswap
+
+    model, _, _ = _make_model(adapter_name = "model")
+    model.add_adapter("model_2", model.peft_config["model"])
+    model.compile(backend = "eager")
+    state = lambda: {k: (p._version, p.detach().clone()) for k, p in model.named_parameters()}
+    with torch.no_grad():
+        for name, param in model.named_parameters():
+            if ".lora_" in name: param.fill_(1.0)
+    before = state()
+    new = {k: v.clone() + 1 for k, v in model.state_dict().items() if ".lora_" in k and ".model." in k.split(".lora_")[1]}
+    swap = _wrap_hotswap(inspect.unwrap(hotswap_adapter_from_state_dict))
+    swap(model, new, "model", config = model.peft_config["model"])
+    after = state()
+    counted = {k for k in after if after[k][0] != before[k][0]}
+    written = {k for k in after if not torch.equal(after[k][1], before[k][1])}
+    assert set(new) <= written == counted
+
+
 def test_folder_rewritten_after_load_lora_serves_the_folder(_saved_dir, _isolate):
     import os, time
     model, llm, vllm_model = _make_model()

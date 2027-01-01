@@ -30,6 +30,10 @@ def wrapper(monkeypatch):
 
     if gpt_oss.UNSLOTH_COMPILE_DISABLE:
         pytest.skip("patch_GptOssModel is inert under UNSLOTH_COMPILE_DISABLE")
+    # Absent without a GPU: the patch imports these names, but the mask wrapper never calls them.
+    import unsloth_zoo.flex_attention as flex
+    for name in ("is_flex_attention_decoding", "flex_attention_with_sink_decoding"):
+        if not hasattr(flex, name): monkeypatch.setattr(flex, name, None, raising = False)
 
     calls = []
 

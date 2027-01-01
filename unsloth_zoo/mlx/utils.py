@@ -48,7 +48,7 @@ from packaging.version import Version as _Version
 
 
 from unsloth_zoo.mlx.cce import _get_runtime_cce
-from unsloth_zoo.private_staging import keep_mode, precreate_private_temp
+from unsloth_zoo.private_staging import keep_mode, precreate_private_temp, weights_staging
 from unsloth_zoo.prompt_completion_boundary import _prompt_completion_boundary
 from unsloth_zoo.mlx.cce.runtime_cce import _normalize_label_smoothing
 
@@ -5189,16 +5189,24 @@ def _raise_vlm_chat_template_error(processor):
     )
 
 
+def _row_chat(row):
+    """A row's `messages` or `conversations` or None, with ShareGPT's keys and role names as role / content messages."""
+    from unsloth_zoo.sharegpt_turns import _standardize_turns
+    turns = row.get("messages")
+    if turns is None:
+        turns = row.get("conversations")
+    elif isinstance(turns, list) and not any(isinstance(turn, dict) and turn.get("from") is not None for turn in turns):
+        return turns
+    return _standardize_turns(turns, row) if isinstance(turns, list) else turns
+
+
 def _select_vlm_messages_or_raw(item):
     if isinstance(item, str):
         return item
     if not isinstance(item, dict):
         return item
-    for key in ("messages", "conversations"):
-        value = item.get(key)
-        if value is not None:
-            return value
-    return item
+    turns = _row_chat(item)
+    return item if turns is None else turns
 
 
 def _select_mlx_messages_or_raw(item):
@@ -5206,11 +5214,8 @@ def _select_mlx_messages_or_raw(item):
         return item
     if not isinstance(item, dict):
         return item
-    for key in ("messages", "conversations"):
-        value = item.get(key)
-        if value is not None:
-            return value
-    return item
+    turns = _row_chat(item)
+    return item if turns is None else turns
 
 
 def _clean_vlm_none_keys(obj):
@@ -6295,6 +6300,45 @@ def _tokenize_mlx_prompt_completion_row(
         completion_only_loss=completion_only_loss,
         state=state,
     )
+
+
+def _mlx_answers_in_prompt(row, response_part=None):
+    """Whether a pair's prompt may hold answers; `response_part` opens one in plain text."""
+    if not isinstance(row, Mapping) or "prompt" not in row or "completion" not in row:
+        return False
+    prompt = row["prompt"]
+    if _looks_like_mlx_chat_value(prompt):
+        return isinstance(prompt, list) and any(turn.get("role") not in ("system", "developer", "user", "tool") for turn in prompt)
+    if not isinstance(prompt, str):
+        return False
+    marker = (response_part or "").strip()
+    return not marker or marker in prompt.rstrip().removesuffix(marker)
+
+
+def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_field="text"):
+    """How many tokens of `text` belong to the pair's prompt; None when `text` does not start with it."""
+    prompt, completion = row["prompt"], row["completion"]
+    if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
+        prompt, completion = _normalize_mlx_messages(prompt), _normalize_mlx_messages(completion)
+        options = {"tools": _mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}), "tokenize": False}
+        options.pop("continue_final_message", None)  # refused beside add_generation_prompt
+        render = partial(tokenizer.apply_chat_template, **options)
+        rendered = render(prompt, add_generation_prompt=True)
+        if text.startswith(rendered):
+            prompt = rendered
+        else:
+            full_text, end = _split_rendered_chat(render, rendered, prompt, completion)
+            prompt = full_text[:end]
+    else:
+        prompt = _render_mlx_prompt_completion_texts(tokenizer, row, dataset_text_field=dataset_text_field)[0]
+    if not text.startswith(prompt):
+        return None
+    # Encoding only the completion is the cheaper way to find where the prompt ends.
+    tail = list(encode_mlx_text(tokenizer, text[len(prompt):], add_special_tokens=False))
+    for end in (len(input_ids), len(input_ids) - 1):        # an EOS may have been added
+        if tail and input_ids[max(end - len(tail), 0):end] == tail:
+            return end - len(tail)
+    return _mlx_prompt_completion_boundary(encode_mlx_text(tokenizer, prompt), input_ids, strict=False)
 
 
 ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
@@ -17718,9 +17762,10 @@ def _restore_mlx_gguf_source_layout(path):
     for file in files:
         tensors, shards[file.name] = shards[file.name], sorted(shards[file.name])
         if tensors:
-            tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
-            mx.save_safetensors(str(tmp_file), tensors, metadata={"format": "mlx"})
-            os.replace(tmp_file, file)
+            with weights_staging(file.parent) as staging:
+                tmp_file = Path(staging, file.name)
+                mx.save_safetensors(str(tmp_file), tensors, metadata={"format": "mlx"})
+                os.replace(tmp_file, file)
         else:
             file.unlink()
         del tensors
@@ -17812,11 +17857,12 @@ def _prepare_mlx_gguf_export_directory(
             name_map[name] = new_name
             file_rewritten += int(changed)
         if file_rewritten:
-            tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
             unread.clear()
             copies = _copied_tensors(file, copied)
-            _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
-            os.replace(tmp_file, file)
+            with weights_staging(file.parent) as staging:
+                tmp_file = Path(staging, file.name)
+                _write_safetensors(tmp_file, updated, {name_map[name]: copy for name, copy in copies.items()})
+                os.replace(tmp_file, file)
             rewritten += file_rewritten
 
     index_path = path / "model.safetensors.index.json"
@@ -19264,13 +19310,14 @@ def _prepare_moe_gguf_export_directory(
                 for expert, expert_name in enumerate(expert_names):
                     updated[expert_name] = tensor[expert]
             name_map[name] = expert_names
-        tmp_file = file.with_name(f"{file.stem}.tmp{file.suffix}")
         held = {id(value): name for name, value in tensors.items()}
         kept = {name: held[id(value)] for name, value in updated.items() if id(value) in held}
         copies = _copied_tensors(file, kept.values())
         tensors.clear()
-        _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
-        os.replace(tmp_file, file)
+        with weights_staging(file.parent) as staging:
+            tmp_file = Path(staging, file.name)
+            _write_safetensors(tmp_file, updated, {name: copies[source] for name, source in kept.items()})
+            os.replace(tmp_file, file)
 
     index_path = path / "model.safetensors.index.json"
     if name_map and index_path.exists():

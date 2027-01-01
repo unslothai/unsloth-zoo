@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import os
+import re
 import tempfile
 import types
 
@@ -2276,6 +2277,98 @@ def test_train_on_responses_only_masks_unsized_text_lazily():
     assert next(prepared_rows) == source_rows[2] | {"input_ids": [10, 4, 20, 5], "labels": [-100, -100, -100, 5]}
     assert trainer.eval_dataset["sized"][0]["labels"] == [-100, -100, -100, 7]
     assert lazy_eval.pulls == 0
+
+
+class _PairTokenizer(_StreamingTextTokenizer):
+    chat_template = "{{ messages }}"
+
+    def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=False, return_dict=False, continue_final_message=False, **_kwargs):
+        if add_generation_prompt and continue_final_message:
+            raise ValueError("continue_final_message and add_generation_prompt are not compatible")
+        ids = super().apply_chat_template(messages, tokenize=True) + [20] * bool(add_generation_prompt)
+        if not tokenize:
+            return " ".join(map(str, ids))
+        return {"input_ids": ids} if return_dict else ids
+
+
+def _turns(*numbers):
+    return [{"role": "assistant" if i % 2 else "user", "content": str(n)} for i, n in numbers]
+
+
+_HISTORY = _turns((0, 1), (1, 2), (0, 3))
+_PAIRS = {  # row, trained when the completion alone counts, trained with completion_only_loss=False
+    "chat": ({"prompt": _HISTORY, "completion": _turns((1, 4))}, [4], [2, 4]),
+    "two answers": ({"prompt": _HISTORY, "completion": _turns((1, 4), (0, 5), (1, 6))}, [4, 6], [2, 4, 6]),
+    "with its text": ({"prompt": _HISTORY, "completion": _turns((1, 4)), "text": "10 1 20 2 10 3 20 4"}, [4], [2, 4]),
+    "another text": ({"prompt": _HISTORY, "completion": _turns((1, 4)), "text": "10 9 20 2 10 3 20 4"}, [4], [2, 4]),
+    "plain text": ({"prompt": "10 1 20 2 10 3 20 ", "completion": "4"}, [4], [2, 4]),
+    "own options": ({"prompt": _HISTORY, "completion": _turns((1, 4)),
+                     "chat_template_kwargs": {"tokenize": True, "tools": [], "continue_final_message": True}}, [4], [2, 4]),
+    "no history": ({"prompt": _turns((0, 1)), "completion": _turns((1, 4))}, [4], [4]),
+    "messages": ({"messages": _HISTORY + _turns((1, 4))}, [2, 4], [2, 4]),
+}
+
+
+@pytest.mark.parametrize("completion_only", [None, True, False])
+@pytest.mark.parametrize("name", _PAIRS)
+def test_answers_in_the_prompt_are_trained_only_without_completion_only_loss(name, completion_only):
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    row, completion, everything = _PAIRS[name]
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _PairTokenizer(), [row], eval_dataset={"held_out": [row]},
+        args=MLXTrainingConfig(max_steps=1, per_device_train_batch_size=1, completion_only_loss=completion_only),
+    )
+    train_on_responses_only(trainer, instruction_part="10", response_part="20")
+    want = everything if completion_only is False else completion
+    for split in (trainer.train_dataset, trainer.eval_dataset["held_out"]):
+        assert [label for label in split[0]["labels"] if label != -100] == want
+
+
+def test_a_pair_cut_inside_its_prompt_is_left_out():
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    long, short = (_PAIRS[k][0] for k in ("chat", "no history"))
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _PairTokenizer(), [long, short],
+        args=MLXTrainingConfig(max_steps=1, per_device_train_batch_size=1, max_seq_length=6),
+    )
+    train_on_responses_only(trainer, instruction_part="10", response_part="20")
+    assert [list(row["labels"]) for row in trainer.train_dataset] == [[-100, -100, -100, 4]]
+
+
+def test_cut_pairs_do_not_count_as_steps():
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    long, short = (_PAIRS[k][0] for k in ("chat", "no history"))
+
+    def plan(rows):
+        trainer = MLXTrainer(
+            _MinimalTextModel(), _PairTokenizer(), rows, args=MLXTrainingConfig(
+                max_steps=-1, num_train_epochs=2, per_device_train_batch_size=1, max_seq_length=6, dataset_order="sequential"),
+        )
+        train_on_responses_only(trainer, instruction_part="10", response_part="20")
+        batches = trainer._batches
+        return [[part.tolist() for part in batch] for batch in batches], trainer._callback_batches_per_epoch(batches)
+
+    steps, per_epoch = plan([long, short, long, short, short])
+    assert (len(steps), per_epoch) == (6, 3)
+    assert steps == plan([short] * 3)[0]
+
+
+@pytest.mark.parametrize("split", ["train_dataset", "eval_dataset", "eval_dataset['held_out']"])
+def test_a_split_whose_completions_are_all_cut_is_named(split):
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    cut, kept = ([_PAIRS[k][0]] for k in ("chat", "no history"))
+    held_out = {"held_out": cut} if "held_out" in split else cut
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _PairTokenizer(), cut if split == "train_dataset" else kept,
+        eval_dataset=None if split == "train_dataset" else held_out,
+        args=MLXTrainingConfig(max_steps=1, per_device_train_batch_size=1, max_seq_length=6),
+    )
+    with pytest.raises(ValueError, match=re.escape(f"None of the 1 rows of {split} has an answer to train in its first 6 tokens")):
+        train_on_responses_only(trainer, instruction_part="10", response_part="20")
 
 
 @pytest.mark.parametrize("lazy", [False, True])
