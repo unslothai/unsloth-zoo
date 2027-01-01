@@ -105,9 +105,10 @@ def test_pairwise_loss_is_trls(margin, center):
 
 def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs():
     rows = [{"chosen_ids": [2, 3], "rejected_ids": [4]}, {"chosen_input_ids": [2, 3, 5], "rejected_input_ids": [4], "margin": 0.5},
-            {"input_ids_chosen": [2], "input_ids_rejected": [4, 4, 4, 4]}]
+            {"input_ids_chosen": [2], "input_ids_rejected": [4, 4, 4, 4]},
+            {"input_ids_chosen": [PAD, PAD, 2, 3], "attention_mask_chosen": [0, 0, 1, 1], "input_ids_rejected": [5, 4, PAD, PAD], "attention_mask_rejected": [1, 1, 0, 0]}]
     assert prepare_reward_dataset(rows, _Tokenizer(), max_length = 3) == [
-        {"chosen_ids": [2, 3], "rejected_ids": [4]}, {"chosen_ids": [2, 3, 5], "rejected_ids": [4], "margin": 0.5}]
+        {"chosen_ids": [2, 3], "rejected_ids": [4]}, {"chosen_ids": [2, 3, 5], "rejected_ids": [4], "margin": 0.5}, {"chosen_ids": [2, 3], "rejected_ids": [5, 4]}]
     # An eos_token override reaches chat templates that render eos_token.
     tokenizer = _Tokenizer()
     tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }} {% endfor %}{{ eos_token }}"

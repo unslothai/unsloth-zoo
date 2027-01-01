@@ -1191,7 +1191,11 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
             chosen, rejected = (encode_media(row, tokenizer, model, side, eos_token)["input_ids"][0].tolist()
                                 for side in ("chosen", "rejected"))
         elif columns is not None:
-            chosen, rejected = (list(map(int, row[name])) for name in columns)
+            masks = (row.get("attention_mask_chosen"), row.get("attention_mask_rejected"))
+            chosen, rejected = (
+                [int(token) for token, keep in zip(row[name], [1] * len(row[name]) if mask is None else mask, strict=True) if keep]
+                for name, mask in zip(columns, masks)
+            )
         else:
             if "chosen" not in row or "rejected" not in row:
                 raise ValueError(
