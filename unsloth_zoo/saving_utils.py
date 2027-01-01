@@ -1003,26 +1003,33 @@ _NEW_HEAD = re.compile(r"[^.]+(\.\d+)?(\.[^.\d]+)*")
 
 def _place_trained_tensors(model, tensors, headers, model_class_name):
     """({name in the checkpoint: tensor}, {name: module} of the heads it lacks, [other names it lacks])."""
-    as_weights = {}
+    stored = {}
     for key, entry in ((k, v) for header in headers for k, v in header.items() if k != "__metadata__"):
-        name = re.sub(r"\.(weight_packed|qweight)$", ".weight", key)
-        as_weights[name if name.endswith(".weight") else f"{name}.weight"] = (
-            name, tuple(entry["shape"]) if entry["dtype"] in ("BF16", "F16", "F32", "F64") else None)
-    # Each name has a tensor object of its own, which tells its key after the renames.
-    names = {id(tensor) : name for name, same in tensors.items() for tensor in same.values()}
-    converted = _convert_lora_keys_to_safetensor_format(
-        defaultdict(lambda: None, {n.removesuffix(".weight") : tensor for same in tensors.values() for n, tensor in same.items()}),
-        list(as_weights), model_class_name = model_class_name,
-    )
-    # Those gone from `converted` are part of a bias that the checkpoint stores fused.
-    placed, left = {}, dict.fromkeys((names[id(tensor)] for tensor in converted.values() if id(tensor) in names), False)
-    for key, tensor in converted.items():
-        found = as_weights.get(f"{key}.weight") or as_weights.get(f"{key}.linear.weight")
-        if found is None: continue
-        if found[1] in (None, tuple(tensor.shape)):
-            placed[found[0]] = tensor
-            left.pop(names.get(id(tensor)), None)
-        elif names.get(id(tensor)) in left: left[names[id(tensor)]] = True
+        stored[re.sub(r"\.(weight_packed|qweight)$", ".weight", key)] = (
+            tuple(entry["shape"]) if entry["dtype"] in ("BF16", "F16", "F32", "F64") else None)
+    placed, left = {}, {}
+    # The renames know layers by their weight, so a bias is looked up as one.
+    for leaf in (".weight", ".bias", ""):
+        def layer(name): return name.removesuffix(leaf) if leaf else name
+        mine = lambda name: name.endswith(leaf) if leaf else not name.endswith((".weight", ".bias"))
+        as_weights = {f"{layer(key)}.weight" : key for key in stored if mine(key)}
+        # Each name has a tensor object of its own, which tells its key after the renames.
+        names = {id(tensor) : name for name, same in tensors.items() for n, tensor in same.items() if mine(n)}
+        if not names: continue
+        converted = _convert_lora_keys_to_safetensor_format(
+            defaultdict(lambda: None, {layer(n) : tensor for same in tensors.values() for n, tensor in same.items() if mine(n)}),
+            list(as_weights), model_class_name = model_class_name,
+        )
+        # Those gone from `converted` are part of a bias that the checkpoint stores fused.
+        left.update(dict.fromkeys((names[id(tensor)] for tensor in converted.values() if id(tensor) in names), False))
+        for key, tensor in converted.items():
+            found = as_weights.get(f"{key}.weight") or as_weights.get(f"{key}.linear.weight")
+            name = names.get(id(tensor))
+            if found is None: continue
+            if stored[found] in (None, tuple(tensor.shape)):
+                placed[found] = tensor
+                left.pop(name, None)
+            elif name in left: left[name] = True
     base = model.get_base_model() if isinstance(model, PeftModel) else model
     backbone, heads = getattr(base, "base_model_prefix", ""), {}
     for name, other_shape in list(left.items()):
@@ -7902,9 +7909,11 @@ def merge_and_overwrite_lora(
     _trained = _trained_tensors(model, _state_dict_tensors(model) if without_adapter else state_dict) \
         if save_method not in _MERGES_FROM_LOADED_WEIGHTS else {}
     if _trained:
-        _trained, _new_heads, _ = _place_trained_tensors(model, _trained, [
+        _trained, _new_heads, _lost = _place_trained_tensors(model, _trained, [
             _read_shard_header(_deferred_sources.get(f) or os.path.join(save_directory, f))[1] for f in final_safetensors_list
         ], _merge_model_class_name)
+        if _lost and _keeps_all_training:  # the Hub gave no headers before the download
+            warnings.warn(f"Unsloth: the merged model lacks the training of {len(_lost)} base weights, for example `{_lost[0]}`.")
         for name, module in _new_heads.items():
             # Written like a `modules_to_save` copy.
             lora_weights[name].module = types.SimpleNamespace(
