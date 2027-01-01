@@ -684,6 +684,11 @@ def _vllm_vocab_head_view(proj, prefix, weight, group):
 pass
 
 
+# One linear in transformers. vLLM's own Phi-3 class said so in packed_modules_mapping; since vLLM 0.35 its Transformers
+# backend runs Phi-3 and says nothing, and vLLM's GLM-4 class splits gate / up for itself.
+HF_FUSED_PROJECTIONS = {"phi3": ("qkv_proj", "gate_up_proj"), "glm": ("gate_up_proj",), "glm4": ("gate_up_proj",)}
+
+
 def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
     # All Unsloth Zoo code licensed under LGPLv3
     text_config = getattr(config, "text_config", config)
@@ -697,7 +702,8 @@ def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
         layers = getattr(model, "layers", None)
         packed = getattr(vllm_internals, "packed_modules_mapping", None) or {}
         if layers is None: refuse = "this model layout"
-        elif packed.get("qkv_proj") == ["qkv_proj"]: refuse = "a model whose HF checkpoint fuses qkv_proj"
+        elif packed.get("qkv_proj") == ["qkv_proj"] or model_type in HF_FUSED_PROJECTIONS:
+            refuse = "a model whose HF checkpoint fuses qkv_proj or gate_up_proj"
         else:
             for kk, layer in enumerate(layers):
                 attn, mlp = getattr(layer, "self_attn", None), getattr(layer, "mlp", None)
@@ -3906,7 +3912,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     packed_modules_mapping = getattr(vllm_internals, "packed_modules_mapping", None)
 
+    hf_fused_modules = HF_FUSED_PROJECTIONS.get(getattr(text_config, "model_type", None), ())
+
     def _is_fused_module(name: str) -> bool:
+        if name in hf_fused_modules:
+            return True
         if packed_modules_mapping is None:
             return False
         packed = packed_modules_mapping.get(name)
