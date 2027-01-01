@@ -44,13 +44,13 @@ def _trainer():
     )
 
 
-def _skip(advantages, loss_type, seed, splits = None):
+def _skip(advantages, loss_type, seed, splits = None, mini_batch = "splits"):
     g = torch.Generator().manual_seed(seed)
     lengths = torch.randint(2, COLS + 1, (ROWS,), generator = g)
     mask = (torch.arange(COLS)[None] < lengths[:, None]).to(torch.float32)
     old = -torch.rand(ROWS, COLS, generator = g)
     trainer = _trainer()
-    trainer.args.unsloth_grpo_mini_batch = splits
+    trainer.args.unsloth_grpo_mini_batch = splits if mini_batch == "splits" else mini_batch
     ns = {
         "os": rr.os, "torch": torch, "trainer": trainer, "_training": True,
         "pixel_values": None, "token_type_ids": None, "mm_token_type_ids": None,
@@ -171,6 +171,17 @@ def test_an_all_zero_step_keeps_the_rows_per_forward_with_a_set_mini_batch(split
     assert ns["total_rows"] == 2
     ordinary = -(-ROWS // splits)
     assert -(-ns["total_rows"] // ns["B"]) == min(ordinary, 2)
+
+
+@pytest.mark.parametrize("kind, kept", [("zero", 2), ("partial", 5)])
+@pytest.mark.parametrize("splits", range(1, ROWS + 1))
+def test_an_automatic_mini_batch_keeps_the_rows_per_forward(monkeypatch, splits, kind, kept):
+    monkeypatch.setattr(rr, "autotune_batch_and_chunks", lambda rows, *a: (1, 4))
+    ns = _skip(_advantages(kind, 0), "grpo", 0, splits = splits, mini_batch = None)
+    ordinary = -(-ROWS // splits)
+    assert ns["total_rows"] == kept
+    assert -(-kept // ns["B"]) <= ordinary
+    assert ns["B"] == -(-kept // ordinary)
 
 
 def test_sliced_logps_offset_does_not_recompile_the_loss(monkeypatch):

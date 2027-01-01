@@ -55,6 +55,7 @@ def test_fp_fusion_warning_ignored_under_error_but_others_raise():
         "-W", "ignore:Triton is not supported on current platform:UserWarning",
         "-W", "ignore::FutureWarning",
         "-W", "ignore::DeprecationWarning",
+        "-W", "ignore::SyntaxWarning",  # torchao 0.18 on Python 3.12
     )
     lines = dict(line.split(" ", 1) for line in out.stdout.splitlines() if " " in line)
     assert lines.get("fp_fusion") == "silent", out.stdout

@@ -328,7 +328,7 @@ def test_a_stack_is_copied_expert_by_expert(tmp_path, monkeypatch, transposed):
     write = expert_stacks._write
 
     def one_shard_at_a_time(*args):
-        assert sorted(os.listdir(tmp_path)) == files
+        assert sorted(n for n in os.listdir(tmp_path) if not n.startswith(".unsloth-merged-")) == files
         return write(*args)
 
     monkeypatch.setattr(expert_stacks, "_write", one_shard_at_a_time)

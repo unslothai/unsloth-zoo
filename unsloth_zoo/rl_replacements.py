@@ -3457,7 +3457,10 @@ def grpo_parse_is_clip(spec, mode):
     return lower, upper
 
 def grpo_parse_rollout_rs(options, thresholds):
-    """Parse verl rollout_rs strings into (option, lower_log, upper); k1 takes ratio bounds, returned in log space."""
+    """Parse verl rollout_rs strings into (option, lower_log, upper); k1 takes ratio bounds, returned in log space.
+
+    k1 bounds limit vLLM / trainer: limits published for trainer / vLLM swap and invert, 0.99_1.001 -> 0.999_1.0101.
+    """
     if options is None or not str(options).strip():
         return None
     names = []
@@ -3470,7 +3473,11 @@ def grpo_parse_rollout_rs(options, thresholds):
     if not names:
         return None
     if thresholds is None or not str(thresholds).strip():
-        raise ValueError("Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD.")
+        raise ValueError(
+            "Unsloth: UNSLOTH_GRPO_ROLLOUT_RS needs UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD, for example 0.95_1.05 for seq_mean_k1. "
+            "k1 limits the ratio vLLM / trainer, so limits for trainer / vLLM like 0.99_1.001 become 0.999_1.0101 here. "
+            "k2 and k3 take one upper limit on the divergence, for example 0.001 for seq_mean_k3."
+        )
     specs = [x.strip() for x in str(thresholds).split(",") if x.strip()]
     if len(specs) not in (1, len(names)):
         raise ValueError(f"Unsloth: give one rollout rejection threshold or {len(names)}, got {len(specs)}.")
@@ -3739,8 +3746,31 @@ pass
 RL_REPLACEMENTS["grpo_rollout_stats_reduce"] = grpo_rollout_stats_reduce
 
 
+def _grpo_warn_rejected(trainer, metrics):
+    """Warn once when at least half of the answer tokens are rejected, and once more when all of them are."""
+    rejected = metrics.get("sampling/importance_sampling_rejected_frac", None) or 0.0
+    level = 2 if rejected >= 1.0 else 1 if rejected >= 0.5 else 0
+    # Decide on whole steps: the metrics pool micro-batches, and the first one can be rejected by chance.
+    whole_step = getattr(getattr(trainer, "accelerator", None), "sync_gradients", True)
+    if level <= getattr(trainer, "_unsloth_grpo_rejected_warned", 0) or not whole_step:
+        return
+    trainer._unsloth_grpo_rejected_warned = level
+    share = "every GRPO answer token" if level == 2 else f"{rejected:.0%} of the GRPO answer tokens"
+    effect = "these steps learn nothing from their answers" if level == 2 else "only the rest is learned from"
+    logger.warning(
+        f"Unsloth: {share} since the last log was rejected because the trainer and vLLM differ too much "
+        f"(KL per token {metrics.get('sampling/rollout_kl_k3/mean', 0.0):.4f}), so {effect}. Check the rollout "
+        "precision, sampling penalties and the weight sync, or widen UNSLOTH_GRPO_ROLLOUT_RS_THRESHOLD "
+        "(the clip limits for a *_mask correction mode)."
+    )
+
+
 def grpo_warn_rollout_mismatch(trainer, metrics):
     """Thresholds are verl's rule of thumb: ESS below 0.3 or token chi2 above 1."""
+    # The metrics are already pooled over every rank.
+    if not getattr(getattr(trainer, "accelerator", None), "is_main_process", True):
+        return
+    _grpo_warn_rejected(trainer, metrics)
     if getattr(trainer, "_unsloth_grpo_mismatch_warned", False):
         return
     ess = metrics.get("sampling/importance_sampling_ess", None)
@@ -5283,14 +5313,8 @@ def grpo_accumulated_loss(
             if kwargs.get("sample_weight", None) is not None:
                 kwargs["sample_weight"] = _rows(kwargs["sample_weight"])
             total_rows = input_ids.shape[0]
-            if trainer.args.unsloth_grpo_mini_batch is None:
-                B, multiplier = autotune_batch_and_chunks(
-                    total_rows, seq_len, hidden_dim, vocab_dim, dtype_bytes, trainer.args.unsloth_logit_chunk_multiplier
-                )
-                B = max(1, -(-total_rows // B))
-            else:
-                # B is a split count: keep the rows per forward, or the kept two rows run as two one-row forwards.
-                B = max(1, -(-total_rows // -(-_full_rows // B)))
+            # B is a split count: keep the rows per forward. Sized anew, few rows run one by one, which compiles again.
+            B = max(1, -(-total_rows // -(-_full_rows // B)))
             trainer._unsloth_zero_advantage_rows_skipped = (
                 getattr(trainer, "_unsloth_zero_advantage_rows_skipped", 0) + _full_rows - total_rows
             )

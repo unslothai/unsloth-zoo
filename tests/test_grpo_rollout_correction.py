@@ -782,6 +782,76 @@ def test_large_mismatch_warns_once(monkeypatch, metrics, warns):
     assert len(seen) == (1 if warns else 0)
 
 
+def _seen_warnings(monkeypatch):
+    seen = []
+    monkeypatch.setattr(rr.logger, "warning", lambda message, *a, **k: seen.append(message))
+    return seen
+
+
+def test_a_step_with_every_answer_rejected_has_no_gradient_and_says_so(monkeypatch):
+    import types
+
+    seen, trainer = _seen_warnings(monkeypatch), types.SimpleNamespace()
+    new, old, _, mask, adv = _data(rows = 4, seed = 1)
+    rs = rr.grpo_parse_rollout_rs("seq_mean_k1", "0.999_1.0101")
+    loss, flat = _loss(new, old, old - 0.05, mask, adv, "token_truncate", None, 3.0, rollout_rs = rs)
+    (gradient,) = torch.autograd.grad(loss, new)
+    assert float(loss) == 0.0 and not gradient.any()
+    metrics = rr.grpo_rollout_mismatch_metrics(rr.grpo_rollout_mismatch_stats(old, old - 0.05, mask, flat))
+    assert metrics["sampling/importance_sampling_rejected_frac"] == 1.0 and metrics["sampling/importance_sampling_ess"] == 0.0
+    for _ in range(2):
+        rr.grpo_warn_rollout_mismatch(trainer, metrics)
+    assert len(seen) == 1 and "every GRPO answer token" in seen[0] and "KL per token 0.0013" in seen[0], seen
+
+
+def test_rejected_share_warns_at_half_and_at_all_on_whole_steps_only(monkeypatch):
+    import types
+
+    seen = _seen_warnings(monkeypatch)
+    trainer = types.SimpleNamespace(accelerator = types.SimpleNamespace(sync_gradients = False))
+    metrics = lambda share: {"sampling/importance_sampling_rejected_frac": share, "sampling/rollout_kl_k3/mean": 0.02}
+    rr.grpo_warn_rollout_mismatch(trainer, metrics(1.0))
+    assert not seen
+    trainer.accelerator.sync_gradients = True
+    for share, count in ((0.49, 0), (0.6, 1), (0.9, 1), (1.0, 2), (0.6, 2), (1.0, 2)):
+        rr.grpo_warn_rollout_mismatch(trainer, metrics(share))
+        assert len(seen) == count, (share, seen)
+    assert "60% of the GRPO answer tokens" in seen[0]
+
+
+def test_k1_limits_are_the_inverse_of_trainer_over_vllm_limits():
+    # mean(log trainer - log vLLM) of +0.5 %, -0.5 % and -2 %: trainer / vLLM in 0.99_1.001 keeps only the second.
+    gap, mask = torch.tensor([[0.005], [-0.005], [-0.02]]).expand(3, 8), torch.ones(3, 8)
+    kept = lambda limits: rr.grpo_rollout_rs_keep(gap, mask, rr.grpo_parse_rollout_rs("seq_mean_k1", limits))[:, 0].tolist()
+    assert kept("0.999_1.0101") == [False, True, False] and kept("0.99_1.001") == [True, False, False]
+    with pytest.raises(ValueError, match = "0.999_1.0101.*0.001 for seq_mean_k3"):
+        rr.grpo_parse_rollout_rs("seq_mean_k1", "")
+    assert rr.grpo_parse_rollout_rs("seq_mean_k3", "0.001") == (("seq_mean_k3", None, 0.001),)
+
+
+@pytest.mark.parametrize("mode", ["token_truncate", "sequence_truncate", "geometric_truncate"])
+@pytest.mark.parametrize("gap", [-math.inf, -200.0, -0.5, 0.5, 200.0, math.inf])
+def test_without_rejection_no_mismatch_counts_as_rejected(monkeypatch, mode, gap):
+    seen = _seen_warnings(monkeypatch)
+    new, old, _, mask, adv = _data(rows = 4, seed = 1)
+    _, flat = _loss(new, old, old - gap, mask, adv, mode, None, 3.0)
+    metrics = rr.grpo_rollout_mismatch_metrics(rr.grpo_rollout_mismatch_stats(old, old - gap, mask, flat))
+    assert metrics["sampling/importance_sampling_rejected_frac"] == 0.0
+    rr._grpo_warn_rejected(None, metrics)
+    assert not seen
+
+
+def test_only_the_main_process_warns(monkeypatch):
+    import types
+
+    seen = _seen_warnings(monkeypatch)
+    metrics = {"sampling/importance_sampling_rejected_frac": 1.0, "sampling/rollout_chi2_token": 9.0}
+    for main in (False, True):
+        accelerator = types.SimpleNamespace(sync_gradients = True, is_main_process = main)
+        rr.grpo_warn_rollout_mismatch(types.SimpleNamespace(accelerator = accelerator), metrics)
+        assert len(seen) == 2 * main
+
+
 @pytest.mark.parametrize("mode", ["sequence_mask", "sequence_truncate", "token_mask"])
 def test_is_ratio_stays_finite_when_a_row_sums_past_float32_exp(mode):
     # A row's log rho sum of 100 overflows float32 exp (limit ~88.7).

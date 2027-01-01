@@ -6,6 +6,7 @@ import contextlib
 import inspect
 import json
 import math
+import operator
 import os
 import shutil
 import stat
@@ -13,6 +14,7 @@ import tempfile
 import sys
 import threading
 import time
+import types
 import warnings
 import importlib
 import importlib.util
@@ -7312,6 +7314,25 @@ def _triton_grouped_gemm_dims_supported(module, hidden_dim) -> bool:
     return hidden_dim % m == 0 and intermediate_dim % m == 0
 
 
+@_assume_constant_result
+def _traced_triton_moe_configs(num_experts, hidden_dim, intermediate_dim, top_k, dtype, gate_up_dtype, down_dtype, device):
+    """What an eager forward_triton_grouped_gemm keeps in _unsloth_moe_configs; tuned while the first layer is traced."""
+    from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
+
+    weights = types.SimpleNamespace(
+        gate_up_proj = types.SimpleNamespace(dtype = gate_up_dtype), down_proj = types.SimpleNamespace(dtype = down_dtype),
+    )
+    second_dim = hidden_dim // 2 if hidden_dim % 2 == 0 else hidden_dim
+    configs = tuple(
+        get_or_autotune_moe_kernels(
+            num_experts = num_experts, hidden_dim = k, intermediate_dim = n, top_k = top_k, dtype = dtype,
+            **_moe_weight_dtype_kwargs(get_or_autotune_moe_kernels, weights, name, dtype, device),
+        )
+        for name, k, n in (("gate_up_proj", hidden_dim, intermediate_dim), ("down_proj", intermediate_dim, second_dim))
+    )
+    return (intermediate_dim, *configs)
+
+
 def _triton_moe_tensors_on_gpu(module, hidden_states) -> bool:
     """The backend is chosen once per process, but a call's tensors can still live off the GPU."""
     if hidden_states.device.type != "cuda":
@@ -7421,7 +7442,8 @@ def forward_triton_grouped_gemm(
     from unsloth.kernels.moe.autotune_cache import get_or_autotune_moe_kernels
     from unsloth_zoo.temporary_patches.moe_weight_transpose import transpose_expert_bank
 
-    if not hasattr(self, "_unsloth_moe_configs"):
+    traced = torch.compiler.is_compiling()
+    if not traced and not hasattr(self, "_unsloth_moe_configs"):
         self._unsloth_moe_configs = None
 
     use_separated_lora = _should_use_separated_lora()
@@ -7456,17 +7478,26 @@ def forward_triton_grouped_gemm(
     # A float32 X would run the GEMM in float32, whose default tile does not fit L4 shared memory.
     gemm_hidden_states = hidden_states if hidden_states.dtype == compute_dtype else hidden_states.to(compute_dtype)
 
-    # Re-select configs when dtypes or device change; a traced call keeps the last ones (tuner is not compiled).
+    # Re-select configs when dtypes or device change.
     configs_key = (
         compute_dtype,
         getattr(self.gate_up_proj, "dtype", None),
         getattr(self.down_proj, "dtype", None),
         hidden_states.device,
     )
-    if getattr(self, "_unsloth_moe_configs_key", configs_key) != configs_key and not torch.compiler.is_compiling():
+    if not traced and getattr(self, "_unsloth_moe_configs_key", configs_key) != configs_key:
         self._unsloth_moe_configs = None
 
-    if self._unsloth_moe_configs is None:
+    if traced:
+        # Reading or setting them on self would give a layer's first call another graph than its later ones,
+        # and a checkpointed layer would then be recomputed with a graph that saves other tensors.
+        input_major = _experts_are_input_major(self, "gate_up_proj", hidden_dim)
+        moe_configs = _traced_triton_moe_configs(
+            # index() settles a traced size: only plain numbers reach a function whose result is baked in.
+            operator.index(self.num_experts), operator.index(hidden_dim),
+            operator.index(self.gate_up_proj.shape[-1 if input_major else 1] // 2), operator.index(top_k), *configs_key,
+        )
+    elif self._unsloth_moe_configs is None:
         if _experts_are_input_major(self, "gate_up_proj", hidden_dim):
             intermediate_dim = self.gate_up_proj.shape[-1] // 2
         else:
@@ -7500,7 +7531,7 @@ def forward_triton_grouped_gemm(
         self._unsloth_moe_configs_key = configs_key
         torch.cuda.empty_cache()
 
-    intermediate_dim, gemm1_configs, gemm2_configs = self._unsloth_moe_configs
+    intermediate_dim, gemm1_configs, gemm2_configs = moe_configs if traced else self._unsloth_moe_configs
     fwd_config_1, bwd_dX_config_1, bwd_dW_config_1 = gemm1_configs
     fwd_config_2, bwd_dX_config_2, bwd_dW_config_2 = gemm2_configs
 

@@ -4,7 +4,9 @@
 import contextlib
 import importlib.util
 import os
+import sys
 import types
+import weakref
 
 import pytest
 import torch
@@ -170,6 +172,220 @@ def test_a_failed_growth_leaves_the_old_swap_working(device, monkeypatch, where)
     swap.remove()
     assert _same(want, _step(layers, device))
 
+
+@pytest.mark.parametrize("depth", [1, 2, "auto"])
+@pytest.mark.parametrize("wide", [(1,), (1, 2)])
+def test_a_swap_that_shrinks_again_is_the_one_before_it_grew(device, depth, wide):
+    layers = _layers(device, wide)
+    want = _step(layers, device)
+    state = {k: v.clone() for k, v in layers.state_dict().items()}
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = depth, device = device)
+
+    def look():
+        # Host copies as well: the RAM of the layers that leave is free again.
+        return (swap.indices, swap.start, swap.pool_bytes(), swap.ram_bytes(), swap.pinned_bytes, len(swap.handles),
+                len(swap._chunks), [b.host_buf[device].data_ptr() for b in swap.blocks])
+    before = look()
+    assert swap.extend(layers, [0, 1, 5]) == [0, 1, 5]
+    assert _same(want, _step(layers, device))
+    assert swap.shrink(layers, [5, 1, 0, 2]) == [0, 1, 5]
+    assert look() == before
+    for _ in range(2):
+        assert _same(want, _step(layers, device))
+    assert _same([v.cpu() for v in state.values()], [v.cpu() for v in layers.state_dict().values()])
+    # One layer of the first plan may leave too: its host copy shares an arena with the other.
+    assert swap.shrink(layers, [3]) == [3] and swap.extend(layers, [1]) == [1] and swap.indices == [1, 7]
+    assert _same(want, _step(layers, device))
+    swap.remove()
+    assert _same(want, _step(layers, device))
+    assert not any(layer._forward_pre_hooks or layer._forward_hooks for layer in layers)
+
+
+def test_a_swap_does_not_shrink_to_nothing_or_without_memory(device, monkeypatch):
+    layers = _layers(device)
+    want = _step(layers, device)
+    swap = BlockSwap(layers, [1, 3, 7], prefetch_depth = 1, device = device)
+    blocks, handles, pool = list(swap.blocks), list(swap.handles), swap.pool_bytes()
+    assert swap.shrink(layers, [1, 3, 7]) == [] == swap.shrink(layers, [2])
+    real, seen = _mod._restore_raw_weights, []
+
+    def restore(b):
+        seen.append(b)
+        if len(seen) == 2:
+            raise torch.OutOfMemoryError("CUDA out of memory")
+        return real(b)
+    monkeypatch.setattr(_mod, "_restore_raw_weights", restore)
+    with pytest.raises(torch.OutOfMemoryError):
+        swap.shrink(layers, [1, 3])
+    assert swap.blocks == blocks and swap.handles == handles and swap.pool_bytes() == pool
+    assert _same(want, _step(layers, device))
+    monkeypatch.setattr(_mod, "_restore_raw_weights", real)
+    swap.remove()
+    assert _same(want, _step(layers, device))
+
+
+
+@pytest.mark.parametrize("error", [torch.OutOfMemoryError, KeyboardInterrupt])
+@pytest.mark.parametrize("where", ["rebind", "pool", "hooks"])
+def test_a_stopped_shrink_keeps_every_layer_in_the_swap(device, monkeypatch, where, error):
+    layers = _layers(device, (1, 2))
+    want = _step(layers, device)
+    swap = BlockSwap(layers, [1, 3, 6, 7], prefetch_depth = 1, device = device)
+    pool, hooks = swap.pool_bytes(), len(swap.handles)
+    target, name = {"rebind": (_mod, "_restore_raw_weights"), "pool": (BlockSwap, "_new_slot"),
+                    "hooks": (BlockSwap, "_install_hooks")}[where]
+    real, calls = getattr(target, name), []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            if where == "rebind":   # the first weight is back, the second is not
+                b = args[0]
+                b.params[0].data = b.host[0].clone()
+            raise error("stop")
+        return real(*args)
+    monkeypatch.setattr(target, name, stop)
+    with pytest.raises(error):
+        swap.shrink(layers, [1, 6])
+    assert calls and swap.indices == [1, 3, 6, 7] and swap.pos == {1: 0, 3: 1, 6: 2, 7: 3}
+    assert swap.pool_bytes() == pool and len(swap.handles) == hooks
+    assert all(b.slot is not None or not any(p.numel() for p in b.params) for b in swap.blocks)
+    for _ in range(2):
+        assert _same(want, _step(layers, device))
+    assert swap.shrink(layers, [1, 6]) == [1, 6]
+    assert _same(want, _step(layers, device))
+    swap.remove()
+    assert _same(want, _step(layers, device))
+
+
+@pytest.mark.parametrize("state", [
+    {"_lifted": True}, {"_experts": object()}, {"_compress": True}, {"_disk_tier": object()}, {"_held": {1: False}},
+    {"_vram": {0}}])
+def test_a_swap_in_another_state_is_left_alone(device, state):
+    layers = _layers(device)
+    swap = BlockSwap(layers, [1, 3, 7], prefetch_depth = 1, device = device)
+    slots, handles = [b.slot for b in swap.blocks], list(swap.handles)
+    swap.__dict__.update(state)
+    assert swap.shrink(layers, [1]) == []
+    assert all(swap.__dict__[k] is v for k, v in state.items())
+    assert all(a is b for a, b in zip(slots, [b.slot for b in swap.blocks])) and swap.handles == handles
+    for k in state:
+        del swap.__dict__[k]
+    swap._disk_tier = None
+    swap.remove()
+
+
+def _registers(monkeypatch, piece = None):
+    """Page-locking without a card: what is locked now, by address."""
+    locked = {}
+
+    class cudart:
+        @staticmethod
+        def cudaHostRegister(ptr, nbytes, flag):
+            if piece is not None and nbytes > piece:
+                return 1
+            locked[ptr] = nbytes
+            return 0
+
+        @staticmethod
+        def cudaHostUnregister(ptr):
+            del locked[ptr]
+            return 0
+    monkeypatch.setattr(_mod, "_can_register", lambda: True)
+    monkeypatch.setattr(_mod, "_consume_cuda_error", lambda: None)
+    monkeypatch.setattr(torch.cuda, "cudart", lambda: cudart)
+    return locked
+
+
+@pytest.mark.parametrize("budget", ["all", "one", "pieces"])
+def test_locked_ram_of_the_layers_that_leave_is_unlocked(device, monkeypatch, budget):
+    if device.type == "cuda":
+        pytest.skip("counts fake registrations")
+    layers = _layers(device)
+    want = _step(layers, device)
+    one = _mod._Block(layers[0], {}, device).nbytes()
+    locked = _registers(monkeypatch, one if budget == "pieces" else None)
+    monkeypatch.setattr(_mod, "_registration_budget", lambda *a: one if budget == "one" else 1 << 40)
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    before = dict(locked)
+    assert sum(locked.values()) == swap.pinned_bytes == (one if budget == "one" else 2 * one)
+    assert swap.extend(layers, [1, 5]) == [1, 5] and sum(locked.values()) == swap.pinned_bytes
+    grown = swap.pinned_bytes
+    assert swap.shrink(layers, [1, 5]) == [1, 5]
+    assert locked == before and swap.pinned_bytes == sum(before.values()) < grown
+    # The first plan's arena goes as a whole, in pieces or only partly locked.
+    assert swap.extend(layers, [1]) == [1] and swap.shrink(layers, [3, 7]) == [3, 7]
+    assert sum(locked.values()) == swap.pinned_bytes == one
+    assert _same(want, _step(layers, device))
+    swap.remove()
+    assert not locked
+
+
+def test_ram_pinned_by_the_allocator_leaves_its_cache(device, monkeypatch):
+    if device.type == "cuda":
+        pytest.skip("pins nothing for real")
+    layers, pinned, alive, emptied = _layers(device), set(), [], []
+
+    def chunk(nbytes, budget):
+        buf = torch.empty(nbytes, dtype = torch.uint8)
+        pinned.add(buf.data_ptr())
+        alive.append(weakref.ref(buf.untyped_storage()))
+        return buf, nbytes
+    monkeypatch.setattr(_mod, "_host_chunk", chunk)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda t: t.data_ptr() in pinned)
+    monkeypatch.setattr(_mod, "_empty_pinned_cache", lambda: emptied.append([r() is None for r in alive]), raising = False)
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    before = swap.pinned_bytes
+    assert swap.extend(layers, [1, 5]) == [1, 5] and swap.pinned_bytes > before
+    assert swap.shrink(layers, [1, 5]) == [1, 5] and swap.pinned_bytes == before
+    assert len(emptied) == 1 and emptied[0][-2:] == [True, True] and not any(emptied[0][:-2])
+    swap.remove()
+
+
+def test_what_is_trained_stays_where_it_is(device):
+    layers = _layers(device)
+    for layer in layers:
+        layer.norm = nn.LayerNorm(DIM, device = device)   # trained, in a layer that moves
+    optimizer = torch.optim.AdamW([p for p in layers.parameters() if p.requires_grad])
+    _step(layers, device)
+    for layer in layers:
+        layer.norm(torch.ones(1, DIM, device = device)).square().sum().backward()
+    optimizer.step()
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+
+    def look():
+        trained = [p for p in layers.parameters() if p.requires_grad]
+        held = trained + [p.grad for p in trained] + [t for p in trained for t in optimizer.state[p].values()]
+        return [(id(t), t.data_ptr(), t._version, t.device) for t in held]
+    before = look()
+    assert swap.extend(layers, [1, 5]) == [1, 5] and look() == before
+    assert swap.shrink(layers, [1, 5]) == [1, 5] and look() == before
+    swap.remove()
+
+
+def test_layers_that_leave_get_their_expert_tables_and_tied_weights_stay(device, monkeypatch):
+    layers = _layers(device)
+    layers[5].down.weight = layers[2].down.weight   # one weight in a layer that moves and one that does not
+    want, tied = _step(layers, device), layers[2].down.weight
+    for layer in layers:
+        layer.base.__dict__["_unsloth_routed_moe"] = None
+    built = []
+
+    def prepare(module):
+        assert module.weight.numel() == DIM * DIM
+        built.append(module)
+        module.__dict__["_unsloth_routed_moe"] = {"w": module.weight.data}
+    monkeypatch.setitem(sys.modules, "unsloth_zoo.temporary_patches.moe_routed",
+                        types.SimpleNamespace(prepare_stacked_nf4 = prepare))
+    swap = BlockSwap(layers, [3, 7], prefetch_depth = 1, device = device)
+    at = tied.data_ptr()
+    assert swap.extend(layers, [1, 5]) == [1, 5] and swap.shrink(layers, [1, 5]) == [1, 5]
+    assert built == [layers[1].base, layers[5].base]
+    assert all(layers[i].base.__dict__["_unsloth_routed_moe"]["w"].data_ptr() == layers[i].base.weight.data_ptr()
+               for i in (1, 5))
+    assert layers[5].down.weight is layers[2].down.weight is tied and tied.data_ptr() == at
+    assert _same(want, _step(layers, device))
+    swap.remove()
 
 def _plan(swapped, free, reserve, n = 12, depth = 1, cards = None):
     """more_layers on fake layers of 100 bytes; `cards`: the card of each layer."""

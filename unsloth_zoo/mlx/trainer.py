@@ -555,6 +555,7 @@ from .utils import (
     VLMBatchAhead,
     _compact_vlm_cce_batch,
     _preserved_preprocessing_rng,
+    _mlx_rng_array,
     _mlx_rng_key,
     _restore_mlx_rng_key,
     _compile_state_snapshot,
@@ -1208,6 +1209,8 @@ _CACHE_SHARE = 0.2  # of RAM: freed buffers a run may always keep; at 0.1 image 
 class _Float16LossScaler:
     """Like torch.amp.GradScaler; the state is mx arrays so a compiled step carries it."""
 
+    first_step_tries = 12
+
     def __init__(self, init_scale=2.0 ** 16, growth_interval=2000, min_scale=2.0 ** -24, max_scale=2.0 ** 24):
         self.growth_interval = int(growth_interval)
         self.min_scale, self.max_scale = float(min_scale), float(max_scale)
@@ -1239,6 +1242,25 @@ class _Float16LossScaler:
         s["scale"] = mx.clip(scale, self.min_scale, self.max_scale)
         s["good_steps"] = mx.where(finite, mx.where(grow, 0, good), 0).astype(mx.int32)
         s["skipped"] = s["skipped"] + mx.where(finite, 0, 1).astype(mx.int32)
+
+    def fit(self, step, updates, evaluate):
+        """Until the first update a batch that overflows runs again at half the scale instead of being lost.
+        Returns the step's result and whether to go on for the next batch."""
+        before, key = self.state_dict(), _mlx_rng_key()
+        for tries in range(self.first_step_tries):
+            self.load_state_dict({**before, "scale": before["scale"] * 0.5 ** tries})
+            out = step()
+            evaluate(out)
+            if updates:
+                fits = self.state_dict()["skipped"] == before["skipped"]
+            else:
+                fits = self.all_finite(out[3][0]).item()
+            if fits:
+                return out, not updates
+            del out
+            _restore_mlx_rng_key(key)
+        self.load_state_dict(before)  # not a matter of the scale: skip this batch
+        return step(), False
 
 
 def _snapshot_mlx_norm_parameters(model):
@@ -3301,6 +3323,7 @@ class MLXTrainer:
         self._last_eval_metrics = {}
         self.last_generation_samples = []
         self._early_stopped = False
+        self.stopped_state = None  # read by Studio's Stop and Save
         self._best_metric = None
         self._best_step = None
         self._es_patience_counter = 0
@@ -3398,9 +3421,37 @@ class MLXTrainer:
             return [int(item) for item in gathered.tolist()]
         return [float(item) for item in gathered.tolist()]
 
-    def _distributed_rng_keys(self):
-        words = _mlx_rng_key() or (-1, -1)
+    def _distributed_rng_keys(self, key=None):
+        words = _mlx_rng_key(key) or (-1, -1)
         return list(zip(*(self._distributed_rank_vector(word, as_int=True) for word in words)))
+
+    def _resume_state(self, rng_keys, loss_token_sum, loss_token_total, npr=None, adaptive=None):
+        loss_scaler = self._fp16_loss_scaler
+        return {
+            "global_step": self._global_step,
+            "epoch": self.state.epoch,
+            "train_loss_history": list(self._train_loss_history),
+            "train_loss_token_sum": loss_token_sum,
+            "train_loss_token_total": loss_token_total,
+            "best_metric": self._best_metric,
+            "best_step": self._best_step,
+            "es_patience_counter": self._es_patience_counter,
+            **({"loss_scale": loss_scaler.state_dict()} if loss_scaler is not None else {}),
+            **({"no_positive_resampling": npr} if npr is not None else {}),
+            "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
+            # HF's TrainerState watermark; can be set while best_metric/best_step are null.
+            "callback_best_metric": (
+                None if self.state.best_metric is None else float(self.state.best_metric)
+            ),
+            "callback_best_step": (
+                None if self.state.best_global_step is None else int(self.state.best_global_step)
+            ),
+            "stateful_callbacks": self._export_callback_states(),
+            "log_history": list(self.state.log_history),
+            "mlx_rng_keys": rng_keys,
+            **({"grpo_entropy": dict(vars(adaptive))} if adaptive is not None else {}),
+            "preference_reference": getattr(self, "_preference_reference_provenance", None),
+        }
 
     def _restore_rng_key(self, keys):
         """Without it a resumed run repeats step 1's dropout masks and NEFTune noise."""
@@ -6538,6 +6589,11 @@ class MLXTrainer:
             if _resume_loss_scale:
                 _loss_scaler.load_state_dict(_resume_loss_scale)
         self._fp16_loss_scaler = _loss_scaler
+        # Not across ranks: each would find its own scale.
+        _fit_loss_scale = (
+            _loss_scaler is not None and not _resume_loss_scale and distributed_world_size <= 1
+            and not getattr(loss_fn, "_unsloth_skip_empty_update", False)
+        )
         if _loss_scaler is not None and _computes_fp16:
             self._loss_scaled_token = _MLX_LOSS_SCALED_TRAINING.set(True)
         _extra_compile_state = [*_reference_compile_state, *([_loss_scaler.state] if _loss_scaler else [])]
@@ -6686,6 +6742,20 @@ class MLXTrainer:
             not _clip_grad_value and
             not _clip_grad_leaf_norm
         )
+
+        def _run_step(step, do_update, state, compile_state_before):
+            nonlocal _fit_loss_scale
+            if not _fit_loss_scale:
+                return step()
+
+            def evaluate(out):
+                compile_state_before.clear()  # it would keep the old weights and optimizer state alive
+                if _layer_prefix is not None:
+                    _async_eval_by_layer(model.trainable_parameters() if out[3] is None else out[3][0], _layer_prefix)
+                mx.eval(state, [v for _, v in tree_flatten(out) if isinstance(v, mx.array)])
+
+            out, _fit_loss_scale = _loss_scaler.fit(step, do_update, evaluate)
+            return out
 
         _has_fp16_leaves = any(p.dtype == mx.float16 for _, p in tree_flatten(model.trainable_parameters()))
         _restore_storage_after_norm_clip = max_grad_norm > 0
@@ -7701,7 +7771,8 @@ class MLXTrainer:
             if isinstance(batches, GRPOBatchPlan):
                 if adaptive is not None:
                     logs["entropy_coef"] = adaptive.coefficient
-                batches.warn_rollout_mismatch(logs)
+                if is_main_process:
+                    batches.warn_rollout_mismatch(logs)
                 logs.update(batches.pop_metrics())
                 if args.log_completions and batches.completions is not None:
                     _main_print(format_completions(
@@ -8012,6 +8083,15 @@ class MLXTrainer:
                     )
                     self._early_stopped = True
 
+        def _npr_state():
+            return batches.npr_state() if isinstance(batches, GRPOBatchPlan) else None
+
+        def _finished_step():
+            """State at the last finished update; a stop mid-window reverts to it."""
+            return _mlx_rng_array(), _npr_state(), {
+                "epoch": self.state.epoch, "num_input_tokens_seen": int(self.state.num_input_tokens_seen),
+            }
+
         def _run_checkpoint(current_step):
             # Fold the unlogged window into the written totals only, so _run_training_log does not double count.
             ckpt_loss_sum = float(self._train_loss_token_sum)
@@ -8043,48 +8123,7 @@ class MLXTrainer:
                             if getattr(_sampling_reference, "paths", ()):
                                 _sampling_reference.save(ckpt_dir)
                             save_trainer_state(
-                                {
-                                    "global_step": current_step,
-                                    "epoch": self.state.epoch,
-                                    "train_loss_history": list(
-                                        self._train_loss_history
-                                    ),
-                                    "train_loss_token_sum": ckpt_loss_sum,
-                                    "train_loss_token_total": ckpt_loss_total,
-                                    "best_metric": self._best_metric,
-                                    "best_step": self._best_step,
-                                    "es_patience_counter": self._es_patience_counter,
-                                    **(
-                                        {"loss_scale": _loss_scaler.state_dict()}
-                                        if _loss_scaler is not None else {}
-                                    ),
-                                    **(
-                                        {"no_positive_resampling": npr}
-                                        if isinstance(batches, GRPOBatchPlan) and (npr := batches.npr_state()) is not None
-                                        else {}
-                                    ),
-                                    # Keeps a token-budget stopping callback from restarting at 0 on resume.
-                                    "num_input_tokens_seen": int(
-                                        self.state.num_input_tokens_seen
-                                    ),
-                                    # HF's TrainerState watermark: it can be set even when best_metric/best_step above are null.
-                                    "callback_best_metric": (
-                                        None if self.state.best_metric is None
-                                        else float(self.state.best_metric)
-                                    ),
-                                    "callback_best_step": (
-                                        None if self.state.best_global_step is None
-                                        else int(self.state.best_global_step)
-                                    ),
-                                    "stateful_callbacks":
-                                        self._export_callback_states(),
-                                    "log_history": list(self.state.log_history),
-                                    "mlx_rng_keys": rng_keys,
-                                    **({"grpo_entropy": vars(adaptive)} if adaptive is not None else {}),
-                                    "preference_reference": getattr(
-                                        self, "_preference_reference_provenance", None,
-                                    ),
-                                },
+                                self._resume_state(rng_keys, ckpt_loss_sum, ckpt_loss_total, _npr_state(), adaptive),
                                 ckpt_dir,
                             )
                             checkpoint_complete = True
@@ -8182,6 +8221,7 @@ class MLXTrainer:
                 raise fast_forward_error
 
         self._restore_rng_key(ts.get("mlx_rng_keys"))
+        _last_step = _finished_step()
 
         def _run_ddp_local_step(batch_data, prev_state, do_update):
             """Run local DDP work, then synchronize failures before collectives."""
@@ -8595,7 +8635,7 @@ class MLXTrainer:
             else:
                 # The compiled step threads mx.random.state, so an eager retry must resume from the pre-call key.
                 rng_state_before = None
-                compile_state_before = ()
+                compile_state_before = []
                 if _use_compile and not _ddp_compile_local_grad:
                     rng_state_before = _mlx_rng_key()
                     compile_state_before = _compile_state_snapshot(state)
@@ -8609,8 +8649,9 @@ class MLXTrainer:
                                     "activations in free memory, for faster steps; other batch sizes keep their own "
                                     "number. UNSLOTH_GC_KEEP_LAYERS=0 always recomputes them.")
                 try:
-                    lvalue, toks, stats, grad_accum_state, grad_norm = _step_fn_for_batch(
-                        batch_data, grad_accum_state, do_update, *_kept,
+                    lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
+                        functools.partial(_step_fn_for_batch, batch_data, grad_accum_state, do_update, *_kept),
+                        do_update, state, compile_state_before,
                     )
                 except (ValueError, RuntimeError, TypeError) as e:
                     _is_compile_failure = (
@@ -8641,8 +8682,9 @@ class MLXTrainer:
                             live_state(model), optimizer.state, mx.random.state,
                             *_extra_compile_state,
                         ]
-                        lvalue, toks, stats, grad_accum_state, grad_norm = step_fn(
-                            batch_data, grad_accum_state, do_update, *_kept,
+                        lvalue, toks, stats, grad_accum_state, grad_norm = _run_step(
+                            lambda: step_fn(batch_data, grad_accum_state, do_update, *_kept),
+                            do_update, state, compile_state_before,
                         )
                     else:
                         raise
@@ -8858,6 +8900,7 @@ class MLXTrainer:
                 self.control.should_epoch_stop = False
             # Advance before the stop check: the post-loop on_epoch_end reads microstep to detect an open epoch.
             microstep = it
+            _last_step = _finished_step()
             # Propagate callback stops to every rank before breaking, so none waits at the next collective.
             if _sync_stop():
                 break
@@ -8886,6 +8929,20 @@ class MLXTrainer:
         if steps > 0:
             _run_training_log(self._global_step, None)
 
+        # All ranks must reach this: the any-flag and key gather are collective.
+        if self._distributed_any_flag(self.stop_requested):
+            _rng_key, _npr, _counters = _last_step
+            _rng_keys = self._distributed_rng_keys(_rng_key)
+            try:
+                self.stopped_state = {
+                    **self._resume_state(
+                        _rng_keys, float(self._train_loss_token_sum), int(self._train_loss_token_total), _npr, adaptive,
+                    ),
+                    **_counters,
+                }
+            except Exception as e:
+                _main_print(f"Unsloth: a resume of this stopped run starts its best-model tracking anew ({e}).")
+
         # Token-weighted like HF; the plain window mean is the fallback when the weights are unavailable.
         if self._train_loss_weighting_ok and self._train_loss_token_total > 0:
             avg_loss = self._train_loss_token_sum / self._train_loss_token_total
@@ -8912,6 +8969,8 @@ class MLXTrainer:
             if os.path.exists(_best_path):
                 try:
                     model.load_weights(_best_path, strict=False)
+                    if self._best_step != completed_steps:
+                        self.stopped_state = None
                     _main_print(
                         f"Unsloth: Restored best model from step {self._best_step} "
                         f"({self._resolved_best_metric_name()}={self._best_metric:.4f})."
@@ -10171,7 +10230,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
     from .distill import chatml_row
     from .utils import (
         _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _normalize_mlx_messages,
-        _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
+        _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
     )
 
     field = getattr(config, "dataset_text_field", "text")
@@ -10183,6 +10242,10 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         turns = _normalize_mlx_messages(prompt, is_vlm=False)
         return tokenizer.apply_chat_template(turns, add_generation_prompt=True, tokenize=False,
                                              **_vlm_row_template_options(row, turns))
+
+    def chat(row):
+        messages = _row_chat(row if row.get("messages") else {**row, "messages": None})
+        return None if messages is None else _normalize_mlx_messages(messages, is_vlm=False)
 
     def prompt_length(row, ids, prompt, messages):
         prompt = prompt_text(row, prompt)
@@ -10217,9 +10280,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         if _looks_like_mlx_chat_messages(row.get(field)) and field != "messages":
             row = {**row, "messages": row[field]}
         _refuse_images(row)
-        messages = row.get("messages") or row.get("conversations")
-        if messages is not None:
-            messages = _normalize_mlx_messages(messages, is_vlm=False)
+        messages = chat(row) if "input_ids" not in row else None
         prompt = row.get("prompt", row.get("original_prompt_text"))
         if "input_ids" not in row:
             if messages is None and "completion" in row and "prompt" in row and tokenizer is not None:
@@ -10251,9 +10312,11 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
         labelled = tokens.get("labels", [])[:1] == [-100]
         if mask is not None:
             tokens["labels"] = _apply_mlx_text_label_masks(tokens["labels"] if labelled else ids, completion_mask=mask)
-        elif not labelled and (prompt is not None or messages is not None):
-            cut = prompt_length(row, ids, prompt, messages)
-            tokens["labels"] = [-100] * cut + ids[cut:]
+        elif not labelled:
+            messages = chat(row)
+            if prompt is not None or messages is not None:
+                cut = prompt_length(row, ids, prompt, messages)
+                tokens["labels"] = [-100] * cut + ids[cut:]
         return truncate(tokens)
 
     return _encoded_rows(dataset, encode, formatting_func)
@@ -10431,7 +10494,7 @@ def _vision_distillation_rows(trainer, dataset, args, limit, plain=None):
         return image_row(row)
 
     def encode(row, read, once):
-        turns = _chatml(row) if isinstance(row, collections.abc.Mapping) else row
+        turns = _chatml(row, rename_only=True) if isinstance(row, collections.abc.Mapping) else row
         if plain is not None and not (_row_has_images(turns) or _raw_row_has_audio(turns)):
             return plain(row)
         if "input_ids" in row or not any(key in row for key in ("prompt", "messages", "conversations")):
@@ -10506,7 +10569,7 @@ def _refuse_images(row):
     from .distill import _chatml
     from .utils import _raw_row_has_audio, _row_has_images
 
-    row = _chatml(row)
+    row = _chatml(row, rename_only=True)
     if _row_has_images(row) or _raw_row_has_audio(row):
         raise ValueError("Unsloth: this row holds images, video or audio. Use a vision student and a local teacher.")
 
@@ -11126,7 +11189,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             num_epochs=None, return_dataset=False,
                             comm_group=None, distributed_pad_mode="cycle",
                             return_plan=False, grad_accum=None,
-                            length_sorted_windows=False):
+                            length_sorted_windows=False, completion_only_loss=None,
+                            dataset_name="train_dataset"):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len]."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
@@ -11140,23 +11204,18 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     pad_id = getattr(tokenizer, "pad_token_id", None)
     pad_id = 0 if pad_id is None else int(pad_id)
 
+    from .utils import _mlx_answers_in_prompt, _mlx_prompt_length_in_text, _tokenize_mlx_prompt_completion_row
+    response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
     for item in dataset:
-        if formatting_func is not None:
-            result = formatting_func(item)
-            texts = collect_mlx_texts(
-                tokenizer, result, dataset_text_field=dataset_text_field,
-                is_vlm=False,
-            )
-        else:
-            texts = collect_mlx_texts(
-                tokenizer, item, dataset_text_field=dataset_text_field,
-                is_vlm=False,
-            )
-
-        for text in texts:
+        row = formatting_func(item) if formatting_func is not None else item
+        # An answer in the prompt is history, which the text alone no longer tells.
+        pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
+        for text in collect_mlx_texts(
+            tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
+        ):
             if text:
-                all_texts.append(text)
+                all_texts.append((text, pair))
 
     from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
     finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
@@ -11169,11 +11228,21 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
     # HF fast tokenizers are thread-safe.
-    def _process_text(text):
+    def _process_text(source):
+        text, pair = source
         encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
         if append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
             encoded.append(eos_id)
+        history = 0
+        if pair is not None:
+            history = _mlx_prompt_length_in_text(tokenizer, pair, text, encoded, dataset_text_field=dataset_text_field)
+            if history is None:
+                # Another text beside the pair: train the pair, as without response masking.
+                encoded, kept = _tokenize_mlx_prompt_completion_row(
+                    tokenizer, pair, dataset_text_field=dataset_text_field, append_eos=append_eos, completion_only_loss=True,
+                )
+                history = next((i for i, label in enumerate(kept) if label != -100), len(kept))
         cut = encoded[:max_seq_length]
         if len(cut) < 2:
             return None
@@ -11182,6 +11251,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             # Only the end of a chat tells which of its answers lost their reasoning.
             whole, left_out = _mask_row(encoded)
             labels = [label if kept != -100 else -100 for label, kept in zip(labels, whole)]
+        if history:
+            labels = [-100] * min(history, len(labels)) + list(labels[history:])
         return (cut, labels, left_out)
 
     # Truncation can leave a row all -100, and mean cross_entropy is NaN on 0/0.
@@ -11209,7 +11280,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     if n_removed > 0:
         print(
             f"Unsloth: Removed {n_removed} out of {n_before_filter} samples "
-            f"from train_dataset where all labels were -100 "
+            f"from {dataset_name} where all labels were -100 "
             f"(no response found after truncation). "
             f"This prevents NaN loss during training."
         )
@@ -11218,6 +11289,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         raise ValueError(
             "No training data found after tokenization. "
             "Check your dataset, formatting_func and max_seq_length."
+            + (f" None of the {n_removed} rows of {dataset_name} has an answer to train "
+               f"in its first {max_seq_length} tokens." if n_removed else "")
         )
 
     # Order must match create_ordered_batches so train_on_responses_only sees the same stream.
@@ -11497,7 +11570,7 @@ def _prepare_response_labeled_eval_batches(
     )
     comm_group = getattr(trainer, "distributed_world", None)
 
-    def _create(eval_dataset):
+    def _create(eval_dataset, name=None):
         batches, response_masked_dataset = _create_labeled_batches(
             dataset=eval_dataset,
             tokenizer=tokenizer,
@@ -11523,6 +11596,8 @@ def _prepare_response_labeled_eval_batches(
             comm_group=comm_group,
             distributed_pad_mode="empty",
             return_plan=True,
+            completion_only_loss=_text_completion_only_loss_arg(args),
+            dataset_name="eval_dataset" if name is None else f"eval_dataset[{name!r}]",
         )
         return batches, response_masked_dataset
 
@@ -11533,12 +11608,12 @@ def _prepare_response_labeled_eval_batches(
             for key, value in trainer.eval_dataset.items():
                 if _is_mlx_lazy_text_source(value):
                     continue
-                _unused_batches, split_dataset = _create(value)
+                _unused_batches, split_dataset = _create(value, key)
                 trainer.eval_dataset[key] = split_dataset
             return False
         eval_batches = {}
         for key, value in trainer.eval_dataset.items():
-            split_batches, split_dataset = _create(value)
+            split_batches, split_dataset = _create(value, key)
             eval_batches[key] = split_batches
             trainer.eval_dataset[key] = split_dataset
     else:
@@ -11719,6 +11794,7 @@ def train_on_responses_only(
             length_sorted_windows=_should_length_sort_windows(
                 args, world_size=getattr(trainer, "distributed_world_size", 1),
             ),
+            completion_only_loss=_text_completion_only_loss_arg(args),
         )
         trainer.train_dataset = response_masked_dataset
         trainer._mlx_train_dataset_for_batches = response_masked_dataset

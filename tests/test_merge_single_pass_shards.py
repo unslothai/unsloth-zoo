@@ -777,6 +777,8 @@ def _cold_hub(monkeypatch, tmp_path, base):
     from unsloth_zoo import saving_utils as S
 
     name, downloads = _fake_cached_hub(monkeypatch, tmp_path, base), []
+    for file in (tmp_path / "hub").rglob("*"):
+        if file.is_file(): os.chmod(file, 0o644)  # Windows does not delete read-only files
     shutil.rmtree(tmp_path / "hub")
     shards = {p.name: p.stat().st_size for p in sorted(Path(base).glob("*.safetensors"), reverse = True)}
 
@@ -1162,8 +1164,9 @@ def test_16bit_push_of_mxfp4_counts_the_packed_and_the_16bit_shard(tmp_path, mon
     downloads.clear()
     def measure(src, dst, *a, **k):
         folder = Path(dst).resolve().parent
-        if Path(dst).name in expected and Path(src).resolve().parent == folder:
-            held.append(sum(p.stat().st_size for p in folder.iterdir() if p.is_file() and ".safetensors" in p.name))
+        arrived = source == "cold" and not Path(dst).exists()  # a download, not yet the merge
+        if Path(dst).name in expected and Path(src).resolve().parent.parent == folder and not arrived:
+            held.append(sum(p.stat().st_size for p in folder.rglob("*.safetensors")))
         return replace(src, dst, *a, **k)
     monkeypatch.setattr(os, "replace", measure)
     with monkeypatch.context() as m, pytest.raises(RuntimeError, match = "disk space"):

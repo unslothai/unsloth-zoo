@@ -21,7 +21,13 @@ from bisect import bisect_left as _bisect_left
 from types import SimpleNamespace as _SimpleNamespace
 import torch
 from .prompt_completion_boundary import _find_run, _prompt_completion_boundary
+from .sharegpt_turns import (
+    _CONTENT_KEY_NAMES, _ROLE_KEY_NAMES, _SYSTEM_COLUMN_NAMES, _TOOL_ROLE_NAMES,
+    _is_other_role_name, _link_tool_turns, _normalize_role_alias, _standardize_named_turns, _tool_calls_from_text,
+)
 from .chat_stops import _ChatStops, _added_tokens, _response_tokenizer, _tell_chat_stops
+# The datasets cache key of standardize_data_formats holds these names and their module.
+_normalize_role_alias.__module__ = _link_tool_turns.__module__ = _tool_calls_from_text.__module__ = __name__
 
 def _iterable_batch_size(dataset, default = 1000):
     """A fresh streaming dataset's _ex_iterable has no batch_size; the default matches datasets' own map default."""
@@ -896,6 +902,9 @@ class _ResponseMasker:
         self.arguments = arguments
         self.packing = packing
         self.finds_lost_reasoning = finds_lost_reasoning
+        # Only a row holding this text can have answers left out.
+        self.reasoning_opener = None
+        self.response_part = None
 
     def __call__(self, *args, **kwargs):
         return self.function(*args, **kwargs)
@@ -2197,7 +2206,7 @@ def train_on_responses_only(
         if is_trl_padding_free_collator(collator): collator_cut = getattr(collator, "max_length", None)
     if return_function:
         # Picklable: spawn DataLoader workers pickle the collator holding this masker, and a closure cannot be.
-        return _ResponseMasker(_train_on_responses_only, dict(
+        masker = _ResponseMasker(_train_on_responses_only, dict(
             instruction_part   = _given_instruction_part,
             response_part      = _given_response_part,
             force_match        = force_match,
@@ -2207,6 +2216,9 @@ def train_on_responses_only(
             last_response_only = last_response_only,
             mask_out_tokens    = mask_out_tokens,
         ), lost_reasoning is not None, bool(_packing))
+        if lost_reasoning is not None: masker.reasoning_opener = lost_reasoning[1]
+        masker.response_part = response_part
+        return masker
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
     if _num_proc_was_auto:
@@ -3284,94 +3296,10 @@ def train_on_responses_only(
 pass
 
 
-def _normalize_role_alias(role):
-    """Module level, not a closure: `dataset.map(num_proc = ...)` has to pickle it."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    return role.strip().lower()
-pass
-
-
-_ROLE_KEY_NAMES = ("role", "from")
-_CONTENT_KEY_NAMES = ("content", "value", "text")
 # Reasoning text that chat templates read next to the content of an assistant turn.
 _REASONING_KEY_NAMES = ("reasoning_content", "reasoning", "thinking")
-# Columns that may hold a row's system prompt, first present wins; Studio reads the same three.
-_SYSTEM_COLUMN_NAMES = ("system", "system_prompt", "system_instruction")
-
-
-# ShareGPT's tool roles. Not `tool`: there the call before it is plain text, which templates may miss.
-_TOOL_ROLE_NAMES = ("function_call", "observation")
 # What OpenAI turns carry beside role and content.
 _TOOL_KEY_NAMES = ("tool_calls", "tool_call_id", "name")
-
-
-def _tool_calls_from_text(text):
-    """ShareGPT's function_call text, one JSON call or a list of them, as OpenAI tool_calls."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    try:
-        calls = _json.loads(text)
-        calls = calls if isinstance(calls, list) else [calls]
-        functions = []
-        for call in calls:
-            arguments = call.get("arguments")
-            if arguments is None:
-                if "parameters" in call: raise ValueError
-                arguments = {}
-            if not isinstance(_json.loads(arguments) if isinstance(arguments, str) else arguments, dict):
-                raise ValueError
-            if not isinstance(arguments, str):
-                # A string: Arrow would give each call the argument names of all others.
-                arguments = _json.dumps(arguments, ensure_ascii = False)
-            if not isinstance(call["name"], str) or not call["name"].strip():
-                raise ValueError
-            functions.append({"name" : call["name"], "arguments" : arguments})
-        if not functions:
-            raise ValueError
-    except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
-        raise ValueError(
-            f"Unsloth: A `function_call` turn must be JSON with a `name` and `arguments`, but found {text[:200]!r}. "
-            f"Fix these rows or leave them out with `dataset.filter`."
-        ) from None
-    return functions
-pass
-
-
-def _link_tool_turns(convo):
-    """Turns function_call into assistant tool_calls and observation into tool turns, linked by id in order."""
-    # All Unsloth Zoo code licensed under LGPLv3
-    n_calls = 0
-    after_call = False
-    has_call = False
-    for i, turn in enumerate(convo):
-        has_call = has_call or bool(turn.get("tool_calls"))
-        if turn["role"] in ("observation", "tool"):
-            call = "function_call" if turn["role"] == "observation" else "tool_calls"
-            if not (after_call if call == "function_call" else has_call):
-                raise ValueError(
-                    f"Unsloth: A result turn has no `{call}` turn before it: {turn['content'][:200]!r}. "
-                    f"Fix these rows or leave them out with `dataset.filter`."
-                )
-            continue
-        after_call = turn["role"] == "function_call"
-        if not after_call:
-            continue
-        # Nine letters or digits, as Mistral's templates require.
-        calls = [
-            {"id" : f"call{n_calls + j:05d}", "type" : "function", "function" : function}
-            for j, function in enumerate(_tool_calls_from_text(turn["content"]), 1)
-        ]
-        n_calls += len(calls)
-        turn.update(role = "assistant", content = "", tool_calls = calls)
-        results = []
-        for later in convo[i + 1:]:
-            if later["role"] != "observation": break
-            results.append(later)
-        # One result for several calls belongs to no single one.
-        if len(results) == len(calls):
-            for result, call in zip(results, calls): result["tool_call_id"] = call["id"]
-    for turn in convo:
-        if turn["role"] == "observation": turn["role"] = "tool"
-pass
 
 
 def _any_turn(dataset, key, in_arrow, in_turn):
@@ -3684,6 +3612,54 @@ def standardize_data_formats(
         _standardize_dataset,
         **dataset_map_kwargs
     )
+pass
+
+
+_MEDIA_COLUMN_NAMES = ("image", "images", "video", "videos", "audio", "audios")
+
+
+def _first_conversation_turn(row):
+    """The first turn of a text row's `conversations`, or None if these are no chat turns."""
+    turns = row.get("conversations")
+    if not isinstance(turns, list) or not turns or not isinstance(turns[0], dict): return None
+    # LLaVA rows mark their pictures as plain text, which only a vision collator can place.
+    if any(name in row for name in _MEDIA_COLUMN_NAMES): return None
+    turn = turns[0]
+    # TRL reads these two keys even where they hold None, and then trains rows without their turns.
+    if turn.get("role") is None and "from" in turn and "value" in turn: return turn
+    has = lambda names: any(turn.get(name) is not None for name in names)
+    return turn if has(_ROLE_KEY_NAMES) and has(_CONTENT_KEY_NAMES + ("tool_calls",)) else None
+pass
+
+
+def _has_other_role_names(dataset, key):
+    import itertools
+    import pyarrow as pa
+
+    in_turn = lambda turn: _is_other_role_name(turn.get(key))
+    if isinstance(dataset, IterableDataset):
+        return any(in_turn(turn) for row in itertools.islice(dataset, 10) for turn in row["conversations"])
+    def in_arrow(values):
+        if not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)): return None
+        return any(map(_is_other_role_name, values.unique().to_pylist()))
+    return _any_turn(dataset, key, in_arrow, in_turn)
+pass
+
+
+def _conversations_as_messages(dataset, num_proc = None):
+    """`conversations` as `messages`: role / content turns as they are, ShareGPT's keys and role names standardized."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    first = next(iter(dataset))
+    turn = _first_conversation_turn(first)
+    if (
+        turn.get("role") is None or "content" not in turn
+        or any(name in first for name in _SYSTEM_COLUMN_NAMES)
+        or _has_other_role_names(dataset, "role")
+    ):
+        dataset = standardize_data_formats(dataset, num_proc = num_proc)
+    elif isinstance(dataset, IterableDataset):
+        dataset = dataset.map(_standardize_named_turns)
+    return dataset.rename_column("conversations", "messages")
 pass
 
 
@@ -4444,6 +4420,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
@@ -4521,6 +4498,12 @@ def sft_prepare_dataset(
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         "role" in _first_messages[0]:
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
+        do_messages = True
+    elif dataset_text_field not in column_names and formatting_func is None and "messages" not in column_names and \
+        _first_conversation_turn(next(iter(dataset))) is not None:
+        dataset = _conversations_as_messages(dataset, getattr(args, "dataset_num_proc", None))
+        source_column_names = list(next(iter(dataset)).keys())
+        column_names = set(source_column_names)
         do_messages = True
     elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
         # As in TRL, the formatter wins over a text column that is already there.

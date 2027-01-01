@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 
 import torch
@@ -260,6 +261,17 @@ def _wrap_set(original):
     return set_peft_model_state_dict
 
 
+def _count_hotswap_writes(original, model, adapter_name):
+    """PEFT writes through .data, which leaves _version as it was: saved-folder matches would then outlive the swap."""
+    own = re.compile(rf"\.lora_\w+\.{re.escape(adapter_name)}(?:\.|$)")
+    # PEFT < 0.22 selects by substring: swapping "default" also zeroes "default_2".
+    exact = "_get_tuner_state_dict_key_prefixes" in getattr(getattr(original, "__code__", None), "co_names", ())
+    torch.autograd.graph.increment_version([
+        param for name, param in model.named_parameters()
+        if own.search(name) or (not exact and "lora_" in name and adapter_name in name)
+    ])
+
+
 def _wrap_hotswap(original):
     def hotswap_adapter_from_state_dict(model, state_dict, adapter_name, *args, **kwargs):
         try:
@@ -267,7 +279,10 @@ def _wrap_hotswap(original):
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: hotswapped expert LoRA factors unchanged: {e}")
-        return original(model, state_dict, adapter_name, *args, **kwargs)
+        try:
+            return original(model, state_dict, adapter_name, *args, **kwargs)
+        finally:
+            _count_hotswap_writes(original, model, adapter_name)
     hotswap_adapter_from_state_dict._unsloth_factor_swap = True
     hotswap_adapter_from_state_dict.__wrapped__ = original
     return hotswap_adapter_from_state_dict
