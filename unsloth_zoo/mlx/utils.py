@@ -20508,6 +20508,7 @@ def _save_peft_adapter_into(model, save_directory):
         # Weights first: an interrupt between the two must keep the new weights.
         files = sorted(staged.iterdir(), key=lambda file: file.name == "adapter_config.json")
         parts = {folder / f"{file.name}.tmp": file for file in files}
+        weights, *_, config = parts
         try:
             for part, file in parts.items():
                 precreate_private_temp(part, folder / file.name)
@@ -20516,6 +20517,11 @@ def _save_peft_adapter_into(model, save_directory):
                 target = folder / file.name
                 _inherit_target_permissions(part, target)
                 os.replace(part, target)
+        except BaseException:
+            # The new weights are in place: another rank or scale needs the new config too.
+            if config.exists() and not weights.exists():
+                os.replace(config, folder / parts[config].name)
+            raise
         finally:
             for part in parts:
                 part.unlink(missing_ok=True)

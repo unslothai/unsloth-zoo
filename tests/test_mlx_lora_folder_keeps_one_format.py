@@ -323,11 +323,12 @@ def test_a_save_that_stops_halfway_loses_no_lora(base, old, monkeypatch, fails):
     assert _same(_logits(_load(folder)[0]), _logits(model))
 
 
-def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatch):
+@pytest.mark.parametrize("rank", [4, 8])
+def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatch, rank):
     from unsloth_zoo.mlx import utils
 
     folder, _ = old
-    model, _ = _load(folder)
+    model, _ = _load(folder) if rank == 4 else _lora(base, r = rank, lora_alpha = 4)
     _train(model)
     replace = utils.os.replace
 
@@ -339,6 +340,44 @@ def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatc
         with pytest.raises(KeyboardInterrupt):
             model.save_pretrained(str(folder))
     assert _same(_peft_logits(base, folder), _logits(model)) and not list(folder.glob("*.tmp*"))
+
+
+LOADS = {
+    "4bit": {}, "8bit": dict(load_in_4bit = False, load_in_8bit = True), "full": dict(load_in_4bit = False),
+    "4bit in groups of 32": dict(q_bits = 4, q_group_size = 32),
+}
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+@pytest.mark.parametrize("how", LOADS)
+def test_a_peft_lora_reloads_on_the_base_it_was_trained_on(base, old, tmp_path, how, earlier):
+    def load(folder, **kwargs):
+        return FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, dtype = "float32", **kwargs)[0]
+
+    folder = old[0] if earlier else tmp_path / "new"
+    model = load(base, **LOADS[how])
+    model = FastMLXModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "up_proj"], use_gradient_checkpointing = False)
+    _train(model)
+    model.save_pretrained(str(folder), **({} if earlier else {"adapter_format": "peft"}))
+    assert detect_adapter_format(folder) == "peft"
+    want = _logits(model)
+    assert _same(_logits(load(folder)), want) and _same(_logits(load(folder, **LOADS[how])), want)
+    # What the caller names still decides.
+    assert _same(_logits(load(folder, load_in_4bit = True)), want) == (how == "4bit")
+    assert _same(_logits(load(folder, load_in_4bit = False)), want) == (how == "full")
+    if how == "full":
+        assert _same(_peft_logits(base, folder), want)
+
+
+def test_a_peft_lora_from_elsewhere_loads_in_4bit_as_before(base, old):
+    folder, _ = old
+    weights = folder / "adapter_model.safetensors"
+    tensors, saved = mx.load(str(weights), return_metadata = True)
+    assert saved["format"] == "pt" and "unsloth_mlx_base_quantization" in saved
+    assert set(json.loads((folder / "adapter_config.json").read_text())) <= set(pytest.importorskip("peft").LoraConfig().to_dict())
+    mx.save_safetensors(str(weights), dict(tensors), metadata = {"format": "pt"})
+    load = lambda **kwargs: _logits(FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, dtype = "float32", **kwargs)[0])
+    assert _same(load(), load(load_in_4bit = True)) and not _same(load(), load(load_in_4bit = False))
 
 
 def test_a_merged_push_leaves_the_earlier_lora_out(base, old):
