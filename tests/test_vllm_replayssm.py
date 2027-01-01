@@ -95,7 +95,7 @@ def test_requested_only_for_engines_load_vllm_builds():
     assert request_lines and min(request_lines) > return_args_line
     src = ast.get_source_segment(VLLM_UTILS.read_text(encoding = "utf-8-sig"), fn)
     assert "_vllm_replayssm_mode()" in src
-    assert '"VLLM_USE_V2_MODEL_RUNNER" not in os.environ' in src
+    assert '"VLLM_USE_V2_MODEL_RUNNER" not in os.environ and not _vllm_at_least(0, 34)' in src
     assert 'replayssm_mode == "auto" and replayssm_type in _REPLAYSSM_GDN_MODEL_TYPES' in src
 
 
@@ -104,6 +104,18 @@ def _vllm_root():
     if spec is None or not spec.submodule_search_locations:
         return None
     return pathlib.Path(list(spec.submodule_search_locations)[0])
+
+
+@pytest.mark.skipif(_vllm_root() is None, reason = "needs vLLM")
+def test_vllm_034_refuses_the_v1_runner(monkeypatch):
+    from unsloth_zoo.routing_replay import _vllm_at_least
+    from vllm.platforms.interface import Platform
+    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
+    if _vllm_at_least(0, 34):
+        with pytest.raises(ValueError, match = "Model Runner V1 has been removed"):
+            Platform.validate_environ(False)
+    else:
+        Platform.validate_environ(False)
 
 
 def _vllm_has_replayssm():
@@ -138,13 +150,16 @@ def test_refusal_matcher_matches_vllm_replayssm_errors():
             if "replayssm" in text.lower():
                 messages.append(text)
     assert messages, "vLLM's ReplaySSM config validation moved; re-check _is_vllm_replayssm_refusal"
-    assert any("Model Runner V1" in m for m in messages)
+    from unsloth_zoo.routing_replay import _vllm_at_least
+    assert _vllm_at_least(0, 34) or any("Model Runner V1" in m for m in messages)
     assert all(NS["_is_vllm_replayssm_refusal"](m) for m in messages)
 
 
 @needs_replayssm_vllm
 def test_nemotron_h_declares_supports_replayssm():
-    tree = _vllm_ast("model_executor", "models", "nemotron_h.py")
+    old = ("model_executor", "models", "nemotron_h.py")
+    moved = ("models", "nemotron_h", "common", "model.py")
+    tree = _vllm_ast(*(old if _vllm_root().joinpath(*old).is_file() else moved))
     bases = {
         getattr(b, "id", getattr(b, "attr", None))
         for n in ast.walk(tree) if isinstance(n, ast.ClassDef) for b in n.bases
@@ -186,7 +201,7 @@ _HF_CONFIGS = {
 }
 
 
-def _fake_vllm_config(hf_config, use_replayssm):
+def _fake_vllm_config(hf_config, use_replayssm, num_speculative_tokens = 0):
     import torch
     from vllm.config.mamba import MambaBackendEnum
     return SimpleNamespace(
@@ -197,7 +212,7 @@ def _fake_vllm_config(hf_config, use_replayssm):
         model_config = SimpleNamespace(hf_config = hf_config, hf_text_config = hf_config, dtype = torch.bfloat16),
         parallel_config = SimpleNamespace(tensor_parallel_size = 1),
         mamba_config = SimpleNamespace(backend = MambaBackendEnum.TRITON),
-        num_speculative_tokens = 0,
+        num_speculative_tokens = num_speculative_tokens,
         speculative_config = None,
     )
 
@@ -220,12 +235,36 @@ def test_mamba2_hybrid_hooks_count_the_ring(model_type):
 
     shapes = model_cls.get_mamba_state_shape_from_config(on)
     dtypes = model_cls.get_mamba_state_dtype_from_config(on)
-    assert len(shapes) == len(dtypes) == 5
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateDtypeCalculator
+    ring_dtypes = MambaStateDtypeCalculator.append_replayssm_ring((), torch.bfloat16)
+    assert len(shapes) == len(dtypes) == 2 + len(ring_dtypes)
     assert shapes[:2] == stock[0] and dtypes[:2] == stock[1]
     local_heads, head_dim, _ = stock[0][1]
-    assert shapes[2] == (local_heads, 16, head_dim) and shapes[3] == (local_heads, 16)
-    assert dtypes[3] == torch.float32
+    assert shapes[2] == (local_heads, 16, head_dim)
+    assert dtypes[shapes.index((local_heads, 16))] == torch.float32
     assert (model_cls.get_mamba_state_shape_from_config(off), model_cls.get_mamba_state_dtype_from_config(off)) == stock
+
+
+@needs_ring_helpers
+@pytest.mark.parametrize("model_type", sorted(_HF_CONFIGS))
+def test_mamba2_hybrid_hooks_count_the_speculative_ring(model_type):
+    import importlib
+    import transformers
+    from vllm.model_executor.layers.mamba.mamba_utils import MambaStateShapeCalculator
+    from unsloth_zoo.vllm_utils import _REPLAYSSM_MAMBA2_MODELS, _patch_vllm_replayssm_mamba2
+    append = MambaStateShapeCalculator.append_replayssm_ring
+    if "num_speculative_tokens" not in inspect.signature(append).parameters:
+        pytest.skip("this vLLM's ring does not grow with speculation")
+    module_name, class_name, n_groups_field = _REPLAYSSM_MAMBA2_MODELS[model_type]
+    model_cls = getattr(importlib.import_module(f"vllm.model_executor.models.{module_name}"), class_name)
+    hf_config = getattr(transformers, _HF_CONFIGS[model_type])()
+    on, off = _fake_vllm_config(hf_config, True, 4), _fake_vllm_config(hf_config, False, 4)
+    assert _patch_vllm_replayssm_mamba2(model_type)
+    assert model_cls.get_mamba_state_shape_from_config(on) == append(
+        base_shapes = model_cls.get_mamba_state_shape_from_config(off),
+        n_groups = getattr(hf_config, n_groups_field), tp_world_size = 1, logical_window = 16,
+        backend = on.mamba_config.backend, num_speculative_tokens = 4,
+    )
 
 
 @needs_ring_helpers

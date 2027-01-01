@@ -740,7 +740,8 @@ def _addend_for(addend, shape):
         raise ValueError(f"Unsloth: cannot add {tuple(addend.shape)} to a product of shape {tuple(shape)}")
     if addend.stride(-1) != 1:
         addend = addend.contiguous()
-    ADDEND_STATS["launches"] += 1
+    if not torch.compiler.is_compiling():   # a traced count is a guard that fails at every step: recompiles
+        ADDEND_STATS["launches"] += 1
     return addend
 
 
