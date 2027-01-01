@@ -12,6 +12,7 @@ from _compiled_module_names import fused_loss_header_names
 from test_fused_ast_fallback import CLVP, MAMBA, H, V, _model, _ns
 
 from unsloth_zoo import compiler
+from unsloth_zoo.fused_losses import cross_entropy_loss
 from unsloth_zoo.fused_losses.ast_rewriter import rewrite_forward_source_spliced
 
 _HEAD = """
@@ -61,6 +62,7 @@ def _by_rewriter(source):
     return new, new is not None
 
 
+@pytest.mark.parametrize("kernel", ["chunked", "whole", "trained_head"])
 @pytest.mark.parametrize("return_logits", ["0", "1"])
 @pytest.mark.parametrize(
     "rewrite, source",
@@ -74,8 +76,9 @@ def _by_rewriter(source):
     ids = ["compiler-no_kwargs", "compiler-own_loss", "rewriter-no_kwargs", "rewriter-shifted_ce",
            "rewriter-other_logits_name"],
 )
-def test_the_target_at_a_cut_is_trained(rewrite, source, return_logits, monkeypatch):
+def test_the_target_at_a_cut_is_trained(rewrite, source, return_logits, kernel, monkeypatch):
     monkeypatch.setenv("UNSLOTH_RETURN_LOGITS", return_logits)
+    monkeypatch.setattr(cross_entropy_loss, "_CHUNKED_CE", kernel != "whole")
     new, done = rewrite(source)
     assert done
     scope = {
@@ -85,6 +88,10 @@ def test_the_target_at_a_cut_is_trained(rewrite, source, return_logits, monkeypa
     new = textwrap.dedent(new)
     exec(new[new.index("def forward"):], scope)
     model = _model(None)
+    if kernel == "trained_head":  # a LoRA on the head goes through the module
+        lora = pytest.importorskip("peft.tuners.lora")
+        config = pytest.importorskip("peft").LoraConfig(r = 2, lora_alpha = 2, init_lora_weights = False)
+        model.lm_head = lora.Linear(model.lm_head, "default", config = config, r = 2, lora_alpha = 2, init_lora_weights = False)
     head, norm = model.lm_head, model.final_norm if source is CLVP else torch.nn.Identity()
     torch.manual_seed(1)
     hidden, ids, count = torch.randn(2, 10, H), torch.randint(0, V, (2, 10)), torch.tensor(18)
