@@ -5013,7 +5013,11 @@ def _merged_save_method(save_method, kwargs):
     return "merged_float32" if save_method == "merged_16bit" and _requests_float32(dtype) else save_method
 
 
-_LORA_ADAPTER_FILES = ("adapter_config.json", "adapter_model.safetensors", "adapter_model.bin")
+# The last five as unsloth's SIDE_FILES: loading the folder reads them too.
+_LORA_ADAPTER_FILES = (
+    "adapter_config.json", "adapter_model.safetensors", "adapter_model.bin",
+    "unsloth_base_precision.json", "unsloth_gguf.json", "frozen_tables.json", "mtp_head.safetensors", "mtp_head.json",
+)
 
 
 def _move_aside_lora_adapter(save_directory):
