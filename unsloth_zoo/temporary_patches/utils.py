@@ -2111,6 +2111,23 @@ def keep_layer_checkpointing(cls, attr_name, replaced):
 pass
 
 
+def without_unset_kernel_funcs(forward):
+    """transformers >= 5.26 reads `_kernel_funcs`, which classes copied by Unsloth's compiler lack."""
+    inner = getattr(forward, "__wrapped__", None)
+    code = getattr(forward, "__code__", None)
+    filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
+    if inner is None or "/kernels/" not in filename or "_kernel_funcs" not in getattr(code, "co_names", ()):
+        return forward
+
+    @functools.wraps(forward)
+    def reference(self, *args, **kwargs):
+        if "_kernel_funcs" in self.__dict__:
+            return forward(self, *args, **kwargs)
+        return inner(self, *args, **kwargs)
+
+    return reference
+
+
 _REPLACED_FUNCTIONS = {}
 
 
@@ -2119,7 +2136,7 @@ def _library_function(target_obj, attr_name, current):
     again, by then over our own replacement, or over a class the compiler wrote from its source."""
     name, module = (getattr(target_obj, key, None) for key in ("__name__", "__module__"))
     if str(module).startswith("unsloth_compiled_module_"):
-        return _REPLACED_FUNCTIONS.get((name, attr_name), current)
+        return without_unset_kernel_funcs(_REPLACED_FUNCTIONS.get((name, attr_name), current))
     if getattr(current, "_unsloth_replacement", False):
         return _REPLACED_FUNCTIONS.get((module, name, attr_name), current)
     return current

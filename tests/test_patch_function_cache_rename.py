@@ -169,3 +169,24 @@ def test_gemma3_attention_keeps_the_transformers_forward(monkeypatch):
         gemma.patch_Gemma3Attention_generic()
         kept = inspect.unwrap(_stash(attention))
         assert "ALL_ATTENTION_FUNCTIONS" in kept.__code__.co_names
+
+
+def test_a_written_class_runs_the_library_forward_without_the_kernels_state():
+    # The kernels package wraps transformers' forward and reads _kernel_funcs, which only its own __init__ sets.
+    scope = {"inspect": inspect}
+    source = (
+        "import functools\n"
+        "def wrap(forward):\n"
+        "    @functools.wraps(forward)\n"
+        "    def new_forward(self, *args, **kwargs):\n"
+        "        self._kernel_funcs\n"
+        "        return forward(self, *args, **kwargs)\n"
+        "    return new_forward\n"
+    )
+    exec(compile(source, "/site-packages/kernels/layer.py", "exec"), scope)
+    cls = _stock_class()
+    cls.forward = scope["wrap"](lambda self, hidden_states, position_embeddings, attention_mask, cache = None, **kwargs: hidden_states)
+    assert U.patch_function(cls, "forward", _replacement([]), match_level = "relaxed")
+    written = type("Attention", (), {"forward": _replacement([]), "__module__": "unsloth_compiled_module_test"})
+    assert U.patch_function(written, "forward", _replacement([]), match_level = "relaxed")
+    assert _stash(written)(written(), 5, None, None) == 5

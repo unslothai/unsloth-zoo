@@ -15,7 +15,7 @@ import torch
 
 from unsloth_zoo.memory_budget import cuda_free_bytes
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
-from .utils import patch_function, logger
+from .utils import patch_function, logger, without_unset_kernel_funcs as _without_unset_kernel_funcs
 from unsloth_zoo.out_of_memory import is_out_of_memory
 
 def _fast_qsa_enabled():
@@ -523,24 +523,6 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
     else:
         output = _reference_ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=conv_mask, **kwargs)
     return output.to(hidden_states.dtype)
-
-
-def _without_unset_kernel_funcs(forward):
-    """transformers >= 5.26 reads `_kernel_funcs`, which classes copied by Unsloth's compiler lack."""
-    import functools
-    inner = getattr(forward, "__wrapped__", None)
-    code = getattr(forward, "__code__", None)
-    filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
-    if inner is None or "/kernels/" not in filename or "_kernel_funcs" not in getattr(code, "co_names", ()):
-        return forward
-
-    @functools.wraps(forward)
-    def reference(self, *args, **kwargs):
-        if "_kernel_funcs" in self.__dict__:
-            return forward(self, *args, **kwargs)
-        return inner(self, *args, **kwargs)
-
-    return reference
 
 
 def _is_transformers_indexer_forward(function):
