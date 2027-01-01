@@ -650,7 +650,7 @@ class _Registered:
     """Page-locks `nbytes` of pageable `buf` from byte `offset` in place (exact size, no allocator rounding)."""
 
     def __init__(self, buf, nbytes, offset = 0):
-        self.buf, self.ptr = buf, None
+        self.buf, self.nbytes, self.ptr = buf, nbytes, None
         # Flag 1 is cudaHostRegisterPortable: pinned for every card, since blocks may fetch onto several.
         rc = torch.cuda.cudart().cudaHostRegister(buf.data_ptr() + offset, nbytes, 1)
         if int(rc) != 0:
@@ -711,6 +711,17 @@ def _host_chunk(nbytes, budget):
             if "out of memory" not in text and "cudaerrormemoryallocation" not in text: raise
             _PINNED_MEMORY_AVAILABLE = False
     return torch.empty(nbytes, dtype = torch.uint8), 0
+
+
+def _empty_pinned_cache():
+    """torch keeps released blocks page-locked."""
+    try:
+        from . import gradient_checkpointing as gc
+        with gc._PINNED_LOCK:
+            gc._empty_host_cache()
+        torch._C._host_emptyCache()
+    except Exception:
+        pass
 
 
 def _arena_commits_up_front():
@@ -2570,6 +2581,10 @@ class BlockSwap:
 
     def _serve(self, blocks):
         """Each block must already be evicted."""
+        self._regroup(blocks)
+        self._new_pools()
+
+    def _regroup(self, blocks):
         self.indices = sorted(blocks)
         self.blocks = [blocks[i] for i in self.indices]
         self.pos = {li: k for k, li in enumerate(self.indices)}
@@ -2581,7 +2596,6 @@ class BlockSwap:
                                   and torch.device(dv).type == "cuda"}, key = lambda d: d.index or 0)
         self.free = {}
         self._plan_pools()
-        self._new_pools()
 
     def extend(self, layers, more):
         """Swap layers `more` too, in place, between steps only; returns the layers added, [] when it cannot grow."""
@@ -2663,11 +2677,10 @@ class BlockSwap:
 
     def shrink(self, layers, less):
         """extend() undone, between steps only: layers `less` live on their card again, outside the swap. Returns them, []
-        when it cannot; out of memory leaves every layer in the swap."""
-        if self.lifted:
-            self.unlift()
+        when it cannot. An error or interrupt before they are all back leaves every layer in the swap."""
         less = sorted({int(i) % len(layers) for i in less} & set(self.indices))
-        if not less or len(less) == len(self.indices) or not self.can_extend():
+        if (not less or len(less) == len(self.indices) or self.lifted or self._experts is not None
+                or not self.can_extend()):
             return []
         for dev in self.streams:
             torch.cuda.synchronize(dev)
@@ -2676,8 +2689,8 @@ class BlockSwap:
         if any(b.resident for b in self.blocks):
             self._arm(forward = True)
             return []
-        blocks = dict(zip(self.indices, self.blocks))
-        back = [blocks.pop(i) for i in less]
+        blocks, hooked = dict(zip(self.indices, self.blocks)), True
+        back = [blocks[i] for i in less]
         # Free the pool first, else the restore can OOM.
         self.free, self._slab_views = {}, {}
         try:
@@ -2685,23 +2698,30 @@ class BlockSwap:
                 for b in back:
                     _restore_raw_weights(b)
                     b.resident = True
+            self._serve({i: b for i, b in blocks.items() if i not in less})
+            hooked = False
+            self._remove_hooks()
+            self._install_hooks(layers)
         except BaseException:
             for b in back:
+                b.resident = True   # also one stopped between two weights
                 b.evict()
+            self._regroup(blocks)
+            if not hooked:
+                self._remove_hooks()
+                self._install_hooks(layers)
             self._refill_pool()
             raise
+        if self._drop_chunks_of(back):
+            _empty_pinned_cache()
         _rebuild_nf4_tables(back)
-        self._remove_hooks()
-        self._serve(blocks)
-        self._drop_chunks_of(back)
         if self._auto:
             self._optimizer_reserve = self._optimizer_bytes()
-        self._install_hooks(layers)
         self._arm(forward = True)
         return less
 
     def _drop_chunks_of(self, gone):
-        """Host memory only `gone` blocks used. What they share with others stays."""
+        """Frees the host memory only `gone` blocks used. True if torch's pinned cache has some of it now."""
         def base(t):
             return t.untyped_storage().data_ptr()
 
@@ -2709,15 +2729,20 @@ class BlockSwap:
         free = {base(t) for b in gone for t in b.host_buf.values()} - used
         for b in gone:
             b.host_buf, b.host = {}, [None] * len(b.params)
-        bufs = [chunk.buf if isinstance(chunk, _Registered) else chunk for chunk in self._chunks]
-        locked = {base(buf) for buf, chunk in zip(bufs, self._chunks) if chunk is not buf}
-        kept = []
-        for buf, chunk in zip(bufs, self._chunks):
-            if base(buf) not in free:
+        locked = {base(chunk.buf) for chunk in self._chunks if isinstance(chunk, _Registered)}
+        kept, cached = [], False
+        for chunk in self._chunks:
+            registered = isinstance(chunk, _Registered)
+            at = base(chunk.buf if registered else chunk)
+            if at not in free:
                 kept.append(chunk)
-            elif chunk is not buf or (base(buf) not in locked and buf.is_pinned()):
-                self.pinned_bytes -= buf.numel()
+            elif registered:
+                self.pinned_bytes -= chunk.nbytes
+            elif at not in locked and chunk.is_pinned():
+                self.pinned_bytes -= chunk.numel()
+                cached = True
         self._chunks = kept
+        return cached
 
     def _on_disk(self, k):
         return getattr(self.blocks[k], "disk", None) is not None or k in self._to_spill
@@ -3318,15 +3343,8 @@ class BlockSwap:
             self._return_lent_ram()
 
     def _return_lent_ram(self):
-        if not self.__dict__.pop("_lent", None):
-            return
-        try:
-            from . import gradient_checkpointing as gc
-            with gc._PINNED_LOCK:
-                gc._empty_host_cache()   # torch keeps released blocks page-locked
-            torch._C._host_emptyCache()
-        except Exception:
-            pass
+        if self.__dict__.pop("_lent", None):
+            _empty_pinned_cache()
 
     def _lend_experts(self, stacks):
         """Layers that stay on the card lend their expert stacks to the cache of a rollout: {layer: block of the stacks}.
