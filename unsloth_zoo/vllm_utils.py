@@ -4692,12 +4692,12 @@ pass
 
 
 def _quantized_linears_outside_layers(new_model, quant_state_dict, done):
-    """Quantized Linear layers that the per-layer names do not cover (Gemma 4's model-level projections, vision mergers)."""
+    """Quantized Linear layers that the per-layer names do not cover (Gemma 4's model-level projections, Qwen3-VL's merger)."""
     names = []
     for key in quant_state_dict:
         name, _, attr = key.rpartition(".")
-        if attr != "weight" or name in done or name.split(".")[-1] == "lm_head": continue
-        if not any(f"{key}{end}" in quant_state_dict for end in (".quant_state", "_scale", "_scale_inv")): continue
+        if attr not in ("weight", "weight_packed") or name in done or name.split(".")[-1] == "lm_head": continue
+        if attr == "weight" and not any(f"{key}{end}" in quant_state_dict for end in (".quant_state", "_scale", "_scale_inv")): continue
         try: module = new_model.get_submodule(name)
         except AttributeError: continue
         if isinstance(module, torch.nn.Linear): names.append(name)

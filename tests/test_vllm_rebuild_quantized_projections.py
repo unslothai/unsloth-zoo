@@ -73,6 +73,45 @@ def test_an_fp8_projection_keeps_its_scale(monkeypatch):
     assert torch.allclose(layer.weight.data.float() * layer.weight_scale.data.float(), dense, rtol = 0.1, atol = 1e-3)
 
 
+def test_an_fp8_picture_merger_keeps_its_scale(monkeypatch):
+    """Qwen3-VL / Qwen3.5: the decoder and the vision blocks are found by layer, the merger is not."""
+    if not hasattr(transformers, "Qwen3VLForConditionalGeneration"): pytest.skip("needs Qwen3-VL")
+    config = transformers.Qwen3VLConfig(
+        text_config = dict(
+            vocab_size = 64, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
+            num_key_value_heads = 1, head_dim = 16, rope_scaling = {"rope_type": "default", "mrope_section": [2, 3, 3]},
+        ),
+        vision_config = dict(
+            depth = 1, hidden_size = 32, intermediate_size = 32, num_heads = 2, out_hidden_size = 32,
+            num_position_embeddings = 16, deepstack_visual_indexes = [],
+        ),
+        image_token_id = 1, video_token_id = 2, vision_start_token_id = 3, vision_end_token_id = 4,
+    )
+    config.architectures = ["Qwen3VLForConditionalGeneration"]
+    model = transformers.Qwen3VLForConditionalGeneration(config).to(torch.bfloat16)
+    weights = OrderedDict((k, v.detach().clone()) for k, v in model.state_dict().items())
+    names = ["model.visual.merger.linear_fc1", "model.visual.merger.linear_fc2"]
+    dense = {name: weights[f"{name}.weight"].float() for name in names}
+    for name, weight in dense.items():
+        scale = weight.abs().amax(1, keepdim = True) / 448
+        weights[f"{name}.weight"], weights[f"{name}.weight_scale"] = (weight / scale).to(torch.float8_e4m3fn), scale
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(weights, config, dtype = torch.bfloat16, is_vision_model = True)
+    for name, weight in dense.items():
+        layer = rebuilt.get_submodule(name)
+        assert type(layer) is not torch.nn.Linear, name
+        assert torch.allclose(layer.weight.data.float() * layer.weight_scale.data.float(), weight, rtol = 0.1, atol = 1e-3)
+        assert torch.equal(layer.bias.data, weights[f"{name}.bias"])
+
+
+def test_packed_layers_outside_the_decoder_are_found():
+    model = torch.nn.Module()
+    model.merger, model.norm, model.head = torch.nn.Linear(4, 4), torch.nn.LayerNorm(4), torch.nn.Linear(4, 4)
+    state = dict.fromkeys(("merger.weight_packed", "merger.weight_scale", "norm.weight", "head.weight"))
+    assert vllm_utils._quantized_linears_outside_layers(model, state, set()) == ["merger"]
+    assert vllm_utils._quantized_linears_outside_layers(model, state, {"merger"}) == []
+
+
 def test_fp8_on_the_fly_leaves_gemma4_projections_in_16_bit():
     config, _ = _weights()
     ignored = [x[3:] for x in vllm_utils._vllm_online_fp8_gemma4_ignore(config)]
