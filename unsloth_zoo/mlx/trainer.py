@@ -11249,8 +11249,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             length_sorted_windows=False, completion_only_loss=None,
                             dataset_name="train_dataset", keep_labels=False):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len].
-    Tokenized rows with text train the text, unless their labels leave out answer tokens. `keep_labels` trains the
-    labels rows bring as they are, else the mask is added."""
+    Tokenized rows with text train the text unless their labels leave out answer tokens; `keep_labels` trains rows' labels as given."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -11277,7 +11276,6 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
     def _excluded_answer_tokens(tokens):
-        """Whether the row's own labels leave out tokens that the response mask trains, padding at the ends aside."""
         ids, given = tokens
         if given is None or -100 not in given:
             return False
@@ -11302,10 +11300,10 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         ) and not (completion_only_loss is not False and _mlx_answers_in_prompt(item, response_part)):
             try:
                 tokens = _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
-            except (TypeError, ValueError):  # no label per token, such as the class of a text
+            except (TypeError, ValueError):
                 tokens = None
             if tokens is not None and not _excluded_answer_tokens(tokens):
-                tokens = None  # the text says the same, without padding
+                tokens = None
         if not own_labels and tokens is None:
             try:
                 row = formatting_func(item) if formatting_func is not None else item

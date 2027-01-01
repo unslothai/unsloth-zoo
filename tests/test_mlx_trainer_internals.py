@@ -2598,9 +2598,8 @@ def test_tokens_left_out_by_the_rows_own_labels_stay_out_beside_the_text(field, 
     [10, 5, 20, 6, 7, -100, -100], [-100, -100, -100, 6, 7, -100, -100], [-100, -100, -100, 6, 7, 0, 0],
 ])
 @pytest.mark.parametrize("left", [False, True])
-@pytest.mark.parametrize("pad", [0, 99])  # 99 is not the tokenizer's pad token
+@pytest.mark.parametrize("pad", [0, 99])
 def test_labels_that_leave_out_padding_or_the_prompt_train_the_text(labels, left, pad):
-    """The tokens are then a copy of the text, maybe without the end token that the text gets."""
     ids = [10, 5, 20, 6, 7, pad, pad]
     if left:
         ids, labels = ids[-2:] + ids[:-2], labels[-2:] + labels[:-2]
