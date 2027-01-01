@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A LoRA saved into a folder or Hub repo that holds a PEFT LoRA leaves one adapter there, the new one, and it loads."""
-
 import json
 import shutil
 import types
@@ -52,7 +50,6 @@ def _load(folder):
 
 
 def _train(model):
-    """Stands for a training: new LoRA weights."""
     model.update(tree_unflatten([
         (k, mx.random.normal(v.shape) * 0.1) for k, v in tree_flatten(model.trainable_parameters()) if "lora_" in k
     ]))
@@ -85,7 +82,6 @@ def _same(a, b):
 
 @pytest.fixture
 def old(base, tmp_path):
-    """A folder with a PEFT LoRA, as CUDA writes it, and its logits."""
     model, _ = _lora(base)
     folder = tmp_path / "lora"
     model.save_lora_adapters(str(folder), adapter_format = "peft")
@@ -166,7 +162,6 @@ def test_a_folder_that_an_earlier_version_mixed_is_put_right(base, old, tmp_path
 
 def test_training_into_a_peft_folder_checkpoints_and_resumes(base, old):
     folder, before = old
-    # The run on CUDA left a checkpoint for step 2, too.
     shutil.copytree(folder, folder.parent / "checkpoint-2")
     shutil.move(folder.parent / "checkpoint-2", folder / "checkpoint-2")
     model, tokenizer = _load(folder)
@@ -186,7 +181,6 @@ def test_training_into_a_peft_folder_checkpoints_and_resumes(base, old):
 
 @pytest.fixture
 def hub(tmp_path, monkeypatch):
-    """A Hub repo as the folder tmp_path / "hub": an upload copies the files that go up and deletes by delete_patterns."""
     from huggingface_hub.utils import RepositoryNotFoundError, filter_repo_objects
 
     repo = tmp_path / "hub"
@@ -229,7 +223,6 @@ PUSHES = {
 
 @pytest.mark.parametrize("push", PUSHES)
 def test_a_hub_repo_keeps_its_format(base, old, hub, push):
-    """ "mine" has the MLX LoRA of the first push when the repo has a PEFT LoRA, and the other way round at the end."""
     model, tokenizer = _lora(base)
     PUSHES[push](model, tokenizer)
     assert detect_adapter_format(hub) == "mlx" and _same(_logits(_load(hub)[0]), _logits(model))
@@ -300,7 +293,7 @@ def test_a_save_that_stops_halfway_loses_no_lora(base, old, monkeypatch, fails):
 
     folder, before = old
     files = _adapter_files(folder)
-    model, _ = _load(folder)  # the folder is also where the LoRA comes from
+    model, _ = _load(folder)
     _train(model)
     with monkeypatch.context() as patch:
         if fails == "disk full":

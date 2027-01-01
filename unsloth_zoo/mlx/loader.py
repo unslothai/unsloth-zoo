@@ -8966,7 +8966,6 @@ def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
 
 
 def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format=None):
-    """adapter_format is mlx or peft. Default: peft where the folder holds a PEFT LoRA, else mlx."""
     if adapter_format is None:
         from .utils import _save_adapter_in_the_format_there
         _save_adapter_in_the_format_there(

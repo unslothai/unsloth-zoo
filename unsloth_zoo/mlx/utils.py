@@ -15700,7 +15700,6 @@ def _save_adapter_artifacts(model, path, tensors, adapter_config=None):
         raise
 
     adapter_config = _enrich_mlx_adapter_config(model, adapter_config or {})
-    # Only now that the new weights are in place. The config below would replace the one that the PEFT weights need.
     if _holds_peft_adapter(path):
         _move_aside_lora_adapter(path, "earlier_peft_adapter", keep="adapters.safetensors")
     if adapter_config:
@@ -20138,7 +20137,7 @@ def _holds_peft_adapter(directory):
 
 
 def _adapter_format_in(files):
-    """MLX where both are: an earlier version wrote the MLX LoRA beside the PEFT one, and its config over the other."""
+    """MLX where both are: an earlier version wrote MLX weights beside a PEFT LoRA and its config over the PEFT config."""
     if "adapters.safetensors" in files:
         return "mlx"
     return None if set(files).isdisjoint(_PEFT_WEIGHT_FILES) else "peft"
@@ -20460,7 +20459,6 @@ def _save_peft_adapter_into(model, save_directory):
         _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
         folder.mkdir(parents=True, exist_ok=True)
         # Both files arrive before either replaces the earlier adapter: a disk can fill up halfway.
-        # The weights go first: an interrupt between the two must not delete them.
         files = sorted(staged.iterdir(), key=lambda file: file.name == "adapter_config.json")
         parts = {folder / f"{file.name}.tmp": file for file in files}
         try:
@@ -20491,8 +20489,6 @@ def _hub_adapter_format(repo_id, token=None, revision=None):
 
 
 def _save_adapter_in_the_format_there(model, folder, save_mlx, peft_repo=None):
-    """Saves the LoRA into `folder` and returns its format: PEFT where a PEFT LoRA is, in the folder or in `peft_repo`,
-    else MLX through `save_mlx`. A LoRA that PEFT cannot hold is saved in the MLX format: a training must not end unsaved."""
     folder = Path(folder)
     here = _adapter_format_in(os.listdir(folder)) if folder.is_dir() else None
     place = {"peft": str(folder), "mlx": None}.get(here, peft_repo)
@@ -20554,8 +20550,7 @@ def save_pretrained_merged(
     adapter_format=None,
 ):
     """save_method: lora, merged_16bit (dequantized) or merged_4bit (unquantized VLMs save at full precision).
-    adapter_format, for lora: mlx, or peft, which PEFT, Transformers and vLLM read. Default: peft where the folder
-    or the Hub repo holds a PEFT LoRA, else mlx."""
+    adapter_format: "mlx" or "peft". Default: PEFT if the folder holds a PEFT LoRA, or no LoRA and the Hub repo holds one; else MLX."""
     method = mlx_save_method(save_method or "lora")
     check_adapter_format(adapter_format, method)
 
