@@ -88,6 +88,14 @@ def _source(function):
         return ""
 
 
+def selector_source(source, modeling, name):
+    """transformers >= 5.28 scores and selects in a layer of its own; older indexer forwards hold those lines."""
+    selector = getattr(modeling, name, None)
+    if selector is None or "return self.selector(q, k, " not in source:
+        return ""
+    return _source(selector.forward)
+
+
 def _flat(text):
     """Whitespace-collapsed text without `**kwargs` pass-through (5.27 threads kwargs into unused helper parameters)."""
     text = re.sub(r"\s+", " ", text)
@@ -95,9 +103,10 @@ def _flat(text):
     return text.replace("( ", "(").replace(" )", ")").replace(", )", ")")
 
 
-def _has_lines(function, lines):
-    """A tuple entry matches when any one of its spellings is present."""
-    source = _flat(_source(function))
+def _has_lines(function, lines, selector=None):
+    """A tuple entry matches when any one of its spellings is present. `selector` = (modeling, its selector layer)."""
+    source = _source(function)
+    source = _flat(source if selector is None else source + selector_source(source, *selector))
     return bool(source) and all(
         any(_flat(x) in source for x in line) if isinstance(line, tuple) else _flat(line) in source for line in lines
     )
@@ -290,8 +299,11 @@ def glm_moe_dsa_compressed_indexer_forward(self, hidden_states, q_resid, positio
         )
 
 
-def _dsa_compressed_layout_ok(modeling, forward):
-    if not _has_lines(forward, _DSA_COMPRESSED_SOURCE):
+_DSA_SELECTOR = {"deepseek_v32": "DeepseekV32IndexerSelector", "glm_moe_dsa": "GlmMoeDsaIndexerSelector"}
+
+
+def _dsa_compressed_layout_ok(modeling, forward, model_type):
+    if not _has_lines(forward, _DSA_COMPRESSED_SOURCE, (modeling, _DSA_SELECTOR[model_type])):
         return False
     prepare = getattr(modeling, "prepare_indexer_keys", None)
     select = getattr(modeling, "select_indexer_tokens", None)
@@ -326,7 +338,7 @@ def _patch_dsa(model_type, indexer_name, rope_name, patched_forward, compressed_
     if not _is_transformers_function(original, model_type):
         return
     source = _source(original)
-    if compressed_forward is not None and _dsa_compressed_layout_ok(modeling, original):
+    if compressed_forward is not None and _dsa_compressed_layout_ok(modeling, original, model_type):
         rope = getattr(modeling, rope_name, None)
         _DSA_CACHE_OK["dynamic_compressed"] = _dynamic_compressed_cache_ok()
         _DSA_CACHE_OK[model_type] = rope is not None and _has_lines(
