@@ -2104,6 +2104,13 @@ def _raise_mlx_remote_code_refusal(model_path, error, *, tokenizer_only=False):
 
 # mlx-lm < 0.32 and mlx-vlm exec a config.json `model_file` unchecked, so trust is scoped here and handed to releases that take their own `trust_remote_code`.
 _MLX_MODEL_FILE_TRUST = contextvars.ContextVar("unsloth_mlx_model_file_trust", default=False)
+# What the caller of from_pretrained named and did not leave at None: load_in_4bit=True is also the default.
+_MLX_LOAD_ARGUMENTS = contextvars.ContextVar("unsloth_mlx_load_arguments", default=frozenset())
+_MLX_QUANTIZATION_ARGUMENTS = frozenset((
+    "load_in_4bit", "load_in_8bit", "load_in_16bit", "load_in_fp8", "load_in_mxfp4", "load_in_nvfp4", "full_finetuning",
+    "q_bits", "q_group_size", "q_mode", "mlx_quantization_config", "quantization_config", "quant_predicate",
+    "quantize_modules", "modules_to_quantize", "mlx_quantize_modules", "quantize_embeddings", "force_requantize",
+))
 
 
 def _mlx_lm_declared_model_file(arguments):
@@ -2195,13 +2202,17 @@ def _scoped_mlx_model_file_trust(from_pretrained):
     def wrapper(*args, **kwargs):
         _install_mlx_model_file_guard()
         try:
-            trust = signature.bind(*args, **kwargs).arguments.get("trust_remote_code", False)
+            given = signature.bind(*args, **kwargs).arguments
         except TypeError:
-            trust = kwargs.get("trust_remote_code", False)
-        token = _MLX_MODEL_FILE_TRUST.set(bool(trust))
+            given = kwargs
+        token = _MLX_MODEL_FILE_TRUST.set(bool(given.get("trust_remote_code", False)))
+        arguments = _MLX_LOAD_ARGUMENTS.set(frozenset(
+            name for name, value in {**given, **kwargs}.items() if value is not None
+        ))
         try:
             return from_pretrained(*args, **kwargs)
         finally:
+            _MLX_LOAD_ARGUMENTS.reset(arguments)
             _MLX_MODEL_FILE_TRUST.reset(token)
 
     return wrapper
@@ -11360,6 +11371,7 @@ class FastMLXModel:
 
         adapter_cfg_path = os.path.join(local_path, "adapter_config.json") if local_path else None
         adapter_cfg = None
+        caller_picks_quantization = False  # a PEFT LoRA without a saved recipe, or with one the caller overrides
         if adapter_cfg_path and os.path.exists(adapter_cfg_path):
             try:
                 with open(adapter_cfg_path, "r") as f:
@@ -11380,6 +11392,13 @@ class FastMLXModel:
                         adapter_cfg, adapter_dir=local_path,
                     )
                     detect_adapter_format(local_path)
+                    from .peft_interop import saved_base_quantization
+                    caller_picks_quantization = True
+                    if _MLX_QUANTIZATION_ARGUMENTS.isdisjoint(_MLX_LOAD_ARGUMENTS.get()):
+                        recipe = saved_base_quantization(local_path)
+                        if recipe is not None:
+                            adapter_cfg.update(recipe)
+                            caller_picks_quantization = False
                     if full_finetuning:
                         raise ValueError(
                             "Unsloth MLX: full_finetuning=True cannot be "
@@ -11531,7 +11550,7 @@ class FastMLXModel:
                             },
                             **({"force_requantize": True} if force_requantize else {}),
                         }
-                        if adapter_cfg.get("_unsloth_peft_import")
+                        if caller_picks_quantization
                         else {
                             "load_in_4bit": _reload_base_load_in_4bit,
                             "load_in_8bit": False,
@@ -11544,7 +11563,7 @@ class FastMLXModel:
                     )
                     if (
                         adapter_mlx_quant_config is not None
-                        and adapter_cfg.get("_unsloth_peft_import")
+                        and caller_picks_quantization
                     ):
                         _caller_quant_override = _peft_import_quant_override(_base_quant_flags)
                         if _caller_quant_override:
