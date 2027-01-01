@@ -5192,23 +5192,24 @@ def _raise_vlm_chat_template_error(processor):
 _MLX_CHAT_READERS = weakref.WeakKeyDictionary()
 
 
-def _read_mlx_turns(target, turns, *, is_vlm=False, renamed=False):
+def _read_mlx_turns(target, turns, *, is_vlm=False, renamed=False, row=None):
     from unsloth_zoo.sharegpt_turns import _ChatReader
     if target is None or not isinstance(turns, list):
         return turns
+    if not isinstance(row, Mapping): row = None
     template = getattr(target, "chat_template", None) or getattr(_get_processor_tokenizer(target), "chat_template", None)
     try:
         known, readers = _MLX_CHAT_READERS[target]
-        if known == template and is_vlm in readers: return readers[is_vlm](turns, renamed)
+        if known == template and is_vlm in readers: return readers[is_vlm](turns, renamed, row)
     except (KeyError, TypeError):
         known, readers = None, {}
     if known != template: readers = {}
     try: owner = weakref.ref(target)
     except TypeError: owner = lambda: target
-    read = readers[is_vlm] = _ChatReader(lambda turns: _render_mlx_messages(owner(), turns, is_vlm=is_vlm), template)
+    read = readers[is_vlm] = _ChatReader(lambda turns, row: _render_mlx_messages(owner(), turns, is_vlm=is_vlm, row=row), template)
     try: _MLX_CHAT_READERS[target] = template, readers
     except TypeError: pass
-    return read(turns, renamed)
+    return read(turns, renamed, row)
 
 
 def _row_chat(row, target=None, *, is_vlm=False):
@@ -5217,9 +5218,9 @@ def _row_chat(row, target=None, *, is_vlm=False):
     if turns is None:
         turns = row.get("conversations")
     elif isinstance(turns, list) and not any(isinstance(turn, dict) and turn.get("from") is not None for turn in turns):
-        return _read_mlx_turns(target, turns, is_vlm=is_vlm)
+        return _read_mlx_turns(target, turns, is_vlm=is_vlm, row=row)
     if isinstance(turns, list):
-        turns = _read_mlx_turns(target, _standardize_turns(turns, row), is_vlm=is_vlm, renamed=True)
+        turns = _read_mlx_turns(target, _standardize_turns(turns, row), is_vlm=is_vlm, renamed=True, row=row)
     return turns
 
 
@@ -5263,13 +5264,13 @@ def _clean_vlm_none_keys(obj):
     return obj
 
 
-def _normalize_mlx_messages(messages, *, is_vlm=False, target=None):
+def _normalize_mlx_messages(messages, *, is_vlm=False, target=None, row=None):
     if isinstance(messages, str):
         return messages
     messages = _clean_vlm_none_keys(messages)
     if isinstance(messages, dict) and "role" in messages and "content" in messages:
         messages = [messages]
-    messages = _read_mlx_turns(target, messages, is_vlm=is_vlm)
+    messages = _read_mlx_turns(target, messages, is_vlm=is_vlm, row=row)
     if not isinstance(messages, list):
         kind = "VLM" if is_vlm else "text"
         raise TypeError(
@@ -5339,8 +5340,8 @@ def _normalize_mlx_messages(messages, *, is_vlm=False, target=None):
     return normalized
 
 
-def _normalize_vlm_messages(messages, processor=None):
-    return _normalize_mlx_messages(messages, is_vlm=True, target=processor)
+def _normalize_vlm_messages(messages, processor=None, row=None):
+    return _normalize_mlx_messages(messages, is_vlm=True, target=processor, row=row)
 
 
 def _collapse_vlm_assistant_content(messages):
@@ -5644,7 +5645,7 @@ def _render_vlm_messages(
 ):
     if isinstance(messages, str):
         return messages
-    messages = _normalize_vlm_messages(messages, processor)
+    messages = _normalize_vlm_messages(messages, processor, {"chat_template_kwargs": template_options})
     normalize_vlm_processor_chat_template(processor, strict=False)
     tokenizer = _get_processor_tokenizer(processor)
     renderer = processor if callable(getattr(processor, "apply_chat_template", None)) else tokenizer
@@ -5748,7 +5749,7 @@ def _vlm_row_template_options(row, messages):
 
 
 def _vlm_prompt_completion(row, processor=None):
-    prompt, completion = (_read_mlx_turns(processor, row.get(key, ""), is_vlm=True) for key in ("prompt", "completion"))
+    prompt, completion = (_read_mlx_turns(processor, row.get(key, ""), is_vlm=True, row=row) for key in ("prompt", "completion"))
     if processor is not None and isinstance(prompt, list):
         turns = completion if isinstance(completion, list) else []
         turns = _place_vlm_column_images(processor, row, prompt + turns)
@@ -5768,7 +5769,7 @@ def _render_mlx_messages(target, messages, *, is_vlm=False, row=None):
 
     tokenizer = _get_processor_tokenizer(target)
     normalize_mlx_chat_template(tokenizer, is_vlm=False, strict=True)
-    messages = _normalize_mlx_messages(messages, is_vlm=False, target=target)
+    messages = _normalize_mlx_messages(messages, is_vlm=False, target=target, row=row)
     if isinstance(messages, str):
         return messages
     template_kwargs = {"add_generation_prompt": False}
@@ -6072,8 +6073,9 @@ def _tokenize_mlx_conversational_prompt_completion(
     completion_only_loss=None,
     state=None,
 ):
-    prompt_messages = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer)
-    completion_messages = _normalize_mlx_messages(completion, is_vlm=False, target=tokenizer)
+    row = {"tools": tools, "chat_template_kwargs": chat_template_kwargs}
+    prompt_messages = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer, row=row)
+    completion_messages = _normalize_mlx_messages(completion, is_vlm=False, target=tokenizer, row=row)
     template_kwargs = dict(chat_template_kwargs or {})
     prompt_ids = _apply_mlx_chat_template_ids(
         tokenizer,
@@ -6354,7 +6356,7 @@ def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_
     """How many tokens of `text` belong to the pair's prompt; None when `text` does not start with it."""
     prompt, completion = row["prompt"], row["completion"]
     if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
-        prompt, completion = (_normalize_mlx_messages(half, target=tokenizer) for half in (prompt, completion))
+        prompt, completion = (_normalize_mlx_messages(half, target=tokenizer, row=row) for half in (prompt, completion))
         options = {"tools": _mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}), "tokenize": False}
         options.pop("continue_final_message", None)  # refused beside add_generation_prompt
         render = partial(tokenizer.apply_chat_template, **options)
@@ -6386,7 +6388,7 @@ def _tokenize_mlx_assistant_messages_row(tokenizer, item, state=None, after_gene
     )
     if messages is item and not _looks_like_mlx_chat_messages(messages):
         return None
-    messages = _normalize_mlx_messages(messages, is_vlm=False, target=tokenizer)
+    messages = _normalize_mlx_messages(messages, is_vlm=False, target=tokenizer, row=item)
     if isinstance(messages, str):
         return None
     template_kwargs = (

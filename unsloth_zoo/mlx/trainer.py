@@ -10239,7 +10239,7 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
     def prompt_text(row, prompt):
         if not _looks_like_mlx_chat_value(prompt):
             return prompt
-        turns = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer)
+        turns = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer, row=row)
         return tokenizer.apply_chat_template(turns, add_generation_prompt=True, tokenize=False,
                                              **_vlm_row_template_options(row, turns))
 
@@ -10590,7 +10590,8 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, for
         _refuse_images(row)
         marker = int(tokenizer.eos_token_id) if staged is None else staged(row)
         if _is_conversational_prompt(prompt):
-            messages = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer)
+            own = {**(chat_template_kwargs or {}), **(row.get("chat_template_kwargs") or {})}
+            messages = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer, row={**row, "chat_template_kwargs": own})
             options = {**(chat_template_kwargs or {}), **_vlm_row_template_options(row, messages)}
             options["tokenize"] = True
             if messages[-1].get("role") == "assistant":

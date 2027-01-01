@@ -2561,14 +2561,14 @@ def _conversations_beside_trl(dataset, args, formatting_func):
 
 
 def _read_row(row, columns, read, renamed):
-    return {name: read(row[name], renamed) if isinstance(row[name], list) else row[name] for name in columns}
+    return {name: read(row[name], renamed, row) if isinstance(row[name], list) else row[name] for name in columns}
 
 
 def _check_row(row, columns, read, renamed):
     from unsloth_zoo.sharegpt_turns import _role_and_content
     for name in columns:
         if isinstance(row[name], list):
-            read([_role_and_content(turn) if isinstance(turn, dict) else turn for turn in row[name]], renamed)
+            read([_role_and_content(turn) if isinstance(turn, dict) else turn for turn in row[name]], renamed, row)
     return {}
 
 
@@ -2611,6 +2611,7 @@ def _read_features(dataset, columns, names):
 
 def _read_chats_before_trl(dataset, processing_class, args, formatting_func, template, from_other_keys):
     from datasets import IterableDataset
+    from unsloth_zoo.dataset_utils import _row_tools
     from unsloth_zoo.sharegpt_turns import _TEMPLATE_ROLES, _ChatReader
     first = next(iter(dataset), {})
     if (
@@ -2623,8 +2624,9 @@ def _read_chats_before_trl(dataset, processing_class, args, formatting_func, tem
     if not columns or not all(isinstance(first[name], list) and first[name] and isinstance(first[name][0], dict) for name in columns):
         return dataset
     options = {} if template is None else {"chat_template": template}
-    read = _ChatReader(lambda turns: processing_class.apply_chat_template(
-        [{k: v for k, v in turn.items() if v is not None} for turn in turns], tokenize = False, **options,
+    read = _ChatReader(lambda turns, row: processing_class.apply_chat_template(
+        [{k: v for k, v in turn.items() if v is not None} for turn in turns],
+        **{**options, **(row.get("chat_template_kwargs") or {}), "tools": _row_tools(row) or None, "tokenize": False},
     ), template or getattr(processing_class, "chat_template", None))
     # TRL reads the keys of `conversations` itself.
     row = _check_row if columns == ["conversations"] else _read_row
@@ -2634,12 +2636,13 @@ def _read_chats_before_trl(dataset, processing_class, args, formatting_func, tem
     if row is _check_row: names.discard(None)
     row(first, **settings)
     if names <= set(_TEMPLATE_ROLES): return dataset
+    same_options = {"tools", "chat_template_kwargs"}.isdisjoint(first)
     for example in dataset:
         new = row(example, **settings)
         if any(new[name] is not example[name] for name in new):
             return dataset.map(_read_row, fn_kwargs = settings, num_proc = args.dataset_num_proc,
                                features = _read_features(dataset, columns, names))
-        if names <= set(read.shown): break
+        if same_options and names <= {*read.shown, *read.others}: break
     return dataset
 
 

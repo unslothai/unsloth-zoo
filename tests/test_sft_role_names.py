@@ -22,6 +22,9 @@ OWN_NAMES = (
     "{% for m in messages %}{% if m['role'] == 'human' %}Q: {{ m['content'] }}\n"
     "{% elif m['role'] == 'gpt' %}A: {{ m['content'] + eos_token }}\n{% endif %}{% endfor %}"
 )
+# A row's own options decide here whether `developer` is shown, and here whether anything is rendered.
+BY_OPTION = OWN_NAMES.replace("== 'human'", "== 'user' or seen and m['role'] == 'developer'").replace("'gpt'", "'assistant'")
+NEEDS_TOOLS = "{% if not tools %}{{ raise_exception('no tools') }}{% endif %}" + BY_OPTION
 ANY_ROLE = "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}\n{% endfor %}"
 
 
@@ -67,7 +70,19 @@ SAME = {
     "messages of None": (_rows(messages = NONE, conversations = SHAREGPT), _rows(messages = PLAIN)),
     "pair of None": (_rows(prompt = NONE, completion = NONE, conversations = PLAIN), _rows(messages = PLAIN)),
 }
+OPTION_STOPS = {}
+for name, template in (("option", BY_OPTION), ("option and tools", NEEDS_TOOLS)):
+    extra = {
+        "tools": [[{"type": "function", "function": {"name": "add", "parameters": {"type": "object"}}}]] * len(TEXTS),
+        "chat_template_kwargs": [{"chat_template": template, "seen": True}] * len(TEXTS),
+    }
+    hidden = [{"chat_template": template, "seen": i != 3} for i in range(len(TEXTS))]
+    SAME[name] = _rows(messages = _chats("developer"), **extra), _rows(messages = PLAIN, **extra)
+    SAME[f"{name}, calls"] = _rows(messages = CALLS, **extra), _rows(messages = LINKED, **extra)
+    OPTION_STOPS[name] = _rows(messages = _chats("developer"), **{**extra, "chat_template_kwargs": hidden}), "developer"
+    OPTION_STOPS[f"{name}, pair"] = _rows(**{k: [row[k] for row in _pairs(_chats(odd = "narrator"))] for k in ("prompt", "completion")}, **extra), "narrator"
 STOPS = {
+    **OPTION_STOPS,
     "messages": (_rows(messages = _chats(odd = "narrator")), "narrator"),
     "late after human": (_rows(messages = _chats("human", "gpt", odd = "narrator")), "narrator"),
     "pair": (_pairs(_chats(odd = "narrator")), "narrator"),
