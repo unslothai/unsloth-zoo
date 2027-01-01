@@ -188,6 +188,9 @@ def test_other_ranks_hold_back_only_what_is_still_to_be_copied(monkeypatch, card
         def left():
             return sum(p.nbytes for m in (model.model.layers, table) for p in m.parameters() if p.device.type != "cpu")
 
+        early, copy = [], block_swap._copies().to_ram
+        # While a layer is copied, its bytes are still held back.
+        monkeypatch.setattr(block_swap._copies(), "to_ram", lambda t, out = None: early.append(published[-1] < left()) or copy(t))
         for step in (names[1], ["model.embed_tokens.weight"], names[0], names[2], names[3]):
             _load(state, model, step, card)
             assert published[-1] == left() > 0
@@ -195,7 +198,7 @@ def test_other_ranks_hold_back_only_what_is_still_to_be_copied(monkeypatch, card
         for i in (1, 2, 3):
             _fill_stack(state, model, i, card)
             assert published[-1] == left()
-        assert published[-1] == 0 and state.done == {0, 1, 2, 3}
+        assert published[-1] == 0 and state.done == {0, 1, 2, 3} and early and not any(early)
 
 
 @pytest.mark.parametrize("tier", ["off", "missing"])

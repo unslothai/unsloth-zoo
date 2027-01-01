@@ -5988,13 +5988,16 @@ class _HostLoad:
                     if any(t.device.type == "meta" for t in _tensors(p))):
                 # Stacks load last, so the loaded rest leaves the card now, if host RAM has room for it.
                 self.waiting.add(i)
-                fits = self._rest_fits(i, params)
+                fits, own = self._rest_fits(i, params)
+                copied = sum(p.nbytes for p in params if p.device.type not in ("cpu", "meta"))
                 self.waiting_bytes[i] = sum(p.nbytes for p in params
                                             if p.device.type != "meta" and (fits or p.device.type == "cpu"))
                 with torch.no_grad():
                     for p in params if fits else ():
                         if p.device.type not in ("cpu", "meta"):
                             p.data = _copies().to_ram(p.data)
+                if fits:
+                    self._publish_left(own, copied)
             return
         # Counted once per storage: a param another selected layer already moved costs nothing more.
         counted = {id(t) for p in _counted_params(layer) for t in _tensors(p)
@@ -6039,16 +6042,15 @@ class _HostLoad:
         self._publish_left(own, copied)
 
     def _rest_fits(self, i, params):
-        """Whether host RAM takes the loaded part of layer i before its packed stacks; else it stays on the card until then."""
+        """(fits, host fit) of moving the loaded part of layer i before its packed stacks; refused, it stays on the card until then."""
         if self.rest_stays:
-            return False
+            return False, None
         loaded = [p for p in params if p.device.type != "meta"]
         size, in_ram = sum(p.nbytes for p in loaded), sum(p.nbytes for p in loaded if p.device.type == "cpu")
         if self.rest_own is not None:
             # An earlier check counted all layers.
             self.waiting_full[i] = sum(p.nbytes for p in params)
-            self._publish_left(self.rest_own, size - in_ram)
-            return True
+            return True, self.rest_own
         to_come = self._layers_to_come(size, i)
         kept = self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
         on_host = sum(self.done_bytes) + sum(self.embedding_bytes) + in_ram + self._pending_embedding_cpu_bytes()
@@ -6059,7 +6061,7 @@ class _HostLoad:
         except ValueError:
             if _disk().disk_tier_reason() is not None:
                 self.rest_stays = True
-                return False
+                return False, None
             # Some layers will go to disk: only those that _ram_or_disk will keep in host RAM move there now.
             largest, whole = max(to_come + self.disk_sizes), [n for j, n in self.waiting_full.items() if j not in self.done]
             try:
@@ -6067,10 +6069,9 @@ class _HostLoad:
                                       on_host + sum(self._waiting_elsewhere(i)))
             except ValueError:
                 self.rest_stays = True
-                return False
-        self._publish_left(own, size - in_ram)
+                return False, None
         self.waiting_full[i] = to_come[0]
-        return True
+        return True, own
 
     def _waiting_elsewhere(self, i):
         return [nbytes for j, nbytes in self.waiting_bytes.items() if j != i and j not in self.done]
