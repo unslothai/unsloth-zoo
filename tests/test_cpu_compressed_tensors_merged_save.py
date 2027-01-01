@@ -184,20 +184,18 @@ def test_lora_trains_and_merges(load, tmp_path, monkeypatch, family, kind, froze
 
 @pytest.mark.parametrize("kind", list(_KINDS))
 def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kind):
-    """DeepSeek V4.1 keeps quantized layers in float32. One such layer left the whole model undecoded: the forward used
-    the bare FP8 codes, so a LoRA trained on wrong weights."""
     decoded = _checkpoint(tmp_path / "base", "llama", kind)
     monkeypatch.setattr(transformers.LlamaForCausalLM, "_keep_in_fp32_modules_strict", ["q_proj"], raising = False)
     model = load(tmp_path / "base", dtype = torch.bfloat16)
     params = dict(model.named_parameters())
     kept = params["model.layers.0.self_attn.q_proj.weight"].dtype
-    # transformers 4 leaves the codes of a quantized layer in FP8, so there they were always decoded, to bfloat16.
+    # transformers 4 keeps a quantized layer's codes in FP8 and decodes them to bfloat16, not float32.
     assert Version(transformers.__version__).major < 5 or kept == torch.float32
     assert set(params) == set(decoded) and not hasattr(model.config, "quantization_config")
     for key, value in decoded.items():
         assert params[key].dtype == (kept if ".q_proj." in key else torch.bfloat16), key
         torch.testing.assert_close(params[key].detach().float(), value, rtol = 2 ** -6, atol = 0)
-    with torch.no_grad(), torch.autocast("cpu", torch.bfloat16):  # Llama itself does not cast for a float32 layer
+    with torch.no_grad(), torch.autocast("cpu", torch.bfloat16):
         before = model(input_ids = torch.arange(1, 9)[None]).logits
         peft_model = FastCPUModel.get_peft_model(model, r = 4, target_modules = ["q_proj", "v_proj"])
         torch.testing.assert_close(peft_model(input_ids = torch.arange(1, 9)[None]).logits, before)
@@ -205,7 +203,6 @@ def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kin
 
 @pytest.mark.parametrize("kind", list(_KINDS))
 def test_grouped_layers_still_compute_in_groups(load, tmp_path, monkeypatch, kind):
-    """DeepSeek V4's o_a_proj became a plain Linear: the forward stopped, or a LoRA on it did not fit other loads."""
     class GroupedLinear(torch.nn.Linear):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)

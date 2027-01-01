@@ -3857,8 +3857,7 @@ def _decode_packed_embedding(module, dtype):
 
 
 def _stored_codes(module, name):
-    """A tensor of a compressed layer in the dtype of the file, and whether the load had turned it into float32.
-    transformers does so with the FP8 codes and the NVFP4 scales of the layers a model keeps in float32."""
+    """Return a compressed layer's tensor in its file dtype, and whether transformers upcast its codes to float32."""
     value = getattr(module, name).detach()
     status = getattr(module, "quantization_status", None)
     if value.dtype != torch.float32 or getattr(status, "value", status) != "compressed":
@@ -3917,7 +3916,7 @@ def _dequantize_compressed_linears(model):
         layer = torch.nn.Linear(weight.shape[1], weight.shape[0], bias = module.bias is not None, device = "meta")
         layer.weight = torch.nn.Parameter(weight.detach().to(torch.float32 if kept_fp32 else dtype))
         layer.bias = module.bias
-        if is_grouped_linear(module):  # DeepSeek V4 / V4.1 `o_a_proj`
+        if is_grouped_linear(module):
             layer.__class__, layer.n_groups = type(module), module.n_groups
         layer.train(module.training)
         model.set_submodule(name, layer)
