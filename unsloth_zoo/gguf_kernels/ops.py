@@ -1267,6 +1267,21 @@ def _sm75_packed(x, packed, ggml_type, out, counts, trans_b):
         return False
 
 
+def _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out):
+    from . import cuda_experts as ce
+
+    if not ce.cuda_experts_take(x, packed, ggml_type, shape, trans_b) or not _env_on("UNSLOTH_GGUF_TRITON") or not _env_on("UNSLOTH_GGUF_FUSED"):
+        return False
+    try:
+        return ce.cuda_experts_mm(x.contiguous(), packed, ggml_type, shape, counts, trans_b, addend, out)
+    except Exception as err:
+        if not _launch_ok(err):
+            raise
+        ce._FAILED.add((x.device.index, ggml_type, trans_b))
+        _warn_fallback("CUDA grouped GEMM", err)
+        return False
+
+
 def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     """addend: a tensor of the product's shape and dtype, added to it before the result is rounded."""
     E, N, K = shape
@@ -1287,11 +1302,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     ):
         GROUPED_ADDEND_STATS["kernel"] += addend is not None
         return out
-    packed = packed.contiguous()
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
-                _gemv_grouped_launch(x.contiguous(), packed, ggml_type, out, counts.to(torch.int32).contiguous(),
+                _gemv_grouped_launch(x.contiguous(), packed.contiguous(), ggml_type, out, counts.to(torch.int32).contiguous(),
                                      M, N, K, E, addend)
             GROUPED_ADDEND_STATS["kernel"] += addend is not None
             return out
@@ -1299,6 +1313,10 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
             if not _launch_ok(err):
                 raise
             _warn_fallback("grouped GEMV", err)
+    if _cuda_experts(x, packed, ggml_type, shape, counts, trans_b, addend, out):
+        GROUPED_ADDEND_STATS["kernel"] += addend is not None
+        return out
+    packed = packed.contiguous()
     # FMA tile kernel only under CUDA graph capture, where host counts are unavailable.
     fused = _fused_ok(x, ggml_type) and x.dtype != torch.float32
     if fused and _fma_dot(x.device):

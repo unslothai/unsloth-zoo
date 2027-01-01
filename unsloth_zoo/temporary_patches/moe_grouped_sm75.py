@@ -549,7 +549,7 @@ _KERNELS = {}
 _COMPILE_LOCK = threading.Lock()
 
 
-def _compile(source, name):
+def _compile(source, name, capability = "75"):
     # _compile_kernel raises without CUDA_HOME; the source includes nothing, so any folder will do.
     from torch.utils import cpp_extension
 
@@ -558,7 +558,7 @@ def _compile(source, name):
         if home is None:
             cpp_extension.CUDA_HOME = os.path.dirname(torch.__file__)
         try:
-            return torch.cuda._compile_kernel(source, name, compute_capability = "75")
+            return torch.cuda._compile_kernel(source, name, compute_capability = capability)
         finally:
             cpp_extension.CUDA_HOME = home
 
