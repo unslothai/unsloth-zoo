@@ -5193,7 +5193,6 @@ _MLX_CHAT_READERS = weakref.WeakKeyDictionary()
 
 
 def _read_mlx_turns(target, turns, *, is_vlm=False, renamed=False):
-    """The turns with the role names of `target`'s chat template, which must show all of them (see _ChatReader)."""
     from unsloth_zoo.sharegpt_turns import _ChatReader
     if target is None or not isinstance(turns, list):
         return turns
@@ -5213,8 +5212,6 @@ def _read_mlx_turns(target, turns, *, is_vlm=False, renamed=False):
 
 
 def _row_chat(row, target=None, *, is_vlm=False):
-    """A row's `messages` or `conversations` or None, with ShareGPT's keys and role names as role / content messages.
-    With `target`, its chat template must show every turn."""
     from unsloth_zoo.sharegpt_turns import _standardize_turns
     turns = row.get("messages")
     if turns is None:
@@ -5227,7 +5224,6 @@ def _row_chat(row, target=None, *, is_vlm=False):
 
 
 def _no_chat_error(row):
-    """The error for a row whose `messages` and `conversations` are empty; None without such a column."""
     names = [name for name in ("messages", "conversations") if name in row]
     if names:
         return ValueError(
@@ -5268,7 +5264,6 @@ def _clean_vlm_none_keys(obj):
 
 
 def _normalize_mlx_messages(messages, *, is_vlm=False, target=None):
-    """With `target`, its chat template must show every turn (see _ChatReader)."""
     if isinstance(messages, str):
         return messages
     messages = _clean_vlm_none_keys(messages)

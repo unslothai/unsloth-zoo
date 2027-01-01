@@ -3658,7 +3658,6 @@ pass
 
 
 def _without_empty_columns(dataset, text_field):
-    """Leaves out `messages`, prompt / completion and text columns of None beside `conversations`, which hold the chats."""
     # All Unsloth Zoo code licensed under LGPLv3
     first = next(iter(dataset), {})
     if "input_ids" in first or "labels" in first or _first_conversation_turn(first) is None: return dataset

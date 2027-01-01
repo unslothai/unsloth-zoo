@@ -159,9 +159,7 @@ _TEMPLATE_ROLES = ("system", "user", "assistant", "tool")
 
 
 class _ChatReader:
-    """Hands a chat template the turns it knows: `human` becomes user and `gpt` assistant, unless the template has these
-    names itself. A turn that the template leaves out would not be trained, so it stops the run.
-    `renamed` says that the chat came from other keys: there user and assistant are checked once too."""
+    """`human` is user and `gpt` assistant unless the template has those names itself; a turn it leaves out stops the run."""
     # All Unsloth Zoo code licensed under LGPLv3
     def __init__(self, render, template):
         self.render, self.template = render, str(template or "")
@@ -202,7 +200,6 @@ class _ChatReader:
         return not any(quote + name + quote in self.template for quote in ("'", '"'))
 
     def _leaves_out(self, turns, i):
-        """True if the chat reads the same without turn `i`."""
         known = self.checked, self.shown
         # `render` may come back here for the same turns.
         self.checked = self.shown = {**self.shown, **{turn.get("role") : True for turn in turns}}
@@ -218,7 +215,6 @@ pass
 
 
 def _role_and_content(turn):
-    """A `from` / `value` turn with the keys of a chat template."""
     # All Unsloth Zoo code licensed under LGPLv3
     turn = {key : value for key, value in turn.items() if value is not None}
     if "role" not in turn and "from" in turn: turn["role"] = turn.pop("from")

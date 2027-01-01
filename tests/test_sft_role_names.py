@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""SFT trains every turn of a chat, or stops with an error that names the role or the row."""
-
 import copy
 import json
 import os
@@ -20,7 +18,6 @@ datasets = pytest.importorskip("datasets")
 
 NAME = "trl-internal-testing/tiny-Qwen2ForCausalLM-2.5"
 TEXTS = [(f"What is {i} plus {i}?", f"It is {2 * i}.") for i in range(6)]
-# A template with names of its own, as `get_chat_template(mapping = ...)` of Unsloth writes it.
 OWN_NAMES = (
     "{% for m in messages %}{% if m['role'] == 'human' %}Q: {{ m['content'] }}\n"
     "{% elif m['role'] == 'gpt' %}A: {{ m['content'] + eos_token }}\n{% endif %}{% endfor %}"
@@ -29,7 +26,6 @@ ANY_ROLE = "{% for m in messages %}<|{{ m['role'] }}|>{{ m['content'] }}\n{% end
 
 
 def _chats(user = "user", assistant = "assistant", role = "role", content = "content", odd = None):
-    """`odd` is the name of the one question in row 3."""
     return [
         [{role: odd if odd and i == 3 else user, content: q}, {role: assistant, content: a}]
         for i, (q, a) in enumerate(TEXTS)
@@ -58,7 +54,6 @@ LINKED = [[
     {"role": "tool", "content": "Seen.", "tool_call_id": "call00001"}, {"role": "assistant", "content": a},
 ] for q, a in TEXTS]
 
-# name -> (rows, the plain rows that train the same tokens)
 SAME = {
     "human and gpt": (_rows(messages = NAMED), _rows(messages = PLAIN)),
     "other case": (_rows(messages = _chats("User", "Assistant")), _rows(messages = PLAIN)),

@@ -2573,7 +2573,6 @@ def _check_row(row, columns, read, renamed):
 
 
 def _role_names(dataset, column):
-    """Every `role` and `from` name in a column of chats, None for a turn without `role`."""
     import pyarrow as pa
     import pyarrow.compute as pc
     try:
@@ -2591,7 +2590,6 @@ def _role_names(dataset, column):
 
 
 def _read_features(dataset, columns, names):
-    """The features of read chats: role and content, and the calls that function_call turns become."""
     from datasets import Features, Value
     from unsloth_zoo.sharegpt_turns import _TOOL_ROLE_NAMES, _normalize_role_alias
     features, text = dataset.features.copy(), Value("string")
@@ -2612,7 +2610,6 @@ def _read_features(dataset, columns, names):
 
 
 def _read_chats_before_trl(dataset, processing_class, args, formatting_func, template, from_other_keys):
-    """As on the GPU route: `human` is user and `gpt` assistant, and a turn that the template leaves out stops the run."""
     from datasets import IterableDataset
     from unsloth_zoo.sharegpt_turns import _TEMPLATE_ROLES, _ChatReader
     first = next(iter(dataset), {})
