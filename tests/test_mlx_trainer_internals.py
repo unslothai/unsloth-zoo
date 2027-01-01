@@ -2552,6 +2552,14 @@ def test_tokenized_rows_can_be_masked():
     ]
 
 
+def test_a_mask_column_of_assigned_rows_is_added_to_the_response_mask():
+    rows = [{"input_ids": [10, 5, 20, 6, 7], "assistant_masks": [0, 1, 1, 0, 1]}]
+    created, assigned = _trainer_on_old_rows(rows=rows), _trainer_on_old_rows()
+    assigned.train_dataset = rows
+    assert _rows_and_labels(assigned._prepare_data(False)[0]) == _rows_and_labels(created._batches) == [
+        ([10, 5, 20, 6, 7], [-100, -100, -100, -100, 7])]
+
+
 @pytest.mark.parametrize("formatting_func", [None, lambda row: row["text"]], ids=["column", "formatting_func"])
 def test_masking_reads_the_text_of_rows_that_have_tokens_too(formatting_func):
     from unsloth_zoo.mlx.trainer import _create_labeled_batches, train_on_responses_only

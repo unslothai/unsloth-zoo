@@ -11269,8 +11269,9 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     all_texts = []
     for item in dataset:
         tokenized = isinstance(item, collections.abc.Mapping) and item.get("input_ids") is not None
+        own_labels = tokenized and keep_labels and item.get("labels") is not None
         texts = []
-        if not (tokenized and keep_labels and item.get("labels") is not None):
+        if not own_labels:
             try:
                 row = formatting_func(item) if formatting_func is not None else item
             except KeyError:  # it reads a column that tokenized rows no longer have
@@ -11283,7 +11284,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                     tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
                 ) if text]
         if tokenized and not texts:
-            texts = [(_tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss), None)]
+            tokens = _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
+            texts = [((*tokens, own_labels), None)]
         all_texts.extend(texts)
 
     from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
@@ -11299,9 +11301,9 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     # HF fast tokenizers are thread-safe.
     def _process_text(source):
         text, pair = source
-        tokenized, given = not isinstance(text, str), None
+        tokenized, given, own_labels = not isinstance(text, str), None, False
         if tokenized:
-            encoded, given = text
+            encoded, given, own_labels = text
         else:
             encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
@@ -11319,7 +11321,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         cut = encoded[:max_seq_length]
         if len(cut) < 2:
             return None
-        if keep_labels and given is not None:
+        if own_labels:
             return (cut, given[:max_seq_length], 0)
         labels, left_out = _mask_row(cut)
         if len(encoded) > len(cut) and finds_lost_reasoning:
