@@ -116,7 +116,7 @@ def _stash(cls):
 
 @pytest.mark.parametrize("fullgraph", [None, False, True])
 def test_every_load_keeps_the_library_forward_as_the_original(fullgraph, monkeypatch):
-    # Ulysses context parallelism runs the kept forward: our own replacement there refused Gemma 3.
+    # Ulysses context parallelism runs the kept forward; our replacement there refused Gemma 3.
     monkeypatch.setattr(U, "UNSLOTH_COMPILE_DISABLE", False)
     cls = _stock_class()
     stock = cls.forward
@@ -174,7 +174,6 @@ def test_gemma3_attention_keeps_the_transformers_forward(monkeypatch):
 
 
 def test_a_written_class_runs_the_library_forward_without_the_kernels_state():
-    # The kernels package wraps transformers' forward and reads _kernel_funcs, which only its own __init__ sets.
     scope = {"inspect": inspect}
     source = (
         "import functools\n"

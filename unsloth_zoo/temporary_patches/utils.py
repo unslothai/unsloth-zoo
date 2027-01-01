@@ -2132,8 +2132,6 @@ _REPLACED_FUNCTIONS = {}
 
 
 def _library_function(target_obj, attr_name, current):
-    """The function that stood at target_obj.attr_name before any patch_function call. Every load patches
-    again, by then over our own replacement, or over a class the compiler wrote from its source."""
     name, module = (getattr(target_obj, key, None) for key in ("__name__", "__module__"))
     if str(module).startswith("unsloth_compiled_module_"):
         return without_unset_kernel_funcs(_REPLACED_FUNCTIONS.get((name, attr_name), current))

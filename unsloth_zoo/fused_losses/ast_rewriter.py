@@ -58,7 +58,7 @@ class TripletCapture:
     bias_stmt: ast.stmt | None = None
     add_kwargs: bool = False
     count_injected: bool = False
-    shift_src: str | None = None  # the caller's shifted targets, which the stock loss call drops
+    shift_src: str | None = None
 
 
 def _is_self_attr_call(node: ast.AST) -> bool:
@@ -664,7 +664,7 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
         legacy = [ast.unparse(s) for s in cap.legacy_body]
         if cap.kwargs_name:
             legacy = _count_aware_legacy_ce(cap.legacy_body, cap.kwargs_name, loss)
-            if not cap.aligned:  # targets the caller shifted, such as context parallelism's
+            if not cap.aligned:
                 shifted = f"{cap.kwargs_name}.get('shift_labels', None)"
                 own = textwrap.indent("\n".join(legacy), "    ")
                 legacy = [
@@ -679,7 +679,7 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
             f"{loss} = unsloth_fused_lm_head_loss({hidden_src}, self.{head_attr}, labels{aligned_kw}{scale_extra}{scaler_kw}{kwargs_unpack})"
         )
         if cap.kwargs_name and cap.aligned:
-            # These targets are aligned already: a caller's `shift_labels` must not replace them.
+            # Aligned targets: a caller's `shift_labels` must not replace them.
             fused_call = f"{cap.kwargs_name}.pop('shift_labels', None)\n" + fused_call
     else:
         unfused = [
