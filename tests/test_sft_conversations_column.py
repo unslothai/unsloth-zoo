@@ -183,13 +183,15 @@ _CPU = r"""
 import json, sys
 from unsloth_zoo.cpu.trainer import install_cpu_training_defaults
 install_cpu_training_defaults()
-import datasets, torch, transformers, trl
+import datasets, transformers, trl
 
 name, rows = sys.argv[1], json.load(sys.stdin)
 tokenizer = transformers.AutoTokenizer.from_pretrained(name)
 def ids(data, stream = False, formatting_func = None, **options):
     data = datasets.Dataset.from_list(data)
-    model = transformers.AutoModelForCausalLM.from_pretrained(name, dtype = torch.float32)
+    model = transformers.Qwen2ForCausalLM(transformers.Qwen2Config(
+        vocab_size = len(tokenizer), hidden_size = 8, intermediate_size = 16, num_hidden_layers = 1,
+        num_attention_heads = 2, num_key_value_heads = 1))
     args = trl.SFTConfig(output_dir = sys.argv[2], use_cpu = True, bf16 = False, report_to = [], max_steps = 1, max_length = 256,
                          per_device_train_batch_size = 2, **options)
     trainer = trl.SFTTrainer(model = model, args = args, train_dataset = data.to_iterable_dataset() if stream else data,
