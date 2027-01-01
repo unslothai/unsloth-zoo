@@ -67,7 +67,7 @@ def _vllm_mixtral_from_hf(hf):
     model.layers = layers
     model.norm = _linear(sd["model.norm.weight"])
     root.model = model
-    root.lm_head = _linear(sd["lm_head.weight"]) if "lm_head.weight" in sd else model.embed_tokens
+    root.lm_head = model.embed_tokens if config.tie_word_embeddings else _linear(sd["lm_head.weight"])
     root.packed_modules_mapping = {"qkv_proj": ["q_proj", "k_proj", "v_proj"]}
     engine = types.SimpleNamespace(model_executor = types.SimpleNamespace(
         driver_worker = types.SimpleNamespace(model_runner = types.SimpleNamespace(model = root))))
@@ -311,6 +311,20 @@ def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
     assert biases == config.num_hidden_layers
     with torch.no_grad():
         assert rebuilt(input_ids = torch.arange(1, 13)[None]).logits.isfinite().all()
+
+
+@pytest.mark.parametrize("vllm_ties", [False, True])
+@pytest.mark.parametrize("flag", [False, True])
+def test_vllm_decides_whether_the_head_is_tied(monkeypatch, vllm_ties, flag):
+    # transformers fills in the flag of a config that leaves it out, and can be wrong about it.
+    from unsloth_zoo import vllm_utils
+    hf, config = _tiny(monkeypatch)
+    llm, root = _vllm_mixtral_from_hf(hf)
+    if vllm_ties:
+        root.lm_head.weight = root.model.embed_tokens.weight
+    config.tie_word_embeddings = flag
+    _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
+    assert quant_state_dict["lm_head.weight"].data_ptr() == root.lm_head.weight.data_ptr()
 
 
 def test_unknown_block_sparse_moe_models_are_refused(monkeypatch):
