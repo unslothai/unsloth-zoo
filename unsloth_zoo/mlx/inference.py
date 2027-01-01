@@ -5328,7 +5328,7 @@ template <int BITS> inline float4 four_codes(const device uint* codes, uint at) 
     const device uchar* p = (const device uchar*)codes + at * BITS / 2;
     uint word = p[0];
     if (BITS > 2) word |= uint(p[1]) << 8;
-    if (BITS == 5) word |= uint(p[2]) << 16;
+    if (BITS > 3) word |= uint(p[2]) << 16;
     // Every second group of four 3- or 5-bit codes begins in the high half of a byte.
     word >>= (at * BITS % 2) * 4;
     return float4((uint4(word) >> (uint4(0, 1, 2, 3) * uint(BITS))) & ((1u << BITS) - 1));
@@ -5413,7 +5413,7 @@ def _qwen4_tiled_hc_fused_project(x, folded, norm, constants, down, up, injectio
     branch, weights = folded or (_QWEN4_TILED_HC_UNUSED, _QWEN4_TILED_HC_UNUSED)
     inject = injection is not None
     wi, si, bi = (injection.weight, injection.scales, injection.biases) if inject else (_QWEN4_TILED_HC_UNUSED,) * 3
-    norm_dtype = mx.bfloat16 if down.bits == 8 else mx.float32
+    norm_dtype = mx.bfloat16 if down.bits in (6, 8) else mx.float32
     low_rows, normed, inj_parts, hidden = kernels[2](
         inputs = [x, branch, weights, norm, *constants, *_qwen4_tiled_hc_down_operands(down), wi, si, bi, rows],
         template = [("G", width), ("K", k), ("WIDTH", rank), ("COLUMNS", _QWEN4_TILED_HC_DOWN_COLUMNS), ("TILE_ROWS", padded_rows),
@@ -5740,7 +5740,7 @@ def _qwen4_fast_hc_plan(module):
              and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64) else None)
     fused = tiled is not None and _qwen4_tiled_hc_fused_fits(g, lr) and (not inject or projection.bits == 8)
     # Not 4-bit: its tiles raised the logits' error and gained no reliable speed.
-    low_bit = (_qwen4_tiled_hc_kernels() if wide is not None and (g, lr) == (2048, 256) and down.bits in (2, 3, 5)
+    low_bit = (_qwen4_tiled_hc_kernels() if wide is not None and (g, lr) == (2048, 256) and down.bits in (2, 3, 5, 6)
                and all((p.bits, p.group_size) == (down.bits, 64) for p in (down, up, projection if inject else up)) else None)
     sg = (_qwen4_sg_hc_kernels() if tiled is None and narrow and _qwen4_sg_hc_fits(g, lr)
           and (down.bits, down.group_size, up.bits, up.group_size) == (8, 64, 8, 64)

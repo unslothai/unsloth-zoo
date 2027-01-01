@@ -2893,7 +2893,8 @@ def test_fast_qwen4_hc_wide_up_keeps_batch_rows(monkeypatch):
 # Width 3072 gives each fused tile a 768-wide K slice, two passes of its normalize loop.
 @pytest.mark.parametrize("rows,combine,g,bits", [
     (3, True, 2048, 8), (3, False, 2048, 8), (4, True, 2048, 8), (8, True, 2048, 8), (5, False, 2048, 8), (6, True, 3072, 8),
-    (5, True, 2048, 5), (6, True, 2048, 5), (7, False, 2048, 3), (8, True, 2048, 3), (8, True, 2048, 2)])
+    (5, True, 2048, 5), (6, True, 2048, 5), (7, False, 2048, 3), (8, True, 2048, 3), (8, True, 2048, 2),
+    (5, True, 2048, 6), (7, False, 2048, 6), (8, True, 2048, 6)])
 def test_fast_qwen4_hc_tiled_rows(rows, combine, g, bits, monkeypatch):
     if not decode.nax.nax_available():
         pytest.skip("requires Metal tensor units")
@@ -2904,7 +2905,7 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, g, bits, monkeypatch):
     mx.random.seed(811)
     module = _stream_read(combine = combine, hidden_size = g, lowrank = 256, quant = (bits, 64))
     x, branch, weights = [mx.random.normal((1, rows, w)).astype(mx.bfloat16) for w in (4 * g, g, 4)]
-    dtype = mx.bfloat16 if bits == 8 else mx.float32
+    dtype = mx.bfloat16 if bits in (6, 8) else mx.float32
     fired, outs = [], []
     project = decode._qwen4_tiled_hc_fused_project
     def counted_project(x, *args):
@@ -2931,7 +2932,7 @@ def test_fast_qwen4_hc_tiled_rows(rows, combine, g, bits, monkeypatch):
             outs.append(out if combine else (out,))
             hidden = qwen4.Qwen4ExpBatchInvariantForward._inject(residual, block, gates) if combine else block
             normed = decode._qwen4_hc_norm(hidden.astype(dtype), module.hc_norm.weight.astype(dtype), g, module.hc_norm.eps).astype(mx.float32)
-            assert up_kernel.normed.dtype == dtype and (bits == 8 or mx.allclose(up_kernel.normed, normed).item())
+            assert up_kernel.normed.dtype == dtype and (dtype == mx.bfloat16 or mx.allclose(up_kernel.normed, normed).item())
             def affine(p, value):
                 return mx.quantized_matmul(value, p.weight, p.scales.astype(mx.float32), p.biases.astype(mx.float32),
                                            transpose = True, group_size = 64, bits = bits)
@@ -3040,8 +3041,8 @@ def test_fast_qwen4_hc_tiled_route_gates(monkeypatch):
     monkeypatch.setattr(decode, "_QWEN4_FAST_HC_VERDICTS", {})
     cases = (
         (dict(quant = (8, 64)), [(1, n) for n in (2, *range(4, 10))] + [(2, 4)], [("fused", n) for n in range(4, 9)]),
-        *((dict(quant = (bits, 64)), [(1, n) for n in range(2, 10)] + [(2, 4)], [("fused", n) for n in range(5, 9)]) for bits in (5, 3, 2)),
-        *((dict(quant = quant), [(1, 5), (1, 6)], []) for quant in ((4, 64), (6, 64), (5, 32), (5, 128))),
+        *((dict(quant = (bits, 64)), [(1, n) for n in range(2, 10)] + [(2, 4)], [("fused", n) for n in range(5, 9)]) for bits in (6, 5, 3, 2)),
+        *((dict(quant = quant), [(1, 5), (1, 6)], []) for quant in ((4, 64), (5, 32), (5, 128))),
         (dict(quant = (3, 64), inject = (5, 64)), [(1, 6)], []),
         (dict(down = (5, 64), up = (3, 64), inject = (5, 64)), [(1, 6)], []),
         (dict(quant = (5, 64), lowrank = 384), [(1, 6)], []),
