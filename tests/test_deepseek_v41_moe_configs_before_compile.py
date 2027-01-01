@@ -93,7 +93,7 @@ def test_other_packed_experts_are_not_tuned(tuned):
 
 
 def test_mxfp4_experts_run_once_outside_of_the_graphs(tuned, monkeypatch):
-    """As in 2026.12.16: else MXFP4 layers compile into 18 graphs instead of 14 and each step is 7% slower (Radeon 8060S)."""
+    """Else the first compiled call splits the layer into more graphs, which makes every step slower."""
     seen = []
 
     def forward(experts, x, index, weights):
