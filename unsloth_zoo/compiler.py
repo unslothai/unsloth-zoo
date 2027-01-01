@@ -3581,6 +3581,10 @@ explicit_shift_labels = None
 if (\\9) != () and type(\\9) is dict:
     explicit_shift_labels = (\\9).get("shift_labels", None)
     if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
+for __name in ('loss_kwargs', 'kwargs', 'lm_kwargs'):  # a forward that keeps them from its loss call
+    if explicit_shift_labels is None and type(locals().get(__name, None)) is dict:
+        explicit_shift_labels = locals()[__name].get("shift_labels", None)
+        if not torch.is_tensor(explicit_shift_labels): explicit_shift_labels = None
 
 if labels is not None: unsloth_fsdp_unshard(self.lm_head)
 requires_grad_ = lm_head_weight_meta(self.lm_head).requires_grad
@@ -4181,12 +4185,12 @@ def _apply_fused_lm_head(forward, module=None):
         # Stock call took no kwargs: the fallbacks get the count too, but only for a loss that accepts it.
         forward = forward.replace(
             ", **__UNSLOTH_NON_CAUSAL__)",
-            ", **unsloth_loss_count_kwargs(self.loss_function, n_items))",
+            ", **unsloth_loss_count_kwargs(self.loss_function, n_items, explicit_shift_labels))",
         )
         forward = forward.replace("__UNSLOTH_NON_CAUSAL__)", ")")
-        forward = forward.replace(", **)", ", **unsloth_loss_count_kwargs(self.loss_function, n_items))")
-        forward = forward.replace(",**)", ", **unsloth_loss_count_kwargs(self.loss_function, n_items))")
-        forward = forward.replace(",** )", ", **unsloth_loss_count_kwargs(self.loss_function, n_items))")
+        forward = forward.replace(", **)", ", **unsloth_loss_count_kwargs(self.loss_function, n_items, explicit_shift_labels))")
+        forward = forward.replace(",**)", ", **unsloth_loss_count_kwargs(self.loss_function, n_items, explicit_shift_labels))")
+        forward = forward.replace(",** )", ", **unsloth_loss_count_kwargs(self.loss_function, n_items, explicit_shift_labels))")
         forward = _place_training_stance(forward)
         return forward, True
     pass

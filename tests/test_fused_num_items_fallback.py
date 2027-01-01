@@ -140,7 +140,7 @@ def test_kwargless_vlm_fallback_branches_get_the_count():
     for call in (causal, non_causal):
         assert not any(kw.arg == "num_items_in_batch" for kw in call.keywords), ast.unparse(call)
         starred = [ast.unparse(kw.value) for kw in call.keywords if kw.arg is None]
-        assert starred == ["unsloth_loss_count_kwargs(self.loss_function, n_items)"], ast.unparse(call)
+        assert starred == ["unsloth_loss_count_kwargs(self.loss_function, n_items, explicit_shift_labels)"], ast.unparse(call)
 
 
 def _bind_generated_helpers(node, env):
@@ -173,7 +173,7 @@ def test_non_causal_fallback_runs_a_loss_without_the_count_parameter():
     labels = types.SimpleNamespace(to = lambda device: "labels")
     for n_items in (None, 7):
         seen.clear()
-        env = dict(self = Holder(), n_items = n_items, logits = "logits", labels = labels,
+        env = dict(self = Holder(), n_items = n_items, explicit_shift_labels = None, logits = "logits", labels = labels,
                    unsloth_loss_count_kwargs = unsloth_loss_count_kwargs)
         env["self"].lm_head = types.SimpleNamespace(weight = types.SimpleNamespace(device = "cpu"))
         env["self"].config = types.SimpleNamespace(text_config = types.SimpleNamespace(vocab_size = 1))
@@ -225,7 +225,7 @@ def test_kwargless_hook_forward_gets_the_count():
     count = ("kwargs.get('num_items_in_batch', None) if kwargs.get('num_items_in_batch', None) is not None "
              "else kwargs.get('n_items', None)")
     assert new.count(f"num_items_in_batch={count}") == 1, new
-    assert f"**unsloth_loss_count_kwargs(self.loss_function, {count})" in new, new
+    assert f"**unsloth_loss_count_kwargs(self.loss_function, {count}, kwargs.get('shift_labels', None))" in new, new
 
 
 def _run_legacy_unfused(n_items):

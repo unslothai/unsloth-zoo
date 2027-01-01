@@ -75,7 +75,7 @@ def test_regex_route_hands_the_count_only_to_a_loss_that_takes_it():
     new, route, _ = compiler.fused_lm_head_forward(cls.__name__, cls, cls.__module__, stock.QWEN3_VL_5_16_1)
     assert route == "regex"
     assert "num_items_in_batch = n_items)" not in new
-    assert "**unsloth_loss_count_kwargs(self.loss_function, n_items))" in new
+    assert "**unsloth_loss_count_kwargs(self.loss_function, n_items, explicit_shift_labels))" in new
 
 
 def test_ast_route_injection_goes_through_the_helper_and_reads_the_alias():
