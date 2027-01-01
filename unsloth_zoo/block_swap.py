@@ -5822,7 +5822,8 @@ class _HostLoad:
         self.n, self.placement, self.want_embeddings = n, placement, embeddings
         self.layers, self.indices, self.prefixes = None, [], {}
         self.done, self.done_bytes = set(), []
-        self.waiting = set()   # layers that wait for their packed expert stacks only
+        # Layers with packed expert stacks, and those of them that wait for these stacks only.
+        self.stacked, self.waiting = set(), set()
         self.moved_storages = set()
         self.ratios = {}   # loaded bytes / declared meta bytes, per moved layer
         self.embedding_prefixes, self.embeddings, self.embedding_bytes = {}, [], []
@@ -5858,6 +5859,8 @@ class _HostLoad:
             # By name: loading replaces the meta Parameter objects, the names stay.
             self.owned_names[i] = {n for n, _ in own}
             self.decl[i] = {n: (_param_kind(layers[i], n, p), p.nbytes) for n, p in own}
+            if any(_PACKED_STACK in f".{n}" for n, _ in own):
+                self.stacked.add(i)
         if self.want_embeddings:
             # A table inside a selected layer moves (and is charged) with that layer.
             inside = tuple(self.prefixes)
@@ -5970,8 +5973,9 @@ class _HostLoad:
         layer = self.layers[i]
         params = [t for p in layer.parameters() for t in _tensors(p)]
         if not force and any(p.device.type == "meta" for p in params):
-            if i not in self.waiting and all(_PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
-                                             if any(t.device.type == "meta" for t in _tensors(p))):
+            if i in self.stacked and i not in self.waiting and all(
+                    _PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
+                    if any(t.device.type == "meta" for t in _tensors(p))):
                 # Only its expert stacks are missing, and they come last: what has loaded leaves the card now.
                 self.waiting.add(i)
                 with torch.no_grad():

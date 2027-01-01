@@ -69,3 +69,16 @@ def test_a_layer_moves_when_its_experts_are_filled():
         block_swap.packed_experts_filled(model, "model.layers.1.mlp.experts")
         assert state.done == {1}
     assert not block_swap.loads_to_host(model, "model.layers.1.mlp.experts")
+
+
+def test_layers_without_stacks_cost_no_second_walk(monkeypatch):
+    """A layer of separate experts has hundreds of weights, and each of them asks whether it is whole."""
+    model = _model()
+    layer = model.model.layers[1]
+    walks, walk = [], layer.named_parameters
+    with block_swap.load_layers_to_host([1]) as state:
+        state.bind(model)
+        monkeypatch.setattr(layer, "named_parameters", lambda *a, **k: walks.append(1) or walk(*a, **k))
+        state.on_param(model, "model.layers.1.input_layernorm.weight")
+        assert len(walks) == 1
+        state.layers = None   # nothing was loaded: no layer to move at the end
