@@ -20138,7 +20138,7 @@ def _holds_peft_adapter(directory):
 
 
 def _adapter_format_in(files):
-    """MLX where both are: an earlier version wrote MLX weights beside a PEFT LoRA and its config over the PEFT config."""
+    """MLX wins when both are present: an earlier version wrote MLX files into a PEFT LoRA's folder."""
     if "adapters.safetensors" in files:
         return "mlx"
     return None if set(files).isdisjoint(_PEFT_WEIGHT_FILES) else "peft"
@@ -20460,7 +20460,7 @@ def _save_peft_adapter_into(model, save_directory):
         _mlx_save_lora_adapters(model, str(staged), adapter_format="peft")
         folder.mkdir(parents=True, exist_ok=True)
         # Both files arrive before either replaces the earlier adapter: a disk can fill up halfway.
-        # Weights first: an interrupt between the two must not delete them.
+        # Weights first: an interrupt between the two must keep the new weights.
         files = sorted(staged.iterdir(), key=lambda file: file.name == "adapter_config.json")
         parts = {folder / f"{file.name}.tmp": file for file in files}
         try:
