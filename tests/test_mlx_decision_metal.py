@@ -519,6 +519,18 @@ def _items():
     ]
 
 
+def _float32_logits(pipeline, args, head_dtype = mx.bfloat16):
+    """Logits without the decoder's bf16 rounding, with the head rounded as a saved one is."""
+    decoder, head = pipeline.model.parameters(), pipeline.head.parameters()
+    pipeline.model.set_dtype(mx.float32)
+    pipeline.head.update(tree_map(lambda value: value.astype(head_dtype).astype(mx.float32) if value.ndim else value, head))
+    try:
+        return np.array(pipeline.logits(*args))
+    finally:
+        pipeline.model.update(decoder)
+        pipeline.head.update(head)
+
+
 def _config(**kwargs):
     defaults = dict(per_device_train_batch_size = 2, gradient_accumulation_steps = 2, num_train_epochs = 2, max_steps = 0, learning_rate = 1e-3, weight_decay = 0.1, lr_scheduler_type = "constant", warmup_steps = 0, max_grad_norm = 1.0)
     return MLXTrainingConfig(**{**defaults, **kwargs})
@@ -930,7 +942,7 @@ def test_saved_clef_holds_the_trained_decoder_and_a_head_with_its_temperature_fo
     adapters = [module for _, module in pipeline.model.named_modules() if "lora_a" in module]
     whole = {"model.language_model." + key.split(".", 2)[2] for key, _ in tree_flatten(trainable) if "lora_" not in key}
     args = record["input_ids"], record["question_spans"], record["option_spans"], record["types"]
-    before = np.array(pipeline.logits(*args))
+    before = _float32_logits(pipeline, args)
     # Scoring runs in generation mode, which swaps a quantized output head's class.
     assert [len(row) for row in clef_logits(network, [record])[0]] == [3, 2]
     save_clef_model(pipeline, out, tmp_path, {"head_temperature": 2.0, "temperature": [1.0, 1.0, 40.0]})
@@ -948,7 +960,7 @@ def test_saved_clef_holds_the_trained_decoder_and_a_head_with_its_temperature_fo
     head = mx.load(str(out / "joint_head.safetensors"))
     assert {str(value.dtype).rsplit(".", 1)[-1] for value in head.values() if value.ndim} == {"bfloat16"} and head["residual_gate"].dtype == mx.float32
     pipeline.head = _load_joint_head(out)
-    np.testing.assert_allclose(np.array(pipeline.logits(*args)), before / 2, atol = 5e-2)
+    np.testing.assert_allclose(_float32_logits(pipeline, args), before / 2, atol = 1e-3)
     config = json.loads((out / "unsloth_decision_config.json").read_text())
     assert config["folded_temperature"] == 2.0 and "head_temperature" not in config and config["fine_tuned"] is True
     assert load_decision_model(out).temperatures == {"choice": 1.0, "score": 1.0, "noul": 5.0}
@@ -974,7 +986,7 @@ def test_a_clef_saves_as_adapters_that_load_over_their_base_and_go_on_training(c
     assert any("layers.0." in name for name, _ in tree_flatten(trained)) != four_bit
     pipeline.model.update(tree_map(lambda value: value + 0.05 * mx.random.normal(value.shape).astype(value.dtype), trained))
     args = record["input_ids"], record["question_spans"], record["option_spans"], record["types"]
-    before = np.array(pipeline.logits(*args))
+    before = _float32_logits(pipeline, args)
     with pytest.raises(ValueError, match = "saved over"):
         save_clef_adapter(pipeline, base, base, "org/base")
     save_clef_adapter(pipeline, out, base, "org/base", "abc", {"head_temperature": 2.0})
@@ -986,7 +998,7 @@ def test_a_clef_saves_as_adapters_that_load_over_their_base_and_go_on_training(c
     assert mx.array_equal(tensors[name.format("A")], low.lora_a.T).item() and mx.array_equal(tensors[name.format("B")], low.lora_b.T).item()
     served = load_decision_model(out, base_model = base, load_in_4bit = four_bit)
     assert served.base_folder == base and not tree_flatten(served.model.trainable_parameters())
-    np.testing.assert_allclose(np.array(served.logits(*args)), before / 2, atol = 3e-2)
+    np.testing.assert_allclose(_float32_logits(served, args), before / 2, atol = 1e-3)
     with pytest.raises(ValueError, match = "trains through"):
         clef_training_network(served, full_finetuning = True)
     network = clef_training_network(served, r = 64)
@@ -1036,7 +1048,7 @@ def test_a_plain_language_model_gets_a_new_joint_head_and_saves_as_a_clef(clef, 
     save_clef_model(first, out, source, {"base_model": "org/lm"})
     served = load_decision_model(out)
     assert served.head_config == first.head_config and json.loads((out / "unsloth_decision_config.json").read_text())["base_model"] == "org/lm"
-    np.testing.assert_allclose(np.array(served.logits(*args)), np.array(first.logits(*args)), atol = 3e-2)
+    np.testing.assert_allclose(_float32_logits(served, args), _float32_logits(first, args), atol = 1e-3)
     packed = _decoder(quantized = True)
     monkeypatch.setattr(ClefModel, "_load", lambda self, *args: vars(self).update(model = packed, tokenizer = None, asked = args[-1]))
     assert load_language_model_as_clef(source, load_in_4bit = True).asked is True
@@ -1353,7 +1365,7 @@ def test_a_plain_omni_model_trains_as_a_clef_on_images_and_audio(clef, tmp_path,
     # The adapters go back on the decoder's layers, not on the audio tower's of the same numbers.
     served = load_decision_model(out / "adapter", base_model = source)
     args = items[1]["input_ids"], items[1]["question_spans"], items[1]["option_spans"], items[1]["types"]
-    np.testing.assert_allclose(np.array(served.logits(*args)), np.array(pipeline.logits(*args)), atol = 3e-2)
+    np.testing.assert_allclose(_float32_logits(served, args), _float32_logits(pipeline, args), atol = 1e-3)
 
 
 def test_an_omni_family_of_the_trainer_reads_media_as_the_trainer_does(clef, monkeypatch):
@@ -1573,7 +1585,7 @@ def test_a_clef_run_resumed_from_a_checkpoint_ends_where_the_uninterrupted_run_d
     assert json.loads((saved / "unsloth_decision_config.json").read_text())["head_temperature"] == 2.0
     assert all(value.dtype == mx.float32 for value in mx.load(str(saved / "joint_head.safetensors")).values())
     args = record["input_ids"], record["question_spans"], record["option_spans"], record["types"]
-    np.testing.assert_allclose(np.array(load_decision_model(saved, base_model = base).logits(*args)), np.array(again._pipeline.logits(*args)), atol = 3e-2)
+    np.testing.assert_allclose(_float32_logits(load_decision_model(saved, base_model = base), args, mx.float32), _float32_logits(again._pipeline, args, mx.float32), atol = 1e-3)
     with pytest.raises(ValueError, match = "trainer_state.json"):
         run(tmp_path / "none", True)
     (tmp_path / "none" / "checkpoint-1").mkdir(parents = True)

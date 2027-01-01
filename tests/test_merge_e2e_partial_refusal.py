@@ -257,6 +257,7 @@ def test_vl_merge_refuses_when_the_bridge_is_unavailable(tmp_path, monkeypatch):
     _skip_unless_vl_available()
     base_dir, out_dir, base_tensors, peft_model, _ = _stage_tiny_vl(str(tmp_path))
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
+    monkeypatch.setattr(SU, "_LoaderNames", lambda model: None)
     monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
 
     with pytest.raises(PartialLoraMergeError) as excinfo:
@@ -281,6 +282,7 @@ def test_partial_merge_escape_hatch_downgrades_the_refusal(tmp_path, monkeypatch
     _skip_unless_vl_available()
     base_dir, out_dir, base_tensors, peft_model, _ = _stage_tiny_vl(str(tmp_path))
     monkeypatch.setattr(SU, "_get_checkpoint_conversion_mapping", lambda name: {})
+    monkeypatch.setattr(SU, "_LoaderNames", lambda model: None)
     monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
 
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
@@ -604,6 +606,24 @@ def test_a_text_only_merge_is_never_refused(tmp_path, tie, targets, kwargs):
         assert "lm_head.weight" not in merged, sorted(merged)
 
 
+@pytest.mark.parametrize("one_lora_for_both", [True, False])
+def test_the_lora_of_a_tied_head_is_no_reason_to_stop(tmp_path, monkeypatch, capsys, one_lora_for_both):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    base_dir, out_dir = str(tmp_path / "base"), str(tmp_path / "merged")
+    model = _tiny_llama(base_dir, tie_word_embeddings = True)
+    try: peft_model = _attach_text_lora(model, ("q_proj", "embed_tokens", "lm_head"), ensure_weight_tying = one_lora_for_both)
+    except TypeError: pytest.skip("this PEFT ties no LoRA")
+    table = peft_model.base_model.model.model.embed_tokens
+    if not hasattr(table, "lora_embedding_B"): pytest.skip("this PEFT ties no LoRA of an embedding")
+    with torch.no_grad(): table.lora_embedding_B["default"].fill_(0.1)
+    want = table.base_layer.weight + table.get_delta_weight("default")
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    torch.testing.assert_close(H.read_safetensors_dir(out_dir)["model.embed_tokens.weight"], want.data)
+    said = "`lm_head` is not merged, as the layer shares its weight with `model.embed_tokens`" in capsys.readouterr().out
+    assert said is not one_lora_for_both
+
+
 def _one_unplaced_lora(hidden = _H):
     lora_weights = collections.defaultdict(lambda: LoraStats(None, None, None, 0))
     lora_weights["model.language_model.layers.0.self_attn.q_proj"] = LoraStats(
@@ -750,3 +770,63 @@ def test_a_blocks_tensor_with_no_scales_partner_is_not_given_a_shape(tmp_path):
 
     _, disk_shapes = SU._disk_module_shapes(str(tmp_path), [shard])
     assert "model.layers.0.self_attn.q_proj" not in disk_shapes
+
+
+def _fuse_mlp_inputs(folder):
+    from safetensors.torch import load_file, save_file
+
+    path = os.path.join(folder, "model.safetensors")
+    tensors = load_file(path)
+    for layer in range(2):
+        mlp = f"model.layers.{layer}.mlp."
+        parts = [tensors.pop(f"{mlp}{name}.weight") for name in ("up_proj", "gate_proj")]
+        tensors[f"{mlp}ff_proj.weight"] = torch.cat(parts)
+    save_file(tensors, path, metadata = {"format": "pt"})
+
+
+@pytest.mark.parametrize("trained", [True, False])
+def test_a_trained_lora_without_a_tensor_to_change_is_refused_by_name(tmp_path, monkeypatch, trained):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    base_dir, out_dir = str(tmp_path / "base"), str(tmp_path / "merged")
+    peft_model = _attach_text_lora(_tiny_llama(base_dir), ("q_proj", "gate_proj", "up_proj"))
+    _fuse_mlp_inputs(base_dir)
+    if not trained:
+        for name, module in peft_model.named_modules():
+            if name.endswith(("gate_proj", "up_proj")): torch.nn.init.zeros_(module.lora_B["default"].weight)
+        H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+        return
+    with pytest.raises(PartialLoraMergeError, match = "4 of 6 trained LoRA module.*model.layers.0.mlp.gate_proj"):
+        H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+    assert not os.path.isdir(out_dir) or not os.listdir(out_dir)
+    created = []
+    monkeypatch.setattr(SU, "create_huggingface_repo", lambda **kwargs: created.append(kwargs) or 1 / 0)
+    push = lambda: SU.merge_and_overwrite_lora(
+        lambda *args, **kwargs: base_dir, model = peft_model, save_directory = "someone/merged", push_to_hub = True, token = "hf_fake")
+    with pytest.raises(PartialLoraMergeError): push()
+    assert not created
+    monkeypatch.setenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", "1")
+    with pytest.raises(ZeroDivisionError): push()
+    H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
+
+
+def test_an_index_that_misses_a_name_is_checked_against_the_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("UNSLOTH_ALLOW_PARTIAL_LORA_MERGE", raising = False)
+    H.set_offline_cpu_env()
+    peft_model = _attach_text_lora(_tiny_llama(str(tmp_path / "base")), ("q_proj", "gate_proj"))
+    base = SU.find_lora_base_model(peft_model)
+    lora_weights, _ = SU.create_lora_statistics(peft_model, merge_into_original = True)
+    names = {f"{name}.weight": {} for name, module in base.named_modules() if name.endswith(("q_proj", "gate_proj"))}
+    index = dict.fromkeys([name for name in names if "layers.1" not in name], "model.safetensors")
+    read = []
+    def headers(found):
+        return lambda: read.append(1) or found
+
+    check = lambda index, found: SU._refuse_lost_loras_before_download(lora_weights, index, headers(found), base, True)
+    check(names, None)
+    assert not read
+    check(index, [names])
+    check(index, None)
+    assert len(read) == 2
+    with pytest.raises(PartialLoraMergeError, match = "2 of 4 trained .*layers.1.*Nothing was written"):
+        check(index, [index])

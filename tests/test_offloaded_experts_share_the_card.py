@@ -54,6 +54,9 @@ class Placed(Experts):
 Placed.forward.__signature__ = __import__("inspect").signature(Experts.forward)
 
 
+_RAM_IS_SHORT = mod._ram_is_short
+
+
 @pytest.fixture
 def nf4(monkeypatch):
     def prepare(m, hidden_dim = None):
@@ -244,7 +247,7 @@ def test_who_does_not_lend(card, nf4, home, monkeypatch):
 @pytest.mark.parametrize("setting, system, timed, other", [
     (None, True, True, False), (None, False, False, False), ("0", True, False, False), ("1", False, True, True)])
 def test_only_timed_cards_share_by_default(monkeypatch, setting, system, timed, other):
-    monkeypatch.setattr(oe, "_timed_system", lambda: system)
+    monkeypatch.setattr(oe, "_timed_cards", lambda: {(8, 6), (12, 0)} if system else ())
     monkeypatch.setattr(torch.version, "cuda", "13.0")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda d: d)
     monkeypatch.setattr(oe, "IN_PLACE_REFUSED", [False])
@@ -268,6 +271,30 @@ def test_the_ram_budget_is_the_one_all_copies_share(monkeypatch):
     assert mod._spare_ram() == 0 and mod._ram_is_short()
     monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (None, 40 << 30))
     assert mod._spare_ram() == 0
+
+
+@pytest.mark.parametrize("system, locked, lends", [
+    ("win32", 0, 3), ("win32", 4, 2), ("win32", 6, 0), ("win32", 7, 0), ("linux", 7, 3)])
+def test_windows_copies_leave_page_locked_ram_to_training(card, nf4, home, monkeypatch, system, locked, lends):
+    layers, sw = _model(Placed, (1, 2))
+    stacks = [oe.expert_stacks(b) for b in sw.blocks]
+    size = mod._pow2_ceil(sw._lend_experts(stacks)[0].nbytes())
+    sw._lent.clear()
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = system))
+    monkeypatch.setattr(mod, "_host_memory", lambda: (16 * size, 16 * size))   # 6 copies: 3/8 of the RAM
+    sw.pinned_bytes = locked * size
+    assert len(sw._lend_experts(stacks)) == lends
+    assert len(sw._lend_experts(stacks)) == lends   # the next rollout counts those it has
+    sw.lift_experts({_CARD: 1 << 20}, lend = True)
+    sw._experts.spare = lambda d: 6 * sw._experts.per_slot[d]
+    x = torch.randn(4, _HIDDEN)
+    want = x
+    with torch.no_grad():
+        for s in range(5):
+            want = Layer(s)(want)
+        for _ in range(3):
+            assert torch.equal(_run(sw, layers, x), want)
+    assert sw._experts.borrowed and sw._experts.report()["in_place"] > 0
 
 
 @pytest.mark.parametrize("at", ["rollout", "between"])
@@ -314,12 +341,134 @@ def test_the_ram_goes_back_when_other_programs_need_it(card, nf4, home, monkeypa
     assert all(torch.equal(now[n], p) for n, p in kept.items())
 
 
+@pytest.mark.parametrize("total, free, pinned, needed", [
+    (64, 17, 2, False), (64, 15, 2, False), (64, 15, 0.5, True), (64, 13, 2, True), (64, 13, 4, False),
+    (64, 7, 40, True), (64, 15, None, True), (16, 3.5, 2, False), (16, 2.5, 4, True)])
+def test_buffers_of_our_own_training_do_not_take_the_copies_back(
+        card, nf4, home, monkeypatch, total, free, pinned, needed):
+    from unsloth_zoo import memory_budget
+    layers, sw = _model(Placed, (1, 2))
+    held, gb = [None if pinned is None else 1 << 30], lambda n: int(n * (1 << 30))
+    monkeypatch.setattr(mod, "_pinned_ram", lambda: held[0])
+    assert len(sw._lend_experts([oe.expert_stacks(b) for b in sw.blocks])) == 3
+    if pinned is not None:
+        held[0] += gb(pinned)
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (gb(total), gb(free)))
+    monkeypatch.setattr(mod, "_ram_is_short", _RAM_IS_SHORT)
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = "linux"))
+    assert sw.lent_ram_is_needed() is needed
+
+
+class _Machine:
+    def __init__(self, monkeypatch, sw, total, others):
+        from unsloth_zoo import memory_budget
+        self.sw, self.total, self.others, self.buffers, self.copies, self.clock = sw, total, others, 0, 1.5, 0.0
+        monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+        gb = lambda n: int(n * (1 << 30))
+        monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (gb(total), gb(self.free())))
+        monkeypatch.setattr(mod, "_pinned_ram", lambda: gb(self.buffers + self.lent()))
+        monkeypatch.setattr(mod, "_ram_is_short", _RAM_IS_SHORT)
+        monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = "linux"))
+        monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic = lambda: self.clock))
+
+    def lent(self):
+        return self.copies * len(self.sw.__dict__.get("_lent") or ())
+
+    def free(self):
+        return self.total - self.others - self.buffers - self.lent()
+
+
+def _train(sw, layers, x, each = lambda: None):
+    sw.unlift()
+    sw._fetch = lambda *a, **k: None
+    sw._input_hooked, sw._forward_task = {}, {}
+    for i, b in enumerate(sw.blocks):
+        b.marks = None
+        each()
+        sw._enter(i, (x,), {})
+
+
+@pytest.mark.parametrize("total, others", [(16, 5), (32, 14), (64, 36)])
+def test_a_program_that_grows_during_a_training_step_gets_the_ram(card, nf4, home, monkeypatch, total, others):
+    layers, sw = _model(Placed, (1, 2))
+    pc, x = _Machine(monkeypatch, sw, total, others), torch.randn(4, _HIDDEN)
+    floor = max(total / 8, 3)
+    freed = []
+    monkeypatch.setattr(gradient_checkpointing, "_empty_host_cache", lambda: freed.append(1))
+
+    def rollout():
+        sw.lift_experts({_CARD: 1 << 20}, lend = True)
+        sw._experts.spare = lambda d: 6 * sw._experts.per_slot[d]
+        for _ in range(3):
+            _run(sw, layers, x)
+        borrowed = sw._experts.borrowed and len(sw._experts.lent) == 3 and sw._experts.report()["in_place"] > 0
+        sw._experts.rest()
+        return borrowed
+
+    with torch.no_grad():
+        assert rollout()
+        pc.buffers = pc.free() - floor - 0.5
+        for _ in range(3):
+            _train(sw, layers, x)
+            pc.clock += 60
+            assert pc.free() > floor and rollout()
+
+        def grow():
+            pc.others += 0.4
+            pc.clock += 2
+        kept = {n: p.clone() for n, p in layers.named_parameters() if n.startswith(("0.", "3.", "4."))}
+        _train(sw, layers, x, grow)
+        assert not sw.__dict__.get("_lent") and freed == [1] and pc.free() > floor
+        now = dict(layers.named_parameters())
+        assert all(torch.equal(now[n], p) for n, p in kept.items())
+
+
+def test_the_ram_is_read_once_a_second_and_only_while_copies_are_held(card, nf4, home, monkeypatch):
+    layers, sw = _model(Placed, (1, 2))
+    pc, x, reads = _Machine(monkeypatch, sw, 32, 8), torch.randn(4, _HIDDEN), []
+    monkeypatch.setattr(mod, "_ram_is_low", lambda: reads.append(1) or False)
+    with torch.no_grad():
+        _train(sw, layers, x)
+        assert not reads
+        sw._lend_experts([oe.expert_stacks(b) for b in sw.blocks])
+        for _ in range(3):
+            _train(sw, layers, x)
+        assert len(reads) == 1
+        pc.clock += 1
+        _train(sw, layers, x)
+        assert len(reads) == 2
+
+
+@pytest.mark.parametrize("system, layers_locked, needed", [("linux", 30, False), ("win32", 20, False), ("win32", 30, True)])
+def test_windows_takes_the_copies_back_once_half_of_the_ram_is_page_locked(monkeypatch, system, layers_locked, needed):
+    from unsloth_zoo import memory_budget
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr(memory_budget, "host_memory_bytes", lambda: (64 << 30, 15 << 30))
+    monkeypatch.setattr(mod, "_host_memory", lambda: (64 << 30, 15 << 30))
+    monkeypatch.setattr(mod, "_pinned_ram", lambda: 5 << 30)
+    monkeypatch.setattr(mod, "sys", types.SimpleNamespace(platform = system))
+    assert mod._training_took(2 << 30, layers_locked << 30) is not needed
+
+
+def test_a_container_counts_its_own_limit(monkeypatch):
+    from unsloth_zoo import memory_budget
+    monkeypatch.delenv("LOCAL_WORLD_SIZE", raising = False)
+    monkeypatch.setattr("psutil.virtual_memory", lambda: types.SimpleNamespace(total = 256 << 30, available = 200 << 30))
+    monkeypatch.setattr(memory_budget, "_windows_commit_headroom", lambda: None)
+    monkeypatch.setattr(mod, "_pinned_ram", lambda: 5 << 30)
+    for free, taken in ((7, True), (3.5, False), (2.9, False)):
+        monkeypatch.setattr(memory_budget, "_cgroup_memory_bounds", lambda: (32 << 30, int(free * (1 << 30))))
+        assert mod._ram_is_short() and mod._training_took(2 << 30, 0) is taken
+
+
 @pytest.mark.parametrize("system, release, timed", [
-    ("linux", "6.8.0-generic", True), ("linux", "5.15.167.4-microsoft-standard-WSL2", False), ("win32", "11", False)])
-def test_wsl_and_windows_were_not_timed(monkeypatch, system, release, timed):
+    ("linux", "6.8.0-generic", {(8, 6), (12, 0)}), ("linux", "5.15.167.4-microsoft-standard-WSL2", set()),
+    ("win32", "11", {(12, 0)}), ("darwin", "25.0", set())])
+def test_the_timed_cards_of_a_system(monkeypatch, system, release, timed):
     monkeypatch.setattr(oe, "sys", types.SimpleNamespace(platform = system))
     monkeypatch.setattr(oe, "platform", types.SimpleNamespace(release = lambda: release))
-    assert oe._timed_system() is timed
+    assert set(oe._timed_cards()) == timed
 
 
 @pytest.mark.parametrize("nested", [False, True])

@@ -37,6 +37,25 @@ def source_shapes(folder, *, vlm=False):
     return shapes
 
 
+def transformers_shapes(config, *, vlm=False):
+    """The names and shapes that transformers saves this model in; nothing is allocated for it."""
+    import torch
+    import transformers
+
+    config = {key: value for key, value in config.items() if key not in ("quantization", "quantization_config")}
+    model_class = transformers.AutoModelForImageTextToText if vlm else transformers.AutoModelForCausalLM
+    with torch.device("meta"):
+        model = model_class.from_config(transformers.AutoConfig.for_model(**config))
+    state = model.state_dict()
+    try:
+        from transformers.core_model_loading import revert_weight_conversion
+    except ImportError:
+        pass  # transformers 4 has the names of the files
+    else:
+        state = revert_weight_conversion(model, state)
+    return {name: tuple(value.shape) for name, value in state.items()}
+
+
 def _lines(value):
     found, constants = [], set()
     for axis in range(max(value.ndim, 1)):
@@ -153,6 +172,21 @@ def base_layout(shapes, sanitize, parameters, trained=()):
         if len({(piece[3], piece[6]) for piece in pieces}) != 1 or [piece[4] for piece in pieces] + [pieces[0][6]] != ends:
             return None
     return layout
+
+
+def restore_gpt_oss_experts(weights):
+    for name in tuple(weights):
+        if not name.endswith(".mlp.experts.gate_proj.weight"):
+            continue
+        prefix = name.removesuffix("gate_proj.weight")
+        gate = weights.pop(name).swapaxes(-1, -2)
+        up = weights.pop(prefix + "up_proj.weight").swapaxes(-1, -2)
+        weights[prefix + "gate_up_proj"] = mx.stack([gate, up], axis=-1).flatten(-2)
+        weights[prefix + "down_proj"] = weights.pop(prefix + "down_proj.weight").swapaxes(-1, -2)
+        gate_bias = weights.pop(prefix + "gate_proj.bias")
+        up_bias = weights.pop(prefix + "up_proj.bias")
+        weights[prefix + "gate_up_proj_bias"] = mx.stack([gate_bias, up_bias], axis=-1).flatten(-2)
+        weights[prefix + "down_proj_bias"] = weights.pop(prefix + "down_proj.bias")
 
 
 def to_base(weights, layout, shapes):

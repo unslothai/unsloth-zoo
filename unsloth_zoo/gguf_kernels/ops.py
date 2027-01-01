@@ -368,10 +368,28 @@ def _native_bf16(index):
     return native
 
 
+class _GraphTables:
+    """Device index -> decode table, as attributes that a compiled graph reads."""
+
+
+_GRAPH_TABLES = _GraphTables()
+
+
 @torch.compiler.assume_constant_result
+def _build_graph_table(index):
+    # At trace time, never inside the compiled graph.
+    if not hasattr(_GRAPH_TABLES, f"cuda_{index}"):
+        tab = _table(torch.device("cuda", index))
+        # As torch._dynamo.mark_static and mark_static_address, which act on the graph while tracing.
+        tab._dynamo_static_indices = {0}
+        tab._dynamo_static_input_type = "unguarded"  # or CUDA graphs copy the table at every replay
+        setattr(_GRAPH_TABLES, f"cuda_{index}", tab)
+
+
 def _cuda_table(index):
-    # Graph constant: built once at trace time, never inside the compiled graph.
-    return _table(torch.device("cuda", index))
+    # torch 2.15+ puts the address of a constant tensor in the cache key: read as an attribute, a restart finds its graphs.
+    _build_graph_table(index)
+    return getattr(_GRAPH_TABLES, f"cuda_{index}")
 
 
 def _compiling():
@@ -1149,6 +1167,11 @@ def _add_after(out, addend):
 _FEW_ROWS = None  # unsloth's kernel for a few rows: each routed expert is read once, in one launch
 
 
+def _few_reads(few, packed):
+    """Whether few can read this gapped view: row and expert strides must be multiples of 16 bytes."""
+    return getattr(few, "READS_STRIDES", False) and packed.dim() == 3 and not (packed.stride(0) | packed.stride(1)) & 15
+
+
 def _few_rows(x, ggml_type, shape):
     global _FEW_ROWS
     if _FEW_ROWS is None:
@@ -1257,11 +1280,14 @@ def _grouped_impl(x, packed, ggml_type, shape, counts, trans_b, addend = None):
     if addend is not None:
         addend = addend.contiguous()
     few = _few_rows(x, ggml_type, shape) if trans_b else None
+    if few is not None and not _few_reads(few, packed):
+        packed = packed.contiguous()
     if few is not None and few.grouped_rows(
         x.contiguous(), packed, int(ggml_type), shape, counts.to(torch.int32).contiguous(), addend, out
     ):
         GROUPED_ADDEND_STATS["kernel"] += addend is not None
         return out
+    packed = packed.contiguous()
     if _grouped_gemv_ok(x, ggml_type, M, E, trans_b):
         try:
             with torch.cuda.device(x.device):
@@ -1600,7 +1626,8 @@ def grouped_addend(tensor):
 
 
 def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, counts: torch.Tensor, transpose_b: bool = True) -> torch.Tensor:
-    """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x."""
+    """Grouped GEMM on a packed (E, N, K) stack; x rows sorted by expert, counts[e] each; differentiable in x.
+    packed may be a view [E, N, row bytes] with gaps."""
     ggml_type = ggml_type_id(ggml_type)
     shape = [int(s) for s in shape]
     if len(shape) != 3:
@@ -1617,8 +1644,8 @@ def gguf_grouped_mm(x: torch.Tensor, packed: torch.Tensor, ggml_type, shape, cou
             tuple(box.tensor.shape) == (x.shape[0], shape[1] if transpose_b else shape[2]):
         box.used = True
         with _autocast_off(x):
-            return _grouped_impl(x, packed.contiguous(), ggml_type, tuple(shape), counts, transpose_b, box.tensor)
-    return _grouped_op(x, packed.contiguous(), ggml_type, shape, counts, transpose_b)
+            return _grouped_impl(x, packed, ggml_type, tuple(shape), counts, transpose_b, box.tensor)
+    return _grouped_op(x, packed, ggml_type, shape, counts, transpose_b)
 
 
 def gguf_kernels_available(device = None) -> bool:

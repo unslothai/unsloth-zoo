@@ -79,3 +79,23 @@ def test_kill_switch(monkeypatch):
     grads = _run(ToyMoE(0), x)
     assert MOE_GC_ROUTING_STATS == {}
     assert float((grads - ref_experts).abs().max()) > 1e-2
+
+
+def test_the_recompute_runs_under_the_replay_marker():
+    gcm.patch_checkpoint_function_routing()
+    seen = []
+
+    class Layer(torch.nn.Linear):
+        def forward(self, x):
+            seen.append((gcm.in_gradient_checkpoint_recompute(), gcm.gradient_checkpoint_replay_module() is self))
+            return super().forward(x)
+
+    layer = Layer(H, H)
+    x = _x().requires_grad_(True)
+    out = torch_checkpoint.checkpoint(layer, x, use_reentrant = True).sum()
+    out.backward(retain_graph = True)
+    once = layer.weight.grad.clone()
+    out.backward()
+    assert seen == [(False, False), (True, True), (True, True)]
+    assert not gcm.in_gradient_checkpoint_recompute()
+    torch.testing.assert_close(layer.weight.grad, 2 * once)

@@ -16,6 +16,7 @@ if not hasattr(modeling, "select_compression_indices"):
 pytest.importorskip("torch.nn.attention.flex_attention")
 
 from unsloth_zoo.temporary_patches import qwen4_exp as zoo  # noqa: E402
+from unsloth_zoo.temporary_patches.utils import torch_compile_with_fallback as REAL_COMPILE_WITH_FALLBACK  # noqa: E402
 
 BUDGET, RATIO = 32, 4
 
@@ -223,3 +224,44 @@ def test_dense_qwen4_compile_disabled_keeps_the_eager_indexer(compiled_owner, mo
     monkeypatch.delattr(modeling, "_UnslothRebound")
     assert zoo._topk_compiled_indexer(None, reference) is reference
     assert not wrapped
+
+
+@pytest.mark.parametrize("cache", ["dynamic", "static"])
+def test_dense_qwen4_layers_share_the_compiled_indexer(compiled_owner, monkeypatch, cache):
+    import unsloth_zoo.temporary_patches.utils as zoo_utils
+    from transformers import StaticCache
+    graphs, real_compile = [], torch.compile
+
+    def backend(gm, inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    monkeypatch.setattr(zoo_utils, "torch_compile_with_fallback", REAL_COMPILE_WITH_FALLBACK)
+    monkeypatch.setattr(zoo_utils, "UNSLOTH_COMPILE_DISABLE", False)
+    monkeypatch.setattr(torch, "compile", lambda function, fullgraph, dynamic, options: (
+        real_compile(function, fullgraph = fullgraph, dynamic = dynamic, backend = backend)))
+
+    def run(layers):
+        torch._dynamo.reset()
+        graphs.clear()
+        monkeypatch.setattr(zoo, "_TOPK_COMPILED_INDEXER", {})
+        model = _model(layers)
+        ids = torch.stack(_docs([12, 12], seed = 4))
+        kwargs = {}
+        if cache == "static":
+            kwargs["past_key_values"] = StaticCache(config = model.config, max_cache_len = 24)
+        with torch.no_grad():
+            out = model.generate(input_ids = ids, attention_mask = torch.ones_like(ids), max_new_tokens = 6,
+                                 min_new_tokens = 6, do_sample = False, output_logits = True,
+                                 return_dict_in_generate = True, **kwargs)
+        return torch.stack(out.logits), len(graphs)
+
+    try:
+        _, one = run(1)
+        logits, four = run(4)
+        monkeypatch.setenv("UNSLOTH_QWEN4_QSA_COMPILED_INDEXER", "0")
+        eager, none = run(4)
+    finally:
+        torch._dynamo.reset()
+    assert none == 0 and 0 < four <= one + 1, (one, four)
+    torch.testing.assert_close(logits, eager, atol = 1e-5, rtol = 1e-5)

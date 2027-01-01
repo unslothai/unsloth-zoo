@@ -1759,6 +1759,23 @@ def test_mtp_plain_calibration_is_long_enough_to_time(max_window):
     assert c.plan([row]) == RoundPlan("plain", 3)
 
 
+def test_controller_does_not_spend_two_plain_steps_calibrating_a_two_token_tail():
+    controller = DraftController(max_depth=15, max_copy=16, can_copy=True)
+    controller.min_rows = 8
+    for _ in range(4):
+        stats = controller.new_reply()
+        controller.record_round(
+            RoundPlan("round", rows=(RowPlan("draft", 7),), tree=8, controller_depth=15),
+            [RowState(stats, can_draft=True, remaining=100)], [2], seconds=0.063,
+        )
+        state = RowState(stats, can_draft=True, remaining=2)
+        plan = controller.plan([state])
+        assert plan.kind == "round" and plan.rows == (RowPlan("draft", 1),)
+        controller.record_round(plan, [state], [1], seconds=0.060)
+    assert controller.plan([RowState(controller.new_reply(), can_draft=True, remaining=1)]) == RoundPlan("plain", 1)
+    assert controller.plan([RowState(controller.new_reply(), can_draft=True, remaining=3)]) == RoundPlan("plain", 3)
+
+
 @pytest.mark.parametrize("priced", [False, True])
 def test_mtp_retries_deeper_positions_an_earlier_load_rejected(priced):
     c, row = _native_mtp([[0.016] * 5] + ([[0.020] * 5, [0.024] * 5] if priced else []))
@@ -2405,7 +2422,7 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         poor.draft[position].value = 0.8
     assert planned(sized, poor) == (8, 8)
     from unsloth_zoo.mlx import speculative
-    for dense, remaining, expected in ((False, 64, (8, 8)), (True, 64, (8, 8)), (True, 2, (0, 2))):
+    for dense, remaining in ((False, 64), (True, 64), (True, 2)):
         fresh = DraftController(max_depth = 7)
         row = speculative._Row(speculative.EngineRow(None, 1, [1, 2], max_tokens=remaining + 1), fresh)
         reply(0.8, row.state.stats)
@@ -2416,7 +2433,7 @@ def test_a_sized_budget_hands_the_controller_poor_drafts():
         seen, calls = [], []
         row.proposer.propose = lambda toks, n, c=calls: c.append(1) or [7, 8]
         engine._round = lambda plan, states: seen.append((plan.tree, plan.tree or plan.width, row.draft.tree_rows, states[0].copy_available)) or [row.take([2, 3])]
-        assert next(engine.step()).tokens == [2, 3] and seen == [(*expected, expected[0], 2 * dense)] and bool(calls) == dense
+        assert next(engine.step()).tokens == [2, 3] and seen == [(8, 8, 8, 2 * dense)] and bool(calls) == dense
 
 
 def test_sized_tree_sampling_compares_timed_trees_against_plain():
@@ -2590,7 +2607,7 @@ def test_a_controller_capped_below_the_drafters_trained_depth_keeps_its_chain():
 
 
 @pytest.mark.parametrize("dense", [False, True])
-def test_a_reply_short_of_room_drafts_a_narrower_tree_or_none(dense):
+def test_a_reply_with_two_tokens_left_can_still_offer_a_tree(monkeypatch, dense):
     from unsloth_zoo.mlx.speculative import (
         ContextDrafter, DraftController, RoundPlan, RowPlan, RowState, SizedTreeBudget, SpeculativeEngine, _initial_tree_rows,
     )
@@ -2605,8 +2622,13 @@ def test_a_reply_short_of_room_drafts_a_narrower_tree_or_none(dense):
     first = lambda left: _initial_tree_rows(lm, controller, drafter, SimpleNamespace(
         drafts = True, sampling = SimpleNamespace(temperature = 0), processors = [], cache = [], max_tokens = left + 1, emitted = 1))
     later = lambda left: engine._tree_plan(RoundPlan("round", rows = (RowPlan("draft", 7),)), [RowState(controller.new_reply(), remaining = left)]).tree
-    for left, rows in ((1, 0), (2, 0), (7, 0), (8, 8), (15, 8), (16, 16)) if dense else ((1, 0), (2, 16), (16, 16)):
+    for left, rows in ((1, 0), (2, 16), (7, 16), (8, 16), (15, 16), (16, 16)):
         assert (first(left), later(left)) == (rows, rows), left
+    with monkeypatch.context() as fit:
+        fit.setattr(I, "tree_verify_fits", lambda lm, cache, rows: rows == 8)
+        assert first(16) == later(16) == 0
+        fit.setattr(drafter.tree_budget, "choose", lambda room: 16 if room is None else 8)
+        assert first(16) == later(16) == (0 if dense else 8)
     for ema in controller.draft_acceptance:
         ema.value = 0.01
     assert first(20) == 0
@@ -3135,6 +3157,22 @@ def test_attention_tree_prices_a_wide_copy_as_one_pass():
     assert engine._attention_copy_plan(state, budget).rows == (RowPlan("copy", 7),)
 
 
+@pytest.mark.parametrize("copyable", [False, True])
+def test_attention_tree_copy_prices_only_tokens_left(copyable):
+    budget = SizedTreeBudget({8: 0.070}, frontier=True, compare_chain=True)
+    engine = _attention_steps(SimpleNamespace(tree_budget=budget))
+    state = engine._rows[0].state
+    state.stats.copy, state.copy_available = _Ema(0.99), 4
+    engine.controller.verify_cost[1] = {5: _Ema(0.055, 2)}
+    for _ in range(budget.RATE_ROUNDS):
+        budget.observe(8, {1, 2} if copyable else set(range(1, 8)), 0.070)
+        budget.observe_copyable(8, 8 if copyable else 3)
+    state.remaining = 8
+    assert engine._attention_copy_plan(state, budget) is None
+    state.remaining = 5
+    assert engine._attention_copy_plan(state, budget).rows == (RowPlan("copy", 4),)
+
+
 @pytest.mark.parametrize("served, price, copied", [(16, 1.4, 15), (16, 3.0, 7), (0, 1.4, 7), (16, None, 7)])
 def test_attention_tree_prices_a_wide_copy_without_wide_trees(monkeypatch, served, price, copied):
     budget = SizedTreeBudget({8: 0.070}, frontier=True, compare_chain=True)
@@ -3291,7 +3329,7 @@ def test_attention_tree_warmup_keeps_a_wide_round_only_at_a_low_price(monkeypatc
         return budget.prior_work, budget._prices, budget._plain_prior, budget.calibration.alpha.tolist(), list(rounds)
     narrow, tried = warmed((3, 8), []), warmed((3, 8, 16), trial)
     assert narrow[4] == [(8, 3, 8, 7), (8, 8, 8, 7), "plain", "plain"]
-    assert tried[4] == narrow[4] + [(16, n, 16, 15) for n in ([16, 8] * 4)[:8 if len(trial) == 4 else 2 * len(trial) - 1]]
+    assert tried[4] == narrow[4] + [(n, n, 16, 15) for n in ([16, 8] * 4)[:8 if len(trial) == 4 else 2 * len(trial) - 1]]
     if offers:
         assert tried[0] == pytest.approx({**narrow[0], 16: 1.12}) and tried[1] == tried[0] and tried[2:4] == (0.05, S.TreeCalibration(15).alpha.tolist())
     else:
@@ -3321,8 +3359,9 @@ def test_wide_split_tree_masks_need_a_probe_of_their_own(monkeypatch, on_nax, na
         assert I.split_tree_widths(*args, (3, 8, 16)) == (3, 8)
     assert asked[1:] == [("tree16", "probe_wide_split_tree_attention")]
     monkeypatch.setattr(attention, "split_verify_attention_supported", lambda *_: True)
-    monkeypatch.setattr(attention, "split_verify_attention", lambda *_, mask: mask)
+    monkeypatch.setattr(attention, "split_verify_attention", lambda *_, mask, tree_rows: mask)
     monkeypatch.setattr(attention, "_split_tree_nax", lambda *_: "nax")
+    monkeypatch.setattr(attention, "_split_tree_steel_rows", lambda *_: 0)
     queries = S.mx.zeros((1, 32, 16, 128), dtype=S.mx.bfloat16)
     launched = lambda: [I._split_tree_attention(queries[:, :, :rows], keys, keys, 1.0, "split") for rows in (8, 16)]
     served = "nax" if nax_passes else "split"
@@ -3343,27 +3382,28 @@ def test_attention_tree_verifies_on_the_faster_lanes(monkeypatch, width, lanes, 
     assert seen == [fast] and not fast_lane_verify.get()
 
 
-@pytest.mark.parametrize("width, last_depth, compare, causal", [
-    (5, 4, True, True), (8, 7, True, True), (5, 3, True, False), (9, 8, True, False), (5, 4, False, False),
+@pytest.mark.parametrize("width, last_depth, compare, fast", [
+    (5, 4, True, False), (8, 7, True, True), (5, 3, True, False), (9, 8, True, False), (5, 4, False, True),
 ])
-def test_attention_tree_verifies_a_linear_prefix_as_a_chain(monkeypatch, width, last_depth, compare, causal):
+def test_attention_tree_forwards_size_to_verify_attention_tree(monkeypatch, width, last_depth, compare, fast):
     mx = S.mx
-    engine = _attention_steps(SimpleNamespace(attention_tree=True, sized_trees=True, fast_verify=False,
+    engine = _attention_steps(SimpleNamespace(attention_tree=True, sized_trees=True, fast_verify=fast,
                                               tree_budget=SizedTreeBudget({width: 1.0}, compare_chain=compare)))
     engine._cache = []
     engine._kwargs = lambda: {}
     engine._hidden = lambda out: out.hidden
     chain = engine._verify = Mock(return_value=(1, 2, 3))
+    size = Mock(return_value=width)
     attention = Mock(return_value=(SimpleNamespace(logits=4, hidden=5), 6))
     monkeypatch.setattr(I, "verify_attention_tree", attention)
     ids = mx.arange(10)[None]
     depth = mx.array([*range(width - 1), last_depth, *([0] * (10 - width))])
     block = I.TreeBlock(depth, depth[:, None], depth, depth)
-    assert engine._verify_tree(ids, block, lambda: width) == ((1, 2, 3) if causal else (4, 5, 6))
-    native = chain if causal else attention
-    selected = native.call_args.args[0 if causal else 1]
-    assert selected.tolist() == ids[:, :width].tolist()
-    assert (chain.call_count, attention.call_count) == ((1, 0) if causal else (0, 1))
+    assert engine._verify_tree(ids, block, size) == (4, 5, 6)
+    size.assert_not_called()
+    assert chain.call_count == 0 and attention.call_count == 1
+    assert attention.call_args.args[:5] == (engine.lm, ids, engine._cache, block, size)
+    assert attention.call_args.kwargs == {"require_split": not fast}
 
 
 def test_attention_tree_switches_routes_on_the_prefetched_lattice(monkeypatch):
@@ -3438,6 +3478,23 @@ def test_attention_tree_predraft_uses_the_rows_it_can_verify(width):
     block_size(16)
 
 
+@pytest.fixture
+def tree_accept(monkeypatch):
+    mx = S.mx
+    if mx.metal.is_available():
+        return
+
+    def walk(tree, target):
+        path = [0]
+        for i, (parent, token) in enumerate(zip(tree.parent.tolist(), tree.tokens.tolist())):
+            if parent == path[-1] and token == target[parent].item():
+                path.append(i)
+        return mx.array(path + [0] * (tree.tokens.size - len(path))), mx.array([len(path) - 1, path[-1]])
+
+    monkeypatch.setattr(I, "draft_tree_accept", walk)
+
+
+@pytest.mark.usefixtures("tree_accept")
 @pytest.mark.parametrize("remaining, short, offered", [(10, True, True), (9, False, True), (8, False, True), (10, True, False)])
 def test_attention_tree_round_predrafts_the_offered_width(remaining, short, offered):
     mx = S.mx
@@ -3481,9 +3538,11 @@ def test_attention_tree_round_predrafts_the_offered_width(remaining, short, offe
         drafter._draft.head_shape.assert_called_once_with(1, 7, None, hidden)
 
 
+@pytest.mark.usefixtures("tree_accept")
+@pytest.mark.parametrize("stop", [None, 4])
 @pytest.mark.parametrize("remaining, branch, taken, compare", [
     (None, 0, 8, True), (8, 0, 8, True), (7, 0, 7, True), (3, 0, 3, True), (8, 1, 7, True), (8, 2, 6, True), (4, 5, 3, True), (8, 0, 8, False), (8, 1, 7, False)])
-def test_attention_tree_round_verifies_no_row_past_the_reply(remaining, branch, taken, compare):
+def test_attention_tree_round_cuts_the_commit_at_the_reply_limit(monkeypatch, remaining, branch, taken, compare, stop):
     mx, indices = S.mx, S.mx.arange(8)
     # A chain, its last `branch` rows moved beside row 1.
     depth, parent = (mx.where(indices < 8 - branch, chain, other) for chain, other in ((indices, 1), (indices - 1, 0)))
@@ -3492,13 +3551,25 @@ def test_attention_tree_round_verifies_no_row_past_the_reply(remaining, branch, 
                               tree=lambda *_: tree, _draft=Mock(), predraft=Mock(), push=Mock(), prefetch=Mock())
     engine = _attention_steps(drafter)
     engine._cache, row = [], engine._rows[0]
+    budget = drafter.tree_budget
+    budget.calibration = S.TreeCalibration(7)
+    monkeypatch.setattr(I, "first_use_work", lambda: 0)
     row.draft, row.state.remaining = S.ContextRow([]), remaining
+    row.proposer, row.state.copy_available = SimpleNamespace(propose=lambda *_: [2]), 1
     row.max_tokens = None if remaining is None else row.emitted + remaining
-    engine._verify_tree = lambda inputs, block, size: (mx.zeros((1, size(), 16)), mx.zeros((1, 8, 2)), Mock())
+    if stop is not None:
+        row.stop_tokens = {stop}
+        taken = min(taken, stop - 1)
+    txn = Mock()
+    engine._verify_tree = lambda inputs, block, size: (mx.zeros((1, size(), 16)), mx.zeros((1, 8, 2)), txn)
     engine._greedy_tree_target = lambda _, logits: mx.arange(2, 2 + logits.shape[0])
     assert engine._tree_round(RoundPlan("round", rows=(RowPlan("draft", 7),), tree=8), [row.state]) == [list(range(2, 2 + taken))]
-    assert row.finished == (taken == remaining) and row.draft_n == (remaining or 8) - 1
-    assert drafter.predraft.called == (not row.finished or not compare)
+    txn.commit.assert_called_once_with([taken])
+    assert row.finished == (stop is not None or taken == remaining) and row.draft_n == 7
+    assert budget._emitted.value == 8 - branch
+    assert budget._copyable[0].value == (8 - branch if compare else None)
+    assert budget.calibration._hits[:7 - branch, 0].tolist() == [1] * (7 - branch)
+    assert drafter.predraft.called == (not compare or remaining is None or remaining > 8 - branch)
     ends = row.finished or compare and remaining == taken + 1
     drafter.prefetch.assert_called_once_with([None if ends else row.draft])
 
@@ -3514,20 +3585,73 @@ def test_attention_tree_reply_ending_in_plain_steps_keeps_them(monkeypatch):
     plan = RoundPlan("round", rows=(RowPlan("draft", 7),))
     assert engine._tree_plan(plan, [row.state]).rows == (RowPlan("copy", 5),)
     row.attention_tree_fallback.plain_end = 40
+    row.state.copy_available = 0
     assert engine._tree_plan(plan, [row.state]) == RoundPlan("plain", 6)
+    row.emitted = 40
+    assert engine._tree_plan(plan, [row.state]).tree == 8
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+def test_copy_round_prefetches_next_tree_only_when_copy_run_ends(temperature):
+    from mlx_simulation import mlx_is_simulated
+
+    if temperature and mlx_is_simulated():
+        pytest.skip(reason = "The torch MLX simulator cannot represent the 64-bit sampling keys")
+    budget = SizedTreeBudget({3: 1.0, 8: 1.3}, frontier=True, compare_chain=True)
+    prefetched = []
+
+    class FakeDrafter:
+        tree_budget = budget
+
+        def push(self, draft, tokens, hidden):
+            pass
+
+        def prefetch(self, rows):
+            prefetched.append([(None if r is None else r.tree_rows) for r in rows])
+
+    for still_matches, plain_left, left, expected, no_trees in (
+        (True, None, 30, [None], ""), (False, None, 30, [8], ""), (False, 3, 30, [None], ""), (False, 2, 30, [8], ""),
+        (False, 2, 6, [8], ""), (False, None, 6, [8], ""),
+        (False, None, 2, [8], ""), (False, None, 1, [None], ""), (False, None, 0, [None], ""),
+        (False, None, 30, [None], "refused"), (False, None, 30, [None], "fixed depth"),
+    ):
+        prefetched.clear()
+        engine = _attention_steps(FakeDrafter())
+        engine._cache = []
+        engine._attention_tree_refused = no_trees == "refused"
+        engine.controller.fixed_depth = no_trees == "fixed depth"
+        row = engine._rows[0]
+        row.sample = S._RowSampler(S.SamplingParams(temperature=temperature, seed=5))
+        if plain_left is not None:
+            row.attention_tree_fallback = S._AttentionTreeFallback()
+            row.attention_tree_fallback.plain_end = row.emitted + plain_left
+        row.draft = S.ContextRow([])
+        row.proposer = SimpleNamespace(propose=lambda toks, n, m=still_matches: [9] if (m or len(toks) == 1) else [])
+        row.tokens = [1]
+        row.pending = 1
+        row.max_tokens = row.emitted + 2 + left
+        txn = Mock()
+        logits = S.mx.full((1, 2, 16), -S.mx.inf)
+        logits[0, 0, 9] = 10.0
+        logits[0, 1, 7] = 10.0
+        engine._verify = lambda inp: (logits, S.mx.zeros((1, 2, 4)), txn)
+        plan = RoundPlan("round", rows=(RowPlan("copy", 1),))
+        assert engine._round(plan, engine._states()) == [[9, 7]]
+        txn.commit.assert_called_once_with([2])
+        assert prefetched == [expected]
 
 
 @pytest.mark.parametrize("fast_verify, ready, widths, remaining, expected, compare", [
     (False, True, (4, 8), 64, 8, True),
     (False, True, (8, 17), 64, 0, True),
     (False, True, (4, 8, 16), 16, 16, True),
-    (False, True, (4, 8, 16), 15, 8, True),
-    (False, True, (4, 8, 16), 7, 8, True),
+    (False, True, (4, 8, 16), 15, 16, True),
+    (False, True, (4, 8, 16), 7, 16, True),
     (False, True, (4, 8), 7, 8, True),
     (False, True, (4, 8), 4, 8, True),
     (False, False, (4, 8), 64, 0, True),
     (True, False, (8, 12), 64, 12, True),
-    (False, True, (4, 8), 3, 0, True),
+    (False, True, (4, 8), 3, 8, True),
     (True, True, (3, 8), 6, 0, False),
 ])
 def test_attention_tree_default_requires_a_split_kernel_for_every_width(monkeypatch, fast_verify, ready, widths, remaining, expected, compare):

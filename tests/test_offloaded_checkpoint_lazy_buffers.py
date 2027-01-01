@@ -121,3 +121,12 @@ def test_reset_frees_grown_slot_storage(spied, monkeypatch):
         assert held is None or held.untyped_storage().nbytes() == gpu_initial
         assert slots[1].numel() == gc_module.INITIAL_GPU_BUFFER_SIZE and slots[1].dtype == torch.bfloat16
     assert {index for _, index in touched} == {1}, touched
+
+
+def test_a_reset_after_an_interrupted_reset_fills_the_missing_slot(spied):
+    gc_module, _ = spied
+    count, size = gc_module.INITIAL_CPU_BUFFER_COUNT, gc_module.INITIAL_CPU_BUFFER_SIZE
+    gc_module.CPU_BUFFERS[3] = None  # Ctrl-C after the slot was freed, before its replacement
+    gc_module.reset_unsloth_gradient_checkpointing_buffers()
+    assert len(gc_module.CPU_BUFFERS) == count
+    assert {(b.numel(), b.dtype) for b in gc_module.CPU_BUFFERS} == {(size, torch.bfloat16)}

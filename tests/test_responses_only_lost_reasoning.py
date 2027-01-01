@@ -225,6 +225,7 @@ def test_a_pickled_masker_still_leaves_them_out():
     copy = pickle.loads(pickle.dumps(masker))
     row = {"input_ids": [tokenizer(tokenizer.apply_chat_template(CHAT, tokenize = False), add_special_tokens = False).input_ids]}
     assert copy.finds_lost_reasoning and copy(row) == masker(row) and list(copy(row)) == ["labels"]
+    assert copy.reasoning_opener == masker.reasoning_opener == "<think>"
 
 
 def test_a_pickled_masker_still_knows_that_rows_are_packed():
@@ -269,3 +270,12 @@ def test_a_chat_cut_before_its_reasoning_is_judged_by_the_whole_split(capfd, oth
     trained = _train(trainer)
     assert len(trained) == len(others) + kept
     assert ("1 row that max_length cuts" in capfd.readouterr().out) != kept
+
+
+@pytest.mark.parametrize("template, opener", [
+    (QWEN3, "<think>"), (GEMMA4, "<|channel>thought"), (KEEPS, None),
+], ids = ["Qwen3", "Gemma 4", "keeps it"])
+def test_the_masker_tells_what_text_opens_reasoning(template, opener):
+    masker = train_on_responses_only(
+        None, "<|im_start|>user\n", "<|im_start|>assistant\n", tokenizer = _tokenizer(template), return_function = True)
+    assert (masker.finds_lost_reasoning, masker.reasoning_opener) == (opener is not None, opener)

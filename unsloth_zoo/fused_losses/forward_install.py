@@ -42,6 +42,7 @@ from .ast_rewriter import (
 from .cross_entropy_loss import unsloth_count_aware_cross_entropy, unsloth_loss_count_kwargs
 from .forward_adapter import EMPTY_LOGITS, unsloth_fused_lm_head_loss
 from .aux_loss import rewrite_aux_loss_ga, unscaled_extra_loss_terms, unsloth_ga_scale_aux_loss
+from unsloth_zoo.model_patches_on_import import WATCHED, run_model_patches
 from unsloth_zoo.model_marker import is_unsloth_model, mark_model, require_model_marker
 
 
@@ -511,20 +512,23 @@ class _ModelingLoader(importlib.abc.Loader):
 
     def exec_module(self, module):
         self._inner.exec_module(module)
+        name = getattr(module, "__name__", "")
         try:
-            install_for_module(module)
+            if ".modeling_" in name:
+                install_for_module(module)
         except Exception as exc:
             logger.debug(
                 "unsloth fused-forward install_for_module failed for %s: %s",
-                getattr(module, "__name__", "?"), exc,
+                name, exc,
             )
+        run_model_patches(name)
 
 
 class _ModelingFinder(importlib.abc.MetaPathFinder):
     PREFIX = "transformers.models."
 
     def find_spec(self, fullname, path, target=None):
-        if not (fullname.startswith(self.PREFIX) and ".modeling_" in fullname):
+        if not (fullname.startswith(self.PREFIX) and ".modeling_" in fullname or fullname in WATCHED):
             return None
         if fullname in sys.modules:
             return None

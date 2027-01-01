@@ -3,7 +3,12 @@
 
 """For no accelerator or UNSLOTH_FORCE_CPU=1; else not imported."""
 
-from unsloth_zoo.tokenizers_from_transformers_5 import before_transformers_5, coerce_list_extra_special_tokens, patch_tokenizers_backend_class
+from unsloth_zoo.tokenizers_from_transformers_5 import (
+    before_transformers_5,
+    coerce_list_extra_special_tokens,
+    patch_named_tokenizers_from_transformers_5,
+    patch_tokenizers_backend_class,
+)
 from .runtime import (
     apply_cpu_security_patches,
     cpu_capabilities,
@@ -24,4 +29,5 @@ apply_cpu_security_patches()
 if before_transformers_5():
     coerce_list_extra_special_tokens()
 patch_tokenizers_backend_class()
+patch_named_tokenizers_from_transformers_5()
 patch_pillow_gray16()

@@ -4,7 +4,7 @@
 # Evaluating `str | Path` annotations is a TypeError on Python 3.9.
 from __future__ import annotations
 
-__version__ = "2026.12.15"
+__version__ = "2026.12.16"
 
 import os
 import multiprocessing
