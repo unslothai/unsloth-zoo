@@ -10226,8 +10226,8 @@ class MLXCPOTrainer(MLXTrainer):
 def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_func=None):
     from .distill import chatml_row
     from .utils import (
-        _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _normalize_mlx_messages,
-        _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
+        _apply_mlx_text_label_masks, _looks_like_mlx_chat_messages, _looks_like_mlx_chat_value, _no_chat_error,
+        _normalize_mlx_messages, _row_chat, _tokenize_mlx_prompt_completion_row, _vlm_row_template_options,
     )
 
     field = getattr(config, "dataset_text_field", "text")
@@ -10236,12 +10236,12 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
     def prompt_text(row, prompt):
         if not _looks_like_mlx_chat_value(prompt):
             return prompt
-        turns = _normalize_mlx_messages(prompt, is_vlm=False)
+        turns = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer, row=row)
         return tokenizer.apply_chat_template(turns, add_generation_prompt=True, tokenize=False,
                                              **_vlm_row_template_options(row, turns))
 
     def chat(row):
-        messages = _row_chat(row if row.get("messages") else {**row, "messages": None})
+        messages = _row_chat(row if row.get("messages") else {**row, "messages": None}, tokenizer)
         return None if messages is None else _normalize_mlx_messages(messages, is_vlm=False)
 
     def prompt_length(row, ids, prompt, messages):
@@ -10294,6 +10294,8 @@ def _chatml_rows(dataset, tokenizer, max_length=None, config=None, formatting_fu
                     ids.append(eos)
                 return truncate({"input_ids": ids})
             if messages is None:
+                if error := _no_chat_error(row):
+                    raise error
                 return dict(row)
             ids, cut = chatml_row(tokenizer, messages, max_length, prompt_text(row, prompt), _vlm_row_template_options(row, messages))
             if not cut:
@@ -10585,7 +10587,8 @@ def _distillation_prompt_rows(dataset, tokenizer, chat_template_kwargs=None, for
         _refuse_images(row)
         marker = int(tokenizer.eos_token_id) if staged is None else staged(row)
         if _is_conversational_prompt(prompt):
-            messages = _normalize_mlx_messages(prompt, is_vlm=False)
+            own = {**(chat_template_kwargs or {}), **(row.get("chat_template_kwargs") or {})}
+            messages = _normalize_mlx_messages(prompt, is_vlm=False, target=tokenizer, row={**row, "chat_template_kwargs": own})
             options = {**(chat_template_kwargs or {}), **_vlm_row_template_options(row, messages)}
             options["tokenize"] = True
             if messages[-1].get("role") == "assistant":

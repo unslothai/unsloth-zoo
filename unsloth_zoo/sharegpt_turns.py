@@ -153,3 +153,103 @@ def _standardize_named_turns(row):
     ): return {"conversations" : turns}
     return {"conversations" : _standardize_turns(turns, row)}
 pass
+
+
+_TEMPLATE_ROLES = ("system", "user", "assistant", "tool")
+
+
+class _ChatReader:
+    # All Unsloth Zoo code licensed under LGPLv3
+    def __init__(self, render, template):
+        self.render, self.template = render, template
+        # Dicts, not sets: they pickle in one order, so `dataset.map` finds its cache again.
+        self.checked = dict.fromkeys(("system", "tool"), True)
+        self.shown = dict.fromkeys(_TEMPLATE_ROLES, True)
+        self.options, self.others = "", {}
+
+    def __call__(self, turns, renamed = False, row = None):
+        known = self.checked if renamed else self.shown
+        for turn in turns:
+            if not isinstance(turn, dict) or turn.get("role") not in known: return self._read(turns, renamed, row or {})
+        return turns
+
+    def _read(self, turns, renamed, row):
+        if not all(isinstance(turn, dict) for turn in turns): return turns
+        own = row.get("chat_template_kwargs") or {}
+        options = repr((row.get("tools"), own))
+        if options != self.options: self.options, self.others = options, {}
+        if any(turn.get("role") is None and turn.get("from") is not None for turn in turns):
+            turns, renamed = [_role_and_content(turn) for turn in turns], True
+        template = str(own.get("chat_template") or self.template or "")
+        names = [turn.get("role") for turn in turns]
+        quotes = lambda name: f"'{name}'" in template or f'"{name}"' in template
+        aliases = [i for i, name in enumerate(names) if self._means_another(name)]
+        # All or none: a template may know `human` and read every other name as the answer.
+        keep = any(quotes(names[i]) for i in aliases) and \
+            not any(turns[i].get("content") and self._leaves_out(turns, i, row) for i in aliases)
+        if not keep and (aliases or any(
+            type(name) is str and _normalize_role_alias(name) in _TOOL_ROLE_NAMES and self._leaves_out(turns, i, row)
+            for i, name in enumerate(names)
+        )): turns, renamed = _standardize_turns(turns, {}), True
+        known = self.checked if renamed else self.shown
+        for i, turn in enumerate(turns):
+            role = turn.get("role")
+            if role in known or not (turn.get("content") or turn.get("tool_calls")): continue
+            if role == "user" and quotes("human") and not quotes("user") or self._leaves_out(turns, i, row):
+                raise ValueError(
+                    f"Unsloth: Your chat template leaves out turns with the role {role!r}, so they would not be trained, "
+                    f"for example: {str(turn.get('content') or turn['tool_calls'])[:200]!r}. Rename the role, leave these "
+                    f"rows out with `dataset.filter`, or use a chat template that reads `role` and `content` and knows it."
+                )
+        return turns
+
+    @staticmethod
+    def _means_another(name):
+        return type(name) is str and _CHAT_ROLE_ALIASES.get(_normalize_role_alias(name), name) != name
+
+    def _leaves_out(self, turns, i, row):
+        role = turns[i].get("role")
+        # gpt-oss reads `developer` in the first turn only.
+        place = role, min(i, 2)
+        if place in self.others: return self.others[place]
+        left_out = self._same_without(turns, i, row)
+        if left_out is not None and (turns[i].get("content") or turns[i].get("tool_calls")):
+            if role not in _TEMPLATE_ROLES: self.others[place] = left_out
+            elif not left_out: self.checked[role] = True
+        return left_out
+
+    def _same_without(self, turns, i, row):
+        known, text = (self.checked, self.shown), None
+        # `render` may come back here for the same turns.
+        self.checked = self.shown = {**self.shown, **{turn.get("role") : True for turn in turns}}
+        try:
+            for start in ([], [{"role" : "user", "content" : "Hi"}]):
+                try:
+                    text = self.render(start + turns, row)
+                    return text == self.render(start + turns[:i] + turns[i + 1:], row)
+                except Exception: continue
+            return None if text is None else False
+        finally:
+            self.checked, self.shown = known
+pass
+
+
+def _read_pair(read, prompt, completion):
+    # All Unsloth Zoo code licensed under LGPLv3
+    if not (isinstance(prompt, list) and isinstance(completion, list)):
+        return tuple(read(half) if isinstance(half, list) else half for half in (prompt, completion))
+    chat = prompt + completion
+    turns = read(chat)
+    return (prompt, completion) if turns is chat else (turns[:len(prompt)], turns[len(prompt):])
+pass
+
+
+def _role_and_content(turn):
+    # All Unsloth Zoo code licensed under LGPLv3
+    turn = {key : value for key, value in turn.items() if value is not None}
+    if "role" not in turn and "from" in turn: turn["role"] = turn.pop("from")
+    if "content" not in turn:
+        key = next((key for key in ("value", "text") if key in turn), None)
+        if key is not None: turn["content"] = turn.pop(key)
+    return turn
+pass

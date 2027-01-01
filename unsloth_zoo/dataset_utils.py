@@ -3646,6 +3646,34 @@ def _has_other_role_names(dataset, key):
 pass
 
 
+def _refuse_filled(row, names):
+    for name in names:
+        if row[name] is not None:
+            raise ValueError(
+                f"Unsloth: `{name}` is None in the first row, but not in this one: {str(row[name])[:200]}. Put all chats "
+                f"into one column, or leave the rows without `{name}` out with `dataset.filter`."
+            )
+    return {}
+pass
+
+
+def _without_empty_columns(dataset, text_field):
+    # All Unsloth Zoo code licensed under LGPLv3
+    first = next(iter(dataset), {})
+    if "input_ids" in first or "labels" in first or _first_conversation_turn(first) is None: return dataset
+    has = lambda name: first.get(name) is not None
+    if has("messages") or has(text_field) or (has("prompt") and has("completion")): return dataset
+    names = [name for name in first if name in ("messages", "prompt", "completion", text_field) and first[name] is None]
+    if not names: return dataset
+    if isinstance(dataset, IterableDataset):
+        return dataset.map(_refuse_filled, fn_kwargs = {"names" : names}, remove_columns = names)
+    for name in names:
+        if dataset.data.column(name).null_count < len(dataset.data):
+            for value in dataset[name]: _refuse_filled({name : value}, [name])
+    return dataset.remove_columns(names)
+pass
+
+
 def _conversations_as_messages(dataset, num_proc = None):
     """`conversations` as `messages`: role / content turns as they are, ShareGPT's keys and role names standardized."""
     # All Unsloth Zoo code licensed under LGPLv3
@@ -4420,7 +4448,7 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
-    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
@@ -4463,6 +4491,8 @@ def sft_prepare_dataset(
     do_prompt_completion = False
     do_messages = False
 
+    if formatting_func is None: dataset = _without_empty_columns(dataset, dataset_text_field)
+    from_other_keys = False
     # A list of the set would follow PYTHONHASHSEED and miss the datasets cache.
     source_column_names = list(next(iter(dataset)).keys())
     column_names = set(source_column_names)
@@ -4496,7 +4526,7 @@ def sft_prepare_dataset(
         formatting_func is None and "messages" in column_names and \
         isinstance(_first_messages := next(iter(dataset))["messages"], list) and \
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
-        "role" in _first_messages[0]:
+        ("role" in _first_messages[0] or "from" in _first_messages[0] and "value" in _first_messages[0]):
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
     elif dataset_text_field not in column_names and formatting_func is None and "messages" not in column_names and \
@@ -4504,7 +4534,7 @@ def sft_prepare_dataset(
         dataset = _conversations_as_messages(dataset, getattr(args, "dataset_num_proc", None))
         source_column_names = list(next(iter(dataset)).keys())
         column_names = set(source_column_names)
-        do_messages = True
+        do_messages = from_other_keys = True
     elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
         # As in TRL, the formatter wins over a text column that is already there.
         do_formatting_func = True
@@ -4713,21 +4743,37 @@ def sft_prepare_dataset(
             if training_chat_template is not None:
                 _shared_template_kwargs["chat_template"] = training_chat_template
 
-            def _clean_messages(messages):
+            from unsloth_zoo.sharegpt_turns import _ChatReader, _read_pair
+
+            def _with_parts(messages):
+                if not is_vlm: return messages
+                return [
+                    {**message, "content": [{"type": "text", "text": message["content"]}]}
+                    if isinstance(message, dict) and isinstance(message.get("content"), str) else message
+                    for message in messages
+                ]
+
+            read_turns = _ChatReader(
+                lambda messages, row: processing_class.apply_chat_template(_with_parts(messages), **{
+                    **(row.get("chat_template_kwargs") or {}), **_shared_template_kwargs, "tools": _row_tools(row) or None, "tokenize": False,
+                }),
+                _template_text(training_chat_template or chat_template),
+            )
+
+            def _without_none(messages):
                 # Arrow fills missing keys with None, which `is defined` template checks then index.
-                messages = [
+                return [
                     {k: v for k, v in message.items() if v is not None}
                     if isinstance(message, dict) else message
                     for message in messages
                 ]
-                if is_vlm:
-                    # Processor templates index content parts, not plain strings.
-                    messages = [
-                        {**message, "content": [{"type": "text", "text": message["content"]}]}
-                        if isinstance(message, dict) and isinstance(message.get("content"), str) else message
-                        for message in messages
-                    ]
-                return messages
+
+            def _clean_messages(messages, row = None):
+                return _with_parts(read_turns(_without_none(messages), from_other_keys, row))
+
+            def _clean_pair(row):
+                halves = _without_none(row["prompt"]), _without_none(row["completion"])
+                return map(_with_parts, _read_pair(lambda turns: read_turns(turns, row = row), *halves))
 
             stops = _ChatStops(tokenizer, lambda messages: processing_class.apply_chat_template(
                 _clean_messages(messages), tokenize = False, **_shared_template_kwargs,
@@ -4786,8 +4832,7 @@ def sft_prepare_dataset(
                     template_kwargs = {**(example.get("chat_template_kwargs") or {}), **_shared_template_kwargs}
                     # Llama renders tool instructions even for an empty list.
                     tools = _row_tools(example) or None
-                    prompt = _clean_messages(example["prompt"])
-                    completion = _clean_messages(example["completion"])
+                    prompt, completion = _clean_pair(example)
                     prompt_ids = processing_class.apply_chat_template(
                         prompt, tokenize=True,
                         add_generation_prompt=True, return_dict=False,
@@ -4826,8 +4871,8 @@ def sft_prepare_dataset(
                 groups = []
                 batch_rows = list(range(len(rows)))
                 if _is_conv:
-                    prompts = [_clean_messages(row["prompt"]) for row in rows]
-                    pcs = [prompt + _clean_messages(row["completion"]) for prompt, row in zip(prompts, rows)]
+                    prompts, completions = zip(*map(_clean_pair, rows))
+                    pcs = [prompt + completion for prompt, completion in zip(prompts, completions)]
                     groups = _shared_calls(rows, prompts, pcs)
                     if not groups: batch_rows = []
                 results = [None] * len(rows)
@@ -4841,7 +4886,7 @@ def sft_prepare_dataset(
                         )
                         if stops.answer is not None:
                             pc_ids, pc_masks = zip(*(
-                                _end_answer(rows[i]["completion"], *answer, rows[i].get("chat_template_kwargs"))
+                                _end_answer(completions[i], *answer, rows[i].get("chat_template_kwargs"))
                                 for i, *answer in zip(batch_rows, pc_ids, pc_masks)
                             ))
                     else:
@@ -4906,7 +4951,7 @@ def sft_prepare_dataset(
 
             def _tokenize_messages(example):
                 template_kwargs = {**(example.get("chat_template_kwargs") or {}), **_shared_template_kwargs}
-                messages = _clean_messages(example["messages"])
+                messages = _clean_messages(example["messages"], example)
                 # Keep this in both map functions so datasets invalidates old tokenized rows.
                 tools = _row_tools(example) or None
                 processed = processing_class.apply_chat_template(
@@ -4929,7 +4974,7 @@ def sft_prepare_dataset(
                 return _messages_result(input_ids, masks, labels)
 
             def _tokenize_messages_rows(rows):
-                chats = [_clean_messages(row["messages"]) for row in rows]
+                chats = [_clean_messages(row["messages"], row) for row in rows]
                 groups = _shared_calls(rows, chats)
                 results = [None] * len(rows)
                 if groups:

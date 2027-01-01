@@ -2532,7 +2532,11 @@ def _conversations_beside_trl(dataset, args, formatting_func):
     from datasets import Dataset
     from unsloth_zoo.dataset_utils import (
         _conversations_as_messages, _first_conversation_turn, _has_other_role_names, _standardize_named_turns,
+        _without_empty_columns,
     )
+    field = getattr(args, "dataset_text_field", None) or "text"
+    if formatting_func is None and not (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
+        dataset = _without_empty_columns(dataset, field)
     unchanged = dataset, formatting_func
     if (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset"):
         return unchanged
@@ -2546,7 +2550,6 @@ def _conversations_beside_trl(dataset, args, formatting_func):
             return unchanged
         return dataset.map(_standardize_named_turns), None
     # As on the GPU route, every other source of text wins.
-    field = getattr(args, "dataset_text_field", None) or "text"
     pair = "prompt" in first and "completion" in first
     if formatting_func is not None and not pair and (field == "text" or field not in first):
         if not reads:
@@ -2557,6 +2560,94 @@ def _conversations_beside_trl(dataset, args, formatting_func):
     if pair or "messages" in first or field in first:
         return (dataset.remove_columns("conversations"), None) if reads else unchanged
     return _conversations_as_messages(dataset, args.dataset_num_proc), None
+
+
+def _read_row(row, columns, read, renamed):
+    if len(columns) == 2:
+        from unsloth_zoo.sharegpt_turns import _read_pair
+        return dict(zip(columns, _read_pair(lambda turns: read(turns, renamed, row), *(row[name] for name in columns))))
+    return {name: read(row[name], renamed, row) if isinstance(row[name], list) else row[name] for name in columns}
+
+
+def _check_row(row, columns, read, renamed):
+    from unsloth_zoo.sharegpt_turns import _role_and_content
+    for name in columns:
+        if isinstance(row[name], list):
+            read([_role_and_content(turn) if isinstance(turn, dict) else turn for turn in row[name]], renamed, row)
+    return {}
+
+
+def _role_names(dataset, column):
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    try:
+        names = set()
+        for rows in dataset.data.column(column).chunks:
+            turns = rows.flatten()
+            for key in ("role", "from"):
+                known = turns.type.get_field_index(key) >= 0
+                found = pc.unique(turns.field(key)).to_pylist() if known else [None]
+                names.update(name for name in found if name is not None or key == "role")
+        return names
+    except (AttributeError, KeyError, TypeError, pa.ArrowException):
+        return {turn.get(key) for turns in dataset[column] for turn in turns or () if isinstance(turn, dict)
+                for key in ("role", "from") if key == "role" or turn.get(key) is not None}
+
+
+def _read_features(dataset, columns, names):
+    from datasets import Features, Value
+    from unsloth_zoo.sharegpt_turns import _TOOL_ROLE_NAMES, _normalize_role_alias
+    features, text = dataset.features.copy(), Value("string")
+    for column in columns:
+        turns = features[column]
+        turn = turns[0] if isinstance(turns, list) else getattr(turns, "feature", None)
+        if not isinstance(turn, dict): return None
+        turn = dict(turn)
+        value = next((turn.pop(key) for key in ("value", "text") if "content" not in turn and key in turn), None)
+        if value is not None: turn["content"] = value
+        turn.pop("from", None)
+        turn["role"] = text
+        if any(type(name) is str and _normalize_role_alias(name) in _TOOL_ROLE_NAMES for name in names):
+            turn.setdefault("tool_calls", [{"id": text, "type": text, "function": {"name": text, "arguments": text}}])
+            turn.setdefault("tool_call_id", text)
+        features[column] = [turn]
+    return Features(features)
+
+
+def _read_chats_before_trl(dataset, processing_class, args, formatting_func, template, from_other_keys):
+    from datasets import IterableDataset
+    from unsloth_zoo.dataset_utils import _row_tools
+    from unsloth_zoo.sharegpt_turns import _TEMPLATE_ROLES, _ChatReader
+    first = next(iter(dataset), {})
+    if (
+        formatting_func is not None or "input_ids" in first or not hasattr(processing_class, "apply_chat_template")
+        or (getattr(args, "dataset_kwargs", None) or {}).get("skip_prepare_dataset")
+    ):
+        return dataset
+    columns = ["prompt", "completion"] if "prompt" in first and "completion" in first else \
+        [name for name in ("messages", "conversations") if name in first][:1]
+    if not columns or not all(isinstance(first[name], list) and first[name] and isinstance(first[name][0], dict) for name in columns):
+        return dataset
+    # TRL reads `conversations` with these keys only, else it trains the text column.
+    if columns == ["conversations"] and not {"from", "value"} <= first["conversations"][0].keys(): return dataset
+    options = {} if template is None else {"chat_template": template}
+    read = _ChatReader(lambda turns, row: processing_class.apply_chat_template(
+        [{k: v for k, v in turn.items() if v is not None} for turn in turns],
+        **{**options, **(row.get("chat_template_kwargs") or {}), "tools": _row_tools(row) or None, "tokenize": False},
+    ), template or getattr(processing_class, "chat_template", None))
+    row = _check_row if columns == ["conversations"] else _read_row
+    settings = {"columns": columns, "read": read, "renamed": from_other_keys}
+    if isinstance(dataset, IterableDataset): return dataset.map(row, fn_kwargs = settings)
+    names = set().union(*(_role_names(dataset, name) for name in columns))
+    if row is _check_row: names.discard(None)
+    row(first, **settings)
+    if names <= set(_TEMPLATE_ROLES): return dataset
+    for example in dataset:
+        new = row(example, **settings)
+        if any(new[name] is not example[name] for name in new):
+            return dataset.map(_read_row, fn_kwargs = settings, num_proc = args.dataset_num_proc,
+                               features = _read_features(dataset, columns, names))
+    return dataset
 
 
 _SFT_TOKEN_COLUMNS = ("input_ids", "attention_mask", "labels", "completion_mask", "assistant_masks",
@@ -2940,7 +3031,12 @@ def _make_cpu_sft_trainer(base):
         def _prepare_dataset(self, dataset, processing_class, args, packing, formatting_func, dataset_name):
             from unsloth_zoo.dataset_utils import rank_zero_first
             with rank_zero_first(dataset):
+                first = next(iter(dataset), {})
                 dataset, formatting_func = _conversations_beside_trl(dataset, args, formatting_func)
+                dataset = _read_chats_before_trl(
+                    dataset, processing_class, args, formatting_func, getattr(self, "chat_template", None),
+                    first.get("messages") is None and first.get("prompt") is None,
+                )
             _warn_first_text_without_bos(dataset, processing_class, args, formatting_func, dataset_name)
             with rank_zero_first(dataset):
                 dataset = _drop_prompt_without_completion(dataset, processing_class, args, formatting_func)
