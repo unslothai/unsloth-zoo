@@ -787,7 +787,7 @@ def _load_sequence_classifier(name, kind, num_labels, kwargs):
     return reward_model, tokenizer
 
 
-def load_reward_model(path, num_labels=1, **kwargs):
+def load_reward_model(path, num_labels=None, **kwargs):
     """A reward model: one `MLXRewardModel.save_pretrained` wrote (its base with adapters, or its weights, and the
     head), a transformers ``*ForSequenceClassification`` checkpoint, or a PEFT SEQ_CLS adapter, by path or Hub name."""
     from .loader import FastMLXModel, _adapter_base_revision
@@ -822,7 +822,7 @@ def load_reward_model(path, num_labels=1, **kwargs):
         model._hf_repo, model._unsloth_base_revision = hub
     if adapter.is_file():
         tokenizer = _saved_tokenizer(model, folder, tokenizer, kwargs.get("trust_remote_code", False))
-    reward_model = MLXRewardModel(model, num_labels=num_labels)
+    reward_model = MLXRewardModel(model, num_labels=num_labels or saved.get("num_labels", 1))
     reward_model.load_head(folder)
     reward_model.eval()
     return reward_model, tokenizer
