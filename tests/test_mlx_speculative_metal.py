@@ -7868,6 +7868,13 @@ def _lowest_ids_of_top_k(logprobs, top_k):
     return mx.put_along_axis(mx.full(logprobs.shape, -mx.inf, logprobs.dtype), kept, mx.take_along_axis(logprobs, kept, axis = -1), axis = -1)
 
 
+def _top_p_with_ties(sample_utils, logprobs, top_p):
+    """apply_top_p, but no score as good as the last one kept is cut: mlx-lm before 0.32 drops some of them."""
+    kept = sample_utils.apply_top_p(logprobs, top_p)
+    least = mx.min(mx.where(kept > -mx.inf, kept, mx.array(mx.inf, kept.dtype)), axis = -1, keepdims = True)
+    return mx.where(logprobs >= least, logprobs, mx.array(-mx.inf, logprobs.dtype))
+
+
 def test_sampled_top_k_logits_matches_stock_sampler():
     from mlx_lm import sample_utils
     from unsloth_zoo.mlx import inference, speculative as S
@@ -7899,7 +7906,7 @@ def test_sampled_top_k_logits_matches_stock_sampler():
             lp = logits - mx.logsumexp(logits, axis = -1, keepdims = True)
             filtered = lp
             if 0 < params.top_p < 1:
-                filtered = sample_utils.apply_top_p(filtered, params.top_p)
+                filtered = _top_p_with_ties(sample_utils, filtered, params.top_p)
             if params.min_p:
                 filtered = sample_utils.apply_min_p(filtered, params.min_p, 1)
             filtered = _lowest_ids_of_top_k(filtered, params.top_k)
