@@ -448,7 +448,7 @@ def get_chat_template_parts(tokenizer, *, _contextual = None):
                 continue
             response_part = header
             # Keep the prefilled opener only if every assistant turn opens with it (Qwen3-Thinking drops it from history).
-            if i and scaffold.startswith(opener):
+            if scaffold.startswith(opener):
                 try:
                     many = render([{"role": "user", "content": uwrap(U)}, {"role": "assistant", **reasoned}] * 3, False)
                     if all(t.count(header) == 3 and all(t.startswith(opener, s + len(header)) for s in starts(t, header))

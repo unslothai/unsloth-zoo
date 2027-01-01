@@ -89,6 +89,8 @@ def _tokenizer(family):
         tok = copy.deepcopy(tok)
         if extra: tok.add_special_tokens({"additional_special_tokens": extra})
         tok.chat_template = template
+        if family == "hunyuan_like" and tok.eos_token_id not in tok("a</s>b", add_special_tokens = False)["input_ids"]:
+            pytest.skip("this transformers version reads </s> inside a text as letters")
     elif not getattr(tok, "chat_template", None):
         pytest.skip(f"{repo} has no chat template")
     return tok
