@@ -379,6 +379,12 @@ class OffloadedExperts:
         if not self.top_k or self.many(tokens):
             self.drop_cache()
 
+    @staticmethod
+    def _too_many_to_borrow(e, routes):
+        """A prompt that routes more than one in-place call takes: the tokens after it can still borrow."""
+        from unsloth_zoo.temporary_patches.moe_routed import nf4_slot_limit
+        return routes > nf4_slot_limit(e.experts)
+
     def make_cache(self, routes = 0):
         """`routes`: the (token, expert) pairs of the forward that asks."""
         np = self.np
@@ -588,7 +594,8 @@ class OffloadedExperts:
         np = self.np
         if self.borrowed and (not e.spill or ids.numel() > len(e.spill[0])):   # no spill rows: a stop while they were made
             self.drop_cache()
-        if e is self.first and not self.cached and self.top_k and not self.many(ids.numel() // self.top_k):
+        if e is self.first and not self.cached and self.top_k and not self.many(ids.numel() // self.top_k) \
+                and not (self.may_borrow and self._too_many_to_borrow(e, ids.numel())):
             self.make_cache(ids.numel())
         if torch.compiler.is_compiling():
             raise RuntimeError("Unsloth: offloaded experts are read eagerly.")

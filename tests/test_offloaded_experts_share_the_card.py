@@ -149,6 +149,24 @@ def test_answers_are_those_of_whole_layers(card, nf4, home, offloaded, slots, ki
     assert all(l.experts.read for l in layers)
 
 
+def test_a_short_prompt_leaves_the_loan_to_the_tokens_after_it(card, nf4, home, monkeypatch):
+    monkeypatch.setattr(moe_routed, "nf4_slot_limit", lambda n: n)
+    layers, sw, _, x = _borrowed()
+    ex = sw._experts
+    routes = ex.top_k * 4
+    prompt = torch.randn(_EXPERTS * 2 // ex.top_k, _HIDDEN, generator = torch.Generator().manual_seed(3))
+    assert routes <= _EXPERTS < len(prompt) * ex.top_k < oe._WHOLE_ROUTES * _EXPERTS
+    with torch.no_grad():
+        want = [_run(sw, layers, prompt), _run(sw, layers, x)]
+        for _ in range(2):
+            ex.rest()
+            ex.prepare(len(prompt))   # as each generate does
+            ex.lending(True)
+            got = [_run(sw, layers, prompt), _run(sw, layers, x)]
+            assert ex.borrowed
+            assert all(map(torch.equal, got, want))
+
+
 def test_an_interrupted_generate_gives_the_lent_layers_back(card, nf4, home):
     layers, sw = _model(Placed, (1, 2))
     kept = {n: p.clone() for n, p in layers[0].named_parameters()}
