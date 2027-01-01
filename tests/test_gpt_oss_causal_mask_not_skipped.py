@@ -30,6 +30,9 @@ def wrapper(monkeypatch):
 
     if gpt_oss.UNSLOTH_COMPILE_DISABLE:
         pytest.skip("patch_GptOssModel is inert under UNSLOTH_COMPILE_DISABLE")
+    from unsloth_zoo.flex_attention import HAS_FLEX_ATTENTION
+    if not HAS_FLEX_ATTENTION:
+        pytest.skip("flex attention needs a GPU")
 
     calls = []
 

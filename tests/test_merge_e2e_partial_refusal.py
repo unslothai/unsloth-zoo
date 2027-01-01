@@ -614,9 +614,11 @@ def test_the_lora_of_a_tied_head_is_no_reason_to_stop(tmp_path, monkeypatch, cap
     model = _tiny_llama(base_dir, tie_word_embeddings = True)
     try: peft_model = _attach_text_lora(model, ("q_proj", "embed_tokens", "lm_head"), ensure_weight_tying = one_lora_for_both)
     except TypeError: pytest.skip("this PEFT ties no LoRA")
-    table = peft_model.base_model.model.model.embed_tokens
+    table, head = peft_model.base_model.model.model.embed_tokens, peft_model.base_model.model.lm_head
     if not hasattr(table, "lora_embedding_B"): pytest.skip("this PEFT ties no LoRA of an embedding")
     with torch.no_grad(): table.lora_embedding_B["default"].fill_(0.1)
+    if one_lora_for_both and not torch.allclose(head.get_delta_weight("default"), table.get_delta_weight("default")):
+        pytest.skip("this PEFT ties only modules_to_save")
     want = table.base_layer.weight + table.get_delta_weight("default")
     H.run_merge(peft_model, base_dir, out_dir, save_dtype = torch.float32)
     torch.testing.assert_close(H.read_safetensors_dir(out_dir)["model.embed_tokens.weight"], want.data)

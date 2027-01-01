@@ -98,7 +98,7 @@ def test_two_rank_gloo_recovery_coordination(tmp_path, scenario):
     ]
     for process in processes:
         process.start()
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 180  # two spawned imports take 25 s on a busy CPU runner
     for process in processes:
         process.join(timeout=max(0, deadline - time.monotonic()))
     for process in processes:

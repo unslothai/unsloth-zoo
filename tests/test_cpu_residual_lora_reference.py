@@ -139,8 +139,9 @@ def test_dpo_loss_is_log2_at_lr_zero(fixture_dir, init, tmp_path):
 
 
 def test_lora_ga_saves_relative_to_original_base(fixture_dir, tmp_path):
-    from peft import LoraConfig, PeftModel, preprocess_loraga
-    from peft import LoraGAConfig
+    from peft import LoraConfig, PeftModel
+    try: from peft import LoraGAConfig, preprocess_loraga
+    except ImportError: pytest.skip("this PEFT has no LoRA-GA")
     from transformers import AutoModelForCausalLM
     from unsloth_zoo.cpu import loader
 
