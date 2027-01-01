@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
-"""TRL sends pictures with token ids that hold all their picture tokens already: vLLM must not expand them once more."""
 
 import functools
 import sys
@@ -14,7 +13,6 @@ PICTURE, START, END = 5, 6, 7
 
 
 def _processor(monkeypatch):
-    """vLLM's two steps with one picture token as the target: expand the next target, or find the full expansion."""
     class BaseMultiModalProcessor:
         calls = 0
 

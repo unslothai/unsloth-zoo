@@ -3278,8 +3278,7 @@ pass
 
 
 def patch_vllm_expanded_prompts():
-    """TRL 0.29.1 and newer send pictures with token ids that hold all their picture tokens already. vLLM would expand the
-    first of them once more, so the answers were sampled for a longer prompt than the one that is trained."""
+    """TRL 0.29.1+ sends expanded picture tokens; vLLM must not expand them again, or sampling uses a longer prompt than training."""
     if os.environ.get("UNSLOTH_VLLM_KEEP_EXPANDED_PROMPTS", "1") == "0": return False
     try:
         from vllm.multimodal.processing import BaseMultiModalProcessor as processor
