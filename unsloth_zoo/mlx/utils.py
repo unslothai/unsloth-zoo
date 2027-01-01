@@ -6297,6 +6297,45 @@ def _tokenize_mlx_prompt_completion_row(
     )
 
 
+def _mlx_answers_in_prompt(row, response_part=None):
+    """Whether the prompt of a prompt/completion row may hold answers; `response_part` opens one in plain text."""
+    if not isinstance(row, Mapping) or "prompt" not in row or "completion" not in row:
+        return False
+    prompt = row["prompt"]
+    if _looks_like_mlx_chat_value(prompt):
+        return isinstance(prompt, list) and any(turn.get("role") not in ("system", "developer", "user", "tool") for turn in prompt)
+    if not isinstance(prompt, str):
+        return False
+    marker = (response_part or "").strip()
+    return not marker or marker in prompt.rstrip().removesuffix(marker)
+
+
+def _mlx_prompt_length_in_text(tokenizer, row, text, input_ids, *, dataset_text_field="text"):
+    """How many tokens of `text` belong to the prompt of its prompt/completion row; None when `text` does not start with it."""
+    prompt, completion = row["prompt"], row["completion"]
+    if _looks_like_mlx_chat_value(prompt) and _looks_like_mlx_chat_value(completion):
+        prompt, completion = _normalize_mlx_messages(prompt), _normalize_mlx_messages(completion)
+        render = partial(
+            tokenizer.apply_chat_template, tokenize=False, tools=_mlx_row_tools(row), **(row.get("chat_template_kwargs") or {}),
+        )
+        rendered = render(prompt, add_generation_prompt=True)
+        if text.startswith(rendered):
+            prompt = rendered
+        else:
+            full_text, end = _split_rendered_chat(render, rendered, prompt, completion)
+            prompt = full_text[:end]
+    else:
+        prompt = _render_mlx_prompt_completion_texts(tokenizer, row, dataset_text_field=dataset_text_field)[0]
+    if not text.startswith(prompt):
+        return None
+    # The completion is the short part: when the row ends with its tokens, the rest is the prompt.
+    tail = list(encode_mlx_text(tokenizer, text[len(prompt):], add_special_tokens=False))
+    for end in (len(input_ids), len(input_ids) - 1):        # an EOS may have been added
+        if tail and input_ids[max(end - len(tail), 0):end] == tail:
+            return end - len(tail)
+    return _mlx_prompt_completion_boundary(encode_mlx_text(tokenizer, prompt), input_ids, strict=False)
+
+
 ASSISTANT_ONLY_AFTER_GENERATION_PROMPT = "after_generation_prompt"
 
 

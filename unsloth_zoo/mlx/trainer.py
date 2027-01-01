@@ -11185,7 +11185,7 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             num_epochs=None, return_dataset=False,
                             comm_group=None, distributed_pad_mode="cycle",
                             return_plan=False, grad_accum=None,
-                            length_sorted_windows=False):
+                            length_sorted_windows=False, completion_only_loss=None):
     """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len]."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
@@ -11199,23 +11199,18 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     pad_id = getattr(tokenizer, "pad_token_id", None)
     pad_id = 0 if pad_id is None else int(pad_id)
 
+    from .utils import _mlx_answers_in_prompt, _mlx_prompt_length_in_text, _tokenize_mlx_prompt_completion_row
+    response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
     for item in dataset:
-        if formatting_func is not None:
-            result = formatting_func(item)
-            texts = collect_mlx_texts(
-                tokenizer, result, dataset_text_field=dataset_text_field,
-                is_vlm=False,
-            )
-        else:
-            texts = collect_mlx_texts(
-                tokenizer, item, dataset_text_field=dataset_text_field,
-                is_vlm=False,
-            )
-
-        for text in texts:
+        row = formatting_func(item) if formatting_func is not None else item
+        # An answer in the prompt is history. The text alone no longer tells it from the completion.
+        pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
+        for text in collect_mlx_texts(
+            tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
+        ):
             if text:
-                all_texts.append(text)
+                all_texts.append((text, pair))
 
     from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
     finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
@@ -11228,11 +11223,21 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         return labels[0], sum(row[0] for row in result.get(_LEFT_OUT, ()))
 
     # HF fast tokenizers are thread-safe.
-    def _process_text(text):
+    def _process_text(source):
+        text, pair = source
         encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
         if append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
             encoded.append(eos_id)
+        history = 0
+        if pair is not None:
+            history = _mlx_prompt_length_in_text(tokenizer, pair, text, encoded, dataset_text_field=dataset_text_field)
+            if history is None:
+                # The text is not this pair's: train the pair, as without response masking.
+                encoded, kept = _tokenize_mlx_prompt_completion_row(
+                    tokenizer, pair, dataset_text_field=dataset_text_field, append_eos=append_eos, completion_only_loss=True,
+                )
+                history = next((i for i, label in enumerate(kept) if label != -100), len(kept))
         cut = encoded[:max_seq_length]
         if len(cut) < 2:
             return None
@@ -11241,6 +11246,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
             # Only the end of a chat tells which of its answers lost their reasoning.
             whole, left_out = _mask_row(encoded)
             labels = [label if kept != -100 else -100 for label, kept in zip(labels, whole)]
+        if history:
+            labels = [-100] * min(history, len(labels)) + list(labels[history:])
         return (cut, labels, left_out)
 
     # Truncation can leave a row all -100, and mean cross_entropy is NaN on 0/0.
@@ -11582,6 +11589,7 @@ def _prepare_response_labeled_eval_batches(
             comm_group=comm_group,
             distributed_pad_mode="empty",
             return_plan=True,
+            completion_only_loss=_text_completion_only_loss_arg(args),
         )
         return batches, response_masked_dataset
 
@@ -11778,6 +11786,7 @@ def train_on_responses_only(
             length_sorted_windows=_should_length_sort_windows(
                 args, world_size=getattr(trainer, "distributed_world_size", 1),
             ),
+            completion_only_loss=_text_completion_only_loss_arg(args),
         )
         trainer.train_dataset = response_masked_dataset
         trainer._mlx_train_dataset_for_batches = response_masked_dataset

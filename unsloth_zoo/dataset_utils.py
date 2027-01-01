@@ -898,6 +898,7 @@ class _ResponseMasker:
         self.finds_lost_reasoning = finds_lost_reasoning
         # Only a row holding this text can have answers left out.
         self.reasoning_opener = None
+        self.response_part = None
 
     def __call__(self, *args, **kwargs):
         return self.function(*args, **kwargs)
@@ -2210,6 +2211,7 @@ def train_on_responses_only(
             mask_out_tokens    = mask_out_tokens,
         ), lost_reasoning is not None, bool(_packing))
         if lost_reasoning is not None: masker.reasoning_opener = lost_reasoning[1]
+        masker.response_part = response_part
         return masker
 
     _num_proc_was_auto = num_proc is None or type(num_proc) is not int
