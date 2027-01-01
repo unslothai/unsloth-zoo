@@ -20172,6 +20172,7 @@ def _save_model_files(path, model, blocks=None, layout=None, *, gpt_oss=False):
 _LORA_ADAPTER_FILES = (
     "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
     "unsloth_base_precision.json", "unsloth_gguf.json", "frozen_tables.json", "mtp_head.safetensors", "mtp_head.json",
+    "unsloth_lora_init.json",
 )
 
 

@@ -5017,6 +5017,7 @@ def _merged_save_method(save_method, kwargs):
 _LORA_ADAPTER_FILES = (
     "adapter_config.json", "adapter_model.safetensors", "adapter_model.bin",
     "unsloth_base_precision.json", "unsloth_gguf.json", "frozen_tables.json", "mtp_head.safetensors", "mtp_head.json",
+    "unsloth_lora_init.json",
 )
 
 
