@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.utils.checkpoint
 
+import unsloth_zoo.memory_budget as mb
 import unsloth_zoo.mxfp4_gemm as mg
 import unsloth_zoo.temporary_patches.moe_utils as mu
 
@@ -28,7 +29,9 @@ def arch(monkeypatch):
         monkeypatch.setattr(mu, "is_rocm_torch", lambda torch_module = None: rocm)
         monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_GEMM", raising = False)
         monkeypatch.delenv("UNSLOTH_MXFP4_FUSED_MAX_ROWS", raising = False)
-        return types.SimpleNamespace(device = torch.device("cuda", 0), shape = (E, 64, 2, 16))
+        monkeypatch.setattr(mu, "_MXFP4_SHORT_OF_MEMORY", set())
+        monkeypatch.setattr(mb, "cuda_reusable_bytes", lambda index = None: (1 << 40, 1 << 40))
+        return types.SimpleNamespace(device = torch.device("cuda", 0), shape = torch.Size((E, 64, 2, 16)))
     return make
 
 
@@ -350,3 +353,36 @@ def test_non_cuda_device_keeps_192_without_cuda(monkeypatch, device):
     monkeypatch.setattr(torch.cuda, "current_device", no_cuda)
     monkeypatch.setattr(torch.cuda, "get_device_capability", no_cuda)
     assert mu._mxfp4_fused_max_rows(torch.device(device)) == 192
+
+
+def test_packed_when_unpacked_experts_do_not_fit(arch, monkeypatch):
+    param = arch((8, 6), name = "NVIDIA GeForce RTX 3060")
+    need = 2 * E * 64 * 64
+    free = [int(1.5 * need)]
+    monkeypatch.setattr(mb, "cuda_reusable_bytes", lambda index = None: (free[0], 1 << 40))
+    assert fused(param, 319) and not fused(param, 320)
+    free[0] -= 1
+    assert fused(param, 320)
+    free[0] = 1 << 40   # the plan that left no room stays
+    assert fused(param, 320)
+    monkeypatch.setenv("UNSLOTH_MXFP4_FUSED_GEMM", "dequant")
+    assert not fused(param, 320)
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_memory_runs_short_between_two_layers(arch, monkeypatch, checkpoint):
+    arch((8, 6), name = "NVIDIA GeForce RTX 3060")
+    asked = []
+
+    def reusable(index = None):
+        asked.append(index)
+        return (1 << 40 if len(asked) < 4 else 0), 1 << 40
+
+    monkeypatch.setattr(mb, "cuda_reusable_bytes", reusable)
+    out, grad, calls = _run_chain(monkeypatch, [400, 400], checkpoint)
+    assert len(asked) == 4 and calls > 0
+    arch((8, 6), name = "NVIDIA GeForce RTX 3060")
+    want, want_grad, calls = _run_chain(monkeypatch, [400, 400], checkpoint)
+    assert calls == 0
+    for got, ref in ((out, want), (grad, want_grad)):
+        torch.testing.assert_close(got, ref, rtol = 2e-2, atol = 2e-2 * ref.abs().max().item())

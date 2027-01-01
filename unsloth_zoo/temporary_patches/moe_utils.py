@@ -2561,8 +2561,36 @@ def _mxfp4_fused_max_rows(device):
     return _mxfp4_auto_max_rows(device)
 
 
+_MXFP4_SHORT_OF_MEMORY = set()
+
+
+def _mxfp4_unpacked_fits(param):
+    """Whether one layer's experts fit on the card unpacked. Offloading plans memory with the first steps: when those ran packed,
+    a longer batch finds no room. Once it is short, the card stays packed; a checkpoint's replay takes the route of its forward."""
+    if torch.compiler.is_compiling():
+        return True
+    call = _torch_checkpoint_call(param)
+    if call is not None:
+        record, key, replaying = call[0].dequant_chunks, ("unpacked fits", call[1], id(param)), call[2]
+        if replaying and key in record:
+            return record[key]
+    index = param.device.index if param.device.index is not None else torch.cuda.current_device()
+    fits = index not in _MXFP4_SHORT_OF_MEMORY
+    if fits:
+        from unsloth_zoo.memory_budget import cuda_reusable_bytes
+        try:
+            fits = cuda_reusable_bytes(index)[0] >= 1.5 * 4 * param.shape.numel()   # a byte holds two weights of two bytes
+        except RuntimeError:   # the driver does not tell
+            fits = True
+        if not fits:
+            _MXFP4_SHORT_OF_MEMORY.add(index)
+    if call is not None and not call[2]:
+        record[key] = fits
+    return fits
+
+
 def _mxfp4_fused_enabled(param, dtype, rows = None, product = None) -> bool:
-    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below the row cutoff, 1 always, dequant and 0 never.
+    """UNSLOTH_MXFP4_FUSED_GEMM: auto fuses below the row cutoff or when unpacked experts do not fit, 1 always, dequant and 0 never.
     product: (inputs, transpose_b); the kernel of gguf_kernels/cuda_experts.py has a limit of its own."""
     if dtype != torch.bfloat16 or param.device.type != "cuda":
         return False
@@ -2573,7 +2601,7 @@ def _mxfp4_fused_enabled(param, dtype, rows = None, product = None) -> bool:
     if mode != "1" and rows is not None:
         if rows >= _mxfp4_fused_max_rows(param.device) * param.shape[0] and (
             product is None or _cuda_experts_shape(product[0], param.data, product[1]) is None
-        ):
+        ) and _mxfp4_unpacked_fits(param):
             return False
     return mxfp4_grouped_mm_available(param.device)
 
