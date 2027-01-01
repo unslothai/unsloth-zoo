@@ -3874,7 +3874,7 @@ def _dequantize_compressed_linears(model):
     """Decode FP8 / NVFP4 compressed-tensors layers to dense; False, and nothing changed, for any other format."""
     if not _is_compressed_tensors(model):
         return False
-    from ..grouped_linear_lora import is_grouped_linear
+    from unsloth_zoo.grouped_linear_lora import is_grouped_linear
     # Lazy: saving_utils loads the GPU patch modules, which a dense CPU load must not.
     from unsloth_zoo.saving_utils import _FP8_WEIGHT_DTYPES, _fp8_block_size_of, _fp8_dequantize_weight, _nvfp4_dequantize
 
