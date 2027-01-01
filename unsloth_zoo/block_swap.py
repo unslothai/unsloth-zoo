@@ -202,7 +202,7 @@ def _disk():
 
 
 class _PlainCopies:
-    fast_copies_to_ram = nullcontext
+    fast_copies_to_ram = threads_within_cpu_limit = nullcontext
 
     @staticmethod
     def to_ram(t, out = None):
@@ -1441,7 +1441,7 @@ class _Block:
     def pack(self, regions):
         """Copy the weights into host `regions` {device: uint8 view}; host[i] become views into them."""
         self.host_buf = regions
-        with torch.no_grad():
+        with torch.no_grad(), _copies().threads_within_cpu_limit():
             for p, d, off in zip(self.params, self.devices, self.layout):
                 view = regions[d][off:off + p.data.nbytes].view(p.dtype).view(p.shape)
                 _copies().to_ram(p.data, view)
@@ -1465,8 +1465,9 @@ class _Block:
             # Outside inference mode: the encoder writes its output over this scratch.
             with _no_inference_mode(), torch.no_grad():
                 raw = torch.zeros(self.nbytes(), dtype = torch.uint8)
-                for p, off in zip(self.params, self.layout):
-                    raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                with _copies().threads_within_cpu_limit():
+                    for p, off in zip(self.params, self.layout):
+                        raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
             if self._store_encoded(raw, encode_device, store, None):
                 return
             del raw
@@ -1528,9 +1529,10 @@ class _Block:
             for d, need in self.sizes.items():
                 # Zeroed padding: alignment gaps then cost no escapes.
                 raw = torch.zeros(need, dtype = torch.uint8)
-                for p, pd, off in zip(self.params, self.devices, self.layout):
-                    if pd == d:
-                        raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                with _copies().threads_within_cpu_limit():
+                    for p, pd, off in zip(self.params, self.devices, self.layout):
+                        if pd == d:
+                            raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
                 # Encoded chunks go straight into the arena (never larger than the raw region they replace).
                 dst = arena[used:used + need]
                 enc = None
@@ -5822,6 +5824,7 @@ class _HostLoad:
         self.n, self.placement, self.want_embeddings = n, placement, embeddings
         self.layers, self.indices, self.prefixes = None, [], {}
         self.done, self.done_bytes = set(), []
+        self.stacked, self.waiting = set(), set()
         self.moved_storages = set()
         self.ratios = {}   # loaded bytes / declared meta bytes, per moved layer
         self.embedding_prefixes, self.embeddings, self.embedding_bytes = {}, [], []
@@ -5857,6 +5860,8 @@ class _HostLoad:
             # By name: loading replaces the meta Parameter objects, the names stay.
             self.owned_names[i] = {n for n, _ in own}
             self.decl[i] = {n: (_param_kind(layers[i], n, p), p.nbytes) for n, p in own}
+            if any(_PACKED_STACK in f".{n}" for n, _ in own):
+                self.stacked.add(i)
         if self.want_embeddings:
             # A table inside a selected layer moves (and is charged) with that layer.
             inside = tuple(self.prefixes)
@@ -5969,6 +5974,15 @@ class _HostLoad:
         layer = self.layers[i]
         params = [t for p in layer.parameters() for t in _tensors(p)]
         if not force and any(p.device.type == "meta" for p in params):
+            if i in self.stacked and i not in self.waiting and all(
+                    _PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
+                    if any(t.device.type == "meta" for t in _tensors(p))):
+                # Stacks load last, so the loaded rest leaves the card now.
+                self.waiting.add(i)
+                with torch.no_grad():
+                    for p in params:
+                        if p.device.type not in ("cpu", "meta"):
+                            p.data = _copies().to_ram(p.data)
             return
         # Counted once per storage: a param another selected layer already moved costs nothing more.
         counted = {id(t) for p in _counted_params(layer) for t in _tensors(p)
@@ -6123,6 +6137,39 @@ def _read_tables_on_host(state):
     return [(mu, "convert_and_load_state_dict_in_model", load), (core, "get_device", get_device)]
 
 
+_PACKED_STACK = ".unsloth_packed_"
+
+
+def _leave_packed_stacks_empty(state):
+    mu = importlib.import_module("transformers.modeling_utils")
+    get_device = getattr(mu, "get_device", None)
+    if not callable(get_device):
+        return []
+
+    @functools.wraps(get_device)
+    def stack_device(*args, **kwargs):
+        name = kwargs.get("param_name", args[1] if len(args) > 1 else None)
+        if isinstance(name, str) and _PACKED_STACK in name and any(name.startswith(p) for p in state.prefixes):
+            loader = sys.modules.get("unsloth.models.packed_expert_loader")
+            # Without the flag, unsloth fills stacks where they sit, so they must be in host RAM.
+            return "meta" if getattr(loader, "FILLS_HOST_LAYERS", False) else "cpu"
+        return get_device(*args, **kwargs)
+
+    mu.get_device = stack_device
+    return [(mu, "get_device", get_device)]
+
+
+def loads_to_host(model, name):
+    return any(state.model_ref is not None and state.model_ref() is model
+               and any(f"{name}.".startswith(p) for p in state.prefixes) for state in list(_ACTIVE_HOST_LOADS))
+
+
+def packed_experts_filled(model, name):
+    for state in list(_ACTIVE_HOST_LOADS):
+        if state.model_ref is not None and state.model_ref() is model:
+            state.on_param(model, f"{name}.")
+
+
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
     with _copies().fast_copies_to_ram(), _load_layers_to_host(n, placement, embeddings) as state:
@@ -6156,6 +6203,7 @@ def _load_layers_to_host(n, placement, embeddings):
             return out
         core.set_param_for_module = set_param_for_module
         patched.append((core, "set_param_for_module", original))
+        patched += _leave_packed_stacks_empty(state)
         if embeddings:
             patched += _read_tables_on_host(state)
     else:
