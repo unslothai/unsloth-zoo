@@ -3875,6 +3875,7 @@ def _dequantize_compressed_linears(model):
     """Decode FP8 / NVFP4 compressed-tensors layers to dense; False, and nothing changed, for any other format."""
     if not _is_compressed_tensors(model):
         return False
+    from ..grouped_linear_lora import is_grouped_linear
     # Lazy: saving_utils loads the GPU patch modules, which a dense CPU load must not.
     from unsloth_zoo.saving_utils import _FP8_WEIGHT_DTYPES, _fp8_block_size_of, _fp8_dequantize_weight, _nvfp4_dequantize
 
@@ -3916,6 +3917,8 @@ def _dequantize_compressed_linears(model):
         layer = torch.nn.Linear(weight.shape[1], weight.shape[0], bias = module.bias is not None, device = "meta")
         layer.weight = torch.nn.Parameter(weight.detach().to(torch.float32 if kept_fp32 else dtype))
         layer.bias = module.bias
+        if is_grouped_linear(module):  # DeepSeek V4 / V4.1 `o_a_proj`
+            layer.__class__, layer.n_groups = type(module), module.n_groups
         layer.train(module.training)
         model.set_submodule(name, layer)
     hook = vars(model).pop("ct_decompress_hook", None)

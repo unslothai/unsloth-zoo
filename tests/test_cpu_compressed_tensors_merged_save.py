@@ -204,6 +204,34 @@ def test_layers_kept_in_float32_are_decoded_too(load, tmp_path, monkeypatch, kin
 
 
 @pytest.mark.parametrize("kind", list(_KINDS))
+def test_grouped_layers_still_compute_in_groups(load, tmp_path, monkeypatch, kind):
+    """DeepSeek V4's o_a_proj became a plain Linear: the forward stopped, or a LoRA on it did not fit other loads."""
+    class GroupedLinear(torch.nn.Linear):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.n_groups = 2
+
+        def forward(self, x):
+            weight = self.weight.view(self.n_groups, -1, self.in_features)
+            return torch.einsum("...gi,goi->...go", x.unflatten(-1, (self.n_groups, -1)), weight).flatten(-2)
+
+    init = transformers.models.llama.modeling_llama.LlamaMLP.__init__
+
+    def grouped(self, config):
+        init(self, config)
+        self.up_proj = GroupedLinear(config.hidden_size // 2, config.intermediate_size, bias = False)
+
+    monkeypatch.setattr(transformers.models.llama.modeling_llama.LlamaMLP, "__init__", grouped)
+    decoded = _checkpoint(tmp_path / "base", "llama", kind)
+    model = load(tmp_path / "base", dtype = torch.float32)
+    layer = model.model.layers[0].mlp.up_proj
+    assert type(layer) is GroupedLinear and layer.n_groups == 2
+    x = torch.randn(3, 64)
+    want = torch.einsum("bgi,goi->bgo", x.view(3, 2, 32), decoded["model.layers.0.mlp.up_proj.weight"].view(2, 32, 32))
+    torch.testing.assert_close(layer(x), want.flatten(-2))
+
+
+@pytest.mark.parametrize("kind", list(_KINDS))
 def test_full_finetuning_loads_plain_weights(load, tmp_path, kind):
     decoded = _checkpoint(tmp_path / "base", "llama", kind)
     params = dict(load(tmp_path / "base", full_finetuning = True).named_parameters())
