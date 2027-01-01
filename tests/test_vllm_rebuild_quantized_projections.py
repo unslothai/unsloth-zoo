@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
+"""A quantized Linear outside the decoder layers becomes a quantized layer in the training model, not a Linear around packed codes."""
+
+import re
+from collections import OrderedDict
+
+import pytest
+import torch
+
+transformers = pytest.importorskip("transformers")
+if not hasattr(transformers, "Gemma4ForCausalLM"):
+    pytest.skip("needs Gemma 4", allow_module_level = True)
+
+from unsloth_zoo import vllm_utils
+
+NAME = "model.per_layer_model_projection"
+
+
+def _weights():
+    config = transformers.Gemma4TextConfig(
+        vocab_size = 64, vocab_size_per_layer_input = 64, hidden_size = 32, hidden_size_per_layer_input = 8,
+        intermediate_size = 32, num_hidden_layers = 2, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 16,
+        layer_types = ["sliding_attention", "full_attention"], num_kv_shared_layers = 0, dtype = torch.bfloat16,
+    )
+    config.architectures = ["Gemma4ForCausalLM"]
+    model = transformers.Gemma4ForCausalLM(config).to(torch.bfloat16)
+    return config, OrderedDict((k, v.detach().clone()) for k, v in model.state_dict().items())
+
+
+def _rebuilt(monkeypatch, config, weights, bnb_config = None):
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    model = vllm_utils.convert_vllm_to_huggingface(weights, config, dtype = torch.bfloat16, bnb_config = bnb_config)
+    return model, model.get_submodule(NAME)
+
+
+def test_a_16_bit_projection_stays_a_plain_linear(monkeypatch):
+    config, weights = _weights()
+    _, layer = _rebuilt(monkeypatch, config, weights)
+    assert type(layer) is torch.nn.Linear and torch.equal(layer.weight, weights[f"{NAME}.weight"])
+
+
+def test_a_4bit_projection(monkeypatch):
+    bnb = pytest.importorskip("bitsandbytes")
+    config, weights = _weights()
+    dense = weights[f"{NAME}.weight"]
+    packed = bnb.nn.Params4bit(dense.clone(), requires_grad = False, quant_type = "nf4")
+    try:
+        packed = packed.to("cpu")
+        assert packed.quant_state is not None
+    except (AssertionError, RuntimeError, AttributeError) as error:
+        pytest.skip(f"bitsandbytes does not quantize on the CPU here: {error}")
+    weights[f"{NAME}.weight"] = packed.data
+    weights[f"{NAME}.weight.quant_state"] = packed.quant_state
+    bnb_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4")
+    model, layer = _rebuilt(monkeypatch, config, weights, bnb_config)
+    assert isinstance(layer, bnb.nn.Linear4bit)
+    assert (layer.in_features, layer.out_features) == (dense.shape[1], dense.shape[0])
+    decoded = bnb.functional.dequantize_4bit(layer.weight.data, layer.weight.quant_state)
+    assert (decoded.float() - dense.float()).norm() < 0.2 * dense.float().norm()
+    with torch.no_grad():
+        assert torch.isfinite(model(input_ids = torch.arange(3, 11)[None]).logits).all()
+
+
+def test_an_fp8_projection_keeps_its_scale(monkeypatch):
+    config, weights = _weights()
+    dense = weights[f"{NAME}.weight"].float()
+    scale = dense.abs().amax(1, keepdim = True) / 448
+    weights[f"{NAME}.weight"] = (dense / scale).to(torch.float8_e4m3fn)
+    weights[f"{NAME}.weight_scale"] = scale
+    _, layer = _rebuilt(monkeypatch, config, weights)
+    assert type(layer) is not torch.nn.Linear
+    assert torch.allclose(layer.weight.data.float() * layer.weight_scale.data.float(), dense, rtol = 0.1, atol = 1e-3)
+
+
+def test_fp8_on_the_fly_leaves_gemma4_projections_in_16_bit():
+    config, _ = _weights()
+    ignored = [x[3:] for x in vllm_utils._vllm_online_fp8_gemma4_ignore(config)]
+    for name, kept in (
+        ("language_model.model.per_layer_model_projection", True),
+        ("embed_vision.embedding_projection", True),
+        ("vision_tower.patch_embedder.input_proj", True),
+        ("language_model.model.layers.0.per_layer_projection", False),
+        ("language_model.model.layers.0.self_attn.o_proj", False),
+    ):
+        assert any(re.match(x, name) for x in ignored) == kept, name
+    assert vllm_utils._vllm_online_fp8_gemma4_ignore(transformers.Qwen3Config()) == []

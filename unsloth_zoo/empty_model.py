@@ -666,7 +666,7 @@ pass
 
 
 @torch.inference_mode
-def set_additional_modules(new_model, quant_state_dict, config):
+def set_additional_modules(new_model, quant_state_dict, config, done = ()):
     def _unwrap_tensor(val):
         return getattr(val, "data", val)
 
@@ -763,6 +763,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
             or not any(substr in x for substr in ("layers", "blocks", embed_tokens_key, norm_key, "lm_head", "mlp", "linear", "list", "connector"))
         )
     )
+    additional_keys = {key for key in additional_keys if not any(key.startswith(f"{name}.") for name in done)}
     print(f'Performing substitution for {additional_keys=}')
 
     for key in additional_keys:
@@ -1385,7 +1386,7 @@ def get_model_layer_config(return_non_layered=True):
 
         },
         "non_layered_components":{
-            # Quantization is not handled for these layers yet, but set_additional_modules would process these layers.
+            # A quantized one of these is rebuilt in convert_vllm_to_huggingface; set_additional_modules processes these layers.
             "model.visual.merger.linear_fc1",
             "model.visual.merger.linear_fc2",
             "model.multi_modal_projector",
