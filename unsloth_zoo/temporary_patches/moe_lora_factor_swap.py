@@ -260,6 +260,16 @@ def _wrap_set(original):
     return set_peft_model_state_dict
 
 
+def _count_hotswap_writes(model, adapter_name):
+    """PEFT writes through .data, which leaves _version as it was: saved-folder matches would then outlive the swap."""
+    written = [
+        param for name, param in model.named_parameters()
+        if (f".{adapter_name}." in name or name.endswith(f".{adapter_name}")) and not param.is_inference()
+    ]
+    if written:
+        torch.autograd.graph.increment_version(written)
+
+
 def _wrap_hotswap(original):
     def hotswap_adapter_from_state_dict(model, state_dict, adapter_name, *args, **kwargs):
         try:
@@ -267,7 +277,10 @@ def _wrap_hotswap(original):
         except Exception as e:
             if UNSLOTH_ENABLE_LOGGING:
                 logger.warning(f"Unsloth: hotswapped expert LoRA factors unchanged: {e}")
-        return original(model, state_dict, adapter_name, *args, **kwargs)
+        try:
+            return original(model, state_dict, adapter_name, *args, **kwargs)
+        finally:
+            _count_hotswap_writes(model, adapter_name)
     hotswap_adapter_from_state_dict._unsloth_factor_swap = True
     hotswap_adapter_from_state_dict.__wrapped__ = original
     return hotswap_adapter_from_state_dict
