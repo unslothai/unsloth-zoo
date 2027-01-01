@@ -121,6 +121,7 @@ def test_gate_table(monkeypatch, cap, kind):
     # torch.version.hip is unset on some ROCm wheels, so use is_rocm_torch.
     if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or is_rocm_torch(torch):
         pytest.skip("gate is off without Triton / custom_op / on HIP")
+    monkeypatch.setattr(MU, "_processors", lambda index: 188)
     _mock_cap(cap)
     auto = _AUTO.get(cap, {}).get(kind, 0)
     forced = -1 if cap >= (8, 0) or (cap >= (7, 5) and kind == "lora") else 0
@@ -138,6 +139,19 @@ def test_gate_table(monkeypatch, cap, kind):
     monkeypatch.setenv("UNSLOTH_MOE_GROUPED_TRITON", "1")
     monkeypatch.setenv("UNSLOTH_DISABLE_MOE_TRITON", "1")
     assert MU._triton_grouped_mm_max_rows(0, kind) == 0
+
+
+@pytest.mark.parametrize("processors, dw", [(30, 128), (36, 128), (48, 256), (70, 256), (84, 256), (110, 256), (170, 256), (188, 256), (0, 256)])
+def test_small_rtx_50_cards_leave_the_weight_gradient_earlier(monkeypatch, processors, dw):
+    """RTX 5060 Ti (36 processors): torch's loop is faster at 256 rows per expert. RTX PRO 6000 (188): the kernel is."""
+    if MG.triton is None or MU._GROUPED_MM_TRITON_OP is None or is_rocm_torch(torch):
+        pytest.skip("gate is off without Triton / custom_op / on HIP")
+    monkeypatch.setattr(MU, "_processors", lambda index: processors)
+    for cap in ((12, 0), (12, 1), (8, 0), (8, 9)):
+        _mock_cap(cap)
+        MU._TRITON_GROUPED_MM_POLICY.clear()
+        want = {**_AUTO[cap], "dw": dw} if cap == (12, 0) else _AUTO[cap]
+        assert {k: MU._triton_grouped_mm_max_rows(0, k) for k in _KINDS} == {k: want[k] for k in _KINDS}, cap
 
 
 def test_gate_kind():
@@ -180,12 +194,13 @@ def test_base_dw_above_limit_uses_torch(rows_per_expert, triton_dw):
 @needs_kernel
 @nvidia_policy
 @pytest.mark.parametrize("cap, E, rows_per_expert, triton_dw", [
-    ((12, 0), 64, 256, True), ((12, 0), 64, 257, False),       # >= 64 experts: "dw" limit
+    ((12, 0), 64, 256, True), ((12, 0), 64, 257, False),       # >= 64 experts: "dw" limit of a large card
     ((12, 0), 4, 64, True), ((12, 0), 4, 65, False),           # < 64 experts: "dw_few" limit
     ((12, 1), 64, 64, True), ((12, 1), 64, 65, False),
     ((8, 0), 64, 128, True), ((8, 0), 4, 129, False),
 ])
-def test_base_dw_limit_per_arch(cap, E, rows_per_expert, triton_dw):
+def test_base_dw_limit_per_arch(monkeypatch, cap, E, rows_per_expert, triton_dw):
+    monkeypatch.setattr(MU, "_processors", lambda index: 188)
     if MU._GROUPED_MM_TRITON_OP is None or MG.triton is None or not MU._check_torch_grouped_mm_supported():
         pytest.skip("no custom_op / Triton / torch._grouped_mm")
     index = torch.cuda.current_device()
@@ -820,6 +835,7 @@ def test_the_rocm_gfx12_row_leaves_nvidia_alone(monkeypatch):
     monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON", raising = False)
     monkeypatch.delenv("UNSLOTH_DISABLE_MOE_TRITON", raising = False)
     monkeypatch.delenv("UNSLOTH_MOE_GROUPED_TRITON_MAX_ROWS", raising = False)
+    monkeypatch.setattr(MU, "_processors", lambda index: 188)
     for cap in ((12, 0), (12, 1), (12, 7), (8, 9)):
         MU._TRITON_GROUPED_MM_POLICY.clear()
         _mock_cap(cap)
