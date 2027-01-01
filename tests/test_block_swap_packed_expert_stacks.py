@@ -85,6 +85,8 @@ def test_packing_a_layer_stays_within_the_cpu_limit(monkeypatch):
     """A torch thread per core waits at every copy when the container may use fewer cores."""
     from unsloth_zoo import dataset_num_proc, host_copy
 
+    for name in host_copy._OMP_BINDING:
+        monkeypatch.delenv(name, raising = False)
     monkeypatch.setattr(dataset_num_proc, "_usable_cpus", lambda: 2)
     before, used, copy = torch.get_num_threads(), [], host_copy.to_ram
     layer = torch.nn.Linear(8, 4, bias = False)
@@ -96,6 +98,23 @@ def test_packing_a_layer_stays_within_the_cpu_limit(monkeypatch):
         assert used == [2] and torch.equal(block.host[0], layer.weight) and torch.get_num_threads() == 3
         with pytest.raises(RuntimeError, match = "stop"), host_copy.threads_within_cpu_limit():
             raise RuntimeError("stop")
+        assert torch.get_num_threads() == 3
+    finally:
+        torch.set_num_threads(before)
+
+
+@pytest.mark.parametrize("quota, inside", [(None, 3), (2.5, 2), (0.5, 1), (8, 3)])
+def test_bound_openmp_threads_are_limited_by_the_quota_only(monkeypatch, quota, inside):
+    from unsloth_zoo import dataset_num_proc, host_copy
+
+    monkeypatch.setenv("OMP_PROC_BIND", "true")
+    monkeypatch.setattr(dataset_num_proc, "_usable_cpus", lambda: 1)   # the mask of a pinned thread
+    monkeypatch.setattr(dataset_num_proc, "_cgroup_cpu_quota", lambda: quota)
+    before = torch.get_num_threads()
+    try:
+        torch.set_num_threads(3)
+        with host_copy.threads_within_cpu_limit():
+            assert torch.get_num_threads() == inside
         assert torch.get_num_threads() == 3
     finally:
         torch.set_num_threads(before)

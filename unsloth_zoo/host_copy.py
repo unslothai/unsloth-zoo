@@ -25,12 +25,19 @@ _USERS = 0
 _BUFFER = None  # (page-locked bytes, registration, threads), or False once refused
 
 
+_OMP_BINDING = ("OMP_PROC_BIND", "OMP_PLACES", "GOMP_CPU_AFFINITY", "KMP_AFFINITY")
+
+
 @contextmanager
 def threads_within_cpu_limit():
     """For copies from RAM to RAM: torch takes a thread per core, and above a container's CPU limit they only wait."""
-    from .dataset_num_proc import _usable_cpus
+    from .dataset_num_proc import _cgroup_cpu_quota, _usable_cpus
     threads = torch.get_num_threads()
-    usable = _usable_cpus() or threads
+    if any(os.environ.get(name) for name in _OMP_BINDING):
+        # OpenMP pins this thread to one place, so its affinity hides the other CPUs.
+        usable = max(1, int(_cgroup_cpu_quota() or threads))
+    else:
+        usable = _usable_cpus() or threads
     if threads <= usable:
         yield
         return
