@@ -627,6 +627,19 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
         assert np.allclose(mlx_scores(load_reward_model(str(tmp_path / "hf"), dtype = "float32")[0]), mlx_scores(tuned.model), atol = 1e-4), f"{save.__name__} over the classifier"
 
 
+def test_classifiers_load_with_the_rope_settings_transformers_5_saves(tmp_path):
+    from transformers import Phi3Config, Phi3ForSequenceClassification
+
+    factors = {"rope_type": "longrope", "rope_theta": 500.0, "short_factor": [1.5] * 8, "long_factor": [1.5] * 8, "original_max_position_embeddings": 64}
+    classifier = Phi3ForSequenceClassification(Phi3Config(vocab_size = VOCAB, hidden_size = 32, num_hidden_layers = 1, num_attention_heads = 2, num_key_value_heads = 1,
+        intermediate_size = 64, max_position_embeddings = 128, original_max_position_embeddings = 64, rope_parameters = factors, pad_token_id = PAD, bos_token_id = 1, eos_token_id = 2, num_labels = 1)).eval()
+    classifier.save_pretrained(tmp_path)
+    _Tokenizer().save_pretrained(tmp_path)
+    ids = [[2, 3, 4, 5], [6, 7, 8, 9]]
+    loaded, _ = load_reward_model(str(tmp_path), dtype = "float32")
+    assert np.allclose(np.array(loaded(mx.array(ids))), classifier(torch.tensor(ids)).logits.detach().numpy(), atol = 1e-5)
+
+
 def test_merged_expert_models_load_in_transformers(tmp_path, monkeypatch):
     import transformers.utils
     from transformers import AutoModelForSequenceClassification, Qwen3MoeConfig, Qwen3MoeForCausalLM

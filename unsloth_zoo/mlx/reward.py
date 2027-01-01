@@ -714,12 +714,6 @@ def _causal_copy(source, kind, scratch, token=None):
         rewritten["architectures"] = [a.replace(_SEQUENCE_CLASSIFICATION, "ForCausalLM") for a in config["architectures"]]
         # A classifier ships no output head; tying it to the embeddings lets the causal model load without one.
         rewritten["tie_word_embeddings"] = True
-        # transformers 5 saves RoPE only as rope_parameters, which mlx-lm does not read.
-        rope = config.get("rope_parameters")
-        if isinstance(rope, dict) and "rope_theta" in rope:
-            rewritten.setdefault("rope_theta", rope["rope_theta"])
-            if rope.get("rope_type", "default") != "default" and not config.get("rope_scaling"):
-                rewritten["rope_scaling"] = {k: v for k, v in rope.items() if k != "rope_theta"}
     else:
         if kind == "peft":
             rewritten["task_type"] = "CAUSAL_LM"
