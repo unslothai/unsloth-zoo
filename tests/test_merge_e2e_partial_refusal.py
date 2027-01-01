@@ -620,7 +620,7 @@ def test_the_lora_of_a_tied_head_is_no_reason_to_stop(tmp_path, monkeypatch, cap
     if not hasattr(table, "lora_embedding_B"): pytest.skip("this PEFT ties no LoRA of an embedding")
     with torch.no_grad():
         lora_A = table.lora_embedding_A["default"]
-        lora_A.copy_(torch.linspace(0.01, 0.1, lora_A.numel()).reshape(lora_A.shape))  # zero, unless PEFT shares the head's
+        lora_A.copy_(torch.linspace(0.01, 0.1, lora_A.numel()).reshape(lora_A.shape))  # A starts at zero; without this fill, both deltas are 0 and the check below proves nothing.
         table.lora_embedding_B["default"].fill_(0.1)
     # PEFT 0.18 ties only modules_to_save: the merge must then say which of the two LoRAs it drops.
     shared = torch.allclose(head.get_delta_weight("default"), table.get_delta_weight("default"))
