@@ -1469,6 +1469,14 @@ def test_a_vision_pair_plan_keeps_every_image_in_its_shared_prompt(monkeypatch, 
     assert both.materialize(0, phase="train")[-1][-1].get("same_pixels") and surveyed == [(2, 64)] * 2
 
 
+def test_pairs_assigned_to_the_trainer_later_are_the_ones_that_train(tmp_path):
+    from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer
+    args = MLXDPOConfig(reference_free=True, max_steps=1, per_device_train_batch_size=1, output_dir=str(tmp_path))
+    trainer = MLXDPOTrainer(_tiny_model(), Tokenizer(), rows(3), args=args)
+    trainer.train_dataset = rows(2)
+    assert len(trainer._prepare_data(False)[0].rows) == 2
+
+
 def test_the_trainer_hands_its_shared_prompt_ratio_to_every_pair_plan(tmp_path, monkeypatch):
     from unsloth_zoo.mlx import trainer as trainer_module
     from unsloth_zoo.mlx.trainer import MLXDPOConfig, MLXDPOTrainer, MLXTrainer

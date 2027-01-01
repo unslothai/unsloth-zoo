@@ -3149,7 +3149,6 @@ class MLXTrainer:
         self.tokenizer = tokenizer
         self.processor = processor
         self.train_dataset = train_dataset
-        self._mlx_train_dataset_for_batches = train_dataset
         self.eval_dataset = eval_dataset
         self.formatting_func = formatting_func
         self.args = args or self.config_class()
@@ -3222,7 +3221,6 @@ class MLXTrainer:
                 assistant_only_loss=_text_assistant_only_loss_arg(self.args, self._distillation_spec()),
                 max_seq_length=self.args.max_seq_length,
             )
-            self._mlx_train_dataset_for_batches = self.train_dataset
         elif (
             not self._is_vlm
             and not self.preference_kind
@@ -3233,7 +3231,7 @@ class MLXTrainer:
         ):
             config = getattr(self.model, "_config", {})
             model_type = config.get("model_type") if isinstance(config, dict) else None
-            self.train_dataset = _MLXTokenizedDatasetView(
+            self._train_dataset = _MLXTokenizedDatasetView(
                 self.train_dataset,
                 self.tokenizer,
                 self.args.max_seq_length,
@@ -3343,6 +3341,54 @@ class MLXTrainer:
     def _resolved_best_metric_name(self):
         name = getattr(self.args, "metric_for_best_model", None) or "eval_loss"
         return name if name.startswith("eval_") else f"eval_{name}"
+
+    _stage_new_rows = None  # prepares rows assigned after __init__, where __init__ prepares its own
+
+    def _staged(self, dataset):
+        # The lazy view only ever wraps rows that are prepared already.
+        if self._stage_new_rows is None or dataset is None or isinstance(dataset, _MLXIterableTokenizedDatasetView):
+            return dataset
+        if isinstance(dataset, _MLXTokenizedDatasetView):
+            dataset = dataset._dataset
+        if isinstance(dataset, dict):
+            return {name: self._staged(split) for name, split in dataset.items()}
+        return dataset if _rows_have_labels(dataset) else self._stage_new_rows(dataset)
+
+    @property
+    def train_dataset(self):
+        return self._train_dataset
+
+    @train_dataset.setter
+    def train_dataset(self, dataset):
+        if dataset is not getattr(self, "_train_dataset", dataset):
+            dataset = self._staged(dataset)
+            self._batches = None
+            self._prepared_batches_include_epochs = False
+        self._train_dataset = dataset
+        # The view only adds input_ids to look at; batches are made from the rows under it.
+        self._mlx_train_dataset_for_batches = (
+            dataset._dataset if isinstance(dataset, _MLXTokenizedDatasetView) else dataset
+        )
+
+    @property
+    def eval_dataset(self):
+        return self._eval_dataset
+
+    @eval_dataset.setter
+    def eval_dataset(self, dataset):
+        if dataset is not getattr(self, "_eval_dataset", dataset):
+            dataset = self._staged(dataset)
+            self._eval_batches_labeled = None
+        self._eval_dataset = dataset
+
+    def _labeled_eval_batches(self):
+        batches, splits = (getattr(self, name, None) for name in ("_eval_batches_labeled", "_eval_splits_labeled"))
+        if isinstance(batches, dict) and splits is not None and (
+            splits.keys() != self.eval_dataset.keys()
+            or any(splits[key] is not split for key, split in self.eval_dataset.items())
+        ):
+            return None
+        return batches
 
     def _train_dataset_for_batches(self):
         return getattr(self, "_mlx_train_dataset_for_batches", self.train_dataset)
@@ -4953,6 +4999,8 @@ class MLXTrainer:
                 max_batches=max_batches,
                 comm_group=self.distributed_world,
             )
+        if getattr(self, "_mlx_response_mask_fn", None) is not None and not _rows_have_labels(eval_dataset):
+            return _label_eval_rows(self, eval_dataset)[0]
         batch_factory = _create_text_batch_plan if args.use_cce else create_batches
         return batch_factory(
             **common,
@@ -7351,7 +7399,7 @@ class MLXTrainer:
                 getattr(args, "per_device_eval_batch_size", None)
                 or args.per_device_train_batch_size
             )
-            _labeled_eval = getattr(self, '_eval_batches_labeled', None)
+            _labeled_eval = self._labeled_eval_batches()
             if _labeled_eval is not None:
                 eval_batches = _labeled_eval
             else:
@@ -9151,8 +9199,9 @@ class MLXTrainer:
             if data is not None:
                 return _vision_distillation_rows(self, data, self.args, self.args.max_seq_length)
 
-        self.train_dataset = self._mlx_train_dataset_for_batches = stage(self.train_dataset)
+        self.train_dataset = stage(self.train_dataset)
         self.eval_dataset = stage(self.eval_dataset)
+        self._stage_new_rows = stage
         self._is_vlm = False
 
     def _keep_one_modality(self, teacher):
@@ -9514,6 +9563,13 @@ class MLXTrainer:
                 ),
                 **self._preference_vision_options(),
             ), None
+
+        if (
+            self._batches is None and not is_vlm
+            and getattr(self, "_mlx_response_mask_fn", None) is not None
+            and not (args.streaming and _is_mlx_lazy_text_source(train_dataset))
+        ):
+            _label_train_rows(self, keep_labels=True)
 
         if self._batches is not None:
             return self._batches, None
@@ -10397,6 +10453,7 @@ class MLXGKDTrainer(MLXTrainer):
                 train_dataset = shuffled(train_dataset)
         super().__init__(model, tokenizer, prepare(train_dataset), prepare(eval_dataset), args=config,
                          packing=packing, data_collator=data_collator, processor=processor, callbacks=callbacks)
+        self._stage_new_rows = prepare
         if not isinstance(self.args, self.config_class):
             raise TypeError(f"{type(self).__name__} requires {self.config_class.__name__}.")
         teacher = teacher_model if teacher_model is not None else self.args.teacher_model_name_or_path
@@ -11190,8 +11247,9 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             comm_group=None, distributed_pad_mode="cycle",
                             return_plan=False, grad_accum=None,
                             length_sorted_windows=False, completion_only_loss=None,
-                            dataset_name="train_dataset"):
-    """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len]."""
+                            dataset_name="train_dataset", keep_labels=False):
+    """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len].
+    Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -11204,18 +11262,31 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     pad_id = getattr(tokenizer, "pad_token_id", None)
     pad_id = 0 if pad_id is None else int(pad_id)
 
-    from .utils import _mlx_answers_in_prompt, _mlx_prompt_length_in_text, _tokenize_mlx_prompt_completion_row
+    from .utils import (
+        _mlx_answers_in_prompt, _mlx_prompt_length_in_text, _tokenize_mlx_pretokenized_row, _tokenize_mlx_prompt_completion_row,
+    )
     response_part = getattr(mask_fn, "response_part", None)
     all_texts = []
     for item in dataset:
-        row = formatting_func(item) if formatting_func is not None else item
-        # An answer in the prompt is history, which the text alone no longer tells.
-        pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
-        for text in collect_mlx_texts(
-            tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
-        ):
-            if text:
-                all_texts.append((text, pair))
+        tokenized = isinstance(item, collections.abc.Mapping) and item.get("input_ids") is not None
+        own_labels = tokenized and keep_labels and item.get("labels") is not None
+        texts = []
+        if not own_labels:
+            try:
+                row = formatting_func(item) if formatting_func is not None else item
+            except KeyError:  # it reads a column that tokenized rows no longer have
+                if not tokenized:
+                    raise
+            else:
+                # An answer in the prompt is history, which the text alone no longer tells.
+                pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
+                texts = [(text, pair) for text in collect_mlx_texts(
+                    tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
+                ) if text]
+        if tokenized and not texts:
+            tokens = _tokenize_mlx_pretokenized_row(item, completion_only_loss=completion_only_loss)
+            texts = [((*tokens, own_labels), None)]
+        all_texts.extend(texts)
 
     from unsloth_zoo.dataset_utils import _LEFT_OUT, _tell_lost_reasoning, _told_lost_reasoning
     finds_lost_reasoning = getattr(mask_fn, "finds_lost_reasoning", False)
@@ -11230,9 +11301,13 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
     # HF fast tokenizers are thread-safe.
     def _process_text(source):
         text, pair = source
-        encoded = encode_mlx_text(tokenizer, text)
+        tokenized, given, own_labels = not isinstance(text, str), None, False
+        if tokenized:
+            encoded, given, own_labels = text
+        else:
+            encoded = encode_mlx_text(tokenizer, text)
         # Mirror `_prepare_dataset`'s EOS contract; mismatch desyncs labeled vs unlabeled.
-        if append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
+        if not tokenized and append_eos and eos_id is not None and (not encoded or encoded[-1] != eos_id):
             encoded.append(eos_id)
         history = 0
         if pair is not None:
@@ -11246,11 +11321,15 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         cut = encoded[:max_seq_length]
         if len(cut) < 2:
             return None
+        if own_labels:
+            return (cut, given[:max_seq_length], 0)
         labels, left_out = _mask_row(cut)
         if len(encoded) > len(cut) and finds_lost_reasoning:
             # Only the end of a chat tells which of its answers lost their reasoning.
             whole, left_out = _mask_row(encoded)
             labels = [label if kept != -100 else -100 for label, kept in zip(labels, whole)]
+        if given is not None:
+            labels = [-100 if own == -100 else label for label, own in zip(labels, given)]
         if history:
             labels = [-100] * min(history, len(labels)) + list(labels[history:])
         return (cut, labels, left_out)
@@ -11543,13 +11622,83 @@ def _check_vlm_all_masked(batches, max_check=100, comm_group=None, world_size=1)
         )
 
 
-def _prepare_response_labeled_eval_batches(
-    trainer,
-    tokenizer,
-    mask_fn,
-    *,
-    sized_only=False,
-):
+def _rows_have_labels(dataset):
+    names = getattr(dataset, "column_names", None)
+    if not isinstance(names, (list, tuple)):
+        sized = hasattr(dataset, "__len__") and hasattr(dataset, "__getitem__")
+        if not sized and _is_mlx_lazy_text_source(dataset):
+            return False
+        names = next(iter(dataset), None)
+        if not isinstance(names, collections.abc.Mapping):
+            return False
+    return "input_ids" in names and "labels" in names
+
+
+def _label_rows(trainer, dataset, **options):
+    args = trainer.args
+    config = getattr(trainer.model, "_config", {})
+    return _create_labeled_batches(
+        dataset=dataset,
+        tokenizer=trainer._mlx_response_mask_tokenizer,
+        mask_fn=trainer._mlx_response_mask_fn,
+        max_seq_length=args.max_seq_length,
+        formatting_func=trainer.formatting_func,
+        dataset_text_field=args.dataset_text_field,
+        seed=args.seed,
+        chat_template=getattr(args, "chat_template", None),
+        model_name=getattr(trainer.model, "_hf_repo", None),
+        model_type=config.get("model_type") if isinstance(config, dict) else None,
+        append_eos=bool(getattr(args, "append_eos", True)),
+        preserve_dataset_order=bool(getattr(args, "preserve_dataset_order", False)),
+        return_dataset=True,
+        comm_group=getattr(trainer, "distributed_world", None),
+        return_plan=True,
+        completion_only_loss=_text_completion_only_loss_arg(args),
+        **options,
+    )
+
+
+def _label_eval_rows(trainer, dataset, name=None):
+    args = trainer.args
+    return _label_rows(
+        trainer, dataset,
+        batch_size=getattr(args, "per_device_eval_batch_size", None) or args.per_device_train_batch_size,
+        dataset_order=_resolve_text_dataset_order(args, for_training=False),
+        distributed_pad_mode="empty",
+        dataset_name="eval_dataset" if name is None else f"eval_dataset[{name!r}]",
+    )
+
+
+def _label_train_rows(trainer, keep_labels=False):
+    args = trainer.args
+    num_epochs = (
+        args.num_train_epochs
+        if (args.max_steps <= 0 and getattr(args, "num_train_epochs", -1) > 0)
+        else None
+    )
+    batches, trainer.train_dataset = _label_rows(
+        trainer, trainer._train_dataset_for_batches(),
+        batch_size=args.per_device_train_batch_size,
+        num_batches=args.max_steps * args.gradient_accumulation_steps if args.max_steps > 0 else None,
+        dataset_order=_resolve_text_dataset_order(args),
+        num_epochs=num_epochs,
+        grad_accum=args.gradient_accumulation_steps,
+        length_sorted_windows=_should_length_sort_windows(
+            args, world_size=getattr(trainer, "distributed_world_size", 1),
+        ),
+        keep_labels=keep_labels,
+    )
+    # Under DDP the batches are this rank's shard, so counts are reduced across the group.
+    _check_all_masked(
+        batches,
+        comm_group=getattr(trainer, "distributed_world", None),
+        world_size=getattr(trainer, "distributed_world_size", 1),
+    )
+    trainer._prepared_batches_include_epochs = num_epochs is not None
+    trainer._batches = batches
+
+
+def _prepare_response_labeled_eval_batches(trainer, *, sized_only=False):
     if trainer.eval_dataset is None:
         return False
     eval_datasets = (
@@ -11563,44 +11712,6 @@ def _prepare_response_labeled_eval_batches(
     if sized_only and all(lazy_splits):
         return False
 
-    args = trainer.args
-    eval_batch_size = (
-        getattr(args, "per_device_eval_batch_size", None)
-        or args.per_device_train_batch_size
-    )
-    comm_group = getattr(trainer, "distributed_world", None)
-
-    def _create(eval_dataset, name=None):
-        batches, response_masked_dataset = _create_labeled_batches(
-            dataset=eval_dataset,
-            tokenizer=tokenizer,
-            mask_fn=mask_fn,
-            batch_size=eval_batch_size,
-            max_seq_length=args.max_seq_length,
-            formatting_func=trainer.formatting_func,
-            dataset_text_field=args.dataset_text_field,
-            seed=args.seed,
-            chat_template=getattr(args, "chat_template", None),
-            model_name=getattr(trainer.model, "_hf_repo", None),
-            model_type=(
-                getattr(trainer.model, "_config", {}).get("model_type")
-                if isinstance(getattr(trainer.model, "_config", {}), dict)
-                else None
-            ),
-            append_eos=bool(getattr(args, "append_eos", True)),
-            dataset_order=_resolve_text_dataset_order(args, for_training=False),
-            preserve_dataset_order=bool(
-                getattr(args, "preserve_dataset_order", False)
-            ),
-            return_dataset=True,
-            comm_group=comm_group,
-            distributed_pad_mode="empty",
-            return_plan=True,
-            completion_only_loss=_text_completion_only_loss_arg(args),
-            dataset_name="eval_dataset" if name is None else f"eval_dataset[{name!r}]",
-        )
-        return batches, response_masked_dataset
-
     if isinstance(trainer.eval_dataset, dict):
         # The caller keeps its own splits: a second trainer may train on all tokens.
         trainer.eval_dataset = copy.copy(trainer.eval_dataset)
@@ -11608,16 +11719,14 @@ def _prepare_response_labeled_eval_batches(
             for key, value in trainer.eval_dataset.items():
                 if _is_mlx_lazy_text_source(value):
                     continue
-                _unused_batches, split_dataset = _create(value, key)
-                trainer.eval_dataset[key] = split_dataset
+                trainer.eval_dataset[key] = _label_eval_rows(trainer, value, key)[1]
             return False
         eval_batches = {}
         for key, value in trainer.eval_dataset.items():
-            split_batches, split_dataset = _create(value, key)
-            eval_batches[key] = split_batches
-            trainer.eval_dataset[key] = split_dataset
+            eval_batches[key], trainer.eval_dataset[key] = _label_eval_rows(trainer, value, key)
+        trainer._eval_splits_labeled = dict(trainer.eval_dataset)
     else:
-        eval_batches, trainer.eval_dataset = _create(trainer.eval_dataset)
+        eval_batches, trainer.eval_dataset = _label_eval_rows(trainer, trainer.eval_dataset)
     trainer._eval_batches_labeled = eval_batches
     return True
 
@@ -11725,9 +11834,9 @@ def train_on_responses_only(
             # A sized dataset skips the lazy branch below and would cache an eager grouped plan.
             _reject_group_by_length(_resolve_text_dataset_order(args), "streaming")
         train_dataset = trainer._train_dataset_for_batches()
-        if args.streaming:
-            trainer._mlx_response_mask_fn = mask_fn
-            trainer._mlx_response_mask_tokenizer = _tokenizer
+        # Kept for rows that are assigned to the trainer later.
+        trainer._mlx_response_mask_fn = mask_fn
+        trainer._mlx_response_mask_tokenizer = _tokenizer
         if args.streaming and _is_mlx_lazy_text_source(train_dataset):
             if not isinstance(train_dataset, _MLXIterableTokenizedDatasetView):
                 train_dataset = _MLXIterableTokenizedDatasetView(
@@ -11741,84 +11850,20 @@ def train_on_responses_only(
                     max_seq_length=args.max_seq_length,
                 )
                 trainer.train_dataset = train_dataset
-                trainer._mlx_train_dataset_for_batches = train_dataset
             else:
                 train_dataset.set_tokenizer(_tokenizer)
             train_dataset.set_response_mask(mask_fn)
             trainer._batches = None
             trainer._eval_batches_labeled = None
-            _prepare_response_labeled_eval_batches(
-                trainer,
-                _tokenizer,
-                mask_fn,
-                sized_only=True,
-            )
+            _prepare_response_labeled_eval_batches(trainer, sized_only=True)
             print("Unsloth: train_on_responses_only enabled (lazy text mode).")
             return trainer
 
-        total_batches_needed = (
-            args.max_steps * args.gradient_accumulation_steps
-            if args.max_steps > 0 else None
-        )
-        labeled_num_epochs = (
-            args.num_train_epochs
-            if (args.max_steps <= 0 and getattr(args, "num_train_epochs", -1) > 0)
-            else None
-        )
-        comm_group = getattr(trainer, "distributed_world", None)
-        batches, response_masked_dataset = _create_labeled_batches(
-            dataset=train_dataset,
-            tokenizer=_tokenizer,
-            mask_fn=mask_fn,
-            batch_size=args.per_device_train_batch_size,
-            max_seq_length=args.max_seq_length,
-            formatting_func=trainer.formatting_func,
-            dataset_text_field=args.dataset_text_field,
-            num_batches=total_batches_needed,
-            seed=args.seed,
-            chat_template=getattr(args, "chat_template", None),
-            model_name=getattr(trainer.model, "_hf_repo", None),
-            model_type=(
-                getattr(trainer.model, "_config", {}).get("model_type")
-                if isinstance(getattr(trainer.model, "_config", {}), dict)
-                else None
-            ),
-            append_eos=bool(getattr(args, "append_eos", True)),
-            dataset_order=_resolve_text_dataset_order(args),
-            preserve_dataset_order=bool(getattr(args, "preserve_dataset_order", False)),
-            num_epochs=labeled_num_epochs,
-            return_dataset=True,
-            comm_group=comm_group,
-            return_plan=True,
-            grad_accum=args.gradient_accumulation_steps,
-            length_sorted_windows=_should_length_sort_windows(
-                args, world_size=getattr(trainer, "distributed_world_size", 1),
-            ),
-            completion_only_loss=_text_completion_only_loss_arg(args),
-        )
-        trainer.train_dataset = response_masked_dataset
-        trainer._mlx_train_dataset_for_batches = response_masked_dataset
-
-        # Under DDP the batches are this rank's shard, so counts are reduced across the group.
-        _check_all_masked(
-            batches,
-            comm_group=comm_group,
-            world_size=getattr(trainer, "distributed_world_size", 1),
-        )
-        trainer._prepared_batches_include_epochs = (
-            labeled_num_epochs is not None
-        )
-        trainer._batches = batches
-
-        _prepare_response_labeled_eval_batches(
-            trainer,
-            _tokenizer,
-            mask_fn,
-            sized_only=bool(args.streaming),
-        )
+        _label_train_rows(trainer)
+        _prepare_response_labeled_eval_batches(trainer, sized_only=bool(args.streaming))
 
         print(f"Unsloth: train_on_responses_only enabled "
-              f"({len(batches)} batches prepared).")
+              f"({len(trainer._batches)} batches prepared).")
 
     return trainer
 

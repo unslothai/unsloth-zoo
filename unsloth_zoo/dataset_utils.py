@@ -4502,6 +4502,48 @@ def _init_data_collator(trainer):
 def _without_tensors(value):
     """Lists also from a processor that returns tensors by default, as Transformers 5.5.4 lets it."""
     return value.tolist() if hasattr(value, "tolist") else value
+pass
+
+
+class _LabelsWhereGiven:
+    """transformers' language modeling collator, but rows that have labels keep them. Pickles for `spawn` workers."""
+    def __init__(self, collator, labelled):
+        self._collator, self._labelled = collator, labelled
+
+    __class__ = property(lambda self: type(self._collator))
+
+    def __getattr__(self, name):
+        if name in ("_collator", "_labelled"): raise AttributeError(name)
+        return getattr(self._collator, name)
+
+    def __reduce__(self):
+        return _LabelsWhereGiven, (self._collator, self._labelled)
+
+    def __call__(self, rows, *args, **kwargs):
+        return (self._labelled if "labels" in rows[0] else self._collator)(rows, *args, **kwargs)
+pass
+
+
+def _every_token_trains(batch):
+    return {"labels": batch["input_ids"]}
+pass
+
+
+def _fit_training_collator(trainer, dataset, has_labels):
+    """Fits a set that evaluate() prepares to the collator of the training, and tells if that added labels."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
+    collator = trainer.data_collator
+    trains_on_labels = "labels" in (getattr(getattr(trainer, "train_dataset", None), "column_names", None) or ())
+    if not has_labels:
+        # Such a collator only pads the labels that are there: without them there is no eval_loss.
+        if not trains_on_labels and not isinstance(collator, DataCollatorForSeq2Seq): return dataset, False
+        return dataset.map(_every_token_trains, batched = True), True
+    if not trains_on_labels and type(collator) is DataCollatorForLanguageModeling and not collator.mlm:
+        labelled = DataCollatorForSeq2Seq(collator.tokenizer, pad_to_multiple_of = collator.pad_to_multiple_of)
+        trainer.data_collator = _LabelsWhereGiven(collator, labelled)
+    return dataset, False
+pass
 
 
 def sft_prepare_dataset(
@@ -4526,6 +4568,7 @@ def sft_prepare_dataset(
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
     from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns, _without_tensors
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
+    from unsloth_zoo.dataset_utils import _fit_training_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -4578,24 +4621,16 @@ def sft_prepare_dataset(
     if _needs_token_type_ids:
         used_column_names.append("token_type_ids")
 
-    from transformers import DataCollatorForSeq2Seq, DataCollatorForLanguageModeling
-    if "labels" in column_names:
+    # self.data_collator is never set here: TRL >= 1.7 also prepares the sets given to evaluate(), and training uses it.
+    if "labels" in column_names or "input_ids" in column_names:
         if is_vlm and not hasattr(tokenizer, "pad"):
             raise RuntimeError(f"Unsloth: {processing_class.__class__} does not have .pad!")
-        self.data_collator = DataCollatorForSeq2Seq(tokenizer)
-        used_column_names.append("labels")
-        do_tokenize = False
-    elif "input_ids" in column_names:
-        if is_vlm and not hasattr(tokenizer, "pad"):
-            raise RuntimeError(f"Unsloth: {processing_class.__class__} does not have .pad!")
-        mask_columns = [x for x in ("completion_mask", "assistant_masks") if x in column_names]
-        if mask_columns:
-            used_column_names += mask_columns
+        if "labels" in column_names:
+            used_column_names.append("labels")
         else:
-            self.data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
+            used_column_names += [x for x in ("completion_mask", "assistant_masks") if x in column_names]
         do_tokenize = False
     elif "prompt" in column_names and "completion" in column_names:
-        # TRL's __init__ already set self.data_collator for completion_only_loss: do not overwrite it.
         do_prompt_completion = True
         used_column_names.append("completion_mask")
     elif (dataset_text_field not in column_names or getattr(args, "assistant_only_loss", False)) and \
@@ -5095,12 +5130,6 @@ def sft_prepare_dataset(
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
                 with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
-
-        # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.
-        if is_vlm and not hasattr(processing_class, "pad") and not do_prompt_completion and not do_messages:
-            data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
-            self.data_collator = data_collator
-        pass
     pass
 
     column_names = set(next(iter(dataset), {}).keys())
@@ -5150,6 +5179,12 @@ def sft_prepare_dataset(
             if not keep_masks:
                 used_column_names = [x for x in used_column_names if x not in mask_columns]
             if not own_labels: used_column_names = used_column_names + ["labels"]
+            column_names.add("labels")
+    pass
+    if getattr(self, "data_collator", None) is not None:
+        dataset, labelled = _fit_training_collator(self, dataset, "labels" in column_names)
+        if labelled:
+            used_column_names.append("labels")
             column_names.add("labels")
     pass
     if not do_tokenize and not packing:
