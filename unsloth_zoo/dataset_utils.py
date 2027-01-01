@@ -934,7 +934,9 @@ pass
 
 def _rebuild_response_masker(arguments, packing = False):
     trainer = _SimpleNamespace(args = _SimpleNamespace(packing = True)) if packing else None
-    return train_on_responses_only(trainer, **arguments)
+    _validating_parts.quiet = True
+    try: return train_on_responses_only(trainer, **arguments)
+    finally: _validating_parts.quiet = False
 pass
 
 
@@ -1526,7 +1528,7 @@ def train_on_responses_only(
         analysis, commentary = (tokenizer(f"<|channel|>{name}", add_special_tokens = False).input_ids for name in ("analysis", "commentary"))
         if harmony_call is not None and (_auto_parts or _given_response_part is None):
             harmony_reasoning = (opening, (analysis[1], commentary[1]), final)
-            if not getattr(_validating_parts, "on", False):
+            if not getattr(_validating_parts, "on", False) and not getattr(_validating_parts, "quiet", False):
                 print("Unsloth: Answers with reasoning are trained from their reasoning on. Set the environment variable "
                       "UNSLOTH_TRAIN_GPT_OSS_REASONING=0 to train only the final answers.")
         elif not return_function:
@@ -3097,6 +3099,7 @@ def train_on_responses_only(
                 dict(instruction_part = instruction_part, response_part = response_part)
             _nested = dict(force_match = force_match, tokenizer = coll_proc, return_function = True,
                            last_response_only = last_response_only, mask_out_tokens = mask_out_tokens)
+            _validating_parts.quiet = True
             try:
                 masker = train_on_responses_only(None, **_nested, **parts)
             except ValueError:
@@ -3104,6 +3107,7 @@ def train_on_responses_only(
                 if not _auto_parts or hasattr(coll_tok, "_unsloth_input_part"): raise
                 masker = train_on_responses_only(
                     None, **_nested, instruction_part = instruction_part, response_part = response_part)
+            finally: _validating_parts.quiet = False
             from .vision_utils import _own_collator
             # Another trainer may use the same collator and train on every token.
             trainer.data_collator = _own_collator(data_collator)
@@ -3144,7 +3148,8 @@ def train_on_responses_only(
         with rank_zero_first(dataset):
             raw = dataset
             dataset, masked = _maybe_tokenize_dataset(dataset)
-            if untrained_reasoning and dataset_name == "train_dataset":
+            # Counting would read a whole stream before training starts.
+            if untrained_reasoning and dataset_name == "train_dataset" and not isinstance(dataset, IterableDataset):
                 reasoning_rows.append(_rows_holding(dataset, untrained_reasoning))
             if dataset is not raw: packed = {"packed": False}
             if isinstance(dataset, IterableDataset):

@@ -51,10 +51,37 @@ def test_the_whole_turn_is_trained(tokenizer, last_response_only):
     assert _trained(tokenizer, ids, last_response_only = last_response_only, **NOTEBOOK) == "ANSWER<|return|>"
 
 
-def test_pickled_masker_keeps_the_reasoning(tokenizer):
+def test_pickled_masker_keeps_the_reasoning(tokenizer, capsys):
     ids = _ids(tokenizer, [USER, _answer("ANSWER", thinking = "THOUGHT")])
     masker = train_on_responses_only(None, tokenizer = tokenizer, return_function = True)
+    assert capsys.readouterr().out.count("trained from their reasoning on") == 1
     assert pickle.loads(pickle.dumps(masker))({"input_ids": [ids]}) == masker({"input_ids": [ids]})
+    assert "trained from their reasoning on" not in capsys.readouterr().out
+
+
+def test_vision_collator_trains_the_reasoning_and_says_so_once(tokenizer, capsys):
+    from unsloth_zoo.vision_utils import UnslothVisionDataCollator
+    collator = UnslothVisionDataCollator.__new__(UnslothVisionDataCollator)
+    collator.processor, collator.train_on_responses_only = tokenizer, None
+    trainer = SimpleNamespace(processing_class = tokenizer, data_collator = collator, args = SimpleNamespace())
+    masker = train_on_responses_only(trainer).data_collator.train_on_responses_only
+    assert capsys.readouterr().out.count("trained from their reasoning on") == 1
+    ids = _ids(tokenizer, [USER, _answer("ANSWER", thinking = "THOUGHT")])
+    assert tokenizer.decode([label for label in masker({"input_ids": [ids]})["labels"][0] if label != -100]) == WHOLE
+
+
+def test_final_only_markers_do_not_read_a_whole_stream(tokenizer):
+    from datasets import IterableDataset
+    ids, pulled = _ids(tokenizer, [USER, _answer("ANSWER", thinking = "THOUGHT")]), []
+
+    def rows():
+        for i in range(5_000):
+            pulled.append(i)
+            yield {"input_ids": ids}
+
+    trainer = SimpleNamespace(processing_class = tokenizer, train_dataset = IterableDataset.from_generator(rows), args = SimpleNamespace())
+    train_on_responses_only(trainer, **NOTEBOOK)
+    assert len(pulled) < 5_000
 
 
 @pytest.mark.parametrize("rows, told", [(3, "of 2 rows is"), (2, "of 1 row is"), (1, None)])
