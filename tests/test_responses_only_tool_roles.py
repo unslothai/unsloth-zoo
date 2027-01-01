@@ -329,7 +329,7 @@ def test_native_processor_preserves_control_ids(native_tokenizer):
     assert mask({"input_ids": [[3, 101, 4, 102, 2]]})["labels"] == [[-100] * 3 + [102, 2]]
 
 
-def test_native_pretokenized_sft_preserves_wrapper(native_tokenizer):
+def test_native_pretokenized_sft_keeps_the_rows(native_tokenizer):
     from types import SimpleNamespace
     from datasets import Dataset
     from unsloth_zoo.dataset_utils import sft_prepare_dataset
@@ -337,5 +337,5 @@ def test_native_pretokenized_sft_preserves_wrapper(native_tokenizer):
     native_tokenizer.pad = lambda *args: None
     trainer = SimpleNamespace()
     dataset = Dataset.from_dict({"input_ids": [[3, 101, 4, 102, 2]]})
-    sft_prepare_dataset(trainer, dataset, native_tokenizer, SimpleNamespace(max_length = 64), False, None, "train")
-    assert trainer.data_collator.tokenizer is native_tokenizer
+    out = sft_prepare_dataset(trainer, dataset, native_tokenizer, SimpleNamespace(max_length = 64), False, None, "train")
+    assert out[0] == dataset[0] and not hasattr(trainer, "data_collator")  # the trainer builds its own collator
