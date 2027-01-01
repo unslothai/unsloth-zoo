@@ -7876,9 +7876,10 @@ def _lowest_ids_of_top_k(logprobs, top_k):
 
 
 def _top_p_with_ties(sample_utils, logprobs, top_p):
-    """apply_top_p, but no score as good as the last one kept is cut: mlx-lm before 0.32 drops some of them."""
-    kept = sample_utils.apply_top_p(logprobs, top_p)
-    least = mx.min(mx.where(kept > -mx.inf, kept, mx.array(mx.inf, kept.dtype)), axis = -1, keepdims = True)
+    """apply_top_p, but mlx-lm before 0.32 cuts some scores equal to the last one kept, and needs exact sums to 1."""
+    exact = logprobs.astype(mx.float32)
+    kept = sample_utils.apply_top_p(exact - mx.logsumexp(exact, axis = -1, keepdims = True), top_p) > -mx.inf
+    least = mx.min(mx.where(kept, logprobs, mx.array(mx.inf, logprobs.dtype)), axis = -1, keepdims = True)
     return mx.where(logprobs >= least, logprobs, mx.array(-mx.inf, logprobs.dtype))
 
 
@@ -7894,7 +7895,11 @@ def test_sampled_top_k_logits_matches_stock_sampler():
         logits = logits.at[0].multiply(0)  # all tied
         logits[1, 3:], logits[2, 4100] = -mx.inf, 60.0   # three tokens left; one holds all the mass
         logits[3] = -mx.inf   # none left
-        positions = mx.array([0, 1, 1, 2, 5, 5, 6, 7, 10, 11, 11, 12, 13, 14, 15, 16], mx.int32)
+        # top_p cuts inside the top k only when a few tokens, here often tied, hold the mass.
+        peaked = mx.full((48, 4101), -20.0, dtype)
+        peaked[:, 4090:] = (mx.random.randint(0, 7, (48, 11)) / 2).astype(dtype)
+        logits = mx.concatenate([logits, peaked])
+        positions = mx.array([0, 1, 1, 2, 5, 5, 6, 7, 10, 11, 11, 12, 13, 14, 15, 16, *range(17, 65)], mx.int32)
         for params in (
             SamplingParams(temperature = 1.0, top_p = 0.95, top_k = 20, seed = 42),
             SamplingParams(temperature = 0.7, top_p = 0.8, min_p = 0.05, top_k = 12, seed = 7),
