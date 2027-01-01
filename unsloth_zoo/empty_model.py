@@ -1997,8 +1997,9 @@ def extract_moe_layers(
 
     # Store the router WEIGHT: a bare "...mlp.gate" rebuilds HF's TopKRouter as a Linear.
     gate = getattr(moe_block, "gate", None)
+    gate = getattr(gate, "base_layer", gate)  # an older vLLM's LoRA wrapper does not pass the bias on
     if gate is not None:
-        gate_weight = getattr(getattr(gate, "base_layer", gate), "weight", None)
+        gate_weight = getattr(gate, "weight", None)
         if gate_weight is not None:
             store(f"{prefix}.gate.weight", gate_weight.data)
         # DeepSeek-V3 noaux_tc router bias (an HF buffer, a float32 vLLM parameter)

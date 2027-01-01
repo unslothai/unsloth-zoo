@@ -143,8 +143,9 @@ def test_per_expert_w1_w2_w3_modules_alias_stacked_rows():
 
 def _tiny_granite(monkeypatch, kind = "GraniteMoe", **overrides):
     transformers = pytest.importorskip("transformers")
-    if int(transformers.__version__.split(".")[0]) < 5:
-        pytest.skip("transformers 4 names Granite's experts input_linear / output_linear")
+    from unsloth_zoo.vllm_utils import granite_moe_has_fused_experts
+    if not granite_moe_has_fused_experts(kind.lower()) and overrides.get("num_local_experts") != 0:
+        pytest.skip("transformers < 5.13 names Granite's experts input_linear / output_linear")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 0))
     kwargs = dict(
         vocab_size = 64, hidden_size = 16, intermediate_size = 8, num_hidden_layers = 2, num_attention_heads = 4,
@@ -187,6 +188,21 @@ def _assert_rebuilds(monkeypatch, hf, config):
 ])
 def test_granite_moe_shares_all_weights_with_vllm(monkeypatch, kind, overrides):
     _assert_rebuilds(monkeypatch, *_tiny_granite(monkeypatch, kind, **overrides))
+
+
+@pytest.mark.parametrize("kind", ["GraniteMoe", "GraniteMoeShared", "GraniteMoeHybrid"])
+def test_granite_experts_of_an_older_transformers_are_refused(monkeypatch, kind):
+    pytest.importorskip("transformers")
+    from unsloth_zoo import vllm_utils
+    name = f"transformers.models.{kind.lower()}.modeling_{kind.lower()}"
+    older = types.ModuleType(name)
+    setattr(older, f"{kind}ParallelExperts", torch.nn.Module)  # transformers 5.2 to 5.12
+    hf, config = _tiny(monkeypatch)
+    llm, _ = _vllm_mixtral_from_hf(hf)
+    monkeypatch.setitem(sys.modules, name, older)
+    config.model_type = kind.lower()
+    with pytest.raises(NotImplementedError, match = "upgrade transformers to 5.13 or newer"):
+        vllm_utils._get_vllm_state_dict(llm, config = config)
 
 
 def test_granite_fp8_experts_share_weights_and_scales(monkeypatch):
@@ -272,7 +288,8 @@ def test_only_a_shrunk_weight_counts_as_unfilled():
     assert unfilled_layer_weights(model(proj = weight(8, 1)), None) == []
 
 
-def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_ernie_router_reaches_training_in_float32(monkeypatch, wrapped):
     transformers = pytest.importorskip("transformers")
     if not hasattr(transformers, "Ernie4_5_MoeForCausalLM"):
         pytest.skip("this transformers has no Ernie 4.5 MoE")
@@ -285,32 +302,49 @@ def test_ernie_router_bias_reaches_training_in_float32(monkeypatch):
         moe_layer_end_index = 1, moe_num_shared_experts = 1, tie_word_embeddings = False,
     )
     config.architectures = ["Ernie4_5_MoeForCausalLM"]
-    bias = (62.85 + torch.arange(4.0) * 1e-3)[None]
+    bias = (62.85 + torch.arange(4.0) * 1e-5)[None]
     sd = {
         name: bias if name.endswith("e_score_correction_bias") else torch.randn(param.shape)
         for name, param in transformers.Ernie4_5_MoeForCausalLM(config).named_parameters()
     }
+    # In bf16 the first two experts would tie.
+    router = sd["model.layers.0.mlp.gate.weight"]
+    router.zero_()[:, 0] = torch.tensor([1.000, 1.002, 2.0, 0.0])
     llm, root = _vllm_mixtral_from_hf(types.SimpleNamespace(config = config, state_dict = lambda: sd))
     for kk, layer in enumerate(root.model.layers):
         layer.mlp = layer.block_sparse_moe
         del layer.block_sparse_moe
         layer.mlp.gate.e_score_correction_bias = torch.nn.Parameter(bias[0].clone(), requires_grad = False)
+        if wrapped:  # vLLM 0.11.2's LoRA wrapper does not pass the bias on
+            wrapper = torch.nn.Module()
+            wrapper.base_layer = layer.mlp.gate
+            layer.mlp.gate = wrapper
         layer.mlp.shared_experts = shared = torch.nn.Module()
         gate, up, down = (sd[f"model.layers.{kk}.mlp.shared_experts.{x}_proj.weight"] for x in ("gate", "up", "down"))
         shared.gate_up_proj = _linear(torch.cat([gate, up]), [gate.shape[0], up.shape[0]])
         shared.down_proj = _linear(down)
     _, quant_state_dict = vllm_utils._get_vllm_state_dict(llm, config = config)
     rebuilt = vllm_utils.convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.bfloat16)
-    biases = 0
+    biases, routers = 0, 0
     for name, param in rebuilt.named_parameters():
         if name.endswith("e_score_correction_bias"):
             biases += 1
             assert param.dtype == torch.float32 and torch.equal(param, bias), name
+        elif name.endswith(".mlp.gate.weight"):
+            routers += 1
+            assert param.dtype == torch.float32 and torch.equal(param, sd[name]), name
         else:
             assert torch.equal(param, sd[name].to(param.dtype)), name
-    assert biases == config.num_hidden_layers
+    assert biases == routers == config.num_hidden_layers
+    gate = rebuilt.model.layers[0].mlp.gate
+    picks = []
+    gate.register_forward_hook(lambda module, args, out: picks.append((args[0].detach().float(), out)))
     with torch.no_grad():
         assert rebuilt(input_ids = torch.arange(1, 13)[None]).logits.isfinite().all()
+        hidden, _ = picks[0]
+        scores = torch.nn.functional.linear(hidden.reshape(-1, config.hidden_size), router).softmax(-1) + bias
+        seen = torch.nn.functional.linear(hidden.reshape(-1, config.hidden_size), gate.weight.float()).softmax(-1) + bias
+        assert torch.equal(scores.topk(2).indices, seen.topk(2).indices)
 
 
 @pytest.mark.parametrize("vllm_ties", [False, True])
