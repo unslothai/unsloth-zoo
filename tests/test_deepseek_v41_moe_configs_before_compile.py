@@ -93,7 +93,6 @@ def test_other_packed_experts_are_not_tuned(tuned):
 
 
 def test_mxfp4_experts_run_once_outside_of_the_graphs(tuned, monkeypatch):
-    """Else the first compiled call splits the layer into more graphs, which makes every step slower."""
     seen = []
 
     def forward(experts, x, index, weights):

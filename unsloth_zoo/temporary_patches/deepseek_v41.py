@@ -99,7 +99,7 @@ pass
 
 
 def _run_mxfp4_experts_once(experts, backend, hidden_states, top_k):
-    """The first call checks the kernels and notes the layouts: while compiling, that splits the layer into more graphs."""
+    """Run eagerly: the first call under compile would split the layer into more graphs."""
     device = experts.gate_up_proj.device
     x = torch.zeros(1, int(experts.hidden_dim), device = device, dtype = hidden_states.dtype)
     index = torch.zeros(1, top_k, device = device, dtype = torch.long)
