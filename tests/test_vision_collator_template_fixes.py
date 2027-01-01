@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -155,6 +157,31 @@ def test_processor_without_a_chat_template_adopts_its_tokenizers():
     processor.chat_template = "{{ 'own' }}"
     assert not _adopt_tokenizer_chat_template(processor)
     assert processor.chat_template == "{{ 'own' }}"
+
+
+def test_an_empty_tokenizer_template_is_not_adopted():
+    # Qwen4's processor renders chats in Python and stops at any chat_template, also at its tokenizer's "".
+    from unsloth_zoo.vision_utils import UnslothVisionDataCollator
+
+    class _Processor:
+        chat_template, image_processor, tokenizer = None, SimpleNamespace(), _tokenizer()
+
+        def convert_tokens_to_ids(self, tokens):
+            return [0] * len(tokens)
+
+        def apply_chat_template(self, conversation, chat_template = None, **kwargs):
+            if chat_template is not None or self.chat_template is not None:
+                raise ValueError("this processor does not use a Jinja `chat_template`")
+            return " ".join(part["text"] for turn in conversation for part in turn["content"] if "text" in part)
+
+    processor = _Processor()
+    processor.tokenizer.chat_template = ""
+    model = SimpleNamespace(
+        config = SimpleNamespace(torch_dtype = "float32"),
+        get_input_embeddings = lambda: SimpleNamespace(weight = torch.zeros(1)),
+    )
+    collator = UnslothVisionDataCollator(model, processor)
+    assert processor.chat_template is None and not collator.assistant_single_content
 
 
 def test_content_list_rendered_as_repr_is_detected():

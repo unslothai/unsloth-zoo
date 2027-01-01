@@ -1678,7 +1678,7 @@ def _adopt_tokenizer_chat_template(processor) -> bool:
     inner = getattr(processor, "tokenizer", None)
     if getattr(processor, "chat_template", None) is None and \
         inner is not None and inner is not processor and \
-        isinstance(getattr(inner, "chat_template", None), str):
+        isinstance(getattr(inner, "chat_template", None), str) and inner.chat_template:  # Qwen4's is ""
         processor.chat_template = inner.chat_template
         return True
     return False
