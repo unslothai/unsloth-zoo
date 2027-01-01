@@ -434,7 +434,7 @@ class _State:
             elif sample is not None and self.limit:
                 self.kept_s.append(sample)
             self.locking = self.locking and sample is None
-            if _enough(self.kept_s):
+            if self.kinds and _enough(self.kept_s):
                 self._timed()
         if self.kinds == () and self.phase != "off":
             self.phase = "off"
