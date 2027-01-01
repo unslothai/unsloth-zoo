@@ -32,7 +32,7 @@ def _train(tmp_path, monkeypatch, task, ram = 1 << 40, choice = "unsloth", env =
     tok.model_input_names = ["input_ids", "attention_mask"]  # transformers 4 adds token_type_ids, which generate refuses
     model._unsloth_cpu_load_mode = "float32"
     if not hasattr(model, "warnings_issued"):
-        model.warnings_issued = {}  # as Unsloth's loaders do: TRL before 1.0 writes to it, Transformers 5.1 dropped it
+        model.warnings_issued = {}  # TRL before 1.0 writes to it; Transformers 5.1 dropped it
     torch.manual_seed(1)
     model = peft.get_peft_model(model, peft.LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"]))
     model._unsloth_cpu_gradient_checkpointing = choice

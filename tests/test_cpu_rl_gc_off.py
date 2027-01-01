@@ -28,7 +28,7 @@ def _tiny(tmp_path):
     tok.save_pretrained(tmp_path / "fixture")
     model = transformers.LlamaForCausalLM.from_pretrained(tmp_path / "fixture")
     if not hasattr(model, "warnings_issued"):
-        model.warnings_issued = {}  # Unsloth's loaders do this too: TRL before 1.0 writes to it, Transformers 5.1 dropped it
+        model.warnings_issued = {}
     return model, tok
 
 

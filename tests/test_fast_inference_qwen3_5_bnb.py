@@ -143,7 +143,6 @@ def _qwen3_5_config(moe = False):
 def test_qwen3_5_vision_model_type_keeps_merged_qkv(moe):
     from unsloth_zoo.empty_model import QWEN_VL_MERGED_QKV_TYPES, get_model_layer_counts, get_model_type
     config = _qwen3_5_config(moe)
-    # Transformers 5.5 gives the vision part the name of the whole model.
     name = "qwen3_5_moe" if moe else "qwen3_5"
     assert config.vision_config.model_type in (name, name + "_vision")
     assert get_model_type(config) in QWEN_VL_MERGED_QKV_TYPES

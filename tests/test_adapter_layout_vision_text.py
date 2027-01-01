@@ -45,7 +45,7 @@ def build():
         else:
             model = transformers.Qwen3_5ForCausalLM(config.text_config)
             own = {k.replace("model.language_model.", "model."): v for k, v in weights.items() if "visual" not in k}
-        model.config.get_text_config().use_cache = False  # Transformers 5.5 stops on a cache without linear attention layers
+        model.config.get_text_config().use_cache = False
         model.float().load_state_dict(own)
         return model.eval()
 

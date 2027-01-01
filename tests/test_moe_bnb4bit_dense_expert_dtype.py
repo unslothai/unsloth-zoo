@@ -43,7 +43,6 @@ from unsloth_zoo.temporary_patches.moe_utils_bnb4bit import (
 NUM_EXPERTS, HIDDEN, INTER = 2, 8, 2
 
 
-# Transformers 5.5 wants a plan for tensor parallelism, newer versions have no such argument.
 _NO_TP_PLAN = {"tp_plan": None} if "tp_plan" in inspect.signature(convert_and_load_state_dict_in_model).parameters else {}
 
 

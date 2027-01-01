@@ -123,7 +123,6 @@ def test_keep_in_fp32_modules_stay_float32(tmp_path, ckpt):
     _check(model, raw, lambda name: torch.float32 if name.endswith("norm.weight") else torch.float16)
 
 
-# Transformers 5.5 wants a plan for tensor parallelism, newer versions have no such argument.
 _NO_TP_PLAN = {"tp_plan": None} if "tp_plan" in inspect.signature(convert_and_load_state_dict_in_model).parameters else {}
 
 

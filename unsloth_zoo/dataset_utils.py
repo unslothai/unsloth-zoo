@@ -4500,7 +4500,6 @@ def _init_data_collator(trainer):
 
 
 def _without_tensors(value):
-    """Lists also from a processor that returns tensors by default, as Transformers 5.5.4 lets it."""
     return value.tolist() if hasattr(value, "tolist") else value
 pass
 

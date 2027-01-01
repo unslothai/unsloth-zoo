@@ -67,7 +67,7 @@ def _model(cls, tokenizer):
     model = cls(Qwen2Config(vocab_size = len(tokenizer), hidden_size = 8, intermediate_size = 8, num_hidden_layers = 1,
                             num_attention_heads = 2, num_key_value_heads = 2, num_labels = 1, pad_token_id = 0))
     if not hasattr(model, "warnings_issued"):
-        model.warnings_issued = {}  # as Unsloth's loaders do: TRL before 1.0 writes to it, Transformers 5.1 dropped it
+        model.warnings_issued = {}
     return model
 
 

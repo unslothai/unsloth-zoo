@@ -138,7 +138,7 @@ def test_unnormalised_router_is_never_read_as_renormalised(replay):
     # Not from `logits`: routers of Transformers 5.2 to 5.7 return probabilities there.
     expected = torch.tensor([[8.0, 7.0, 0.0, -1.0]]).double().softmax(-1).gather(-1, ids)
     torch.testing.assert_close(weights.double(), expected, rtol = 1e-5, atol = 1e-7)
-    assert router._unsloth_replay_formula in ("softmax", "probs")  # the router's own first answer
+    assert router._unsloth_replay_formula in ("softmax", "probs")
 
 
 def test_compact_moe_rows_map_to_their_decoder_layers(replay):

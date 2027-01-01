@@ -86,7 +86,6 @@ def _r3_step(model, forced, ids, grad):
 
 
 def _needs_a_router_with_logits(model):
-    """Transformers 5.2 to 5.7 routers return probabilities. torch.compile stops on their formula in a checkpointed tile of dynamic length."""
     if any(layer.mlp.gate._unsloth_replay_formula == "probs_renorm" for layer in model.model.layers):
         pytest.skip("torch.compile does not take the formula of this transformers version's router here")
 
