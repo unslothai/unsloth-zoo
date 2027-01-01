@@ -3342,10 +3342,10 @@ class MLXTrainer:
         name = getattr(self.args, "metric_for_best_model", None) or "eval_loss"
         return name if name.startswith("eval_") else f"eval_{name}"
 
-    _stage_new_rows = None
+    _stage_new_rows = None  # prepares rows assigned after __init__, where __init__ prepares its own
 
     def _staged(self, dataset):
-        # The lazy view tokenizes as it iterates, so it is never staged.
+        # The lazy view only ever wraps rows that are prepared already.
         if self._stage_new_rows is None or dataset is None or isinstance(dataset, _MLXIterableTokenizedDatasetView):
             return dataset
         if isinstance(dataset, _MLXTokenizedDatasetView):
@@ -3365,6 +3365,7 @@ class MLXTrainer:
             self._batches = None
             self._prepared_batches_include_epochs = False
         self._train_dataset = dataset
+        # The view only adds input_ids to look at; batches are made from the rows under it.
         self._mlx_train_dataset_for_batches = (
             dataset._dataset if isinstance(dataset, _MLXTokenizedDatasetView) else dataset
         )
@@ -11247,7 +11248,8 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
                             return_plan=False, grad_accum=None,
                             length_sorted_windows=False, completion_only_loss=None,
                             dataset_name="train_dataset", keep_labels=False):
-    """Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
+    """batch and labels are (BS, padded_len), padded with pad id / -100; lengths are (BS, 2) half-open [1, len].
+    Rows without text may be tokenized; `keep_labels` trains the labels rows bring as they are, else the mask is added."""
     eos_id = tokenizer.eos_token_id
     tokenizer = normalize_mlx_chat_template(
         tokenizer,
@@ -11271,10 +11273,11 @@ def _create_labeled_batches(dataset, tokenizer, mask_fn, batch_size,
         if not (tokenized and keep_labels and item.get("labels") is not None):
             try:
                 row = formatting_func(item) if formatting_func is not None else item
-            except KeyError:
+            except KeyError:  # it reads a column that tokenized rows no longer have
                 if not tokenized:
                     raise
             else:
+                # An answer in the prompt is history, which the text alone no longer tells.
                 pair = row if completion_only_loss is not False and _mlx_answers_in_prompt(row, response_part) else None
                 texts = [(text, pair) for text in collect_mlx_texts(
                     tokenizer, row, dataset_text_field=dataset_text_field, is_vlm=False,
