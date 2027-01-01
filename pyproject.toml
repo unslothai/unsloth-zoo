@@ -47,8 +47,7 @@ dependencies = [
     "mlx==0.32.5 ; (sys_platform == 'darwin' and platform_machine == 'arm64') and (python_version < '3.11' or '23.' in platform_release)",
     "mlx-lm>=0.31.3,<=0.32.2 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "mlx-vlm>=0.6.4,<=0.8.6 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
-    # Comes with mlx-vlm. Since 0.6.9 it has an extra named v2a, and pip 24.2 to 25.3 stop there with
-    # "Invalid version": they read v2a as a version. Goes when a release renames that extra.
+    # From mlx-vlm. pip 24.1 to 25.3 read 0.6.9+'s extra "v2a" as a version and stop: "Invalid version".
     "mlx-audio<0.6.9 ; (sys_platform == 'darwin' and platform_machine == 'arm64')",
     "packaging>=24.1",
     # peft 0.18.0 needs 4.52+ or `import unsloth_zoo.saving_utils` fails.
