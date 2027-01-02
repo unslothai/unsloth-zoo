@@ -3850,6 +3850,17 @@ def test_warm_inference_settles_the_checks_of_a_qwen4_prompt_past_one_chunk(monk
     served(*(mx.array([(ids[0] * 40)[:rows]]) for rows in (2048, 301, 22)))
     assert {name: getattr(inference, name) for name in names} == warmed
 
+    def fails(self, x, *args, **kwargs):
+        if x.shape[1] == 299:
+            raise RuntimeError("out of memory")
+        return call(self, x, *args, **kwargs)
+
+    monkeypatch.setattr(type(model.language_model), "__call__", fails)
+    positions = model.language_model._position_ids
+    with pytest.raises(RuntimeError, match = "out of memory"):
+        inference._warm_sparse_prefill(model)
+    assert model.language_model._position_ids is positions
+
 
 def _prefilled(lm, tokens, *ends, image = False):
     from mlx_vlm.models.cache import make_prompt_cache
