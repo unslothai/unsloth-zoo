@@ -270,7 +270,6 @@ def test_what_the_collator_of_transformers_cannot_pad(kind, make):
         return [row["input_ids"] for row in made] == TEXTS, {"completion_mask", "assistant_masks"} & set(made[0])
     both = {"completion_mask", "assistant_masks"}
     assert left(False, True) == (True, both) and left(False, False) == (True, {"assistant_masks"}) and left(True, True) == (True, set())
-    # With `remove_unused_columns = False` the collator gets every column.
     assert left(True, True, True) == (False, both) and left(False, True, True) == (True, both)
     assert left(False, True, True, weights = [0.5] * WIDTH) == (False, both)
     class Other: pass

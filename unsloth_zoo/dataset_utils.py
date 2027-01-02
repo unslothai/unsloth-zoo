@@ -3736,7 +3736,6 @@ def _without_empty_columns(dataset, text_field):
     has = lambda name: first.get(name) is not None
     pair = ["prompt", "completion"]
     if text_field in ("messages", "conversations") and has(text_field) and all(name in first and not has(name) for name in pair):
-        # An empty pair beside the chat that the user named is no pair.
         dataset = _without_columns(dataset, pair)
         for name in pair: first.pop(name)
     if _first_conversation_turn(first) is None: return dataset

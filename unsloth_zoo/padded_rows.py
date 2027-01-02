@@ -28,13 +28,11 @@ def pads_rows(collator):
     return collator is None or kind is DataCollatorForLanguageModeling or kind.__module__.startswith("trl.")
 
 
-# Transformers' collators pad these. The masks are Unsloth's and TRL's: they end up in `labels`.
 _PADDED_COLUMNS = ("input_ids", "attention_mask", "labels", "token_type_ids", "special_tokens_mask")
 _MASK_COLUMNS = ("completion_mask", "assistant_masks")
 
 
 def _for_collator(dataset, names, collator, completion_only, keeps_columns):
-    """Without the masks that nobody reads: Transformers' collators cannot pad them. None if they get another such column."""
     from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
     from .dataset_utils import _same_length
     if collator.__class__ not in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq): return dataset
@@ -83,7 +81,6 @@ class _Padding:
             keep = solid
             fills = np.isin(ids, self.fills)
             if not (solid | fills).all():
-                # The dataset may have another pad than this tokenizer: one token, repeated up to the edge of the row.
                 new = np.ones(len(ids) + 1, bool)
                 new[1:-1] = (ids[1:] != ids[:-1]) | (solid[1:] != solid[:-1])
                 new[starts] = True
@@ -178,7 +175,6 @@ def _drop_table(table, padding):
         column = _flat(table.column(i))
         if column is None or not np.array_equal(column[2], offsets): continue
         kind, values, _ = column
-        # Words or boxes may be as many as the tokens by chance.
         if name not in _PADDED_COLUMNS + _MASK_COLUMNS and not _is_number(values.type): continue
         if name == "attention_mask": values = pa.array(_new_mask(ids, mask, keep, padding)).cast(values.type)
         else: values = values.filter(pa.array(keep))
