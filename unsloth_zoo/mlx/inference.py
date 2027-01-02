@@ -30884,12 +30884,14 @@ def _warm_sparse_prefill(model, **scopes):
     kinds = {(layer.is_linear, "ple" in layer): index for index, layer in reversed(list(enumerate(inner.layers)))}
     cache = _loaded_module("mlx_vlm.models.cache").make_prompt_cache(lm)[: max(kinds.values()) + 2]
     positions = lm._position_ids, lm._rope_deltas
-    with generation_mode(model, call = ("batch",), **scopes):
-        # Without tensor units, the prompt that ends in 9 to 32 rows builds Fast Verify's kernels for them soon enough.
-        for rows in (2048, 299, 21, 11, 1) if _verify_nax_gpu() else (2048, 299, 1):
-            lm(mx.arange(rows)[None] % _WARM_PROMPT + 1, cache = cache)
-            mx.eval([entry.state for entry in cache])
-    lm._position_ids, lm._rope_deltas = positions   # a later call without positions would reuse these
+    try:
+        with generation_mode(model, call = ("batch",), **scopes):
+            # Without tensor units, the prompt that ends in 9 to 32 rows builds Fast Verify's kernels for them soon enough.
+            for rows in (2048, 299, 21, 11, 1) if _verify_nax_gpu() else (2048, 299, 1):
+                lm(mx.arange(rows)[None] % _WARM_PROMPT + 1, cache = cache)
+                mx.eval([entry.state for entry in cache])
+    finally:
+        lm._position_ids, lm._rope_deltas = positions   # a later call without positions would reuse these
 
 
 def _warm_verify_gdn(model):
