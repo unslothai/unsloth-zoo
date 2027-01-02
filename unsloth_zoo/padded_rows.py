@@ -33,6 +33,7 @@ _MASK_COLUMNS = ("completion_mask", "assistant_masks")
 
 
 def _for_collator(dataset, names, collator, completion_only, keeps_columns):
+    """Without the unread masks that Transformers' collators cannot pad; None if another such column stays."""
     from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
     from .dataset_utils import _same_length
     if collator.__class__ not in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq): return dataset
@@ -81,6 +82,7 @@ class _Padding:
             keep = solid
             fills = np.isin(ids, self.fills)
             if not (solid | fills).all():
+                # The pad of another tokenizer: one token, repeated up to the edge of the row.
                 new = np.ones(len(ids) + 1, bool)
                 new[1:-1] = (ids[1:] != ids[:-1]) | (solid[1:] != solid[:-1])
                 new[starts] = True
