@@ -1009,7 +1009,7 @@ def test_fp32_training_attention_matches_float64_past_the_first_vjp_tile(prefix)
 @pytest.mark.parametrize("dim", [64, 128])
 @pytest.mark.parametrize("dtype", ["bfloat16", "float16"])
 def test_fp32_training_attention_forward_is_bitwise_stock(monkeypatch, dtype, dim, peak):
-    # References pack to any width, so only the backward may change across the 2047-query floor.
+    # References pack to any width, so only the backward may change across the 2047-query floor. bf16 stays stock.
     from unsloth_zoo.mlx import attention
 
     monkeypatch.delenv("UNSLOTH_MLX_FP32_TRAIN_ATTENTION", raising=False)
@@ -1028,24 +1028,31 @@ def test_fp32_training_attention_forward_is_bitwise_stock(monkeypatch, dtype, di
     finally:
         mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.reset(token)
     stock = sdpa(q, k, v, scale=dim ** -0.5, mask="causal")
-    assert seen == [mx.float32 if attention._tf32_enabled() or not attention._stock_runs_nax() else q.dtype]
+    routes = (dtype == "float16" and mlx_utils._fp16_causal_route_needed()
+              and (attention._tf32_enabled() or not attention._stock_runs_nax()))
+    assert seen == [mx.float32 if routes else q.dtype]
     assert routed.dtype == stock.dtype and mx.array_equal(routed, stock).item()
 
 
 @metal_only
 @pytest.mark.parametrize("case, routed", [
-    ({}, True), ({"dim": 64, "dtype": "float16", "T": 2047, "S": 2047}, True), ({"T": 2046, "S": 2046}, False),
+    ({}, True), ({"dim": 64, "T": 2047, "S": 2047}, True), ({"T": 2046, "S": 2046}, False),
+    ({"dtype": "bfloat16"}, False), ({"dtype": "bfloat16", "dim": 64, "S": 8192, "T": 8192}, False),
     ({"dim": 256}, False),
     ({"mask": None}, False), ({"value_dim": 64}, False),
     ({"dtype": "float32"}, False), ({"S": 2000}, False), ({"S": 2100}, True), ({"mask": "array"}, False),
     ({"sinks": True}, False), ({"training": False}, False), ({"env": "0"}, False),
     ({"nax": True}, True), ({"tf32": False}, True), ({"nax": True, "tf32": False}, False),
-    ({"dtype": "float16"}, True), ({"dtype": "float16", "loss_scaled": True}, False)])
+    ({"loss_scaled": True}, False), ({"dtype": "bfloat16", "loss_scaled": True}, False),
+    ({"mlx": "0.33.0"}, False), ({"mlx": "0.33.0.dev20261129", "dim": 64}, False), ({"mlx": "0.34.1"}, False),
+    ({"mlx": "0.33.0", "dtype": "bfloat16"}, False)])
 def test_fp32_training_attention_routes_only_fused_training_calls(monkeypatch, case, routed):
     from unsloth_zoo.mlx import attention
 
-    spec = {"T": 2048, "S": 2048, "dim": 128, "value_dim": None, "dtype": "bfloat16", "mask": "causal",
-            "sinks": False, "training": True, "env": None, "nax": False, "tf32": True, "loss_scaled": False, **case}
+    spec = {"T": 2048, "S": 2048, "dim": 128, "value_dim": None, "dtype": "float16", "mask": "causal",
+            "sinks": False, "training": True, "env": None, "nax": False, "tf32": True, "loss_scaled": False,
+            "mlx": "0.32.5", **case}
+    monkeypatch.setattr(mx, "__version__", spec["mlx"])
     monkeypatch.setattr(attention, "_stock_runs_nax", lambda: spec["nax"])
     monkeypatch.setattr(attention, "_tf32_enabled", lambda: spec["tf32"])
     if spec["env"] is None:
@@ -1109,26 +1116,27 @@ def test_fused_vision_attention_falls_back_to_explicit_when_mlx_would_not_fuse(m
 
 @metal_only
 @pytest.mark.parametrize("dim, T, calls", [
-    (128, 2047, [(2047, "float32")]), (128, 2046, [(2046, "bfloat16")]), (64, 2047, [(2047, "float32")]),
-    (256, 2047, [(2047, "bfloat16")]), (512, 2047, [(511, "bfloat16")] + [(512, "bfloat16")] * 3)])
+    (128, 2047, [(2047, "float32")]), (128, 2046, [(2046, "float16")]), (64, 2047, [(2047, "float32")]),
+    (256, 2047, [(2047, "float16")]), (512, 2047, [(511, "float16")] + [(512, "float16")] * 3)])
 def test_training_attention_takes_exactly_one_route(monkeypatch, dim, T, calls):
     from unsloth_zoo.mlx import attention
 
     monkeypatch.delenv("UNSLOTH_MLX_FP32_TRAIN_ATTENTION", raising=False)
     monkeypatch.setattr(attention, "_stock_runs_nax", lambda: False)
+    monkeypatch.setattr(mx, "__version__", "0.32.5")  # The fp32 route only exists before mlx 0.33.
     seen = []
 
     def original(q, k, v, *, scale, mask=None, **kwargs):
         seen.append((q.shape[-2], q.dtype))
         return mx.zeros((*q.shape[:-1], v.shape[-1]), q.dtype)
 
-    q, k = mx.zeros((1, 4, T, dim), mx.bfloat16), mx.zeros((1, 2, T, dim), mx.bfloat16)
+    q, k = mx.zeros((1, 4, T, dim), mx.float16), mx.zeros((1, 2, T, dim), mx.float16)
     token = mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.set(1)
     try:
         out = mlx_utils._wrap_training_sdpa(original)(q, k, k, scale=0.1, mask="causal")
     finally:
         mlx_utils._MLX_TRAINING_ACTIVE_DEPTH.reset(token)
-    assert out.shape == q.shape and out.dtype == mx.bfloat16
+    assert out.shape == q.shape and out.dtype == mx.float16
     assert seen == [(rows, getattr(mx, dtype)) for rows, dtype in calls]
 
 
