@@ -1695,6 +1695,7 @@ _FIRST_TURN_TEXT = (
 
 
 def _patch_first_turn_chat_template(processor) -> bool:
+    """Llama 3.2 Vision writes a system turn, and the first user turn beside tools, as the Python list of its parts."""
     template = getattr(processor, "chat_template", None)
     if not isinstance(template, str) or _FIRST_TURN not in template or "'<|image|>'" not in template \
         or "messages[0]['content'] is string" in template:
@@ -2780,7 +2781,8 @@ class UnslothVisionDataCollator:
         )
 
     def _prompt_in_chat(self, prompt_text, chat_text, prompt):
-        same =sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, chat_text)))
+        """Mistral's template shows the tools only before a last user turn, so the prompt changes once an answer follows."""
+        same = sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, chat_text)))
         lost, rest = prompt_text[same:], chat_text[same:]
         content = prompt[-1].get("content") if prompt else None
         parts = content if isinstance(content, list) else [{"text": content}]

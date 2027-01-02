@@ -17,6 +17,7 @@ Image = pytest.importorskip("PIL.Image")
 TOOLS = [{"type": "function", "function": {"name": "crop", "description": "Crop it.", "parameters": {"type": "object", "properties": {}}}}]
 PICTURE = Image.new("RGB", (56, 56), (200, 30, 30))
 CALL = {"type": "function", "function": {"name": "crop", "arguments": {}}}
+# Mistral Small 3.2's order of tools and turns.
 TOOLS_BEFORE_LAST_USER = (
     "{%- for m in messages %}{% if tools and m['role'] == 'user' and (loop.last or loop.first and messages[-1]['role'] == 'tool') %}"
     "[TOOLS]{{ tools | tojson }}[/TOOLS]{% endif %}"
@@ -26,6 +27,7 @@ TOOLS_BEFORE_LAST_USER = (
     "{{ '[/INST]' if m['role'] == 'user' else '<|im_end|>' }}{% endfor %}"
 )
 
+# Llama 3.2 Vision's, shortened.
 LLAMA = (
     "{{- bos_token }}{%- if not tools is defined %}{%- set tools = none %}{%- endif %}"
     "{%- if messages[0]['role'] == 'system' %}{%- set system_message = messages[0]['content']|trim %}{%- set messages = messages[1:] %}"
