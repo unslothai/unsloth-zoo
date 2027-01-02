@@ -3221,7 +3221,12 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
     factor = (scaling.to(device = device, dtype = torch.float32) / divisor).to(sd) * (inv_t * s_scale)
     if n_keep > 0:
         R = min(max(_jsd_rows(rows, n_keep, V, 2 * sd.itemsize), 1), n_keep)
-        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * max(H, t_weight.shape[1]) * compute_dtype.itemsize, 1), R), 1)
+        # Teacher and student gather one [rows, k, hidden] tensor at a time, possibly in different dtypes.
+        per_id = max(H * compute_dtype.itemsize, t_weight.shape[1] * t_dtype.itemsize)
+        G = max(min(_JSD_CAND_GATHER_BYTES // max(k * per_id, 1), R), 1)
+        if need_w:
+            # The weight gradient's outer product is fp32 even for a half head.
+            grad_rows = max(_JSD_CAND_GATHER_BYTES // max(k * H * acc_w.element_size(), 1), 1)
         w = weight.to(compute_dtype)
         t_device = t_weight.device
         wt = t_weight.to(t_dtype)
@@ -3266,10 +3271,15 @@ def _jsd_cand_impl(hidden, weight, bias, t_hidden, t_weight, t_bias, mask, divis
                             grad_h[c:d].copy_(gh)
                         else:
                             grad_h.index_copy_(0, idx[c:d], gh.to(grad_h.dtype))
+                    del ws
                     if need_w:
-                        acc_w.index_add_(0, rid.reshape(-1),
-                                         (dz.to(acc_w.dtype).unsqueeze(-1) * h.to(acc_w.dtype).unsqueeze(1)).reshape(-1, H))
-                    del ws, ls, lt, dz, dzc, row, u
+                        for lo in range(0, d - c, grad_rows):
+                            hi = min(lo + grad_rows, d - c)
+                            left = dz[lo:hi].to(acc_w.dtype).unsqueeze(-1)
+                            right = h[lo:hi].to(acc_w.dtype).unsqueeze(1)
+                            acc_w.index_add_(0, rid[lo:hi].reshape(-1), (left * right).reshape(-1, H))
+                            del left, right
+                    del ls, lt, dz, dzc, row, u
     loss = (total / divisor.to(acc)).float()
     grad_w = acc_w.to(weight.dtype) if need_w else hidden.new_empty(0)
     grad_b = acc_b.to(bias.dtype) if need_b else hidden.new_empty(0)

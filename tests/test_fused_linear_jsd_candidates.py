@@ -201,3 +201,48 @@ def test_candidate_weight_gathers_are_freed_before_the_next_gather(monkeypatch, 
     assert seen == [0] * len(seen), seen
     for g, w in zip(got, want):
         assert (g is None and w is None) or torch.equal(g, w)
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("teacher_dtype", [torch.bfloat16, torch.float32])
+def test_candidate_weight_gradient_obeys_the_gather_budget(monkeypatch, teacher_dtype, device):
+    import weakref
+
+    hs, ws, _, ht, wt, _, labels = _inputs(N = 19, seed = 41, bias = False)
+    k, H = 7, ws.shape[1]
+    budget = 2 * k * H * 4  # Four bf16 rows but only two fp32 rows.
+    hs, ws = (x.to(device, torch.bfloat16) for x in (hs, ws))
+    ht, wt = (x.to(device, teacher_dtype) for x in (ht, wt))
+    labels = labels.to(device)
+
+    def run():
+        h, w = hs.detach().requires_grad_(), ws.detach().requires_grad_()
+        loss = fl.fused_linear_jsd(h, w, ht, wt, labels = labels, beta = 0.5, candidate_k = k, rows_per_chunk = 9)
+        loss.backward()
+        return loss.detach(), h.grad, w.grad
+
+    expected = run()
+    gathers, updates, refs = [], [], []
+    original, add = fl._cand_logprobs, torch.Tensor.index_add_
+
+    def track_gather(*args):
+        result = original(*args)
+        gathers.append(result[2].nbytes)
+        refs.append(weakref.ref(result[2]))
+        return result
+
+    def track_add(dst, dim, index, src, *args, **kwargs):
+        if dst.shape == ws.shape:
+            updates.append((src.nbytes, refs[-1]() is not None))
+        return add(dst, dim, index, src, *args, **kwargs)
+
+    monkeypatch.setattr(fl, "_JSD_CAND_GATHER_BYTES", budget)
+    monkeypatch.setattr(fl, "_cand_logprobs", track_gather)
+    monkeypatch.setattr(torch.Tensor, "index_add_", track_add)
+    actual = run()
+    assert max(gathers) <= budget
+    assert max(nbytes for nbytes, _ in updates) <= budget
+    assert not any(live for _, live in updates)
+    assert sum(nbytes for nbytes, _ in updates) == int((labels != -100).sum()) * k * H * 4
+    for got, want in zip(actual, expected):
+        torch.testing.assert_close(got, want, rtol = 1e-2, atol = 1e-5)
