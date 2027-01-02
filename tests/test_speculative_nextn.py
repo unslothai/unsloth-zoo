@@ -137,6 +137,74 @@ def test_expert_pack_round_trip():
     assert all(torch.equal(packed[k], module[k]) for k in module)
 
 
+def test_expert_pack_only_allocates_the_outputs():
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class Storages(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args = (), kwargs = None):
+            out = func(*args, **(kwargs or {}))
+            if torch.is_tensor(out):
+                seen.add(out.untyped_storage().data_ptr())
+            return out
+
+    prefix = "heads.0.block.0.mlp.experts"
+    reference = {
+        f"{prefix}.gate_up_proj": torch.arange(3 * 8 * 7).reshape(3, 8, 7),
+        f"{prefix}.down_proj": torch.arange(3 * 7 * 4).reshape(3, 7, 4),
+    }
+    parts = unpack_experts(reference, [prefix])
+    seen = set()
+    with Storages():
+        packed, _ = pack_experts(dict(reversed(parts.items())), reference)
+    for name, expected in reference.items():
+        assert torch.equal(packed[name], expected)
+    assert seen == {t.untyped_storage().data_ptr() for t in packed.values()}
+
+
+def test_pack_experts_preserves_per_expert_promotion_and_transposed_layout():
+    prefix = "heads.0.block.0.mlp.experts"
+    per_expert = {}
+    expected = []
+    for i in range(2):
+        # The first pair rounds to FP16 before stacking with the FP32 expert.
+        gate = torch.full((2, 5), 2049, dtype = torch.int32)
+        up = torch.ones(2, 5, dtype = torch.float16 if i == 0 else torch.float32)
+        per_expert[f"{prefix}.{i}.gate_proj.weight"] = gate
+        per_expert[f"{prefix}.{i}.up_proj.weight"] = up
+        per_expert[f"{prefix}.{i}.down_proj.weight"] = torch.ones(5, 2)
+        expected.append(torch.cat([gate, up]))
+    reference = {f"{prefix}.gate_up_proj": torch.empty(2, 5, 4), f"{prefix}.down_proj": torch.empty(2, 2, 5)}
+    packed, _ = pack_experts(per_expert, reference)
+    assert torch.equal(packed[f"{prefix}.gate_up_proj"], torch.stack(expected).transpose(1, 2))
+
+
+def test_nextn_releases_checkpoint_tensors_before_cast(monkeypatch):
+    import weakref
+    from unsloth_zoo.speculative import nextn
+
+    config = _glm_config()
+    prefix = "heads.0.block.0.mlp.experts"
+    checkpoint = unpack_experts(build_nextn_head(config).state_dict(), [prefix])
+    temporary = []
+    cast = nextn.cast_nextn_head
+
+    def track(state_dict, reference):
+        packed, prefixes = pack_experts(state_dict, reference)
+        temporary.append(weakref.ref(next(iter(reference.values()))))
+        if prefix in prefixes:
+            temporary.append(weakref.ref(packed[f"{prefix}.gate_up_proj"]))
+        return packed, prefixes
+
+    def check_cast(head, dtype):
+        assert temporary and all(ref() is None for ref in temporary)
+        return cast(head, dtype)
+
+    monkeypatch.setattr(nextn, "pack_experts", track)
+    monkeypatch.setattr(nextn, "cast_nextn_head", check_cast)
+    head = build_nextn_head(config, state_dict = checkpoint, dtype = torch.bfloat16)
+    assert next(head.parameters()).dtype == torch.bfloat16
+
+
 def _write_target_checkpoint(path, config, head = None):
     path.mkdir()
     tensors = {"model.embed_tokens.weight": torch.randn(VOCAB, HIDDEN), "lm_head.weight": torch.randn(VOCAB, HIDDEN)}
