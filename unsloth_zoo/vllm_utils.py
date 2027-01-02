@@ -13,6 +13,7 @@ __all__ = [
     "save_lora",
     "load_lora",
     "vllm_rollout_scope",
+    "vllm_rollout_scope_pause",
     "generate_batches",
     "convert_lora_modules",
     "return_lora_modules",
@@ -11314,6 +11315,7 @@ def _rollout_scope_release(llm, scope):
     # All Unsloth Zoo code licensed under LGPLv3
     hold, scope.hold, scope.state = scope.hold, None, None
     if hold is None: return
+    _MERGED_ROLLOUT_LOCK.acquire()  # leaving merged_rollout gives it back
     try:
         hold.close()
     finally:
@@ -11337,9 +11339,20 @@ def _rollout_scope_release_idle(llm, scope = None):
 pass
 
 
+def vllm_rollout_scope_pause(llm):
+    """Call before the training model runs or changes inside a scope: it must not see the fold. The next call folds again."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    scope = _rollout_scope(llm)
+    if scope is None: return
+    with _MERGED_ROLLOUT_LOCK:
+        _rollout_scope_release_idle(llm, scope)
+        scope.requests.clear()
+pass
+
+
 @contextlib.contextmanager
 def vllm_rollout_scope(llm):
-    """Shares one fold across the calls inside; never run the training model or step the optimizer inside."""
+    """Shares one fold across the calls inside, from any thread; to run the training model inside, pause it first."""
     # All Unsloth Zoo code licensed under LGPLv3
     if llm is None:
         yield
@@ -11395,6 +11408,8 @@ def _merged_rollout_call(request, llm, call, cache_was_reset = False):
         hold = contextlib.ExitStack()
         hold.enter_context(merged_rollout(state))
         scope.hold, scope.state = hold, state
+        # Each call takes the lock itself. Kept with the hold, it would block the calls of other threads for ever.
+        _MERGED_ROLLOUT_LOCK.release()
         with merged_rollout(state): return call(rest_request)
     try:
         with merged_rollout(state): return call(rest_request)
