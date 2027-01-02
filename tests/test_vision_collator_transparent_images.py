@@ -118,7 +118,10 @@ def _same(a, b):
 @pytest.mark.parametrize("family", PROCESSORS)
 def test_the_model_sees_what_the_stock_processor_shows(family, picture, tmp_path, monkeypatch):
     image_processor, png = _image_processor(family), PICTURES[picture]()
-    want = _values(image_processor, _open(png))
+    stock = _open(png)
+    # Pillow 13.1 keeps these alphas in the palette alone, where Transformers 5.27.1 does not look.
+    if stock.mode == "P" and stock.palette.mode == "RGBA": stock = stock.convert("RGBA")
+    want = _values(image_processor, stock)
     path = tmp_path / "icon.png"
     path.write_bytes(png)
     monkeypatch.setattr(vision_utils, "fetch_remote_media_bytes", lambda url: io.BytesIO(png))
@@ -133,6 +136,17 @@ def test_the_model_sees_what_the_stock_processor_shows(family, picture, tmp_path
         if not _same(_values(image_processor, _through(collator, **{way: source()})), want)
     ]
     assert not wrong
+
+
+def test_alphas_kept_only_in_the_palette_are_seen():
+    picture = Image.new("P", (2, 1))
+    picture.putdata([0, 1])
+    picture.putpalette([0, 0, 0, 0, 9, 9, 9, 255], "RGBA")  # as Pillow 13.1 opens such a PNG
+    assert image_alpha.has_transparency(picture)
+    assert np.asarray(image_alpha._on_white(picture)).tolist() == [[[255] * 3, [9] * 3]]
+    opaque = Image.new("P", (2, 1))
+    opaque.putpalette([0, 0, 0, 9, 9, 9])
+    assert not image_alpha.has_transparency(opaque)
 
 
 @pytest.mark.parametrize("family", PROCESSORS)

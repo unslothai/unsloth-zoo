@@ -25,7 +25,9 @@ _RULES, _DEFAULT_RULES = weakref.WeakKeyDictionary(), {}
 
 
 def has_transparency(image):
-    return "A" in image.getbands() or image.info.get("transparency") is not None
+    if "A" in image.getbands() or image.info.get("transparency") is not None: return True
+    # Pillow 13.1 keeps the transparency of a palette PNG in the palette alone.
+    return image.mode == "P" and image.palette is not None and image.palette.mode == "RGBA"
 
 
 def _on_white(image):
