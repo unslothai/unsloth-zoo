@@ -807,7 +807,6 @@ _MASK_FREE_ATTENTION = ("sdpa", "flash_attention_2", "flash_attention_3")
 
 
 def _causal_flag_is_enough(model, mask, inputs = None, *rest):
-    """True if causal attention without a mask reads the same tokens as with the mask `model` would build."""
     config, length = model.config, getattr(inputs, "shape", inputs)[1]
     if getattr(config, "alibi", False) or length > (getattr(config, "sliding_window", None) or length):
         return False
