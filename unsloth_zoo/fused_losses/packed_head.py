@@ -19,6 +19,7 @@ import torch
 from torch.utils._pytree import tree_map
 
 from unsloth_zoo.fused_losses import chunked_logprob as _chunked_logprob
+from unsloth_zoo.fused_losses.stable_softmax import _softplus, target_grad
 
 PACKED_LM_HEAD_CE = 1
 _VOCAB_CHUNK = int(os.environ.get("UNSLOTH_PACKED_HEAD_VOCAB_CHUNK", "0") or 0)
@@ -114,16 +115,22 @@ def _chunk_softmax(z, local, m, s, t, multiply: float, divide: float, softcap: f
         z = torch.tanh(z / softcap) * softcap
     width = z.shape[1]
     inside = (local >= 0) & (local < width)
-    t = torch.where(inside, z.gather(1, local.clamp(0, width - 1).unsqueeze(1)).squeeze(1), t)
-    new_m = torch.maximum(m, z.amax(1))
+    at = local.clamp(0, width - 1).unsqueeze(1)
+    picked = z.gather(1, at).squeeze(1)
+    t = torch.where(inside, picked, t)
+    # Eager only: reuse the fp32 score buffer. Keep capped z for its derivative.
+    reuse = z.dtype == torch.float32 and not torch.is_grad_enabled() and not torch.compiler.is_compiling()
+    # Stream just the non-target mass. Including a confident target rounds
+    # away both the loss and its contribution to the hidden gradient.
+    other = torch.where(inside, -torch.inf, picked).unsqueeze(1)
+    scores = z.scatter_(1, at, other) if reuse and not softcap else z.scatter(1, at, other)
+    new_m = torch.maximum(m, scores.amax(1))
     alpha = torch.exp(m - new_m)
-    # Eager only: overwrite z to save memory; softcap needs z later, and half z must promote to fp32 first.
-    reuse = (z.dtype == torch.float32 and not softcap and not torch.is_grad_enabled()
-             and not torch.compiler.is_compiling())
     if reuse:
-        e = z.sub_(new_m.unsqueeze(1)).exp_()
+        e = scores.sub_(new_m.unsqueeze(1)).exp_()
     else:
-        e = torch.exp(z - new_m.unsqueeze(1))
+        e = torch.exp(scores - new_m.unsqueeze(1))
+    del scores
     s = s * alpha + e.sum(1)
     if not need_grad:
         return None, new_m, s, t, alpha
@@ -146,7 +153,8 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
     n, H = hidden.shape
     V = int(head.out_features)
     device = hidden.device
-    m = torch.full((n,), float("-inf"), dtype = torch.float32, device = device)
+    # Finite even when the first chunk contains just the target.
+    m = torch.full((n,), torch.finfo(torch.float32).min, dtype = torch.float32, device = device)
     s = torch.zeros((n,), dtype = torch.float32, device = device)
     t = torch.zeros((n,), dtype = torch.float32, device = device)
     acc = torch.zeros((n, H), dtype = torch.float32, device = device) if need_grad else None
@@ -162,13 +170,15 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
             acc.mul_(alpha.unsqueeze(1))
             _addmm_fp32(acc, e, weight)
         del e, weight
-    lse = m + torch.log(s)
+    nll = _softplus((m - t) + torch.log(s))
     grad = None
     if need_grad:
         if dtype == torch.float16:
             acc.div_(_FP16_PRESCALE)
-        target_scale = torch.ones_like(t) if not softcap else 1.0 - (t / softcap) ** 2
-        grad = acc.div_(s.unsqueeze(1))
+        # A single-token vocabulary has no other mass. Otherwise s >= 1.
+        others = target_grad(-nll)
+        target_scale = others if not softcap else others * (1.0 - (t / softcap) ** 2)
+        grad = acc.mul_((others / s.clamp_min(1.0)).unsqueeze(1))
         # Target rows in groups: full [n, H] fp32 copies would outgrow the vocab loop's own scratch.
         size = torch.empty((), dtype = dtype).element_size()
         budget = chunk * ((4 + size) * n + (size + 4) * H)
@@ -181,7 +191,7 @@ def _packed_head_pass_impl(head, hidden, targets, dtype, chunk, multiply, divide
         scale = (multiply or 1.0) / (divide or 1.0)
         if scale != 1.0:
             grad.mul_(scale)
-    return lse, t, grad
+    return nll, grad
 
 
 def _scale_grad(grad, factor, dtype):
@@ -203,24 +213,23 @@ class _PackedHeadCE(torch.autograd.Function):
         n, H = hidden.shape
         tile = _row_tile(n, H, dtype, hidden.device)
         if tile >= n:
-            lse, t, grad = _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, True)
-            loss = (lse - t).sum() / divisor
+            nll, grad = _packed_head_pass(head, hidden, targets, dtype, chunk, multiply, divide, softcap, True)
+            loss = nll.sum() / divisor
             grad = grad.mul_(scale / divisor).to(hidden.dtype)
         else:
             # Row tiles bound the fp32 accumulator; each tile's scaled gradient lands in one half precision tensor.
             grad = torch.empty_like(hidden)
             factor = scale / divisor
-            lse, t = [], []
+            nll = []
             for begin in range(0, n, tile):
                 end = min(n, begin + tile)
                 sub_chunk = _vocab_chunk(end - begin, int(head.out_features), H, dtype, hidden.device)
-                part_lse, part_t, part = _packed_head_pass(head, hidden[begin:end], targets[begin:end], dtype,
-                                                           sub_chunk, multiply, divide, softcap, True)
+                part_nll, part = _packed_head_pass(head, hidden[begin:end], targets[begin:end], dtype,
+                                                   sub_chunk, multiply, divide, softcap, True)
                 grad[begin:end].copy_(part.mul_(factor))
                 del part
-                lse.append(part_lse)
-                t.append(part_t)
-            loss = (torch.cat(lse) - torch.cat(t)).sum() / divisor
+                nll.append(part_nll)
+            loss = torch.cat(nll).sum() / divisor
         ctx.save_for_backward(grad, scale)
         return loss
 
@@ -271,9 +280,8 @@ def packed_head_ce_loss(head, hidden_states, labels, mask = None, n_items = None
         return hidden_states.reshape(-1)[:1].float().sum() * 0.0
     if not torch.is_grad_enabled() or not rows.requires_grad:
         with torch.no_grad():
-            lse, t, _ = _packed_head_pass(head, rows.detach(), targets, dtype, chunk, multiply, divide, softcap,
-                                          False)
-        return (lse - t).sum() / divisor
+            nll, _ = _packed_head_pass(head, rows.detach(), targets, dtype, chunk, multiply, divide, softcap, False)
+        return nll.sum() / divisor
     scale = scaling
     if hasattr(scale, "get_scale"):
         scale = scale.get_scale() if scale.is_enabled() else None
