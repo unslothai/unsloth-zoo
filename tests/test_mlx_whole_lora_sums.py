@@ -68,11 +68,12 @@ def test_the_gradient_is_that_of_float32():
     assert got[0]["lora_b"].dtype == mx.float32 and got[1].dtype == mx.bfloat16
 
 
-@pytest.mark.parametrize("case", ["quantized", "float32", "switch"])
+@pytest.mark.parametrize("case", ["quantized float16", "float32", "switch"])
 def test_the_other_layers_keep_their_bits(case, monkeypatch):
     if case == "switch":
         monkeypatch.setenv("UNSLOTH_MLX_WHOLE_LORA", "0")
-    layer, x = _layer(mx.float32 if case == "float32" else mx.bfloat16, quantized = case == "quantized")
+    dtype = {"quantized float16": mx.float16, "float32": mx.float32}.get(case, mx.bfloat16)
+    layer, x = _layer(dtype, quantized = case.startswith("quantized"))
     expected = layer(x)
     with utils.whole_lora_sums():
         assert (lora.LoRALinear.__call__ is STOCK) is (case == "switch")
@@ -136,5 +137,70 @@ def test_a_compiled_checkpointed_step_uses_it(quantized, monkeypatch):
     with utils.whole_lora_sums():
         value, grads = step(layer.lora_a, layer.lora_b, x)
         mx.eval(value, grads)
-    assert bool(calls) is not quantized
+    assert calls
     assert mx.isfinite(value).item() and all(mx.abs(g).max().item() > 0 for g in grads)
+
+
+def test_a_quantized_bfloat16_lora_runs_in_bfloat16(monkeypatch):
+    seen = []
+    real = utils.mx.addmm
+    monkeypatch.setattr(utils.mx, "addmm", lambda c, a, b, **k: seen.append((a.dtype, b.dtype)) or real(c, a, b, **k))
+    layer, x = _layer(quantized = True)
+    expected = layer(x)
+    with utils.whole_lora_sums():
+        got = layer(x)
+    assert seen == [(mx.bfloat16, mx.bfloat16)] and got.dtype == mx.bfloat16
+    assert mx.allclose(got.astype(mx.float32), expected.astype(mx.float32), atol = 5e-2, rtol = 5e-2).item()
+
+
+def test_a_quantized_bfloat16_gradient_is_close_to_float32():
+    layer, x = _layer(quantized = True)
+    target = mx.random.normal((2, 64, 384))
+
+    def loss(params, x):
+        layer.update(params)
+        return (layer(x).astype(mx.float32) * target).sum()
+
+    params = {"lora_a": layer.lora_a, "lora_b": layer.lora_b}
+    want = mx.grad(loss)(params, x.astype(mx.float32))
+    with utils.whole_lora_sums():
+        got = mx.grad(loss)(params, x)
+    for name in ("lora_a", "lora_b"):
+        assert got[name].dtype == mx.float32
+        assert (mx.linalg.norm(got[name] - want[name]) / mx.linalg.norm(want[name])).item() < 0.01
+
+
+def _quantized_share(layer, x, small = 2e-4):
+    # The quantized output is rounded to bfloat16 before any LoRA is added, so a small one still rounds away.
+    linear = layer.linear
+    weight = mx.dequantize(linear.weight, linear.scales, linear.biases, group_size = linear.group_size, bits = linear.bits)
+    exact = x.astype(mx.float32) @ weight.astype(mx.float32).T
+    lora_of = lambda: layer.scale * ((x.astype(mx.float32) @ layer.lora_a) @ layer.lora_b)
+    layer.lora_b = layer.lora_b * (small * mx.linalg.norm(exact) / mx.linalg.norm(lora_of()))
+    want, with_lora = lora_of(), layer(x).astype(mx.float32)
+    layer.lora_b = mx.zeros_like(layer.lora_b)
+    got = with_lora - layer(x).astype(mx.float32)
+    return ((got * want).sum() / (want * want).sum()).item()
+
+
+def test_a_quantized_small_lora_arrives_as_with_mlx_lm():
+    before = _quantized_share(*_layer(quantized = True))
+    with utils.whole_lora_sums():
+        after = _quantized_share(*_layer(quantized = True))
+    assert after == pytest.approx(before, abs = 0.02)
+
+
+def test_a_quantized_lora_keeps_dropout_and_an_array_scale():
+    layer, x = _layer(quantized = True, dropout = 0.5)
+    layer.train()
+    mx.random.seed(1)
+    expected = layer(x)
+    with utils.whole_lora_sums():
+        mx.random.seed(1)
+        got = layer(x)
+        layer.scale = mx.array(2.0)
+        mx.random.seed(2)
+        array_scale = layer(x)
+        mx.random.seed(2)
+        assert mx.array_equal(array_scale, STOCK(layer, x)).item()
+    assert mx.allclose(got.astype(mx.float32), expected.astype(mx.float32), atol = 5e-2, rtol = 5e-2).item()
