@@ -2617,6 +2617,15 @@ class UnslothVisionDataCollator:
         content = turn.get("content") if isinstance(turn, Mapping) else ""
         return (content is None or isinstance(content, list) and not content) and bool(turn.get("tool_calls"))
 
+    @staticmethod
+    def _calls_without_text(turn):
+        """As `_only_calls`, which `_render_row` needs narrow, but an empty text counts as no content too."""
+        content = turn.get("content") or []
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        return bool(turn.get("tool_calls")) and all(
+            isinstance(part, Mapping) and part.get("type") == "text" and not (part.get("text") or "").strip() for part in parts
+        )
+
     def _render_row(self, messages, **kwargs):
         try:
             return self._render_turns_or_parts(messages, **kwargs)
@@ -3242,8 +3251,8 @@ class UnslothVisionDataCollator:
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
-                only_calls = not keep_earlier_answers and bool(c) and self._only_calls(c[0])
-                if only_calls:
+                needs_calls = not keep_earlier_answers and bool(c) and self._calls_without_text(c[0])
+                if needs_calls and self._only_calls(c[0]):
                     c = [{**c[0], "content": "" if self.assistant_single_content else []}, *c[1:]]
                 elif not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
                     self._validate_and_normalize_first_message(c)
@@ -3251,7 +3260,7 @@ class UnslothVisionDataCollator:
                     self._collapse_assistant_content(c)
                 c = self._clean_none_keys(c)
                 pc_txt = self._render_chat(prompt_messages=p, completion_messages=c, example=ex)
-                if only_calls and self._leaves_out_calls(p, c, pc_txt, ex):
+                if needs_calls and self._leaves_out_calls(p, c, pc_txt, ex):
                     raise ValueError(
                         "Unsloth: this chat template leaves out `tool_calls`, and the answer of this row starts with a turn "
                         "that is only a tool call. Use a chat template with tool calls, or write the call as text."
