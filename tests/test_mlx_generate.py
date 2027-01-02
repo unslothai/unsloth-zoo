@@ -1745,6 +1745,52 @@ def test_public_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
         assert float(out[0, 0]) == 0.5 and float(out[0, 79]) == 1.0
 
 
+def test_public_vision_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
+    import unsloth_zoo.mlx.loader as loader
+    mx = pytest.importorskip("mlx.core")
+    diffusion = importlib.import_module("mlx_vlm.generate.diffusion")
+    seen = []
+
+    def stream_generate(*args, max_tokens, input_ids, **kwargs):
+        seen.append(kwargs)
+        yield types.SimpleNamespace(token = 2, finish_reason = "stop")
+
+    def make_logits_processors(**kwargs):
+        return list(kwargs)
+
+    monkeypatch.setattr(importlib.import_module("mlx_vlm"), "stream_generate", stream_generate)
+    monkeypatch.setattr(importlib.import_module("mlx_vlm.sample_utils"), "make_logits_processors", make_logits_processors)
+    tokenizer = types.SimpleNamespace(bos_token = None, eos_token_ids = {2})
+    model = types.SimpleNamespace(_tokenizer = tokenizer, _is_vlm_model = True, config = None,
+                                  _processor = types.SimpleNamespace(tokenizer = tokenizer))
+    prompt, generated = list(range(30)), list(range(40, 65))
+
+    def sent(**kwargs):
+        loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, **kwargs)
+        return seen.pop()
+
+    kwargs = sent(repetition_penalty = 2.0)
+    (processor,) = kwargs.pop("logits_processors")
+    assert kwargs == {}
+    # mlx-vlm before 0.7.11 shows a processor the last prompt token onward, later ones the whole prompt.
+    for history in (prompt[-1:] + generated, prompt + generated):
+        out = processor(mx.array(history), mx.ones((1, 80)))
+        assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(prompt + generated)
+
+    kwargs = sent(repetition_penalty = 2.0, presence_penalty = 3.0, frequency_penalty = 1.0,
+                  logit_bias = {3: 2.0}, logits_processors = ["mine"])
+    penalty, *rest = kwargs.pop("logits_processors")
+    assert callable(penalty) and rest == ["presence_penalty", "frequency_penalty", "mine"]
+    assert kwargs == {"logit_bias": {3: 2.0}}
+
+    with pytest.raises(ValueError, match = "repetition_penalty"):
+        sent(repetition_penalty = -1.0)
+    for untouched in ({}, {"repetition_penalty": 1.0}, {"repetition_penalty": 2.0, "repetition_context_size": 5}):
+        assert sent(**untouched) == untouched
+    monkeypatch.setattr(diffusion, "is_diffusion_model", lambda *_: True)
+    assert sent(repetition_penalty = 2.0) == {"repetition_penalty": 2.0}
+
+
 def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):
     import unsloth_zoo.mlx.loader as loader
     pytest.importorskip("mlx.core")

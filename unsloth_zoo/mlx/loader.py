@@ -9245,6 +9245,12 @@ def _reply_scopes(model, call, **scopes):
         yield
 
 
+def _repetition_penalty_processor(penalty, prompt_ids):
+    """As transformers: reads the whole prompt and reply, not the last 20 tokens as mlx-lm and mlx-vlm do."""
+    from .grpo import GRPOSampling, hf_logits_warper
+    return hf_logits_warper(GRPOSampling(repetition_penalty=float(penalty)), prompt_ids)
+
+
 def _mlx_generate_vlm(self, *args, **kwargs):
     """HF-style VLM generate() shim backed by mlx-vlm stream_generate."""
     from mlx_vlm import stream_generate
@@ -9334,6 +9340,25 @@ def _mlx_generate_vlm(self, *args, **kwargs):
             max_tokens = max(0, int(max_length) - len(prompt_ids))
         else:
             max_tokens = 256
+
+    repetition_penalty = batch.get("repetition_penalty")
+    if repetition_penalty not in (None, 0, 1.0) and "repetition_context_size" not in batch:
+        from mlx_vlm.generate.diffusion import is_diffusion_model
+        from mlx_vlm.sample_utils import make_logits_processors
+        # mlx-vlm refuses logits_processors for diffusion models.
+        if not is_diffusion_model(self, batch):
+            del batch["repetition_penalty"]
+            # mlx-vlm runs its own penalties before ours; build them here to keep its order.
+            additive = {
+                key: batch.pop(key) for key in (
+                    "presence_penalty", "presence_context_size", "frequency_penalty", "frequency_context_size",
+                ) if key in batch
+            }
+            batch["logits_processors"] = [
+                _repetition_penalty_processor(repetition_penalty, prompt_ids),
+                *(make_logits_processors(**additive) if additive else ()),
+                *(batch.get("logits_processors") or ()),
+            ]
 
     if "temp" in batch and "temperature" not in batch:
         batch["temperature"] = batch.pop("temp")
@@ -9469,12 +9494,7 @@ def _mlx_generate(self, *args, **kwargs):
         logits_processors = make_logits_processors(logit_bias=kwargs.pop("logit_bias", None))
         repetition_penalty = kwargs.pop("repetition_penalty", None)
         if repetition_penalty not in (None, 0, 1.0):
-            # As transformers: the whole prompt and reply, not mlx-lm's last 20 tokens.
-            from .grpo import hf_logits_warper
-            logits_processors.append(hf_logits_warper(
-                types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, suppressed=()),
-                prompt_ids,
-            ))
+            logits_processors.append(_repetition_penalty_processor(repetition_penalty, prompt_ids))
         logits_processors += make_logits_processors(
             presence_penalty=kwargs.pop("presence_penalty", None),
             frequency_penalty=kwargs.pop("frequency_penalty", None),
