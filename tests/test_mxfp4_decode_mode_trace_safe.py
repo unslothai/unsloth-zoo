@@ -33,7 +33,9 @@ def test_a_skipped_caller_frame_does_not_break_fullgraph(monkeypatch, capability
         return x * 2
 
     try:
-        assert torch.equal(region(torch.ones(3)), torch.full((3,), 2.0))
+        # The error below leaves the dynamic switch of PyTorch on, for every later test.
+        with torch._dynamo.config.patch(assume_static_by_default = True):
+            assert torch.equal(region(torch.ones(3)), torch.full((3,), 2.0))
     except RuntimeError as error:
         # torch >= 2.13 rejects a fullgraph call with every frame skipped, after running it eagerly.
         assert "found no compiled frames" in str(error) and "device" not in str(error), error
