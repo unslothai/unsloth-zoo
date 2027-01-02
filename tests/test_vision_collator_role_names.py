@@ -165,6 +165,45 @@ def test_a_tool_call_alone_is_an_answer(processor, content, single):
         _batch(_collator(processor, ANY_ROLE), row(content))
 
 
+# As Mistral's: reads content[0], and refuses a turn with neither content nor calls.
+FIRST_PART = (
+    "{% for m in messages %}{% if m['content'] is string and not m['content'] and not m['tool_calls'] %}"
+    "{{ raise_exception('an empty turn') }}{% endif %}<|im_start|>{{ m['role'] }}\n" + CALLS
+    + "{% if m['content'] is not string and m['content'][0]['type'] %}{% endif %}" + PART + "{% endfor %}"
+)
+NO_NONE = TWO_ROLES.replace("{% if m['content'] is string", "{% if m['content'] is none %}{{ raise_exception('None') }}{% elif m['content'] is string")
+
+
+@pytest.mark.parametrize("single", (False, True))
+@pytest.mark.parametrize("template", (TWO_ROLES, FIRST_PART, NO_NONE), ids = ("two roles", "first part", "no None"))
+def test_turns_that_are_only_a_tool_call(processor, template, single):
+    def call(content, name): return {"role": "assistant", "content": content, "tool_calls": [{"type": "function", "function": {"name": name, "arguments": {}}}]}
+    def chat(content):
+        seen = {"role": "tool", "content": "Seen."}
+        return [*_chat()[:1], call(content, "crop"), seen, call(content, "zoom"), seen, {"role": "assistant", "content": _text("Blue.")}]
+
+    collator = _collator(processor, template)
+    collator.assistant_single_content = single
+    for start in (1, 3, 5):
+        rows = [{"prompt": chat(content)[:start], "completion": chat(content)[start:]} for content in ("", [], None)]
+        expected = _batch(collator, rows[0])
+        trained = collator.processor.tokenizer.decode([token for token in expected["labels"][0] if token != -100])
+        assert [word in trained for word in ("CALL crop", "CALL zoom", "Blue.")] == [start < 2, start < 4, True]
+        assert all(_batch(collator, row) == expected for row in rows[1:])
+    whole = _batch(collator, {"messages": chat("")})
+    assert _batch(collator, {"messages": chat([])}) == whole == _batch(collator, {"messages": chat(None)})
+
+
+def test_other_rows_are_rendered_once(processor, monkeypatch):
+    collator, renders = _collator(processor, TWO_ROLES), []
+    render = collator._apply_chat_template
+    monkeypatch.setattr(UnslothVisionDataCollator, "_apply_chat_template", lambda self, *a, **k: renders.append(1) or render(*a, **k))
+    _batch(collator, _pair(_chat()))
+    renders.clear()
+    _batch(collator, _pair(_chat()))
+    assert len(renders) == 2  # the prompt, and the prompt with its answer
+
+
 def test_a_picture_as_tool_result_stays(processor):
     def chat(**more):
         turns = _chat("human", "gpt", picture = False)
