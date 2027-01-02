@@ -30,7 +30,7 @@ class _RawLogitsModel(torch.nn.Module):
         return types.SimpleNamespace(logits = logits)
 
 
-def _run(monkeypatch, quantile, coef):
+def _run(monkeypatch, quantile, coef, last_entropy = None):
     monkeypatch.setenv("UNSLOTH_GRPO_SEQ_PACKING", "0")
     monkeypatch.setenv("UNSLOTH_GRPO_PREFIX_GROUPER", "0")
     monkeypatch.setenv("UNSLOTH_RETURN_HIDDEN_STATES", "0")
@@ -61,6 +61,12 @@ def _run(monkeypatch, quantile, coef):
         get_high_entropy_mask = get_high_entropy_mask, _metrics = {"train": {}, "eval": {}},
         control = types.SimpleNamespace(should_evaluate = False),
     )
+    if last_entropy is not None:
+        args.use_adaptive_entropy = True
+        args.entropy_target = 1.0
+        trainer.entropy_coef = coef
+        trainer._last_world_entropy = last_entropy
+        trainer.accelerator.sync_gradients = False
     ids = torch.tensor([[1, 2, 3, 4, 5], [1, 2, 6, 7, 3]])
     saved = []
 
@@ -78,6 +84,9 @@ def _run(monkeypatch, quantile, coef):
         logits = model(ids, logits_to_keep = 4).logits[:, :-1].float()
         log_p = logits.log_softmax(-1)
         want = -(log_p.exp() * log_p).sum(-1)
+    if last_entropy is not None:
+        # Even with a gated-off bonus the controller needs the current measurement.
+        torch.testing.assert_close(trainer._entropy_window_stats, torch.stack([want.sum(), want.new_tensor(want.numel())]))
     return saved, seen.get("entropies"), want
 
 
@@ -92,3 +101,11 @@ def test_entropy_bonus_still_keeps_its_graph(monkeypatch):
     base, _, _ = _run(monkeypatch, quantile = 1.0, coef = 0.0)
     saved, _, _ = _run(monkeypatch, quantile = 1.0, coef = 0.1)
     assert len(saved) > len(base)
+
+
+def test_adaptive_entropy_only_saves_logits_when_bonus_applies(monkeypatch):
+    base, _, _ = _run(monkeypatch, quantile = 1.0, coef = 0.0)
+    off, _, _ = _run(monkeypatch, quantile = 1.0, coef = 0.1, last_entropy = float("inf"))
+    on, _, _ = _run(monkeypatch, quantile = 1.0, coef = 0.1, last_entropy = 0.5)
+    assert len(off) == len(base)
+    assert len(on) > len(off)
