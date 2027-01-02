@@ -423,11 +423,13 @@ def test_vlm_filter_caches_only_kept_formatted_rows():
     assert formatted_items == {1: {"text": "good"}}
 
 
-def test_vlm_prompt_completion_skips_response_mask_like_cuda():
+@pytest.mark.parametrize("masked, trained", [
+    ([-100, -100, 102, -100], [-100, -100, 102, -100]),
+    ([7, 101, 102, 103], [-100, 101, 102, 103]),
+    ([-100] * 4, [-100, 101, 102, 103]),  # no chat markers in the row
+])
+def test_vlm_prompt_completion_trains_what_response_mask_and_completion_keep(masked, trained):
     from unsloth_zoo.mlx.utils import create_vlm_batches
-
-    def mask_fn(_batch):
-        raise AssertionError("CUDA VLM prompt/completion returns before response masking")
 
     batches = create_vlm_batches(
         dataset=[{"prompt": "prompt", "completion": "completion"}],
@@ -435,11 +437,54 @@ def test_vlm_prompt_completion_skips_response_mask_like_cuda():
         config={},
         batch_size=1,
         max_seq_length=8,
-        response_mask_fn=mask_fn,
+        response_mask_fn=lambda batch: {"labels": [masked for _ in batch["input_ids"]]},
         dataset_order="sequential",
     )
 
-    assert batches[0]["labels"].tolist() == [[-100, 101, 102, 103]]
+    assert batches[0]["labels"].tolist() == [trained]
+
+
+def test_assistant_only_loss_trains_a_vision_models_answers(monkeypatch):
+    from tokenizers import Regex, Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    import unsloth_zoo.mlx.trainer as trainer_module
+
+    words = ["<unk>", "<|im_start|>", "<|im_end|>", "\n", "user", "assistant", "Hi", "Yes", "More", "No"]
+    backend = Tokenizer(models.WordLevel({word: i for i, word in enumerate(words)}, unk_token="<unk>"))
+    backend.pre_tokenizer = pre_tokenizers.Split(Regex(r"<\|im_\w+\|>|\n|\w+"), "removed", invert=True)
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>", eos_token="<|im_end|>")
+    template = (
+        "{% for m in messages %}<|im_start|>{{ m['role'] }}\n{% if m['content'] is string %}{{ m['content'] }}{% else %}"
+        "{% for part in m['content'] %}{{ part['text'] }}{% endfor %}{% endif %}<|im_end|>\n{% endfor %}"
+        "{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}"
+    )
+
+    def trainer(template, **kwargs):
+        tokenizer.chat_template = template
+        processor = types.SimpleNamespace(
+            tokenizer=tokenizer, image_processor=object(), chat_template=template,
+            apply_chat_template=tokenizer.apply_chat_template,
+        )
+        model = types.SimpleNamespace(
+            _is_vlm_model=True, _config={}, trainable_parameters=dict, parameters=dict, named_modules=list,
+        )
+        args = trainer_module.MLXTrainingConfig(max_steps=1, **kwargs)
+        return trainer_module.MLXTrainer(model=model, tokenizer=tokenizer, processor=processor, train_dataset=[{}], args=args)
+
+    seen = []
+    monkeypatch.setattr(trainer_module, "_create_vlm_batch_plan", lambda **kwargs: seen.append(kwargs["response_mask_fn"]) or [])
+    trainer(template, assistant_only_loss=True)._prepare_data(True)
+    trainer(template)._prepare_data(True)
+    chat = [{"role": role, "content": text} for role, text in
+            (("user", "Hi"), ("assistant", "Yes"), ("user", "More"), ("assistant", "No"))]
+    ids = tokenizer(tokenizer.apply_chat_template(chat, tokenize=False), add_special_tokens=False).input_ids
+    labels = seen[0]({"input_ids": [ids]})["labels"]
+    labels = labels.tolist() if hasattr(labels, "tolist") else labels
+    assert [words[token] for token in labels[0] if token != -100] == ["Yes", "<|im_end|>", "No", "<|im_end|>"]
+    assert seen[1] is None
+    with pytest.raises(ValueError, match="could not find the chat template's user and assistant markers"):
+        trainer(None, assistant_only_loss=True)._prepare_data(True)
 
 
 def test_vlm_prompt_completion_honors_completion_only_loss_false():

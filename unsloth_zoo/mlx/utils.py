@@ -10739,7 +10739,7 @@ def _build_response_masked_vlm_batch(
             batch_dict, config, phase="positions",
         )
 
-    if response_mask_fn is not None and not is_prompt_completion:
+    if response_mask_fn is not None:
         # Image-token expansion shifts positions, so response masking needs converted tensors and cannot be staged.
         if yield_host_staged:
             raise ValueError(
@@ -10751,11 +10751,16 @@ def _build_response_masked_vlm_batch(
         batch_dict = _finalize_vlm_batch(
             staged, keep_raw_carrier=True, phase=phase,
         )
+        completion = batch_dict.get("labels") if is_prompt_completion else None
         batch_dict = _apply_response_mask_to_vlm_batch(
             batch_dict,
             response_mask_fn,
             ignore_token_ids=ignore_token_ids,
         )
+        if completion is not None:
+            # As in the vision collator both must keep a token. A row without the chat's markers keeps its completion.
+            labels = mx.where(completion == -100, completion, batch_dict["labels"])
+            batch_dict["labels"] = mx.where((labels != -100).any(axis=-1, keepdims=True), labels, completion)
         batch_dict = _seal(batch_dict)
         if return_prompt_completion:
             return batch_dict, is_prompt_completion

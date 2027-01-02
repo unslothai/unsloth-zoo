@@ -7498,7 +7498,7 @@ class MLXTrainer:
                             )
                         processor = self._resolve_vlm_processor()
                         config = getattr(self.model, "_config", {})
-                        _vlm_mask_fn = getattr(self, '_vlm_response_mask_fn', None)
+                        _vlm_mask_fn = self._vision_mask_fn()
                         return create_vlm_eval_batches(
                             dataset=eval_dataset,
                             processor=processor,
@@ -9276,6 +9276,18 @@ class MLXTrainer:
             *map(_get_processor_tokenizer, (self.tokenizer, teacher_tokenizer)), student_vocab, teacher_vocab)
         return teacher_model, None, teacher_vocab, label
 
+    def _vision_mask_fn(self):
+        """assistant_only_loss finds the answers by the chat template's markers, as the vision collator does elsewhere."""
+        if getattr(self, "_vlm_response_mask_fn", None) is None and getattr(self.args, "assistant_only_loss", False):
+            try:
+                train_on_responses_only(self)
+            except Exception as error:
+                raise ValueError(
+                    "Unsloth MLX VLM: assistant_only_loss=True could not find the chat template's user and assistant "
+                    f"markers ({error}). Name them: train_on_responses_only(trainer, instruction_part=..., response_part=...)."
+                ) from error
+        return getattr(self, "_vlm_response_mask_fn", None)
+
     def _resolve_vlm_processor(self):
         args = self.args
         config = getattr(self.model, "_config", {})
@@ -9599,13 +9611,7 @@ class MLXTrainer:
         comm_group = self.distributed_world
 
         if is_vlm:
-            if text_assistant_only_loss:
-                raise ValueError(
-                    "Unsloth MLX VLM: assistant_only_loss=True is not supported for "
-                    "vision-language models. Set assistant_only_loss=False, or use "
-                    "train_on_responses_only for response masking."
-                )
-            _vlm_mask_fn = getattr(self, '_vlm_response_mask_fn', None)
+            _vlm_mask_fn = self._vision_mask_fn()
             vlm_dataset_order = _resolve_text_dataset_order(args)
             _reject_group_by_length(vlm_dataset_order, "vlm")
             vlm_num_epochs = (
