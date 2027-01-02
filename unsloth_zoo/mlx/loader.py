@@ -1070,6 +1070,7 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         model_class, args_class = _get_classes(config=config)
         if config.get("model_type") == "gpt_oss":
             _ensure_gpt_oss_16bit_sanitize(model_class)
+            _ensure_gpt_oss_yarn_range(model_class)
         filled = _mlx_lm_backfills(config, args_class)
     except Exception:
         return model_config
@@ -4691,6 +4692,37 @@ def _ensure_gpt_oss_16bit_sanitize(cls) -> None:
 
     patched_sanitize._unsloth_gpt_oss = True
     cls.sanitize = patched_sanitize
+
+
+def _ensure_gpt_oss_yarn_range(cls) -> None:
+    """mlx-lm <= 0.32.2 and mlx-vlm <= 0.8.6 ignore truncate = False and round the range of frequencies YaRN scales."""
+    import mlx.core as mx
+
+    name = getattr(cls, "__module__", "")
+    # mlx-vlm builds the rope in gpt_oss/language.py, beside the module of its Model.
+    module = sys.modules.get(name.rpartition(".")[0] + ".language") or sys.modules.get(name)
+    build = getattr(module, "initialize_rope", None)
+    if not callable(build) or getattr(build, "_unsloth_yarn_range", False):
+        return
+
+    @wraps(build)
+    def initialize_rope(dims, base, traditional, scaling_config = None, *args, **kwargs):
+        rope = build(dims, base, traditional, scaling_config, *args, **kwargs)
+        scaling = scaling_config or {}
+        if (scaling.get("type") or scaling.get("rope_type")) != "yarn" or scaling.get("truncate", True):
+            return rope
+        original = scaling.get("original_max_position_embeddings", 4096)
+        low, high = (
+            dims * math.log(original / (turns * 2 * math.pi)) / (2 * math.log(base))
+            for turns in (scaling.get("beta_fast", 32), scaling.get("beta_slow", 1))
+        )
+        low, high = max(low, 0), min(high, dims - 1)
+        ramp = mx.clip((mx.arange(dims // 2) - low) / max(high - low, 0.001), 0, 1)
+        rope._freqs = base ** (mx.arange(0, dims, 2) / dims) / (1 - ramp + ramp / scaling["factor"])
+        return rope
+
+    initialize_rope._unsloth_yarn_range = True
+    module.initialize_rope = initialize_rope
 
 
 # No installed mlx-vlm wrapper demands more than two.
@@ -11880,6 +11912,8 @@ class FastMLXModel:
             _ensure_deepseek_v4_pool_overlap(model_type)
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
+            if model_type == "gpt_oss":
+                _ensure_gpt_oss_yarn_range(_resolve_mlx_vlm_model_class(model_type))
             _ensure_vlm_checkpoint_quantization()
             from .generate import install_overlapped_prefill
 
