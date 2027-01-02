@@ -806,17 +806,25 @@ def no_update_causal_mask(*args, **kwargs):
 _MASK_FREE_ATTENTION = ("sdpa", "flash_attention_2", "flash_attention_3")
 
 
-def _needs_its_mask(mask, inputs = None):
-    """Causal attention without a mask reads pads that come before a token, and misplaces a chunk after a cache."""
-    if not isinstance(mask, torch.Tensor):
+def _causal_flag_is_enough(model, mask, inputs = None, *rest):
+    """True if causal attention without a mask reads the same tokens as with the mask `model` would build."""
+    config, length = model.config, getattr(inputs, "shape", inputs)[1]
+    if getattr(config, "alibi", False) or length > (getattr(config, "sliding_window", None) or length):
         return False
-    if mask.dim() != 2 or torch.compiler.is_compiling():
-        return True
-    shape = getattr(inputs, "shape", inputs)
-    if isinstance(shape, tuple) and len(shape) > 1 and 1 < shape[1] < mask.shape[1]:
-        return True
+    # output_attentions runs eager attention; a static cache has unfilled slots.
+    if any(x is True or getattr(x, "is_compileable", False) for x in rest):
+        return False
+    compiling = torch.compiler.is_compiling()
+    if mask is None:
+        # is_causal misplaces several tokens after a cache: read cache_position / past_key_values_length.
+        return model.training or compiling or not any(
+            bool(x[:1].any()) if isinstance(x, torch.Tensor) and x.dim() == 1 else isinstance(x, int) and x > 0
+            for x in rest
+        )
+    if compiling or not isinstance(mask, torch.Tensor) or mask.dim() != 2 or mask.shape[1] != length:
+        return False
     real = mask != 0
-    return bool((real[:, 1:] & ~real[:, :-1]).any())
+    return not bool((real[:, 1:] & ~real[:, :-1]).any())
 
 
 def make_no_update_causal_mask(original):
@@ -825,9 +833,8 @@ def make_no_update_causal_mask(original):
 
     @functools.wraps(original)
     def _update_causal_mask(self, *args, **kwargs):
-        mask = args[0] if args else kwargs.get("attention_mask")
         if getattr(getattr(self, "config", None), "_attn_implementation", None) in _MASK_FREE_ATTENTION \
-            and not _needs_its_mask(mask, args[1] if len(args) > 1 else None):
+            and len(args) > 1 and not kwargs and _causal_flag_is_enough(self, *args):
             return None
         return original(self, *args, **kwargs)
 

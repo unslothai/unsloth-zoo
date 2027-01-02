@@ -109,20 +109,37 @@ def test_compiled_decoder_ignores_future_tokens(tmp_path, model_type, class_name
 LEFT, RIGHT, GAP, FULL = [0, 0, 1, 1], [1, 1, 0, 0], [1, 0, 1, 1], [1, 1, 1, 1]
 
 
-@pytest.mark.parametrize("by_name", [False, True])
-@pytest.mark.parametrize("mask, kept", [
-    (torch.tensor([FULL, LEFT]), True), (torch.tensor([FULL, GAP]), True), (torch.zeros(2, 1, 4, 4), True),
-    (torch.tensor([FULL, RIGHT]), False), (torch.tensor([FULL, FULL]), False), (None, False),
-], ids = ["left", "gap", "4d", "right", "full", "none"])
-def test_only_masks_that_change_the_answer_are_built(mask, kept, by_name):
-    class Model:
-        config = SimpleNamespace(_attn_implementation = "sdpa")
+START, LATER, IDS = torch.arange(4), torch.arange(4, 8), torch.zeros(2, 4)
 
-        def _update_causal_mask(self, attention_mask, inputs_embeds):
+
+@pytest.mark.parametrize("mask, rest, config, kept", [
+    (torch.tensor([FULL, LEFT]), (), {}, True),
+    (torch.tensor([FULL, GAP]), (), {}, True),
+    (torch.zeros(2, 1, 4, 4), (), {}, True),
+    (torch.ones(2, 8), (LATER,), {}, True),
+    (None, (LATER,), {}, True),
+    (None, (IDS, 4), {}, True),
+    (torch.tensor([FULL, FULL]), (START, None, True), {}, True),
+    (torch.tensor([FULL, FULL]), (START, SimpleNamespace(is_compileable = True)), {}, True),
+    (torch.tensor([FULL, FULL]), (START,), dict(alibi = True), True),
+    (torch.tensor([FULL, FULL]), (START,), dict(sliding_window = 3), True),
+    (torch.tensor([FULL, FULL]), (START,), dict(sliding_window = 4), False),
+    (torch.tensor([FULL, RIGHT]), (START, None, False), {}, False),
+    (torch.tensor([FULL, FULL]), (), {}, False),
+    (None, (START,), {}, False),
+    (None, (IDS, 0), {}, False),
+], ids = ["left", "gap", "4d", "chunk", "chunk-no-mask", "chunk-no-mask-length", "output-attentions", "static-cache",
+          "alibi", "past-the-window", "in-the-window", "right", "full", "none", "none-length"])
+def test_only_masks_that_change_the_answer_are_built(mask, rest, config, kept):
+    class Model:
+        training = False
+
+        def _update_causal_mask(self, *args):
             return "built"
 
-    build = make_no_update_causal_mask(Model._update_causal_mask)
-    got = build(Model(), attention_mask = mask, inputs_embeds = None) if by_name else build(Model(), mask, None)
+    model = Model()
+    model.config = SimpleNamespace(_attn_implementation = "sdpa", **config)
+    got = make_no_update_causal_mask(Model._update_causal_mask)(model, mask, IDS, *rest)
     assert got == ("built" if kept else None)
 
 
@@ -137,7 +154,7 @@ def patched_model(request, monkeypatch):
     model = getattr(transformers, f"{request.param}ForCausalLM")(config).eval()
     backbone = type(model.model)
     if not hasattr(backbone, "_update_causal_mask"):
-        pytest.skip("this transformers builds the mask outside the model class")
+        pytest.skip(reason = "transformers 5.x dropped this hook: masks are built outside the model class")
     monkeypatch.setattr(backbone, "_update_causal_mask", make_no_update_causal_mask(backbone._update_causal_mask))
     return model
 
@@ -154,12 +171,14 @@ def test_a_left_padded_row_answers_as_it_does_alone(patched_model):
     assert model.generate(padded, attention_mask = mask, **options)[:, 12:].tolist() == alone[:, 5:].tolist()
 
 
-def test_several_tokens_after_a_cache_read_the_whole_text(patched_model):
+@pytest.mark.parametrize("with_mask", [True, False])
+def test_several_tokens_after_a_cache_read_the_whole_text(patched_model, with_mask):
     ids = torch.randint(3, 64, (2, 12))
     with torch.no_grad():
         want = patched_model(ids).logits[:, 8:]
         cache = patched_model(ids[:, :8], use_cache = True).past_key_values
-        got = patched_model(ids[:, 8:], attention_mask = torch.ones_like(ids), past_key_values = cache).logits
+        mask = torch.ones_like(ids) if with_mask else None
+        got = patched_model(ids[:, 8:], attention_mask = mask, past_key_values = cache).logits
     torch.testing.assert_close(got, want, atol = 1e-4, rtol = 1e-4)
 
 
