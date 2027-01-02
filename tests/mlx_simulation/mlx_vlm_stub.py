@@ -62,6 +62,9 @@ models_module = _pkg("mlx_vlm.models")
 chat_module = _pkg("mlx_vlm.chat")
 generate_module = _pkg("mlx_vlm.generate")
 
+generate_diffusion_module = _pkg("mlx_vlm.generate.diffusion")
+generate_diffusion_module.is_diffusion_model = lambda model, kwargs=None: False
+
 # Concrete because the engine inspects these signatures.
 generate_ar_module = _pkg("mlx_vlm.generate.ar")
 
@@ -217,6 +220,7 @@ def inject_into_sys_modules():
     models_module.cache = models_cache_module
     evals_module.utils = evals_utils_module
     generate_module.ar = generate_ar_module
+    generate_module.diffusion = generate_diffusion_module
     sys.modules.update({
         "mlx_vlm": this,
         "mlx_vlm.utils": utils_module,
@@ -225,6 +229,7 @@ def inject_into_sys_modules():
         "mlx_vlm.chat": chat_module,
         "mlx_vlm.generate": generate_module,
         "mlx_vlm.generate.ar": generate_ar_module,
+        "mlx_vlm.generate.diffusion": generate_diffusion_module,
         "mlx_vlm.turboquant": turboquant_module,
         "mlx_vlm.models.cache": models_cache_module,
         # None makes the import raise ImportError.
