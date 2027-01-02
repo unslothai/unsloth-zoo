@@ -143,6 +143,16 @@ def test_only_masks_that_change_the_answer_are_built(mask, rest, config, kept):
     assert got == ("built" if kept else None)
 
 
+@pytest.mark.parametrize("attention", ["flash_attention_2", "flash_attention_3"])
+@pytest.mark.parametrize("mask, kept", [
+    (torch.tensor([FULL, LEFT]), True), (torch.tensor([FULL, RIGHT]), False), (torch.ones(2, 8), False), (None, False),
+], ids = ["left", "right", "chunk", "none"])
+def test_flash_attention_gets_the_2d_mask(attention, mask, kept):
+    model = SimpleNamespace(config = SimpleNamespace(_attn_implementation = attention), training = False)
+    got = make_no_update_causal_mask(lambda *args: "built")(model, mask, IDS, LATER)
+    assert got is (mask if kept else None)
+
+
 @pytest.fixture(params = ["Nemotron", "Olmoe"])
 def patched_model(request, monkeypatch):
     import transformers

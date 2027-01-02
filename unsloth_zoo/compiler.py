@@ -806,6 +806,15 @@ def no_update_causal_mask(*args, **kwargs):
 _MASK_FREE_ATTENTION = ("sdpa", "flash_attention_2", "flash_attention_3")
 
 
+def _hides_an_earlier_token(mask):
+    if mask is None:
+        return False
+    if not isinstance(mask, torch.Tensor) or mask.dim() != 2:
+        return True
+    real = mask != 0
+    return bool((real[:, 1:] & ~real[:, :-1]).any())
+
+
 def _causal_flag_is_enough(model, mask, inputs = None, *rest):
     config, length = model.config, getattr(inputs, "shape", inputs)[1]
     if getattr(config, "alibi", False) or length > (getattr(config, "sliding_window", None) or length):
@@ -820,10 +829,7 @@ def _causal_flag_is_enough(model, mask, inputs = None, *rest):
             bool(x[:1].any()) if isinstance(x, torch.Tensor) and x.dim() == 1 else isinstance(x, int) and x > 0
             for x in rest
         )
-    if compiling or not isinstance(mask, torch.Tensor) or mask.dim() != 2 or mask.shape[1] != length:
-        return False
-    real = mask != 0
-    return not bool((real[:, 1:] & ~real[:, :-1]).any())
+    return not compiling and mask.shape[-1] == length and not _hides_an_earlier_token(mask)
 
 
 def make_no_update_causal_mask(original):
@@ -832,9 +838,13 @@ def make_no_update_causal_mask(original):
 
     @functools.wraps(original)
     def _update_causal_mask(self, *args, **kwargs):
-        if getattr(getattr(self, "config", None), "_attn_implementation", None) in _MASK_FREE_ATTENTION \
-            and len(args) > 1 and not kwargs and _causal_flag_is_enough(self, *args):
-            return None
+        attention = getattr(getattr(self, "config", None), "_attn_implementation", None)
+        if attention in _MASK_FREE_ATTENTION and len(args) > 1 and not kwargs:
+            if attention != "sdpa":
+                # Flash attention takes the 2D mask; these hooks build a 4D one for flash_attention_3.
+                return args[0] if _hides_an_earlier_token(args[0]) else None
+            if _causal_flag_is_enough(self, *args):
+                return None
         return original(self, *args, **kwargs)
 
     _update_causal_mask._unsloth_no_causal_mask = True
