@@ -2830,6 +2830,26 @@ def test_repacking_a_qwen4_target_keeps_its_fused_hyperconnection(bits, monkeypa
         assert {"_unsloth_qwen4_decode_plan", "_unsloth_qwen4_fast_hc_plan"} <= vars(module).keys()
 
 
+def test_repack_target_leaves_hyperconnection_down_projections_stock(monkeypatch):
+    repack = decode.repack
+    root, hyper, planned = nn.Module(), nn.Module(), []
+    hyper.input_mix_weight_down, hyper.input_mix_weight_up = nn.Linear(4, 4), nn.Linear(4, 4)
+    root.hyper, root.out = hyper, nn.Linear(4, 4)
+    covered = [hyper.input_mix_weight_down, root.out]
+    for owner, name, value in (
+        (decode, "_fast_verify_state", {}), (decode, "invalidate_inference_scopes", None),
+        (decode, "_release_kept_moe_plans", None), (decode, "_lane_coverage", (None, None, [root], covered)),
+        (decode, "_resolved_bindings", ()), (repack, "_target_repackable", True), (repack, "verify_compatible", True),
+        (repack.nax, "nax_available", True), (repack.nax, "kernel_probe_passed", True),
+        (repack, "_publication_groups", ()), (repack, "_served_widths", ()), (repack, "_warm_nax_prefill", None),
+        (repack, "_plan_batched_member", None),
+    ):
+        monkeypatch.setattr(owner, name, lambda *args, _value = value, **kwargs: _value)
+    monkeypatch.setattr(repack, "_repack_one", lambda projection, *args, **kwargs: planned.append(projection))
+    repack.repack_target(root)
+    assert len(planned) == 1 and planned[0] is root.out
+
+
 @_needs_qwen4
 @_needs_wide_hc
 def test_fast_qwen4_hc_wide_up_keeps_batch_rows(monkeypatch):
