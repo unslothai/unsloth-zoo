@@ -5186,6 +5186,30 @@ def _source_token_sha256(source: str) -> str:
     return hashlib.sha256("\0".join(parts).encode()).hexdigest()
 
 
+def _ensure_mistral4_yarn_scale(config) -> None:
+    """mlx-vlm <= 0.8.6 omits the YaRN mscale transformers puts on Mistral 4's attention."""
+    if (config.get("text_config") or config).get("model_type") != "mistral4":
+        return
+    try:
+        from mlx_vlm.models.mistral4.language import Mistral4Attention
+    except ImportError:
+        return
+    build = Mistral4Attention.__init__
+    if getattr(build, "_unsloth_yarn_scale", False):
+        return
+
+    @wraps(build)
+    def __init__(self, config):
+        build(self, config)
+        rope = config.rope_parameters
+        factor = rope.get("factor") or 1
+        if factor > 1 and self.scale == self.qk_head_dim**-0.5:  # unless mlx-vlm applied it
+            self.scale *= (0.1 * (rope.get("mscale_all_dim") or 0) * math.log(factor) + 1) ** 2
+
+    __init__._unsloth_yarn_scale = True
+    Mistral4Attention.__init__ = __init__
+
+
 def _ensure_mistral5_gradients(model_type) -> None:
     if model_type != "mistral5":
         return
@@ -11951,6 +11975,7 @@ class FastMLXModel:
             _ensure_exact_verify_sums_promoted()
             _ensure_verify_qk_norm_matches_decode()
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
+            _ensure_mistral4_yarn_scale(config_data)
             _ensure_mistral5_gradients(model_type)
             _ensure_deepseek_v4_causal_pools(model_type)
             if model_type == "falcon_h1" and (falcon_h1 := _resolve_mlx_vlm_model_class(model_type)):

@@ -225,6 +225,47 @@ def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
         np.testing.assert_allclose(np.array(ours), expected, atol=1e-4)
 
 
+@pytest.mark.skipif(not hasattr(transformers, "Mistral4Config"), reason="needs transformers with Mistral 4")
+def test_mistral4_attention_has_the_yarn_scale(tmp_path, monkeypatch):
+    vlm_utils = pytest.importorskip("mlx_vlm.utils")
+    from unsloth_zoo.mlx import loader
+    text = dict(
+        model_type="mistral4", vocab_size=VOCAB, hidden_size=HIDDEN, intermediate_size=128, moe_intermediate_size=32,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=4, q_lora_rank=32, kv_lora_rank=32, v_head_dim=16,
+        qk_nope_head_dim=8, qk_rope_head_dim=8, head_dim=16, n_routed_experts=4, num_experts_per_tok=2, first_k_dense_replace=2,
+        max_position_embeddings=1024, tie_word_embeddings=False, rope_parameters={
+            "rope_type": "yarn", "type": "yarn", "rope_theta": 10000.0, "factor": 128.0, "beta_fast": 32.0, "beta_slow": 1.0,
+            "mscale": 1.0, "mscale_all_dim": 1.0, "llama_4_scaling_beta": 0.1, "original_max_position_embeddings": 64, "partial_rotary_factor": 0.5,
+        },
+    )
+    vision = dict(model_type="pixtral", hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=2,
+                  patch_size=14, image_size=28)
+    torch.manual_seed(0)
+    model = transformers.AutoModelForImageTextToText.from_config(transformers.Mistral3Config(
+        text_config=text, vision_config=vision, image_token_index=255, tie_word_embeddings=False,
+    ), dtype=torch.float32).eval()
+    with torch.no_grad():
+        for name, weight in model.named_parameters():
+            if "self_attn" in name and weight.ndim == 2:
+                weight.mul_(8)  # far from uniform attention, so its scale shows
+    model.save_pretrained(tmp_path)
+    ids = torch.randint(0, 250, (1, 100))
+    with torch.no_grad():
+        expected = model(input_ids=ids).logits.numpy()
+
+    class Loaded(Exception):
+        pass
+
+    def load(path, *args, **kwargs):
+        raise Loaded(vlm_utils.load_model(Path(path), strict=False))
+
+    monkeypatch.setattr(loader, "_load_mlx_vlm_with_extra_weight_filter", load)
+    with pytest.raises(Loaded) as loaded:
+        loader.FastMLXModel.from_pretrained(str(tmp_path), load_in_4bit=False)
+    ours = loaded.value.args[0](mx.array(ids.numpy()), pixel_values=None, mask=None).logits
+    np.testing.assert_allclose(np.array(ours), expected, atol=1e-3)
+
+
 def _make_peft_adapter(base_dir, out, dtype=torch.float32,
                        save_embedding_layers=False, mutate=None, **lora_kwargs):
     model = transformers.LlamaForCausalLM.from_pretrained(base_dir, dtype=dtype)
