@@ -5709,7 +5709,9 @@ def repack_target(model):
                 or not verify_compatible()):
             return
         owners = Counter(id(value) for _, value in tree_flatten(model.parameters()))
-        eligible = {id(projection) for projection in covered}
+        # Qwen4-Exp's fused hyperconnection read takes its down projection in the stock layout.
+        fused = {id(m.get("input_mix_weight_down")) for language in languages for m in language.modules()}
+        eligible = {id(projection) for projection in covered} - fused
         served = served_widths.set(_served_widths(model))
         try:
             with _optional_repack():

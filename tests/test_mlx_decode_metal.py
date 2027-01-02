@@ -2813,6 +2813,45 @@ def test_fast_qwen4_hc_wide_rows_fold_and_reverse(spec, combine, fold, rows, mon
 
 @_needs_qwen4
 @_needs_wide_hc
+@pytest.mark.parametrize("bits", [4, 8])
+def test_repacking_a_qwen4_target_keeps_its_fused_hyperconnection(bits, monkeypatch):
+    root = nn.Module(); root.first, root.hc = [_stream_read(lowrank = 256, hidden_size = 2048, down = (bits, 64)) for _ in range(2)]
+    module = root.hc
+    root.out = nn.QuantizedLinear(4096, 2048, bias = False, group_size = 64, bits = bits)
+    root.set_dtype(mx.bfloat16); root.eval().freeze(); mx.eval(root.parameters())
+    monkeypatch.setenv("UNSLOTH_MLX_FAST_VERIFY", "1")
+    monkeypatch.setattr(decode, "_lane_coverage", lambda *a: (None, qwen4.Qwen4ExpBatchInvariantForward, [root], [root.first.input_mix_weight_down, module.input_mix_weight_down, root.out]))
+    monkeypatch.setattr(decode, "_fast_verify_held", lambda model: True)
+    decode.repack.repack_target(root)
+    assert type(root.out) is not nn.QuantizedLinear and type(root.first.input_mix_weight_down) is nn.QuantizedLinear
+    module.input_mix_weight_down._unsloth_lane_verify_scopes = 1
+    modules = [("mlp_hyper_connection", module)]
+    with decode.fused_qwen4_decode(module, _modules = modules), decode.fast_qwen4_hc(module, _modules = modules):
+        assert {"_unsloth_qwen4_decode_plan", "_unsloth_qwen4_fast_hc_plan"} <= vars(module).keys()
+
+
+def test_repack_target_leaves_hyperconnection_down_projections_stock(monkeypatch):
+    repack = decode.repack
+    root, hyper, planned = nn.Module(), nn.Module(), []
+    hyper.input_mix_weight_down, hyper.input_mix_weight_up = nn.Linear(4, 4), nn.Linear(4, 4)
+    root.hyper, root.out = hyper, nn.Linear(4, 4)
+    covered = [hyper.input_mix_weight_down, root.out]
+    for owner, name, value in (
+        (decode, "_fast_verify_state", {}), (decode, "invalidate_inference_scopes", None),
+        (decode, "_release_kept_moe_plans", None), (decode, "_lane_coverage", (None, None, [root], covered)),
+        (decode, "_resolved_bindings", ()), (repack, "_target_repackable", True), (repack, "verify_compatible", True),
+        (repack.nax, "nax_available", True), (repack.nax, "kernel_probe_passed", True),
+        (repack, "_publication_groups", ()), (repack, "_served_widths", ()), (repack, "_warm_nax_prefill", None),
+        (repack, "_plan_batched_member", None),
+    ):
+        monkeypatch.setattr(owner, name, lambda *args, _value = value, **kwargs: _value)
+    monkeypatch.setattr(repack, "_repack_one", lambda projection, *args, **kwargs: planned.append(projection))
+    repack.repack_target(root)
+    assert len(planned) == 1 and planned[0] is root.out
+
+
+@_needs_qwen4
+@_needs_wide_hc
 def test_fast_qwen4_hc_wide_up_keeps_batch_rows(monkeypatch):
     module = _stream_read(hidden_size = 2048, lowrank = 256, down = (8, 64), up = (8, 64), inject = (8, 64))
     norm, up = decode._qwen4_wide_hc_kernels()
