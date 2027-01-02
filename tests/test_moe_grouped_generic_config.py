@@ -122,14 +122,14 @@ def test_table_gemm_configs_vs_fp64(cls_cfg, b_trans, dtype):
 @pytest.mark.parametrize("cls_cfg", _tables_configs("wgrad"), ids = lambda c: f"{c[0]}-{'_'.join(map(str, c[1]))}")
 def test_table_wgrad_configs_vs_fp64(cls_cfg, dtype):
     cls, cfg = cls_cfg
-    BM, BN, BK, warps, stages = cfg
+    BM, BN, BK, warps, stages, *near = cfg
     E = 8
     N, K = _shape_for(cls, 1408, 2880)
     if cls == "N":
         BN = 16
     if cls == "K":
         BK = 16
-    cfg = (BM, BN, BK, warps, stages)
+    cfg = (BM, BN, BK, warps, stages, *near)
     if not _fits(cfg, 2, True):
         pytest.skip("over this GPU's shared memory")
     counts = _counts(E, 2)
@@ -140,6 +140,9 @@ def test_table_wgrad_configs_vs_fp64(cls_cfg, dtype):
     ref = _ref_wgrad(gr, x, counts)
     dw = mg.grouped_wgrad(gr, x, counts, dtype, num_experts = E, config = cfg)
     assert torch.equal(dw[0], torch.zeros_like(dw[0]))   # empty expert
+    # The launch order changes which tile runs when, never the bits.
+    other = mg.grouped_wgrad(gr, x, counts, dtype, num_experts = E, config = cfg[:5] + (not (near and near[0]),))
+    assert torch.equal(dw, other)
     err = _rel(dw, ref)
     offs = torch.cumsum(counts, 0, dtype = torch.int32)
     te = _torch_err(lambda: torch._grouped_mm(gr.t(), x, offs = offs), ref)
@@ -186,7 +189,7 @@ def test_config_helpers(monkeypatch):
                     assert c[1] <= max(16, mg._pow2(N)) and c[2] <= max(16, mg._pow2(K))
                     assert (c[4] - 1) * c[2] * (c[0] + c[1]) * elt <= mg._SMEM[DEV.index]
                     w = mg.generic_wgrad_config(M, 64, N, K, DEV, dtype)
-                    assert len(w) == 5 and all(isinstance(v, int) for v in w)
+                    assert len(w) in (5, 6) and all(isinstance(v, int) for v in w)
                     assert (w[4] - 1) * w[0] * (w[1] + w[2]) * elt <= mg._SMEM[DEV.index]
     monkeypatch.setitem(mg._SM, DEV.index, (7, 5))
     assert mg.generic_gemm_config(4096, 32, 2880, 2880, DEV, torch.float16) == mg._gemm_config(4096, 32, 2880, 2880, DEV, False) + (0,)

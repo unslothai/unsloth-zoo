@@ -156,11 +156,17 @@ if triton is not None:
         stride_gm, stride_xm, stride_de, stride_dn, stride_dk,
         IEEE: tl.constexpr, E_POW2: tl.constexpr,  # ieee fp32 dot / num experts pow2
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, ENDS: tl.constexpr,  # tile M / N / K, cumulative row ends
+        NEAR: tl.constexpr = False,  # the tiles of one expert launch side by side (L2 reuse of its rows)
     ):
         # DW[e, n, k] = sum over the rows m of expert e of G[m, n] * X[m, k]; zero for an empty expert.
-        e = tl.program_id(0)
-        pid_n = tl.program_id(1)
-        pid_k = tl.program_id(2)
+        if NEAR:
+            pid_k = tl.program_id(0)
+            pid_n = tl.program_id(1)
+            e = tl.program_id(2)
+        else:
+            e = tl.program_id(0)
+            pid_n = tl.program_id(1)
+            pid_k = tl.program_id(2)
         e_offs = tl.arange(0, E_POW2)
         if ENDS:
             counts = (tl.load(COUNTS + e_offs, mask = e_offs < E, other = 0).to(tl.int32)
@@ -439,17 +445,17 @@ def generic_gemm_config(M, E, N, K, device, dtype):
 
 
 def generic_wgrad_config(M, E, N, K, device, dtype):
-    """(BLOCK_M, BLOCK_N, BLOCK_K, warps, stages) for grouped_wgrad."""
+    """(BLOCK_M, BLOCK_N, BLOCK_K, warps, stages[, NEAR]) for grouped_wgrad."""
     if device.type == "cuda" and _capability(device) < (8, 0):
         return 32, max(16, min(64, _pow2(N))), max(16, min(64, _pow2(K))), 4, 2
     rows = M / max(E, 1)
     cls = "N" if N <= 32 else ("K" if K <= 32 else "big")
-    BM, BN, BK, warps, stages = _pick(_GENERIC_WGRAD[_generic_family(device)][cls], rows)
+    BM, BN, BK, warps, stages, *near = _pick(_GENERIC_WGRAD[_generic_family(device)][cls], rows)
     BN = max(16, _pow2(N)) if cls == "N" else max(16, min(BN, _pow2(N)))
     BK = max(16, _pow2(K)) if cls == "K" else max(16, min(BK, _pow2(K)))
     elt = dtype.itemsize
     BM, BK, stages = _fit_smem(BM, BN, BK, stages, elt, _smem_limit(device), True)
-    return BM, BN, BK, warps, stages
+    return (BM, BN, BK, warps, stages, *near)
 
 
 def row_pow2_scale(t, target_exp = 15):
@@ -550,9 +556,10 @@ def grouped_wgrad(g, x, counts, out_dtype, num_experts = None, backend = None, c
             return _wgrad_cublas(g, x, counts, out_dtype, E)
     counts = _counts_tensor(counts)
     ieee = g.dtype == torch.float32
+    near = ()
     dw = torch.empty((E, N, K), dtype = out_dtype, device = g.device)
     if config is not None:
-        BM, BN, BK, warps, stages = config
+        BM, BN, BK, warps, stages, *near = config
     else:
         BM = 32
         BN = max(16, min(64, _pow2(N)))
@@ -562,12 +569,17 @@ def grouped_wgrad(g, x, counts, out_dtype, num_experts = None, backend = None, c
     if E == 0 or N == 0 or K == 0:
         CALLS["wgrad"] += 1
         return dw.zero_()
+    grid = (E, -(-N // BN), -(-K // BK))
+    extra = {}
+    if near and near[0]:
+        grid = grid[::-1]
+        extra["NEAR"] = True
     with _on(g.device):
-        _grouped_wgrad_kernel[(E, -(-N // BN), -(-K // BK))](
+        _grouped_wgrad_kernel[grid](
             g, x, dw, counts, E, N, K,
             g.stride(0), x.stride(0), dw.stride(0), dw.stride(1), dw.stride(2),
             IEEE = ieee, E_POW2 = _pow2(max(E, 2)), BLOCK_M = BM, BLOCK_N = BN, BLOCK_K = BK, ENDS = bool(ends),
-            num_warps = warps, num_stages = stages,
+            num_warps = warps, num_stages = stages, **extra,
             enable_fp_fusion = True,
         )
     CALLS["wgrad"] += 1
