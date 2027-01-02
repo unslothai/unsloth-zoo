@@ -2545,19 +2545,20 @@ def _conversations_beside_trl(dataset, args, formatting_func):
     if turn is None or "input_ids" in first:
         return unchanged
     reads = "from" in turn and "value" in turn
+    named = field == "conversations"  # as chats, not as text
     if reads and not _has_other_role_names(dataset, "from"):
         if isinstance(dataset, Dataset) or formatting_func is not None:
             return unchanged
         return dataset.map(_standardize_named_turns), None
     # As on the GPU route, every other source of text wins.
     pair = "prompt" in first and "completion" in first
-    if formatting_func is not None and not pair and (field == "text" or field not in first):
-        if not reads:
+    if formatting_func is not None and not pair and (named or field == "text" or field not in first):
+        if not reads and not named:
             return unchanged
         map_kwargs = {"num_proc": args.dataset_num_proc} if isinstance(dataset, Dataset) else {}
         return dataset.map(_format_row, fn_kwargs = {"formatting_func": formatting_func, "field": field},
                            remove_columns = list(first), **map_kwargs), None
-    if pair or "messages" in first or field in first:
+    if pair or "messages" in first or field in first and not named:
         return (dataset.remove_columns("conversations"), None) if reads else unchanged
     return _conversations_as_messages(dataset, args.dataset_num_proc), None
 

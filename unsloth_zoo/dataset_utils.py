@@ -3733,6 +3733,11 @@ def _without_empty_columns(dataset, text_field):
     first = next(iter(dataset), {})
     if "input_ids" in first or "labels" in first or _first_conversation_turn(first) is None: return dataset
     has = lambda name: first.get(name) is not None
+    if text_field == "conversations":
+        # Chats that `dataset_text_field` names go before those in `messages`.
+        if "messages" in first: dataset = dataset.remove_columns("messages")
+        first.pop("messages", None)
+        text_field = "text"
     if has("messages") or has(text_field) or (has("prompt") and has("completion")): return dataset
     names = [name for name in first if name in ("messages", "prompt", "completion", text_field) and first[name] is None]
     if not names: return dataset
@@ -4613,8 +4618,12 @@ def sft_prepare_dataset(
     if formatting_func is None: dataset = _without_empty_columns(dataset, dataset_text_field)
     from_other_keys = False
     # A list of the set would follow PYTHONHASHSEED and miss the datasets cache.
-    source_column_names = list(next(iter(dataset)).keys())
+    _first_row = next(iter(dataset))
+    source_column_names = list(_first_row.keys())
     column_names = set(source_column_names)
+    # Chat turns are no text, also where `dataset_text_field` names their column.
+    _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
+    has_text = dataset_text_field in column_names and not (isinstance(_named, list) and _named and isinstance(_named[0], dict))
     used_column_names = ["input_ids"]
     if "attention_mask" in column_names:
         used_column_names.append("attention_mask")
@@ -4633,20 +4642,20 @@ def sft_prepare_dataset(
     elif "prompt" in column_names and "completion" in column_names:
         do_prompt_completion = True
         used_column_names.append("completion_mask")
-    elif (dataset_text_field not in column_names or getattr(args, "assistant_only_loss", False)) and \
+    elif (not has_text or getattr(args, "assistant_only_loss", False)) and \
         formatting_func is None and "messages" in column_names and \
         isinstance(_first_messages := next(iter(dataset))["messages"], list) and \
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         ("role" in _first_messages[0] or "from" in _first_messages[0] and "value" in _first_messages[0]):
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
-    elif dataset_text_field not in column_names and formatting_func is None and "messages" not in column_names and \
+    elif not has_text and formatting_func is None and "messages" not in column_names and \
         _first_conversation_turn(next(iter(dataset))) is not None:
         dataset = _conversations_as_messages(dataset, getattr(args, "dataset_num_proc", None))
         source_column_names = list(next(iter(dataset)).keys())
         column_names = set(source_column_names)
         do_messages = from_other_keys = True
-    elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
+    elif not has_text or (formatting_func is not None and dataset_text_field == "text"):
         # As in TRL, the formatter wins over a text column that is already there.
         do_formatting_func = True
         if formatting_func is None:
@@ -4667,7 +4676,7 @@ def sft_prepare_dataset(
         if do_formatting_func:
             test_text, format_per_row, _formatter_error, _reason = _probe_formatter(formatting_func, dataset)
             if _formatter_error is not None:
-                if dataset_text_field not in column_names: raise _formatter_error
+                if not has_text: raise _formatter_error
                 # Such as a function made for `dataset.map`, which already wrote the column.
                 print(
                     f"Unsloth: `formatting_func` is ignored for the {dataset_name} dataset and its "
@@ -4689,7 +4698,8 @@ def sft_prepare_dataset(
                             if "role" in val[0] and "content" in val[0]:
                                 return True
                     return False
-            _is_conv = _sft_is_conversational(_first_ex)
+            # Given more columns, TRL asks any one of them, by PYTHONHASHSEED.
+            _is_conv = _sft_is_conversational({"prompt": _first_ex["prompt"]})
             if not _is_conv:
                 if getattr(args, "assistant_only_loss", False):
                     raise ValueError(
