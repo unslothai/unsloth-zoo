@@ -5140,6 +5140,9 @@ def sft_prepare_dataset(
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
     pass
 
+    if not do_tokenize and getattr(self, "data_collator", None) is not None:
+        from unsloth_zoo.padded_rows import drop_padding, pads_rows
+        if pads_rows(self.data_collator): dataset = drop_padding(dataset, processing_class)
     column_names = set(next(iter(dataset), {}).keys())
     # Labels made above still need the masks; those of the caller do not.
     own_labels = "labels" in column_names and "labels" not in used_column_names
