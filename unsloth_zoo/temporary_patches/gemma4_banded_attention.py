@@ -2,9 +2,12 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 # Block-local O(S*w) SDPA: each w-sized query block attends its own and the previous key block.
 
+import collections
 import os
+import sys
 import torch
 import torch.nn.functional as F
+from torch.multiprocessing.reductions import StorageWeakRef
 
 __all__ = []
 
@@ -110,17 +113,58 @@ def _banded_sdpa_core(query, key, value, w, scaling, dropout, num_key_value_grou
 _PACKED_DOC_ENGAGED = [0]
 
 
+class _Known:
+    """What the host already read from a tensor. Compiled blocks and checkpoint replays hand each layer a new tensor
+    object over the same memory, without our attributes, and reading it again waits for the GPU."""
+    def __init__(self, size=16):
+        self.entries = collections.deque(maxlen=size)
+
+    def _same(self, tensor):
+        trees = sys.modules.get("torch._inductor.cudagraph_trees")
+        if trees is not None and trees.get_obj(trees.local, "tree_manager_containers"):
+            raise RuntimeError("CUDA graphs write their next outputs into the same memory without a new version")
+        # The weak reference keeps the address of a freed storage from being used again, but not its memory.
+        layout = (tensor.storage_offset(), tensor.shape, tensor.stride(), tensor.dtype, tensor._version)
+        return StorageWeakRef(tensor.untyped_storage()), layout
+
+    def get(self, tensor, key=None):
+        try:
+            storage, layout = self._same(tensor)
+        except Exception:
+            return None  # not safe to keep, such as an inference tensor, which has no version
+        for known, its_layout, its_key, value in tuple(self.entries):
+            if its_layout == layout and its_key == key and known == storage:
+                return value
+        return None
+
+    def put(self, tensor, value, key=None):
+        try:
+            self.entries.appendleft((*self._same(tensor), key, value))
+        except Exception:
+            pass
+
+
+_KNOWN_LENGTHS, _KNOWN_MASKS = _Known(), _Known()
+
+
 def _packed_lengths(packed_seq_lengths):
-    # Cached on the tensor: one host sync per batch.
+    # Cached: one host sync per batch.
+    is_tensor = torch.is_tensor(packed_seq_lengths)
+    version = packed_seq_lengths._version if is_tensor and not packed_seq_lengths.is_inference() else None
     cached = getattr(packed_seq_lengths, "_unsloth_lengths_tuple", None)
-    if cached is not None:
+    # A producer's own tuple has no version.
+    if cached is not None and getattr(packed_seq_lengths, "_unsloth_lengths_version", version) == version:
         return cached
-    if torch.is_tensor(packed_seq_lengths):
-        lengths = tuple(int(x) for x in packed_seq_lengths.reshape(-1).tolist())
+    if is_tensor:
+        lengths = _KNOWN_LENGTHS.get(packed_seq_lengths)
+        if lengths is None:
+            lengths = tuple(int(x) for x in packed_seq_lengths.reshape(-1).tolist())
+            _KNOWN_LENGTHS.put(packed_seq_lengths, lengths)
     else:
         lengths = tuple(int(x) for x in packed_seq_lengths)
     try:
         packed_seq_lengths._unsloth_lengths_tuple = lengths
+        packed_seq_lengths._unsloth_lengths_version = version
     except Exception:
         pass
     return lengths
@@ -138,6 +182,9 @@ def _mask_is_block_causal(mask, lengths, w, _block=1024):
     cached = getattr(mask, "_unsloth_block_causal", None)
     if key is not None and cached is not None and cached[0] == key:
         return cached[1]
+    known = _KNOWN_MASKS.get(mask, (lengths, w))
+    if known is not None:
+        return known
     device = mask.device
     segment = torch.repeat_interleave(
         torch.arange(len(lengths), device=device),
@@ -162,6 +209,7 @@ def _mask_is_block_causal(mask, lengths, w, _block=1024):
             mask._unsloth_block_causal = (key, ok)
         except Exception:
             pass
+        _KNOWN_MASKS.put(mask, ok, (lengths, w))
     return ok
 
 

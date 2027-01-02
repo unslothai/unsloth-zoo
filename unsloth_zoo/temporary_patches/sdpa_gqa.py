@@ -110,15 +110,8 @@ def make_gqa_sdpa(scaled_dot_product_attention = None):
 
 def _packed_lengths(packed_seq_lengths):
     # Kept on the tensor: one host sync per batch, not per layer.
-    cached = getattr(packed_seq_lengths, "_unsloth_lengths_tuple", None)
-    if cached is None:
-        cached = packed_seq_lengths.reshape(-1).tolist() if torch.is_tensor(packed_seq_lengths) else packed_seq_lengths
-        cached = tuple(int(x) for x in cached)
-        try:
-            packed_seq_lengths._unsloth_lengths_tuple = cached
-        except Exception:
-            pass
-    return tuple(x for x in cached if x > 0)
+    from .gemma4_banded_attention import _packed_lengths as host_lengths
+    return tuple(x for x in host_lengths(packed_seq_lengths) if x > 0)
 
 
 @functools.lru_cache(maxsize = 4)

@@ -228,3 +228,84 @@ def test_equal_length_runs_match_the_loop_on_cuda_float16(backend):
             results.append((out.detach(), *torch.autograd.grad(out, (q, k, v), g)))
     for a, b in zip(*results):
         assert torch.equal(a, b)
+
+
+def _reads(monkeypatch):
+    """Counts the host reads, each of which waits for a GPU."""
+    counts = {"tolist": 0, "item": 0}
+    for name in counts:
+        real = getattr(torch.Tensor, name)
+
+        def read(self, real=real, name=name):
+            counts[name] += 1
+            return real(self)
+
+        monkeypatch.setattr(torch.Tensor, name, read)
+    return counts
+
+
+def test_the_same_memory_is_read_once(monkeypatch):
+    from unsloth_zoo.temporary_patches.sdpa_gqa import _packed_lengths as gqa_lengths
+
+    lengths, mask = torch.tensor([3, 5]), _block_causal([3, 5])
+    counts = _reads(monkeypatch)
+    for _ in range(4):  # a layer of a compiled block or of a checkpoint replay
+        its_lengths, its_mask = lengths.detach(), mask.view_as(mask)
+        assert not hasattr(its_lengths, "_unsloth_lengths_tuple")
+        assert gba._packed_lengths(its_lengths) == gqa_lengths(lengths.detach()) == (3, 5)
+        assert _mask_is_block_causal(its_mask, (3, 5), None)
+    assert counts == {"tolist": 1, "item": 1}
+
+    # Another question, a changed tensor and a part of the tensor are read again.
+    assert not _mask_is_block_causal(mask.view_as(mask), (3, 5), 2)
+    assert not _mask_is_block_causal(mask.view_as(mask), (4, 4), None)
+    lengths[0] = 2
+    mask[0, 0, 4, 0] = True
+    assert gba._packed_lengths(lengths.detach()) == gba._packed_lengths(lengths) == (2, 5)
+    lengths[0] = 1  # the same object, which has our attribute by now
+    assert gba._packed_lengths(lengths) == (1, 5)
+    assert gba._packed_lengths(lengths[1:]) == (5,)
+    assert not _mask_is_block_causal(mask.view_as(mask), (3, 5), None)
+
+
+def test_memory_used_again_is_read_again():
+    for i in range(1, 200):
+        lengths = torch.tensor([i, i + 1])
+        assert gba._packed_lengths(lengths.detach()) == (i, i + 1)
+        del lengths
+    assert len(gba._KNOWN_LENGTHS.entries) <= 16
+
+
+def test_cuda_graphs_are_read_each_time(monkeypatch):
+    # Their outputs keep memory and version while the next step writes into them.
+    import torch._inductor.cudagraph_trees as trees
+
+    monkeypatch.setattr(trees, "get_obj", lambda local, name: {0: object()})
+    counts, lengths = _reads(monkeypatch), torch.tensor([3, 5])
+    assert gba._packed_lengths(lengths.view(-1)) == gba._packed_lengths(lengths.view(-1)) == (3, 5)
+    assert counts["tolist"] == 2
+    monkeypatch.undo()
+    counts = _reads(monkeypatch)
+    for _ in range(3):
+        gba._packed_lengths(lengths.view(-1))
+    assert counts["tolist"] == 1
+
+
+def test_known_masks_hold_no_memory():
+    import weakref
+
+    mask = _block_causal([3, 5])
+    assert _mask_is_block_causal(mask, (3, 5), None)
+    gone = weakref.ref(mask)
+    storage = gba._KNOWN_MASKS.entries[0][0]
+    assert not storage.expired()
+    del mask
+    assert gone() is None and storage.expired()
+
+
+def test_inference_tensors_are_read_each_time(monkeypatch):
+    with torch.inference_mode():
+        lengths = torch.tensor([3, 5])
+        counts = _reads(monkeypatch)
+        assert gba._packed_lengths(lengths.view(-1)) == gba._packed_lengths(lengths.view(-1)) == (3, 5)
+    assert counts["tolist"] == 2
