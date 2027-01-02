@@ -242,6 +242,30 @@ def test_moe_gradients_reach_router_experts_and_shared_expert(moe_setup):
     assert mlp.shared_expert_gate.weight.grad.abs().sum() > 0
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_checkpoint_materializes_experts_in_requested_dtype(moe_setup, monkeypatch, dtype):
+    seen = []
+    to_empty = Qwen35MTPHead.to_empty
+
+    def capture(self, *args, **kwargs):
+        head = to_empty(self, *args, **kwargs)
+        seen.append(head.layer.mlp.experts.gate_up_proj.dtype)
+        return head
+
+    monkeypatch.setattr(Qwen35MTPHead, "to_empty", capture)
+    sd = {name: tensor.to(dtype) for name, tensor in moe_setup.sd.items()}
+    sd["fc.weight"] = moe_setup.sd["fc.weight"]  # mixed precision checkpoint
+    head = build_mtp_head(moe_setup.config, state_dict = sd, dtype = dtype)
+    assert seen == [dtype]
+    for name, param in head.named_parameters():
+        assert param.dtype == dtype and torch.equal(param, sd[name].to(dtype)), name
+        assert param.data_ptr() != sd[name].data_ptr(), name
+    for name, buf in moe_setup.head.rotary_emb.named_buffers():
+        if "inv_freq" in name:
+            loaded = getattr(head.rotary_emb, name)
+            assert loaded.dtype == torch.float32 and torch.equal(loaded, buf), name
+
+
 def test_moe_random_init_is_finite():
     head = build_mtp_head(_moe_config())
     for name, param in head.named_parameters():
