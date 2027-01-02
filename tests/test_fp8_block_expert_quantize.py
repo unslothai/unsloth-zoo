@@ -77,6 +77,51 @@ def test_fp8_block_rtn_matches_fp64_oracle(shape, block):
     assert bool((err <= rows.double().abs() * 2 ** -4 + full * 2 ** -10 + 1e-30).all())
 
 
+def _check_fp8_block_scratch(pe, device, dtype):
+    rows = torch.randn(9, 512, 512, dtype = dtype, device = device)
+    rows[0, :128, :128] = 0
+    before = rows.clone()
+    ref = pe.quantize_experts_fp8_block(rows.float())
+    if rows.is_cuda:
+        torch.cuda.synchronize(rows.device)
+        torch.cuda.reset_peak_memory_stats(rows.device)
+        start = torch.cuda.memory_allocated(rows.device)
+    got = pe.quantize_experts_fp8_block(rows)
+    if rows.is_cuda:
+        peak = torch.cuda.max_memory_allocated(rows.device) - start
+        # Includes the final codes and scales. The old path retained three
+        # full fp32 chunks for the input, quotient and clamped quotient.
+        assert peak < 2 * 8 * 512 * 512 * 4
+    assert torch.equal(rows, before)
+    assert torch.equal(got.data, ref.data)
+    assert torch.equal(got.packed_scales, ref.packed_scales)
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_fp8_block_low_precision_input_scratch(device, dtype):
+    _check_fp8_block_scratch(pe, device, dtype)
+
+
+def _check_scale_grad_and_source(pe, device, dtype):
+    rows = torch.ones(2, 17, 32, dtype = dtype, device = device, requires_grad = True)
+    before = rows.detach().clone()
+    ref = rows.detach().float().requires_grad_()
+    param = pe.quantize_experts_fp8_block(rows, block = (1, 32))
+    (param.packed_scales * 3.25).sum().backward()
+    ((ref.abs().amax(-1) / 448) * 3.25).sum().backward()
+    assert torch.equal(rows.grad, ref.grad.to(dtype))
+    assert torch.equal(rows, before)
+    pe.quantize_experts_fp8_block(rows.detach(), block = (1, 32))
+    assert torch.equal(rows, before)
+
+
+@pytest.mark.parametrize("device", ["cpu"] + (["cuda"] if torch.cuda.is_available() else []))
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_scale_grad_and_aliased_fp32_source(device, dtype):
+    _check_scale_grad_and_source(pe, device, dtype)
+
+
 def test_transposed_stack_round_trips_its_logical_layout():
     g = torch.Generator().manual_seed(0)
     logical = torch.randn((2, 128, 256), generator = g).to(torch.bfloat16)
