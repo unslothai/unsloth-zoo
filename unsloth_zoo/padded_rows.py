@@ -22,8 +22,9 @@ __all__ = ["drop_padding", "pads_rows"]
 def pads_rows(collator):
     """Whether this collator pads rows of different lengths itself; a user's own collator may only stack them."""
     from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
-    return collator is None or type(collator) in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq) or \
-        type(collator).__module__.startswith("trl.")
+    # Not type(): _LabelsWhereGiven answers with the class it wraps.
+    kind = collator.__class__
+    return collator is None or kind in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq) or kind.__module__.startswith("trl.")
 
 
 class _Padding:

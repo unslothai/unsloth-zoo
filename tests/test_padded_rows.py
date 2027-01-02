@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 datasets = pytest.importorskip("datasets")
-from transformers import DataCollatorForSeq2Seq  # noqa: E402
+from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq  # noqa: E402
 from unsloth_zoo import dataset_utils as du  # noqa: E402
 from unsloth_zoo.padded_rows import drop_padding, pads_rows  # noqa: E402
 
@@ -206,3 +206,6 @@ def test_a_set_for_evaluate_follows_the_collator_of_the_trainer():
     wide = [row["input_ids"] for row in _padded()]
     assert prepared(data_collator = Stacks(None)) == wide and prepared() == wide
     assert pads_rows(None) and not pads_rows(Stacks(None))
+    given = du._LabelsWhereGiven(DataCollatorForLanguageModeling(_tokenizer(), mlm = False), DataCollatorForSeq2Seq(None))
+    assert pads_rows(given) and not pads_rows(du._LabelsWhereGiven(Stacks(None), DataCollatorForSeq2Seq(None)))
+    assert prepared(data_collator = given) == TEXTS
