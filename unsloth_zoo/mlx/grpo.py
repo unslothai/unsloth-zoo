@@ -1073,6 +1073,9 @@ def grpo_terms(
         ratio_mask = mask * rs_keep
     if objective.importance_sampling_level == "sequence":
         log_ratio = ((log_ratio * ratio_mask).sum(-1) / mx.maximum(ratio_mask.sum(-1), mx.array(1.0)))[:, None]
+        if advantages.shape[1] > 1 and objective.loss_type in CLIPPED_LOSS_TYPES:
+            # GSPO-token: clip the sequence ratio but differentiate each token locally.
+            log_ratio = mx.stop_gradient(log_ratio) + (token_log_ratio - mx.stop_gradient(token_log_ratio))
     if old is None or bypass:
         coef_1 = mx.exp(log_ratio)
     else:
@@ -1095,6 +1098,9 @@ def grpo_terms(
     per_token = policy_term(
         objective, new, coef_1, token_log_ratio, advantages, ratio_mask, reinforce_weight, importance,
     )
+    # Only the policy loss needs the expanded ratio, not rollout diagnostics.
+    if objective.importance_sampling_level == "sequence":
+        coef_1 = coef_1[:, :1]
     rollout = None
     if importance is not None:
         rollout = (mx.stop_gradient(new) if old is None else old, sampling, importance, dict(

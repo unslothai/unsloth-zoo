@@ -4304,6 +4304,32 @@ def test_grpo_retained_count_is_the_tokens_the_loss_keeps(monkeypatch, masked):
     assert micro[2][1].item() == kept and 0 < kept < total
 
 
+def test_grpo_token_advantages_keep_sequence_ratio_out_of_rollout_metrics():
+    import torch
+    import mlx.core as mx
+    from unsloth_zoo.mlx.grpo import GRPOObjective, grpo_terms
+    from unsloth_zoo.rl_replacements import grpo_compute_loss, grpo_rollout_as_old_ratio_metrics
+
+    # The two policy gradients differ, but the geometric mean is one row weight.
+    new = torch.tensor([[-1.0, -3.0]])
+    old = torch.full_like(new, -2.0)
+    mask = torch.ones_like(new)
+    adv = torch.tensor([[1.0, -1.0]])
+    opts = dict(importance_sampling_level="sequence", rollout_logps_as_old=True)
+    coef = grpo_compute_loss(
+        None, new, old, None, torch.zeros_like(mask, dtype=torch.long), mask, 0.0, adv,
+        loss_type="grpo", max_completion_length=2, **opts,
+    )[5]
+    torch.testing.assert_close(coef, torch.ones(1, 1))
+    assert grpo_rollout_as_old_ratio_metrics(coef, mask, new - old) == (None, None)
+
+    objective = GRPOObjective("grpo", 0.0, **opts)
+    n, a, m, o = (mx.array(t.numpy()) for t in (new, adv, mask, old))
+    _, _, ratio, rollout = grpo_terms(objective, n, a, m, old=o)
+    assert ratio.shape == (1, 1) and ratio.item() == pytest.approx(1.0)
+    assert rollout is None
+
+
 @pytest.mark.parametrize("old,mode,clip,level", [
     ("scored", "token_mask", (None, 1.2), "token"), ("scored", "token_truncate", (0.0, 2.0), "token"),
     ("scored", "sequence_truncate", (0.5, 3.0), "sequence"), ("aligned", "token_truncate", (0.0, 2.0), "token"),

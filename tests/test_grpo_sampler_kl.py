@@ -337,3 +337,22 @@ def test_rollout_logps_as_old_skips_unscored_tokens(estimator):
 
     src = inspect.getsource(rr.grpo_accumulated_loss)
     assert "_loss_sampling_logps = old_logps.masked_fill(_rollout_unscored" in src
+
+
+@pytest.mark.parametrize("loss_type", LOSS_TYPES)
+@pytest.mark.parametrize("ratio", [1.0, 1.5, 0.5])
+def test_sequence_ratio_preserves_token_advantages(loss_type, ratio):
+    # Opposite teacher signals must not cancel in the backward pass. Individual
+    # ratios differ, but both positions use the same geometric mean for clipping.
+    new = torch.tensor([[-2.0, -2.0, -2.0]], dtype = torch.float64, requires_grad = True)
+    old = new.detach() - torch.tensor([[ratio * 2, ratio / 2, 100.0]], dtype = new.dtype).log()
+    mask = torch.tensor([[1, 1, 0]])
+    adv = torch.tensor([[1.0, -1.0, 0.0]], dtype = new.dtype)
+    kw = _kwargs(mask, loss_type, importance_sampling_level = "sequence")
+    loss = rr.grpo_compute_loss(None, new, old, None, torch.zeros_like(mask), mask, 0.0, adv, **kw)[0]
+
+    # Only the positive (negative) advantage is clipped above (below) the interval.
+    norm = 3 if loss_type == "dr_grpo" else 2
+    expected = [0.0 if ratio > 1.28 else -ratio, 0.0 if ratio < 0.8 else ratio, 0.0]
+    torch.testing.assert_close(loss, new.new_tensor((max(ratio, 0.8) - min(ratio, 1.28)) / norm))
+    torch.testing.assert_close(torch.autograd.grad(loss, new)[0], new.new_tensor([expected]) / norm)

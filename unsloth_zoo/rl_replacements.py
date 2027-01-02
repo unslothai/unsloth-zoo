@@ -1744,6 +1744,10 @@ def grpo_compute_loss(
     elif importance_sampling_level == "sequence":
         log_importance_weights = (ratio_log_ratio * ratio_mask).sum(-1) / ratio_mask.sum(-1).clamp(min=1.0)
         log_importance_weights = log_importance_weights.unsqueeze(-1)
+        if advantages.size(1) > 1 and loss_type in ("grpo", "bnpo", "dr_grpo", "dapo", "luspo"):
+            # GSPO-token: clip on the full sequence ratio, but differentiate each
+            # distillation advantage at its own token, not at the row mean.
+            log_importance_weights = log_importance_weights.detach() + (ratio_log_ratio - ratio_log_ratio.detach())
     else:
         raise ValueError(
             f"Unknown importance sampling level: {importance_sampling_level}. Possible values are 'token' "
@@ -1953,6 +1957,10 @@ def grpo_compute_loss(
     with torch.inference_mode():
         completion_length = n_mask_per_reward.mean()
         mean_kl = (kl_metric * mask).sum() / n_mask_per_reward.sum().clamp(min = 1.0)
+    # GSPO-token expands the ratio for backward only. Rollout diagnostics
+    # distinguish sequence weights from token weights by their shape.
+    if importance_sampling_level == "sequence":
+        coef_1 = coef_1[:, :1]
     return loss, completion_length, mean_kl, delta, flat_is_ratio, coef_1, mask
 pass
 RL_REPLACEMENTS["grpo_compute_loss"]      = grpo_compute_loss
