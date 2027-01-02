@@ -1686,6 +1686,25 @@ def _adopt_tokenizer_chat_template(processor) -> bool:
 pass
 
 
+_FIRST_TURN = "messages[0]['content']|trim"
+_FIRST_TURN_TEXT = (
+    "{%- macro turn_text(content) %}{% if content is string %}{{ content }}{% elif content is iterable %}"
+    "{% for part in content %}{% if part['type'] == 'image' %}{{ '<|image|>' }}{% elif part['type'] == 'text' %}"
+    "{{ part['text'] }}{% endif %}{% endfor %}{% endif %}{% endmacro %}"
+)
+
+
+def _patch_first_turn_chat_template(processor) -> bool:
+    """Llama 3.2 Vision's template writes a system turn, and the first user turn beside tools, as the Python list of its parts."""
+    template = getattr(processor, "chat_template", None)
+    if not isinstance(template, str) or _FIRST_TURN not in template or "'<|image|>'" not in template \
+        or "messages[0]['content'] is string" in template:
+        return False
+    processor.chat_template = _FIRST_TURN_TEXT + template.replace(_FIRST_TURN, "turn_text(messages[0]['content'])|trim")
+    return True
+pass
+
+
 def _renders_content_list_as_repr(rendered, text) -> bool:
     """Nemotron Omni templates render a content list as its Python repr."""
     return isinstance(rendered, str) and text in rendered and \
@@ -2270,6 +2289,7 @@ class UnslothVisionDataCollator:
             self.train_on_responses_only = None
 
         _adopt_tokenizer_chat_template(processor)
+        _patch_first_turn_chat_template(processor)
         _patch_string_content_chat_template(processor)
 
         self.assistant_single_content = _probe_assistant_single_content(
@@ -2751,6 +2771,24 @@ class UnslothVisionDataCollator:
             prompt_messages + (completion_messages or []), example=example, tokenize=False, add_generation_prompt=add_generation_prompt, continue_final_message=continue_final_message
         )
 
+    def _prompt_in_chat(self, prompt_text, chat_text, prompt):
+        """The start of `chat_text` that is the prompt, for a template that writes the prompt differently once an answer follows."""
+        same = sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, chat_text)))
+        lost, rest = prompt_text[same:], chat_text[same:]
+        # Mistral's shows the tools only before a last user turn: that turn goes on behind them, picture included.
+        content = prompt[-1].get("content") if prompt else None
+        parts = content if isinstance(content, list) else [{"text": content}]
+        texts = [part["text"].strip() for part in parts if isinstance(part, Mapping) and isinstance(part.get("text"), str)]
+        start = max((lost.rfind(text) for text in texts + self._image_markers() if text), default = -1)
+        if start >= 0:
+            turn_end = lost[start:]
+            at = rest.rfind(turn_end, 0, len(lost))
+            while at >= 0:
+                end = at + len(turn_end)
+                if lost.endswith(rest[:end]): return chat_text[:same + end]
+                at = rest.rfind(turn_end, 0, end - 1)
+        return chat_text[:same]
+
     def _leaves_out_calls(self, p, c, rendered, example):
         silent = [{key: value for key, value in c[0].items() if key != "tool_calls"}, *c[1:]]
         try:
@@ -3220,7 +3258,7 @@ class UnslothVisionDataCollator:
                     )
                 # Some templates append common items, so split at the shared prefix; see trl/data_utils.py.
                 if not pc_txt.startswith(p_txt):
-                    p_txt = "".join(x for x, _ in takewhile(lambda x: x[0] == x[1], zip(p_txt, pc_txt)))
+                    p_txt = self._prompt_in_chat(p_txt, pc_txt, p if is_p_msgs else [])
                 c_txt = pc_txt[len(p_txt):]
             else:
                 c_txt = str(c)
