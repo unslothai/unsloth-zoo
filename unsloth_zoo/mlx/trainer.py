@@ -12324,6 +12324,7 @@ class MLXDecisionTrainer(_MLXStepTrainer):
         if accumulation > 1:
             order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
         batches = self._batches(order, size)
+        # Clef and d1 run one record at a time: micro-batches would save no memory and skew a question's weight.
         return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
 
     def _accumulation(self):

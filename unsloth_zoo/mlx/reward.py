@@ -14,6 +14,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
+"""Reward models on MLX: a scalar head over a language model, trained on TRL RewardTrainer's pairwise objective."""
+
 import contextlib
 import inspect
 import json
@@ -544,11 +546,13 @@ class MLXRewardModel(nn.Module):
         mx.eval(self.score.weight)
 
     def save_pretrained(self, folder, tokenizer=None):
+        """Saves the LoRA adapters (full weights when there are none) and the head."""
         with _replacing_saved_model(folder, self.model) as scratch:
             _save_language_model(self.model, scratch, tokenizer)
             self.save_head(scratch)
 
     def save_pretrained_merged(self, folder, tokenizer=None):
+        """Saves a merged transformers sequence classifier, or for vision models a folder `load_reward_model` reads."""
         from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
 
         tokenizer = tokenizer or getattr(self.model, "_tokenizer", None)
@@ -645,6 +649,7 @@ def _hf_reward_kind(name, revision=None, token=None):
     return "transformers" if _is_classifier(name, revision, token) else None
 
 
+# PEFT adds these to every SEQ_CLS adapter's modules_to_save, whether or not the model has them.
 _PEFT_HEADS = ("score", "classifier", "pre_classifier")
 _CLASSIFIER_FILES = ["*.json", "*.safetensors", "*.py", "*.txt", "*.jinja", "*.tiktoken", "tokenizer.model"]
 
@@ -657,6 +662,7 @@ def _download(name, revision=None, token=None):
 
 
 def _causal_copy(source, kind, scratch, token=None):
+    """Writes `source` into `scratch` as a causal model, without its score head; returns the head, source config and classifier base."""
     from .loader import _adapter_base_revision
 
     scratch.mkdir(parents=True, exist_ok=True)
@@ -742,6 +748,7 @@ def _load_sequence_classifier(name, kind, num_labels, kwargs):
 
 
 def load_reward_model(path, num_labels=None, **kwargs):
+    """A reward model from `save_pretrained`, a transformers ``*ForSequenceClassification`` checkpoint or a PEFT SEQ_CLS adapter, by path or Hub name."""
     from .loader import FastMLXModel, _adapter_base_revision
 
     folder, hub = Path(path), None
@@ -971,7 +978,7 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
         target, flags, selected = _media_targets(model, target)
     elif isinstance(target, str) and target != "all-linear":
         target = _pattern_targets(model, target)
-    keep =[name for name in getattr(peft_config, "modules_to_save", None) or () if name not in _PEFT_HEADS]
+    keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in _PEFT_HEADS]
     if train_embeddings and "embed_tokens" not in keep:
         keep.append("embed_tokens")
     leaves, trainable = model.leaf_modules(), [name for name, _ in tree_flatten(model.trainable_parameters())]
@@ -1091,6 +1098,7 @@ class MLXRewardConfig(MLXTrainingConfig):
     activation_offloading: bool = field(default=False, kw_only=True)
 
 
+# TRL >=0.29, 0.24-0.28, <=0.23.
 _TOKENIZED_COLUMNS = (
     ("chosen_ids", "rejected_ids"),
     ("chosen_input_ids", "rejected_input_ids"),
@@ -1123,6 +1131,7 @@ class _PreparedRow(dict):
 
 
 def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None, keep_columns=False, model=None):
+    """TRL RewardTrainer's preprocessing; pairs with a side over `max_length` are dropped."""
     eos = eos_token or _hf_tokenizer(tokenizer).eos_token
     rows = []
     for row in dataset:
@@ -1152,7 +1161,7 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
                 )
             pair = [row["chosen"], row["rejected"]]
             if not _is_messages(pair[0]):
-                pair =[text if text.endswith(eos) else text + eos for text in pair]
+                pair = [text if text.endswith(eos) else text + eos for text in pair]
             if "prompt" in row and row["prompt"] is not None:
                 pair = [row["prompt"] + part for part in pair]
             chosen, rejected = (_encode(tokenizer, part, row, eos_token) for part in pair)
@@ -1388,7 +1397,7 @@ class _RewardStep:
 
 
 class MLXRewardTrainer(_MLXStepTrainer):
-
+    """TRL's RewardTrainer on MLX; `compute_metrics` and `predict` get the layout of the installed TRL."""
     def __init__(
         self,
         model,

@@ -1094,6 +1094,7 @@ def decoder_training(model, gradient_checkpointing=True):
         if gradient_checkpointing:
             apply_gradient_checkpointing(model)
         if model_has_gated_delta_layers(model):
+            # mlx-vlm's copies first, or patch_gated_delta's sweep warns about them.
             patch_gated_delta_vlm()
             patch_gated_delta_vlm_shared()
             patch_gated_delta()
