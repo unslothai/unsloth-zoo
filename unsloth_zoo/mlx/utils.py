@@ -19562,6 +19562,29 @@ def _save_vlm_processor_assets(processor, path, sources=()):
             print("Unsloth: copied processor source assets: " + ", ".join(recovered))
 
 
+# A load or a GGUF conversion reads these, and not every tokenizer writes them.
+_OWN_TEXT_FILES = ("generation_config.json", "special_tokens_map.json", "chat_template.jinja", "tokenizer.model")
+
+
+def _save_tokenizer_and_sidecars(tokenizer, src_path, path):
+    """A reused folder keeps no stop tokens, chat template or vocabulary of the model saved there before."""
+    def stamps():
+        return {
+            name: (st.st_mtime_ns, st.st_size, st.st_ino)
+            for name in _OWN_TEXT_FILES if (path / name).is_file() for st in [(path / name).stat()]
+        }
+
+    known = bool(src_path) and os.path.isdir(src_path) and not os.path.samefile(src_path, path)
+    before = stamps() if known else {}
+    _save_tokenizer(tokenizer, path)
+    after = stamps()
+    for name, stamp in before.items():
+        if after.get(name) == stamp:
+            (path / name).unlink()
+    if src_path is not None:
+        _copy_source_sidecars(src_path, path)
+
+
 def _copy_source_sidecars(src_path, path):
     copied = 0
     src_path = Path(src_path)
@@ -20322,11 +20345,8 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
             is_vlm=is_vlm,
         )
 
-    _save_tokenizer(tokenizer, path)
-
     src_path = _get_src_path(model)
-    if src_path is not None:
-        _copy_source_sidecars(src_path, path)
+    _save_tokenizer_and_sidecars(tokenizer, src_path, path)
     # copy_model: never retry a local link the sidecar copy refused.
     from unsloth_zoo.llama_cpp import preserve_sentencepiece_tokenizer_assets
     preserve_sentencepiece_tokenizer_assets(tokenizer, path, copy_model=not (src_path and os.path.isdir(src_path)))

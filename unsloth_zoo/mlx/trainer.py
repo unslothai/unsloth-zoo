@@ -1437,6 +1437,17 @@ def _resolve_sft_loss_type(args, *, fused):
     return loss_type
 
 
+def _last_checkpoint_step(output_dir):
+    """Highest step, complete or not: skipping a cut-off save would silently redo steps."""
+    steps = [
+        int(child.name.removeprefix("checkpoint-")) for child in Path(output_dir).glob("checkpoint-*")
+        if re.fullmatch(r"checkpoint-[0-9]+", child.name) and child.is_dir()
+    ]
+    if not steps:
+        raise ValueError(f"Unsloth: resume_from_checkpoint=True but there is no checkpoint in {str(output_dir)!r}.")
+    return max(steps)
+
+
 def _require_complete_resume_checkpoint(resume_from):
     """Reject an incomplete resume dir, such as a saved adapter dir, which has only adapters.safetensors."""
     if not resume_from:
@@ -5478,7 +5489,7 @@ class MLXTrainer:
         control["prefetcher"] = None
         return None
 
-    def train(self, resume_from_checkpoint: str | None = None):
+    def train(self, resume_from_checkpoint: str | bool | None = None):
         """Run the MLX training loop and return a dict of training metrics."""
         # Clear only an earlier run's stop, before any setup, so a cancel during this run's setup survives.
         if self._stop_request_generation() < getattr(self, "_run_generation", 0):
@@ -5486,9 +5497,14 @@ class MLXTrainer:
         self._cache_limit = 0
         # Runs after the stop clear: this can block or raise, and running it first could leave a stale stop latched.
         self._close_active_batch_iterator()
-        self._resume_from_checkpoint = resume_from_checkpoint
         self._ensure_distributed()
         args = self.args
+        if resume_from_checkpoint is True:
+            step = _mlx_rank0_resolve_int(
+                self.distributed_world, lambda: _last_checkpoint_step(args.output_dir), "finding the last checkpoint",
+            )
+            resume_from_checkpoint = os.path.join(args.output_dir, f"checkpoint-{step}")
+        self._resume_from_checkpoint = resume_from_checkpoint
         model = self.model
         self._text_shape_guard_preflight = None
         _validate_output_token_mask(model)
