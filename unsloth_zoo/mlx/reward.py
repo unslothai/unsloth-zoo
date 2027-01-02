@@ -32,7 +32,15 @@ import numpy as np
 from mlx.utils import tree_flatten, tree_unflatten
 
 from . import utils
-from .trainer import MLXTrainingConfig, _MLXStepTrainer
+from .trainer import (
+    MLXTrainingConfig, _MLXStepTrainer, _BiasCorrectedAdamax, _PerExpertMuon, _hf_optim_args,
+    _normalize_mlx_optimizer_name, _resolve_adam_epsilon,
+)
+from .utils import (
+    _config_get, _forward_text_hidden_states, _get_model_config, _get_text_model, collect_mlx_lora_adapter_tensors,
+    decoder_training, iter_mlx_lora_modules, load_trainable, save_lora_adapters, save_merged_model, save_trainable,
+    save_trainable_adapters,
+)
 
 __all__ = [
     "MLXRewardConfig",
@@ -173,8 +181,6 @@ def _check_transformers_layout(folder, model_type):
 
 
 def _save_language_model(model, folder, tokenizer=None):
-    from .utils import collect_mlx_lora_adapter_tensors, save_lora_adapters, save_merged_model, save_trainable_adapters
-
     folder, tokenizer = str(folder), tokenizer or getattr(model, "_tokenizer", None)
     lora = collect_mlx_lora_adapter_tensors(model)
     unbound = utils._is_vlm_model(model) and not getattr(model, "_hf_repo", None)
@@ -182,18 +188,14 @@ def _save_language_model(model, folder, tokenizer=None):
         save = getattr(model, "save_lora_adapters", None)
         save(folder) if save is not None else save_trainable_adapters(model, folder)
     elif not lora or unbound:
-        from .generate import _restore_training_flags, _snapshot_training_flags
         from .loader import _refuse_offloaded
 
         _refuse_offloaded(model, "saving full weights", needs_vision=False)
         if tokenizer is None:
             raise ValueError("Unsloth MLX: saving full weights needs the model's tokenizer.")
         # Weights as they are: the bound save_pretrained writes 16-bit by dequantizing the live model.
-        modes = _snapshot_training_flags([module for _, module in model.named_modules()])
-        try:
+        with _training_flags_kept(model):
             save_merged_model(model, tokenizer, folder)
-        finally:
-            _restore_training_flags(modes)
         _resave_tokenizer(folder, tokenizer)
         return
     else:
@@ -223,9 +225,18 @@ def _resave_tokenizer(folder, tokenizer):
         _hf_tokenizer(tokenizer).save_pretrained(folder)
 
 
-def _model_config(model):
-    from .utils import _get_text_model
+@contextlib.contextmanager
+def _training_flags_kept(model):
+    from .generate import _restore_training_flags, _snapshot_training_flags
 
+    modes = _snapshot_training_flags([module for _, module in model.named_modules()])
+    try:
+        yield
+    finally:
+        _restore_training_flags(modes)
+
+
+def _model_config(model):
     for owner in (model, _get_text_model(model)):
         for name in ("config", "args"):
             value = getattr(owner, name, None)
@@ -235,8 +246,6 @@ def _model_config(model):
 
 
 def _config_value(config, name, default=None):
-    from .utils import _config_get
-
     value = _config_get(config, name, None)
     if value is None:
         value = _config_get(_config_get(config, "text_config", None), name, None)
@@ -251,8 +260,6 @@ def _sequence_ends(input_ids, pad_token_id):
 
 
 def _text_hidden_states(model, input_ids):
-    from .utils import _forward_text_hidden_states, _get_text_model
-
     try:
         return _forward_text_hidden_states(model, input_ids)
     except ValueError:
@@ -462,7 +469,6 @@ class MLXRewardModel(nn.Module):
 
     def __init__(self, model, num_labels=1, pad_token_id=None, seed=3407):
         super().__init__()
-        from .generate import _restore_training_flags, _snapshot_training_flags
         from .loader import _text_hidden_size
 
         if utils._is_vlm_model(model):
@@ -471,12 +477,10 @@ class MLXRewardModel(nn.Module):
         hidden_size = _text_hidden_size(model)
         if not hidden_size:
             # Read the width off a hidden state (GPT-2's is n_embd), unless that path ends at the logits (GPT-NeoX).
-            probe, modes = mx.array([[0]]), _snapshot_training_flags([module for _, module in model.named_modules()])
-            model.eval()
-            try:
+            probe = mx.array([[0]])
+            with _training_flags_kept(model):
+                model.eval()
                 hidden, logits = _text_hidden_states(model, probe), model(probe)
-            finally:
-                _restore_training_flags(modes)
             hidden_size = hidden.shape[-1]
             if hidden.shape == logits.shape and mx.allclose(hidden, logits).item():
                 raise ValueError("Unsloth MLX: cannot read this model's hidden states for a reward head.")
@@ -519,8 +523,6 @@ class MLXRewardModel(nn.Module):
         return self.score(self.hidden_states(input_ids).astype(mx.float32))
 
     def training_run(self):
-        from .utils import decoder_training
-
         return decoder_training(self.model, getattr(self, "gradient_checkpointing", True))
 
     def _head_config(self):
@@ -569,8 +571,6 @@ class MLXRewardModel(nn.Module):
         """Merge adapters into a transformers sequence classifier or a native MLX multimodal reward folder."""
         from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
 
-        from .utils import _get_model_config
-
         tokenizer = tokenizer or getattr(self.model, "_tokenizer", None)
         if tokenizer is None:
             raise ValueError("Unsloth MLX: exporting a reward model needs its tokenizer.")
@@ -588,17 +588,11 @@ class MLXRewardModel(nn.Module):
             _check_transformers_layout(scratch, model_type)
 
     def _export(self, folder, tokenizer, architecture):
-        from .generate import _restore_training_flags, _snapshot_training_flags
         from .loader import _refuse_offloaded
-        from .utils import save_merged_model
-
         _refuse_offloaded(self.model, "saving full weights", needs_vision=False)
-        modes = _snapshot_training_flags([module for _, module in self.model.named_modules()])
-        try:
+        with _training_flags_kept(self.model):
             save_merged_model(self.model, tokenizer, folder, dequantize=True, base_names=architecture is not None)
             _resave_tokenizer(folder, tokenizer)
-        finally:
-            _restore_training_flags(modes)
         for name in _SAVED_MODEL_FILES - {"config.json"}:  # copied from the source folder, they would make it read as native
             (folder / name).unlink(missing_ok=True)
         if architecture is None:
@@ -621,14 +615,10 @@ class MLXRewardModel(nn.Module):
         (folder / "config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
 
     def save_checkpoint(self, folder):
-        from .utils import save_trainable
-
         save_trainable(self, folder)
         (Path(folder) / _HEAD_CONFIG).write_text(json.dumps(self._head_config(), indent=2), encoding="utf-8")
 
     def load_checkpoint(self, folder):
-        from .utils import load_trainable
-
         load_trainable(self, folder)
 
 
@@ -774,8 +764,6 @@ def _load_sequence_classifier(name, kind, num_labels, kwargs):
     kwargs.setdefault("text_only", True)
     model, tokenizer, head, config = _load_causal_copy(source, kind, kwargs, name, revision)
     if kind == "peft":
-        from .utils import _get_model_config
-
         config = _get_model_config(model)
         tokenizer = _saved_tokenizer(model, source, tokenizer, kwargs.get("trust_remote_code", False))
     pad = config.get("pad_token_id")
@@ -908,8 +896,6 @@ def _pattern_targets(model, pattern):
     pattern must pick every linear of each leaf name it picks. A pattern matching nothing stays a bare name."""
     import re
 
-    from .utils import _get_text_model
-
     # Over the text model's linears (experts too), named from the full model as PEFT names them: LoRA here trains
     # the text model, so a vision tower's projections of the same name are not missed targets.
     text = next(name for name, module in model.named_modules() if module is _get_text_model(model))
@@ -998,8 +984,6 @@ def _media_targets(model, target):
 def _apply_peft_config(model, peft_config, train_embeddings=False):
     """PEFT's LoraConfig as the same LoRA (or DoRA) through `FastMLXModel.get_peft_model`."""
     from .loader import FastMLXModel
-    from .utils import iter_mlx_lora_modules
-
     kind = getattr(peft_config, "peft_type", "LORA")
     kind = str(getattr(kind, "value", kind)).upper()
     if kind != "LORA":
@@ -1020,8 +1004,6 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
     target = getattr(peft_config, "target_modules", None)
     if target is None:
         from peft.utils.constants import TRANSFORMERS_MODELS_TO_LORA_TARGET_MODULES_MAPPING as defaults
-
-        from .utils import _get_model_config
 
         config = _get_model_config(model)
         model_type = config.get("model_type")
@@ -1071,8 +1053,6 @@ def _resize_token_embeddings(model, size):
 
 def _grow_embeddings(model, size):
     from .loader import _cast_embedding_output
-    from .utils import _get_text_model
-
     text, config = _get_text_model(model), _model_config(model)
     # Only token-indexed tables: learned position tables (GPT-2's wpe) keep their rows.
     indexed = {_config_value(config, "vocab_size"), _config_value(config, "vocab_size_per_layer_input")}
@@ -1112,8 +1092,6 @@ def _grow_embeddings(model, size):
 
 
 def _set_vocab_size(model, size):
-    from .utils import _get_text_model
-
     for owner in (_get_text_model(model), model):
         for config in (getattr(owner, name, None) for name in ("args", "config", "_config")):
             for holder in (config, config.get("text_config") if isinstance(config, dict) else None):
@@ -1328,7 +1306,6 @@ def build_optimizer(args, weight_decay):
     import mlx.optimizers as optim
 
     from .optimizers_quantized import QuantizedMomentAdam, QuantizedMomentAdamW
-    from .trainer import _BiasCorrectedAdamax, _hf_optim_args, _PerExpertMuon, _normalize_mlx_optimizer_name, _resolve_adam_epsilon
 
     name, decay = _normalize_mlx_optimizer_name(args.optim), float(weight_decay or 0.0)
     beta1, beta2 = getattr(args, "adam_beta1", None), getattr(args, "adam_beta2", None)
@@ -1456,18 +1433,15 @@ class _RewardStep:
     def __call__(self, batch):
         (loss, (chosen, rejected)), grads = self._value_and_grad(self.model, batch)
         if self.metrics is not None:
-            self._record(self.metrics, chosen, rejected, batch)
+            rewards = mx.concatenate([chosen, rejected])
+            values = mx.stack([rewards.min(), rewards.mean(), rewards.max(),
+                               (chosen > rejected).astype(mx.float32).mean(), (chosen - rejected).mean()])
+            # With the gradients: reading each value first would run the forward pass on its own.
+            mx.eval(loss, grads, values)
+            for name, value in zip(("min_reward", "mean_reward", "max_reward", "accuracy", "margin"), values.tolist()):
+                self.metrics[name].append(value)
+            self.metrics["num_tokens"].append(batch["tokens"])
         return loss, grads
-
-    @staticmethod
-    def _record(metrics, chosen, rejected, batch):
-        rewards = mx.concatenate([chosen, rejected])
-        metrics["min_reward"].append(rewards.min().item())
-        metrics["mean_reward"].append(rewards.mean().item())
-        metrics["max_reward"].append(rewards.max().item())
-        metrics["accuracy"].append((chosen > rejected).astype(mx.float32).mean().item())
-        metrics["margin"].append((chosen - rejected).mean().item())
-        metrics["num_tokens"].append(batch["tokens"])
 
     def losses(self, batch, outputs=False):
         loss, (chosen, rejected) = self._loss(self.model, batch)
