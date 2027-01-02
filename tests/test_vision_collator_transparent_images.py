@@ -137,7 +137,6 @@ def test_the_model_sees_what_the_stock_processor_shows(family, picture, tmp_path
 
 
 def _palette_alone(size = (2, 1)):
-    """As Pillow 13.1 opens a palette PNG with an alpha per color."""
     picture = Image.new("P", size)
     picture.paste(1, (size[0] // 2, 0, *size))
     picture.putpalette([0, 0, 0, 0, 9, 9, 9, 255], "RGBA")
@@ -162,7 +161,7 @@ def test_vllm_sees_alphas_kept_only_in_the_palette(monkeypatch):
     assert vllm_image._has_transparency is patched
     assert patched(_palette_alone()) and patched(_icon()) and not patched(Image.new("P", (2, 1)))
     del vllm_image._has_transparency
-    image_alpha.patch_vllm_palette_alpha()  # an older vLLM
+    image_alpha.patch_vllm_palette_alpha()
 
 
 def test_alphas_kept_only_in_the_palette_are_seen():
