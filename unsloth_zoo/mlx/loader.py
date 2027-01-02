@@ -9062,11 +9062,15 @@ def _mlx_push_to_hub_gguf(self, repo_id, tokenizer=None,
 
 
 def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format=None):
+    from .utils import _settle_adapter_config
+    sources = (getattr(self, "_config_src_path", None), getattr(self, "_src_path", None))
     if adapter_format is None:
         from .utils import _save_adapter_in_the_format_there
-        _save_adapter_in_the_format_there(
+        written = _save_adapter_in_the_format_there(
             self, path, lambda: _mlx_save_lora_adapters(self, path, adapter_config=adapter_config, adapter_format="mlx"),
         )
+        if written == "peft":
+            _settle_adapter_config(path, sources, written, add=False)
         return
     # Validate first: the trainable-tensor writer ignores adapter_format.
     if adapter_format not in ("mlx", "peft"):
@@ -9119,6 +9123,8 @@ def _mlx_save_lora_adapters(self, path, adapter_config=None, adapter_format=None
         save_lora_adapters(
             self, path, adapter_config=adapter_config, adapter_format=adapter_format,
         )
+    # A used folder can hold the config.json of another model.
+    _settle_adapter_config(path, sources, adapter_format, add=False)
 
 
 def _mlx_prompt_to_ids(prompt):

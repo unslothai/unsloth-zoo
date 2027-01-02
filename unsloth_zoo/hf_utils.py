@@ -5,11 +5,16 @@ import functools
 import os
 import tempfile
 import shutil
-import torch
+try:
+    import torch
+except ModuleNotFoundError as error:
+    if error.name != "torch": raise
+    torch = None  # Optional on Apple Silicon.
 import json
 import re
 import types
 from .log import logger
+_torch_dtype = getattr(torch, "dtype", ())
 try:
     from transformers import PreTrainedConfig
     PretrainedConfig = PreTrainedConfig
@@ -44,7 +49,7 @@ def _as_torch_dtype(dtype):
 
 def set_dtype_in_config(config, dtype):
     try:
-        string_dtype = str(dtype).split(".")[-1] if isinstance(dtype, torch.dtype) else dtype
+        string_dtype = str(dtype).split(".")[-1] if isinstance(dtype, _torch_dtype) else dtype
         if HAS_TORCH_DTYPE:
             setattr(config, "torch_dtype", string_dtype)
         else:
@@ -54,7 +59,7 @@ def set_dtype_in_config(config, dtype):
 
 def set_dtype_in_config_fallback(config, dtype):
     try:
-        string_dtype = str(dtype).split(".")[-1] if isinstance(dtype, torch.dtype) else dtype
+        string_dtype = str(dtype).split(".")[-1] if isinstance(dtype, _torch_dtype) else dtype
         if HAS_TORCH_DTYPE:
             config.__dict__["torch_dtype"] = string_dtype
         else:
@@ -74,11 +79,11 @@ def add_dtype_kwargs(dtype, kwargs_dict=None):
 
 def _dtype_stringify(x):
     try:
-        if isinstance(x, torch.dtype):
+        if isinstance(x, _torch_dtype):
             return str(x).split(".", 1)[-1]
         if isinstance(x, str) and x.startswith("torch."):
             tail = x.split(".", 1)[-1]
-            if hasattr(torch, tail) and isinstance(getattr(torch, tail), torch.dtype):
+            if hasattr(torch, tail) and isinstance(getattr(torch, tail), _torch_dtype):
                 return tail
     except Exception:
         pass
