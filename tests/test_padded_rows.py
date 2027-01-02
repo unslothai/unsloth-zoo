@@ -209,3 +209,84 @@ def test_a_set_for_evaluate_follows_the_collator_of_the_trainer():
     given = du._LabelsWhereGiven(DataCollatorForLanguageModeling(_tokenizer(), mlm = False), DataCollatorForSeq2Seq(None))
     assert pads_rows(given) and not pads_rows(du._LabelsWhereGiven(Stacks(None), DataCollatorForSeq2Seq(None)))
     assert prepared(data_collator = given) == TEXTS
+
+
+@pytest.mark.parametrize("padding, pads", [(True, True), ("longest", True), (False, False), ("do_not_pad", False), ("max_length", False)])
+def test_a_collator_that_does_not_pad_keeps_the_width(padding, pads):
+    assert pads_rows(DataCollatorForSeq2Seq(None, padding = padding)) is pads
+
+
+def _real(rows): return [{name: row[name] for name in ("input_ids", "attention_mask", "labels") if name in row} for row in rows]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_masked_words_at_the_ends_keep_their_labels(kind):
+    def row(ids, mask, labels = None): return {"input_ids": ids + [PAD] * (WIDTH - len(ids)), "attention_mask": mask + [0] * (WIDTH - len(mask)),
+                                               "labels": (labels or ids) + [-100] * (WIDTH - len(ids))}
+    hidden = [row([11, 12, 13, 14], [0, 1, 1, 0], [-100, 12, 13, 14]), row([21, 22, EOS, 23], [1, 1, 0, 0]), row([31, 32, EOS], [1, 1, 0])]
+    rows = _real(drop_padding(KINDS[kind](hidden), _tokenizer()))
+    assert rows == [
+        {"input_ids": [11, 12, 13, 14], "attention_mask": [0, 1, 1, 0], "labels": [-100, 12, 13, 14]},
+        {"input_ids": [21, 22, EOS, 23], "attention_mask": [1, 1, 1, 0], "labels": [21, 22, EOS, 23]},
+        {"input_ids": [31, 32, EOS], "attention_mask": [1, 1, 1], "labels": [31, 32, EOS]},
+    ]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+@pytest.mark.parametrize("left", [False, True])
+def test_the_pad_of_another_tokenizer_goes(kind, left):
+    texts = [text for text in TEXTS if len(text) != WIDTH - 1]
+    rows = _real(drop_padding(KINDS[kind](_padded(texts, pad = 99, left = left, labels = True)), _tokenizer()))
+    assert [row["input_ids"] for row in rows] == texts
+
+
+@pytest.mark.parametrize("fixed", [("labels",), ("attention_mask",), ("labels", "attention_mask"), ("weights",), ("vector",)])
+def test_one_column_of_a_fixed_width(fixed):
+    rows = [{**row, "weights": [0.5] * WIDTH, "vector": [1.0, 2.0]} for row in _padded(labels = True)]
+    clean = [{name: value[:1] * WIDTH if name != "vector" and isinstance(value, list) else value for name, value in row.items()} for row in rows]
+    for row in clean: row["attention_mask"] = [1] * WIDTH
+    dataset = _table(rows + clean * 400)
+    for name in fixed:
+        feature = dataset.features[name].feature
+        dataset = dataset.cast_column(name, datasets.Sequence(feature, length = 2 if name == "vector" else WIDTH))
+    after = drop_padding(dataset, _tokenizer())
+    assert after["input_ids"][:3] == TEXTS and [len(row) for row in after["weights"][:3]] == [len(text) for text in TEXTS]
+    assert len(after) == len(dataset) and after[3]["weights"] == [0.5] * WIDTH and after["vector"][:] == [[1.0, 2.0]] * len(after)
+
+
+@pytest.mark.parametrize("kind", ["table", "stream", "lazy"])
+def test_a_list_that_is_as_long_by_chance_stays(kind):
+    tags, boxes = list("abcdefghi"), [[1, 2]] * WIDTH
+    rows = list(drop_padding(KINDS[kind]([{**row, "tags": tags, "boxes": boxes} for row in _padded()]), _tokenizer()))
+    assert [(row["input_ids"], row["tags"], row["boxes"]) for row in rows] == [(text, tags, boxes) for text in TEXTS]
+
+
+@pytest.mark.parametrize("kind", ["table", "stream", "generator"])
+@pytest.mark.parametrize("make", [lambda: DataCollatorForSeq2Seq(None), lambda: DataCollatorForLanguageModeling(_tokenizer(), mlm = False)])
+def test_what_the_collator_of_transformers_cannot_pad(kind, make):
+    def left(labels, *settings, collator = None, **more):
+        rows = [{**row, "completion_mask": row["attention_mask"], "assistant_masks": row["attention_mask"], **more} for row in _padded(labels = labels)]
+        made = list(drop_padding(KINDS[kind](rows), _tokenizer(), collator or make(), *settings))
+        return [row["input_ids"] for row in made] == TEXTS, {"completion_mask", "assistant_masks"} & set(made[0])
+    both = {"completion_mask", "assistant_masks"}
+    assert left(False, True) == (True, both) and left(False, False) == (True, {"assistant_masks"}) and left(True, True) == (True, set())
+    assert left(True, True, True) == (False, both) and left(False, True, True) == (True, both)
+    assert left(False, True, True, weights = [0.5] * WIDTH) == (False, both)
+    class Other: pass
+    assert left(True, False, True, collator = Other(), weights = [0.5] * WIDTH) == (True, both)
+
+
+def test_an_empty_set_with_every_column_kept():
+    empty = _table([{**row, "completion_mask": row["attention_mask"]} for row in _padded(labels = True)]).select([])
+    assert drop_padding(empty, _tokenizer(), DataCollatorForSeq2Seq(None), False, True) is empty
+
+
+def test_a_packed_set_for_evaluate_without_its_unused_mask(monkeypatch):
+    packed = []
+    monkeypatch.setattr(du, "pack_dataset", lambda rows, *_: packed.append(rows) or rows, raising = False)
+    monkeypatch.setattr(du, "_pack_cache_lookup", lambda *_: (None, None))
+    args = SimpleNamespace(max_length = 64, dataset_text_field = "text", dataset_num_proc = None)
+    trainer = SimpleNamespace(completion_only_loss = False, data_collator = DataCollatorForSeq2Seq(None))
+    rows = _table([{**row, "completion_mask": row["attention_mask"]} for row in _padded()])
+    du.sft_prepare_dataset(trainer, rows, _tokenizer(), args, True, None, "eval")
+    assert packed[0]["input_ids"][:] == TEXTS and packed[0]["labels"][:] == TEXTS and "completion_mask" not in packed[0].column_names

@@ -186,6 +186,8 @@ def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
         check([dict(row, **{other: _rows()[0]["messages"][::-1]}) for row in rows], expected)
         if column == "conversations":
             check([dict(row, prompt = None, completion = None, messages = None) for row in rows], expected)
+        check([dict(row, prompt = None, completion = None) for row in rows], expected)
+        check([dict(row, prompt = None, completion = None, text = "plain") for row in rows], expected)
         said = [f"From {q}" for q, _ in TEXTS]
         says = lambda batch: [f"From {turns[0][shape[1]]}" for turns in batch[column]]
         check(rows, _prepare(tokenizer, [{"text": text} for text in said]), says)
@@ -195,6 +197,13 @@ def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
     assert done["input_ids"][:] == [[1, 2]] * len(rows)
     text = [tokenizer.apply_chat_template(row["messages"], tokenize = False) for row in _rows()]
     check([{column: t} for t in text], _prepare(tokenizer, [{"text": t} for t in text]))
+
+
+@pytest.mark.parametrize("column", ["messages", "conversations"])
+def test_an_empty_pair_in_the_users_own_rows(tokenizer, column):
+    rows = [dict(row, prompt = None, completion = None) for row in _rows(column)]
+    out = _prepare(tokenizer, datasets.IterableDataset.from_generator(lambda: iter(rows)), dataset_text_field = column)
+    assert list(out) == list(_prepare(tokenizer, _rows())) and "prompt" in rows[0]
 
 
 def test_pairs_of_text_beside_chats_stay_text(tokenizer, monkeypatch):

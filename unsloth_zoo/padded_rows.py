@@ -24,7 +24,25 @@ def pads_rows(collator):
     from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
     # Not type(): _LabelsWhereGiven answers with the class it wraps.
     kind = collator.__class__
-    return collator is None or kind in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq) or kind.__module__.startswith("trl.")
+    if kind is DataCollatorForSeq2Seq: return getattr(collator, "padding", True) in (True, "longest")
+    return collator is None or kind is DataCollatorForLanguageModeling or kind.__module__.startswith("trl.")
+
+
+_PADDED_COLUMNS = ("input_ids", "attention_mask", "labels", "token_type_ids", "special_tokens_mask")
+_MASK_COLUMNS = ("completion_mask", "assistant_masks")
+
+
+def _for_collator(dataset, names, collator, completion_only, keeps_columns):
+    """Without the unread masks that Transformers' collators cannot pad; None if another such column stays."""
+    from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
+    from .dataset_utils import _same_length
+    if collator.__class__ not in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq): return dataset
+    read = () if "labels" in names else _MASK_COLUMNS if completion_only else _MASK_COLUMNS[1:]
+    if keeps_columns:
+        row = next(iter(dataset), None)
+        if row and any(_same_length(row.get(name), len(row["input_ids"])) for name in names if name not in _PADDED_COLUMNS + read): return None
+    unread = [name for name in _MASK_COLUMNS if name in names and name not in read]
+    return dataset.remove_columns(unread) if unread else dataset
 
 
 class _Padding:
@@ -41,26 +59,40 @@ class _Padding:
 
     def kept(self, ids, mask, starts, stops):
         import numpy as np
-        if mask is not None:
-            keep = mask != 0
-            stays_once = self.eos
-        else:
-            keep = ids != self.pad
-            stays_once = None if self.only_pads else self.pad
-        before = np.concatenate([[0], np.cumsum(keep)])
+        solid = ids != self.pad if mask is None else mask != 0
+        before = np.concatenate([[0], np.cumsum(solid)])
         filled = np.flatnonzero(before[stops] > before[starts])
-        places = np.flatnonzero(keep)
-        first, last = places[before[starts[filled]]], places[before[stops[filled]] - 1]
         begin, end = starts[filled], stops[filled]
+        def ends_of(solid):
+            places, before = np.flatnonzero(solid), np.concatenate([[0], np.cumsum(solid)])
+            return places[before[begin]], places[before[end] - 1]
+        def between(first, last):
+            edge = np.zeros(len(ids) + 1, np.int64)
+            np.add.at(edge, first, 1)
+            np.add.at(edge, last + 1, -1)
+            return np.cumsum(edge[:-1]) > 0
+        first, last = ends_of(solid)
         if mask is None:
+            stays_once = None if self.only_pads else self.pad
             first = np.where(first - begin < self.least, begin, first) if self.left else begin
             last = np.where(end - last - 1 < self.least, end - 1, last)
-        edge = np.zeros(len(ids) + 1, np.int64)
-        np.add.at(edge, first, 1)
-        np.add.at(edge, last + 1, -1)
-        text = np.cumsum(edge[:-1]) > 0
-        # A word masked inside the text is no padding: the user hid it on purpose.
-        keep = text if mask is None else keep | (text & ~np.isin(ids, self.fills))
+            keep = between(first, last)
+        else:
+            stays_once = self.eos
+            keep = solid
+            fills = np.isin(ids, self.fills)
+            if not (solid | fills).all():
+                # The pad of another tokenizer: one token, repeated up to the edge of the row.
+                new = np.ones(len(ids) + 1, bool)
+                new[1:-1] = (ids[1:] != ids[:-1]) | (solid[1:] != solid[:-1])
+                new[starts] = True
+                run = np.cumsum(new[:-1]) - 1
+                edges = np.concatenate([run[begin], run[end - 1]])
+                repeated = np.isin(run, edges[np.bincount(run)[edges] > 1])
+                inside = between(first, last)
+                first, last = ends_of(solid | ~(fills | repeated))
+                # Another masked word is no padding: the user hid it on purpose, and its label may be trained.
+                keep = solid | (between(first, last) & ~(fills & inside))
         if stays_once is not None:
             after = last + 1
             inside = after < end
@@ -145,6 +177,7 @@ def _drop_table(table, padding):
         column = _flat(table.column(i))
         if column is None or not np.array_equal(column[2], offsets): continue
         kind, values, _ = column
+        if name not in _PADDED_COLUMNS + _MASK_COLUMNS and not _is_number(values.type): continue
         if name == "attention_mask": values = pa.array(_new_mask(ids, mask, keep, padding)).cast(values.type)
         else: values = values.filter(pa.array(keep))
         offset_type = pa.int64() if kind is pa.LargeListArray else pa.int32()
@@ -170,6 +203,7 @@ def _drop_batch(batch, padding):
             value = column[i]
             if not _same_length(value, len(ids)): continue
             if hasattr(value, "tolist"): value = value.tolist()
+            if name not in _PADDED_COLUMNS + _MASK_COLUMNS and not isinstance(value[0], (bool, int, float)): continue
             column[i] = _new_mask(ids, mask, keep, padding).tolist() if name == "attention_mask" else \
                 [token for token, stays in zip(value, keep) if stays]
     if not empty: return batch
@@ -178,37 +212,38 @@ def _drop_batch(batch, padding):
 
 def _with_any_length(features):
     from dataclasses import replace
-    length = getattr(features.get("input_ids"), "length", -1)
     # A fixed width would refuse the shorter rows.
     return type(features)({
-        name: replace(feature, length = -1) if length > 0 and getattr(feature, "length", -1) == length else feature
+        name: replace(feature, length = -1) if getattr(feature, "length", -1) > 0 and hasattr(feature, "feature") else feature
         for name, feature in features.items()
     })
 
 
-def drop_padding(dataset, processing_class):
+def drop_padding(dataset, processing_class, collator = None, completion_only = True, keeps_columns = False):
     """Removes padding from tokenized rows, which TRL's collator would otherwise train on; UNSLOTH_DROP_ROW_PADDING=0 switches this off."""
     from datasets import Dataset, IterableDataset
     from .dataset_utils import _MEDIA_INPUTS, _iterable_batch_size, _map_to_disk_kwargs, rank_zero_first
     if os.environ.get("UNSLOTH_DROP_ROW_PADDING", "1").strip().lower() in ("0", "false", "off", "no"): return dataset
     if isinstance(dataset, dict):
-        made = {name: drop_padding(rows, processing_class) for name, rows in dataset.items()}
+        made = {name: drop_padding(rows, processing_class, collator, completion_only, keeps_columns) for name, rows in dataset.items()}
         return dataset if all(made[name] is rows for name, rows in dataset.items()) else made
     if not isinstance(dataset, (Dataset, IterableDataset)): return dataset
     names = dataset.column_names or list(next(iter(dataset), {}))
     # `seq_lengths` counts the tokens of packed rows, and pictures or sound belong to fixed places.
     if "input_ids" not in names or "seq_lengths" in names or any(media in name for name in names for media in _MEDIA_INPUTS): return dataset
+    given, dataset = dataset, _for_collator(dataset, names, collator, completion_only, keeps_columns)
+    if dataset is None: return given
     padding = _Padding(getattr(processing_class, "tokenizer", None) or processing_class)
     if isinstance(dataset, IterableDataset):
-        if "attention_mask" not in names: return dataset
+        if "attention_mask" not in names: return given
         features = None if dataset.features is None else _with_any_length(dataset.features)
         return dataset.map(
             _drop_batch, batched = True, batch_size = _iterable_batch_size(dataset), fn_kwargs = {"padding": padding}, features = features,
         )
-    if dataset._format_type == "custom" or len(dataset) == 0: return dataset
+    if dataset._format_type == "custom" or len(dataset) == 0: return given
     with rank_zero_first(dataset):
         # Inside, so that every process meets the others, also when only one of them has padded rows.
-        if not _has_padding(dataset.data, padding): return dataset
+        if not _has_padding(dataset.data, padding): return given
         cut = dataset.with_format("arrow").map(
             _drop_table, batched = True, fn_kwargs = {"padding": padding},
             features = _with_any_length(dataset.features),
@@ -216,7 +251,7 @@ def drop_padding(dataset, processing_class):
         )
     if len(cut) == 0: raise ValueError("Unsloth: `attention_mask` is 0 for every token of the dataset, so there is nothing to train on.")
     # select() left out the padded rows, or the zeros only hide words inside the text.
-    if _count_tokens(cut) == _count_tokens(dataset): return dataset
+    if _count_tokens(cut) == _count_tokens(dataset): return given
     print(
         "Unsloth: Your tokenized rows already have padding. It is removed, so that it is not trained. Batches are padded as needed."
         + (f" {len(dataset) - len(cut):,} rows were only padding." if len(cut) != len(dataset) else "")
