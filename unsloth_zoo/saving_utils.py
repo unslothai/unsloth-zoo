@@ -6835,6 +6835,7 @@ def merge_and_overwrite_lora(
     use_temp_file        = False,
     cleanup_temp_file    = True,
     without_adapter      = False,
+    max_shard_size       = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
 
@@ -7409,7 +7410,8 @@ def merge_and_overwrite_lora(
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
         _earlier_weights = _export_weight_stamps(save_directory)
         try:
-            merged_model.save_pretrained(save_directory = save_directory)
+            # Transformers 5 alone would write files of up to 50GB. The 16bit merge keeps the files of the base model.
+            merged_model.save_pretrained(save_directory = save_directory, max_shard_size = max_shard_size or "5GB")
             add_transformers_4_config_keys(Path(save_directory) / "config.json")
             print(f"Unsloth: Merged 4bit model saved.")
         except Exception as e:
