@@ -376,3 +376,7 @@ jobs:
       - name: tests/test_mlx_adapter_interop_metal.py
         if: matrix.part == 2
         run: python -m pytest tests/test_mlx_adapter_interop_metal.py -v -rs
+
+      - name: tests/test_mlx_reward_metal.py
+        if: matrix.part == 2
+        run: python -m pytest tests/test_mlx_reward_metal.py -v -rs
