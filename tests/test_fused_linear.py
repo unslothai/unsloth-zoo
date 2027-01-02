@@ -1592,3 +1592,39 @@ def test_without_triton_gradient_over_its_own_logits(monkeypatch, dtype, with_en
     x.copy_(logits)
     monkeypatch.setattr(fl, "_TORCH_LOGITS", 3 * V)
     _close(run(x, buf.grad_view(N, dtype)), want, 2 * torch.finfo(dtype).eps, f"{dtype}")
+
+
+def _check_first_head_write(fl, device):
+    # Multiple token parts and an odd vocabulary must each initialize once.
+    h = torch.arange(7 * 16, device = device).reshape(7, 16).float() / 128
+    w = torch.arange(19 * 16, device = device).reshape(19, 16).float() / 512
+    t = torch.tensor([2, 7, -100, 11, 17, 18, 4], device = device)
+    for labels in (t, torch.full_like(t, -100)):
+        args = (h, w, None, labels, h.new_tensor(6.0), h.new_tensor(1.0), -100,
+                0.0, 0.0, 0.0, 0.0, None, h.dtype, True, True, False, False, 3)
+        stored = fl._ce_impl(*args)[2]
+        fresh = torch.full_like(w, float("nan"))
+        fl._ce_impl(*args, ext_w = fresh, ext_fresh = True)
+        accumulated = torch.full_like(w, 0.25)
+        fl._ce_impl(*args, ext_w = accumulated)
+        torch.testing.assert_close(fresh, stored, atol = 0, rtol = 0)
+        torch.testing.assert_close(accumulated, stored + 0.25)
+        if labels is not t:
+            assert torch.count_nonzero(fresh) == 0
+
+
+@pytest.mark.parametrize("device", DEVICES)
+def test_ce_first_head_write(device):
+    _check_first_head_write(fl, device)
+
+
+def test_ce_initializes_only_first_token_part(monkeypatch):
+    def split(a, b):
+        return ((a[:, :3], b[:3]), (a[:, 3:], b[3:]))
+
+    monkeypatch.setattr(fl, "token_parts", split)
+    dz = torch.arange(5 * 19).reshape(5, 19).float()
+    h = torch.arange(5 * 16).reshape(5, 16).float()
+    out = torch.full((19, 16), float("nan"))
+    fl._dz_t_h(out, dz, h, alpha = 0.25, initialize = True)
+    torch.testing.assert_close(out, 0.25 * (dz.t() @ h), rtol = 0, atol = 0)

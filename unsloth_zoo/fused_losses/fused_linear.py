@@ -1326,12 +1326,20 @@ def _dz_w_acc(acc, dz, w):
         _addmm_fp32(acc, dz[:, V8:], w[V8:])
 
 
-def _dz_t_h(acc, dz, h, alpha = 1.0):
+def _dz_t_h(acc, dz, h, alpha = 1.0, initialize = False):
     V8 = _aligned(dz.shape[1])
     for dz_t, h_part in token_parts(dz.t(), h):
-        _addmm_fp32(acc[:V8], dz_t[:V8], h_part, alpha)
-        if V8 < dz.shape[1]:
-            _addmm_fp32(acc[V8:], dz_t[V8:], h_part, alpha)
+        if initialize:
+            # A fresh, same-dtype head gradient has no previous contribution.
+            # Overwrite both vocab slices, then add any remaining token parts.
+            acc[:V8].addmm_(dz_t[:V8], h_part, alpha = alpha, beta = 0.0)
+            if V8 < dz.shape[1]:
+                acc[V8:].addmm_(dz_t[V8:], h_part, alpha = alpha, beta = 0.0)
+            initialize = False
+        else:
+            _addmm_fp32(acc[:V8], dz_t[:V8], h_part, alpha)
+            if V8 < dz.shape[1]:
+                _addmm_fp32(acc[V8:], dz_t[V8:], h_part, alpha)
 
 
 def _exact_target(h, w, bias, tgt):
@@ -1688,7 +1696,7 @@ def _guarded(fn):
 
 @_guarded
 def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul, div, cap, label_smoothing,
-             logits_bias, compute_dtype, need_h, need_w, need_b, fp32_head_grad, rows, ext_w = None, ext_alpha = 1.0):
+             logits_bias, compute_dtype, need_h, need_w, need_b, fp32_head_grad, rows, ext_w = None, ext_alpha = 1.0, ext_fresh = False):
     device = weight.device
     N, H = hidden.shape
     V = weight.shape[0]
@@ -1700,8 +1708,13 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
     if need_w and ext_w is not None:
         acc_w = ext_w
     elif need_w:
-        acc_w = torch.zeros(weight.shape, device = device,
+        acc_w = torch.empty(weight.shape, device = device,
                             dtype = torch.float32 if fp32_head_grad and weight.dtype in _HALF else weight.dtype)
+    initialize = need_w and (ext_w is None or ext_fresh)
+    if initialize and (n_keep == 0 or acc_w.dtype != compute_dtype):
+        # No GEMM for an all-ignored batch. Mixed precision uses the normal accumulator.
+        acc_w.zero_()
+        initialize = False
     acc_b = torch.zeros(V, **f32) if need_b else None
     loss = torch.zeros((), **f32)
     inv_t, scale, cap = _scalars(1.0, mul, div, cap)
@@ -1778,7 +1791,7 @@ def _ce_impl(hidden, weight, bias, targets, divisor, scaling, ignore_index, mul,
                         else:
                             grad_h.index_copy_(0, idx[a:b], gh.to(grad_h.dtype))
                     if need_w:
-                        _dz_t_h(acc_w, dz, h, w_alpha)
+                        _dz_t_h(acc_w, dz, h, w_alpha, initialize = initialize and a == 0)
                     if need_b:
                         acc_b += dz.sum(0, dtype = torch.float32)
         # float64 (MPS has none): fp32 over thousands of terms is off by an ulp or more.
@@ -3501,10 +3514,10 @@ class _HeadInplaceCE(torch.autograd.Function):
         g = weight.grad
         fresh = g is None
         if fresh:
-            g = torch.zeros_like(weight, memory_format = torch.contiguous_format)
+            g = torch.empty_like(weight, memory_format = torch.contiguous_format)
         loss, grad_h, _, grad_b = _OPS["ce_impl"](
             hidden, weight, bias, targets, divisor, scaling, *rest[:7], need_h, True, need_b, *rest[7:],
-            ext_w = g, ext_alpha = s0,
+            ext_w = g, ext_alpha = s0, ext_fresh = fresh,
         )
         if fresh:
             weight.grad = g
