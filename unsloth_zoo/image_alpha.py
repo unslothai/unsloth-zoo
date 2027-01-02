@@ -17,17 +17,58 @@
 
 """Transparent pictures as the stock image processor sees them: white behind them since Transformers 5.21; before that most processors drop the alpha, so the hidden color shows."""
 
+import functools
+import sys
 import weakref
 
-__all__ = ["has_transparency", "picture_to_rgb"]
+__all__ = ["has_transparency", "patch_transformers_palette_alpha", "patch_vllm_palette_alpha", "picture_to_rgb"]
 
 _RULES, _DEFAULT_RULES = weakref.WeakKeyDictionary(), {}
 
 
-def has_transparency(image):
-    if "A" in image.getbands() or image.info.get("transparency") is not None: return True
+def _palette_has_alpha(image):
     # Pillow 13.1 keeps the transparency of a palette PNG in the palette alone.
-    return image.mode == "P" and image.palette is not None and image.palette.mode == "RGBA"
+    return getattr(image, "mode", None) == "P" and image.palette is not None and image.palette.mode == "RGBA"
+
+
+def has_transparency(image):
+    return "A" in image.getbands() or image.info.get("transparency") is not None or _palette_has_alpha(image)
+
+
+def patch_transformers_palette_alpha():
+    """GRPO, DPO and inference give pictures to the processor itself, which looks for the alphas only in `info`."""
+    try:
+        from transformers.image_transforms import convert_to_rgb as original
+    except ImportError:
+        return
+    if getattr(original, "_unsloth_palette_alpha", False): return
+
+    @functools.wraps(original)
+    def convert_to_rgb(image, *args, **kwargs):
+        return original(image.convert("RGBA") if _palette_has_alpha(image) else image, *args, **kwargs)
+
+    convert_to_rgb._unsloth_palette_alpha = True
+    for name, module in list(sys.modules.items()):
+        if not name.startswith("transformers."): continue
+        for key in ("convert_to_rgb", "convert_to_rgb_pil"):
+            if getattr(module, "__dict__", {}).get(key) is original: setattr(module, key, convert_to_rgb)
+
+
+def patch_vllm_palette_alpha():
+    """vLLM converts the pictures of a rollout itself: they must match what the training step sees."""
+    try:
+        from vllm.multimodal import image as vllm_image
+        original = vllm_image._has_transparency
+    except (ImportError, AttributeError):
+        return  # older vLLM leaves it to the processor
+    if getattr(original, "_unsloth_palette_alpha", False): return
+
+    @functools.wraps(original)
+    def _has_transparency(image):
+        return original(image) or _palette_has_alpha(image)
+
+    _has_transparency._unsloth_palette_alpha = True
+    vllm_image._has_transparency = _has_transparency
 
 
 def _on_white(image):

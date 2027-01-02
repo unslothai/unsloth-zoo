@@ -25,7 +25,7 @@ __all__ = [
 ]
 
 # Re-exported here for backwards compatibility.
-from .image_alpha import has_transparency, picture_to_rgb
+from .image_alpha import has_transparency, patch_transformers_palette_alpha, picture_to_rgb
 from .image_orientation import turn_upright
 from .vlm_tokens import IMAGE_TOKENS, AUDIO_TOKENS, PictureRows, as_image_column, collate_image_column_rows, column_image_count, image_places, place_column_images, short_row, single_image_column, tell_column_images_placed, text_turns_as_parts, _FIXED_BUDGET_MODEL_TYPES, _processor_image_size, _shrink_to_processor_size
 
@@ -49,6 +49,7 @@ except ImportError:  # a --no-deps install can lack pillow
     Image = _MissingPillow("PIL.Image")
 from .pillow_gray16 import patch_pillow_gray16, scales_gray16
 patch_pillow_gray16()
+patch_transformers_palette_alpha()
 import base64
 import contextvars
 import copyreg

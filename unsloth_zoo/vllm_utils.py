@@ -54,6 +54,7 @@ from functools import partial
 from .utils import _get_dtype, get_quant_type, Version, _config_get
 from . import rocm_gemm_tables
 from ._gc_passes import collect_garbage
+from .image_alpha import patch_vllm_palette_alpha
 from .empty_model import *
 from .vllm_qwen4_exp import (
     is_qwen4_exp_config,
@@ -3501,6 +3502,7 @@ def patch_vllm(debug = True):
     patch_vllm_processed_logprobs_fast_path()
     patch_vllm_stopped_generate()
     patch_vllm_expanded_prompts()
+    patch_vllm_palette_alpha()
 pass
 
 
