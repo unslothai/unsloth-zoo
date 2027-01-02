@@ -30,7 +30,7 @@ from torch import nn
 from transformers import Trainer, TrainingArguments
 
 from .trainer import token_average_scale
-from .capture import effective_lm_head_weight, resolve_text_parts, run_frozen_target
+from .capture import _init_draft_weight_on_cuda, effective_lm_head_weight, resolve_text_parts, run_frozen_target
 from .soft_ce import fused_soft_kl, fused_soft_kl_may_run
 
 # Targets where llama.cpp exposes layer inputs and vLLM 0.31 implements SupportsEagle3.
@@ -435,13 +435,15 @@ def build_eagle3_drafter(target_model, d2t, t2d, aux_layer_ids = None, dtype = N
     drafter = Eagle3Drafter(layer_config, int(t2d.sum()), aux, target_hidden_size = text.hidden_size,
                             norm_before_residual = norm_before_residual)
     lm_weight = effective_lm_head_weight(parts["lm_head"])
+    if device is None:
+        device = lm_weight.device
     with torch.no_grad():
         drafter.d2t.copy_(d2t.long())
         drafter.t2d.copy_(t2d)
         rows = lm_weight[t2d.to(lm_weight.device)] if drafter.uses_draft_vocab else lm_weight
-        drafter.lm_head.weight.copy_(rows.detach().float().to(drafter.lm_head.weight.device))
-    if device is None:
-        device = lm_weight.device
+        if not _init_draft_weight_on_cuda(drafter.lm_head, rows, device, dtype, selected = drafter.uses_draft_vocab):
+            drafter.lm_head.weight.copy_(rows.detach().float().to(drafter.lm_head.weight.device))
+        del rows
     drafter.to(device = device, dtype = dtype or torch.float32)
     drafter.set_embeddings(parts["embed_tokens"].weight)
     return drafter
