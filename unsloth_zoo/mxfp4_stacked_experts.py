@@ -548,6 +548,20 @@ class _ExpertView:
         return F.linear(experts._activate(gate_up), self._weight(experts.down_proj, dtype))
 
 
+def _stack_put_on_disk(blocks, scales):
+    """(DiskRef of the blocks or None, the scales): offload_layers may have spilled either while loading."""
+    if all(getattr(p, "_unsloth_disk", None) is None for p in (blocks, scales)):
+        return None, scales.data
+    from unsloth_zoo import block_swap_disk as disk
+
+    blocks_ref, ref = disk.disk_ref(blocks), disk.disk_ref(scales)
+    if ref is None:
+        return blocks_ref, scales.data
+    # Block swap reads only the blocks from disk and keeps the scales on the card.
+    data, _owner = disk.read_bytes(ref.store, ref.offset, ref.nbytes)
+    return blocks_ref, data.view(ref.dtype).view(ref.shape).to(scales.device, copy = True)
+
+
 class Mxfp4StackedExperts(nn.Module):
     """One MoE layer's experts as packed stacks; forward follows DeepSeek `moe_infer`."""
 
@@ -593,10 +607,17 @@ class Mxfp4StackedExperts(nn.Module):
         for name in ("gate_up", "down"):
             if any(self._parameters[f"{name}_{kind}"].is_meta for kind in ("blocks", "scales")):
                 raise RuntimeError(f"Unsloth: MXFP4 expert stack `{name}` was never loaded")
+        stacks = []
         for name in ("gate_up", "down"):
-            blocks = self._parameters.pop(f"{name}_blocks")
-            scales = self._parameters.pop(f"{name}_scales")
-            param = Mxfp4ExpertParam(blocks.data, mxfp4_scales = scales.data, mxfp4_dtype = self.mxfp4_dtype)
+            blocks, scales = (self._parameters[f"{name}_{kind}"] for kind in ("blocks", "scales"))
+            stacks.append((name, blocks, *_stack_put_on_disk(blocks, scales)))
+        # Nothing above changed the module, so a failed disk read leaves it whole.
+        for name, blocks, disk_ref, scales in stacks:
+            for kind in ("blocks", "scales"):
+                del self._parameters[f"{name}_{kind}"]
+            param = Mxfp4ExpertParam(blocks.data, mxfp4_scales = scales, mxfp4_dtype = self.mxfp4_dtype)
+            if disk_ref is not None:
+                param._unsloth_disk = disk_ref
             # Without this flag transformers' init pass would treat the stack as missing when finalized mid-load.
             if hasattr(blocks, "_is_hf_initialized"):
                 param._is_hf_initialized = blocks._is_hf_initialized
