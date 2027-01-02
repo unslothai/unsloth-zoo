@@ -10003,7 +10003,7 @@ class MLXTrainer:
             )
             from .utils import _save_adapter_in_the_format_there
             save = save_trainable_adapters if has_non_lora_trainable else save_lora_adapters
-            _save_adapter_in_the_format_there(
+            adapter_format = _save_adapter_in_the_format_there(
                 self.model, output_dir, lambda: save(self.model, output_dir, adapter_config=adapter_config),
             )
             _processor = self.processor or getattr(self.model, "_processor", None)
@@ -10013,22 +10013,11 @@ class MLXTrainer:
             )
             if _processor is not None:
                 from .utils import _save_vlm_processor_assets
-                _save_vlm_processor_assets(_processor, output_dir, sources)
+                _save_vlm_processor_assets(_processor, output_dir, sources, adapter_format)
             else:
-                self.tokenizer.save_pretrained(output_dir)
-                import shutil
-                from pathlib import Path
-                from .utils import _asset_link_stays_in_the_model
-                dst_config = Path(output_dir) / "config.json"
-                for src_path in sources:
-                    if src_path is None:
-                        continue
-                    # Override dirs link back to the snapshot: a refused link falls through.
-                    src_config = Path(src_path) / "config.json"
-                    if src_config.exists() and _asset_link_stays_in_the_model(src_config, src_path):
-                        if not dst_config.exists():
-                            shutil.copy(str(src_config), str(dst_config))
-                        break
+                from .utils import _save_tokenizer_and_sidecars, _settle_adapter_config
+                _save_tokenizer_and_sidecars(self.tokenizer, sources[-1], Path(output_dir), adapter=True)
+                _settle_adapter_config(output_dir, sources, adapter_format)
 
             print(f"Unsloth: LoRA adapters saved to {output_dir}")
         else:

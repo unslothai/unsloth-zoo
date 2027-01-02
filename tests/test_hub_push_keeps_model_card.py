@@ -108,7 +108,7 @@ def _mlx_push(name, folder, local_card = True, **kwargs):
         (folder / file).write_text("{}", encoding = "utf-8")
     args = (None, None, folder) if name == "push_to_hub_merged" else (folder,)
     getattr(utils, name)(*args, repo_id = "user/repo", **kwargs)
-    assert "config.json" in _Api.folder_files
+    assert ("config.json" in _Api.folder_files) == (kwargs.get("adapter_format") != "peft")
     return "README.md" in _Api.folder_files
 
 

@@ -120,6 +120,48 @@ def test_a_peft_folder_keeps_its_format(base, old, capsys, save):
     assert _same(_logits(_load(folder)[0]), _logits(model)) and _same(_peft_logits(base, folder), _logits(model))
 
 
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+def test_plain_transformers_opens_a_peft_folder_after_a_save(base, old, save):
+    """config.json would make Transformers 5 look for a whole model there, and an earlier version left one."""
+    pytest.importorskip("peft")
+    from transformers import AutoModelForCausalLM
+
+    folder, _ = old
+    shutil.copy(base / "config.json", folder)
+    model, tokenizer = _load(folder)
+    SAVES[save](model, tokenizer, folder)
+    assert not (folder / "config.json").exists()
+    config = folder / "adapter_config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "base_model_name_or_path": str(base)}))
+    assert any("lora_A" in name for name, _ in AutoModelForCausalLM.from_pretrained(folder).named_parameters())
+
+
+OWN = ("generation_config.json", "special_tokens_map.json", "tokenizer.model")
+
+
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+def test_a_folder_of_another_model_is_like_a_new_one(base, tmp_path, save):
+    (base / "generation_config.json").write_text('{"eos_token_id": 1}')
+    new, used, mine, whole = (tmp_path / name for name in ("new", "used", "mine", "whole"))
+    other = json.dumps({"model_type": "qwen3", "eos_token_id": [7, 8]})
+    for folder, files in ((used, ("config.json", "notes.json", *OWN)), (mine, ("config.json",)), (whole, ("config.json", "model.safetensors"))):
+        folder.mkdir()
+        for name in files: (folder / name).write_text('{"lr": 1}' if folder is mine else other)
+    model, tokenizer = _lora(base)
+    for folder in (new, used, mine, whole): SAVES[save](model, tokenizer, folder)
+
+    def read(folder): return {path.name: path.read_text() for path in folder.glob("*.json*")}
+
+    left = read(used)
+    assert left.pop("notes.json") == other and json.loads(left.pop("config.json")) == CONFIG
+    assert json.loads(left.pop("generation_config.json")) == {"eos_token_id": 1}
+    first = read(new)
+    assert left == {name: text for name, text in first.items() if name not in ("config.json", "generation_config.json")}
+    assert not (used / "tokenizer.model").exists() and ("config.json" in first) == (save == "save_model")
+    # A file of the user's own and the config of a whole model in the folder stay.
+    assert read(mine)["config.json"] == '{"lr": 1}' and read(whole)["config.json"] == other
+
+
 def _left_aside(folder, aside, before, base):
     assert detect_adapter_format(aside) == "peft" and _same(_peft_logits(base, aside), before)
     return detect_adapter_format(folder) == "mlx"

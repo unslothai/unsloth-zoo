@@ -19435,8 +19435,10 @@ def _save_tokenizer(tokenizer, path):
         tokenizer.save_pretrained(str(path))
 
 
-def _save_vlm_processor_assets(processor, path, sources=()):
+def _save_vlm_processor_assets(processor, path, sources=(), adapter_format="mlx"):
     path = Path(path)
+    source_dir = next((source for source in reversed(sources) if source is not None), None)
+    before = _own_text_files(source_dir, path)
     failures = []
     saved = set()
     asset_names = set()
@@ -19541,20 +19543,19 @@ def _save_vlm_processor_assets(processor, path, sources=()):
         except Exception as error:
             failures.append(f"processor_config.json: {error}")
 
+    if native_saved:
+        _drop_unchanged_text_files(source_dir, path, before)
     for source in sources:
         if source is None:
             continue
         try:
-            source = Path(source)
-            copy_assets(source, source_only=True)
-            config = source / "config.json"
-            target = path / "config.json"
-            if (config.is_file() and not valid_asset(target)
-                    and _asset_link_stays_in_the_model(config, source)):
-                json.loads(config.read_text())
-                shutil.copy2(config, target)
+            copy_assets(Path(source), source_only=True)
         except Exception as error:
             failures.append(f"processor source: {error}")
+    try:
+        _settle_adapter_config(path, sources, adapter_format)
+    except Exception as error:
+        failures.append(f"config.json: {error}")
     if failures:
         print("Unsloth: Adapter saved; processor assets recovered where available: "
               + "; ".join(dict.fromkeys(failures)))
@@ -19566,26 +19567,71 @@ def _save_vlm_processor_assets(processor, path, sources=()):
 _OWN_TEXT_FILES = ("generation_config.json", "special_tokens_map.json", "chat_template.jinja", "tokenizer.model")
 
 
-def _save_tokenizer_and_sidecars(tokenizer, src_path, path):
+def _own_text_files(src_path, path):
+    """Stamps of these files in `path`. Empty when nothing is known to replace them with."""
+    if not src_path or not os.path.isdir(src_path) or not os.path.isdir(path) or os.path.samefile(src_path, path):
+        return {}
+    return {
+        name: (st.st_mtime_ns, st.st_size, st.st_ino)
+        for name in _OWN_TEXT_FILES if (path / name).is_file() for st in [(path / name).stat()]
+    }
+
+
+def _drop_unchanged_text_files(src_path, path, before):
     """A reused folder keeps no stop tokens, chat template or vocabulary of the model saved there before."""
-    def stamps():
-        return {
-            name: (st.st_mtime_ns, st.st_size, st.st_ino)
-            for name in _OWN_TEXT_FILES if (path / name).is_file() for st in [(path / name).stat()]
-        }
+    after = _own_text_files(src_path, path)
+    dropped = [name for name, stamp in before.items() if after.get(name) == stamp]
+    for name in dropped:
+        (path / name).unlink()
+    return dropped
 
-    known = bool(src_path) and os.path.isdir(src_path) and not os.path.samefile(src_path, path)
-    before = stamps() if known else {}
+
+def _save_tokenizer_and_sidecars(tokenizer, src_path, path, adapter=False):
+    """adapter: only replaces what an earlier model left, and adds no other file of the base model."""
+    before = _own_text_files(src_path, path)
     _save_tokenizer(tokenizer, path)
-    after = stamps()
-    for name, stamp in before.items():
-        if after.get(name) == stamp:
-            (path / name).unlink()
+    dropped = _drop_unchanged_text_files(src_path, path, before)
     if src_path is not None:
-        _copy_source_sidecars(src_path, path)
+        _copy_source_sidecars(src_path, path, names=dropped if adapter else None)
 
 
-def _copy_source_sidecars(src_path, path):
+def _settle_adapter_config(folder, sources, adapter_format, add=True):
+    """config.json beside a LoRA: the base model's in the MLX format, none in the PEFT format, as with PEFT itself.
+    Transformers 5 takes a folder with config.json for a whole model and then finds no weights."""
+    folder = Path(folder)
+    target = folder / "config.json"
+    if os.path.lexists(target):
+        try:
+            earlier = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            earlier = {"model_type": None}
+        # Not a model's config, or the one of a whole model in this folder: both stay.
+        if not isinstance(earlier, dict) or "model_type" not in earlier or any(
+            (name.endswith((".safetensors", ".gguf")) or name.startswith("pytorch_model"))
+            and "adapter" not in name and name != "mtp_head.safetensors"
+            for name in os.listdir(folder)
+        ):
+            return
+    elif not add:
+        return
+    if adapter_format == "peft":
+        target.unlink(missing_ok=True)
+        return
+    for source in sources:
+        if source is None:
+            continue
+        # Override dirs link back to the snapshot: a refused link falls through.
+        config = Path(source) / "config.json"
+        if config.is_file() and _asset_link_stays_in_the_model(config, source):
+            data = config.read_bytes()
+            json.loads(data)
+            if not target.is_file() or target.read_bytes() != data:
+                target.unlink(missing_ok=True)  # may be a link into another model's folder
+                shutil.copyfile(config, target)
+            return
+
+
+def _copy_source_sidecars(src_path, path, names=None):
     copied = 0
     src_path = Path(src_path)
     path = Path(path)
@@ -19595,6 +19641,8 @@ def _copy_source_sidecars(src_path, path):
         if not source.is_file():
             continue
         name = source.name
+        if names is not None and name not in names:
+            continue
         if name in _CORE_SAVE_FILENAMES or name == "adapter_config.json":
             continue
         if name in _PACKED_QUANT_SIDECARS:
@@ -20469,10 +20517,11 @@ def _push_lora_adapters_to_hub(
         "vocab.json",
         "merges.txt",
         "spiece.model",
-        "config.json",
         "generation_config.json",
         ".gitattributes",
     ]
+    if adapter_format != "peft":  # see _settle_adapter_config
+        _lora_allow_patterns.append("config.json")
     if keep_card is False:
         _lora_allow_patterns.append("README.md")
 
@@ -20669,7 +20718,10 @@ def save_pretrained_merged(
                 model, save_directory, save_mlx, repo if there == "peft" else None,
             )
         try:
-            _save_tokenizer(tokenizer, save_directory)
+            src_path = _get_src_path(model)
+            sources = (getattr(model, "_config_src_path", None), src_path)
+            _settle_adapter_config(save_directory, sources, adapter_format, add=False)
+            _save_tokenizer_and_sidecars(tokenizer, src_path, Path(save_directory), adapter=True)
         except Exception:
             pass
     else:
