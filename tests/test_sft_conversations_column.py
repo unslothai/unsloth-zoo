@@ -181,7 +181,6 @@ def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
         rows = _rows(column, *shape)
         check(rows, expected)
         check(rows, _prepare(tokenizer, _rows(), assistant_only_loss = True), assistant_only_loss = True)
-        # The named column wins over every other one, as a named text column does.
         check([dict(row, text = "plain") for row in rows], expected)
         other = "messages" if column == "conversations" else "conversations"
         check([dict(row, **{other: _rows()[0]["messages"][::-1]}) for row in rows], expected)
@@ -194,7 +193,6 @@ def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
     check([dict(row, **pair) for row in rows], _prepare(tokenizer, [pair] * len(rows)))
     done = _prepare(tokenizer, [dict(row, input_ids = [1, 2]) for row in rows], dataset_text_field = column)
     assert done["input_ids"][:] == [[1, 2]] * len(rows)
-    # Rendered chats in a column of that name are still text.
     text = [tokenizer.apply_chat_template(row["messages"], tokenize = False) for row in _rows()]
     check([{column: t} for t in text], _prepare(tokenizer, [{"text": t} for t in text]))
 

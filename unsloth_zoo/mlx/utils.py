@@ -5225,7 +5225,6 @@ def _row_chat(row, target=None, *, is_vlm=False):
 
 
 def _keep_named_chat(row, field):
-    """`row` without its other text if `dataset_text_field` names the chats, so that no other column goes before them."""
     turns = row.get(field) if field in ("messages", "conversations") else None
     if not isinstance(turns, list) or not turns or not isinstance(turns[0], dict):
         return row

@@ -3734,7 +3734,6 @@ def _without_empty_columns(dataset, text_field):
     if "input_ids" in first or "labels" in first or _first_conversation_turn(first) is None: return dataset
     has = lambda name: first.get(name) is not None
     if text_field == "conversations":
-        # Chats that `dataset_text_field` names go before those in `messages`.
         if "messages" in first: dataset = dataset.remove_columns("messages")
         first.pop("messages", None)
         text_field = "text"
@@ -4621,8 +4620,7 @@ def sft_prepare_dataset(
     _first_row = next(iter(dataset))
     source_column_names = list(_first_row.keys())
     column_names = set(source_column_names)
-    # Chat turns are no text, also where `dataset_text_field` names their column.
-    _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
+    _named =_first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
     has_text = dataset_text_field in column_names and not (isinstance(_named, list) and _named and isinstance(_named[0], dict))
     used_column_names = ["input_ids"]
     if "attention_mask" in column_names:
