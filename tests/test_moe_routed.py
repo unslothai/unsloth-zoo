@@ -1000,6 +1000,25 @@ def test_lora_pointer_table_h_matches_fp64(dtype, r, row_div):
     assert (got2.double() - want).abs().max().item() <= 1e-2 * max(1.0, want.abs().max().item())
 
 
+@pytest.mark.parametrize("layout", ["row_padded", "column_stride_2", "transposed"])
+@pytest.mark.parametrize("row_div", [1, 4])
+def test_routed_lora_h_reads_strided_x(layout, row_div):
+    g = torch.Generator().manual_seed(row_div)
+    K, e, r = 200, 6, 4
+    A = [(torch.randn(r, K, generator = g) * 0.1).to(DEV) for _ in range(e)]
+    idx = torch.tensor([5, 0, 3, 3, 1, 2, 4, 0], device = DEV)
+    wide = torch.randn(idx.numel() // row_div, 2 * K, generator = g).to(DEV)
+    x = {
+        "row_padded": wide[:, :K],
+        "column_stride_2": wide[:, ::2],
+        "transposed": wide[:, :K].t().contiguous().t(),
+    }[layout]
+    assert not x.is_contiguous()
+    got = MR.routed_lora_h(x, idx, A, row_div)
+    ref = torch.stack([A[i].double() @ x[p // row_div].double() for p, i in enumerate(idx.tolist())])
+    assert (got.double() - ref).abs().max().item() <= 1e-5 * max(1.0, ref.abs().max().item())
+
+
 @pytest.mark.parametrize("mode", ["1", "grouped"])
 def test_stacked_biases_are_read_live(mode, monkeypatch):
     if mode == "grouped" and (DT != torch.bfloat16 or not MU._check_torch_grouped_mm_supported()):
