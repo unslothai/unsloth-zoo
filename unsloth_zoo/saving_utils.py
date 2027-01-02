@@ -5541,7 +5541,7 @@ def _export_weight_stamps(save_directory):
 pass
 
 
-def _remove_previous_export_weights(save_directory, filenames):
+def _remove_previous_export_weights(save_directory, filenames, keep_bin = False):
     """transformers loads a stale `model.safetensors` before a new sharded index."""
     keep = set(filenames)
     if len(keep) > 1 or is_hf_sharded_safetensors(list(keep)) or any(_has_directory_component(f) for f in keep):
@@ -5549,6 +5549,8 @@ def _remove_previous_export_weights(save_directory, filenames):
     removed = []
     for name in sorted(os.listdir(save_directory)):
         if name in keep or not (name in _EXPORT_WEIGHT_FILES or _EXPORT_WEIGHT_SHARD.fullmatch(name)):
+            continue
+        if keep_bin and name.startswith("pytorch_model"):
             continue
         path = os.path.join(save_directory, name)
         # Links are unlinked, never followed.
@@ -6835,6 +6837,7 @@ def merge_and_overwrite_lora(
     use_temp_file        = False,
     cleanup_temp_file    = True,
     without_adapter      = False,
+    max_shard_size       = None,
 ):
     # All Unsloth Zoo code licensed under LGPLv3
 
@@ -7409,16 +7412,18 @@ def merge_and_overwrite_lora(
         print(f"Unsloth: Saving merged 4bit model to {save_directory}...")
         _earlier_weights = _export_weight_stamps(save_directory)
         try:
-            merged_model.save_pretrained(save_directory = save_directory)
+            # Transformers 5 alone would write files of up to 50GB. The 16bit merge keeps the files of the base model.
+            merged_model.save_pretrained(save_directory = save_directory, max_shard_size = max_shard_size or "5GB")
             add_transformers_4_config_keys(Path(save_directory) / "config.json")
             print(f"Unsloth: Merged 4bit model saved.")
         except Exception as e:
              merged_model.config.quantization_config = loaded_config
              raise RuntimeError(f"Failed to save merged 4-bit model: {e}")
-        if not (is_local_path and os.path.samefile(model_name, save_directory)):
-            # Transformers only removes numbered shards, and loads an older `model.safetensors` before the new index.
-            _written = [f for f, stamp in _export_weight_stamps(save_directory).items() if _earlier_weights.get(f) != stamp]
-            if _written: _remove_previous_export_weights(save_directory, _written)
+        # Transformers only removes numbered shards, and loads an older `model.safetensors` before the new index.
+        _written = [f for f, stamp in _export_weight_stamps(save_directory).items() if _earlier_weights.get(f) != stamp]
+        if _written:
+            _in_place = is_local_path and os.path.samefile(model_name, save_directory)
+            _remove_previous_export_weights(save_directory, _written, keep_bin = _in_place)
         fix_tokenizer_config_json(tokenizer, save_directory)
 
         if push_to_hub:
