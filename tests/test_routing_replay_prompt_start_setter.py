@@ -117,8 +117,47 @@ def test_dense_layers_do_not_hide_the_recorded_prefix(replay, monkeypatch):
     rr.reset_routing_replay()
     monkeypatch.setenv(START_ENV, "1")
     monkeypatch.setitem(globals(), "_routes", lambda n, value: routes(n, value, dense = range(LAYERS)))
-    llm, _ = _rollout()
-    assert llm.starts == [0, 0, 0]
+    with pytest.raises(RuntimeError, match = "returned no expert choices"):
+        _rollout()
+
+
+def _generate(llm, prompt = P1):
+    rr.wrap_vllm_generate(llm)
+    return llm.generate([{"prompt_token_ids": prompt}], sampling_params = Params())
+
+
+def _without_routes(length):
+    completion = SimpleNamespace(token_ids = [7] * length, routed_experts = None)
+    return SimpleNamespace(generate = lambda *a, **k: [SimpleNamespace(prompt_token_ids = P1, outputs = [completion])])
+
+
+def test_a_rollout_without_routes_stops(replay, monkeypatch):
+    with pytest.raises(RuntimeError, match = "returned no expert choices for any of the 1 completions.*Unset UNSLOTH_GRPO"):
+        _generate(_without_routes(3))
+    _generate(_without_routes(1))  # its only token is never forwarded
+
+    def broken(*args, **kwargs):
+        raise ValueError("moved")
+
+    monkeypatch.setattr(rr, "record_routed_experts", broken)
+    with pytest.raises(RuntimeError, match = "could not be recorded .ValueError: moved."):
+        _generate(FakeLLM({tuple(P1): C1}, {tuple(P1): 0}))
+
+
+@pytest.mark.parametrize("trained,stops", [(P1 + C1, False), ([30, 31, 32, 33], True)])
+def test_a_rollout_whose_tokens_never_match_stops_before_the_next(replay, trained, stops):
+    llm = FakeLLM({tuple(P1): C1}, {tuple(P1): 0})
+    _generate(llm)
+    with torch.no_grad():
+        rr._build_replay(torch.tensor([[40, 41, 42]]), None)  # evaluation: not a training forward
+    _generate(llm)
+    rr._build_replay(torch.tensor([trained]), None)
+    if stops:
+        with pytest.raises(RuntimeError, match = "none of the 4 tokens trained since the last rollout"):
+            _generate(llm)
+    else:
+        rr._build_replay(torch.tensor([[40, 41, 42]]), None)  # one chunk without a match is fine
+        _generate(llm)
 
 
 def test_no_start_after_a_training_forward(replay):

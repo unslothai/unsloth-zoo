@@ -65,6 +65,7 @@ from .vllm_qwen4_exp import (
     _QWEN4_MOE_TO_QWEN4_EXP_ARCH,
 )
 from .empty_model import (
+    unfilled_layer_weights,
     FP8_MOE_SHARED_BLOCK,
     _is_gemma4_config,
     _import_vllm_bnb_loader_module,
@@ -3633,6 +3634,9 @@ def extract_mla_attention(attn, prefix, get_state_dict, state_dict):
 pass
 
 
+GRANITE_MOE_MODEL_TYPES = ("granitemoe", "granitemoeshared", "granitemoehybrid")
+
+
 def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
     try:
@@ -3915,6 +3919,34 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     is_qwen4_exp = is_qwen4_exp_config(config)
 
     skipped_layernorms = []
+
+    def share_fused_experts(experts, gate, prefix, gate_name, kk):
+        # LFM2-MoE, Granite MoE: vLLM w13 [E, 2I, H] / w2 [E, H, I] are HF gate_up_proj / down_proj.
+        found = vllm_moe_expert_descriptor(experts, f"layer {kk}", text_config)
+        gate = getattr(gate, "base_layer", gate)
+        moe_tensors = {
+            f"{prefix}.experts.gate_up_proj": found["w13"],
+            f"{prefix}.experts.down_proj": found["w2"],
+            gate_name: gate.weight,
+        }
+        expert_bias = getattr(gate, "e_score_correction_bias", None)
+        if expert_bias is not None:
+            moe_tensors[f"{prefix}.expert_bias"] = expert_bias
+        fp8_keys = set()
+        if found["scheme"] == "fp8_block":
+            for key, name in (("w13", "gate_up_proj"), ("w2", "down_proj")):
+                fp8_keys.add(f"{prefix}.experts.{name}")
+                moe_tensors[f"{prefix}.experts.{name}_scale_inv"] = found[f"{key}_scale_inv"]
+        for key, value in moe_tensors.items():
+            # float8 also passes is_floating_point(); only the descriptor's FP8 experts are allowed
+            if key not in fp8_keys and value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+                raise NotImplementedError(
+                    f"Unsloth: fast_inference cannot rebuild quantized MoE weights ({key}); "
+                    "load the model in 16-bit or set fast_inference = False."
+                )
+            state_dict[key] = value.data
+            quant_state_dict[key] = value.data
+
     for kk in range(len(vllm_text_model.layers)):
         layer = vllm_text_model.layers[kk]
         if _is_vllm_mla_attention(getattr(layer, "self_attn", None)):
@@ -4022,30 +4054,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             get_state_dict(f"{prefix}.w3", 1, state_dict, w13)
             get_state_dict(f"{prefix}.w2", 0, state_dict, feed_forward.w2)
         elif not hasattr(layer, "mlp") and hasattr(getattr(experts, "routed_experts", experts), "w13_weight"):
-            # LFM2-MoE: vLLM w13 [E, 2I, H] / w2 [E, H, I] are HF gate_up_proj / down_proj.
-            found = vllm_moe_expert_descriptor(experts, f"layer {kk}", text_config)
-            moe_tensors = {
-                f"{prefix}.experts.gate_up_proj": found["w13"],
-                f"{prefix}.experts.down_proj": found["w2"],
-                f"{prefix}.gate.weight": feed_forward.gate.weight,
-            }
-            expert_bias = getattr(feed_forward.gate, "e_score_correction_bias", None)
-            if expert_bias is not None:
-                moe_tensors[f"{prefix}.expert_bias"] = expert_bias
-            fp8_keys = set()
-            if found["scheme"] == "fp8_block":
-                for key, name in (("w13", "gate_up_proj"), ("w2", "down_proj")):
-                    fp8_keys.add(f"{prefix}.experts.{name}")
-                    moe_tensors[f"{prefix}.experts.{name}_scale_inv"] = found[f"{key}_scale_inv"]
-            for key, value in moe_tensors.items():
-                # float8 also passes is_floating_point(); only the descriptor's FP8 experts are allowed
-                if key not in fp8_keys and value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                    raise NotImplementedError(
-                        f"Unsloth: fast_inference cannot rebuild quantized MoE weights ({key}); "
-                        "load the model in 16-bit or set fast_inference = False."
-                    )
-                state_dict[key] = value.data
-                quant_state_dict[key] = value.data
+            share_fused_experts(experts, feed_forward.gate, prefix, f"{prefix}.gate.weight", kk)
         elif not hasattr(layer, "mlp") and feed_forward is not None:
             raise NotImplementedError(
                 f"Unsloth: fast_inference cannot rebuild layer {kk}'s {type(feed_forward).__name__} from vLLM; "
@@ -4063,7 +4072,16 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 router = getattr(layer, "router", None), config = text_config,
             )
 
-        # PhiMoE, MiniMax-M2 and GraniteMoE also use block_sparse_moe in vLLM, so keep the model_type check.
+        # Granite 4: a dense MLP of its own name, alone or beside block_sparse_moe.
+        shared_mlp = getattr(layer, "shared_mlp", None)
+        if not hasattr(layer, "mlp") and hasattr(shared_mlp, "input_linear"):
+            for name in ("input_linear", "output_linear"):
+                get_state_dict(
+                    f"{vllm_text_model_prefix}.layers.{kk}.shared_mlp.{name}",
+                    0, state_dict, getattr(shared_mlp, name), slice_weights = False,
+                )
+
+        # PhiMoE and MiniMax-M2 also use block_sparse_moe in vLLM, under other HF names: each needs its model_type.
         block_sparse_moe = getattr(layer, "block_sparse_moe", None)
         if getattr(text_config, "model_type", None) == "mixtral" and \
             not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
@@ -4071,6 +4089,20 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             extract_moe_layers(
                 block_sparse_moe, f"{vllm_text_model_prefix}.layers.{kk}.{hf_name}",
                 state_dict, quant_state_dict, get_state_dict, config = text_config,
+            )
+            continue
+        if not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
+            # Without its experts and router the trained model would keep empty stand-ins for them.
+            if getattr(text_config, "model_type", None) not in GRANITE_MOE_MODEL_TYPES or \
+                Version("transformers") < Version("5.0.0"):
+                raise NotImplementedError(
+                    f"Unsloth: fast_inference cannot rebuild layer {kk}'s {type(block_sparse_moe).__name__} from vLLM; "
+                    "set fast_inference = False."
+                )
+            prefix = f"{vllm_text_model_prefix}.layers.{kk}.block_sparse_moe"
+            share_fused_experts(
+                getattr(block_sparse_moe.experts, "base_layer", block_sparse_moe.experts), block_sparse_moe.gate,
+                prefix, f"{prefix}.router.weight", kk,
             )
             continue
 
@@ -4754,6 +4786,9 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     layer = torch.nn.Parameter(raw_value, requires_grad = False)
                     exec(f"new_model.{layer_name_br} = layer")
                     _refresh_placeholder_dims(parent, attr_name, raw_value)
+                    if attr_name == "e_score_correction_bias":
+                        # Ernie keeps its router bias as a parameter; in 16 bit its experts would all get the same bias.
+                        loaded_buffers.append((parent, attr_name, raw_value))
                 continue
             elif fp8_weight_scale is not None:
                 if quant_method not in ("fp8", "fbgemm_fp8", "compressed-tensors"):
@@ -4872,7 +4907,18 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         )
     # finalize copies every buffer from the meta template (e.g. zeroed LFM2-MoE expert_bias)
     for parent, attr_name, raw_value in loaded_buffers:
-        parent._buffers[attr_name] = raw_value
+        if attr_name in parent._parameters:
+            parent._parameters[attr_name] = torch.nn.Parameter(raw_value, requires_grad = False)
+        else:
+            parent._buffers[attr_name] = raw_value
+
+    stand_ins = unfilled_layer_weights(new_model, original_meta_model)
+    if stand_ins:
+        raise NotImplementedError(
+            f"Unsloth: fast_inference cannot rebuild {type(new_model).__name__} from vLLM: "
+            f"{', '.join(stand_ins[:4])}{' and more' if len(stand_ins) > 4 else ''} got no weights. "
+            "Set fast_inference = False."
+        )
 
     if flattened_vision_towers and original_meta_model is not None:
         problems = vision_tower_census(new_model, original_meta_model, flattened_vision_towers)
@@ -8728,7 +8774,9 @@ def load_vllm(
                     "Set UNSLOTH_VLLM_REPLAYSSM=0 to turn it off."
                 )
                 # vLLM 0.31's Triton ReplaySSM needs Model Runner V1. Keep the env var set: vLLM caches it once the engine is up.
-                if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ:
+                # vLLM 0.34 has only V2 and refuses to start with the env var at 0.
+                from .routing_replay import _vllm_at_least
+                if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ and not _vllm_at_least(0, 34):
                     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
                     replayssm_set_runner = True
                     _UNSLOTH_SET_V1_RUNNER = True

@@ -35,12 +35,22 @@ from types import SimpleNamespace
 import torch
 import torch.nn.functional as F
 
+from unsloth_zoo.vllm_routed_capture import (
+    CapturedRoutes,
+    _RolloutCapture,
+    attach_routes,
+    install_rollout_capture,
+    rollout_capture_of,
+)
+
 ROUTING_REPLAY_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY"
 ROUTING_REPLAY_WEIGHTS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_WEIGHTS"
 ROUTING_REPLAY_R2_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_R2"
 ROUTING_REPLAY_TURNS_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_TURNS"
 # Opt-in: later tool turns set vLLM's routed_experts_prompt_start (>= 0.22) to skip recorded prefixes.
 ROUTING_REPLAY_PROMPT_START_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_PROMPT_START"
+# 0 switches vLLM's async scheduling off while routes are captured, as before.
+ROUTING_REPLAY_ASYNC_ENV = "UNSLOTH_GRPO_ROUTING_REPLAY_ASYNC"
 _LAYER_INDEX_RE = re.compile(r"\.layers\.(\d+)\.")
 _MAX_ROLLOUTS = 2
 _MAX_CALLS_PER_ROLLOUT = 64
@@ -152,7 +162,11 @@ def _patch_vllm_routed_weights():
             topk_weights, topk_ids = select(self, *args, **kwargs)
         finally:
             self.capture_fn = capture_fn
-        capture_fn(_pack_routed_weights(logical[0] if logical else topk_ids, topk_weights))
+        ids = logical[0] if logical else topk_ids
+        if isinstance(getattr(getattr(capture_fn, "func", None), "__self__", None), _RolloutCapture):
+            capture_fn(ids, topk_weights)
+        else:
+            capture_fn(_pack_routed_weights(ids, topk_weights))
         return topk_weights, topk_ids
 
     routed_experts_shape._unsloth_routed_weights = True
@@ -293,6 +307,44 @@ def _vllm_at_least(major, minor):
         return True
 
 
+def _can_drain_vllm():
+    if os.environ.get(ROUTING_REPLAY_ASYNC_ENV, "1") == "0":
+        return False
+    try:
+        from vllm.v1.core.sched.scheduler import Scheduler
+        from vllm.v1.engine.core import EngineCore
+    except Exception:
+        return False
+    return all(
+        callable(getattr(owner, name, None)) for owner, name in (
+            (EngineCore, "step_with_batch_queue"), (Scheduler, "reset_prefix_cache"),
+            (Scheduler, "has_unfinished_requests"), (Scheduler, "has_finished_requests"),
+        )
+    )
+
+
+def _drain_before_cache_reset(llm):
+    """Async scheduling leaves one step of already finished requests in flight when generate returns. vLLM 0.31+
+    drops the routed experts on a prefix cache reset and then fails on that step's capture, so finish it first."""
+    core = getattr(getattr(getattr(llm, "llm_engine", None), "engine_core", None), "engine_core", None)
+    scheduler = getattr(core, "scheduler", None)
+    reset = getattr(scheduler, "reset_prefix_cache", None)
+    if reset is None or getattr(core, "batch_queue", None) is None or getattr(reset, "_unsloth_routing_replay", False):
+        return
+
+    @functools.wraps(reset)
+    def reset_after_drain(*args, **kwargs):
+        # Finished requests stay listed until the next (empty) step hands them to the worker: has_requests() is True.
+        for _ in range(16):
+            if scheduler.has_unfinished_requests() or not (core.batch_queue or scheduler.has_finished_requests()):
+                break
+            core.step_fn()
+        return reset(*args, **kwargs)
+
+    reset_after_drain._unsloth_routing_replay = True
+    scheduler.reset_prefix_cache = reset_after_drain
+
+
 def routing_replay_engine_args(config):
     if not routing_replay_requested() or not _config_is_moe(config):
         return {}
@@ -317,9 +369,9 @@ def routing_replay_engine_args(config):
         return {}
     args = {"enable_return_routed_experts": True}
     if "async_scheduling" in _engine_arg_names() and (
-        (_vllm_at_least(0, 21) and not _vllm_at_least(0, 22)) or _vllm_at_least(0, 31)
+        (_vllm_at_least(0, 21) and not _vllm_at_least(0, 22)) or (_vllm_at_least(0, 31) and not _can_drain_vllm())
     ):
-        # vLLM 0.21 refuses async scheduling here; from 0.31 a prefix cache reset between generate calls fails with it.
+        # vLLM 0.21 refuses async scheduling here; from 0.31 the prefix cache reset needs _drain_before_cache_reset.
         args["async_scheduling"] = False
     # Fused FlashInfer MoE kernels leave the capture all zeros (vllm-project/vllm#44116).
     if "moe_backend" in _engine_arg_names():
@@ -330,6 +382,8 @@ def routing_replay_engine_args(config):
             "routing replay forces the rollout's expert ids and recomputes their weights.",
             stacklevel = 2,
         )
+    elif routing_weights_requested():
+        install_rollout_capture()
     return args
 
 
@@ -383,6 +437,9 @@ class _ReplayState:
         self.visits = {}
         self.r3_off = False
         self.visit_map = None
+        # Tokens of training forwards since the last rollout, with and without recorded routes.
+        self.replayed_in_training = 0
+        self.unmatched_in_training = 0
 
 
 _STATE = _ReplayState()
@@ -526,6 +583,8 @@ def _narrow_ids(ids):
 
 
 def _as_routes(routed):
+    if isinstance(routed, CapturedRoutes):
+        return torch.from_numpy(routed.ids), torch.from_numpy(routed.weights)
     routed = _host_tensor(routed)
     if _PACKED_TOP_K and routed.dim() >= 1 and routed.shape[-1] == 3 * _PACKED_TOP_K:
         ids, weights = _unpack_routed_weights(routed, _PACKED_TOP_K)
@@ -539,6 +598,35 @@ def _clean_weights(rows, weights):
     ok = torch.isfinite(w).all(-1) & (w >= 0).all(-1)
     ok &= (w > 0).any(-1) & ~(rows < 0).any(-1)
     return torch.where(ok.unsqueeze(-1), w, torch.full_like(w, float("nan")))
+
+
+def _report_repeated(count):
+    if not count:
+        return
+    _STATE.stats["invalid_rows"] = _STATE.stats.get("invalid_rows", 0) + count
+    if not _STATE.warned_invalid:
+        _STATE.warned_invalid = True
+        warnings.warn(
+            "Unsloth: vLLM returned routed experts with repeated ids; those tokens keep "
+            "the trainer's own routing."
+        )
+
+
+def _store_rows(store, unpadded, full, rows, wrows, pad_token_id):
+    # Keyed by every token: a pad id inside the sequence (pad == eos) can be real.
+    key = tuple(full)
+    if key in store:
+        _count_conflicts(store[key], rows)
+        rows = _agreed(store[key], rows)
+        # _agreed keeps the earlier capture's expert order: only its weights stay aligned.
+        wrows = store.weights.get(key, None)
+    store[key] = rows
+    if wrows is not None:
+        store.weights[key] = wrows
+        _STATE.stats["recorded_weights"] = _STATE.stats.get("recorded_weights", 0) + 1
+    if pad_token_id is not None:
+        unpadded[_make_key(full, pad_token_id)] = key
+    _STATE.stats["recorded"] += 1
 
 
 def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = None):
@@ -573,6 +661,10 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
                 _STATE.stats["missing_captures"] = _STATE.stats.get("missing_captures", 0) + 1
                 continue
             full = prompt_ids + list(completion.token_ids)
+            if isinstance(getattr(completion, "routed_experts", None), CapturedRoutes) and len(routed) == len(full):
+                # Placed and checked by our own capture: no copies, no sorting here.
+                _store_rows(store, unpadded, full, routed, _keep_earlier_turns(routed, weights, prompt_ids), pad_token_id)
+                continue
             # vLLM never forwards the last sampled token, so it has no routing.
             rows = torch.full((len(full),) + tuple(routed.shape[1:]), -1, dtype = torch.int16, device = "cpu")
             wrows = None
@@ -593,34 +685,19 @@ def record_routed_experts(request_outputs, pad_token_id = None, prompt_starts = 
                 _fill_prefix(rows, full, start, store, wrows)
             wrows = _keep_earlier_turns(rows, wrows, prompt_ids)
             if rows.shape[-1] > 1:
+                # Dense layers have no router: vLLM returns zeros for them. Every layer zero is a broken capture instead.
+                routed_layers = (rows > 0).reshape(rows.shape[0], -1, rows.shape[-1]).any(dim = -1).any(dim = 0)
+                if rows.dim() == 3 and bool(routed_layers.any()):
+                    rows[:, ~routed_layers] = -1
                 # A real top-k picks distinct experts; repeats (an all-zero capture) are not routing.
                 ordered = rows.sort(dim = -1).values
                 bad = (ordered[..., 1:] == ordered[..., :-1]).any(dim = -1) & (ordered[..., :1] >= 0).squeeze(-1)
                 if bool(bad.any()):
                     rows[bad] = -1
-                    _STATE.stats["invalid_rows"] = _STATE.stats.get("invalid_rows", 0) + int(bad.sum())
-                    if not _STATE.warned_invalid:
-                        _STATE.warned_invalid = True
-                        warnings.warn(
-                            "Unsloth: vLLM returned routed experts with repeated ids; those tokens keep "
-                            "the trainer's own routing."
-                        )
+                    _report_repeated(int(bad.sum()))
             if wrows is not None:
                 wrows = _clean_weights(rows, wrows)
-            # Keyed by every token: a pad id inside the sequence (pad == eos) can be real.
-            key = tuple(full)
-            if key in store:
-                _count_conflicts(store[key], rows)
-                rows = _agreed(store[key], rows)
-                # _agreed keeps the earlier capture's expert order: only its weights stay aligned.
-                wrows = store.weights.get(key, None)
-            store[key] = rows
-            if wrows is not None:
-                store.weights[key] = wrows
-                _STATE.stats["recorded_weights"] = _STATE.stats.get("recorded_weights", 0) + 1
-            if pad_token_id is not None:
-                unpadded[_make_key(full, pad_token_id)] = key
-            _STATE.stats["recorded"] += 1
+            _store_rows(store, unpadded, full, rows, wrows, pad_token_id)
     if store or store.missing:
         # A training forward closes the rollout; generate calls before the next one join it.
         if _STATE.forwarded_since_record or not _STATE.generations:
@@ -874,26 +951,69 @@ def _with_prompt_starts(args, kwargs):
     return args, kwargs, starts
 
 
+def _stop_without_routes(reason):
+    raise RuntimeError(
+        f"Unsloth: {ROUTING_REPLAY_ENV}=1, but {reason}. Training would go on without replay, so it stops here. "
+        f"Unset {ROUTING_REPLAY_ENV} to train without it."
+    )
+
+
+def _check_last_rollout_was_replayed():
+    """Called before the next rollout: one chunk may match nothing, a whole rollout of training forwards may not."""
+    unmatched, _STATE.unmatched_in_training = _STATE.unmatched_in_training, 0
+    replayed, _STATE.replayed_in_training = _STATE.replayed_in_training, 0
+    if unmatched and not replayed and not _STATE.r3_off:
+        _stop_without_routes(f"none of the {unmatched} tokens trained since the last rollout is in vLLM's recorded routes")
+
+
+def _check_rollout_has_routes(outputs_list, recorded):
+    # The last sampled token is never forwarded, so a one token completion can have no row of its own.
+    expected = [c for o in outputs_list for c in (getattr(o, "outputs", None) or ()) if len(c.token_ids or ()) > 1]
+    if not expected:
+        return
+    # record_routed_experts appended this call's rows last.
+    rows = next(reversed(_STATE.generations.values()))[-1][0].values() if recorded else ()
+    if not any(bool((r >= 0).any()) for r in rows):
+        _stop_without_routes(f"vLLM returned no expert choices for any of the {len(expected)} completions")
+
+
 def wrap_vllm_generate(llm):
     generate = getattr(llm, "generate", None)
     if generate is None or getattr(generate, "_unsloth_routing_replay", False):
         return llm
+    _drain_before_cache_reset(llm)
 
     @functools.wraps(generate)
     def generate_with_routing_record(*args, **kwargs):
+        _check_last_rollout_was_replayed()
         _r2_new_rollout()
         try:
             args, kwargs, _ = _with_prompt_starts(args, kwargs)
         except Exception as error:
             warnings.warn(f"Unsloth: routing replay could not set routed_experts_prompt_start: {error}")
-        outputs = generate(*args, **kwargs)
+        capture = rollout_capture_of(llm)
+        if capture is not None:
+            capture.start()
+            capture.recording = not _STATE.r3_off
+        try:
+            outputs = generate(*args, **kwargs)
+        finally:
+            if capture is not None:
+                capture.recording = False
         if _STATE.r3_off:
             return outputs
         try:
             outputs_list = outputs if isinstance(outputs, (list, tuple)) else [outputs]
-            record_routed_experts(outputs_list, prompt_starts = _prompt_starts(args, kwargs, len(outputs_list)))
+            if not outputs_list:
+                return outputs
+            if capture is not None:
+                _report_repeated(attach_routes(capture, outputs_list))
+            # Our own capture places every row itself; vLLM's returns them from routed_experts_prompt_start on.
+            starts = _prompt_starts(args, kwargs, len(outputs_list)) if capture is None else None
+            recorded = record_routed_experts(outputs_list, prompt_starts = starts)
         except Exception as error:
-            warnings.warn(f"Unsloth: routing replay could not record routed experts: {error}")
+            _stop_without_routes(f"the expert choices could not be recorded ({type(error).__name__}: {error})")
+        _check_rollout_has_routes(outputs_list, recorded)
         return outputs
 
     generate_with_routing_record._unsloth_routing_replay = True
@@ -1072,6 +1192,9 @@ def _build_replay(input_ids, position_ids, attention_mask = None, use_r2 = False
         r2_replayed += len(cols) if from_r2 else 0
     _count("replayed_tokens", replayed)
     _count("unmatched_tokens", unmatched)
+    if torch.is_grad_enabled() and _STATE.generations:
+        _STATE.replayed_in_training += replayed
+        _STATE.unmatched_in_training += unmatched
     if r2_replayed:
         _count("r2_replayed_tokens", r2_replayed)
     if out is None:

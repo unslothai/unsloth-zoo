@@ -5,7 +5,7 @@ import ast
 import os
 import pathlib
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 
 import numpy as np
 import pytest
@@ -44,6 +44,78 @@ def test_vllm_021_and_031_plus_turn_async_scheduling_off(replay, monkeypatch, ve
     args = rr.routing_replay_engine_args(SimpleNamespace(num_experts = 8))
     assert args.get("async_scheduling") is expected
     assert args["enable_return_routed_experts"] is True
+
+
+@pytest.mark.parametrize("version, can_drain, env, expected", [
+    ("0.31.0", True, None, None), ("0.36.0", True, None, None), ("0.36.0", True, "0", False),
+    ("0.36.0", False, None, False), ("0.21.0", True, None, False),
+])
+def test_async_scheduling_stays_on_where_the_last_step_can_be_finished(
+    replay, monkeypatch, version, can_drain, env, expected,
+):
+    import importlib.metadata
+    core, sched = ModuleType("vllm.v1.engine.core"), ModuleType("vllm.v1.core.sched.scheduler")
+    core.EngineCore = type("EngineCore", (), {"step_with_batch_queue": lambda self: None})
+    names = ["reset_prefix_cache", "has_unfinished_requests"] + ["has_finished_requests"] * can_drain
+    sched.Scheduler = type("Scheduler", (), {n: lambda self: None for n in names})
+    for name in ("vllm", "vllm.v1", "vllm.v1.engine", "vllm.v1.core", "vllm.v1.core.sched"):
+        monkeypatch.setitem(sys.modules, name, ModuleType(name))
+    monkeypatch.setitem(sys.modules, core.__name__, core)
+    monkeypatch.setitem(sys.modules, sched.__name__, sched)
+    monkeypatch.setattr(rr, "_engine_arg_names", lambda: {"enable_return_routed_experts", "async_scheduling"})
+    monkeypatch.setattr(importlib.metadata, "version", lambda name: version)
+    monkeypatch.setenv(rr.ROUTING_REPLAY_WEIGHTS_ENV, "0")
+    if env is not None:
+        monkeypatch.setenv(rr.ROUTING_REPLAY_ASYNC_ENV, env)
+    assert rr.routing_replay_engine_args(SimpleNamespace(num_experts = 8)).get("async_scheduling") is expected
+
+
+class _AsyncCore:
+    """vLLM's EngineCore with async scheduling: the step after a request's last token is already in flight."""
+
+    def __init__(self, unfinished = 0):
+        self.batch_queue, self.finished, self.unfinished, self.reset_with = ["last step"], True, unfinished, None
+        self.scheduler = SimpleNamespace(
+            has_unfinished_requests = lambda: self.unfinished > 0, has_finished_requests = lambda: self.finished,
+            reset_prefix_cache = self.reset,
+        )
+
+    def reset(self, *args, **kwargs):
+        self.reset_with = (list(self.batch_queue), self.finished, args, kwargs)
+        return True
+
+    def step_fn(self):
+        if self.finished:
+            self.finished = False
+            self.batch_queue.insert(0, "empty step")
+            return None, False
+        self.batch_queue.pop()
+        return {}, False
+
+
+def test_a_cache_reset_first_finishes_the_step_in_flight(replay):
+    core = _AsyncCore()
+    llm = SimpleNamespace(
+        generate = lambda *a, **k: [],
+        llm_engine = SimpleNamespace(engine_core = SimpleNamespace(engine_core = core)),
+    )
+    rr.wrap_vllm_generate(llm)
+    assert core.scheduler.reset_prefix_cache(False, reset_connector = True) is True
+    assert core.reset_with == ([], False, (False,), {"reset_connector": True})
+    # Requests that still run belong to their caller: no step is taken for them.
+    core.batch_queue, core.finished, core.unfinished = ["running"], False, 1
+    core.scheduler.reset_prefix_cache()
+    assert core.reset_with[0] == ["running"]
+
+
+@pytest.mark.parametrize("engine", [None, SimpleNamespace(batch_queue = None, scheduler = SimpleNamespace(reset_prefix_cache = len))])
+def test_engines_without_a_step_queue_keep_their_reset(replay, engine):
+    llm = SimpleNamespace(
+        generate = lambda *a, **k: [],
+        llm_engine = SimpleNamespace(engine_core = SimpleNamespace(engine_core = engine)),
+    )
+    rr.wrap_vllm_generate(llm)
+    assert engine is None or engine.scheduler.reset_prefix_cache is len
 
 
 def test_vllm_021_prompt_routes_on_the_request_are_placed_first(replay):
@@ -705,3 +777,17 @@ def test_load_vllm_passes_the_config_to_the_runner_check():
     import unsloth_zoo.vllm_utils as vu
     src = pathlib.Path(vu.__file__).read_text(encoding = "utf-8-sig")
     assert "_routing_replay_model_runner(engine_args, config)" in src
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_dense_layers_are_not_reported_as_a_broken_capture(replay, recwarn, broken):
+    routed = _routes(4, 0).astype(np.uint8)
+    routed[:, 0] = 0
+    if broken:
+        routed[:] = 0
+    completion = SimpleNamespace(token_ids = [5, 6], routed_experts = routed)
+    rr.record_routed_experts([SimpleNamespace(prompt_token_ids = [2, 3, 4], outputs = [completion])], pad_token_id = PAD)
+    rows = next(iter(rr._STATE.generations.values()))[0][0][(2, 3, 4, 5, 6)]
+    assert (rows[:, 0] == -1).all()
+    assert bool((rows[:4, 1] == -1).all()) is broken
+    assert any("repeated ids" in str(w.message) for w in recwarn) is broken
