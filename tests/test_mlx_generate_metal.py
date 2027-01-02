@@ -3,6 +3,7 @@ import contextlib
 from contextvars import ContextVar
 import functools
 from importlib import metadata
+import operator
 import re
 import sys
 import time
@@ -4969,6 +4970,21 @@ def test_qmv_rows_prefetch_with_word_offset(monkeypatch, nax_gpu, groups):
     assert matmul.qmv_rows_matches(x, mx.pad(w.flatten(), (1, 0))[1:].reshape(w.shape), s, b, 64, 8, kinds = ("inline",))
 
 
+@metal_only
+@pytest.mark.parametrize("bits, group_size, N, K", [
+    (8, 64, 32, 2048), (4, 32, 12, 512), (4, 64, 3, 512), (2, 128, 1, 1024), (2, 128, 8, 1024), (2, 64, 16, 1536),
+])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_bulk_qmv_gives_each_row_its_gather_qmm_bits(bits, group_size, N, K, dtype):
+    from unsloth_zoo.mlx import matmul
+    x = mx.random.normal((37, K), key = mx.random.key(N)).astype(dtype)
+    w, scales, biases = mx.quantize(mx.random.normal((N, K), key = mx.random.key(K)).astype(dtype), group_size = group_size, bits = bits)
+    assert matmul.bulk_qmv_supported(w, scales, biases, group_size, bits, "affine")
+    stock = mx.gather_qmm(x[:, None, None], w[None], scales[None], biases[None], rhs_indices = mx.zeros((37, 1), mx.int32),
+                          transpose = True, group_size = group_size, bits = bits).reshape(37, N)
+    assert mx.array_equal(matmul.bulk_qmv(x, w, scales, biases, group_size, bits), stock).item()
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("group_size", [32, 64, 128])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
@@ -5354,7 +5370,7 @@ def test_checked_int8_prefill_defers_and_rolls_back_qsa_caches(request):
     assert generate._checked_int8_prefill(step, False, cache = caches).item() == 5.0 and seen == [True, False] and generate._checked_int8_prefill(lambda *, cache: inference._INT8_PREFILL_CHECKS.get(), False, cache = [object()]) is True and all(getattr(c, "_idx", c.offset) == 3 and c.index_keys.shape[1] == 3 and (c.index_keys[0, 0, 0].item(), c.index_keys[0, 1, 0].item(), c.index_position_ids[0, 0].item(), c.index_position_ids[0, 1].item()) == (1.0, 5.0, 1, 5) and kv0(c, 0) == [1.0, 1.0] and kv0(c, 1) == [5.0, 5.0] for c in caches)
 
 
-def _tiny_qwen4():
+def _tiny_qwen4(streams = 2, ple = ()):
     language = pytest.importorskip("mlx_vlm.models.qwen4_exp.language")
     from mlx_vlm.models.qwen4_exp.config import TextConfig
     config = TextConfig(
@@ -5362,8 +5378,9 @@ def _tiny_qwen4():
         num_key_value_heads = 8, head_dim = 128, linear_num_value_heads = 8, linear_num_key_heads = 4,
         linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4, num_experts = 8,
         num_experts_per_tok = 2, shared_expert_intermediate_size = 1024, moe_intermediate_size = 1024,
-        rms_norm_eps = 1e-6, vocab_size = 512, max_position_embeddings = 4096, hc_count = 2, hc_lowrank = 64,
+        rms_norm_eps = 1e-6, vocab_size = 512, max_position_embeddings = 4096, hc_count = streams, hc_lowrank = 64,
         indexer_head_dim = 128, indexer_budget = 32, ngram_vocab_size_base = 100,
+        ple_layer_ids = list(ple), eos_token_id = 2 if ple else None,
         layer_types = ["linear_attention", "full_attention", "linear_attention", "full_attention"])
     mx.random.seed(0)
     lm = language.LanguageModel(config)
@@ -5373,6 +5390,145 @@ def _tiny_qwen4():
     lm.set_dtype(mx.bfloat16)
     mx.eval(lm.parameters())
     return lm.eval()
+
+
+@metal_only
+def test_qwen4_prefill_keeps_wide_residuals_between_layers(monkeypatch):
+    from unsloth_zoo.mlx import inference
+    lm, ids, same = _tiny_qwen4(streams = 4, ple = (3,)), mx.arange(128)[None], lambda a, b: mx.array_equal(a, b).item()
+    read, write, ple = inference._qwen4_hc_wide_read, inference._qwen4_hc_output, inference._qwen4_layer_ple
+    seen, outputs, additions = [], [], []
+
+    def accumulate(x, updates):
+        x = x.astype(mx.float32)
+        for branch, weights in zip(updates[::2], updates[1::2]):
+            x = x + (branch.astype(mx.float32)[..., None, :] * weights[..., None].astype(mx.float32)).reshape(x.shape)
+        return x
+
+    def checked_output(x, updates, dtype):
+        outputs.append(accumulate(x, updates))
+        assert same(result := write(x, updates, dtype), outputs[-1].astype(dtype))
+        return result
+
+    def checked_read(module, x, updates):
+        mixed, residual, gate = read(module, x, updates)
+        expected = accumulate(x, updates) if len(updates) == 2 else outputs[-1] if updates else outputs[-1] + additions[-1]
+        ref_mixed, _, ref_gate = read(module, expected, ())
+        assert mixed.dtype == gate.dtype == mx.bfloat16 and same(mixed, ref_mixed) and same(gate, ref_gate)
+        if len(updates) != 2:
+            assert residual.dtype == mx.float32 and same(residual, expected)
+            assert not same(residual, expected.astype(mx.bfloat16).astype(mx.float32))
+        seen.append(len(updates))
+        return mixed, residual, gate
+
+    monkeypatch.setattr(inference, "_QWEN4_PREFILL_VERDICTS", verdicts := {})
+    monkeypatch.setattr(inference, "_qwen4_hc_output", checked_output)
+    monkeypatch.setattr(inference, "_qwen4_hc_wide_read", checked_read)
+    monkeypatch.setattr(inference, "_qwen4_layer_ple", lambda *args: additions.append(ple(*args)) or additions[-1])
+    with inference.fused_qwen4_prefill(lm):
+        lm(ids[:, :127])
+        assert not seen
+        mx.eval(lm(ids).logits)
+        if not inference.nax.nax_available():
+            assert not seen
+            return
+        assert seen == [2, 4, 2, 0, 2, 4, 2] and len(additions) == 2
+        outputs.clear()
+        lm.model(ids, cache = lm.make_cache(), capture_layer_ids = [0, 2], hidden_sink = (taps := []))
+        for tap, index in zip(taps, (0, 3), strict = True):
+            assert tap.dtype == mx.bfloat16 and same(tap, lm.model.hyper_connection_mixer(outputs[index].astype(mx.bfloat16)))
+    assert all("_unsloth_hc_successor" not in vars(layer) for layer in lm.model.layers)
+    assert {key[:2] for key in verdicts if key[0] in ("wide read", "plain read")} == {("wide read", 2), ("wide read", 4), ("plain read", mx.float32)} and all(verdicts.values())
+    seen.clear()
+    lm.model.layers[-1].mlp_hyper_connection.block_inject_weight = nn.Linear(4096, 4, bias = False)
+    lm.set_dtype(mx.bfloat16)
+    with inference.fused_qwen4_prefill(lm):
+        lm(ids)
+    assert not seen
+
+
+@metal_only
+def test_qwen4_wide_prefill_respects_changed_bindings_and_promoted_branches(monkeypatch):
+    from unsloth_zoo.mlx import inference
+    if not inference.nax.nax_available():
+        pytest.skip("requires tensor operations")
+    lm, ids = _tiny_qwen4(streams = 4, ple = (3,)), mx.arange(128)[None]
+    from mlx_vlm.models.qwen4_exp import language
+    layer, following, third = lm.model.layers[:3]
+    x = mx.tile(lm.model.embed_tokens(ids), (1, 1, 4))
+    with inference.fused_qwen4_prefill(lm):
+        with monkeypatch.context() as change:
+            change.setitem(layer, "linear_attn", lambda x, **kw: x.astype(mx.float32))
+            assert layer(x, ids, None, None, None).dtype == mx.float32
+        with monkeypatch.context() as change:
+            mixed, _, gate = layer.attn_hyper_connection(x)
+            delta = layer.linear_attn(mixed, mask = None, cache = None).astype(mx.float32)[..., None, :] * gate[..., None]
+            change.setitem(layer, "mlp", lambda x: mx.zeros(x.shape, mx.float32))
+            result = layer(x, ids, None, None, None)
+            assert result.dtype == mx.float32 and mx.array_equal(result, x + delta.reshape(x.shape)).item()
+        with monkeypatch.context() as change:
+            change.setitem(layer, "mlp", mx.zeros_like), change.setitem(following, "self_attn", lambda x, **kw: x[:, :1])
+            each, one = ((change.setitem(layer, "linear_attn", lambda x, rows = rows, **kw: mx.ones((1, rows, x.shape[-1]), x.dtype)), layer(x, ids, None, None, None))[1] for rows in (128, 1))
+            assert mx.array_equal(one, each).item() and following(each, ids, "causal", None, None).dtype == mx.bfloat16
+        h = following(x, ids, "causal", lm.make_cache()[1], None)
+        monkeypatch.setitem(third.ple, "norm_query", lambda h, norm = third.ple.norm_query: h.__setitem__((0, slice(11, None)), 0) or norm(h))
+        assert mx.array_equal(*(third(h, ids, None, lm.make_cache()[2], None) for _ in range(2))).item()
+        monkeypatch.setattr(language, "_qwen4_hyper_pointwise", lambda *args, run = language._qwen4_hyper_pointwise: run(*args))
+        assert type(layer(x, ids, None, None, None)) is mx.array
+
+
+@metal_only
+def test_qwen4_wide_prefill_scope_and_partial_traversals(monkeypatch):
+    from mlx_vlm.generate.ar import _make_cache
+    from unsloth_zoo.mlx import inference
+    lm, ids, same = _tiny_qwen4(streams = 4), mx.arange(128)[None], lambda a, b: mx.array_equal(a, b).item()
+    layer, x = lm.model.layers[0], mx.tile(lm.model.embed_tokens(ids), (1, 1, 4))
+    first, following = lambda x: layer(x, ids, None, None, None), lambda h: lm.model.layers[1](h, ids, "causal", lm.make_cache()[1], None)
+    with inference.nax_quantized_linear(lm, int8_prefill = True), inference.nax_quantized_linear(lm, int8_prefill = False), inference.fused_qwen4_prefill(lm):
+        assert "_unsloth_hc_successor" not in vars(layer)
+    if not inference.nax.nax_available():
+        return
+    seen, read = [], inference._qwen4_hc_wide_read
+    monkeypatch.setattr(inference, "_qwen4_hc_wide_read", lambda module, x, updates: seen.append(len(updates)) or read(module, x, updates))
+    with inference.fused_qwen4_prefill(lm):
+        assert first(mx.repeat(x, 2, axis = 0)).shape[0] == 2
+        for active in (True, False, []):
+            with patch.object(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default = active)):
+                first(x)
+        assert not seen
+        carried = first(x)
+        following(x)
+        late = following(carried)
+        assert seen == [2, 2, 4, 2] and not carried.operands
+        assert same(late, clean := following(first(x)))
+        carried = first(x)
+        tap = lm.model.layers[1].attn_hyper_connection(carried)[0]
+        assert same(following(carried), clean)
+        del carried
+        mx.synchronize()
+        held = mx.get_active_memory()
+        del tap
+        assert x.nbytes <= held - mx.get_active_memory() < 1.25 * x.nbytes
+        for edit, *value in ((operator.setitem, (0, slice(11, None), slice(41, None)), 0), (operator.iadd, 1), (operator.ipow, 2),
+                             (operator.imatmul, 2 * mx.eye(x.shape[-1], dtype = x.dtype))):
+            plain = mx.array(hooked := first(x))
+            edit(hooked, *value), edit(plain, *value)
+            assert not hooked.operands and same(following(hooked), following(plain)), edit
+    for request in (True, False):
+        with inference.inference_scopes(lm, int8_prefill = request):
+            seen.clear()
+            single = lm.model(ids, cache = lm.make_cache())
+            assert bool(seen) == (not request)
+            assert request or same(lm.model(mx.concatenate([ids + 1, ids]), cache = _make_cache(lm, [1, 0]))[1:], single)
+    held = []
+    for name in ("linear_attn", "mlp"):
+        monkeypatch.setitem(layer, name, lambda x, run = layer[name], **kw: held.append(run(x, **kw)) or held[-1])
+    with inference.fused_qwen4_prefill(lm):
+        for index in range(3):
+            held[:] = [mx.array(x)]
+            carried = first(held[0])
+            held[index][...] = 0
+            assert same(following(carried), clean), index
 
 
 def _prefill_rows(lm, chunks, cache = None, model = None):

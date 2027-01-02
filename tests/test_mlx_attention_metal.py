@@ -37,6 +37,8 @@ from unsloth_zoo.mlx.attention import (
     dequantizing_is_smaller,
     fast_prefill_attention,
     fast_prefill_supported,
+    grouped_prefill_attention,
+    grouped_prefill_supported,
     forced_padding_row_bytes,
     fused_kernel_exists,
     install_fused_attention,
@@ -48,6 +50,7 @@ from unsloth_zoo.mlx.attention import (
     probe_draft_attention,
     probe_invariant_attention,
     probe_fast_prefill,
+    probe_grouped_prefill,
     probe_index_scores,
     probe_simd_prefill,
     quantized_sdpa_over,
@@ -1558,6 +1561,27 @@ def test_qsa_fast_prefill_matches_fp32_attention():
     if not nax.nax_available():
         pytest.skip("needs the neural accelerators")
     probe_fast_prefill()
+    probe_grouped_prefill()
+
+
+@pytest.mark.skipif(not nax.nax_available(), reason = "needs the neural accelerators")
+def test_qsa_grouped_prefill_masks_each_row_of_a_group_on_one_pipeline(monkeypatch):
+    B, H, KV, topk, kernels, templates = 2, 32, 4, 64, attention._grouped_prefill_kernels(), ([], [])
+    monkeypatch.setattr(attention, "_grouped_prefill_kernels", lambda: [
+        lambda f = f, log = log, **kw: log.append(kw["template"]) or f(**kw) for f, log in zip(kernels, templates)])
+    for L, N, first in ((66, 1501, 0), (71, 8500, 2016)):   # block 2048 starts the lists' second pass
+        q, k, v = (mx.random.normal((B, h, n, 256), key = mx.random.key(n + i)).astype(mx.bfloat16)
+                   for i, (h, n) in enumerate(((H, L), (KV, N), (KV, N))))
+        ends = mx.stack([mx.arange(N - L + 40, N + 40), mx.arange(L) // 9 * 4 + mx.arange(L) % 3]).astype(mx.int32)
+        picks = mx.random.randint(first, first + 96, (B, L, topk), key = mx.random.key(5)).astype(mx.int32)
+        picks = mx.where(picks < mx.minimum(ends, N)[..., None] // 4, picks, -1)
+        assert grouped_prefill_supported(q, k, picks, 4, v)
+        _assert_rounding_close(grouped_prefill_attention(q, k, v, picks, ends, 256 ** -0.5),
+                               _fp32_prefill(q, k, v, picks, mx.minimum(ends, N), 256 ** -0.5), "grouped", attention.GROUPED_PREFILL_MATCHING)
+    assert all(log[0] == log[1] for log in templates)
+    long = mx.zeros((B, KV, attention.GROUPED_PREFILL_MAX_KEYS + 1, 256), mx.bfloat16)
+    assert not grouped_prefill_supported(q, long, picks, 4, long)
+    assert not grouped_prefill_supported(q[:, :16], k, picks, 4, v) and not grouped_prefill_supported(q, k, picks, 8, v)
 
 
 @pytest.mark.parametrize("change", [None, "qwen4", "batch", "heads", "kv_heads", "width", "dtype", "topk", "block",
@@ -1609,6 +1633,8 @@ def test_qsa_prefill_paired_odd_and_empty_rows():
     if nax.nax_available():
         got_fast = fast_prefill_attention(q, k, v, picks, ends, 256 ** -0.5)
         _assert_rounding_close(got_fast, ref, (16, L, "fast"))
+        _assert_rounding_close(grouped_prefill_attention(q, k, v, picks, ends, 256 ** -0.5), ref, (16, L, "grouped"),
+                               attention.GROUPED_PREFILL_MATCHING)
 
 
 @pytest.mark.parametrize("B, H, KV, D, bs, topk, dtype", [

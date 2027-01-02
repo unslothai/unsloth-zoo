@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 import ast
 import contextlib
+import contextvars
 import functools
 import gc
 import importlib
@@ -555,8 +556,9 @@ def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dt
     from mlx_lm.models.cache import ArraysCache as LmArraysCache
 
     monkeypatch.setattr(decode, "_GATED_DELTA_VERDICTS", {})
-    pipe_calls, orig_pipe = [], decode._pipelined_gated_delta
-    monkeypatch.setattr(decode, "_pipelined_gated_delta", lambda *a: pipe_calls.append(a[1].shape[1]) or orig_pipe(*a))
+    pipe_calls = []
+    for name in ("_pipelined_gated_delta", "_block_gated_delta"):
+        monkeypatch.setattr(decode, name, lambda *a, _run = getattr(decode, name): pipe_calls.append(a[1].shape[1]) or _run(*a))
     cfg = SimpleNamespace(
         hidden_size = 512, linear_num_key_heads = 2, linear_num_value_heads = 4,
         linear_key_head_dim = 128, linear_value_head_dim = 128, linear_conv_kernel_dim = 4,
@@ -621,6 +623,34 @@ def test_pipelined_gated_delta_kernel_matches_generic_and_routes_long_prefill(dt
     _equal(y_q35_same, other_refs[0]); _equal(thread_out[0], other_refs[0])
     for got_o, ref_o in zip(other_scoped, other_refs):
         _equal(got_o, ref_o)
+
+
+@pytest.mark.skipif(not decode.nax.nax_available(), reason = "needs tensor units")
+def test_block_gated_delta_matches_the_generic_kernel_and_serves_long_bf16_prefill(monkeypatch):
+    def close(got, ref):
+        for a, b, tol in zip(got, ref, (2e-2, 1e-4)):
+            a, b = a.astype(mx.float32), b.astype(mx.float32)
+            assert mx.abs(a - b).max().item() <= tol * mx.abs(b).max().item()
+
+    for shape in (dict(B = 2, T = 77, Hk = 4, Hv = 8, Dv = 128), dict(B = 1, T = 300, Hk = 2, Hv = 2, Dv = 48)):
+        args = _recurrence(mx.bfloat16, **shape)
+        close(decode._block_gated_delta(*args), vlm_gated_delta.gated_delta_kernel(*args))
+
+    calls, block = [], decode._block_gated_delta
+    for name in ("_block_gated_delta", "_pipelined_gated_delta"):
+        monkeypatch.setattr(decode, name, lambda *a, _name = name, _run = getattr(decode, name): calls.append(_name) or _run(*a))
+    monkeypatch.setattr(decode, "_GATED_DELTA_VERDICTS", {})
+    monkeypatch.setattr(decode, "_PIPELINED_GATED_DELTA_CALLER", contextvars.ContextVar("caller", default = True))
+    route = decode._packed_gated_delta_route(vlm_gated_delta.gated_delta_kernel, [])
+    half, brain = (_recurrence(dtype, B = 1, T = 70, Hk = 2, Hv = 4, Dv = 32) for dtype in (mx.float16, mx.bfloat16))
+    route(*brain), route(*brain), route(*half)
+    assert calls == ["_block_gated_delta"] * 2 + ["_pipelined_gated_delta"]
+    unbuilt = mx.fast.metal_kernel(name = "unsloth_test_unbuilt", input_names = ["x"], output_names = ["y"], source = "missing;")
+    for broken in (lambda x: 2 * x, lambda x: unbuilt(inputs = [x], grid = (1, 1, 1), threadgroup = (1, 1, 1), output_shapes = [x.shape], output_dtypes = [x.dtype])[0]):
+        decode._GATED_DELTA_VERDICTS.clear(), calls.clear(), monkeypatch.setattr(decode, "_block_gated_delta", lambda *a: [broken(x) for x in block(*a)])
+        [close(route(*brain), vlm_gated_delta.gated_delta_kernel(*brain)) for _ in range(2)]
+        assert calls and set(calls) == {"_pipelined_gated_delta"} and sorted(decode._GATED_DELTA_VERDICTS.values()) == [False, True]
+    assert decode._qwen4_verified("unbuilt", lambda: broken(half[0]), lambda: half[0], "") is half[0] and decode._QWEN4_PREFILL_VERDICTS.pop("unbuilt") is False
 
 
 @pytest.mark.parametrize("consumer, source, layer, cache_type", _PACKED_SOURCES)
@@ -1321,18 +1351,20 @@ def _qsa_prefill_scope(monkeypatch, calls):
 
 
 def test_qsa_prefill_route_takes_indexed_prefill_and_restores(monkeypatch):
-    attention, native, calls = _qsa_layer(), qwen4.dispatch_qsa_attention, []
+    attention, native, calls, grouped = _qsa_layer(), qwen4.dispatch_qsa_attention, [], []
     expected = _qsa_run(attention)
     _qsa_prefill_scope(monkeypatch, calls)
-    q, kv = mx.zeros((1, 4, 20, 32), mx.bfloat16), mx.zeros((1, 2, 20, 32), mx.bfloat16)
-    picks, ends = mx.zeros((1, 20, 8), mx.int32), mx.arange(1, 21, dtype = mx.int32)[None]
+    monkeypatch.setattr(mlx_attention, "grouped_prefill_attention", lambda q, *a, **kw: grouped.append(q.shape[2]))
+    q, kv = mx.zeros((1, 8, 64, 256), mx.bfloat16), mx.zeros((1, 1, 128, 256), mx.bfloat16)
+    picks, ends = mx.zeros((1, 64, 1), mx.int32), mx.arange(65, 129, dtype = mx.int32)[None]
     with decode.inference_scopes(attention):
         assert qwen4.dispatch_qsa_attention is not native
         for actual, out in zip(_qsa_run(attention), expected):
             _equal(actual, out)
-        qwen4.dispatch_qsa_attention(q, kv, kv, picks, ends, cache = None, scale = 1.0, block_size = 4, causal = False,
-                                     mask = None, mask_factory = lambda: mx.ones((20, 20), mx.bool_))
-    assert calls == [20, 30, 41] and qwen4.dispatch_qsa_attention is native
+        for causal in (False, True):
+            qwen4.dispatch_qsa_attention(q, kv, kv, picks, ends, cache = None, scale = 1.0, block_size = 4,
+                                         causal = causal, mask = None, mask_factory = lambda: mx.ones((64, 128), mx.bool_))
+    assert grouped == [64] and calls == [20, 30, 41] and qwen4.dispatch_qsa_attention is native
 
 
 def test_qsa_prefill_route_takes_the_simdgroup_kernel_without_tensor_units(monkeypatch):
@@ -1441,16 +1473,21 @@ def test_qsa_decode_reads_strided_cache_rows_and_features_bitwise(dtype, stride,
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
-def test_qsa_decode_stride_route_leaves_blocks_past_eight_rows_native(monkeypatch):
+def test_qsa_indexed_blocks_past_eight_rows_share_one_pipeline_bitwise(monkeypatch):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
-    queries, keys, values = (mx.random.normal((1, 4, n, 64)).astype(mx.bfloat16) for n in (9, 103, 103))
-    blocks, ends = mx.array([[[0, 2, 5]]], mx.int32) + mx.arange(9)[None, :, None], mx.array([[39]], mx.int32) + mx.arange(9)[None]
-    calls = []
-    monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append(kw))
+    native, metal_kernel, calls = qsa_kernel.qsa_sparse_attention, decode._qsa_metal_kernel, []
+    monkeypatch.setattr(decode, "_QWEN4_PREFILL_VERDICTS", {})
+    monkeypatch.setattr(decode, "_qsa_decode_kernel", lambda source: lambda **kw: calls.append("strided"))
+    monkeypatch.setattr(decode, "_qsa_rows_kernel", decode._qsa_rows_kernel.__wrapped__)
+    monkeypatch.setattr(decode, "_qsa_metal_kernel", lambda *args, kernel = metal_kernel: (
+        lambda run: lambda **kw: calls.append(kw["template"]) or run(**kw))(kernel(*args)))
     with decode.fused_qsa_attention(_qsa_layer()):
-        qsa_kernel.qsa_sparse_attention(queries, keys[:, :2], values[:, :2], blocks, ends, scale = 0.125, block_size = 4,
-                                        allow_sparse_decode = True)
-    assert calls == []
+        for rows in (9, 9, 37):
+            queries, keys, values = (mx.random.normal((2, 4, n, 64)).astype(mx.bfloat16) for n in (rows, 203, 203))
+            blocks = mx.array([[[0, 2, 5]], [[1, 3, 7]]], mx.int32) + mx.arange(rows)[None, :, None]
+            args = queries, keys[:, :2], values[:, :2], blocks, mx.array([[39], [45]], mx.int32) + mx.arange(rows)[None]
+            _equal(*(run(*args, scale = 0.125, block_size = 4, allow_sparse_decode = True) for run in (qsa_kernel.qsa_sparse_attention, native)))
+    assert len(calls) == 3 and calls[0] == calls[1] == calls[2] and list(decode._QWEN4_PREFILL_VERDICTS.values()) == [True]
 
 
 @pytest.mark.skipif(qwen4 is None, reason = "mlx-vlm without qwen4_exp")
@@ -1958,6 +1995,8 @@ def test_qwen4_hc_up_mix_admits_only_calls_mlx_runs_unsplit_and_stock(monkeypatc
     assert ok(rows(65, batch = 65)) is None and ok(rows(130, batch = 65)) is None
     if spec is None:
         return
+    up.__class__ = down.__class__ = decode._lane_module_class(nn.QuantizedLinear)
+    assert ok(rows(2048)) == spec
     monkeypatch.setattr(up, "_unsloth_nax_int8_prefill_rows", 1, raising = False)
     assert decode.prefill_route(up, 2048) == "int8" and ok(rows(2048)) is None
     monkeypatch.delattr(up, "_unsloth_nax_int8_prefill_rows")
@@ -2109,7 +2148,7 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
     mask = mx.ones((1, 40), dtype = mx.bool_)
 
     def run_seq(use_scope):
-        c1, c2 = ArraysCache(2), ArraysCache(2)
+        c1, c2 = ArraysCache(2), ArraysCache(4)
         c_pad = ArraysCache(2, left_padding = [1])
         with decode.inference_scopes(gdn, ("speculative",)) if use_scope else contextlib.nullcontext():
             if use_scope:
@@ -2122,8 +2161,8 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
             ys = gdn(xs, cache = c1)
             ym = gdn(x0, mask = mask)
             ypad = gdn(x0, cache = c_pad)
-            mx.eval(y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state)
-        return y0, y1, y2, ys, ym, ypad, c1.state, c2.state, c_pad.state
+            mx.eval(y0, y1, y2, ys, ym, ypad, c1.state, c2.state[:2], c_pad.state)
+        return y0, y1, y2, ys, ym, ypad, c1.state, c2.state[:2], c_pad.state
 
     expected = run_seq(False)
     prework_k, norm_k = decode._gdn_prefill_kernels()
