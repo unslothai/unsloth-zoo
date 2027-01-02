@@ -645,7 +645,6 @@ def test_block_gated_delta_matches_the_generic_kernel_and_serves_long_bf16_prefi
     half, brain = (_recurrence(dtype, B = 1, T = 70, Hk = 2, Hv = 4, Dv = 32) for dtype in (mx.float16, mx.bfloat16))
     route(*brain), route(*brain), route(*half)
     assert calls == ["_block_gated_delta"] * 2 + ["_pipelined_gated_delta"]
-    # A block kernel that fails its check or does not build leaves the token-by-token one in use.
     unbuilt = mx.fast.metal_kernel(name = "unsloth_test_unbuilt", input_names = ["x"], output_names = ["y"], source = "missing;")
     for broken in (lambda x: 2 * x, lambda x: unbuilt(inputs = [x], grid = (1, 1, 1), threadgroup = (1, 1, 1), output_shapes = [x.shape], output_dtypes = [x.dtype])[0]):
         decode._GATED_DELTA_VERDICTS.clear(), calls.clear(), monkeypatch.setattr(decode, "_block_gated_delta", lambda *a: [broken(x) for x in block(*a)])
@@ -1996,7 +1995,7 @@ def test_qwen4_hc_up_mix_admits_only_calls_mlx_runs_unsplit_and_stock(monkeypatc
     assert ok(rows(65, batch = 65)) is None and ok(rows(130, batch = 65)) is None
     if spec is None:
         return
-    up.__class__ = down.__class__ = decode._lane_module_class(nn.QuantizedLinear)   # as Fast Verify leaves them
+    up.__class__ = down.__class__ = decode._lane_module_class(nn.QuantizedLinear)
     assert ok(rows(2048)) == spec
     monkeypatch.setattr(up, "_unsloth_nax_int8_prefill_rows", 1, raising = False)
     assert decode.prefill_route(up, 2048) == "int8" and ok(rows(2048)) is None
@@ -2149,7 +2148,7 @@ def test_qwen4_gdn_prefill_kernels_match_mlx_vlm_bitwise(dtype, activation, monk
     mask = mx.ones((1, 40), dtype = mx.bool_)
 
     def run_seq(use_scope):
-        c1, c2 = ArraysCache(2), ArraysCache(4)   # a PLE layer's cache has two more slots
+        c1, c2 = ArraysCache(2), ArraysCache(4)
         c_pad = ArraysCache(2, left_padding = [1])
         with decode.inference_scopes(gdn, ("speculative",)) if use_scope else contextlib.nullcontext():
             if use_scope:

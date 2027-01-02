@@ -2967,7 +2967,7 @@ def _overlapped_prefill(generate_step):
         tree.body.insert(start, ast.parse(
             f"from {__name__} import _can_merge_last_token as _unsloth_can_merge, _prefill_loop_continues as _unsloth_more, _prefill_final_step as _unsloth_final_step"
         ).body[0])
-    if holder is not None and len(last) == 1:   # sliced after the submit, the last token could not be read before the submitted chunk ends
+    if holder is not None and len(last) == 1:
         last[0].value = ast.parse("_unsloth_last if input_ids.shape[1] else input_ids", mode = "eval").body   # an image can use the tokens up
         read = ast.parse("_unsloth_last = mx.array(input_ids[:, -1:].tolist(), input_ids.dtype)").body
         chunked.body[:0] = read if holder is chunked else [ast.If(guard, read, [])]

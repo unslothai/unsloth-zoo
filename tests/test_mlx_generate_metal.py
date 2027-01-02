@@ -5435,7 +5435,7 @@ def test_qwen4_prefill_keeps_wide_residuals_between_layers(monkeypatch):
         assert seen == [2, 4, 2, 0, 2, 4, 2] and len(additions) == 2
         outputs.clear()
         lm.model(ids, cache = lm.make_cache(), capture_layer_ids = [0, 2], hidden_sink = (taps := []))
-        for tap, index in zip(taps, (0, 3), strict = True):  # The PLE layer sums the second layer's output once more.
+        for tap, index in zip(taps, (0, 3), strict = True):
             assert tap.dtype == mx.bfloat16 and same(tap, lm.model.hyper_connection_mixer(outputs[index].astype(mx.bfloat16)))
     assert all("_unsloth_hc_successor" not in vars(layer) for layer in lm.model.layers)
     assert {key[:2] for key in verdicts if key[0] in ("wide read", "plain read")} == {("wide read", 2), ("wide read", 4), ("plain read", mx.float32)} and all(verdicts.values())
@@ -5466,9 +5466,9 @@ def test_qwen4_wide_prefill_respects_changed_bindings_and_promoted_branches(monk
             change.setitem(layer, "mlp", lambda x: mx.zeros(x.shape, mx.float32))
             result = layer(x, ids, None, None, None)
             assert result.dtype == mx.float32 and mx.array_equal(result, x + delta.reshape(x.shape)).item()
-        with monkeypatch.context() as change:   # a branch of one row broadcasts, which the kernels cannot read
+        with monkeypatch.context() as change:
             change.setitem(layer, "mlp", mx.zeros_like), change.setitem(following, "self_attn", lambda x, **kw: x[:, :1])
-            each, one = ((change.setitem(layer, "linear_attn", lambda x, rows = rows, **kw: mx.ones((1, rows, x.shape[-1]), x.dtype)), layer(x, ids, None, None, None))[1] for rows in (128, 1))   # the first settles the checks
+            each, one = ((change.setitem(layer, "linear_attn", lambda x, rows = rows, **kw: mx.ones((1, rows, x.shape[-1]), x.dtype)), layer(x, ids, None, None, None))[1] for rows in (128, 1))
             assert mx.array_equal(one, each).item() and following(each, ids, "causal", None, None).dtype == mx.bfloat16
         h = following(x, ids, "causal", lm.make_cache()[1], None)
         monkeypatch.setitem(third.ple, "norm_query", lambda h, norm = third.ple.norm_query: h.__setitem__((0, slice(11, None)), 0) or norm(h))
@@ -5508,7 +5508,7 @@ def test_qwen4_wide_prefill_scope_and_partial_traversals(monkeypatch):
         mx.synchronize()
         held = mx.get_active_memory()
         del tap
-        assert x.nbytes <= held - mx.get_active_memory() < 1.25 * x.nbytes   # an unread tap keeps the BF16 sum, not its FP32 operands
+        assert x.nbytes <= held - mx.get_active_memory() < 1.25 * x.nbytes
         for edit, *value in ((operator.setitem, (0, slice(11, None), slice(41, None)), 0), (operator.iadd, 1), (operator.ipow, 2),
                              (operator.imatmul, 2 * mx.eye(x.shape[-1], dtype = x.dtype))):
             plain = mx.array(hooked := first(x))
@@ -5524,7 +5524,7 @@ def test_qwen4_wide_prefill_scope_and_partial_traversals(monkeypatch):
     for name in ("linear_attn", "mlp"):
         monkeypatch.setitem(layer, name, lambda x, run = layer[name], **kw: held.append(run(x, **kw)) or held[-1])
     with inference.fused_qwen4_prefill(lm):
-        for index in range(3):   # a caller edits an array it passed in or returned
+        for index in range(3):
             held[:] = [mx.array(x)]
             carried = first(held[0])
             held[index][...] = 0

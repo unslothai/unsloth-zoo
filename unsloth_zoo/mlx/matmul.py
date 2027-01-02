@@ -647,7 +647,6 @@ def bulk_qmv_supported(w, scales, biases, group_size, bits, mode):
 
 
 def bulk_qmv(x, w, scales, biases, group_size, bits):
-    """`gather_qmm` of each row of x against w."""
     M, N = x.shape[0], w.shape[0]
     outs = 4 if N % 4 == 0 else N
     return _bulk_qmv_kernel()(

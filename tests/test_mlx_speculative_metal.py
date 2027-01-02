@@ -3803,7 +3803,7 @@ def test_qwen4_prefill_prepares_queries_and_keys_in_one_kernel_bit_for_bit(monke
         assert all(_same(want, prefilled(image = image)) for image, want in enumerate(stock)) and not _same(*stock)
     layers = sum(not layer.is_linear for layer in lm.layers)
     text, image = calls[0][1], calls[-1][1]
-    assert calls == [(rows, kind) for kind in (text, image) for rows in (40, 33) for _ in range(layers)]   # one pipeline each for every length
+    assert calls == [(rows, kind) for kind in (text, image) for rows in (40, 33) for _ in range(layers)]
     assert text[-1] == ("POS3", False) and image[-1] == ("POS3", True) and list(inference._PREP_QK_VERDICTS.values()) == [True] * 2
     assert not any("_prepare_projected_qkv" in vars(type(layer.self_attn)) for layer in lm.layers if not layer.is_linear)
 
@@ -3820,7 +3820,6 @@ def test_qwen4_prefill_reads_each_gate_weight_once_for_several_rows_bit_for_bit(
     linear = sum(layer.is_linear for layer in lm.layers)
     assert widths.count(8) == 2 * linear and widths.count(1) == len(lm.layers)   # not the 18-row chunk
     assert all(v for k, v in inference._QWEN4_PREFILL_VERDICTS.items() if k[0] == "row projection")
-    # mlx-vlm projects a batch of single tokens with another kernel, which the prefill's checks say nothing about.
     x, layer = mx.random.normal((40, 1, 2048), key = mx.random.key(3)).astype(mx.bfloat16), lm.layers[0]
     stock = (single := lambda: [*(read := layer.attn_hyper_connection(x)), layer.linear_attn(read[0]), layer.mlp(read[0])])()
     with inference.fused_moe_router(model), inference.fused_qwen4_prefill(model):
@@ -3842,7 +3841,7 @@ def test_warm_inference_settles_the_checks_of_a_qwen4_prompt_past_one_chunk(monk
 
     chunks, call = [], type(model.language_model).__call__
     monkeypatch.setattr(type(model.language_model), "__call__", lambda self, x, *args, **kwargs: chunks.append(x.shape[1]) or call(self, x, *args, **kwargs))
-    monkeypatch.setattr(model, "generate", lambda ids, **kwargs: served(ids[:, :-1]), raising = False)   # the last token goes alone
+    monkeypatch.setattr(model, "generate", lambda ids, **kwargs: served(ids[:, :-1]), raising = False)
     inference.warm_inference(model)
     assert model.language_model._position_ids.shape[-1] == chunks[0]
     warmed = {name: dict(getattr(inference, name)) for name in names}
@@ -3855,7 +3854,7 @@ def test_warm_inference_settles_the_checks_of_a_qwen4_prompt_past_one_chunk(monk
 def _prefilled(lm, tokens, *ends, image = False):
     from mlx_vlm.models.cache import make_prompt_cache
     cache = make_prompt_cache(lm)
-    where = lambda a, b: dict(position_ids = mx.stack([mx.arange(a, b) // n for n in (1, 3, 5)])[:, None]) if image else {}   # axes apart, as an image's
+    where = lambda a, b: dict(position_ids = mx.stack([mx.arange(a, b) // n for n in (1, 3, 5)])[:, None]) if image else {}
     logits = [lm(mx.array([tokens[a:b]]), cache = cache, **where(a, b)).logits for a, b in zip((0, *ends), ends)]
     return _state(SimpleNamespace(logits = logits, hidden_states = None), cache)
 
@@ -5601,7 +5600,7 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
     with patch.object(generate, "_int8_prefill", wraps=generate._int8_prefill) as checked:
         stock, early = run(False), built.count(0)
         overlapped = run(True)
-        assert built.count(0) == early + 1   # the last token, on the host before anything is submitted
+        assert built.count(0) == early + 1
         assert not checked.called
         with patch.object(inference, "_INT8_PREFILL_CHECKS", ContextVar("checks", default=True)):
             assert run(True)[0] == stock[0]
@@ -5619,7 +5618,7 @@ def test_only_the_last_prefill_chunk_overlaps_the_first_token_step(request, monk
         monkeypatch.setattr(dispatch, "generate_step", ar.generate_step)
         unchunked, early = run(False, step = None), built.count(0)
         monkeypatch.setattr(dispatch, "generate_step", generate._overlapped_prefill(ar.generate_step))
-        assert run(True, step = None)[::2] == unchunked[::2] and built.count(0) == early   # no chunk, no early read
+        assert run(True, step = None)[::2] == unchunked[::2] and built.count(0) == early
         assert generate._overlapped_prefill(functools.wraps(ar.generate_step)(lambda *args, **kwargs: None)) is None
         # An image is one token and many embeddings, so its chunks can use the tokens up before the last step.
         embed, call, sizes = model.get_input_embeddings, type(model.language_model).__call__, []
