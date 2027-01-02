@@ -36,7 +36,6 @@ def has_transparency(image):
 
 
 def patch_transformers_palette_alpha():
-    """GRPO, DPO and inference give pictures to the processor itself, which looks for the alphas only in `info`."""
     try:
         from transformers.image_transforms import convert_to_rgb as original
     except ImportError:
@@ -55,12 +54,11 @@ def patch_transformers_palette_alpha():
 
 
 def patch_vllm_palette_alpha():
-    """vLLM converts the pictures of a rollout itself: they must match what the training step sees."""
     try:
         from vllm.multimodal import image as vllm_image
         original = vllm_image._has_transparency
     except (ImportError, AttributeError):
-        return  # older vLLM leaves it to the processor
+        return
     if getattr(original, "_unsloth_palette_alpha", False): return
 
     @functools.wraps(original)
