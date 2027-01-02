@@ -862,7 +862,50 @@ def _draws_seeded(sampling: SamplingParams) -> bool:
     return sampling.seed is not None and sampling.temperature != 0
 
 
-def _seeded_sampler(sample_utils_module, params: SamplingParams):
+_SAMPLING_ORDER = {"mlx_lm.sample_utils": {
+    "make_sampler": "8784a713be333636", "apply_top_p": "00bb7ac00e48507e", "apply_top_k": "7997b762c61a1d8b",
+}}
+
+
+def _ordered_filter(module, params, factory):
+    if (not params.temperature or not 0 < params.top_p < 1 or params.min_p or not 0 < params.top_k <= 128
+            or module is None or module is not sys.modules.get("mlx_lm.sample_utils")
+            or factory is not getattr(module, "make_sampler", None)):
+        return None
+    import mlx.core as mx
+    from .attention import mlx_setting
+    from .inference import _bindings_intact, _resolved_bindings
+
+    # On this Metal backend argpartition uses the same stable order as argsort.
+    if getattr(mx, "__version__", None) != "0.33.0" or not mx.metal.is_available():
+        return None
+    if params.top_p < 2 * mx.finfo(mx.float32).smallest_normal:
+        return None
+    bindings = _resolved_bindings(_SAMPLING_ORDER, report=False)
+    if not bindings:
+        return None
+
+    from .matmul import filter_16bit, top_p_offset
+
+    def apply(x):
+        if (not isinstance(x, mx.array) or x.ndim != 2 or x.shape[0] != 1 or x.shape[1] < 32768
+                or x.dtype not in (mx.bfloat16, mx.float16, mx.float32) or mx.default_device() != mx.gpu
+                or not mlx_setting("MLX_METAL_RUNTIME_COMPILE", 1) or not _bindings_intact(bindings)):
+            return None
+        k = params.top_k
+        if x.dtype != mx.float32 and x.size < 2**31:
+            return filter_16bit(x, params.top_p, k)
+        order = mx.argsort(-x, axis=-1)
+        ascending = mx.take_along_axis(x, order[..., ::-1], axis=-1)
+        cutoff = mx.take_along_axis(ascending, top_p_offset(ascending, params.top_p), axis=-1)
+        top = ascending[..., -k:][..., ::-1]
+        return mx.put_along_axis(mx.full(x.shape, -mx.inf, dtype=x.dtype), order[..., :k],
+                                 mx.where(top < cutoff, -mx.inf, top), axis=-1)
+
+    return apply
+
+
+def _seeded_sampler(sample_utils_module, params: SamplingParams, ordered=None):
     """``make_sampler``'s chain drawing from a request key instead of global RNG."""
     import mlx.core as mx
 
@@ -880,10 +923,13 @@ def _seeded_sampler(sample_utils_module, params: SamplingParams):
     state = {"key": mx.random.key(params.seed)}
 
     def sampler(logprobs):
-        for stage in stages:
-            logprobs = stage(logprobs)
+        filtered = ordered(logprobs) if ordered is not None else None
+        if filtered is None:
+            filtered = logprobs
+            for stage in stages:
+                filtered = stage(filtered)
         state["key"], subkey = mx.random.split(state["key"])
-        return mx.random.categorical(logprobs * (1 / params.temperature), key=subkey)
+        return mx.random.categorical(filtered * (1 / params.temperature), key=subkey)
 
     return sampler
 
@@ -893,14 +939,25 @@ def _sampler_key(params: SamplingParams):
 
 
 def _sampler_for(sample_utils_module, params: SamplingParams, make_sampler):
+    ordered = _ordered_filter(sample_utils_module, params, make_sampler)
     if _draws_seeded(params):
-        return _seeded_sampler(sample_utils_module, params)
-    return make_sampler(
+        return _seeded_sampler(sample_utils_module, params, ordered)
+    stock = make_sampler(
         temp=params.temperature,
         top_p=params.top_p,
         top_k=params.top_k,
         min_p=params.min_p,
     )
+    if ordered is None:
+        return stock
+
+    def sampler(logprobs):
+        filtered = ordered(logprobs)
+        if filtered is None:
+            return stock(logprobs)
+        return sample_utils_module.categorical_sampling(filtered, params.temperature)
+
+    return sampler
 
 
 def _sequential_history(processor):
@@ -2303,14 +2360,7 @@ class _TextBatchSession:
             _require_batched_draw(params)
         sampler = (
             self._shared_draw if self._draws is not None
-            else _filtered_draw(_seeded_sampler(adapter.sample_utils, params), defaults.draw_filter)
-            if params.seed is not None
-            else _filtered_draw(adapter.make_sampler(
-                temp=params.temperature,
-                top_p=params.top_p,
-                top_k=params.top_k,
-                min_p=params.min_p,
-            ), defaults.draw_filter)
+            else _filtered_draw(_sampler_for(adapter.sample_utils, params, adapter.make_sampler), defaults.draw_filter)
         )
         try:
             uids = self.generator.insert(
@@ -4358,16 +4408,7 @@ class _VLMBatchAdapter:
             logits_processors=_row_processors(request),
             **_kv_quant_options(self.defaults),
             **_prefill_step_option(self.defaults, model=self.model),
-            sampler=(
-                _seeded_sampler(self.sample_utils, sampling)
-                if _draws_seeded(sampling)
-                else self.make_sampler(
-                    temp=sampling.temperature,
-                    top_p=sampling.top_p,
-                    top_k=sampling.top_k,
-                    min_p=sampling.min_p,
-                )
-            ),
+            sampler=_sampler_for(self.sample_utils, sampling, self.make_sampler),
         )
         progress = _PromptProgress.of(request)
         if progress is not None:
@@ -4434,7 +4475,6 @@ class _VLMBatchAdapter:
         row_sampling = [
             request.sampling or self.defaults.sampling for request in chunk
         ]
-        sampling = row_sampling[0]
         defaults = self.defaults
         if defaults.batched_draws:
             for params in row_sampling:
@@ -4460,12 +4500,6 @@ class _VLMBatchAdapter:
         options = {
             "prefill_batch_size": self.defaults.prefill_batch_size,
             "completion_batch_size": self.defaults.completion_batch_size,
-            "sampler": self.make_sampler(
-                temp=sampling.temperature,
-                top_p=sampling.top_p,
-                top_k=sampling.top_k,
-                min_p=sampling.min_p,
-            ),
         }
         row_sampler = None
         if any(_draws_seeded(params) for params in row_sampling) or len(
@@ -4478,7 +4512,7 @@ class _VLMBatchAdapter:
                 warp=defaults.logits_warp or defaults.draw_filter,  # never both: capture takes no logits_warp here
                 batched=defaults.batched_draws,
             )
-            options["sampler"] = row_sampler
+        options["sampler"] = row_sampler or _sampler_for(self.sample_utils, row_sampling[0], self.make_sampler)
         if "compute_logprobs" in self.constructor_params:
             options["compute_logprobs"] = not defaults.token_ids_only or defaults.logprob_arrays
         if defaults.logprob_top_k:
