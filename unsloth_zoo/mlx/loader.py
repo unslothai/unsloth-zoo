@@ -9275,6 +9275,10 @@ def _mlx_generate_vlm(self, *args, **kwargs):
         else:
             max_tokens = 256
 
+    if batch.get("repetition_penalty") is not None:
+        # As transformers: the whole prompt and reply, not mlx-vlm's last 20 tokens.
+        batch.setdefault("repetition_context_size", len(prompt_ids) + max_tokens)
+
     if "temp" in batch and "temperature" not in batch:
         batch["temperature"] = batch.pop("temp")
     if do_sample is False:

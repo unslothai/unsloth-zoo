@@ -1745,6 +1745,31 @@ def test_public_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
         assert float(out[0, 0]) == 0.5 and float(out[0, 79]) == 1.0
 
 
+def test_public_vision_generate_repetition_penalty_sees_the_whole_history(monkeypatch):
+    import unsloth_zoo.mlx.loader as loader
+    mx = pytest.importorskip("mlx.core")
+    sample_utils = pytest.importorskip("mlx_vlm.sample_utils")
+    seen = []
+
+    def stream_generate(*args, **kwargs):
+        seen.append({key: value for key, value in kwargs.items() if key.startswith("repetition")})
+        yield types.SimpleNamespace(token = 2, finish_reason = "stop")
+
+    monkeypatch.setattr(importlib.import_module("mlx_vlm"), "stream_generate", stream_generate)
+    tokenizer = types.SimpleNamespace(bos_token = None, eos_token_ids = {2})
+    model = types.SimpleNamespace(_tokenizer = tokenizer, _is_vlm_model = True, config = None,
+                                  _processor = types.SimpleNamespace(tokenizer = tokenizer))
+    prompt, generated = list(range(30)), list(range(40, 65))
+    loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, repetition_penalty = 2.0)
+    loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, repetition_penalty = 2.0, repetition_context_size = 5)
+    loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40)
+    for options, penalized in ((seen[0], prompt + generated), (seen[1], generated[-5:])):
+        (processor,) = sample_utils.make_logits_processors(**options)
+        out = processor(mx.array(prompt + generated), mx.ones((1, 80)))
+        assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(penalized)
+    assert seen[2] == {}
+
+
 def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):
     import unsloth_zoo.mlx.loader as loader
     pytest.importorskip("mlx.core")
