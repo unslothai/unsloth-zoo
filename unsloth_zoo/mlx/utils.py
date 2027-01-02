@@ -19444,8 +19444,10 @@ def _save_tokenizer(tokenizer, path):
         tokenizer.save_pretrained(str(path))
 
 
-def _save_vlm_processor_assets(processor, path, sources=()):
+def _save_vlm_processor_assets(processor, path, sources=(), adapter_format="mlx"):
     path = Path(path)
+    source_dir = next((source for source in reversed(sources) if source is not None), None)
+    before = {} if _holds_whole_model(path) else _own_text_files(source_dir, path)
     failures = []
     saved = set()
     asset_names = set()
@@ -19550,20 +19552,19 @@ def _save_vlm_processor_assets(processor, path, sources=()):
         except Exception as error:
             failures.append(f"processor_config.json: {error}")
 
+    if native_saved:
+        _drop_unchanged_text_files(source_dir, path, before)
     for source in sources:
         if source is None:
             continue
         try:
-            source = Path(source)
-            copy_assets(source, source_only=True)
-            config = source / "config.json"
-            target = path / "config.json"
-            if (config.is_file() and not valid_asset(target)
-                    and _asset_link_stays_in_the_model(config, source)):
-                json.loads(config.read_text())
-                shutil.copy2(config, target)
+            copy_assets(Path(source), source_only=True)
         except Exception as error:
             failures.append(f"processor source: {error}")
+    try:
+        _settle_adapter_config(path, sources, adapter_format)
+    except Exception as error:
+        failures.append(f"config.json: {error}")
     if failures:
         print("Unsloth: Adapter saved; processor assets recovered where available: "
               + "; ".join(dict.fromkeys(failures)))
@@ -19575,26 +19576,88 @@ def _save_vlm_processor_assets(processor, path, sources=()):
 _OWN_TEXT_FILES = ("generation_config.json", "special_tokens_map.json", "chat_template.jinja", "tokenizer.model")
 
 
-def _save_tokenizer_and_sidecars(tokenizer, src_path, path):
+def _own_text_files(src_path, path):
+    if not src_path or not os.path.isdir(src_path) or not os.path.isdir(path) or os.path.samefile(src_path, path):
+        return {}
+    return {
+        name: (st.st_mtime_ns, st.st_size, st.st_ino)
+        for name in _OWN_TEXT_FILES if (path / name).is_file() for st in [(path / name).stat()]
+    }
+
+
+def _remove_earlier_file(file):
+    try:
+        file.unlink(missing_ok=True)
+        return True
+    except OSError as error:
+        print(f"Unsloth: Warning: could not remove {file} from an earlier save: {error}")
+        return False
+
+
+def _holds_whole_model(folder):
+    return os.path.isdir(folder) and any(
+        name.endswith((".safetensors", ".gguf", ".npz", ".h5", ".msgpack", ".onnx", ".index.json"))
+        or name.startswith(("pytorch_model", "consolidated"))
+        for name in os.listdir(folder)
+        if not name.startswith(("adapter", "optimizer_state.")) and not name.endswith("_adapters.safetensors")
+        and name not in ("mtp_head.safetensors", "reference.safetensors")
+    )
+
+
+def _is_model_config(file):
+    if not file.exists():
+        return True  # a dead link
+    try:
+        text = file.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    try:
+        config = json.loads(text)
+    except ValueError:
+        return not text.strip() or '"model_type"' in text or '"architectures"' in text
+    return isinstance(config, dict) and "model_type" in config
+
+
+def _drop_unchanged_text_files(src_path, path, before):
     """A reused folder keeps no stop tokens, chat template or vocabulary of the model saved there before."""
-    def stamps():
-        return {
-            name: (st.st_mtime_ns, st.st_size, st.st_ino)
-            for name in _OWN_TEXT_FILES if (path / name).is_file() for st in [(path / name).stat()]
-        }
+    after = _own_text_files(src_path, path)
+    return [name for name, stamp in before.items() if after.get(name) == stamp and _remove_earlier_file(path / name)]
 
-    known = bool(src_path) and os.path.isdir(src_path) and not os.path.samefile(src_path, path)
-    before = stamps() if known else {}
+
+def _save_tokenizer_and_sidecars(tokenizer, src_path, path, adapter=False):
+    before = {} if adapter and _holds_whole_model(path) else _own_text_files(src_path, path)
     _save_tokenizer(tokenizer, path)
-    after = stamps()
-    for name, stamp in before.items():
-        if after.get(name) == stamp:
-            (path / name).unlink()
+    dropped = _drop_unchanged_text_files(src_path, path, before)
     if src_path is not None:
-        _copy_source_sidecars(src_path, path)
+        _copy_source_sidecars(src_path, path, names=dropped if adapter else None)
 
 
-def _copy_source_sidecars(src_path, path):
+def _settle_adapter_config(folder, sources, adapter_format, add=True):
+    """config.json beside a LoRA: the base model's in the MLX format, none in the PEFT format, since Transformers 5 would look for a whole model there."""
+    folder = Path(folder)
+    target = folder / "config.json"
+    if os.path.lexists(target):
+        if _holds_whole_model(folder) or not _is_model_config(target):
+            return
+    elif not add:
+        return
+    if adapter_format == "peft":
+        _remove_earlier_file(target)
+        return
+    for source in sources:
+        if source is None:
+            continue
+        config = Path(source) / "config.json"
+        if config.is_file() and _asset_link_stays_in_the_model(config, source):
+            data = config.read_bytes()
+            json.loads(data)
+            # Removed first: it may be a link into another model's folder.
+            if not (target.is_file() and target.read_bytes() == data) and _remove_earlier_file(target):
+                shutil.copyfile(config, target)
+            return
+
+
+def _copy_source_sidecars(src_path, path, names=None):
     copied = 0
     src_path = Path(src_path)
     path = Path(path)
@@ -19604,6 +19667,8 @@ def _copy_source_sidecars(src_path, path):
         if not source.is_file():
             continue
         name = source.name
+        if names is not None and name not in names:
+            continue
         if name in _CORE_SAVE_FILENAMES or name == "adapter_config.json":
             continue
         if name in _PACKED_QUANT_SIDECARS:
@@ -20254,10 +20319,7 @@ def _remove_earlier_weights(directory, keep):
     for name in os.listdir(directory):
         if name in keep or not (name == "hf_quant_config.json" or MLX_WEIGHT.fullmatch(name)):
             continue
-        try:
-            (directory / name).unlink()
-        except OSError as error:
-            print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
+        _remove_earlier_file(directory / name)
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
@@ -20478,10 +20540,11 @@ def _push_lora_adapters_to_hub(
         "vocab.json",
         "merges.txt",
         "spiece.model",
-        "config.json",
         "generation_config.json",
         ".gitattributes",
     ]
+    if adapter_format != "peft":
+        _lora_allow_patterns.append("config.json")
     if keep_card is False:
         _lora_allow_patterns.append("README.md")
 
@@ -20678,7 +20741,10 @@ def save_pretrained_merged(
                 model, save_directory, save_mlx, repo if there == "peft" else None,
             )
         try:
-            _save_tokenizer(tokenizer, save_directory)
+            src_path = _get_src_path(model)
+            sources = (getattr(model, "_config_src_path", None), src_path)
+            _settle_adapter_config(save_directory, sources, adapter_format, add=False)
+            _save_tokenizer_and_sidecars(tokenizer, src_path, Path(save_directory), adapter=True)
         except Exception:
             pass
     else:
