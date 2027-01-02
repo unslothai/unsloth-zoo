@@ -11874,7 +11874,6 @@ def _stack_ragged(arrays):
 
 
 class _MLXStepTrainer:
-    """The loop for models with their own loss: subclasses build the `_step` it runs, and may change the batches, optimizer or reporting."""
 
     def __init__(
         self,
@@ -11939,7 +11938,6 @@ class _MLXStepTrainer:
         return {key: (set(names), self._new_optimizer(decay if key[1] else 0.0)) for key, names in groups.items()}
 
     def _in_head(self, name):
-        """Whether a weight trains at `head_learning_rate`."""
         return False
 
     def _new_optimizer(self, weight_decay):
@@ -11977,7 +11975,6 @@ class _MLXStepTrainer:
         if on_eval and "eval_loss" in logs:
             on_eval(self.state.global_step, logs["eval_loss"], None)
         elif on_step and "learning_rate" in logs:
-            # This loop counts no tokens.
             on_step(self.state.global_step, self.state.max_steps, logs["loss"], logs["learning_rate"], 0.0, logs["peak_memory_gb"], 0.0, 0, logs.get("grad_norm"))
 
     def _step(self, compiled = False):
@@ -12031,7 +12028,6 @@ class _MLXStepTrainer:
         return metrics
 
     def predict(self, test_dataset, metric_key_prefix = "test"):
-        """The predictions and labels of `test_dataset`, with its metrics."""
         metrics, predictions, labels = self._evaluation(test_dataset, metric_key_prefix, keep = True)
         self._event("on_predict", metrics = metrics)
         return _PredictionOutput(predictions, labels, metrics)
@@ -12271,7 +12267,6 @@ class _MLXStepTrainer:
 
 
 class MLXDecisionTrainer(_MLXStepTrainer):
-    """Trains a decision model on soft cross-entropy over each decision's option logits."""
 
     def __init__(
         self,
@@ -12329,7 +12324,6 @@ class MLXDecisionTrainer(_MLXStepTrainer):
         if accumulation > 1:
             order.insert(0, order.pop(order.index(max(order, key = lengths.__getitem__))))
         batches = self._batches(order, size)
-        # Clef and d1 run one record at a time: micro-batches would save no memory and skew a question's weight.
         return [sum(batches[i : i + accumulation], []) for i in range(0, len(batches), accumulation)]
 
     def _accumulation(self):

@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""On real MLX: the reward model, its TRL preprocessing and pairwise loss, and the reward trainer."""
-
 from __future__ import annotations
 
 import json
@@ -76,7 +74,6 @@ def _hf_last_token(ids, pad):
 
 
 def test_reward_reads_the_token_transformers_reads():
-    # Row 1 ends with a pad-equal token and holds one inside; row 2 is padding alone.
     ids = mx.array([[5, 6, 7, PAD], [5, PAD, 7, PAD], [PAD, PAD, PAD, PAD], [9, 9, 9, 9]])
     assert _sequence_ends(ids, PAD).tolist() == _hf_last_token(ids, PAD).tolist()
     model = MLXRewardModel(_decoder(), pad_token_id = PAD)
@@ -87,9 +84,9 @@ def test_reward_reads_the_token_transformers_reads():
     assert MLXRewardModel(gpt, pad_token_id = PAD)(ids).shape == (4, 1), "GPT-2 names its width n_embd, here equal to its vocabulary"
     neox = gpt_neox.Model(gpt_neox.ModelArgs("gpt_neox", 16, 8, 2, 1, 1e-5, VOCAB, 10000.0, 1.0))
     linear_to_lora_layers(neox, 1, {"rank": 2, "scale": 1.0, "dropout": 0.5, "keys": ["mlp.dense_h_to_4h", "attention.query_key_value"]})
-    [setattr(m, "lora_b", mx.ones_like(m.lora_b)) for _, m in neox.named_modules() if hasattr(m, "lora_b")]  # dropout now bites
+    [setattr(m, "lora_b", mx.ones_like(m.lora_b)) for _, m in neox.named_modules() if hasattr(m, "lora_b")]
     (frozen := next(m for _, m in neox.named_modules() if isinstance(m, nn.Dropout))).eval()
-    with pytest.raises(ValueError, match = "hidden states"):  # its hidden-state path ends at the logits
+    with pytest.raises(ValueError, match = "hidden states"):
         MLXRewardModel(neox)
     assert neox.training and not frozen.training, "each module's mode is restored"
 
@@ -110,7 +107,6 @@ def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs(
             {"input_ids_chosen": [PAD, PAD, 2, 3], "attention_mask_chosen": [0, 0, 1, 1], "input_ids_rejected": [5, 4, PAD, PAD], "attention_mask_rejected": [1, 1, 0, 0]}]
     assert prepare_reward_dataset(rows, _Tokenizer(), max_length = 3) == [
         {"chosen_ids": [2, 3], "rejected_ids": [4]}, {"chosen_ids": [2, 3, 5], "rejected_ids": [4], "margin": 0.5}, {"chosen_ids": [2, 3], "rejected_ids": [5, 4]}]
-    # An eos_token override reaches chat templates that render eos_token.
     tokenizer = _Tokenizer()
     tokenizer.chat_template = "{% for m in messages %}{{ m['content'] }} {% endfor %}{{ eos_token }}"
     chat = [{"chosen": [{"role": "user", "content": "t5"}], "rejected": [{"role": "user", "content": "t6"}],
@@ -120,7 +116,6 @@ def test_dataset_accepts_every_trl_tokenized_column_layout_and_drops_long_pairs(
     assert prepare_reward_dataset(parts, tokenizer, eos_token = "t9") == [{"chosen_ids": [5, 9], "rejected_ids": [6, 9]}]
     chat[0]["chat_template_kwargs"] = {"truncation": True, "max_length": 1}
     assert prepare_reward_dataset(chat, tokenizer, max_length = 1) == [{"chosen_ids": [5], "rejected_ids": [6]}]
-    # Some processors hold the chat template that their tokenizer lacks.
     template, tokenizer.chat_template, chat[0]["chat_template_kwargs"] = tokenizer.chat_template, None, {}
     processor = SimpleNamespace(tokenizer = tokenizer, chat_template = template)
     processor.apply_chat_template = lambda messages, **kwargs: tokenizer.apply_chat_template(messages, chat_template = template, **kwargs)
@@ -244,7 +239,7 @@ def test_media_pairs_follow_both_sides_and_their_own_pixels(tmp_path):
 def test_tokens_after_a_media_prompt_see_its_last_tokens_images_and_continue_its_positions():
     from types import SimpleNamespace
 
-    mask = mx.array([[[[1], [0]], [[1], [1]]]])  # two prompt tokens, two images
+    mask = mx.array([[[[1], [0]], [[1], [1]]]])
     batch = {"input_ids": mx.array([[2, 3]]), "cross_attention_mask": mask}
     grown = reward.with_tokens(batch, mx.array([[2, 3, 4, PAD]]), SimpleNamespace(model_type = "mllama"), 3)
     assert grown["cross_attention_mask"].tolist() == [[[[1], [0]], *[[[1], [1]]] * 3]] and batch["cross_attention_mask"] is mask
@@ -329,7 +324,7 @@ def test_evaluate_tokenizes_raw_rows_and_reads_rewards_before_the_metrics_hook(t
     held = trainer.evaluate()
     assert held["eval_held_picked"] == held["eval_accuracy"] == trainer.evaluate("held")["eval_accuracy"] == metrics["eval_accuracy"]
     trainer.compute_metrics = lambda prediction: {"accuracy": -1.0}
-    # As TRL 1.x: built-ins log as eval_* whatever the prefix, replacing a same-named custom metric only there.
+    # As TRL 1.x: built-ins log as eval_* whatever the prefix.
     split = trainer.evaluate()
     assert split["eval_held_accuracy"] == -1.0 and split["eval_accuracy"] == metrics["eval_accuracy"]
     other = trainer.evaluate(eval_dataset = rows, metric_key_prefix = "heldout")
@@ -337,7 +332,7 @@ def test_evaluate_tokenizes_raw_rows_and_reads_rewards_before_the_metrics_hook(t
     trainer._update_callback_best_metric = (best := []).append
     trainer.evaluate(eval_dataset = {"a": rows, "b": rows[:2]})
     assert len(best) == 1 and {"eval_a_loss", "eval_b_loss"} <= set(best[0])
-    trainer.compute_metrics = lambda prediction: (  # a metrics hook that itself predicts
+    trainer.compute_metrics = lambda prediction: (
         setattr(trainer, "compute_metrics", None) or {"accuracy": -1.0, "inner": trainer.predict(rows[:2]).metrics["test_accuracy"]})
     assert trainer.evaluate(eval_dataset = rows)["eval_accuracy"] == metrics["eval_accuracy"]
     trainer.compute_metrics = trainer.preprocess_logits_for_metrics = None
@@ -377,7 +372,7 @@ def test_head_saves_need_a_tokenizer_and_leave_the_model_as_it_was(tmp_path):
     quantized.freeze()
     MLXRewardModel(quantized, pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
     assert isinstance(quantized.layers[0].self_attn.q_proj, nn.QuantizedLinear) and quantized.training, "saving left the live model as it was"
-    # A private save stays private, also when the new weights have another name.
+    # A private save stays private, even under another weights name.
     (head := tmp_path / "head" / "reward_head.safetensors").chmod(0o600)
     (tmp_path / "head" / "model.safetensors").chmod(0o640)
     MLXRewardModel(_decoder(), pad_token_id = PAD).save_pretrained(tmp_path / "head", _Tokenizer())
@@ -497,7 +492,7 @@ def test_custom_collators_and_pad_multiples_train_as_native_batches(tmp_path):
 
     try:
         from trl.trainer.utils import RewardDataCollatorWithPadding as own
-    except ImportError:  # newer TRL has none
+    except ImportError:
         own = None
 
     native = losses("native")
@@ -566,7 +561,7 @@ def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, mo
     # The classifier pads with 9, not the tokenizer's pad: its own config decides which token scores.
     classifier = AutoModelForSequenceClassification.from_pretrained(base, num_labels = 1, pad_token_id = 9).eval()
     classifier.save_pretrained(tmp_path / "hf")
-    _Tokenizer().save_pretrained(tmp_path / "hf")  # as TRL's save_model writes it
+    _Tokenizer().save_pretrained(tmp_path / "hf")
     loaded, _ = load_reward_model(str(tmp_path / "hf"), dtype = "float32")
     assert np.allclose(mlx_scores(loaded), torch_scores(classifier), atol = 1e-4), "a transformers classifier loads"
     by_name = MLXRewardTrainer(str(tmp_path / "hf"), args = MLXRewardConfig(output_dir = "o", model_init_kwargs = {"dtype": "float32"}), train_dataset = _pairs(4, 0))

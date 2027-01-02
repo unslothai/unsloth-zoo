@@ -14,8 +14,6 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
-"""Reward models on MLX: a scalar head over a language model, trained on TRL RewardTrainer's pairwise objective."""
-
 import contextlib
 import inspect
 import json
@@ -59,15 +57,13 @@ _SAVED_MODEL_FILES = {"config.json", "adapters.safetensors", "adapter_config.jso
 
 def _hf_tokenizer(tokenizer):
     tokenizer = utils._get_processor_tokenizer(tokenizer)
-    # mlx-lm's TokenizerWrapper holds the transformers tokenizer; a transformers fast tokenizer's _tokenizer is the Rust one.
+    # mlx-lm's wrapper holds the transformers tokenizer; a fast tokenizer's `_tokenizer` is its Rust object.
     inner = getattr(tokenizer, "_tokenizer", None)
     return inner if hasattr(inner, "convert_tokens_to_ids") else tokenizer
 
 
 def _stale_saved_files(folder, model, keep_source, tokenizer):
-    """An earlier save's weights, adapters and head (and chat template, when a tokenizer is saved), which a new save
-    replaces, as transformers clears stale shards; with `keep_source`, the folder the model was loaded from loses only
-    its reward head, so adapters saved there keep their base."""
+    """Earlier save's files that a new save replaces; with `keep_source` in the model's own folder, only the replaced head and templates go, so adapters there keep their base."""
     source = getattr(model, "_src_path", None)
     own = keep_source and source is not None and Path(source).resolve() == folder.resolve()
     for item in folder.iterdir():
@@ -79,7 +75,6 @@ def _stale_saved_files(folder, model, keep_source, tokenizer):
 
 
 class _NamingDestination:
-    """stdout for a staged save: messages name the destination, not the scratch folder."""
 
     def __init__(self, stream, scratch, folder):
         self._stream, self._scratch, self._folder = stream, scratch, folder
@@ -93,8 +88,7 @@ class _NamingDestination:
 
 @contextlib.contextmanager
 def _replacing_saved_model(folder, model, keep_source=True):
-    """A scratch folder inside `folder` (same filesystem, writable whenever `folder` is) to save into; once the save
-    succeeds, its files replace the earlier save's, which come back if publishing fails."""
+    """Stage a save in a scratch folder inside `folder` (same filesystem, for `os.replace`); on success its files replace the earlier save's, restored if publishing fails."""
     import shutil
     import tempfile
 
@@ -111,7 +105,6 @@ def _replacing_saved_model(folder, model, keep_source=True):
             yield scratch
         aside, placed = [], []
         try:
-            # A save that writes full weights needs none of the folder's own.
             keep = keep_source and not any(scratch.glob("model*.safetensors"))
             stale = list(_stale_saved_files(folder, model, keep, (scratch / "tokenizer_config.json").is_file()))
             # Weights may replace weights of other names, and must not become readable to more users.
@@ -145,7 +138,6 @@ def _replacing_saved_model(folder, model, keep_source=True):
 
 
 def _check_transformers_layout(folder, model_type):
-    """Refuse an export whose tensors transformers' classifier would not load (names and shapes)."""
     try:
         import torch
     except ImportError as error:
@@ -164,10 +156,9 @@ def _check_transformers_layout(folder, model_type):
         written.update({name: tuple(entry["shape"]) for name, entry in header.items() if name != "__metadata__"})
     wrong = sorted(name for name, value in reference.named_parameters() if written.get(name) != tuple(value.shape))
     if wrong and int(transformers_version.split(".")[0]) >= 5:
-        # It packs some tensors as it loads them, such as experts, so its loader decides.
+        # Transformers 5+ packs some tensors (such as experts) as it loads them, so its loader decides.
         from transformers.utils import is_accelerate_available
 
-        # Without accelerate, which Apple Silicon installs leave out, it has to read the weights.
         device = {"device_map": "meta"} if is_accelerate_available() else {}
         _, info = AutoModelForSequenceClassification.from_pretrained(
             folder, torch_dtype="auto", output_loading_info=True, ignore_mismatched_sizes=True,
@@ -193,7 +184,7 @@ def _save_language_model(model, folder, tokenizer=None):
         _refuse_offloaded(model, "saving full weights", needs_vision=False)
         if tokenizer is None:
             raise ValueError("Unsloth MLX: saving full weights needs the model's tokenizer.")
-        # Weights as they are: the bound save_pretrained writes 16-bit by dequantizing the live model.
+        # Weights as they are: not the bound save_pretrained, which dequantizes the live model to 16-bit.
         with _training_flags_kept(model):
             save_merged_model(model, tokenizer, folder)
         _resave_tokenizer(folder, tokenizer)
@@ -203,7 +194,6 @@ def _save_language_model(model, folder, tokenizer=None):
         save(folder) if save is not None else save_lora_adapters(model, folder)
     if utils._is_vlm_model(model) and tokenizer is not None:
         utils._save_vlm_processor_assets(tokenizer, folder)
-        # Some audio and image processors read their settings from the model config.
         source = getattr(model, "_src_path", None)
         if source and (Path(source) / "config.json").is_file() and Path(source).resolve() != Path(folder).resolve():
             (Path(folder) / "config.json").write_bytes((Path(source) / "config.json").read_bytes())
@@ -212,7 +202,6 @@ def _save_language_model(model, folder, tokenizer=None):
 
 
 def _resave_tokenizer(folder, tokenizer):
-    """save_merged_model copies the source folder's chat templates beside the tokenizer's; only the tokenizer's stay."""
     import shutil
 
     folder = Path(folder)
@@ -263,7 +252,6 @@ def _text_hidden_states(model, input_ids):
     try:
         return _forward_text_hidden_states(model, input_ids)
     except ValueError:
-        # GPTBigCode and NanoChat keep their stack, final norm included, under `transformer`.
         stack = getattr(_get_text_model(model), "transformer", None)
         if stack is None or "mask" in inspect.signature(stack.__call__).parameters:
             raise
@@ -312,7 +300,6 @@ def check_model_inputs(row):
     for name, value in row.items():
         if not _filled(value) or not any(key in name for key in fields):
             continue
-        # Gemma 4 returns these even on plain text. Zero denotes a text token.
         if "token_type_ids" in name and not np.asarray(value).any():
             continue
         extra.append(name)
@@ -395,7 +382,7 @@ def encode_media(row, processor, model, side=None, eos_token=None):
     if eos_token:
         options["eos_token"] = eos_token
     options.update(row.get("chat_template_kwargs") or {})
-    for name in ("tokenize", "add_generation_prompt"):  # the renderer sets these
+    for name in ("tokenize", "add_generation_prompt"):
         options.pop(name, None)
     text = utils._render_vlm_messages(processor, messages, add_generation_prompt=side is None, **options)
     if audio:
@@ -428,7 +415,6 @@ def encode_media(row, processor, model, side=None, eos_token=None):
 
 
 def with_tokens(batch, ids, config, length=None):
-    # Expansion runs once, positions only after the response and padding are in place.
     batch = dict(batch or {})
     prior = batch.get("input_ids")
     if prior is not None:
@@ -439,12 +425,10 @@ def with_tokens(batch, ids, config, length=None):
             if key in batch and batch[key].shape == prior.shape:
                 batch[key] = mx.pad(batch[key], ((0, 0), (0, extra)))
         if extra and "cross_attention_mask" in batch:
-            # Later tokens see the images the prompt's last token sees, as in generation.
             seen = batch["cross_attention_mask"]
             batch["cross_attention_mask"] = mx.concatenate([seen, mx.repeat(seen[:, -1:], extra, axis=1)], axis=1)
         positions = batch.get("position_ids")
         if extra and isinstance(positions, mx.array) and positions.shape[-1] == prior.shape[1]:
-            # The processor's own positions, which the appended text continues.
             steps = positions.max() + mx.arange(1, extra + 1, dtype=positions.dtype)
             batch["position_ids"] = mx.concatenate([positions, mx.broadcast_to(steps, (*positions.shape[:-1], extra))], axis=-1)
     batch["input_ids"] = ids
@@ -465,7 +449,6 @@ def audio_merge(model, batch):
 
 
 class MLXRewardModel(nn.Module):
-    """A language model with a linear score head on a token's final hidden state, as ...ForSequenceClassification."""
 
     def __init__(self, model, num_labels=1, pad_token_id=None, seed=3407):
         super().__init__()
@@ -508,7 +491,6 @@ class MLXRewardModel(nn.Module):
         return _text_hidden_states(self.model, input_ids)
 
     def __call__(self, input_ids, indices=None):
-        """Scores [rows, num_labels] in float32 at `indices`, by default each row's last non-padding token."""
         ids = input_ids["input_ids"] if isinstance(input_ids, dict) else input_ids
         if indices is None and self.pad_token_id is None and ids.shape[0] > 1:
             raise ValueError("Unsloth MLX: cannot score a batch of more than one row without a pad_token_id, as "
@@ -562,13 +544,11 @@ class MLXRewardModel(nn.Module):
         mx.eval(self.score.weight)
 
     def save_pretrained(self, folder, tokenizer=None):
-        """The language model's LoRA adapters (its merged weights when it has none) and the head beside them."""
         with _replacing_saved_model(folder, self.model) as scratch:
             _save_language_model(self.model, scratch, tokenizer)
             self.save_head(scratch)
 
     def save_pretrained_merged(self, folder, tokenizer=None):
-        """Merge adapters into a transformers sequence classifier or a native MLX multimodal reward folder."""
         from transformers.models.auto.modeling_auto import MODEL_FOR_SEQUENCE_CLASSIFICATION_MAPPING_NAMES
 
         tokenizer = tokenizer or getattr(self.model, "_tokenizer", None)
@@ -638,7 +618,6 @@ def _read_config(name, filename, revision=None, token=None):
 
 
 def _holds_adapters_over_itself(name, folder):
-    """`name` is `folder`, or another local folder with adapters saved over its own weights."""
     path = Path(os.fspath(name))
     if path.resolve() == Path(folder).resolve():
         return True
@@ -647,8 +626,6 @@ def _holds_adapters_over_itself(name, folder):
 
 
 def _absolute_base(model):
-    """Local base and source folders as absolute paths, resolved where they were loaded, so later saves name (and keep)
-    the same folders."""
     for name in ("_hf_repo", "_src_path"):
         path = getattr(model, name, None)
         if path and Path(path).is_dir():
@@ -662,17 +639,13 @@ def _is_classifier(name, revision=None, token=None):
 
 
 def _hf_reward_kind(name, revision=None, token=None):
-    """'peft' for a PEFT SEQ_CLS adapter, 'transformers' for a ``*ForSequenceClassification`` checkpoint, else None;
-    reads only the configs, from the folder or the Hub."""
     adapter = _read_config(name, "adapter_config.json", revision, token)
     if adapter is not None:
         return "peft" if str(adapter.get("task_type") or "").upper() == "SEQ_CLS" else None
     return "transformers" if _is_classifier(name, revision, token) else None
 
 
-# PEFT adds these to every SEQ_CLS adapter's modules_to_save, whether or not the model has them.
 _PEFT_HEADS = ("score", "classifier", "pre_classifier")
-# mlx-lm's download patterns leave out adapter weights.
 _CLASSIFIER_FILES = ["*.json", "*.safetensors", "*.py", "*.txt", "*.jinja", "*.tiktoken", "tokenizer.model"]
 
 
@@ -684,9 +657,6 @@ def _download(name, revision=None, token=None):
 
 
 def _causal_copy(source, kind, scratch, token=None):
-    """Write into `scratch` a classifier ("transformers"), a PEFT SEQ_CLS adapter ("peft") or MLX adapters ("adapter")
-    as a causal model: links to its files, the score head taken out of the weights, and an adapter's base, when that
-    is itself a classifier, as its own causal copy. Returns the head, the source's config and that base."""
     from .loader import _adapter_base_revision
 
     scratch.mkdir(parents=True, exist_ok=True)
@@ -721,7 +691,6 @@ def _causal_copy(source, kind, scratch, token=None):
             base = (name, revision, _download(name, revision, token))
             _causal_copy(base[2], "transformers", scratch / "base")
         elif name and _holds_adapters_over_itself(name, source):
-            # Adapters saved into their base's folder: the base is that folder's other files.
             base = (name, revision, Path(os.fspath(name)))
             (scratch / "base").mkdir()
             for item in base[2].iterdir():
@@ -738,8 +707,6 @@ def _causal_copy(source, kind, scratch, token=None):
 
 
 def _load_causal_copy(source, kind, kwargs, name=None, revision=None):
-    """Load `source` through `_causal_copy`, recording where it (or its classifier base) came from, so adapters saved
-    over it name that base and revision."""
     import tempfile
 
     from .loader import FastMLXModel
@@ -757,7 +724,6 @@ def _load_causal_copy(source, kind, kwargs, name=None, revision=None):
 
 
 def _load_sequence_classifier(name, kind, num_labels, kwargs):
-    """A transformers sequence classifier, or a PEFT SEQ_CLS adapter, as a causal model plus its score head."""
     revision = kwargs.pop("revision", None)
     source = _download(name, revision, kwargs.get("token"))
     kwargs.setdefault("load_in_4bit", False)
@@ -776,8 +742,6 @@ def _load_sequence_classifier(name, kind, num_labels, kwargs):
 
 
 def load_reward_model(path, num_labels=None, **kwargs):
-    """A reward model: one `MLXRewardModel.save_pretrained` wrote (its base with adapters, or its weights, and the
-    head), a transformers ``*ForSequenceClassification`` checkpoint, or a PEFT SEQ_CLS adapter, by path or Hub name."""
     from .loader import FastMLXModel, _adapter_base_revision
 
     folder, hub = Path(path), None
@@ -806,7 +770,7 @@ def load_reward_model(path, num_labels=None, **kwargs):
     else:
         model, tokenizer = FastMLXModel.from_pretrained(str(path), **kwargs)
         _absolute_base(model)
-    if hub is not None and not adapter.is_file():  # full weights: adapters trained on them name the repo, not the cache
+    if hub is not None and not adapter.is_file():
         model._hf_repo, model._unsloth_base_revision = hub
     if adapter.is_file():
         tokenizer = _saved_tokenizer(model, folder, tokenizer, kwargs.get("trust_remote_code", False))
@@ -817,8 +781,6 @@ def load_reward_model(path, num_labels=None, **kwargs):
 
 
 def _saved_tokenizer(model, folder, tokenizer, trust_remote_code=False):
-    """The tokenizer saved with adapters, which may hold a chat template's added tokens; the base's embedding tables
-    grow to the trained rows as they did in training."""
     if not (folder / "tokenizer_config.json").is_file():
         return tokenizer
     from mlx_lm.utils import load_tokenizer
@@ -844,7 +806,6 @@ def _saved_tokenizer(model, folder, tokenizer, trust_remote_code=False):
             if hasattr(tokenizer, "chat_template") and not tokenizer.chat_template:
                 tokenizer.chat_template = hf.chat_template
         else:
-            # Legacy processors are tokenizers with a bound image preprocessor.
             for name in ("image_processor", utils._LEGACY_IMAGE_SPEC, "_unsloth_model_type"):
                 if hasattr(tokenizer, name):
                     setattr(hf, name, getattr(tokenizer, name))
@@ -860,8 +821,6 @@ def _saved_tokenizer(model, folder, tokenizer, trust_remote_code=False):
 
 
 def _load_named_model(name, args, quantization_config=None, peft_config=None):
-    """TRL's `model` given by name or path: a saved reward model as saved, else a language model loaded as TRL loads
-    it (full precision for full fine-tuning, `quantization_config` for adapters)."""
     from .loader import FastMLXModel
 
     kwargs = dict(getattr(args, "model_init_kwargs", None) or {})
@@ -892,12 +851,9 @@ def _is_reward_folder(name, revision=None, token=None):
 
 
 def _pattern_targets(model, pattern):
-    """PEFT matches a string target_modules as a regex over full module names; MLX LoRA targets leaf names, so the
-    pattern must pick every linear of each leaf name it picks. A pattern matching nothing stays a bare name."""
     import re
 
-    # Over the text model's linears (experts too), named from the full model as PEFT names them: LoRA here trains
-    # the text model, so a vision tower's projections of the same name are not missed targets.
+    # Text-model linears only, so a vision tower's same-named projections can't trip the check below.
     text = next(name for name, module in model.named_modules() if module is _get_text_model(model))
     linears = [name for name, module in model.named_modules()
                if type(module).__name__.endswith("Linear") and (not text or name.startswith(text + "."))]
@@ -982,7 +938,6 @@ def _media_targets(model, target):
 
 
 def _apply_peft_config(model, peft_config, train_embeddings=False):
-    """PEFT's LoraConfig as the same LoRA (or DoRA) through `FastMLXModel.get_peft_model`."""
     from .loader import FastMLXModel
     kind = getattr(peft_config, "peft_type", "LORA")
     kind = str(getattr(kind, "value", kind)).upper()
@@ -1016,10 +971,8 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
         target, flags, selected = _media_targets(model, target)
     elif isinstance(target, str) and target != "all-linear":
         target = _pattern_targets(model, target)
-    # A SEQ_CLS task saves the score head with the adapters; the reward head trains and saves on its own here.
-    keep = [name for name in getattr(peft_config, "modules_to_save", None) or () if name not in _PEFT_HEADS]
+    keep =[name for name in getattr(peft_config, "modules_to_save", None) or () if name not in _PEFT_HEADS]
     if train_embeddings and "embed_tokens" not in keep:
-        # TRL trains a cloned template's new token rows; MLX trains the embedding they live in.
         keep.append("embed_tokens")
     leaves, trainable = model.leaf_modules(), [name for name, _ in tree_flatten(model.trainable_parameters())]
     try:
@@ -1034,7 +987,6 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
             raise NotImplementedError("Unsloth MLX: these PEFT targets cannot be represented by MLX's layer groups.")
         return adapted
     except BaseException:
-        # Put back the model as it came: every module the attempt replaced, and what was trainable.
         model.update_modules(leaves)
         model.freeze()
         modules = dict(model.named_modules())
@@ -1045,7 +997,6 @@ def _apply_peft_config(model, peft_config, train_embeddings=False):
 
 
 def _resize_token_embeddings(model, size):
-    """Grow the text model's input embeddings (and an untied output head) to `size` rows, new rows at the mean row."""
     if not _grow_embeddings(model, size):
         raise NotImplementedError("Unsloth MLX: cannot find this model's token embeddings to add the template's tokens.")
     _set_vocab_size(model, size)
@@ -1054,14 +1005,12 @@ def _resize_token_embeddings(model, size):
 def _grow_embeddings(model, size):
     from .loader import _cast_embedding_output
     text, config = _get_text_model(model), _model_config(model)
-    # Only token-indexed tables: learned position tables (GPT-2's wpe) keep their rows.
     indexed = {_config_value(config, "vocab_size"), _config_value(config, "vocab_size_per_layer_input")}
     grown = []
     for name, module in text.named_modules():
         if not isinstance(module, (nn.Embedding, nn.QuantizedEmbedding, nn.Linear, nn.QuantizedLinear)):
             continue
         rows, leaf = module.weight.shape[0], name.rsplit(".", 1)[-1]
-        # The output head sits on the text model itself: lm_head, InternLM2's output, GPT-NeoX's embed_out.
         is_head = isinstance(module, (nn.Linear, nn.QuantizedLinear)) and "." not in name
         if rows >= size or rows not in indexed or leaf in ("wpe", "embed_positions", "position_embeddings") or not (
             is_head or isinstance(module, (nn.Embedding, nn.QuantizedEmbedding))
@@ -1076,7 +1025,7 @@ def _grow_embeddings(model, size):
         if is_head:
             bias = module.get("bias")
             replacement = nn.Linear(weight.shape[1], size, bias=bias is not None)
-            if bias is not None:  # Phi's head has one
+            if bias is not None:
                 replacement.bias = mx.concatenate([bias, mx.broadcast_to(bias.mean(keepdims=True), (size - rows,)).astype(bias.dtype)])
         else:
             replacement = nn.Embedding(size, weight.shape[1])
@@ -1084,7 +1033,7 @@ def _grow_embeddings(model, size):
         if getattr(module, "_unsloth_full_module_dtype", None):
             _cast_embedding_output(replacement, module._unsloth_full_module_dtype)
         if "weight" not in module.trainable_parameters():
-            replacement.freeze()  # a grown table trains only if the one it replaces did
+            replacement.freeze()
         grown.append((name, replacement))
     if grown:
         text.update_modules(tree_unflatten(grown))
@@ -1095,7 +1044,6 @@ def _set_vocab_size(model, size):
     for owner in (_get_text_model(model), model):
         for config in (getattr(owner, name, None) for name in ("args", "config", "_config")):
             for holder in (config, config.get("text_config") if isinstance(config, dict) else None):
-                # Gemma's per-layer input table grows with the token embeddings (every table smaller than `size` does).
                 for key in ("vocab_size", "vocab_size_per_layer_input"):
                     value = holder.get(key) if isinstance(holder, dict) else getattr(holder, key, None)
                     if value is None or (key != "vocab_size" and value >= size):
@@ -1104,8 +1052,6 @@ def _set_vocab_size(model, size):
 
 
 def _apply_chat_template_path(model, tokenizer, path):
-    """TRL's chat_template_path: a .jinja/.j2 file sets the template; a tokenizer name or folder clones its template,
-    adds its added tokens and EOS, and grows the embeddings to a multiple of 64. Returns the added token ids."""
     hf = _hf_tokenizer(tokenizer)
     if os.path.isfile(path) and str(path).endswith((".jinja", ".j2")):
         hf.chat_template = Path(path).read_text(encoding="utf-8")
@@ -1129,7 +1075,6 @@ def _apply_chat_template_path(model, tokenizer, path):
 
 @dataclass(init=False)
 class MLXRewardConfig(MLXTrainingConfig):
-    """TRL RewardConfig's fields; ``max_length`` drops pairs either side of which is longer, as TRL filters them."""
 
     disable_dropout: bool = field(default=True, kw_only=True)
     per_device_eval_batch_size: int | None = field(default=8, kw_only=True)
@@ -1143,11 +1088,9 @@ class MLXRewardConfig(MLXTrainingConfig):
     trust_remote_code: bool = field(default=False, kw_only=True)
     chat_template_path: str | None = field(default=None, kw_only=True)
     pad_to_multiple_of: int | str | None = field(default=None, kw_only=True)
-    # Unified memory has no separate host memory to offload activations to; accepted for TRL's configs.
     activation_offloading: bool = field(default=False, kw_only=True)
 
 
-# Pre-tokenized columns across TRL releases: >=0.29, 0.24-0.28, <=0.23.
 _TOKENIZED_COLUMNS = (
     ("chosen_ids", "rejected_ids"),
     ("chosen_input_ids", "rejected_input_ids"),
@@ -1165,11 +1108,10 @@ def _encode(tokenizer, value, row, eos_token=None):
         tools = row.get("tools")
         tools = json.loads(tools) if isinstance(tools, str) else tools
         kwargs = {"tools": tools, **({"eos_token": eos_token} if eos_token else {}), **(row.get("chat_template_kwargs") or {})}
-        if not getattr(hf, "chat_template", None) and utils._has_chat_template(tokenizer):  # some processors keep the template to themselves
+        if not getattr(hf, "chat_template", None) and utils._has_chat_template(tokenizer):
             text = utils._render_vlm_messages(tokenizer, value, **kwargs)
             limits = {name: kwargs[name] for name in ("truncation", "max_length") if name in kwargs}
             return list(hf(text=text, add_special_tokens=False, **limits)["input_ids"])
-        # Text templates expect strings where a message holds a list of text parts.
         value = [utils._normalize_mlx_messages([m])[0] if isinstance(m.get("content"), list) else m for m in value]
         ids = hf.apply_chat_template(value, tokenize=True, **kwargs)
         return list(ids["input_ids"] if hasattr(ids, "keys") else ids)
@@ -1181,8 +1123,6 @@ class _PreparedRow(dict):
 
 
 def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=None, keep_columns=False, model=None):
-    """TRL RewardTrainer's preprocessing: rows of ``chosen_ids``, ``rejected_ids`` and ``margin`` when given, and the
-    dataset's other columns under ``columns`` when `keep_columns`."""
     eos = eos_token or _hf_tokenizer(tokenizer).eos_token
     rows = []
     for row in dataset:
@@ -1212,8 +1152,7 @@ def prepare_reward_dataset(dataset, tokenizer, *, max_length=1024, eos_token=Non
                 )
             pair = [row["chosen"], row["rejected"]]
             if not _is_messages(pair[0]):
-                # TRL appends EOS to text completions, so the reward reads the end of the answer.
-                pair = [text if text.endswith(eos) else text + eos for text in pair]
+                pair =[text if text.endswith(eos) else text + eos for text in pair]
             if "prompt" in row and row["prompt"] is not None:
                 pair = [row["prompt"] + part for part in pair]
             chosen, rejected = (_encode(tokenizer, part, row, eos_token) for part in pair)
@@ -1240,7 +1179,6 @@ def _pair_rewards(rewards):
 
 
 def reward_loss(chosen, rejected, margin=None, center_rewards_coefficient=None):
-    """-logsigmoid(chosen - rejected - margin), plus TRL's centering term."""
     difference = chosen - rejected
     if margin is not None:
         difference = difference - margin
@@ -1254,7 +1192,7 @@ def _host(value):
     if not hasattr(value, "detach"):
         return value
     value = value.detach().cpu()
-    return value.float() if value.is_floating_point() else value  # NumPy has no bfloat16
+    return value.float() if value.is_floating_point() else value
 
 
 _COLLATED_FIELDS = {"input_ids_chosen", "input_ids_rejected", "attention_mask_chosen", "attention_mask_rejected",
@@ -1262,8 +1200,6 @@ _COLLATED_FIELDS = {"input_ids_chosen", "input_ids_rejected", "attention_mask_ch
 
 
 def _collated_pairs(collator, items):
-    """Run a custom collator on TRL's tokenized rows (every release's column names) and read back each pair's tokens
-    and margin; its attention mask marks the tokens, so either padding side works."""
     features = []
     for item in items:
         chosen, rejected = item["chosen_ids"], item["rejected_ids"]
@@ -1301,8 +1237,6 @@ def _collated_pairs(collator, items):
 
 
 def build_optimizer(args, weight_decay):
-    """The MLX optimizer for `args.optim`, as MLX SFT builds it: decoupled decay for AdamW, Adafactor, Muon and Lion,
-    torch's coupled L2 for the rest; float16 leaves update in float32."""
     import mlx.optimizers as optim
 
     from .optimizers_quantized import QuantizedMomentAdam, QuantizedMomentAdamW
@@ -1332,7 +1266,7 @@ def build_optimizer(args, weight_decay):
     apply = optimizer.apply_single
     l2 = decay if name in l2_decay else 0.0
     if name == "muon":
-        # It knows stacked experts by identity, so it gets the parameter itself. Its own decay would enter the momentum.
+        # Muon finds stacked experts by the raw parameter; its own decay would enter the momentum, so it is applied here.
         optimizer.apply_single = lambda gradient, parameter, state: (
             apply(gradient, parameter, state).astype(mx.float32)
             - optimizer.learning_rate.astype(mx.float32) * decay * parameter.astype(mx.float32)).astype(parameter.dtype)
@@ -1345,7 +1279,6 @@ def build_optimizer(args, weight_decay):
 
 
 def report_scalars(handles, logs, step):
-    """Every numeric log to W&B and TensorBoard under transformers' names (train/, eval/, test/)."""
     wandb_run, tb_writer = handles or (None, None)
     scalars = {
         (f"{name[:4]}/{name[5:]}" if name.startswith(("eval_", "test_")) else f"train/{name}"): value
@@ -1368,7 +1301,6 @@ def _scalar(value):
 
 
 def _trl_softmaxes_predictions():
-    """TRL before 0.24 hands compute_metrics and predict the softmax over each (chosen, rejected) pair."""
     from importlib.metadata import version
 
     from packaging.version import Version
@@ -1390,7 +1322,7 @@ class _RewardStep:
         self.metrics = metrics
         self.rewards = rewards
         self.collator = collator
-        self.multiple = None if pad_to_multiple_of == "auto" else pad_to_multiple_of  # TRL's "auto" pads on CUDA and Neuron only
+        self.multiple = None if pad_to_multiple_of == "auto" else pad_to_multiple_of
         self._value_and_grad = nn.value_and_grad(model, self._loss)
 
     def collate(self, items):
@@ -1436,7 +1368,6 @@ class _RewardStep:
             rewards = mx.concatenate([chosen, rejected])
             values = mx.stack([rewards.min(), rewards.mean(), rewards.max(),
                                (chosen > rejected).astype(mx.float32).mean(), (chosen - rejected).mean()])
-            # With the gradients: reading each value first would run the forward pass on its own.
             mx.eval(loss, grads, values)
             for name, value in zip(("min_reward", "mean_reward", "max_reward", "accuracy", "margin"), values.tolist()):
                 self.metrics[name].append(value)
@@ -1457,14 +1388,6 @@ class _RewardStep:
 
 
 class MLXRewardTrainer(_MLXStepTrainer):
-    """TRL's RewardTrainer on MLX: pairs of chosen and rejected completions train a scalar head, and the model's
-    LoRA adapters or weights, on ``-logsigmoid(r_chosen - r_rejected - margin)``.
-
-    `model` is a language model, which gets a fresh head, an `MLXRewardModel`, or a name or path loaded as TRL loads
-    it (`model_init` builds one, as in TRL 0.23); `peft_config` adds LoRA. Logs and evaluation report TRL's
-    accuracy, margin and min/mean/max reward; `compute_metrics` and `predict` get the installed TRL's layout (softmaxed
-    pairs with label 0 before 0.24, then per batch [chosen; rejected] with label_ids ()). `save_model` writes the adapters (or merged weights) and the head, which `load_reward_model` reads back.
-    """
 
     def __init__(
         self,
@@ -1483,7 +1406,6 @@ class MLXRewardTrainer(_MLXStepTrainer):
     ):
         args = args if args is not None else MLXRewardConfig()
         if model_init is not None:
-            # As transformers: model_init builds the model even when one is passed, from the run's seed.
             mx.random.seed(args.seed)
             model = model_init(*[None][: len(inspect.signature(model_init).parameters)])
         if model is None:
@@ -1534,7 +1456,6 @@ class MLXRewardTrainer(_MLXStepTrainer):
         self.args = args
         prepare = lambda rows: rows if rows is None else prepare_reward_dataset(
             rows, processing_class, max_length=self.args.max_length, eos_token=eos_token, model=backbone,
-            # As TRL: with remove_unused_columns=False the collator also sees the dataset's own columns.
             keep_columns=data_collator is not None and not args.remove_unused_columns,
         )
         self._prepare = lambda rows: (
@@ -1577,7 +1498,6 @@ class MLXRewardTrainer(_MLXStepTrainer):
         super()._log(logs)
 
     def _report(self, logs):
-        # The shared reporter charts only the loss and learning rate.
         report_scalars(self._report_handles, logs, self.state.global_step)
 
     def _evaluation(self, items, prefix, keep=False, builtin_prefix=None):
@@ -1608,7 +1528,6 @@ class MLXRewardTrainer(_MLXStepTrainer):
         metrics = {}
         for name, rows in (items if isinstance(items, dict) else {None: items}).items():
             prefix = metric_key_prefix if name is None else f"{metric_key_prefix}_{name}"
-            # As TRL 1.x logs them: built-ins as eval_* whatever the prefix, over same-named compute_metrics keys.
             split_metrics = {**self._evaluation(rows, prefix, builtin_prefix="eval")[0], "epoch": self.state.epoch}
             self._log(split_metrics)
             self._event("on_evaluate", metrics=split_metrics)

@@ -1084,7 +1084,6 @@ def remove_gradient_checkpointing(model):
 
 @contextlib.contextmanager
 def decoder_training(model, gradient_checkpointing=True):
-    """Sets up what `MLXTrainer` does for a decoder: differentiable kernels in place of the fused inference ones."""
     from unsloth_zoo.gated_delta_vjp import patch_gated_delta, patch_gated_delta_vlm, patch_gated_delta_vlm_shared
     from .compile import model_has_gated_delta_layers, model_has_qwen35_attention_layers
     from .loader import _disable_fused_input_projections, _disable_fused_mrope, _fix_qwen35_attention_cache
@@ -1095,7 +1094,6 @@ def decoder_training(model, gradient_checkpointing=True):
         if gradient_checkpointing:
             apply_gradient_checkpointing(model)
         if model_has_gated_delta_layers(model):
-            # mlx-vlm's copies first, or patch_gated_delta's sweep warns about them.
             patch_gated_delta_vlm()
             patch_gated_delta_vlm_shared()
             patch_gated_delta()
