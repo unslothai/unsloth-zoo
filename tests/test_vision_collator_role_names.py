@@ -148,6 +148,23 @@ def test_tool_calls_are_not_lost(processor):
     assert "<|im_start|>assistant\nThe square." in shown
 
 
+@pytest.mark.parametrize("single", (False, True))
+@pytest.mark.parametrize("content", ([], None))
+def test_a_tool_call_alone_is_an_answer(processor, content, single):
+    call = {"type": "function", "function": {"name": "crop", "arguments": {"x": 1}}}
+
+    def row(content): return {"prompt": _chat()[:1], "completion": [{"role": "assistant", "content": content, "tool_calls": [call]}]}
+
+    collator = _collator(processor, TWO_ROLES)
+    collator.assistant_single_content = single
+    batch = _batch(collator, row(content))
+    trained = collator.processor.tokenizer.decode([token for token in batch["labels"][0] if token != -100])
+    assert "CALL crop <|im_end|>" in trained and "What is red?" not in trained
+    assert "pixel_values" in batch and batch == _batch(collator, row(""))
+    with pytest.raises(ValueError, match = "leaves out `tool_calls`"):
+        _batch(_collator(processor, ANY_ROLE), row(content))
+
+
 def test_a_picture_as_tool_result_stays(processor):
     def chat(**more):
         turns = _chat("human", "gpt", picture = False)

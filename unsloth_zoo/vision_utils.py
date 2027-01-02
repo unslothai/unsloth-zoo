@@ -3177,12 +3177,24 @@ class UnslothVisionDataCollator:
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
-                if not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
+                # A tool call can be the whole answer, with content [] or None.
+                only_calls = not keep_earlier_answers and bool(c) and bool(c[0].get("tool_calls")) \
+                    and c[0].get("content") in ([], None)
+                if only_calls:
+                    c = [{**c[0], "content": "" if self.assistant_single_content else []}, *c[1:]]
+                elif not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
                     self._validate_and_normalize_first_message(c)
                 if self.assistant_single_content:
                     self._collapse_assistant_content(c)
                 c = self._clean_none_keys(c)
                 pc_txt = self._render_chat(prompt_messages=p, completion_messages=c, example=ex)
+                if only_calls:
+                    silent = [{key: value for key, value in c[0].items() if key != "tool_calls"}, *c[1:]]
+                    if pc_txt == self._render_chat(p, silent, example=ex):
+                        raise ValueError(
+                            "Unsloth: this chat template leaves out `tool_calls`, and the answer of this row has nothing "
+                            "else to train on. Use a chat template with tool calls, or write the call as text."
+                        )
                 # Some templates append common items, so split at the shared prefix; see trl/data_utils.py.
                 if not pc_txt.startswith(p_txt):
                     p_txt = "".join(x for x, _ in takewhile(lambda x: x[0] == x[1], zip(p_txt, pc_txt)))
