@@ -56,14 +56,48 @@ def _chained(family, heads):
     return dataclasses.replace(family, chained = True, max_heads = heads)
 
 
-def test_matches_the_qwen35_head_it_generalises():
+def _qwen35_config():
     pytest.importorskip("transformers.models.qwen3_5")
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
-    config = Qwen3_5TextConfig(
+    return Qwen3_5TextConfig(
         vocab_size = VOCAB, hidden_size = HIDDEN, intermediate_size = 128, num_attention_heads = 4,
         num_key_value_heads = 2, head_dim = 16, num_hidden_layers = 2,
         layer_types = ["linear_attention", "full_attention"], mtp_num_hidden_layers = 1,
     )
+
+
+@pytest.mark.parametrize("build, name", [(build_mtp_head, "_attend"), (build_nextn_head, "_run")])
+def test_training_mask_prefixes_share_storage(monkeypatch, build, name):
+    head = _randomise(build(_qwen35_config())).train()
+    valid = torch.tensor([[True, True, True, True, True], [False, True, False, True, False]])
+    ids = torch.randint(0, VOCAB, valid.shape)
+    embed = torch.nn.Embedding(VOCAB, HIDDEN)
+    hidden = torch.randn(*valid.shape, HIDDEN)
+    eye = torch.eye(valid.shape[1], dtype = torch.bool).expand(2, -1, -1)
+    causal = torch.ones_like(eye).tril() & valid[:, None, :]
+    masks = []
+    original = getattr(head, name)
+
+    def record(*args):
+        masks.append(args[3])
+        return original(*args)
+
+    monkeypatch.setattr(head, name, record)
+    steps = head.forward_train(hidden, ids, embed, attention_mask = valid, num_steps = 3)
+    sum(step["hidden"].sum() for step in steps).backward()
+    assert len(masks) == 3
+    for depth, mask in enumerate(masks):
+        allowed = torch.cat([causal | eye] + [eye] * depth, dim = -1)[:, None]
+        expected = allowed if mask.dtype == torch.bool else torch.zeros_like(mask).masked_fill(
+            ~allowed, torch.finfo(mask.dtype).min,
+        )
+        assert torch.equal(mask, expected)
+    assert all(m.data_ptr() == masks[0].data_ptr() for m in masks)
+    assert all(m.stride(-2) % 8 == 0 for m in masks)
+
+
+def test_matches_the_qwen35_head_it_generalises():
+    config = _qwen35_config()
     reference = _randomise(build_mtp_head(config).float())
     family = mtp_family_for_config(config)
     canonical = {family.from_ckpt("mtp." + k, 2)[1]: v for k, v in reference.state_dict().items() if "inv_freq" not in k}
@@ -306,6 +340,19 @@ def test_window_mask_limits_keys_to_the_window():
     out = _window_mask(mask, positions, cache, window = 3)
     allowed = (out[0, 0, 0] == 0).tolist()
     assert allowed == [False, False, False, False, True, True, True]
+
+
+@pytest.mark.parametrize("dtype", [torch.long, torch.int, torch.float])
+def test_window_mask_with_overlapping_cached_rows(dtype):
+    cache = _ChainKV()
+    cache.add_positions(torch.tensor([[0, 1, 2], [5, 6, 7]], dtype = dtype))
+    positions = cache.positions + 1
+    keys = torch.cat([cache.positions, positions], dim = 1)
+    mask = torch.zeros(2, 1, 3, 6)
+    mask[..., -1] = torch.finfo(mask.dtype).min
+    outside = positions[:, :, None] - keys[:, None, :] >= 2
+    expected = mask.masked_fill(outside[:, None], torch.finfo(mask.dtype).min)
+    assert torch.equal(_window_mask(mask, positions, cache, window = 2), expected)
 
 
 def test_pre_norm_family_trains_on_last_layer_hidden(tmp_path):

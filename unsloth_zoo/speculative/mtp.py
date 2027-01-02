@@ -196,6 +196,26 @@ def _apply_rope(x, cos, sin):
     return torch.cat([x_rot * cos + _rotate_half(x_rot) * sin, x_pass], dim = -1)
 
 
+def _training_mask(valid, idx, num_steps, dtype = torch.bool):
+    # Each depth appends a diagonal block to the same causal prefix. Finish
+    # every write before attention saves a prefix for backward.
+    B, S = valid.shape
+    steps = max(num_steps, 1)
+    width = steps * S
+    allow, block = (True, False) if dtype == torch.bool else (0, torch.finfo(dtype).min)
+    # Keep the row stride aligned for SDPA even when S is odd.
+    mask = torch.full((B, 1, S, (width + 7) // 8 * 8), block, dtype = dtype, device = valid.device)
+    first = mask[..., :S]
+    if dtype == torch.bool:
+        first.copy_(valid[:, None, None, :]).tril_()
+    else:
+        causal = idx[None, :] <= idx[:, None]
+        first.masked_fill_(causal & valid[:, None, None, :], allow)
+    # The first block also permits self-attention on padded rows.
+    mask[..., :width].unflatten(-1, (steps, S)).diagonal(dim1 = -3, dim2 = -1).fill_(allow)
+    return mask
+
+
 class Qwen35MTPHead(nn.Module):
     """One native Qwen3.5 MTP block; state_dict() names equal the checkpoint's minus mtp.; embedding and lm_head are the target's, passed in frozen."""
 
@@ -314,8 +334,7 @@ class Qwen35MTPHead(nn.Module):
         hidden_final = hidden_final.to(self.fc.weight.dtype)
         h_prev = torch.cat([torch.zeros_like(hidden_final[:, :1]), hidden_final[:, :-1]], dim = 1)
         idx = torch.arange(S, device = device)
-        causal = idx[None, :] <= idx[:, None]
-        diagonal = idx[None, :] == idx[:, None]
+        training_mask = _training_mask(valid, idx, num_steps)
 
         steps = []
         keys, values = [], []
@@ -343,10 +362,7 @@ class Qwen35MTPHead(nn.Module):
             keys.append(kk)
             values.append(vv)
 
-            # Block 0: step-0 keys j <= p (plus self so padded rows never go all -inf).
-            block0 = (causal[None] & valid[:, None, :]) | diagonal[None]
-            blocks = [block0] + [diagonal[None].expand(B, -1, -1)] * k
-            mask = torch.cat(blocks, dim = -1)[:, None]
+            mask = training_mask[..., : (k + 1) * S]
             attn_out = self._attend(q, torch.cat(keys, dim = 2), torch.cat(values, dim = 2), mask)
             out = self._finish(attn_out, gate, residual)
             steps.append({"hidden": out, "labels": label, "positions": positions, "valid": step_valid})
