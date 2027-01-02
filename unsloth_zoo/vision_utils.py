@@ -1695,7 +1695,6 @@ _FIRST_TURN_TEXT = (
 
 
 def _patch_first_turn_chat_template(processor) -> bool:
-    """Llama 3.2 Vision's template writes a system turn, and the first user turn beside tools, as the Python list of its parts."""
     template = getattr(processor, "chat_template", None)
     if not isinstance(template, str) or _FIRST_TURN not in template or "'<|image|>'" not in template \
         or "messages[0]['content'] is string" in template:
@@ -2619,7 +2618,7 @@ class UnslothVisionDataCollator:
 
     @staticmethod
     def _calls_without_text(turn):
-        """As `_only_calls`, which `_render_row` needs narrow, but an empty text counts as no content too."""
+        """Like `_only_calls` but also for blank text; `_render_row` empties what `_only_calls` matches, so keep it narrow."""
         content = turn.get("content") or []
         parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
         return bool(turn.get("tool_calls")) and all(
@@ -2781,10 +2780,8 @@ class UnslothVisionDataCollator:
         )
 
     def _prompt_in_chat(self, prompt_text, chat_text, prompt):
-        """The start of `chat_text` that is the prompt, for a template that writes the prompt differently once an answer follows."""
-        same = sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, chat_text)))
+        same =sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, chat_text)))
         lost, rest = prompt_text[same:], chat_text[same:]
-        # Mistral's shows the tools only before a last user turn: that turn goes on behind them, picture included.
         content = prompt[-1].get("content") if prompt else None
         parts = content if isinstance(content, list) else [{"text": content}]
         texts = [part["text"].strip() for part in parts if isinstance(part, Mapping) and isinstance(part.get("text"), str)]

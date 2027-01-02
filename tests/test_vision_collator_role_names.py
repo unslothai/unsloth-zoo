@@ -182,7 +182,7 @@ def test_a_left_out_tool_call_is_not_an_empty_answer(processor, content):
     with pytest.raises(ValueError, match = "leaves out `tool_calls`"):
         _batch(_collator(processor, ANY_ROLE), row)
     row["completion"][0]["content"] = _text("Cropping.")
-    _batch(_collator(processor, ANY_ROLE), row)  # the text is an answer
+    _batch(_collator(processor, ANY_ROLE), row)
 
 
 @pytest.mark.parametrize("single", (False, True))

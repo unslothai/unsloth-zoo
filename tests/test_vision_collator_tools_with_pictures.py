@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
-"""A row with a picture and a `tools` column, for templates that write the prompt differently because of the tools."""
-
 import copy
 import json
 from types import SimpleNamespace
@@ -19,7 +17,6 @@ Image = pytest.importorskip("PIL.Image")
 TOOLS = [{"type": "function", "function": {"name": "crop", "description": "Crop it.", "parameters": {"type": "object", "properties": {}}}}]
 PICTURE = Image.new("RGB", (56, 56), (200, 30, 30))
 CALL = {"type": "function", "function": {"name": "crop", "arguments": {}}}
-# As Mistral Small 3.2's: the tools stand before the last turn when it is the user's, or before the first one after a tool result.
 TOOLS_BEFORE_LAST_USER = (
     "{%- for m in messages %}{% if tools and m['role'] == 'user' and (loop.last or loop.first and messages[-1]['role'] == 'tool') %}"
     "[TOOLS]{{ tools | tojson }}[/TOOLS]{% endif %}"
@@ -29,7 +26,6 @@ TOOLS_BEFORE_LAST_USER = (
     "{{ '[/INST]' if m['role'] == 'user' else '<|im_end|>' }}{% endfor %}"
 )
 
-# Llama 3.2 Vision's, without the dates and the tool turns.
 LLAMA = (
     "{{- bos_token }}{%- if not tools is defined %}{%- set tools = none %}{%- endif %}"
     "{%- if messages[0]['role'] == 'system' %}{%- set system_message = messages[0]['content']|trim %}{%- set messages = messages[1:] %}"
@@ -132,7 +128,6 @@ def test_a_tool_call_as_the_answer(qwen):
 
 
 def test_another_rewritten_prompt_is_split_as_before(qwen):
-    # The prompt ends in something the whole chat does not have, and nothing of the last turn is lost.
     template = TOOLS_BEFORE_LAST_USER + "{% if add_generation_prompt %}<think>{% endif %}"
     collator = _collator(qwen, template)
     assert _texts(collator, _batch(collator, {"prompt": [_user()], "completion": [_says("The square.")]}))[1] == "The square.<|im_end|>"
