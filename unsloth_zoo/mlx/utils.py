@@ -20346,6 +20346,21 @@ def save_merged_model(model, tokenizer, path, dequantize=False,
             mx.clear_cache()
 
 
+def _fold_key_multiplier(model, config):
+    """mlx-lm <= 0.32.2 ignores Falcon-H1's key_multiplier, so a merged model carries it in its keys."""
+    attention = [layer.self_attn for layer in model.layers]
+    for module in attention:
+        # mxfp4, nvfp4 and fp8 scales are packed codes.
+        scales = module.k_proj.get("scales", module.k_proj.weight)
+        if getattr(module, "key_multiplier", None) is None or not mx.issubdtype(scales.dtype, mx.floating):
+            return config
+    for module in attention:
+        keys = module.k_proj
+        names = ("scales", "biases", "bias") if "scales" in keys else ("weight", "bias")
+        keys.update({name: keys[name] * module.key_multiplier for name in names if name in keys})
+    return {**config, "key_multiplier": 1.0}
+
+
 def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized, base_names=False):
     from mlx_lm.utils import create_model_card, dequantize_model
     from mlx.utils import tree_unflatten
@@ -20404,6 +20419,8 @@ def _write_merged_model(model, tokenizer, path, dequantize, quantize_unquantized
             m.update(mlx.utils.tree_map(lambda v, d=dtype: v.astype(d) if v.dtype == mx.float32 else v, m.parameters()))
 
     config = _get_model_config(model)
+    if (config or {}).get("model_type") == "falcon_h1":
+        config = _fold_key_multiplier(model, config)
     gpt_oss = (config or {}).get("model_type") == "gpt_oss"
     options = {}
     if (base_names or gpt_oss) and not _model_has_quantized_module(model):

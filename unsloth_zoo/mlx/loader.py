@@ -1073,6 +1073,8 @@ def _mlx_lm_config_backfill(model_name, model_path, model_config):
         if config.get("model_file") is not None:
             return model_config
         model_class, args_class = _get_classes(config=config)
+        if config.get("model_type") == "falcon_h1":
+            _ensure_falcon_h1_key_multiplier(model_class)
         if config.get("model_type") == "gpt_oss":
             _ensure_gpt_oss_16bit_sanitize(model_class)
             _ensure_gpt_oss_yarn_range(model_class)
@@ -4678,6 +4680,27 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
         return sanitize(self, {k: v for k, v in weights.items() if "mtp." not in k})
 
     cls.sanitize = patched_sanitize
+
+
+def _ensure_falcon_h1_key_multiplier(cls) -> None:
+    """mlx-lm <= 0.32.2 and mlx-vlm never apply key_multiplier (0.39 for 0.5B), also in the models they converted."""
+    module = sys.modules[cls.__module__]
+    # mlx-vlm and mlx-lm main keep the layers in another file than Model.
+    owner = getattr(module, "FalconH1DecoderLayer", None) or getattr(module, "LanguageModel", cls)
+    attention = getattr(sys.modules[owner.__module__], "FalconH1Attention", None)
+    if attention is None or getattr(attention.__init__, "_unsloth_key_multiplier", False):
+        return
+    build = attention.__init__
+
+    @wraps(build)
+    def __init__(self, args):
+        build(self, args)
+        if not hasattr(self, "key_multiplier"):  # mlx-lm's own fix (ml-explore/mlx-lm#2150) sets it
+            self.key_multiplier = args.key_multiplier
+            self.scale *= args.key_multiplier
+
+    __init__._unsloth_key_multiplier = True
+    attention.__init__ = __init__
 
 
 def _ensure_gpt_oss_16bit_sanitize(cls) -> None:
@@ -11910,6 +11933,8 @@ class FastMLXModel:
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
             _ensure_mistral5_gradients(model_type)
             _ensure_deepseek_v4_causal_pools(model_type)
+            if model_type == "falcon_h1" and (falcon_h1 := _resolve_mlx_vlm_model_class(model_type)):
+                _ensure_falcon_h1_key_multiplier(falcon_h1)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)
