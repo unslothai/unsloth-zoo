@@ -19438,7 +19438,7 @@ def _save_tokenizer(tokenizer, path):
 def _save_vlm_processor_assets(processor, path, sources=(), adapter_format="mlx"):
     path = Path(path)
     source_dir = next((source for source in reversed(sources) if source is not None), None)
-    before = _own_text_files(source_dir, path)
+    before = {} if _holds_whole_model(path) else _own_text_files(source_dir, path)
     failures = []
     saved = set()
     asset_names = set()
@@ -19577,18 +19577,49 @@ def _own_text_files(src_path, path):
     }
 
 
+def _remove_earlier_file(file):
+    try:
+        file.unlink(missing_ok=True)
+        return True
+    except OSError as error:
+        print(f"Unsloth: Warning: could not remove {file} from an earlier save: {error}")
+        return False
+
+
+def _holds_whole_model(folder):
+    """Weights other than those of a LoRA or a training checkpoint."""
+    return os.path.isdir(folder) and any(
+        name.endswith((".safetensors", ".gguf", ".npz", ".h5", ".msgpack", ".onnx", ".index.json"))
+        or name.startswith(("pytorch_model", "consolidated"))
+        for name in os.listdir(folder)
+        if not name.startswith(("adapter", "optimizer_state.")) and not name.endswith("_adapters.safetensors")
+        and name not in ("mtp_head.safetensors", "reference.safetensors")
+    )
+
+
+def _is_model_config(file):
+    if not file.exists():
+        return True  # a dead link
+    try:
+        text = file.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return False
+    try:
+        config = json.loads(text)
+    except ValueError:  # a save that was cut off
+        return not text.strip() or '"model_type"' in text or '"architectures"' in text
+    return isinstance(config, dict) and "model_type" in config
+
+
 def _drop_unchanged_text_files(src_path, path, before):
     """A reused folder keeps no stop tokens, chat template or vocabulary of the model saved there before."""
     after = _own_text_files(src_path, path)
-    dropped = [name for name, stamp in before.items() if after.get(name) == stamp]
-    for name in dropped:
-        (path / name).unlink()
-    return dropped
+    return [name for name, stamp in before.items() if after.get(name) == stamp and _remove_earlier_file(path / name)]
 
 
 def _save_tokenizer_and_sidecars(tokenizer, src_path, path, adapter=False):
     """adapter: only replaces what an earlier model left, and adds no other file of the base model."""
-    before = _own_text_files(src_path, path)
+    before = {} if adapter and _holds_whole_model(path) else _own_text_files(src_path, path)
     _save_tokenizer(tokenizer, path)
     dropped = _drop_unchanged_text_files(src_path, path, before)
     if src_path is not None:
@@ -19601,21 +19632,12 @@ def _settle_adapter_config(folder, sources, adapter_format, add=True):
     folder = Path(folder)
     target = folder / "config.json"
     if os.path.lexists(target):
-        try:
-            earlier = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            earlier = {"model_type": None}
-        # Not a model's config, or the one of a whole model in this folder: both stay.
-        if not isinstance(earlier, dict) or "model_type" not in earlier or any(
-            (name.endswith((".safetensors", ".gguf")) or name.startswith("pytorch_model"))
-            and "adapter" not in name and name != "mtp_head.safetensors"
-            for name in os.listdir(folder)
-        ):
+        if _holds_whole_model(folder) or not _is_model_config(target):
             return
     elif not add:
         return
     if adapter_format == "peft":
-        target.unlink(missing_ok=True)
+        _remove_earlier_file(target)
         return
     for source in sources:
         if source is None:
@@ -19625,8 +19647,8 @@ def _settle_adapter_config(folder, sources, adapter_format, add=True):
         if config.is_file() and _asset_link_stays_in_the_model(config, source):
             data = config.read_bytes()
             json.loads(data)
-            if not target.is_file() or target.read_bytes() != data:
-                target.unlink(missing_ok=True)  # may be a link into another model's folder
+            # Removed first: it may be a link into another model's folder.
+            if not (target.is_file() and target.read_bytes() == data) and _remove_earlier_file(target):
                 shutil.copyfile(config, target)
             return
 
@@ -20293,10 +20315,7 @@ def _remove_earlier_weights(directory, keep):
     for name in os.listdir(directory):
         if name in keep or not (name == "hf_quant_config.json" or MLX_WEIGHT.fullmatch(name)):
             continue
-        try:
-            (directory / name).unlink()
-        except OSError as error:
-            print(f"Unsloth: Warning: could not remove {directory / name} from an earlier save: {error}")
+        _remove_earlier_file(directory / name)
 
 
 def save_merged_model(model, tokenizer, path, dequantize=False,
