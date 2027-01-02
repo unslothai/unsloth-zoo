@@ -844,11 +844,12 @@ def _load_named_model(name, args, quantization_config=None, peft_config=None):
         kwargs["dtype"] = dtype
     kwargs.setdefault("trust_remote_code", bool(getattr(args, "trust_remote_code", False)))
     source = (name, kwargs.get("revision"), kwargs.get("token"))
+    # Saved adapters keep training as adapters.
+    full = peft_config is None and _read_config(name, "adapter_config.json", *source[1:]) is None
+    kwargs = {"full_finetuning": full, **kwargs}
     if _is_reward_folder(*source):
-        if peft_config is None and _read_config(name, "adapter_config.json", *source[1:]) is None:
-            kwargs = {"full_finetuning": True, **kwargs}
         return load_reward_model(name, **kwargs)
-    kwargs = {"load_in_4bit": False, "full_finetuning": peft_config is None, **kwargs}
+    kwargs.setdefault("load_in_4bit", False)
     model, tokenizer = FastMLXModel.from_pretrained(os.fspath(name), **kwargs)
     return _absolute_base(model), tokenizer
 

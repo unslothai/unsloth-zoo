@@ -177,7 +177,7 @@ class _MediaProcessor:
 
 def test_media_pairs_follow_both_sides_and_their_own_pixels(tmp_path):
     from PIL import Image
-    from peft import LoraConfig
+    LoraConfig = pytest.importorskip("peft").LoraConfig
     from test_mlx_vlm_mixed_media_metal import _qwen25
 
     mx.random.seed(5)
@@ -411,6 +411,7 @@ def _checkpoint(folder, family = qwen3):
 
 
 def test_trainer_builds_the_model_from_trls_options(tmp_path, monkeypatch):
+    pytest.importorskip("peft")
     from peft import LoraConfig, PromptTuningConfig
     from transformers import BitsAndBytesConfig
 
@@ -434,6 +435,10 @@ def test_trainer_builds_the_model_from_trls_options(tmp_path, monkeypatch):
     adapted.save_model()
     again = MLXRewardTrainer(str(tmp_path / "o"), args = args, train_dataset = rows)
     assert np.allclose(*(np.array(m(mx.array([rows[0]["chosen_ids"]]))) for m in (again.model, adapted.model)), atol = 1e-5), "a saved reward model loads by name"
+    for item in ("reward_head.json", "reward_head.safetensors"):  # leaves a language model's adapters
+        (tmp_path / "o" / item).unlink()
+    adapters = MLXRewardTrainer(str(tmp_path / "o"), args = args, train_dataset = rows)
+    assert names(adapters) == names(adapted) and not adapters.model.model._unsloth_full_finetuning, "saved adapters keep training as adapters"
     built = MLXRewardTrainer("org/unused", args = args, train_dataset = rows, processing_class = _Tokenizer(), model_init = lambda trial: _decoder())
     assert isinstance(built.model, MLXRewardModel)
     draws = []
@@ -521,7 +526,7 @@ def test_chat_template_path_sets_or_clones_the_template(tmp_path):
     tokenizer, embed = trainer.processing_class, np.array(trainer.model.model.model.embed_tokens.weight)
     assert (tokenizer.chat_template, tokenizer.eos_token, len(tokenizer.get_vocab()), embed.shape[0]) == (source.chat_template, "<|im_end|>", 128, 128)
     assert np.allclose(embed[VOCAB:], embed[:VOCAB].mean(axis = 0), atol = 1e-6), "new rows start at the mean row"
-    from peft import LoraConfig
+    LoraConfig = pytest.importorskip("peft").LoraConfig
 
     half = _decoder(lora = False)
     half.set_dtype(mx.float16)
@@ -549,6 +554,7 @@ def test_chat_template_path_sets_or_clones_the_template(tmp_path):
 
 def test_sequence_classifiers_round_trip_with_transformers_and_peft(tmp_path, monkeypatch):
     from mlx_lm.models import llama  # its ModelArgs, unlike qwen3's, does not read transformers 5's rope_parameters
+    pytest.importorskip("peft")
     from peft import LoraConfig, get_peft_model
     from transformers import AutoModelForSequenceClassification
 
