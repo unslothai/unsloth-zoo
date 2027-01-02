@@ -426,7 +426,7 @@ def test_vlm_filter_caches_only_kept_formatted_rows():
 @pytest.mark.parametrize("masked, trained", [
     ([-100, -100, 102, -100], [-100, -100, 102, -100]),
     ([7, 101, 102, 103], [-100, 101, 102, 103]),
-    ([-100] * 4, [-100, 101, 102, 103]),  # no chat markers in the row
+    ([-100] * 4, [-100, 101, 102, 103]),
 ])
 def test_vlm_prompt_completion_trains_what_response_mask_and_completion_keep(masked, trained):
     from unsloth_zoo.mlx.utils import create_vlm_batches

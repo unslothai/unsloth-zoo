@@ -10758,7 +10758,7 @@ def _build_response_masked_vlm_batch(
             ignore_token_ids=ignore_token_ids,
         )
         if completion is not None:
-            # As in the vision collator both must keep a token. A row without the chat's markers keeps its completion.
+            # As in the vision collator both must keep a token. Unlike there, a row left with none keeps its completion.
             labels = mx.where(completion == -100, completion, batch_dict["labels"])
             batch_dict["labels"] = mx.where((labels != -100).any(axis=-1, keepdims=True), labels, completion)
         batch_dict = _seal(batch_dict)

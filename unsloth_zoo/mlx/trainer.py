@@ -9277,7 +9277,6 @@ class MLXTrainer:
         return teacher_model, None, teacher_vocab, label
 
     def _vision_mask_fn(self):
-        """assistant_only_loss finds the answers by the chat template's markers, as the vision collator does elsewhere."""
         if getattr(self, "_vlm_response_mask_fn", None) is None and getattr(self.args, "assistant_only_loss", False):
             try:
                 train_on_responses_only(self)
