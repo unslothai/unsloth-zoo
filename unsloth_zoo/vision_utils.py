@@ -1687,6 +1687,25 @@ def _adopt_tokenizer_chat_template(processor) -> bool:
 pass
 
 
+_FIRST_TURN = "messages[0]['content']|trim"
+_FIRST_TURN_TEXT = (
+    "{%- macro turn_text(content) %}{% if content is string %}{{ content }}{% elif content is iterable %}"
+    "{% for part in content %}{% if part['type'] == 'image' %}{{ '<|image|>' }}{% elif part['type'] == 'text' %}"
+    "{{ part['text'] }}{% endif %}{% endfor %}{% endif %}{% endmacro %}"
+)
+
+
+def _patch_first_turn_chat_template(processor) -> bool:
+    """Llama 3.2 Vision writes a system turn, and the first user turn beside tools, as the Python list of its parts."""
+    template = getattr(processor, "chat_template", None)
+    if not isinstance(template, str) or _FIRST_TURN not in template or "'<|image|>'" not in template \
+        or "messages[0]['content'] is string" in template:
+        return False
+    processor.chat_template = _FIRST_TURN_TEXT + template.replace(_FIRST_TURN, "turn_text(messages[0]['content'])|trim")
+    return True
+pass
+
+
 def _renders_content_list_as_repr(rendered, text) -> bool:
     """Nemotron Omni templates render a content list as its Python repr."""
     return isinstance(rendered, str) and text in rendered and \
@@ -2271,6 +2290,7 @@ class UnslothVisionDataCollator:
             self.train_on_responses_only = None
 
         _adopt_tokenizer_chat_template(processor)
+        _patch_first_turn_chat_template(processor)
         _patch_string_content_chat_template(processor)
 
         self.assistant_single_content = _probe_assistant_single_content(
@@ -2598,6 +2618,15 @@ class UnslothVisionDataCollator:
         content = turn.get("content") if isinstance(turn, Mapping) else ""
         return (content is None or isinstance(content, list) and not content) and bool(turn.get("tool_calls"))
 
+    @staticmethod
+    def _calls_without_text(turn):
+        """Like `_only_calls` but also for blank text; `_render_row` empties what `_only_calls` matches, so keep it narrow."""
+        content = turn.get("content") or []
+        parts = [{"type": "text", "text": content}] if isinstance(content, str) else content
+        return bool(turn.get("tool_calls")) and all(
+            isinstance(part, Mapping) and part.get("type") == "text" and not (part.get("text") or "").strip() for part in parts
+        )
+
     def _render_row(self, messages, **kwargs):
         try:
             return self._render_turns_or_parts(messages, **kwargs)
@@ -2751,6 +2780,23 @@ class UnslothVisionDataCollator:
         return self._render_row(
             prompt_messages + (completion_messages or []), example=example, tokenize=False, add_generation_prompt=add_generation_prompt, continue_final_message=continue_final_message
         )
+
+    def _prompt_in_chat(self, prompt_text, chat_text, prompt):
+        """Mistral's template shows the tools only before a last user turn, so the prompt changes once an answer follows."""
+        same = sum(1 for _ in takewhile(lambda x: x[0] == x[1], zip(prompt_text, chat_text)))
+        lost, rest = prompt_text[same:], chat_text[same:]
+        content = prompt[-1].get("content") if prompt else None
+        parts = content if isinstance(content, list) else [{"text": content}]
+        texts = [part["text"].strip() for part in parts if isinstance(part, Mapping) and isinstance(part.get("text"), str)]
+        start = max((lost.rfind(text) for text in texts + self._image_markers() if text), default = -1)
+        if start >= 0:
+            turn_end = lost[start:]
+            at = rest.rfind(turn_end, 0, len(lost))
+            while at >= 0:
+                end = at + len(turn_end)
+                if lost.endswith(rest[:end]): return chat_text[:same + end]
+                at = rest.rfind(turn_end, 0, end - 1)
+        return chat_text[:same]
 
     def _leaves_out_calls(self, p, c, rendered, example):
         silent = [{key: value for key, value in c[0].items() if key != "tool_calls"}, *c[1:]]
@@ -3205,8 +3251,8 @@ class UnslothVisionDataCollator:
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
-                only_calls = not keep_earlier_answers and bool(c) and self._only_calls(c[0])
-                if only_calls:
+                needs_calls = not keep_earlier_answers and bool(c) and self._calls_without_text(c[0])
+                if needs_calls and self._only_calls(c[0]):
                     c = [{**c[0], "content": "" if self.assistant_single_content else []}, *c[1:]]
                 elif not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
                     self._validate_and_normalize_first_message(c)
@@ -3214,14 +3260,14 @@ class UnslothVisionDataCollator:
                     self._collapse_assistant_content(c)
                 c = self._clean_none_keys(c)
                 pc_txt = self._render_chat(prompt_messages=p, completion_messages=c, example=ex)
-                if only_calls and self._leaves_out_calls(p, c, pc_txt, ex):
+                if needs_calls and self._leaves_out_calls(p, c, pc_txt, ex):
                     raise ValueError(
                         "Unsloth: this chat template leaves out `tool_calls`, and the answer of this row starts with a turn "
                         "that is only a tool call. Use a chat template with tool calls, or write the call as text."
                     )
                 # Some templates append common items, so split at the shared prefix; see trl/data_utils.py.
                 if not pc_txt.startswith(p_txt):
-                    p_txt = "".join(x for x, _ in takewhile(lambda x: x[0] == x[1], zip(p_txt, pc_txt)))
+                    p_txt = self._prompt_in_chat(p_txt, pc_txt, p if is_p_msgs else [])
                 c_txt = pc_txt[len(p_txt):]
             else:
                 c_txt = str(c)

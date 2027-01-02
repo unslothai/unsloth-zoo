@@ -174,6 +174,17 @@ FIRST_PART = (
 NO_NONE = TWO_ROLES.replace("{% if m['content'] is string", "{% if m['content'] is none %}{{ raise_exception('None') }}{% elif m['content'] is string")
 
 
+@pytest.mark.parametrize("content", ("", " \n", _text(""), [], None))
+def test_a_left_out_tool_call_is_not_an_empty_answer(processor, content):
+    call = {"type": "function", "function": {"name": "crop", "arguments": {"x": 1}}}
+    row = {"prompt": _chat()[:1], "completion": [{"role": "assistant", "content": content, "tool_calls": [call]}]}
+    _batch(_collator(processor, TWO_ROLES), row)
+    with pytest.raises(ValueError, match = "leaves out `tool_calls`"):
+        _batch(_collator(processor, ANY_ROLE), row)
+    row["completion"][0]["content"] = _text("Cropping.")
+    _batch(_collator(processor, ANY_ROLE), row)
+
+
 @pytest.mark.parametrize("single", (False, True))
 @pytest.mark.parametrize("template", (TWO_ROLES, FIRST_PART, NO_NONE), ids = ("two roles", "first part", "no None"))
 def test_turns_that_are_only_a_tool_call(processor, template, single):
