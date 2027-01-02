@@ -7480,15 +7480,6 @@ def merge_and_overwrite_lora(
         if upcast_to_float32:
             _mark_config_float32(Path(save_directory) / "config.json")
         _save_remote_code_files(model, save_directory)
-        # Keep trained eos / sampling defaults on reload (#5410).
-        try:
-            gen_cfg = getattr(model, "generation_config", None)
-            if gen_cfg is None:
-                gen_cfg = getattr(getattr(model, "config", None), "generation_config", None)
-            if gen_cfg is not None:
-                gen_cfg.save_pretrained(save_directory)
-        except Exception as gen_cfg_err:
-            print(f"Unsloth: failed to save generation_config.json: {gen_cfg_err}")
     elif save_method == "mxfp4":
         from transformers import AutoConfig
         model_config = AutoConfig.from_pretrained(
@@ -7496,8 +7487,20 @@ def merge_and_overwrite_lora(
             token = token,  # needed to read a gated or private base
             trust_remote_code = False,
         )
+        _packed_base_rows = _config_vocab_size(model_config)
+        _carry_over_vocab_size(model_config, config)
+        _carry_over_rope_scaling(model_config, config, model)
         model_config.save_pretrained(save_directory)
         add_transformers_4_config_keys(Path(save_directory) / "config.json")
+    # Keep trained eos / sampling defaults on reload (#5410).
+    try:
+        gen_cfg = getattr(model, "generation_config", None)
+        if gen_cfg is None:
+            gen_cfg = getattr(getattr(model, "config", None), "generation_config", None)
+        if gen_cfg is not None:
+            gen_cfg.save_pretrained(save_directory)
+    except Exception as gen_cfg_err:
+        print(f"Unsloth: failed to save generation_config.json: {gen_cfg_err}")
 
     fix_tokenizer_config_json(tokenizer, save_directory)
     if push_to_hub:
@@ -7987,7 +7990,10 @@ def merge_and_overwrite_lora(
     })
     _vocab_modules = _untargeted_vocab_modules(
         model if without_adapter else _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
-    ) if save_method == "merged_16bit" else {}
+    ) if save_method in ("merged_16bit", "mxfp4") else {}
+    if save_method == "mxfp4":
+        # Only resized tables: comparing 2 GB of frozen rows would take seconds and as much memory again.
+        _vocab_modules = {n: t for n, t in _vocab_modules.items() if t[0] is not None and t[0].shape[0] != _packed_base_rows}
     _vocab_modules.update(_trained)
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
