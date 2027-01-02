@@ -1752,7 +1752,7 @@ def test_public_vision_generate_repetition_penalty_sees_the_whole_history(monkey
     seen = []
 
     def stream_generate(*args, **kwargs):
-        seen.append({key: value for key, value in kwargs.items() if key.startswith("repetition")})
+        seen.append({key: value for key, value in kwargs.items() if key.startswith("repetition") or key == "logits_processors"})
         yield types.SimpleNamespace(token = 2, finish_reason = "stop")
 
     monkeypatch.setattr(importlib.import_module("mlx_vlm"), "stream_generate", stream_generate)
@@ -1763,11 +1763,16 @@ def test_public_vision_generate_repetition_penalty_sees_the_whole_history(monkey
     loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, repetition_penalty = 2.0)
     loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40, repetition_penalty = 2.0, repetition_context_size = 5)
     loader._mlx_generate(model, input_ids = [prompt], max_new_tokens = 40)
-    for options, penalized in ((seen[0], prompt + generated), (seen[1], generated[-5:])):
-        (processor,) = sample_utils.make_logits_processors(**options)
-        out = processor(mx.array(prompt + generated), mx.ones((1, 80)))
-        assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(penalized)
-    assert seen[2] == {}
+    (processor,) = seen[0].pop("logits_processors")
+    # mlx-vlm before 0.7.11 shows a processor the last prompt token onward, later ones the whole prompt.
+    for history in (prompt[-1:] + generated, prompt + generated):
+        out = processor(mx.array(history), mx.ones((1, 80)))
+        assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(prompt + generated)
+    # A window that the caller asks for stays mlx-vlm's own.
+    (processor,) = sample_utils.make_logits_processors(**seen[1])
+    out = processor(mx.array(prompt + generated), mx.ones((1, 80)))
+    assert {i for i in range(80) if float(out[0, i]) != 1.0} == set(generated[-5:])
+    assert seen[0] == {} and seen[2] == {}
 
 
 def test_public_generate_keeps_mlx_lm_processor_order(monkeypatch):

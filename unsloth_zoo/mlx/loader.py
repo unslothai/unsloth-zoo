@@ -9275,9 +9275,15 @@ def _mlx_generate_vlm(self, *args, **kwargs):
         else:
             max_tokens = 256
 
-    if batch.get("repetition_penalty") is not None:
+    repetition_penalty = batch.get("repetition_penalty")
+    if repetition_penalty not in (None, 0, 1.0) and "repetition_context_size" not in batch:
         # As transformers: the whole prompt and reply, not mlx-vlm's last 20 tokens.
-        batch.setdefault("repetition_context_size", len(prompt_ids) + max_tokens)
+        from .grpo import hf_logits_warper
+        del batch["repetition_penalty"]
+        batch["logits_processors"] = [*(batch.get("logits_processors") or ()), hf_logits_warper(
+            types.SimpleNamespace(repetition_penalty=float(repetition_penalty), temperature=1.0, top_k=0, top_p=1.0, min_p=0.0, suppressed=()),
+            prompt_ids,
+        )]
 
     if "temp" in batch and "temperature" not in batch:
         batch["temperature"] = batch.pop("temp")
