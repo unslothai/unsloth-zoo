@@ -21,7 +21,7 @@ STOPS = [3, 4, 5]
 OLD, NEW = 64, 70
 
 
-def _build(folder, rows = OLD, train = (), prepare = None):
+def _build(folder, rows = OLD, train = (), prepare = None, **lora):
     """A packed gpt-oss whose config.json names one stop id and generation_config.json three, and a LoRA on top of it."""
     import transformers as T
     from peft import LoraConfig, get_peft_model
@@ -52,7 +52,7 @@ def _build(folder, rows = OLD, train = (), prepare = None):
             for layer in (model.get_input_embeddings(), model.get_output_embeddings()):
                 layer.weight[OLD:] = torch.randn(rows - OLD, 64)
     if prepare is not None: prepare(model.config)
-    model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj", *train]))
+    model = get_peft_model(model, LoraConfig(r = 4, lora_alpha = 8, target_modules = ["q_proj", "v_proj", *train], **lora))
     H.seed_lora(model)
     return model
 
@@ -151,6 +151,17 @@ def test_a_resized_vocabulary_loads_again(tmp_path, train):
     got = _reload(tmp_path / "out", ids)[0]
     assert got.shape[-1] == NEW
     assert (got - expected).abs().max() < 0.02 * expected.abs().max()
+
+
+@pytest.mark.parametrize("rows", [OLD, NEW])
+def test_trained_token_rows_are_saved(tmp_path, rows):
+    model = _build(tmp_path / "base", rows = rows, trainable_token_indices = {"embed_tokens": [3, rows - 1]})
+    for name, param in model.named_parameters():
+        if "trainable_tokens" in name: param.data = torch.randn_like(param)
+    _save(model, tmp_path / "base", tmp_path / "out")
+    after = load_file(tmp_path / "out" / "model.safetensors")
+    expected = model.merge_and_unload().get_input_embeddings().weight
+    assert torch.equal(after["model.embed_tokens.weight"], expected.to(torch.bfloat16))
 
 
 def test_the_context_settings_are_saved(tmp_path):

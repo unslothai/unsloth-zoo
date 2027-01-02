@@ -7481,12 +7481,7 @@ def merge_and_overwrite_lora(
             _mark_config_float32(Path(save_directory) / "config.json")
         _save_remote_code_files(model, save_directory)
     elif save_method == "mxfp4":
-        from transformers import AutoConfig
-        model_config = AutoConfig.from_pretrained(
-            model_name,
-            token = token,  # needed to read a gated or private base
-            trust_remote_code = False,
-        )
+        model_config = _read_export_base_config(model_name, token, model, commit = _config_commit)
         _packed_base_rows = _config_vocab_size(model_config)
         _carry_over_vocab_size(model_config, config)
         _carry_over_rope_scaling(model_config, config, model)
@@ -7992,8 +7987,9 @@ def merge_and_overwrite_lora(
         model if without_adapter else _merge_base_model, lora_weights, _merge_tie_word_embeddings, _per_layer_rows,
     ) if save_method in ("merged_16bit", "mxfp4") else {}
     if save_method == "mxfp4":
-        # Only resized tables: comparing 2 GB of frozen rows would take seconds and as much memory again.
-        _vocab_modules = {n: t for n, t in _vocab_modules.items() if t[0] is not None and t[0].shape[0] != _packed_base_rows}
+        # Only resized tables and trained tokens: comparing 2 GB of frozen rows would take seconds and as much memory again.
+        _vocab_modules = {n: t for n, t in _vocab_modules.items() if t[0] is not None and (
+            t[0].shape[0] != _packed_base_rows or f"{n}.token_adapter" in lora_weights)}
     _vocab_modules.update(_trained)
     if _uploads_as_it_goes and not _defer_low_disk and save_method == "merged_16bit":
         _merge_inputs = [_deferred_sources.get(f) or os.path.join(save_directory, f) for f in final_safetensors_list]
