@@ -44,6 +44,31 @@ def test_trainable_routing_weights_still_get_their_gradient():
     torch.testing.assert_close(w.grad, y.detach().sum(-1), rtol = 1e-5, atol = 1e-5)
 
 
+@cuda
+def test_router_only_backward_skips_expert_gradient():
+    from unittest.mock import patch
+    from unsloth_zoo.temporary_patches import moe_triton_kernels as kernels
+    if not kernels.moe_triton_kernels_available(torch.device("cuda")):
+        pytest.skip("Triton MoE kernels unavailable here")
+
+    y, idx, w = _inputs(dtype = torch.float32)
+    out = kernels.weighted_unpermute(y.detach(), idx, w, 64, 4)
+    assert out is not None
+    triton, nf4, fwd, dy, dw = kernels._get_kernels()
+    launches = []
+
+    class TrackDy:
+        def __getitem__(self, grid):
+            launches.append(grid)
+            return dy[grid]
+
+    with patch.object(kernels, "_get_kernels", return_value = (triton, nf4, fwd, TrackDy(), dw)):
+        grad = torch.randn_like(out)
+        out.backward(grad)
+    assert not launches and kernels.moe_triton_kernels_available(y.device)
+    torch.testing.assert_close(w.grad, (grad[idx // 4] * y.detach()).sum(-1), rtol = 1e-5, atol = 1e-5)
+
+
 _COLD = r"""
 import torch
 import unsloth_zoo.temporary_patches.moe_triton_kernels as k
