@@ -131,7 +131,6 @@ def test_vision_checkpoint_keeps_its_rotations(tmp_path, monkeypatch, family):
 
 @pytest.mark.skipif(not hasattr(transformers, "Mistral4Config"), reason="needs transformers with Mistral 4")
 def test_mistral4_attention_has_the_yarn_scale(tmp_path, monkeypatch):
-    """mlx-vlm's Mistral 4 leaves out the YaRN factor (2.2x for Mistral Small 4) that transformers puts on attention."""
     vlm_utils = pytest.importorskip("mlx_vlm.utils")
     from unsloth_zoo.mlx import loader
     text = dict(

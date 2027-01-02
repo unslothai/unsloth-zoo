@@ -5115,7 +5115,7 @@ def _source_token_sha256(source: str) -> str:
 
 
 def _ensure_mistral4_yarn_scale(config) -> None:
-    """mlx-vlm <= 0.8.6 leaves YaRN's mscale out of Mistral 4's attention scale; transformers and mlx-lm apply it."""
+    """mlx-vlm <= 0.8.6 omits the YaRN mscale transformers puts on Mistral 4's attention."""
     if (config.get("text_config") or config).get("model_type") != "mistral4":
         return
     try:
@@ -5129,10 +5129,10 @@ def _ensure_mistral4_yarn_scale(config) -> None:
     @wraps(build)
     def __init__(self, config):
         build(self, config)
-        rope = config.rope_parameters or {}
-        factor, mscale = rope.get("factor") or 1, rope.get("mscale_all_dim") or 0
+        rope = config.rope_parameters
+        factor = rope.get("factor") or 1
         if factor > 1 and self.scale == self.qk_head_dim**-0.5:  # unless mlx-vlm applied it
-            self.scale *= (0.1 * mscale * math.log(factor) + 1) ** 2
+            self.scale *= (0.1 * (rope.get("mscale_all_dim") or 0) * math.log(factor) + 1) ** 2
 
     __init__._unsloth_yarn_scale = True
     Mistral4Attention.__init__ = __init__
