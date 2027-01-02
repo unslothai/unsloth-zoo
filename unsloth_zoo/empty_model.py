@@ -666,7 +666,7 @@ pass
 
 
 @torch.inference_mode
-def set_additional_modules(new_model, quant_state_dict, config):
+def set_additional_modules(new_model, quant_state_dict, config, done = ()):
     def _unwrap_tensor(val):
         return getattr(val, "data", val)
 
@@ -763,6 +763,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
             or not any(substr in x for substr in ("layers", "blocks", embed_tokens_key, norm_key, "lm_head", "mlp", "linear", "list", "connector"))
         )
     )
+    additional_keys = {key for key in additional_keys if not any(key.startswith(f"{name}.") for name in done)}
     print(f'Performing substitution for {additional_keys=}')
 
     for key in additional_keys:
@@ -1385,7 +1386,7 @@ def get_model_layer_config(return_non_layered=True):
 
         },
         "non_layered_components":{
-            # Quantization is not handled for these layers yet, but set_additional_modules would process these layers.
+            # A quantized one of these is rebuilt in convert_vllm_to_huggingface; set_additional_modules processes these layers.
             "model.visual.merger.linear_fc1",
             "model.visual.merger.linear_fc2",
             "model.multi_modal_projector",
@@ -2135,6 +2136,16 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
     def _unwrap(v):
         return getattr(v, "data", v)
 
+    def _out_in(layer, weight):
+        """Row FP8: vLLM keeps the weight as (in, out); HF wants (out, in), as get_state_dict hands it over."""
+        scale = getattr(layer, "weight_scale", None)
+        if (
+            weight.dtype == torch.float8_e4m3fn and scale is not None and scale.ndim == 2 and scale.shape[1] == 1
+            and not isinstance(getattr(layer, "weight_block_size", None), (list, tuple))
+        ):
+            return weight.T
+        return weight
+
     def store(name, value):
         state_dict[name] = value
         quant_state_dict[name] = value
@@ -2155,14 +2166,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
             layer = getattr(gdn, name)
             layer = getattr(layer, "base_layer", layer)
             raw_weight = layer.weight
-            weight = _unwrap(raw_weight)
-            scale = getattr(layer, "weight_scale", None)
-            if (
-                weight.dtype == torch.float8_e4m3fn and scale is not None and scale.ndim == 2 and scale.shape[1] == 1
-                and not isinstance(getattr(layer, "weight_block_size", None), (list, tuple))
-            ):
-                # Row FP8: vLLM keeps the weight as (in, out); HF wants (out, in), as get_state_dict hands it over.
-                weight = weight.T
+            weight = _out_in(layer, _unwrap(raw_weight))
             store(f"{prefix}.{name}.weight", weight)
             qs = getattr(raw_weight, "bnb_quant_state", None)
             if isinstance(qs, dict):
@@ -2187,7 +2191,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
     if hasattr(gdn, "in_proj_qkvz"):
         proj = getattr(gdn.in_proj_qkvz, "base_layer", gdn.in_proj_qkvz)
         raw_weight = proj.weight
-        weight = _unwrap(raw_weight)
+        weight = _out_in(proj, _unwrap(raw_weight))
 
         output_sizes = getattr(proj, "output_sizes", None)
         if output_sizes is None:
@@ -2286,7 +2290,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
 
     ba_layer = getattr(gdn.in_proj_ba, "base_layer", gdn.in_proj_ba)
     raw_ba_weight = ba_layer.weight
-    ba_weight = _unwrap(raw_ba_weight)
+    ba_weight = _out_in(ba_layer, _unwrap(raw_ba_weight))
     mid = ba_weight.shape[0] // 2
 
     ba_qs = getattr(raw_ba_weight, "bnb_quant_state", getattr(ba_weight, "bnb_quant_state", None))

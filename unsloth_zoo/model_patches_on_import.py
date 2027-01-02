@@ -51,6 +51,7 @@ PATCHED_MODULES = {
     "patch_Gemma4TextMLP": "gemma4",
     "patch_Gemma4VisionPoolerFP16": "gemma4",
     "patch_Gemma4MultimodalEmbedder_forward": "gemma4",
+    "patch_Gemma4VisionPatchEmbedder_packed_input_proj": "gemma4",
     "patch_MistralLarge4TextAttention_kv_sharing": "mistral_large4",
     "patch_MistralLarge4TextDecoderLayer_trainable_rope": "mistral_large4",
     "patch_per_layer_input_gradient": "gemma3n gemma4",

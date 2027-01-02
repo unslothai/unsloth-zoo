@@ -116,7 +116,7 @@ def test_injected_count_only_reaches_a_loss_function_when_present():
     starred = [ast.unparse(kw.value) for kw in call.keywords if kw.arg is None]
     assert starred == [
         "unsloth_loss_count_kwargs(self.loss_function, kwargs.get('num_items_in_batch', None) "
-        "if kwargs.get('num_items_in_batch', None) is not None else kwargs.get('n_items', None))"
+        "if kwargs.get('num_items_in_batch', None) is not None else kwargs.get('n_items', None), kwargs.get('shift_labels', None))"
     ], ast.unparse(call)
     fused = [n for n in ast.walk(tree) if isinstance(n, ast.Call)
              and ast.unparse(n.func) == "unsloth_fused_lm_head_loss"]

@@ -6,7 +6,7 @@ import pytest
 import torch
 from datasets import Dataset
 from tokenizers import AddedToken, Tokenizer, models, pre_tokenizers
-from transformers import PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
+from transformers import DataCollatorForSeq2Seq, PreTrainedTokenizerFast, Qwen3Config, Qwen3ForCausalLM
 
 from unsloth_zoo import tokenizer_utils
 from unsloth_zoo.dataset_utils import sft_prepare_dataset
@@ -45,7 +45,7 @@ def _lora(model, **kwargs):
     return get_peft_model(model, LoraConfig(r = 4, target_modules = ["q_proj", "v_proj"], task_type = "CAUSAL_LM", **kwargs))
 
 
-def _said(model, tokenizer, rows, caplog):
+def _said(model, tokenizer, rows, caplog, **trainer):
     caplog.clear()
     logger = tokenizer_utils.logger
     logger.addHandler(caplog.handler)
@@ -54,7 +54,7 @@ def _said(model, tokenizer, rows, caplog):
             data = Dataset.from_list(rows)
             tokenizer_utils.fix_untrained_tokens(model, tokenizer, data)
             args = SimpleNamespace(max_length = 256, dataset_num_proc = 1)
-            sft_prepare_dataset(SimpleNamespace(_unsloth_model_ref = model), data, tokenizer, args, False, None, "train")
+            sft_prepare_dataset(SimpleNamespace(_unsloth_model_ref = model, **trainer), data, tokenizer, args, False, None, "train")
     finally:
         logger.removeHandler(caplog.handler)
     return "".join(record.getMessage() for record in caplog.records if "trainable_token_indices" in record.getMessage())
@@ -196,7 +196,18 @@ def test_shared_stop_before_a_different_suffix(tokenizer, caplog, fields):
 
 def test_seq2seq_uses_explicit_labels(tokenizer, caplog):
     row = {"input_ids": [3, 4, END], "labels": [-100, 4, END], "assistant_masks": [0, 1, 0]}
-    assert "trainable_token_indices = [41]" in _said(_lora(_model()), tokenizer, [row], caplog)
+    collator = DataCollatorForSeq2Seq(tokenizer)
+    assert "trainable_token_indices = [41]" in _said(_lora(_model()), tokenizer, [row], caplog, data_collator = collator)
+
+
+def test_the_warning_follows_the_labels_of_trls_own_collator(tokenizer, caplog):
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+
+    row = {"input_ids": [3, 4, END], "labels": [-100, 4, END], "assistant_masks": [0, 1, 0]}
+    # Older TRL also applies the mask, so the stop token is not trained there.
+    labels = DataCollatorForLanguageModeling(pad_token_id = PAD)([row])["labels"][0].tolist()
+    said = _said(_lora(_model()), tokenizer, [row], caplog)
+    assert ("trainable_token_indices = [41]" in said) == (labels[-1] == END)
 
 
 def test_supervised_stop_can_share_the_pad_id(tokenizer, caplog):

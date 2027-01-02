@@ -58,6 +58,7 @@ class TripletCapture:
     bias_stmt: ast.stmt | None = None
     add_kwargs: bool = False
     count_injected: bool = False
+    shift_src: str | None = None
 
 
 def _is_self_attr_call(node: ast.AST) -> bool:
@@ -315,7 +316,7 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
     fused_pre: list = []
     aligned_target = False
     add_kwargs = False
-    count_injected = False
+    count_injected, shift_src = False, None
     if extended and _find_loss_function_call(if_node) is None:
         legacy_logits = _legacy_ce_logits(if_node)
         if legacy_logits is None:
@@ -422,6 +423,8 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
                 ast.parse(_count_expr(fn.args.kwarg.arg), mode = "eval").body,
             ))
             count_injected = True
+            if all(name != "shift_labels" for name, _ in extra_loss_kws):
+                shift_src = f"{fn.args.kwarg.arg}.get('shift_labels', None)"
 
     head_attr = None
     hidden_expr = None
@@ -542,6 +545,7 @@ def _capture(fn: ast.FunctionDef | ast.AsyncFunctionDef, extended: bool = False)
         bias_stmt=body[bias_idx] if bias_idx is not None else None,
         add_kwargs=add_kwargs,
         count_injected=count_injected,
+        shift_src=shift_src,
     )
 
 
@@ -605,10 +609,12 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
     lf_extra = extra
     if cap.count_injected:
         lf_extra = "".join(
-            (f", **unsloth_loss_count_kwargs(self.loss_function, {ast.unparse(value)})"
+            (f", **unsloth_loss_count_kwargs(self.loss_function, {ast.unparse(value)}, {cap.shift_src})"
              if name == "num_items_in_batch" else f", {name}={ast.unparse(value)}")
             for name, value in cap.extra_loss_kws
         )
+    if cap.shift_src is not None:
+        extra += f", shift_labels={cap.shift_src}"
     # Fused call only (other branches re-evaluate the RHS); an explicit same-name kwarg wins.
     already = {name for name, _ in cap.extra_loss_kws}
     scale_extra = "".join(
@@ -658,6 +664,13 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
         legacy = [ast.unparse(s) for s in cap.legacy_body]
         if cap.kwargs_name:
             legacy = _count_aware_legacy_ce(cap.legacy_body, cap.kwargs_name, loss)
+            if not cap.aligned:
+                shifted = f"{cap.kwargs_name}.get('shift_labels', None)"
+                own = textwrap.indent("\n".join(legacy), "    ")
+                legacy = [
+                    f"if {shifted} is not None:\n    {loss} = unsloth_count_aware_cross_entropy({logits}, {shifted}, "
+                    f"n_items={_count_expr(cap.kwargs_name)}, shift=False)\nelse:\n{own}"
+                ]
         unfused = [f"{logits} = {logits_rhs}", *softcap, *legacy]
         aligned_kw = ", shift_labels=False" if cap.aligned else ""
         if cap.logits_bias_src is not None:
@@ -665,8 +678,8 @@ def _build_replacement(cap: TripletCapture) -> list[ast.stmt]:
         fused_call = (
             f"{loss} = unsloth_fused_lm_head_loss({hidden_src}, self.{head_attr}, labels{aligned_kw}{scale_extra}{scaler_kw}{kwargs_unpack})"
         )
-        if cap.kwargs_name:
-            # The stock CE block never reads a caller's `shift_labels`; the adapter would.
+        if cap.kwargs_name and cap.aligned:
+            # Aligned targets: a caller's `shift_labels` must not replace them.
             fused_call = f"{cap.kwargs_name}.pop('shift_labels', None)\n" + fused_call
     else:
         unfused = [

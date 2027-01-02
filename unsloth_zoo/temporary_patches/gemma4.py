@@ -1157,6 +1157,8 @@ def patch_Gemma4MultimodalEmbedder_forward():
         # Promoting a half projector needs autocast some backends refuse, or a rebuild Dynamo cannot trace.
         weight = getattr(projection, "weight", None)
         compute_dtype = torch.float32 if weight is None else weight.dtype
+        # A packed 4-bit (uint8) or FP8 weight does not say what to compute in; a cast to it would destroy the features.
+        if compute_dtype not in (torch.bfloat16, torch.float16, torch.float32, torch.float64): compute_dtype = old_dtype
         # Enclosing bf16 autocast downcasts even float32 operands; autocast rejects meta and some custom backends.
         try:
             autocast_off = torch.autocast(device_type = emb_norm.device.type, enabled = False)
@@ -1173,6 +1175,32 @@ def patch_Gemma4MultimodalEmbedder_forward():
         return raise_error("Gemma4MultimodalEmbedder.forward", e)
 pass
 TEMPORARY_PATCHES.append(patch_Gemma4MultimodalEmbedder_forward)
+
+
+def patch_Gemma4VisionPatchEmbedder_packed_input_proj():
+    """Transformers below 5.13 casts pixels to input_proj's dtype, uint8 once it is packed in 4 bit. vLLM runs this class too."""
+    try:
+        from transformers.models.gemma4.modeling_gemma4 import Gemma4VisionPatchEmbedder
+    except ImportError:
+        return
+    original = Gemma4VisionPatchEmbedder.forward
+    if getattr(original, "_unsloth_packed_input_proj", False): return
+    try:
+        source = "".join(inspect.getsource(original).split())
+    except (OSError, TypeError) as e:
+        return raise_error("Gemma4VisionPatchEmbedder.forward", e)
+    if "pixel_values.to(self.input_proj.weight.dtype)" not in source: return
+
+    @functools.wraps(original)
+    def forward(self, pixel_values, pixel_position_ids, padding_positions):
+        if self.input_proj.weight.dtype.is_floating_point:
+            return original(self, pixel_values, pixel_position_ids, padding_positions)
+        pixel_values = (2 * (pixel_values - 0.5)).to(self.position_embedding_table.dtype)
+        return self.input_proj(pixel_values) + self._position_embeddings(pixel_position_ids, padding_positions)
+    forward._unsloth_packed_input_proj = True
+    Gemma4VisionPatchEmbedder.forward = forward
+pass
+TEMPORARY_PATCHES.append(patch_Gemma4VisionPatchEmbedder_packed_input_proj)
 
 
 def patch_Gemma4_static_cache_backport(phase = "post_compile"):
