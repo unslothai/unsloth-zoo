@@ -214,6 +214,7 @@ def drop_padding(dataset, processing_class):
             desc = "Unsloth: Removing the padding of the rows", **_map_to_disk_kwargs(dataset),
         )
     if len(cut) == 0: raise ValueError("Unsloth: `attention_mask` is 0 for every token of the dataset, so there is nothing to train on.")
+    # select() left out the padded rows, or the zeros only hide words inside the text.
     if _count_tokens(cut) == _count_tokens(dataset): return dataset
     print(
         "Unsloth: Your tokenized rows already have padding. It is removed, so that it is not trained. Batches are padded as needed."
