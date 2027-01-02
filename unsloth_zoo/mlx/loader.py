@@ -4677,8 +4677,11 @@ def _ensure_qwen3_5_mtp_norm_sanitize() -> None:
 
 
 def _ensure_falcon_h1_key_multiplier(cls) -> None:
-    """mlx-lm <= 0.32.2 never applies key_multiplier (0.39 for 0.5B, 0.03 for 7B), also in the models it converted."""
-    attention = getattr(sys.modules[cls.__module__], "FalconH1Attention", None)
+    """mlx-lm <= 0.32.2 and mlx-vlm never apply key_multiplier (0.39 for 0.5B), also in the models they converted."""
+    module = sys.modules[cls.__module__]
+    # mlx-vlm and mlx-lm main keep the layers in another file than Model.
+    owner = getattr(module, "FalconH1DecoderLayer", None) or getattr(module, "LanguageModel", cls)
+    attention = getattr(sys.modules[owner.__module__], "FalconH1Attention", None)
     if attention is None or getattr(attention.__init__, "_unsloth_key_multiplier", False):
         return
     build = attention.__init__
@@ -11893,6 +11896,8 @@ class FastMLXModel:
             _ensure_xing4_0_sliced_hyper_connection_base(model_type)
             _ensure_mistral5_gradients(model_type)
             _ensure_deepseek_v4_causal_pools(model_type)
+            if model_type == "falcon_h1" and (falcon_h1 := _resolve_mlx_vlm_model_class(model_type)):
+                _ensure_falcon_h1_key_multiplier(falcon_h1)
             _ensure_minicpmo_mlx_sanitize(model_type)
             _ensure_minicpmv4_7_text_positions(model_type)
             _ensure_audio_conv_sanitize(model_type)

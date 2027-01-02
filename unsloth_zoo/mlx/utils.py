@@ -20350,7 +20350,7 @@ def _fold_key_multiplier(model, config):
     """mlx-lm <= 0.32.2 ignores Falcon-H1's key_multiplier, so a merged model carries it in its keys."""
     attention = [layer.self_attn for layer in model.layers]
     for module in attention:
-        # mxfp4, nvfp4 and fp8 scales are packed codes, and mlx-vlm's own class does not apply the multiplier.
+        # mxfp4, nvfp4 and fp8 scales are packed codes.
         scales = module.k_proj.get("scales", module.k_proj.weight)
         if getattr(module, "key_multiplier", None) is None or not mx.issubdtype(scales.dtype, mx.floating):
             return config

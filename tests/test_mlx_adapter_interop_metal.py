@@ -62,9 +62,8 @@ def base_dir(tmp_path_factory):
 def test_falcon_h1_attention_applies_its_key_multiplier(tmp_path, monkeypatch):
     """mlx-lm drops key_multiplier from a transformers checkpoint, so the models it converted lack it too."""
     from mlx.utils import tree_flatten
-    from unsloth_zoo.mlx.loader import _mlx_lm_config_backfill
+    from unsloth_zoo.mlx import loader
     from unsloth_zoo.mlx.utils import save_merged_model
-    monkeypatch.setattr("mlx_lm.utils.load_tokenizer", lambda *args, **kwargs: None)
     monkeypatch.setattr("unsloth_zoo.mlx.utils._save_tokenizer", lambda *args: None)
     torch.manual_seed(0)
     model = transformers.FalconH1ForCausalLM(transformers.FalconH1Config(
@@ -83,14 +82,33 @@ def test_falcon_h1_attention_applies_its_key_multiplier(tmp_path, monkeypatch):
         expected = model(ids).logits.numpy()
 
     def load(path):
-        return load_model(path, model_config=_mlx_lm_config_backfill("tiny", str(path), {}))[0]
+        return load_model(path, model_config=loader._mlx_lm_config_backfill("tiny", str(path), {}))[0]
+
+    def logits(model):
+        # mlx-lm 0.31.3 runs only the first layer without a cache.
+        out = model(mx.array(ids.numpy()), cache=model.make_cache())
+        return np.array(getattr(out, "logits", out))
 
     loaded = load(tmp_path / "hf")
     (tmp_path / "mlx").mkdir()
     shutil.copy(tmp_path / "hf" / "config.json", tmp_path / "mlx")
     mx.save_safetensors(str(tmp_path / "mlx" / "model.safetensors"), dict(tree_flatten(loaded.parameters())), {"format": "mlx"})
     for ours in (loaded, load(tmp_path / "mlx")):
-        np.testing.assert_allclose(np.array(ours(mx.array(ids.numpy()))), expected, atol=1e-3)
+        np.testing.assert_allclose(logits(ours), expected, atol=1e-3)
+
+    if loader._resolve_mlx_vlm_model_class("falcon_h1"):  # not in mlx-vlm 0.6.4
+        from mlx_vlm.utils import load_model as load_vlm_model
+
+        class Loaded(Exception):
+            pass
+
+        def load_vlm(path, *args, **kwargs):
+            raise Loaded(load_vlm_model(Path(path), strict=False))
+
+        monkeypatch.setattr(loader, "_load_mlx_vlm_with_extra_weight_filter", load_vlm)
+        with pytest.warns(UserWarning, match="does not appear to be a VLM"), pytest.raises(Loaded) as vlm:
+            loader.FastMLXModel.from_pretrained(str(tmp_path / "hf"), load_in_4bit=False, text_only=False)
+        np.testing.assert_allclose(logits(vlm.value.args[0]), expected, atol=1e-3)
 
     # A merged model carries the multiplier in its keys, for an mlx-lm that ignores it; packed scales cannot.
     config = json.loads((tmp_path / "hf" / "config.json").read_text())
@@ -100,11 +118,36 @@ def test_falcon_h1_attention_applies_its_key_multiplier(tmp_path, monkeypatch):
         if mode:
             ours._config["quantization"] = {"group_size": 32, "bits": bits, "mode": mode}
             nn.quantize(ours, **ours._config["quantization"])
-        before = np.array(ours(mx.array(ids.numpy())))
+        before = logits(ours)
         save_merged_model(ours, None, folder)
         assert json.loads((folder / "config.json").read_text())["key_multiplier"] == kept
         for after in (ours, load(folder)):
-            np.testing.assert_allclose(np.array(after(mx.array(ids.numpy()))), before, atol=1e-4)
+            np.testing.assert_allclose(logits(after), before, atol=1e-4)
+
+
+def test_falcon_h1_key_multiplier_reaches_the_split_mlx_lm_package(monkeypatch):
+    """mlx-lm main has Model in falcon_h1/model.py and the attention in falcon_h1/layers.py."""
+    from types import ModuleType, SimpleNamespace
+    from unsloth_zoo.mlx.loader import _ensure_falcon_h1_key_multiplier
+
+    class FalconH1Attention:
+        def __init__(self, args):
+            self.scale = 0.25
+
+    class FalconH1DecoderLayer:
+        pass
+
+    class Model:
+        pass
+
+    layers, model = ModuleType("split_falcon.layers"), ModuleType("split_falcon.model")
+    FalconH1DecoderLayer.__module__, Model.__module__ = layers.__name__, model.__name__
+    layers.FalconH1Attention, model.FalconH1DecoderLayer = FalconH1Attention, FalconH1DecoderLayer
+    for module in (layers, model):
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    for _ in range(2):
+        _ensure_falcon_h1_key_multiplier(Model)
+    assert FalconH1Attention(SimpleNamespace(key_multiplier=0.5)).scale == 0.125
 
 
 @pytest.mark.parametrize("scaling", [None, {
