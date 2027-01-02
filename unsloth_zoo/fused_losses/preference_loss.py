@@ -100,7 +100,7 @@ _HALF_DTYPES = (torch.float16, torch.bfloat16)
 
 
 @torch.no_grad()
-def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
+def _sliced_backward(ctx, hidden, weight, bias, labels, saved_lse, logps, grad_logps):
     # Loop over vocab slices to avoid ~10 x vocab x hidden bytes of float32 head copies per chunk.
     need_hidden, need_weight, need_bias = ctx.needs_input_grad[:3]
     scale_multiply, scale_divide, softcapping = ctx.transforms
@@ -138,7 +138,8 @@ def _sliced_backward(ctx, hidden, weight, bias, labels, lse, logps, grad_logps):
                 end = min(start + rows, n_rows)
                 chunk_hidden = hidden[start:end].to(device = weight.device, dtype = weight.dtype)
                 logits = _chunk_logits(chunk_hidden, weight_slice, bias_slice, ctx.transforms)
-                grad_logits = (logits - lse[start:end].to(logits).unsqueeze(-1)).exp_()
+                offset, centered_lse = saved_lse[start:end].to(logits).unbind(-1)
+                grad_logits = (logits - offset[:, None]).sub_(centered_lse[:, None]).exp_()
                 grad_logits.neg_()
                 target = labels[start:end].to(logits.device) - first
                 inside = ((target >= 0) & (target < last - first)).unsqueeze(-1)
@@ -259,33 +260,37 @@ def _compact_forward(hidden, weight, bias, labels, mask, chunk_size, transforms,
     logps = torch.empty(n_rows, dtype = dtype, device = device)
     mean_logits = torch.empty(n_rows if want_mean else 0, dtype = dtype, device = device)
     log_sum_sq_probs = torch.empty(n_rows if want_lssp else 0, dtype = dtype, device = device)
-    saved_lse = torch.empty(n_rows if sliced else 0, dtype = dtype, device = device)
+    saved_lse = torch.empty((n_rows if sliced else 0, 2), dtype = dtype, device = device)
     with torch.autocast(device_type = device.type, enabled = False):
         for start in range(0, n_rows, rows):
             end = min(start + rows, n_rows)
             logits = _chunk_logits(selected_hidden[start:end], weight, bias, transforms)
             if want_mean:
                 mean_logits[start:end] = logits.mean(-1).to(device)
-            if want_lssp:
-                lse_sq = (2.0 * logits).logsumexp(-1)
-            # Overwrites logits: every other statistic of the chunk is taken above.
-            logp, lse = target_logprob_(logits, selected_labels[start:end].to(logits.device))
-            del logits
+            logp, lse, offset = target_logprob_(
+                logits, selected_labels[start:end].to(logits.device), return_offset = True,
+            )
             logps[start:end] = logp.to(device)
             if sliced:
-                saved_lse[start:end] = lse.to(device)
+                saved_lse[start:end] = torch.stack((offset, lse), dim = -1).to(device)
             if want_lssp:
-                log_sum_sq_probs[start:end] = (lse_sq - 2.0 * lse).to(device)
+                # Reuse the non-target exponentials left by target_logprob_.
+                # Absolute logsumexp(2z) - 2 * logsumexp(z) loses the low bits twice.
+                others = logits.square_().sum(-1).log() - 2.0 * lse
+                log_sum_sq_probs[start:end] = torch.logaddexp(2.0 * logp, others).to(device)
+            del logits
 
     def expand(values):
         # Unselected rows are 0, as the masked_scatter of the compacted outputs gave before.
         return torch.zeros(n_all, dtype = dtype, device = device).masked_scatter_(mask, values)
 
     if sliced:
-        saved_lse = expand(saved_lse)
+        saved_lse = torch.zeros((n_all, 2), dtype = dtype, device = device).masked_scatter_(
+            mask[:, None], saved_lse,
+        )
     elif sliced_ok:
-        # Fake kernel sees only sliced_ok, so lse keeps its n_all length even when unused.
-        saved_lse = torch.zeros(n_all, dtype = dtype, device = device)
+        # The fake kernel cannot see the selected count.
+        saved_lse = torch.zeros((n_all, 2), dtype = dtype, device = device)
     return (
         expand(logps),
         expand(mean_logits) if want_mean else mean_logits,
@@ -322,7 +327,7 @@ def _compact_backward(grad_logps, hidden, weight, bias, labels, mask, logps, sav
 
 
 # Bump this versioned op name on every schema or fake-stride change; a compile cache keys custom ops by name.
-_OP_NAMESPACE = "unsloth_zoo_fused_preference_v3"
+_OP_NAMESPACE = "unsloth_zoo_fused_preference_v4"
 
 
 @torch.library.custom_op(f"{_OP_NAMESPACE}::token_logps", mutates_args = ())
@@ -348,7 +353,7 @@ def _token_logps_fake(hidden, weight, bias, labels, mask, chunk_size, scale_mult
         hidden.new_empty(n_all, dtype = dtype),
         hidden.new_empty(n_all if want_mean else 0, dtype = dtype),
         hidden.new_empty(n_all if want_lssp else 0, dtype = dtype),
-        hidden.new_empty(n_all if sliced_ok else 0, dtype = dtype),
+        hidden.new_empty((n_all if sliced_ok else 0, 2), dtype = dtype),
         torch.empty(2, dtype = torch.int64, device = "cpu"),
     )
 

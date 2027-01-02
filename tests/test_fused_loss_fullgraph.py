@@ -91,15 +91,17 @@ def _direct(states, weight, labels, mask, sliced):
     stats = []
     for start in range(0, hidden.shape[0], 3):
         logits = preference._chunk_logits(hidden[start:start + 3], head, None, (0.0, 0.0, 0.0))
-        mean, lse_sq = logits.mean(-1), (2.0 * logits).logsumexp(-1)
-        logp, lse = preference.target_logprob_(logits, targets[start:start + 3])
-        stats.append(torch.stack([logp, mean, lse_sq - 2.0 * lse, lse]))
-    stats = torch.cat(stats, 1) if stats else torch.zeros(4, 0)
+        mean = logits.mean(-1)
+        logp, lse, offset = preference.target_logprob_(logits, targets[start:start + 3], return_offset = True)
+        others = logits.square().sum(-1).log() - 2.0 * lse
+        lssp = torch.logaddexp(2.0 * logp, others)
+        stats.append(torch.stack([logp, mean, lssp, offset, lse]))
+    stats = torch.cat(stats, 1) if stats else torch.zeros(5, 0)
     logps, mean_logits, lssp = (torch.zeros(mask.shape).masked_scatter(mask, x) for x in stats[:3])
     grad = torch.linspace(0.5, 1.5, mask.shape[-1]).expand(mask.shape)[mask]
     ctx = preference._BackwardContext((True, weight.requires_grad, False), 3, (0.0, 0.0, 0.0), sliced)
     if sliced:
-        grads = preference._sliced_backward(ctx, hidden, head, None, targets, stats[3], stats[0], grad)
+        grads = preference._sliced_backward(ctx, hidden, head, None, targets, stats[3:].t(), stats[0], grad)
     else:
         grads = preference._chunked_backward(ctx, hidden, head, None, targets, stats[0], grad)
     grad_hidden = torch.zeros_like(states)

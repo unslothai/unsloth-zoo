@@ -217,3 +217,48 @@ def test_trainable_head_grad_has_no_head_sized_float32_temporaries(monkeypatch, 
     tol = 1e-5 if dtype == torch.float32 else 2e-2
     rel = (weight.grad.double() - w64.grad).norm() / w64.grad.norm()
     assert rel < tol
+
+
+@pytest.mark.parametrize("trainable, stats", [(False, True), (True, True), (True, False)])
+def test_preference_shared_offset_preserves_probabilities_and_gradients(monkeypatch, trainable, stats):
+    import unsloth_zoo.fused_losses.preference_loss as preference
+
+    # Force the chunked scorer and, for the trainable head, multiple vocab slices.
+    monkeypatch.setattr(preference, "_FUSED_LINEAR", False)
+    monkeypatch.setattr(preference, "_target_chunk_bytes", lambda: 48)
+    vocab = 8
+    states = torch.eye(4, dtype = torch.bfloat16, requires_grad = True)
+    weight = torch.zeros(vocab, 4, dtype = torch.bfloat16, requires_grad = trainable)
+    bias = torch.full((vocab,), 2.0**26, dtype = torch.bfloat16, requires_grad = True)
+    labels = torch.tensor([0, -100, 3, 7])
+    mask = labels != -100
+    out = preference.fused_linear_token_logps(
+        states, weight, bias, labels, mask, chunk_size = 2,
+        return_mean_logits = stats, return_log_sum_sq_probs = stats,
+    )
+    out["per_token_logps"].sum().backward()
+    # A uniform row has log(sum p^2) == log(p_t) == -log(V) at every offset.
+    expected = -torch.log(torch.tensor(float(vocab))) * mask
+    torch.testing.assert_close(out["per_token_logps"], expected)
+    if stats:
+        torch.testing.assert_close(out["log_sum_sq_probs"], expected)
+        torch.testing.assert_close(out["mean_logits"], mask.float() * 2.0**26)
+    grad = torch.nn.functional.one_hot(labels[mask], vocab).float() - 1.0 / vocab
+    torch.testing.assert_close(bias.grad, grad.sum(0).to(bias))
+    if trainable:
+        torch.testing.assert_close(weight.grad, (grad.t() @ states.detach()[mask].float()).to(weight))
+
+
+def test_preference_squared_probs_preserve_confident_rows(monkeypatch):
+    import unsloth_zoo.fused_losses.preference_loss as preference
+
+    monkeypatch.setattr(preference, "_FUSED_LINEAR", False)
+    states = torch.eye(2)
+    weight = torch.tensor([[20.0, 0.0], [0.0, 20.0]])
+    labels = torch.tensor([0, 1])
+    mask = torch.ones_like(labels, dtype = torch.bool)
+    out = preference.fused_linear_token_logps(
+        states, weight, None, labels, mask, return_log_sum_sq_probs = True,
+    )
+    ref = (2.0 * weight.double().log_softmax(-1)).logsumexp(-1)
+    torch.testing.assert_close(out["log_sum_sq_probs"], ref.float(), rtol = 1e-5, atol = 0.0)
