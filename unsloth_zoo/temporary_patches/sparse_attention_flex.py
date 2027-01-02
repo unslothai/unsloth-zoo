@@ -545,8 +545,8 @@ _DSA_COMPRESSED_KEY_NEEDLES = (
 
 def _dsa_compressed_layout(m, upstream, family):
     rope_line = f"q_rot, k_rot = {_DSA_INDEXER_ROPE[family]}(q_rot, k_rot, cos, sin, unsqueeze_dim=2)"
-    return _skip._dsa_compressed_layout_ok(m, upstream) and _skip._has_lines(
-        upstream, _DSA_COMPRESSED_KEY_NEEDLES + (rope_line,)
+    return _skip._dsa_compressed_layout_ok(m, upstream, family) and _skip._has_lines(
+        upstream, _DSA_COMPRESSED_KEY_NEEDLES + (rope_line,), (m, _skip._DSA_SELECTOR[family])
     )
 
 

@@ -1519,36 +1519,33 @@ def unsloth_count_aware_cross_entropy(
 pass
 
 
-_LOSS_TAKES_COUNT = weakref.WeakKeyDictionary()
+_LOSS_TAKES = weakref.WeakKeyDictionary()
 
-def _loss_takes_count(loss_function):
+def _loss_takes(loss_function, name = "num_items_in_batch"):
     # All Unsloth Zoo code licensed under LGPLv3
     # Module.__call__ is (*args, **kwargs), so read forward; keyed on the function to hold no module alive.
     target = loss_function.forward if isinstance(loss_function, torch.nn.Module) else loss_function
     key = getattr(target, "__func__", target)
     try:
-        return _LOSS_TAKES_COUNT[key]
+        takes = _LOSS_TAKES[key]
     except (KeyError, TypeError):
-        pass
-    try:
-        parameters = inspect.signature(target).parameters.values()
-        takes = any(
-            p.kind == inspect.Parameter.VAR_KEYWORD
-            or (p.name == "num_items_in_batch" and p.kind != inspect.Parameter.POSITIONAL_ONLY)
-            for p in parameters
-        )
-    except Exception:
-        takes = False
-    try:
-        _LOSS_TAKES_COUNT[key] = takes
-    except TypeError:
-        pass
-    return takes
+        try:
+            takes = {
+                "**" if p.kind == inspect.Parameter.VAR_KEYWORD else p.name
+                for p in inspect.signature(target).parameters.values()
+                if p.kind != inspect.Parameter.POSITIONAL_ONLY
+            }
+        except Exception:
+            takes = ()
+        try:
+            _LOSS_TAKES[key] = takes
+        except TypeError:
+            pass
+    return "**" in takes or name in takes
 pass
 
 
-def unsloth_loss_count_kwargs(loss_function, n_items):
+def unsloth_loss_count_kwargs(loss_function, n_items, shift_labels = None):
     # All Unsloth Zoo code licensed under LGPLv3
-    if n_items is None or not _loss_takes_count(loss_function):
-        return {}
-    return {"num_items_in_batch": n_items}
+    given = {"num_items_in_batch": n_items, "shift_labels": shift_labels}
+    return {k: v for k, v in given.items() if v is not None and _loss_takes(loss_function, k)}

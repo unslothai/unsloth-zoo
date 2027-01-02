@@ -64,8 +64,11 @@ def _rows(chat, n = 45, tools = True):
 
 def _model(cls, tokenizer):
     torch.manual_seed(0)
-    return cls(Qwen2Config(vocab_size = len(tokenizer), hidden_size = 8, intermediate_size = 8, num_hidden_layers = 1,
-                           num_attention_heads = 2, num_key_value_heads = 2, num_labels = 1, pad_token_id = 0))
+    model = cls(Qwen2Config(vocab_size = len(tokenizer), hidden_size = 8, intermediate_size = 8, num_hidden_layers = 1,
+                            num_attention_heads = 2, num_key_value_heads = 2, num_labels = 1, pad_token_id = 0))
+    if not hasattr(model, "warnings_issued"):
+        model.warnings_issued = {}
+    return model
 
 
 def _class(name):

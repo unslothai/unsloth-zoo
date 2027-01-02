@@ -2445,6 +2445,217 @@ def test_response_only_eval_batches_stay_a_finite_plan():
     assert [label for label in batch[2][0].tolist() if label != -100] == [102]
 
 
+def _trainer_on_old_rows(eval_dataset=None, mask=True, rows=None, **args):
+    from unsloth_zoo.mlx.trainer import MLXTrainer, MLXTrainingConfig, train_on_responses_only
+
+    trainer = MLXTrainer(
+        _MinimalTextModel(), _StreamingTextTokenizer(),
+        rows or [{"text": "10 1 20 2"}, {"text": "10 3 20 4"}], eval_dataset=eval_dataset,
+        args=MLXTrainingConfig(**{
+            **dict(num_train_epochs=1, max_steps=-1, per_device_train_batch_size=1, completion_only_loss=False,
+                   dataset_order="sequential"), **args,
+        }),
+    )
+    if mask:
+        train_on_responses_only(trainer, instruction_part="10", response_part="20")
+    return trainer
+
+
+def _rows_and_labels(batches):
+    rows = []
+    for batch in batches:
+        ids, (start, end) = batch[0][0].tolist(), batch[1][0].tolist()
+        labels = batch[2][0].tolist()[:end] if len(batch) > 2 and batch[2] is not None else None
+        rows.append((ids[:end], labels))
+    return rows
+
+
+_NEW_ROWS = {
+    "text": [{"text": "10 5 20 6"}],
+    "tokens": [{"input_ids": [10, 5, 20, 6]}],
+    "labels": [{"input_ids": [10, 5, 20, 6], "labels": [-100, -100, -100, 6]}],
+}
+
+
+@pytest.mark.parametrize("rows", _NEW_ROWS)
+@pytest.mark.parametrize("streaming", [False, True])
+def test_training_rows_assigned_after_masking_are_trained_and_masked(rows, streaming):
+    extra = dict(streaming=True, max_steps=1, num_train_epochs=-1) if streaming else {}
+    trainer = _trainer_on_old_rows(**extra)
+    trainer.train_dataset = list(_NEW_ROWS[rows])
+    batches, _ = trainer._prepare_data(False)
+    assert _rows_and_labels(batches) == [([10, 5, 20, 6], [-100, -100, -100, 6])]
+    assert trainer._prepare_data(False)[0] is batches, "the new rows are prepared once"
+
+
+@pytest.mark.parametrize("rows", _NEW_ROWS)
+@pytest.mark.parametrize("first", [None, [{"text": "10 1 20 2"}]], ids=["no_eval_before", "another_eval_before"])
+def test_evaluation_rows_assigned_after_masking_are_masked(rows, first):
+    trainer = _trainer_on_old_rows(eval_dataset=first)
+    trainer.eval_dataset = list(_NEW_ROWS[rows])
+    assert getattr(trainer, "_eval_batches_labeled", None) is None
+    batches = trainer._create_text_eval_batches(trainer.eval_dataset, 1, False, False)
+    assert _rows_and_labels(batches) == [([10, 5, 20, 6], [-100, -100, -100, 6])]
+
+
+def test_a_split_after_masking_trains_and_evaluates_its_own_rows():
+    trainer = _trainer_on_old_rows()
+    masked = trainer.train_dataset
+    trainer.train_dataset, trainer.eval_dataset = [masked[0]], [masked[1]]
+    assert _rows_and_labels(trainer._prepare_data(False)[0]) == [([10, 1, 20, 2], [-100, -100, -100, 2])]
+    batches = trainer._create_text_eval_batches(trainer.eval_dataset, 1, False, False)
+    assert _rows_and_labels(batches) == [([10, 3, 20, 4], [-100, -100, -100, 4])]
+
+
+def test_a_new_training_set_is_used_without_masking_too():
+    trainer = _trainer_on_old_rows(mask=False)
+    trainer.train_dataset = [{"text": "10 5 20 6"}]
+    assert [ids for ids, _ in _rows_and_labels(trainer._prepare_data(False)[0])] == [[10, 5, 20, 6]]
+
+
+@pytest.mark.parametrize("change", ["nothing", "replaced", "added", "removed"])
+def test_a_changed_eval_dictionary_is_evaluated_as_it_is(change):
+    trainer = _trainer_on_old_rows(eval_dataset={name: [{"text": "10 1 20 2"}] for name in "ab"})
+    splits = trainer.eval_dataset
+    if change == "removed":
+        del splits["b"]
+    elif change != "nothing":
+        splits["b" if change == "replaced" else "c"] = _NEW_ROWS["text"]
+    assert trainer._labeled_eval_batches() is (trainer._eval_batches_labeled if change == "nothing" else None)
+
+
+def test_the_same_dataset_keeps_its_batches():
+    trainer = _trainer_on_old_rows(eval_dataset=[{"text": "10 1 20 2"}])
+    batches, eval_batches = trainer._batches, trainer._eval_batches_labeled
+    trainer.train_dataset, trainer.eval_dataset = trainer.train_dataset, trainer.eval_dataset
+    assert trainer._prepare_data(False)[0] is batches
+    assert trainer._prepared_batches_include_epochs
+    assert trainer._eval_batches_labeled is eval_batches
+
+
+def test_the_view_of_the_rows_is_not_what_is_trained():
+    rows = [{"text": "10 1 20 2"}]
+    first, second = (_trainer_on_old_rows(mask=False, rows=rows) for _ in range(2))
+    assert first.train_dataset is not rows and first._train_dataset_for_batches() is rows
+    second.train_dataset = first.train_dataset
+    assert second._train_dataset_for_batches() is rows
+
+
+def test_tokenized_rows_can_be_masked():
+    rows = [
+        {"input_ids": [10, 5, 20, 6, 7], "labels": [10, 5, 20, -100, 7]},
+        {"input_ids": [10, 5, 20, 6, 7]},
+    ]
+    trainer = _trainer_on_old_rows(rows=rows)
+    assert [labels for _, labels in _rows_and_labels(trainer._batches)] == [
+        [-100, -100, -100, -100, 7], [-100, -100, -100, 6, 7],
+    ]
+
+
+def test_a_mask_column_of_assigned_rows_is_added_to_the_response_mask():
+    rows = [{"input_ids": [10, 5, 20, 6, 7], "assistant_masks": [0, 1, 1, 0, 1]}]
+    created, assigned = _trainer_on_old_rows(rows=rows), _trainer_on_old_rows()
+    assigned.train_dataset = rows
+    assert _rows_and_labels(assigned._prepare_data(False)[0]) == _rows_and_labels(created._batches) == [
+        ([10, 5, 20, 6, 7], [-100, -100, -100, -100, 7])]
+
+
+@pytest.mark.parametrize("formatting_func", [None, lambda row: row["text"]], ids=["column", "formatting_func"])
+def test_masking_reads_the_text_of_rows_that_have_tokens_too(formatting_func):
+    from unsloth_zoo.mlx.trainer import _create_labeled_batches, train_on_responses_only
+
+    tokenizer = _StreamingTextTokenizer()
+    mask = train_on_responses_only(
+        None, instruction_part="10", response_part="20", tokenizer=tokenizer, return_function=True)
+    padded = {"text": "10 1 20 2", "input_ids": [10, 1, 20, 2, 0, 0, 0], "labels": [10, 1, 20, 2, 0, 0, 0]}
+    for rows, expected in (([padded], [10, 1, 20, 2]), ([{"input_ids": [10, 5, 20, 6]}], [10, 5, 20, 6])):
+        batches = _create_labeled_batches(rows, tokenizer, mask, 1, 8, formatting_func=formatting_func)
+        assert _rows_and_labels(batches) == [(expected, [-100] * 3 + expected[3:])]
+
+
+_CHAT = {"text": "10 5 20 6 7", "input_ids": [10, 5, 20, 6, 7]}
+
+
+@pytest.mark.parametrize("field, given", [
+    ("labels", [10, 5, 20, -100, 7]), ("labels", [-100, -100, -100, -100, 7]), ("assistant_masks", [0, 0, 0, 0, 1]),
+    ("completion_mask", [1, 1, 1, 0, 1]),
+])
+@pytest.mark.parametrize("formatting_func", [None, lambda row: row["text"]], ids=["column", "formatting_func"])
+def test_tokens_left_out_by_the_rows_own_labels_stay_out_beside_the_text(field, given, formatting_func):
+    """6 is left out by the row, 10 5 20 by the response mask."""
+    rows = [{**_CHAT, field: given}]
+    trainer = _trainer_on_old_rows(rows=rows, eval_dataset=rows, completion_only_loss=field == "completion_mask")
+    expected = [([10, 5, 20, 6, 7], [-100, -100, -100, -100, 7])]
+    assert _rows_and_labels(trainer._batches) == _rows_and_labels(trainer._eval_batches_labeled) == expected
+    from unsloth_zoo.mlx.trainer import _create_labeled_batches
+    batches = _create_labeled_batches(
+        rows, trainer._mlx_response_mask_tokenizer, trainer._mlx_response_mask_fn, 1, 8,
+        formatting_func=formatting_func, completion_only_loss=field == "completion_mask")
+    assert _rows_and_labels(batches) == expected
+
+
+@pytest.mark.parametrize("labels", [
+    [10, 5, 20, 6, 7, -100, -100], [-100, -100, -100, 6, 7, -100, -100], [-100, -100, -100, 6, 7, 0, 0],
+])
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("pad", [0, 99])
+def test_labels_that_leave_out_padding_or_the_prompt_train_the_text(labels, left, pad):
+    ids = [10, 5, 20, 6, 7, pad, pad]
+    if left:
+        ids, labels = ids[-2:] + ids[:-2], labels[-2:] + labels[:-2]
+    trainer = _trainer_on_old_rows(rows=[{**_CHAT, "input_ids": ids, "labels": labels}])
+    assert _rows_and_labels(trainer._batches) == [([10, 5, 20, 6, 7], [-100, -100, -100, 6, 7])]
+
+
+@pytest.mark.parametrize("bos, pad, kept", [(None, 0, []), (0, 0, [0]), (None, 99, [99] * 8)])
+def test_left_padding_does_not_push_the_answer_out_of_a_kept_row(monkeypatch, bos, pad, kept):
+    """Only pad tokens go: two equal tokens may also open a prompt."""
+    monkeypatch.setattr(_StreamingTextTokenizer, "bos_token_id", bos, raising=False)
+    row = {**_CHAT, "input_ids": [pad] * 8 + [10, 5, 20, 6, 7], "labels": [-100] * 8 + [10, 5, 20, -100, 7]}
+    trainer = _trainer_on_old_rows(rows=[row], max_seq_length=8 if pad == 0 else 16)
+    assert _rows_and_labels(trainer._batches) == [(kept + [10, 5, 20, 6, 7], [-100] * (len(kept) + 4) + [7])]
+
+
+@pytest.mark.parametrize("labels", [3, [3]])
+def test_labels_that_are_not_one_per_token_do_not_stop_the_text(labels):
+    trainer = _trainer_on_old_rows(rows=[{**_CHAT, "labels": labels}])
+    assert _rows_and_labels(trainer._batches) == [([10, 5, 20, 6, 7], [-100, -100, -100, 6, 7])]
+
+
+@pytest.mark.parametrize("streamed", [True, False])
+def test_sampled_vision_rows_are_prepared_once(monkeypatch, streamed):
+    from unsloth_zoo.mlx import trainer as trainer_module
+
+    class Rows:
+        def __init__(self, names):
+            self.names = names
+
+        def __iter__(self):
+            return iter([{"prompt": name} for name in self.names])
+
+    prepared = []
+
+    def prepare(_trainer, rows, *_):
+        return trainer_module._encoded_rows(
+            rows, lambda row: prepared.append(row) or {"input_ids": [1, 2, len(row["prompt"])]})
+
+    monkeypatch.setattr(trainer_module, "_vision_distillation_rows", prepare)
+    monkeypatch.setattr(trainer_module, "_is_vlm_model", lambda model: True)
+    monkeypatch.setattr(trainer_module.MLXGKDTrainer, "_take_processor", lambda *_: (_StreamingTextTokenizer(), None))
+    source = Rows if streamed else lambda names: list(Rows(names))
+    trainer = trainer_module.MLXTrainer(
+        _MinimalTextModel(), None, source(["a"]),
+        args=trainer_module.MLXTrainingConfig(
+            streaming=streamed, max_steps=1, teacher_model_name_or_path="base", gkd_lmbda=1.0),
+    )
+    view = trainer_module._MLXIterableTokenizedDatasetView if streamed else trainer_module._MLXTokenizedDatasetView
+    assert isinstance(trainer.train_dataset, view)
+    assert [row["input_ids"] for row in trainer.train_dataset] == [[1, 2, 1]] and prepared == [{"prompt": "a"}]
+    trainer.train_dataset = source(["bcd"])
+    assert [row["input_ids"] for row in trainer._train_dataset_for_batches()] == [[1, 2, 3]]
+    assert prepared == [{"prompt": "a"}, {"prompt": "bcd"}]
+
+
 def test_response_only_fractional_epochs_match_transformers_step_budget():
     from unsloth_zoo.mlx.trainer import (
         MLXTrainer, MLXTrainingConfig, _resolve_training_steps,

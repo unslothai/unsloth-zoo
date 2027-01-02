@@ -167,7 +167,7 @@ def test_new_tokens_count_in_a_packed_mxfp4_index(tmp_path, monkeypatch, push):
     out_dir, _ = _merge(monkeypatch, tmp_path, base_dir, model, push, "mxfp4")
     metadata = H.read_index(out_dir)["metadata"]
     assert metadata["total_size"] == _bytes(out_dir) > data["metadata"]["total_size"]
-    assert metadata["total_parameters"] == 1000 + 8 * model.config.hidden_size
+    assert metadata["total_parameters"] == 1000 + 2 * 8 * model.config.hidden_size  # embed_tokens and lm_head
 
 
 def test_default_dtype_keeps_bf16(tmp_path):

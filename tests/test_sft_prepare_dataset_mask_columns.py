@@ -4,7 +4,6 @@
 import pytest
 import torch
 from datasets import Dataset
-from transformers import DataCollatorForLanguageModeling
 
 import unsloth_zoo.dataset_utils as dataset_utils
 from unsloth_zoo.dataset_utils import sft_prepare_dataset
@@ -80,11 +79,12 @@ def test_mask_column_keeps_trl_collator(mask):
     assert trainer.data_collator is collator
 
 
-def test_plain_input_ids_still_get_the_lm_collator():
+def test_plain_input_ids_keep_the_collator():
     trainer = Trainer()
+    collator = trainer.data_collator
     dataset = Dataset.from_list([{"input_ids": r["input_ids"]} for r in ROWS])
     out = sft_prepare_dataset(trainer, dataset, Tokenizer(), Args(), False, None, "train")
-    assert type(trainer.data_collator) is DataCollatorForLanguageModeling
+    assert trainer.data_collator is collator
     assert "labels" not in out.column_names
 
 

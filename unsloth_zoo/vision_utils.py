@@ -2591,7 +2591,27 @@ class UnslothVisionDataCollator:
         except Exception:
             return False
 
+    @staticmethod
+    def _only_calls(turn):
+        """A tool call can be a whole turn, with content [] or None."""
+        content = turn.get("content") if isinstance(turn, Mapping) else ""
+        return (content is None or isinstance(content, list) and not content) and bool(turn.get("tool_calls"))
+
     def _render_row(self, messages, **kwargs):
+        try:
+            return self._render_turns_or_parts(messages, **kwargs)
+        except Exception:
+            # Not every template reads None, and Mistral's reads content[0], which [] does not have.
+            calls = [turn for turn in messages if self._only_calls(turn)] if isinstance(messages, list) else []
+            if not calls: raise
+            content = [] if any(turn.get("content") is None for turn in calls) else ""
+            try:
+                return self._render_row([{**turn, "content": content} if self._only_calls(turn) else turn for turn in messages], **kwargs)
+            except Exception:
+                pass
+            raise
+
+    def _render_turns_or_parts(self, messages, **kwargs):
         try:
             return self._apply_chat_template(messages, **kwargs)
         except Exception:
@@ -2706,7 +2726,7 @@ class UnslothVisionDataCollator:
     def _collapse_assistant_content(self, messages):
         for message in messages:
             if message["role"] == "assistant":
-                if isinstance(content := message["content"], list):
+                if isinstance(content := message.get("content"), list):
                     text_parts = [item["text"] for item in content if isinstance(item, dict) and item.get("type") == "text"]
                     if text_parts:
                         message["content"] = "".join(text_parts)
@@ -2730,6 +2750,13 @@ class UnslothVisionDataCollator:
         return self._render_row(
             prompt_messages + (completion_messages or []), example=example, tokenize=False, add_generation_prompt=add_generation_prompt, continue_final_message=continue_final_message
         )
+
+    def _leaves_out_calls(self, p, c, rendered, example):
+        silent = [{key: value for key, value in c[0].items() if key != "tool_calls"}, *c[1:]]
+        try:
+            return self._render_chat(p, silent, example=example) == rendered
+        except Exception:
+            return False  # Mistral's refuses a turn with neither content nor calls
 
     def _load_column_images(self, images):
         # Idefics2-style processors fetch URLs unguarded, so decode here with the SSRF guard.
@@ -3177,12 +3204,20 @@ class UnslothVisionDataCollator:
                 self._place_column_images(ex, ({"content": p_txt},))  # nothing to place; stops at one bare array
 
             if is_c_msgs:
-                if not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
+                only_calls = not keep_earlier_answers and bool(c) and self._only_calls(c[0])
+                if only_calls:
+                    c = [{**c[0], "content": "" if self.assistant_single_content else []}, *c[1:]]
+                elif not keep_earlier_answers or (c and c[0].get("content")):  # a chat may end in an empty answer
                     self._validate_and_normalize_first_message(c)
                 if self.assistant_single_content:
                     self._collapse_assistant_content(c)
                 c = self._clean_none_keys(c)
                 pc_txt = self._render_chat(prompt_messages=p, completion_messages=c, example=ex)
+                if only_calls and self._leaves_out_calls(p, c, pc_txt, ex):
+                    raise ValueError(
+                        "Unsloth: this chat template leaves out `tool_calls`, and the answer of this row starts with a turn "
+                        "that is only a tool call. Use a chat template with tool calls, or write the call as text."
+                    )
                 # Some templates append common items, so split at the shared prefix; see trl/data_utils.py.
                 if not pc_txt.startswith(p_txt):
                     p_txt = "".join(x for x, _ in takewhile(lambda x: x[0] == x[1], zip(p_txt, pc_txt)))

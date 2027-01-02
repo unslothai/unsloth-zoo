@@ -16,6 +16,8 @@ import os
 
 import torch
 
+from .weight_uses import WeightUses
+
 logger = logging.getLogger(__name__)
 
 DEDUP_STATS = {
@@ -428,6 +430,7 @@ def _make_wrapper(module, original):
         # By name: transformers fills vision_feature_layer (Ministral 3, LLaVA) by keyword, which clashes with one passed by position.
         if var_kw is not None:
             new.update(new.pop(var_kw))
+        before = WeightUses(module)
         out = original(**new)
         try:
             if grid is None:
@@ -436,14 +439,18 @@ def _make_wrapper(module, original):
                 mapped = _map_grid(out, inverse, rows_u)
         except _Unmappable as e:
             _fallback(module, f"unmappable output: {e}")
+            before.restore()
             return original(*args, **kwargs)
         if not module.__dict__.get(_VERIFIED, False) and os.environ.get("UNSLOTH_GRPO_IMAGE_DEDUP_VERIFY", "1") != "0":
+            once = WeightUses(module)
             with torch.no_grad():
                 full = original(*args, **kwargs)
+            once.restore()
             reason = _outputs_mismatch(mapped, full, inverse)
             if reason is not None:
                 _fallback(module, f"self-check mismatch: {reason}")
                 del mapped
+                before.restore()
                 return original(*args, **kwargs)
             module.__dict__[_VERIFIED] = True
             DEDUP_STATS["verified"] += 1

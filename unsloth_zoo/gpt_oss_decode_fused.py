@@ -300,7 +300,7 @@ def static_cache_update(cache, key_states, value_states, layer_idx):
     else:
         # The copies read the counter before the add on the same stream.
         position = layer.cumulative_length
-        if position.dim() != 0 or position.device != keys.device:
+        if position.numel() != 1 or position.device != keys.device:
             return None
         if window is not None:
             if window.device != keys.device:

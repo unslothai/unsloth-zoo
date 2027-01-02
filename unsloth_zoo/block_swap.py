@@ -202,7 +202,7 @@ def _disk():
 
 
 class _PlainCopies:
-    fast_copies_to_ram = nullcontext
+    fast_copies_to_ram = threads_within_cpu_limit = nullcontext
 
     @staticmethod
     def to_ram(t, out = None):
@@ -1131,6 +1131,16 @@ def _restore_raw_weights(b):
         p.data = t
 
 
+def _undo_pack(b, came_from):
+    """Each weight goes back to where pack() took it from, or to host RAM when its card has no room: never left empty."""
+    for p, h, d in zip(b.params, b.host, came_from):
+        try:
+            p.data = h.to(d, copy = True)
+        except out_of_memory_errors():
+            p.data = h.clone()
+    b.resident = True
+
+
 def _own_slot_weights(b):
     """All copies first, then rebind; on OOM the weights keep viewing the slot."""
     try:
@@ -1441,7 +1451,7 @@ class _Block:
     def pack(self, regions):
         """Copy the weights into host `regions` {device: uint8 view}; host[i] become views into them."""
         self.host_buf = regions
-        with torch.no_grad():
+        with torch.no_grad(), _copies().threads_within_cpu_limit():
             for p, d, off in zip(self.params, self.devices, self.layout):
                 view = regions[d][off:off + p.data.nbytes].view(p.dtype).view(p.shape)
                 _copies().to_ram(p.data, view)
@@ -1465,8 +1475,9 @@ class _Block:
             # Outside inference mode: the encoder writes its output over this scratch.
             with _no_inference_mode(), torch.no_grad():
                 raw = torch.zeros(self.nbytes(), dtype = torch.uint8)
-                for p, off in zip(self.params, self.layout):
-                    raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                with _copies().threads_within_cpu_limit():
+                    for p, off in zip(self.params, self.layout):
+                        raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
             if self._store_encoded(raw, encode_device, store, None):
                 return
             del raw
@@ -1528,9 +1539,10 @@ class _Block:
             for d, need in self.sizes.items():
                 # Zeroed padding: alignment gaps then cost no escapes.
                 raw = torch.zeros(need, dtype = torch.uint8)
-                for p, pd, off in zip(self.params, self.devices, self.layout):
-                    if pd == d:
-                        raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
+                with _copies().threads_within_cpu_limit():
+                    for p, pd, off in zip(self.params, self.devices, self.layout):
+                        if pd == d:
+                            raw[off:off + p.data.nbytes].view(p.dtype).view(p.shape).copy_(p.data)
                 # Encoded chunks go straight into the arena (never larger than the raw region they replace).
                 dst = arena[used:used + need]
                 enc = None
@@ -2598,7 +2610,8 @@ class BlockSwap:
         self._plan_pools()
 
     def extend(self, layers, more):
-        """Swap layers `more` too, in place, between steps only; returns the layers added, [] when it cannot grow."""
+        """Swap layers `more` too, in place, between steps only; returns the layers added, [] when it cannot grow.
+        After an error the old swap goes on, and each weight is where it was, or in host RAM if its card is full."""
         if self.lifted:
             self.unlift()
         more = sorted({int(i) % len(layers) for i in more} - set(self.indices))
@@ -2621,6 +2634,7 @@ class BlockSwap:
             return []
         packed, chunks, pinned_before = [], len(self._chunks), self.pinned_bytes
         kept, blocks = self.blocks, dict(zip(self.indices, self.blocks))
+        came_from = [[p.data.device for p in b.params] for b in new]
         fences = next((b.fences for b in kept if b.fences is not None), {})
         _begin_host_session()
         try:
@@ -2650,11 +2664,12 @@ class BlockSwap:
             regrouped = self.blocks is not kept
             if regrouped:
                 self.free, self._slab_views = {}, {}
-            for b in packed:
-                _restore_raw_weights(b)
-                b.resident = True
+            with _no_inference_mode():
+                for b, devices in zip(packed, came_from):
+                    _undo_pack(b, devices)
             if regrouped:
-                self._serve(blocks)
+                self._regroup(blocks)
+                self._refill_pool()
             del self._chunks[chunks:]
             self.pinned_bytes = pinned_before
             self._arm(forward = True)
@@ -5822,6 +5837,10 @@ class _HostLoad:
         self.n, self.placement, self.want_embeddings = n, placement, embeddings
         self.layers, self.indices, self.prefixes = None, [], {}
         self.done, self.done_bytes = set(), []
+        self.stacked, self.waiting = set(), set()
+        # Per waiting layer: bytes in host RAM now, and with its packed stacks (only if it left the card).
+        self.waiting_bytes, self.waiting_full, self.rest_stays = {}, {}, False
+        self.rest_own = None   # every chosen layer fits: bytes still to copy
         self.moved_storages = set()
         self.ratios = {}   # loaded bytes / declared meta bytes, per moved layer
         self.embedding_prefixes, self.embeddings, self.embedding_bytes = {}, [], []
@@ -5857,6 +5876,8 @@ class _HostLoad:
             # By name: loading replaces the meta Parameter objects, the names stay.
             self.owned_names[i] = {n for n, _ in own}
             self.decl[i] = {n: (_param_kind(layers[i], n, p), p.nbytes) for n, p in own}
+            if any(_PACKED_STACK in f".{n}" for n, _ in own):
+                self.stacked.add(i)
         if self.want_embeddings:
             # A table inside a selected layer moves (and is charged) with that layer.
             inside = tuple(self.prefixes)
@@ -5959,9 +5980,15 @@ class _HostLoad:
                 weight.data = _copies().to_ram(weight.data)
         self.embeddings.append(module)
         self.embedding_bytes.append(weight.nbytes)
-        if own is not None:
-            # Now in host RAM, so out of what other local ranks must hold back for this one.
-            _publish_host_pending(max(0, own - copied))
+        self._publish_left(own, copied)
+
+    def _publish_left(self, own, copied):
+        # Now in host RAM, so out of what other local ranks must hold back for this one.
+        left = None if own is None else max(0, own - copied)
+        if self.rest_own is not None:
+            self.rest_own = left
+        if left is not None:
+            _publish_host_pending(left)
 
     def evict(self, i, force = False):
         if i in self.done:
@@ -5969,6 +5996,21 @@ class _HostLoad:
         layer = self.layers[i]
         params = [t for p in layer.parameters() for t in _tensors(p)]
         if not force and any(p.device.type == "meta" for p in params):
+            if i in self.stacked and i not in self.waiting and all(
+                    _PACKED_STACK in f".{n}" for n, p in layer.named_parameters()
+                    if any(t.device.type == "meta" for t in _tensors(p))):
+                # Stacks load last, so the loaded rest leaves the card now, if host RAM has room for it.
+                self.waiting.add(i)
+                fits, own = self._rest_fits(i, params)
+                copied = sum(p.nbytes for p in params if p.device.type not in ("cpu", "meta"))
+                self.waiting_bytes[i] = sum(p.nbytes for p in params
+                                            if p.device.type != "meta" and (fits or p.device.type == "cpu"))
+                with torch.no_grad():
+                    for p in params if fits else ():
+                        if p.device.type not in ("cpu", "meta"):
+                            p.data = _copies().to_ram(p.data)
+                if fits:
+                    self._publish_left(own, copied)
             return
         # Counted once per storage: a param another selected layer already moved costs nothing more.
         counted = {id(t) for p in _counted_params(layer) for t in _tensors(p)
@@ -5988,6 +6030,7 @@ class _HostLoad:
             own = _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes() + to_come,
                                   on_host + self.cpu_to_come + self._pending_embedding_cpu_bytes())
         except ValueError:
+            self.rest_own = None
             own = self._ram_or_disk(i, layer, params, size, on_host)
             if own is False:
                 raise
@@ -6009,9 +6052,42 @@ class _HostLoad:
         for kind, r in self._kind_sample(i).items():
             self.kind_ratios.setdefault(kind, {})[i] = r
         self.last_done = i
-        if own is not None:
-            # Now in host RAM, so out of what other local ranks must hold back for this one.
-            _publish_host_pending(max(0, own - copied))
+        self._publish_left(own, copied)
+
+    def _rest_fits(self, i, params):
+        """(fits, host fit) of moving the loaded part of layer i before its packed stacks; refused, it stays on the card until then."""
+        if self.rest_stays:
+            return False, None
+        loaded = [p for p in params if p.device.type != "meta"]
+        size, in_ram = sum(p.nbytes for p in loaded), sum(p.nbytes for p in loaded if p.device.type == "cpu")
+        if self.rest_own is not None:
+            # An earlier check counted all layers.
+            self.waiting_full[i] = sum(p.nbytes for p in params)
+            return True, self.rest_own
+        to_come = self._layers_to_come(size, i)
+        kept = self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
+        on_host = sum(self.done_bytes) + sum(self.embedding_bytes) + in_ram + self._pending_embedding_cpu_bytes()
+        try:
+            if self.disk:
+                raise ValueError("spilling")
+            own = self.rest_own = _check_host_fit(kept + to_come, on_host + self.cpu_to_come)
+        except ValueError:
+            if _disk().disk_tier_reason() is not None:
+                self.rest_stays = True
+                return False, None
+            # Some layers will go to disk: only those that _ram_or_disk will keep in host RAM move there now.
+            largest, whole = max(to_come + self.disk_sizes), [n for j, n in self.waiting_full.items() if j not in self.done]
+            try:
+                own = _check_host_fit(kept + whole + [to_come[0], 2 * _disk().staging_slot_bytes(largest), largest],
+                                      on_host + sum(self._waiting_elsewhere(i)))
+            except ValueError:
+                self.rest_stays = True
+                return False, None
+        self.waiting_full[i] = to_come[0]
+        return True, own
+
+    def _waiting_elsewhere(self, i):
+        return [nbytes for j, nbytes in self.waiting_bytes.items() if j != i and j not in self.done]
 
     def _ram_or_disk(self, i, layer, params, size, on_host):
         """Returns the host fit, "disk" once spilled, or False when the disk tier cannot be used."""
@@ -6019,11 +6095,12 @@ class _HostLoad:
         if mod.disk_tier_reason() is not None or any(p.device.type == "meta" and not _has_disk_ref(p) for p in params):
             return False
         largest = max([size] + self.disk_sizes)
-        staging = 2 * mod.staging_slot_bytes(largest)
+        staging, waiting = 2 * mod.staging_slot_bytes(largest), self._waiting_elsewhere(i)
         try:
             # Streamed tables cannot go to disk: they keep their room.
-            return _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes()
-                                   + [size, staging, largest], on_host + self._pending_embedding_cpu_bytes())
+            return _check_host_fit(self.done_bytes + self.embedding_bytes + self._pending_embedding_bytes() + waiting
+                                   + [size, staging, largest],
+                                   on_host + sum(waiting) + self._pending_embedding_cpu_bytes())
         except ValueError:
             pass
         self._spill_layer(i, layer)
@@ -6123,6 +6200,39 @@ def _read_tables_on_host(state):
     return [(mu, "convert_and_load_state_dict_in_model", load), (core, "get_device", get_device)]
 
 
+_PACKED_STACK = ".unsloth_packed_"
+
+
+def _leave_packed_stacks_empty(state):
+    mu = importlib.import_module("transformers.modeling_utils")
+    get_device = getattr(mu, "get_device", None)
+    if not callable(get_device):
+        return []
+
+    @functools.wraps(get_device)
+    def stack_device(*args, **kwargs):
+        name = kwargs.get("param_name", args[1] if len(args) > 1 else None)
+        if isinstance(name, str) and _PACKED_STACK in name and any(name.startswith(p) for p in state.prefixes):
+            loader = sys.modules.get("unsloth.models.packed_expert_loader")
+            # Without the flag, unsloth fills stacks where they sit, so they must be in host RAM.
+            return "meta" if getattr(loader, "FILLS_HOST_LAYERS", False) else "cpu"
+        return get_device(*args, **kwargs)
+
+    mu.get_device = stack_device
+    return [(mu, "get_device", get_device)]
+
+
+def loads_to_host(model, name):
+    return any(state.model_ref is not None and state.model_ref() is model
+               and any(f"{name}.".startswith(p) for p in state.prefixes) for state in list(_ACTIVE_HOST_LOADS))
+
+
+def packed_experts_filled(model, name):
+    for state in list(_ACTIVE_HOST_LOADS):
+        if state.model_ref is not None and state.model_ref() is model:
+            state.on_param(model, f"{name}.")
+
+
 @contextmanager
 def load_layers_to_host(n, placement = "spread", embeddings = False):
     with _copies().fast_copies_to_ram(), _load_layers_to_host(n, placement, embeddings) as state:
@@ -6156,6 +6266,7 @@ def _load_layers_to_host(n, placement, embeddings):
             return out
         core.set_param_for_module = set_param_for_module
         patched.append((core, "set_param_for_module", original))
+        patched += _leave_packed_stacks_empty(state)
         if embeddings:
             patched += _read_tables_on_host(state)
     else:

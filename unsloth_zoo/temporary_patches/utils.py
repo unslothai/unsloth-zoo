@@ -2111,6 +2111,47 @@ def keep_layer_checkpointing(cls, attr_name, replaced):
 pass
 
 
+def without_unset_kernel_funcs(forward):
+    """transformers >= 5.26 reads `_kernel_funcs`, which classes copied by Unsloth's compiler lack."""
+    inner = getattr(forward, "__wrapped__", None)
+    code = getattr(forward, "__code__", None)
+    filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
+    if inner is None or "/kernels/" not in filename or "_kernel_funcs" not in getattr(code, "co_names", ()):
+        return forward
+
+    @functools.wraps(forward)
+    def reference(self, *args, **kwargs):
+        if "_kernel_funcs" in self.__dict__:
+            return forward(self, *args, **kwargs)
+        return inner(self, *args, **kwargs)
+
+    return reference
+
+
+_REPLACED_FUNCTIONS = {}
+
+
+def _library_function(target_obj, attr_name, current):
+    """Every load patches again, by then over our replacement or a class the compiler wrote from it."""
+    name, module = (getattr(target_obj, key, None) for key in ("__name__", "__module__"))
+    if str(module).startswith("unsloth_compiled_module_"):
+        return without_unset_kernel_funcs(_REPLACED_FUNCTIONS.get((name, attr_name), current))
+    if getattr(current, "_unsloth_replacement", False):
+        return _REPLACED_FUNCTIONS.get((module, name, attr_name), current)
+    return current
+pass
+
+
+def _remember_replaced(target_obj, attr_name, library_func, new_func):
+    name, module = (getattr(target_obj, key, None) for key in ("__name__", "__module__"))
+    _REPLACED_FUNCTIONS[(name, attr_name)] = _REPLACED_FUNCTIONS[(module, name, attr_name)] = library_func
+    try:
+        new_func._unsloth_replacement = True
+    except AttributeError:
+        pass
+pass
+
+
 def patch_function(
     target_obj: Any,
     attr_name: str,
@@ -2127,11 +2168,13 @@ def patch_function(
         return False
 
     original_func = getattr(target_obj, attr_name)
+    library_func = _library_function(target_obj, attr_name, original_func)
 
     if fullgraph is not None and type(fullgraph) is bool and not UNSLOTH_COMPILE_DISABLE:
         # A bare `.__wrapped__` drops a bound method's receiver and fails on an OptimizedModule.
         new_func = unwrap_already_compiled(new_func)
         original_func = unwrap_already_compiled(original_func)
+        library_func = unwrap_already_compiled(library_func)
         _eager_func = new_func
         # torch 2.11+ refuses to re-compile a compiled bound method; eager is still correct.
         try:
@@ -2164,7 +2207,7 @@ def patch_function(
 
     if store_original:
         unique_name = _get_unique_storage_name(target_obj, attr_name)
-        setattr(target_obj, unique_name, original_func)
+        setattr(target_obj, unique_name, library_func)
     pass
 
     if not force:
@@ -2176,6 +2219,7 @@ def patch_function(
     pass
     try:
         setattr(target_obj, attr_name, new_func)
+        _remember_replaced(target_obj, attr_name, library_func, new_func)
         keep_layer_checkpointing(target_obj, attr_name, original_func)
         if UNSLOTH_ENABLE_LOGGING:
             logger.info(f"Unsloth: Patched {target_obj.__name__}.{attr_name}.")

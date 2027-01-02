@@ -108,3 +108,93 @@ def test_process_return_uses_the_output_class_field_name():
     out = U.process_return(BaseModelOutputWithPast, {"last_hidden_state": 1, "past_key_values": cache})
     assert U.output_cache(out) is cache
     assert out.past_key_values is cache
+
+
+def _stash(cls):
+    return vars(cls)[U._get_unique_storage_name(cls, "forward")]
+
+
+@pytest.mark.parametrize("fullgraph", [None, False, True])
+def test_every_load_keeps_the_library_forward_as_the_original(fullgraph, monkeypatch):
+    # Ulysses context parallelism runs the kept forward; our replacement there refused Gemma 3.
+    monkeypatch.setattr(U, "UNSLOTH_COMPILE_DISABLE", False)
+    cls = _stock_class()
+    stock = cls.forward
+    for _ in range(3):
+        assert U.patch_function(cls, "forward", _replacement([]), fullgraph = fullgraph)
+        assert _stash(cls) is stock
+    assert U.restore_original(cls, "forward") and cls.forward is stock
+
+
+def test_an_earlier_replacement_put_back_is_not_taken_for_the_library_forward():
+    cls = _stock_class()
+    stock = cls.forward
+    assert U.patch_function(cls, "forward", _replacement([]))
+    earlier = cls.forward
+    assert U.patch_function(cls, "forward", _replacement([]))
+    cls.forward = earlier
+    assert U.patch_function(cls, "forward", _replacement([]))
+    assert _stash(cls) is stock
+
+
+def test_a_class_written_by_the_compiler_keeps_the_library_forward():
+    cls = _stock_class()
+    stock = cls.forward
+    assert U.patch_function(cls, "forward", _replacement([]))
+
+    def forward(self, hidden_states, position_embeddings, attention_mask, cache = None, **kwargs):
+        return hidden_states
+
+    written = type("Attention", (), {"forward": forward, "__module__": "unsloth_compiled_module_test"})
+    assert U.patch_function(written, "forward", _replacement([]))
+    assert _stash(written) is stock
+
+
+def test_another_class_keeps_its_own_forward():
+    first, second = _stock_class(), type("Other", (), {"forward": _stock_class().forward})
+    stock = second.forward
+    for cls in (first, second):
+        assert U.patch_function(cls, "forward", _replacement([]))
+    assert _stash(second) is stock
+
+
+def test_gemma3_attention_keeps_the_transformers_forward(monkeypatch):
+    modeling = pytest.importorskip("transformers.models.gemma3.modeling_gemma3")
+    from unsloth_zoo.temporary_patches import gemma
+
+    monkeypatch.setenv("UNSLOTH_MODEL_NAME", "gemma3")
+    attention = modeling.Gemma3Attention
+    monkeypatch.setattr(attention, "forward", attention.forward)
+    for flag in ("0", "1", "0"):
+        monkeypatch.setenv("UNSLOTH_FORCE_FLOAT32", flag)
+        gemma.patch_Gemma3Attention()
+        gemma.patch_Gemma3Attention_generic()
+        kept = inspect.unwrap(_stash(attention))
+        assert "ALL_ATTENTION_FUNCTIONS" in kept.__code__.co_names
+
+
+def test_a_written_class_runs_the_library_forward_without_the_kernels_state():
+    scope = {"inspect": inspect}
+    source = (
+        "import functools\n"
+        "def wrap(forward):\n"
+        "    @functools.wraps(forward)\n"
+        "    def new_forward(self, *args, **kwargs):\n"
+        "        self._kernel_funcs\n"
+        "        return forward(self, *args, **kwargs)\n"
+        "    return new_forward\n"
+    )
+    exec(compile(source, "/site-packages/kernels/layer.py", "exec"), scope)
+    cls = _stock_class()
+    cls.forward = scope["wrap"](lambda self, hidden_states, position_embeddings, attention_mask, cache = None, **kwargs: hidden_states)
+    assert U.patch_function(cls, "forward", _replacement([]), match_level = "relaxed")
+    written = type("Attention", (), {"forward": _replacement([]), "__module__": "unsloth_compiled_module_test"})
+    assert U.patch_function(written, "forward", _replacement([]), match_level = "relaxed")
+    assert _stash(written)(written(), 5, None, None) == 5
+
+
+def test_every_compiled_loss_takes_targets_shifted_by_the_caller():
+    from unsloth_zoo import compiler
+
+    for template in (getattr(compiler, f"cross_entropy_replacement_{i}") for i in (1, 2, 3)):
+        assert "shift_labels         = explicit_shift_labels is None" in template

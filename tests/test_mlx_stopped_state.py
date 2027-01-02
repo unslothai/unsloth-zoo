@@ -117,6 +117,24 @@ def test_a_stopped_run_goes_on_like_one_that_did_not_stop(
     assert resumed._train_loss_history == pytest.approx(whole._train_loss_history, abs = 1e-6)
 
 
+def test_resume_true_goes_on_from_the_highest_checkpoint(tmp_path):
+    whole = _run(tmp_path)
+    (tmp_path / "checkpoint-4").rename(tmp_path / "checkpoint-4.old")
+    (tmp_path / "checkpoint-9").touch()
+    resumed = _run(tmp_path, resume = True)
+    assert resumed._resume_from_checkpoint == str(tmp_path / "checkpoint-2")
+    assert resumed._train_loss_history == pytest.approx(whole._train_loss_history, abs = 1e-6)
+
+
+def test_resume_true_needs_a_complete_last_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match = "no checkpoint in"):
+        _run(tmp_path, resume = True)
+    _run(tmp_path)
+    (tmp_path / "checkpoint-10").mkdir()
+    with pytest.raises(RuntimeError, match = "checkpoint-10.*missing resume state"):
+        _run(tmp_path, resume = True)
+
+
 def test_the_state_of_a_stopped_run_has_the_best_step(tmp_path):
     trainer = _run(tmp_path / "run", stop = _Stop(False))
     trainer._best_step, trainer._best_metric, trainer._es_patience_counter = 1, 0.5, 3

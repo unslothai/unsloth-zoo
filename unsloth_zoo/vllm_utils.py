@@ -13,6 +13,7 @@ __all__ = [
     "save_lora",
     "load_lora",
     "vllm_rollout_scope",
+    "vllm_rollout_scope_pause",
     "generate_batches",
     "convert_lora_modules",
     "return_lora_modules",
@@ -65,6 +66,7 @@ from .vllm_qwen4_exp import (
     _QWEN4_MOE_TO_QWEN4_EXP_ARCH,
 )
 from .empty_model import (
+    unfilled_layer_weights,
     FP8_MOE_SHARED_BLOCK,
     _is_gemma4_config,
     _import_vllm_bnb_loader_module,
@@ -684,6 +686,10 @@ def _vllm_vocab_head_view(proj, prefix, weight, group):
 pass
 
 
+# HF checkpoints fuse these; vLLM 0.35+ stopped reporting Phi-3's fusion in packed_modules_mapping, hence this table.
+HF_FUSED_PROJECTIONS = {"phi3": ("qkv_proj", "gate_up_proj"), "glm": ("gate_up_proj",), "glm4": ("gate_up_proj",)}
+
+
 def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
     # All Unsloth Zoo code licensed under LGPLv3
     text_config = getattr(config, "text_config", config)
@@ -697,7 +703,8 @@ def _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model):
         layers = getattr(model, "layers", None)
         packed = getattr(vllm_internals, "packed_modules_mapping", None) or {}
         if layers is None: refuse = "this model layout"
-        elif packed.get("qkv_proj") == ["qkv_proj"]: refuse = "a model whose HF checkpoint fuses qkv_proj"
+        elif packed.get("qkv_proj") == ["qkv_proj"] or model_type in HF_FUSED_PROJECTIONS:
+            refuse = "a model whose HF checkpoint fuses qkv_proj or gate_up_proj"
         else:
             for kk, layer in enumerate(layers):
                 attn, mlp = getattr(layer, "self_attn", None), getattr(layer, "mlp", None)
@@ -3271,6 +3278,29 @@ def set_vllm_untruncated_logprobs(on, llm = None):
 pass
 
 
+def patch_vllm_expanded_prompts():
+    """TRL 0.29.1+ sends expanded picture tokens; vLLM must not expand them again, or sampling uses a longer prompt than training."""
+    if os.environ.get("UNSLOTH_VLLM_KEEP_EXPANDED_PROMPTS", "1") == "0": return False
+    try:
+        from vllm.multimodal.processing import BaseMultiModalProcessor as processor
+        original, _ = processor._apply_prompt_updates, processor._find_mm_placeholders
+    except Exception:
+        return False
+    if hasattr(original, "_unsloth_keeps_expanded"): return True
+
+    @functools.wraps(original)
+    def _apply_prompt_updates(self, token_ids, mm_prompt_updates, *args, **kwargs):
+        found = self._find_mm_placeholders(token_ids, mm_prompt_updates)
+        if found and all(len(found.get(name, ())) == len(items) for name, items in mm_prompt_updates.items()):
+            return token_ids, found
+        return original(self, token_ids, mm_prompt_updates, *args, **kwargs)
+
+    _apply_prompt_updates._unsloth_keeps_expanded = True
+    processor._apply_prompt_updates = _apply_prompt_updates
+    return True
+pass
+
+
 def patch_vllm_muse_glimmer_positions(config):
     """Muse Glimmer 1.0 looks up picture positions as (width, height), 1.5 as (height, width)."""
     if getattr(config, "model_type", None) != "muse_glimmer": return False
@@ -3470,6 +3500,7 @@ def patch_vllm(debug = True):
     patch_vllm_dense_single_lora()
     patch_vllm_processed_logprobs_fast_path()
     patch_vllm_stopped_generate()
+    patch_vllm_expanded_prompts()
 pass
 
 
@@ -3633,6 +3664,17 @@ def extract_mla_attention(attn, prefix, get_state_dict, state_dict):
 pass
 
 
+GRANITE_MOE_MODEL_TYPES = ("granitemoe", "granitemoeshared", "granitemoehybrid")
+
+
+def granite_moe_has_fused_experts(model_type):
+    """transformers 5.13 replaced Granite's *ParallelExperts (input_linear / output_linear) by *Experts (gate_up_proj)."""
+    if model_type not in GRANITE_MOE_MODEL_TYPES: return False
+    module = importlib.import_module(f"transformers.models.{model_type}.modeling_{model_type}")
+    return any(name.endswith("Experts") and not name.endswith("ParallelExperts") for name in vars(module))
+pass
+
+
 def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
     try:
@@ -3661,11 +3703,21 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     if tp_group is not None:
         _check_vllm_tp_state_dict_model(vllm_internals, config, is_vision_model)
 
+    model_config = getattr(llm_engine, "model_config", None)
+    load_config = getattr(getattr(llm_engine, "vllm_config", None), "load_config", None)
+    checkpoint_source = (
+        getattr(model_config, "model", None) or getattr(config, "_name_or_path", None),
+        getattr(model_config, "revision", None),
+        getattr(load_config, "download_dir", None),
+    )
+
     if is_deepseek_v41_config(config):
         quant_state_dict = get_deepseek_v41_vllm_state_dict(vllm_internals, config)
+        quant_state_dict._unsloth_checkpoint_source = checkpoint_source
         return (quant_state_dict if return_state_dict else None), quant_state_dict
     if is_inkling2_config(config):
         quant_state_dict = get_inkling2_vllm_state_dict(vllm_internals, config)
+        quant_state_dict._unsloth_checkpoint_source = checkpoint_source
         return (quant_state_dict if return_state_dict else None), quant_state_dict
 
     model_type = getattr(config, "model_type", "causal_lm")
@@ -3906,7 +3958,11 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
 
     packed_modules_mapping = getattr(vllm_internals, "packed_modules_mapping", None)
 
+    hf_fused_modules = HF_FUSED_PROJECTIONS.get(getattr(text_config, "model_type", None), ())
+
     def _is_fused_module(name: str) -> bool:
+        if name in hf_fused_modules:
+            return True
         if packed_modules_mapping is None:
             return False
         packed = packed_modules_mapping.get(name)
@@ -3915,6 +3971,34 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
     is_qwen4_exp = is_qwen4_exp_config(config)
 
     skipped_layernorms = []
+
+    def share_fused_experts(experts, gate, prefix, gate_name, kk):
+        # LFM2-MoE, Granite MoE: vLLM w13 [E, 2I, H] / w2 [E, H, I] are HF gate_up_proj / down_proj.
+        found = vllm_moe_expert_descriptor(experts, f"layer {kk}", text_config)
+        gate = getattr(gate, "base_layer", gate)
+        moe_tensors = {
+            f"{prefix}.experts.gate_up_proj": found["w13"],
+            f"{prefix}.experts.down_proj": found["w2"],
+            gate_name: gate.weight,
+        }
+        expert_bias = getattr(gate, "e_score_correction_bias", None)
+        if expert_bias is not None:
+            moe_tensors[f"{prefix}.expert_bias"] = expert_bias
+        fp8_keys = set()
+        if found["scheme"] == "fp8_block":
+            for key, name in (("w13", "gate_up_proj"), ("w2", "down_proj")):
+                fp8_keys.add(f"{prefix}.experts.{name}")
+                moe_tensors[f"{prefix}.experts.{name}_scale_inv"] = found[f"{key}_scale_inv"]
+        for key, value in moe_tensors.items():
+            # float8 also passes is_floating_point(); only the descriptor's FP8 experts are allowed
+            if key not in fp8_keys and value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
+                raise NotImplementedError(
+                    f"Unsloth: fast_inference cannot rebuild quantized MoE weights ({key}); "
+                    "load the model in 16-bit or set fast_inference = False."
+                )
+            state_dict[key] = value.data
+            quant_state_dict[key] = value.data
+
     for kk in range(len(vllm_text_model.layers)):
         layer = vllm_text_model.layers[kk]
         if _is_vllm_mla_attention(getattr(layer, "self_attn", None)):
@@ -4022,30 +4106,7 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             get_state_dict(f"{prefix}.w3", 1, state_dict, w13)
             get_state_dict(f"{prefix}.w2", 0, state_dict, feed_forward.w2)
         elif not hasattr(layer, "mlp") and hasattr(getattr(experts, "routed_experts", experts), "w13_weight"):
-            # LFM2-MoE: vLLM w13 [E, 2I, H] / w2 [E, H, I] are HF gate_up_proj / down_proj.
-            found = vllm_moe_expert_descriptor(experts, f"layer {kk}", text_config)
-            moe_tensors = {
-                f"{prefix}.experts.gate_up_proj": found["w13"],
-                f"{prefix}.experts.down_proj": found["w2"],
-                f"{prefix}.gate.weight": feed_forward.gate.weight,
-            }
-            expert_bias = getattr(feed_forward.gate, "e_score_correction_bias", None)
-            if expert_bias is not None:
-                moe_tensors[f"{prefix}.expert_bias"] = expert_bias
-            fp8_keys = set()
-            if found["scheme"] == "fp8_block":
-                for key, name in (("w13", "gate_up_proj"), ("w2", "down_proj")):
-                    fp8_keys.add(f"{prefix}.experts.{name}")
-                    moe_tensors[f"{prefix}.experts.{name}_scale_inv"] = found[f"{key}_scale_inv"]
-            for key, value in moe_tensors.items():
-                # float8 also passes is_floating_point(); only the descriptor's FP8 experts are allowed
-                if key not in fp8_keys and value.dtype not in (torch.float16, torch.bfloat16, torch.float32):
-                    raise NotImplementedError(
-                        f"Unsloth: fast_inference cannot rebuild quantized MoE weights ({key}); "
-                        "load the model in 16-bit or set fast_inference = False."
-                    )
-                state_dict[key] = value.data
-                quant_state_dict[key] = value.data
+            share_fused_experts(experts, feed_forward.gate, prefix, f"{prefix}.gate.weight", kk)
         elif not hasattr(layer, "mlp") and feed_forward is not None:
             raise NotImplementedError(
                 f"Unsloth: fast_inference cannot rebuild layer {kk}'s {type(feed_forward).__name__} from vLLM; "
@@ -4063,7 +4124,16 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 router = getattr(layer, "router", None), config = text_config,
             )
 
-        # PhiMoE, MiniMax-M2 and GraniteMoE also use block_sparse_moe in vLLM, so keep the model_type check.
+        # Granite 4: a dense MLP of its own name, alone or beside block_sparse_moe.
+        shared_mlp = getattr(layer, "shared_mlp", None)
+        if not hasattr(layer, "mlp") and hasattr(shared_mlp, "input_linear"):
+            for name in ("input_linear", "output_linear"):
+                get_state_dict(
+                    f"{vllm_text_model_prefix}.layers.{kk}.shared_mlp.{name}",
+                    0, state_dict, getattr(shared_mlp, name), slice_weights = False,
+                )
+
+        # PhiMoE and MiniMax-M2 also use block_sparse_moe in vLLM, under other HF names: each needs its model_type.
         block_sparse_moe = getattr(layer, "block_sparse_moe", None)
         if getattr(text_config, "model_type", None) == "mixtral" and \
             not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
@@ -4071,6 +4141,21 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
             extract_moe_layers(
                 block_sparse_moe, f"{vllm_text_model_prefix}.layers.{kk}.{hf_name}",
                 state_dict, quant_state_dict, get_state_dict, config = text_config,
+            )
+            continue
+        if not hasattr(layer, "mlp") and hasattr(block_sparse_moe, "experts"):
+            # Without its experts and router the trained model would keep empty stand-ins for them.
+            model_type = getattr(text_config, "model_type", None)
+            if not granite_moe_has_fused_experts(model_type):
+                upgrade = "upgrade transformers to 5.13 or newer, or " if model_type in GRANITE_MOE_MODEL_TYPES else ""
+                raise NotImplementedError(
+                    f"Unsloth: fast_inference cannot rebuild layer {kk}'s {type(block_sparse_moe).__name__} from vLLM; "
+                    f"{upgrade}set fast_inference = False."
+                )
+            prefix = f"{vllm_text_model_prefix}.layers.{kk}.block_sparse_moe"
+            share_fused_experts(
+                getattr(block_sparse_moe.experts, "base_layer", block_sparse_moe.experts), block_sparse_moe.gate,
+                prefix, f"{prefix}.router.weight", kk,
             )
             continue
 
@@ -4131,26 +4216,26 @@ def _get_vllm_state_dict(llm, return_state_dict = False, config = None, is_visio
                 state_dict[key] = param.data
                 quant_state_dict[key] = param.data
 
-    # LM Head
-    if not getattr(text_config, "tie_word_embeddings", False):
-        lm_layer = next((mod for name, mod in vllm_internals.named_modules() if name == "lm_head" or name.endswith(".lm_head")), None)
-        if lm_layer is None:
-            raise RuntimeError("Unsloth: could not find lm_head in vLLM internals")
-        get_state_dict("lm_head", 0, state_dict, lm_layer, slice_weights=False)
-    else:
-        embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
-        if embed_key in state_dict:
-            lm_weight = state_dict[embed_key]
-            state_dict["lm_head.weight"] = lm_weight
-            quant_state_dict["lm_head.weight"] = lm_weight
-
-    model_config = getattr(llm_engine, "model_config", None)
-    load_config = getattr(getattr(llm_engine, "vllm_config", None), "load_config", None)
-    checkpoint_source = (
-        getattr(model_config, "model", None) or getattr(config, "_name_or_path", None),
-        getattr(model_config, "revision", None),
-        getattr(load_config, "download_dir", None),
+    embed_key = f"{vllm_text_model_prefix}.{embed_name}.weight"
+    # Older vLLM ties with lm_head = embed_tokens, which named_modules hides as a duplicate.
+    lm_layer = next((mod for name, mod in vllm_internals.named_modules(remove_duplicate = False)
+                     if name == "lm_head" or name.endswith(".lm_head")), None)
+    lm_base = getattr(lm_layer, "base_layer", lm_layer)
+    embed_weight = getattr(getattr(embed_tokens, "base_layer", embed_tokens), "weight", None)
+    # vLLM >= 0.36 can quantize a tied head online: a packed copy beside the embedding, marked as tied.
+    head_is_tied = getattr(lm_base, "online_lm_head_tied_weight", False) or (
+        getattr(lm_base, "_unsloth_nvfp4_ct", None) is None and embed_weight is not None
+        and getattr(lm_base, "weight", embed_weight).data_ptr() == embed_weight.data_ptr()
     )
+    if lm_layer is not None and not head_is_tied:
+        get_state_dict("lm_head", 0, state_dict, lm_layer, slice_weights=False)
+    elif lm_layer is None and not any(getattr(c, "tie_word_embeddings", False) for c in (config, text_config)):
+        raise RuntimeError("Unsloth: could not find lm_head in vLLM internals")
+    elif embed_key in state_dict:
+        lm_weight = state_dict[embed_key]
+        state_dict["lm_head.weight"] = lm_weight
+        quant_state_dict["lm_head.weight"] = lm_weight
+
     verify_vllm_moe_experts_match_checkpoint(
         quant_state_dict,
         checkpoint_source[0],
@@ -4579,6 +4664,55 @@ def _normal_tensors_after_rebuild(new_model, quant_state_dict):
 pass
 
 
+def _read_checkpoint_generation_config(new_model, quant_state_dict):
+    """A model built from config.json lacks generation_config.json (sampling defaults, more stop ids). Reads the disk only."""
+    source = getattr(quant_state_dict, "_unsloth_checkpoint_source", None)
+    built = getattr(new_model, "generation_config", None)
+    if not source or not source[0] or built is None: return new_model
+    from huggingface_hub import try_to_load_from_cache
+    from transformers import GenerationConfig
+    from transformers.utils import hub
+    name, revision, download_dir = source
+    # vLLM's download_dir holds the weights, not always this file.
+    for cache_dir in dict.fromkeys((download_dir, getattr(hub, "TRANSFORMERS_CACHE", None))):
+        try:
+            folder = name
+            if not os.path.isdir(name):
+                # Not through from_pretrained: hf_hub_download can ask the Hub even with local_files_only.
+                folder = os.path.dirname(try_to_load_from_cache(name, "generation_config.json", cache_dir, revision))
+            read = GenerationConfig.from_pretrained(folder, local_files_only = True)
+        except Exception:
+            continue  # missing or malformed: an optional file
+        # A file that names no stop id must not take away the one from config.json.
+        for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
+            if getattr(read, key, None) is None: setattr(read, key, getattr(built, key, None))
+        new_model.generation_config = read
+        break
+    return new_model
+pass
+
+
+def _is_packed_weight(name, quant_state_dict):
+    return f"{name}.weight_packed" in quant_state_dict or any(
+        f"{name}.weight{end}" in quant_state_dict for end in (".quant_state", "_scale", "_scale_inv")
+    )
+pass
+
+
+def _quantized_linears_outside_layers(new_model, quant_state_dict, done):
+    """Quantized Linear layers that the per-layer names do not cover (Gemma 4's model-level projections, Qwen3-VL's merger)."""
+    names = []
+    for key in quant_state_dict:
+        name, _, attr = key.rpartition(".")
+        if attr not in ("weight", "weight_packed") or name in done or name.split(".")[-1] == "lm_head": continue
+        if not _is_packed_weight(name, quant_state_dict): continue
+        try: module = new_model.get_submodule(name)
+        except AttributeError: continue
+        if isinstance(module, torch.nn.Linear): names.append(name)
+    return names
+pass
+
+
 @torch.inference_mode
 def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16, bnb_config = None, is_vision_model = False):
     # All Unsloth Zoo code licensed under LGPLv3
@@ -4588,12 +4722,16 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     dtype = _shared_weight_dtype(quant_state_dict, dtype)
     if is_deepseek_v41_config(config):
         return _normal_tensors_after_rebuild(
-            convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype), quant_state_dict,
+            _read_checkpoint_generation_config(
+                convert_deepseek_v41_vllm_to_huggingface(quant_state_dict, config, dtype), quant_state_dict,
+            ), quant_state_dict,
         )
     if is_inkling2_config(config):
         return _normal_tensors_after_rebuild(
-            convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model = is_vision_model),
-            quant_state_dict,
+            _read_checkpoint_generation_config(
+                convert_inkling2_vllm_to_huggingface(quant_state_dict, config, dtype, is_vision_model = is_vision_model),
+                quant_state_dict,
+            ), quant_state_dict,
         )
     config = _native_config_for_vllm_rebuild(config)
     set_dtype_in_config(config, dtype)
@@ -4691,14 +4829,14 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     skipped_layernorms = []
     loaded_buffers = []
     nvfp4_scheme, nvfp4_layers = None, 0
-    for kk in range(layer_count):
-        for layer_name in layer_names:
-            layer_name = layer_name.format(kk = kk)
-
-            if 'language_model.model' in layer_name:
-                # vLLM uses language_model.model.layers; HF uses language_model.layers
-                layer_name = layer_name.replace('language_model.model', 'language_model')
-
+    # vLLM uses language_model.model.layers; HF uses language_model.layers
+    per_layer = [
+        layer_name.format(kk = kk).replace("language_model.model", "language_model")
+        for kk in range(layer_count) for layer_name in layer_names
+    ]
+    others = _quantized_linears_outside_layers(new_model, quant_state_dict, set(per_layer))
+    for names in (per_layer, others):
+        for layer_name in names:
             is_weight = True
             if layer_name in quant_state_dict:
                 # nn.Parameter attributes have no .weight
@@ -4747,6 +4885,10 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     # transformers < 5 keeps the experts as a ModuleList of gated MLPs
                     _set_per_expert_linears(parent, attr_name, raw_value, layer_name)
                     continue
+                if attr_name in ("gate_up_proj", "down_proj") and raw_value.ndim == 3 and \
+                    getattr(parent, "_unsloth_grouped_mm_format", False):
+                    # Grouped-mm experts multiply X @ W with W [expert, in, out]; vLLM's w13 / w2 are [expert, out, in].
+                    raw_value = raw_value.transpose(1, 2)
                 if attr_name in getattr(parent, "_buffers", {}):
                     parent._buffers[attr_name] = raw_value
                     loaded_buffers.append((parent, attr_name, raw_value))
@@ -4754,6 +4896,15 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
                     layer = torch.nn.Parameter(raw_value, requires_grad = False)
                     exec(f"new_model.{layer_name_br} = layer")
                     _refresh_placeholder_dims(parent, attr_name, raw_value)
+                    # Ernie keeps its router bias as a parameter; in 16 bit its experts would all get the same bias.
+                    # Its router weight is float32 in vLLM too: rounded, it can choose other experts.
+                    if attr_name == "e_score_correction_bias" or (
+                        layer_name.endswith(".mlp.gate.weight") and any(
+                            hasattr(new_model.get_submodule(layer_name[:-len(end)]), "moe_statics")
+                            for end in (".weight", ".gate.weight")  # the gate owns it in transformers 5, the MLP in 4
+                        )
+                    ):
+                        loaded_buffers.append((parent, attr_name, raw_value.float()))
                 continue
             elif fp8_weight_scale is not None:
                 if quant_method not in ("fp8", "fbgemm_fp8", "compressed-tensors"):
@@ -4853,7 +5004,9 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
             exec(f"new_model.{layer_name} = layer")
     pass
 
-    set_additional_modules(new_model, quant_state_dict, config)
+    # Setting a packed layer's tensors again would drop its quant_state.
+    packed = [name for name in per_layer if _is_packed_weight(name, quant_state_dict)]
+    set_additional_modules(new_model, quant_state_dict, config, done = packed + others)
     new_model = finalize_huggingface_model(
         new_model,
         original_meta_model,
@@ -4872,7 +5025,18 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
         )
     # finalize copies every buffer from the meta template (e.g. zeroed LFM2-MoE expert_bias)
     for parent, attr_name, raw_value in loaded_buffers:
-        parent._buffers[attr_name] = raw_value
+        if attr_name in parent._parameters:
+            parent._parameters[attr_name] = torch.nn.Parameter(raw_value, requires_grad = False)
+        else:
+            parent._buffers[attr_name] = raw_value
+
+    stand_ins = unfilled_layer_weights(new_model, original_meta_model)
+    if stand_ins:
+        raise NotImplementedError(
+            f"Unsloth: fast_inference cannot rebuild {type(new_model).__name__} from vLLM: "
+            f"{', '.join(stand_ins[:4])}{' and more' if len(stand_ins) > 4 else ''} got no weights. "
+            "Set fast_inference = False."
+        )
 
     if flattened_vision_towers and original_meta_model is not None:
         problems = vision_tower_census(new_model, original_meta_model, flattened_vision_towers)
@@ -4892,7 +5056,7 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
     # patch_model_and_tokenizer reads this: the loader's dtype may differ (see _shared_weight_dtype).
     new_model._unsloth_vllm_dtype = dtype
     new_model._unsloth_vllm_nvfp4_layers = nvfp4_layers
-    return _normal_tensors_after_rebuild(new_model, quant_state_dict)
+    return _normal_tensors_after_rebuild(_read_checkpoint_generation_config(new_model, quant_state_dict), quant_state_dict)
 pass
 
 
@@ -5702,6 +5866,13 @@ def _fp8_bf16_tail_layers(config, frac):
 pass
 
 
+def _vllm_online_fp8_gemma4_ignore(config):
+    """Like our 4-bit checkpoints. Transformers casts pixels to the dtype of input_proj / patch_dense, so FP8 would round them to 8 bits."""
+    if not _is_gemma4_config(config): return []
+    return [r"re:.*\.per_layer_model_projection$", r"re:.*\.embedding_projection$", r"re:.*\.patch_embedder\.input_proj$", r"re:.*\.patch_dense$"]
+pass
+
+
 def _vllm_online_fp8_bf16_tail_ignore(config):
     """The trainer binds vLLM's tensors, so these layers are 16-bit in both rollout and training."""
     layers = _fp8_bf16_tail_layers(config, _fp8_bf16_tail_fraction())
@@ -6393,6 +6564,9 @@ def _replayssm_ring_hooks(model_cls, n_groups_field):
     )
     shape_fn = model_cls.get_mamba_state_shape_from_config.__func__
     dtype_fn = model_cls.get_mamba_state_dtype_from_config.__func__
+    takes_spec = "num_speculative_tokens" in inspect.signature(
+        MambaStateShapeCalculator.append_replayssm_ring
+    ).parameters
 
     def get_mamba_state_shape_from_config(cls, vllm_config):
         shapes = shape_fn(cls, vllm_config)
@@ -6405,6 +6579,8 @@ def _replayssm_ring_hooks(model_cls, n_groups_field):
             tp_world_size = vllm_config.parallel_config.tensor_parallel_size,
             logical_window = cache_config.replayssm_buffer_len,
             backend = vllm_config.mamba_config.backend,
+            # Speculation lengthens the layers' ring; omitting it undersizes the KV page.
+            **({"num_speculative_tokens": vllm_config.num_speculative_tokens} if takes_spec else {}),
         )
 
     def get_mamba_state_dtype_from_config(cls, vllm_config):
@@ -7964,7 +8140,7 @@ def load_vllm(
         if _ep_launch_info is not None: expert_parallel_size = _ep_launch_info[2]
     # load_in_fp8 on a 16-bit repo: vLLM >= 0.12 quantizes while it loads, so the name does not say FP8.
     online_fp8 = fp8_mode is not None and not use_bitsandbytes and Version(vllm_version) >= Version("0.12.0")
-    keep_16bit = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_bf16_tail_ignore(config)] if online_fp8 else []
+    keep_16bit = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_gemma4_ignore(config), *_vllm_online_fp8_bf16_tail_ignore(config)] if online_fp8 else []
     requested_max_num_batched_tokens = max_num_batched_tokens
     max_num_batched_tokens, approx_max_num_seqs, \
     actual_gpu_memory_utilization, memory_left_for_kv_cache_gb = \
@@ -8473,7 +8649,7 @@ def load_vllm(
         if fp8_mode is not None and Version(vllm_version) >= Version("0.12.0"):
             if native_fp8 is not None:
                 engine_args["quantization"] = native_fp8
-                online_ignore = list(_vllm_online_fp8_moe_ignore(config) or [])
+                online_ignore = [*(_vllm_online_fp8_moe_ignore(config) or []), *_vllm_online_fp8_gemma4_ignore(config)]
                 tail_ignore = _vllm_online_fp8_bf16_tail_ignore(config)
                 if tail_ignore:
                     tail = _fp8_bf16_tail_layers(config, _fp8_bf16_tail_fraction())
@@ -8728,7 +8904,9 @@ def load_vllm(
                     "Set UNSLOTH_VLLM_REPLAYSSM=0 to turn it off."
                 )
                 # vLLM 0.31's Triton ReplaySSM needs Model Runner V1. Keep the env var set: vLLM caches it once the engine is up.
-                if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ:
+                # vLLM 0.34 has only V2 and refuses VLLM_USE_V2_MODEL_RUNNER=0.
+                from .routing_replay import _vllm_at_least
+                if "VLLM_USE_V2_MODEL_RUNNER" not in os.environ and not _vllm_at_least(0, 34):
                     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
                     replayssm_set_runner = True
                     _UNSLOTH_SET_V1_RUNNER = True
@@ -9069,18 +9247,27 @@ def _live_lora_config(model, save_directory):
 pass
 
 
+def _vllm_max_lora_rank(model):
+    # All Unsloth Zoo code licensed under LGPLv3
+    try:
+        engine = model.vllm_engine.llm_engine
+        lora_config = getattr(getattr(engine, "vllm_config", None), "lora_config", None) \
+            or getattr(engine, "lora_config", None)
+        return lora_config.max_lora_rank
+    except Exception:
+        return None
+pass
+
+
 def _check_lora_rank_fits(model, save_directory):
     """vLLM raises this inside its step and keeps the request scheduled, failing every later generate."""
     # All Unsloth Zoo code licensed under LGPLv3
     try:
         # Only r, as vLLM's validate_legal: a rank_pattern entry may match no saved tensor.
         r = get_peft_config(save_directory).get("r", None)
-        engine = model.vllm_engine.llm_engine
-        lora_config = getattr(getattr(engine, "vllm_config", None), "lora_config", None) \
-            or getattr(engine, "lora_config", None)
-        max_lora_rank = lora_config.max_lora_rank
     except Exception:
         return
+    max_lora_rank = _vllm_max_lora_rank(model)
     if isinstance(r, int) and isinstance(max_lora_rank, int) and r > max_lora_rank:
         raise ValueError(
             f"Unsloth: The LoRA adapter in {save_directory} has r = {r} (its adapter_config.json), "
@@ -11063,8 +11250,14 @@ pass
 def _merged_rollout_config_directory(request):
     # Never the load_lora(path) folder: it may be read-only, and a rewrite changes the request's stamp.
     # All Unsloth Zoo code licensed under LGPLv3
-    global _SAVED_ADAPTER_CONFIG_DIRECTORY
     if not isinstance(request, _SavedAdapterMergedRequest): return request.save_directory
+    return _saved_adapter_config_directory()
+pass
+
+
+def _saved_adapter_config_directory():
+    # All Unsloth Zoo code licensed under LGPLv3
+    global _SAVED_ADAPTER_CONFIG_DIRECTORY
     if _SAVED_ADAPTER_CONFIG_DIRECTORY is None:
         import tempfile
         _SAVED_ADAPTER_CONFIG_DIRECTORY = tempfile.mkdtemp(prefix = "unsloth_saved_adapter_config_")
@@ -11122,6 +11315,7 @@ def _rollout_scope_release(llm, scope):
     # All Unsloth Zoo code licensed under LGPLv3
     hold, scope.hold, scope.state = scope.hold, None, None
     if hold is None: return
+    _MERGED_ROLLOUT_LOCK.acquire()  # leaving merged_rollout gives it back
     try:
         hold.close()
     finally:
@@ -11145,9 +11339,20 @@ def _rollout_scope_release_idle(llm, scope = None):
 pass
 
 
+def vllm_rollout_scope_pause(llm):
+    """Call before the training model runs or changes inside a scope: it must not see the fold. The next call folds again."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    scope = _rollout_scope(llm)
+    if scope is None: return
+    with _MERGED_ROLLOUT_LOCK:
+        _rollout_scope_release_idle(llm, scope)
+        scope.requests.clear()
+pass
+
+
 @contextlib.contextmanager
 def vllm_rollout_scope(llm):
-    """Shares one fold across the calls inside; never run the training model or step the optimizer inside."""
+    """Shares one fold across the calls inside, from any thread; to run the training model inside, pause it first."""
     # All Unsloth Zoo code licensed under LGPLv3
     if llm is None:
         yield
@@ -11203,6 +11408,8 @@ def _merged_rollout_call(request, llm, call, cache_was_reset = False):
         hold = contextlib.ExitStack()
         hold.enter_context(merged_rollout(state))
         scope.hold, scope.state = hold, state
+        # Each call takes the lock itself. Kept with the hold, it would block the calls of other threads for ever.
+        _MERGED_ROLLOUT_LOCK.release()
         with merged_rollout(state): return call(rest_request)
     try:
         with merged_rollout(state): return call(rest_request)
@@ -11547,6 +11754,41 @@ def _join_active_loras(model, names, peft_config, state_dict):
 pass
 
 
+def _init_changes_the_base(init):
+    return isinstance(init, str) and init.lower().split("_niter_")[0] in ("pissa", "olora", "corda", "astra", "loftq", "lora_ga")
+pass
+
+
+def _lora_for_the_original_base(model, active, state_dict, peft_config):
+    # All Unsloth Zoo code licensed under LGPLv3
+    # An inactive adapter changed the base as well.
+    changed = {name for name, config in model.peft_config.items() if _init_changes_the_base(getattr(config, "init_lora_weights", None))}
+    if not changed: return state_dict, peft_config
+    converted = rank = None
+    if changed.issubset(active):
+        try: from unsloth.models._utils import lora_on_original_base
+        except ImportError: pass
+        else: converted = lora_on_original_base(model, active, state_dict, peft_config)
+    if converted is not None:
+        # vLLM checks r itself, also when rank_pattern lowers every layer.
+        rank = max(converted[1]["r"], *(v.shape[0] for k, v in converted[0].items() if ".lora_A." in k))
+        most = _vllm_max_lora_rank(model)
+        if most is None or rank <= most: return converted
+    _refuse_changed_base(", ".join(sorted({repr(model.peft_config[n].init_lora_weights) for n in changed})), rank)
+pass
+
+
+def _refuse_changed_base(init, rank = None, source = "the training model"):
+    # All Unsloth Zoo code licensed under LGPLv3
+    raise NotImplementedError(
+        f"Unsloth: fast_inference=True cannot sample from the LoRA in {source}. Its init_lora_weights={init} changed the "
+        "base weights, but vLLM has the original ones, so the samples would come from another model than the one in "
+        "training.\n" + (f"Load the model with max_lora_rank={rank} (vLLM needs twice the rank for it), or with "
+        if rank else "Load the model with ") + "fast_inference=False, or use init_lora_weights=True in get_peft_model."
+    )
+pass
+
+
 def _build_lora_request(model, save_directory, load_tensors, lora_request_id, exclude = None, reuse_gathered = False):
     # All Unsloth Zoo code licensed under LGPLv3
     global LORA_REQUEST_ID
@@ -11558,6 +11800,9 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
         peft_config = _live_lora_config(model, save_directory)
         state_dict = _lora_tensors_for_vllm(model, reuse_gathered)
         active = _active_lora_adapters(model)
+        state_dict, peft_config = _lora_for_the_original_base(
+            model, active if len(active) > 1 else [_lora_adapter_name(model)], state_dict, peft_config,
+        )
         if len(active) > 1:
             peft_config, state_dict, parts = _join_active_loras(model, active, peft_config, state_dict)
         else:
@@ -11586,6 +11831,11 @@ def _build_lora_request(model, save_directory, load_tensors, lora_request_id, ex
                 _saved_peft_config = get_peft_config(save_directory)
             except Exception:
                 _saved_peft_config = None
+        if _saved_peft_config is not None and _init_changes_the_base(_saved_peft_config.get("init_lora_weights", None)):
+            # Only the LoRA in training still knows what its init took out of the base.
+            if len(_active_lora_adapters(model)) > 1 or not _saved_adapter_matches_live(model, save_directory):
+                _refuse_changed_base(repr(_saved_peft_config["init_lora_weights"]), source = save_directory)
+            return _build_lora_request(model, _saved_adapter_config_directory(), True, lora_request_id)
         # Path loading skips the expert rename, lone-pair padding and rescale: send tensors when any applies.
         _remapped_keys = list(_remap_moe_expert_lora_keys(model, dict.fromkeys(_saved_keys)))
         _lone_expert_pairs = len(_moe_lone_expert_lora_prefixes(_remapped_keys)) != 0

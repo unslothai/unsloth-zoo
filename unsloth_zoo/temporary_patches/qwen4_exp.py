@@ -15,7 +15,7 @@ import torch
 
 from unsloth_zoo.memory_budget import cuda_free_bytes
 from .common import TEMPORARY_PATCHES, UNSLOTH_ENABLE_LOGGING
-from .utils import patch_function, logger
+from .utils import patch_function, logger, without_unset_kernel_funcs as _without_unset_kernel_funcs
 from unsloth_zoo.out_of_memory import is_out_of_memory
 
 def _fast_qsa_enabled():
@@ -140,7 +140,7 @@ def _qwen4_exp_sparse_attention(module, hidden_states, position_embeddings, atte
     if not isinstance(attention_mask, torch.Tensor) or attention_mask.dim() != 4 or attention_mask.shape[1] != 1:
         return None
     seq = hidden_states.shape[1]
-    if attention_mask.shape[-1] != seq or seq < indexer.token_budget + indexer.compress_ratio:
+    if attention_mask.shape[-1] != seq or seq < _qsa_selector(indexer).token_budget + indexer.compress_ratio:
         return None
     if module.training and module.attention_dropout:
         return None
@@ -401,7 +401,7 @@ def _qwen4_exp_cached_decode(module, hidden_states, position_embeddings, attenti
     # Within the budget the patched indexer is already dense and loop-free.
     if (filled == 0 or keys.dim() != 4 or keys.shape[-2] != filled or raw_cache.shape[0] != batch
             or attention_mask.shape[-1] != total or attention_mask.shape[-2] != q_len
-            or total < max(indexer.token_budget + ratio, _cached_decode_min_context())):
+            or total < max(_qsa_selector(indexer).token_budget + ratio, _cached_decode_min_context())):
         return None
     full_cos, full_sin = position_embeddings
     if full_cos.dim() != 3 or full_cos.shape[-2] != total:
@@ -523,24 +523,6 @@ def qwen4_exp_ple_layer_forward(self, hidden_states, input_ids, past_key_values,
     else:
         output = _reference_ple_forward(self, hidden_states, input_ids, past_key_values, conv_mask=conv_mask, **kwargs)
     return output.to(hidden_states.dtype)
-
-
-def _without_unset_kernel_funcs(forward):
-    """transformers >= 5.26 reads `_kernel_funcs`, which classes copied by Unsloth's compiler lack."""
-    import functools
-    inner = getattr(forward, "__wrapped__", None)
-    code = getattr(forward, "__code__", None)
-    filename = str(getattr(code, "co_filename", "")).replace("\\", "/")
-    if inner is None or "/kernels/" not in filename or "_kernel_funcs" not in getattr(code, "co_names", ()):
-        return forward
-
-    @functools.wraps(forward)
-    def reference(self, *args, **kwargs):
-        if "_kernel_funcs" in self.__dict__:
-            return forward(self, *args, **kwargs)
-        return inner(self, *args, **kwargs)
-
-    return reference
 
 
 def _is_transformers_indexer_forward(function):
@@ -866,7 +848,7 @@ def _layer_device(attn, weight):
 def _layers_dense_ok(model, mode, fallback_dtype):
     budget = None
     for attn in _attention_layers(model):
-        b = getattr(attn.indexer, "token_budget", None)
+        b = getattr(_qsa_selector(attn.indexer), "token_budget", None)
         if type(b) is not int or getattr(attn, "is_causal", True) is not True:
             return 0
         budget = b if budget is None else min(budget, b)
@@ -1105,6 +1087,11 @@ def _qsa_topk_select_rows(q, k, attention_mask, budget, group_size, head_dim, ro
     return torch.cat(out, dim=1)
 
 
+def _qsa_selector(indexer):
+    """transformers >= 5.28 scores and selects in a layer of its own, which holds the budget."""
+    return getattr(indexer, "selector", indexer)
+
+
 _TOPK_COMPILED_INDEXER = {}
 QWEN4_QSA_INDEXER_COMPILE_STATS = {"compiled": 0, "eager": 0}
 
@@ -1151,7 +1138,7 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     from unsloth_zoo.temporary_patches.qwen4_exp import (
         _topk_reference, _topk_modeling, _qsa_topk_rows, _qsa_topk_select_rows, QWEN4_QSA_TOPK_STATS,
-        _topk_compiled_indexer,
+        _topk_compiled_indexer, _qsa_selector,
     )
     reference = _topk_reference(self, "indexer")
     batch_size, seq_length, _ = hidden_states.shape
@@ -1183,7 +1170,8 @@ def qwen4_topk_indexer_forward(self, hidden_states, position_embeddings, attenti
         k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
         k = rope(k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2).squeeze(2)
         return _qsa_topk_select_rows(
-            q, k, attention_mask, self.token_budget, group_size, self.index_head_dim, rows, modeling.select_topk_indices
+            q, k, attention_mask, _qsa_selector(self).token_budget, group_size, self.index_head_dim, rows,
+            modeling.select_topk_indices,
         )
 
 
@@ -1476,7 +1464,7 @@ def _qsa_doc_flex_ok(module, hidden_states, attention_mask, kwargs):
     indexer = getattr(module, "indexer", None)
     if not isinstance(indexer, torch.nn.Module) or (module.training and module.attention_dropout):
         return False
-    ratio, budget = getattr(indexer, "compress_ratio", None), getattr(indexer, "token_budget", None)
+    ratio, budget = getattr(indexer, "compress_ratio", None), getattr(_qsa_selector(indexer), "token_budget", None)
     if type(ratio) is not int or type(budget) is not int or ratio <= 0 or not isinstance(attention_mask, torch.Tensor):
         return False
     batch, seq = hidden_states.shape[:2]
@@ -1514,7 +1502,7 @@ def _qsa_doc_flex_attend(module, query, key, value, attention_mask, scaling, car
         torch._dynamo.maybe_mark_dynamic(tensor, 1)
     seq = query.shape[2]
     documents, block_mask = _qsa_doc_flex_entry(
-        attention_mask, seq, module.indexer.compress_ratio, module.indexer.token_budget)
+        attention_mask, seq, module.indexer.compress_ratio, _qsa_selector(module.indexer).token_budget)
     mode = _qsa_doc_flex_mode()
     if query.device.type == "cpu" and torch.is_grad_enabled() and any(t.requires_grad for t in (query, key, value)):
         # CPU flex has no backward: CPU training falls back to dense SDPA.
@@ -1544,7 +1532,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     # Compiler copies this source into its cache: use only `torch`, `self`, the arguments, the lazy imports.
     from unsloth_zoo.temporary_patches.qwen4_exp import (
         _topk_reference, _topk_modeling, _qsa_topk_sparse_ok, _qsa_topk_sparse_attend, QWEN4_QSA_TOPK_STATS,
-        _qsa_doc_flex_ok, _qsa_doc_flex_attend,
+        _qsa_doc_flex_ok, _qsa_doc_flex_attend, _qsa_selector,
     )
     reference = _topk_reference(self, "attention")
     if cache is None:
@@ -1576,7 +1564,7 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
         return self.o_proj(attn_output), None
     if (
         cache is not None
-        or input_shape[-1] <= self.indexer.token_budget + self.indexer.compress_ratio
+        or input_shape[-1] <= _qsa_selector(self.indexer).token_budget + self.indexer.compress_ratio
         or (backend := _qsa_topk_sparse_ok(self, hidden_states, input_shape, kwargs, position_embeddings)) is None
     ):
         if not torch.compiler.is_compiling():
@@ -1608,10 +1596,12 @@ def qwen4_topk_attention_forward(self, hidden_states, position_embeddings, atten
     return self.o_proj(attn_output), None
 
 
-def _topk_forward_matches(function, markers):
+def _topk_forward_matches(function, markers, selector=None):
     import inspect
     try:
         source = inspect.getsource(inspect.unwrap(function))
+        if selector is not None and "return self.selector(q, k, attention_mask, **kwargs)" in source:
+            source += inspect.getsource(inspect.unwrap(selector.forward))
     except (OSError, TypeError, ValueError):
         return False
     return all(any(x in source for x in m) if isinstance(m, tuple) else m in source for m in markers)
@@ -1626,7 +1616,10 @@ _TOPK_INDEXER_MARKERS = (
         'scores = torch.einsum("bqhd,bkd->bqhk", q.float(), k.float())',
     ),
     "scores = scores.relu().sum(dim=-2) / math.sqrt(self.index_head_dim)",
-    "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size",
+    (
+        "return select_compression_indices(scores, attention_mask, self.token_budget, group_size=group_size",
+        "scores, attention_mask, self.token_budget, group_size=self.compress_ratio",  # in 5.28's selector
+    ),
 )
 _TOPK_ATTENTION_MARKERS = (
     "self.indexer(", "torch.chunk(", "self.head_dim * 2", "self.q_norm(", "self.k_norm(",
@@ -1650,7 +1643,8 @@ def _patch_qwen4_topk_qsa(modeling, prefix):
         cls = getattr(modeling, name, None)
         if cls is None or cls.forward is wanted:
             continue
-        if not _is_transformers_indexer_forward(cls.forward) or not _topk_forward_matches(cls.forward, markers):
+        selector = getattr(modeling, f"{prefix}TextIndexerSelector", None) if suffix == "indexer" else None
+        if not _is_transformers_indexer_forward(cls.forward) or not _topk_forward_matches(cls.forward, markers, selector):
             continue
         try:
             _TOPK_REFERENCE[(name, suffix)] = cls.forward

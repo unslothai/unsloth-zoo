@@ -653,6 +653,7 @@ def test_the_training_step_decides_how_many_layers_stay(monkeypatch, left_by_the
     layers, in_step, counts = _packed(model), [False], []
     monkeypatch.setenv("UNSLOTH_CPU_KEEP_4BIT_TRAINING_WEIGHTS", "0")
     monkeypatch.setattr(runtime, "available_ram", lambda: left_by_the_step if in_step[0] else 64 << 30)
+    monkeypatch.setattr(runtime, "_usable_ram", lambda: 64 << 30)
     monkeypatch.setattr(dd, "_kept_room", lambda temporary = False: 3 * 2 * max(m.in_features * m.out_features for m in layers))
     watch = kw._Room.watch
     monkeypatch.setattr(kw._Room, "watch", lambda self: in_step.__setitem__(0, True) or watch(self))

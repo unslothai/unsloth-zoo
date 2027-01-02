@@ -2343,10 +2343,11 @@ def test_cpu_lora_sft_end_to_end(tmp_path, serial_spawn):
     tree = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     env = dict(os.environ, CUDA_VISIBLE_DEVICES = "", OMP_NUM_THREADS = "2", HF_HUB_OFFLINE = "1",
                PYTHONPATH = os.pathsep.join(filter(None, [tree, os.environ.get("PYTHONPATH")])))
-    script = ["-c", _CPU_SFT_SCRIPT]
+    from _old_peft_torchao import SOURCE as old_peft
+    script = ["-c", old_peft + _CPU_SFT_SCRIPT]
     if serial_spawn:
         script = tmp_path / "train.py"
-        script.write_text('import multiprocess\nmultiprocess.set_start_method("spawn", force = True)\n'
+        script.write_text('import multiprocess\nmultiprocess.set_start_method("spawn", force = True)\n' + old_peft
                           + _CPU_SFT_SCRIPT.replace("dataset_num_proc = 2", "dataset_num_proc = 1"))
         script = [str(script)]
     done = subprocess.run([sys.executable, *script, str(model_dir), str(tmp_path / "out")],

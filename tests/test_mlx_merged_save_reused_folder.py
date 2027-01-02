@@ -24,7 +24,8 @@ import pytest
 ADAPTER = {
     name: name.encode() for name in (
         "adapter_config.json", "adapters.safetensors", "adapter_model.safetensors", "adapter_model.bin",
-        "unsloth_gguf.json", "mtp_head.safetensors",
+        "unsloth_base_precision.json", "unsloth_gguf.json", "frozen_tables.json", "mtp_head.safetensors", "mtp_head.json",
+        "unsloth_lora_init.json",
     )
 }
 SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
@@ -106,6 +107,43 @@ def test_a_failed_save_leaves_the_folder_as_it_was(save, tmp_path):
     with pytest.raises(OSError, match = "disk full"):
         save(tmp_path, error = OSError("disk full"))
     assert _read(tmp_path) == files and not (tmp_path / "lora_adapter_before_merge").exists()
+
+
+OWN = ("generation_config.json", "special_tokens_map.json", "chat_template.jinja", "tokenizer.model")
+
+
+def test_another_models_stop_tokens_and_template_do_not_stay(save, tmp_path):
+    base, out = tmp_path / "base", tmp_path / "out"
+    _write(out, {**dict.fromkeys(OWN, b"old"), "notes.txt": b"mine"})
+    save(out, source = "someone/a-model")
+    assert dict.fromkeys(OWN, b"old").items() <= _read(out).items()
+    _write(base, dict.fromkeys(OWN[:2], b"new"))
+    save(out, source = str(base))
+    left = _read(out)
+    assert {name: left.get(name) for name in OWN} == {**dict.fromkeys(OWN[:2], b"new"), **dict.fromkeys(OWN[2:])}
+    assert left["notes.txt"] == b"mine"
+    _write(base, dict.fromkeys(OWN, b"same folder"))
+    save(base, source = str(base))
+    assert dict.fromkeys(OWN, b"same folder").items() <= _read(base).items()
+
+
+def test_what_the_tokenizer_writes_wins_and_its_failure_keeps_the_old_files(save, tmp_path, monkeypatch):
+    import unsloth_zoo.mlx.utils as mutils
+
+    base, out = tmp_path / "base", tmp_path / "out"
+    _write(base, dict.fromkeys(OWN, b"new"))
+    _write(out, dict.fromkeys(OWN, b"old"))
+
+    def fail(tokenizer, folder):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mutils, "_save_tokenizer", fail)
+    with pytest.raises(OSError, match = "disk full"):
+        save(out, source = str(base))
+    assert dict.fromkeys(OWN, b"old").items() <= _read(out).items()
+    monkeypatch.setattr(mutils, "_save_tokenizer", lambda tokenizer, folder: _write(folder, {OWN[1]: b"tokenizer's"}))
+    save(out, source = str(base))
+    assert {name: _read(out)[name] for name in OWN} == {**dict.fromkeys(OWN, b"new"), OWN[1]: b"tokenizer's"}
 
 
 def test_files_of_the_source_folder_that_redirect_a_load_are_not_copied(save, tmp_path):

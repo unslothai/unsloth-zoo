@@ -88,13 +88,17 @@ def _tiny_nemotron_h(monkeypatch, vocab_size = 64, moe_latent_size = None):
     if not hasattr(transformers, "NemotronHConfig"):
         pytest.skip("transformers has no Nemotron-H")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (8, 0))
-    config = transformers.NemotronHConfig(
-        vocab_size = vocab_size, moe_latent_size = moe_latent_size, hidden_size = 16, intermediate_size = 32, num_attention_heads = 4,
-        num_key_value_heads = 2, head_dim = 4, mamba_num_heads = 4, mamba_head_dim = 4, n_groups = 1,
-        ssm_state_size = 8, conv_kernel = 4, expand = 1, n_routed_experts = 4, num_experts_per_tok = 2,
-        moe_intermediate_size = 8, moe_shared_expert_intermediate_size = 8, n_shared_experts = 1,
-        layers_block_type = ["mamba", "attention", "moe", "mlp"], tie_word_embeddings = False,
-    )
+    try:
+        config = transformers.NemotronHConfig(
+            vocab_size = vocab_size, moe_latent_size = moe_latent_size, hidden_size = 16, intermediate_size = 32, num_attention_heads = 4,
+            num_key_value_heads = 2, head_dim = 4, mamba_num_heads = 4, mamba_head_dim = 4, n_groups = 1,
+            ssm_state_size = 8, conv_kernel = 4, expand = 1, n_routed_experts = 4, num_experts_per_tok = 2,
+            moe_intermediate_size = 8, moe_shared_expert_intermediate_size = 8, n_shared_experts = 1,
+            layers_block_type = ["mamba", "attention", "moe", "mlp"], tie_word_embeddings = False,
+        )
+    except Exception as error:
+        if "got ['mamba', 'attention', 'moe', 'mlp']" not in str(error): raise
+        pytest.skip("this transformers refuses Nemotron-H's mlp layers")
     torch.manual_seed(0)
     hf = transformers.NemotronHForCausalLM(config)
     for param in hf.parameters():
@@ -106,13 +110,20 @@ def _tiny_nemotron_h(monkeypatch, vocab_size = 64, moe_latent_size = None):
 
 
 # 60: padded rows are trimmed; latent size: Super / Ultra experts
-@pytest.mark.parametrize("vocab_size, moe_latent_size", [(64, None), (60, None), (64, 12)])
-def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_latent_size):
+@pytest.mark.parametrize("vocab_size, moe_latent_size, wrapped", [
+    (64, None, False), (60, None, False), (64, 12, False), (64, None, True),
+])
+def test_nemotron_h_vllm_state_dict_matches_hf(monkeypatch, vocab_size, moe_latent_size, wrapped):
     from unsloth_zoo import vllm_utils
     hf, config = _tiny_nemotron_h(monkeypatch, vocab_size, moe_latent_size)
-    state_dict, _ = vllm_utils._get_vllm_state_dict(
-        _vllm_nemotron_h_from_hf(hf), return_state_dict = True, config = config,
-    )
+    llm = _vllm_nemotron_h_from_hf(hf)
+    if wrapped:  # vLLM 0.11.2's LoRA wrapper does not pass the router bias on
+        for layer in llm.llm_engine.model_executor.driver_worker.model_runner.model.model.layers:
+            if hasattr(layer.mixer, "gate"):
+                wrapper = torch.nn.Module()
+                wrapper.base_layer = layer.mixer.gate
+                layer.mixer.gate = wrapper
+    state_dict, _ = vllm_utils._get_vllm_state_dict(llm, return_state_dict = True, config = config)
     expected = hf.state_dict()
     assert set(expected) - set(state_dict) == set()
     for key, value in expected.items():

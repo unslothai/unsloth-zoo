@@ -67,6 +67,30 @@ def test_decode_updates_match_transformers(device, dtype):
 
 
 @verified
+@pytest.mark.parametrize("shape", [(), (1,)], ids = str)
+def test_every_layer_takes_the_fast_update_for_both_counter_shapes(shape):
+    # Transformers 5.4 to 5.12 keep cumulative_length in shape (1,), newer versions in a scalar.
+    g, n = torch.Generator().manual_seed(2), 6
+    ref, fast = (cache_utils.Cache(layers = [
+        cache_utils.StaticSlidingWindowLayer(12, 4) if i % 2 == 0 else cache_utils.StaticLayer(12) for i in range(n)]) for _ in range(2))
+    with torch.no_grad():
+        k, v = _kv(g, 5, "cpu", torch.float32)
+        for cache in (ref, fast):
+            for i in range(n):
+                cache.update(k, v, i, {"cache_position": torch.arange(5)})
+        for layer in fast.layers:
+            layer.cumulative_length = torch.as_tensor(layer.cumulative_length).reshape(shape)
+        for step in range(5, 12):
+            for i in range(n):
+                k, v = _kv(g, 1, "cpu", torch.float32)
+                want = ref.update(k, v, i, {"cache_position": torch.tensor([step])})
+                got = F.static_cache_update(fast, k, v, i)
+                assert got is not None, (step, i)
+                assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+                assert int(fast.layers[i].cumulative_length) == int(ref.layers[i].cumulative_length)
+
+
+@verified
 def test_uncovered_calls_return_none(monkeypatch):
     g = torch.Generator().manual_seed(1)
     cache = _cache()

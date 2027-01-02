@@ -363,7 +363,7 @@ def test_conv1d_rebuild_uses_real_channels_and_groups():
 def test_lm_head_extraction_collapsed_to_single_path():
     from unsloth_zoo import vllm_utils
     src = inspect.getsource(vllm_utils._get_vllm_state_dict)
-    lm_start = src.index("# LM Head")
+    lm_start = src.index("lm_layer = ")
     lm_block = src[lm_start : lm_start + 800]
     assert "language_model.lm_head" not in lm_block
     assert 'elif hasattr(vllm_internals, "lm_head")' not in lm_block

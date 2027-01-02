@@ -474,6 +474,12 @@ def build_and_save_base(spec: FamilySpec, base_dir: str, *, dtype=torch.float32,
     return model
 
 
+def _peft_before(version):
+    import peft
+    from packaging.version import Version
+    return Version(peft.__version__) < Version(version)
+
+
 def attach_lora(model, spec: FamilySpec, scenario: str, *, r=8, lora_alpha=16,
                 alpha_pattern=None, rank_pattern=None):
     from peft import LoraConfig, get_peft_model
@@ -485,7 +491,11 @@ def attach_lora(model, spec: FamilySpec, scenario: str, *, r=8, lora_alpha=16,
         tm += list(spec.mlp_modules)
     if scenario in ("full", "expert_only"):
         if spec.kind == "per_expert":
-            tm += list(spec.expert_modules)
+            modules = {name.rsplit(".", 1)[-1] for name, _ in model.named_modules()}
+            if modules.isdisjoint(spec.expert_modules) and _peft_before("0.19"):
+                tp += ["experts.gate_up_proj", "experts.down_proj"]  # it does not find the stacks by the old names
+            else:
+                tm += list(spec.expert_modules)
         elif spec.kind == "fused":
             tp += list(spec.fused_params)
     kw = dict(r=r, lora_alpha=lora_alpha, lora_dropout=0.0, bias="none",

@@ -2,6 +2,7 @@
 # Copyright 2023-present Daniel Han-Chen, Michael Han-Chen & the Unsloth team. All rights reserved.
 
 import json
+import os
 import shutil
 import types
 from pathlib import Path
@@ -117,6 +118,101 @@ def test_a_peft_folder_keeps_its_format(base, old, capsys, save):
     assert detect_adapter_format(folder) == "peft" and not list(folder.glob("*.tmp*"))
     assert not _same(_logits(model), before)
     assert _same(_logits(_load(folder)[0]), _logits(model)) and _same(_peft_logits(base, folder), _logits(model))
+
+
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+def test_plain_transformers_opens_a_peft_folder_after_a_save(base, old, save):
+    pytest.importorskip("peft")
+    from transformers import AutoModelForCausalLM
+
+    folder, _ = old
+    shutil.copy(base / "config.json", folder)
+    model, tokenizer = _load(folder)
+    SAVES[save](model, tokenizer, folder)
+    assert not (folder / "config.json").exists()
+    config = folder / "adapter_config.json"
+    config.write_text(json.dumps({**json.loads(config.read_text()), "base_model_name_or_path": str(base)}))
+    assert any("lora_A" in name for name, _ in AutoModelForCausalLM.from_pretrained(folder).named_parameters())
+
+
+OWN = ("generation_config.json", "special_tokens_map.json", "tokenizer.model")
+
+
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+def test_a_folder_of_another_model_is_like_a_new_one(base, tmp_path, save):
+    (base / "generation_config.json").write_text('{"eos_token_id": 1}')
+    new, used, mine, whole = (tmp_path / name for name in ("new", "used", "mine", "whole"))
+    other = json.dumps({"model_type": "qwen3", "eos_token_id": [7, 8]})
+    for folder, files in ((used, ("config.json", "notes.json", *OWN)), (mine, ("config.json",)), (whole, ("config.json", "model.safetensors"))):
+        folder.mkdir()
+        for name in files: (folder / name).write_text('{"lr": 1}' if folder is mine else other)
+    model, tokenizer = _lora(base)
+    for folder in (new, used, mine, whole): SAVES[save](model, tokenizer, folder)
+
+    def read(folder): return {path.name: path.read_text() for path in folder.glob("*.json*")}
+
+    left = read(used)
+    assert left.pop("notes.json") == other and json.loads(left.pop("config.json")) == CONFIG
+    assert json.loads(left.pop("generation_config.json")) == {"eos_token_id": 1}
+    first = read(new)
+    assert left == {name: text for name, text in first.items() if name not in ("config.json", "generation_config.json")}
+    assert not (used / "tokenizer.model").exists() and ("config.json" in first) == (save == "save_model")
+    assert read(mine)["config.json"] == '{"lr": 1}' and read(whole)["config.json"] == other
+
+
+WHOLE = ("model-00001-of-00002.safetensors", "model.safetensors.index.json", "weights.npz", "tf_model.h5", "consolidated.00.pth",
+         "pytorch_model-00001-of-00002.bin", "my-adapter.Q4_K_M.gguf")
+
+
+@pytest.mark.parametrize("name", WHOLE)
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+def test_a_lora_beside_a_whole_model_leaves_its_files(old, save, name):
+    folder, _ = old
+    files = {"config.json": '{"model_type": "qwen3"}', "generation_config.json": '{"eos_token_id": 7}', "tokenizer.model": "x", name: "x"}
+    for file, text in files.items(): (folder / file).write_text(text)
+    model, tokenizer = _load(folder)
+    SAVES[save](model, tokenizer, folder)
+    assert {file: (folder / file).read_text() for file in files} == files
+
+
+@pytest.mark.parametrize("text", ('{"lr": 1}', "[1]", "lr: 1  # mine", '{"lr": 1,} // mine'))
+def test_a_config_of_the_users_own_stays(old, text):
+    folder, _ = old
+    model, tokenizer = _load(folder)
+    for save in ("save_pretrained", "save_model"):
+        (folder / "config.json").write_text(text)
+        SAVES[save](model, tokenizer, folder)
+        assert (folder / "config.json").read_text() == text
+
+
+@pytest.mark.parametrize("kind", ("checkpoint", "cut off", "empty", "link", "dead link"))
+def test_an_earlier_config_goes(old, tmp_path, kind):
+    folder, _ = old
+    for name in ("optimizer_state.safetensors", "reference.safetensors", "training_args.bin", "optimizer.pt"): (folder / name).write_text("x")
+    model, tokenizer = _load(folder)
+    config, elsewhere = folder / "config.json", tmp_path / "elsewhere.json"
+    elsewhere.write_text('{"model_type": "qwen3"}')
+    for save in ("save_pretrained", "save_model"):
+        if "link" in kind: config.symlink_to(elsewhere if kind == "link" else tmp_path / "gone.json")
+        else: config.write_text({"cut off": '{"architectures": ["Qwen3For', "empty": ""}.get(kind, elsewhere.read_text()))
+        SAVES[save](model, tokenizer, folder)
+        assert not os.path.lexists(config) and elsewhere.read_text() == '{"model_type": "qwen3"}'
+
+
+@pytest.mark.parametrize("save", ("save_pretrained", "save_model"))
+def test_a_file_that_cannot_be_removed_stops_no_save(base, tmp_path, monkeypatch, save):
+    (base / "generation_config.json").write_text('{"eos_token_id": 1}')
+    folder, unlink = tmp_path / "used", Path.unlink
+    folder.mkdir()
+    for name in ("config.json", "generation_config.json"): (folder / name).write_text('{"model_type": "qwen3"}')
+    model, tokenizer = _lora(base)
+
+    def refuse(path, *args, **kwargs):
+        if path.parent == folder and path.name.endswith("config.json"): raise PermissionError(path)
+        unlink(path, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", refuse)
+    SAVES[save](model, tokenizer, folder)
+    assert (folder / "tokenizer.json").is_file() and _same(_logits(_load(folder)[0]), _logits(model))
 
 
 def _left_aside(folder, aside, before, base):
@@ -323,11 +419,13 @@ def test_a_save_that_stops_halfway_loses_no_lora(base, old, monkeypatch, fails):
     assert _same(_logits(_load(folder)[0]), _logits(model))
 
 
-def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatch):
+@pytest.mark.parametrize("rank", [4, 8])
+def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatch, rank):
     from unsloth_zoo.mlx import utils
 
     folder, _ = old
-    model, _ = _load(folder)
+    for path in folder.glob("adapter_*"): path.chmod(0o640)
+    model, _ = _load(folder) if rank == 4 else _lora(base, r = rank, lora_alpha = 4)
     _train(model)
     replace = utils.os.replace
 
@@ -339,6 +437,57 @@ def test_an_interrupt_in_a_peft_save_keeps_the_new_weights(base, old, monkeypatc
         with pytest.raises(KeyboardInterrupt):
             model.save_pretrained(str(folder))
     assert _same(_peft_logits(base, folder), _logits(model)) and not list(folder.glob("*.tmp*"))
+    if os.name != "nt":
+        assert {path.stat().st_mode & 0o777 for path in folder.glob("adapter_*")} == {0o640}
+
+
+LOADS = {
+    "4bit": {}, "8bit": dict(load_in_4bit = False, load_in_8bit = True), "full": dict(load_in_4bit = False),
+    "4bit in groups of 32": dict(q_bits = 4, q_group_size = 32),
+}
+
+
+@pytest.mark.parametrize("earlier", [True, False])
+@pytest.mark.parametrize("how", LOADS)
+def test_a_peft_lora_reloads_on_the_base_it_was_trained_on(base, old, tmp_path, how, earlier):
+    def load(folder, **kwargs):
+        return FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, dtype = "float32", **kwargs)[0]
+
+    folder = old[0] if earlier else tmp_path / "new"
+    model = load(base, **LOADS[how])
+    model = FastMLXModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "up_proj"], use_gradient_checkpointing = False)
+    _train(model)
+    model.save_pretrained(str(folder), **({} if earlier else {"adapter_format": "peft"}))
+    assert detect_adapter_format(folder) == "peft"
+    want = _logits(model)
+    assert _same(_logits(load(folder)), want) and _same(_logits(load(folder, **LOADS[how])), want)
+    assert _same(_logits(load(folder, quantization_config = None, q_bits = None)), want)
+    # Notebooks write out the defaults.
+    off = dict.fromkeys(["load_in_8bit", "load_in_16bit", "load_in_fp8", "full_finetuning", "force_requantize"], False)
+    assert _same(_logits(load(folder, **off)), want)
+    assert _same(_logits(load(folder, load_in_4bit = True)), want) == (how == "4bit")
+    assert _same(_logits(load(folder, load_in_4bit = False)), want) == (how == "full")
+    if how == "full":
+        assert _same(_peft_logits(base, folder), want)
+
+
+@pytest.mark.parametrize("name", ["quantize_modules", "modules_to_quantize", "mlx_quantize_modules"])
+def test_the_modules_the_caller_names_decide(old, name):
+    folder, want = old
+    model = FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, dtype = "float32", **{name: ["q_proj"]})[0]
+    quantized = {path.split(".")[-2] for path, module in model.named_modules() if hasattr(module, "bits")}
+    assert quantized == {"q_proj"} and not _same(_logits(model), want)
+
+
+def test_a_peft_lora_from_elsewhere_loads_in_4bit_as_before(base, old):
+    folder, _ = old
+    weights = folder / "adapter_model.safetensors"
+    tensors, saved = mx.load(str(weights), return_metadata = True)
+    assert saved["format"] == "pt" and "unsloth_mlx_base_quantization" in saved
+    assert set(json.loads((folder / "adapter_config.json").read_text())) <= set(pytest.importorskip("peft").LoraConfig().to_dict())
+    mx.save_safetensors(str(weights), dict(tensors), metadata = {"format": "pt"})
+    load = lambda **kwargs: _logits(FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, dtype = "float32", **kwargs)[0])
+    assert _same(load(), load(load_in_4bit = True)) and not _same(load(), load(load_in_4bit = False))
 
 
 def test_a_merged_push_leaves_the_earlier_lora_out(base, old):

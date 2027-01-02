@@ -12,7 +12,8 @@ KWARGS = dict(in_features = 0, out_features = 0, has_bias = False, dtype = "bf16
 
 def test_real_fp8linear_builds_with_the_filtered_kwargs():
     fp8 = pytest.importorskip("transformers.integrations.finegrained_fp8")
-    layer = fp8.FP8Linear(**_accepted_kwargs(fp8.FP8Linear, KWARGS))
+    import torch
+    layer = fp8.FP8Linear(**_accepted_kwargs(fp8.FP8Linear, {**KWARGS, "dtype": torch.bfloat16}))
     assert layer.block_size == (128, 128)
 
 

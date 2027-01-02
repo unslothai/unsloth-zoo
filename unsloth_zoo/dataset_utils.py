@@ -3733,6 +3733,10 @@ def _without_empty_columns(dataset, text_field):
     first = next(iter(dataset), {})
     if "input_ids" in first or "labels" in first or _first_conversation_turn(first) is None: return dataset
     has = lambda name: first.get(name) is not None
+    if text_field == "conversations":
+        if "messages" in first: dataset = dataset.remove_columns("messages")
+        first.pop("messages", None)
+        text_field = "text"
     if has("messages") or has(text_field) or (has("prompt") and has("completion")): return dataset
     names = [name for name in first if name in ("messages", "prompt", "completion", text_field) and first[name] is None]
     if not names: return dataset
@@ -4499,6 +4503,53 @@ def _init_data_collator(trainer):
         frame = frame.f_back
 
 
+def _without_tensors(value):
+    """Transformers 5.5.4 lets a processor return tensors by default."""
+    return value.tolist() if hasattr(value, "tolist") else value
+pass
+
+
+class _LabelsWhereGiven:
+    """transformers' language modeling collator, but rows that have labels keep them. Pickles for `spawn` workers."""
+    def __init__(self, collator, labelled):
+        self._collator, self._labelled = collator, labelled
+
+    __class__ = property(lambda self: type(self._collator))
+
+    def __getattr__(self, name):
+        if name in ("_collator", "_labelled"): raise AttributeError(name)
+        return getattr(self._collator, name)
+
+    def __reduce__(self):
+        return _LabelsWhereGiven, (self._collator, self._labelled)
+
+    def __call__(self, rows, *args, **kwargs):
+        return (self._labelled if "labels" in rows[0] else self._collator)(rows, *args, **kwargs)
+pass
+
+
+def _every_token_trains(batch):
+    return {"labels": batch["input_ids"]}
+pass
+
+
+def _fit_training_collator(trainer, dataset, has_labels):
+    """Fits a set that evaluate() prepares to the collator of the training, and tells if that added labels."""
+    # All Unsloth Zoo code licensed under LGPLv3
+    from transformers import DataCollatorForLanguageModeling, DataCollatorForSeq2Seq
+    collator = trainer.data_collator
+    trains_on_labels = "labels" in (getattr(getattr(trainer, "train_dataset", None), "column_names", None) or ())
+    if not has_labels:
+        # Such a collator only pads the labels that are there: without them there is no eval_loss.
+        if not trains_on_labels and not isinstance(collator, DataCollatorForSeq2Seq): return dataset, False
+        return dataset.map(_every_token_trains, batched = True), True
+    if not trains_on_labels and type(collator) is DataCollatorForLanguageModeling and not collator.mlm:
+        labelled = DataCollatorForSeq2Seq(collator.tokenizer, pad_to_multiple_of = collator.pad_to_multiple_of)
+        trainer.data_collator = _LabelsWhereGiven(collator, labelled)
+    return dataset, False
+pass
+
+
 def sft_prepare_dataset(
     self,
     dataset: Union[Dataset, IterableDataset],
@@ -4519,8 +4570,9 @@ def sft_prepare_dataset(
     # Imported here: this function's source is copied into the compiled trainer module.
     from unsloth_zoo.dataset_utils import _batched_columns, _iterable_batch_size, _row_tools, _response_tokenizer, _added_tokens
     from unsloth_zoo.dataset_utils import _starts_with_bos, _tokenize_one_bos, _drop_rows_without_target, _probe_formatter
-    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns
+    from unsloth_zoo.dataset_utils import _conversations_as_messages, _first_conversation_turn, _without_empty_columns, _without_tensors
     from unsloth_zoo.dataset_utils import _ChatStops, _tell_chat_stops, trl_collator_ignores_labels, trl_collator_applies_masks, _init_data_collator
+    from unsloth_zoo.dataset_utils import _fit_training_collator
     from unsloth_zoo.plain_text_bos import _warn_plain_text_without_bos
     tokenizer, _ = _response_tokenizer(processing_class)
     is_vlm = tokenizer is not processing_class
@@ -4565,48 +4617,43 @@ def sft_prepare_dataset(
     if formatting_func is None: dataset = _without_empty_columns(dataset, dataset_text_field)
     from_other_keys = False
     # A list of the set would follow PYTHONHASHSEED and miss the datasets cache.
-    source_column_names = list(next(iter(dataset)).keys())
+    _first_row = next(iter(dataset))
+    source_column_names = list(_first_row.keys())
     column_names = set(source_column_names)
+    _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
+    has_text = dataset_text_field in column_names and not (isinstance(_named, list) and _named and isinstance(_named[0], dict))
     used_column_names = ["input_ids"]
     if "attention_mask" in column_names:
         used_column_names.append("attention_mask")
     if _needs_token_type_ids:
         used_column_names.append("token_type_ids")
 
-    from transformers import DataCollatorForSeq2Seq, DataCollatorForLanguageModeling
-    if "labels" in column_names:
+    # self.data_collator is never set here: TRL >= 1.7 also prepares the sets given to evaluate(), and training uses it.
+    if "labels" in column_names or "input_ids" in column_names:
         if is_vlm and not hasattr(tokenizer, "pad"):
             raise RuntimeError(f"Unsloth: {processing_class.__class__} does not have .pad!")
-        self.data_collator = DataCollatorForSeq2Seq(tokenizer)
-        used_column_names.append("labels")
-        do_tokenize = False
-    elif "input_ids" in column_names:
-        if is_vlm and not hasattr(tokenizer, "pad"):
-            raise RuntimeError(f"Unsloth: {processing_class.__class__} does not have .pad!")
-        mask_columns = [x for x in ("completion_mask", "assistant_masks") if x in column_names]
-        if mask_columns:
-            used_column_names += mask_columns
+        if "labels" in column_names:
+            used_column_names.append("labels")
         else:
-            self.data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
+            used_column_names += [x for x in ("completion_mask", "assistant_masks") if x in column_names]
         do_tokenize = False
     elif "prompt" in column_names and "completion" in column_names:
-        # TRL's __init__ already set self.data_collator for completion_only_loss: do not overwrite it.
         do_prompt_completion = True
         used_column_names.append("completion_mask")
-    elif (dataset_text_field not in column_names or getattr(args, "assistant_only_loss", False)) and \
+    elif (not has_text or getattr(args, "assistant_only_loss", False)) and \
         formatting_func is None and "messages" in column_names and \
         isinstance(_first_messages := next(iter(dataset))["messages"], list) and \
         len(_first_messages) != 0 and isinstance(_first_messages[0], dict) and \
         ("role" in _first_messages[0] or "from" in _first_messages[0] and "value" in _first_messages[0]):
         # Text columns carry no assistant masks, so assistant_only_loss prefers "messages".
         do_messages = True
-    elif dataset_text_field not in column_names and formatting_func is None and "messages" not in column_names and \
+    elif not has_text and formatting_func is None and "messages" not in column_names and \
         _first_conversation_turn(next(iter(dataset))) is not None:
         dataset = _conversations_as_messages(dataset, getattr(args, "dataset_num_proc", None))
         source_column_names = list(next(iter(dataset)).keys())
         column_names = set(source_column_names)
         do_messages = from_other_keys = True
-    elif dataset_text_field not in column_names or (formatting_func is not None and dataset_text_field == "text"):
+    elif not has_text or (formatting_func is not None and dataset_text_field == "text"):
         # As in TRL, the formatter wins over a text column that is already there.
         do_formatting_func = True
         if formatting_func is None:
@@ -4627,7 +4674,7 @@ def sft_prepare_dataset(
         if do_formatting_func:
             test_text, format_per_row, _formatter_error, _reason = _probe_formatter(formatting_func, dataset)
             if _formatter_error is not None:
-                if dataset_text_field not in column_names: raise _formatter_error
+                if not has_text: raise _formatter_error
                 # Such as a function made for `dataset.map`, which already wrote the column.
                 print(
                     f"Unsloth: `formatting_func` is ignored for the {dataset_name} dataset and its "
@@ -4649,7 +4696,8 @@ def sft_prepare_dataset(
                             if "role" in val[0] and "content" in val[0]:
                                 return True
                     return False
-            _is_conv = _sft_is_conversational(_first_ex)
+            # Given more columns, TRL asks any one of them, by PYTHONHASHSEED.
+            _is_conv = _sft_is_conversational({"prompt": _first_ex["prompt"]})
             if not _is_conv:
                 if getattr(args, "assistant_only_loss", False):
                     raise ValueError(
@@ -4910,6 +4958,7 @@ def sft_prepare_dataset(
                         tools=tools,
                         **template_kwargs,
                     )
+                    prompt_ids = _without_tensors(prompt_ids)
                     if prompt_ids and isinstance(prompt_ids[0], list):
                         prompt_ids = prompt_ids[0]
                     pc_processed = processing_class.apply_chat_template(
@@ -4919,6 +4968,7 @@ def sft_prepare_dataset(
                         tools=tools,
                         **template_kwargs,
                     )
+                    pc_processed = {k: _without_tensors(v) for k, v in pc_processed.items()}
                     if isinstance(pc_processed.get("input_ids", [None])[0], list):
                         pc_processed = {k: v[0] for k, v in pc_processed.items()}
                     pc_ids = pc_processed["input_ids"]
@@ -5031,12 +5081,12 @@ def sft_prepare_dataset(
                     return_assistant_tokens_mask = assistant_only_loss and not marker_masks,
                     **template_kwargs,
                 )
-                input_ids = processed["input_ids"]
+                input_ids = _without_tensors(processed["input_ids"])
                 if input_ids and isinstance(input_ids[0], list):
                     input_ids = input_ids[0]
                 masks = labels = None
                 if assistant_only_loss and not marker_masks:
-                    masks = processed["assistant_masks"]
+                    masks = _without_tensors(processed["assistant_masks"])
                     if masks and isinstance(masks[0], list):
                         masks = masks[0]
                 input_ids, masks = _end_answer(messages, input_ids, masks, example.get("chat_template_kwargs"))
@@ -5088,14 +5138,11 @@ def sft_prepare_dataset(
                 _w.filterwarnings("ignore", message=".*couldn't be hashed properly.*")
                 with _tokenizer_threads(_tokenize_map_kwargs.get("num_proc")):
                     dataset = dataset.map(_tokenize, batched = True, remove_columns = source_column_names, **_tokenize_map_kwargs)
-
-        # transformers' collator rebuilds labels from input_ids, dropping assistant masks: keep TRL's for messages.
-        if is_vlm and not hasattr(processing_class, "pad") and not do_prompt_completion and not do_messages:
-            data_collator = DataCollatorForLanguageModeling(tokenizer, mlm = False)
-            self.data_collator = data_collator
-        pass
     pass
 
+    if not do_tokenize and getattr(self, "data_collator", None) is not None:
+        from unsloth_zoo.padded_rows import drop_padding, pads_rows
+        if pads_rows(self.data_collator): dataset = drop_padding(dataset, processing_class)
     column_names = set(next(iter(dataset), {}).keys())
     # Labels made above still need the masks; those of the caller do not.
     own_labels = "labels" in column_names and "labels" not in used_column_names
@@ -5143,6 +5190,12 @@ def sft_prepare_dataset(
             if not keep_masks:
                 used_column_names = [x for x in used_column_names if x not in mask_columns]
             if not own_labels: used_column_names = used_column_names + ["labels"]
+            column_names.add("labels")
+    pass
+    if getattr(self, "data_collator", None) is not None:
+        dataset, labelled = _fit_training_collator(self, dataset, "labels" in column_names)
+        if labelled:
+            used_column_names.append("labels")
             column_names.add("labels")
     pass
     if not do_tokenize and not packing:

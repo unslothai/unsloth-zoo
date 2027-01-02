@@ -69,6 +69,9 @@ def test_sft_distillation_stages_eval_like_train(monkeypatch):
     instance._stage_sampled_vision_rows(None)
     assert instance.train_dataset == instance._mlx_train_dataset_for_batches == tuple(data)
     assert instance.eval_dataset == {"held": tuple(held)} and not instance._is_vlm
+    instance.train_dataset, instance.eval_dataset = later = [object()], {"held": [object()]}
+    assert instance.train_dataset == instance._mlx_train_dataset_for_batches == tuple(later[0])
+    assert instance.eval_dataset == {"held": tuple(later[1]["held"])}
 
 
 def test_phi4_distillation_takes_one_kind_of_media_per_batch():

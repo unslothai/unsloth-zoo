@@ -167,6 +167,44 @@ def test_the_helpers_keep_the_cache_key_of_standardized_data():
         assert getattr(dataset_utils, name).__module__ == dataset_utils.__name__
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("column", ["messages", "conversations"])
+def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
+    def check(rows, expected, *args, **options):
+        data = datasets.Dataset.from_list(rows)
+        out = _prepare(tokenizer, data.to_iterable_dataset() if stream else data, *args, dataset_text_field = column, **options)
+        assert list(out) == list(expected)
+
+    expected = _prepare(tokenizer, _rows())
+    shapes = SHAPES if column == "conversations" else [SHAPES[0], SHAPES[3]]
+    for shape in shapes:
+        rows = _rows(column, *shape)
+        check(rows, expected)
+        check(rows, _prepare(tokenizer, _rows(), assistant_only_loss = True), assistant_only_loss = True)
+        check([dict(row, text = "plain") for row in rows], expected)
+        other = "messages" if column == "conversations" else "conversations"
+        check([dict(row, **{other: _rows()[0]["messages"][::-1]}) for row in rows], expected)
+        if column == "conversations":
+            check([dict(row, prompt = None, completion = None, messages = None) for row in rows], expected)
+        said = [f"From {q}" for q, _ in TEXTS]
+        says = lambda batch: [f"From {turns[0][shape[1]]}" for turns in batch[column]]
+        check(rows, _prepare(tokenizer, [{"text": text} for text in said]), says)
+    pair = {"prompt": "One plus", "completion": " one"}
+    check([dict(row, **pair) for row in rows], _prepare(tokenizer, [pair] * len(rows)))
+    done = _prepare(tokenizer, [dict(row, input_ids = [1, 2]) for row in rows], dataset_text_field = column)
+    assert done["input_ids"][:] == [[1, 2]] * len(rows)
+    text = [tokenizer.apply_chat_template(row["messages"], tokenize = False) for row in _rows()]
+    check([{column: t} for t in text], _prepare(tokenizer, [{"text": t} for t in text]))
+
+
+def test_pairs_of_text_beside_chats_stay_text(tokenizer, monkeypatch):
+    trl = pytest.importorskip("trl")
+    # TRL looks at one of the columns it knows, in the order of a set.
+    monkeypatch.setattr(trl, "is_conversational", lambda row: isinstance(row.get("messages", row["prompt"]), list))
+    pair = {"prompt": "One plus", "completion": " one"}
+    assert _ids(tokenizer, [dict(row, **pair) for row in _rows()]) == _ids(tokenizer, [pair] * len(TEXTS))
+
+
 def test_other_columns_keep_their_place(tokenizer, monkeypatch):
     def never(*args, **kwargs): raise AssertionError("conversations must not be read")
     monkeypatch.setattr(dataset_utils, "_conversations_as_messages", never)
@@ -207,6 +245,20 @@ out["formatted"] = [ids(human, formatting_func = formatted), ids(human, True, fo
 out["beside messages"], out["beside a prompt"] = ids(both), ids([dict(row, prompt = "hint") for row in human])
 pairs = [{"prompt": "One plus", "completion": " one"}] * 4
 out["pairs"], out["beside pairs"] = ids(pairs), ids([dict(row, **pair) for row, pair in zip(human, pairs)])
+named = dict(dataset_text_field = "conversations")
+for name in ("from-user", "from-human", "role-user", "role-human"): out["named " + name] = ids(rows[name], **named)
+out["named, streamed"], out["named beside text"] = ids(human, stream = True, **named), ids([dict(row, text = "plain") for row in human], **named)
+out["named beside messages"] = ids([dict(row, messages = row["conversations"][:1]) for row in rows["role-user"]], **named)
+chats = dict(dataset_text_field = "messages")
+out["named messages"] = ids(rows["messages"], **chats)
+for name in ("from-user", "from-human", "role-user"):
+    beside = [dict(row, conversations = other["conversations"][:1]) for row, other in zip(rows["messages"], rows[name])]
+    out["named messages beside " + name] = ids(beside, **chats)
+out["named messages beside both, streamed"] = ids([dict(row, text = "plain") for row in beside], stream = True, **chats)
+out["formatted"] += [ids(human, formatting_func = formatted, **named),
+                     ids(rows["role-user"], formatting_func = lambda row: "From " + row["conversations"][0]["content"], **named),
+                     ids([{"messages": row["conversations"]} for row in human], **chats,
+                         formatting_func = lambda row: "From " + row["messages"][0]["value"])]
 out["late names"] = ids(rows["from-user"][:-1] + human[-1:], stream = True)
 out["refused"] = []
 for name in ("from", "value"):
@@ -224,7 +276,10 @@ def test_the_cpu_trainer_trains_every_turn(tokenizer, tmp_path):
     rows["beside text"] = [dict(row, text = "plain text") for row in _rows("conversations", *SHAPES[1])][:4]
     path = str(Path(dataset_utils.__file__).parents[1])
     env = {**os.environ, "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": os.pathsep.join([path, os.environ.get("PYTHONPATH", "")])}
-    run = subprocess.run([sys.executable, "-c", _CPU, NAME, str(tmp_path)], input = json.dumps(rows), capture_output = True,
+    # A folder, not NAME: conftest's per-test empty HF_HOME would make the subprocess download NAME again.
+    folder = str(tmp_path / "tokenizer")
+    tokenizer.save_pretrained(folder)
+    run = subprocess.run([sys.executable, "-c", _CPU, folder, str(tmp_path)], input = json.dumps(rows), capture_output = True,
                          text = True, env = env, timeout = 600)
     if "No module named 'trl'" in run.stderr:
         pytest.skip(reason = "TRL is not installed, as on a Mac")
@@ -257,6 +312,18 @@ def test_mlx_reads_the_same_text(tokenizer, mlx_utils, shape):
             expected = mlx_utils.collect_mlx_texts(tokenizer, row)
             assert "plus" in expected[0] and mlx_utils.collect_mlx_texts(tokenizer, other) == expected
     assert list(_chatml_rows(_rows("conversations", *shape), tokenizer)) == list(_chatml_rows(_rows(), tokenizer))
+
+
+@pytest.mark.parametrize("shape", SHAPES, ids = "-".join)
+def test_mlx_trains_the_named_chat_column(tokenizer, mlx_utils, shape):
+    from unsloth_zoo.mlx.trainer import _chatml_rows
+
+    config = SimpleNamespace(dataset_text_field = "conversations")
+    rows = [dict(row, text = "plain", messages = other["messages"][:1]) for row, other in zip(_rows("conversations", *shape), _rows())]
+    for row, chat in zip(rows, _rows()):
+        text = mlx_utils.collect_mlx_texts(tokenizer, row, dataset_text_field = "conversations")
+        assert text == mlx_utils.collect_mlx_texts(tokenizer, chat)
+    assert list(_chatml_rows(rows, tokenizer, config = config)) == list(_chatml_rows(_rows(), tokenizer))
 
 
 def test_mlx_reads_chats_without_torch(mlx_utils, monkeypatch):

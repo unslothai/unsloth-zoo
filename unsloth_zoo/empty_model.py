@@ -29,7 +29,7 @@ import functools
 import itertools
 import inspect
 from copy import deepcopy
-from .utils import get_quant_type
+from .utils import get_quant_type, Version
 from .log import logger
 from .hf_utils import HAS_TORCH_DTYPE, dtype_from_config, set_dtype_in_config
 from .vllm_qwen4_exp import is_qwen4_exp_config, qwen4_exp_empty_config_attrs
@@ -37,7 +37,7 @@ from .vllm_qwen4_exp import is_qwen4_exp_config, qwen4_exp_empty_config_attrs
 # get_model_type returns the vision name, which transformers 5 renamed to qwen3_vl_vision.
 _CLAMP_BOUND_SUFFIXES = (".input_min", ".input_max", ".output_min", ".output_max")
 QWEN_VL_MERGED_QKV_TYPES = (
-    "qwen2_5_vl", "qwen3_vl", "qwen3_vl_vision",
+    "qwen2_5_vl", "qwen3_vl", "qwen3_vl_vision", "qwen3_vl_moe", "qwen3_vl_moe_vision",
     "qwen3_5", "qwen3_5_vision", "qwen3_5_moe", "qwen3_5_moe_vision",
     # Qwen3.8-Flash-Next: the checkpoint's vision_config says qwen4_exp, transformers' default qwen4_exp_vision
     "qwen4_exp", "qwen4_exp_vision",
@@ -666,7 +666,7 @@ pass
 
 
 @torch.inference_mode
-def set_additional_modules(new_model, quant_state_dict, config):
+def set_additional_modules(new_model, quant_state_dict, config, done = ()):
     def _unwrap_tensor(val):
         return getattr(val, "data", val)
 
@@ -721,12 +721,9 @@ def set_additional_modules(new_model, quant_state_dict, config):
         norm = torch.nn.Parameter(norm, requires_grad = False)
         getattr(language_model, norm_name).weight = norm
 
-    # LM Head: prefer text_config, as tie_word_embeddings can differ from config (e.g. Mistral3).
-    text_config = getattr(config, "text_config", config)
-    if getattr(text_config, "tie_word_embeddings", False):
-        lmhead_key = embed_tokens_key
-    else:
-        lmhead_key = "lm_head.weight"
+    # vLLM's weights decide whether the head is tied, not the config flags (transformers fills in flags the checkpoint omits).
+    has_head = any(key.startswith("lm_head.") for key in quant_state_dict)
+    lmhead_key = "lm_head.weight" if has_head else embed_tokens_key
 
     if lmhead_key in quant_state_dict:
         tagged = quant_state_dict[lmhead_key]
@@ -749,7 +746,8 @@ def set_additional_modules(new_model, quant_state_dict, config):
         else:
             new_model.lm_head = layer
 
-        if getattr(config, "tie_word_embeddings", False):
+        head_is_tied = weight.data_ptr() == _unwrap_tensor(quant_state_dict[embed_tokens_key]).data_ptr()
+        if head_is_tied and getattr(config, "tie_word_embeddings", False):
             if hasattr(new_model, "tie_weights"):
                 new_model.tie_weights()
             elif hasattr(language_model, "tie_weights"):
@@ -765,6 +763,7 @@ def set_additional_modules(new_model, quant_state_dict, config):
             or not any(substr in x for substr in ("layers", "blocks", embed_tokens_key, norm_key, "lm_head", "mlp", "linear", "list", "connector"))
         )
     )
+    additional_keys = {key for key in additional_keys if not any(key.startswith(f"{name}.") for name in done)}
     print(f'Performing substitution for {additional_keys=}')
 
     for key in additional_keys:
@@ -1124,10 +1123,17 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.mlp.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
             "model.layers.{kk}.mlp.experts.down_proj_scale_inv",
 
-            # Mixtral, transformers < 5 only (mlp in 5.x)
+            # Mixtral on transformers < 5 (mlp in 5.x), Granite MoE
             "model.layers.{kk}.block_sparse_moe.gate.weight",
+            "model.layers.{kk}.block_sparse_moe.router.weight", # Granite MoE
             "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj",
             "model.layers.{kk}.block_sparse_moe.experts.down_proj",
+            "model.layers.{kk}.block_sparse_moe.experts.gate_up_proj_scale_inv", # FP8 experts (block dequant multipliers)
+            "model.layers.{kk}.block_sparse_moe.experts.down_proj_scale_inv",
+            "model.layers.{kk}.shared_mlp.input_linear", # Granite 4
+            "model.layers.{kk}.shared_mlp.output_linear",
+            "model.layers.{kk}.mlp.gate.moe_statics.e_score_correction_bias", # Ernie 4.5 MoE
+            "model.layers.{kk}.mlp.moe_statics.e_score_correction_bias", # transformers < 5
 
             # Gemma-4: experts and router are siblings of mlp, else left as 1-wide placeholders.
             "model.language_model.layers.{kk}.experts.gate_up_proj",
@@ -1203,6 +1209,8 @@ def get_model_layer_config(return_non_layered=True):
             "model.layers.{kk}.pre_feedforward_layernorm_2",
             "model.layers.{kk}.post_feedforward_layernorm_1",
             "model.layers.{kk}.post_feedforward_layernorm_2",
+            "model.layers.{kk}.post_self_attn_layernorm",
+            "model.layers.{kk}.post_mlp_layernorm",
             "model.layers.{kk}.self_attn.q_norm",
             "model.layers.{kk}.self_attn.k_norm",
             "model.visual.blocks.{kk}.norm1",
@@ -1378,7 +1386,7 @@ def get_model_layer_config(return_non_layered=True):
 
         },
         "non_layered_components":{
-            # Quantization is not handled for these layers yet, but set_additional_modules would process these layers.
+            # A quantized one of these is rebuilt in convert_vllm_to_huggingface; set_additional_modules processes these layers.
             "model.visual.merger.linear_fc1",
             "model.visual.merger.linear_fc2",
             "model.multi_modal_projector",
@@ -1595,6 +1603,30 @@ def vision_tower_census(new_model, reference_model, tower_paths):
                     continue  # quantized layers add weight_scale / weight_scale_inv
                 problems.append((f"{tower_path}.{name}", f"unexpected {kind}"))
     return problems
+
+
+def unfilled_layer_weights(new_model, reference_model):
+    """Names of text layer weights that kept create_empty_model's 1-wide size, so vLLM's weights never reached them."""
+    if reference_model is None: return []
+    rebuilt = dict(new_model.named_parameters())
+    # transformers 5.5.0 gives Gemma-4's KV-shared layers a k_proj / v_proj that it never reads.
+    unused = tuple(
+        f"{name}.{proj}.weight" for name, module in reference_model.named_modules()
+        if getattr(module, "is_kv_shared_layer", False) for proj in ("k_proj", "v_proj")
+    )
+    names = []
+    for name, expected in reference_model.named_parameters():
+        if expected.ndim < 2 or name in unused: continue
+        if not re.match(r"(model\.)?((language|text)_model\.)?layers\.\d+\.", name): continue
+        got = rebuilt.get(name)
+        if got is None or hasattr(got, "_unsloth_vllm_tp"): continue
+        # bitsandbytes packs 4-bit weights; the logical shape lives on quant_state
+        shape = tuple(getattr(getattr(got, "quant_state", None), "shape", None) or got.shape)
+        # An expert parallel rank may hold a single expert.
+        first = 1 if ".experts." in name and expected.ndim == 3 else 0
+        if len(shape) == expected.ndim and any(x <= 1 < y for x, y in zip(shape[first:], expected.shape[first:])):
+            names.append(name)
+    return names
 
 
 def vllm_moe_expert_weights(experts, where, config = None, gated = True):
@@ -1966,14 +1998,19 @@ def extract_moe_layers(
 
     # Store the router WEIGHT: a bare "...mlp.gate" rebuilds HF's TopKRouter as a Linear.
     gate = getattr(moe_block, "gate", None)
+    gate = getattr(gate, "base_layer", gate)  # an older vLLM's LoRA wrapper does not pass the bias on
     if gate is not None:
-        gate_weight = getattr(getattr(gate, "base_layer", gate), "weight", None)
+        gate_weight = getattr(gate, "weight", None)
         if gate_weight is not None:
             store(f"{prefix}.gate.weight", gate_weight.data)
         # DeepSeek-V3 noaux_tc router bias (an HF buffer, a float32 vLLM parameter)
         bias = getattr(gate, "e_score_correction_bias", None)
         if bias is not None:
-            store(f"{prefix}.gate.e_score_correction_bias", bias.data)
+            if getattr(config, "model_type", None) == "ernie4_5_moe":
+                owner = "moe_statics" if Version("transformers") < Version("5.0.0") else "gate.moe_statics"
+                store(f"{prefix}.{owner}.e_score_correction_bias", bias.data[None])
+            else:
+                store(f"{prefix}.gate.e_score_correction_bias", bias.data)
 
     shared_expert_gate = getattr(moe_block, "shared_expert_gate", None)
     if shared_expert_gate is not None:
@@ -2046,7 +2083,7 @@ def extract_nemotron_h_mixer(mixer, prefix, state_dict, quant_state_dict, get_st
     elif hasattr(mixer, "experts"):
         gate = getattr(mixer.gate, "base_layer", mixer.gate)
         store(f"{prefix}.gate.weight", gate.weight.data)
-        store(f"{prefix}.gate.e_score_correction_bias", mixer.gate.e_score_correction_bias.data)
+        store(f"{prefix}.gate.e_score_correction_bias", gate.e_score_correction_bias.data)
         if mixer.shared_experts is not None:
             for name in ("up_proj", "down_proj"):
                 get_state_dict(f"{prefix}.shared_experts.{name}", 0, state_dict, getattr(mixer.shared_experts, name), slice_weights = False)
@@ -2099,6 +2136,16 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
     def _unwrap(v):
         return getattr(v, "data", v)
 
+    def _out_in(layer, weight):
+        """Row FP8: vLLM keeps the weight as (in, out); HF wants (out, in), as get_state_dict hands it over."""
+        scale = getattr(layer, "weight_scale", None)
+        if (
+            weight.dtype == torch.float8_e4m3fn and scale is not None and scale.ndim == 2 and scale.shape[1] == 1
+            and not isinstance(getattr(layer, "weight_block_size", None), (list, tuple))
+        ):
+            return weight.T
+        return weight
+
     def store(name, value):
         state_dict[name] = value
         quant_state_dict[name] = value
@@ -2119,14 +2166,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
             layer = getattr(gdn, name)
             layer = getattr(layer, "base_layer", layer)
             raw_weight = layer.weight
-            weight = _unwrap(raw_weight)
-            scale = getattr(layer, "weight_scale", None)
-            if (
-                weight.dtype == torch.float8_e4m3fn and scale is not None and scale.ndim == 2 and scale.shape[1] == 1
-                and not isinstance(getattr(layer, "weight_block_size", None), (list, tuple))
-            ):
-                # Row FP8: vLLM keeps the weight as (in, out); HF wants (out, in), as get_state_dict hands it over.
-                weight = weight.T
+            weight = _out_in(layer, _unwrap(raw_weight))
             store(f"{prefix}.{name}.weight", weight)
             qs = getattr(raw_weight, "bnb_quant_state", None)
             if isinstance(qs, dict):
@@ -2151,7 +2191,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
     if hasattr(gdn, "in_proj_qkvz"):
         proj = getattr(gdn.in_proj_qkvz, "base_layer", gdn.in_proj_qkvz)
         raw_weight = proj.weight
-        weight = _unwrap(raw_weight)
+        weight = _out_in(proj, _unwrap(raw_weight))
 
         output_sizes = getattr(proj, "output_sizes", None)
         if output_sizes is None:
@@ -2250,7 +2290,7 @@ def extract_gdn_layers(gdn_module, prefix, state_dict, quant_state_dict, get_sta
 
     ba_layer = getattr(gdn.in_proj_ba, "base_layer", gdn.in_proj_ba)
     raw_ba_weight = ba_layer.weight
-    ba_weight = _unwrap(raw_ba_weight)
+    ba_weight = _out_in(ba_layer, _unwrap(raw_ba_weight))
     mid = ba_weight.shape[0] // 2
 
     ba_qs = getattr(raw_ba_weight, "bnb_quant_state", getattr(ba_weight, "bnb_quant_state", None))
