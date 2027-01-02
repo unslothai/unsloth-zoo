@@ -3737,23 +3737,14 @@ def _get_routing_indices(selected_experts, num_experts):
     return token_counts_by_expert, gather_indices
 
 
-def combine_permuted_moe_outputs(
-    permuted_output: torch.Tensor,
-    sorted_indices: torch.Tensor,
-    num_tokens: int,
-    top_k: int,
-    out_dtype = None,
-) -> torch.Tensor:
-    """Sums top_k outputs per token in a fixed order: index_add_ uses CUDA atomics, so results vary per run."""
-    # This Unsloth Zoo code section is licensed under AGPL3
-
+def _inverse_moe_permutation(sorted_indices, num_rows):
     # Raise, not assert: python -O strips asserts and a wrong reduction would be silent.
-    if sorted_indices.numel() != permuted_output.shape[0]:
+    if sorted_indices.numel() != num_rows:
         raise ValueError(
-            f"Unsloth: expected a full permutation of {permuted_output.shape[0]} routed slots, "
+            f"Unsloth: expected a full permutation of {num_rows} routed slots, "
             f"got {sorted_indices.numel()} indices"
         )
-    # inverse_indices[sorted_indices[i]] = i; cast to out_dtype after the sum so it rounds once.
+    # inverse_indices[sorted_indices[i]] = i.
     inverse_indices = torch.empty_like(sorted_indices)
     inverse_indices.scatter_(
         0,
@@ -3764,6 +3755,21 @@ def combine_permuted_moe_outputs(
             dtype = sorted_indices.dtype,
         ),
     )
+    return inverse_indices
+
+
+def combine_permuted_moe_outputs(
+    permuted_output: torch.Tensor,
+    sorted_indices: torch.Tensor,
+    num_tokens: int,
+    top_k: int,
+    out_dtype = None,
+) -> torch.Tensor:
+    """Sums top_k outputs per token in a fixed order: index_add_ uses CUDA atomics, so results vary per run."""
+    # This Unsloth Zoo code section is licensed under AGPL3
+
+    inverse_indices = _inverse_moe_permutation(sorted_indices, permuted_output.shape[0])
+    # Cast to out_dtype after the sum so it rounds once.
     combined = (
         permuted_output
         .index_select(0, inverse_indices)
