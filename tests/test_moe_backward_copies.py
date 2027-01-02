@@ -546,3 +546,43 @@ def test_expert_bias_gather_compiled_upcast_caps_the_fp32_copy(dtype, dynamic, m
             assert torch.equal(got, run(f, M, seed))
     finally:
         torch._dynamo.reset()
+
+
+def _check_grouped_forward_lifetimes(mu, layer, x, ids, weights):
+    import weakref
+    from unittest.mock import patch
+
+    base_mm = mu._moe_base_and_lora
+    combine = mu.weighted_unpermute
+    refs = {}
+    seen = []
+
+    def track(*args):
+        if args[-1] == "gate_up":
+            out, lora = base_mm(*args)
+            refs["input"] = weakref.ref(args[0])
+            refs["gate_up"] = weakref.ref(out)
+            return out, lora
+        seen.append("down")
+        assert refs["input"]() is None and refs["gate_up"]() is None
+        refs["inter"] = weakref.ref(args[0])
+        return base_mm(*args)
+
+    def check_combine(*args, **kwargs):
+        seen.append("combine")
+        assert refs["inter"]() is None
+        return combine(*args, **kwargs)
+
+    with torch.no_grad(), patch.object(mu, "_moe_base_and_lora", track), patch.object(mu, "weighted_unpermute", check_combine):
+        out = mu.forward_native_grouped_mm(layer, x, ids, weights)
+    assert seen == ["down", "combine"]
+    assert out.shape == x.shape and torch.isfinite(out).all()
+
+
+@needs_cuda
+def test_grouped_forward_releases_unneeded_routed_rows():
+    layer = Qwen3Experts(4, 128, 64, torch.Generator().manual_seed(121))
+    x = torch.randn(32, 128, device = "cuda", dtype = DT)
+    ids = torch.arange(64, device = "cuda").reshape(32, 2) % 4
+    weights = torch.full_like(ids, 0.5, dtype = DT)
+    _check_grouped_forward_lifetimes(mu, layer, x, ids, weights)

@@ -6578,7 +6578,11 @@ class _MoEGateGradIdentity(torch.autograd.Function):
         grad_gate = None
         # A frozen router never consumes the gate gradient.
         if ctx.needs_input_grad[1]:
-            dgate = (inter.to(torch.float32) * grad_inter.to(torch.float32)).sum(dim=-1)
+            if inter.dtype == grad_inter.dtype == torch.bfloat16 and inter.is_contiguous() and grad_inter.is_contiguous():
+                # Cast the upstream gradient for fresh storage with the right batch shape, including batched VJPs.
+                dgate = grad_inter.float().mul_(inter).sum(dim=-1)
+            else:
+                dgate = (inter.to(torch.float32) * grad_inter.to(torch.float32)).sum(dim=-1)
             # The caller scales Y by this same sign-floored gate, so the floor cancels exactly, even for zero gates.
             gate_f = gate.to(torch.float32)
             safe_gate = torch.where(
@@ -6972,6 +6976,7 @@ def forward_native_grouped_mm(
             getattr(self, gate_up_name), num_experts=self.num_experts, experts_module=self
         )
 
+    mm1_out = gate = up = None
     own_gate_up = None
     fused_inter = None
     selective_plan = None
@@ -6984,7 +6989,6 @@ def forward_native_grouped_mm(
         def _gate_up_provider(experts=None, _src=_gate_up_src, _mt=model_type, _h=hidden_dim, _dt=hidden_states.dtype, _mod=self, _n=num_tokens_per_expert):
             return preprocess_weight(_get_base_weight(_src, _dt, _n, experts), "gate_up", _h, _mt, experts_module=_mod)
         _gate_up_layout = _mxfp4_expert_layout(_gate_up_src, "gate_up", hidden_dim, model_type, self)
-        mm1_out = None
         if routed_experts is not None and _gate_up_layout is not None and _ROUTED_BASE is not None:
             mm1_out = _ROUTED_BASE(permuted_input, offsets, num_tokens_per_expert, _gate_up_layout)
         if mm1_out is not None:
@@ -7094,6 +7098,8 @@ def forward_native_grouped_mm(
     else:
         raise AttributeError("MoE layer must have 'gate_up_proj' or 'w1'/'w3'.")
 
+    # The gather holds top_k copies of every row. Autograd retains any inputs it needs.
+    del permuted_input
     if own_gate_up is not None:
         inter = _apply_own_gate(self, own_gate_up)
     elif fused_inter is not None:
@@ -7106,10 +7112,14 @@ def forward_native_grouped_mm(
         up = up.clamp(min=-limit, max=limit)
         glu = gate * torch.sigmoid(gate * alpha)
         inter = (up + 1.0) * glu
+        del glu
     elif hasattr(self, 'act_fn') and callable(self.act_fn):
         inter = self.act_fn(gate) * up
     else:
         inter = F.silu(gate) * up
+
+    # Release both the projection and its views before allocating the down output.
+    del mm1_out, gate, up, own_gate_up, fused_inter
 
     # The identity assumes a linear down (no bias); in fp16 its grad underflows to 0 for near-zero gates.
     _gategrad = (
@@ -7230,6 +7240,7 @@ def forward_native_grouped_mm(
     else:
         raise AttributeError("MoE layer must have 'down_proj' or 'w2'.")
 
+    del inter
     if _gategrad:
         # Gate grad comes from the identity; detach so the multiply does not pin Y.
         permuted_weights = permuted_weights.detach()

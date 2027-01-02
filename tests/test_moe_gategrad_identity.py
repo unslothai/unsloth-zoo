@@ -42,6 +42,64 @@ def test_matches_autograd_fp32(n_tokens, d_inter, d_out):
     torch.testing.assert_close(g_gate, g_gate_ref, rtol=5e-4, atol=5e-5)
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_gate_dot_bounds_fp32_scratch(dtype):
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    class CountTiles(TorchDispatchMode):
+        def __init__(self):
+            super().__init__()
+            self.tiles = set()
+
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            out = func(*args, **(kwargs or {}))
+            if isinstance(out, torch.Tensor) and out.shape == inter.shape and out.dtype == torch.float32:
+                self.tiles.add(out.data_ptr())
+            return out
+
+    torch.manual_seed(8)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    inter = torch.randn(7, 513, dtype=dtype, device=device, requires_grad=True)
+    gate = torch.tensor([1e-8, -0.125, 0.5, -0.02, 0.7, -1e-12, 0.25], device=device, requires_grad=True)
+    upstream = torch.randn_like(inter)
+    original, saved = inter.detach().clone(), upstream.clone()
+    out = _MoEGateGradIdentity.apply(inter, gate)
+    with CountTiles() as trace:
+        dx, dg = torch.autograd.grad(out, (inter, gate), upstream)
+    assert torch.equal(inter, original) and torch.equal(upstream, saved)
+    assert torch.equal(dx, saved)
+    expected = (original.float() * saved.float()).sum(-1) / gate.detach()
+    torch.testing.assert_close(dg, expected, rtol=0, atol=0)
+    assert len(trace.tiles) == 1
+
+
+def test_gate_dot_keeps_fp32_upstream_with_bf16_saved_activation():
+    # A saved tensor hook can change the dtype of the activation seen in backward.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.linspace(-2, 2, 16, device=device, dtype=torch.bfloat16).float().reshape(2, 8).requires_grad_()
+    w = torch.tensor([0.5, -0.25], device=device, requires_grad=True)
+    upstream = torch.full_like(x, 0.25)
+    original = upstream.clone()
+    with torch.autograd.graph.saved_tensors_hooks(lambda t: t.bfloat16() if t.ndim == 2 else t, lambda t: t):
+        out = _MoEGateGradIdentity.apply(x, w)
+    dx, dw = torch.autograd.grad(out, (x, w), upstream)
+    assert torch.equal(upstream, original) and torch.equal(dx, original)
+    torch.testing.assert_close(dw, (original * x.detach()).sum(-1) / w.detach(), rtol=0, atol=0)
+
+
+def test_gate_dot_batched_vjp():
+    torch.manual_seed(42)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    x = torch.randn(7, 513, dtype=torch.bfloat16, device=device, requires_grad=True)
+    w = torch.rand(7, device=device, requires_grad=True).clamp_min(0.01)
+    upstream = torch.randn(3, 7, 513, device=device, dtype=x.dtype)
+    out = _MoEGateGradIdentity.apply(x, w)
+    dx, dw = torch.autograd.grad(out, (x, w), upstream, is_grads_batched=True)
+    assert torch.equal(dx, upstream)
+    expected = (x.detach().float() * upstream.float()).sum(-1) / w.detach()
+    torch.testing.assert_close(dw, expected, rtol=0, atol=0)
+
+
 def test_exact_with_lora_down_projection():
     torch.manual_seed(1)
     n, d, r, h = 32, 64, 8, 48
