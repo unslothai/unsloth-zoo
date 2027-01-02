@@ -111,14 +111,14 @@ def _shift(model, scale = 0.3):
     model.update(tree_unflatten([(k, mx.random.normal(v.shape) * scale) for k, v in tree_flatten(model.trainable_parameters()) if k.endswith("lora_b")]))
 
 
-def _lora(folder, scale = 0.3):
+def _lora(folder, scale = 0.3, **load):
     from tokenizers import Tokenizer, models
     from transformers import PreTrainedTokenizerFast
     from unsloth_zoo.mlx.loader import FastMLXModel
     PreTrainedTokenizerFast(
         tokenizer_object = Tokenizer(models.WordLevel({f"t{i}": i for i in range(64)}, unk_token = "t0")), unk_token = "t0", eos_token = "t1",
     ).save_pretrained(folder)
-    model, tokenizer = FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, load_in_4bit = False)
+    model, tokenizer = FastMLXModel.from_pretrained(str(folder), max_seq_length = 64, load_in_4bit = False, **load)
     model = FastMLXModel.get_peft_model(model, r = 4, lora_alpha = 8, target_modules = ["q_proj", "up_proj"], use_gradient_checkpointing = False)
     _shift(model, scale)
     return model, tokenizer, FastMLXModel
@@ -282,3 +282,29 @@ def test_gpt_oss_is_read_and_saved_as_transformers_does(tmp_path, packed, monkey
     monkeypatch.setattr(gpt_oss.Model, "sanitize", gpt_oss.Model.sanitize.__wrapped__)
     teacher, _ = load_teacher(str(tmp_path / "merged"))
     assert np.allclose(mlx_logits(teacher), live, atol = 0.05)
+
+
+@pytest.mark.parametrize("truncate, text_only", [(False, None), (True, None), (False, False)])
+def test_gpt_oss_turns_positions_as_transformers_does(tmp_path, truncate, text_only):
+    import numpy as np
+    from mlx_lm.models import gpt_oss
+    from transformers import GptOssConfig
+    from transformers.models.gpt_oss.modeling_gpt_oss import GptOssRotaryEmbedding
+    if text_only is False:
+        pytest.importorskip("mlx_vlm.models.gpt_oss")
+
+    # The settings of openai/gpt-oss-20b, which say truncate = False.
+    scaling = {"rope_type": "yarn", "factor": 32.0, "beta_fast": 32.0, "beta_slow": 1.0, "original_max_position_embeddings": 4096, "truncate": truncate}
+    config = dict(
+        hidden_size = 32, num_hidden_layers = 2, intermediate_size = 32, num_attention_heads = 2, num_key_value_heads = 1, head_dim = 64,
+        num_local_experts = 2, num_experts_per_tok = 1, vocab_size = 64, sliding_window = 64, rope_theta = 150000.0,
+        layer_types = ["sliding_attention", "full_attention"],
+    )
+    base = gpt_oss.Model(gpt_oss.ModelArgs.from_dict(config))
+    folder = _save(tmp_path / "base", dict(tree_flatten(base.parameters())), model_type = "gpt_oss", rope_scaling = scaling, **config)
+    model = _lora(folder, text_only = text_only)[0]
+    expected = GptOssRotaryEmbedding(GptOssConfig(**config, rope_scaling = scaling, max_position_embeddings = 131072)).inv_freq.numpy()
+    ropes = [module._freqs for name, module in model.named_modules() if name.endswith("self_attn.rope")]
+    assert len(ropes) == 2
+    for freqs in ropes:
+        assert np.allclose(1 / np.array(freqs), expected, rtol = 1e-5, atol = 0)
