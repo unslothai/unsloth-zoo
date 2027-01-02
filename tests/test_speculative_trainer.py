@@ -7,7 +7,7 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("transformers.models.qwen3_5")
 
 from datasets import Dataset
-from transformers import Trainer
+from transformers import Trainer, default_data_collator
 
 from unsloth_zoo.loss_utils import NUM_ITEMS_LABELS_ATTR, _unsloth_get_batch_samples
 from unsloth_zoo.speculative.capture import resolve_text_parts, run_frozen_target
@@ -121,8 +121,40 @@ def test_evaluate_and_resume(tmp_path):
     assert resumed.state.global_step == 4
 
 
+def test_mtp_ignores_rows_without_draft_targets(tmp_path):
+    # A two-token sequence cannot start a chain and supply its target.
+    target = _target()
+    head = build_mtp_head(resolve_text_parts(target)["config"], device = DEVICE)
+    args = _args(tmp_path, mtp_num_steps = 1)
+    trainer = UnslothMTPTrainer(model = head, target_model = target, args = args)
+    rows = [{"input_ids": [1, 2, 3, 4]}, {"input_ids": [5, 6]}]
+    grads = []
+    for size in (1, 2):
+        batch = trainer._prepare_inputs(trainer.data_collator(rows[:size]))
+        batches, count = _unsloth_get_batch_samples(trainer, iter([batch]), 1, device = args.device)
+        loss = trainer.compute_loss(head, batches[0], num_items_in_batch = count)
+        grads.append(torch.autograd.grad(loss.mean(), head.fc.weight)[0])
+    torch.testing.assert_close(grads[0], grads[1], atol = 1e-5, rtol = 1e-4)
+    assert (torch.as_tensor(count) == 2).all()
+
+
+def test_mtp_collator_keeps_prompt_mask_and_original_batch(tmp_path):
+    target = _target()
+    head = build_mtp_head(resolve_text_parts(target)["config"], device = DEVICE)
+    ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8]])
+    labels = ids.clone()
+    labels[:, :3] = -100
+    batch = dict(input_ids = ids, labels = labels, attention_mask = torch.tensor([[1, 1, 1, 1, 0, 1, 1, 0]]))
+    trainer = UnslothMTPTrainer(model = head, target_model = target, args = _args(tmp_path),
+                               data_collator = lambda features: batch)
+    # The first response token follows a masked prompt. Token 6 follows an invalid input.
+    assert trainer.data_collator([])["labels"].tolist() == [[-100, -100, -100, 4, -100, -100, 7, -100]]
+    assert batch["labels"].tolist() == [[-100, -100, -100, 4, 5, 6, 7, 8]]
+
+
 @pytest.mark.parametrize("unsloth_counter", [False, True])
-def test_gradient_accumulation_matches_one_big_batch(tmp_path, monkeypatch, unsloth_counter):
+@pytest.mark.parametrize("implicit_labels", [False, True])
+def test_gradient_accumulation_matches_one_big_batch(tmp_path, monkeypatch, unsloth_counter, implicit_labels):
     # Unequal lengths make a mean of microbatch means overweight short rows.
     if unsloth_counter:
         # Unsloth's Trainer.__init__ wrapper clears the count marker.
@@ -137,7 +169,22 @@ def test_gradient_accumulation_matches_one_big_batch(tmp_path, monkeypatch, unsl
     target = _target()
     config = resolve_text_parts(target)["config"]
     gen = torch.Generator().manual_seed(2)
-    rows = Dataset.from_list([{"input_ids": torch.randint(1, VOCAB, (int(n),), generator = gen).tolist()} for n in (6, 20, 9, 31)])
+    lengths = (6, 20, 9, 31)
+    rows = [{"input_ids": torch.randint(1, VOCAB, (n,), generator = gen).tolist()} for n in lengths]
+    if implicit_labels:
+        for row, n in zip(rows, lengths):
+            padding = max(lengths) - n
+            row["input_ids"] += [0] * padding
+            row["attention_mask"] = [1] * n + [0] * padding
+    rows = Dataset.from_list(rows)
+    expected = sum(n - 2 for n in lengths)
+
+    class CheckingTrainer(UnslothMTPTrainer):
+        def compute_loss(self, model, inputs, return_outputs = False, num_items_in_batch = None):
+            assert num_items_in_batch is not None
+            assert (torch.as_tensor(num_items_in_batch) == expected).all()
+            return super().compute_loss(model, inputs, return_outputs, num_items_in_batch)
+
     torch.manual_seed(0)
     init = build_mtp_head(config, device = DEVICE).state_dict()
     results = []
@@ -146,8 +193,8 @@ def test_gradient_accumulation_matches_one_big_batch(tmp_path, monkeypatch, unsl
         head.load_state_dict(init)
         args = _args(tmp_path / f"{bs}_{ga}", per_device_train_batch_size = bs, gradient_accumulation_steps = ga,
                      max_steps = 1, optim = "sgd", learning_rate = 1.0, max_grad_norm = 0.0)
-        UnslothMTPTrainer(model = head, target_model = target, args = args, train_dataset = rows,
-                          data_collator = MTPDataCollator(pad_token_id = 0)).train()
+        CheckingTrainer(model = head, target_model = target, args = args, train_dataset = rows,
+                        data_collator = default_data_collator if implicit_labels else MTPDataCollator(0)).train()
         results.append(head.state_dict())
     for k in init:
         assert torch.allclose(results[0][k], results[1][k], atol = 1e-5), k
