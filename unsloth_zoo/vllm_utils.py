@@ -4691,13 +4691,20 @@ def _read_checkpoint_generation_config(new_model, quant_state_dict):
 pass
 
 
+def _is_packed_weight(name, quant_state_dict):
+    return f"{name}.weight_packed" in quant_state_dict or any(
+        f"{name}.weight{end}" in quant_state_dict for end in (".quant_state", "_scale", "_scale_inv")
+    )
+pass
+
+
 def _quantized_linears_outside_layers(new_model, quant_state_dict, done):
     """Quantized Linear layers that the per-layer names do not cover (Gemma 4's model-level projections, Qwen3-VL's merger)."""
     names = []
     for key in quant_state_dict:
         name, _, attr = key.rpartition(".")
         if attr not in ("weight", "weight_packed") or name in done or name.split(".")[-1] == "lm_head": continue
-        if attr == "weight" and not any(f"{key}{end}" in quant_state_dict for end in (".quant_state", "_scale", "_scale_inv")): continue
+        if not _is_packed_weight(name, quant_state_dict): continue
         try: module = new_model.get_submodule(name)
         except AttributeError: continue
         if isinstance(module, torch.nn.Linear): names.append(name)
@@ -4996,7 +5003,9 @@ def convert_vllm_to_huggingface(quant_state_dict, config, dtype = torch.float16,
             exec(f"new_model.{layer_name} = layer")
     pass
 
-    set_additional_modules(new_model, quant_state_dict, config, done = others)
+    # Setting a packed layer's tensors again would drop its quant_state.
+    packed = [name for name in per_layer if _is_packed_weight(name, quant_state_dict)]
+    set_additional_modules(new_model, quant_state_dict, config, done = packed + others)
     new_model = finalize_huggingface_model(
         new_model,
         original_meta_model,

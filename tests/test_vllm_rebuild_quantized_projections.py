@@ -108,6 +108,43 @@ def test_an_fp8_picture_merger_keeps_its_scale(monkeypatch):
         assert torch.equal(layer.bias.data, weights[f"{name}.bias"])
 
 
+def test_a_4bit_projector_keeps_its_quant_state(monkeypatch):
+    """Mistral 3: set_additional_modules set the projector's tensors a second time, in an order that changes per run."""
+    bnb = pytest.importorskip("bitsandbytes")
+    config = transformers.Mistral3Config(
+        text_config = dict(
+            model_type = "mistral", vocab_size = 64, hidden_size = 32, intermediate_size = 32, num_hidden_layers = 2,
+            num_attention_heads = 2, num_key_value_heads = 2, head_dim = 16,
+        ),
+        vision_config = dict(
+            model_type = "pixtral", hidden_size = 32, intermediate_size = 32, num_hidden_layers = 1, num_attention_heads = 2,
+            image_size = 56, patch_size = 14,
+        ),
+    )
+    config.architectures = ["Mistral3ForConditionalGeneration"]
+    model = transformers.Mistral3ForConditionalGeneration(config).to(torch.bfloat16)
+    weights = OrderedDict((k, v.detach().clone()) for k, v in model.state_dict().items())
+    projector = "model.multi_modal_projector"
+    names = [f"{projector}.{x}" for x in ("linear_1", "linear_2", "patch_merger.merging_layer")]
+    for name in names:
+        packed = bnb.nn.Params4bit(weights[f"{name}.weight"], requires_grad = False, quant_type = "nf4")
+        try:
+            packed = packed.to("cpu")
+            assert packed.quant_state is not None
+        except (AssertionError, RuntimeError, AttributeError) as error:
+            pytest.skip(f"bitsandbytes does not quantize on the CPU here: {error}")
+        weights[f"{name}.weight"], weights[f"{name}.weight.quant_state"] = packed.data, packed.quant_state
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(
+        weights, config, dtype = torch.bfloat16, is_vision_model = True,
+        bnb_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4"),
+    )
+    for name in names:
+        layer = rebuilt.get_submodule(name)
+        assert isinstance(layer, bnb.nn.Linear4bit) and isinstance(layer.weight, bnb.nn.Params4bit), name
+        assert layer.weight.quant_state is weights[f"{name}.weight.quant_state"], name
+
+
 @needs_gemma4
 @pytest.mark.parametrize("packed", [torch.uint8, torch.float8_e4m3fn, torch.bfloat16])
 def test_picture_features_are_not_cast_to_a_packed_weight(packed):
