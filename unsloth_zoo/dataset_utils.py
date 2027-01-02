@@ -3731,15 +3731,25 @@ pass
 def _without_empty_columns(dataset, text_field):
     # All Unsloth Zoo code licensed under LGPLv3
     first = next(iter(dataset), {})
-    if "input_ids" in first or "labels" in first or _first_conversation_turn(first) is None: return dataset
+    if "input_ids" in first or "labels" in first: return dataset
     has = lambda name: first.get(name) is not None
+    pair = ["prompt", "completion"]
+    if text_field in ("messages", "conversations") and has(text_field) and all(name in first and not has(name) for name in pair):
+        # An empty pair beside the chat that the user named is no pair.
+        dataset = _without_columns(dataset, pair)
+        for name in pair: first.pop(name)
+    if _first_conversation_turn(first) is None: return dataset
     if text_field == "conversations":
         if "messages" in first: dataset = dataset.remove_columns("messages")
         first.pop("messages", None)
         text_field = "text"
     if has("messages") or has(text_field) or (has("prompt") and has("completion")): return dataset
     names = [name for name in first if name in ("messages", "prompt", "completion", text_field) and first[name] is None]
-    if not names: return dataset
+    return _without_columns(dataset, names) if names else dataset
+pass
+
+
+def _without_columns(dataset, names):
     if isinstance(dataset, IterableDataset):
         return dataset.map(_refuse_filled, fn_kwargs = {"names" : names}, remove_columns = names)
     for name in names:
@@ -5142,7 +5152,12 @@ def sft_prepare_dataset(
 
     if not do_tokenize and getattr(self, "data_collator", None) is not None:
         from unsloth_zoo.padded_rows import drop_padding, pads_rows
-        if pads_rows(self.data_collator): dataset = drop_padding(dataset, processing_class)
+        if pads_rows(self.data_collator):
+            completion_only_loss = getattr(self, "completion_only_loss", None)
+            if completion_only_loss is None: completion_only_loss = getattr(args, "completion_only_loss", None)
+            dataset = drop_padding(
+                dataset, processing_class, self.data_collator, bool(completion_only_loss), not getattr(args, "remove_unused_columns", True),
+            )
     column_names = set(next(iter(dataset), {}).keys())
     # Labels made above still need the masks; those of the caller do not.
     own_labels = "labels" in column_names and "labels" not in used_column_names

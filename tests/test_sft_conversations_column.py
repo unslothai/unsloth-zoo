@@ -186,6 +186,8 @@ def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
         check([dict(row, **{other: _rows()[0]["messages"][::-1]}) for row in rows], expected)
         if column == "conversations":
             check([dict(row, prompt = None, completion = None, messages = None) for row in rows], expected)
+        check([dict(row, prompt = None, completion = None) for row in rows], expected)
+        check([dict(row, prompt = None, completion = None, text = "plain") for row in rows], expected)
         said = [f"From {q}" for q, _ in TEXTS]
         says = lambda batch: [f"From {turns[0][shape[1]]}" for turns in batch[column]]
         check(rows, _prepare(tokenizer, [{"text": text} for text in said]), says)
