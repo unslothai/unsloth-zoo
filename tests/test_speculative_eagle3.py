@@ -261,6 +261,40 @@ def test_save_load_round_trip_and_config_contract(tmp_path):
     assert vllm_cfg["architectures"] == ["Eagle3LlamaForCausalLM"] and vllm_cfg["norm_before_residual"] is False
 
 
+@pytest.mark.parametrize("valid", [0, 5])
+@pytest.mark.parametrize("overflow", [True, False], ids = ["finite_fp16", "masked_nan"])
+def test_chunked_kl_ignores_unsupervised_hidden_values(valid, overflow):
+    target = _target()
+    drafter = _drafter(target).half()
+    teacher = torch.ones(1, 1024, 64)
+    mask = torch.arange(1024)[None, :] < valid
+    hidden = torch.ones_like(teacher, dtype = torch.float16)
+    if overflow:
+        # 65536 exceeds the finite FP16 range even though every row is small.
+        assert torch.isinf(hidden.sum())
+    else:
+        hidden[~mask] = torch.nan
+    hidden.requires_grad_()
+    loss, stats = eagle3_chunked_loss(
+        drafter, [hidden], teacher, target.lm_head.weight, mask, chunk_rows = 2,
+    )
+    assert torch.isfinite(loss)
+    assert stats["count"] == [float(valid)]
+    loss.backward()
+    assert torch.isfinite(hidden.grad).all()
+    assert torch.count_nonzero(hidden.grad[~mask]) == 0
+    if valid:
+        compact = hidden.detach()[:, :valid].requires_grad_()
+        ref, ref_stats = eagle3_chunked_loss(
+            drafter, [compact], teacher[:, :valid], target.lm_head.weight, mask[:, :valid], chunk_rows = 2,
+        )
+        assert torch.equal(loss, ref)
+        assert stats == ref_stats
+        torch.testing.assert_close(hidden.grad[:, :valid], torch.autograd.grad(ref, compact)[0])
+    else:
+        assert loss.item() == 0 and stats["acc"] == [0.0]
+
+
 def test_chunked_loss_equals_full_loss_and_gradients():
     target = _target()
     from unsloth_zoo.speculative.capture import resolve_text_parts
@@ -778,9 +812,10 @@ def test_bf16_drafter_keeps_fp32_rope_frequencies(tmp_path):
 
 
 @pytest.mark.parametrize("S,steps", [(2, 3), (3, 5), (4, 7)])
-def test_samples_shorter_than_ttt_steps_train(S, steps):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16])
+def test_samples_shorter_than_ttt_steps_train(S, steps, dtype):
     target = _target()
-    drafter = _drafter(target).train()
+    drafter = _drafter(target).to(dtype).train()
     ids = torch.randint(1, VOCAB, (2, S), generator = torch.Generator().manual_seed(S))
     aux, cap = _aux(target, drafter, ids)
     mask = torch.ones(2, S - 1, dtype = torch.bool)
@@ -789,6 +824,10 @@ def test_samples_shorter_than_ttt_steps_train(S, steps):
     loss, stats = eagle3_chunked_loss(drafter, hidden, cap["final"][:, 1:], target.lm_head.weight, mask)
     loss.backward()
     assert torch.isfinite(loss)
+    # An empty step divides by 1e-5. Its backward scale can exceed the FP16
+    # range even when the reported loss is finite.
+    assert torch.isfinite(drafter.fc.weight.grad).all()
+    assert all(torch.isfinite(p.grad).all() for p in drafter.parameters() if p.grad is not None)
     assert stats["count"] == [float(2 * max(S - 1 - k, 0)) for k in range(steps)]
     logits = drafter(aux, ids, None, steps)
     teacher = drafter.target_logits(cap["final"][:, 1:], target.lm_head.weight)

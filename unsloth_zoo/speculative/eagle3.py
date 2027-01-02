@@ -619,18 +619,20 @@ def eagle3_chunked_loss(drafter, step_hidden, final_hidden, lm_head_weight, loss
         mask = loss_mask[:, k:].bool()
         rows, trows = h[mask], th[mask]
         n = int(rows.shape[0])
-        kl_sum = rows.new_zeros((), dtype = torch.float32) + 0.0 * hidden.sum()
+        # Keep empty steps connected without summing unscored padding (which can overflow in fp16).
+        acc_dtype = torch.promote_types(rows.dtype, torch.float32)
+        kl_sum = rows.new_zeros((), dtype = acc_dtype) if n else rows.sum(dtype = acc_dtype)
         hit_sum = 0
         for start in range(0, n, chunk_rows):
             kl, hits = checkpoint(chunk_kl, rows[start:start + chunk_rows], trows[start:start + chunk_rows],
                                   use_reentrant = False)
             kl_sum = kl_sum + kl
-            hit_sum += int(hits)
+            hit_sum = hit_sum + hits
         denom = n + 1e-5
         step_loss = kl_sum / denom
         total = total + (decay ** k) * (step_loss if normalizer is None else kl_sum / normalizer)
         stats["loss"].append(float(step_loss.detach()))
-        stats["acc"].append(hit_sum / denom)
+        stats["acc"].append(int(hit_sum) / denom)
         stats["count"].append(float(n))
     return total, stats
 
