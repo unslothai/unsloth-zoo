@@ -1170,7 +1170,8 @@ def _lora_call(ours, stock):
 
 @contextlib.contextmanager
 def whole_lora_sums():
-    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step."""
+    """In training, fold a 16-bit layer's LoRA into its matmul (mlx-lm's rounding drops small LoRAs); quantized would need float32, costing over 4% of a step.
+    A quantized layer in bfloat16 runs its LoRA matmuls in bfloat16 instead of mlx-lm's float32, as matmul_lora does on CUDA."""
     from mlx_lm.tuner.lora import LoRALinear
     outside = LoRALinear.__call__
     stock = getattr(outside, "_unsloth_stock_lora_call", outside)
@@ -1180,6 +1181,10 @@ def whole_lora_sums():
 
     def whole(self, x):
         linear = self.linear
+        if type(linear) is nn.QuantizedLinear and x.dtype == mx.bfloat16 and isinstance(self.scale, (int, float)):
+            # The adapters stay float32. float16 keeps mlx-lm's float32 LoRA, as its small gradients underflow.
+            u = self.dropout(x) @ self.lora_a.astype(x.dtype)
+            return mx.addmm(linear(x), u, self.lora_b.astype(x.dtype), alpha = float(self.scale))
         if type(linear) is not nn.Linear or x.dtype not in (mx.bfloat16, mx.float16) or linear.weight.dtype != x.dtype:
             return stock(self, x)
         z = (self.dropout(x) @ self.lora_a) @ self.lora_b
