@@ -28,6 +28,11 @@ def _weights():
     return config, OrderedDict((k, v.detach().clone()) for k, v in model.state_dict().items())
 
 
+def _no_avx512(layer):
+    """In eval mode bitsandbytes repacks for AVX512 on a CPU that has it, which needs wider layers than these."""
+    layer.support_avx512bf16_for_cpu = layer.enable_optimized_cpu = False
+
+
 def _rebuilt(monkeypatch, config, weights, bnb_config = None):
     monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
     model = vllm_utils.convert_vllm_to_huggingface(weights, config, dtype = torch.bfloat16, bnb_config = bnb_config)
@@ -61,6 +66,7 @@ def test_a_4bit_projection(monkeypatch):
     assert (layer.in_features, layer.out_features) == (dense.shape[1], dense.shape[0])
     decoded = bnb.functional.dequantize_4bit(layer.weight.data, layer.weight.quant_state)
     assert torch.equal(decoded, expected)
+    _no_avx512(layer)
     with torch.no_grad():
         assert torch.isfinite(model(input_ids = torch.arange(3, 11)[None]).logits).all()
 
@@ -143,6 +149,66 @@ def test_a_4bit_projector_keeps_its_quant_state(monkeypatch):
         layer = rebuilt.get_submodule(name)
         assert isinstance(layer, bnb.nn.Linear4bit) and isinstance(layer.weight, bnb.nn.Params4bit), name
         assert layer.weight.quant_state is weights[f"{name}.weight.quant_state"], name
+
+
+@needs_gemma4
+@pytest.mark.parametrize("size", ["E2B", "31B"])
+def test_gemma4_reads_pictures_with_every_layer_in_4_bit(monkeypatch, capsys, size):
+    """#4892: vLLM packs input_proj and embedding_projection of a 16-bit checkpoint too. Loading stopped, or the first picture did."""
+    bnb = pytest.importorskip("bitsandbytes")
+    small = size == "E2B"
+    shape = dict(hidden_size = 32, intermediate_size = 32, num_hidden_layers = 2, num_attention_heads = 2, head_dim = 16)
+    config = transformers.Gemma4Config(
+        text_config = transformers.Gemma4TextConfig(
+            **shape, vocab_size = 64, vocab_size_per_layer_input = 64, hidden_size_per_layer_input = 8 if small else 0,
+            num_key_value_heads = 1, layer_types = ["sliding_attention", "full_attention"], num_kv_shared_layers = 0,
+        ),
+        vision_config = transformers.Gemma4VisionConfig(
+            **shape, num_key_value_heads = 2, patch_size = 4, position_embedding_size = 16, pooling_kernel_size = 2,
+            standardize = not small, use_clipped_linears = small,
+        ),
+        audio_config = None, image_token_id = 5,
+    )
+    config.architectures = ["Gemma4ForConditionalGeneration"]
+    torch.manual_seed(0)
+    dense = transformers.Gemma4ForConditionalGeneration(config).eval()
+    frequencies = {k: v.clone() for k, v in dense.named_buffers() if k.endswith("inv_freq")}
+    dense.to(torch.bfloat16)
+    for name, value in frequencies.items():  # float32 in every loaded model
+        empty_model._set_module_attribute(dense, name, value)
+    weights = OrderedDict((k, v.detach().clone()) for k, v in dense.state_dict().items())
+    names = [k for k, m in dense.named_modules() if isinstance(m, torch.nn.Linear) and k != "lm_head"]
+    for name in names:
+        weight = dense.get_submodule(name).weight
+        packed = bnb.nn.Params4bit(weight.detach().clone(), requires_grad = False, quant_type = "nf4")
+        try:
+            packed = packed.to("cpu")
+            assert packed.quant_state is not None
+        except (AssertionError, RuntimeError, AttributeError) as error:
+            pytest.skip(f"bitsandbytes does not quantize on the CPU here: {error}")
+        weights[f"{name}.weight"], weights[f"{name}.weight.quant_state"] = packed.data, packed.quant_state
+        with torch.no_grad(): weight.copy_(bnb.functional.dequantize_4bit(packed.data, packed.quant_state))
+    monkeypatch.setattr(vllm_utils, "get_target_device", lambda *a, **k: "cpu", raising = False)
+    rebuilt = vllm_utils.convert_vllm_to_huggingface(
+        weights, config, dtype = torch.bfloat16, is_vision_model = True,
+        bnb_config = transformers.BitsAndBytesConfig(load_in_4bit = True, bnb_4bit_quant_type = "nf4"),
+    )
+    # The set printed here has another order in every process: no packed weight may be in it.
+    assert ".quant_state" not in capsys.readouterr().out
+    assert {"model.vision_tower.patch_embedder.input_proj", "model.embed_vision.embedding_projection"} < set(names)
+    for name in names:
+        layer = rebuilt.get_submodule(name)
+        assert isinstance(layer, bnb.nn.Linear4bit) and layer.weight.quant_state is weights[f"{name}.weight.quant_state"], name
+        assert layer.weight.data_ptr() == weights[f"{name}.weight"].data_ptr(), name  # vLLM's memory, no copy
+        _no_avx512(layer)
+    ids = torch.tensor([[2, 9, 5, 5, 5, 5, 8, 11]])
+    grid = torch.stack(torch.meshgrid(torch.arange(4), torch.arange(4), indexing = "xy"), -1).reshape(1, 16, 2)
+    inputs = dict(
+        input_ids = ids, attention_mask = torch.ones_like(ids), mm_token_type_ids = (ids == 5).long(),
+        pixel_values = torch.rand(1, 16, 48, dtype = torch.bfloat16), image_position_ids = grid,
+    )
+    with torch.no_grad():
+        assert torch.allclose(rebuilt(**inputs).logits.float(), dense(**inputs).logits.float(), atol = 0.02)
 
 
 @needs_gemma4
