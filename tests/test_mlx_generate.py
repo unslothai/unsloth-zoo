@@ -370,7 +370,7 @@ def test_adapter_removes_stop_matches_and_closes_on_failure():
     adapter.model, adapter.tokenizer = object(), tokenizer
     adapter.defaults = GenerationDefaults(stop_strings=("<STOP>",), prefill_batch_size=2, completion_batch_size=3, max_kv_size=16, prefill_step_size=8192)
     adapter.batch_generator_type = Generator
-    adapter.make_sampler = lambda **_kwargs: None
+    adapter.make_sampler, adapter.sample_utils = lambda **_kwargs: None, None
     result = _results(adapter.stream([GenerationRequest(prompt_token_ids=[9])]))[0]
     assert result.token_ids == [1] and Generator.instances[-1].removed == [7]
     assert tuple(Generator.instances[-1].kwargs[name] for name in ("prefill_batch_size", "completion_batch_size", "max_kv_size", "prefill_step_size")) == (2, 3, 16, 8192)
@@ -410,7 +410,7 @@ def test_token_ids_only_rows_skip_text_and_host_reads_and_keep_logprobs_on_devic
     def rows(**defaults):
         adapter = object.__new__(_TextBatchAdapter)
         adapter.model, adapter.tokenizer, adapter.batch_generator_type = object(), _CharTokenizer(), Generator
-        adapter.defaults, adapter.make_sampler = GenerationDefaults(**defaults), lambda **_kwargs: None
+        adapter.defaults, adapter.make_sampler, adapter.sample_utils = GenerationDefaults(**defaults), lambda **_kwargs: None, None
         return _results(adapter.stream([GenerationRequest(prompt_token_ids=[9], max_tokens=3)] * 3))
 
     plain = rows()
@@ -926,7 +926,7 @@ def test_vlm_run_chunk_builds_the_generator_after_embeddings():
     adapter.processor = types.SimpleNamespace(tokenizer=_CriteriaTokenizer())
     adapter.constructor_params = {"prefill_batch_size", "completion_batch_size", "sampler", "stop_tokens", "kv_bits", "kv_quant_scheme", "quantized_kv_start", "prefill_step_size"}  # noqa: E501
     adapter.prepare_inputs = lambda *a, **k: {"input_ids": ids, "extra": "D", "position_ids": "P"}  # noqa: E501
-    adapter.make_sampler = lambda **k: object()
+    adapter.make_sampler, adapter.sample_utils = lambda **k: object(), None
     adapter._add_special_tokens = lambda: True
     adapter._drive = lambda *a, **k: iter(
         [GenerationEvent(index = row, result = k["prompt_token_count"]) for row in a[2]]
@@ -2416,7 +2416,7 @@ def test_a_prefill_chunk_charges_the_columns_its_media_was_spliced_into(spliced)
     inputs = {"input_ids": np.array([[1, 2, 3]]),
               "attention_mask": types.SimpleNamespace(sum = lambda axis: np.array([3]))}
     adapter.prepare_inputs = lambda *a, **k: dict(inputs)
-    adapter.make_sampler = lambda **k: object()
+    adapter.make_sampler, adapter.sample_utils = lambda **k: object(), None
     adapter._add_special_tokens = lambda: True
     adapter._drive = lambda *a, **k: iter(
         [GenerationEvent(index = row, result = (k["prompt_token_counts"] or [k["prompt_token_count"]] * len(a[2]))[row])

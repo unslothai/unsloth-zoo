@@ -310,6 +310,50 @@ def test_ordered_filter_preserves_masks_draws_and_fallback(monkeypatch, seed):
 
 
 @metal_only
+@pytest.mark.parametrize("seed", [None, 42])
+@pytest.mark.parametrize("vlm", [False, True])
+def test_batched_replies_use_the_ordered_filter_and_keep_their_tokens(monkeypatch, vlm, seed):
+    from unsloth_zoo.mlx import generate as engine, inference
+
+    if mx.__version__ != "0.33.0" or not inference._resolved_bindings(engine._SAMPLING_ORDER, report=False):
+        pytest.skip("requires the checked Metal sampling order")
+    sampling = engine.SamplingParams(temperature=1., top_p=.95, top_k=20, seed=seed)
+    if vlm:
+        from PIL import Image
+        from mlx_vlm import load
+        from mlx_vlm.prompt_utils import apply_chat_template
+        model, processor = load(VLM_MODEL)
+        model._is_vlm_model = True
+        requests = [engine.GenerationRequest(
+            prompt=apply_chat_template(processor, model.config, "Describe the picture.", num_images=1),
+            image=Image.new("RGB", (64, 64), "red"), sampling=sampling)]
+    else:
+        from mlx_lm import load
+        model, processor = load(MODEL)
+        requests = [engine.GenerationRequest(prompt=p, sampling=sampling) for p in ("Once upon a time", "The sea is")]
+    build, served = engine._ordered_filter, []
+
+    def counted(*args):
+        ordered = build(*args)
+
+        def apply(x):
+            result = ordered(x)
+            served.append(result is not None)
+            return result
+        return apply
+
+    def tokens(factory):
+        monkeypatch.setattr(engine, "_ordered_filter", factory)
+        mx.random.seed(7)
+        results = engine.generate_batch(model, processor, requests, defaults=engine.GenerationDefaults(max_tokens=16))
+        return [result.token_ids for result in results]
+
+    fast = tokens(counted)
+    assert served and all(served)
+    assert fast == tokens(lambda *_: None)
+
+
+@metal_only
 def test_16bit_filter_preserves_tied_bins_and_raw_values():
     if mx.__version__ != "0.33.0":
         pytest.skip("requires the checked Metal sampling order")

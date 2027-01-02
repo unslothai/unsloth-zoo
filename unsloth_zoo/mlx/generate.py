@@ -925,12 +925,11 @@ def _seeded_sampler(sample_utils_module, params: SamplingParams, ordered=None):
     def sampler(logprobs):
         filtered = ordered(logprobs) if ordered is not None else None
         if filtered is None:
+            filtered = logprobs
             for stage in stages:
-                logprobs = stage(logprobs)
-        else:
-            logprobs = filtered
+                filtered = stage(filtered)
         state["key"], subkey = mx.random.split(state["key"])
-        return mx.random.categorical(logprobs * (1 / params.temperature), key=subkey)
+        return mx.random.categorical(filtered * (1 / params.temperature), key=subkey)
 
     return sampler
 
@@ -2361,14 +2360,7 @@ class _TextBatchSession:
             _require_batched_draw(params)
         sampler = (
             self._shared_draw if self._draws is not None
-            else _filtered_draw(_seeded_sampler(adapter.sample_utils, params), defaults.draw_filter)
-            if params.seed is not None
-            else _filtered_draw(adapter.make_sampler(
-                temp=params.temperature,
-                top_p=params.top_p,
-                top_k=params.top_k,
-                min_p=params.min_p,
-            ), defaults.draw_filter)
+            else _filtered_draw(_sampler_for(adapter.sample_utils, params, adapter.make_sampler), defaults.draw_filter)
         )
         try:
             uids = self.generator.insert(
@@ -4416,16 +4408,7 @@ class _VLMBatchAdapter:
             logits_processors=_row_processors(request),
             **_kv_quant_options(self.defaults),
             **_prefill_step_option(self.defaults, model=self.model),
-            sampler=(
-                _seeded_sampler(self.sample_utils, sampling)
-                if _draws_seeded(sampling)
-                else self.make_sampler(
-                    temp=sampling.temperature,
-                    top_p=sampling.top_p,
-                    top_k=sampling.top_k,
-                    min_p=sampling.min_p,
-                )
-            ),
+            sampler=_sampler_for(self.sample_utils, sampling, self.make_sampler),
         )
         progress = _PromptProgress.of(request)
         if progress is not None:
@@ -4492,7 +4475,6 @@ class _VLMBatchAdapter:
         row_sampling = [
             request.sampling or self.defaults.sampling for request in chunk
         ]
-        sampling = row_sampling[0]
         defaults = self.defaults
         if defaults.batched_draws:
             for params in row_sampling:
@@ -4518,12 +4500,6 @@ class _VLMBatchAdapter:
         options = {
             "prefill_batch_size": self.defaults.prefill_batch_size,
             "completion_batch_size": self.defaults.completion_batch_size,
-            "sampler": self.make_sampler(
-                temp=sampling.temperature,
-                top_p=sampling.top_p,
-                top_k=sampling.top_k,
-                min_p=sampling.min_p,
-            ),
         }
         row_sampler = None
         if any(_draws_seeded(params) for params in row_sampling) or len(
@@ -4536,7 +4512,7 @@ class _VLMBatchAdapter:
                 warp=defaults.logits_warp or defaults.draw_filter,  # never both: capture takes no logits_warp here
                 batched=defaults.batched_draws,
             )
-            options["sampler"] = row_sampler
+        options["sampler"] = row_sampler or _sampler_for(self.sample_utils, row_sampling[0], self.make_sampler)
         if "compute_logprobs" in self.constructor_params:
             options["compute_logprobs"] = not defaults.token_ids_only or defaults.logprob_arrays
         if defaults.logprob_top_k:
