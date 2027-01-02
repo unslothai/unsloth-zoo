@@ -77,6 +77,7 @@ from unsloth_zoo.inductor_partition_outputs import patch_inductor_partition_outp
 from .remote_code_vlm import *
 from .sliding_cache import *
 from .vl_video_rope_index import *
+from .ascend_pto_rope import *
 # Eager fallback for backward in checkpointing; imported by name as utils exports extra names.
 from .utils import (
     eager_fallback_state,
