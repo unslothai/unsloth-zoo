@@ -4620,7 +4620,7 @@ def sft_prepare_dataset(
     _first_row = next(iter(dataset))
     source_column_names = list(_first_row.keys())
     column_names = set(source_column_names)
-    _named =_first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
+    _named = _first_row.get(dataset_text_field) if dataset_text_field in ("messages", "conversations") else None
     has_text = dataset_text_field in column_names and not (isinstance(_named, list) and _named and isinstance(_named[0], dict))
     used_column_names = ["input_ids"]
     if "attention_mask" in column_names:
