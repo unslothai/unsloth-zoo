@@ -106,13 +106,61 @@ def test_without_a_mask_only_a_sure_padding_token_goes(kind, left):
     assert after(TEXTS, 1, "<s>") == (None if left else TEXTS)
 
 
-def test_masks_of_every_type_and_zeros_inside_a_row():
+def test_masks_of_every_type_and_padding_inside_a_row():
     for kind in ("bool", "int8", "int32", "int64", "float32"):
-        rows = datasets.Dataset.from_list([{"input_ids": [5, 6, 7, 8, PAD], "attention_mask": [1, 0, 1, 1, 0]}])
+        rows = datasets.Dataset.from_list([{"input_ids": [5, PAD, 7, 8, PAD], "attention_mask": [1, 0, 1, 1, 0]}])
         rows = rows.cast_column("attention_mask", datasets.Sequence(datasets.Value(kind)))
         after = drop_padding(rows, _tokenizer())
         assert after["input_ids"][:] == [[5, 7, 8]] and after["attention_mask"][:] == [[1, 1, 1]]
         assert after.features["attention_mask"] == rows.features["attention_mask"]
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_a_word_hidden_on_purpose_stays_hidden(kind):
+    hidden = {"input_ids": [5, 6, 7, 8, EOS, PAD, PAD, PAD, PAD], "attention_mask": [1, 0, 1, 1, 1, 0, 0, 0, 0]}
+    hidden["labels"] = hidden["input_ids"]
+    padded = _padded([TEXTS[0], [11, 12]], pad = EOS, labels = True)
+    padded = [{name: row[name] for name in hidden} for row in padded]
+    rows = list(drop_padding(KINDS[kind]([hidden, *padded]), _tokenizer()))
+    assert [row["input_ids"] for row in rows] == [[5, 6, 7, 8, EOS], TEXTS[0], [11, 12, EOS]]
+    assert [row["attention_mask"] for row in rows] == [[1, 0, 1, 1, 1], [1] * 4, [1] * 3]
+    assert rows[0]["labels"] == [5, 6, 7, 8, EOS]
+
+
+@pytest.mark.parametrize("kind", ["table", "fixed", "picked", "joined"])
+def test_only_hidden_words_change_nothing(kind, capsys):
+    row = {"input_ids": [5, 6, *range(10, 10 + WIDTH - 2)], "attention_mask": [1, 0] + [1] * (WIDTH - 2)}
+    dataset = KINDS[kind]([row, row])
+    assert drop_padding(dataset, _tokenizer()) is dataset and "padding" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mask", [True, False])
+def test_padding_only_in_rows_that_were_not_selected(mask, capsys):
+    dataset = _table(_padded(mask = mask)).select([2, 2])
+    assert dataset._indices is not None
+    assert drop_padding(dataset, _tokenizer()) is dataset and "padding" not in capsys.readouterr().out
+    assert drop_padding(_table(_padded(mask = mask)).select([2, 0]), _tokenizer())["input_ids"][:] == [TEXTS[2], TEXTS[0]]
+
+
+@pytest.mark.parametrize("kind", ["torch", "numpy"])
+def test_a_stream_with_a_format(kind):
+    if kind == "torch": pytest.importorskip("torch")
+    rows = [{**row, "number": 1} for row in _padded(labels = True)]
+    rows = list(drop_padding(_table(rows).to_iterable_dataset().with_format(kind), _tokenizer()))
+    assert [[int(token) for token in row["input_ids"]] for row in rows] == TEXTS
+    assert [[int(token) for token in row["labels"]] for row in rows] == [[-100] + text[1:] for text in TEXTS]
+
+
+@pytest.mark.parametrize("change", ["same", "picked", "shuffled", "joined", "torch", "numpy"])
+@pytest.mark.parametrize("mask", [True, False])
+def test_a_clean_set_keeps_its_fingerprint(change, mask):
+    dataset = _table([{"input_ids": text, **({"attention_mask": [1] * len(text)} if mask else {})} for text in TEXTS])
+    if change == "picked": dataset = dataset.select([2, 0])
+    if change == "shuffled": dataset = dataset.shuffle(seed = 1)
+    if change == "joined": dataset = datasets.concatenate_datasets([dataset, dataset.shuffle(seed = 1)])
+    if change in ("torch", "numpy"): dataset = dataset.with_format(change)
+    fingerprint = dataset._fingerprint
+    assert drop_padding(dataset, _tokenizer()) is dataset and dataset._fingerprint == fingerprint
 
 
 @pytest.mark.parametrize("kind", ["table", "stream"])
