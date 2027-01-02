@@ -275,3 +275,19 @@ def test_what_the_collator_of_transformers_cannot_pad(kind, make):
     assert left(False, True, True, weights = [0.5] * WIDTH) == (False, both)
     class Other: pass
     assert left(True, False, True, collator = Other(), weights = [0.5] * WIDTH) == (True, both)
+
+
+def test_an_empty_set_with_every_column_kept():
+    empty = _table([{**row, "completion_mask": row["attention_mask"]} for row in _padded(labels = True)]).select([])
+    assert drop_padding(empty, _tokenizer(), DataCollatorForSeq2Seq(None), False, True) is empty
+
+
+def test_a_packed_set_for_evaluate_without_its_unused_mask(monkeypatch):
+    packed = []
+    monkeypatch.setattr(du, "pack_dataset", lambda rows, *_: packed.append(rows) or rows, raising = False)
+    monkeypatch.setattr(du, "_pack_cache_lookup", lambda *_: (None, None))
+    args = SimpleNamespace(max_length = 64, dataset_text_field = "text", dataset_num_proc = None)
+    trainer = SimpleNamespace(completion_only_loss = False, data_collator = DataCollatorForSeq2Seq(None))
+    rows = _table([{**row, "completion_mask": row["attention_mask"]} for row in _padded()])
+    du.sft_prepare_dataset(trainer, rows, _tokenizer(), args, True, None, "eval")
+    assert packed[0]["input_ids"][:] == TEXTS and packed[0]["labels"][:] == TEXTS and "completion_mask" not in packed[0].column_names

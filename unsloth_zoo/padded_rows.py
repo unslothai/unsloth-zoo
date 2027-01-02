@@ -40,8 +40,8 @@ def _for_collator(dataset, names, collator, completion_only, keeps_columns):
     if collator.__class__ not in (DataCollatorForLanguageModeling, DataCollatorForSeq2Seq): return dataset
     read = () if "labels" in names else _MASK_COLUMNS if completion_only else _MASK_COLUMNS[1:]
     if keeps_columns:
-        row = next(iter(dataset), {})
-        if any(_same_length(row.get(name), len(row["input_ids"])) for name in names if name not in _PADDED_COLUMNS + read): return None
+        row = next(iter(dataset), None)
+        if row and any(_same_length(row.get(name), len(row["input_ids"])) for name in names if name not in _PADDED_COLUMNS + read): return None
     unread = [name for name in _MASK_COLUMNS if name in names and name not in read]
     return dataset.remove_columns(unread) if unread else dataset
 

@@ -199,6 +199,13 @@ def test_a_named_chat_column_trains_as_chats(tokenizer, column, stream):
     check([{column: t} for t in text], _prepare(tokenizer, [{"text": t} for t in text]))
 
 
+@pytest.mark.parametrize("column", ["messages", "conversations"])
+def test_an_empty_pair_in_the_users_own_rows(tokenizer, column):
+    rows = [dict(row, prompt = None, completion = None) for row in _rows(column)]
+    out = _prepare(tokenizer, datasets.IterableDataset.from_generator(lambda: iter(rows)), dataset_text_field = column)
+    assert list(out) == list(_prepare(tokenizer, _rows())) and "prompt" in rows[0]
+
+
 def test_pairs_of_text_beside_chats_stay_text(tokenizer, monkeypatch):
     trl = pytest.importorskip("trl")
     # TRL looks at one of the columns it knows, in the order of a set.

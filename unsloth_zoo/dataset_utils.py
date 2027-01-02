@@ -3730,7 +3730,8 @@ pass
 
 def _without_empty_columns(dataset, text_field):
     # All Unsloth Zoo code licensed under LGPLv3
-    first = next(iter(dataset), {})
+    # A copy: a generator may hand out the user's own rows.
+    first = dict(next(iter(dataset), {}))
     if "input_ids" in first or "labels" in first: return dataset
     has = lambda name: first.get(name) is not None
     pair = ["prompt", "completion"]
@@ -5159,6 +5160,7 @@ def sft_prepare_dataset(
                 dataset, processing_class, self.data_collator, bool(completion_only_loss), not getattr(args, "remove_unused_columns", True),
             )
     column_names = set(next(iter(dataset), {}).keys())
+    used_column_names = [x for x in used_column_names if x in column_names or x not in ("completion_mask", "assistant_masks")]
     # Labels made above still need the masks; those of the caller do not.
     own_labels = "labels" in column_names and "labels" not in used_column_names
     if own_labels: used_column_names.append("labels")
