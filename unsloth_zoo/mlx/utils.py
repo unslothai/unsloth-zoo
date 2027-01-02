@@ -13770,7 +13770,7 @@ def _torch_randperm_order(length, seed):
     try:
         import torch
     except Exception:
-        # torch.randperm on the CPU, from the same random numbers: Apple Silicon installs have no torch.
+        # Same order as torch.randperm on the CPU, below its switch to 64-bit draws (2**32 / 20 rows).
         draws = np.random.RandomState(seed & 0xFFFFFFFF)._bit_generator.random_raw(length)
         order = list(range(length))
         for i, draw in enumerate(draws.tolist()):

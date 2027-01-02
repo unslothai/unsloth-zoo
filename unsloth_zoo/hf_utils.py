@@ -13,7 +13,7 @@ try:
     import torch
 except ModuleNotFoundError as error:
     if error.name != "torch": raise
-    torch = None  # Apple Silicon installs have none.
+    torch = None  # Optional on Apple Silicon.
 _torch_dtype = getattr(torch, "dtype", ())
 try:
     from transformers import PreTrainedConfig

@@ -33,7 +33,7 @@ try:
     import torch
 except ModuleNotFoundError as error:
     if error.name != "torch": raise
-    torch = None  # Apple Silicon installs have none. MLX reads pictures with this module too.
+    torch = None  # Optional on Apple Silicon.
 _no_grad = (lambda function: function) if torch is None else torch.no_grad()
 import numpy as np
 try:
