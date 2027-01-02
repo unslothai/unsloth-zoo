@@ -4683,19 +4683,21 @@ def _ensure_gpt_oss_16bit_sanitize(cls) -> None:
 
 
 def _ensure_gpt_oss_yarn_range(cls) -> None:
-    """gpt-oss configs set truncate = False, but mlx-lm <= 0.32.2 always rounds the range of rotary frequencies YaRN scales."""
+    """mlx-lm <= 0.32.2 and mlx-vlm <= 0.8.6 ignore truncate = False and round the range of frequencies YaRN scales."""
     import mlx.core as mx
 
-    module = sys.modules[cls.__module__]
+    name = getattr(cls, "__module__", "")
+    # mlx-vlm builds the rope in gpt_oss/language.py, beside the module of its Model.
+    module = sys.modules.get(name.rpartition(".")[0] + ".language") or sys.modules.get(name)
     build = getattr(module, "initialize_rope", None)
     if not callable(build) or getattr(build, "_unsloth_yarn_range", False):
         return
 
     @wraps(build)
-    def initialize_rope(dims, base, *args, scaling_config = None, **kwargs):
-        rope = build(dims, base, *args, scaling_config = scaling_config, **kwargs)
+    def initialize_rope(dims, base, traditional, scaling_config = None, *args, **kwargs):
+        rope = build(dims, base, traditional, scaling_config, *args, **kwargs)
         scaling = scaling_config or {}
-        if (scaling.get("rope_type") or scaling.get("type")) != "yarn" or scaling.get("truncate", True):
+        if (scaling.get("type") or scaling.get("rope_type")) != "yarn" or scaling.get("truncate", True):
             return rope
         original = scaling.get("original_max_position_embeddings", 4096)
         low, high = (
@@ -11884,6 +11886,8 @@ class FastMLXModel:
             _ensure_deepseek_v4_pool_overlap(model_type)
             _ensure_omlx_layout(model_type)
             _ensure_native_vlm_weight_names(model_type)
+            if model_type == "gpt_oss":
+                _ensure_gpt_oss_yarn_range(_resolve_mlx_vlm_model_class(model_type))
             _ensure_vlm_checkpoint_quantization()
             from .generate import install_overlapped_prefill
 
