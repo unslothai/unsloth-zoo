@@ -13,6 +13,7 @@ __all__ = [
     "save_lora",
     "load_lora",
     "vllm_rollout_scope",
+    "vllm_rollout_scope_pause",
     "generate_batches",
     "convert_lora_modules",
     "return_lora_modules",
